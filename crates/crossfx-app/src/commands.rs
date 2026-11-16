@@ -1219,13 +1219,13 @@ pub struct LaneRingStatus {
     pub underrun_frames: u64,
     pub resyncs: u64,
     pub format_mismatches: u64,
-    /// Times the render device was found with nothing left to play while the ring had frames.
+    /// Times the render device was found with nothing left to play when the lane came to write.
     pub device_starved: u64,
     /// Times the ring jumped back to its fill, dropping its oldest frames (in `dropped_frames`).
     pub overflow_jumps: u64,
     /// The rate correction between the lane's two clocks now, ppm, to one decimal.
     pub drift_ppm: f64,
-    /// The fill the drift control sees now, in frames.
+    /// The fill the drift control sees now, in frames; 0 while the lane is idle.
     pub fill_frames: u32,
     /// The fill it holds the ring at, in frames.
     pub target_frames: u32,

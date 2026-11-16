@@ -320,16 +320,17 @@ pub(crate) struct StreamShared {
     pub(crate) underruns: AtomicU64,
     /// Times the ring was primed again after running dry: each one an audible gap.
     pub(crate) resyncs: AtomicU64,
-    /// Times the render device was found with nothing left to play while the ring had frames for
-    /// it: the thread came late (`super::ring::device_starved`).
+    /// Times the render device was found with nothing left to play when the lane came to write:
+    /// the thread came late (`super::ring::device_starved`).
     pub(crate) starved: AtomicU64,
     /// Times the ring jumped back to its fill, on an overflow or a backlog.
     pub(crate) jumps: AtomicU64,
-    /// The drift control's rate offset, in ppm (`f32` bits).
+    /// The rate offset the ring is read at, in ppm (`f32` bits); 0 while the lane is idle.
     pub(crate) ppm: AtomicU32,
-    /// The fill the drift control sees, low-passed, in frames.
+    /// The fill the drift control sees, in frames (`super::pump::LaneRing::render`); 0 while the
+    /// lane is idle.
     pub(crate) fill: AtomicU32,
-    /// What it holds that fill at, in frames.
+    /// What it holds that fill at, in frames: its set point.
     pub(crate) target: AtomicU32,
 }
 

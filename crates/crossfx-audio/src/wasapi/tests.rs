@@ -4323,3 +4323,44 @@ fn each_lane_s_status_carries_its_ring_s_jumps_the_device_s_starvation_and_the_d
         "no stream, no ring"
     );
 }
+
+#[test]
+fn a_status_that_only_the_ring_moved_goes_out_once_a_second_and_a_counter_at_once() {
+    let mut h = harness();
+    h.start();
+    fn shared(h: &Harness) -> &StreamShared {
+        h.engine
+            .lanes
+            .output
+            .stream
+            .as_ref()
+            .expect("the output lane plays")
+            .shared()
+    }
+    let statuses = |h: &mut Harness| {
+        h.messages()
+            .into_iter()
+            .filter(|message| matches!(message, AudioToUi::Status { direction: OUT, .. }))
+            .count()
+    };
+    h.tick(SUPERVISOR_PERIOD);
+    h.forget();
+    // Where the ring stands moves at every tick: a status a second, not five.
+    let mut sent = 0;
+    for tick in 0..10_u16 {
+        shared(&h)
+            .ppm
+            .store((f32::from(tick) * 0.1).to_bits(), Ordering::Relaxed);
+        shared(&h)
+            .fill
+            .store(1264 + u32::from(tick), Ordering::Relaxed);
+        h.tick(SUPERVISOR_PERIOD);
+        sent += statuses(&mut h);
+    }
+    assert_eq!(sent, 2, "two seconds of ticks");
+    // A counter goes out at the next tick, whatever the second.
+    shared(&h).starved.store(1, Ordering::Relaxed);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(statuses(&mut h), 1);
+    assert_eq!(h.engine.lanes.output.last_status.device_starved, 1);
+}

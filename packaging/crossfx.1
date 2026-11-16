@@ -865,17 +865,20 @@ that lane's own
 .BR dropped_frames ", " underrun_frames ", " resyncs " and " format_mismatches ,
 then
 .B device_starved
-(times the device the lane plays to was found with nothing left to play while the ring had
-frames for it),
+(times the device the lane plays to was found with nothing left to play when the lane came to
+write: the lane's thread came late),
 .B overflow_jumps
 (times the ring dropped its oldest frames to jump back to its fill; the frames are in
 .BR dropped_frames ),
 .B drift_ppm
-(the rate correction between the lane's two clocks, positive when the capture side runs fast,
-to one decimal),
+(the rate correction the ring is read at now, positive when the capture side runs fast, to one
+decimal),
 .B fill_frames
+(the fill the correction sees, with the frames recorded and not yet delivered; 0, with 0 ppm,
+while the lane is idle)
 and
-.BR target_frames .
+.B target_frames
+(the fill it holds the ring at).
 The last five describe a Windows lane, whose two devices run on two clocks, and are 0 on Linux.
 .B input
 adds
