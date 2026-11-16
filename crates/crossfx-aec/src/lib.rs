@@ -103,9 +103,10 @@
 //! (`clock_drift`) the far end runs free against the microphone, fast or slow, and delivers that
 //! much more or less to the canceller and into the echo alike: the echo stayed out through two
 //! minutes of double talk at ±20 and ±50 ppm, and came back after about a minute at 100 ppm and
-//! after about half a minute at 300 ppm. What breaks is the echo path's delay creeping away from
-//! where AEC3's filter found it. Within those runs the two sides' frame counts differ by one
-//! 10 ms frame at most, so AEC3's own re-alignment when its far-end buffer creeps by many frames
+//! after about 45 s at 300 ppm, AEC3's alignment staying where it had found the echo while the
+//! echo's delay crept away from it (9 and 18 ms). Within those runs the two sides' frame counts
+//! differ by one 10 ms frame at most, so AEC3's own re-alignment when its far-end buffer creeps by
+//! many frames
 //! (which free-running devices reach after minutes) is not what was measured. The lane must
 //! bring the far end onto the microphone's clock (the ring's resampler) so that the frame counts
 //! stay equal, the drift left over is 20 ppm or less and the delay between the two stays within
