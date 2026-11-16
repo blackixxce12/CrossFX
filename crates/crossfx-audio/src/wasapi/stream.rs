@@ -79,10 +79,8 @@ use super::com::{
     self, Apartment, CaptureStream, Packet, ProAudio, RenderStream, Source, WaitEvent, Woken,
 };
 use super::format::StreamFormat;
-use super::ring::{
-    DriftControl, FrameRing, HISTORY_FRAMES, PacketClock, Targets, device_starved, quantum_frames,
-    quiet_after, silence_lacking,
-};
+use super::pump::LaneRing;
+use super::ring::{DriftControl, HISTORY_FRAMES, Targets, quantum_frames};
 use crate::lane_dsp::{LaneDsp, MUTE_FADE_SECONDS};
 use crate::{AudioError, LANE_CHANNELS, RING_CAPACITY_FRAMES};
 
@@ -99,7 +97,7 @@ const FADE_LIMIT: Duration = Duration::from_millis(400);
 
 /// How long after the last packet with a sound in it the lane goes idle (module docs, "Idle"):
 /// the Linux engine's `SLEEP_AFTER`.
-const IDLE_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const IDLE_AFTER: Duration = Duration::from_secs(1);
 
 /// The longest the thread waits for an event before it looks again: a stream that is not
 /// event-driven is read this often, and so is one with a fade or a quiet source to keep up.
@@ -359,7 +357,7 @@ impl StreamShared {
     }
 
     /// Publish where the ring stands: the drift control's offset and the fill it sees.
-    fn publish_ring(&self, drift: &DriftControl) {
+    pub(crate) fn publish_ring(&self, drift: &DriftControl) {
         self.ppm
             .store((drift.ppm() as f32).to_bits(), Ordering::Relaxed);
         self.fill
@@ -675,33 +673,24 @@ fn stream(
         // The Linux ring's size, or room for twice the priming fill of a device whose periods are
         // long enough to need more: a ring the fill it is primed at does not fit in never plays.
         // The interpolator's history comes out of it, so that the slots stay a power of two.
-        ring: FrameRing::new(
+        lane: LaneRing::new(
+            plan.direction,
+            targets,
             channels,
+            format.rate,
             RING_CAPACITY_FRAMES
                 .max(targets.prime().saturating_mul(2))
                 .next_power_of_two()
                 - HISTORY_FRAMES,
-        )
-        .landing_at(targets.prime()),
-        drift: DriftControl::new(&targets, format.rate),
-        targets,
-        silence: vec![0; dsp.block_bytes()],
-        channels,
-        block_align: format.block_align(),
-        rate: format.rate,
-        primed: false,
-        fading_in: false,
-        playing: false,
-        idle: true,
-        last_sound: started,
-        last_packet: started,
-        last_observed: started,
-        packets: PacketClock::default(),
+        ),
+        chain: Chain {
+            silence: vec![0; dsp.block_bytes()],
+            channels,
+            block_align: format.block_align(),
+            gains: [1.0; LANE_CHANNELS],
+        },
         started,
-        quiet_after: quiet_after(plan.direction, opened.packet, format.rate),
-        gains: [1.0; LANE_CHANNELS],
         muting: false,
-        overflow: 0,
     };
     let outcome = lane.run(dsp, shared, &capture, &render);
     render.stop();
@@ -711,7 +700,7 @@ fn stream(
         "{} lane: stream stopped; the clocks {:+.1} ppm apart, {} jumps dropping {} frames, {} of \
          silence played short, the device found empty {} times",
         plan.direction.key(),
-        lane.drift.ppm(),
+        lane.lane.drift.ppm(),
         shared.jumps.load(Ordering::Relaxed),
         shared.dropped.load(Ordering::Relaxed),
         shared.underruns.load(Ordering::Relaxed),
@@ -783,42 +772,23 @@ fn holds_sound(bytes: &[u8]) -> bool {
 
 /// The loop's state: everything the stream thread keeps between two wakes.
 struct Pump {
-    ring: FrameRing,
-    drift: DriftControl,
-    targets: Targets,
+    /// The ring and the render step (`super::pump`).
+    lane: LaneRing,
+    /// The chain's side of the ring.
+    chain: Chain,
+    /// When the stream began: the lane's time line starts there.
+    started: Instant,
+    /// A fade out has begun: the chain is silent from here on.
+    muting: bool,
+}
+
+/// What runs a packet through the lane's chain into the ring.
+struct Chain {
     /// A block of silence, for packets the capture stream marks silent.
     silence: Vec<u8>,
     channels: usize,
     block_align: usize,
-    rate: u32,
-    /// The ring has reached its target since it last ran dry.
-    primed: bool,
-    /// The ring is being primed with the start of a sound, which the chain fades in from silence:
-    /// none of it is dropped to reach the target.
-    fading_in: bool,
-    /// The render stream has been started.
-    playing: bool,
-    /// Nothing has been heard for [`IDLE_AFTER`] (module docs, "Idle").
-    idle: bool,
-    /// When the capture side last delivered a packet that held a sound.
-    last_sound: Instant,
-    /// When the capture side last delivered a packet at all, sound or silence.
-    last_packet: Instant,
-    /// When the drift control last observed the fill.
-    last_observed: Instant,
-    /// When the capture side's packets were due (`super::ring::PacketClock`).
-    packets: PacketClock,
-    /// When the stream began: the packet clock's time line starts there.
-    started: Instant,
-    /// How long without a packet the source is taken to have stopped (module docs, "Idle"):
-    /// never, on the input lane, whose microphone's gaps are late data
-    /// (`super::ring::pads_silence`).
-    quiet_after: Option<Duration>,
     gains: [f32; LANE_CHANNELS],
-    /// A fade out has begun: the chain is silent from here on.
-    muting: bool,
-    /// Frames an overflow dropped in this wake, for [`Self::settle_overflow`].
-    overflow: usize,
 }
 
 impl Pump {
@@ -843,15 +813,16 @@ impl Pump {
                         done_at: None,
                         limit: now + FADE_LIMIT,
                     });
-                    if self.idle || now >= fade.limit {
+                    if self.lane.is_idle() || now >= fade.limit {
                         return Outcome::Stopped;
                     }
                     if !self.muting && now >= fade.mute_at {
                         self.muting = true;
                         // What is queued now is the last of the unmuted sound; the fade follows
                         // it, and a period after that the device has played it all.
-                        let queued = self.ring.len() + render.padding().unwrap_or(0);
-                        let queued = Duration::from_secs_f64(queued as f64 / f64::from(self.rate));
+                        let queued = self.lane.ring.len() + render.padding().unwrap_or(0);
+                        let queued =
+                            Duration::from_secs_f64(queued as f64 / f64::from(self.lane.rate()));
                         fade.done_at = Some(
                             now + queued + Duration::from_secs_f32(MUTE_FADE_SECONDS) + POLL * 2,
                         );
@@ -867,8 +838,8 @@ impl Pump {
             // thread's wake: an idle lane waits on them for long (`IDLE_WAIT`), any other for a
             // poll's length at most.
             let timeout = wait_for(
-                self.idle,
-                self.playing,
+                self.lane.is_idle(),
+                self.lane.is_playing(),
                 capture.event().is_some(),
                 shared.wake.is_some(),
             );
@@ -885,92 +856,72 @@ impl Pump {
             }
 
             let now = Instant::now();
+            let at = now.saturating_duration_since(self.started).as_secs_f64();
             let muted = shared.system_mute.load(Ordering::Relaxed) || self.muting;
-            let gain = shared.gain();
-            self.gains.fill(gain);
-            let taken = capture.drain(|packet| self.take(dsp, shared, packet, now, muted));
+            self.chain.gains.fill(shared.gain());
+            let taken = capture.drain(|packet| self.take(dsp, shared, packet, at, muted));
             if let Err(error) = taken {
                 return failure(&error);
             }
-            // A second without a sound, whether silent packets came meanwhile or none did
-            // (module docs, "Idle").
-            if !self.idle && now.saturating_duration_since(self.last_sound) >= IDLE_AFTER {
-                self.idle = true;
-            }
-            if self.idle {
+            if self.lane.settle_idle(at) {
                 // The newest snapshot and every event all the same, so that neither waits for
                 // the next sound: the GUI's events would pile up against their queue's length.
                 dsp.refresh();
             }
-            if let Err(error) = self.render(render, shared, dsp, now, muted) {
+            let chain = &self.chain;
+            let rendered = self.lane.render(render, shared, at, |ring, frames| {
+                // Not counted as a block of the source's: what the chain makes of the silence
+                // after it, not a packet it delivered.
+                let mut dropped = 0;
+                chain.run(dsp, Packet::Silence(frames), muted, |samples| {
+                    dropped += ring.push(samples);
+                });
+                dropped
+            });
+            if let Err(error) = rendered {
                 return failure(&error);
             }
         }
     }
 
     /// One packet from the capture stream: through the chain and into the ring, unless the lane is
-    /// idle and the packet holds nothing.
+    /// idle and the packet holds nothing (`LaneRing::arrived`).
     fn take(
         &mut self,
         dsp: &mut LaneDsp,
         shared: &StreamShared,
         packet: Packet<'_>,
-        now: Instant,
+        at: f64,
         muted: bool,
     ) {
-        self.last_packet = now;
         let (frames, sound) = match packet {
-            Packet::Samples(bytes) => (bytes.len() / self.block_align, holds_sound(bytes)),
+            Packet::Samples(bytes) => (bytes.len() / self.chain.block_align, holds_sound(bytes)),
             Packet::Silence(frames) => (frames, false),
         };
-        self.packets.arrived(
-            now.saturating_duration_since(self.started).as_secs_f64(),
-            frames,
-            self.rate,
-            self.drift.ratio(),
-        );
-        if sound {
-            if self.idle {
-                // The first sound after the lane stood still comes in from silence, as a new
-                // pair's does — and the ring is primed with the start of that fade in it.
-                self.idle = false;
-                self.fading_in = true;
-                dsp.fade_in();
-            }
-            self.last_sound = now;
-        }
-        if self.idle {
+        let Some(fade_in) = self.lane.arrived(at, frames, sound) else {
             return;
+        };
+        if fade_in {
+            dsp.fade_in();
         }
-        self.process(dsp, packet, muted);
+        let lane = &mut self.lane;
+        self.chain
+            .run(dsp, packet, muted, |samples| lane.push(samples));
         shared.cycles.fetch_add(1, Ordering::Relaxed);
         shared.frames.fetch_add(frames as u64, Ordering::Relaxed);
     }
+}
 
-    /// Run `packet` through the chain into the ring, and publish the chain's meters. A push the
-    /// ring had no room for jumps (`FrameRing::push`); what it dropped waits in `overflow` for
-    /// [`Self::settle_overflow`], once every packet there was has been taken.
-    fn process(&mut self, dsp: &mut LaneDsp, packet: Packet<'_>, muted: bool) {
-        self.overflow += self.chain(dsp, packet, muted);
-    }
-
-    /// After an overflow: the packets that came after it, in the same wake, are the same backlog —
-    /// a stalled thread finds a stall's worth waiting — so the ring drops them too, back to its
-    /// landing, in the same jump (nothing has been played since: `FrameRing::jump`). Counted once,
-    /// and the drift control starts afresh from the fill the ring landed at.
-    fn settle_overflow(&mut self, shared: &StreamShared) {
-        if self.overflow == 0 {
-            return;
-        }
-        let dropped = self.overflow + self.ring.jump_to_landing();
-        self.overflow = 0;
-        shared.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
-        shared.jumps.fetch_add(1, Ordering::Relaxed);
-        self.drift.reset();
-    }
-
-    /// [`Self::process`]'s chain and ring: returns the frames the ring dropped to make room.
-    fn chain(&mut self, dsp: &mut LaneDsp, packet: Packet<'_>, muted: bool) -> usize {
+impl Chain {
+    /// Run `packet` through the chain, handing each block it makes to `push`, and publish the
+    /// chain's meters.
+    fn run(
+        &self,
+        dsp: &mut LaneDsp,
+        packet: Packet<'_>,
+        muted: bool,
+        mut push: impl FnMut(&[f32]),
+    ) {
         // Parameters are state: the newest snapshot. Events are not: all of them. The volume and
         // the mute are read once a block too.
         dsp.refresh();
@@ -978,14 +929,13 @@ impl Pump {
         dsp.set_system_mute(muted);
 
         let block = (dsp.block_bytes() / self.block_align).max(1) * self.block_align;
-        let mut dropped = 0;
         match packet {
             Packet::Samples(bytes) => {
                 for chunk in bytes.chunks(block) {
                     let Some(processed) = dsp.process_bytes(chunk, self.channels) else {
                         break;
                     };
-                    dropped += self.ring.push(processed);
+                    push(processed);
                 }
             }
             Packet::Silence(frames) => {
@@ -999,107 +949,12 @@ impl Pump {
                     let Some(processed) = dsp.process_bytes(chunk, self.channels) else {
                         break;
                     };
-                    dropped += self.ring.push(processed);
+                    push(processed);
                     left -= length;
                 }
             }
         }
         dsp.publish_meters();
-        dropped
-    }
-
-    /// Top the render buffer up from the ring, priming first — and, with the source stopped, the
-    /// ring up with silence first (module docs, "Idle"); or, idle, let the render stream stop
-    /// once it has played what it had.
-    fn render(
-        &mut self,
-        render: &RenderStream,
-        shared: &StreamShared,
-        dsp: &mut LaneDsp,
-        now: Instant,
-        muted: bool,
-    ) -> windows_core::Result<()> {
-        self.settle_overflow(shared);
-        if self.idle {
-            if self.playing && render.padding()? == 0 {
-                render.stop();
-                self.playing = false;
-            }
-            self.ring.clear();
-            self.primed = false;
-            self.packets.forget();
-            return Ok(());
-        }
-        let padding = render.padding()?;
-        // The device played all it was given before the thread came back to it
-        // (`super::ring::device_starved`): counted apart from the ring's own underruns.
-        if device_starved(self.playing, self.primed, padding) {
-            shared.starved.fetch_add(1, Ordering::Relaxed);
-        }
-        let free = render.buffer().saturating_sub(padding);
-        let want = self.targets.padding.saturating_sub(padding).min(free);
-        let since_packet = now.saturating_duration_since(self.last_packet);
-        // The output lane's loopback only: a microphone's gap is late data (`quiet_after`).
-        let quiet = self.quiet_after.is_some_and(|quiet| since_packet >= quiet);
-        if quiet {
-            // Not counted as a block of the source's: what the chain makes of the silence after
-            // it, not a packet it delivered.
-            let lacking = silence_lacking(self.ring.len(), want, &self.targets, self.primed);
-            if lacking > 0 {
-                self.process(dsp, Packet::Silence(lacking), muted);
-            }
-            // A ring kept at its target with silence says nothing of the clocks: the drift control
-            // starts afresh from the fill the source comes back to.
-            self.drift.reset();
-        }
-        if !self.primed {
-            // The start of a sound keeps what the ring holds, up to the band, so that the device
-            // starts at the first frame of the chain's fade in rather than part-way up it; a ring
-            // primed again after it ran dry is set to its target (`FrameRing::prime`).
-            let slack = if self.fading_in { self.targets.band } else { 0 };
-            if !self.ring.prime(self.targets.prime(), slack) {
-                return Ok(());
-            }
-            self.primed = true;
-            self.fading_in = false;
-            self.drift.reset();
-        }
-        if self.drift.jump_due() {
-            // A backlog that has not drained: one jump back, not minutes at the clamp.
-            let dropped = self.ring.jump_to_landing();
-            if dropped > 0 {
-                shared.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
-                shared.jumps.fetch_add(1, Ordering::Relaxed);
-            }
-            self.drift.reset();
-        }
-        if want > 0 {
-            let ratio = self.drift.ratio();
-            let ring = &mut self.ring;
-            let mut short = 0;
-            render.write(want, |bytes| short = ring.pop_into(bytes, want, ratio))?;
-            if short > 0 {
-                shared.underruns.fetch_add(short as u64, Ordering::Relaxed);
-                shared.resyncs.fetch_add(1, Ordering::Relaxed);
-                self.primed = false;
-            } else if !quiet {
-                // The fill with the frames in flight (`super::ring`, "What the fill is read as").
-                // A ring kept at its target with silence says nothing of the clocks: the offset
-                // is held while the source is quiet.
-                let at = now.saturating_duration_since(self.started).as_secs_f64();
-                let fill = self.ring.len() as f64
-                    + self.packets.in_flight(at, self.targets.packet, self.rate);
-                let elapsed = now.saturating_duration_since(self.last_observed);
-                self.drift.observe(fill, elapsed.as_secs_f64());
-                self.last_observed = now;
-                shared.publish_ring(&self.drift);
-            }
-        }
-        if !self.playing {
-            render.start()?;
-            self.playing = true;
-        }
-        Ok(())
     }
 }
 

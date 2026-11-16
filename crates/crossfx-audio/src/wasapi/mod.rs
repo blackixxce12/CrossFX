@@ -201,6 +201,7 @@ mod endpoints;
 mod format;
 mod original;
 mod probe;
+mod pump;
 mod record;
 mod ring;
 mod stream;
