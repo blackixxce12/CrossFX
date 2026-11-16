@@ -142,8 +142,22 @@ pub(crate) const FILTER_SPAN: f64 = 0.2;
 /// The fastest the set point walks to the goal, as a rate offset in ppm.
 pub(crate) const SLEW_PPM: f64 = 1_000.0;
 
-/// How long the fill must sit above [`Targets::far`] before the ring jumps back.
+/// The time constant the set point walks into its region with, in seconds: what a start primed
+/// with a band to spare or a lift has to make up is spread over seconds, at no more than
+/// [`SLEW_PPM`].
+pub(crate) const WALK_SECONDS: f64 = 4.0;
+
+/// How long the fill must sit far above the region the set point stays in ([`Targets::far`])
+/// before the ring jumps back.
 pub(crate) const FAR_HOLD_SECONDS: f64 = 0.5;
+
+/// How long each window the lift counts the packets that come at once over runs, in seconds of
+/// observing (module docs, "Packets that come in bursts").
+pub(crate) const LIFT_WINDOW_SECONDS: f64 = 0.5;
+
+/// How many windows in a row must each have seen so many packets come at once for the lift to
+/// rise to them: one window's alone is a thread that woke late, not a pattern.
+pub(crate) const LIFT_WINDOWS: usize = 3;
 
 /// The longest gap between two observations the controller integrates over: a thread that
 /// stalled longer than this is not a measurement of the clocks.
@@ -182,14 +196,21 @@ pub(crate) fn quiet_after(
 
 /// How much silence the ring lacks, once its source has stopped, for the render side's next write
 /// of `want` frames to leave it at its target ([`Targets::ring`]) — or, before it has been primed
-/// (a sound shorter than the cushion), to reach the fill it is primed at ([`Targets::prime`]).
-/// Nothing when what it holds is enough already.
-pub(crate) fn silence_lacking(fill: usize, want: usize, targets: &Targets, primed: bool) -> usize {
+/// (a sound shorter than the cushion), to reach the fill it is primed at ([`Targets::prime`]) —
+/// each `raised` by the drift control's lift ([`DriftControl::raised`]). Nothing when what it
+/// holds is enough already.
+pub(crate) fn silence_lacking(
+    fill: usize,
+    want: usize,
+    targets: &Targets,
+    raised: usize,
+    primed: bool,
+) -> usize {
     let goal = if primed {
         want + targets.ring
     } else {
         targets.prime()
-    };
+    } + raised;
     goal.saturating_sub(fill)
 }
 
@@ -216,18 +237,21 @@ impl PacketClock {
     /// Packets later than this many lengths: a gap, after which the expectation starts again.
     const GAP_PACKETS: f64 = 4.0;
 
-    /// The most frames counted in flight, in packets: a packet held back and the one it comes
-    /// with, and room to spare.
-    const MOST_PACKETS: f64 = 4.0;
+    /// The most frames counted in flight either way, in packets: bursts of up to four, and room
+    /// to spare.
+    pub(crate) const MOST_PACKETS: f64 = 6.0;
 
     /// A packet of `frames` came at `at`, from a capture side whose clock runs `ratio` times the
-    /// render side's.
-    pub(crate) fn arrived(&mut self, at: f64, frames: usize, rate: u32, ratio: f64) {
+    /// render side's. Returns whether it came after a gap — later than [`Self::GAP_PACKETS`]
+    /// packets — and the expectation started again from it.
+    pub(crate) fn arrived(&mut self, at: f64, frames: usize, rate: u32, ratio: f64) -> bool {
         let length = frames as f64 / (f64::from(rate.max(1)) * step_of(ratio));
+        let mut gap = false;
         self.due = Some(match self.due {
             Some(due) => {
                 let expected = due + length;
-                if at <= expected || at - expected > Self::GAP_PACKETS * length {
+                gap = at - expected > Self::GAP_PACKETS * length;
+                if at <= expected || gap {
                     at
                 } else {
                     expected + Self::CREEP * (at - expected)
@@ -235,15 +259,35 @@ impl PacketClock {
             }
             None => at,
         });
+        gap
     }
 
-    /// The frames the capture side has recorded and not yet delivered at `now`, packets of
+    /// The frames the capture side has recorded by `at` and not yet delivered, packets of
     /// `packet` frames at `rate`: none before the first packet, and never more than
-    /// [`Self::MOST_PACKETS`].
-    pub(crate) fn in_flight(&self, now: f64, packet: usize, rate: u32) -> f64 {
-        self.due.map_or(0.0, |due| {
-            ((now - due).max(0.0) * f64::from(rate)).min(Self::MOST_PACKETS * packet as f64)
-        })
+    /// [`Self::MOST_PACKETS`] either way. Fewer than none when `at` is before the latest packet
+    /// was due: read at a time the ring already holds frames recorded after it (module docs,
+    /// "What the fill is read as").
+    pub(crate) fn in_flight(&self, at: f64, packet: usize, rate: u32) -> f64 {
+        let most = Self::MOST_PACKETS * packet as f64;
+        self.due
+            .map_or(0.0, |due| ((at - due) * f64::from(rate)).clamp(-most, most))
+    }
+
+    /// When the latest packet was due, once one has come.
+    pub(crate) const fn due(&self) -> Option<f64> {
+        self.due
+    }
+
+    /// The clock went on unseen until `at`, a packet every `length` seconds: the latest is the
+    /// last of them due by then. For the render device's passes over a starvation, which it made
+    /// on its own clock while the thread was away (`super::pump`).
+    pub(crate) fn run_on(&mut self, at: f64, length: f64) {
+        if let Some(due) = self.due.as_mut() {
+            let passes = ((at - *due) / length).floor();
+            if passes.is_finite() && passes >= 1.0 {
+                *due += passes * length;
+            }
+        }
     }
 
     /// Forget the packets: the lane went idle, and its next sound starts a new count.
@@ -282,8 +326,10 @@ pub(crate) struct Targets {
     pub(crate) padding: usize,
     /// The capture stream's packet, in frames.
     pub(crate) packet: usize,
-    /// How far above [`Self::goal`] the fill counts as a backlog, for a jump rather than the
-    /// drift control (module docs, "Jumps").
+    /// The render stream's period, in frames: what the device takes at each pass.
+    pub(crate) period: usize,
+    /// How far above the region the set point stays in ([`Self::tolerance`]) the fill counts as a
+    /// backlog, for a jump rather than the drift control (module docs, "Jumps").
     pub(crate) far: usize,
 }
 
@@ -305,6 +351,7 @@ impl Targets {
             band,
             padding: period.max(1) * 3 / 2,
             packet: packet.max(1),
+            period: period.max(1),
             far: block + band,
         }
     }
@@ -316,10 +363,29 @@ impl Targets {
         self.ring + self.padding
     }
 
-    /// What the drift control holds the fill and the frames in flight at ([`in_flight`]): the
-    /// ring's target and half a packet, so that the ring itself swings about its target.
+    /// What the drift control holds the fill and the frames in flight at
+    /// ([`PacketClock::in_flight`]) when nothing says otherwise: the ring's target and half a
+    /// packet, so that the ring itself swings about its target.
     pub(crate) const fn goal(&self) -> usize {
         self.ring + self.packet / 2
+    }
+
+    /// How far from [`Self::goal`] the set point may stay where the ring was found (module docs,
+    /// "Drift control"): half a packet, the phase between the two streams' packets either way,
+    /// and an eighth more for the wakes that read them late or a pass early.
+    pub(crate) const fn tolerance(&self) -> usize {
+        self.packet * 5 / 8
+    }
+
+    /// The lowest set point that keeps the ring itself above the interpolator's look-ahead after
+    /// every write while the capture side delivers its packets `at_once` at a time (module docs,
+    /// "Packets that come in bursts"): the look-ahead, the packets of a burst — the most counted
+    /// in flight just before it comes, at the worst phase, so that the lift does not follow the
+    /// phase — and half a block, 5 ms at the buffer setting's quantum, for a burst due just
+    /// before a write and come after it. Below the region about the goal ([`Self::tolerance`])
+    /// for packets that come one at a time.
+    pub(crate) const fn lift(&self, at_once: usize) -> usize {
+        HALF_TAPS + at_once * self.packet + self.ring / 4
     }
 }
 
@@ -483,8 +549,22 @@ impl FrameRing {
 
     /// The fill a jump lands at: [`Targets::prime`] for a lane's ring.
     pub(crate) fn landing_at(mut self, landing: usize) -> Self {
-        self.landing = landing.clamp(1, self.capacity);
+        self.set_landing(landing);
         self
+    }
+
+    /// Land the next jumps at `landing`: [`Targets::prime`] raised by the drift control's lift
+    /// ([`DriftControl::raised`]).
+    pub(crate) fn set_landing(&mut self, landing: usize) {
+        self.landing = landing.clamp(1, self.capacity);
+    }
+
+    /// Jump back to `fill` from a fill above it, dropping the oldest frames, and say how many: a
+    /// backlog the device's starvation left (`super::pump`).
+    pub(crate) fn jump_to(&mut self, fill: usize) -> usize {
+        let excess = self.len().saturating_sub(fill);
+        self.jump(excess);
+        excess
     }
 
     /// Frames waiting to be played.
@@ -576,14 +656,6 @@ impl FrameRing {
             .write
             .wrapping_add(frames.saturating_sub(skip).min(self.capacity));
         dropped
-    }
-
-    /// Jump back to the landing fill from a fill above it, dropping the oldest frames, and say how
-    /// many: the drift control's "far above for long" (module docs, "Jumps").
-    pub(crate) fn jump_to_landing(&mut self) -> usize {
-        let excess = self.len().saturating_sub(self.landing);
-        self.jump(excess);
-        excess
     }
 
     /// Drop the oldest `frames` frames, after keeping what would have been played next from where
@@ -719,25 +791,43 @@ impl FrameRing {
     }
 }
 
-/// Holds a ring's fill at its goal against the drift between two clocks (module docs, "Drift
+/// Holds a ring's fill at its set point against the drift between two clocks (module docs, "Drift
 /// control"): a PI controller on the low-passed fill, whose output is the rate offset the ring is
 /// read at.
 #[derive(Debug, Clone)]
 pub(crate) struct DriftControl {
     rate: f64,
+    /// [`Targets::goal`].
     goal: f64,
+    /// [`Targets::tolerance`]: how far from the goal a set point may stay.
+    tolerance: f64,
+    /// The lane's targets, for [`Targets::lift`].
+    targets: Targets,
     far: f64,
     /// The fill, low-passed; `None` until the first observation since the ring was primed.
     filtered: Option<f64>,
-    /// What the fill is held at: the goal, or on the way there from where the ring was primed.
+    /// What the fill is held at: where it was found, inside the region about the goal it may
+    /// stay in ([`Self::region`]), or on the way there.
     set_point: f64,
+    /// The lowest set point that keeps the ring itself above the look-ahead after every write
+    /// ([`Targets::lift`]) for the most packets that came at once in every one of the last
+    /// [`LIFT_WINDOWS`] windows of [`LIFT_WINDOW_SECONDS`] (module docs, "Packets that come in
+    /// bursts").
+    lift: f64,
+    /// The window under way.
+    /// The most packets that came at once in it, and how long it has run.
+    window: (usize, f64),
+    /// The most in each of the last windows, the oldest first.
+    maxima: [usize; LIFT_WINDOWS],
+    /// The fill last observed, as it was: what is reported while the loop holds still.
+    last: f64,
     /// The integral term: the clocks' difference, as far as it is known.
     integral: f64,
     /// The offset the ring is read at, a fraction: `ratio() - 1`.
     offset: f64,
     /// Seconds of observing since the stream began, for the natural frequency's fall.
     age: f64,
-    /// How long the fill has been above `goal + far`.
+    /// How long the fill has been above the region by [`Targets::far`].
     far_for: f64,
     jump: bool,
 }
@@ -747,9 +837,15 @@ impl DriftControl {
         Self {
             rate: f64::from(rate.max(1)),
             goal: targets.goal() as f64,
+            tolerance: targets.tolerance() as f64,
+            targets: *targets,
             far: targets.far as f64,
             filtered: None,
             set_point: targets.goal() as f64,
+            lift: 0.0,
+            window: (0, 0.0),
+            maxima: [0; LIFT_WINDOWS],
+            last: targets.goal() as f64,
             integral: 0.0,
             offset: 0.0,
             age: 0.0,
@@ -758,9 +854,10 @@ impl DriftControl {
         }
     }
 
-    /// Start afresh from the next observation: the ring has just been primed again, or has
-    /// jumped. What is known of the clocks — the integral — is kept, and the ring is read at it
-    /// until then.
+    /// Start afresh from the next observation: the ring has just been primed again, has jumped,
+    /// or has been kept at its fill with silence. What is known of the clocks — the integral — and
+    /// of the packets' bursts — the lift — is kept, and the ring is read at the integral until
+    /// then.
     pub(crate) fn reset(&mut self) {
         self.filtered = None;
         self.far_for = 0.0;
@@ -773,15 +870,55 @@ impl DriftControl {
         OMEGA_SLOW + (OMEGA_FAST - OMEGA_SLOW) * (-self.age / ACQUIRE_SECONDS).exp()
     }
 
-    /// The fill — the ring's own and the frames in flight ([`PacketClock`]) — right after a write
-    /// to the render stream, `elapsed` seconds after the last observation.
-    pub(crate) fn observe(&mut self, fill: f64, elapsed: f64) {
+    /// Where the set point may stay: within [`Targets::tolerance`] of the goal, and never below
+    /// the lift.
+    fn region(&self) -> (f64, f64) {
+        (
+            (self.goal - self.tolerance).max(self.lift),
+            (self.goal + self.tolerance).max(self.lift),
+        )
+    }
+
+    /// A wake of the thread brought `packets` from a capture side that signals them: towards the
+    /// window under way (module docs, "Packets that come in bursts"). A wake that ended a gap
+    /// (`PacketClock::arrived`) is late data, not a burst, and is not counted; nor is a capture
+    /// side read by polling, whose packets come at the render side's wakes, a few at a time or
+    /// none, by the two streams' phase.
+    pub(crate) fn delivered(&mut self, packets: usize) {
+        let most = PacketClock::MOST_PACKETS as usize;
+        self.window.0 = self.window.0.max(packets.min(most));
+    }
+
+    /// Close the window under way once it has run `dt` seconds more: the lift is what every one
+    /// of the last windows saw — one window's alone is a thread that woke late, not a pattern.
+    fn lift_by(&mut self, dt: f64) {
+        self.window.1 += dt;
+        if self.window.1 < LIFT_WINDOW_SECONDS {
+            return;
+        }
+        self.maxima.rotate_left(1);
+        if let Some(newest) = self.maxima.last_mut() {
+            *newest = self.window.0;
+        }
+        self.window = (0, 0.0);
+        let at_once = self.maxima.iter().copied().min().unwrap_or(0);
+        self.lift = self.targets.lift(at_once) as f64;
+    }
+
+    /// The ring's own fill, `len`, right after a write to the render stream, with the frames the
+    /// capture side has recorded and not yet delivered, `in_flight` ([`PacketClock`]), `elapsed`
+    /// seconds after the last observation.
+    pub(crate) fn observe(&mut self, len: f64, in_flight: f64, elapsed: f64) {
         let dt = if elapsed.is_finite() {
             elapsed.clamp(0.0, MAX_STEP_SECONDS)
         } else {
             0.0
         };
-        if fill > self.goal + self.far {
+        let fill = len + in_flight;
+        self.last = fill;
+        self.lift_by(dt);
+        let (low, high) = self.region();
+        if fill > high + self.far {
             // A backlog: for a jump, not for the loop to wind up on.
             self.far_for += dt;
             self.jump = self.far_for >= FAR_HOLD_SECONDS;
@@ -789,6 +926,9 @@ impl DriftControl {
         }
         self.far_for = 0.0;
         let Some(filtered) = self.filtered else {
+            // A ring primed, landed or come back from a quiet spell is held where it is found
+            // when that is inside the region: half a packet's phase either way is no reason to
+            // move the pitch.
             self.filtered = Some(fill);
             self.set_point = fill;
             return;
@@ -796,10 +936,13 @@ impl DriftControl {
         let omega = self.omega();
         let filtered = filtered + (1.0 - (-dt * omega / FILTER_SPAN).exp()) * (fill - filtered);
         self.filtered = Some(filtered);
-        // The set point walks to the goal, and the walk is fed forward.
+        // The set point walks into the region — a tenth of the way a second, never faster than the
+        // slew — and the walk is fed forward.
         let before = self.set_point;
         let most = SLEW_PPM * 1e-6 * self.rate * dt;
-        self.set_point += (self.goal - self.set_point).clamp(-most, most);
+        let wanted = self.set_point.clamp(low, high);
+        let step = (wanted - self.set_point) * (1.0 - (-dt / WALK_SECONDS).exp());
+        self.set_point += step.clamp(-most, most);
         let fed = if dt > 0.0 {
             (before - self.set_point) / dt / self.rate
         } else {
@@ -831,13 +974,63 @@ impl DriftControl {
         self.offset * 1e6
     }
 
-    /// The low-passed fill, as the loop sees it; the goal before the first observation.
+    /// The fill as the loop sees it, low-passed; as it was last observed while the loop holds
+    /// still on a backlog or has just started afresh; the goal before the first observation.
     pub(crate) fn fill(&self) -> f64 {
-        self.filtered.unwrap_or(self.goal)
+        match self.filtered {
+            Some(filtered) if self.far_for == 0.0 => filtered,
+            _ => self.last,
+        }
     }
 
-    /// Whether the fill has sat far above its goal long enough for the ring to jump back
-    /// ([`FrameRing::jump_to_landing`], then [`Self::reset`]).
+    /// What the loop holds the fill at.
+    pub(crate) const fn set_point(&self) -> f64 {
+        self.set_point
+    }
+
+    /// How far the lift has raised the bottom of the region the set point stays in, in frames:
+    /// what a ring primed, landing from a jump or kept at its fill with silence is raised by too,
+    /// so that it starts where the loop will hold it.
+    pub(crate) fn raised(&self) -> usize {
+        self.above_region(self.lift)
+    }
+
+    /// The most packets that came at once lately: in the window under way or the last one.
+    pub(crate) fn at_once(&self) -> usize {
+        self.window.0.max(self.maxima.last().copied().unwrap_or(0))
+    }
+
+    /// A ring about to be primed — at the start of a sound, or again after it ran dry — takes the
+    /// packets that came at once lately ([`Self::at_once`]) as if every window had seen them, the
+    /// lift with them: it should not run dry again for want of the windows the lift waits for,
+    /// the first sound of a capture side that delivers in bursts above all. Windows that see
+    /// fewer take it back.
+    pub(crate) fn adopt_lately(&mut self) {
+        let lately = self.at_once();
+        if lately == 0 {
+            return;
+        }
+        for seen in &mut self.maxima {
+            *seen = (*seen).max(lately);
+        }
+        let at_once = self.maxima.iter().copied().min().unwrap_or(0);
+        self.lift = self.lift.max(self.targets.lift(at_once) as f64);
+    }
+
+    /// The fill a ring primed or landing from a jump now is set to, with the frames in flight:
+    /// the set point, inside its region.
+    pub(crate) fn target_fill(&self) -> f64 {
+        let (low, high) = self.region();
+        self.set_point.clamp(low, high)
+    }
+
+    /// How far `set_point` is above the bottom of the region about the goal, in whole frames.
+    fn above_region(&self, set_point: f64) -> usize {
+        (set_point - (self.goal - self.tolerance)).max(0.0).ceil() as usize
+    }
+
+    /// Whether the fill has sat far above its region long enough for the ring to jump back
+    /// ([`FrameRing::jump_to`], then [`Self::reset`]).
     pub(crate) const fn jump_due(&self) -> bool {
         self.jump
     }
@@ -946,12 +1139,12 @@ mod tests {
     }
 
     #[test]
-    fn a_ring_far_above_its_landing_jumps_back_once() {
-        let mut ring = FrameRing::new(1, 16_384).landing_at(1744);
+    fn a_ring_far_above_its_target_jumps_back_once() {
+        let mut ring = FrameRing::new(1, 16_384);
         ring.push(&vec![0.25; 9000]);
-        assert_eq!(ring.jump_to_landing(), 9000 - 1744);
+        assert_eq!(ring.jump_to(1744), 9000 - 1744);
         assert_eq!(ring.len(), 1744);
-        assert_eq!(ring.jump_to_landing(), 0, "at the landing: nothing to drop");
+        assert_eq!(ring.jump_to(1744), 0, "at the target: nothing to drop");
     }
 
     /// The interpolator's output against the sine it should reproduce, at the ratio `ratios`
@@ -1094,6 +1287,10 @@ mod tests {
         assert_eq!(targets.packet, 480);
         assert_eq!(targets.far, 896);
         assert_eq!(targets.goal(), 1264);
+        assert_eq!(targets.period, 480);
+        assert_eq!(targets.tolerance(), 300);
+        // Three packets at once: the look-ahead, the three and half a block.
+        assert_eq!(targets.lift(3), 16 + 3 * 480 + 256);
         // A device with long periods sets the block.
         let bluetooth = Targets::new(512, 480, 1920);
         assert_eq!(bluetooth.ring, 3840);
@@ -1108,19 +1305,31 @@ mod tests {
     fn a_quiet_source_is_made_up_to_the_ring_s_target_and_no_further_on_the_output_lane_only() {
         let targets = Targets::new(512, 480, 480);
         // Primed: enough for the write, and the ring at its target after it.
-        assert_eq!(silence_lacking(544, 480, &targets, true), 480 + 1024 - 544);
-        assert_eq!(silence_lacking(0, 480, &targets, true), 480 + 1024);
         assert_eq!(
-            silence_lacking(4000, 480, &targets, true),
+            silence_lacking(544, 480, &targets, 0, true),
+            480 + 1024 - 544
+        );
+        assert_eq!(silence_lacking(0, 480, &targets, 0, true), 480 + 1024);
+        assert_eq!(
+            silence_lacking(4000, 480, &targets, 0, true),
             0,
             "enough already"
         );
         // A sound shorter than the cushion, not yet primed: up to the fill the ring is primed at.
         assert_eq!(
-            silence_lacking(300, 480, &targets, false),
+            silence_lacking(300, 480, &targets, 0, false),
             targets.prime() - 300
         );
-        assert_eq!(silence_lacking(targets.prime(), 480, &targets, false), 0);
+        assert_eq!(silence_lacking(targets.prime(), 480, &targets, 0, false), 0);
+        // Both raised by what the drift control's lift has learnt of the packets' bursts.
+        assert_eq!(
+            silence_lacking(544, 480, &targets, 300, true),
+            480 + 1024 + 300 - 544
+        );
+        assert_eq!(
+            silence_lacking(300, 480, &targets, 300, false),
+            targets.prime() + 300 - 300
+        );
         // Two packets of silence before the source counts as stopped, and never less than 20 ms.
         let output = DeviceDirection::Output;
         assert_eq!(
@@ -1147,22 +1356,25 @@ mod tests {
         // The frames in flight: the time since the last packet was due.
         let mut clock = PacketClock::default();
         assert_eq!(clock.in_flight(1.0, 480, 48_000), 0.0, "no packet yet");
-        clock.arrived(1.0, 480, 48_000, 1.0);
+        assert!(
+            !clock.arrived(1.0, 480, 48_000, 1.0),
+            "the first packet is no gap"
+        );
         assert!((clock.in_flight(1.005, 480, 48_000) - 240.0).abs() < 1e-6);
         assert_eq!(
             clock.in_flight(9.0, 480, 48_000),
-            4.0 * 480.0,
-            "four packets at most"
+            6.0 * 480.0,
+            "six packets at most"
         );
         // A packet 3 ms late is taken as due a little after its time, not when it came; one on
         // time after it is due when it came.
-        clock.arrived(1.013, 480, 48_000, 1.0);
+        assert!(!clock.arrived(1.013, 480, 48_000, 1.0));
         let late = clock.in_flight(1.013, 480, 48_000);
         assert!((late - 0.95 * 144.0).abs() < 1e-6, "{late}");
-        clock.arrived(1.020, 480, 48_000, 1.0);
+        assert!(!clock.arrived(1.020, 480, 48_000, 1.0));
         assert!(clock.in_flight(1.020, 480, 48_000).abs() < 1e-6);
         // After a gap it starts again from the packet that ends it.
-        clock.arrived(2.0, 480, 48_000, 1.0);
+        assert!(clock.arrived(2.0, 480, 48_000, 1.0), "a gap");
         assert_eq!(clock.in_flight(2.0, 480, 48_000), 0.0);
         clock.forget();
         assert_eq!(clock.in_flight(3.0, 480, 48_000), 0.0);
@@ -1177,7 +1389,7 @@ mod tests {
         // A ring filling a little faster than it is read: the control learns the difference.
         let mut fill = goal;
         for _ in 0..3000 {
-            drift.observe(fill, 0.01);
+            drift.observe(fill, 0.0, 0.01);
             fill += 480.0 * (300e-6 - drift.ppm() * 1e-6);
         }
         let learned = drift.ppm();
@@ -1185,7 +1397,7 @@ mod tests {
         // A backlog: the control holds still rather than wind up, and asks for a jump after
         // half a second.
         for step in 0..60 {
-            drift.observe(goal + targets.far as f64 + 5000.0, 0.01);
+            drift.observe(goal + targets.far as f64 + 5000.0, 0.0, 0.01);
             assert_eq!(drift.jump_due(), step >= 49, "step {step}");
             assert_eq!(drift.ppm(), learned, "held");
         }
@@ -1196,5 +1408,88 @@ mod tests {
             "what is known of the clocks is kept: {} ppm",
             drift.ppm()
         );
+    }
+
+    #[test]
+    fn a_fill_found_within_half_a_packet_of_the_goal_is_held_where_it_is() {
+        let targets = Targets::new(512, 480, 480);
+        let goal = targets.goal() as f64;
+        let tolerance = targets.tolerance() as f64;
+        for start in [goal - tolerance, goal - 100.0, goal + 200.0] {
+            let mut drift = DriftControl::new(&targets, 48_000);
+            for _ in 0..1000 {
+                drift.observe(start, 0.0, 0.01);
+            }
+            assert_eq!(drift.set_point(), start, "started at {start}");
+            assert!(drift.ppm().abs() < 1e-9, "{} ppm", drift.ppm());
+        }
+        // Further off, the set point walks to the edge of the region, and no further.
+        let mut drift = DriftControl::new(&targets, 48_000);
+        let mut fill = goal + 600.0;
+        for _ in 0..6000 {
+            drift.observe(fill, 0.0, 0.01);
+            fill -= 480.0 * drift.ppm() * 1e-6;
+        }
+        assert!(
+            (drift.set_point() - (goal + tolerance)).abs() < 2.0,
+            "{}",
+            drift.set_point()
+        );
+        assert!(drift.ppm().abs() < 50.0, "{} ppm", drift.ppm());
+    }
+
+    #[test]
+    fn packets_that_come_in_bursts_lift_the_set_point_and_one_late_wake_does_not() {
+        let targets = Targets::new(512, 480, 480);
+        let goal = targets.goal() as f64;
+        let bottom = (targets.goal() - targets.tolerance()) as f64;
+        // Packets one at a time ask for no lift: the region about the goal is clear of it.
+        assert!((targets.lift(1) as f64) < bottom);
+        // Every 10 ms a write; the packets come three at a time every 30 ms.
+        let mut drift = DriftControl::new(&targets, 48_000);
+        let burst = |drift: &mut DriftControl, step: usize| {
+            if step.is_multiple_of(3) {
+                drift.delivered(3);
+            }
+            let in_flight = (step % 3) as f64 * 480.0 + 200.0;
+            drift.observe(drift.set_point() - in_flight, in_flight, 0.01);
+        };
+        // Only once three windows saw them is the set point lifted.
+        burst(&mut drift, 0);
+        let lifted = targets.lift(3) as f64;
+        let raised = (lifted - bottom) as usize;
+        assert_eq!(drift.raised(), 0);
+        let mut primed = drift.clone();
+        for step in 1..300 {
+            burst(&mut drift, step);
+        }
+        assert_eq!(drift.raised(), raised);
+        assert!(drift.set_point() > goal, "{}", drift.set_point());
+        // The set point walks up to the lift, at no more than the slew, and stays there.
+        for step in 300..10_000 {
+            burst(&mut drift, step);
+        }
+        assert!(
+            (drift.set_point() - lifted).abs() < 0.1,
+            "{}",
+            drift.set_point()
+        );
+        // A ring primed after the first of them takes them at once.
+        primed.adopt_lately();
+        assert_eq!((primed.raised(), primed.target_fill()), (raised, lifted));
+        // Without the bursts it falls back once three windows have seen them gone.
+        for _ in 0..200 {
+            drift.delivered(1);
+            drift.observe(drift.set_point() - 200.0, 200.0, 0.01);
+        }
+        assert_eq!(drift.raised(), 0);
+
+        // A thread that woke late once and found a fifth of a second of packets: no lift.
+        let mut drift = DriftControl::new(&targets, 48_000);
+        for step in 0..1000 {
+            drift.delivered(if step == 300 { 20 } else { 1 });
+            drift.observe(goal - 100.0, 100.0, 0.01);
+        }
+        assert_eq!(drift.raised(), 0);
     }
 }

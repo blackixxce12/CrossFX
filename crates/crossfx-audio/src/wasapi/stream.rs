@@ -80,7 +80,7 @@ use super::com::{
 };
 use super::format::StreamFormat;
 use super::pump::LaneRing;
-use super::ring::{DriftControl, HISTORY_FRAMES, Targets, quantum_frames};
+use super::ring::{HISTORY_FRAMES, Targets, quantum_frames};
 use crate::lane_dsp::{LaneDsp, MUTE_FADE_SECONDS};
 use crate::{AudioError, LANE_CHANNELS, RING_CAPACITY_FRAMES};
 
@@ -356,12 +356,19 @@ impl StreamShared {
         }
     }
 
-    /// Publish where the ring stands: the drift control's offset and the fill it sees.
-    pub(crate) fn publish_ring(&self, drift: &DriftControl) {
-        self.ppm
-            .store((drift.ppm() as f32).to_bits(), Ordering::Relaxed);
-        self.fill
-            .store(drift.fill().round().max(0.0) as u32, Ordering::Relaxed);
+    /// Publish where the ring stands: the rate offset it is read at, in ppm, its fill and what the
+    /// drift control holds that fill at, in frames (`super::pump::LaneRing::render`).
+    pub(crate) fn publish_ring(&self, ppm: f64, fill: f64, target: f64) {
+        let frames = |value: f64| {
+            if value.is_finite() {
+                value.round().clamp(0.0, f64::from(u32::MAX)) as u32
+            } else {
+                0
+            }
+        };
+        self.ppm.store((ppm as f32).to_bits(), Ordering::Relaxed);
+        self.fill.store(frames(fill), Ordering::Relaxed);
+        self.target.store(frames(target), Ordering::Relaxed);
     }
 
     /// Ask the stream to fade out and end, after playing on for `tail`.
@@ -682,6 +689,7 @@ fn stream(
                 .max(targets.prime().saturating_mul(2))
                 .next_power_of_two()
                 - HISTORY_FRAMES,
+            capture.event().is_some(),
         ),
         chain: Chain {
             silence: vec![0; dsp.block_bytes()],
@@ -859,7 +867,7 @@ impl Pump {
             let at = now.saturating_duration_since(self.started).as_secs_f64();
             let muted = shared.system_mute.load(Ordering::Relaxed) || self.muting;
             self.chain.gains.fill(shared.gain());
-            let taken = capture.drain(|packet| self.take(dsp, shared, packet, at, muted));
+            let taken = capture.drain(|packet, age| self.take(dsp, shared, packet, age, at, muted));
             if let Err(error) = taken {
                 return failure(&error);
             }
@@ -891,6 +899,7 @@ impl Pump {
         dsp: &mut LaneDsp,
         shared: &StreamShared,
         packet: Packet<'_>,
+        age: Option<Duration>,
         at: f64,
         muted: bool,
     ) {
@@ -898,7 +907,11 @@ impl Pump {
             Packet::Samples(bytes) => (bytes.len() / self.chain.block_align, holds_sound(bytes)),
             Packet::Silence(frames) => (frames, false),
         };
-        let Some(fade_in) = self.lane.arrived(at, frames, sound) else {
+        // When its last frame was recorded, from the stream's time stamp of its first
+        // (`CaptureStream::drain`).
+        let recorded = age
+            .map(|age| at - age.as_secs_f64() + frames as f64 / f64::from(self.lane.rate().max(1)));
+        let Some(fade_in) = self.lane.arrived(at, recorded, frames, sound) else {
             return;
         };
         if fade_in {
