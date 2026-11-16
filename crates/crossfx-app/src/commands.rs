@@ -1209,8 +1209,46 @@ pub struct RingStatus {
     pub format_mismatches: u64,
 }
 
+/// One lane's ring: [`RingStatus`]'s counters, this lane's alone whichever the edit direction is,
+/// and what the Windows lanes add (1.1): the render device found empty, the jumps, and where the
+/// drift control holds the ring now. The additions are always 0 on Linux, whose two nodes share a
+/// clock.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LaneRingStatus {
+    pub dropped_frames: u64,
+    pub underrun_frames: u64,
+    pub resyncs: u64,
+    pub format_mismatches: u64,
+    /// Times the render device was found with nothing left to play while the ring had frames.
+    pub device_starved: u64,
+    /// Times the ring jumped back to its fill, dropping its oldest frames (in `dropped_frames`).
+    pub overflow_jumps: u64,
+    /// The rate correction between the lane's two clocks now, ppm, to one decimal.
+    pub drift_ppm: f64,
+    /// The fill the drift control sees now, in frames.
+    pub fill_frames: u32,
+    /// The fill it holds the ring at, in frames.
+    pub target_frames: u32,
+}
+
+impl LaneRingStatus {
+    fn of(audio: &crossfx_core::AudioStatus) -> Self {
+        Self {
+            dropped_frames: audio.dropped_frames,
+            underrun_frames: audio.underrun_frames,
+            resyncs: audio.resyncs,
+            format_mismatches: audio.format_mismatches,
+            device_starved: audio.device_starved,
+            overflow_jumps: audio.overflow_jumps,
+            drift_ppm: rounded(audio.drift_ppm, 1),
+            fill_frames: audio.ring_fill_frames,
+            target_frames: audio.ring_target_frames,
+        }
+    }
+}
+
 /// One lane: its device, its preset and whether it is processing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LaneStatus {
     /// Whether the lane has a device; `false` after `off`.
     pub enabled: bool,
@@ -1224,10 +1262,14 @@ pub struct LaneStatus {
     pub modified: bool,
     /// Whether the lane is processing audio right now.
     pub active: bool,
+    /// Seconds of audio the lane has processed since CrossFX started.
+    pub processed_secs: u64,
+    /// The lane's own ring.
+    pub ring: LaneRingStatus,
 }
 
 /// The input lane: a [`LaneStatus`] and the noise suppression in force.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InputLaneStatus {
     #[serde(flatten)]
     pub lane: LaneStatus,
@@ -1285,6 +1327,8 @@ pub fn status_document(app: &App) -> StatusDocument {
                 DeviceDirection::Output => state.output_active,
                 DeviceDirection::Input => state.input_active,
             },
+            processed_secs: app.audio_status_for(direction).processed_secs,
+            ring: LaneRingStatus::of(app.audio_status_for(direction)),
         }
     };
     let effect = |effect: Effect| Level(state.effect(effect));
@@ -1570,6 +1614,28 @@ fn status_report(app: &App) -> String {
         doc.ring.resyncs,
         doc.ring.format_mismatches
     );
+    // Each lane's own, whichever the edit direction is, with what the Windows lanes' two clocks
+    // add (1.1): the device found empty, the jumps, the rate correction and the fill.
+    for (key, lane) in [
+        ("output_ring", &doc.output),
+        ("input_ring", &doc.input.lane),
+    ] {
+        let ring = &lane.ring;
+        let _ = writeln!(
+            out,
+            "{key}: {} dropped, {} underrun, {} resyncs, {} starved, {} jumps, {:+.1} ppm, fill \
+             {} of {} frames, {} s processed",
+            ring.dropped_frames,
+            ring.underrun_frames,
+            ring.resyncs,
+            ring.device_starved,
+            ring.overflow_jumps,
+            ring.drift_ppm,
+            ring.fill_frames,
+            ring.target_frames,
+            lane.processed_secs
+        );
+    }
 
     // The microphone: what it is set to, and what the strip under the window reads.
     let _ = writeln!(out, "noise_suppression: {}", doc.input.noise_suppression);
@@ -2208,6 +2274,69 @@ mod tests {
         ] {
             assert_eq!(json["ring"][key].as_u64(), Some(0), "ring.{key}: {json}");
         }
+    }
+
+    #[test]
+    fn each_lane_reports_its_own_ring_and_what_it_processed() {
+        // The microphone's lane says how its ring is doing; the window edits the output lane.
+        let mut a = app();
+        a.receive(crossfx_core::messages::AudioToUi::Status {
+            direction: DeviceDirection::Input,
+            status: crossfx_core::AudioStatus {
+                processed_secs: 42,
+                dropped_frames: 7000,
+                underrun_frames: 960,
+                resyncs: 2,
+                device_starved: 3,
+                overflow_jumps: 1,
+                drift_ppm: -37.25,
+                ring_fill_frames: 1270,
+                ring_target_frames: 1264,
+                ..crossfx_core::AudioStatus::default()
+            },
+        });
+        let json = status(&mut a);
+        let input = &json["input"]["ring"];
+        for (key, value) in [
+            ("dropped_frames", 7000),
+            ("underrun_frames", 960),
+            ("resyncs", 2),
+            ("format_mismatches", 0),
+            ("device_starved", 3),
+            ("overflow_jumps", 1),
+            ("fill_frames", 1270),
+            ("target_frames", 1264),
+        ] {
+            assert_eq!(input[key].as_u64(), Some(value), "input.ring.{key}: {json}");
+            assert_eq!(
+                json["output"]["ring"][key].as_u64(),
+                Some(0),
+                "output.ring.{key}: the other lane's own"
+            );
+        }
+        assert_eq!(input["drift_ppm"].as_f64(), Some(-37.3), "to one decimal");
+        assert!(json["output"]["ring"]["drift_ppm"].is_f64(), "{json}");
+        assert_eq!(json["input"]["processed_secs"].as_u64(), Some(42));
+        assert_eq!(json["output"]["processed_secs"].as_u64(), Some(0));
+        // The document's own `ring` stays the edit direction's, as in 1.0.
+        assert_eq!(json["ring"]["underrun_frames"].as_u64(), Some(0));
+        assert_eq!(json["ring"].as_object().map(serde_json::Map::len), Some(4));
+        // And the text: a line per lane beside the edit direction's `ring:`.
+        let lines = status_lines(&mut a);
+        assert_eq!(
+            line(&lines, "input_ring"),
+            "7000 dropped, 960 underrun, 2 resyncs, 3 starved, 1 jumps, -37.3 ppm, fill 1270 of \
+             1264 frames, 42 s processed"
+        );
+        assert_eq!(
+            line(&lines, "output_ring"),
+            "0 dropped, 0 underrun, 0 resyncs, 0 starved, 0 jumps, +0.0 ppm, fill 0 of 0 frames, \
+             0 s processed"
+        );
+        assert_eq!(
+            line(&lines, "ring"),
+            "0 dropped, 0 underrun, 0 resyncs, 0 format mismatches"
+        );
     }
 
     /// What `fxmcp`'s `status.go` decodes (the original's

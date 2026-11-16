@@ -8008,6 +8008,12 @@ fn publish_lane(shared: &mut Shared, direction: DeviceDirection) {
         underrun_frames: lane.ring.underrun_frames.load(Ordering::Relaxed),
         resyncs: lane.ring.resyncs.load(Ordering::Relaxed),
         format_mismatches: lane.format_mismatches_total,
+        // The Windows lanes' two clocks: one graph's here, nothing to correct.
+        device_starved: 0,
+        overflow_jumps: 0,
+        drift_ppm: 0.0,
+        ring_fill_frames: 0,
+        ring_target_frames: 0,
     };
     let status = (status != lane.last_status).then(|| {
         lane.last_status = status;

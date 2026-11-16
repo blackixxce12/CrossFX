@@ -1541,6 +1541,25 @@ pub struct AudioStatus {
     /// Times the two nodes negotiated different formats, which mutes audio until the supervisor
     /// rebuilds them.
     pub format_mismatches: u64,
+
+    // ---- the Windows lanes' two clocks (1.1) ------------------------------------------------
+    //
+    // A Windows lane captures on one device's clock and plays on another's, and holds its ring
+    // with a rate correction between them. Always zero on Linux, whose two nodes share a clock.
+    /// Times the device the lane plays to was found with nothing left to play while the ring had
+    /// frames for it: the lane's thread came late. Cumulative, like the three above.
+    pub device_starved: u64,
+    /// Times the ring jumped back to its fill, dropping its oldest frames: on an overflow, or a
+    /// backlog that did not drain. The frames are in [`Self::dropped_frames`]. Cumulative.
+    pub overflow_jumps: u64,
+    /// The rate correction between the two clocks now, in parts per million: positive when the
+    /// capture side's clock runs fast. `0.0` while the lane has no stream.
+    pub drift_ppm: f32,
+    /// The ring's fill now as the drift control sees it — low-passed, with the frames the capture
+    /// side has recorded and not yet delivered — in frames. `0` while the lane has no stream.
+    pub ring_fill_frames: u32,
+    /// The fill the drift control holds the ring at, in frames. `0` while the lane has no stream.
+    pub ring_target_frames: u32,
 }
 
 impl Default for AudioStatus {
@@ -1554,6 +1573,11 @@ impl Default for AudioStatus {
             underrun_frames: 0,
             resyncs: 0,
             format_mismatches: 0,
+            device_starved: 0,
+            overflow_jumps: 0,
+            drift_ppm: 0.0,
+            ring_fill_frames: 0,
+            ring_target_frames: 0,
         }
     }
 }

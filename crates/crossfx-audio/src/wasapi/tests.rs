@@ -114,7 +114,10 @@ impl LaneStream for FakeStream {
             ended.left_behind = Some(stream::LeftBehind::for_tests(thread));
             return ended;
         }
-        Ended::with(self.dsp.take(), Outcome::Stopped)
+        // What the stream counted goes with it, as a real one's does (`stream::Stream::finish`).
+        let mut ended = Ended::with(self.dsp.take(), Outcome::Stopped);
+        ended.totals = stream::Totals::of(&self.shared);
+        ended
     }
 
     fn collect(mut self: Box<Self>) -> Ended {
@@ -123,7 +126,9 @@ impl LaneStream for FakeStream {
             .lock()
             .map(|outcome| outcome.clone())
             .unwrap_or(Outcome::Stopped);
-        Ended::with(self.dsp.take(), outcome)
+        let mut ended = Ended::with(self.dsp.take(), outcome);
+        ended.totals = stream::Totals::of(&self.shared);
+        ended
     }
 }
 
@@ -4253,4 +4258,68 @@ fn a_lane_ending_leaves_the_other_lane_s_defaults_to_its_claim() {
     assert_eq!(h.defaults(OUT), playback_on(&fxsound().id, &speakers().id));
     assert_eq!(h.defaults(IN), all_roles(&microphone().id));
     assert_eq!(streams(&h), [(fxsound().id, speakers().id)]);
+}
+
+#[test]
+fn each_lane_s_status_carries_its_ring_s_jumps_the_device_s_starvation_and_the_drift() {
+    let mut h = harness();
+    h.start();
+    {
+        let shared = h
+            .engine
+            .lanes
+            .output
+            .stream
+            .as_ref()
+            .expect("the output lane plays")
+            .shared();
+        shared.frames.store(96_000, Ordering::Relaxed);
+        shared.dropped.store(7000, Ordering::Relaxed);
+        shared.starved.store(2, Ordering::Relaxed);
+        shared.jumps.store(1, Ordering::Relaxed);
+        shared.ppm.store((-37.5_f32).to_bits(), Ordering::Relaxed);
+        shared.fill.store(1270, Ordering::Relaxed);
+    }
+    h.forget();
+    h.tick(SUPERVISOR_PERIOD);
+    let status = h
+        .messages()
+        .into_iter()
+        .find_map(|message| match message {
+            AudioToUi::Status {
+                direction: OUT,
+                status,
+            } => Some(status),
+            _ => None,
+        })
+        .expect("the output lane's status");
+    assert_eq!(status.processed_secs, 2);
+    assert_eq!(status.dropped_frames, 7000);
+    assert_eq!(status.device_starved, 2);
+    assert_eq!(status.overflow_jumps, 1);
+    assert_eq!(status.drift_ppm, -37.5);
+    assert_eq!(status.ring_fill_frames, 1270);
+    // The fake stream never ran a pump, so it published no goal: what a real one does at its
+    // start (`stream::stream`).
+    assert_eq!(status.ring_target_frames, 0);
+
+    // A stream that ends hands its counts to the lane; where its ring stood goes with it.
+    h.send(UiToAudio::DetachLane(OUT));
+    h.forget();
+    h.tick(SUPERVISOR_PERIOD);
+    let status = h.engine.lanes.output.last_status;
+    assert_eq!(
+        (
+            status.device_starved,
+            status.overflow_jumps,
+            status.dropped_frames
+        ),
+        (2, 1, 7000),
+        "summed over the lane's streams"
+    );
+    assert_eq!(
+        (status.drift_ppm, status.ring_fill_frames),
+        (0.0, 0),
+        "no stream, no ring"
+    );
 }

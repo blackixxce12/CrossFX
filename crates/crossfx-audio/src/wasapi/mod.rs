@@ -232,7 +232,9 @@ pub use probe::probe;
 
 use defaults::{Claim, Defaults, Echoes, Placed, Placements, Role};
 use endpoints::{Endpoint, VirtualDevice, VirtualKind};
-use stream::{Ended, LeftBehind, Opened, Outcome, StartFailure, StreamPlan, StreamShared, Totals};
+use stream::{
+    Ended, LeftBehind, Opened, Outcome, RingNow, StartFailure, StreamPlan, StreamShared, Totals,
+};
 
 /// How often the control thread looks at everything whether or not anything woke it: the Linux
 /// engine's `SUPERVISOR_PERIOD`.
@@ -3651,17 +3653,23 @@ impl<S: System> Engine<S> {
     fn publish_lane(&mut self, direction: DeviceDirection) {
         self.publish_attachment(direction);
         let lane = self.lanes.get_mut(direction);
-        let (cycles, live, format) = match lane.stream.as_ref() {
+        let (cycles, live, ring, format) = match lane.stream.as_ref() {
             Some(stream) => {
                 let shared = stream.shared();
                 let format = stream.opened().format;
                 (
                     shared.cycles.load(std::sync::atomic::Ordering::Relaxed),
                     Totals::of(shared),
+                    RingNow::of(shared),
                     Some((format.rate, format.channels)),
                 )
             }
-            None => (lane.last_cycles, Totals::default(), None),
+            None => (
+                lane.last_cycles,
+                Totals::default(),
+                RingNow::default(),
+                None,
+            ),
         };
         let processing = lane.stream.is_some() && cycles != lane.last_cycles;
         lane.last_cycles = cycles;
@@ -3678,6 +3686,11 @@ impl<S: System> Engine<S> {
             underrun_frames: totals.underruns,
             resyncs: totals.resyncs,
             format_mismatches: 0,
+            device_starved: totals.starved,
+            overflow_jumps: totals.jumps,
+            drift_ppm: ring.ppm,
+            ring_fill_frames: ring.fill,
+            ring_target_frames: ring.target,
         };
         if status != lane.last_status {
             lane.last_status = status;
