@@ -17,7 +17,8 @@
 //! The render side does not take the ring a frame at a time: it reads it at a fractional
 //! position that moves `1 + offset` input frames for every frame it plays, through a polyphase
 //! windowed-sinc interpolator ([`FrameRing::pop_into`]). [`DriftControl`] sets the offset: a PI
-//! controller on the ring's fill, low-passed, against [`Targets::goal`]. In steady state the
+//! controller on the ring's fill, low-passed, against a set point near [`Targets::goal`]. In
+//! steady state the
 //! offset is the two clocks' difference itself — nearly constant, a few ppm of jitter — so the
 //! fill stands still and nothing is ever skipped or repeated. The offset is held to
 //! ±[`MAX_PPM`]; integration stops while it is held there in the direction of the error (no
@@ -33,9 +34,13 @@
 //! the integrator has caught it — and settles towards [`OMEGA_SLOW`] over [`ACQUIRE_SECONDS`], so
 //! that once the mismatch is known, wake-up jitter barely moves the offset. The low-pass ahead of
 //! it has a time constant of [`FILTER_SPAN`] over the natural frequency: far enough above the
-//! loop not to cost it its margin, slow enough to average a period's jitter away. Where the ring
-//! starts away from its goal — the start of a sound primed with a band to spare — the set point
-//! starts at the fill it found and walks to the goal at no more than [`SLEW_PPM`], with the walk
+//! loop not to cost it its margin, slow enough to average a period's jitter away.
+//!
+//! The set point is not held to the goal. A ring primed, landed from a jump or come back from a
+//! quiet spell is held where it is found when that is within [`Targets::tolerance`] of the goal:
+//! the packets' phase alone moves the fill by half a packet either way, and is no reason to move
+//! the pitch. Found further off — the start of a sound primed with a band to spare — the set point
+//! walks into that region over [`WALK_SECONDS`], never faster than [`SLEW_PPM`], with the walk
 //! fed forward: the pitch never moves by more than that for it.
 //!
 //! # What the fill is read as
@@ -45,24 +50,40 @@
 //! the two drifts slowly — at 100 ppm it takes a minute and a half to go round once — so no
 //! smoothing short enough to follow the clocks averages it away. What the controller is given is
 //! the ring's fill plus the frames the capture side has recorded since its last packet and not yet
-//! delivered (the time since that packet, at the stream's rate) —
-//! the fill a capture side that delivered frame by frame would show. The time is counted from when
-//! the last packet was due rather than when it came ([`PacketClock`]: the lower envelope of the
-//! arrivals), so that a packet's lateness is not taken for a fill. Its goal is the ring's target
-//! and half a packet, so that the ring itself still swings about its target.
+//! delivered (the time since that packet, at the stream's rate) — the fill a capture side that
+//! delivered frame by frame would show. The time is counted from when the last packet was due
+//! rather than when it came ([`PacketClock`]: the lower envelope of the arrivals, or of the
+//! capture stream's time stamps where it gives them), so that a packet's lateness is not taken for
+//! a fill; and it is counted to the render device's last pass rather than to the wake that writes
+//! (the lower envelope of the wakes that found a period taken), so that the wake's lateness is not
+//! either — the frames in flight are fewer than none when a packet came between the two. The
+//! goal is the ring's target and half a packet, so that the ring itself still swings about its
+//! target.
+//!
+//! # Packets that come in bursts
+//!
+//! Some capture sides deliver several packets at once. The fill with the frames in flight stays
+//! smooth, but the ring itself falls by a burst before the next comes, and from three packets at a
+//! time on a set point near the goal lets it run dry. So the stream thread counts the packets an
+//! evented capture side brings at each wake ([`DriftControl::delivered`]), and once every one of
+//! the last [`LIFT_WINDOWS`] windows of [`LIFT_WINDOW_SECONDS`] saw `K` at once, the set point is
+//! never below [`Targets::lift`] of `K`: at the worst phase, so that the lift does not follow the
+//! phase. A ring about to be primed takes the latest `K` at once
+//! ([`DriftControl::adopt_lately`]).
 //!
 //! # Jumps
 //!
 //! A ring that overflows — the render side stalled, a device that stopped taking frames — drops
 //! its *oldest* frames, not the newest: what is played next is the newest audio, at the latency the
 //! ring is meant to have, not the audio of a third of a second ago for minutes afterwards. It
-//! drops them in one go, down to its landing fill ([`Targets::prime`]), and cross-fades from where
-//! it was to where it lands over [`JUMP_FADE_FRAMES`] (equal power: the two are unrelated audio).
-//! A fill that sits far above its goal ([`Targets::far`]) for [`FAR_HOLD_SECONDS`] — a stall that
-//! recovered without overflowing, a burst of late packets that did not drain — is the same
-//! backlog, and gets the same one jump rather than minutes of a drain at the clamp. While the
-//! fill is that far up the controller holds still, so that it does not wind up on a backlog the
-//! jump takes away.
+//! drops them in one go, down to where the drift control holds the fill
+//! ([`DriftControl::target_fill`], with the frames in flight), and cross-fades from where it was
+//! to where it lands over [`JUMP_FADE_FRAMES`] (equal power: the two are unrelated audio). A fill
+//! that sits far above the set point's region ([`Targets::far`]) for [`FAR_HOLD_SECONDS`] — a
+//! backlog that did not drain — gets the same one jump rather than minutes of a drain at the
+//! clamp, and so does the latency a starved render device's silence left (`super::pump`). While
+//! the fill is that far up the controller holds still, so that it does not wind up on a backlog
+//! the jump takes away.
 //!
 //! # A source that stops
 //!
