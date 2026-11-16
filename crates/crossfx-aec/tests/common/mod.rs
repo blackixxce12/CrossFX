@@ -256,11 +256,16 @@ pub fn convolve(x: &[f32], h: &[f64], delay: usize) -> Vec<f64> {
     y
 }
 
-/// `x` read at positions `n * (1 + ppm·1e-6)`: the same signal on a clock `ppm` faster, through
-/// a 32-tap Blackman-windowed sinc tabulated at 1024 phases and interpolated between them.
-pub fn drift(x: &[f64], ppm: f64) -> Vec<f64> {
-    if ppm == 0.0 {
-        return x.to_vec();
+/// `len` samples of `x` read at positions `n * ratio`: `x` as another clock samples it, one that
+/// takes a sample for every `ratio` of `x`'s (a far end at 44.1 kHz heard by a 48 kHz microphone:
+/// `44_100 / 48_000`; a far end whose clock runs `ppm` fast: `1 + ppm·1e-6`). A 32-tap
+/// Blackman-windowed sinc tabulated at 1024 phases and interpolated between them; without a
+/// low-pass, so for a `ratio` above 1 only by a few ppm.
+pub fn resample(x: &[f64], ratio: f64, len: usize) -> Vec<f64> {
+    if ratio == 1.0 {
+        let mut y = x.to_vec();
+        y.resize(len, 0.0);
+        return y;
     }
     const HALF: isize = 16;
     const TAPS: usize = 2 * HALF as usize;
@@ -281,8 +286,7 @@ pub fn drift(x: &[f64], ppm: f64) -> Vec<f64> {
             std::array::from_fn(|j| kernel((j as isize - HALF + 1) as f64 - frac))
         })
         .collect();
-    let ratio = 1.0 + ppm * 1e-6;
-    (0..x.len())
+    (0..len)
         .map(|n| {
             let pos = n as f64 * ratio;
             let base = pos.floor() as isize;
@@ -329,8 +333,14 @@ pub struct Scenario {
     /// Near-end speech from this second on (`None`: none).
     pub near_from: Option<f64>,
     pub change: Option<(f64, Change)>,
-    /// How much faster the microphone's clock runs than the far end's, in ppm.
+    /// How much faster the far end's clock runs than the microphone's, in ppm: the two clocks
+    /// free-running. The far end then delivers that much more than its nominal rate per second of
+    /// microphone time, to the canceller and into the echo alike, so the canceller's two sides
+    /// see unequal frame counts, as with two real devices.
     pub drift_ppm: f64,
+    /// The far end's nominal rate (`None`: [`rate`](Self::rate)), as a device that refuses the
+    /// conversion to the microphone's rate delivers it.
+    pub render_rate: Option<u32>,
     pub capture_channels: usize,
     pub render_channels: usize,
     /// A two-channel far end carries different content on each side, each with its own path.
@@ -346,6 +356,27 @@ pub struct Scenario {
 }
 
 impl Scenario {
+    /// The far end's rate.
+    pub fn render_rate(&self) -> u32 {
+        self.render_rate.unwrap_or(self.rate)
+    }
+
+    /// Far-end samples per microphone sample: the two nominal rates and the drift.
+    pub fn render_ratio(&self) -> f64 {
+        self.render_rate() as f64 / self.rate as f64 * (1.0 + self.drift_ppm * 1e-6)
+    }
+
+    /// The far end's length in frames: as long as the microphone's run, on the far end's clock.
+    pub fn render_frames(&self) -> usize {
+        let n = (self.seconds * self.rate as f64) as usize;
+        let ratio = self.render_ratio();
+        if ratio == 1.0 {
+            n
+        } else {
+            (n as f64 * ratio).ceil() as usize
+        }
+    }
+
     pub fn base(delay_ms: f64, path: Path, coupling_db: f64) -> Self {
         Self {
             rate: 48_000,
@@ -357,6 +388,7 @@ impl Scenario {
             near_from: None,
             change: None,
             drift_ppm: 0.0,
+            render_rate: None,
             capture_channels: 1,
             render_channels: 1,
             stereo_content: false,
@@ -380,6 +412,8 @@ pub struct Outcome {
     pub near_active: Vec<bool>,
     /// The stats after each second.
     pub stats: Vec<AecStats>,
+    /// [`EchoCanceller::delay_hint_ms`] after each second.
+    pub hints: Vec<Option<u32>>,
     /// Wall time spent in the canceller's calls.
     pub cpu: std::time::Duration,
     pub frames: u64,
@@ -403,11 +437,31 @@ pub fn signals(s: &Scenario) -> Signals {
     let n = (s.seconds * fs) as usize;
     let coupling = 10f64.powf(s.coupling_db / 10.0);
 
-    let (far_l, _) = speech(rate, s.seconds, s.seed, -20.0);
+    // The far end on its own clock, as the canceller gets it, and as the microphone's clock hears
+    // it played (what the echo is made of).
+    let render_rate = s.render_rate();
+    let nr = s.render_frames();
+    let ratio = s.render_ratio();
+    let far_seconds = if ratio == 1.0 {
+        s.seconds
+    } else {
+        (nr as f64 + 0.5) / render_rate as f64
+    };
+    let (far_l, _) = speech(render_rate, far_seconds, s.seed, -20.0);
     let far_r = if s.stereo_content {
-        speech(rate, s.seconds, s.seed + 100, -20.0).0
+        speech(render_rate, far_seconds, s.seed + 100, -20.0).0
     } else {
         far_l.clone()
+    };
+    let heard = |far: &[f32]| -> Vec<f32> {
+        let x: Vec<f64> = far.iter().map(|&v| v as f64).collect();
+        resample(&x, ratio, n).iter().map(|&v| v as f32).collect()
+    };
+    let heard_l = heard(&far_l);
+    let heard_r = if s.stereo_content {
+        heard(&far_r)
+    } else {
+        heard_l.clone()
     };
 
     let delay = (s.delay_ms * fs / 1000.0).round() as usize;
@@ -420,23 +474,24 @@ pub fn signals(s: &Scenario) -> Signals {
         .sqrt();
         raw.iter().map(|v| v * g).collect()
     };
-    let mut echo = echo_of(&far_l, &h1, delay);
+    let mut echo = echo_of(&heard_l, &h1, delay);
     if s.stereo_content {
         // The right earcup leaks through another path; each side carries half the coupling.
-        let right = echo_of(&far_r, &h_other, delay + (0.0004 * fs) as usize);
+        let right = echo_of(&heard_r, &h_other, delay + (0.0004 * fs) as usize);
         for (e, r) in echo.iter_mut().zip(&right) {
             *e = (*e + r) * std::f64::consts::FRAC_1_SQRT_2;
         }
     }
     if let Some((at, change)) = s.change {
         let after = match change {
-            Change::Delay(ms) => echo_of(&far_l, &h1, delay + (ms * fs / 1000.0).round() as usize),
-            Change::Path => echo_of(&far_l, &h_other, delay),
+            Change::Delay(ms) => {
+                echo_of(&heard_l, &h1, delay + (ms * fs / 1000.0).round() as usize)
+            }
+            Change::Path => echo_of(&heard_l, &h_other, delay),
         };
         let from = (at * fs) as usize;
         echo[from..].copy_from_slice(&after[from..]);
     }
-    let echo = drift(&echo, s.drift_ppm);
 
     let (near, near_active) = match s.near_from {
         Some(from) => {
@@ -453,7 +508,7 @@ pub fn signals(s: &Scenario) -> Signals {
         .map(|&x| x as f64)
         .collect();
 
-    let render: Vec<f32> = (0..n)
+    let render: Vec<f32> = (0..nr)
         .flat_map(|i| {
             let frame = [far_l[i], far_r[i]];
             (0..s.render_channels).map(move |c| frame[c.min(1)])
@@ -478,6 +533,11 @@ pub fn signals(s: &Scenario) -> Signals {
 
 /// Runs `s`.
 pub fn run(s: &Scenario) -> Outcome {
+    run_with(s, signals(s))
+}
+
+/// Runs `s` on `signals` (those of `s`, perhaps altered).
+pub fn run_with(s: &Scenario, signals: Signals) -> Outcome {
     let rate = s.rate;
     let fs = rate as f64;
     let n = (s.seconds * fs) as usize;
@@ -488,9 +548,11 @@ pub fn run(s: &Scenario) -> Outcome {
         near,
         noise,
         near_active,
-    } = signals(s);
+    } = signals;
+    let nr = render.len() / s.render_channels;
+    let ratio = s.render_ratio();
     let mut config = AecConfig::new(rate, s.capture_channels, s.render_channels);
-    config.render_sample_rate = rate;
+    config.render_sample_rate = s.render_rate();
     let mut aec = EchoCanceller::new(config).expect("a valid format");
     if let Some(hint) = s.delay_hint_ms {
         aec.set_stream_delay_ms(hint);
@@ -507,14 +569,21 @@ pub fn run(s: &Scenario) -> Outcome {
         }
     };
     let mut stats = Vec::new();
+    let mut hints = Vec::new();
     let mut r_at = 0usize;
     let mut c_at = 0usize;
     let mut next_second = rate as usize;
     let started = std::time::Instant::now();
     while c_at < n {
-        // The far end leads: everything up to the microphone's position plus a chunk, as a
-        // loopback that delivers on its own schedule would.
-        let r_to = (c_at + chunk(&mut rng)).min(n);
+        // The far end leads: everything up to the microphone's position plus a chunk, on the far
+        // end's clock, as a loopback that delivers on its own schedule would.
+        let ahead = c_at + chunk(&mut rng);
+        let r_to = if ratio == 1.0 {
+            ahead
+        } else {
+            (ahead as f64 * ratio).ceil() as usize
+        }
+        .min(nr);
         while r_at < r_to {
             let len = chunk(&mut rng).min(r_to - r_at);
             aec.analyze_render(&render[r_at * s.render_channels..(r_at + len) * s.render_channels]);
@@ -533,6 +602,7 @@ pub fn run(s: &Scenario) -> Outcome {
         }
         if c_at >= next_second {
             stats.push(aec.stats());
+            hints.push(aec.delay_hint_ms());
             next_second += rate as usize;
         }
     }
@@ -556,6 +626,7 @@ pub fn run(s: &Scenario) -> Outcome {
         noise,
         near_active,
         stats,
+        hints,
         cpu,
         frames: aec.stats().capture_frames,
     }
@@ -623,10 +694,26 @@ impl Outcome {
             .collect()
     }
 
-    /// The first time from `from` on after which the echo-alone windows stay at `db` or more
-    /// in 1 s blocks (energy-summed): the end of the first block that reaches it and is followed
-    /// only by blocks that do. `None` when the run ends before.
+    /// How long after `from`, in seconds, the echo is down to stay: the end of the last 250 ms
+    /// window from `from` to the end of the run where the echo sounds alone and comes out less
+    /// than `db` under it, so that every such window after it reaches `db`; `0.0` when none falls
+    /// short (the echo was down from its first window, [`first_echo_window`](Self::first_echo_window));
+    /// `None` when the run's last such window still falls short.
     pub fn settles(&self, from: f64, db: f64) -> Option<f64> {
+        let track = self.erle_track(from, self.out.len() as f64 / self.rate as f64);
+        match track.iter().rposition(|&(_, v)| v < db) {
+            None if track.is_empty() => None,
+            None => Some(0.0),
+            Some(i) if i + 1 < track.len() => Some(track[i].0 + WINDOW - from),
+            Some(_) => None,
+        }
+    }
+
+    /// [`settles`](Self::settles) smoothed: how long after `from` the echo-alone windows stay at
+    /// `db` or more in 1 s blocks (energy-summed, one every 0.25 s), the end of the first block
+    /// that reaches it and is followed only by blocks that do. `None` when the run ends before.
+    /// The blocks make it at least 1 s (the end of the first block) and a multiple of 0.25 s.
+    pub fn settles_in_blocks(&self, from: f64, db: f64) -> Option<f64> {
         let end = self.out.len() as f64 / self.rate as f64;
         let mut blocks = Vec::new();
         let mut t = from;
@@ -645,9 +732,33 @@ impl Outcome {
         }
         let last_bad = blocks.iter().rposition(|&(_, v)| v < db);
         match last_bad {
-            None => blocks.first().map(|&(t, _)| t - from - 1.0 + WINDOW),
+            None => blocks.first().map(|&(t, _)| t - from),
             Some(i) if i + 1 < blocks.len() => Some(blocks[i + 1].0 - from),
             Some(_) => None,
+        }
+    }
+
+    /// The start, in seconds after `from`, of the first 250 ms window where the echo sounds alone.
+    pub fn first_echo_window(&self, from: f64) -> Option<f64> {
+        self.erle_track(from, self.out.len() as f64 / self.rate as f64)
+            .first()
+            .map(|&(t, _)| t - from)
+    }
+
+    /// [`settles`](Self::settles) for the measurements' lines, with the first echo window and
+    /// the 1 s blocks' figure: "1.25 s (250 ms windows; first echo window at 0.75 s; 1 s blocks
+    /// <= 2.25 s)", or "0.00 s, no window under 20 dB (...)" when none fell short.
+    pub fn settle_line(&self, from: f64, db: f64) -> String {
+        let fmt = |v: Option<f64>| v.map_or("never".to_string(), |v| format!("{v:.2} s"));
+        let detail = format!(
+            "250 ms windows; first echo window at {}; 1 s blocks <= {}",
+            fmt(self.first_echo_window(from)),
+            fmt(self.settles_in_blocks(from, db)),
+        );
+        match self.settles(from, db) {
+            None => format!("never ({detail})"),
+            Some(0.0) => format!("0.00 s, no window under {db} dB ({detail})"),
+            Some(t) => format!("{t:.2} s ({detail})"),
         }
     }
 

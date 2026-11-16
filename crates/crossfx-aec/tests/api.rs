@@ -4,8 +4,8 @@
 
 mod common;
 
-use common::{Path, Rng, Scenario, noise, run};
-use crossfx_aec::{AecConfig, CONVERGED_ERLE_DB, EchoCanceller};
+use common::{Path, Rng, Scenario, noise, run, run_with, signals};
+use crossfx_aec::{AecConfig, CONVERGED_ERLE_DB, EchoCanceller, LEARNED_HINT_OFFSET_MS};
 
 /// The lag, within `-span..=span` frames, at which `out` correlates best with `input` (both
 /// mono), over the samples from `from` on.
@@ -170,4 +170,115 @@ fn a_reset_starts_over() {
     let mut next = vec![0.25f32; 480];
     aec.process_capture(&mut next);
     assert!(next.iter().all(|&v| v == 0.0), "the reset kept old samples");
+}
+
+/// One NaN or infinity, on the far end or on the microphone, one second in: the output stays
+/// finite, the sample is counted, and the canceller still removes the echo (without the guard, a
+/// NaN poisoned AEC3 and every later sample out was NaN).
+#[test]
+fn a_nan_or_an_infinity_is_silence_and_does_not_latch() {
+    for (far, value) in [
+        (true, f32::NAN),
+        (false, f32::NAN),
+        (true, f32::INFINITY),
+        (false, f32::NEG_INFINITY),
+    ] {
+        let s = Scenario::base(120.0, Path::Crosstalk, -25.0);
+        let mut sig = signals(&s);
+        // On a syllable of the far end, so that AEC3 is working when it comes.
+        let at = 48_000 + 12_000;
+        if far {
+            sig.render[at] = value;
+        } else {
+            sig.capture[at] = value;
+        }
+        let o = run_with(&s, sig);
+        let side = if far { "far end" } else { "microphone" };
+        assert!(
+            o.out.iter().all(|v| v.is_finite()),
+            "{value} on the {side}: the output is not finite"
+        );
+        let last = *o.stats.last().unwrap();
+        assert_eq!(last.non_finite_samples, 1, "{value} on the {side}");
+        assert!(last.converged, "{value} on the {side}: {last:?}");
+        let (erle, _) = o.erle(8.0, s.seconds);
+        assert!(erle >= 25.0, "{value} on the {side}: ERLE {erle:.1} dB");
+    }
+}
+
+/// Feeds `aec` one second of a silent far end and a quiet microphone, in 10 ms frames.
+fn a_second_without_far_end(aec: &mut EchoCanceller, mic: &[f32]) {
+    let silence = vec![0.0f32; 480];
+    for frame in mic.chunks(480) {
+        aec.analyze_render(&silence);
+        aec.process_capture(&mut frame.to_vec());
+    }
+}
+
+/// Resets before AEC3 has found any echo keep the hint as it was: the lane's, or none. AEC3's
+/// reported delay before it finds an echo is only its starting alignment, which a reset must not
+/// take for a delay found (it did, and the hint crept 8 ms earlier with every reset).
+#[test]
+fn resets_before_an_echo_is_found_keep_the_hint() {
+    let mic = noise(48_000, 21, -60.0);
+    for hint in [None, Some(200u32)] {
+        let mut aec = EchoCanceller::new(AecConfig::new(48_000, 1, 1)).unwrap();
+        if let Some(h) = hint {
+            aec.set_stream_delay_ms(h);
+        }
+        a_second_without_far_end(&mut aec, &mic);
+        let alignment = aec.stats().delay_ms;
+        assert!(alignment.is_some());
+        assert_eq!(aec.delay_hint_ms(), hint);
+        for k in 0..5 {
+            aec.reset();
+            assert_eq!(aec.delay_hint_ms(), hint, "hint {hint:?}, reset {k}");
+            a_second_without_far_end(&mut aec, &mic);
+            let stats = aec.stats();
+            assert_eq!(stats.delay_ms, alignment, "hint {hint:?}, reset {k}");
+            assert!(!stats.echo_found, "hint {hint:?}, reset {k}");
+        }
+    }
+}
+
+/// A delay AEC3 found with its filter converged becomes the hint, survives later resets that
+/// find nothing, and gives way to a newer hint from the lane.
+#[test]
+fn a_delay_found_survives_resets_until_the_lane_gives_another() {
+    let s = Scenario::base(120.0, Path::Crosstalk, -25.0);
+    let sig = signals(&s);
+    let mut aec = EchoCanceller::new(AecConfig::new(48_000, 1, 1)).unwrap();
+    aec.set_stream_delay_ms(60);
+    let mut capture = sig.capture.clone();
+    for (far, mic) in sig
+        .render
+        .chunks(480)
+        .zip(capture.chunks_mut(480))
+        .take(1_000)
+    {
+        aec.analyze_render(far);
+        aec.process_capture(mic);
+    }
+    let found = aec.stats();
+    assert!(found.converged && found.echo_found, "{found:?}");
+    let learned = found.delay_ms.map(|d| d + LEARNED_HINT_OFFSET_MS);
+    assert!(
+        learned.is_some_and(|h| (100..=128).contains(&h)),
+        "{learned:?}"
+    );
+    assert_eq!(aec.delay_hint_ms(), learned);
+
+    let mic = noise(48_000, 22, -60.0);
+    for k in 0..3 {
+        aec.reset();
+        assert_eq!(aec.delay_hint_ms(), learned, "reset {k}");
+        a_second_without_far_end(&mut aec, &mic);
+        assert!(!aec.stats().echo_found);
+    }
+    aec.set_stream_delay_ms(77);
+    assert_eq!(aec.delay_hint_ms(), Some(77));
+    aec.reset();
+    assert_eq!(aec.delay_hint_ms(), Some(77));
+    aec.set_stream_delay_ms(9_999);
+    assert_eq!(aec.delay_hint_ms(), Some(crossfx_aec::MAX_DELAY_HINT_MS));
 }

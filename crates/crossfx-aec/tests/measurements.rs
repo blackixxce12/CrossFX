@@ -21,10 +21,6 @@ const MINIMUM_DB: f64 = 20.0;
 /// How soon, in seconds, the echo must stay down.
 const CONVERGENCE_S: f64 = 2.0;
 
-fn f(v: Option<f64>) -> String {
-    v.map_or("never".to_string(), |v| format!("{v:.2} s"))
-}
-
 /// ERLE after convergence and the time to converge, over three delays, three couplings and the
 /// two kinds of path.
 #[test]
@@ -41,7 +37,7 @@ fn erle_and_convergence_over_delays_couplings_and_paths() {
                     "measure: {path:?} {delay:>3} ms {coupling:>4} dB: ERLE {erle:5.1} dB (noise \
                      ceiling {ceiling:5.1}), stays >= {MINIMUM_DB} dB from {}; AEC3: ERLE \
                      estimate {:5.1} dB, delay {:?} ms, converged {}",
-                    f(settles),
+                    o.settle_line(0.0, MINIMUM_DB),
                     last.erle_db.unwrap_or(f32::NAN),
                     last.delay_ms,
                     last.converged
@@ -103,7 +99,7 @@ fn reconvergence_after_a_delay_jump_and_an_echo_path_change() {
             println!(
                 "measure: {path:?} -25 dB, {change:?} at 10 s: worst 250 ms window {worst:.1} \
                  dB, stays >= {MINIMUM_DB} dB again after {}, then ERLE {after:.1} dB",
-                f(settles)
+                o.settle_line(10.0, MINIMUM_DB)
             );
             assert!(after >= STEADY_DB, "{path:?} {change:?}: {after:.1} dB");
             assert!(
@@ -156,38 +152,58 @@ fn a_reset_keeps_the_delay_it_had_found() {
         s.near_from = Some(10.0);
         s.noise_dbfs = -70.0;
         let o = run(&s);
+        // A second before the reset AEC3 had found the echo (its filter's estimate dips at times,
+        // 0.9 dB at 9 s on the 20 ms path, so `converged` itself may be off at that instant); the
+        // hint it learned is the one the reset carries over (the stats at 10 s are those just
+        // after it).
+        let before = o.stats[8];
+        assert!(before.echo_found, "{delay} ms: {before:?}");
+        let learned = before
+            .delay_ms
+            .map(|d| d + crossfx_aec::LEARNED_HINT_OFFSET_MS);
+        assert_eq!(o.hints[8], learned, "{delay} ms");
+        assert_eq!(o.hints[9], learned, "{delay} ms: the reset kept the hint");
         let (erle, _) = o.erle(20.0, s.seconds);
         let (both, alone) = o.near_level(20.0, s.seconds);
         println!(
-            "measure: reset at 10 s into double talk, {delay} ms: echo-alone ERLE {erle:.1} dB, \
-             near end {both:+.1} / {alone:+.1} dB"
+            "measure: reset at 10 s into double talk, {delay} ms: hint {learned:?} ms (AEC3's \
+             delay {:?} ms before it), echo-alone ERLE {erle:.1} dB, near end {both:+.1} / \
+             {alone:+.1} dB",
+            before.delay_ms
         );
         assert!(erle >= STEADY_DB, "{delay} ms: {erle:.1} dB");
     }
 }
 
-/// 44.1 kHz devices (resampled to 48 kHz inside AEC3) do as well as 48 kHz ones. The room at 44.1 kHz
-/// takes a quarter of a second longer to settle than the 2 s target (one 250 ms window at 1 s
-/// still at 12 dB), so 44.1 kHz is held to 2.5 s.
+/// 44.1 kHz devices against 48 kHz ones: both sides at 44.1 kHz (a microphone at 44.1 kHz,
+/// resampled to 48 kHz inside AEC3), and a 48 kHz microphone with a far end left at 44.1 kHz (a
+/// device that refuses the conversion: AEC3 resamples the far end inside), the case the lane meets,
+/// since it opens the microphone at 48 kHz. Both meet the steady ERLE and settle within the 2 s
+/// target. On the room path both 44.1 kHz cases keep one 250 ms window at 1 s under 20 dB (12 dB),
+/// which the 1 s blocks of the first measurement round stretched to 2.25 s.
 #[test]
 fn forty_four_one_and_forty_eight_khz() {
-    for rate in [44_100u32, 48_000] {
+    for (name, rate, render_rate) in [
+        ("44.1 kHz both sides", 44_100u32, 44_100u32),
+        ("48 kHz mic, 44.1 kHz far end", 48_000, 44_100),
+        ("48 kHz both sides", 48_000, 48_000),
+    ] {
         for path in [Path::Crosstalk, Path::Room] {
             let mut s = Scenario::base(120.0, path, -25.0);
             s.rate = rate;
+            s.render_rate = Some(render_rate);
             let o = run(&s);
             let (erle, _) = o.erle(8.0, s.seconds);
             let settles = o.settles(0.0, MINIMUM_DB);
             println!(
-                "measure: {rate} Hz {path:?} -25 dB: ERLE {erle:.1} dB, stays >= {MINIMUM_DB} dB \
+                "measure: {name}, {path:?} -25 dB: ERLE {erle:.1} dB, stays >= {MINIMUM_DB} dB \
                  from {}",
-                f(settles)
+                o.settle_line(0.0, MINIMUM_DB)
             );
-            assert!(erle >= STEADY_DB, "{rate} {path:?}: {erle:.1} dB");
-            let limit = if rate == 48_000 { CONVERGENCE_S } else { 2.5 };
+            assert!(erle >= STEADY_DB, "{name} {path:?}: {erle:.1} dB");
             assert!(
-                settles.is_some_and(|t| t <= limit),
-                "{rate} {path:?}: {settles:?}"
+                settles.is_some_and(|t| t <= CONVERGENCE_S),
+                "{name} {path:?}: {settles:?}"
             );
         }
     }
@@ -232,7 +248,7 @@ fn stereo_devices() {
         };
         println!(
             "measure: {name}: ERLE {erle:.1} dB, stays >= {MINIMUM_DB} dB from {}{near}",
-            f(settles)
+            o.settle_line(0.0, MINIMUM_DB)
         );
         assert!(erle >= STEADY_DB, "{name}: {erle:.1} dB");
         assert!(settles.is_some_and(|t| t <= 4.0), "{name}: {settles:?}");
@@ -269,12 +285,16 @@ fn cost_per_frame() {
 }
 
 /// The far end's clock against the microphone's, free-running, with double talk from six
-/// seconds on: how much residual drift the canceller tolerates.
+/// seconds on: how much residual drift the canceller tolerates. The far end runs fast (positive)
+/// or slow (negative): it delivers that much more or less than the microphone per second, to the
+/// canceller and into the echo alike, so AEC3's far-end buffer creeps as with two real devices.
 #[test]
 fn clock_drift() {
     for (ppm, seconds, holds) in [
         (20.0, 120.0, true),
+        (-20.0, 120.0, true),
         (50.0, 120.0, true),
+        (-50.0, 120.0, true),
         (100.0, 90.0, false),
         (300.0, 60.0, false),
     ] {
@@ -289,11 +309,24 @@ fn clock_drift() {
             .collect();
         let estimate = o.stats.last().and_then(|x| x.erle_db).unwrap_or(f32::NAN);
         let shown: Vec<String> = blocks.iter().map(|v| format!("{v:.0}")).collect();
+        let delays: Vec<String> = o
+            .stats
+            .iter()
+            .step_by(15)
+            .map(|x| x.delay_ms.map_or("-".to_string(), |d| d.to_string()))
+            .collect();
+        let last = o.stats.last().copied().unwrap_or_default();
         println!(
             "measure: {ppm} ppm for {seconds} s ({:.1} ms of drift): echo-alone ERLE per 15 s \
-             [{}] dB; AEC3's ERLE estimate at the end {estimate:.1} dB",
+             [{}] dB; AEC3's ERLE estimate at the end {estimate:.1} dB, converged {}, echo found \
+             {}; AEC3's delay every 15 s [{}] ms; far-end frames {} for {} mic frames",
             ppm * 1e-3 * seconds,
-            shown.join(", ")
+            shown.join(", "),
+            last.converged,
+            last.echo_found,
+            delays.join(", "),
+            last.render_frames,
+            last.capture_frames,
         );
         if holds {
             assert!(

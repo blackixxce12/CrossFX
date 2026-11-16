@@ -51,6 +51,17 @@
 //! While a call runs, AEC3 sets flush-to-zero and denormals-are-zero on the calling thread (as
 //! upstream WebRTC does) and restores the thread's previous setting before it returns.
 //!
+//! # Bad samples and full scale
+//!
+//! * **A NaN or an infinity, on either side, is taken as silence** (a zero) before it reaches
+//!   AEC3, and counted in [`AecStats::non_finite_samples`]. One would otherwise poison AEC3's
+//!   filter, and every sample out would be NaN until a [`reset`](EchoCanceller::reset). Should
+//!   AEC3 ever put one out all the same, it is passed on as a zero and counted too.
+//! * **AEC3 clips at full scale**: it converts to 16-bit scale on the way in, clamping to ±1.0,
+//!   so a microphone sample above 0 dBFS comes out at ±1.0. Anything that may raise the level
+//!   above full scale (the lane's volume boost, a gain) belongs after the canceller, and the voice
+//!   chain's limiter after that.
+//!
 //! # Tuning
 //!
 //! AEC3's defaults, with two choices that `tests/measurements.rs` backs:
@@ -63,6 +74,13 @@
 //!   there, and removes the same echo where there is one.
 //! * **The full band at 48 kHz** inside rather than 32 kHz: no extra resampling (it is cheaper)
 //!   and no 16 kHz low-pass on the voice.
+//!
+//! **Open the microphone at 48 kHz** (the lane asks Windows to convert, as it does today), and the
+//! far end too where the device allows: AEC3 then resamples nothing. The targets of
+//! `tests/measurements.rs` hold at 44.1 kHz as well, on either side (a far end left at 44.1 kHz
+//! by a device that refuses the conversion, [`AecConfig::render_sample_rate`], or a 44.1 kHz
+//! microphone): both settle within 1.25 s, but on the room path one 250 ms window at 1 s still lets
+//! the echo through only 12 dB down, which at 48 kHz none does, and a frame costs about 40 % more.
 //!
 //! # Channels
 //!
@@ -81,17 +99,23 @@
 //!
 //! # The far end's clock and delay
 //!
-//! AEC3 follows a delay that wanders a little, but not two clocks: with the far end free-running
-//! against the microphone it held up for two minutes of double talk at 50 ppm, broke after about
-//! a minute at 100 ppm and after about thirty seconds at 300 ppm. The lane must bring the far end
-//! onto the microphone's clock (the ring's resampler) so that the drift left over is 20 ppm or
-//! less and the delay between the two stays within a few milliseconds.
+//! AEC3 follows a delay that wanders a little, but not two clocks. In `tests/measurements.rs`
+//! (`clock_drift`) the far end runs free against the microphone, fast or slow, and delivers that
+//! much more or less to the canceller and into the echo alike: the echo stayed out through two
+//! minutes of double talk at ±20 and ±50 ppm, and came back after about a minute at 100 ppm and
+//! after about half a minute at 300 ppm. What breaks is the echo path's delay creeping away from
+//! where AEC3's filter found it. Within those runs the two sides' frame counts differ by one
+//! 10 ms frame at most, so AEC3's own re-alignment when its far-end buffer creeps by many frames
+//! (which free-running devices reach after minutes) is not what was measured. The lane must
+//! bring the far end onto the microphone's clock (the ring's resampler) so that the frame counts
+//! stay equal, the drift left over is 20 ppm or less and the delay between the two stays within
+//! a few milliseconds.
 //!
 //! AEC3 finds the delay itself, up to about 500 ms, whenever the far end sounds alone for a moment.
 //! If both sides talk at once from the start, it may not find a delay over its filter's 50 ms or
 //! so, and leave the echo in; a hint ([`EchoCanceller::set_stream_delay_ms`]) within about 30 ms
 //! early to 10 ms late of the true delay avoids that, and [`EchoCanceller::reset`] reuses the delay
-//! it had found.
+//! AEC3 had found, once its filter had found the echo ([`EchoCanceller::delay_hint_ms`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -115,11 +139,18 @@ pub const MIN_SAMPLE_RATE: u32 = 8_000;
 /// The highest sample rate this crate takes, in Hz (AEC3 resamples to 48 kHz inside).
 pub const MAX_SAMPLE_RATE: u32 = 384_000;
 
-/// AEC3's own ERLE estimate, in dB, at and above which [`AecStats::converged`] says so. The
-/// estimate is that of the linear filter alone, and slow: the measurements put it at 10 to 30 dB
-/// once the filter has found the echo (some seconds after the echo is gone from the output, which
-/// AEC3's suppressor sees to first), at about 0 dB without echo, and under 6 dB when the far end
-/// runs 100 ppm or more off the microphone's clock (`tests/api.rs`).
+/// AEC3's own ERLE estimate, in dB, at and above which [`AecStats::converged`] says so.
+///
+/// The estimate is that of the linear filter alone, before AEC3's suppressor, and it is slow: it
+/// gets there some seconds after the echo is gone from the output, which the suppressor sees to
+/// first. In `tests/measurements.rs` it ends at 10 to 38 dB once the filter has found the echo
+/// (9.9 dB on the room path at -40 dB coupling), at about 0 dB without echo, and it sinks under
+/// residual clock drift while the output stays clean: with double talk and the far end ±20 or
+/// ±50 ppm off the microphone's clock it ended two minutes at 5 to 7 dB, still falling (at -50
+/// ppm `converged` was `false`), while the echo stayed at least 20 dB down (`clock_drift`). It
+/// also dips at times without drift (0.9 dB at one instant of `a_reset_keeps_the_delay_it_had_found`).
+/// So `converged` can turn `false` in a long call with no echo to hear: it is an indicator for
+/// the status, not a gate, and [`AecStats::echo_found`] is its latched form.
 pub const CONVERGED_ERLE_DB: f32 = 6.0;
 
 /// How long the far end may stay away, in milliseconds of microphone time, before
@@ -127,11 +158,16 @@ pub const CONVERGED_ERLE_DB: f32 = 6.0;
 /// far shorter than anything a user would notice.
 pub const RENDER_STALL_MS: u32 = 200;
 
-/// What [`EchoCanceller::reset`] adds to the delay AEC3 had found ([`AecStats::delay_ms`]) to make
-/// the hint it starts the new instance with. Measured with heavy double talk after a reset, a hint of
-/// the delay found plus 16 ms early to 28 ms late found the echo and one 40 ms late did not; the
-/// offset sits in the middle (`tests/measurements.rs`).
+/// What the canceller adds to the delay AEC3 had found ([`AecStats::delay_ms`] while
+/// [`AecStats::converged`]) to make the hint a [`EchoCanceller::reset`] starts the new instance
+/// with ([`EchoCanceller::delay_hint_ms`]). AEC3 starts its alignment 16 ms ahead of a hint, so
+/// the new instance starts 8 ms ahead of the delay found. Measured with heavy double talk after a
+/// reset, a hint of the delay found plus 16 ms early to 28 ms late found the echo and one 40 ms
+/// late did not; the offset sits in the middle (`tests/measurements.rs`).
 pub const LEARNED_HINT_OFFSET_MS: u32 = 8;
+
+/// The longest delay hint AEC3 takes, in milliseconds; a longer one is clamped to it.
+pub const MAX_DELAY_HINT_MS: u32 = 500;
 
 /// The formats of the two streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,10 +221,15 @@ pub struct AecStats {
     /// The echo delay AEC3 aligns the far end to, in milliseconds (in steps of 4 ms). `None`
     /// before the first frame.
     pub delay_ms: Option<u32>,
-    /// Whether the linear filter has found the echo: [`erle_db`](Self::erle_db) at
+    /// Whether the linear filter has the echo now: [`erle_db`](Self::erle_db) at
     /// [`CONVERGED_ERLE_DB`] or more. Without far end or without echo it stays `false`, and the
-    /// canceller then passes the microphone through.
+    /// canceller then passes the microphone through. Slow, and it can turn `false` again under
+    /// residual clock drift while the output stays clean (see [`CONVERGED_ERLE_DB`]): for the
+    /// status, not a gate.
     pub converged: bool,
+    /// Whether [`converged`](Self::converged) has been `true` at any time since construction or
+    /// [`EchoCanceller::reset`]: the canceller has found an echo on this path. Latched.
+    pub echo_found: bool,
     /// Whether no far-end frame has arrived for [`RENDER_STALL_MS`] of microphone time: the
     /// loopback stopped delivering (a device lost, a stream stopped). Silence that does arrive is
     /// not a stall.
@@ -197,6 +238,10 @@ pub struct AecStats {
     pub capture_frames: u64,
     /// Far-end frames of 10 ms analysed since construction or [`EchoCanceller::reset`].
     pub render_frames: u64,
+    /// Samples, on either side, that were NaN or infinite and went to AEC3 as silence, since
+    /// construction or [`EchoCanceller::reset`]; plus any such sample AEC3 put out, which is passed
+    /// on as silence (none is expected).
+    pub non_finite_samples: u64,
 }
 
 /// A 10 ms framer over interleaved samples, with the frame kept as one plane per channel.
@@ -271,7 +316,13 @@ pub struct EchoCanceller {
     /// The downmix plane when [`capture_mono`](Self::capture_mono).
     mono_in: Vec<f32>,
     mono_out: Vec<f32>,
+    /// The hint the current instance started from and the next one starts from, unless AEC3
+    /// finds a delay first: the last [`EchoCanceller::set_stream_delay_ms`], or a delay learned
+    /// before the last reset.
     delay_hint_ms: Option<u32>,
+    /// The delay AEC3 aligned to the last time it was converged, plus
+    /// [`LEARNED_HINT_OFFSET_MS`]: the next instance's hint.
+    learned_hint_ms: Option<u32>,
     /// AEC3's own delay from capture in to capture out, in microphone frames.
     aec3_delay: usize,
     stats: AecStats,
@@ -285,6 +336,7 @@ impl fmt::Debug for EchoCanceller {
             .field("config", &self.config)
             .field("instances", &self.apms.len())
             .field("delay_hint_ms", &self.delay_hint_ms)
+            .field("learned_hint_ms", &self.learned_hint_ms)
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
@@ -327,6 +379,7 @@ impl EchoCanceller {
             mono_in: vec![0.0; mono_len],
             mono_out: vec![0.0; mono_len],
             delay_hint_ms: None,
+            learned_hint_ms: None,
             aec3_delay: algorithmic_delay(&config),
             stats: AecStats::default(),
             frames_since_render: 0,
@@ -353,35 +406,49 @@ impl EchoCanceller {
     /// end's buffering before this crate plus the output device's latency plus the microphone's.
     ///
     /// AEC3 measures the delay itself and the hint only places its first alignment, when the
-    /// canceller starts (call this before the first frame) and after a [`reset`](Self::reset)
-    /// that has no delay of its own to reuse. It matters when both sides talk at once from the
-    /// start: then a hint within about 30 ms early to 10 ms late of the true delay finds the echo
-    /// and none may not; when the far end sounds alone for a moment, a wrong hint costs nothing.
-    /// So it errs early. Allocates nothing.
+    /// canceller starts (call this before the first frame) and after a [`reset`](Self::reset).
+    /// It matters when both sides talk at once from the start: then a hint within about 30 ms
+    /// early to 10 ms late of the true delay finds the echo and none may not; when the far end
+    /// sounds alone for a moment, a wrong hint costs nothing. So it errs early.
+    ///
+    /// The newest word wins: this hint replaces a delay the canceller had learned (see
+    /// [`delay_hint_ms`](Self::delay_hint_ms)) until AEC3 finds the echo again. Allocates nothing.
     pub fn set_stream_delay_ms(&mut self, delay_ms: u32) {
-        let clamped = delay_ms.min(500);
+        let clamped = delay_ms.min(MAX_DELAY_HINT_MS);
         self.delay_hint_ms = Some(clamped);
+        self.learned_hint_ms = None;
         for apm in &mut self.apms {
             // Clamped above, so AEC3 has nothing to clamp and nothing to report.
             let _ = apm.set_stream_delay_ms(clamped as i32);
         }
     }
 
+    /// The hint, in milliseconds, that a [`reset`](Self::reset) starts the new instance with, and
+    /// that the lane hands [`set_stream_delay_ms`](Self::set_stream_delay_ms) when it builds a
+    /// new canceller for a new format: the delay AEC3 aligned to the last time its filter had the
+    /// echo ([`AecStats::converged`]), plus [`LEARNED_HINT_OFFSET_MS`]; else the last hint given
+    /// or learned before; `None` if there is neither.
+    ///
+    /// AEC3's [`AecStats::delay_ms`] alone is not a delay found: before AEC3 has found the echo it
+    /// is only where AEC3 placed its alignment from its default or from the hint, which is why
+    /// nothing is learned from it until the filter has converged.
+    pub fn delay_hint_ms(&self) -> Option<u32> {
+        self.learned_hint_ms.or(self.delay_hint_ms)
+    }
+
     /// Forgets the echo path and every buffered sample, as when a device or a format changed: the
     /// first 10 ms out are silence again, as after [`new`](Self::new), and AEC3 has to find the
-    /// echo anew. If AEC3 had found a delay (one of 4 ms or more), that delay plus
-    /// [`LEARNED_HINT_OFFSET_MS`] is the new instance's hint; else the last
-    /// [`set_stream_delay_ms`](Self::set_stream_delay_ms), if any. Not for a jump in the far
-    /// end's delay: AEC3 follows one by itself, where a reset costs the user several decibels for
-    /// seconds in double talk. Allocates (AEC3 is rebuilt); see the crate's documentation.
+    /// echo anew, starting from [`delay_hint_ms`](Self::delay_hint_ms), which carries over to every
+    /// later reset until AEC3 learns another delay or the lane gives another hint. Not for a jump
+    /// in the far end's delay: AEC3 follows one by itself, where a reset costs the user several
+    /// decibels for seconds in double talk. Allocates (AEC3 is rebuilt); see the crate's
+    /// documentation.
     pub fn reset(&mut self) {
-        let learned = self
-            .stats
-            .delay_ms
-            .filter(|&ms| ms > 0)
-            .map(|ms| ms + LEARNED_HINT_OFFSET_MS);
+        if let Some(learned) = self.learned_hint_ms.take() {
+            self.delay_hint_ms = Some(learned);
+        }
         self.apms = instances(&self.config, self.capture_mono);
-        if let Some(hint) = learned.or(self.delay_hint_ms) {
+        if let Some(hint) = self.delay_hint_ms {
             for apm in &mut self.apms {
                 let _ = apm.set_stream_delay_ms(hint as i32);
             }
@@ -398,7 +465,8 @@ impl EchoCanceller {
     /// Hands AEC3 the far end: `interleaved` holds whole frames of
     /// [`render_channels`](AecConfig::render_channels) samples, of any count. A trailing partial
     /// frame (a length that is not a multiple of the channel count) is a caller's error and is
-    /// ignored. Allocates nothing.
+    /// ignored. A NaN or an infinity is taken as silence (see the crate's documentation).
+    /// Allocates nothing.
     pub fn analyze_render(&mut self, interleaved: &[f32]) {
         let channels = self.render.channels;
         debug_assert!(interleaved.len().is_multiple_of(channels));
@@ -406,7 +474,7 @@ impl EchoCanceller {
         for frame in interleaved.chunks_exact(channels) {
             let at = self.render.fill;
             for (c, &sample) in frame.iter().enumerate() {
-                self.render.input[c * len + at] = sample;
+                self.render.input[c * len + at] = finite(sample, &mut self.stats);
             }
             self.render.fill += 1;
             if self.render.fill == len {
@@ -419,7 +487,11 @@ impl EchoCanceller {
     /// Cancels the echo in the microphone's `interleaved` samples, in place: whole frames of
     /// [`capture_channels`](AecConfig::capture_channels) samples, of any count. What comes out is
     /// delayed by [`latency_frames`](Self::latency_frames). A trailing partial frame is a caller's
-    /// error and is left as it was. Allocates nothing.
+    /// error and is left as it was.
+    ///
+    /// A NaN or an infinity is taken as silence, and what comes out is clipped to ±1.0 (AEC3
+    /// converts to 16-bit scale on the way in): any gain that may go above full scale belongs
+    /// after the canceller (see the crate's documentation). Allocates nothing.
     pub fn process_capture(&mut self, interleaved: &mut [f32]) {
         let channels = self.capture.channels;
         debug_assert!(interleaved.len().is_multiple_of(channels));
@@ -427,7 +499,7 @@ impl EchoCanceller {
         for frame in interleaved.chunks_exact_mut(channels) {
             let at = self.capture.fill;
             for (c, sample) in frame.iter_mut().enumerate() {
-                self.capture.input[c * len + at] = *sample;
+                self.capture.input[c * len + at] = finite(*sample, &mut self.stats);
                 *sample = self.capture.output[c * len + at];
             }
             self.capture.fill += 1;
@@ -477,6 +549,11 @@ impl EchoCanceller {
                 let _ = apm.process_capture_f32(&[src], &mut [dst]);
             }
         }
+        // Inputs are finite, so AEC3's output should be; should it not be, a NaN must not reach
+        // the voice chain.
+        for sample in &mut self.capture.output {
+            *sample = finite(*sample, &mut self.stats);
+        }
         self.stats.capture_frames += 1;
         self.frames_since_render = self.frames_since_render.saturating_add(1);
         self.refresh_stats();
@@ -503,7 +580,24 @@ impl EchoCanceller {
         self.stats.erl_db = raw.echo_return_loss.map(|db| db as f32);
         self.stats.delay_ms = raw.delay_ms.map(|ms| ms.max(0) as u32);
         self.stats.converged = erle.is_some_and(|db| db >= CONVERGED_ERLE_DB);
+        if self.stats.converged {
+            self.stats.echo_found = true;
+            if let Some(ms) = self.stats.delay_ms {
+                self.learned_hint_ms = Some((ms + LEARNED_HINT_OFFSET_MS).min(MAX_DELAY_HINT_MS));
+            }
+        }
         self.stats.render_stalled = self.frames_since_render * 10 >= u64::from(RENDER_STALL_MS);
+    }
+}
+
+/// `sample` if it is finite, else silence, counted in `stats`.
+#[inline]
+fn finite(sample: f32, stats: &mut AecStats) -> f32 {
+    if sample.is_finite() {
+        sample
+    } else {
+        stats.non_finite_samples += 1;
+        0.0
     }
 }
 
