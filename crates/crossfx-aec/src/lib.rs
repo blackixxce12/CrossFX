@@ -104,13 +104,13 @@
 //! much more or less to the canceller and into the echo alike: the echo stayed out through two
 //! minutes of double talk at ±20 and ±50 ppm, and came back after about a minute at 100 ppm and
 //! after about 45 s at 300 ppm, AEC3's alignment staying where it had found the echo while the
-//! echo's delay crept away from it (9 and 18 ms). Within those runs the two sides' frame counts
-//! differ by one 10 ms frame at most, so AEC3's own re-alignment when its far-end buffer creeps by
-//! many frames
-//! (which free-running devices reach after minutes) is not what was measured. The lane must
-//! bring the far end onto the microphone's clock (the ring's resampler) so that the frame counts
-//! stay equal, the drift left over is 20 ppm or less and the delay between the two stays within
-//! a few milliseconds.
+//! echo's delay crept away from it (by about 6 and 13.5 ms when the echo came back; 9 and 18 ms
+//! at the end of the 90 s and 60 s runs). Within those runs the two sides' frame counts differ by
+//! one 10 ms frame at most, so AEC3's own re-alignment when its far-end buffer creeps by many
+//! frames (which free-running devices reach after minutes) is not what was measured. The lane
+//! must bring the far end onto the microphone's clock (the ring's resampler) so that the frame
+//! counts stay equal, the drift left over is 20 ppm or less and the delay between the two stays
+//! within a few milliseconds.
 //!
 //! AEC3 finds the delay itself, up to about 500 ms, whenever the far end sounds alone for a moment.
 //! If both sides talk at once from the start, it may not find a delay over its filter's 50 ms or
@@ -151,7 +151,7 @@ pub const MAX_SAMPLE_RATE: u32 = 384_000;
 /// ppm `converged` was `false`), while the echo stayed at least 20 dB down (`clock_drift`). It
 /// also dips at times without drift (0.9 dB at one instant of `a_reset_keeps_the_delay_it_had_found`).
 /// So `converged` can turn `false` in a long call with no echo to hear: it is an indicator for
-/// the status, not a gate, and [`AecStats::echo_found`] is its latched form.
+/// the status, not a gate, and [`AecStats::echo_found`] is its latched form, as slow as it.
 pub const CONVERGED_ERLE_DB: f32 = 6.0;
 
 /// How long the far end may stay away, in milliseconds of microphone time, before
@@ -229,7 +229,19 @@ pub struct AecStats {
     /// status, not a gate.
     pub converged: bool,
     /// Whether [`converged`](Self::converged) has been `true` at any time since construction or
-    /// [`EchoCanceller::reset`]: the canceller has found an echo on this path. Latched.
+    /// [`EchoCanceller::reset`]. Latched.
+    ///
+    /// `true` means the linear filter had the echo at some moment. `false` says nothing about
+    /// the output: it follows the slow linear-filter estimate, which lags the echo's removal by
+    /// seconds and under residual clock drift may never cross [`CONVERGED_ERLE_DB`]. Measured on
+    /// a 120 ms crosstalk path at -25 dB with double talk from 6 s, while the output was 32 to
+    /// 35 dB down from the first seconds on: `echo_found` turned on after 5 s with both clocks
+    /// equal, after 17 s with the far end 20 ppm off (inside what the lane must hold), and not in
+    /// 90 s at 100 ppm (it stays `false` at 100 and 300 ppm in `clock_drift` too).
+    /// [`erle_db`](Self::erle_db) is the same estimate (7 to 9 dB from 20 s on at 20 ppm): its
+    /// trend helps, its level is not the output's. What the output holds is the microphone's
+    /// level into and out of [`EchoCanceller::process_capture`] while the far end plays, or what
+    /// a listener hears. Gate nothing on this field.
     pub echo_found: bool,
     /// Whether no far-end frame has arrived for [`RENDER_STALL_MS`] of microphone time: the
     /// loopback stopped delivering (a device lost, a stream stopped). Silence that does arrive is
@@ -426,9 +438,11 @@ impl EchoCanceller {
 
     /// The hint, in milliseconds, that a [`reset`](Self::reset) starts the new instance with, and
     /// that the lane hands [`set_stream_delay_ms`](Self::set_stream_delay_ms) when it builds a
-    /// new canceller for a new format: the delay AEC3 aligned to the last time its filter had the
-    /// echo ([`AecStats::converged`]), plus [`LEARNED_HINT_OFFSET_MS`]; else the last hint given
-    /// or learned before; `None` if there is neither.
+    /// new canceller for a new format of the same two devices (another far-end device or another
+    /// microphone has another latency; see [`reset`](Self::reset)): the delay AEC3 aligned to the
+    /// last time its filter had the echo ([`AecStats::converged`]), plus
+    /// [`LEARNED_HINT_OFFSET_MS`]; else the last hint given or learned before; `None` if there is
+    /// neither.
     ///
     /// AEC3's [`AecStats::delay_ms`] alone is not a delay found: before AEC3 has found the echo it
     /// is only where AEC3 placed its alignment from its default or from the hint, which is why
@@ -440,7 +454,10 @@ impl EchoCanceller {
     /// Forgets the echo path and every buffered sample, as when a device or a format changed: the
     /// first 10 ms out are silence again, as after [`new`](Self::new), and AEC3 has to find the
     /// echo anew, starting from [`delay_hint_ms`](Self::delay_hint_ms), which carries over to every
-    /// later reset until AEC3 learns another delay or the lane gives another hint. Not for a jump
+    /// later reset until AEC3 learns another delay or the lane gives another hint. That delay
+    /// holds the latencies of both devices, so it is a guide only while the far-end device and the
+    /// microphone stay the same: after either changes, give the new pair's hint with
+    /// [`set_stream_delay_ms`](Self::set_stream_delay_ms) after the reset. Not for a jump
     /// in the far end's delay: AEC3 follows one by itself, where a reset costs the user several
     /// decibels for seconds in double talk. Allocates (AEC3 is rebuilt); see the crate's
     /// documentation.
