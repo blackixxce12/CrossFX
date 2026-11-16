@@ -43,8 +43,9 @@
 //! (`tests/no_allocation.rs` holds them to it with a counting allocator, through a delay jump and
 //! an echo-path change). [`EchoCanceller::new`] and [`EchoCanceller::reset`] allocate (AEC3's
 //! state is a few hundred kilobytes) and belong where the lane already allocates: when a stream is
-//! opened or reopened. A 10 ms frame costs about 50 µs at 48 kHz for a mono microphone and 125 µs for a
-//! two-channel one, on a desktop x86-64 in release (a real-time factor of 0.005 to 0.013);
+//! opened or reopened. A 10 ms frame costs about 50 µs at 48 kHz for a mono microphone and 105 to 125
+//! µs for a two-channel one, on a desktop x86-64 in release (a real-time factor of 0.005 to
+//! 0.015, 44.1 kHz the dearest);
 //! `tests/measurements.rs` measures it.
 //!
 //! While a call runs, AEC3 sets flush-to-zero and denormals-are-zero on the calling thread (as
