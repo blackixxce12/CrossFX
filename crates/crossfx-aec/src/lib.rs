@@ -6,8 +6,7 @@
 //! through [`sonora`], a pure-Rust port of WebRTC's audio processing (BSD-3-Clause). Only the echo
 //! canceller is switched on; WebRTC's noise suppressor, gain controllers and pre-amplifier stay
 //! off, because CrossFX's own voice chain (denoise, gate, compressor, ...) follows the canceller
-//! and does that work. The canceller's mandatory high-pass filter (about 80 Hz, part of AEC3)
-//! stays on.
+//! and does that work. AEC3's own high-pass filter (about 80 Hz, which AEC3 needs) stays on.
 //!
 //! ```text
 //! microphone ─► EchoCanceller::process_capture ─► voice chain ─► cable
@@ -21,15 +20,17 @@
 //! sides go through an internal framer and accept a chunk of any length, empty included:
 //!
 //! * [`EchoCanceller::process_capture`] works in place and returns exactly as many samples as it
-//!   was given. Its output is the canceller's output delayed by exactly one frame
-//!   ([`EchoCanceller::latency_frames`], `sample_rate / 100` frames: 480 at 48 kHz, 441 at
-//!   44.1 kHz), whatever the chunk sizes are: every sample in leaves as a processed sample one
-//!   frame later, and the first frame out after construction or [`EchoCanceller::reset`] is
-//!   silence. The lane adds this to the latency it reports.
+//!   was given, delayed by [`EchoCanceller::latency_frames`] whatever the chunk sizes are: one
+//!   10 ms frame of the framer (`sample_rate / 100`) plus AEC3's own algorithmic delay (its
+//!   64-sample blocks, its band-splitting filters and, at a rate other than 16, 32 or 48 kHz, its
+//!   resampler), which the constructor locates with an impulse: 430 frames at 48 kHz, 427 at
+//!   44.1 kHz, so 910 and 868 in all. A test holds that to the lag at which the output correlates
+//!   with the input. The lane adds it to the latency it reports. The first 10 ms out, after
+//!   construction and after [`EchoCanceller::reset`], are silence.
 //! * [`EchoCanceller::analyze_render`] only reads. A partial frame waits in the framer until the
-//!   next call completes it, so the far end reaches AEC3 up to one render frame late; AEC3's delay
-//!   estimator measures the echo delay itself, so this costs nothing but is part of the delay it
-//!   sees (see [`EchoCanceller::set_stream_delay_ms`]).
+//!   next call completes it, so the far end reaches AEC3 up to one frame late; that is part of the
+//!   delay AEC3 measures between the far end and its echo (see
+//!   [`EchoCanceller::set_stream_delay_ms`]).
 //!
 //! # Threads and real time
 //!
@@ -38,33 +39,67 @@
 //! (after bringing it onto the microphone's clock) and then
 //! [`process_capture`](EchoCanceller::process_capture) with the microphone's chunk. After
 //! [`EchoCanceller::new`], `analyze_render`, `process_capture`, `set_stream_delay_ms` and
-//! [`stats`](EchoCanceller::stats) allocate nothing, take no lock and make no system call; a test
-//! holds the first two to that with a counting allocator. [`EchoCanceller::new`] and
-//! [`EchoCanceller::reset`] allocate (AEC3's state is a few hundred kilobytes) and belong where the
-//! lane already allocates: when a stream is opened or reopened.
+//! [`stats`](EchoCanceller::stats) allocate nothing, take no lock and make no system call
+//! (`tests/no_allocation.rs` holds them to it with a counting allocator, through a delay jump and
+//! an echo-path change). [`EchoCanceller::new`] and [`EchoCanceller::reset`] allocate (AEC3's
+//! state is a few hundred kilobytes) and belong where the lane already allocates: when a stream is
+//! opened or reopened. A 10 ms frame costs about 50 µs at 48 kHz for a mono microphone and 125 µs for a
+//! two-channel one, on a desktop x86-64 in release (a real-time factor of 0.005 to 0.013);
+//! `tests/measurements.rs` measures it.
 //!
 //! While a call runs, AEC3 sets flush-to-zero and denormals-are-zero on the calling thread (as
 //! upstream WebRTC does) and restores the thread's previous setting before it returns.
 //!
+//! # Tuning
+//!
+//! AEC3's defaults, with two choices that `tests/measurements.rs` backs:
+//!
+//! * **The HMM transparent mode** rather than the legacy one. Until AEC3 has seen a few seconds
+//!   of far end, the legacy mode suppresses the microphone whenever the far end sounds, by 15 to
+//!   40 dB, as if the echo were as loud as the far end; with a headset, where there is little or
+//!   no echo, that lasted about twelve seconds of a call, during which the other side heard the
+//!   user cut off whenever they spoke at once. The HMM mode keeps the user within about a decibel
+//!   there, and removes the same echo where there is one.
+//! * **The full band at 48 kHz** inside rather than 32 kHz: no extra resampling (it is cheaper)
+//!   and no 16 kHz low-pass on the voice.
+//!
 //! # Channels
 //!
-//! The canceller's policy, which the offline measurements (`tests/measurements.rs`) back:
-//!
 //! * **Far end: downmixed to mono.** What leaks into a headset microphone is the sum of both
-//!   earcups, and a call's far end is mono anyway. AEC3's stereo render path costs about twice as
-//!   much and, on real stereo content, gained nothing measurable over the mono reference.
-//! * **Microphone: each channel cancelled on its own, up to [`MAX_PER_CHANNEL_CAPTURE`] channels**,
-//!   so that a two-channel device whose second channel is silent or different keeps its level and
-//!   its layout (the voice chain's own denoiser chooses its downmix later). A device with more
-//!   channels, a microphone array, is downmixed by averaging to one cancelled channel that is
-//!   copied to every output channel, which bounds the cost.
+//!   earcups, and a call's far end is mono anyway. AEC3's stereo render path gained 0.9 dB of ERLE
+//!   on independent left and right content, for a fifth more time per frame; and it rebuilds its
+//!   block processor, an allocation on the stream thread, when it detects stereo content.
+//! * **Microphone: each channel cancelled by an AEC3 of its own, up to
+//!   [`MAX_PER_CHANNEL_CAPTURE`] channels**, so that a two-channel device whose second channel is
+//!   silent or different keeps its level and its layout (the voice chain's own denoiser chooses
+//!   its downmix later). A downmix would take 6 dB off a microphone that has only its left
+//!   channel; one AEC3 with two capture channels, which shares one suppression gain between them,
+//!   took 4 dB off it in double talk (instead of about 1). A device with more channels, a
+//!   microphone array, is downmixed by averaging to one cancelled channel that is copied to every
+//!   output channel, which bounds the cost.
+//!
+//! # The far end's clock and delay
+//!
+//! AEC3 follows a delay that wanders a little, but not two clocks: with the far end free-running
+//! against the microphone it held up for two minutes of double talk at 50 ppm, broke after about
+//! a minute at 100 ppm and after about thirty seconds at 300 ppm. The lane must bring the far end
+//! onto the microphone's clock (the ring's resampler) so that the drift left over is 20 ppm or
+//! less and the delay between the two stays within a few milliseconds.
+//!
+//! AEC3 finds the delay itself, up to about 500 ms, whenever the far end sounds alone for a moment.
+//! If both sides talk at once from the start, it may not find a delay over its filter's 50 ms or
+//! so, and leave the echo in; a hint ([`EchoCanceller::set_stream_delay_ms`]) within about 30 ms
+//! early to 10 ms late of the true delay avoids that, and [`EchoCanceller::reset`] reuses the delay
+//! it had found.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 use std::fmt;
 
-use sonora::config::{EchoCanceller as EchoCancellerConfig, MaxProcessingRate, Pipeline};
+use sonora::config::{
+    EchoCanceller as EchoCancellerConfig, MaxProcessingRate, Pipeline, TransparentModeType,
+};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 /// The most channels a stream may have on either side.
@@ -80,14 +115,22 @@ pub const MIN_SAMPLE_RATE: u32 = 8_000;
 pub const MAX_SAMPLE_RATE: u32 = 384_000;
 
 /// AEC3's own ERLE estimate, in dB, at and above which [`AecStats::converged`] says so. The
-/// estimate is that of the linear filter alone; the measurements put it at 10 to 25 dB once the
-/// echo is gone, and under 4 dB before the filter has found the echo (see `tests/stats.rs`).
+/// estimate is that of the linear filter alone, and slow: the measurements put it at 10 to 30 dB
+/// once the filter has found the echo (some seconds after the echo is gone from the output, which
+/// AEC3's suppressor sees to first), at about 0 dB without echo, and under 6 dB when the far end
+/// runs 100 ppm or more off the microphone's clock (`tests/api.rs`).
 pub const CONVERGED_ERLE_DB: f32 = 6.0;
 
 /// How long the far end may stay away, in milliseconds of microphone time, before
 /// [`AecStats::render_stalled`] says so. Longer than a loopback period plus a scheduling hiccup,
 /// far shorter than anything a user would notice.
 pub const RENDER_STALL_MS: u32 = 200;
+
+/// What [`EchoCanceller::reset`] adds to the delay AEC3 had found ([`AecStats::delay_ms`]) to make
+/// the hint it starts the new instance with. Measured with heavy double talk after a reset, a hint of
+/// the delay found plus 16 ms early to 28 ms late found the echo and one 40 ms late did not; the
+/// offset sits in the middle (`tests/measurements.rs`).
+pub const LEARNED_HINT_OFFSET_MS: u32 = 8;
 
 /// The formats of the two streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,18 +258,21 @@ fn planes_mut(buffer: &mut [f32], len: usize) -> [&mut [f32]; MAX_CHANNELS] {
 /// policy.
 pub struct EchoCanceller {
     config: AecConfig,
-    apm: AudioProcessing,
+    /// One AEC3 per cancelled microphone channel, each with a mono capture and the whole far end:
+    /// one per channel up to [`MAX_PER_CHANNEL_CAPTURE`], else one on the downmix.
+    apms: Vec<AudioProcessing>,
     capture: Framer,
     render: Framer,
     /// Where AEC3 writes the far end back (it is not used: the far end is only analysed).
     render_scratch: Vec<f32>,
-    /// The microphone's channels as AEC3 sees them: all of them when they are cancelled one by
-    /// one, else the downmix.
+    /// Whether the microphone is downmixed to one cancelled channel.
     capture_mono: bool,
     /// The downmix plane when [`capture_mono`](Self::capture_mono).
     mono_in: Vec<f32>,
     mono_out: Vec<f32>,
     delay_hint_ms: Option<u32>,
+    /// AEC3's own delay from capture in to capture out, in microphone frames.
+    aec3_delay: usize,
     stats: AecStats,
     /// Microphone frames processed since the last far-end frame.
     frames_since_render: u64,
@@ -236,7 +282,7 @@ impl fmt::Debug for EchoCanceller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EchoCanceller")
             .field("config", &self.config)
-            .field("capture_mono", &self.capture_mono)
+            .field("instances", &self.apms.len())
             .field("delay_hint_ms", &self.delay_hint_ms)
             .field("stats", &self.stats)
             .finish_non_exhaustive()
@@ -272,7 +318,7 @@ impl EchoCanceller {
         let mono_len = if capture_mono { capture.len } else { 0 };
         let mut canceller = Self {
             config,
-            apm: build(&config, capture_mono),
+            apms: instances(&config, capture_mono),
             render_scratch: vec![0.0; render.input.len()],
             capture,
             render,
@@ -280,6 +326,7 @@ impl EchoCanceller {
             mono_in: vec![0.0; mono_len],
             mono_out: vec![0.0; mono_len],
             delay_hint_ms: None,
+            aec3_delay: algorithmic_delay(&config),
             stats: AecStats::default(),
             frames_since_render: 0,
         };
@@ -293,31 +340,50 @@ impl EchoCanceller {
     }
 
     /// How many microphone frames (samples per channel) [`process_capture`](Self::process_capture)
-    /// delays its output by: one 10 ms frame, `sample_rate / 100`.
+    /// delays its output by: one 10 ms frame (`sample_rate / 100`) plus AEC3's algorithmic delay
+    /// (see the crate's documentation).
     pub fn latency_frames(&self) -> usize {
-        self.capture.len
+        self.capture.len + self.aec3_delay
     }
 
     /// Tells AEC3 roughly how long a far-end sample takes from
-    /// [`analyze_render`](Self::analyze_render) to the microphone's
-    /// [`process_capture`](Self::process_capture), in milliseconds (clamped to 0..=500). AEC3
-    /// measures the delay itself (up to about 500 ms); the hint only places its first alignment,
-    /// after a [`reset`](Self::reset) included, and the measurements found no difference in
-    /// convergence with or without it. Allocates nothing.
+    /// [`analyze_render`](Self::analyze_render) to its echo's arrival in
+    /// [`process_capture`](Self::process_capture), in milliseconds (clamped to 0..=500): the far
+    /// end's buffering before this crate plus the output device's latency plus the microphone's.
+    ///
+    /// AEC3 measures the delay itself and the hint only places its first alignment, when the
+    /// canceller starts (call this before the first frame) and after a [`reset`](Self::reset)
+    /// that has no delay of its own to reuse. It matters when both sides talk at once from the
+    /// start: then a hint within about 30 ms early to 10 ms late of the true delay finds the echo
+    /// and none may not; when the far end sounds alone for a moment, a wrong hint costs nothing.
+    /// So it errs early. Allocates nothing.
     pub fn set_stream_delay_ms(&mut self, delay_ms: u32) {
         let clamped = delay_ms.min(500);
         self.delay_hint_ms = Some(clamped);
-        // Clamped above, so AEC3 has nothing to clamp and nothing to report.
-        let _ = self.apm.set_stream_delay_ms(clamped as i32);
+        for apm in &mut self.apms {
+            // Clamped above, so AEC3 has nothing to clamp and nothing to report.
+            let _ = apm.set_stream_delay_ms(clamped as i32);
+        }
     }
 
-    /// Forgets the echo path and every buffered sample, as when the devices changed: the next
-    /// frame out of [`process_capture`](Self::process_capture) is silence again, and AEC3 has to
-    /// find the echo anew. Allocates (AEC3 is rebuilt); see the crate's documentation.
+    /// Forgets the echo path and every buffered sample, as when a device or a format changed: the
+    /// first 10 ms out are silence again, as after [`new`](Self::new), and AEC3 has to find the
+    /// echo anew. If AEC3 had found a delay (one of 4 ms or more), that delay plus
+    /// [`LEARNED_HINT_OFFSET_MS`] is the new instance's hint; else the last
+    /// [`set_stream_delay_ms`](Self::set_stream_delay_ms), if any. Not for a jump in the far
+    /// end's delay: AEC3 follows one by itself, where a reset costs the user several decibels for
+    /// seconds in double talk. Allocates (AEC3 is rebuilt); see the crate's documentation.
     pub fn reset(&mut self) {
-        self.apm = build(&self.config, self.capture_mono);
-        if let Some(hint) = self.delay_hint_ms {
-            let _ = self.apm.set_stream_delay_ms(hint as i32);
+        let learned = self
+            .stats
+            .delay_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms + LEARNED_HINT_OFFSET_MS);
+        self.apms = instances(&self.config, self.capture_mono);
+        if let Some(hint) = learned.or(self.delay_hint_ms) {
+            for apm in &mut self.apms {
+                let _ = apm.set_stream_delay_ms(hint as i32);
+            }
         }
         self.capture.clear();
         self.render.clear();
@@ -381,45 +447,56 @@ impl EchoCanceller {
         let channels = self.render.channels;
         let src = planes(&self.render.input, len);
         let mut dst = planes_mut(&mut self.render_scratch, len);
-        // The formats were checked when the canceller was built, so AEC3 has nothing to refuse.
-        let _ = self
-            .apm
-            .process_render_f32(&src[..channels], &mut dst[..channels]);
+        for apm in &mut self.apms {
+            // The formats were checked when the canceller was built: AEC3 has nothing to refuse.
+            let _ = apm.process_render_f32(&src[..channels], &mut dst[..channels]);
+        }
         self.stats.render_frames += 1;
         self.frames_since_render = 0;
     }
 
     fn run_capture(&mut self) {
         let len = self.capture.len;
-        let channels = self.capture.channels;
         if self.capture_mono {
-            let scale = 1.0 / channels as f32;
+            let scale = 1.0 / self.capture.channels as f32;
             self.mono_in.fill(0.0);
             for plane in self.capture.input.chunks_exact(len) {
                 for (sum, &x) in self.mono_in.iter_mut().zip(plane) {
                     *sum += x * scale;
                 }
             }
-            let _ = self
-                .apm
-                .process_capture_f32(&[&self.mono_in], &mut [&mut self.mono_out]);
+            let _ = self.apms[0].process_capture_f32(&[&self.mono_in], &mut [&mut self.mono_out]);
             for plane in self.capture.output.chunks_exact_mut(len) {
                 plane.copy_from_slice(&self.mono_out);
             }
         } else {
-            let src = planes(&self.capture.input, len);
-            let mut dst = planes_mut(&mut self.capture.output, len);
-            let _ = self
-                .apm
-                .process_capture_f32(&src[..channels], &mut dst[..channels]);
+            let planes_in = self.capture.input.chunks_exact(len);
+            let planes_out = self.capture.output.chunks_exact_mut(len);
+            for ((apm, src), dst) in self.apms.iter_mut().zip(planes_in).zip(planes_out) {
+                let _ = apm.process_capture_f32(&[src], &mut [dst]);
+            }
         }
         self.stats.capture_frames += 1;
         self.frames_since_render = self.frames_since_render.saturating_add(1);
         self.refresh_stats();
     }
 
+    /// The stats of the instance whose filter cancels the most: on a two-channel microphone, the
+    /// channel that carries the echo.
     fn refresh_stats(&mut self) {
-        let raw = self.apm.statistics();
+        let erle_of = |apm: &AudioProcessing| {
+            apm.statistics()
+                .echo_return_loss_enhancement
+                .unwrap_or(f64::MIN)
+        };
+        let Some(best) = self
+            .apms
+            .iter()
+            .max_by(|a, b| erle_of(a).total_cmp(&erle_of(b)))
+        else {
+            return;
+        };
+        let raw = best.statistics();
         let erle = raw.echo_return_loss_enhancement.map(|db| db as f32);
         self.stats.erle_db = erle;
         self.stats.erl_db = raw.echo_return_loss.map(|db| db as f32);
@@ -429,36 +506,79 @@ impl EchoCanceller {
     }
 }
 
-/// AEC3 alone, at the formats of `config`: the far end downmixed to mono, the microphone per
-/// channel unless `capture_mono`, and the full band processed (48 kHz inside).
-fn build(config: &AecConfig, capture_mono: bool) -> AudioProcessing {
-    let capture_channels = if capture_mono {
+/// The AEC3 instances for `config`: one per microphone channel, or one on the downmix when
+/// `capture_mono`.
+fn instances(config: &AecConfig, capture_mono: bool) -> Vec<AudioProcessing> {
+    let count = if capture_mono {
         1
     } else {
         config.capture_channels
     };
+    (0..count).map(|_| build(config)).collect()
+}
+
+/// One AEC3 alone at the formats of `config`, with a mono microphone: the far end downmixed to
+/// mono, the full band processed (48 kHz inside), the HMM transparent mode.
+fn build(config: &AecConfig) -> AudioProcessing {
     let apm_config = Config {
         pipeline: Pipeline {
             maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
             multi_channel_render: false,
-            multi_channel_capture: true,
+            multi_channel_capture: false,
             ..Pipeline::default()
         },
-        echo_canceller: Some(EchoCancellerConfig::default()),
+        echo_canceller: Some(EchoCancellerConfig {
+            transparent_mode: TransparentModeType::Hmm,
+            ..EchoCancellerConfig::default()
+        }),
         ..Config::default()
     };
     AudioProcessing::builder()
         .config(apm_config)
-        .capture_config(StreamConfig::new(
-            config.sample_rate,
-            capture_channels as u16,
-        ))
+        .capture_config(StreamConfig::new(config.sample_rate, 1))
         .render_config(StreamConfig::new(
             config.render_sample_rate,
             config.render_channels as u16,
         ))
         .build()
 }
+
+/// AEC3's algorithmic delay on the capture side at the formats of `config`, in microphone frames:
+/// where an impulse comes out of a fresh instance that hears no far end (the band-splitting
+/// filters, AEC3's 64-sample blocks and, at a rate other than 16, 32 or 48 kHz, the resampler).
+/// The peak of the impulse response is the delay, the tests check, of a correlation with noise.
+fn algorithmic_delay(config: &AecConfig) -> usize {
+    let mut mono = *config;
+    mono.render_channels = 1;
+    let mut apm = build(&mono);
+    let len = (config.sample_rate / 100) as usize;
+    let render_len = (config.render_sample_rate / 100) as usize;
+    let silence = vec![0.0f32; render_len];
+    let mut scratch = vec![0.0f32; render_len];
+    let mut input = vec![0.0f32; len];
+    let mut output = vec![0.0f32; len];
+    let (mut best, mut at) = (0.0f32, 0usize);
+    for frame in 0..CALIBRATION_FRAMES {
+        input.fill(0.0);
+        if frame == CALIBRATION_IMPULSE_FRAME {
+            input[0] = 0.5;
+        }
+        let _ = apm.process_render_f32(&[&silence], &mut [&mut scratch]);
+        let _ = apm.process_capture_f32(&[&input], &mut [&mut output]);
+        for (i, &v) in output.iter().enumerate() {
+            if v.abs() > best {
+                best = v.abs();
+                at = frame * len + i;
+            }
+        }
+    }
+    at.saturating_sub(CALIBRATION_IMPULSE_FRAME * len)
+}
+
+/// The frames the calibration runs and the one the impulse is in: late enough that AEC3 has
+/// settled its start, with room after it for a delay of several frames.
+const CALIBRATION_FRAMES: usize = 12;
+const CALIBRATION_IMPULSE_FRAME: usize = 6;
 
 #[cfg(test)]
 mod tests {
@@ -497,10 +617,18 @@ mod tests {
     }
 
     #[test]
-    fn the_latency_is_one_ten_millisecond_frame() {
-        for (rate, frames) in [(48_000, 480), (44_100, 441), (16_000, 160), (96_000, 960)] {
-            let aec = EchoCanceller::new(AecConfig::new(rate, 1, 1)).unwrap();
-            assert_eq!(aec.latency_frames(), frames);
+    fn the_latency_is_a_frame_and_aec3s_delay_whatever_the_channels() {
+        // AEC3's delay as the impulse finds it: its 64-sample blocks at the band rate (8 ms at
+        // 16 kHz), the band-splitting filters and, at 44.1 kHz, the resampler to 48 kHz.
+        for (rate, framer, aec3) in [(48_000, 480, 430), (44_100, 441, 427), (16_000, 160, 128)] {
+            for (capture, render) in [(1, 1), (2, 2), (4, 1)] {
+                let aec = EchoCanceller::new(AecConfig::new(rate, capture, render)).unwrap();
+                assert_eq!(
+                    aec.latency_frames(),
+                    framer + aec3,
+                    "{rate} Hz, {capture} channels"
+                );
+            }
         }
     }
 

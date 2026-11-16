@@ -10,3 +10,7 @@ description = "CrossFX's acoustic echo canceller for the Windows microphone lane
 [dependencies]
 sonora = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+# The offline measurements' FFT convolution of the echo paths (tests/common).
+realfft = { workspace = true }

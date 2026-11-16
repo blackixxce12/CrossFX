@@ -32,7 +32,6 @@ crossfx-rnnoise = { path = "crates/crossfx-rnnoise" }
 # The echo canceller of the Windows microphone lane: WebRTC AEC3 through `sonora`, a pure-Rust port
 # of WebRTC audio processing (BSD-3-Clause; no C++, meson or Python in the build). See
 # `crates/crossfx-aec`.
-crossfx-aec = { path = "crates/crossfx-aec" }
 sonora = { version = "0.3.0", default-features = false }
 crossfx-preset = { path = "crates/crossfx-preset" }
 crossfx-audio = { path = "crates/crossfx-audio" }
@@ -119,4 +118,9 @@ codegen-units = 1
 panic = "abort"
 
 [profile.dev.package."*"]
+opt-level = 2
+
+# The echo canceller's offline measurements (`crates/crossfx-aec/tests`) build minutes of signals
+# sample by sample, which an unoptimised test build takes over a minute for.
+[profile.dev.package.crossfx-aec]
 opt-level = 2
