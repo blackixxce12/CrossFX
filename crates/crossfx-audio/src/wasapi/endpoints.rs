@@ -480,6 +480,155 @@ pub(crate) fn one_headset(output: &Endpoint, input: &Endpoint) -> bool {
         && output.container == input.container
 }
 
+/// What the far end of the microphone lane's echo canceller is chosen from ([`far_end`]): the
+/// device the user hears, as far as CrossFX can tell.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FarFacts<'a> {
+    /// The user's pick under "Echo reference": an endpoint's ID or its name. `None`: automatic.
+    pub(crate) pick: Option<&'a str>,
+    /// The playback endpoints on which a process that records from CrossFX's cable holds an
+    /// active render session: where the call application plays (any order, repeats allowed).
+    pub(crate) calls: &'a [String],
+    /// The real device the output lane's rules chose last (`Lane::target`), also while the lane
+    /// is held — the power off, or the original FxSound running and rendering to that device.
+    pub(crate) output: Option<&'a str>,
+    /// The playback default for communications, and for the console.
+    pub(crate) communications: Option<&'a str>,
+    pub(crate) console: Option<&'a str>,
+    /// The last real device the output lane targeted this run, kept when a detach cleared it.
+    pub(crate) last_output: Option<&'a str>,
+}
+
+/// Which of [`far_end`]'s rules found the far device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FarRule {
+    /// The user's pick, "Echo reference".
+    Pick,
+    /// The device a call application plays to.
+    CallApplication,
+    /// The output lane's device.
+    OutputLane,
+    /// The playback default for communications.
+    Communications,
+    /// The playback default for the console.
+    Console,
+    /// The last device the output lane played to.
+    LastOutput,
+}
+
+impl FarRule {
+    /// How the status names it ([`crossfx_core::messages::EchoCancelStats::far_end_from`]).
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Pick => "echo reference",
+            Self::CallApplication => "call application",
+            Self::OutputLane => "output lane",
+            Self::Communications => "communications default",
+            Self::Console => "default device",
+            Self::LastOutput => "last output device",
+        }
+    }
+}
+
+/// What [`far_end`] chose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FarChoice {
+    /// This playback endpoint, by this rule.
+    Device { id: String, rule: FarRule },
+    /// None: the microphone runs without cancellation. `ambiguous` when a call application plays
+    /// to more than one device and nothing tells which one the user hears — guessed, a wrong
+    /// device would be worse than none (AEC3 then passes the echo through anyway).
+    Nothing { ambiguous: bool },
+}
+
+impl FarChoice {
+    /// The endpoint chosen, if any.
+    pub(crate) fn id(&self) -> Option<&str> {
+        match self {
+            Self::Device { id, .. } => Some(id),
+            Self::Nothing { .. } => None,
+        }
+    }
+}
+
+/// The far end of the microphone lane's echo canceller: the real playback endpoint whose loopback
+/// carries what the user hears (integration design §2.1, with our check of Qwen's Q3 report).
+///
+/// Never a virtual endpoint — FxSound's driver, a cable's playback side: what is played into one
+/// is heard only after whatever renders it to a real device. Every rule takes only an active,
+/// real playback endpoint of `endpoints`; one that is not is passed over, as if not named. In
+/// order:
+///
+/// 1. the user's pick, by ID, or else by name;
+/// 2. the device a call application plays to: the one endpoint of `calls`, or, when it plays to
+///    several, the output lane's device among them, else the communications default among them,
+///    else none at all ([`FarChoice::Nothing`] with `ambiguous`) — no other session's category
+///    can be read, so nothing else would tell them apart;
+/// 3. the output lane's device, also while the lane is held;
+/// 4. the playback default for communications, then for the console;
+/// 5. the last device the output lane played to;
+/// 6. none.
+///
+/// A function of its arguments alone, so that the same facts always give the same device.
+pub(crate) fn far_end(endpoints: &[Endpoint], facts: &FarFacts<'_>) -> FarChoice {
+    let real = |id: &str| {
+        endpoints.iter().find(|endpoint| {
+            endpoint.direction == DeviceDirection::Output
+                && endpoint.virtual_kind().is_none()
+                && endpoint.id == id
+        })
+    };
+    let device = |id: &str, rule| FarChoice::Device {
+        id: id.to_owned(),
+        rule,
+    };
+    if let Some(pick) = facts.pick.filter(|pick| !pick.is_empty()) {
+        let by_name = || {
+            endpoints.iter().find(|endpoint| {
+                endpoint.direction == DeviceDirection::Output
+                    && endpoint.virtual_kind().is_none()
+                    && (endpoint.friendly_name == pick || endpoint.label() == pick)
+            })
+        };
+        if let Some(endpoint) = real(pick).or_else(by_name) {
+            return device(&endpoint.id, FarRule::Pick);
+        }
+    }
+    let mut calls: Vec<&str> = facts
+        .calls
+        .iter()
+        .map(String::as_str)
+        .filter(|id| real(id).is_some())
+        .collect();
+    calls.sort_unstable();
+    calls.dedup();
+    match calls.as_slice() {
+        [] => {}
+        [one] => return device(one, FarRule::CallApplication),
+        several => {
+            let among = |id: &&str| several.contains(id);
+            return facts
+                .output
+                .filter(among)
+                .or_else(|| facts.communications.filter(among))
+                .map_or(FarChoice::Nothing { ambiguous: true }, |id| {
+                    device(id, FarRule::CallApplication)
+                });
+        }
+    }
+    for (id, rule) in [
+        (facts.output, FarRule::OutputLane),
+        (facts.communications, FarRule::Communications),
+        (facts.console, FarRule::Console),
+        (facts.last_output, FarRule::LastOutput),
+    ] {
+        if let Some(id) = id.filter(|id| real(id).is_some()) {
+            return device(id, rule);
+        }
+    }
+    FarChoice::Nothing { ambiguous: false }
+}
+
 impl crate::InstalledCables {
     /// What `endpoints` hold, as [`Endpoint::virtual_kind`] tells it from the adapter's name: a
     /// cable on either side of one ([`VirtualKind::is_cable`]), and every playback endpoint with
@@ -1252,5 +1401,263 @@ pub(crate) mod tests {
             "Line 1",
             "Virtual Audio Cable",
         )
+    }
+
+    /// A USB headset's playback endpoint and Bluetooth headphones: real devices besides the
+    /// speakers, for the far end's rules.
+    pub(crate) fn usb_headset() -> Endpoint {
+        Endpoint {
+            enumerator: "USB".to_owned(),
+            form_factor: Some(5),
+            ..endpoint(
+                "{0.0.0.00000000}.{usb-headset}",
+                OUT,
+                "Динамики (FIFINE Microphone)",
+                "Динамики",
+                "FIFINE Microphone",
+            )
+        }
+    }
+
+    pub(crate) fn bluetooth_headphones() -> Endpoint {
+        Endpoint {
+            enumerator: "BTHENUM".to_owned(),
+            form_factor: Some(3),
+            ..endpoint(
+                "{0.0.0.00000000}.{bt-headphones}",
+                OUT,
+                "Наушники (HECATE G2)",
+                "Наушники",
+                "HECATE G2",
+            )
+        }
+    }
+
+    fn chose(endpoint: &Endpoint, rule: FarRule) -> FarChoice {
+        FarChoice::Device {
+            id: endpoint.id.clone(),
+            rule,
+        }
+    }
+
+    /// Design §2.1's order: the user's pick, the call application's device, the output lane's,
+    /// the communications default, the console default, the last device the output lane played
+    /// to, none — each rule taking only a real playback endpoint that is there.
+    #[test]
+    fn the_far_end_is_the_pick_then_the_call_then_the_output_lane_then_the_defaults_then_the_last()
+    {
+        let [cable_in, cable_out] = cable();
+        let all = vec![
+            speakers(),
+            fxsound(),
+            microphone(),
+            usb_headset(),
+            bluetooth_headphones(),
+            cable_in.clone(),
+            cable_out,
+        ];
+        let calls = vec![usb_headset().id];
+        let (headphones, headset, speakers_id) =
+            (bluetooth_headphones().id, usb_headset().id, speakers().id);
+        let full = FarFacts {
+            pick: Some(&headphones),
+            calls: &calls,
+            output: Some(&speakers_id),
+            communications: Some(&headset),
+            console: Some(&speakers_id),
+            last_output: Some(&speakers_id),
+        };
+        assert_eq!(
+            far_end(&all, &full),
+            chose(&bluetooth_headphones(), FarRule::Pick)
+        );
+        // The pick by its name, as a settings file written by hand may hold it.
+        let by_name = FarFacts {
+            pick: Some("Наушники (HECATE G2)"),
+            ..full
+        };
+        assert_eq!(
+            far_end(&all, &by_name),
+            chose(&bluetooth_headphones(), FarRule::Pick)
+        );
+        // A pick that is not there, or not a real device, is passed over: automatic.
+        let (virtual_id, cable_id) = (fxsound().id, cable_in.id.clone());
+        for pick in ["{gone}", virtual_id.as_str(), cable_id.as_str(), ""] {
+            let facts = FarFacts {
+                pick: Some(pick),
+                ..full
+            };
+            assert_eq!(
+                far_end(&all, &facts),
+                chose(&usb_headset(), FarRule::CallApplication),
+                "{pick}"
+            );
+        }
+        let no_pick = FarFacts { pick: None, ..full };
+        assert_eq!(
+            far_end(&all, &no_pick),
+            chose(&usb_headset(), FarRule::CallApplication),
+            "the device the call application plays to, over the output lane's"
+        );
+        let no_call = FarFacts {
+            calls: &[],
+            ..no_pick
+        };
+        assert_eq!(
+            far_end(&all, &no_call),
+            chose(&speakers(), FarRule::OutputLane)
+        );
+        let no_output = FarFacts {
+            output: None,
+            ..no_call
+        };
+        assert_eq!(
+            far_end(&all, &no_output),
+            chose(&usb_headset(), FarRule::Communications)
+        );
+        let no_communications = FarFacts {
+            communications: None,
+            ..no_output
+        };
+        assert_eq!(
+            far_end(&all, &no_communications),
+            chose(&speakers(), FarRule::Console)
+        );
+        let no_console = FarFacts {
+            console: None,
+            ..no_communications
+        };
+        assert_eq!(
+            far_end(&all, &no_console),
+            chose(&speakers(), FarRule::LastOutput)
+        );
+        let nothing = FarFacts {
+            last_output: None,
+            ..no_console
+        };
+        assert_eq!(
+            far_end(&all, &nothing),
+            FarChoice::Nothing { ambiguous: false },
+            "never guessed"
+        );
+        // A device a rule names that has gone is passed over to the next rule.
+        let gone = vec![speakers(), fxsound(), microphone()];
+        assert_eq!(
+            far_end(&gone, &no_pick),
+            chose(&speakers(), FarRule::OutputLane),
+            "the call application's device unplugged"
+        );
+    }
+
+    /// The machine the owner runs: the original FxSound with its "FxSound Speakers" as the
+    /// default for every playback role (design r5). Its virtual endpoint is never the far end:
+    /// the output lane's device — kept while the lane is held for the original — is, and after a
+    /// detach the last one it played to; with neither, nothing.
+    #[test]
+    fn with_the_original_fxsound_s_device_as_every_default_the_far_end_is_the_output_lane_s_device()
+    {
+        let all = vec![speakers(), fxsound(), usb_headset(), microphone()];
+        let (speakers_id, virtual_id) = (speakers().id, fxsound().id);
+        let held = FarFacts {
+            output: Some(&speakers_id),
+            communications: Some(&virtual_id),
+            console: Some(&virtual_id),
+            ..FarFacts::default()
+        };
+        assert_eq!(
+            far_end(&all, &held),
+            chose(&speakers(), FarRule::OutputLane)
+        );
+        let detached = FarFacts {
+            output: None,
+            last_output: Some(&speakers_id),
+            ..held
+        };
+        assert_eq!(
+            far_end(&all, &detached),
+            chose(&speakers(), FarRule::LastOutput),
+            "the virtual defaults skipped"
+        );
+        let never = FarFacts {
+            last_output: None,
+            ..detached
+        };
+        assert_eq!(
+            far_end(&all, &never),
+            FarChoice::Nothing { ambiguous: false }
+        );
+        // The output lane's device is never the virtual one, even if a rule were handed it.
+        let virtual_output = FarFacts {
+            output: Some(&virtual_id),
+            ..never
+        };
+        assert_eq!(
+            far_end(&all, &virtual_output),
+            FarChoice::Nothing { ambiguous: false }
+        );
+    }
+
+    /// A call application that plays to several devices at once (Q3-F5): the output lane's device
+    /// among them, else the communications default among them, else none, with the pick named as
+    /// the remedy — the same facts in any order give the same answer.
+    #[test]
+    fn a_call_application_on_several_devices_is_told_apart_by_the_output_lane_then_calls_or_not_at_all()
+     {
+        let all = vec![speakers(), usb_headset(), bluetooth_headphones(), fxsound()];
+        let (headphones, headset, speakers_id, virtual_id) = (
+            bluetooth_headphones().id,
+            usb_headset().id,
+            speakers().id,
+            fxsound().id,
+        );
+        let calls = vec![headphones.clone(), headset.clone(), headphones.clone()];
+        let reversed: Vec<String> = calls.iter().rev().cloned().collect();
+        let facts = FarFacts {
+            calls: &calls,
+            output: Some(&headphones),
+            communications: Some(&headset),
+            ..FarFacts::default()
+        };
+        for calls in [&calls, &reversed] {
+            let facts = FarFacts { calls, ..facts };
+            assert_eq!(
+                far_end(&all, &facts),
+                chose(&bluetooth_headphones(), FarRule::CallApplication)
+            );
+        }
+        let elsewhere = FarFacts {
+            output: Some(&speakers_id),
+            ..facts
+        };
+        assert_eq!(
+            far_end(&all, &elsewhere),
+            chose(&usb_headset(), FarRule::CallApplication),
+            "the communications default among them"
+        );
+        let neither = FarFacts {
+            communications: Some(&speakers_id),
+            ..elsewhere
+        };
+        assert_eq!(
+            far_end(&all, &neither),
+            FarChoice::Nothing { ambiguous: true },
+            "not guessed: the status asks for the pick"
+        );
+        // Sessions on virtual endpoints are no candidates: one real device is one candidate.
+        let with_virtual = vec![virtual_id, headset.clone()];
+        let one = FarFacts {
+            calls: &with_virtual,
+            ..neither
+        };
+        assert_eq!(
+            far_end(&all, &one),
+            chose(&usb_headset(), FarRule::CallApplication)
+        );
+        // The pick still comes first.
+        let picked = FarFacts {
+            pick: Some(&speakers_id),
+            ..neither
+        };
+        assert_eq!(far_end(&all, &picked), chose(&speakers(), FarRule::Pick));
     }
 }

@@ -554,8 +554,13 @@ pub(crate) struct InputDsp {
 /// far end it is given for each microphone packet ([`InputDsp::analyze_far_end`]) reaches it
 /// before that packet does. Built, and dropped, on the stream thread before and after its loop
 /// (`crate::wasapi::stream`): building it allocates. It travels with the lane's DSP, so a new
-/// stream for the same two endpoints starts the next canceller at the delay this one learnt
-/// ([`crossfx_aec::EchoCanceller::delay_hint_ms`]).
+/// stream for the same two endpoints at the same two formats starts the next canceller at the
+/// delay this one learnt ([`crossfx_aec::EchoCanceller::delay_hint_ms`]).
+///
+/// Beside it, the lane's own measure of what it leaves in (`crate::wasapi::presence`), fed what
+/// the canceller is fed and what it gives back; while that has not yet found the echo gone or
+/// absent, the voice chain's makeup gain is held down as
+/// [`crossfx_core::messages::ECHO_GAIN_POLICY`] says ([`InputDsp::refresh`]).
 #[cfg(windows)]
 pub(crate) struct Echo {
     pub(crate) canceller: crossfx_aec::EchoCanceller,
@@ -563,6 +568,21 @@ pub(crate) struct Echo {
     pub(crate) microphone: String,
     /// The far end's: the playback endpoint looped back.
     pub(crate) far: String,
+    /// The two streams' formats it was built for, `(rate, channels)`: the microphone's, the far
+    /// end's. A format that changed on the same device changed its latency too.
+    pub(crate) formats: [(u32, u16); 2],
+    pub(crate) presence: crate::wasapi::presence::Presence,
+}
+
+#[cfg(windows)]
+impl Echo {
+    /// Whether the makeup gain is held down now.
+    pub(crate) const fn caps_gain(&self) -> bool {
+        matches!(
+            crossfx_core::messages::ECHO_GAIN_POLICY,
+            crossfx_core::messages::EchoGainPolicy::CapMakeup { .. }
+        ) && self.presence.cap_held()
+    }
 }
 
 impl InputDsp {
@@ -615,8 +635,26 @@ impl InputDsp {
     #[inline]
     pub(crate) fn analyze_far_end(&mut self, far: &[f32]) {
         if let Some(echo) = self.echo.as_mut() {
+            echo.presence.far(far);
             echo.canceller.analyze_render(far);
         }
+    }
+
+    /// What the echo canceller and the lane's presence test found, and whether the makeup gain
+    /// is held down: read once a second by the stream thread, which hands AEC3's delay on to the
+    /// presence test as the echo's lag. Real-time safe (`crossfx_aec`, "Threads and real time").
+    #[cfg(windows)]
+    pub(crate) fn echo_findings(
+        &mut self,
+    ) -> Option<(
+        crossfx_aec::AecStats,
+        crate::wasapi::presence::Verdict,
+        bool,
+    )> {
+        let echo = self.echo.as_mut()?;
+        let stats = echo.canceller.stats();
+        echo.presence.set_lag(stats.delay_ms);
+        Some((stats, echo.presence.verdict(), echo.caps_gain()))
     }
 
     /// What the echo canceller adds to the lane's latency, in frames: none without one.
@@ -696,10 +734,25 @@ impl InputDsp {
         self.engine.reset();
     }
 
+    /// The newest snapshot, the chain replaced if one waits, and the events — with the makeup
+    /// gain held down while an echo canceller in front has not yet found the echo gone or absent
+    /// ([`Echo::caps_gain`]): a copy of the snapshot, on the stack.
     #[inline]
     fn refresh(&mut self) {
         self.adopt_replacement();
         let params = self.params.read();
+        #[cfg(windows)]
+        if self.echo.as_ref().is_some_and(|echo| echo.caps_gain()) {
+            let capped = InputDspParams {
+                makeup_db: crossfx_core::messages::ECHO_GAIN_POLICY
+                    .capped_makeup_db(params.makeup_db),
+                ..*params
+            };
+            self.engine.apply(&capped);
+            self.muted = params.mute;
+            self.drain_events();
+            return;
+        }
         self.engine.apply(params);
         self.muted = params.mute;
         self.drain_events();
@@ -719,7 +772,9 @@ impl InputDsp {
         let scratch = decode(&mut self.scratch, block, channels)?;
         #[cfg(windows)]
         if let Some(echo) = self.echo.as_mut() {
+            echo.presence.capture_in(scratch);
             echo.canceller.process_capture(scratch);
+            echo.presence.capture_out(scratch);
         }
         self.boost.apply(scratch, channels);
         self.engine.process(scratch, channels);
@@ -2557,12 +2612,16 @@ pub(crate) mod tests {
             let input = dsp.as_input_mut().expect("the input lane");
             if canceller {
                 let aec = EchoCanceller::new(AecConfig::new(48_000, 2, 1)).expect("a canceller");
+                let presence =
+                    crate::wasapi::presence::Presence::new(48_000, 2, 48_000, 1, 910, 10);
                 assert!(
                     input
                         .install_echo(Some(Box::new(Echo {
                             canceller: aec,
                             microphone: "mic".to_owned(),
                             far: "speakers".to_owned(),
+                            formats: [(48_000, 2), (48_000, 1)],
+                            presence,
                         })))
                         .is_none()
                 );
@@ -2602,5 +2661,53 @@ pub(crate) mod tests {
         let removed = 10.0 * (without / with.max(1e-30)).log10();
         println!("the lane with the canceller: {removed:.1} dB less after the chain");
         assert!(removed >= 20.0, "{removed:.1} dB");
+    }
+
+    /// Q2 (b): from a canceller's start, until its presence test has found the echo gone or
+    /// absent, the voice chain runs the preset's makeup gain held down by the policy's size; with
+    /// no canceller the preset's own gain, at once.
+    #[cfg(windows)]
+    #[test]
+    fn a_canceller_not_yet_sure_of_the_echo_holds_the_makeup_gain_down() {
+        use crossfx_aec::{AecConfig, EchoCanceller};
+        use crossfx_core::messages::ECHO_GAIN_POLICY;
+
+        let mut w = wired();
+        w.input_params.write(InputDspParams {
+            makeup_db: 12.0,
+            ..InputDspParams::default()
+        });
+        let dsp = &mut w.lanes.input;
+        let makeup = |dsp: &mut LaneDsp| {
+            dsp.refresh();
+            dsp.as_input_mut()
+                .map(|input| input.engine().params().makeup_db)
+        };
+        assert_eq!(makeup(dsp), Some(12.0));
+        let input = dsp.as_input_mut().expect("the input lane");
+        let aec = EchoCanceller::new(AecConfig::new(48_000, 2, 1)).expect("a canceller");
+        drop(input.install_echo(Some(Box::new(Echo {
+            canceller: aec,
+            microphone: "mic".to_owned(),
+            far: "speakers".to_owned(),
+            formats: [(48_000, 2), (48_000, 1)],
+            presence: crate::wasapi::presence::Presence::new(48_000, 2, 48_000, 1, 910, 10),
+        }))));
+        assert_eq!(
+            makeup(dsp),
+            Some(ECHO_GAIN_POLICY.capped_makeup_db(12.0)),
+            "held down"
+        );
+        let findings = dsp
+            .as_input_mut()
+            .and_then(InputDsp::echo_findings)
+            .expect("the canceller's findings");
+        assert!(findings.2, "and said so");
+        assert_eq!(findings.1.judged, 0);
+        drop(
+            dsp.as_input_mut()
+                .and_then(|input| input.install_echo(None)),
+        );
+        assert_eq!(makeup(dsp), Some(12.0), "the preset's own without it");
     }
 }

@@ -80,6 +80,7 @@ use super::com::{
 };
 use super::far_end::{FarFifo, MOST_READ_FRAMES, delay_hint_ms};
 use super::format::StreamFormat;
+use super::presence::Presence;
 use super::pump::LaneRing;
 use super::ring::{HISTORY_FRAMES, Targets, quantum_frames};
 use crate::lane_dsp::{Echo, InputDsp, LaneDsp, MUTE_FADE_SECONDS};
@@ -364,9 +365,105 @@ pub(crate) struct FarShared {
     pub(crate) jumps: AtomicU64,
     pub(crate) discontinuities: AtomicU64,
     pub(crate) quiet_spells: AtomicU64,
+    /// What the canceller and the lane's presence test found (`super::presence`), once a second:
+    /// how many times published (0: not yet), and each finding — `f32` bits with NaN for none,
+    /// `u32::MAX` for no delay, 0/1/2 for none/false/true.
+    pub(crate) reports: AtomicU64,
+    erle_db: AtomicU32,
+    delay_ms: AtomicU32,
+    converged: AtomicBool,
+    echo_found: AtomicBool,
+    non_finite: AtomicU64,
+    floor_db: AtomicU32,
+    removed_db: AtomicU32,
+    echo_heard: AtomicU8,
+    echo_removed: AtomicU8,
+    echo_left: AtomicBool,
+    gain_capped: AtomicBool,
+}
+
+/// An `Option<f32>` as atomic bits: NaN for `None`.
+fn option_bits(value: Option<f32>) -> u32 {
+    value
+        .filter(|value| value.is_finite())
+        .unwrap_or(f32::NAN)
+        .to_bits()
+}
+
+fn bits_option(bits: u32) -> Option<f32> {
+    Some(f32::from_bits(bits)).filter(|value| value.is_finite())
+}
+
+const fn option_byte(value: Option<bool>) -> u8 {
+    match value {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+const fn byte_option(byte: u8) -> Option<bool> {
+    match byte {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
 }
 
 impl FarShared {
+    /// Publish what the canceller and the presence test found. Real-time safe: atomic stores.
+    pub(crate) fn publish_findings(
+        &self,
+        stats: &crossfx_aec::AecStats,
+        verdict: &super::presence::Verdict,
+        gain_capped: bool,
+    ) {
+        self.erle_db
+            .store(option_bits(stats.erle_db), Ordering::Relaxed);
+        self.delay_ms
+            .store(stats.delay_ms.unwrap_or(u32::MAX), Ordering::Relaxed);
+        self.converged.store(stats.converged, Ordering::Relaxed);
+        self.echo_found.store(stats.echo_found, Ordering::Relaxed);
+        self.non_finite
+            .store(stats.non_finite_samples, Ordering::Relaxed);
+        self.floor_db
+            .store(option_bits(verdict.floor_db), Ordering::Relaxed);
+        self.removed_db
+            .store(option_bits(verdict.removed_db), Ordering::Relaxed);
+        self.echo_heard
+            .store(option_byte(verdict.echo_heard), Ordering::Relaxed);
+        self.echo_removed
+            .store(option_byte(verdict.echo_removed), Ordering::Relaxed);
+        self.echo_left.store(verdict.echo_left, Ordering::Relaxed);
+        self.gain_capped.store(gain_capped, Ordering::Relaxed);
+        self.reports.fetch_add(1, Ordering::Release);
+    }
+
+    /// What the stream thread last published of the canceller's findings, for the status — the
+    /// far device's name and why it was chosen left for the control thread to fill in — or `None`
+    /// before it has published any.
+    pub(crate) fn findings(&self) -> Option<crossfx_core::messages::EchoCancelStats> {
+        if self.reports.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let delay = self.delay_ms.load(Ordering::Relaxed);
+        Some(crossfx_core::messages::EchoCancelStats {
+            far_end: String::new(),
+            far_end_from: String::new(),
+            floor_db: bits_option(self.floor_db.load(Ordering::Relaxed)),
+            echo_heard: byte_option(self.echo_heard.load(Ordering::Relaxed)),
+            removed_db: bits_option(self.removed_db.load(Ordering::Relaxed)),
+            echo_removed: byte_option(self.echo_removed.load(Ordering::Relaxed)),
+            echo_left: self.echo_left.load(Ordering::Relaxed),
+            gain_capped: self.gain_capped.load(Ordering::Relaxed),
+            erle_db: bits_option(self.erle_db.load(Ordering::Relaxed)),
+            delay_ms: (delay != u32::MAX).then_some(delay),
+            converged: self.converged.load(Ordering::Relaxed),
+            echo_found: self.echo_found.load(Ordering::Relaxed),
+            non_finite_samples: self.non_finite.load(Ordering::Relaxed),
+        })
+    }
+
     pub(crate) fn set_state(&self, state: EchoState) {
         self.state.store(state as u8, Ordering::Relaxed);
     }
@@ -931,6 +1028,9 @@ struct FarSide {
     live: bool,
     /// When the FIFO's counters were last published ([`FarShared::publish`]).
     published: f64,
+    /// When the canceller's and the presence test's findings were last published
+    /// ([`FarShared::publish_findings`]).
+    found: f64,
 }
 
 impl FarSide {
@@ -1051,9 +1151,16 @@ fn far_side(
         capture.period(),
         loopback.event().is_none(),
     );
+    let formats = [(mic.rate, mic.channels), (far.rate, far.channels)];
+    // Learnt on the same two endpoints at the same two formats, or not at all: a format that
+    // changed on the same device — a Bluetooth headset's call profile — changed its latency too
+    // (our check of Qwen's Q3 report, F3). The control thread takes the old canceller out first
+    // when the old loopback went under it.
     let learnt = input
         .echo()
-        .filter(|old| old.microphone == plan.capture && old.far == echo.far)
+        .filter(|old| {
+            old.microphone == plan.capture && old.far == echo.far && old.formats == formats
+        })
         .and_then(|old| old.canceller.delay_hint_ms());
     let hint = learnt.unwrap_or_else(|| {
         delay_hint_ms(
@@ -1065,11 +1172,21 @@ fn far_side(
     });
     canceller.set_stream_delay_ms(hint);
     shared.far.hint_ms.store(hint, Ordering::Relaxed);
+    let presence = Presence::new(
+        mic.rate,
+        usize::from(mic.channels),
+        far.rate,
+        usize::from(far.channels),
+        canceller.latency_frames(),
+        hint,
+    );
     // The one it replaces is dropped here, before the loop.
     drop(input.install_echo(Some(Box::new(Echo {
         canceller,
         microphone: plan.capture.clone(),
         far: echo.far.clone(),
+        formats,
+        presence,
     }))));
     Some(FarSide {
         id: echo.far.clone(),
@@ -1079,6 +1196,7 @@ fn far_side(
         owed: 0.0,
         live: true,
         published: f64::NEG_INFINITY,
+        found: 0.0,
     })
 }
 
@@ -1240,6 +1358,18 @@ impl Pump {
             let taken = capture.drain(|packet, age| self.take(dsp, shared, packet, age, at, muted));
             if let Err(error) = taken {
                 return failure(&error);
+            }
+            // Once a second: what the canceller and the presence test found, for the status, and
+            // AEC3's delay handed on to the presence test as the echo's lag.
+            if let Some(far) = self.far.as_mut()
+                && at - far.found >= 1.0
+            {
+                far.found = at;
+                if let Some((stats, verdict, capped)) =
+                    dsp.as_input_mut().and_then(InputDsp::echo_findings)
+                {
+                    shared.far.publish_findings(&stats, &verdict, capped);
+                }
             }
             if self.lane.settle_idle(at) {
                 // The newest snapshot and every event all the same, so that neither waits for

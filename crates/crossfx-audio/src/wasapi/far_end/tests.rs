@@ -576,6 +576,81 @@ mod allocations {
         });
         assert_eq!(made, 0, "the FIFO allocated on the stream thread");
     }
+
+    /// Nothing the stream thread calls on the microphone lane's DSP allocates once its canceller
+    /// is installed: the far end handed over, the block through the canceller, the presence test
+    /// and the voice chain, the snapshot read with the makeup gain capped, and the findings read
+    /// once a second — over 30 s in which the presence test judges seconds.
+    #[test]
+    fn the_lane_with_its_canceller_and_presence_test_allocates_nothing_per_block() {
+        use crate::lane_dsp::Echo;
+        use crate::wasapi::presence::Presence;
+        use crossfx_aec::{AecConfig, EchoCanceller};
+
+        let (lanes, _handover) = crate::lane_dsp::tests::lanes_for_tests();
+        let mut dsp = lanes.input;
+        dsp.set_format(RATE as f32, 2);
+        dsp.begin_pair();
+        let canceller = EchoCanceller::new(AecConfig::new(RATE, 2, 1)).expect("a canceller");
+        let latency = canceller.latency_frames();
+        if let Some(input) = dsp.as_input_mut() {
+            drop(input.install_echo(Some(Box::new(Echo {
+                canceller,
+                microphone: "mic".to_owned(),
+                far: "speakers".to_owned(),
+                formats: [(RATE, 2), (RATE, 1)],
+                presence: Presence::new(RATE, 2, RATE, 1, latency, 20),
+            }))));
+        }
+        // A far end of 300 ms bursts and 300 ms pauses; its echo 20 ms later, 25 dB down, over a
+        // -70 dBFS floor, in both microphone channels.
+        let far_at = |n: usize| -> f32 {
+            if (n / 480) % 60 < 30 {
+                0.1 * (noise(n as u64, 1) as f32 - 0.5)
+            } else {
+                0.0
+            }
+        };
+        let blocks = 3000;
+        let fars: Vec<Vec<f32>> = (0..blocks)
+            .map(|b| (b * 480..(b + 1) * 480).map(far_at).collect())
+            .collect();
+        let mics: Vec<Vec<u8>> = (0..blocks)
+            .map(|b| {
+                (b * 480..(b + 1) * 480)
+                    .flat_map(|n| {
+                        let echo = n.checked_sub(960).map_or(0.0, far_at) * 0.056;
+                        let floor = 0.000_3 * (noise(n as u64, 2) as f32 - 0.5);
+                        [echo + floor; 2]
+                    })
+                    .flat_map(f32::to_le_bytes)
+                    .collect()
+            })
+            .collect();
+        let mut judged = 0;
+        let made = allocations_in(|| {
+            let mut sum = 0.0_f32;
+            for (index, (far, mic)) in fars.iter().zip(&mics).enumerate() {
+                dsp.refresh();
+                if let Some(input) = dsp.as_input_mut() {
+                    input.analyze_far_end(far);
+                }
+                if let Some(out) = dsp.process_bytes(mic, 2) {
+                    sum += out.iter().sum::<f32>();
+                }
+                if index % 100 == 99
+                    && let Some((_, verdict, _)) = dsp
+                        .as_input_mut()
+                        .and_then(crate::lane_dsp::InputDsp::echo_findings)
+                {
+                    judged = verdict.judged;
+                }
+            }
+            assert!(sum.is_finite());
+        });
+        assert!(judged > 0, "the presence test judged seconds");
+        assert_eq!(made, 0, "the lane allocated on the stream thread");
+    }
 }
 
 mod with_the_canceller {

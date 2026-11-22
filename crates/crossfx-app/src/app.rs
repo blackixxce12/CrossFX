@@ -532,6 +532,9 @@ pub struct App {
     input_voicing: PresetVoicing,
     /// The audio thread's reason the echo canceller is not running, for the Settings pane.
     echo_cancel_detail: String,
+    /// What the running echo canceller last reported finding (Windows: the microphone lane's
+    /// own, `AudioToUi::EchoCancelStats`); `None` while it does not run.
+    echo_cancel_stats: Option<crossfx_core::messages::EchoCancelStats>,
     /// The stage ordering the selected voice preset names, as last told to the audio thread.
     /// Not part of the snapshot, because the audio thread cannot act on it in place: a chain is
     /// built, not set, and the building happens on its main loop.
@@ -757,6 +760,7 @@ impl App {
             input_params: unvoiced_input_params(),
             input_voicing: PresetVoicing::of(&unvoiced_input_params()),
             echo_cancel_detail: String::new(),
+            echo_cancel_stats: None,
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
             voice_presets,
             devices_seen: false,
@@ -1162,8 +1166,15 @@ impl App {
                 // path and an OS error among them, is in its log and on the event stream.
                 self.state.echo_cancel_trouble = echo_cancel_trouble(&detail);
                 self.echo_cancel_detail = detail;
+                if !running {
+                    // What a canceller that no longer runs found is no news of the next one.
+                    self.echo_cancel_stats = None;
+                }
                 self.note_echo_cancel();
             }
+            // Kept for the status (`--status`) and the Settings pane's line: what the output
+            // holds, the lane's own measure beside the canceller's estimates.
+            AudioToUi::EchoCancelStats(stats) => self.echo_cancel_stats = Some(stats),
             AudioToUi::RememberedDefault {
                 direction,
                 node_name,
@@ -3133,6 +3144,7 @@ impl App {
             input_params: unvoiced_input_params(),
             input_voicing: PresetVoicing::of(&unvoiced_input_params()),
             echo_cancel_detail: String::new(),
+            echo_cancel_stats: None,
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
             voice_presets: InputPresetStore::with_dirs(
                 Vec::new(),
@@ -3360,6 +3372,12 @@ impl App {
     #[must_use]
     pub fn echo_cancel_detail(&self) -> &str {
         &self.echo_cancel_detail
+    }
+
+    /// What the running echo canceller last reported finding, while it runs.
+    #[must_use]
+    pub fn echo_cancel_stats(&self) -> Option<&crossfx_core::messages::EchoCancelStats> {
+        self.echo_cancel_stats.as_ref()
     }
 
     /// Changes the stream has not been told about — empty whenever every mutation said what it

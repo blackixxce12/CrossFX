@@ -189,18 +189,33 @@
 //! and stops them, and the lane's DSP travels to the stream thread with its stream and comes back
 //! when the stream ends, as it travels to a PipeWire node's user data and back.
 //!
+//! # The echo canceller
+//!
+//! With echo cancellation on ([`UiToAudio::SetEchoCancel`]) the microphone's stream runs WebRTC
+//! AEC3 (`crossfx_aec`) in front of the voice chain, its far end a loopback of the real playback
+//! device the user hears, brought onto the microphone's clock ([`far_end`]). Which device that is
+//! — the user's pick ([`UiToAudio::SetEchoReference`]), the one a call application recording from
+//! the cable plays to, the output lane's, the defaults, the last one the output lane played to —
+//! when the microphone's stream is restarted for another, how a device held in exclusive mode or
+//! gone is waited for, and what the GUI is told ([`AudioToUi::EchoCancel`],
+//! [`AudioToUi::EchoCancelStats`]) is [`echo`]'s; what the canceller leaves in, measured by the
+//! lane itself, is [`presence`]'s. The canceller and its far end are opened and built before a
+//! stream's loop, never inside it ([`stream`]).
+//!
 //! # What has no Windows meaning
 //!
-//! Echo cancellation and per-application routes are PipeWire's, and their messages are taken and
-//! ignored: [`Engine::control`] says why for each.
+//! Per-application routes are PipeWire's, and their messages are taken and ignored:
+//! [`Engine::control`] says why.
 
 #[allow(unsafe_code)]
 mod com;
 mod defaults;
+mod echo;
 mod endpoints;
 mod far_end;
 mod format;
 mod original;
+pub(crate) mod presence;
 mod probe;
 mod pump;
 mod record;
@@ -299,13 +314,16 @@ const RECORDER_LINGER: Duration = Duration::from_secs(3);
 const RECORDERS_CHECK: Duration = Duration::from_secs(2);
 
 /// Who records from a recording endpoint, as [`System::recorders`] tells it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recording {
     /// Another process records from it now — holds a running capture session there; `None` when
     /// that cannot be told.
     pub(crate) active: Option<bool>,
     /// Every change of it is heard ([`Event::Session`]): nothing need ask again until one is.
     pub(crate) heard: bool,
+    /// The processes that record there, by the ID that created each session: whose playback
+    /// the echo canceller's far end looks for ([`endpoints::far_end`], rule 2).
+    pub(crate) pids: Vec<u32>,
 }
 
 impl Recording {
@@ -313,6 +331,7 @@ impl Recording {
     pub(crate) const UNKNOWN: Self = Self {
         active: None,
         heard: false,
+        pids: Vec::new(),
     };
 }
 
@@ -333,6 +352,8 @@ struct Recorders {
     since: Option<Instant>,
     /// When the cable is asked again whether or not anything said it changed ([`RECORDERS_CHECK`]).
     next_check: Option<Instant>,
+    /// The processes that record from it, as last asked ([`Recording::pids`]).
+    pids: Vec<u32>,
 }
 
 impl Recorders {
@@ -630,6 +651,26 @@ pub(crate) trait System {
     fn watch_recorders(&mut self, id: Option<&str>);
     /// Who records from the recording endpoint `id` now.
     fn recorders(&mut self, id: &str) -> Recording;
+    /// The processes, other than CrossFX, that play to the playback endpoint `id` now: hold an
+    /// active render session there (the echo canceller's far end, [`endpoints::far_end`], rule
+    /// 2). None when that cannot be told.
+    fn playing(&mut self, id: &str) -> Vec<u32>;
+    /// Whether a loopback of the playback endpoint `id` can be opened for the echo canceller's
+    /// far end now: opened and closed at once, on the control thread, never touching a running
+    /// stream ([`echo`], "A far device that cannot be had").
+    ///
+    /// # Errors
+    /// Why it cannot.
+    fn probe_far_end(&mut self, id: &str) -> Result<(), FarRefused>;
+}
+
+/// Why a far device's loopback could not be opened ([`System::probe_far_end`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FarRefused {
+    /// Another application holds it in exclusive mode (`AUDCLNT_E_DEVICE_IN_USE`).
+    InUse,
+    /// Anything else: gone, the audio service away.
+    Unavailable,
 }
 
 /// A lane's running stream, as the control thread holds it.
@@ -950,10 +991,34 @@ impl System for Windows {
             Ok(heard) => Recording {
                 active: Some(heard.recording),
                 heard: heard.followed,
+                pids: heard.pids,
             },
             Err(error) => {
                 log::debug!("{id}: who records from it cannot be told ({error})");
                 Recording::UNKNOWN
+            }
+        }
+    }
+
+    fn playing(&mut self, id: &str) -> Vec<u32> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.playing())
+            .map_err(|error| log::debug!("{id}: who plays to it cannot be told ({error})"))
+            .unwrap_or_default()
+    }
+
+    fn probe_far_end(&mut self, id: &str) -> Result<(), FarRefused> {
+        match self
+            .enumerator
+            .device(id)
+            .and_then(|device| device.probe_loopback())
+        {
+            Ok(()) => Ok(()),
+            Err(error) if com::is_device_in_use(&error) => Err(FarRefused::InUse),
+            Err(error) => {
+                log::debug!("{id}: no loopback for the echo canceller yet ({error})");
+                Err(FarRefused::Unavailable)
             }
         }
     }
@@ -1197,6 +1262,8 @@ pub(crate) struct Engine<S: System> {
     /// Echo cancellation is asked for (`UiToAudio::SetEchoCancel`): the microphone's stream runs
     /// the canceller when it knows a far device ([`Self::echo_plan`]).
     echo_cancel: bool,
+    /// Where the canceller's far end comes from, its retries and its report ([`echo`]).
+    far: echo::FarEnd,
 }
 
 impl<S: System> Engine<S> {
@@ -1272,6 +1339,7 @@ impl<S: System> Engine<S> {
             disconnected: false,
             generation: 0,
             echo_cancel: false,
+            far: echo::FarEnd::default(),
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -1423,6 +1491,8 @@ impl<S: System> Engine<S> {
             self.ids.entry(endpoint.id.clone()).or_insert(next);
         }
         self.list_dirty = true;
+        // Where a call application plays may be another endpoint now.
+        self.far.calls_due = true;
         true
     }
 
@@ -1817,14 +1887,29 @@ impl<S: System> Engine<S> {
             }
             UiToAudio::Shutdown => self.shutdown(),
             // The microphone stream's own canceller (`stream::EchoPlan`): a stream running with
-            // the other setting is restarted. Answered at once, as the message promises: not
-            // running yet, since a stream that runs it starts after this.
+            // the other setting is restarted. Answered at once, as the message promises — with
+            // where it stands now, which is not running while a stream that runs it has yet to
+            // start — and again whenever that changes ([`Self::tell_echo`]).
             UiToAudio::SetEchoCancel(want) => {
-                self.set_echo_cancel(want);
-                self.notify(AudioToUi::EchoCancel {
-                    running: false,
-                    detail: String::new(),
-                });
+                self.set_echo_cancel(want, now);
+                let report = self.echo_report(now);
+                let (running, detail) = self.far.answer(report);
+                self.notify(AudioToUi::EchoCancel { running, detail });
+            }
+            // The user's pick of the far device ("Echo reference"): the far end's first rule
+            // (`endpoints::far_end`). A stream running with another far device is restarted with
+            // this one as the rules settle ([`Self::follow_far_end`]).
+            UiToAudio::SetEchoReference(pick) => {
+                if pick != self.far.pick {
+                    log::info!(
+                        "input lane: the echo canceller's far end is {}",
+                        pick.as_deref()
+                            .map_or("chosen automatically".to_owned(), |pick| format!(
+                                "the user's pick, {pick}"
+                            ))
+                    );
+                }
+                self.far.pick = pick.filter(|pick| !pick.is_empty());
             }
             UiToAudio::SeedRememberedDefaults { output, input } => {
                 for (direction, name) in [
@@ -2751,6 +2836,9 @@ impl<S: System> Engine<S> {
             self.mark_enabled_lanes();
         }
         self.publish_devices();
+        // The echo canceller's far device, against the endpoints as just read: a microphone
+        // stream running with another is restarted by the input lane's rules below.
+        self.follow_far_end(now);
         for direction in DeviceDirection::ALL {
             let lane = self.lanes.get(direction);
             if lane.needs_rules && now >= lane.next_attempt {
@@ -2768,6 +2856,7 @@ impl<S: System> Engine<S> {
         // detached, or held by the power, has no recorders to watch for.
         self.publish_devices();
         self.watch_recorders(false);
+        self.tell_echo(now);
     }
 
     /// Watch the sessions of the playback endpoints of FxSound's driver: the original FxSound
@@ -2836,6 +2925,11 @@ impl<S: System> Engine<S> {
         }
         self.recorders.known = heard.active.is_some();
         self.recorders.heard = heard.heard;
+        if heard.pids != self.recorders.pids {
+            // Other recorders: where they play is asked again (`endpoints::far_end`, rule 2).
+            self.recorders.pids = heard.pids;
+            self.far.calls_due = true;
+        }
         self.recorders.next_check = Some(now + RECORDERS_CHECK);
         let awake = self.recorders.awake;
         self.recorders.set(awake, recording, now);
@@ -2927,6 +3021,7 @@ impl<S: System> Engine<S> {
         for direction in DeviceDirection::ALL {
             self.publish_lane(direction, now);
         }
+        self.publish_echo_findings(now);
         self.warn_of_one_headset_on_both_lanes();
     }
 
@@ -3170,6 +3265,10 @@ impl<S: System> Engine<S> {
         }
         self.lanes.get_mut(direction).dormant = false;
 
+        if direction == DeviceDirection::Input {
+            // The far device as things stand now: the recorders were asked just above.
+            self.choose_far(now);
+        }
         let plan = match direction {
             DeviceDirection::Output => StreamPlan {
                 direction,
@@ -3233,29 +3332,101 @@ impl<S: System> Engine<S> {
     }
 
     /// The echo canceller the microphone's next stream runs, and where its far end comes from:
-    /// `None` while echo cancellation is off or no far device is known.
-    ///
-    /// The far end is the real playback device the output lane's rules chose last
-    /// (`Lane::target`), also while the lane is held — the power off, the original FxSound
-    /// running, which then renders to that same device: its loopback is what the user hears.
-    /// That is design §2.1's rule 3 alone; the user's pick, the call application's device, the
-    /// defaults and the last target are the rules the full choice adds.
+    /// `None` while echo cancellation is off or no far device is known — the far device as
+    /// [`Self::choose_far`] last chose it ([`endpoints::far_end`]).
     fn echo_plan(&self) -> Option<EchoPlan> {
         if !self.echo_cancel {
             return None;
         }
-        let far = self.lanes.output.target.clone()?;
+        let far = self.far.choice.id()?.to_owned();
         Some(EchoPlan { far })
+    }
+
+    /// Choose the echo canceller's far device ([`endpoints::far_end`]) from what is known now —
+    /// asking where the cable's recorders play first, when that is due ([`echo::CALLS_CHECK`]).
+    fn choose_far(&mut self, now: Instant) {
+        if let Some(target) = self.lanes.output.target.as_ref()
+            && self.far.last_output.as_ref() != Some(target)
+        {
+            self.far.last_output = Some(target.clone());
+        }
+        if self.far.calls_due || self.far.next_calls.is_some_and(|due| now >= due) {
+            self.far.calls_due = false;
+            self.far.next_calls = Some(now + echo::CALLS_CHECK);
+            self.far.calls = self.call_devices();
+        }
+        let defaults = self.defaults.get(DeviceDirection::Output);
+        let facts = endpoints::FarFacts {
+            pick: self.far.pick.as_deref(),
+            calls: &self.far.calls,
+            output: self.lanes.output.target.as_deref(),
+            communications: defaults.get(Role::Communications),
+            console: defaults.get(Role::Console),
+            last_output: self.far.last_output.as_deref(),
+        };
+        let choice = endpoints::far_end(&self.endpoints, &facts);
+        if choice != self.far.choice {
+            match &choice {
+                endpoints::FarChoice::Device { id, rule } => log::info!(
+                    "input lane: the echo canceller's far end is {} ({})",
+                    self.label_of(id),
+                    rule.key()
+                ),
+                endpoints::FarChoice::Nothing { ambiguous: true } => log::info!(
+                    "input lane: the call application plays to several devices and nothing tells \
+                     which one is heard: no far end for the echo canceller until one is picked \
+                     under Echo reference"
+                ),
+                endpoints::FarChoice::Nothing { ambiguous: false } => {
+                    log::info!("input lane: no device to take the echo canceller's far end from");
+                }
+            }
+            self.far.choice = choice;
+        }
+    }
+
+    /// The real playback endpoints a process that records from the input lane's cable plays to
+    /// now: where the call application's sound is ([`endpoints::far_end`], rule 2). Asked only
+    /// while something records.
+    fn call_devices(&mut self) -> Vec<String> {
+        if self.recorders.pids.is_empty() {
+            return Vec::new();
+        }
+        let real: Vec<String> = self
+            .endpoints
+            .iter()
+            .filter(|endpoint| {
+                endpoint.direction == DeviceDirection::Output && endpoint.virtual_kind().is_none()
+            })
+            .map(|endpoint| endpoint.id.clone())
+            .collect();
+        let mut calls = Vec::new();
+        for id in real {
+            let playing = self.system.playing(&id);
+            if playing.iter().any(|pid| self.recorders.pids.contains(pid)) {
+                calls.push(id);
+            }
+        }
+        calls
+    }
+
+    /// The name an endpoint is shown by, or its ID when it is not listed.
+    fn label_of(&self, id: &str) -> String {
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == id)
+            .map_or_else(|| id.to_owned(), |endpoint| endpoint.label().to_owned())
     }
 
     /// Echo cancellation was switched on or off: a microphone stream running with the other
     /// setting is restarted with this one (`super::stream::EchoPlan`: never switched inside
     /// the stream's loop). The cable's recorders record on through the gap.
-    fn set_echo_cancel(&mut self, want: bool) {
+    fn set_echo_cancel(&mut self, want: bool, now: Instant) {
         if self.echo_cancel == want {
             return;
         }
         self.echo_cancel = want;
+        self.choose_far(now);
         let running = self
             .lanes
             .input
@@ -3263,9 +3434,147 @@ impl<S: System> Engine<S> {
             .as_ref()
             .is_some_and(|stream| stream.plan().echo != self.echo_plan());
         if running {
-            self.stop_lane(DeviceDirection::Input, Stop::Keep);
-            self.lanes.input.needs_rules = self.lanes.input.enabled;
+            self.restart_microphone();
         }
+    }
+
+    /// Stop the microphone's stream, the defaults kept, for the input lane's rules to start it
+    /// again with the plan they make now: the far end's loopback opened and the canceller built
+    /// before its loop (`super::stream`). The cable's recorders record on through the gap.
+    fn restart_microphone(&mut self) {
+        self.stop_lane(DeviceDirection::Input, Stop::Keep);
+        self.lanes.input.needs_rules = self.lanes.input.enabled;
+    }
+
+    /// Follow the echo canceller's far device while the microphone's stream runs with it on
+    /// ([`echo`]): restart the stream when the device chosen is another than the one it runs
+    /// with; and when its far device could not be had — held in exclusive mode, gone, failed —
+    /// try it on the backoff by opening and closing a loopback of it here, restarting the stream
+    /// only once that succeeds. A far device gone has the endpoints read again: it may have been
+    /// unplugged, and another one is chosen.
+    fn follow_far_end(&mut self, now: Instant) {
+        let Some(stream) = self.lanes.input.stream.as_ref() else {
+            self.far.waiting_since = None;
+            self.far.next_probe = None;
+            return;
+        };
+        if !self.echo_cancel {
+            return;
+        }
+        let state = stream.shared().echo_state();
+        let running = stream.plan().echo.clone();
+        self.choose_far(now);
+        let wanted = self.echo_plan();
+        if running != wanted {
+            log::info!(
+                "input lane: the microphone's stream restarts with the echo canceller's far end \
+                 {}",
+                wanted
+                    .as_ref()
+                    .map_or_else(|| "none".to_owned(), |plan| self.label_of(&plan.far))
+            );
+            self.far.next_probe = None;
+            self.restart_microphone();
+            return;
+        }
+        let Some(plan) = running else {
+            self.far.waiting_since = None;
+            return;
+        };
+        if !echo::waits_for_far(state) {
+            self.far.waiting_since = None;
+            self.far.next_probe = None;
+            if state == stream::EchoState::Running {
+                self.far.attempts = 0;
+            }
+            return;
+        }
+        if self.far.waiting_since.is_none() {
+            self.far.waiting_since = Some(now);
+            if state == stream::EchoState::FarGone {
+                // Unplugged, perhaps: the endpoints read again, and the far device chosen anew.
+                self.devices_dirty = true;
+            }
+        }
+        let due = *self
+            .far
+            .next_probe
+            .get_or_insert_with(|| now + backoff(self.far.attempts));
+        if now < due {
+            return;
+        }
+        self.far.attempts = self.far.attempts.saturating_add(1);
+        self.far.next_probe = Some(now + backoff(self.far.attempts));
+        match self.system.probe_far_end(&plan.far) {
+            Ok(()) => {
+                log::info!(
+                    "input lane: {} can be looped back again; the microphone's stream restarts \
+                     with it",
+                    self.label_of(&plan.far)
+                );
+                // A loopback that went under the stream: the next canceller on the same device
+                // starts from the new streams' hint, not from what this one learnt (Q3-F3).
+                self.far.forget_learnt |= echo::lost_its_loopback(state);
+                self.restart_microphone();
+            }
+            Err(refused) => log::debug!(
+                "input lane: {} still cannot be looped back ({refused:?})",
+                self.label_of(&plan.far)
+            ),
+        }
+    }
+
+    /// Where echo cancellation stands, as the GUI is told it ([`echo::report`]).
+    fn echo_report(&self, now: Instant) -> (bool, String) {
+        let microphone = match self.lanes.input.stream.as_ref() {
+            None => echo::Microphone::Closed,
+            Some(stream) if stream.plan().echo.is_none() => echo::Microphone::Plain,
+            Some(stream) => echo::Microphone::Cancelling(stream.shared().echo_state()),
+        };
+        let overdue = self
+            .far
+            .waiting_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= echo::SPEAKERS_GRACE);
+        echo::report(self.echo_cancel, microphone, &self.far.choice, overdue)
+    }
+
+    /// Tell the GUI where echo cancellation stands, when that changed.
+    fn tell_echo(&mut self, now: Instant) {
+        let report = self.echo_report(now);
+        if let Some((running, detail)) = self.far.news(report) {
+            self.notify(AudioToUi::EchoCancel { running, detail });
+        }
+    }
+
+    /// What the running canceller and the lane's presence test found
+    /// ([`AudioToUi::EchoCancelStats`]), at most every [`echo::STATS_EVERY`] while it runs.
+    fn publish_echo_findings(&mut self, now: Instant) {
+        let Some(stream) = self.lanes.input.stream.as_ref() else {
+            self.far.stats_at = None;
+            return;
+        };
+        let Some(plan) = stream.plan().echo.as_ref() else {
+            return;
+        };
+        if stream.shared().echo_state() != stream::EchoState::Running
+            || self
+                .far
+                .stats_at
+                .is_some_and(|at| now.saturating_duration_since(at) < echo::STATS_EVERY)
+        {
+            return;
+        }
+        let Some(mut findings) = stream.shared().far.findings() else {
+            return;
+        };
+        findings.far_end = self.label_of(&plan.far);
+        if let endpoints::FarChoice::Device { id, rule } = &self.far.choice
+            && *id == plan.far
+        {
+            rule.key().clone_into(&mut findings.far_end_from);
+        }
+        self.far.stats_at = Some(now);
+        self.notify(AudioToUi::EchoCancelStats(findings));
     }
 
     /// Whether the input lane plays into, or holds the default of, the cable whose playback side
@@ -3301,6 +3610,15 @@ impl<S: System> Engine<S> {
         // A new device starts from a clean chain: the last device's filter history, reverb tail
         // and leveller gain are not carried onto it (the Linux engine's `build_first`).
         dsp.reset();
+        if direction == DeviceDirection::Input
+            && std::mem::take(&mut self.far.forget_learnt)
+            && let Some(input) = dsp.as_input_mut()
+        {
+            // The last canceller's loopback went under it: what it learnt of the delay is no
+            // guide to the next one's, even on the same device (`echo`, Q3-F3). Dropped here,
+            // where dropping is allowed.
+            drop(input.install_echo(None));
+        }
         self.generation += 1;
         plan.generation = self.generation;
         let volume = match direction {

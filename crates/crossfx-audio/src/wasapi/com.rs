@@ -777,10 +777,13 @@ impl Drop for Followed {
 }
 
 /// What a recording endpoint's sessions say of who records from it ([`SessionWatch::recorders`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recorders {
     /// Another process holds a running session there: it records.
     pub(crate) recording: bool,
+    /// The processes that do, by the ID that created each running session (`session_pid`):
+    /// whose playback the echo canceller looks for (`super::endpoints::far_end`, rule 2).
+    pub(crate) pids: Vec<u32>,
     /// Every session of another process's there is followed, and a new one is told of: whatever
     /// changes who records is heard ([`Event::Session`]).
     pub(crate) followed: bool,
@@ -806,6 +809,7 @@ impl SessionWatch {
         } = self;
         let own = own_pid();
         let mut recording = false;
+        let mut pids = Vec::new();
         let mut every_one = client.is_some();
         let mut listed = Vec::new();
         // SAFETY: the manager is alive (owned by `self`); the enumerator and every session read
@@ -825,9 +829,8 @@ impl SessionWatch {
                     continue;
                 };
                 // `S_OK` for the system sounds' session, `S_FALSE` for any other.
-                if control.IsSystemSoundsSession() == S_OK
-                    || control.GetProcessId().ok() == Some(own)
-                {
+                let pid = session_pid(&control);
+                if control.IsSystemSoundsSession() == S_OK || pid == Some(own) {
                     continue;
                 }
                 if let Some(followed) = followed.as_mut() {
@@ -852,17 +855,89 @@ impl SessionWatch {
                     }
                 }
                 // Read once the session is followed: a change made since is read here or told.
-                recording |= session.GetState().ok() == Some(AudioSessionStateActive);
+                if session.GetState().ok() == Some(AudioSessionStateActive) {
+                    recording = true;
+                    pids.extend(pid);
+                }
             }
         }
         let follows = followed.is_some();
         if let Some(followed) = followed.as_mut() {
             followed.retain(|session| listed.contains(&session.id));
         }
+        pids.sort_unstable();
+        pids.dedup();
         Ok(Recorders {
             recording,
+            pids,
             followed: follows && every_one,
         })
+    }
+}
+
+/// The process a session is of: the one that created it. A session several processes share
+/// answers `AUDCLNT_S_NO_SINGLE_PROCESS`, a success code, with its creator's ID — so that is the
+/// ID taken for it, as for any other (our check of Qwen's Q3 report, F6). `None` when the session
+/// cannot say.
+#[allow(unsafe_code)]
+fn session_pid(control: &IAudioSessionControl2) -> Option<u32> {
+    // SAFETY: the session is alive for the call (the caller holds it); nothing is kept.
+    // `windows-core` takes every success code, `AUDCLNT_S_NO_SINGLE_PROCESS` among them, as `Ok`
+    // with the value the call wrote.
+    unsafe { control.GetProcessId() }
+        .ok()
+        .filter(|&pid| pid != 0)
+}
+
+impl Device {
+    /// The processes, other than this one, that hold an active session on this playback endpoint
+    /// — that play to it now — by the ID that created each (`session_pid`), the system sounds'
+    /// session left out: where a call application plays (`super::endpoints::far_end`, rule 2).
+    /// Read on the control thread, a fraction of a millisecond.
+    ///
+    /// # Errors
+    /// When the endpoint has no session manager, or its sessions cannot be listed.
+    #[allow(unsafe_code)]
+    pub(crate) fn playing(&self) -> windows_core::Result<Vec<u32>> {
+        let own = own_pid();
+        let mut pids = Vec::new();
+        // SAFETY: the device is alive; the manager, the enumerator and every session read from it
+        // are owned by this frame.
+        unsafe {
+            let manager = self.0.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            for index in 0..sessions.GetCount()? {
+                let Ok(session) = sessions.GetSession(index) else {
+                    continue;
+                };
+                if session.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(control) = session.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if control.IsSystemSoundsSession() == S_OK {
+                    continue;
+                }
+                if let Some(pid) = session_pid(&control).filter(|&pid| pid != own) {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        Ok(pids)
+    }
+
+    /// Whether a loopback of this playback endpoint can be opened for the echo canceller's far
+    /// end now: one is opened and closed at once, on the control thread, so that a far device
+    /// another application held in exclusive mode is tried without touching the running
+    /// microphone stream (integration design §2.2).
+    ///
+    /// # Errors
+    /// Why it cannot: `AUDCLNT_E_DEVICE_IN_USE` while it is held ([`is_device_in_use`]).
+    pub(crate) fn probe_loopback(&self) -> windows_core::Result<()> {
+        CaptureStream::open(self, Source::FarEnd).map(drop)
     }
 }
 

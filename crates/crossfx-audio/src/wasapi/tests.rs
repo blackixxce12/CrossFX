@@ -61,6 +61,18 @@ struct Fake {
     recorder_watches: usize,
     /// How often who records was asked.
     recorders_asked: usize,
+    /// The processes that record, as the recorders are asked ([`Recording::pids`]).
+    recorder_pids: Vec<u32>,
+    /// Per playback endpoint, the processes that play to it ([`System::playing`]).
+    playing: HashMap<String, Vec<u32>>,
+    /// How often who plays was asked.
+    playing_asked: usize,
+    /// What a probe of a far device answers ([`System::probe_far_end`]): `None` for success.
+    far_refused: Option<FarRefused>,
+    /// The far devices probed, in order.
+    probed: Vec<String>,
+    /// What a stream started with an echo canceller finds of it.
+    far_state: stream::EchoState,
 }
 
 impl Fake {
@@ -213,6 +225,10 @@ impl System for Fake {
         let ended = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(std::sync::Mutex::new(Outcome::Stopped));
         *self.ended.get_mut(plan.direction) = Some((Arc::clone(&ended), Arc::clone(&outcome)));
+        let shared = Arc::new(StreamShared::new(system_mute, gain));
+        if plan.echo.is_some() {
+            shared.far.set_state(self.far_state);
+        }
         let format = StreamFormat {
             rate: 48_000,
             channels: 2,
@@ -221,7 +237,7 @@ impl System for Fake {
         Ok(Box::new(FakeStream {
             plan,
             dsp: Some(dsp),
-            shared: Arc::new(StreamShared::new(system_mute, gain)),
+            shared,
             opened: Opened {
                 format,
                 packet: 480,
@@ -262,7 +278,22 @@ impl System for Fake {
         Recording {
             active: Some(self.recorders.iter().any(|recorded| recorded == id)),
             heard: self.recorders_watched.as_deref() == Some(id),
+            pids: if self.recorders.iter().any(|recorded| recorded == id) {
+                self.recorder_pids.clone()
+            } else {
+                Vec::new()
+            },
         }
+    }
+
+    fn playing(&mut self, id: &str) -> Vec<u32> {
+        self.playing_asked += 1;
+        self.playing.get(id).cloned().unwrap_or_default()
+    }
+
+    fn probe_far_end(&mut self, id: &str) -> Result<(), FarRefused> {
+        self.probed.push(id.to_owned());
+        self.far_refused.map_or(Ok(()), Err)
     }
 }
 
@@ -364,6 +395,12 @@ fn harness_kept(
         recorders_watched: None,
         recorder_watches: 0,
         recorders_asked: 0,
+        recorder_pids: Vec::new(),
+        playing: HashMap::new(),
+        playing_asked: 0,
+        far_refused: None,
+        probed: Vec::new(),
+        far_state: stream::EchoState::Running,
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();
@@ -4437,4 +4474,360 @@ fn a_status_that_only_the_ring_moved_goes_out_once_a_second_and_a_counter_at_onc
     h.tick(SUPERVISOR_PERIOD);
     assert_eq!(statuses(&mut h), 1);
     assert_eq!(h.engine.lanes.output.last_status.device_starved, 1);
+}
+
+// ---- the echo canceller's far end and its report (`echo`) --------------------------------------
+
+/// A machine with the speakers, headphones and a USB headset to play to, the original's driver,
+/// the microphone and a cable; the output lane on the speakers; the microphone picked, echo
+/// cancellation on, and a call application (process 42) to record from the cable.
+fn echo_harness(options: &StartOptions) -> (Harness, Endpoint) {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            headphones(),
+            super::endpoints::tests::usb_headset(),
+            fxsound(),
+            microphone(),
+            cable_in,
+            cable_out.clone(),
+        ],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        options,
+    );
+    h.fake().recorder_pids = vec![42];
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id,
+        direction: IN,
+    });
+    h.send(UiToAudio::SetEchoCancel(true));
+    (h, cable_out)
+}
+
+/// The far device the microphone's stream runs its canceller with, if it runs one.
+fn far_of(h: &Harness) -> Option<String> {
+    h.engine
+        .lanes
+        .input
+        .stream
+        .as_ref()
+        .and_then(|stream| stream.plan().echo.as_ref())
+        .map(|echo| echo.far.clone())
+}
+
+/// The microphone's stream was restarted: stopped, the defaults kept, and started again.
+fn restarted(h: &Harness) -> bool {
+    let [cable_in, _] = cable();
+    h.did()
+        == [
+            Did::Stopped(IN, Duration::ZERO),
+            Did::Started(IN, microphone().id, cable_in.id),
+        ]
+}
+
+fn echo_reports(h: &Harness) -> Vec<(bool, String)> {
+    h.messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AudioToUi::EchoCancel { running, detail } => Some((running, detail)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Set the state the microphone's stream found its canceller's far end in.
+fn far_state_now(h: &Harness, state: stream::EchoState) {
+    if let Some(stream) = h.engine.lanes.input.stream.as_ref() {
+        stream.shared().far.set_state(state);
+    }
+}
+
+/// Design §2.1 rule 2: the far end is the device the call application recording from the cable
+/// plays to, found by its process ID; when it moves to another device, the microphone's stream is
+/// restarted with that one — and the report says running.
+#[test]
+fn the_far_end_is_the_call_application_s_device_and_follows_it_by_a_restart() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.fake().playing.insert(headphones().id, vec![42, 7]);
+    h.fake().playing.insert(speakers().id, vec![7]);
+    h.record_from(&cable_out.id);
+    assert_eq!(far_of(&h), Some(headphones().id), "where process 42 plays");
+    assert!(
+        echo_reports(&h).contains(&(true, String::new())),
+        "running, once fed"
+    );
+
+    // The call application moves to the USB headset: heard on the next look, two seconds on.
+    h.forget();
+    let headset = super::endpoints::tests::usb_headset();
+    h.fake().playing.remove(&headphones().id);
+    h.fake().playing.insert(headset.id.clone(), vec![42]);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(h.did(), [], "not asked again before its time");
+    h.tick(echo::CALLS_CHECK);
+    assert!(restarted(&h), "{:?}", h.did());
+    assert_eq!(far_of(&h), Some(headset.id.clone()));
+
+    // It stops playing: the output lane's device (rule 3).
+    h.forget();
+    h.fake().playing.clear();
+    h.tick(echo::CALLS_CHECK);
+    assert!(restarted(&h), "{:?}", h.did());
+    assert_eq!(far_of(&h), Some(speakers().id));
+    // Nothing changes: nothing restarts.
+    h.forget();
+    h.tick(echo::CALLS_CHECK);
+    assert_eq!(h.did(), []);
+    // Nothing records: where things play is not asked at all.
+    h.stop_recording_from(&cable_out.id);
+    let asked = h.fake().playing_asked;
+    h.tick(echo::CALLS_CHECK);
+    h.tick(echo::CALLS_CHECK);
+    assert_eq!(h.fake().playing_asked, asked);
+}
+
+/// The user's pick ("Echo reference") comes first; "Automatic" goes back to the rules.
+#[test]
+fn the_user_s_pick_of_the_far_device_comes_first() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.record_from(&cable_out.id);
+    assert_eq!(far_of(&h), Some(speakers().id), "the output lane's device");
+    h.forget();
+    h.send(UiToAudio::SetEchoReference(Some(headphones().id)));
+    assert!(restarted(&h), "{:?}", h.did());
+    assert_eq!(far_of(&h), Some(headphones().id));
+    h.forget();
+    h.send(UiToAudio::SetEchoReference(None));
+    assert!(restarted(&h), "{:?}", h.did());
+    assert_eq!(far_of(&h), Some(speakers().id));
+    // A pick that is not a real playback device is passed over.
+    h.forget();
+    h.send(UiToAudio::SetEchoReference(Some(fxsound().id)));
+    assert_eq!(h.did(), []);
+}
+
+/// Design r5: the original FxSound runs with its virtual endpoint as every playback default. The
+/// output lane stands aside, held on its device, which is the far end (rule 3); after a detach,
+/// the last device it played to (rule 5); never the virtual endpoint.
+#[test]
+fn with_the_original_fxsound_running_the_far_end_is_the_output_lane_s_device_then_its_last() {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            fxsound(),
+            microphone(),
+            cable_in,
+            cable_out.clone(),
+        ],
+        all_roles(&fxsound().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.fake().original = Some("FxSound.exe (process 12364)".to_owned());
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: speakers().id,
+        direction: OUT,
+    });
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id,
+        direction: IN,
+    });
+    h.send(UiToAudio::SetEchoCancel(true));
+    h.record_from(&cable_out.id);
+    assert!(h.engine.lanes.output.held, "the output lane stands aside");
+    assert_eq!(far_of(&h), Some(speakers().id));
+    h.forget();
+    h.send(UiToAudio::DetachLane(OUT));
+    assert_eq!(h.engine.lanes.output.target, None);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(far_of(&h), Some(speakers().id), "the last one, kept");
+    assert_eq!(
+        h.engine.far.choice,
+        endpoints::FarChoice::Device {
+            id: speakers().id,
+            rule: endpoints::FarRule::LastOutput,
+        }
+    );
+    assert!(
+        !h.did().contains(&Did::Stopped(IN, Duration::ZERO)),
+        "the same device: the microphone is not restarted"
+    );
+}
+
+/// Rule 6: no device to take the far end from — the output lane off, every playback default on a
+/// virtual endpoint — runs the microphone without the canceller, and the report says why; a device
+/// that becomes known restarts it with the canceller.
+#[test]
+fn with_no_far_device_the_microphone_runs_without_the_canceller_and_says_so() {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            fxsound(),
+            microphone(),
+            cable_in,
+            cable_out.clone(),
+        ],
+        all_roles(&fxsound().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            output_enabled: false,
+            ..StartOptions::default()
+        },
+    );
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id,
+        direction: IN,
+    });
+    h.send(UiToAudio::SetEchoCancel(true));
+    h.record_from(&cable_out.id);
+    assert!(h.engine.lanes.input.stream.is_some(), "the microphone runs");
+    assert_eq!(far_of(&h), None, "without a canceller");
+    assert!(
+        echo_reports(&h).contains(&(false, echo::NO_REFERENCE.to_owned())),
+        "and says why"
+    );
+    h.forget();
+    h.send(UiToAudio::SetEchoReference(Some(speakers().id)));
+    assert!(restarted(&h), "{:?}", h.did());
+    assert_eq!(far_of(&h), Some(speakers().id));
+    assert_eq!(echo_reports(&h), [(true, String::new())]);
+}
+
+/// A far device another application holds in exclusive mode: the microphone runs on, the report
+/// says so, and the device is probed on the backoff — never reopened on the running stream —
+/// with the stream restarted only once the probe succeeds.
+#[test]
+fn a_busy_far_device_is_probed_and_the_microphone_restarted_once_it_is_free() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.fake().far_state = stream::EchoState::FarInUse;
+    h.fake().far_refused = Some(FarRefused::InUse);
+    h.record_from(&cable_out.id);
+    assert_eq!(
+        echo_reports(&h).last(),
+        Some(&(false, echo::SPEAKERS_IN_USE.to_owned()))
+    );
+    h.forget();
+    // Seen at the next tick, probed a backoff's first step later.
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(h.fake().probed, Vec::<String>::new());
+    h.tick(Duration::from_millis(BACKOFF_MS[0]));
+    assert_eq!(h.fake().probed, [speakers().id], "probed");
+    assert_eq!(h.did(), [], "and refused: nothing restarted");
+    h.tick(Duration::from_millis(BACKOFF_MS[0]));
+    assert_eq!(h.fake().probed.len(), 1, "the backoff grows");
+    // Free: the next probe succeeds, and the stream restarts with it.
+    h.fake().far_refused = None;
+    h.fake().far_state = stream::EchoState::Running;
+    h.tick(Duration::from_millis(BACKOFF_MS[1]));
+    assert_eq!(h.fake().probed.len(), 2);
+    assert!(restarted(&h), "{:?}", h.did());
+    assert!(
+        !h.engine.far.forget_learnt,
+        "it never had a loopback to lose"
+    );
+    assert_eq!(echo_reports(&h).last(), Some(&(true, String::new())));
+}
+
+/// A far device gone under the running stream: the endpoints are read again, the report waits
+/// for the speakers once the grace is up, and when the device can be looped back again the
+/// stream restarts, its canceller started from the hint rather than from the delay the last one
+/// learnt (Q3-F3); a loopback that failed otherwise says the canceller stopped.
+#[test]
+fn a_far_device_gone_is_waited_for_and_its_canceller_starts_afresh() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.record_from(&cable_out.id);
+    let _ = h.messages();
+    h.fake().far_refused = Some(FarRefused::Unavailable);
+    far_state_now(&h, stream::EchoState::FarGone);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(echo_reports(&h), [(false, String::new())], "not said yet");
+    h.tick(echo::SPEAKERS_GRACE);
+    assert_eq!(
+        echo_reports(&h),
+        [(false, echo::WAITING_FOR_SPEAKERS.to_owned())]
+    );
+    h.forget();
+    h.fake().far_refused = None;
+    h.tick(Duration::from_millis(BACKOFF_MS[2]));
+    assert!(restarted(&h), "{:?}", h.did());
+    assert!(
+        !h.engine.far.forget_learnt,
+        "set for the stream it restarted, and taken by it"
+    );
+    // Failed otherwise: the Linux text.
+    let _ = h.messages();
+    far_state_now(&h, stream::EchoState::FarFailed);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(echo_reports(&h), [(false, echo::STOPPED.to_owned())]);
+}
+
+/// The running canceller's findings go to the GUI once a second, with the far device's name and
+/// the rule that chose it; none before the stream thread has published any.
+#[test]
+fn the_running_canceller_s_findings_are_sent_once_a_second() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.record_from(&cable_out.id);
+    let findings = |h: &Harness| {
+        h.messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                AudioToUi::EchoCancelStats(stats) => Some(stats),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    h.tick(echo::STATS_EVERY);
+    assert_eq!(findings(&h), [], "nothing published yet");
+    let verdict = super::presence::Verdict {
+        floor_db: Some(-70.25),
+        echo_heard: Some(true),
+        echo_removed: Some(true),
+        removed_db: Some(13.5),
+        echo_left: false,
+        cap_held: false,
+        judged: 14,
+    };
+    let stats = crossfx_aec::AecStats {
+        erle_db: Some(8.0),
+        delay_ms: Some(120),
+        converged: true,
+        echo_found: true,
+        ..crossfx_aec::AecStats::default()
+    };
+    if let Some(stream) = h.engine.lanes.input.stream.as_ref() {
+        stream
+            .shared()
+            .far
+            .publish_findings(&stats, &verdict, false);
+    }
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(
+        findings(&h),
+        [crossfx_core::messages::EchoCancelStats {
+            far_end: speakers().label().to_owned(),
+            far_end_from: "output lane".to_owned(),
+            floor_db: Some(-70.25),
+            echo_heard: Some(true),
+            removed_db: Some(13.5),
+            echo_removed: Some(true),
+            echo_left: false,
+            gain_capped: false,
+            erle_db: Some(8.0),
+            delay_ms: Some(120),
+            converged: true,
+            echo_found: true,
+            non_finite_samples: 0,
+        }]
+    );
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(findings(&h), [], "not again within the second");
+    h.tick(echo::STATS_EVERY);
+    assert_eq!(findings(&h).len(), 1);
 }
