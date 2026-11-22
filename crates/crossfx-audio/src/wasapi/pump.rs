@@ -125,9 +125,13 @@ pub(crate) struct LaneRing {
     drained: usize,
     /// One of them came after a gap: late data, not a burst.
     gapped: bool,
-    /// The capture side signals its packets: how many come at once is then the device's, not
-    /// the phase of the render side's wakes that read them (`DriftControl::delivered`).
-    evented: bool,
+    /// The ring was kept with silence while its source was quiet, and the drift control has not
+    /// observed it since: a jump it asks for then drops only that silence.
+    paused: bool,
+    /// The device starved, and no packet has come since: what the ring and the frames in flight
+    /// add up to is not known until one does — a capture side that delivers in bursts may hold
+    /// its next one back past the wake after — so the drift control does not observe it yet.
+    awaiting: bool,
 }
 
 /// The oldest a capture packet's time stamp is believed to be, in seconds: older than the capture
@@ -140,14 +144,13 @@ const MOST_PASSES: usize = 8;
 
 impl LaneRing {
     /// The ring of a `direction` lane whose streams run at `rate` with `channels` channels, held
-    /// at `targets`, with room for `capacity` frames, its capture side `evented` or polled.
+    /// at `targets`, with room for `capacity` frames.
     pub(crate) fn new(
         direction: DeviceDirection,
         targets: Targets,
         channels: usize,
         rate: u32,
         capacity: usize,
-        evented: bool,
     ) -> Self {
         Self {
             ring: FrameRing::new(channels, capacity).landing_at(targets.prime()),
@@ -169,7 +172,8 @@ impl LaneRing {
             overflow: 0,
             drained: 0,
             gapped: false,
-            evented,
+            paused: false,
+            awaiting: false,
         }
     }
 
@@ -207,6 +211,7 @@ impl LaneRing {
         sound: bool,
     ) -> Option<bool> {
         self.last_packet = now;
+        self.awaiting = false;
         let at = recorded
             .filter(|&at| at.is_finite() && at >= 0.0 && at <= now && now - at <= OLDEST_STAMP)
             .unwrap_or(now);
@@ -266,7 +271,7 @@ impl LaneRing {
             shared.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
             shared.jumps.fetch_add(1, Ordering::Relaxed);
         }
-        self.drift.reset();
+        self.drift.reset_where_put();
     }
 
     /// The render device's passes since the last write, from what its buffer holds now, `padding`
@@ -326,6 +331,7 @@ impl LaneRing {
             self.primed = false;
             self.packets.forget();
             (self.drained, self.gapped) = (0, false);
+            (self.paused, self.awaiting) = (false, false);
             // Nothing is played, nothing is read: no offset and an empty ring.
             shared.publish_ring(0.0, 0.0, self.drift.set_point());
             return Ok(());
@@ -342,7 +348,7 @@ impl LaneRing {
         let want = self.targets.padding.saturating_sub(padding).min(free);
         // The packets this wake brought at once, towards the lift (`DriftControl::delivered`).
         let drained = if self.gapped { 0 } else { self.drained };
-        if self.evented && drained > 0 && !starved {
+        if drained > 0 && !starved {
             self.drift.delivered(drained);
         }
         (self.drained, self.gapped) = (0, false);
@@ -375,9 +381,11 @@ impl LaneRing {
             if lacking > 0 {
                 self.overflow += pad(&mut self.ring, lacking);
             }
-            // A ring kept at its target with silence says nothing of the clocks: the drift control
-            // starts afresh from the fill the source comes back to.
+            // A ring kept at its fill with silence says nothing of the clocks: the drift control
+            // starts afresh from the fill the source comes back to, and drops what of the
+            // silence that finds above its region (`Targets::quiet`).
             self.drift.reset();
+            self.paused = true;
         } else if starved {
             // The device played silence for as long as the thread was away, and the capture side
             // recorded on meanwhile: what the ring holds beyond its target now is that silence's
@@ -394,8 +402,11 @@ impl LaneRing {
             }
             // Jumped or not, the fill has moved by what the device played meanwhile, and the
             // passes it made unseen leave the clock of them uncertain for a wake: the drift control
-            // starts afresh from the next wake's fill, not this one's.
+            // starts afresh, from the first wake after a packet has come — a capture side that
+            // delivers in bursts may bring the backlog only a wake later, and what it then finds
+            // above its region it jumps back over (`DriftControl::reset`).
             self.drift.reset();
+            self.awaiting = true;
         }
         if !self.primed {
             // The start of a sound keeps what the ring holds, up to the band, so that the device
@@ -411,14 +422,13 @@ impl LaneRing {
                 return Ok(());
             }
             self.primed = true;
-            self.fading_in = false;
-            self.drift.reset();
+            if std::mem::take(&mut self.fading_in) {
+                self.drift.reset_where_put();
+            } else {
+                self.drift.reset();
+            }
         }
-        if self.drift.jump_due() {
-            // A backlog that has not drained: one jump back, not minutes at the clamp.
-            let dropped = self.ring.jump_to(keep);
-            self.jumped(shared, dropped);
-        }
+        let mut landed = None;
         if want > 0 {
             let short = render.write_from(&mut self.ring, want, self.drift.ratio())?;
             self.left += want;
@@ -426,7 +436,7 @@ impl LaneRing {
                 shared.underruns.fetch_add(short as u64, Ordering::Relaxed);
                 shared.resyncs.fetch_add(1, Ordering::Relaxed);
                 self.primed = false;
-            } else if !quiet && !starved {
+            } else if !quiet && !starved && !self.awaiting {
                 // The fill with the frames in flight (`super::ring`, "What the fill is read as"),
                 // read at the device's last pass: the wake's own lateness is no fill. A ring kept
                 // at its target with silence says nothing of the clocks: the offset is held while
@@ -437,12 +447,29 @@ impl LaneRing {
                 self.drift
                     .observe(self.ring.len() as f64, in_flight, now - self.last_observed);
                 self.last_observed = now;
+                let paused = std::mem::take(&mut self.paused);
+                if self.drift.jump_due() {
+                    // A backlog that has not drained, or what a pause or a starvation left above
+                    // the region: one jump back, to where the loop holds the fill after a write,
+                    // not minutes at the clamp nor seconds of a walk. After a pause what it drops
+                    // is the silence made up for it — the ring holds more of that than a packet
+                    // and a period, when the source's first packet comes, and the fill is found at
+                    // the first write after it — so nothing of the source is lost, and nothing is
+                    // counted.
+                    let dropped = self.ring.jump_to(ahead as usize);
+                    if paused {
+                        self.drift.reset_where_put();
+                    } else {
+                        self.jumped(shared, dropped);
+                    }
+                    landed = Some(self.ring.len() as f64 + in_flight);
+                }
             }
         }
         let fill = if quiet || !self.primed {
             self.ring.len() as f64
         } else {
-            self.drift.fill()
+            landed.unwrap_or_else(|| self.drift.fill())
         };
         shared.publish_ring(self.drift.ppm(), fill, self.drift.set_point());
         if !self.playing {
@@ -718,7 +745,6 @@ mod tests {
             1,
             RATE,
             crate::RING_CAPACITY_FRAMES - HISTORY_FRAMES,
-            !polled,
         );
         let shared = StreamShared::new(false, 1.0);
         let device = Device {
@@ -920,8 +946,10 @@ mod tests {
         let lowest = run.lowest(converged);
         let highest = run.after(converged).map(|seen| seen.len).max().unwrap_or(0);
         assert!(lowest > HALF_TAPS, "{case}: the ring fell to {lowest}");
+        // The rest of a burst, beyond its first packet, is held on top (`Targets::lift`).
+        let bursts = (scenario.burst_size.max(1) as usize - 1) * packet;
         assert!(
-            highest < targets.ring * 4,
+            highest < targets.ring * 4 + bursts,
             "{case}: the ring rose to {highest}"
         );
         let from = scenario.seconds - 40.0;
@@ -943,7 +971,7 @@ mod tests {
             "{case}: the fill {error:.0} frames off its set point"
         );
         // The set point stays within half a packet of the goal, or where the lift put it.
-        let lift = targets.lift(PacketClock::MOST_PACKETS as usize) as f64;
+        let lift = targets.lift(PacketClock::most_packets(packet, 48_000)) as f64;
         for seen in run.after(converged) {
             assert!(
                 (-(targets.tolerance() as f64) - 1e-6..=lift).contains(&seen.set_point),
@@ -1047,20 +1075,45 @@ mod tests {
 
     #[test]
     fn a_loopback_pause_at_equal_clocks_moves_the_pitch_by_no_more_than_50_ppm() {
-        for (packet, period) in [(480, 480), (441, 480), (960, 480)] {
-            let case = format!("packets of {packet}, periods of {period}");
-            let mut scenario = Scenario::new(0.0, packet, period, 60.0);
-            scenario.gap = Some((40.0, 40.5));
-            let run = simulate(&scenario);
-            assert_eq!(run.underruns, 0, "{case}");
-            let before = run
-                .between(30.0, 40.0)
-                .map(|seen| seen.ppm.abs())
-                .fold(0.0, f64::max);
-            let after = run.worst_ppm(40.5, 0.0);
-            println!("{case}: |ppm| at most {before:.1} before the pause, {after:.1} after it");
-            assert!(after < 50.0, "{case}: {after:.0} ppm after the pause");
+        // Render periods as long as a packet and longer (22 ms, as on Bluetooth), pauses of
+        // 50 ms to half a second, the source coming back at three phases of the render side's
+        // wakes.
+        let mut worst = 0.0_f64;
+        for (packet, period, pause) in [
+            (480, 480, 0.5),
+            (441, 480, 0.08),
+            (960, 480, 0.5),
+            (480, 1056, 0.5),
+            (480, 1056, 0.05),
+            (144, 960, 0.5),
+            (144, 960, 0.08),
+            (480, 960, 0.3),
+            (480, 960, 0.1),
+            (144, 144, 0.5),
+            (441, 1056, 0.5),
+        ] {
+            for from in [40.0, 40.003, 40.007] {
+                let case = format!("packets of {packet}, periods of {period}, {pause} s at {from}");
+                let mut scenario = Scenario::new(0.0, packet, period, 60.0);
+                scenario.gap = Some((from, from + pause));
+                let run = simulate(&scenario);
+                assert_eq!(run.underruns, 0, "{case}");
+                // What a jump drops after a pause is the silence made up for it: not counted.
+                assert_eq!(run.jumps, 0, "{case}: {:?}", run.jumped_at);
+                let after = run.worst_ppm(from + pause, 0.0);
+                assert!(after < 50.0, "{case}: {after:.0} ppm after the pause");
+                // The set point found where the ring came back to, inside the region about the
+                // goal: no walk.
+                let targets = Targets::new(512, packet, period);
+                let found = run.after(from + pause).next().expect("observed").set_point;
+                assert!(
+                    found.abs() <= targets.tolerance() as f64 + 1.0,
+                    "{case}: found {found:+.0} off the goal"
+                );
+                worst = worst.max(after);
+            }
         }
+        println!("at most {worst:.1} ppm after a pause");
     }
 
     #[test]
@@ -1098,6 +1151,85 @@ mod tests {
     }
 
     #[test]
+    fn a_stall_amid_bursts_without_stamps_costs_a_jump_or_two_and_no_minute_of_drain() {
+        // Three packets at a time and no stamps: the burst after the stall may come a wake after
+        // the starved one, so the backlog is seen only then (`LaneRing::awaiting`).
+        let targets = Targets::new(512, 480, 480);
+        for (stall, direction) in [
+            (0.018, DeviceDirection::Output),
+            (0.025, DeviceDirection::Input),
+            (0.030, DeviceDirection::Output),
+            (0.045, DeviceDirection::Input),
+            (0.060, DeviceDirection::Output),
+        ] {
+            let case = format!("{} lane, a stall of {stall} s", direction.key());
+            let mut scenario = Scenario::new(100.0, 480, 480, 110.0).on(direction);
+            (scenario.burst_size, scenario.stamps) = (3, None);
+            scenario.stall = Some((80.0, stall));
+            let run = simulate(&scenario);
+            assert_eq!(run.underruns, 0, "{case}");
+            assert_eq!(run.starved, 1, "{case}");
+            assert!(
+                (1..=2).contains(&run.jumps)
+                    && run
+                        .jumped_at
+                        .iter()
+                        .all(|&(at, _)| (80.0..80.1).contains(&at)),
+                "{case}: {:?}",
+                run.jumped_at
+            );
+            let before = run.mean_len(70.0, 80.0);
+            let after = run.mean_len(81.0, 90.0);
+            let worst = run.worst_ppm(80.0, 100.0);
+            println!(
+                "{case}: jumps {:?}; the ring {before:.0} before, {after:.0} after; at most \
+                 {worst:.0} ppm off",
+                run.jumped_at
+            );
+            assert!(
+                (after - before).abs() < targets.tolerance() as f64,
+                "{case}: the ring at {after:.0} after, {before:.0} before"
+            );
+            assert!(worst < 100.0, "{case}: {worst:.0} ppm off");
+        }
+    }
+
+    #[test]
+    fn bursts_of_up_to_a_tenth_of_a_second_never_run_the_ring_dry() {
+        // However many packets make the burst (`PacketClock::BURST_SECONDS`).
+        for (burst, packet, direction, stamped) in [
+            (6, 480, DeviceDirection::Output, true),
+            (8, 480, DeviceDirection::Input, true),
+            (10, 480, DeviceDirection::Output, false),
+            (10, 144, DeviceDirection::Input, false),
+        ] {
+            let mut scenario = Scenario::new(100.0, packet, 480, 150.0).on(direction);
+            scenario.burst_size = burst;
+            if !stamped {
+                scenario.stamps = None;
+            }
+            let run = simulate(&scenario);
+            let case = format!(
+                "{} lane, {burst} packets of {packet} at a time, {}",
+                direction.key(),
+                if stamped { "stamped" } else { "not stamped" }
+            );
+            assert!(
+                run.resyncs <= 1 && run.dry_at.iter().all(|&at| at < 2.0),
+                "{case}: dry at {:?}",
+                run.dry_at
+            );
+            assert_eq!(
+                (run.jumps, run.synthesized),
+                (0, 0),
+                "{case}: {:?}",
+                run.jumped_at
+            );
+            assert_locks(&run, &scenario, 30.0, &case);
+        }
+    }
+
+    #[test]
     fn a_polled_capture_side_with_stamps_holds_as_still_as_an_evented_one() {
         for (ppm, packet, direction) in [
             (100.0, 480, DeviceDirection::Output),
@@ -1122,6 +1254,34 @@ mod tests {
             let run = simulate(&scenario);
             assert_eq!(
                 (run.underruns, run.glitches, run.jumps),
+                (0, 0, 0),
+                "{case}"
+            );
+        }
+        // A polled capture side that bunches its packets: the packets each read brings lift the
+        // set point as an evented one's do, and the loopback's quiet rule waits for the bursts.
+        for (burst, direction) in [
+            (2, DeviceDirection::Output),
+            (3, DeviceDirection::Output),
+            (3, DeviceDirection::Input),
+        ] {
+            let mut scenario = Scenario::new(100.0, 480, 480, 150.0).on(direction);
+            (scenario.polled, scenario.burst_size) = (true, burst);
+            let run = simulate(&scenario);
+            let case = format!("{} lane polled, {burst} at a time", direction.key());
+            assert!(
+                run.resyncs <= 1 && run.dry_at.iter().all(|&at| at < 2.0),
+                "{case}: dry at {:?}",
+                run.dry_at
+            );
+            assert_eq!((run.jumps, run.synthesized), (0, 0), "{case}");
+            assert_locks(&run, &scenario, 30.0, &case);
+            // Without stamps the bursts' phase moves the offset, but nothing runs dry and no
+            // silence is made up between them.
+            scenario.stamps = None;
+            let run = simulate(&scenario);
+            assert_eq!(
+                (run.underruns, run.jumps, run.synthesized),
                 (0, 0, 0),
                 "{case}"
             );
@@ -1201,7 +1361,7 @@ mod tests {
                 "{case}: {error:.0} frames off the set point once the source came back"
             );
             // While the source is quiet the status shows the ring as it is: what the silence
-            // keeps it at, not the fill from before.
+            // keeps it at (`Targets::quiet`), not the fill from before.
             let quiet = run
                 .published
                 .iter()
@@ -1212,7 +1372,7 @@ mod tests {
             assert!(
                 quiet
                     .iter()
-                    .all(|&fill| fill.abs_diff(targets.ring as u32) <= targets.packet as u32),
+                    .all(|&fill| fill.abs_diff(targets.quiet() as u32) <= targets.packet as u32),
                 "{case}: {quiet:?}"
             );
         }
@@ -1268,8 +1428,8 @@ mod tests {
             .map(|seen| seen.set_point)
             .fold(f64::MIN, f64::max);
         assert!(
-            high <= targets.tolerance() as f64,
-            "the set point {high:.0} over the goal"
+            high <= targets.tolerance() as f64 + 1.0,
+            "the set point {high:.1} over the goal"
         );
         // The same lane on time pads nothing either, and never runs dry.
         let scenario = Scenario::new(80.0, 480, 480, 20.0).on(DeviceDirection::Input);

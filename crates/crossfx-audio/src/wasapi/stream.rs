@@ -690,7 +690,6 @@ fn stream(
                 .max(targets.prime().saturating_mul(2))
                 .next_power_of_two()
                 - HISTORY_FRAMES,
-            capture.event().is_some(),
         ),
         chain: Chain {
             silence: vec![0; dsp.block_bytes()],
