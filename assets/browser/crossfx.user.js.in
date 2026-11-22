@@ -1160,9 +1160,10 @@ function createCrossfx(env) {
   // not known yet: keep what is in place until loadedmetadata or durationchange says more).
   function eligibility(rec) {
     const el = rec.el;
-    const stream = safeRead(el, 'srcObject');
+    // Duck-typed (§2.1.3); a srcObject that cannot be read counts as a stream: hands off.
     let mediaStream = false;
     try {
+      const stream = el.srcObject;
       mediaStream = stream != null && typeof stream.getTracks === 'function';
     } catch (e) {
       mediaStream = true;

@@ -81,7 +81,8 @@ function makeTarget(object) {
       var l = this._listeners[i];
       if (l.type === type && l.fn === fn && l.capture === capture) return;
     }
-    this._listeners.push({ type: type, fn: fn, capture: capture, once: once });
+    var passive = !!(options && typeof options === 'object' && options.passive);
+    this._listeners.push({ type: type, fn: fn, capture: capture, once: once, passive: passive });
   };
   object.removeEventListener = function (type, fn, options) {
     var capture = typeof options === 'boolean' ? options : !!(options && options.capture);
@@ -252,6 +253,8 @@ function makePage(options) {
       },
       set: function (value) {
         if (this._throwOn[name]) throw new Error('refused');
+        value = Number(value);   // WebIDL double: converted, and a non-finite value refused
+        if (!isFinite(value)) throw new TypeError('The provided double value is non-finite.');
         this._writes.push([name, value]);
         var changed = this[slot] !== value;
         this[slot] = value;
