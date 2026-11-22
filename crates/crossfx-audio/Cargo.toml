@@ -63,6 +63,10 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-core = { workspace = true }
+# The microphone lane's echo canceller (`src/wasapi/far_end.rs`, `src/lane_dsp.rs`): WebRTC AEC3
+# through the pure-Rust `sonora`. Windows only; on Linux PipeWire's echo-cancel module does it
+# (`src/aec.rs`).
+crossfx-aec = { workspace = true }
 
 # The tests read JSON on Linux: `graph_churn`'s, to read the format one of our nodes holds out of
 # `pw-dump`'s JSON rather than out of a status the engine is right not to send, and `routes`', to
