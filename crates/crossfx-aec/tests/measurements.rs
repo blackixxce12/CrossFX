@@ -20,6 +20,12 @@ const STEADY_DB: f64 = 25.0;
 const MINIMUM_DB: f64 = 20.0;
 /// How soon, in seconds, the echo must stay down.
 const CONVERGENCE_S: f64 = 2.0;
+/// The integration design's presence test: the microphone's level over the far end's seconds
+/// stands at least this many dB over its noise floor.
+const ECHO_HEARD_DB: f64 = 4.0;
+/// And its "removed" test: the output at most this many dB over the floor (or [`STEADY_DB`]
+/// removed).
+const AT_FLOOR_DB: f64 = 3.0;
 
 /// ERLE after convergence and the time to converge, over three delays, three couplings and the
 /// two kinds of path.
@@ -77,6 +83,125 @@ fn the_echo_goes_under_a_realistic_noise_floor() {
             erle >= ceiling,
             "{path:?} {coupling}: {erle:.1} < {ceiling:.1}"
         );
+    }
+}
+
+/// What a level meter around the canceller can say, as the lane will compute it for the status
+/// (the integration design's `removed_db`): the microphone's energy into the canceller over its
+/// energy out, summed over the seconds in which the far end plays, beside what that input stands
+/// over the noise floor. Without an echo the meter reads about 0 dB and the input is at the
+/// floor; with a faint leak the floor caps it well under 20 dB however well the echo is removed,
+/// while the output is at the floor. So the meter means something only next to a presence test
+/// (the input over the floor), and a cap or a failure threshold on it alone would misfire.
+#[test]
+fn a_level_meter_reads_the_echo_only_over_the_floor() {
+    struct Case {
+        label: &'static str,
+        coupling_db: f64,
+        noise_dbfs: f64,
+        double_talk: bool,
+    }
+    let cases = [
+        // Headphones that do not leak.
+        Case {
+            label: "no echo, floor -70 dBFS",
+            coupling_db: -300.0,
+            noise_dbfs: -70.0,
+            double_talk: false,
+        },
+        Case {
+            label: "no echo, floor -90 dBFS",
+            coupling_db: -300.0,
+            noise_dbfs: -90.0,
+            double_talk: false,
+        },
+        // The tester's weak HDA leak.
+        Case {
+            label: "-40 dB leak, floor -70 dBFS",
+            coupling_db: -40.0,
+            noise_dbfs: -70.0,
+            double_talk: false,
+        },
+        Case {
+            label: "-25 dB leak, floor -70 dBFS",
+            coupling_db: -25.0,
+            noise_dbfs: -70.0,
+            double_talk: false,
+        },
+        // The same leak with the near end talking from 4 s: the near end is in the output.
+        Case {
+            label: "-25 dB leak, floor -70 dBFS, double talk",
+            coupling_db: -25.0,
+            noise_dbfs: -70.0,
+            double_talk: true,
+        },
+    ];
+    for case in cases {
+        let mut s = Scenario::base(120.0, Path::Crosstalk, case.coupling_db);
+        s.noise_dbfs = case.noise_dbfs;
+        if case.double_talk {
+            // The far end alone for the first 4 s: converged by then.
+            s.near_from = Some(4.0);
+        }
+        let signals = common::signals(&s);
+        // Mono, both clocks equal: the far end is on the microphone's timeline.
+        let far: Vec<f64> = signals.render.iter().map(|&v| v as f64).collect();
+        let o = common::run_with(&s, signals);
+        let rate = s.rate as usize;
+        let energy = |x: &[f64]| x.iter().map(|v| v * v).sum::<f64>();
+        let (mut e_in, mut e_out, mut e_floor, mut seconds) = (0.0, 0.0, 0.0, 0);
+        // From 4 s on: the canceller has converged (every case settles in under 2 s).
+        for second in 4..s.seconds as usize {
+            let r = second * rate..(second + 1) * rate;
+            let far_dbfs = 10.0 * (energy(&far[r.clone()]) / rate as f64).log10();
+            if far_dbfs <= -50.0 {
+                continue;
+            }
+            seconds += 1;
+            let input: Vec<f64> = r
+                .clone()
+                .map(|i| o.echo[i] + o.near[i] + o.noise[i])
+                .collect();
+            e_in += energy(&input);
+            e_out += energy(&o.out[r.clone()]);
+            e_floor += energy(&o.noise[r]);
+        }
+        assert!(seconds >= 10, "{}: {seconds} far-end seconds", case.label);
+        let removed = 10.0 * (e_in / e_out.max(1e-30)).log10();
+        let over_floor = 10.0 * (e_in / e_floor.max(1e-30)).log10();
+        let out_over_floor = 10.0 * (e_out / e_floor.max(1e-30)).log10();
+        println!(
+            "measure: level meter, {}: input {over_floor:.1} dB over the floor, meter {removed:.1} \
+             dB, output {out_over_floor:.1} dB over the floor ({seconds} far-end seconds)",
+            case.label
+        );
+        // The presence test and the "removed" test of the integration design (§6).
+        let heard = over_floor >= ECHO_HEARD_DB;
+        let echo_removed = out_over_floor <= AT_FLOOR_DB || removed >= STEADY_DB;
+        if case.double_talk {
+            // Double talk: something is heard, the output is far over the floor, and the meter is
+            // only a lower bound; "removed" stays false, as it must for a cap released by it.
+            assert!(heard, "{}: {over_floor:.1}", case.label);
+            assert!(!echo_removed, "{}: {out_over_floor:.1}", case.label);
+        } else if case.coupling_db < -100.0 {
+            // No echo: the input is at the floor, and the meter reads about nothing (the
+            // suppressor takes a little off the noise).
+            assert!(!heard, "{}: {over_floor:.1}", case.label);
+            assert!(over_floor.abs() < 1.0, "{}: {over_floor:.1}", case.label);
+            assert!(removed.abs() < 4.0, "{}: {removed:.1}", case.label);
+        } else {
+            // An echo: heard over the floor, and the output goes down to it.
+            assert!(heard, "{}: {over_floor:.1}", case.label);
+            assert!(
+                echo_removed,
+                "{}: output {out_over_floor:.1} dB over the floor, meter {removed:.1}",
+                case.label
+            );
+            if case.coupling_db <= -40.0 {
+                // The faint leak: removed down to the floor, and yet the meter stays under 20 dB.
+                assert!(removed < 20.0, "{}: {removed:.1}", case.label);
+            }
+        }
     }
 }
 

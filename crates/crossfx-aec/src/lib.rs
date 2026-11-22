@@ -234,10 +234,12 @@ pub struct AecStats {
     /// `true` means the linear filter had the echo at some moment. `false` says nothing about
     /// the output: it follows the slow linear-filter estimate, which lags the echo's removal by
     /// seconds and under residual clock drift may never cross [`CONVERGED_ERLE_DB`]. Measured on
-    /// a 120 ms crosstalk path at -25 dB with double talk from 6 s, while the output was 32 to
-    /// 35 dB down from the first seconds on: `echo_found` turned on after 5 s with both clocks
-    /// equal, after 17 s with the far end 20 ppm off (inside what the lane must hold), and not in
-    /// 90 s at 100 ppm (it stays `false` at 100 and 300 ppm in `clock_drift` too).
+    /// a 120 ms crosstalk path at -25 dB with double talk from 6 s, the output's ERLE per 15 s:
+    /// with both clocks equal, 32 to 36 dB from the first 15 s on, and `echo_found` turned on
+    /// after 5 s; with the far end 20 ppm off (inside what the lane must hold), the same 32 to
+    /// 36 dB, and `echo_found` after 17 s; at 100 ppm, 32 to 35 dB for the first 60 s, until the
+    /// drift brought the echo back (16 and 6 dB in the last two windows), and `echo_found` never
+    /// in the 90 s (it stays `false` at 100 and 300 ppm in `clock_drift` too).
     /// [`erle_db`](Self::erle_db) is the same estimate (7 to 9 dB from 20 s on at 20 ppm): its
     /// trend helps, its level is not the output's. What the output holds is the microphone's
     /// level into and out of [`EchoCanceller::process_capture`] while the far end plays, or what
