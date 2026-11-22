@@ -55,7 +55,8 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SESSIONFLAGS_DISPLAY_HIDE, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
+    AUDCLNT_SESSIONFLAGS_DISPLAY_HIDE, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
     AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionDisconnectReason, AudioSessionState,
@@ -77,6 +78,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1079,6 +1081,8 @@ pub(crate) struct CaptureStream {
     period: usize,
     /// The rate the endpoint itself runs at: its mix format's.
     native_rate: u32,
+    /// The performance counter's frequency, for the packets' time stamps; 0 without one.
+    counter_hz: i64,
 }
 
 /// One packet the capture stream had for the lane.
@@ -1168,6 +1172,12 @@ impl CaptureStream {
         unsafe { client.GetDevicePeriod(Some(&raw mut period), None) }?;
         // SAFETY: the client is initialised.
         let capture = unsafe { client.GetService::<IAudioCaptureClient>() }?;
+        let mut counter_hz = 0_i64;
+        // SAFETY: `counter_hz` is a local. It cannot fail from Windows XP on; were it to, the
+        // packets come without time stamps.
+        if unsafe { QueryPerformanceFrequency(&raw mut counter_hz) }.is_err() {
+            counter_hz = 0;
+        }
         Ok(Self {
             capture,
             client,
@@ -1175,6 +1185,7 @@ impl CaptureStream {
             format,
             period: format.frames_in(period),
             native_rate: mix_format.rate,
+            counter_hz,
         })
     }
 
@@ -1214,15 +1225,33 @@ impl CaptureStream {
         let _ = unsafe { self.client.Stop() };
     }
 
-    /// Hand every packet waiting to `take`, oldest first, releasing each once it has been taken.
+    /// Hand every packet waiting to `take`, oldest first, releasing each once it has been taken,
+    /// with how long ago its first frame was recorded when the stream says: `GetBuffer`'s
+    /// performance-counter position, against the counter read once before the first packet.
+    /// `None` for a packet whose stamp the stream marks wrong (`AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`)
+    /// or gives as nothing, and for one stamped later than now or more than a second ago: not
+    /// the packet's.
     ///
-    /// Real-time safe: two calls into WASAPI per packet and the closure, no allocation.
+    /// Real-time safe: a read of the counter, two calls into WASAPI per packet and the closure,
+    /// no allocation.
     ///
     /// # Errors
     /// The `HRESULT` of a stream that has failed — `AUDCLNT_E_DEVICE_INVALIDATED` above all.
     #[allow(unsafe_code)]
-    pub(crate) fn drain(&self, mut take: impl FnMut(Packet<'_>)) -> windows_core::Result<()> {
+    pub(crate) fn drain(
+        &self,
+        mut take: impl FnMut(Packet<'_>, Option<Duration>),
+    ) -> windows_core::Result<()> {
         let block_align = self.format.block_align();
+        // The counter now, in the 100-nanosecond units the stamps come in.
+        let now = (self.counter_hz > 0)
+            .then(|| {
+                let mut count = 0_i64;
+                // SAFETY: `count` is a local.
+                unsafe { QueryPerformanceCounter(&raw mut count) }.ok()?;
+                Some(i128::from(count) * 10_000_000 / i128::from(self.counter_hz))
+            })
+            .flatten();
         loop {
             // SAFETY: the capture client is alive.
             if unsafe { self.capture.GetNextPacketSize() }? == 0 {
@@ -1231,25 +1260,37 @@ impl CaptureStream {
             let mut data: *mut u8 = std::ptr::null_mut();
             let mut frames = 0_u32;
             let mut flags = 0_u32;
+            let mut stamp = 0_u64;
             // SAFETY: the out-pointers are locals; the buffer returned is valid until the
             // `ReleaseBuffer` below and is read only before it.
             unsafe {
-                self.capture
-                    .GetBuffer(&raw mut data, &raw mut frames, &raw mut flags, None, None)
+                self.capture.GetBuffer(
+                    &raw mut data,
+                    &raw mut frames,
+                    &raw mut flags,
+                    None,
+                    Some(&raw mut stamp),
+                )
             }?;
             if frames == 0 {
                 // `AUDCLNT_S_BUFFER_EMPTY`: nothing to release.
                 return Ok(());
             }
+            let age = now
+                .filter(|_| stamp > 0 && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
+                .map(|now| now - i128::from(stamp))
+                .filter(|age| (0..=10_000_000).contains(age))
+                .and_then(|age| u64::try_from(age * 100).ok())
+                .map(Duration::from_nanos);
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
             if silent || data.is_null() {
-                take(Packet::Silence(frames as usize));
+                take(Packet::Silence(frames as usize), age);
             } else {
                 // SAFETY: WASAPI hands `frames` whole frames of the stream's format at `data`,
                 // valid until the release below; the slice does not outlive this iteration.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data, frames as usize * block_align) };
-                take(Packet::Samples(bytes));
+                take(Packet::Samples(bytes), age);
             }
             // SAFETY: releases exactly the packet taken above.
             unsafe { self.capture.ReleaseBuffer(frames) }?;

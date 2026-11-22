@@ -5,6 +5,48 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **The Windows lanes follow the drift between their two clocks smoothly.** A Windows lane
+  captures on one device's clock and plays on another's. 1.0 made up the difference by skipping
+  or repeating one frame per write, which covered at most about 2000 ppm at 48 kHz: devices
+  further apart than that ran out of sound or piled it up. The ring between the two is now read
+  at a fractional rate through a 32-tap interpolator, whose errors stay at least 90 dB below full
+  scale for tones up to 16 kHz, and held at its fill by a controller that settles on the clocks'
+  difference, up to 5000 ppm either way, and then barely moves. Nothing is skipped or repeated any
+  more. A pause in the music of two packets (20 ms) or longer neither drops sound nor moves the
+  pitch audibly (by a fraction of a cent at most) when it resumes, also on devices with long
+  periods such as Bluetooth headphones. A shorter gap is filled with silence where it was when
+  the capture stream gives time stamps; without them its frames are made up by moving the pitch
+  about a cent for a few seconds. A packet that only comes late is told from such a
+  pause and leaves the pitch alone; the silence that played in its place is counted in
+  `underrun_frames`, as the gap it is. A device that delivers its sound a few packets at
+  a time, up to a tenth of a second's worth, as some Bluetooth and USB microphones do, gets the
+  cushion it needs.
+  `docs/1.1.0-windows-audio.md` describes the design.
+- **`--status --json` reports each lane's ring.** `output.ring` and `input.ring` carry the
+  counters of the document's `ring` for that lane alone, and `device_starved`, `overflow_jumps`,
+  `drift_ppm`, `fill_frames` and `target_frames`; `output.processed_secs` and
+  `input.processed_secs` say how much audio each lane has processed. The text `--status` has
+  `output_ring:` and `input_ring:` lines after `ring:`. Every key of 1.0 keeps its place and its
+  meaning, and the new counters are 0 on Linux.
+
+### Fixed
+- **A stalled Windows lane comes back at its latency, not a third of a second behind it.** When
+  its ring overflowed, 1.0 dropped the newest audio and then played a third of a second late for
+  about two and a half minutes. CrossFX now drops the oldest, in one short cross-fade back to the
+  ring's fill, and does the same with a backlog that has not drained within half a second.
+- **The Windows microphone is no longer padded with silence when its packets come late.** The
+  rule that makes up silence once an application stops playing into the virtual device applied to
+  the microphone lane too, so a late packet put silence ahead of the voice, and the delay grew
+  with every gap. A gap in the microphone's packets is now late data, counted as an underrun.
+- **A Windows render device that ran empty is counted, and costs no latency.** A lane whose
+  thread came back too late for its device left no trace in 1.0; `device_starved` counts it now,
+  apart from `underrun_frames`, and the lane skips back over the silence the device played at
+  once (within a quarter of a second for a device that delivers in bursts), rather than staying
+  that much later for a minute or more.
+
 ## [1.0.0] — 2026-11-17
 
 CrossFX 1.0 is for Linux and for Windows 10 (version 1703 or later) and 11, and it is the release

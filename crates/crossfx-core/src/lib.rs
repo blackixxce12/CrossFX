@@ -1534,13 +1534,45 @@ pub struct AudioStatus {
     // them. All three are cumulative since the stream was built.
     /// Frames the producer had to throw away because the consumer had stalled.
     pub dropped_frames: u64,
-    /// Frames of silence the consumer was handed because the ring had run dry.
+    /// Frames of silence the consumer was handed because the ring had run dry. On Windows, also
+    /// the silence made up for a loopback's packet that came late and played where its frames
+    /// belonged (`crossfx_audio`'s Windows lanes tell such a packet from a pause).
     pub underrun_frames: u64,
-    /// Times the ring was re-primed after running dry — each one is an audible gap.
+    /// Times the ring was re-primed after running dry — each one is an audible gap; on Windows,
+    /// also each such late loopback packet's gap.
     pub resyncs: u64,
     /// Times the two nodes negotiated different formats, which mutes audio until the supervisor
     /// rebuilds them.
     pub format_mismatches: u64,
+
+    // ---- the Windows lanes' two clocks (1.1) ------------------------------------------------
+    //
+    // A Windows lane captures on one device's clock and plays on another's, and holds its ring
+    // with a rate correction between them. Always zero on Linux, whose two nodes share a clock.
+    /// Times the device the lane plays to was found with nothing left to play when the lane came
+    /// to write: its thread came late, and the device played silence meanwhile. A thread late
+    /// while the ring is dry too counts here and in [`Self::underrun_frames`] both. Cumulative,
+    /// like the three above.
+    pub device_starved: u64,
+    /// Times the ring jumped back to its fill, dropping its oldest frames: on an overflow, a
+    /// backlog that did not drain, the latency a starved device's silence left, or what lay above
+    /// the fill after a pause beyond the silence cut out. The frames are in
+    /// [`Self::dropped_frames`]. The silence made up for a loopback's pause, part of which the
+    /// ring cuts out when the source comes back, is no audio and is counted in neither.
+    /// Cumulative.
+    pub overflow_jumps: u64,
+    /// The rate correction the ring is read at now, in parts per million: positive when the
+    /// capture side's clock runs fast. `0.0` while the lane is idle and plays nothing, and while
+    /// it has no stream.
+    pub drift_ppm: f32,
+    /// The ring's fill now as the drift control sees it — low-passed, with the frames the capture
+    /// side has recorded and not yet delivered — in frames; the fill as it is while the lane plays
+    /// silence for a quiet source or holds still on a backlog. `0` while the lane is idle, and
+    /// while it has no stream.
+    pub ring_fill_frames: u32,
+    /// The fill the drift control holds the ring at now, in frames. `0` while the lane has no
+    /// stream.
+    pub ring_target_frames: u32,
 }
 
 impl Default for AudioStatus {
@@ -1554,6 +1586,11 @@ impl Default for AudioStatus {
             underrun_frames: 0,
             resyncs: 0,
             format_mismatches: 0,
+            device_starved: 0,
+            overflow_jumps: 0,
+            drift_ppm: 0.0,
+            ring_fill_frames: 0,
+            ring_target_frames: 0,
         }
     }
 }

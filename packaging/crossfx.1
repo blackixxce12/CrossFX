@@ -638,7 +638,10 @@ lane and preset, then
 .BR output ", " input ", " output_preset ", " input_preset " and " direction
 (the edit direction), the view and the theme,
 .BR windows_parity ,
-the effects, the gain stage, the equalizer, the format and the ring, and last
+the effects, the gain stage, the equalizer, the format and the ring, each
+lane's ring as
+.BR output_ring " and " input_ring ,
+and last
 .BR noise_suppression ", " echo_cancel
 and the voice chain's telemetry as
 .B input_
@@ -848,13 +851,40 @@ The gain stage, and
 The negotiated
 .BR sample_rate " and " channels ,
 and the ring between the two audio nodes since its stream was built:
-.BR dropped_frames ", " underrun_frames ", " resyncs " and " format_mismatches .
+.BR dropped_frames ", " underrun_frames ", " resyncs " and " format_mismatches ,
+the edit direction's.
 .TP
 .BR output ", " input
 One object per lane:
-.BR enabled ", " device ", " node_name ", " preset " (without " * "), " modified
+.BR enabled ", " device ", " node_name ", " preset " (without " * "), " modified ,
+.BR active ,
+.B processed_secs
+(seconds of audio the lane has processed) and
+.BR ring :
+that lane's own
+.BR dropped_frames ", " underrun_frames ", " resyncs " and " format_mismatches
+(on Windows the output lane's
+.BR underrun_frames " and " resyncs
+also count the silence that played for a packet of the sound that came late),
+then
+.B device_starved
+(times the device the lane plays to was found with nothing left to play when the lane came to
+write: the lane's thread came late),
+.B overflow_jumps
+(times the ring dropped its oldest frames to jump back to its fill; the frames are in
+.BR dropped_frames ;
+the silence made up for a pause in the sound, part of which the ring may cut out when the sound
+comes back, is counted in neither),
+.B drift_ppm
+(the rate correction the ring is read at now, positive when the capture side runs fast, to one
+decimal),
+.B fill_frames
+(the fill the correction sees, with the frames recorded and not yet delivered; 0, with 0 ppm,
+while the lane is idle)
 and
-.BR active ;
+.B target_frames
+(the fill it holds the ring at).
+The last five describe a Windows lane, whose two devices run on two clocks, and are 0 on Linux.
 .B input
 adds
 .BR noise_suppression ", " denoise_level " and " hidden ,

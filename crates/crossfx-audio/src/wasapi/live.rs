@@ -102,7 +102,7 @@ fn a_loopback_capture_on_the_virtual_device_opens_reads_and_closes() {
         let events: Vec<&com::WaitEvent> = capture.event().into_iter().collect();
         let _ = com::wait_any(&events, Duration::from_millis(20));
         capture
-            .drain(|packet| {
+            .drain(|packet, _| {
                 packets += 1;
                 frames += match packet {
                     Packet::Samples(bytes) => bytes.len() / format.block_align(),

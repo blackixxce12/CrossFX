@@ -201,6 +201,7 @@ mod endpoints;
 mod format;
 mod original;
 mod probe;
+mod pump;
 mod record;
 mod ring;
 mod stream;
@@ -232,11 +233,17 @@ pub use probe::probe;
 
 use defaults::{Claim, Defaults, Echoes, Placed, Placements, Role};
 use endpoints::{Endpoint, VirtualDevice, VirtualKind};
-use stream::{Ended, LeftBehind, Opened, Outcome, StartFailure, StreamPlan, StreamShared, Totals};
+use stream::{
+    Ended, LeftBehind, Opened, Outcome, RingNow, StartFailure, StreamPlan, StreamShared, Totals,
+};
 
 /// How often the control thread looks at everything whether or not anything woke it: the Linux
 /// engine's `SUPERVISOR_PERIOD`.
 const SUPERVISOR_PERIOD: Duration = Duration::from_millis(200);
+
+/// The most often a lane's status goes to the GUI when nothing but where its ring stands moved
+/// (`Engine::publish_lane`): once a second, as 1.0's went with the seconds processed.
+const LIVE_STATUS_EVERY: Duration = Duration::from_secs(1);
 
 /// The "don't hammer" backoff of `docs/spec/12-audio-io.md` §22, the Linux engine's own.
 const BACKOFF_MS: [u64; 6] = [200, 400, 800, 1600, 3200, 5000];
@@ -1007,6 +1014,8 @@ struct Lane {
     /// What the GUI was last told the lane is attached to.
     attached: Option<String>,
     last_status: AudioStatus,
+    /// When the GUI was last told it.
+    last_status_at: Option<Instant>,
     last_cycles: u64,
     /// The format of the lane's last stream, reported while it has none.
     last_format: Option<(u32, u16)>,
@@ -1045,6 +1054,7 @@ impl Lane {
             blind: false,
             attached: None,
             last_status: AudioStatus::default(),
+            last_status_at: None,
             last_cycles: 0,
             last_format: None,
             totals: Totals::default(),
@@ -2910,7 +2920,7 @@ impl<S: System> Engine<S> {
         self.apply_idle_events();
         self.settle(now);
         for direction in DeviceDirection::ALL {
-            self.publish_lane(direction);
+            self.publish_lane(direction, now);
         }
         self.warn_of_one_headset_on_both_lanes();
     }
@@ -3647,21 +3657,30 @@ impl<S: System> Engine<S> {
     }
 
     /// A lane's [`AudioToUi::Attached`] and [`AudioToUi::Status`], each only when it changed — the
-    /// attachment first, as on Linux.
-    fn publish_lane(&mut self, direction: DeviceDirection) {
+    /// attachment first, as on Linux. Where the ring stands — its offset, its fill, its target —
+    /// moves on nearly every tick while the lane plays; a status that only that moved goes out
+    /// at most every [`LIVE_STATUS_EVERY`], as 1.0's did with the seconds processed, rather than
+    /// waking the GUI at every tick.
+    fn publish_lane(&mut self, direction: DeviceDirection, now: Instant) {
         self.publish_attachment(direction);
         let lane = self.lanes.get_mut(direction);
-        let (cycles, live, format) = match lane.stream.as_ref() {
+        let (cycles, live, ring, format) = match lane.stream.as_ref() {
             Some(stream) => {
                 let shared = stream.shared();
                 let format = stream.opened().format;
                 (
                     shared.cycles.load(std::sync::atomic::Ordering::Relaxed),
                     Totals::of(shared),
+                    RingNow::of(shared),
                     Some((format.rate, format.channels)),
                 )
             }
-            None => (lane.last_cycles, Totals::default(), None),
+            None => (
+                lane.last_cycles,
+                Totals::default(),
+                RingNow::default(),
+                None,
+            ),
         };
         let processing = lane.stream.is_some() && cycles != lane.last_cycles;
         lane.last_cycles = cycles;
@@ -3678,9 +3697,26 @@ impl<S: System> Engine<S> {
             underrun_frames: totals.underruns,
             resyncs: totals.resyncs,
             format_mismatches: 0,
+            device_starved: totals.starved,
+            overflow_jumps: totals.jumps,
+            drift_ppm: ring.ppm,
+            ring_fill_frames: ring.fill,
+            ring_target_frames: ring.target,
         };
-        if status != lane.last_status {
+        // A lane that lost its stream says so at once, its ring zeroed with it.
+        let live_only = lane.stream.is_some()
+            && AudioStatus {
+                drift_ppm: lane.last_status.drift_ppm,
+                ring_fill_frames: lane.last_status.ring_fill_frames,
+                ring_target_frames: lane.last_status.ring_target_frames,
+                ..status
+            } == lane.last_status;
+        let due = lane
+            .last_status_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= LIVE_STATUS_EVERY);
+        if status != lane.last_status && (!live_only || due) {
             lane.last_status = status;
+            lane.last_status_at = Some(now);
             self.notify(AudioToUi::Status { direction, status });
         }
     }
