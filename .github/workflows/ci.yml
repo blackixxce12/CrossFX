@@ -348,6 +348,36 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - run: packaging/check-manpage.sh
 
+  # The browser script of the speed modes (assets/browser): its tests under one exact Node.js, the
+  # version the developers run them with on their own PC (docs/1.1.0-speed-modes.md), never
+  # "current LTS" and never the one the runner image happens to carry. The release tarball is
+  # checked against the SHA-256 that release's SHASUMS256.txt gives for it (that file's signature
+  # was verified with the Node.js release keys when the version was pinned), the way the
+  # actionlint job checks its binary: nothing runs here that this file does not pin. The tests need
+  # no package, no browser and no network.
+  userscript:
+    name: Browser script tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Node.js
+        env:
+          NODE_VERSION: 26.13.1
+          NODE_SHA256: 5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864
+        run: |
+          set -euo pipefail
+          tarball="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+            "https://nodejs.org/dist/v${NODE_VERSION}/$tarball"
+          echo "$NODE_SHA256  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
+          tar -xJf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/node-v${NODE_VERSION}-linux-x64/bin" >> "$GITHUB_PATH"
+      - name: Tests
+        run: scripts/browser-tests.sh
+
   # «Like the original FxSound LLC» at Off leaves the output lane as 0.4.0 left it: every shipped
   # preset, as the application plays it, on 10, 20 and 31 bands, over preset_drift's material, in
   # blocks of 480 to 2048 frames, from a cold start and with a preset, the band count and an effect
