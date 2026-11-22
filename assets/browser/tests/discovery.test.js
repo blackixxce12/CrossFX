@@ -174,3 +174,42 @@ test('discovery: an excluded or inert frame adds no discovery listener', functio
   var u = boot({ config: testConfig({ key: 'nothex' }) });
   assert.equal(u.win.listenerCount(), 0);
 });
+
+test('discovery: a fuzz of hostile DOM values on the live, guard and discovery paths never throws', function () {
+  var rng = new Lcg(1103);
+  var thrower = {};
+  Object.defineProperty(thrower, 'length', { get: function () { throw new Error('page'); } });
+  var junk = [NaN, Infinity, -Infinity, -1, 0, 1e308, '30', null, undefined, {}, [], true, thrower,
+    { length: 3, end: function () { throw new Error('page'); } }, { length: 1, end: 'x' }, { length: -4 },
+    timeRanges([[0, 50]]), timeRanges([])];
+  var urls = ['https://www.youtube.com/watch?v=a', 'https://www.twitch.tv/chan', 'https://player.twitch.tv/?channel=a',
+    'https://open.spotify.com/', 'https://example.com/', 'https://www.twitch.tv/videos/1'];
+  for (var round = 0; round < 40; round++) {
+    var t = boot({ url: rng.pick(urls), readyState: rng.pick(['loading', 'complete']) });
+    var root = t.page.shadowRoot(rng.pick(['open', 'closed']));
+    var frameDoc = t.page.frame(rng.pick(['about:blank', 'about:srcdoc', 'https://example.com/x']));
+    for (var i = 0; i < 4; i++) {
+      var el = t.page.media({ root: rng.pick([null, root, frameDoc]), duration: rng.pick([300, 40, NaN, rng.pick(junk)]),
+        currentTime: rng.pick(junk), seekable: rng.pick(junk) });
+      if (rng.next() < 0.3) {
+        Object.defineProperty(el, 'currentTime', { get: function () { throw new Error('page'); } });
+      }
+      if (rng.next() < 0.3) {
+        el.closest = function () { throw new Error('page'); };
+      }
+      el.play();
+      ['waiting', 'seeking', 'durationchange', 'loadstart', 'ratechange', 'emptied'].forEach(function (type) {
+        if (rng.next() < 0.5) el.fire(type);
+      });
+      if (rng.next() < 0.5) el.playbackRate = rng.pick([1, 2, 0.5]);
+    }
+    if (rng.next() < 0.5) t.win.location = parseLocation(rng.pick(urls));
+    t.page.gesture('pointerdown', rng.pick([[root, root.host, t.doc], [thrower], junk, []]));
+    t.page.visibility('visible');
+    t.clock.advance(rng.next() * 40000);
+    t.net.log.forEach(function (o) {
+      assert(URL_PATTERN.test(o.url), 'round ' + round + ': ' + o.url);
+    });
+    assert.equal(t.cf.debug().inert, '', 'round ' + round);
+  }
+});

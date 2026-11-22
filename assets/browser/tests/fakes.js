@@ -271,12 +271,13 @@ function makePage(options) {
       configurable: true,
       enumerable: true,
       get: function () {
-        return this._pitch;
+        return name === 'preservesPitch' ? this._pitch : this['_' + name];   // each alias its own slot
       },
       set: function (value) {
         if (this._throwOn[name]) throw new Error('refused');
         this._writes.push([name, value]);
-        this._pitch = value;
+        if (name === 'preservesPitch') this._pitch = value;
+        else this['_' + name] = value;
       },
     });
   });
@@ -322,6 +323,8 @@ function makePage(options) {
       el._rate = props.rate === undefined ? 1 : props.rate;
       el._defaultRate = props.defaultRate === undefined ? 1 : props.defaultRate;
       el._pitch = props.pitch === undefined ? true : props.pitch;
+      el._mozPreservesPitch = el._pitch;
+      el._webkitPreservesPitch = el._pitch;
       el._writes = [];
       el._throwOn = {};
       // `root`: a shadow root or a frame's document the element lives in (its events stop
