@@ -20,11 +20,12 @@ const STEADY_DB: f64 = 25.0;
 const MINIMUM_DB: f64 = 20.0;
 /// How soon, in seconds, the echo must stay down.
 const CONVERGENCE_S: f64 = 2.0;
-/// The integration design's presence test: the microphone's level over the far end's seconds
-/// stands at least this many dB over its noise floor.
+/// What the pooled level table of the integration design (§6) reads as an echo: the
+/// microphone's level over all far-end seconds at least this many dB over the noise floor.
+/// Pooled over a run with the noise's energy known, not the lane's per-second test
+/// ([`presence_test_per_far_end_second`] is that).
 const ECHO_HEARD_DB: f64 = 4.0;
-/// And its "removed" test: the output at most this many dB over the floor (or [`STEADY_DB`]
-/// removed).
+/// And as removed: the output at most this many dB over the floor (or [`STEADY_DB`] removed).
 const AT_FLOOR_DB: f64 = 3.0;
 
 /// ERLE after convergence and the time to converge, over three delays, three couplings and the
@@ -91,8 +92,10 @@ fn the_echo_goes_under_a_realistic_noise_floor() {
 /// energy out, summed over the seconds in which the far end plays, beside what that input stands
 /// over the noise floor. Without an echo the meter reads about 0 dB and the input is at the
 /// floor; with a faint leak the floor caps it well under 20 dB however well the echo is removed,
-/// while the output is at the floor. So the meter means something only next to a presence test
-/// (the input over the floor), and a cap or a failure threshold on it alone would misfire.
+/// while the output is at the floor. So the meter means something only next to a presence test,
+/// and a cap or a failure threshold on it alone would misfire. These are pooled figures (every
+/// far-end second from 4 s on, the noise's energy known); the lane decides per second, and
+/// [`presence_test_per_far_end_second`] holds the test it will use.
 #[test]
 fn a_level_meter_reads_the_echo_only_over_the_floor() {
     struct Case {
@@ -175,7 +178,7 @@ fn a_level_meter_reads_the_echo_only_over_the_floor() {
              dB, output {out_over_floor:.1} dB over the floor ({seconds} far-end seconds)",
             case.label
         );
-        // The presence test and the "removed" test of the integration design (§6).
+        // The table's pooled reading: heard over the floor, and the output down at it.
         let heard = over_floor >= ECHO_HEARD_DB;
         let echo_removed = out_over_floor <= AT_FLOOR_DB || removed >= STEADY_DB;
         if case.double_talk {
@@ -200,6 +203,386 @@ fn a_level_meter_reads_the_echo_only_over_the_floor() {
             if case.coupling_db <= -40.0 {
                 // The faint leak: removed down to the floor, and yet the meter stays under 20 dB.
                 assert!(removed < 20.0, "{}: {removed:.1}", case.label);
+            }
+        }
+    }
+}
+
+/// The lane's presence test (integration design §6), as it will compute it once a second from
+/// 20 ms block levels on the microphone's timeline, with no knowledge the lane will not have.
+mod presence {
+    use crossfx_aec::AecStats;
+
+    /// Block length, in blocks per second (20 ms).
+    pub const BLOCKS: usize = 50;
+    /// A far end under this level (dBFS) is silent.
+    const SILENT_DBFS: f64 = -50.0;
+    /// A floor block needs the lagged far end silent for itself and this many blocks before
+    /// (200 ms: an echo tail has died).
+    const GUARD: usize = 10;
+    /// The floor: this percentile of the floor blocks' microphone levels over the last
+    /// [`FLOOR_SECONDS`], known once [`FLOOR_MIN`] blocks are in.
+    const FLOOR_PERCENTILE: usize = 10;
+    const FLOOR_SECONDS: usize = 30;
+    const FLOOR_MIN: usize = 25;
+    /// Each second's blocks ranked by the lagged far end: the loudest and the quietest this many.
+    const RANK: usize = 15;
+    /// A second is judged when its loud blocks' far end is within this many dB of the loudest
+    /// of the last 30 s ...
+    const LOUD_WITHIN_DB: f64 = 10.0;
+    /// ... and the output over its quiet blocks is at most this many dB over the floor (nobody
+    /// talks in the far end's gaps).
+    const GAPS_OVER_FLOOR_DB: f64 = 6.0;
+    /// Heard: the microphone this many dB louder in the loud blocks than in the quiet ones.
+    pub const HEARD_DB: f64 = 6.0;
+    /// Removed: the output at most this many dB louder there.
+    pub const REMOVED_DB: f64 = 3.0;
+    /// The latched verdicts need this many judged seconds in a row that agree.
+    const AGREE: usize = 3;
+
+    /// One judged second.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Judged {
+        pub second: usize,
+        pub in_contrast: f64,
+        pub out_contrast: f64,
+        pub heard: bool,
+        /// `None` when not heard.
+        pub removed: Option<bool>,
+    }
+
+    /// What the test says over a run.
+    #[derive(Debug, Default)]
+    pub struct Verdicts {
+        pub far_seconds: usize,
+        pub judged: Vec<Judged>,
+        /// The second at which Q2(b)'s cap is released: [`AGREE`] judged seconds in a row, each
+        /// "not heard" or "removed".
+        pub release: Option<usize>,
+        /// The second at which [`AGREE`] judged seconds in a row read "heard, not removed".
+        pub failure: Option<usize>,
+    }
+
+    fn db(p: f64) -> f64 {
+        10.0 * p.max(1e-30).log10()
+    }
+
+    fn mean_db(levels: &[f64], set: &[usize]) -> f64 {
+        db(set
+            .iter()
+            .map(|&j| 10f64.powf(levels[j] / 10.0))
+            .sum::<f64>()
+            / set.len() as f64)
+    }
+
+    /// `far` is the far end as the canceller gets it (mono, here on the microphone's clock),
+    /// `input` the microphone into the canceller, `out` what comes out (latency taken out),
+    /// `stats` the canceller's once a second; the echo lag is the delay of the last stats.
+    pub fn run(
+        far: &[f64],
+        input: &[f64],
+        out: &[f64],
+        stats: &[AecStats],
+        rate: usize,
+    ) -> Verdicts {
+        let block = rate / BLOCKS;
+        let blocks = out.len() / block;
+        let level = |x: &[f64], j: usize| {
+            db(x[j * block..(j + 1) * block]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f64>()
+                / block as f64)
+        };
+        let lag = |j: usize| {
+            let second = j / BLOCKS;
+            let ms = if second == 0 {
+                None
+            } else {
+                stats[second - 1].delay_ms
+            };
+            ms.unwrap_or(0) as usize * rate / 1000
+        };
+        let far_lagged: Vec<f64> = (0..blocks)
+            .map(|j| {
+                let (t, l) = (j * block, lag(j));
+                if t < l {
+                    -300.0
+                } else {
+                    db(far[t - l..t - l + block].iter().map(|v| v * v).sum::<f64>() / block as f64)
+                }
+            })
+            .collect();
+        let in_levels: Vec<f64> = (0..blocks).map(|j| level(input, j)).collect();
+        let out_levels: Vec<f64> = (0..blocks).map(|j| level(out, j)).collect();
+        let floor_block: Vec<bool> = (0..blocks)
+            .map(|j| j >= GUARD && (j - GUARD..=j).all(|k| far_lagged[k] < SILENT_DBFS))
+            .collect();
+        let mut v = Verdicts::default();
+        let mut loud_history: Vec<f64> = Vec::new();
+        let (mut agree_ok, mut agree_bad) = (0, 0);
+        for second in 0..blocks / BLOCKS {
+            let (j0, j1) = (second * BLOCKS, (second + 1) * BLOCKS);
+            let mut floor_levels: Vec<f64> = (j1.saturating_sub(FLOOR_SECONDS * BLOCKS)..j1)
+                .filter(|&j| floor_block[j])
+                .map(|j| in_levels[j])
+                .collect();
+            floor_levels.sort_by(f64::total_cmp);
+            let floor = (floor_levels.len() >= FLOOR_MIN)
+                .then(|| floor_levels[floor_levels.len() * FLOOR_PERCENTILE / 100]);
+            let r = second * rate..(second + 1) * rate;
+            let far_dbfs = db(far[r].iter().map(|v| v * v).sum::<f64>() / rate as f64);
+            if far_dbfs <= SILENT_DBFS {
+                continue;
+            }
+            v.far_seconds += 1;
+            let mut ranked: Vec<usize> = (j0..j1).collect();
+            ranked.sort_by(|&a, &b| far_lagged[b].total_cmp(&far_lagged[a]));
+            let (loud, quiet) = (&ranked[..RANK], &ranked[BLOCKS - RANK..]);
+            let loud_far = mean_db(&far_lagged, loud);
+            loud_history.push(loud_far);
+            let peak = loud_history[loud_history.len().saturating_sub(30)..]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let Some(floor) = floor else { continue };
+            if loud_far < peak - LOUD_WITHIN_DB
+                || mean_db(&out_levels, quiet) - floor > GAPS_OVER_FLOOR_DB
+            {
+                continue;
+            }
+            let in_contrast = mean_db(&in_levels, loud) - mean_db(&in_levels, quiet);
+            let out_contrast = mean_db(&out_levels, loud) - mean_db(&out_levels, quiet);
+            let heard = in_contrast >= HEARD_DB;
+            let removed = heard.then_some(out_contrast <= REMOVED_DB);
+            v.judged.push(Judged {
+                second,
+                in_contrast,
+                out_contrast,
+                heard,
+                removed,
+            });
+            if removed == Some(false) {
+                (agree_ok, agree_bad) = (0, agree_bad + 1);
+            } else {
+                (agree_ok, agree_bad) = (agree_ok + 1, 0);
+            }
+            if v.release.is_none() && agree_ok >= AGREE {
+                v.release = Some(second);
+            }
+            if v.failure.is_none() && agree_bad >= AGREE {
+                v.failure = Some(second);
+            }
+        }
+        v
+    }
+}
+
+/// The lane's presence test (integration design §6) per far-end second, on what the far side
+/// would hear: no echo under a steady and under a level-varying room noise (it must never read
+/// "heard, not removed" there, nor hold Q2(b)'s cap for good); a faint and a moderate headset
+/// leak and laptop speakers (heard and removed on every judged second, the cap released); the
+/// same echoes with the canceller bypassed (heard and not removed, the failure found, the cap
+/// kept); and long double talk (it must not release the cap).
+#[test]
+fn presence_test_per_far_end_second() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Expect {
+        NoEcho,
+        Removed,
+        NotRemoved,
+        DoubleTalk,
+    }
+    struct Case {
+        label: &'static str,
+        path: Path,
+        coupling_db: f64,
+        /// The noise's level swings by this many dB either way, with this period in seconds.
+        swing: (f64, f64),
+        double_talk: bool,
+        bypass: bool,
+        expect: Expect,
+    }
+    let case = |label, path, coupling_db, expect| Case {
+        label,
+        path,
+        coupling_db,
+        swing: (0.0, 1.0),
+        double_talk: false,
+        bypass: false,
+        expect,
+    };
+    let x = Path::Crosstalk;
+    let cases = [
+        case("no echo", x, -300.0, Expect::NoEcho),
+        Case {
+            swing: (3.0, 7.0),
+            ..case("no echo, noise +-3 dB / 7 s", x, -300.0, Expect::NoEcho)
+        },
+        Case {
+            swing: (5.0, 7.0),
+            ..case("no echo, noise +-5 dB / 7 s", x, -300.0, Expect::NoEcho)
+        },
+        Case {
+            swing: (5.0, 2.0),
+            ..case("no echo, noise +-5 dB / 2 s", x, -300.0, Expect::NoEcho)
+        },
+        Case {
+            swing: (8.0, 4.0),
+            ..case("no echo, noise +-8 dB / 4 s", x, -300.0, Expect::NoEcho)
+        },
+        case("-40 dB leak", x, -40.0, Expect::Removed),
+        Case {
+            swing: (5.0, 7.0),
+            ..case("-40 dB leak, noise +-5 dB / 7 s", x, -40.0, Expect::Removed)
+        },
+        case("-25 dB leak", x, -25.0, Expect::Removed),
+        case("-10 dB room", Path::Room, -10.0, Expect::Removed),
+        Case {
+            bypass: true,
+            ..case("-40 dB leak, bypassed", x, -40.0, Expect::NotRemoved)
+        },
+        Case {
+            bypass: true,
+            swing: (5.0, 7.0),
+            ..case(
+                "-40 dB leak, noise +-5 dB / 7 s, bypassed",
+                x,
+                -40.0,
+                Expect::NotRemoved,
+            )
+        },
+        Case {
+            bypass: true,
+            ..case("-25 dB leak, bypassed", x, -25.0, Expect::NotRemoved)
+        },
+        Case {
+            bypass: true,
+            ..case(
+                "-10 dB room, bypassed",
+                Path::Room,
+                -10.0,
+                Expect::NotRemoved,
+            )
+        },
+        Case {
+            double_talk: true,
+            ..case(
+                "-25 dB leak, double talk from 4 s",
+                x,
+                -25.0,
+                Expect::DoubleTalk,
+            )
+        },
+    ];
+    for case in cases {
+        let mut s = Scenario::base(120.0, case.path, case.coupling_db);
+        s.noise_dbfs = -70.0;
+        s.seconds = if case.double_talk { 90.0 } else { 30.0 };
+        if case.double_talk {
+            s.near_from = Some(4.0);
+        }
+        let mut signals = common::signals(&s);
+        let rate = s.rate as usize;
+        let (swing, period) = case.swing;
+        if swing > 0.0 {
+            // A room noise whose level varies slowly (a fan, traffic, an air conditioner).
+            for i in 0..signals.noise.len() {
+                let phase = std::f64::consts::TAU * i as f64 / (period * rate as f64);
+                signals.noise[i] *= 10f64.powf(swing * phase.sin() / 20.0);
+                signals.capture[i] = (signals.echo[i] + signals.near[i] + signals.noise[i]) as f32;
+            }
+        }
+        // Mono, both clocks equal: the far end is on the microphone's timeline.
+        let far: Vec<f64> = signals.render.iter().map(|&v| v as f64).collect();
+        let o = common::run_with(&s, signals);
+        let input: Vec<f64> = (0..o.out.len())
+            .map(|i| o.echo[i] + o.near[i] + o.noise[i])
+            .collect();
+        let out = if case.bypass { &input } else { &o.out };
+        let v = presence::run(&far, &input, out, &o.stats, rate);
+        // The first 4 s are the canceller's to converge in (every case settles in under 2 s).
+        let judged: Vec<_> = v.judged.iter().filter(|j| j.second >= 4).collect();
+        let range = |f: fn(&presence::Judged) -> f64| {
+            judged
+                .iter()
+                .map(|j| f(j))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
+                    (a.min(x), b.max(x))
+                })
+        };
+        let (ci, co) = (range(|j| j.in_contrast), range(|j| j.out_contrast));
+        let count = |f: fn(&&&presence::Judged) -> bool| judged.iter().filter(f).count();
+        println!(
+            "measure: presence, {}: {} of {} far-end seconds judged from 4 s; heard {}, removed {}, \
+             not removed {}; mic contrast {:.1}..{:.1} dB, output {:.1}..{:.1} dB; cap released at \
+             {:?} s, failure found at {:?} s",
+            case.label,
+            judged.len(),
+            v.far_seconds,
+            count(|j| j.heard),
+            count(|j| j.removed == Some(true)),
+            count(|j| j.removed == Some(false)),
+            ci.0,
+            ci.1,
+            co.0,
+            co.1,
+            v.release,
+            v.failure
+        );
+        let all = |f: fn(&&presence::Judged) -> bool| judged.iter().all(f);
+        match case.expect {
+            Expect::NoEcho => {
+                assert!(judged.len() >= 5, "{}: {} judged", case.label, judged.len());
+                assert!(all(|j| !j.heard), "{}: {judged:?}", case.label);
+                assert!(
+                    v.release.is_some_and(|t| t <= 20),
+                    "{}: {:?}",
+                    case.label,
+                    v.release
+                );
+                assert_eq!(v.failure, None, "{}", case.label);
+            }
+            Expect::Removed => {
+                assert!(
+                    judged.len() >= 10,
+                    "{}: {} judged",
+                    case.label,
+                    judged.len()
+                );
+                assert!(
+                    all(|j| j.removed == Some(true)),
+                    "{}: {judged:?}",
+                    case.label
+                );
+                assert!(
+                    v.release.is_some_and(|t| t <= 15),
+                    "{}: {:?}",
+                    case.label,
+                    v.release
+                );
+                assert_eq!(v.failure, None, "{}", case.label);
+            }
+            Expect::NotRemoved => {
+                assert!(judged.len() >= 5, "{}: {} judged", case.label, judged.len());
+                assert!(
+                    all(|j| j.removed == Some(false)),
+                    "{}: {judged:?}",
+                    case.label
+                );
+                assert!(v.failure.is_some(), "{}", case.label);
+                assert_eq!(v.release, None, "{}", case.label);
+            }
+            Expect::DoubleTalk => {
+                // A few seconds slip through with the near end silent in the far end's gaps;
+                // they read "not removed", so the cap is never released by them.
+                assert!(
+                    judged.len() * 100 <= v.far_seconds * 15,
+                    "{}: {} judged",
+                    case.label,
+                    judged.len()
+                );
+                assert_eq!(v.release, None, "{}", case.label);
             }
         }
     }
