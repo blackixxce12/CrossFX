@@ -86,7 +86,8 @@
 //! backlog that did not drain — gets the same one jump rather than minutes of a drain at the
 //! clamp, and so does the latency a starved render device's silence left (`super::pump`). While
 //! the fill is that far up the controller holds still, so that it does not wind up on a backlog
-//! the jump takes away.
+//! the jump takes away. A ring found above that region when the controller starts afresh after a
+//! pause or a starvation jumps at once ([`DriftControl::reset`]).
 //!
 //! # A source that stops
 //!
@@ -95,9 +96,11 @@
 //! as a PipeWire sink's graph does; it simply stops. Once it has delivered nothing for a while
 //! ([`quiet_after`]: two packets, longer than a packet comes late, shorter than the ring's cushion)
 //! the stream thread takes it that the source has stopped, and runs what the ring lacks through
-//! the chain as silence ([`silence_lacking`]), so that the ring stands at its target after every
-//! write, the chain rings out rather than being cut off, and nothing is counted as an underrun.
-//! A source that comes back finds the ring at its fill, with nothing to prime again.
+//! the chain as silence ([`silence_lacking`]), so that the ring stands where it is kept meanwhile
+//! ([`Targets::quiet`]) after every write, the chain rings out rather than being cut off, and
+//! nothing is counted as an underrun. A source that comes back finds the ring at its fill, with
+//! nothing to prime again; what the drift control then finds above the region its set point stays
+//! in is made-up silence, which one jump drops unheard and uncounted ([`DriftControl::reset`]).
 //!
 //! That is the loopback's rule alone. A microphone never goes quiet that way: it delivers a packet
 //! every period, silent or not, for as long as it runs, and a gap between two of them is late

@@ -869,7 +869,9 @@ then
 write: the lane's thread came late),
 .B overflow_jumps
 (times the ring dropped its oldest frames to jump back to its fill; the frames are in
-.BR dropped_frames ),
+.BR dropped_frames ;
+the silence made up for a pause in the sound, which the ring may drop part of when the sound comes
+back, is counted in neither),
 .B drift_ppm
 (the rate correction the ring is read at now, positive when the capture side runs fast, to one
 decimal),

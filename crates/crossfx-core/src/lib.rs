@@ -1553,7 +1553,9 @@ pub struct AudioStatus {
     pub device_starved: u64,
     /// Times the ring jumped back to its fill, dropping its oldest frames: on an overflow, a
     /// backlog that did not drain, or the latency a starved device's silence left. The frames are
-    /// in [`Self::dropped_frames`]. Cumulative.
+    /// in [`Self::dropped_frames`]. The silence made up for a loopback's pause, part of which the
+    /// ring may drop when the source comes back, is no audio and is counted in neither.
+    /// Cumulative.
     pub overflow_jumps: u64,
     /// The rate correction the ring is read at now, in parts per million: positive when the
     /// capture side's clock runs fast. `0.0` while the lane is idle and plays nothing, and while
