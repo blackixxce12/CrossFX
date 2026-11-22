@@ -1333,6 +1333,87 @@ mod tests {
     }
 
     #[test]
+    fn a_loopback_whose_packets_now_and_then_come_a_period_late_holds_its_pitch() {
+        // A packet a period late, with the next, looks like a pause to the quiet rule; the packets
+        // after it tell the packet clock that none was lost (`PacketClock::resume`), and it goes
+        // on as before. Verify round 3 found the clock started again at each: a standard deviation
+        // 10 to 30 times the base's, and with bursts of three the offset near the clamp.
+        for (burst, packet, period, jitter, ppm, mean_off, spread, worst) in [
+            (1, 480, 480, 0.002, 100.0, 15.0, 15.0, 50.0),
+            (1, 480, 480, 0.002, -1000.0, 15.0, 15.0, 50.0),
+            (1, 960, 144, 0.002, -1000.0, 15.0, 15.0, 50.0),
+            (2, 480, 480, 0.003, -1000.0, 15.0, 15.0, 50.0),
+            (3, 480, 480, 0.003, 100.0, 100.0, 25.0, 200.0),
+            (3, 480, 480, 0.003, -1000.0, 100.0, 25.0, 200.0),
+        ] {
+            let case = format!("{burst} x {packet}/{period} at {ppm} ppm, not stamped");
+            let mut scenario = Scenario::new(ppm, packet, period, 150.0);
+            (scenario.burst_size, scenario.jitter, scenario.burst_every) = (burst, jitter, 37);
+            scenario.stamps = None;
+            let run = simulate(&scenario);
+            assert!(
+                run.synthesized > 0,
+                "{case}: no late packet taken for a pause"
+            );
+            let (mean, sd) = run.ppm_spread(30.0);
+            let off = run.worst_ppm(30.0, ppm);
+            println!("{case}: mean {mean:.1}, sd {sd:.1}, worst {off:.1} ppm off");
+            assert!((mean - ppm).abs() < mean_off, "{case}: mean {mean:.1}");
+            assert!(sd < spread, "{case}: sd {sd:.1}");
+            assert!(off < worst, "{case}: {off:.1} ppm off");
+        }
+    }
+
+    #[test]
+    fn the_silence_played_for_a_late_loopback_packet_is_counted_as_an_underrun() {
+        // Nothing lost: the made-up silence that played where the source's frames belonged is a
+        // gap a ring run dry would have played, and counted so — not only as the jump that takes
+        // the latency it added back. Verify round 3 found such gaps reported as jumps alone.
+        for stamped in [true, false] {
+            let case = if stamped { "stamped" } else { "not stamped" };
+            let mut scenario = Scenario::new(100.0, 480, 480, 100.0);
+            (scenario.burst_size, scenario.burst_every) = (3, 37);
+            if !stamped {
+                scenario.stamps = None;
+            }
+            let run = simulate(&scenario);
+            println!(
+                "{case}: underruns {} resyncs {} jumps {} dropped {}",
+                run.underruns, run.resyncs, run.jumps, run.dropped
+            );
+            assert!(
+                run.underruns > 0 && run.resyncs > 0,
+                "{case}: no gap counted"
+            );
+            assert!(run.resyncs >= run.jumps, "{case}: a jump without its gap");
+        }
+    }
+
+    #[test]
+    fn a_pause_that_ends_as_the_lane_goes_idle_neither_jumps_nor_waits_dry() {
+        // The lane goes idle a second after the last sound and clears its ring; a source back
+        // within the render stream's last periods finds it still running, and primes it again
+        // without writing. The device's passes meanwhile are counted on its own clock
+        // (`LaneRing::count_passes`): verify round 3 found the pass clock standing still, the
+        // frames in flight read 4800 too few, 14 dry passes and a jump of 4750 frames.
+        for (pause, stamped) in [(1.0, true), (1.0, false), (1.005, true), (1.005, false)] {
+            let case = format!(
+                "{pause} s, {}",
+                if stamped { "stamped" } else { "not stamped" }
+            );
+            let mut scenario = Scenario::new(100.0, 480, 480, 45.0);
+            scenario.gap = Some((40.0, 40.0 + pause));
+            if !stamped {
+                scenario.stamps = None;
+            }
+            let run = simulate(&scenario);
+            assert_eq!(run.jumps, 0, "{case}: {:?}", run.jumped_at);
+            assert!(run.glitches <= 6, "{case}: {} dry passes", run.glitches);
+            assert!(run.dry_at.is_empty(), "{case}: dry at {:?}", run.dry_at);
+        }
+    }
+
+    #[test]
     fn a_short_stall_costs_one_jump_at_once_and_no_minute_of_drain() {
         for (stall, direction) in [
             (0.018, DeviceDirection::Output),

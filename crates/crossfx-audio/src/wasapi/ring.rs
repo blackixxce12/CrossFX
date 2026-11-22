@@ -1815,6 +1815,77 @@ mod tests {
         assert_eq!(clock.in_flight(3.0, 480, 48_000), 0.0);
     }
 
+    /// Packets of 10 ms on time from 1.0 s to 1.2 s, then a pause.
+    fn paused_clock() -> PacketClock {
+        let mut clock = PacketClock::default();
+        for n in 0..=20 {
+            clock.arrived(1.0 + f64::from(n) * 0.01, 480, 48_000, 1.0);
+        }
+        assert!(clock.settled());
+        clock.pause();
+        assert_eq!(
+            clock.in_flight(1.22, 480, 48_000),
+            0.0,
+            "quiet: nothing known"
+        );
+        clock
+    }
+
+    #[test]
+    fn the_packets_after_a_pause_tell_a_late_packet_from_lost_ones() {
+        // A packet a period late, with the next: none lost, and the clock goes on as before.
+        let mut clock = paused_clock();
+        clock.arrived(1.22, 480, 48_000, 1.0);
+        let read = clock.in_flight(1.22, 480, 48_000);
+        assert!(
+            (read - 480.0).abs() < 1e-6,
+            "read as late until told: {read}"
+        );
+        assert_eq!(clock.resume(2), None, "one packet tells nothing yet");
+        clock.arrived(1.22, 480, 48_000, 1.0);
+        assert_eq!(clock.resume(2), Some(false));
+        assert!(clock.settled());
+        assert!(clock.in_flight(1.22, 480, 48_000).abs() < 1e-6);
+        assert!((clock.in_flight(1.225, 480, 48_000) - 240.0).abs() < 1e-6);
+
+        // Three packets lost: the packets after are three lengths late against the chain, read
+        // so at once, and the clock keeps only them, as if it had started again there.
+        let mut clock = paused_clock();
+        clock.arrived(1.24, 480, 48_000, 1.0);
+        assert!(clock.in_flight(1.24, 480, 48_000).abs() < 1e-6);
+        clock.arrived(1.25, 480, 48_000, 1.0);
+        assert_eq!(clock.resume(2), Some(true));
+        assert!(!clock.settled(), "started again after the pause");
+        assert!(clock.in_flight(1.25, 480, 48_000).abs() < 1e-6);
+        assert!((clock.in_flight(1.26, 480, 48_000) - 480.0).abs() < 1e-6);
+
+        // One lost reads as late until the packet after it says otherwise.
+        let mut clock = paused_clock();
+        clock.arrived(1.22, 480, 48_000, 1.0);
+        clock.arrived(1.23, 480, 48_000, 1.0);
+        assert_eq!(clock.resume(2), Some(true));
+
+        // A jitter is no lost packet.
+        let mut clock = paused_clock();
+        clock.arrived(1.222, 480, 48_000, 1.0);
+        clock.arrived(1.222, 480, 48_000, 1.0);
+        assert_eq!(clock.resume(2), Some(false));
+
+        // Told at once with nothing since: forgotten, as before a first packet.
+        let mut clock = paused_clock();
+        assert_eq!(clock.resume(0), Some(true));
+        assert_eq!(clock.due(), None);
+        // A clock not paused has nothing to tell; a pause after a long gap's restart neither.
+        assert_eq!(clock.resume(2), Some(true));
+        let mut clock = paused_clock();
+        assert!(
+            clock.arrived(2.0, 480, 48_000, 1.0),
+            "a gap: the clock starts again"
+        );
+        assert_eq!(clock.resume(2), Some(true));
+        assert!(!clock.settled());
+    }
+
     #[test]
     fn the_control_holds_still_on_a_backlog_and_asks_for_one_jump() {
         let targets = Targets::new(512, 480, 480);
