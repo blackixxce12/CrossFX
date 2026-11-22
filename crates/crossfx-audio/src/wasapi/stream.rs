@@ -82,7 +82,7 @@ use super::Event;
 use super::com::{
     self, Apartment, CaptureStream, Packet, ProAudio, RenderStream, Source, WaitEvent, Woken,
 };
-use super::deadline::{Deadlined, Waited};
+use super::deadline::{self, Deadlined, Waited};
 use super::far_end::{FarFeed, FarFifo, delay_hint_ms};
 use super::format::StreamFormat;
 use super::presence::Presence;
@@ -1188,7 +1188,7 @@ fn open_far_side(
     let request = request?;
     shared.far.set_state(EchoState::Starting);
     let far = request.far.clone();
-    match Deadlined::spawn("crossfx-far-end", FAR_OPEN_TIMEOUT, move |sender| {
+    match deadline::spawn("crossfx-far-end", FAR_OPEN_TIMEOUT, move |sender| {
         build_far(&request, sender);
     }) {
         Ok(pending) => Some(pending),

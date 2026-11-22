@@ -15,7 +15,7 @@
 //! up; each caller has at most one under way (`stream`, `super::Windows::probe_far_end`).
 //!
 //! Real time: [`Deadlined::poll`] is a `try_recv` on a bounded channel — no allocation, no lock —
-//! and is what a stream thread's loop may call; [`Deadlined::spawn`] and [`Deadlined::wait`]
+//! and is what a stream thread's loop may call; [`spawn`] and [`Deadlined::wait`]
 //! allocate and block, before the loop or off it.
 
 use std::time::{Duration, Instant};
@@ -43,25 +43,24 @@ pub(crate) struct Deadlined<T> {
     deadline: Instant,
 }
 
-impl<T: Send + 'static> Deadlined<T> {
-    /// Run `work` on a new thread named `name`, to be waited for until `timeout` from now. `work`
-    /// sends its result on the sender it is given (module docs). `Err` when no thread could be
-    /// started.
-    ///
-    /// # Errors
-    /// The thread could not be spawned.
-    pub(crate) fn spawn(
-        name: &str,
-        timeout: Duration,
-        work: impl FnOnce(&Sender<T>) + Send + 'static,
-    ) -> std::io::Result<Self> {
-        let (sender, result) = crossbeam_channel::bounded(1);
-        let deadline = Instant::now() + timeout;
-        std::thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || work(&sender))?;
-        Ok(Self { result, deadline })
-    }
+/// Run `work` on a new thread named `name`, to be waited for until `timeout` from now. `work`
+/// sends its result on the sender it is given (module docs). A free function, called as
+/// `deadline::spawn`, so that the thread-name check (`crossfx-app/tests/thread_names.rs`) finds
+/// every name it is given.
+///
+/// # Errors
+/// The thread could not be spawned.
+pub(crate) fn spawn<T: Send + 'static>(
+    name: &str,
+    timeout: Duration,
+    work: impl FnOnce(&Sender<T>) + Send + 'static,
+) -> std::io::Result<Deadlined<T>> {
+    let (sender, result) = crossbeam_channel::bounded(1);
+    let deadline = Instant::now() + timeout;
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || work(&sender))?;
+    Ok(Deadlined { result, deadline })
 }
 
 impl<T> Deadlined<T> {
@@ -97,7 +96,7 @@ mod tests {
 
     #[test]
     fn a_call_that_comes_back_in_time_is_done() {
-        let call = Deadlined::spawn("test-done", LONG, |sender| {
+        let call = spawn("crossfx-test-done", LONG, |sender| {
             let _ = sender.send(7_u32);
         })
         .expect("a thread");
@@ -111,7 +110,7 @@ mod tests {
         let (told, back) = crossbeam_channel::bounded::<Option<u32>>(1);
         let timeout = Duration::from_millis(50);
         let started = Instant::now();
-        let call = Deadlined::spawn("test-overdue", timeout, move |sender| {
+        let call = spawn("crossfx-test-overdue", timeout, move |sender| {
             let _ = held.recv();
             // Sent after the caller gave up on it: the send fails, and the result comes back to
             // the worker, which releases it on its own thread.
@@ -136,7 +135,7 @@ mod tests {
     #[test]
     fn a_late_result_is_still_taken_while_the_caller_holds_on() {
         let (release, held) = crossbeam_channel::bounded::<()>(1);
-        let call = Deadlined::spawn("test-late", Duration::ZERO, move |sender| {
+        let call = spawn("crossfx-test-late", Duration::ZERO, move |sender| {
             let _ = held.recv();
             let _ = sender.send(3_u32);
         })
@@ -159,8 +158,7 @@ mod tests {
 
     #[test]
     fn a_worker_that_ends_without_a_result_is_lost() {
-        let call =
-            Deadlined::spawn("test-lost", LONG, |_sender: &Sender<u32>| {}).expect("a thread");
+        let call = spawn("crossfx-test-lost", LONG, |_sender: &Sender<u32>| {}).expect("a thread");
         assert_eq!(call.wait(Instant::now() + LONG), Waited::Lost);
         assert_eq!(call.poll(Instant::now()), Waited::Lost);
     }

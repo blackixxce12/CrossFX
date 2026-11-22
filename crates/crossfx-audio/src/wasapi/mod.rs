@@ -1029,10 +1029,9 @@ impl System for Windows {
             self.far_probe = None;
         }
         let device = id.to_owned();
-        let probe =
-            deadline::Deadlined::spawn("crossfx-far-probe", FAR_PROBE_TIMEOUT, move |sender| {
-                let _ = sender.send(probe_loopback(&device));
-            });
+        let probe = deadline::spawn("crossfx-far-probe", FAR_PROBE_TIMEOUT, move |sender| {
+            let _ = sender.send(probe_loopback(&device));
+        });
         let probe = match probe {
             Ok(probe) => probe,
             Err(error) => {
