@@ -3220,6 +3220,12 @@ impl<S: System> Engine<S> {
         let original = direction == DeviceDirection::Output && self.original.is_some();
         let lane = self.lanes.get_mut(direction);
         lane.target = Some(selection.target.clone());
+        if direction == DeviceDirection::Output {
+            // Design §2.1 rule 5: kept whenever the output lane targets a device, whether or not
+            // the microphone runs, for a detach to leave the echo canceller its last device.
+            self.far.last_output = Some(selection.target.clone());
+        }
+        let lane = self.lanes.get_mut(direction);
         if original || !lane.want_default {
             // On the device, playing nothing: the original FxSound has the virtual device, which
             // is left to it; or the power is off, and the sound goes straight to the device.
@@ -3442,6 +3448,7 @@ impl<S: System> Engine<S> {
     /// again with the plan they make now: the far end's loopback opened and the canceller built
     /// before its loop (`super::stream`). The cable's recorders record on through the gap.
     fn restart_microphone(&mut self) {
+        self.far.running_since = None;
         self.stop_lane(DeviceDirection::Input, Stop::Keep);
         self.lanes.input.needs_rules = self.lanes.input.enabled;
     }
@@ -3456,6 +3463,7 @@ impl<S: System> Engine<S> {
         let Some(stream) = self.lanes.input.stream.as_ref() else {
             self.far.waiting_since = None;
             self.far.next_probe = None;
+            self.far.running_since = None;
             return;
         };
         if !self.echo_cancel {
@@ -3485,10 +3493,18 @@ impl<S: System> Engine<S> {
             self.far.waiting_since = None;
             self.far.next_probe = None;
             if state == stream::EchoState::Running {
-                self.far.attempts = 0;
+                // Forgiven only once it has held (`echo::FAR_STABLE`): a loopback that fails
+                // again a moment after each restart is retried on the growing backoff.
+                let since = *self.far.running_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= echo::FAR_STABLE {
+                    self.far.attempts = 0;
+                }
+            } else {
+                self.far.running_since = None;
             }
             return;
         }
+        self.far.running_since = None;
         if self.far.waiting_since.is_none() {
             self.far.waiting_since = Some(now);
             if state == stream::EchoState::FarGone {

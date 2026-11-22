@@ -4768,6 +4768,101 @@ fn a_far_device_gone_is_waited_for_and_its_canceller_starts_afresh() {
     assert_eq!(echo_reports(&h), [(false, echo::STOPPED.to_owned())]);
 }
 
+/// Review a2: a far device whose loopback opens and fails again a second after every restart is
+/// probed on a growing backoff, not every 200 ms (each restart is a hole in the user's voice); a
+/// canceller that has held for `echo::FAR_STABLE` has the backoff forgiven.
+#[test]
+fn a_far_end_that_fails_again_after_each_restart_is_retried_on_a_growing_backoff() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.record_from(&cable_out.id);
+    h.tick(SUPERVISOR_PERIOD);
+    // Restart, run a second, fail; how long until the probe that restarts it.
+    let fail_and_wait = |h: &mut Harness| {
+        h.tick(Duration::from_secs(1));
+        far_state_now(h, stream::EchoState::FarFailed);
+        h.forget();
+        let probes = h.fake().probed.len();
+        let mut waited = Duration::ZERO;
+        while h.fake().probed.len() == probes {
+            h.tick(SUPERVISOR_PERIOD);
+            waited += SUPERVISOR_PERIOD;
+            assert!(waited < Duration::from_secs(20), "never probed");
+        }
+        assert!(restarted(h), "{:?}", h.did());
+        waited
+    };
+    let waits: Vec<Duration> = (0..5).map(|_| fail_and_wait(&mut h)).collect();
+    assert!(
+        waits.windows(2).all(|pair| pair[1] > pair[0]),
+        "the backoff grows: {waits:?}"
+    );
+    assert!(
+        waits[4] >= Duration::from_millis(BACKOFF_MS[4]),
+        "{waits:?}"
+    );
+    // Held for FAR_STABLE: forgiven, and the next failure is probed at the first step again.
+    h.tick(SUPERVISOR_PERIOD);
+    h.tick(echo::FAR_STABLE);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(h.engine.far.attempts, 0, "forgiven");
+    let again = fail_and_wait(&mut h);
+    assert!(again <= waits[0], "{again:?} against {waits:?}");
+}
+
+/// Review a3, design §2.1 rule 5: the output lane's last device is kept whenever it targets one,
+/// not only while the microphone runs. The original FxSound runs with every playback default on
+/// its virtual endpoint; the output lane moves from the speakers to the headphones and is
+/// detached before anything records: when a call opens the microphone, the far end is the
+/// headphones (rule 5), not the stale speakers and not "no device".
+#[test]
+fn the_output_lane_s_last_device_is_kept_while_the_microphone_is_closed() {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            headphones(),
+            fxsound(),
+            microphone(),
+            cable_in,
+            cable_out.clone(),
+        ],
+        all_roles(&fxsound().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.fake().original = Some("FxSound.exe (process 12364)".to_owned());
+    h.fake().recorder_pids = vec![42];
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: speakers().id,
+        direction: OUT,
+    });
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id,
+        direction: IN,
+    });
+    // Echo cancellation switched on while the output lane is on the speakers; then it moves.
+    h.send(UiToAudio::SetEchoCancel(true));
+    h.send(UiToAudio::SelectDevice {
+        node_name: headphones().id,
+        direction: OUT,
+    });
+    assert!(h.engine.lanes.input.stream.is_none(), "nothing records yet");
+    h.send(UiToAudio::DetachLane(OUT));
+    assert_eq!(h.engine.lanes.output.target, None);
+    h.tick(SUPERVISOR_PERIOD);
+    h.record_from(&cable_out.id);
+    assert!(h.engine.lanes.input.stream.is_some(), "the call opens it");
+    assert_eq!(far_of(&h), Some(headphones().id));
+    assert_eq!(
+        h.engine.far.choice,
+        endpoints::FarChoice::Device {
+            id: headphones().id,
+            rule: endpoints::FarRule::LastOutput,
+        }
+    );
+}
+
 /// The running canceller's findings go to the GUI once a second, with the far device's name and
 /// the rule that chose it; none before the stream thread has published any.
 #[test]

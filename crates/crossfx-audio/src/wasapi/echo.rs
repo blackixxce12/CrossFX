@@ -51,6 +51,12 @@ pub(crate) const CALLS_CHECK: Duration = Duration::from_secs(2);
 /// How often the running canceller's findings are sent ([`crossfx_core::messages::EchoCancelStats`]).
 pub(crate) const STATS_EVERY: Duration = Duration::from_secs(1);
 
+/// How long a microphone stream restarted after a far-end probe must run its canceller before the
+/// probes' backoff is forgiven. A loopback that opens and fails again a moment later (a
+/// Bluetooth endpoint flipping profiles, a driver returning buffer errors) is retried on a
+/// growing backoff rather than every 200 ms: each restart is a hole in the user's voice.
+pub(crate) const FAR_STABLE: Duration = Duration::from_secs(30);
+
 /// The far device is gone, or its loopback could not be opened, for longer than
 /// [`SPEAKERS_GRACE`]: the Linux text, which the app knows.
 pub(crate) const WAITING_FOR_SPEAKERS: &str = "waiting for the speakers";
@@ -142,6 +148,8 @@ pub(crate) struct FarEnd {
     /// The probes of a far device that could not be had: how many in a row, and when the next.
     pub(crate) attempts: u32,
     pub(crate) next_probe: Option<Instant>,
+    /// Since when the running stream's canceller has been fed without a break ([`FAR_STABLE`]).
+    pub(crate) running_since: Option<Instant>,
     /// The next stream's canceller starts from the hint (Q3-F3).
     pub(crate) forget_learnt: bool,
     /// What the GUI was last told.
@@ -162,6 +170,7 @@ impl Default for FarEnd {
             waiting_since: None,
             attempts: 0,
             next_probe: None,
+            running_since: None,
             forget_learnt: false,
             reported: None,
             stats_at: None,
