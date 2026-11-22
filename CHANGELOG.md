@@ -15,10 +15,13 @@ whose entries keep the names of their time. The format follows
   at a fractional rate through a 32-tap interpolator, whose errors stay at least 90 dB below full
   scale for tones up to 16 kHz, and held at its fill by a controller that settles on the clocks'
   difference, up to 5000 ppm either way, and then barely moves. Nothing is skipped or repeated any
-  more, a pause in the music does not move the pitch when it resumes, also on devices with long
-  periods such as Bluetooth headphones, and a device that delivers its sound a few packets at a
-  time, up to a tenth of a second's worth, as some Bluetooth and USB microphones do, gets the
-  cushion it needs. `docs/1.1.0-windows-audio.md` describes the design.
+  more. A pause in the music of two packets (20 ms) or longer neither drops sound nor moves the
+  pitch audibly (by a fraction of a cent at most) when it resumes, also on devices with long
+  periods such as Bluetooth headphones; the frames a shorter gap loses are made up by moving the
+  pitch less than two cents for a few seconds. A device that delivers its sound a few packets at
+  a time, up to a tenth of a second's worth, as some Bluetooth and USB microphones do, gets the
+  cushion it needs.
+  `docs/1.1.0-windows-audio.md` describes the design.
 - **`--status --json` reports each lane's ring.** `output.ring` and `input.ring` carry the
   counters of the document's `ring` for that lane alone, and `device_starved`, `overflow_jumps`,
   `drift_ppm`, `fill_frames` and `target_frames`; `output.processed_secs` and

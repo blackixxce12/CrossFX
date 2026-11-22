@@ -87,7 +87,8 @@
 //! clamp, and so does the latency a starved render device's silence left (`super::pump`). While
 //! the fill is that far up the controller holds still, so that it does not wind up on a backlog
 //! the jump takes away. A ring found above that region when the controller starts afresh after a
-//! pause or a starvation jumps at once ([`DriftControl::reset`]).
+//! starvation — or after a pause, above what the silence cut out took ("A source that stops") —
+//! jumps at once ([`DriftControl::reset`]). Every jump is counted.
 //!
 //! # A source that stops
 //!
@@ -98,9 +99,22 @@
 //! the stream thread takes it that the source has stopped, and runs what the ring lacks through
 //! the chain as silence ([`silence_lacking`]), so that the ring stands where it is kept meanwhile
 //! ([`Targets::quiet`]) after every write, the chain rings out rather than being cut off, and
-//! nothing is counted as an underrun. A source that comes back finds the ring at its fill, with
-//! nothing to prime again; what the drift control then finds above the region its set point stays
-//! in is made-up silence, which one jump drops unheard and uncounted ([`DriftControl::reset`]).
+//! nothing is counted as an underrun. A capture side that delivers in bursts is given longer than
+//! its bursts take — unless the ring would run dry at a write first, once nothing has come for the
+//! quiet wait: then the silence is made up at once, the chain's ring-out rather than an underrun.
+//!
+//! A source that comes back finds the ring at its fill, with nothing to prime again. What the ring
+//! then holds above the middle of the region its set point stays in
+//! ([`DriftControl::resume_fill`]) is, as far as it goes, the silence made up for the pause, right
+//! before the source's first frames: the first wake after them cuts it out there
+//! ([`FrameRing::cut`], the seam cross-faded) — nothing of the source is dropped and nothing is
+//! counted — and the drift control starts from there ([`DriftControl::reset_resumed`]). The
+//! packet clock starts again from the source's first packet: a loopback's packets in a pause are
+//! lost, not late, and a chain of their lengths would lag by them, the frames in flight reading
+//! packets too many. A gap too short to be taken for a pause — shorter than the quiet wait, or
+//! over before a wake sees it — has no silence made up: the frames it lost are lost from the ring,
+//! and the drift control fills it back, moving the pitch by up to about a thousand ppm (under two
+//! cents) for a few seconds.
 //!
 //! That is the loopback's rule alone. A microphone never goes quiet that way: it delivers a packet
 //! every period, silent or not, for as long as it runs, and a gap between two of them is late
@@ -486,8 +500,8 @@ impl Targets {
     /// finds is the ring's target and that much less a packet, give or take. Kept a period less
     /// half a packet higher, it is never found below the region the set point may stay in
     /// ([`Self::tolerance`]), which would walk the pitch up for seconds; found above it, what is
-    /// beyond is made-up silence, which one jump drops unheard (module docs, "A source that
-    /// stops").
+    /// beyond is made-up silence, which the first wake after the source's return cuts out
+    /// ([`FrameRing::cut`]; module docs, "A source that stops").
     pub(crate) const fn quiet(&self) -> usize {
         self.ring + self.period.saturating_sub(self.packet / 2)
     }
@@ -1039,10 +1053,10 @@ impl DriftControl {
     /// read at the integral until then.
     ///
     /// The fill the next observation finds is where the loop then holds it when that is inside
-    /// the region about the goal; one above that region is what the pause's silence or the
-    /// starvation's backlog left beyond it, and asks for one jump back ([`Self::jump_due`]) —
-    /// a walk down would move the pitch by up to [`SLEW_PPM`] for seconds (module docs,
-    /// "Jumps").
+    /// the region about the goal; one above that region is what the starvation's backlog left
+    /// beyond it — or a pause, beyond the silence cut out when its source came back — and asks
+    /// for one jump back ([`Self::jump_due`]), counted — a walk down would move the pitch by up to
+    /// [`SLEW_PPM`] for seconds (module docs, "Jumps").
     pub(crate) fn reset(&mut self) {
         self.filtered = None;
         self.far_for = 0.0;
@@ -1365,6 +1379,69 @@ mod tests {
             ramp(80, 20),
             "no fade: nothing of the ring was left to fade from"
         );
+    }
+
+    #[test]
+    fn a_cut_takes_out_only_the_frames_before_the_newest_and_cross_fades_the_seam() {
+        // Stereo, across the wrap: what was playing, the silence made up for a pause (a ramp of
+        // its own here, to be told apart), and the source's frames since it came back.
+        let frames = |from: f32, count: usize| -> Vec<f32> {
+            (0..count)
+                .flat_map(|i| [from + i as f32, -(from + i as f32)])
+                .collect()
+        };
+        let fill = |ring: &mut FrameRing| {
+            for _ in 0..3 {
+                assert_eq!(ring.push(&[0.0; 2 * 40]), 0);
+                pop(ring, 40, 1.0);
+            }
+            for (from, count) in [(1000.0, 20), (2000.0, 30), (3000.0, 30)] {
+                assert_eq!(ring.push(&frames(from, count)), 0);
+            }
+            // Part of what was playing has been played: the read position has history behind it.
+            pop(ring, 5, 1.0);
+        };
+        let mut ring = FrameRing::new(2, 100);
+        fill(&mut ring);
+        assert_eq!(ring.cut(30, 20), 20);
+        assert_eq!(ring.len(), 15 + 10 + 30);
+        let (out, short) = pop(&mut ring, 55, 1.0);
+        assert_eq!(short, 0);
+        // Everything before the seam as it was, on the grid exactly.
+        assert_eq!(
+            out[..2 * 25],
+            [frames(1005.0, 15), frames(2000.0, 10)].concat()
+        );
+        // The source's first frames cross-faded from the frames cut, then exactly.
+        let fade = 20;
+        for done in 0..fade {
+            let along = (done + 1) as f32 / (fade + 1) as f32;
+            let (fade_in, fade_out) = (along * std::f32::consts::FRAC_PI_2).sin_cos();
+            let want = (3000.0 + done as f32) * fade_in + (2010.0 + done as f32) * fade_out;
+            let got = out[2 * (25 + done)];
+            assert!(
+                (got - want).abs() < 1e-2,
+                "frame {done} of the fade: {got} for {want}"
+            );
+            assert_eq!(out[2 * (25 + done) + 1], -got, "the channels together");
+        }
+        assert_eq!(out[2 * 45..], frames(3020.0, 10));
+        // Off the grid, the interpolator reads the history the cut moved with what was before
+        // it: what is played before the seam comes near is what the ring without the cut plays.
+        let (mut cut, mut whole) = (FrameRing::new(2, 100), FrameRing::new(2, 100));
+        fill(&mut cut);
+        fill(&mut whole);
+        cut.cut(30, 20);
+        let ratio = 1.0 + 3e-3;
+        let (ahead, _) = pop(&mut cut, 8, ratio);
+        let (uncut, _) = pop(&mut whole, 8, ratio);
+        assert_eq!(ahead, uncut);
+        // Never into the newest frames, never more than there is.
+        let mut ring = FrameRing::new(1, 100);
+        ring.push(&[1.0; 40]);
+        assert_eq!(ring.cut(30, 25), 10);
+        assert_eq!(ring.cut(30, 5), 0);
+        assert_eq!(ring.len(), 30);
     }
 
     #[test]

@@ -1171,7 +1171,7 @@ mod tests {
                 scenario.gap = Some((from, from + pause));
                 let run = simulate(&scenario);
                 assert_eq!(run.underruns, 0, "{case}");
-                // What a jump drops after a pause is the silence made up for it: not counted.
+                // The silence made up for the pause is cut out, not jumped over: nothing counted.
                 assert_eq!(run.jumps, 0, "{case}: {:?}", run.jumped_at);
                 let after = run.worst_ppm(from + pause, 0.0);
                 assert!(after < 50.0, "{case}: {after:.0} ppm after the pause");
@@ -1187,6 +1187,90 @@ mod tests {
             }
         }
         println!("at most {worst:.1} ppm after a pause");
+    }
+
+    #[test]
+    fn a_loopback_pause_of_two_to_four_packets_neither_runs_the_ring_dry_nor_moves_the_pitch() {
+        // Long enough to be taken as a pause (two packets, 20 ms at least, seen at a wake), short
+        // enough that the packet clock's gap rule (four packets) would not have started it again
+        // by itself: the packets lost in it lagged its chain, and the frames in flight read too
+        // many (`LaneRing::render`, the quiet rule).
+        let mut worst = 0.0_f64;
+        for (packet, period) in [(480, 480), (441, 480), (960, 480), (480, 1056), (441, 1056)] {
+            for pause_packets in [2.5, 3.0, 3.5, 4.0] {
+                if period > 2 * packet && pause_packets < 3.0 {
+                    // A wake every 22 ms may come only after the source is back: no pause.
+                    continue;
+                }
+                for (ppm, stamped) in [(0.0, true), (100.0, true), (-1000.0, true), (100.0, false)]
+                {
+                    let pause = pause_packets * packet as f64 / 48_000.0;
+                    let case = format!(
+                        "packets of {packet}, periods of {period}, {ppm} ppm, {}, a pause of \
+                         {pause_packets} packets",
+                        if stamped { "stamped" } else { "not stamped" }
+                    );
+                    let mut scenario = Scenario::new(ppm, packet, period, 60.0);
+                    scenario.gap = Some((40.0, 40.0 + pause));
+                    if !stamped {
+                        scenario.stamps = None;
+                    }
+                    let run = simulate(&scenario);
+                    assert!(run.synthesized > 0, "{case}: not taken for a pause");
+                    assert_eq!(run.underruns, 0, "{case}: dry at {:?}", run.dry_at);
+                    // The silence is cut out, not jumped over: nothing dropped, nothing counted.
+                    assert_eq!(
+                        (run.jumps, run.dropped),
+                        (0, 0),
+                        "{case}: {:?}",
+                        run.jumped_at
+                    );
+                    let after = run.worst_ppm(40.0 + pause, ppm);
+                    assert!(after < 30.0, "{case}: {after:.0} ppm after the pause");
+                    worst = worst.max(after);
+                }
+            }
+        }
+        println!("at most {worst:.1} ppm after a short pause");
+    }
+
+    #[test]
+    fn a_pause_in_a_loopback_that_delivers_in_bursts_never_runs_the_ring_dry() {
+        // The quiet rule waits for longer than the bursts take — unless the ring would run dry at
+        // a write first, once nothing has come for the quiet wait (`LaneRing::render`).
+        for (burst, packet, pause, stamped, polled) in [
+            (2, 480, 0.5, true, false),
+            (3, 480, 0.5, true, false),
+            (3, 480, 0.1, true, false),
+            (3, 480, 0.5, false, false),
+            (3, 480, 0.5, true, true),
+            (6, 480, 0.3, false, false),
+            (10, 144, 0.5, false, false),
+        ] {
+            let case = format!(
+                "{burst} packets of {packet} at a time, {}{}, a pause of {pause} s",
+                if stamped { "stamped" } else { "not stamped" },
+                if polled { ", polled" } else { "" }
+            );
+            let mut scenario = Scenario::new(100.0, packet, 480, 60.0);
+            scenario.burst_size = burst;
+            scenario.polled = polled;
+            if !stamped {
+                scenario.stamps = None;
+            }
+            scenario.gap = Some((40.0, 40.0 + pause));
+            let run = simulate(&scenario);
+            assert!(run.synthesized > 0, "{case}: not taken for a pause");
+            assert!(
+                run.dry_at.iter().all(|&at| at < 2.0),
+                "{case}: dry at {:?}",
+                run.dry_at
+            );
+            assert_eq!(run.jumps, 0, "{case}: {:?}", run.jumped_at);
+            let after = run.worst_ppm(40.0 + pause, 100.0);
+            println!("{case}: at most {after:.1} ppm off after it");
+            assert!(after < 100.0, "{case}: {after:.0} ppm after the pause");
+        }
     }
 
     #[test]
@@ -1266,6 +1350,52 @@ mod tests {
                 "{case}: the ring at {after:.0} after, {before:.0} before"
             );
             assert!(worst < 100.0, "{case}: {worst:.0} ppm off");
+        }
+    }
+
+    #[test]
+    fn a_stall_amid_long_bursts_without_stamps_does_not_stop_the_drift_control() {
+        // Bursts longer than the packet clock's gap start it again at every burst, and it never
+        // settles: the wait for it after the starvation ends after a window's time
+        // (`LaneRing::awaiting`), and the loop goes on holding the fill against the clocks.
+        for (burst, packet, ppm, direction) in [
+            (6, 480, 100.0, DeviceDirection::Output),
+            (6, 480, 300.0, DeviceDirection::Input),
+            (8, 480, 100.0, DeviceDirection::Input),
+            (10, 480, 100.0, DeviceDirection::Output),
+            (10, 144, 100.0, DeviceDirection::Output),
+        ] {
+            let case = format!(
+                "{} lane, {burst} packets of {packet} at a time, {ppm} ppm",
+                direction.key()
+            );
+            let mut scenario = Scenario::new(ppm, packet, 480, 140.0).on(direction);
+            (scenario.burst_size, scenario.stamps) = (burst, None);
+            scenario.stall = Some((80.0, 0.030));
+            let run = simulate(&scenario);
+            assert_eq!(run.underruns, 0, "{case}: dry at {:?}", run.dry_at);
+            assert_eq!(run.starved, 1, "{case}");
+            assert!(
+                (1..=2).contains(&run.jumps)
+                    && run
+                        .jumped_at
+                        .iter()
+                        .all(|&(at, _)| (80.0..81.0).contains(&at)),
+                "{case}: {:?}",
+                run.jumped_at
+            );
+            for from in (81..140).step_by(5) {
+                let from = f64::from(from);
+                assert!(
+                    run.between(from, from + 5.0).count() > 0,
+                    "{case}: no observation from {from} s"
+                );
+            }
+            let (mean, _) = run.ppm_spread(110.0);
+            assert!(
+                (mean - ppm).abs() < 15.0,
+                "{case}: {mean:.1} ppm read for {ppm}"
+            );
         }
     }
 
