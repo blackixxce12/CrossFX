@@ -1,0 +1,1585 @@
+// ==UserScript==
+// @name         CrossFX speed modes
+// @name:{LANG}  {NAME}
+// @namespace    https://github.com/blackixxce12/CrossFX
+// @version      {SCRIPT_REV}
+// @description  Normal / Slowed / Speed / Slowed + Reverb modes of CrossFX for web players
+// @description:{LANG} {DESCRIPTION}
+// @author       CrossFX contributors
+// @license      AGPL-3.0-or-later
+// @homepageURL  https://github.com/blackixxce12/CrossFX
+// @supportURL   https://github.com/blackixxce12/CrossFX/issues
+// @icon         data:image/png;base64,{ICON_32}
+// @match        *://*/*
+// @exclude      *://meet.google.com/*
+// @exclude      *://zoom.us/*
+// @exclude      *://*.zoom.us/*
+// @exclude      *://teams.microsoft.com/*
+// @exclude      *://teams.live.com/*
+// @exclude      *://teams.cloud.microsoft/*
+// @exclude      *://web.telegram.org/*
+// @exclude      *://web.whatsapp.com/*
+// @exclude      *://discord.com/*
+// @exclude      *://*.discord.com/*
+// @exclude      *://app.slack.com/*
+// @exclude      *://*.itch.zone/*
+// @exclude      *://itch.io/*
+// @exclude      *://*.itch.io/*
+// @exclude      *://poki.com/*
+// @exclude      *://*.poki.com/*
+// @exclude      *://*.poki-gdn.com/*
+// @exclude      *://crazygames.com/*
+// @exclude      *://*.crazygames.com/*
+// @run-at       document-start
+// @sandbox      raw
+// @inject-into  auto
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_info
+// @connect      127.0.0.1
+// @updateURL    none
+// @downloadURL  none
+// ==/UserScript==
+// {FALLBACK_NOTE}
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 CrossFX contributors. Source: https://github.com/blackixxce12/CrossFX
+
+// ---------------------------------------------------------------------------------------------
+// The template (docs/1.1.0-speed-modes.md, "The browser script"; design §2.1).
+//
+// CrossFX serves this file with its placeholders filled. Each placeholder is a name in curly
+// braces where it stands; this note names them without the braces, so that a filler which
+// replaces every occurrence never touches the note:
+// - LANG / NAME and LANG / DESCRIPTION: the `@name:` and `@description:` lines are each written
+//   once per translation table (29 lines each), LANG being the manager's language tag (table
+//   `ua` -> `uk`, `no` -> `nb`, `pt-br` -> `pt-BR`), NAME and DESCRIPTION the table's strings.
+// - SCRIPT_REV: the integer script revision (1, 2, ...), the same value as `script_rev` below.
+// - ICON_32: the base64 of the 32 px PNG icon.
+// - FALLBACK_NOTE: three to five comment lines in the interface language, each starting with
+//   `// `, telling a reader who sees this text instead of an install page what to do.
+// - CONFIG: the one placeholder outside the comments, inside the string literal CONFIG_JSON
+//   below. It becomes the JSON of the per-install values written as the contents of a
+//   JavaScript string: serde_json's string escaping, plus every
+//   `<` as backslash, u, 0, 0, 3, c, and U+2028 / U+2029 as the same escapes (V2-5). Its fields:
+//     "key"        32 lower-case hex digits: K, sent as the X-CrossFX-Key header;
+//     "proof"      32 lower-case hex digits: S, expected back as the X-CrossFX-Proof header;
+//     "events"     16 lower-case hex digits: E, the duplicate guard's event token (§2.1.9);
+//     "ports"      the candidate ports in search order, each one of 27463, 21463, 23463,
+//                  25463, no repeats, CrossFX's `last_port` first;
+//     "script_rev" the integer revision, 1 to 999;
+//     "sites"      optional: {"hook": [...], "guard": [...], "skip": [...]}, the site lists
+//                  CrossFX had when it served the script (§2.1.2); each list validated alone,
+//                  and the script's own constants stand in for a missing or invalid one.
+//   Anything else in the object is ignored. A value that fails its check leaves the script
+//   inert: no listeners, no hooks, no requests.
+// Unfilled, the file is valid JavaScript: the metadata is comments and CONFIG_JSON is a plain
+// string that does not parse as JSON, so the bootstrap at the bottom stays inert, and the tests
+// (assets/browser/tests) load it as it is and call createCrossfx(env) with their own values.
+// ---------------------------------------------------------------------------------------------
+
+const CONFIG_JSON = "{CONFIG}";
+
+// The only ports a request can ever go to (owner's answer 9.13). A request URL is built from
+// these numbers, two path literals and checked query values, nothing else (§2.1.6).
+const CROSSFX_CANDIDATE_PORTS = Object.freeze([27463, 21463, 23463, 25463]);
+
+/**
+ * The whole script as one factory (§2.1.8). `env` supplies everything from the outside world:
+ *
+ * - `config`: the parsed configuration (the CONFIG fields above);
+ * - `request(options)`: GM_xmlhttpRequest;
+ * - `getValue(name, fallback)`, `setValue(name, value)`: GM_getValue / GM_setValue;
+ * - `info`: GM_info, or undefined;
+ * - `win`: the script's `window` (listeners, document, location, navigator, Event);
+ * - `page`: the page's own global (`unsafeWindow`), whose prototypes the hooks patch; `win`
+ *   when absent;
+ * - `exportFunction`: Firefox's exportFunction, present only in a Gecko content world;
+ * - `now()`: milliseconds of wall-clock time; `setTimer(fn, ms)` / `clearTimer(id)`;
+ * - `randomHex(n)`: n random lower-case hex digits (the frame id).
+ *
+ * It returns `{ start, debug }`. Nothing happens before `start()`.
+ */
+function createCrossfx(env) {
+  'use strict';
+
+  // ------------------------------------------------------------------ natives, taken at start
+  // A page that patches built-ins after this point cannot reach into the script (§2.1.1); one
+  // that patched them before a late start can, which §7.3 accepts. Every helper below calls a
+  // function value captured here, never a method looked up later.
+  const bindCall = (fn) => Function.prototype.call.bind(fn);
+  const ReflectApply = Reflect.apply;
+  const ObjectFreeze = Object.freeze;
+  const ObjectDefineProperty = Object.defineProperty;
+  const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const ArrayIsArray = Array.isArray;
+  const JSONParse = JSON.parse;
+  const NumberIsFinite = Number.isFinite;
+  const NumberIsSafeInteger = Number.isSafeInteger;
+  const MathFloor = Math.floor;
+  const MathRandom = Math.random;
+  const hasOwn = bindCall(Object.prototype.hasOwnProperty);
+  const charCodeAt = bindCall(String.prototype.charCodeAt);
+  const strSlice = bindCall(String.prototype.slice);
+  const strToLowerCase = bindCall(String.prototype.toLowerCase);
+  const numToFixed = bindCall(Number.prototype.toFixed);
+  const NativeSet = Set;
+  const setAdd = bindCall(Set.prototype.add);
+  const setDelete = bindCall(Set.prototype.delete);
+  const setForEach = bindCall(Set.prototype.forEach);
+  const NativeWeakMap = WeakMap;
+  const weakMapGet = bindCall(WeakMap.prototype.get);
+  const weakMapSet = bindCall(WeakMap.prototype.set);
+  const NativeWeakSet = WeakSet;
+  const weakSetAdd = bindCall(WeakSet.prototype.add);
+  const weakSetHas = bindCall(WeakSet.prototype.has);
+  const NativeWeakRef = typeof WeakRef === 'function' ? WeakRef : null;
+  const weakRefDeref = NativeWeakRef ? bindCall(NativeWeakRef.prototype.deref) : null;
+
+  const request = env.request;
+  const now = env.now;
+  const setTimer = env.setTimer;
+  const clearTimer = env.clearTimer;
+  const win = env.win;
+  const page = env.page || env.win;
+  const winAddListener = win.addEventListener;
+  const winRemoveListener = win.removeEventListener;
+  const winDispatch = win.dispatchEvent;
+  const EventCtor = win.Event;
+
+  // ------------------------------------------------------------------------------- constants
+  const PORTS = CROSSFX_CANDIDATE_PORTS;
+  const PATH_HELLO = '/v1/hello';
+  const PATH_STATE = '/v1/state';
+  const REQUEST_TIMEOUT_MS = 1500;
+  const DORMANT_AFTER_MS = 14 * 24 * 3600 * 1000;
+  const SEEN_WRITE_EVERY_MS = 3600 * 1000;
+  const SEEN_FUTURE_SLACK_MS = 24 * 3600 * 1000;
+  const BUSY_RECENT_MS = 5000;
+  const FAILSAFE_MS = 3000;
+  const DEFAULT_POLL_MS = 500;
+  const MIN_POLL_MS = 250;
+  const MAX_POLL_MS = 5000;
+  const PAUSED_POLL_MS = 5000;
+  const RETRY_MS = ObjectFreeze([1000, 2000, 4000, 8000, 15000]);
+  const KICK_GAP_MS = 50;
+  const RATE_MIN = 0.5;
+  const RATE_MAX = 2.0;
+  const WRITE_MIN = 0.0625;
+  const WRITE_MAX = 16;
+  const MIN_DURATION_S = 10;
+  const LIVE_DURATION_S = 86400;
+  const FIGHT_WINDOW_MS = 10000;
+  const FIGHT_MAX = 20;
+  const SILENT_AFTER_MS = 2000;
+  const COUNT_MAX = 999;
+  const VERSION_MAX = 999999999999;
+  const SITES_REV_MAX = 999999999;
+  const LIST_MAX = 32;
+  const HOOK_MISSES_TO_DROP = 2;
+  const KNOWN_HANDLERS = ObjectFreeze(['tampermonkey', 'violentmonkey', 'scriptcat']);
+  const PITCH_NAMES = ObjectFreeze(['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']);
+
+  // The site lists' constants (§2.1.2), used when neither the cache nor the configuration has a
+  // valid list. [A: Apple Music's players] The served lists replace them without a reinstall.
+  const CONST_SITES = ObjectFreeze({
+    rev: 0,
+    hook: ObjectFreeze(['open.spotify.com', 'soundcloud.com', 'music.apple.com']),
+    guard: ObjectFreeze(['open.spotify.com', 'music.apple.com']),
+    skip: ObjectFreeze([]),
+  });
+
+  // The in-script copy of @exclude (§2.1.3): a frame the manager still injects into, say after a
+  // redirect, stays untouched. Matching is exact host or a `.`-suffix, so each entry covers its
+  // subdomains too. A test keeps this list and the metadata block in step.
+  const EXCLUDED_HOSTS = ObjectFreeze([
+    'meet.google.com', 'zoom.us', 'teams.microsoft.com', 'teams.live.com', 'teams.cloud.microsoft',
+    'web.telegram.org', 'web.whatsapp.com', 'discord.com', 'app.slack.com', 'itch.zone', 'itch.io',
+    'poki.com', 'poki-gdn.com', 'crazygames.com',
+  ]);
+
+  // Media events do not bubble; a capture listener on the window still sees them (§2.1.2).
+  const MEDIA_EVENTS = ObjectFreeze([
+    'play', 'playing', 'pause', 'ended', 'ratechange', 'loadstart', 'loadedmetadata',
+    'durationchange', 'volumechange', 'waiting', 'seeking', 'emptied', 'timeupdate',
+  ]);
+  const CAPTURE_PASSIVE = ObjectFreeze({ capture: true, passive: true });
+
+  // ------------------------------------------------------------------------ small validators
+  // Character loops rather than regular expressions: RegExp.prototype.test looks `exec` up on
+  // the prototype at every call, which a page could replace after the start.
+  function own(object, name) {
+    return object !== null && typeof object === 'object' && hasOwn(object, name)
+      ? object[name] : undefined;
+  }
+  function isLowerHex(value, length) {
+    if (typeof value !== 'string' || value.length !== length) return false;
+    for (let i = 0; i < length; i++) {
+      const c = charCodeAt(value, i);
+      if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+    }
+    return true;
+  }
+  // [A-Za-z0-9._-]{min,max}: every query value and the instance id (§2.1.6, §2.3).
+  function isToken(value, min, max) {
+    if (typeof value !== 'string' || value.length < min || value.length > max) return false;
+    for (let i = 0; i < value.length; i++) {
+      const c = charCodeAt(value, i);
+      if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        || c === 46 || c === 95 || c === 45)) return false;
+    }
+    return true;
+  }
+  function isIntIn(value, min, max) {
+    return typeof value === 'number' && NumberIsSafeInteger(value) && value >= min && value <= max;
+  }
+  // ^(?=.{1,253}$)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$, and not an IP literal (a numeric last
+  // label: no top-level domain is all digits). §2.1.2.
+  function isHost(value) {
+    if (typeof value !== 'string' || value.length < 1 || value.length > 253) return false;
+    let labels = 1;
+    let labelLength = 0;
+    let labelDigitsOnly = true;
+    for (let i = 0; i < value.length; i++) {
+      const c = charCodeAt(value, i);
+      if (c === 46) {
+        if (labelLength === 0) return false;
+        labels++;
+        labelLength = 0;
+        labelDigitsOnly = true;
+        continue;
+      }
+      const digit = c >= 48 && c <= 57;
+      if (!(digit || (c >= 97 && c <= 122) || c === 45)) return false;
+      if (!digit) labelDigitsOnly = false;
+      labelLength++;
+      if (labelLength > 63) return false;
+    }
+    return labels >= 2 && labelLength > 0 && !labelDigitsOnly;
+  }
+  function startsWith(value, prefix) {
+    return typeof value === 'string' && value.length >= prefix.length
+      && strSlice(value, 0, prefix.length) === prefix;
+  }
+  // Exact host or a `.`-suffix of it, on primitives only (§2.1.2).
+  function hostIn(host, list) {
+    if (typeof host !== 'string' || host.length === 0) return false;
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (host === entry) return true;
+      if (host.length > entry.length + 1
+        && strSlice(host, host.length - entry.length - 1) === '.' + entry) return true;
+    }
+    return false;
+  }
+  function indexIn(list, value) {
+    for (let i = 0; i < list.length; i++) if (list[i] === value) return i;
+    return -1;
+  }
+  function clamp(value, min, max) {
+    return value < min ? min : value > max ? max : value;
+  }
+  function fixed3(value) {
+    return numToFixed(value, 3);
+  }
+  function countValue(n) {
+    return '' + clamp(MathFloor(n), 0, COUNT_MAX);
+  }
+  function safeRead(object, name) {
+    try {
+      return object[name];
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  // ----------------------------------------------------------------------- the configuration
+  function readList(list) {
+    if (!ArrayIsArray(list) || list.length > LIST_MAX) return null;
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      if (!isHost(list[i])) return null;
+      out[out.length] = list[i];
+    }
+    return ObjectFreeze(out);
+  }
+  // Each list on its own: a hostile or broken list falls back alone, to `fallback`'s.
+  function readSites(sites, rev, fallback) {
+    return ObjectFreeze({
+      rev: rev,
+      hook: readList(own(sites, 'hook')) || fallback.hook,
+      guard: readList(own(sites, 'guard')) || fallback.guard,
+      skip: readList(own(sites, 'skip')) || fallback.skip,
+    });
+  }
+  function readConfig(config) {
+    if (config === null || typeof config !== 'object') return null;
+    const key = own(config, 'key');
+    const proof = own(config, 'proof');
+    const events = own(config, 'events');
+    if (!isLowerHex(key, 32) || !isLowerHex(proof, 32) || !isLowerHex(events, 16)) return null;
+    const ports = own(config, 'ports');
+    if (!ArrayIsArray(ports) || ports.length < 1 || ports.length > PORTS.length) return null;
+    const order = [];
+    for (let i = 0; i < ports.length; i++) {
+      const at = indexIn(PORTS, ports[i]);
+      if (at < 0 || indexIn(order, PORTS[at]) >= 0) return null;
+      order[order.length] = PORTS[at];
+    }
+    const rev = own(config, 'script_rev');
+    if (!isIntIn(rev, 1, COUNT_MAX)) return null;
+    const sites = own(config, 'sites');
+    return ObjectFreeze({
+      key: key,
+      proof: proof,
+      events: events,
+      order: ObjectFreeze(order),
+      rev: rev,
+      sites: sites !== null && typeof sites === 'object' ? readSites(sites, 0, CONST_SITES) : CONST_SITES,
+    });
+  }
+
+  const cfg = readConfig(env.config);
+
+  // ------------------------------------------------------------------------------ the state
+  let started = false;
+  let inert = '';                // '' while working; else why the script does nothing here
+  let quiet = false;             // the served `skip` list now names this host
+  let dormant = false;
+  let world = 'page';
+  let engine = 'other';
+  let late = false;
+  let topFrame = 0;
+  let handler = 'other';
+  let host = '';
+  let landing = null;            // the landing page's nonce, or null
+  let frameId = '';
+  let answeredProbe = false;     // d=1: a second copy probed in this frame (§2.1.9)
+  let hooksOn = false;
+  let hookMiss = 0;              // o=1: the self-check dropped the hooks (§2.1.1)
+  let hookMisses = 0;
+  const installedHooks = [];
+  let sites = CONST_SITES;       // the lists in use; sites.rev is `k`
+  let storedSitesRev = 0;        // the `rev` last read from or written to GM storage
+  let seenMemory = null;         // the in-memory copy of `seen_ms`
+  let helloDone = false;         // one hello probe per page load at most
+  let dormantPlayListener = null;
+  let pollingWanted = false;     // a media element was registered: requests may go out
+  const records = new NativeWeakMap();
+  const refs = new NativeSet();
+  const seenByPlay = new NativeWeakSet();
+  const shadowRoots = new NativeWeakSet();
+
+  // The last valid state answer (§2.3), kept across a fail-safe restore so that the first valid
+  // answer of a later round, even a 204, brings the rate back (§2.1.6).
+  let applied = null;
+  let restored = false;          // the fail-safe put every element back
+  // Talking to CrossFX (§2.1.6).
+  const net = {
+    lastGoodPort: 0,
+    lastValidAt: -Infinity,
+    failStreak: 0,               // consecutive rounds without a valid answer
+    streakStartAt: 0,            // when the first of them started
+    inFlight: false,
+    again: false,                // a kick arrived while a round was in flight
+    lastRoundAt: -Infinity,
+    pollTimer: null,
+    watchdog: null,
+    seq: 0,
+    rounds: 0,
+  };
+
+  // ------------------------------------------------------------------------ listeners, events
+  function listen(type, fn, options) {
+    ReflectApply(winAddListener, win, [type, fn, options]);
+  }
+  function unlisten(type, fn, capture) {
+    ReflectApply(winRemoveListener, win, [type, fn, capture]);
+  }
+  function dispatch(name) {
+    ReflectApply(winDispatch, win, [new EventCtor(name)]);
+  }
+
+  // The landing page's markers: attributes on <html> that page.js reads (§2.1, §2.1.9, §5.3).
+  function markLanding(name, value) {
+    if (landing === null) return;
+    const doc = safeRead(win, 'document');
+    const set = function () {
+      const root = safeRead(doc, 'documentElement');
+      if (root) {
+        try {
+          root.setAttribute(name, value);
+        } catch (e) { /* the page goes without the marker */ }
+        return true;
+      }
+      return false;
+    };
+    if (!set()) {
+      const later = function () {
+        unlisten('DOMContentLoaded', later, false);
+        set();
+      };
+      listen('DOMContentLoaded', later, false);
+    }
+  }
+
+  // ---------------------------------------------------------- one script in two managers (§2.1.9)
+  // Before any hook or listener: probe, and go inert if another copy of this install answers.
+  // Only then answer probes ourselves, so a copy never answers its own. The names carry E, so a
+  // page that does not know it can neither detect the guard nor fake an answer.
+  function handshake() {
+    const probe = 'crossfx-' + cfg.events + '-probe';
+    const present = 'crossfx-' + cfg.events + '-present';
+    let heard = false;
+    const onPresent = function () {
+      heard = true;
+    };
+    try {
+      listen(present, onPresent, true);
+      dispatch(probe);
+    } catch (e) { /* no answer, no duplicate */ }
+    try {
+      unlisten(present, onPresent, true);
+    } catch (e) { /* nothing to remove */ }
+    if (heard) return false;
+    listen(probe, function () {
+      answeredProbe = true;
+      try {
+        dispatch(present);
+      } catch (e) { /* the other copy stays active; both poll */ }
+    }, true);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------- handler, world, start
+  // One rule everywhere (V2-8): a string, lower-cased, spaces to `_`, then [a-z0-9._-]{1,32}.
+  function normaliseHandler(info) {
+    const value = safeRead(info, 'scriptHandler');
+    if (typeof value !== 'string' || value.length < 1 || value.length > 64) return 'other';
+    const lower = strToLowerCase(value);
+    let out = '';
+    for (let i = 0; i < lower.length; i++) {
+      const c = charCodeAt(lower, i);
+      out += c === 32 ? '_' : strSlice(lower, i, i + 1);
+    }
+    for (let i = 0; i < out.length; i++) {
+      const c = charCodeAt(out, i);
+      if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c === 46 || c === 95 || c === 45)) {
+        return 'other';
+      }
+    }
+    return out.length <= 32 ? out : 'other';
+  }
+  function infoSetting(name) {
+    const value = safeRead(env.info, name);
+    return typeof value === 'string' ? strToLowerCase(value) : '';
+  }
+  // §2.1.1: the Gecko content world is the one observable sign; a handler setting that says
+  // isolated gives DOM-only; anything else is the page world, provisionally (the self-check
+  // decides). `window !== unsafeWindow` is not a sign: with grants both managers wrap `window`
+  // even in the page world (fix V-2).
+  function detectWorld() {
+    let gecko = typeof env.exportFunction === 'function';
+    if (!gecko) gecko = safeRead(win, 'wrappedJSObject') != null;
+    if (gecko) return 'gecko';
+    const sandbox = infoSetting('sandboxMode');      // [A: Tampermonkey's strings; L0]
+    const inject = infoSetting('injectInto');        // [A: Violentmonkey's strings; L0]
+    if (sandbox === 'js' || sandbox === 'dom' || inject === 'content') return 'isolated';
+    return 'page';
+  }
+  // [A: per engine] `e` is a count only; nothing depends on it.
+  function detectEngine() {
+    if (world === 'gecko' || typeof safeRead(page, 'mozInnerScreenX') === 'number') return 'gecko';
+    if (safeRead(safeRead(win, 'navigator'), 'userAgentData') != null) return 'chromium';
+    return 'other';
+  }
+  // A parser-inserted classic page script: http(s) source, none of async, defer, module. Inline
+  // scripts and extension, blob: and data: sources do not count (managers and blockers insert
+  // those at document-start) [A].
+  function isPageScript(script) {
+    try {
+      if (script.hasAttribute('async') || script.hasAttribute('defer')) return false;
+      const type = script.getAttribute('type');
+      if (typeof type === 'string' && strToLowerCase(type) === 'module') return false;
+      const src = script.src;
+      return startsWith(src, 'http:') || startsWith(src, 'https:');
+    } catch (e) {
+      return false;
+    }
+  }
+  // Late start (§2.1.1): the document is past loading, or a page script is already in it. The
+  // natives may then be the page's patched ones, so no hooks, only DOM discovery and a scan.
+  function detectLateStart() {
+    const doc = safeRead(win, 'document');
+    try {
+      if (doc.readyState !== 'loading') return true;
+      const scripts = doc.getElementsByTagName('script');
+      const current = doc.currentScript;
+      for (let i = 0; i < scripts.length; i++) {
+        if (scripts[i] !== current && isPageScript(scripts[i])) return true;
+      }
+      return false;
+    } catch (e) {
+      return true;   // unknown: the safe side is DOM-only
+    }
+  }
+  function frameHost() {
+    let value = safeRead(safeRead(win, 'location'), 'hostname');
+    if (typeof value !== 'string') return '';
+    value = strToLowerCase(value);
+    if (value.length > 0 && charCodeAt(value, value.length - 1) === 46) {
+      value = strSlice(value, 0, value.length - 1);
+    }
+    return value;
+  }
+  function isTopFrame() {
+    try {
+      return page.self === page.top ? 1 : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+  function makeFrameId() {
+    let id = '';
+    try {
+      if (typeof env.randomHex === 'function') id = env.randomHex(16);
+    } catch (e) { id = ''; }
+    if (!isLowerHex(id, 16)) {
+      id = '';
+      for (let i = 0; i < 16; i++) id += '0123456789abcdef'[MathFloor(MathRandom() * 16) & 15];
+    }
+    return id;
+  }
+
+  // ----------------------------------------------------------------- dormancy and `seen_ms`
+  function readSeen() {
+    let value;
+    try {
+      value = env.getValue('seen_ms', null);
+    } catch (e) {
+      value = null;
+    }
+    return typeof value === 'number' && NumberIsFinite(value) ? value : null;
+  }
+  // Dormant (§2.1.1): `seen_ms` unset, or older than 14 days. A value in the future (a clock
+  // set back) counts as recent; the next valid answer rewrites it.
+  function isDormant(at) {
+    const seen = readSeen();
+    seenMemory = seen;
+    return seen === null || at - seen > DORMANT_AFTER_MS;
+  }
+  // Written only when the stored value is over an hour old (or in the future): each write is a
+  // broadcast to every tab of both managers (§2.1, "Write rate").
+  function noteSeen(at) {
+    seenMemory = at;
+    const stored = readSeen();
+    if (stored !== null && at - stored <= SEEN_WRITE_EVERY_MS && stored - at <= SEEN_FUTURE_SLACK_MS) {
+      return;
+    }
+    try {
+      env.setValue('seen_ms', at);
+    } catch (e) { /* the next answer tries again */ }
+  }
+
+  // --------------------------------------------------------------------- site lists (§2.1.2)
+  function loadSites() {
+    let cached;
+    try {
+      cached = env.getValue('sites', null);
+    } catch (e) {
+      cached = null;
+    }
+    const rev = own(cached, 'rev');
+    if (isIntIn(rev, 1, SITES_REV_MAX)) {
+      storedSitesRev = rev;
+      return readSites(cached, rev, cfg.sites);
+    }
+    return cfg.sites;
+  }
+  // Served lists come only inside a valid answer (the proof); they choose among behaviours the
+  // script has, and never reach a request. The hook and guard lists take effect at the next
+  // start (hooks are decided before any answer can arrive); `skip` at once.
+  function takeServedSites(served) {
+    const rev = own(served, 'rev');
+    if (!isIntIn(rev, 1, SITES_REV_MAX) || rev === sites.rev) return;
+    const next = readSites(served, rev, cfg.sites);
+    if (rev !== storedSitesRev) {
+      try {
+        env.setValue('sites', { rev: rev, hook: next.hook, guard: next.guard, skip: next.skip });
+        storedSitesRev = rev;
+      } catch (e) { /* cached next time */ }
+    }
+    sites = ObjectFreeze({ rev: rev, hook: sites.hook, guard: sites.guard, skip: next.skip });
+    if (hostIn(host, sites.skip)) goQuiet();
+  }
+  function goQuiet() {
+    if (quiet) return;
+    restoreAll();
+    quiet = true;
+    stopTimers();
+  }
+
+  // ----------------------------------------------------------------------- hooks (§2.1.1-2.1.2)
+  // Only on hook-list hosts, early start, page or Gecko content world, not dormant. The hooks
+  // register the element and call the native. No disguise: no global patch of the functions'
+  // text form, so a page can see them on these three hosts (§7.3).
+  function defineHook(proto, name, wrapper, desc) {
+    if (world === 'gecko') {
+      env.exportFunction(wrapper, proto, { defineAs: name });
+    } else {
+      ObjectDefineProperty(proto, name, {
+        value: wrapper,
+        writable: desc.writable,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+      });
+    }
+    installedHooks[installedHooks.length] = { proto: proto, name: name, desc: desc, now: proto[name] };
+  }
+  function hookMethod(proto, name, onCall) {
+    let desc;
+    try {
+      desc = ObjectGetOwnPropertyDescriptor(proto, name);
+    } catch (e) {
+      return;
+    }
+    if (!desc || typeof desc.value !== 'function' || (!desc.configurable && !desc.writable)) return;
+    const native = desc.value;
+    const wrapper = function () {
+      if (hooksOn) {
+        try {
+          onCall(this);
+        } catch (e) { /* the native call goes on */ }
+      }
+      return ReflectApply(native, this, arguments);
+    };
+    try {
+      defineHook(proto, name, wrapper, desc);
+    } catch (e) { /* this one stays unhooked */ }
+  }
+  function hookShadow(proto) {
+    let desc;
+    try {
+      desc = ObjectGetOwnPropertyDescriptor(proto, 'attachShadow');
+    } catch (e) {
+      return;
+    }
+    if (!desc || typeof desc.value !== 'function' || (!desc.configurable && !desc.writable)) return;
+    const native = desc.value;
+    const wrapper = function () {
+      const root = ReflectApply(native, this, arguments);
+      if (hooksOn) {
+        try {
+          onShadowRoot(root);
+        } catch (e) { /* the root stays unknown */ }
+      }
+      return root;
+    };
+    try {
+      defineHook(proto, 'attachShadow', wrapper, desc);
+    } catch (e) { /* unhooked */ }
+  }
+  function installHooks() {
+    let mediaProto;
+    let elementProto;
+    try {
+      mediaProto = page.HTMLMediaElement.prototype;
+      elementProto = page.Element.prototype;
+    } catch (e) {
+      return;
+    }
+    hooksOn = true;
+    hookMethod(mediaProto, 'play', function (el) {
+      weakSetAdd(seenByPlay, el);
+      register(el);
+    });
+    hookMethod(mediaProto, 'load', register);
+    hookMethod(mediaProto, 'pause', register);
+    hookShadow(elementProto);
+    if (installedHooks.length === 0) hooksOn = false;
+  }
+  // Put the natives back where ours are still in place; a wrapper the page wrapped again stays,
+  // and is a plain pass-through now that hooksOn is false.
+  function dropHooks() {
+    hooksOn = false;
+    for (let i = 0; i < installedHooks.length; i++) {
+      const hook = installedHooks[i];
+      try {
+        if (hook.proto[hook.name] === hook.now) ObjectDefineProperty(hook.proto, hook.name, hook.desc);
+      } catch (e) { /* left as a pass-through */ }
+    }
+    installedHooks.length = 0;
+  }
+  // The hook self-check (§2.1.1): a `play` for an element the patched play() never saw, with
+  // neither `autoplay` nor `controls` set, is a miss. Two misses in one load: o=1, DOM-only.
+  function selfCheck(el) {
+    if (!hooksOn || weakSetHas(seenByPlay, el)) return;
+    if (safeRead(el, 'autoplay') || safeRead(el, 'controls')) return;
+    hookMisses++;
+    if (hookMisses >= HOOK_MISSES_TO_DROP) {
+      hookMiss = 1;
+      dropHooks();
+    }
+  }
+  function onShadowRoot(root) {
+    if (root === null || typeof root !== 'object' || weakSetHas(shadowRoots, root)) return;
+    weakSetAdd(shadowRoots, root);
+    const add = root.addEventListener;
+    for (let i = 0; i < MEDIA_EVENTS.length; i++) {
+      ReflectApply(add, root, [MEDIA_EVENTS[i], onMediaEvent, CAPTURE_PASSIVE]);
+    }
+  }
+
+  // ---------------------------------------------------------------------- the media registry
+  // A Set of WeakRefs and a WeakMap element -> record (§2.1.2).
+  function isMedia(el) {
+    if (el === null || typeof el !== 'object') return false;
+    const name = safeRead(el, 'localName');
+    return name === 'video' || name === 'audio';
+  }
+  function newRecord(el) {
+    return {
+      el: el,
+      ours: false,
+      expected: 0,
+      pageRate: undefined,
+      pageDefaultRate: undefined,
+      pagePitch: [undefined, undefined, undefined],
+      givenUp: false,
+      fights: [],
+      playingSince: -1,
+      // Set by later parts of the script (live detection, §2.1.3.1; the in-page reverb, §4.6).
+      uncontrolled: false,
+      reverbed: false,
+      pending: false,
+    };
+  }
+  function register(el) {
+    if (quiet || inert || !isMedia(el)) return null;
+    let rec = weakMapGet(records, el);
+    if (rec) return rec;
+    rec = newRecord(el);
+    weakMapSet(records, el, rec);
+    setAdd(refs, NativeWeakRef ? new NativeWeakRef(el) : el);
+    if (safeRead(el, 'paused') === false) rec.playingSince = now();
+    if (!dormant) {
+      pollingWanted = true;
+      applyOne(rec);
+      kick('new');
+    }
+    return rec;
+  }
+  function forEachRecord(fn) {
+    setForEach(refs, function (ref) {
+      const el = weakRefDeref ? weakRefDeref(ref) : ref;
+      if (!el) {
+        setDelete(refs, ref);
+        return;
+      }
+      const rec = weakMapGet(records, el);
+      if (rec) fn(rec);
+    });
+  }
+  function isPlaying(el) {
+    return safeRead(el, 'paused') === false && safeRead(el, 'ended') !== true;
+  }
+  function anyPlaying() {
+    let found = false;
+    forEachRecord(function (rec) {
+      if (!found && isPlaying(rec.el)) found = true;
+    });
+    return found;
+  }
+  function anyRegistered() {
+    let found = false;
+    forEachRecord(function () {
+      found = true;
+    });
+    return found;
+  }
+  function scanDocument() {
+    const doc = safeRead(win, 'document');
+    const tags = ['video', 'audio'];
+    for (let t = 0; t < tags.length; t++) {
+      let list;
+      try {
+        list = doc.getElementsByTagName(tags[t]);
+      } catch (e) {
+        continue;
+      }
+      for (let i = 0; i < list.length; i++) register(list[i]);
+    }
+  }
+
+  // ---------------------------------------------------------------- apply and restore (§2.1.4)
+  function effectiveRate() {
+    if (applied === null || restored || quiet || inert) return null;
+    return applied.rate;
+  }
+  // Eligibility (§2.1.3), the parts this file has: not a MediaStream, duration finite and 10 s
+  // or more, not over a day (live), not given up for this source.
+  function eligible(rec) {
+    const el = rec.el;
+    const stream = safeRead(el, 'srcObject');
+    let mediaStream = false;
+    try {
+      mediaStream = stream != null && typeof stream.getTracks === 'function';
+    } catch (e) {
+      mediaStream = true;
+    }
+    const duration = safeRead(el, 'duration');
+    const live = duration === Infinity || (typeof duration === 'number' && duration > LIVE_DURATION_S);
+    rec.uncontrolled = mediaStream || live || rec.givenUp;
+    if (rec.uncontrolled) return false;
+    return typeof duration === 'number' && NumberIsFinite(duration) && duration >= MIN_DURATION_S;
+  }
+  function writeValue(el, name, value) {
+    try {
+      el[name] = value;
+    } catch (e) { /* the engine or the page refused */ }
+  }
+  function writeRate(el, name, rate) {
+    const value = clamp(rate, WRITE_MIN, WRITE_MAX);
+    const current = safeRead(el, name);
+    if (typeof current === 'number' && NumberIsFinite(current) && fixed3(current) === fixed3(value)) return;
+    writeValue(el, name, value);
+  }
+  function takeAndWrite(rec, rate) {
+    const el = rec.el;
+    if (!rec.ours) {
+      rec.pageRate = safeRead(el, 'playbackRate');
+      rec.pageDefaultRate = safeRead(el, 'defaultPlaybackRate');
+      for (let i = 0; i < PITCH_NAMES.length; i++) {
+        const value = safeRead(el, PITCH_NAMES[i]);
+        rec.pagePitch[i] = typeof value === 'boolean' ? value : undefined;
+      }
+      rec.ours = true;
+    }
+    rec.expected = clamp(rate, WRITE_MIN, WRITE_MAX);
+    const pitch = applied !== null && applied.preservesPitch === true;
+    // Only the names the engine has: no expando properties left on other engines.
+    for (let i = 0; i < PITCH_NAMES.length; i++) {
+      if (rec.pagePitch[i] !== undefined && safeRead(el, PITCH_NAMES[i]) !== pitch) {
+        writeValue(el, PITCH_NAMES[i], pitch);
+      }
+    }
+    writeRate(el, 'defaultPlaybackRate', rate);
+    writeRate(el, 'playbackRate', rate);
+  }
+  // Put back exactly what we changed, in the order pitch, default rate, rate; never a constant
+  // 1.0, never an element we did not take.
+  function restoreOne(rec) {
+    if (!rec.ours) return;
+    rec.ours = false;
+    const el = rec.el;
+    for (let i = 0; i < PITCH_NAMES.length; i++) {
+      const value = rec.pagePitch[i];
+      if (value !== undefined && safeRead(el, PITCH_NAMES[i]) !== value) writeValue(el, PITCH_NAMES[i], value);
+    }
+    const defaultRate = rec.pageDefaultRate;
+    if (typeof defaultRate === 'number' && NumberIsFinite(defaultRate)
+      && safeRead(el, 'defaultPlaybackRate') !== defaultRate) writeValue(el, 'defaultPlaybackRate', defaultRate);
+    const rate = rec.pageRate;
+    if (typeof rate === 'number' && NumberIsFinite(rate)
+      && safeRead(el, 'playbackRate') !== rate) writeValue(el, 'playbackRate', rate);
+  }
+  function applyOne(rec) {
+    const rate = effectiveRate();
+    if (rate === null || !eligible(rec)) {
+      restoreOne(rec);
+      return;
+    }
+    takeAndWrite(rec, rate);
+  }
+  function applyAll() {
+    forEachRecord(applyOne);
+  }
+  function restoreAll() {
+    forEachRecord(restoreOne);
+  }
+  // The bounded fight (§2.1.5): a foreign ratechange while ours re-applies once; more than 20 in
+  // 10 s gives the element up until its next loadstart.
+  function spendFight(rec) {
+    const at = now();
+    const kept = [];
+    for (let i = 0; i < rec.fights.length; i++) {
+      if (at - rec.fights[i] < FIGHT_WINDOW_MS) kept[kept.length] = rec.fights[i];
+    }
+    rec.fights = kept;
+    if (kept.length >= FIGHT_MAX) return false;
+    kept[kept.length] = at;
+    return true;
+  }
+  function onRateChange(rec) {
+    if (!rec.ours) return;
+    const el = rec.el;
+    const rate = safeRead(el, 'playbackRate');
+    if (typeof rate === 'number' && NumberIsFinite(rate) && fixed3(rate) === fixed3(rec.expected)) return;
+    // The page wrote: its value is the one to put back later.
+    if (typeof rate === 'number' && NumberIsFinite(rate)) rec.pageRate = rate;
+    const defaultRate = safeRead(el, 'defaultPlaybackRate');
+    if (typeof defaultRate === 'number' && NumberIsFinite(defaultRate)
+      && fixed3(defaultRate) !== fixed3(rec.expected)) rec.pageDefaultRate = defaultRate;
+    if (spendFight(rec)) {
+      applyOne(rec);
+    } else {
+      rec.givenUp = true;
+      restoreOne(rec);
+    }
+    kick('rate');
+  }
+  function rearmAll() {
+    forEachRecord(function (rec) {
+      rec.givenUp = false;
+      rec.fights = [];
+    });
+  }
+
+  // --------------------------------------------------------------- media events (§2.1.2, 2.1.4)
+  function onMediaEvent(event) {
+    if (quiet || inert) return;
+    const type = safeRead(event, 'type');
+    const el = safeRead(event, 'target');
+    if (type === 'play') selfCheck(el);
+    const known = isMedia(el) ? weakMapGet(records, el) : undefined;
+    const rec = known || register(el);
+    if (!rec) return;
+    switch (type) {
+      case 'play':
+      case 'playing':
+        if (rec.playingSince < 0) rec.playingSince = now();
+        applyOne(rec);
+        if (type === 'play' && known) kick('play');
+        break;
+      case 'pause':
+      case 'ended':
+        rec.playingSince = -1;
+        kick('pause');
+        break;
+      case 'emptied':
+        rec.playingSince = -1;
+        break;
+      case 'loadstart':
+        rec.givenUp = false;
+        rec.fights = [];
+        applyOne(rec);
+        break;
+      case 'loadedmetadata':
+      case 'durationchange':
+        applyOne(rec);
+        break;
+      case 'ratechange':
+        onRateChange(rec);
+        break;
+      case 'volumechange':
+        kick('volume');
+        break;
+      default:
+        break;
+    }
+  }
+  function addMediaListeners() {
+    for (let i = 0; i < MEDIA_EVENTS.length; i++) listen(MEDIA_EVENTS[i], onMediaEvent, CAPTURE_PASSIVE);
+  }
+
+  // ---------------------------------------------------------------------- reports (§2.1.7)
+  // Audible: not muted, volume above 0, and an audio track where the engine tells [A].
+  function isAudible(rec) {
+    const el = rec.el;
+    if (safeRead(el, 'muted')) return false;
+    const volume = safeRead(el, 'volume');
+    if (!(typeof volume === 'number' && volume > 0)) return false;
+    if (safeRead(el, 'mozHasAudio') === false) return false;
+    const tracks = safeRead(el, 'audioTracks');
+    if (tracks !== null && typeof tracks === 'object' && safeRead(tracks, 'length') === 0) return false;
+    if (safeRead(el, 'webkitAudioDecodedByteCount') === 0 && rec.playingSince >= 0
+      && now() - rec.playingSince >= SILENT_AFTER_MS) return false;
+    return true;
+  }
+  function counts() {
+    const c = { m: 0, p: 0, r: 0, q: 0, x: 0 };
+    forEachRecord(function (rec) {
+      c.m++;
+      if (!isPlaying(rec.el)) return;
+      if (rec.ours) {
+        if (!isAudible(rec)) return;
+        c.p++;
+        if (rec.reverbed) c.r++;
+        else if (rec.pending) c.q++;
+      } else if (rec.uncontrolled) {
+        c.x++;
+      }
+    });
+    return c;
+  }
+  function pair(name, value) {
+    return '&' + name + '=' + (isToken(value, 0, 32) ? value : '');
+  }
+  function commonQuery() {
+    return pair('t', '' + topFrame) + pair('h', handler) + pair('e', engine) + pair('j', late ? '1' : '0')
+      + pair('w', world) + pair('o', '' + hookMiss) + pair('s', '' + cfg.rev) + pair('d', answeredProbe ? '1' : '0');
+  }
+  function helloQuery() {
+    let query = '?c=' + frameId + commonQuery();
+    if (landing !== null) query += pair('l', '1') + pair('n', landing);
+    return query;
+  }
+  function stateQuery() {
+    const c = counts();
+    const r = c.r > c.p ? c.p : c.r;
+    const q = c.q > c.p - r ? c.p - r : c.q;
+    let query = '?c=' + frameId;
+    query += pair('v', applied !== null ? '' + applied.version : '0');
+    if (applied !== null) query += pair('i', applied.instance);
+    query += pair('m', countValue(c.m)) + pair('p', countValue(c.p)) + pair('r', countValue(r))
+      + pair('q', countValue(q)) + pair('x', countValue(c.x)) + commonQuery() + pair('k', '' + sites.rev);
+    return query;
+  }
+  // The last line of defence of §2.1.6: the URL as a whole must match
+  // ^http://127\.0\.0\.1:(27463|21463|23463|25463)/v1/(hello|state)(\?[a-z]=TOKEN(&[a-z]=TOKEN)*)?$
+  // with TOKEN = [A-Za-z0-9._-]{0,32}; anything else is never sent.
+  function urlIsSafe(url, port, path) {
+    const head = 'http://127.0.0.1:' + port + path;
+    if (indexIn(PORTS, port) < 0 || (path !== PATH_HELLO && path !== PATH_STATE)) return false;
+    if (typeof url !== 'string' || !startsWith(url, head)) return false;
+    if (url.length === head.length) return true;
+    let i = head.length;
+    let first = true;
+    while (i < url.length) {
+      if (charCodeAt(url, i) !== (first ? 63 : 38)) return false;
+      first = false;
+      const name = charCodeAt(url, i + 1);
+      if (!(name >= 97 && name <= 122) || charCodeAt(url, i + 2) !== 61) return false;
+      let end = i + 3;
+      while (end < url.length && charCodeAt(url, end) !== 38) end++;
+      if (!isToken(strSlice(url, i + 3, end), 0, 32)) return false;
+      i = end;
+    }
+    return true;
+  }
+
+  // ----------------------------------------------------------------- talking to CrossFX (§2.1.6)
+  function hasProof(headers) {
+    if (typeof headers !== 'string') return false;
+    const name = 'x-crossfx-proof:';
+    let at = 0;
+    while (at < headers.length) {
+      let end = at;
+      while (end < headers.length && charCodeAt(headers, end) !== 10) end++;
+      let line = strSlice(headers, at, end);
+      if (line.length > 0 && charCodeAt(line, line.length - 1) === 13) line = strSlice(line, 0, line.length - 1);
+      if (startsWith(strToLowerCase(line), name)) {
+        let value = strSlice(line, name.length);
+        while (value.length > 0 && (charCodeAt(value, 0) === 32 || charCodeAt(value, 0) === 9)) value = strSlice(value, 1);
+        while (value.length > 0 && (charCodeAt(value, value.length - 1) === 32
+          || charCodeAt(value, value.length - 1) === 9)) value = strSlice(value, 0, value.length - 1);
+        if (value === cfg.proof) return true;
+      }
+      at = end + 1;
+    }
+    return false;
+  }
+  // One answer: 'valid' (with its body, or null for a 204), 'busy' (a 503), 'refused' (a
+  // connection error), or 'miss' (a 404, no proof, not CrossFX, unparsable, a timeout).
+  function classify(kind, response) {
+    if (kind === 'error') return { kind: 'refused' };
+    if (kind !== 'load') return { kind: 'miss' };
+    const status = safeRead(response, 'status');
+    if (status === 503) return { kind: 'busy' };
+    if (!hasProof(safeRead(response, 'responseHeaders'))) return { kind: 'miss' };
+    if (status === 204) return { kind: 'valid', body: null };
+    if (status !== 200) return { kind: 'miss' };
+    let body;
+    try {
+      body = JSONParse(safeRead(response, 'responseText'));
+    } catch (e) {
+      return { kind: 'miss' };
+    }
+    if (own(body, 'app') !== 'CrossFX' || own(body, 'api') !== 1) return { kind: 'miss' };
+    return { kind: 'valid', body: body };
+  }
+  // One request, with its own 1.5 s timer beside the manager's `timeout`: the first of the
+  // answer, the error and the timer settles it, and anything later is void.
+  function sendOne(port, path, query, done) {
+    const url = 'http://127.0.0.1:' + port + path + query;
+    if (!urlIsSafe(url, port, path)) {
+      done({ kind: 'miss' });
+      return;
+    }
+    const seq = ++net.seq;
+    let settled = false;
+    let timer = null;
+    const finish = function (kind, response) {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimer(timer);
+      const outcome = classify(kind, response);
+      outcome.seq = seq;
+      done(outcome);
+    };
+    timer = setTimer(function () {
+      timer = null;
+      finish('timeout');
+    }, REQUEST_TIMEOUT_MS);
+    try {
+      request({
+        method: 'GET',
+        url: url,
+        headers: { 'X-CrossFX-Key': cfg.key },
+        anonymous: true,
+        timeout: REQUEST_TIMEOUT_MS,
+        onload: function (response) {
+          finish('load', response);
+        },
+        onerror: function () {
+          finish('error');
+        },
+        ontimeout: function () {
+          finish('timeout');
+        },
+      });
+    } catch (e) {
+      finish('error');
+    }
+  }
+  // The search order: the port that last worked in this frame, then the baked order (§2.1.6).
+  function searchOrder() {
+    const order = [];
+    if (net.lastGoodPort) order[order.length] = net.lastGoodPort;
+    for (let i = 0; i < cfg.order.length; i++) {
+      if (indexIn(order, cfg.order[i]) < 0) order[order.length] = cfg.order[i];
+    }
+    return order;
+  }
+  // One round: each candidate at most once, in order, stopping at the first valid answer.
+  function runRound(path, query, done) {
+    const order = searchOrder();
+    const lastGood = net.lastGoodPort;
+    const result = { ok: false, port: 0, body: null, saw503: false, lastGoodRefused: false };
+    let index = 0;
+    const next = function () {
+      if (index >= order.length) {
+        done(result);
+        return;
+      }
+      const port = order[index++];
+      sendOne(port, path, query, function (outcome) {
+        if (outcome.kind === 'valid') {
+          result.ok = true;
+          result.port = port;
+          result.body = outcome.body;
+          done(result);
+          return;
+        }
+        if (outcome.kind === 'busy') result.saw503 = true;
+        if (outcome.kind === 'refused' && port === lastGood) result.lastGoodRefused = true;
+        next();
+      });
+    };
+    next();
+  }
+  function stopTimers() {
+    if (net.pollTimer !== null) clearTimer(net.pollTimer);
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.pollTimer = null;
+    net.watchdog = null;
+  }
+  function schedulePoll(delay) {
+    if (net.pollTimer !== null) clearTimer(net.pollTimer);
+    net.pollTimer = setTimer(function () {
+      net.pollTimer = null;
+      startStateRound();
+    }, delay);
+  }
+  // The fail-safe (§2.1.6, G5): every element back as in Normal; the cached state stays, so the
+  // first valid answer of a later round brings the rate back.
+  function failSafe() {
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.watchdog = null;
+    if (restored) return;
+    restored = true;
+    restoreAll();
+  }
+  // The 3 s rule, for rounds still waiting on a request and for busy rounds: restore 3 s after
+  // the later of the last valid answer and the start of the first unanswered round.
+  function armWatchdog() {
+    if (net.watchdog !== null || restored) return;
+    const from = net.lastValidAt > net.streakStartAt ? net.lastValidAt : net.streakStartAt;
+    const wait = from + FAILSAFE_MS - now();
+    net.watchdog = setTimer(function () {
+      net.watchdog = null;
+      failSafe();
+    }, wait > 0 ? wait : 0);
+  }
+  function startStateRound() {
+    if (inert || quiet || dormant || !pollingWanted) return;
+    if (net.inFlight) {
+      net.again = true;
+      return;
+    }
+    if (net.pollTimer !== null) {
+      clearTimer(net.pollTimer);
+      net.pollTimer = null;
+    }
+    net.inFlight = true;
+    net.again = false;
+    net.rounds++;
+    const startedAt = now();
+    net.lastRoundAt = startedAt;
+    if (net.failStreak === 0) net.streakStartAt = startedAt;
+    if (applied !== null) armWatchdog();
+    runRound(PATH_STATE, stateQuery(), function (result) {
+      net.inFlight = false;
+      if (inert || quiet) return;
+      if (result.ok) onValidState(result);
+      else onFailedRound(result);
+    });
+  }
+  function onValidState(result) {
+    if (result.body !== null && !takeState(result.body)) {
+      // A proof but a broken state: no rate from it, a miss like any other.
+      onFailedRound({ ok: false, saw503: false, lastGoodRefused: false });
+      return;
+    }
+    const at = now();
+    net.lastGoodPort = result.port;
+    net.lastValidAt = at;
+    net.failStreak = 0;
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.watchdog = null;
+    noteSeen(at);
+    restored = false;
+    applyAll();
+    if (net.again) {
+      startStateRound();
+      return;
+    }
+    schedulePoll(anyPlaying() ? (applied !== null ? applied.pollMs : DEFAULT_POLL_MS) : PAUSED_POLL_MS);
+  }
+  // Busy (V2-2): a 503 in the round, or the last good port refusing in the first failed round
+  // while its valid answer is under 5 s old. A busy round waits for the 3 s rule; any other
+  // round without a valid answer restores at once, since all its requests have completed.
+  function onFailedRound(result) {
+    const at = now();
+    const busy = result.saw503
+      || (result.lastGoodRefused && net.failStreak === 0 && at - net.lastValidAt < BUSY_RECENT_MS);
+    net.failStreak++;
+    if (busy) armWatchdog();
+    else failSafe();
+    net.again = false;
+    if (anyPlaying()) {
+      schedulePoll(RETRY_MS[net.failStreak - 1 < RETRY_MS.length ? net.failStreak - 1 : RETRY_MS.length - 1]);
+    }
+  }
+  // An event that wants an answer now (§2.1.6 cadence). While CrossFX is absent only `play` and
+  // a new element try (the retries above cover the rest).
+  function kick(reason) {
+    if (inert || quiet || dormant || !pollingWanted) return;
+    if (net.failStreak > 0 && reason !== 'play' && reason !== 'new') return;
+    if (net.inFlight) {
+      net.again = true;
+      return;
+    }
+    const since = now() - net.lastRoundAt;
+    if (since >= KICK_GAP_MS) startStateRound();
+    else schedulePoll(KICK_GAP_MS - since);
+  }
+
+  // A 200's body (§2.3). Invalid essentials make it no answer at all; every other field falls
+  // back to its default or is clamped.
+  function readRate(value) {
+    return typeof value === 'number' && NumberIsFinite(value) && value >= RATE_MIN && value <= RATE_MAX
+      ? value : null;
+  }
+  function clampedNumber(value, min, max, fallback) {
+    return typeof value === 'number' && NumberIsFinite(value) ? clamp(value, min, max) : fallback;
+  }
+  // The reverb parameters for the in-page reverb (§2.3, §4.6), clamped to fixed ranges. The
+  // ranges of pre_ms, hp_hz and damp_hz are the Hall's tuning ranges (§4.1), damp_hz widened to
+  // its 9.2 kHz default. [L: tuned with the owner, R2]
+  function readReverb(value) {
+    if (value === null || typeof value !== 'object') return null;
+    return ObjectFreeze({
+      strength: clampedNumber(own(value, 'strength'), 10, 100, 50),
+      preMs: clampedNumber(own(value, 'pre_ms'), 20, 30, 25),
+      hpHz: clampedNumber(own(value, 'hp_hz'), 150, 200, 180),
+      dampHz: clampedNumber(own(value, 'damp_hz'), 5000, 9200, 9200),
+      rt60S: clampedNumber(own(value, 'rt60_s'), 1, 5, 2.7),
+      wetDb: clampedNumber(own(value, 'wet_db'), -20, -1, -4),
+      crossfxAvailable: own(value, 'crossfx_available') !== false,
+      crossfxEngaged: own(value, 'crossfx_engaged') === true,
+    });
+  }
+  function takeState(body) {
+    const instance = own(body, 'instance');
+    const version = own(body, 'version');
+    if (!isToken(instance, 1, 32) || !isIntIn(version, 0, VERSION_MAX)) return false;
+    const modeSince = own(body, 'mode_since');
+    const mode = own(body, 'mode');
+    const poll = own(body, 'poll_ms');
+    const previous = applied !== null && applied.instance === instance ? applied : null;
+    const next = ObjectFreeze({
+      instance: instance,
+      version: version,
+      modeSince: isIntIn(modeSince, 0, VERSION_MAX) ? modeSince : 0,
+      mode: isToken(mode, 1, 32) ? mode : 'original',
+      rate: readRate(own(body, 'rate')),
+      preservesPitch: own(body, 'preserves_pitch') === true,
+      pollMs: isIntIn(poll, 0, 60000) ? clamp(poll, MIN_POLL_MS, MAX_POLL_MS) : DEFAULT_POLL_MS,
+      reverb: readReverb(own(body, 'reverb')),
+    });
+    applied = next;
+    // A new instance drops the cached version and is taken as new (§2.1.6); a new mode re-arms
+    // every element's fight budget (§2.1.5).
+    if (previous === null || previous.modeSince !== next.modeSince) rearmAll();
+    const served = own(body, 'sites');
+    if (served !== undefined) takeServedSites(served);
+    return true;
+  }
+
+  // ----------------------------------------------------------------------- hello and dormancy
+  function helloRound(done) {
+    if (helloDone) return;
+    helloDone = true;
+    runRound(PATH_HELLO, helloQuery(), function (result) {
+      if (inert) return;
+      if (result.ok) {
+        const at = now();
+        net.lastGoodPort = result.port;
+        net.lastValidAt = at;
+        noteSeen(at);
+      }
+      if (done) done(result.ok);
+    });
+  }
+  // Out of dormancy (or never in it). Hooks only when the start allows them; a wake-up within
+  // the page load is DOM-only (hooks come with the next load).
+  function wake(allowHooks) {
+    dormant = false;
+    if (dormantPlayListener !== null) {
+      unlisten('play', dormantPlayListener, true);
+      dormantPlayListener = null;
+    }
+    if (allowHooks && world !== 'isolated' && !late && hostIn(host, sites.hook)) installHooks();
+    addMediaListeners();
+    scanDocument();
+  }
+  function onDormantPlay(event) {
+    if (helloDone) return;
+    const el = safeRead(event, 'target');
+    helloRound(function (ok) {
+      if (!ok || inert || !dormant) return;
+      wake(false);
+      register(el);
+    });
+  }
+
+  // ---------------------------------------------------------------------------------- start
+  function landingNonce() {
+    return crossfxLandingNonce(safeRead(win, 'location'));
+  }
+  function start() {
+    if (started) return api;
+    started = true;
+    if (cfg === null) {
+      inert = 'config';
+      return api;
+    }
+    host = frameHost();
+    if (hostIn(host, EXCLUDED_HOSTS)) {
+      inert = 'excluded';
+      return api;
+    }
+    sites = loadSites();
+    if (hostIn(host, sites.skip)) {
+      inert = 'excluded';
+      return api;
+    }
+    handler = normaliseHandler(env.info);
+    landing = landingNonce();
+    if (!handshake()) {
+      inert = 'duplicate';
+      markLanding('data-crossfx-duplicate', handler);
+      return api;
+    }
+    frameId = makeFrameId();
+    world = detectWorld();
+    engine = detectEngine();
+    late = detectLateStart();
+    topFrame = isTopFrame();
+    dormant = isDormant(now());
+    if (landing !== null) {
+      markLanding('data-crossfx-handler', handler);
+      if (indexIn(KNOWN_HANDLERS, handler) < 0) markLanding('data-crossfx-unsupported', 'other');
+      helloRound(function (ok) {
+        if (ok && dormant && !inert) wake(false);
+      });
+    }
+    if (dormant) {
+      dormantPlayListener = onDormantPlay;
+      listen('play', dormantPlayListener, CAPTURE_PASSIVE);
+      return api;
+    }
+    wake(true);
+    return api;
+  }
+
+  // A read-only view for the tests; the bootstrap never exposes it to the page.
+  function debug() {
+    return {
+      inert: inert,
+      quiet: quiet,
+      dormant: dormant,
+      world: world,
+      engine: engine,
+      late: late,
+      top: topFrame,
+      handler: handler,
+      landing: landing,
+      frameId: frameId,
+      duplicateAnswered: answeredProbe,
+      hooksOn: hooksOn,
+      hookMiss: hookMiss,
+      hooks: installedHooks.length,
+      sites: sites,
+      seen: seenMemory,
+      applied: applied,
+      restored: restored,
+      rate: effectiveRate(),
+      failStreak: net.failStreak,
+      rounds: net.rounds,
+      lastGoodPort: net.lastGoodPort,
+      polling: pollingWanted,
+      stateQuery: cfg !== null && started && !inert ? stateQuery() : '',
+      record: function (el) {
+        return weakMapGet(records, el) || null;
+      },
+    };
+  }
+
+  const api = ObjectFreeze({ start: start, debug: debug });
+  return api;
+}
+
+/**
+ * The landing page's nonce, or null: `http://127.0.0.1:<candidate>/install/<32 hex>/` (§2.1.6).
+ * Shared by the script and by the bootstrap's Greasemonkey branch.
+ */
+function crossfxLandingNonce(location) {
+  'use strict';
+  let protocol;
+  let hostname;
+  let port;
+  let path;
+  try {
+    protocol = location.protocol;
+    hostname = location.hostname;
+    port = location.port;
+    path = location.pathname;
+  } catch (e) {
+    return null;
+  }
+  if (protocol !== 'http:' || hostname !== '127.0.0.1' || typeof port !== 'string') return null;
+  let candidate = false;
+  for (let i = 0; i < CROSSFX_CANDIDATE_PORTS.length; i++) {
+    if (port === '' + CROSSFX_CANDIDATE_PORTS[i]) candidate = true;
+  }
+  if (!candidate || typeof path !== 'string' || path.length !== 9 + 32 + 1) return null;
+  const head = '/install/';
+  for (let i = 0; i < head.length; i++) if (path[i] !== head[i]) return null;
+  if (path[path.length - 1] !== '/') return null;
+  let nonce = '';
+  for (let i = head.length; i < head.length + 32; i++) {
+    const c = path.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return null;
+    nonce += path[i];
+  }
+  return nonce;
+}
+
+/**
+ * Starts the script with the manager's real functions, or stays inert: without
+ * GM_xmlhttpRequest (Greasemonkey 4 has only `GM.*`; the tests have nothing) and without a
+ * configuration that parses. Under Greasemonkey 4 it only marks the CrossFX landing page, so
+ * that the page can tell the user to use another manager (§2.1, §2.4).
+ */
+function crossfxBootstrap(scope) {
+  'use strict';
+  if (scope === null || typeof scope !== 'object') return null;
+  const win = scope.win;
+  if (typeof scope.xhr !== 'function' || typeof scope.getValue !== 'function'
+    || typeof scope.setValue !== 'function') {
+    if (scope.gm !== undefined && scope.xhr === undefined && win) {
+      let config = null;
+      try {
+        config = JSON.parse(scope.configJson);
+      } catch (e) {
+        config = null;
+      }
+      if (config !== null && crossfxLandingNonce(win.location) !== null) {
+        const mark = function () {
+          const root = win.document && win.document.documentElement;
+          if (!root) return false;
+          root.setAttribute('data-crossfx-unsupported', 'greasemonkey');
+          return true;
+        };
+        try {
+          if (!mark()) win.addEventListener('DOMContentLoaded', mark, { once: true });
+        } catch (e) { /* no marker */ }
+      }
+    }
+    return null;
+  }
+  if (!win) return null;
+  let config;
+  try {
+    config = JSON.parse(scope.configJson);
+  } catch (e) {
+    return null;
+  }
+  const nativeSetTimeout = win.setTimeout;
+  const nativeClearTimeout = win.clearTimeout;
+  const nativeNow = Date.now;
+  const crypto = win.crypto;
+  const cf = createCrossfx({
+    config: config,
+    request: scope.xhr,
+    getValue: scope.getValue,
+    setValue: scope.setValue,
+    info: scope.info,
+    win: win,
+    page: scope.page || win,
+    exportFunction: scope.exportFunction,
+    now: function () {
+      return nativeNow();
+    },
+    setTimer: function (fn, ms) {
+      return Reflect.apply(nativeSetTimeout, win, [fn, ms]);
+    },
+    clearTimer: function (id) {
+      Reflect.apply(nativeClearTimeout, win, [id]);
+    },
+    randomHex: function (n) {
+      const bytes = new Uint8Array(n / 2);
+      crypto.getRandomValues(bytes);
+      const digits = '0123456789abcdef';
+      let out = '';
+      for (let i = 0; i < bytes.length; i++) out += digits[bytes[i] >> 4] + digits[bytes[i] & 15];
+      return out;
+    },
+  });
+  cf.start();
+  return cf;
+}
+
+crossfxBootstrap({
+  xhr: typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : undefined,
+  gm: typeof GM === 'object' && GM !== null ? GM : undefined,
+  getValue: typeof GM_getValue === 'function' ? GM_getValue : undefined,
+  setValue: typeof GM_setValue === 'function' ? GM_setValue : undefined,
+  info: typeof GM_info === 'object' && GM_info !== null ? GM_info : undefined,
+  win: typeof window === 'object' && window !== null ? window : undefined,
+  page: typeof unsafeWindow === 'object' && unsafeWindow !== null ? unsafeWindow : undefined,
+  exportFunction: typeof exportFunction === 'function' ? exportFunction : undefined,
+  configJson: CONFIG_JSON,
+});
