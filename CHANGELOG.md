@@ -17,8 +17,9 @@ whose entries keep the names of their time. The format follows
   difference, up to 5000 ppm either way, and then barely moves. Nothing is skipped or repeated any
   more. A pause in the music of two packets (20 ms) or longer neither drops sound nor moves the
   pitch audibly (by a fraction of a cent at most) when it resumes, also on devices with long
-  periods such as Bluetooth headphones; the frames a shorter gap loses are made up by moving the
-  pitch less than two cents for a few seconds. A packet that only comes late is told from such a
+  periods such as Bluetooth headphones. A shorter gap is filled with silence where it was when
+  the capture stream gives time stamps; without them its frames are made up by moving the pitch
+  about a cent for a few seconds. A packet that only comes late is told from such a
   pause and leaves the pitch alone; the silence that played in its place is counted in
   `underrun_frames`, as the gap it is. A device that delivers its sound a few packets at
   a time, up to a tenth of a second's worth, as some Bluetooth and USB microphones do, gets the
