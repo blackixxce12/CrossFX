@@ -1164,7 +1164,8 @@ impl EchoGainPolicy {
     }
 }
 
-/// The owner's answer to Q2, pending: (b) until it comes. (a) is the one line
+/// The owner's answer to Q2: (b), a cap of at most 3 dB (2026-11-22, `AGENTS.md` §3.1: yes to all
+/// of the integration design's recommendations, §10). Should it change, (a) is the one line
 /// [`EchoGainPolicy::Nothing`] here; (c), [`EchoGainPolicy::MarkPresets`], is this line too but
 /// only once the preset mark is drawn (its doc): flipped alone it would take the cap away and
 /// mark nothing.
@@ -1856,7 +1857,7 @@ mod tests {
         assert!(!EchoGainPolicy::MarkPresets.marks(&plain));
         assert!(
             matches!(ECHO_GAIN_POLICY, EchoGainPolicy::CapMakeup { most_db } if most_db > 0.0),
-            "(b) until the owner answers Q2"
+            "(b), the owner's answer to Q2"
         );
     }
 }
