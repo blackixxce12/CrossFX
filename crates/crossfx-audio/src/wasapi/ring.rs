@@ -682,6 +682,56 @@ impl FrameRing {
         excess
     }
 
+    /// Take out up to `frames` frames from right before the `newest` frames, and say how many: the
+    /// silence made up for a loopback source that stopped, once the source is back
+    /// (`super::pump`). What was before them moves up to where they were, the interpolator's
+    /// history behind it with it, and the read position follows: what is played next is what was
+    /// to be played next, and the frames played after the frames before the cut are the frames
+    /// after it.
+    ///
+    /// The silence is what the chain made of it — its ring-out, a reverb's tail — so the first of
+    /// the frames after the cut are cross-faded from the frames cut, the ones that followed the
+    /// seam's left side, over up to [`JUMP_FADE_FRAMES`] (equal power, as a jump's): the seam
+    /// makes no step.
+    ///
+    /// It copies the frames before the cut, at most the ring's fill: once per pause, on the stream
+    /// thread, without allocating.
+    pub(crate) fn cut(&mut self, newest: usize, frames: usize) -> usize {
+        let frames = frames.min(self.len().saturating_sub(newest));
+        if frames == 0 {
+            return 0;
+        }
+        let before = self.len() - newest - frames;
+        let (mask, channels) = (self.slots - 1, self.channels);
+        let end = self.read.wrapping_add(before);
+        let fade = JUMP_FADE_FRAMES.min(frames).min(newest);
+        for done in 0..fade {
+            let along = (done + 1) as f32 / (fade + 1) as f32;
+            let (fade_in, fade_out) = (along * std::f32::consts::FRAC_PI_2).sin_cos();
+            let left = (end.wrapping_add(done) & mask) * channels;
+            let right = (end.wrapping_add(frames + done) & mask) * channels;
+            for channel in 0..channels {
+                let old = self.samples.get(left + channel).copied().unwrap_or(0.0);
+                if let Some(sample) = self.samples.get_mut(right + channel) {
+                    *sample = *sample * fade_in + old * fade_out;
+                }
+            }
+        }
+        // From the last of them back, so that none is overwritten before it has moved.
+        for back in 1..=before + HISTORY_FRAMES {
+            let from = (end.wrapping_sub(back) & mask) * channels;
+            let to = (end.wrapping_sub(back).wrapping_add(frames) & mask) * channels;
+            self.samples.copy_within(from..from + channels, to);
+        }
+        self.read = self.read.wrapping_add(frames);
+        frames
+    }
+
+    /// The channels of every frame.
+    pub(crate) const fn channels(&self) -> usize {
+        self.channels
+    }
+
     /// Frames waiting to be played.
     pub(crate) const fn len(&self) -> usize {
         self.write.wrapping_sub(self.read)
@@ -952,6 +1002,9 @@ pub(crate) struct DriftControl {
     /// found above the region the set point may stay in asks for a jump back at once rather than
     /// a walk ([`Self::reset`]).
     land: bool,
+    /// The next first observation is of a ring cut back to the middle of its region after a
+    /// pause ([`Self::reset_resumed`]).
+    resumed: bool,
 }
 
 impl DriftControl {
@@ -975,6 +1028,7 @@ impl DriftControl {
             far_for: 0.0,
             jump: false,
             land: false,
+            resumed: false,
         }
     }
 
@@ -995,6 +1049,7 @@ impl DriftControl {
         self.jump = false;
         self.offset = self.integral;
         self.land = true;
+        self.resumed = false;
     }
 
     /// [`Self::reset`] for a ring that has just been primed with the start of a sound, or has just
@@ -1003,6 +1058,20 @@ impl DriftControl {
     pub(crate) fn reset_where_put(&mut self) {
         self.reset();
         self.land = false;
+    }
+
+    /// [`Self::reset_where_put`] for a ring cut back to the middle of its region when its source
+    /// came back from a pause ([`Self::resume_fill`], `FrameRing::cut`): the fill is where it was
+    /// put, give or take what the packet clock, started again from the source's first packet, read
+    /// of the frames in flight then — a jitter, or a burst's, which one observation alone does not
+    /// tell from an offset. So the next observation sets the set point where it finds the fill,
+    /// held to the region, and starts the low-pass there too rather than at that one fill: what
+    /// the fill really is, the low-pass learns over the observations after, and only that is
+    /// pulled back — never the walk of a set point found off by one jittered reading, at up to
+    /// [`SLEW_PPM`] for seconds.
+    pub(crate) fn reset_resumed(&mut self) {
+        self.reset_where_put();
+        self.resumed = true;
     }
 
     /// The loop's natural frequency now.
@@ -1073,9 +1142,14 @@ impl DriftControl {
         let Some(filtered) = self.filtered else {
             // A ring primed, landed or come back from a quiet spell is held where it is found
             // when that is inside the region: half a packet's phase either way is no reason to
-            // move the pitch.
-            self.filtered = Some(fill);
-            self.set_point = fill;
+            // move the pitch. A ring cut back after a pause is held where it is found too, but
+            // inside the region, and so is its low-pass at first ([`Self::reset_resumed`]).
+            self.set_point = if std::mem::take(&mut self.resumed) {
+                fill.clamp(low, high)
+            } else {
+                fill
+            };
+            self.filtered = Some(self.set_point);
             return;
         };
         let omega = self.omega();
@@ -1167,6 +1241,16 @@ impl DriftControl {
     pub(crate) fn target_fill(&self) -> f64 {
         let (low, high) = self.region();
         self.set_point.clamp(low, high)
+    }
+
+    /// The fill a ring whose source has come back from a pause is cut to, with the frames in
+    /// flight (`FrameRing::cut`): the middle of the region the set point may stay in, rather than
+    /// the set point, which may be at its edge — the frames in flight read then are as late as
+    /// the source's first packet after the pause, a jitter fewer than the packets after it show,
+    /// and the set point is held where the next observation finds the fill only inside the region.
+    pub(crate) fn resume_fill(&self) -> f64 {
+        let (low, high) = self.region();
+        f64::midpoint(low, high)
     }
 
     /// How far `set_point` is above the bottom of the region about the goal, in whole frames.

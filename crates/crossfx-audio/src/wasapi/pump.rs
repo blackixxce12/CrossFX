@@ -125,15 +125,30 @@ pub(crate) struct LaneRing {
     drained: usize,
     /// One of them came after a gap: late data, not a burst.
     gapped: bool,
-    /// The ring was kept with silence while its source was quiet, and the drift control has not
-    /// observed it since: a jump it asks for then drops only that silence.
+    /// The ring was kept with silence while its source was quiet, and the source has not come
+    /// back since: the first wake after it does cuts what of that silence lies above the fill the
+    /// loop holds ([`FrameRing::cut`]).
     paused: bool,
-    /// The device starved, and this many packets are still to come before the drift control
-    /// observes the fill again: what the ring and the frames in flight add up to is not known
-    /// until the packet clock has seen a burst after the stall — a capture side that delivers in
-    /// bursts may hold its next one back past the wake after — and one packet more, nor while the
-    /// packet clock, started again by the stall, has not settled (`PacketClock::settled`).
+    /// The source has been taken to have stopped, and no packet has come since: once it is, the
+    /// lane stays quiet until one does, whatever the ring holds.
+    quiet_spell: bool,
+    /// The silence made up for the source in its last quiet spell, in frames, of which what the
+    /// ring still holds lies right before the [`Self::newest`] frames: what a cut may take.
+    silence: usize,
+    /// The frames the chain has pushed into the ring since that silence: the source's own, after
+    /// it came back.
+    newest: usize,
+    /// This many packets are still to come before the drift control observes the fill again,
+    /// after the device starved or the source was quiet: what the ring and the frames in flight
+    /// add up to is not known until the packet clock has seen a burst after the stall — a capture
+    /// side that delivers in bursts may hold its next one back past the wake after — and one
+    /// packet more, nor while the packet clock, started again by the stall or the pause, has not
+    /// settled (`PacketClock::settled`) — for at most [`PacketClock::WINDOW_SECONDS`] from
+    /// [`Self::awaiting_since`]: a capture side that delivers its packets in bursts longer than
+    /// the clock's gap starts the clock again at every burst, and it never settles.
     awaiting: usize,
+    /// When the lane started awaiting packets.
+    awaiting_since: f64,
 }
 
 /// The oldest a capture packet's time stamp is believed to be, in seconds: older than the capture
@@ -175,7 +190,11 @@ impl LaneRing {
             drained: 0,
             gapped: false,
             paused: false,
+            quiet_spell: false,
+            silence: 0,
+            newest: 0,
             awaiting: 0,
+            awaiting_since: 0.0,
         }
     }
 
@@ -213,6 +232,7 @@ impl LaneRing {
         sound: bool,
     ) -> Option<bool> {
         self.last_packet = now;
+        self.quiet_spell = false;
         let at = recorded
             .filter(|&at| at.is_finite() && at >= 0.0 && at <= now && now - at <= OLDEST_STAMP)
             .unwrap_or(now);
@@ -223,9 +243,13 @@ impl LaneRing {
             self.gapped = true;
         }
         if self.awaiting > 0 {
-            // Counted down, and held at the last until the packet clock has settled.
+            // Counted down, and held at the last until the packet clock has settled, or for as
+            // long as it takes one that is going to.
             self.awaiting -= 1;
-            if self.awaiting == 0 && !self.packets.settled() {
+            if self.awaiting == 0
+                && !self.packets.settled()
+                && now - self.awaiting_since < PacketClock::WINDOW_SECONDS
+            {
                 self.awaiting = 1;
             }
         }
@@ -247,6 +271,9 @@ impl LaneRing {
     /// there was has been taken.
     pub(crate) fn push(&mut self, samples: &[f32]) {
         self.overflow += self.ring.push(samples);
+        self.newest = self
+            .newest
+            .saturating_add(samples.len() / self.ring.channels());
     }
 
     /// Go idle a second without a sound, whether silent packets came meanwhile or none did
@@ -339,7 +366,8 @@ impl LaneRing {
             self.primed = false;
             self.packets.forget();
             (self.drained, self.gapped) = (0, false);
-            (self.paused, self.awaiting) = (false, 0);
+            (self.paused, self.quiet_spell, self.awaiting) = (false, false, 0);
+            (self.silence, self.newest) = (0, 0);
             // Nothing is played, nothing is read: no offset and an empty ring.
             shared.publish_ring(0.0, 0.0, self.drift.set_point());
             return Ok(());
@@ -375,10 +403,18 @@ impl LaneRing {
         let overflowed = self.settle_overflow(shared, keep);
         // The output lane's loopback only: a microphone's gap is late data (`quiet_after`). A
         // capture side that delivers its packets a few at a time is quiet only once it has
-        // delivered nothing for longer than its bursts take.
+        // delivered nothing for longer than its bursts take — or sooner, once it has delivered
+        // nothing for its quiet wait and the ring would run dry at this write: the device would
+        // play silence either way, and made up it is the chain's ring-out rather than a cut, with
+        // no underrun counted and nothing to prime again. Once quiet, it stays so until a packet
+        // comes.
         let quiet = self.quiet_after.is_some_and(|quiet| {
+            let since = now - self.last_packet;
             let bursts = self.drift.at_once().saturating_sub(1) as f64 * self.targets.packet as f64;
-            now - self.last_packet >= quiet + bursts / f64::from(self.rate.max(1))
+            let reads = (want as f64 * self.drift.ratio()).ceil() as usize + HALF_TAPS + 1;
+            self.quiet_spell
+                || since >= quiet + bursts / f64::from(self.rate.max(1))
+                || (since >= quiet && self.primed && self.ring.len() < reads)
         });
         if quiet {
             // Not counted as a block of the source's: what the chain makes of the silence after
@@ -387,13 +423,47 @@ impl LaneRing {
             let lacking =
                 silence_lacking(self.ring.len(), want, &self.targets, raised, self.primed);
             if lacking > 0 {
+                if self.newest > 0 {
+                    // The source came back and stopped again before the first silence was cut:
+                    // that silence is no longer next to what comes, and stays.
+                    (self.silence, self.newest) = (0, 0);
+                }
+                self.silence = self.silence.saturating_add(lacking);
                 self.overflow += pad(&mut self.ring, lacking);
             }
             // A ring kept at its fill with silence says nothing of the clocks: the drift control
-            // starts afresh from the fill the source comes back to, and drops what of the
-            // silence that finds above its region (`Targets::quiet`).
+            // starts afresh from the fill the source comes back to (`Targets::quiet`). Nor does
+            // the packet clock know when the source's next packet is due: a loopback's packets
+            // in a pause are not late but lost, and the chain of their lengths would lag by them
+            // — the frames in flight would read packets too many until its window had forgotten
+            // the packets before the pause. It starts again from that packet, and the drift
+            // control waits for it to settle (`Self::awaiting`).
             self.drift.reset();
+            self.packets.forget();
             self.paused = true;
+            self.quiet_spell = true;
+            (self.awaiting, self.awaiting_since) = (1, now);
+        } else if std::mem::take(&mut self.paused) && !starved {
+            // The source is back. What the ring holds above the fill the loop holds after this
+            // write is, as far as it goes, the silence made up for the pause, right before the
+            // source's first frames: cut out, so that nothing of the source is dropped and
+            // nothing is counted ([`FrameRing::cut`]). The ring is then where it was put, and the
+            // set point is held where the drift control finds it, once the packet clock has
+            // settled (`DriftControl::reset_where_put`): a capture side without stamps may have
+            // brought its first packet late, and the frames in flight are a jitter more than they
+            // were read as — no reason for a jump. What lies above even so, with the silence all
+            // cut, the drift control's first observation jumps back over, counted
+            // (`DriftControl::reset`).
+            let present = self
+                .silence
+                .min(self.ring.len().saturating_sub(self.newest));
+            let resume = (self.drift.resume_fill() - in_flight).max(HALF_TAPS as f64 + 1.0);
+            let excess = self.ring.len().saturating_sub(resume as usize + want);
+            self.ring.cut(self.newest, excess.min(present));
+            (self.silence, self.newest) = (0, 0);
+            if excess <= present {
+                self.drift.reset_resumed();
+            }
         } else if starved {
             // The device played silence for as long as the thread was away, and the capture side
             // recorded on meanwhile: what the ring holds beyond its target now is that silence's
@@ -415,6 +485,8 @@ impl LaneRing {
             // above its region it jumps back over (`DriftControl::reset`).
             self.drift.reset();
             self.awaiting = self.drift.at_once().max(1) + 1;
+            self.awaiting_since = now;
+            (self.paused, self.silence, self.newest) = (false, 0, 0);
         }
         if !self.primed {
             // The start of a sound keeps what the ring holds, up to the band, so that the device
@@ -455,21 +527,14 @@ impl LaneRing {
                 self.drift
                     .observe(self.ring.len() as f64, in_flight, now - self.last_observed);
                 self.last_observed = now;
-                let paused = std::mem::take(&mut self.paused);
                 if self.drift.jump_due() {
-                    // A backlog that has not drained, or what a pause or a starvation left above
-                    // the region: one jump back, to where the loop holds the fill after a write,
-                    // not minutes at the clamp nor seconds of a walk. After a pause what it drops
-                    // is the silence made up for it — the ring holds more of that than a packet
-                    // and a period, when the source's first packet comes, and the fill is found at
-                    // the first write after it — so nothing of the source is lost, and nothing is
+                    // A backlog that has not drained, or what a starvation — or a pause, beyond
+                    // the silence cut out when the source came back — left above the region: one
+                    // jump back, to where the loop holds the fill after a write, not minutes at
+                    // the clamp nor seconds of a walk. It drops the source's own frames, and is
                     // counted.
                     let dropped = self.ring.jump_to(ahead as usize);
-                    if paused {
-                        self.drift.reset_where_put();
-                    } else {
-                        self.jumped(shared, dropped);
-                    }
+                    self.jumped(shared, dropped);
                     landed = Some(self.ring.len() as f64 + in_flight);
                 }
             }
