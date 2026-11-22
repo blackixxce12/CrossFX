@@ -469,20 +469,91 @@ fn a_discontinuity_on_the_first_packet_after_the_start_is_not_counted() {
 #[test]
 fn the_delay_hint_errs_early_and_stays_in_range() {
     use std::time::Duration;
-    // 20 ms of render, 10 ms of microphone, a 13.4 ms FIFO: 20 + 10 - 13.4 - 10.
+    // 30 ms of render, a 13.4 ms FIFO: 30 - 13.4 - 10. The microphone stream's latency is not
+    // part of it (review a1): the FIFO pairs the two sides by their stamps.
+    assert_eq!(delay_hint_ms(Duration::from_millis(30), 641.0, RATE), 7);
+    // Twice a 10 ms period, the usual case, errs early to nothing.
+    assert_eq!(delay_hint_ms(Duration::from_millis(20), 641.0, RATE), 0);
+    assert_eq!(delay_hint_ms(Duration::ZERO, 641.0, RATE), 0);
     assert_eq!(
-        delay_hint_ms(Duration::from_millis(20), 480, 641.0, RATE),
-        7
-    );
-    assert_eq!(delay_hint_ms(Duration::ZERO, 0, 641.0, RATE), 0);
-    assert_eq!(
-        delay_hint_ms(Duration::from_secs(2), 0, 0.0, RATE),
+        delay_hint_ms(Duration::from_secs(2), 0.0, RATE),
         MAX_DELAY_HINT_MS
     );
-    assert_eq!(
-        delay_hint_ms(Duration::from_millis(30), 0, f64::NAN, RATE),
-        20
+    assert_eq!(delay_hint_ms(Duration::from_millis(30), f64::NAN, RATE), 20);
+}
+
+/// Review a5: what each microphone packet takes from the FIFO (`FarFeed`, the stream thread's
+/// `FarSide::feed`). At equal rates exactly as many far frames as the packet has; at a far device
+/// that refused 48 kHz (44.1 kHz) the nominal ratio, the fraction carried over so that the total
+/// never drifts by a frame, whatever the packets' lengths; and a packet longer than
+/// `MOST_READ_FRAMES` read in pieces whose ends step back from the packet's last frame.
+#[test]
+fn each_microphone_packet_takes_its_length_of_far_end_at_the_nominal_ratio() {
+    let total = |feed: &mut FarFeed, lengths: &[usize]| {
+        let mut taken = 0_usize;
+        for &frames in lengths {
+            feed.pieces(frames, |n, _| taken += n);
+        }
+        taken
+    };
+    let mut equal = FarFeed::new(RATE, RATE);
+    assert_eq!(equal.nominal(), 1.0);
+    for frames in [480, 1, 479, 4097] {
+        assert_eq!(total(&mut equal, &[frames]), frames, "equal rates");
+    }
+    let mut slow = FarFeed::new(44_100, RATE);
+    let mut per_packet = Vec::new();
+    for _ in 0..100 {
+        per_packet.push(total(&mut slow, &[480]));
+    }
+    assert!(per_packet.iter().all(|&n| n == 441), "{per_packet:?}");
+    // Odd lengths: the total is the nominal ratio's, rounded down, after every packet — never a
+    // frame short from rounding.
+    let mut slow = FarFeed::new(44_100, RATE);
+    let (mut mic, mut far) = (0_usize, 0_usize);
+    for k in 0..5_000_u64 {
+        let frames = 1 + (noise(k, 9) * 1_000.0) as usize;
+        mic += frames;
+        far += total(&mut slow, &[frames]);
+        assert_eq!(
+            far,
+            mic * 44_100 / RATE as usize,
+            "after {mic} microphone frames"
+        );
+    }
+    // A long packet: pieces of at most MOST_READ_FRAMES, ending where the frames they stand for
+    // end on the microphone's time line, the last at the packet's last frame.
+    let mut equal = FarFeed::new(RATE, RATE);
+    let mut pieces = Vec::new();
+    equal.pieces(10_000, |n, behind| pieces.push((n, behind)));
+    let expected = [
+        (
+            MOST_READ_FRAMES,
+            (10_000 - MOST_READ_FRAMES) as f64 / f64::from(RATE),
+        ),
+        (
+            MOST_READ_FRAMES,
+            (10_000 - 2 * MOST_READ_FRAMES) as f64 / f64::from(RATE),
+        ),
+        (10_000 - 2 * MOST_READ_FRAMES, 0.0),
+    ];
+    assert_eq!(pieces.len(), expected.len(), "{pieces:?}");
+    for ((n, behind), (want_n, want_behind)) in pieces.iter().zip(expected) {
+        assert_eq!(*n, want_n);
+        assert!((behind - want_behind).abs() < 1e-12, "{pieces:?}");
+    }
+    // At 44.1 kHz the far frames left stand for proportionally more microphone time.
+    let mut slow = FarFeed::new(44_100, RATE);
+    let mut pieces = Vec::new();
+    slow.pieces(20_000, |n, behind| pieces.push((n, behind)));
+    let far_total: usize = pieces.iter().map(|(n, _)| n).sum();
+    assert_eq!(far_total, 18_375, "20 000 x 44 100 / 48 000");
+    let first_left = (far_total - pieces[0].0) as f64;
+    assert!(
+        (pieces[0].1 - first_left / 44_100.0).abs() < 1e-12,
+        "{pieces:?}"
     );
+    assert_eq!(pieces.last().map(|(_, behind)| *behind), Some(0.0));
 }
 
 mod allocations {
@@ -671,104 +742,170 @@ mod with_the_canceller {
     /// `crates/crossfx-aec/tests/measurements.rs`'s steady target.
     const STEADY_DB: f64 = 25.0;
 
+    /// One run of the bench: a far device at `far_nominal` Hz on a clock `ppm` fast, its loopback
+    /// packets of 10 ms stamped and delivered up to 2.5 ms late, each in a wake of its own when
+    /// evented and at the microphone's wake when `polled`; the far end read through the FIFO for
+    /// each microphone packet as the stream thread reads it (`FarFeed`). The echo removed from
+    /// 10 s on, in dB.
+    fn through_the_fifo(far_nominal: u32, ppm: f64, polled: bool) -> f64 {
+        let seconds = 40.0;
+        let far_rate = f64::from(far_nominal) * (1.0 + ppm * 1e-6);
+        // Far frames per microphone frame, as the clocks really run.
+        let ratio = far_rate / f64::from(RATE);
+        let far_len = (seconds * far_rate) as usize + 4800;
+        let mic_len = (seconds * f64::from(RATE)) as usize;
+        let (far, active) = common::speech(
+            far_nominal,
+            far_len as f64 / f64::from(far_nominal),
+            11,
+            -20.0,
+        );
+        // The far end as the microphone's clock hears it, delayed by the echo path.
+        let far_f64: Vec<f64> = far.iter().map(|&x| f64::from(x)).collect();
+        let heard = common::resample(&far_f64, ratio, mic_len);
+        let heard: Vec<f32> = heard.iter().map(|&x| x as f32).collect();
+        let h = common::impulse_response(common::Path::Crosstalk, RATE, 3);
+        let gain = 10f64.powf(-25.0 / 20.0);
+        let h: Vec<f64> = h.iter().map(|x| x * gain).collect();
+        let delay = (0.060 * f64::from(RATE)) as usize;
+        let echo = common::convolve(&heard, &h, delay);
+        let floor = common::noise(mic_len, 5, -90.0);
+        let mic: Vec<f32> = echo
+            .iter()
+            .zip(&floor)
+            .map(|(e, n)| (*e + f64::from(*n)) as f32)
+            .collect();
+
+        let packet = far_nominal as usize / 100;
+        let mut fifo = FarFifo::new(1, far_nominal, packet, 480, polled);
+        let mut feed = FarFeed::new(far_nominal, RATE);
+        let mut aec = EchoCanceller::new(AecConfig {
+            sample_rate: RATE,
+            capture_channels: 1,
+            render_sample_rate: far_nominal,
+            render_channels: 1,
+        })
+        .expect("a canceller");
+        // As the stream thread hints it: the FIFO's fill brought to the microphone's rate.
+        aec.set_stream_delay_ms(delay_hint_ms(
+            std::time::Duration::from_millis(50),
+            fifo.set_point() / feed.nominal(),
+            RATE,
+        ));
+        let mut out = mic.clone();
+        let (mut next_far, mut bytes) = (0_usize, vec![0_u8; packet * 4]);
+        let (mut mic_frames, mut far_frames) = (0_usize, 0_usize);
+        for (index, chunk) in out.chunks_mut(480).enumerate() {
+            let end = ((index + 1) * 480) as f64 / f64::from(RATE);
+            let now = end + 0.0005;
+            loop {
+                let far_end = ((next_far + 1) * packet) as f64 / far_rate;
+                let came = far_end + 0.0005 + 0.002 * noise(next_far as u64, 3);
+                if came > now {
+                    break;
+                }
+                for (frame, word) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let sample = far.get(next_far * packet + frame).copied().unwrap_or(0.0);
+                    word.copy_from_slice(&sample.to_le_bytes());
+                }
+                let at = if polled { now } else { came };
+                fifo.arrived(at, Some(far_end), packet, Some(&bytes), false);
+                next_far += 1;
+            }
+            feed.pieces(chunk.len(), |n, behind| {
+                far_frames += n;
+                aec.analyze_render(fifo.read(now, Some(end - behind), n));
+            });
+            mic_frames += chunk.len();
+            aec.process_capture(chunk);
+        }
+        // The two sides at the nominal ratio, to the frame.
+        let due = mic_frames as f64 * feed.nominal();
+        assert!(
+            (due - far_frames as f64).abs() < 1.0,
+            "{far_frames} for {due}"
+        );
+        // Echo against what is left of it, over 250 ms windows where the far end sounds, from
+        // 10 s on; the output lags the input by the canceller's latency.
+        let lag = aec.latency_frames();
+        let window = (0.25 * f64::from(RATE)) as usize;
+        let far_delay = (delay as f64 * ratio) as usize;
+        let (mut e, mut o) = (0.0, 0.0);
+        let start = 10 * RATE as usize;
+        for from in (start..mic_len - window - lag).step_by(window) {
+            let far_at = (from as f64 * ratio) as usize;
+            if !active
+                .get(far_at.saturating_sub(far_delay)..far_at)
+                .is_some_and(|a| a.iter().any(|&x| x))
+            {
+                continue;
+            }
+            e += echo[from..from + window].iter().map(|x| x * x).sum::<f64>();
+            o += out[from + lag..from + lag + window]
+                .iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>();
+        }
+        let erle = 10.0 * (e / o.max(1e-30)).log10();
+        let mut track = Vec::new();
+        for second in (0..mic_len / RATE as usize - 1).step_by(5) {
+            let (mut e, mut o) = (0.0, 0.0);
+            let a = second * RATE as usize;
+            let b = (a + 5 * RATE as usize).min(mic_len - lag);
+            for k in a..b {
+                e += echo[k] * echo[k];
+                o += f64::from(out[k + lag]) * f64::from(out[k + lag]);
+            }
+            track.push(format!("{:.1}", 10.0 * (e / o.max(1e-30)).log10()));
+        }
+        let stats = fifo.stats();
+        println!(
+            "{far_nominal} Hz far end, {ppm:+} ppm through the FIFO, polled {polled}: echo down \
+             {erle:.1} dB from 10 s on, per 5 s {track:?} dB; the loop at {:+.1} ppm; AEC3 {:?}; \
+             {stats:?}",
+            fifo.ppm(),
+            aec.stats()
+        );
+        assert_eq!(stats.jumps, 0, "{stats:?}");
+        // AEC3 frames 10 ms on either side: as many of each (exactly, at equal rates).
+        let frames = aec.stats();
+        if far_nominal == RATE {
+            assert_eq!(frames.capture_frames, frames.render_frames);
+        }
+        assert!(
+            frames.capture_frames.abs_diff(frames.render_frames) <= 1,
+            "{frames:?}"
+        );
+        erle
+    }
+
     #[test]
     fn the_echo_is_cancelled_through_the_fifo_at_300_ppm() {
-        for (ppm, polled) in [(0.0, false), (300.0, false), (-300.0, false), (300.0, true)] {
-            let seconds = 40.0;
-            let far_rate = f64::from(RATE) * (1.0 + ppm * 1e-6);
-            let far_len = (seconds * far_rate) as usize + 4800;
-            let mic_len = (seconds * f64::from(RATE)) as usize;
-            let (far, active) = common::speech(RATE, far_len as f64 / f64::from(RATE), 11, -20.0);
-            // The far end as the microphone's clock hears it, delayed by the echo path.
-            let far_f64: Vec<f64> = far.iter().map(|&x| f64::from(x)).collect();
-            let heard = common::resample(&far_f64, 1.0 + ppm * 1e-6, mic_len);
-            let heard: Vec<f32> = heard.iter().map(|&x| x as f32).collect();
-            let h = common::impulse_response(common::Path::Crosstalk, RATE, 3);
-            let gain = 10f64.powf(-25.0 / 20.0);
-            let h: Vec<f64> = h.iter().map(|x| x * gain).collect();
-            let delay = (0.060 * f64::from(RATE)) as usize;
-            let echo = common::convolve(&heard, &h, delay);
-            let floor = common::noise(mic_len, 5, -90.0);
-            let mic: Vec<f32> = echo
-                .iter()
-                .zip(&floor)
-                .map(|(e, n)| (*e + f64::from(*n)) as f32)
-                .collect();
-
-            let mut fifo = FarFifo::new(1, RATE, 480, 480, polled);
-            let mut aec = EchoCanceller::new(AecConfig::new(RATE, 1, 1)).expect("a canceller");
-            aec.set_stream_delay_ms(delay_hint_ms(
-                std::time::Duration::from_millis(40),
-                480,
-                fifo.set_point(),
-                RATE,
-            ));
-            let mut out = mic.clone();
-            let (mut next_far, mut bytes) = (0_usize, vec![0_u8; 480 * 4]);
-            for (index, chunk) in out.chunks_mut(480).enumerate() {
-                let end = ((index + 1) * 480) as f64 / f64::from(RATE);
-                let now = end + 0.0005;
-                // Every loopback packet delivered by now, stamped: each in a wake of its own when
-                // the loopback is evented, all at the microphone's wake when it is polled.
-                loop {
-                    let far_end = ((next_far + 1) * 480) as f64 / far_rate;
-                    let came = far_end + 0.0005 + 0.002 * noise(next_far as u64, 3);
-                    if came > now {
-                        break;
-                    }
-                    for (frame, word) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let sample = far.get(next_far * 480 + frame).copied().unwrap_or(0.0);
-                        word.copy_from_slice(&sample.to_le_bytes());
-                    }
-                    let at = if polled { now } else { came };
-                    fifo.arrived(at, Some(far_end), 480, Some(&bytes), false);
-                    next_far += 1;
-                }
-                aec.analyze_render(fifo.read(now, Some(end), chunk.len()));
-                aec.process_capture(chunk);
-            }
-            // Echo against what is left of it, over 250 ms windows where the far end sounds,
-            // from 10 s on; the output lags the input by the canceller's latency.
-            let lag = aec.latency_frames();
-            let window = (0.25 * f64::from(RATE)) as usize;
-            let (mut e, mut o) = (0.0, 0.0);
-            let start = 10 * RATE as usize;
-            for from in (start..mic_len - window - lag).step_by(window) {
-                let far_at = (from as f64 * (1.0 + ppm * 1e-6)) as usize;
-                if !active
-                    .get(far_at.saturating_sub(delay)..far_at)
-                    .is_some_and(|a| a.iter().any(|&x| x))
-                {
-                    continue;
-                }
-                e += echo[from..from + window].iter().map(|x| x * x).sum::<f64>();
-                o += out[from + lag..from + lag + window]
-                    .iter()
-                    .map(|&x| f64::from(x) * f64::from(x))
-                    .sum::<f64>();
-            }
-            let erle = 10.0 * (e / o.max(1e-30)).log10();
-            let mut track = Vec::new();
-            for second in (0..mic_len / RATE as usize - 1).step_by(5) {
-                let (mut e, mut o) = (0.0, 0.0);
-                let a = second * RATE as usize;
-                let b = (a + 5 * RATE as usize).min(mic_len - lag);
-                for k in a..b {
-                    e += echo[k] * echo[k];
-                    o += f64::from(out[k + lag]) * f64::from(out[k + lag]);
-                }
-                track.push(format!("{:.1}", 10.0 * (e / o.max(1e-30)).log10()));
-            }
-            let stats = fifo.stats();
-            println!(
-                "{ppm:+} ppm through the FIFO, polled {polled}: echo down {erle:.1} dB from 10 s \
-                 on, per 5 s {track:?} dB; the loop at {:+.1} ppm; AEC3 {:?}; {stats:?}",
-                fifo.ppm(),
-                aec.stats()
-            );
+        for (ppm, polled) in [
+            (0.0, false),
+            (300.0, false),
+            (-300.0, false),
+            (300.0, true),
+            (-300.0, true),
+        ] {
+            let erle = through_the_fifo(RATE, ppm, polled);
             assert!(erle >= STEADY_DB, "{ppm} ppm: {erle:.1} dB");
-            assert_eq!(stats.jumps, 0, "{stats:?}");
-            assert_eq!(aec.stats().capture_frames, aec.stats().render_frames);
+        }
+    }
+
+    /// Review a5: a far device that refuses the conversion to 48 kHz is looped back at its own
+    /// 44.1 kHz — the FIFO at 44.1 kHz, AEC3 resampling the nominal rate inside, `FarFeed` taking
+    /// 441 far frames for every 480 — and the echo is cancelled through the same FIFO at 300 ppm.
+    #[test]
+    fn a_44_1_khz_far_end_is_cancelled_through_the_fifo_at_300_ppm() {
+        for (ppm, polled) in [
+            (300.0, false),
+            (-300.0, false),
+            (300.0, true),
+            (-300.0, true),
+        ] {
+            let erle = through_the_fifo(44_100, ppm, polled);
+            assert!(erle >= STEADY_DB, "{ppm} ppm: {erle:.1} dB");
         }
     }
 }

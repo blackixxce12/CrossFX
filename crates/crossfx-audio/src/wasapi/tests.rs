@@ -4864,7 +4864,8 @@ fn the_output_lane_s_last_device_is_kept_while_the_microphone_is_closed() {
 }
 
 /// The running canceller's findings go to the GUI once a second, with the far device's name and
-/// the rule that chose it; none before the stream thread has published any.
+/// the rule that chose it, the delay hint and the far FIFO's counters (review a1, a4); none
+/// before the stream thread has published any.
 #[test]
 fn the_running_canceller_s_findings_are_sent_once_a_second() {
     let (mut h, cable_out) = echo_harness(&StartOptions::default());
@@ -4896,11 +4897,17 @@ fn the_running_canceller_s_findings_are_sent_once_a_second() {
         echo_found: true,
         ..crossfx_aec::AecStats::default()
     };
+    let fifo = super::far_end::FarStats {
+        packets: 1_000,
+        late_frames: 48,
+        quiet_spells: 2,
+        ..super::far_end::FarStats::default()
+    };
     if let Some(stream) = h.engine.lanes.input.stream.as_ref() {
-        stream
-            .shared()
-            .far
-            .publish_findings(&stats, &verdict, false);
+        let far = &stream.shared().far;
+        far.publish_findings(&stats, &verdict, false);
+        far.hint_ms.store(26, std::sync::atomic::Ordering::Relaxed);
+        far.publish(&fifo, -12.5, 14.0, 13.375);
     }
     h.tick(SUPERVISOR_PERIOD);
     assert_eq!(
@@ -4919,6 +4926,16 @@ fn the_running_canceller_s_findings_are_sent_once_a_second() {
             converged: true,
             echo_found: true,
             non_finite_samples: 0,
+            delay_hint_ms: Some(26),
+            far_fifo: crossfx_core::messages::EchoFarFifo {
+                packets: 1_000,
+                late_frames: 48,
+                quiet_spells: 2,
+                ppm: -12.5,
+                fill_ms: 14.0,
+                set_point_ms: 13.375,
+                ..crossfx_core::messages::EchoFarFifo::default()
+            },
         }]
     );
     h.tick(SUPERVISOR_PERIOD);
@@ -4957,7 +4974,7 @@ fn a_quiet_or_broken_far_end_restarts_nothing_and_keeps_its_canceller() {
         quiet_spells: 5,
     };
     if let Some(stream) = h.engine.lanes.input.stream.as_ref() {
-        stream.shared().far.publish(&stats, 312.5, 641.0);
+        stream.shared().far.publish(&stats, 312.5, 13.4, 13.4);
     }
     for _ in 0..10 {
         h.tick(echo::CALLS_CHECK);

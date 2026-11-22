@@ -78,7 +78,7 @@ use super::Event;
 use super::com::{
     self, Apartment, CaptureStream, Packet, ProAudio, RenderStream, Source, WaitEvent, Woken,
 };
-use super::far_end::{FarFifo, MOST_READ_FRAMES, delay_hint_ms};
+use super::far_end::{FarFeed, FarFifo, delay_hint_ms};
 use super::format::StreamFormat;
 use super::presence::Presence;
 use super::pump::LaneRing;
@@ -354,10 +354,12 @@ pub(crate) struct FarShared {
     state: AtomicU8,
     /// The delay hint the canceller started with, in milliseconds.
     pub(crate) hint_ms: AtomicU32,
-    /// The FIFO's drift control: its rate offset in ppm (`f32` bits), and the fill it holds with
-    /// the frames in flight, in frames.
+    /// The FIFO's drift control (`f32` bits): its rate offset in ppm, the fill it sees with the
+    /// frames in flight, and the fill it holds, both in milliseconds. These and the counters
+    /// below go to the status with the findings ([`Self::findings`]).
     pub(crate) ppm: AtomicU32,
-    pub(crate) fill: AtomicU32,
+    pub(crate) fill_ms: AtomicU32,
+    pub(crate) set_point_ms: AtomicU32,
     pub(crate) packets: AtomicU64,
     pub(crate) gap_frames: AtomicU64,
     pub(crate) late_frames: AtomicU64,
@@ -461,6 +463,19 @@ impl FarShared {
             converged: self.converged.load(Ordering::Relaxed),
             echo_found: self.echo_found.load(Ordering::Relaxed),
             non_finite_samples: self.non_finite.load(Ordering::Relaxed),
+            delay_hint_ms: Some(self.hint_ms.load(Ordering::Relaxed)),
+            far_fifo: crossfx_core::messages::EchoFarFifo {
+                packets: self.packets.load(Ordering::Relaxed),
+                gap_frames: self.gap_frames.load(Ordering::Relaxed),
+                late_frames: self.late_frames.load(Ordering::Relaxed),
+                dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+                jumps: self.jumps.load(Ordering::Relaxed),
+                discontinuities: self.discontinuities.load(Ordering::Relaxed),
+                quiet_spells: self.quiet_spells.load(Ordering::Relaxed),
+                ppm: bits_option(self.ppm.load(Ordering::Relaxed)).unwrap_or(0.0),
+                fill_ms: bits_option(self.fill_ms.load(Ordering::Relaxed)).unwrap_or(0.0),
+                set_point_ms: bits_option(self.set_point_ms.load(Ordering::Relaxed)).unwrap_or(0.0),
+            },
         })
     }
 
@@ -472,8 +487,15 @@ impl FarShared {
         EchoState::from_u8(self.state.load(Ordering::Relaxed))
     }
 
-    /// Publish the FIFO's counters and its drift control. Real-time safe: atomic stores.
-    pub(crate) fn publish(&self, stats: &super::far_end::FarStats, ppm: f64, fill: f64) {
+    /// Publish the FIFO's counters and its drift control, its fill and set point in
+    /// milliseconds. Real-time safe: atomic stores.
+    pub(crate) fn publish(
+        &self,
+        stats: &super::far_end::FarStats,
+        ppm: f64,
+        fill_ms: f64,
+        set_point_ms: f64,
+    ) {
         self.packets.store(stats.packets, Ordering::Relaxed);
         self.gap_frames.store(stats.gap_frames, Ordering::Relaxed);
         self.late_frames.store(stats.late_frames, Ordering::Relaxed);
@@ -485,12 +507,10 @@ impl FarShared {
         self.quiet_spells
             .store(stats.quiet_spells, Ordering::Relaxed);
         self.ppm.store((ppm as f32).to_bits(), Ordering::Relaxed);
-        let fill = if fill.is_finite() {
-            fill.round().clamp(0.0, f64::from(u32::MAX)) as u32
-        } else {
-            0
-        };
-        self.fill.store(fill, Ordering::Relaxed);
+        self.fill_ms
+            .store(option_bits(Some(fill_ms as f32)), Ordering::Relaxed);
+        self.set_point_ms
+            .store(option_bits(Some(set_point_ms as f32)), Ordering::Relaxed);
     }
 }
 
@@ -858,18 +878,6 @@ fn stream(
     // already at it rather than ramped there from unity.
     dsp.set_volume(&[shared.gain(); LANE_CHANNELS]);
     dsp.begin_pair();
-    // The input lane's echo canceller: its far end's loopback opened beside the microphone and
-    // the canceller built for the two streams' formats, here, before either starts — both block
-    // and allocate (`super::far_end`, "Real time"). A canceller this plan has none for goes.
-    let mut far = plan.echo.as_ref().and_then(|echo| {
-        dsp.as_input_mut()
-            .and_then(|input| far_side(plan, echo, input, &capture, shared))
-    });
-    if far.is_none()
-        && let Some(input) = dsp.as_input_mut()
-    {
-        drop(input.install_echo(None));
-    }
     let opened = Opened {
         format,
         packet: capture.period(),
@@ -880,6 +888,24 @@ fn stream(
         let error = open_error(&error);
         let _ = ready.send(Err(error.clone()));
         return Outcome::Failed(error);
+    }
+    // The microphone and its cable are open and the capture runs: the control thread hears so
+    // now, before the echo canceller's far end is opened (design §2.2, "the mic is never held up
+    // for the far end"; review a7). A far device whose loopback activation stalls costs the
+    // canceller, never the microphone's open: the capture buffer (200 ms) holds what comes
+    // meanwhile, and a longer stall is a backlog the ring takes.
+    let _ = ready.send(Ok(opened));
+    // The input lane's echo canceller: its far end's loopback opened beside the microphone and
+    // the canceller built for the two streams' formats, here, before the loop — both block and
+    // allocate (`super::far_end`, "Real time"). A canceller this plan has none for goes.
+    let mut far = plan.echo.as_ref().and_then(|echo| {
+        dsp.as_input_mut()
+            .and_then(|input| far_side(plan, echo, input, &capture, shared))
+    });
+    if far.is_none()
+        && let Some(input) = dsp.as_input_mut()
+    {
+        drop(input.install_echo(None));
     }
     if let Some(side) = far.as_ref()
         && let Err(error) = side.capture.start()
@@ -898,14 +924,19 @@ fn stream(
         shared.far.set_state(EchoState::Running);
         log::info!(
             "{} lane: echo cancelled against {}, {} ch @ {} Hz, packets of {} frames, the far end \
-             held {:.1} ms behind the microphone, a delay hint of {} ms",
+             held {:.1} ms behind the microphone, a delay hint of {} ms (the microphone's stream \
+             latency of {:.1} ms left out of it), the microphone cancelled by {} AEC3",
             plan.direction.key(),
             side.id,
             side.capture.format().channels,
             side.capture.format().rate,
             side.capture.period(),
             side.fifo.set_point() * 1000.0 / f64::from(side.capture.format().rate.max(1)),
-            shared.far.hint_ms.load(Ordering::Relaxed)
+            shared.far.hint_ms.load(Ordering::Relaxed),
+            capture.latency() as f64 * 1000.0 / f64::from(format.rate.max(1)),
+            dsp.as_input_mut()
+                .and_then(|input| input.echo())
+                .map_or(0, |echo| echo.canceller.cancelled_channels())
         );
     }
     log::info!(
@@ -923,7 +954,6 @@ fn stream(
         targets.far,
         dsp.latency_frames()
     );
-    let _ = ready.send(Ok(opened));
     let pro_audio = ProAudio::join();
     let started = Instant::now();
     shared.target.store(
@@ -1018,11 +1048,8 @@ struct FarSide {
     id: String,
     capture: CaptureStream,
     fifo: FarFifo,
-    /// The far end's nominal rate over the microphone's: one, unless the far device refused the
-    /// conversion to 48 kHz.
-    nominal: f64,
-    /// The fraction of a far frame owed to the canceller from the last microphone packet.
-    owed: f64,
+    /// How many far frames each microphone packet takes, and in what pieces.
+    feed: FarFeed,
     /// The loopback still delivers: `false` once it failed, after which the FIFO, given nothing,
     /// hands the canceller silence (`EchoState::FarGone`).
     live: bool,
@@ -1061,9 +1088,13 @@ impl FarSide {
         }
         if at - self.published >= 1.0 {
             self.published = at;
-            shared
-                .far
-                .publish(&self.fifo.stats(), self.fifo.ppm(), self.fifo.fill());
+            let ms = 1000.0 / f64::from(self.capture.format().rate.max(1));
+            shared.far.publish(
+                &self.fifo.stats(),
+                self.fifo.ppm(),
+                self.fifo.fill() * ms,
+                self.fifo.set_point() * ms,
+            );
         }
     }
 
@@ -1075,23 +1106,16 @@ impl FarSide {
         at: f64,
         recorded: Option<f64>,
         frames: usize,
-        mic_rate: u32,
         mut input: Option<&mut InputDsp>,
     ) {
-        self.owed += frames as f64 * self.nominal;
-        let whole = self.owed.floor().max(0.0);
-        self.owed -= whole;
-        let mut left = whole as usize;
-        while left > 0 {
-            let now = left.min(MOST_READ_FRAMES);
-            left -= now;
+        let fifo = &mut self.fifo;
+        self.feed.pieces(frames, |now, behind| {
             // The end of this piece, on the microphone's time line.
-            let behind = left as f64 / self.nominal / f64::from(mic_rate.max(1));
-            let far = self.fifo.read(at, recorded.map(|end| end - behind), now);
+            let far = fifo.read(at, recorded.map(|end| end - behind), now);
             if let Some(input) = input.as_deref_mut() {
                 input.analyze_far_end(far);
             }
-        }
+        });
     }
 }
 
@@ -1136,7 +1160,14 @@ fn far_side(
         render_sample_rate: far.rate,
         render_channels: usize::from(far.channels),
     };
-    let mut canceller = match EchoCanceller::new(config) {
+    // A mono microphone is opened as a pair of equal channels: cancelled once and copied, at half
+    // the cost of one AEC3 per channel (review a6).
+    let built = if capture.native_mono() {
+        EchoCanceller::with_identical_capture_channels(config)
+    } else {
+        EchoCanceller::new(config)
+    };
+    let mut canceller = match built {
         Ok(canceller) => canceller,
         Err(error) => {
             log::warn!("{}: no echo canceller: {error}", plan.capture);
@@ -1151,6 +1182,7 @@ fn far_side(
         capture.period(),
         loopback.event().is_none(),
     );
+    let feed = FarFeed::new(far.rate, mic.rate);
     let formats = [(mic.rate, mic.channels), (far.rate, far.channels)];
     // Learnt on the same two endpoints at the same two formats, or not at all: a format that
     // changed on the same device — a Bluetooth headset's call profile — changed its latency too
@@ -1163,12 +1195,7 @@ fn far_side(
         })
         .and_then(|old| old.canceller.delay_hint_ms());
     let hint = learnt.unwrap_or_else(|| {
-        delay_hint_ms(
-            render_latency,
-            capture.latency(),
-            fifo.set_point() * f64::from(mic.rate) / f64::from(far.rate.max(1)),
-            mic.rate,
-        )
+        delay_hint_ms(render_latency, fifo.set_point() / feed.nominal(), mic.rate)
     });
     canceller.set_stream_delay_ms(hint);
     shared.far.hint_ms.store(hint, Ordering::Relaxed);
@@ -1192,8 +1219,7 @@ fn far_side(
         id: echo.far.clone(),
         capture: loopback,
         fifo,
-        nominal: f64::from(far.rate) / f64::from(mic.rate.max(1)),
-        owed: 0.0,
+        feed,
         live: true,
         published: f64::NEG_INFINITY,
         found: 0.0,
@@ -1411,18 +1437,17 @@ impl Pump {
         // (`CaptureStream::drain`).
         let recorded = age
             .map(|age| at - age.as_secs_f64() + frames as f64 / f64::from(self.lane.rate().max(1)));
-        let rate = self.lane.rate();
         let Some(fade_in) = self.lane.arrived(at, recorded, frames, sound) else {
             // Not run through the chain: its far end is taken all the same, so that the FIFO keeps
             // time, but not given to the canceller, whose two sides' counts stay equal.
             if let Some(far) = self.far.as_mut() {
-                far.feed(at, recorded, frames, rate, None);
+                far.feed(at, recorded, frames, None);
             }
             return;
         };
         if let Some(far) = self.far.as_mut() {
             // The far end of this packet reaches the canceller before the packet does.
-            far.feed(at, recorded, frames, rate, dsp.as_input_mut());
+            far.feed(at, recorded, frames, dsp.as_input_mut());
         }
         if fade_in {
             dsp.fade_in();

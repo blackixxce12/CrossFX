@@ -1233,6 +1233,56 @@ pub struct EchoCancelStatus {
     pub echo_found: bool,
     /// Samples that were not numbers, taken as silence.
     pub non_finite_samples: u64,
+    /// The delay hint the canceller started from, ms: read against `delay_ms` while the far end
+    /// sounds alone (AEC3 finds the echo from a hint about 30 ms early to 10 ms late).
+    pub delay_hint_ms: Option<u32>,
+    /// The far end's FIFO, which brings the loopback onto the microphone's clock; `null` while
+    /// the canceller does not run.
+    pub far_fifo: Option<FarFifoStatus>,
+}
+
+/// The Windows echo canceller's far-end FIFO in the status document
+/// ([`crossfx_core::messages::EchoFarFifo`]): counted since the microphone's stream started.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FarFifoStatus {
+    /// Loopback packets taken.
+    pub packets: u64,
+    /// Zeros put where a packet's stamp showed frames the endpoint lost.
+    pub gap_frames: u64,
+    /// Zeros made up for packets that came late.
+    pub late_frames: u64,
+    /// Far frames dropped.
+    pub dropped_frames: u64,
+    /// Times the FIFO jumped back to its fill.
+    pub jumps: u64,
+    /// Packets marked as following a gap in the loopback's data.
+    pub discontinuities: u64,
+    /// Times the far end went quiet after it had delivered.
+    pub quiet_spells: u64,
+    /// The drift control's rate offset, ppm (a tenth).
+    pub ppm: f64,
+    /// The fill as the drift control sees it, ms (a tenth).
+    pub fill_ms: f64,
+    /// The fill it holds: how far the far end is held behind the microphone, ms (a tenth).
+    pub set_point_ms: f64,
+}
+
+impl FarFifoStatus {
+    fn of(fifo: &crossfx_core::messages::EchoFarFifo) -> Self {
+        let tenth = |x: f32| (f64::from(x) * 10.0).round() / 10.0;
+        Self {
+            packets: fifo.packets,
+            gap_frames: fifo.gap_frames,
+            late_frames: fifo.late_frames,
+            dropped_frames: fifo.dropped_frames,
+            jumps: fifo.jumps,
+            discontinuities: fifo.discontinuities,
+            quiet_spells: fifo.quiet_spells,
+            ppm: tenth(fifo.ppm),
+            fill_ms: tenth(fifo.fill_ms),
+            set_point_ms: tenth(fifo.set_point_ms),
+        }
+    }
 }
 
 impl EchoCancelStatus {
@@ -1260,13 +1310,16 @@ impl EchoCancelStatus {
             converged: stats.is_some_and(|s| s.converged),
             echo_found: stats.is_some_and(|s| s.echo_found),
             non_finite_samples: stats.map_or(0, |s| s.non_finite_samples),
+            delay_hint_ms: stats.and_then(|s| s.delay_hint_ms),
+            far_fifo: stats.map(|s| FarFifoStatus::of(&s.far_fifo)),
         }
     }
 
     /// The text `--status` line after `on, running`: while running with findings, `, far end
     /// <name>`, then `, removed <n> dB` (`removed -` until a judged second heard an echo, `no echo
     /// heard` when the last judged ones heard none), `, delay <n> ms` (`delay -` before AEC3 has
-    /// one), and `, echo left` and `, gain capped` while they hold. Nothing otherwise.
+    /// one), `, hint <n> ms` (the delay hint it started from), and `, echo left` and `, gain
+    /// capped` while they hold. Nothing otherwise.
     fn line_tail(&self) -> String {
         let Some(far_end) = self.far_end.as_deref().filter(|_| self.running) else {
             return String::new();
@@ -1280,6 +1333,9 @@ impl EchoCancelStatus {
             .delay_ms
             .map_or_else(|| "delay -".to_owned(), |ms| format!("delay {ms} ms"));
         let mut tail = format!(", far end {far_end}, {removed}, {delay}");
+        if let Some(hint) = self.delay_hint_ms {
+            tail.push_str(&format!(", hint {hint} ms"));
+        }
         if self.echo_left {
             tail.push_str(", echo left");
         }
@@ -2995,6 +3051,19 @@ mod tests {
             converged: false,
             echo_found: true,
             non_finite_samples: 3,
+            delay_hint_ms: Some(96),
+            far_fifo: crossfx_core::messages::EchoFarFifo {
+                packets: 4_000,
+                gap_frames: 480,
+                late_frames: 96,
+                dropped_frames: 12,
+                jumps: 1,
+                discontinuities: 2,
+                quiet_spells: 3,
+                ppm: 41.26,
+                fill_ms: 13.42,
+                set_point_ms: 13.375,
+            },
         }
     }
 
@@ -3025,6 +3094,8 @@ mod tests {
             "floor_db",
             "erle_db",
             "delay_ms",
+            "delay_hint_ms",
+            "far_fifo",
         ] {
             assert!(echo[key].is_null(), "{key}: {echo}");
         }
@@ -3059,10 +3130,24 @@ mod tests {
         assert_eq!(echo["converged"], false);
         assert_eq!(echo["echo_found"], true);
         assert_eq!(echo["non_finite_samples"], 3);
+        // The delay hint beside AEC3's delay, and the far FIFO (review a1, a4).
+        assert_eq!(echo["delay_hint_ms"], 96);
+        let fifo = &echo["far_fifo"];
+        assert_eq!(fifo["packets"], 4_000);
+        assert_eq!(fifo["gap_frames"], 480);
+        assert_eq!(fifo["late_frames"], 96);
+        assert_eq!(fifo["dropped_frames"], 12);
+        assert_eq!(fifo["jumps"], 1);
+        assert_eq!(fifo["discontinuities"], 2);
+        assert_eq!(fifo["quiet_spells"], 3);
+        assert_eq!(fifo["ppm"].as_f64(), Some(41.3));
+        assert_eq!(fifo["fill_ms"].as_f64(), Some(13.4));
+        assert_eq!(fifo["set_point_ms"].as_f64(), Some(13.4));
         // The line keeps `on, running` first, as scripts grep it.
         assert_eq!(
             line(&status_lines(&mut a), "echo_cancel"),
-            "on, running, far end Headphones (Realtek), removed 24.5 dB, delay 120 ms, gain capped"
+            "on, running, far end Headphones (Realtek), removed 24.5 dB, delay 120 ms, hint 96 ms, \
+             gain capped"
         );
 
         // Nothing judged yet; nothing heard; an echo left in.
@@ -3082,7 +3167,7 @@ mod tests {
         let lines = status_lines(&mut a);
         let text = line(&lines, "echo_cancel");
         assert!(
-            text.ends_with(", removed 3.1 dB, delay -, echo left, gain capped"),
+            text.ends_with(", removed 3.1 dB, delay -, hint 96 ms, echo left, gain capped"),
             "{text}"
         );
         assert_eq!(status(&mut a)["echo_cancel"]["echo_left"], true);
@@ -3118,6 +3203,8 @@ mod tests {
             "echo_cancel.converged",
             "echo_cancel.echo_found",
             "echo_cancel.non_finite_samples",
+            "echo_cancel.delay_hint_ms",
+            "echo_cancel.far_fifo",
         ] {
             assert!(printed.contains(key), "{key} missing: {printed:?}");
         }

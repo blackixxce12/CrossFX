@@ -115,29 +115,85 @@ pub(crate) fn far_targets(packet: usize, read: usize, rate: u32, polled: bool) -
 /// The delay hint for a new canceller, in milliseconds (design §3): how much later the echo of a
 /// far frame reaches the canceller with the microphone than the far frame reaches it.
 ///
-/// The far frame is looped back about when the render device is given it; the echo is heard
-/// about `render_latency` later (twice the device's period, `super::com::Device::default_period`)
-/// and reaches the microphone's stream `mic_latency_frames` after that
-/// (`IAudioClient::GetStreamLatency`). The FIFO holds the far frame back by its fill,
-/// `fifo_frames`, so the canceller sees the echo that much less late. [`HINT_MARGIN_MS`] less
-/// again, so that a hint that errs errs early, and held to `0..=`[`MAX_DELAY_HINT_MS`].
+/// The far frame is looped back about when the render device is given it, and its echo is heard
+/// about `render_latency` later (twice the device's period, `super::com::Device::default_period`).
+/// The FIFO pairs the two sides by when their frames were recorded — the loopback's and the
+/// microphone's stamps on one time line (module docs) — so the microphone stream's buffering
+/// (`IAudioClient::GetStreamLatency`, which the design's formula added) is already out of the
+/// pairing and is not counted again: counted, it put the hint late by that latency, 10 to 30 ms
+/// on a USB or Bluetooth microphone, past the 10 ms late AEC3 forgives (review a1). The FIFO
+/// holds the far frame back by its fill, `fifo_frames` at `rate`, so the canceller sees the echo
+/// that much less late. [`HINT_MARGIN_MS`] less again, so that a hint that errs errs early, and
+/// held to `0..=`[`MAX_DELAY_HINT_MS`]. The status shows the hint beside the delay AEC3 finds
+/// (`EchoCancelStats::delay_hint_ms`), for the owner's check to compare the two.
 ///
 /// The design's formula adds the FIFO's fill; it is subtracted here: the FIFO delays the far end,
 /// not the echo.
 pub(crate) fn delay_hint_ms(
     render_latency: std::time::Duration,
-    mic_latency_frames: usize,
     fifo_frames: f64,
     rate: u32,
 ) -> u32 {
     let rate = f64::from(rate.max(1));
-    let ms = render_latency.as_secs_f64() * 1000.0 + mic_latency_frames as f64 * 1000.0 / rate
+    let ms = render_latency.as_secs_f64() * 1000.0
         - fifo_frames.max(0.0) * 1000.0 / rate
         - HINT_MARGIN_MS;
     if ms.is_finite() {
         ms.round().clamp(0.0, f64::from(MAX_DELAY_HINT_MS)) as u32
     } else {
         0
+    }
+}
+
+/// How many far frames each microphone packet takes from the FIFO, and in what pieces: as many as
+/// the packet lasts at the far end's nominal rate, the fraction left over owed to the next packet,
+/// so that over a stream the canceller's two sides keep their nominal ratio exactly — equal counts
+/// at equal rates — and in reads of at most [`MOST_READ_FRAMES`]. The count is kept in whole
+/// numbers (far frames times the microphone's rate), so that no rounding ever makes a packet a
+/// frame short. Pure: the stream thread reads the FIFO for each piece (`super::stream`'s
+/// `FarSide::feed`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FarFeed {
+    /// The far end's nominal rate over the microphone's: one, unless the far device refused the
+    /// conversion to 48 kHz.
+    nominal: f64,
+    /// The two rates.
+    far_rate: u64,
+    mic_rate: u64,
+    /// The fraction of a far frame owed from the last microphone packet, in far frames times the
+    /// microphone's rate: under `mic_rate`.
+    owed: u64,
+}
+
+impl FarFeed {
+    pub(crate) fn new(far_rate: u32, mic_rate: u32) -> Self {
+        let (far_rate, mic_rate) = (far_rate.max(1), mic_rate.max(1));
+        Self {
+            nominal: f64::from(far_rate) / f64::from(mic_rate),
+            far_rate: u64::from(far_rate),
+            mic_rate: u64::from(mic_rate),
+            owed: 0,
+        }
+    }
+
+    /// The far end's nominal rate over the microphone's.
+    pub(crate) const fn nominal(&self) -> f64 {
+        self.nominal
+    }
+
+    /// The pieces of far end for a microphone packet of `frames` frames: `piece(far_frames,
+    /// behind)` for each, in order, where `behind` is how long before the packet's last frame the
+    /// piece ends on the microphone's time line, in seconds (0 for the last piece). Allocates
+    /// nothing.
+    pub(crate) fn pieces(&mut self, frames: usize, mut piece: impl FnMut(usize, f64)) {
+        let due = self.owed + frames as u64 * self.far_rate;
+        self.owed = due % self.mic_rate;
+        let mut left = usize::try_from(due / self.mic_rate).unwrap_or(usize::MAX);
+        while left > 0 {
+            let now = left.min(MOST_READ_FRAMES);
+            left -= now;
+            piece(now, left as f64 / self.far_rate as f64);
+        }
     }
 }
 

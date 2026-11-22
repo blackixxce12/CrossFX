@@ -1087,6 +1087,40 @@ pub struct EchoCancelStats {
     pub echo_found: bool,
     /// Samples that were not numbers, taken as silence.
     pub non_finite_samples: u64,
+    /// The delay hint the canceller started from, in milliseconds: the streams' estimate, or the
+    /// delay the last canceller on the same two devices learnt. Read against `delay_ms` while the
+    /// far end sounds alone: AEC3 finds the echo from a hint about 30 ms early to 10 ms late.
+    pub delay_hint_ms: Option<u32>,
+    /// The far end's FIFO, which brings the far device's loopback onto the microphone's clock.
+    pub far_fifo: EchoFarFifo,
+}
+
+/// The Windows echo canceller's far-end FIFO, as its stream thread last published it (once a
+/// second): counted since the stream started.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EchoFarFifo {
+    /// Loopback packets taken.
+    pub packets: u64,
+    /// Zeros put where a packet's stamp showed frames the endpoint lost.
+    pub gap_frames: u64,
+    /// Zeros made up for a packet that came late.
+    pub late_frames: u64,
+    /// Far frames dropped: their time had passed, or the FIFO jumped back to its fill.
+    pub dropped_frames: u64,
+    /// Times the FIFO jumped back to its fill.
+    pub jumps: u64,
+    /// Packets marked as following a gap in the loopback's data (the first after the start not
+    /// counted).
+    pub discontinuities: u64,
+    /// Times the far end went quiet after it had delivered.
+    pub quiet_spells: u64,
+    /// The drift control's rate offset, ppm: positive when the far device's clock runs fast
+    /// against the microphone's.
+    pub ppm: f32,
+    /// The fill as the drift control sees it, with the frames in flight, ms.
+    pub fill_ms: f32,
+    /// The fill it holds: how far the far end is held behind the microphone, ms.
+    pub set_point_ms: f32,
 }
 
 /// What the microphone lane does about a preset's gain while its echo canceller may still let an

@@ -376,11 +376,22 @@ fn check_channels(channels: usize) -> Result<(), AecError> {
 impl EchoCanceller {
     /// A canceller for these formats. Allocates; see the crate's documentation.
     pub fn new(config: AecConfig) -> Result<Self, AecError> {
+        Self::built(config, config.capture_channels > MAX_PER_CHANNEL_CAPTURE)
+    }
+
+    /// A canceller for these formats whose microphone channels all carry the same signal — a
+    /// mono microphone the system opened as a pair — cancelled once, on their average, and copied
+    /// to every channel: one AEC3 instead of one per channel, the same output (the average of
+    /// equal samples is each of them) at half the cost on a pair. Allocates, as [`Self::new`].
+    pub fn with_identical_capture_channels(config: AecConfig) -> Result<Self, AecError> {
+        Self::built(config, config.capture_channels > 1)
+    }
+
+    fn built(config: AecConfig, capture_mono: bool) -> Result<Self, AecError> {
         check_rate(config.sample_rate)?;
         check_rate(config.render_sample_rate)?;
         check_channels(config.capture_channels)?;
         check_channels(config.render_channels)?;
-        let capture_mono = config.capture_channels > MAX_PER_CHANNEL_CAPTURE;
         let capture = Framer::new(config.sample_rate, config.capture_channels, true);
         let render = Framer::new(config.render_sample_rate, config.render_channels, false);
         let mono_len = if capture_mono { capture.len } else { 0 };
@@ -406,6 +417,13 @@ impl EchoCanceller {
     /// The formats it was built for.
     pub fn config(&self) -> AecConfig {
         self.config
+    }
+
+    /// How many AEC3 instances cancel the microphone: one per channel up to
+    /// [`MAX_PER_CHANNEL_CAPTURE`], else one on the downmix (see the crate's documentation, and
+    /// [`Self::with_identical_capture_channels`]).
+    pub fn cancelled_channels(&self) -> usize {
+        self.apms.len()
     }
 
     /// How many microphone frames (samples per channel) [`process_capture`](Self::process_capture)

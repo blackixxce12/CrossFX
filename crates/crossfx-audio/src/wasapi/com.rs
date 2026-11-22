@@ -1179,6 +1179,9 @@ pub(crate) struct CaptureStream {
     period: usize,
     /// The rate the endpoint itself runs at: its mix format's.
     native_rate: u32,
+    /// The channels the endpoint itself carries: its mix format's (a mono microphone is opened
+    /// as a pair, `StreamFormat::for_microphone`).
+    native_channels: u16,
     /// The performance counter's frequency, for the packets' time stamps; 0 without one.
     counter_hz: i64,
     /// The stream's latency (`IAudioClient::GetStreamLatency`), in frames; 0 when it gave none.
@@ -1324,13 +1327,14 @@ impl CaptureStream {
             format,
             period: format.frames_in(period),
             native_rate: mix_format.rate,
+            native_channels: mix_format.channels,
             counter_hz,
             latency: format.frames_in(latency),
         })
     }
 
-    /// The stream's latency as WASAPI gives it (`IAudioClient::GetStreamLatency`), in frames: part
-    /// of the echo canceller's delay hint (`super::far_end::delay_hint_ms`).
+    /// The stream's latency as WASAPI gives it (`IAudioClient::GetStreamLatency`), in frames: logged
+    /// beside the echo canceller's delay hint, which leaves it out (`super::far_end::delay_hint_ms`).
     pub(crate) const fn latency(&self) -> usize {
         self.latency
     }
@@ -1348,6 +1352,12 @@ impl CaptureStream {
         } else {
             Some(self.native_rate)
         }
+    }
+
+    /// Whether the endpoint itself carries one channel, which the stream gives as several equal
+    /// ones: the echo canceller then cancels it once (`crossfx_aec::EchoCanceller::with_identical_capture_channels`).
+    pub(crate) const fn native_mono(&self) -> bool {
+        self.native_channels == 1 && self.format.channels > 1
     }
 
     /// The frames one packet carries, about: the endpoint's period.
