@@ -1534,9 +1534,12 @@ pub struct AudioStatus {
     // them. All three are cumulative since the stream was built.
     /// Frames the producer had to throw away because the consumer had stalled.
     pub dropped_frames: u64,
-    /// Frames of silence the consumer was handed because the ring had run dry.
+    /// Frames of silence the consumer was handed because the ring had run dry. On Windows, also
+    /// the silence made up for a loopback's packet that came late and played where its frames
+    /// belonged (`crossfx_audio`'s Windows lanes tell such a packet from a pause).
     pub underrun_frames: u64,
-    /// Times the ring was re-primed after running dry — each one is an audible gap.
+    /// Times the ring was re-primed after running dry — each one is an audible gap; on Windows,
+    /// also each such late loopback packet's gap.
     pub resyncs: u64,
     /// Times the two nodes negotiated different formats, which mutes audio until the supervisor
     /// rebuilds them.

@@ -469,10 +469,11 @@ impl LaneRing {
             (self.awaiting, self.awaiting_since) = (self.told_after(), now);
         } else if self.paused && !starved {
             // The source is back. Once its packets have told the packet clock whether packets
-            // were lost in the pause — the most that come at once and one more: a late packet's
-            // backlog in full (`PacketClock::resume`) — what the ring holds above the fill the
-            // loop holds after this write is, as far as it goes, the silence made up for the
-            // pause, right before the source's first frames: cut out, so that nothing of the
+            // were lost in the pause — twice the most that come at once: a late burst and the
+            // whole of the next (`Self::told_after`, `PacketClock::resume`) — what the ring holds
+            // above the fill the loop holds after this write is, as far as it goes, the silence
+            // made up for the pause, right before the source's first frames: cut out, so that
+            // nothing of the
             // source is dropped and nothing is counted ([`FrameRing::cut`]). The silence before
             // the source's first frames plays meanwhile, as it would have. The ring is then where
             // it was put, and the set point is held where the drift control finds it, once the

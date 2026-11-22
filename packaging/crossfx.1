@@ -862,7 +862,10 @@ One object per lane:
 (seconds of audio the lane has processed) and
 .BR ring :
 that lane's own
-.BR dropped_frames ", " underrun_frames ", " resyncs " and " format_mismatches ,
+.BR dropped_frames ", " underrun_frames ", " resyncs " and " format_mismatches
+(on Windows the output lane's
+.BR underrun_frames " and " resyncs
+also count the silence that played for a packet of the sound that came late),
 then
 .B device_starved
 (times the device the lane plays to was found with nothing left to play when the lane came to

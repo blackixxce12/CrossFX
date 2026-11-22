@@ -109,12 +109,16 @@
 //! before the source's first frames: the first wake after them cuts it out there
 //! ([`FrameRing::cut`], the seam cross-faded) — nothing of the source is dropped and nothing is
 //! counted — and the drift control starts from there ([`DriftControl::reset_resumed`]). The
-//! packet clock starts again from the source's first packet: a loopback's packets in a pause are
-//! lost, not late, and a chain of their lengths would lag by them, the frames in flight reading
-//! packets too many. A gap too short to be taken for a pause — shorter than the quiet wait, or
-//! over before a wake sees it — has no silence made up: the frames it lost are lost from the ring,
-//! and the drift control fills it back, moving the pitch by up to about a thousand ppm (under two
-//! cents) for a few seconds.
+//! packet clock is told by the packets after the pause whether packets were lost in it
+//! ([`PacketClock::pause`], [`PacketClock::resume`]): a loopback's packets in a real pause are,
+//! and a chain of their lengths would lag by them, the frames in flight reading packets too many,
+//! so the clock then starts again from the source's first packet; but a packet that comes a period
+//! late, with the next, looks like a pause too, and then nothing was lost and the clock goes on.
+//! The silence made up for such a late packet that played is what a ring run dry would have
+//! played, and is counted as an underrun. A gap too short to be taken for a pause — shorter than
+//! the quiet wait, or over before a wake sees it — has no silence made up: the frames it lost are
+//! lost from the ring, and the drift control fills it back, moving the pitch by up to about a
+//! thousand ppm (under two cents) for a few seconds.
 //!
 //! That is the loopback's rule alone. A microphone never goes quiet that way: it delivers a packet
 //! every period, silent or not, for as long as it runs, and a gap between two of them is late
@@ -449,8 +453,8 @@ impl PacketClock {
     }
 
     /// Tell whether packets were lost in the pause ([`Self::pause`]) once `need` packets have come
-    /// since — enough for a backlog of late packets to have come in full: the most that come at
-    /// once and one more — or at once with `need` 0: `None` while they have not, and otherwise
+    /// since — enough for a backlog of late packets to have come in full, and the packets after
+    /// it — or at once with `need` 0: `None` while they have not, and otherwise
     /// whether they were lost (as they were for a clock that has started again meanwhile, after a
     /// gap, or that had no packets to go on; and are for one that is not paused).
     ///
@@ -828,8 +832,8 @@ impl FrameRing {
     /// seam's left side, over up to [`JUMP_FADE_FRAMES`] (equal power, as a jump's): the seam
     /// makes no step.
     ///
-    /// It copies the frames before the cut, at most the ring's fill: once per pause, on the stream
-    /// thread, without allocating.
+    /// It copies the frames before the cut, at most the ring's fill: once or twice per pause
+    /// (`super::pump`), on the stream thread, without allocating.
     pub(crate) fn cut(&mut self, newest: usize, frames: usize) -> usize {
         let frames = frames.min(self.len().saturating_sub(newest));
         if frames == 0 {
