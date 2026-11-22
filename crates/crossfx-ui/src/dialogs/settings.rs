@@ -2845,7 +2845,9 @@ pub fn cycle<T: Copy + PartialEq>(all: &[T], current: T, steps: isize) -> T {
 /// language switch's 30 points tall, the checkbox is `TOGGLE_BUTTON_HEIGHT`, and the button is the
 /// reset button's shape. Everything is ten points apart — the steppers' own gap, and the General
 /// pane's between its checkboxes — which is what leaves room under the calibration line for four
-/// rows of the microphones' priority list, each with its preset combo.
+/// rows of the microphones' priority list, each with its preset combo. On Windows, whose pane has
+/// the «Источник эха» row more, the grid is five points apart (`COMPACT_GAP`), so that the four
+/// rows stay (`microphone_gap`).
 pub mod microphone {
     /// y of the first row, as in every other pane.
     pub const FIRST_ROW_Y: f32 = 50.0;
@@ -2883,6 +2885,12 @@ pub mod microphone {
     pub const PREFERENCE_INSET: f32 = 5.0;
     /// Kept clear under the list, the pane's last ten points.
     pub const BOTTOM_MARGIN: f32 = 10.0;
+    /// The grid's gap where the pane has Windows' «Источник эха» row as well
+    /// (`microphone_gap`): half the ten points, the panes' own `Y_MARGIN`. Its seven gaps — three
+    /// between the steppers, and those above the checkbox, the button, the last-calibration line and
+    /// the list's heading — give back 35 points, more than the row's 30, and the four rows of the
+    /// list fit under it with eight to spare.
+    pub const COMPACT_GAP: f32 = 5.0;
 }
 
 /// `"Noise suppression"`.
@@ -2905,13 +2913,35 @@ pub const INPUT_PREFERENCE_TITLE: &str = "Input Device Preference";
 /// What the last-calibration line says before the wizard has ever run.
 pub const NOT_CALIBRATED: &str = "Not calibrated yet";
 
+/// The ten-point gap of the Microphone pane's grid on `platform` — between the steppers, above
+/// the checkbox, the button and the last-calibration line, and above the list's heading — or
+/// [`microphone::COMPACT_GAP`] where the pane has Windows' «Источник эха» row as well
+/// ([`Platform::echo_reference`]): seven gaps five points shorter, so that the microphones'
+/// list keeps its four rows under it (the owner's answer of 2026-11-23, «Вернуть четыре строки»).
+/// Linux's pane is set as it always was.
+#[must_use]
+pub const fn microphone_gap(platform: Platform) -> f32 {
+    if platform.echo_cancel && platform.echo_reference {
+        microphone::COMPACT_GAP
+    } else {
+        microphone::GAP_BEFORE_TOGGLE
+    }
+}
+
 /// One of the four stepper rows: the whole row, caption and stepper together.
 #[must_use]
 pub fn microphone_row_rect(pane: Rect, index: usize) -> Rect {
+    microphone_row_rect_on(pane, index, Platform::LINUX)
+}
+
+/// [`microphone_row_rect`] on `platform`, whose grid is [`microphone_gap`] apart.
+#[must_use]
+pub fn microphone_row_rect_on(pane: Rect, index: usize, platform: Platform) -> Rect {
+    let pitch = microphone::ROW_HEIGHT + microphone_gap(platform);
     Rect::from_min_size(
         pos2(
             pane.left() + X_MARGIN,
-            pane.top() + microphone::FIRST_ROW_Y + index as f32 * microphone::ROW_PITCH,
+            pane.top() + microphone::FIRST_ROW_Y + index as f32 * pitch,
         ),
         vec2(pane.width() - X_MARGIN * 2.0, microphone::ROW_HEIGHT),
     )
@@ -2920,7 +2950,13 @@ pub fn microphone_row_rect(pane: Rect, index: usize) -> Rect {
 /// A row's stepper, flush with the pane's right margin.
 #[must_use]
 pub fn microphone_stepper_rect(pane: Rect, index: usize) -> Rect {
-    let row = microphone_row_rect(pane, index);
+    microphone_stepper_rect_on(pane, index, Platform::LINUX)
+}
+
+/// [`microphone_stepper_rect`] on `platform`.
+#[must_use]
+pub fn microphone_stepper_rect_on(pane: Rect, index: usize, platform: Platform) -> Rect {
+    let row = microphone_row_rect_on(pane, index, platform);
     Rect::from_min_size(
         pos2(row.right() - microphone::STEPPER_WIDTH, row.top()),
         vec2(microphone::STEPPER_WIDTH, row.height()),
@@ -2930,11 +2966,17 @@ pub fn microphone_stepper_rect(pane: Rect, index: usize) -> Rect {
 /// A row's caption, from the margin to a gap short of its stepper.
 #[must_use]
 pub fn microphone_label_rect(pane: Rect, index: usize) -> Rect {
-    let row = microphone_row_rect(pane, index);
+    microphone_label_rect_on(pane, index, Platform::LINUX)
+}
+
+/// [`microphone_label_rect`] on `platform`.
+#[must_use]
+pub fn microphone_label_rect_on(pane: Rect, index: usize, platform: Platform) -> Rect {
+    let row = microphone_row_rect_on(pane, index, platform);
     Rect::from_min_max(
         row.min,
         pos2(
-            microphone_stepper_rect(pane, index).left() - microphone::LABEL_GAP,
+            microphone_stepper_rect_on(pane, index, platform).left() - microphone::LABEL_GAP,
             row.bottom(),
         ),
     )
@@ -2944,9 +2986,15 @@ pub fn microphone_label_rect(pane: Rect, index: usize) -> Rect {
 /// grid.
 #[must_use]
 pub fn echo_toggle_rect(pane: Rect) -> Rect {
-    let last = microphone_row_rect(pane, microphone::STEPPER_ROWS - 1);
+    echo_toggle_rect_on(pane, Platform::LINUX)
+}
+
+/// [`echo_toggle_rect`] on `platform`: the fifth row of its grid.
+#[must_use]
+pub fn echo_toggle_rect_on(pane: Rect, platform: Platform) -> Rect {
+    let last = microphone_row_rect_on(pane, microphone::STEPPER_ROWS - 1, platform);
     Rect::from_min_size(
-        pos2(last.left(), last.bottom() + microphone::GAP_BEFORE_TOGGLE),
+        pos2(last.left(), last.bottom() + microphone_gap(platform)),
         vec2(last.width(), microphone::TOGGLE_HEIGHT),
     )
 }
@@ -2954,7 +3002,13 @@ pub fn echo_toggle_rect(pane: Rect) -> Rect {
 /// The echo canceller's status line, directly under the checkbox and indented to its caption.
 #[must_use]
 pub fn echo_status_rect(pane: Rect) -> Rect {
-    let toggle = echo_toggle_rect(pane);
+    echo_status_rect_on(pane, Platform::LINUX)
+}
+
+/// [`echo_status_rect`] on `platform`.
+#[must_use]
+pub fn echo_status_rect_on(pane: Rect, platform: Platform) -> Rect {
+    let toggle = echo_toggle_rect_on(pane, platform);
     let indent = TICK_BOX_SIDE + TICK_BOX_GAP;
     Rect::from_min_size(
         pos2(toggle.left() + indent, toggle.bottom()),
@@ -2976,11 +3030,11 @@ pub fn calibrate_button_rect(pane: Rect, size: Vec2) -> Rect {
 
 /// «Источник эха» / "Echo reference" ([`Platform::echo_reference`]): the row directly under the
 /// echo canceller's status line, from the status line's indent to the right margin, as tall as
-/// the checkbox.
+/// the checkbox — on Windows, the only platform that has it.
 #[must_use]
 pub fn echo_reference_row_rect(pane: Rect) -> Rect {
-    let status = echo_status_rect(pane);
-    let row = microphone_row_rect(pane, 0);
+    let status = echo_status_rect_on(pane, Platform::WINDOWS);
+    let row = microphone_row_rect_on(pane, 0, Platform::WINDOWS);
     Rect::from_min_max(
         pos2(status.left(), status.bottom()),
         pos2(row.right(), status.bottom() + microphone::TOGGLE_HEIGHT),
@@ -3021,7 +3075,7 @@ pub fn calibrate_button_rect_on(pane: Rect, size: Vec2, platform: Platform) -> R
         return Rect::from_min_size(
             pos2(
                 pane.left() + X_MARGIN,
-                echo_reference_row_rect(pane).bottom() + microphone::GAP_BEFORE_BUTTON,
+                echo_reference_row_rect(pane).bottom() + microphone_gap(platform),
             ),
             size,
         );
@@ -3042,10 +3096,16 @@ pub fn calibrate_button_rect_on(pane: Rect, size: Vec2, platform: Platform) -> R
 /// The last calibration's one line, under the button.
 #[must_use]
 pub fn calibration_record_rect(pane: Rect, button: Rect) -> Rect {
+    calibration_record_rect_on(pane, button, Platform::LINUX)
+}
+
+/// [`calibration_record_rect`] on `platform`.
+#[must_use]
+pub fn calibration_record_rect_on(pane: Rect, button: Rect, platform: Platform) -> Rect {
     Rect::from_min_size(
         pos2(
             pane.left() + X_MARGIN,
-            button.bottom() + microphone::GAP_BEFORE_RECORD,
+            button.bottom() + microphone_gap(platform),
         ),
         vec2(pane.width() - X_MARGIN * 2.0, microphone::LINE_HEIGHT),
     )
@@ -3055,11 +3115,17 @@ pub fn calibration_record_rect(pane: Rect, button: Rect) -> Rect {
 /// under the last-calibration line, as wide as the Audio pane's list.
 #[must_use]
 pub fn input_preference_title_rect(pane: Rect, button: Rect) -> Rect {
-    let record = calibration_record_rect(pane, button);
+    input_preference_title_rect_on(pane, button, Platform::LINUX)
+}
+
+/// [`input_preference_title_rect`] on `platform`.
+#[must_use]
+pub fn input_preference_title_rect_on(pane: Rect, button: Rect, platform: Platform) -> Rect {
+    let record = calibration_record_rect_on(pane, button, platform);
     Rect::from_min_size(
         pos2(
             pane.left() + X_MARGIN,
-            record.bottom() + microphone::GAP_BEFORE_PREFERENCE,
+            record.bottom() + microphone_gap(platform),
         ),
         vec2(output_list_rect(pane).width(), audio::LABEL_HEIGHT),
     )
@@ -3067,12 +3133,19 @@ pub fn input_preference_title_rect(pane: Rect, button: Rect) -> Rect {
 
 /// The microphones' priority list, ten points under its heading as the Audio pane's is: four
 /// rows tall, or as many whole rows as are left above the pane's bottom margin if that is less —
-/// three under Windows' echo reference row ([`echo_reference_row_rect`]), fewer only under a
-/// calibration button of two or three lines, which no translation's label needs. Whole rows, so
-/// that the last one shown is never cut through; the list scrolls to the rest.
+/// fewer only under a calibration button of two or three lines, which no translation's label
+/// needs. Whole rows, so that the last one shown is never cut through; the list scrolls to the
+/// rest.
 #[must_use]
 pub fn input_preference_list_rect(pane: Rect, button: Rect) -> Rect {
-    let title = input_preference_title_rect(pane, button);
+    input_preference_list_rect_on(pane, button, Platform::LINUX)
+}
+
+/// [`input_preference_list_rect`] on `platform`: four rows on Windows too, under its «Источник
+/// эха» row, since its grid is [`microphone_gap`] apart.
+#[must_use]
+pub fn input_preference_list_rect_on(pane: Rect, button: Rect, platform: Platform) -> Rect {
+    let title = input_preference_title_rect_on(pane, button, platform);
     let top = title.bottom() + 10.0;
     let inset = microphone::PREFERENCE_INSET * 2.0;
     let room = (pane.bottom() - microphone::BOTTOM_MARGIN - top).max(0.0);
@@ -3154,12 +3227,12 @@ fn microphone_pane(
             &caption,
             normal_font(),
             palette.color(FxColor::HighlightedText),
-            microphone_label_rect(pane, index),
+            microphone_label_rect_on(pane, index, state.platform),
             Align2::LEFT_CENTER,
         );
         match stepper(
             ui,
-            microphone_stepper_rect(pane, index),
+            microphone_stepper_rect_on(pane, index, state.platform),
             &value,
             palette,
             assets,
@@ -3175,7 +3248,7 @@ fn microphone_pane(
     if state.platform.echo_cancel {
         if toggle(
             ui,
-            echo_toggle_rect(pane),
+            echo_toggle_rect_on(pane, state.platform),
             &tr(ECHO_CANCELLATION),
             state.settings.echo_cancel,
             true,
@@ -3190,7 +3263,7 @@ fn microphone_pane(
                 &status,
                 small_font(),
                 palette.color(FxColor::HintText),
-                echo_status_rect(pane),
+                echo_status_rect_on(pane, state.platform),
                 Align2::LEFT_CENTER,
             );
         }
@@ -3219,7 +3292,7 @@ fn microphone_pane(
         &state.calibration_text(),
         small_font(),
         colour,
-        calibration_record_rect(pane, button),
+        calibration_record_rect_on(pane, button, state.platform),
         Align2::LEFT_CENTER,
     );
 
@@ -3228,12 +3301,12 @@ fn microphone_pane(
         &tr(INPUT_PREFERENCE_TITLE),
         normal_font(),
         palette.color(FxColor::HighlightedText),
-        input_preference_title_rect(pane, button),
+        input_preference_title_rect_on(pane, button, state.platform),
         Align2::LEFT_CENTER,
     );
     input_preference(
         ui,
-        input_preference_list_rect(pane, button),
+        input_preference_list_rect_on(pane, button, state.platform),
         state,
         palette,
         assets,
@@ -5128,37 +5201,52 @@ mod tests {
         }
     }
 
-    /// Every rectangle the Microphone pane draws into, by name, for a button of `button_size`.
-    fn microphone_rects(pane: Rect, button_size: Vec2) -> Vec<(String, Rect)> {
+    /// Every rectangle the Microphone pane draws into on `platform`, by name, for a button of
+    /// `button_size`: on Windows with its «Источник эха» row, caption and combo.
+    fn microphone_rects(pane: Rect, button_size: Vec2, platform: Platform) -> Vec<(String, Rect)> {
         let mut rects = Vec::new();
         for index in 0..microphone::STEPPER_ROWS {
             rects.push((
                 format!("caption {index}"),
-                microphone_label_rect(pane, index),
+                microphone_label_rect_on(pane, index, platform),
             ));
             rects.push((
                 format!("stepper {index}"),
-                microphone_stepper_rect(pane, index),
+                microphone_stepper_rect_on(pane, index, platform),
             ));
         }
-        let button = calibrate_button_rect(pane, button_size);
+        let button = calibrate_button_rect_on(pane, button_size, platform);
         rects.extend([
-            ("echo".to_owned(), echo_toggle_rect(pane)),
-            ("echo status".to_owned(), echo_status_rect(pane)),
+            ("echo".to_owned(), echo_toggle_rect_on(pane, platform)),
+            (
+                "echo status".to_owned(),
+                echo_status_rect_on(pane, platform),
+            ),
             ("calibrate".to_owned(), button),
-            ("record".to_owned(), calibration_record_rect(pane, button)),
+            (
+                "record".to_owned(),
+                calibration_record_rect_on(pane, button, platform),
+            ),
             (
                 "preference heading".to_owned(),
-                input_preference_title_rect(pane, button),
+                input_preference_title_rect_on(pane, button, platform),
             ),
             (
                 "preference list".to_owned(),
-                input_preference_list_rect(pane, button),
+                input_preference_list_rect_on(pane, button, platform),
             ),
         ]);
+        if platform.echo_reference {
+            rects.extend([
+                ("echo reference".to_owned(), echo_reference_label_rect(pane)),
+                (
+                    "echo reference combo".to_owned(),
+                    echo_reference_combo_rect(pane),
+                ),
+            ]);
+        }
         rects
     }
-
     #[test]
     fn the_microphone_pane_lays_out_on_the_other_panes_grid() {
         let pane = pane_rect(content());
@@ -5571,9 +5659,13 @@ mod tests {
     #[test]
     fn nothing_in_the_microphone_pane_overlaps_or_leaves_it_even_with_a_three_line_button() {
         let pane = pane_rect(content());
-        // The smallest and the largest button `reset_button_size` can hand back.
-        for button in [vec2(220.0, 24.0), vec2(315.0, 72.0)] {
-            let rects = microphone_rects(pane, button);
+        // The smallest and the largest button `reset_button_size` can hand back, on Linux and on
+        // Windows with its «Источник эха» row on the compact grid.
+        for (button, platform) in [vec2(220.0, 24.0), vec2(315.0, 72.0)]
+            .into_iter()
+            .flat_map(|button| [(button, Platform::LINUX), (button, Platform::WINDOWS)])
+        {
+            let rects = microphone_rects(pane, button, platform);
             for (name, rect) in &rects {
                 assert!(pane.contains_rect(*rect), "{name} {rect:?} leaves the pane");
                 assert!(
@@ -8068,13 +8160,14 @@ mod tests {
         let size = vec2(200.0, 30.0);
         let on_linux = calibrate_button_rect_on(pane, size, Platform::LINUX);
         assert_eq!(on_linux, calibrate_button_rect(pane, size));
-        // Windows: the reference's row under the status line, the button ten under that.
+        // Windows: the reference's row under the status line, the button a compact gap under that.
         let row = echo_reference_row_rect(pane);
-        assert!((row.top() - echo_status_rect(pane).bottom()).abs() < 1e-4);
-        assert!((row.left() - echo_status_rect(pane).left()).abs() < 1e-4);
+        let status = echo_status_rect_on(pane, Platform::WINDOWS);
+        assert!((row.top() - status.bottom()).abs() < 1e-4);
+        assert!((row.left() - status.left()).abs() < 1e-4);
         let on_windows = calibrate_button_rect_on(pane, size, Platform::WINDOWS);
         assert!(
-            (on_windows.top() - row.bottom() - microphone::GAP_BEFORE_BUTTON).abs() < 1e-4,
+            (on_windows.top() - row.bottom() - microphone_gap(Platform::WINDOWS)).abs() < 1e-4,
             "{on_windows:?} {row:?}"
         );
         assert!((on_windows.left() - on_linux.left()).abs() < 1e-4);
@@ -8130,19 +8223,156 @@ mod tests {
     }
 
     #[test]
-    fn the_microphones_list_keeps_whole_rows_under_the_echo_reference() {
+    fn the_microphones_list_keeps_four_whole_rows_under_the_echo_reference_too() {
+        // The owner's answer of 2026-11-23, «Вернуть четыре строки»: four rows on Windows, under
+        // its «Источник эха» row, as on Linux, for every width a one-line button can have.
         let pane = pane_rect(content());
-        for (platform, rows) in [(Platform::LINUX, 4.0), (Platform::WINDOWS, 3.0)] {
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
             for width in [audio::RESET_MIN_WIDTH, audio::RESET_MAX_WIDTH] {
                 let button =
                     calibrate_button_rect_on(pane, vec2(width, audio::RESET_LINE_HEIGHT), platform);
-                let list = input_preference_list_rect(pane, button);
+                let list = input_preference_list_rect_on(pane, button, platform);
                 let fit = list.shrink(microphone::PREFERENCE_INSET).height()
                     / microphone::PREFERENCE_ROW_HEIGHT;
-                assert!((fit - rows).abs() < 1e-4, "{platform:?}: {fit} rows");
+                assert!((fit - 4.0).abs() < 1e-4, "{platform:?}: {fit} rows");
                 assert!(list.bottom() <= pane.bottom() - microphone::BOTTOM_MARGIN + 1e-3);
             }
         }
+    }
+
+    #[test]
+    fn linux_keeps_its_microphone_pane_and_windows_sets_its_own_five_points_apart() {
+        let pane = pane_rect(content());
+        // Linux: every rectangle as it always was (the plain functions are Linux's, pinned by
+        // `the_microphone_pane_lays_out_on_the_other_panes_grid`).
+        assert!((microphone_gap(Platform::LINUX) - 10.0).abs() < 1e-6);
+        let button = calibrate_button_rect(pane, vec2(220.0, 24.0));
+        assert_eq!(
+            calibrate_button_rect_on(pane, button.size(), Platform::LINUX),
+            button
+        );
+        for index in 0..microphone::STEPPER_ROWS {
+            assert_eq!(
+                microphone_row_rect_on(pane, index, Platform::LINUX),
+                microphone_row_rect(pane, index)
+            );
+            assert_eq!(
+                microphone_label_rect_on(pane, index, Platform::LINUX),
+                microphone_label_rect(pane, index)
+            );
+            assert_eq!(
+                microphone_stepper_rect_on(pane, index, Platform::LINUX),
+                microphone_stepper_rect(pane, index)
+            );
+        }
+        assert_eq!(
+            echo_toggle_rect_on(pane, Platform::LINUX),
+            echo_toggle_rect(pane)
+        );
+        assert_eq!(
+            echo_status_rect_on(pane, Platform::LINUX),
+            echo_status_rect(pane)
+        );
+        assert_eq!(
+            calibration_record_rect_on(pane, button, Platform::LINUX),
+            calibration_record_rect(pane, button)
+        );
+        assert_eq!(
+            input_preference_title_rect_on(pane, button, Platform::LINUX),
+            input_preference_title_rect(pane, button)
+        );
+        assert_eq!(
+            input_preference_list_rect_on(pane, button, Platform::LINUX),
+            input_preference_list_rect(pane, button)
+        );
+
+        // Windows: the same grid five points apart, the reference's row under the status line.
+        let windows = Platform::WINDOWS;
+        assert!((microphone_gap(windows) - microphone::COMPACT_GAP).abs() < 1e-6);
+        for (index, top) in [(0, 50.0), (1, 85.0), (2, 120.0), (3, 155.0)] {
+            let row = local(pane, microphone_row_rect_on(pane, index, windows));
+            assert!((row.min - pos2(20.0, top)).length() < 1e-4, "{row:?}");
+            assert!((row.size() - vec2(407.0, 30.0)).length() < 1e-4);
+        }
+        let at = |rect: Rect| local(pane, rect).min;
+        assert!((at(echo_toggle_rect_on(pane, windows)) - pos2(20.0, 190.0)).length() < 1e-4);
+        assert!((at(echo_status_rect_on(pane, windows)) - pos2(48.0, 220.0)).length() < 1e-4);
+        assert!((at(echo_reference_row_rect(pane)) - pos2(48.0, 240.0)).length() < 1e-4);
+        let button = calibrate_button_rect_on(pane, vec2(220.0, 24.0), windows);
+        assert!(
+            (at(button) - pos2(20.0, 275.0)).length() < 1e-4,
+            "{button:?}"
+        );
+        let record = calibration_record_rect_on(pane, button, windows);
+        assert!(
+            (at(record) - pos2(20.0, 304.0)).length() < 1e-4,
+            "{record:?}"
+        );
+        let heading = input_preference_title_rect_on(pane, button, windows);
+        assert!(
+            (at(heading) - pos2(20.0, 329.0)).length() < 1e-4,
+            "{heading:?}"
+        );
+        let list = local(pane, input_preference_list_rect_on(pane, button, windows));
+        assert!((list.min - pos2(20.0, 353.0)).length() < 1e-4, "{list:?}");
+        assert!(
+            (list.size() - vec2(397.0, 4.0 * 32.0 + 10.0)).length() < 1e-4,
+            "{list:?}"
+        );
+        // Eight points to spare above the bottom margin.
+        assert!(
+            (pane.height() - microphone::BOTTOM_MARGIN - list.bottom() - 8.0).abs() < 1e-3,
+            "{list:?} in {pane:?}"
+        );
+    }
+
+    #[test]
+    fn the_fourth_microphone_of_the_windows_list_is_drawn_and_answers_its_arrows() {
+        // Five microphones on Windows: the fourth row is in view, under the «Источник эха» row,
+        // and its arrows move it; the fifth scrolls.
+        let row = |index: usize| DevicePriority {
+            id: format!("{{0.0.1.00000000}}.{{mic-{index}}}"),
+            name: format!("Microphone {index}"),
+            preset: None,
+            connected: index == 0,
+            present: true,
+        };
+        let state = SettingsState {
+            platform: Platform::WINDOWS,
+            microphones: (0..5).map(row).collect(),
+            ..microphone_state()
+        };
+        let pane = shown_pane();
+        let button = calibrate_button_rect_on(pane, vec2(220.0, 24.0), Platform::WINDOWS);
+        let list = input_preference_list_rect_on(pane, button, Platform::WINDOWS)
+            .shrink(microphone::PREFERENCE_INSET);
+        let at = |index: usize| {
+            Rect::from_min_size(
+                pos2(
+                    list.left(),
+                    list.top() + index as f32 * microphone::PREFERENCE_ROW_HEIGHT,
+                ),
+                vec2(list.width(), microphone::PREFERENCE_ROW_HEIGHT),
+            )
+        };
+        assert!(list.contains_rect(at(3)), "{list:?}");
+        assert!(!list.contains_rect(at(4)), "the fifth scrolls");
+        assert!(echo_reference_combo_rect(pane).bottom() <= list.top());
+        assert_eq!(
+            click_settings(&state, down_button_rect(at(3), 3, 5).center()),
+            [SettingsAction::MoveMicrophoneDown(3)]
+        );
+        assert_eq!(
+            click_settings(&state, up_button_rect(at(3), 3, 5).center()),
+            [SettingsAction::MoveMicrophoneUp(3)]
+        );
+        // The fourth row's number and name are drawn with the rest (the list numbers its rows).
+        let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+        assert!(
+            painted(&shapes)
+                .iter()
+                .any(|text| text == "4. Microphone 3")
+        );
     }
 
     fn echo_reference_state() -> SettingsState {
