@@ -20,7 +20,9 @@ canceller takes the sound you hear out of the microphone, so that the other side
 not hear themselves, even with headphones. It is on until you switch it off in Settings >
 Microphone > Echo cancellation, and it takes the echo from the playback device you hear, which
 CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under Echo reference
-on the same page.
+on the same page. Where the microphone supports it, CrossFX captures it in RAW mode, without
+Windows' own processing such as Voice Clarity; the level may then be lower, and the voice preset
+makes it up. Settings from 1.0 that have the microphone lane switched on bring it up at once.
 
 What is in this folder
 
@@ -71,7 +73,10 @@ FxSound Audio Enhancer из оригинального FxSound. Пока раб�
 слышал самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы не выключите его
 в разделе «Настройки ▸ Микрофон ▸ Эхоподавление», и берёт эхо с того устройства
 воспроизведения, которое вы слышите: CrossFX находит его сам. Если он выбрал не то устройство
-или не нашёл никакого, укажите нужное там же, в пункте «Источник эха».
+или не нашёл никакого, укажите нужное там же, в пункте «Источник эха». Если микрофон
+поддерживает режим RAW, CrossFX записывает его без обработки Windows (например, без Voice
+Clarity); громкость тогда может быть ниже, и шаблон голоса её восполняет. Если в настройках
+1.0 тракт микрофона включён, он включается сразу.
 
 Содержимое этой папки
 

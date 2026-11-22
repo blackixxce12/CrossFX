@@ -188,6 +188,9 @@ pub(crate) struct Opened {
     /// The render stream's period, in frames.
     pub(crate) period: usize,
     pub(crate) targets: Targets,
+    /// For a microphone, whether it is captured RAW, without Windows' own processing
+    /// (`super::raw`); `None` for the output lane's loopback.
+    pub(crate) raw: Option<bool>,
 }
 
 /// How a stream ended.
@@ -899,6 +902,7 @@ fn stream(
         packet: capture.period(),
         period: render.period(),
         targets,
+        raw: capture.raw(),
     };
     if let Err(error) = capture.start() {
         let error = open_error(&error);

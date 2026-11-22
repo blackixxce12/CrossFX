@@ -52,6 +52,15 @@ whose entries keep the names of their time. The format follows
   `input_enabled` is read and written as it is, never rewritten. 1.0's `windows_microphone` no
   longer decides anything; it is kept, and is set when you switch the microphone on, so a 1.0
   that reads the file again shows the microphone.
+- **Windows: the microphone is captured without Windows' own processing where the device allows
+  it.** CrossFX now opens the microphone in RAW mode wherever the device supports it, so Windows'
+  own capture effects (Voice Clarity, the driver's noise suppression, gain or beamforming) no
+  longer run in front of the echo canceller and the voice chain. **The microphone's sound changes
+  for 1.0 users** with such a device; its level may be lower than with Windows' gain, which the
+  voice preset's own gain makes up. Where the device does not support RAW, or refuses it, the
+  microphone is opened as in 1.0, and the log says which. Applications that record the
+  microphone directly still get Windows' processing. `--status --json` reports it as
+  `input.raw` (`true`, `false`, or `null` without a stream), the text `--status` as `input_raw:`.
 - **The Windows lanes follow the drift between their two clocks smoothly.** A Windows lane
   captures on one device's clock and plays on another's. 1.0 made up the difference by skipping
   or repeating one frame per write, which covered at most about 2000 ppm at 48 kHz: devices

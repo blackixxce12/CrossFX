@@ -219,6 +219,7 @@ mod original;
 pub(crate) mod presence;
 mod probe;
 mod pump;
+mod raw;
 mod record;
 mod ring;
 mod stream;
@@ -4135,6 +4136,9 @@ impl<S: System> Engine<S> {
             drift_ppm: ring.ppm,
             ring_fill_frames: ring.fill,
             ring_target_frames: ring.target,
+            // How the stream that runs opened its microphone (`raw`): said at once, since it
+            // changes the change test below.
+            capture_raw: lane.stream.as_ref().and_then(|stream| stream.opened().raw),
         };
         // A lane that lost its stream says so at once, its ring zeroed with it.
         let live_only = lane.stream.is_some()

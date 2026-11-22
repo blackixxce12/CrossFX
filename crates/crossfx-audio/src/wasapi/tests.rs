@@ -73,6 +73,8 @@ struct Fake {
     probed: Vec<String>,
     /// What a stream started with an echo canceller finds of it.
     far_state: stream::EchoState,
+    /// How a microphone stream opened says it captures (`Opened::raw`).
+    mic_raw: Option<bool>,
 }
 
 impl Fake {
@@ -234,6 +236,10 @@ impl System for Fake {
             channels: 2,
             mask: 0x3,
         };
+        let raw = match plan.direction {
+            DeviceDirection::Input => self.mic_raw,
+            DeviceDirection::Output => None,
+        };
         Ok(Box::new(FakeStream {
             plan,
             dsp: Some(dsp),
@@ -243,6 +249,7 @@ impl System for Fake {
                 packet: 480,
                 period: 480,
                 targets: Targets::new(512, 480, 480),
+                raw,
             },
             ended,
             outcome,
@@ -401,6 +408,7 @@ fn harness_kept(
         far_refused: None,
         probed: Vec::new(),
         far_state: stream::EchoState::Running,
+        mic_raw: Some(true),
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();
@@ -4369,6 +4377,65 @@ fn a_lane_ending_leaves_the_other_lane_s_defaults_to_its_claim() {
     assert_eq!(h.defaults(OUT), playback_on(&fxsound().id, &speakers().id));
     assert_eq!(h.defaults(IN), all_roles(&microphone().id));
     assert_eq!(streams(&h), [(fxsound().id, speakers().id)]);
+}
+
+/// The status a lane published last, from what the engine sent since the last `forget`.
+fn last_status_of(h: &Harness, direction: DeviceDirection) -> Option<AudioStatus> {
+    h.messages()
+        .into_iter()
+        .rev()
+        .filter_map(|message| match message {
+            AudioToUi::Status {
+                direction: lane,
+                status,
+            } if lane == direction => Some(status),
+            _ => None,
+        })
+        .next()
+}
+
+#[test]
+fn the_microphone_lane_s_status_says_whether_its_stream_captures_raw() {
+    // The owner's answer of 2026-11-23, «Сразу RAW»: the stream says how it opened the microphone
+    // (`Opened::raw`, from `super::raw::open_microphone`), and the input lane's status carries it;
+    // the output lane's loopback is never RAW and says nothing.
+    for raw in [Some(true), Some(false)] {
+        let [cable_in, cable_out] = cable();
+        let mut h = harness_with(
+            vec![
+                speakers(),
+                fxsound(),
+                microphone(),
+                cable_in,
+                cable_out.clone(),
+            ],
+            all_roles(&speakers().id),
+            all_roles(&microphone().id),
+            &StartOptions::default(),
+        );
+        h.fake().mic_raw = raw;
+        h.start();
+        h.fake().recorders.push(cable_out.id.clone());
+        h.send(UiToAudio::SelectDevice {
+            node_name: microphone().id,
+            direction: IN,
+        });
+        assert!(microphone_open(&h));
+        h.forget();
+        h.tick(SUPERVISOR_PERIOD);
+        assert_eq!(h.engine.lanes.input.last_status.capture_raw, raw);
+        assert_eq!(h.engine.lanes.output.last_status.capture_raw, None);
+        // A lane without a stream says nothing of it.
+        h.send(UiToAudio::DetachLane(IN));
+        h.forget();
+        h.tick(SUPERVISOR_PERIOD);
+        assert!(!microphone_open(&h));
+        assert_eq!(
+            last_status_of(&h, IN).map(|status| status.capture_raw),
+            Some(None),
+            "said at once when the stream goes ({raw:?})"
+        );
+    }
 }
 
 #[test]

@@ -303,6 +303,14 @@ that still have the lane switched on (it was turned on once, and Microphone proc
 later) bring it up at the first start of 1.1, with echo cancellation; pick `Off` under Settings ▸
 Microphone to stop it.
 
+Where the microphone supports it, CrossFX captures it in RAW mode, without Windows' own capture
+processing (Voice Clarity, the driver's noise suppression or gain): nothing of Windows' stands in
+front of the echo canceller and the voice chain, and the voice preset does the work. The level
+may be lower than with Windows' gain, which the preset's own gain makes up. A microphone that does
+not support RAW is captured as in 1.0, with Windows' processing; `crossfx --status --json` says
+which as `input.raw`. Applications that record the microphone themselves still get Windows'
+processing.
+
 The microphone lane needs a virtual cable of its own besides (its playback side is where CrossFX
 writes the processed voice; its recording side is what applications record from), so the
 microphone and the speakers do not share one.

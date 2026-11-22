@@ -1573,6 +1573,13 @@ pub struct AudioStatus {
     /// The fill the drift control holds the ring at now, in frames. `0` while the lane has no
     /// stream.
     pub ring_target_frames: u32,
+
+    // ---- how the Windows microphone is captured (1.1) --------------------------------------
+    /// Whether the input lane's microphone is captured RAW, without Windows' own capture
+    /// processing (Voice Clarity among it): `Some(true)` RAW, `Some(false)` with Windows'
+    /// processing, as in 1.0, where the device does not support RAW or refused it; `None` while the
+    /// lane has no stream, for the output lane, and on Linux.
+    pub capture_raw: Option<bool>,
 }
 
 impl Default for AudioStatus {
@@ -1591,6 +1598,7 @@ impl Default for AudioStatus {
             drift_ppm: 0.0,
             ring_fill_frames: 0,
             ring_target_frames: 0,
+            capture_raw: None,
         }
     }
 }

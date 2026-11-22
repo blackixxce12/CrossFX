@@ -647,7 +647,15 @@ and last
 .BR "STATUS DOCUMENT" )
 and the voice chain's telemetry as
 .B input_
-lines.
+lines, with
+.B input_raw
+.RI ( on ", " off " or " (none) :
+whether the microphone is captured RAW, as
+.B input.raw
+under
+.BR "STATUS DOCUMENT" ;
+1.1) before
+.BR echo_cancel .
 Every other option on the same command line is ignored.
 .TP
 .B \-\-json
@@ -892,7 +900,17 @@ adds
 .BR noise_suppression ", " denoise_level " and " hidden ,
 whether \(lqLike the original FxSound LLC\(rq at
 .B full
-hides the microphone lane (never in this version).
+hides the microphone lane (never in this version), and (1.1)
+.BR raw :
+.B true
+when the microphone is captured RAW, without Windows' own capture processing
+(Voice Clarity among it), where the device supports it;
+.B false
+when it is captured with that processing, as in 1.0, because the device does not
+support RAW or refused it (the log says which);
+.B null
+while the lane has no stream, and on Linux. Applications that record the
+microphone directly still get Windows' processing.
 A detached lane has
 .B null
 for its device.

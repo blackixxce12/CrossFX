@@ -1441,6 +1441,11 @@ pub struct InputLaneStatus {
     /// Experimental ▸ "Microphone processing" is off (Windows in 1.0; neither platform since
     /// 1.1.0). A hidden lane is never enabled.
     pub hidden: bool,
+    /// Whether the microphone is captured RAW, without Windows' own capture processing (Voice
+    /// Clarity among it): `true` RAW, `false` with Windows' processing, as in 1.0, where the
+    /// device does not support RAW or refused it; `null` while the lane has no stream, and on
+    /// Linux (1.1).
+    pub raw: Option<bool>,
 }
 
 /// The microphone's telemetry, as the readout strip shows it. Reductions are positive dB.
@@ -1545,6 +1550,7 @@ pub fn status_document(app: &App) -> StatusDocument {
             noise_suppression: app.settings().noise_suppression.key(),
             denoise_level: state.denoise_level.key(),
             hidden: app.microphone_hidden(),
+            raw: app.audio_status_for(DeviceDirection::Input).capture_raw,
         },
         input_meters: input_meters(state),
         echo_cancel: EchoCancelStatus::of(app),
@@ -1828,6 +1834,8 @@ fn status_report(app: &App) -> String {
         meters.deesser_reduction_db,
         running(meters.deesser_running)
     );
+    // How the microphone is captured (1.1): RAW, without Windows' own processing, or with it.
+    let _ = writeln!(out, "input_raw: {}", doc.input.raw.map_or("(none)", on_off));
     let _ = writeln!(
         out,
         "echo_cancel: {}, {}{}",
@@ -3182,6 +3190,42 @@ mod tests {
         assert!(json["echo_cancel"]["far_end"].is_null());
         assert_eq!(json["echo_cancel"]["detail"], "waiting for the speakers");
         assert_eq!(line(&status_lines(&mut a), "echo_cancel"), "on, stopped");
+    }
+
+    #[test]
+    fn the_status_says_whether_the_microphone_is_captured_raw() {
+        // The owner's answer of 2026-11-23, «Сразу RAW»: `input.raw` and the `input_raw:` line,
+        // added beside the schema-1 keys; `null` / `(none)` while the lane has no stream.
+        let mut a = app();
+        let json = status(&mut a);
+        assert!(json["input"]["raw"].is_null(), "{json}");
+        assert!(
+            json["output"].get("raw").is_none(),
+            "the microphone's alone"
+        );
+        assert_eq!(line(&status_lines(&mut a), "input_raw"), "(none)");
+        for (raw, text) in [(true, "on"), (false, "off")] {
+            a.receive(crossfx_core::messages::AudioToUi::Status {
+                direction: DeviceDirection::Input,
+                status: crossfx_core::AudioStatus {
+                    capture_raw: Some(raw),
+                    ..crossfx_core::AudioStatus::default()
+                },
+            });
+            let json = status(&mut a);
+            assert_eq!(json["input"]["raw"], raw, "{json}");
+            assert_eq!(line(&status_lines(&mut a), "input_raw"), text);
+        }
+        // The output lane's status leaves the microphone's alone.
+        a.receive(crossfx_core::messages::AudioToUi::Status {
+            direction: DeviceDirection::Output,
+            status: crossfx_core::AudioStatus::default(),
+        });
+        assert_eq!(status(&mut a)["input"]["raw"], false);
+        let mut printed = std::collections::BTreeSet::new();
+        key_paths(&status(&mut a), "", &mut printed);
+        assert!(printed.contains("input.raw"), "{printed:?}");
+        assert_eq!(STATUS_SCHEMA, 1, "an added key leaves the schema alone");
     }
 
     #[test]

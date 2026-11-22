@@ -8017,6 +8017,8 @@ fn publish_lane(shared: &mut Shared, direction: DeviceDirection) {
         drift_ppm: 0.0,
         ring_fill_frames: 0,
         ring_target_frames: 0,
+        // PipeWire has no RAW capture mode of its own to report: Windows' alone (1.1).
+        capture_raw: None,
     };
     let status = (status != lane.last_status).then(|| {
         lane.last_status = status;
