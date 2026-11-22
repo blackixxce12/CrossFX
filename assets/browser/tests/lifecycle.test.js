@@ -230,7 +230,7 @@ test('world: a wrapped window with "raw" or "page" is the page world, hooks on u
     el.play();
     t.clock.advance(20);
     assert(t.cf.debug().record(el) !== null, 'the hook registered it');
-    assert.equal(el.playbackRate, 0.85);
+    assert.equal(el._rate, 0.85, "the element's real rate (open.spotify.com has the guard: the page reads its own)");
     el.fire('play');
     el.fire('play');
     assert.equal(t.cf.debug().hookMiss, 0, 'o=0');
@@ -322,7 +322,7 @@ test('hooks: attachShadow registers the root, open or closed, and its media even
   el.fire('play');
   t.clock.advance(20);
   assert(t.cf.debug().record(el) !== null);
-  assert.equal(el.playbackRate, 0.85);
+  assert.equal(el._rate, 0.85, "the element's real rate, behind the guard");
 });
 
 // ------------------------------------------------------------------------------- late start

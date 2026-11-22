@@ -122,6 +122,8 @@ function createCrossfx(env) {
   const charCodeAt = bindCall(String.prototype.charCodeAt);
   const strSlice = bindCall(String.prototype.slice);
   const strToLowerCase = bindCall(String.prototype.toLowerCase);
+  const strIndexOf = bindCall(String.prototype.indexOf);
+  const NumberCtor = Number;
   const numToFixed = bindCall(Number.prototype.toFixed);
   const NativeSet = Set;
   const setAdd = bindCall(Set.prototype.add);
@@ -171,6 +173,17 @@ function createCrossfx(env) {
   const LIVE_DURATION_S = 86400;
   const FIGHT_WINDOW_MS = 10000;
   const FIGHT_MAX = 20;
+  const WRITES_MAX = 60;                 // writes to one element in FIGHT_WINDOW_MS (§2.1.5)
+  const SWEEP_MS = 1000;                 // the sweep while a rate is in force (§2.1.4)
+  const STALL_WINDOW_MS = 30000;         // the stall guard (§2.1.3.1): 3 waits in 30 s ...
+  const STALL_WAITS = 3;
+  const SEEK_GRACE_MS = 1000;            // ... not counting a wait within 1 s after a seek
+  const GROWTH_WINDOW_MS = 30000;        // the growth rules (§2.1.3.1): 30 s of growth,
+  const GROWTH_RISE_S = 15;              // at least 15 s over the window,
+  const GROWTH_EDGE_S = 30;              // with playback within 30 s of the end throughout;
+  const GROWTH_IDLE_MS = 12000;          // [A; S2] a pause in the growth this long restarts it
+  const FRAME_DEPTH_MAX = 3;             // [A] nesting of same-origin about:blank frames scanned
+  const PATH_MAX = 512;                  // nodes of a gesture's composed path looked at
   const SILENT_AFTER_MS = 2000;
   const COUNT_MAX = 999;
   const VERSION_MAX = 999999999999;
@@ -204,6 +217,14 @@ function createCrossfx(env) {
     'durationchange', 'volumechange', 'waiting', 'seeking', 'emptied', 'timeupdate',
   ]);
   const CAPTURE_PASSIVE = ObjectFreeze({ capture: true, passive: true });
+  // Composed gestures that leave shadow trees: their path names the open roots (§2.1.2).
+  const GESTURE_EVENTS = ObjectFreeze(['pointerdown', 'keydown']);
+  const RATE_NAMES = ObjectFreeze(['playbackRate', 'defaultPlaybackRate']);
+
+  // The per-site live rules of §2.1.3.1 [A; S8]: the hosts, with their subdomains.
+  const YOUTUBE_HOSTS = ObjectFreeze(['youtube.com', 'youtube-nocookie.com']);
+  const YOUTUBE_LIVE_SELECTOR = '.ytp-live';
+  const TWITCH_HOSTS = ObjectFreeze(['twitch.tv']);
 
   // ------------------------------------------------------------------------ small validators
   // Character loops rather than regular expressions: RegExp.prototype.test looks `exec` up on
@@ -369,6 +390,13 @@ function createCrossfx(env) {
   const refs = new NativeSet();
   const seenByPlay = new NativeWeakSet();
   const shadowRoots = new NativeWeakSet();
+  const frameDocs = new NativeWeakSet();   // same-origin about:blank / srcdoc documents we listen on
+  let sweepTimer = null;
+  // The guard (§2.1.5): the page's native rate accessors, captured when the guard is installed;
+  // the script's own reads and writes of the rates then go through them.
+  let guardOn = false;
+  let rateNatives = null;
+  const installedGuard = [];
 
   // The last valid state answer (§2.3), kept across a fail-safe restore so that the first valid
   // answer of a later round, even a 204, brings the rate back (§2.1.6).
@@ -719,15 +747,213 @@ function createCrossfx(env) {
     if (hookMisses >= HOOK_MISSES_TO_DROP) {
       hookMiss = 1;
       dropHooks();
+      // The world is not the page's after all: the guard's accessors would only sit on a
+      // prototype the page never uses, so they go too.
+      dropGuard();
     }
   }
+
+  // ------------------------------------------------------------- the guard's accessors (§2.1.5)
+  // Only on guard-list hosts (Spotify, Apple Music), page world, early start, awake. While an
+  // element is ours, the page's writes of playbackRate / defaultPlaybackRate go to the record
+  // (the values restore puts back) and the page reads its own values; the element keeps ours.
+  // Elsewhere the accessors pass straight through to the natives.
+  function guardedRecord(el) {
+    if (!guardOn) return null;
+    const rec = weakMapGet(records, el);
+    return rec && rec.ours ? rec : null;
+  }
+  function guardAccessor(native, slot) {
+    return {
+      get: function () {
+        const rec = guardedRecord(this);
+        if (rec !== null) return rec[slot];
+        return ReflectApply(native.get, this, arguments);
+      },
+      set: function (value) {
+        const rec = guardedRecord(this);
+        if (rec !== null) {
+          const n = typeof value === 'number' ? value : NumberCtor(value);
+          // A value the native would refuse (not finite) goes to the native, which throws as
+          // it would without the guard; the element stays unchanged either way.
+          if (NumberIsFinite(n)) {
+            rec[slot] = n;
+            return;
+          }
+        }
+        ReflectApply(native.set, this, arguments);
+      },
+    };
+  }
+  function installGuard() {
+    let proto;
+    try {
+      proto = page.HTMLMediaElement.prototype;
+    } catch (e) {
+      return;
+    }
+    const natives = {};
+    for (let i = 0; i < RATE_NAMES.length; i++) {
+      let desc;
+      try {
+        desc = ObjectGetOwnPropertyDescriptor(proto, RATE_NAMES[i]);
+      } catch (e) {
+        return;
+      }
+      // Both or neither: a half guard would split the page's view of the two rates.
+      if (!desc || typeof desc.get !== 'function' || typeof desc.set !== 'function' || !desc.configurable) return;
+      natives[RATE_NAMES[i]] = ObjectFreeze({ get: desc.get, set: desc.set, desc: desc });
+    }
+    rateNatives = ObjectFreeze(natives);
+    guardOn = true;
+    for (let i = 0; i < RATE_NAMES.length; i++) {
+      const name = RATE_NAMES[i];
+      const native = rateNatives[name];
+      const accessor = guardAccessor(native, name === 'playbackRate' ? 'pageRate' : 'pageDefaultRate');
+      try {
+        ObjectDefineProperty(proto, name, {
+          get: accessor.get,
+          set: accessor.set,
+          enumerable: native.desc.enumerable,
+          configurable: true,
+        });
+        installedGuard[installedGuard.length] = { proto: proto, name: name, desc: native.desc, get: accessor.get };
+      } catch (e) { /* this one stays native */ }
+    }
+    if (installedGuard.length === 0) guardOn = false;
+  }
+  // The natives back where our accessors are still in place; the captured natives stay in use
+  // for the script's own reads and writes (they are the real ones).
+  function dropGuard() {
+    guardOn = false;
+    for (let i = 0; i < installedGuard.length; i++) {
+      const entry = installedGuard[i];
+      try {
+        const desc = ObjectGetOwnPropertyDescriptor(entry.proto, entry.name);
+        if (desc && desc.get === entry.get) ObjectDefineProperty(entry.proto, entry.name, entry.desc);
+      } catch (e) { /* left as a pass-through */ }
+    }
+    installedGuard.length = 0;
+  }
+  // The script's own access to the two rates: through the natives once the guard has taken
+  // them, so that it sees and sets the element's real values.
+  function readRateValue(el, name) {
+    if (rateNatives !== null) {
+      try {
+        return ReflectApply(rateNatives[name].get, el, []);
+      } catch (e) { /* not an element of that prototype: read it plainly */ }
+    }
+    return safeRead(el, name);
+  }
+  function writeRateValue(el, name, value) {
+    if (rateNatives !== null) {
+      try {
+        ReflectApply(rateNatives[name].set, el, [value]);
+        return;
+      } catch (e) {
+        if (isRateElement(el)) return;   // the engine refused, as a plain write would
+      }
+    }
+    writeValue(el, name, value);
+  }
+  function isRateElement(el) {
+    try {
+      ReflectApply(rateNatives.playbackRate.get, el, []);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // ------------------------------------------------------------------- discovery (§2.1.2)
   function onShadowRoot(root) {
-    if (root === null || typeof root !== 'object' || weakSetHas(shadowRoots, root)) return;
+    if (root === null || typeof root !== 'object' || weakSetHas(shadowRoots, root)) return false;
     weakSetAdd(shadowRoots, root);
     const add = root.addEventListener;
     for (let i = 0; i < MEDIA_EVENTS.length; i++) {
       ReflectApply(add, root, [MEDIA_EVENTS[i], onMediaEvent, CAPTURE_PASSIVE]);
     }
+    return true;
+  }
+  function queryAll(root, selector) {
+    try {
+      const fn = root.querySelectorAll;
+      if (typeof fn !== 'function') return [];
+      return ReflectApply(fn, root, [selector]) || [];
+    } catch (e) {
+      return [];
+    }
+  }
+  // A DocumentFragment with a host: a shadow root (only open ones are ever in a composed path
+  // seen from outside, or in `shadowRoot`).
+  function isShadowRoot(node) {
+    return node !== null && typeof node === 'object' && safeRead(node, 'nodeType') === 11
+      && safeRead(node, 'host') != null;
+  }
+  // `video, audio` in a document or shadow root, then the open shadow roots inside it and the
+  // same-origin about:blank / srcdoc child frames (managers do not inject there [V, managers
+  // §6]); a frame with a URL of its own gets its own copy of the script.
+  function scanRoot(root, depth) {
+    const media = queryAll(root, 'video, audio');
+    for (let i = 0; i < media.length; i++) register(media[i]);
+    const all = queryAll(root, '*');
+    for (let i = 0; i < all.length; i++) {
+      const node = all[i];
+      const shadow = safeRead(node, 'shadowRoot');
+      if (shadow !== null && typeof shadow === 'object') {
+        onShadowRoot(shadow);
+        scanRoot(shadow, depth);
+      }
+      const name = safeRead(node, 'localName');
+      if ((name === 'iframe' || name === 'frame') && depth < FRAME_DEPTH_MAX) scanFrame(node, depth + 1);
+    }
+  }
+  function scanFrame(frame, depth) {
+    const doc = safeRead(frame, 'contentDocument');
+    if (doc === null || typeof doc !== 'object') return;   // cross-origin, or not loaded
+    const url = safeRead(doc, 'URL');
+    if (url !== 'about:blank' && url !== 'about:srcdoc') return;
+    if (!weakSetHas(frameDocs, doc)) {
+      weakSetAdd(frameDocs, doc);
+      try {
+        const add = doc.addEventListener;
+        for (let i = 0; i < MEDIA_EVENTS.length; i++) {
+          ReflectApply(add, doc, [MEDIA_EVENTS[i], onMediaEvent, CAPTURE_PASSIVE]);
+        }
+      } catch (e) { /* scanned, not heard */ }
+    }
+    scanRoot(doc, depth);
+  }
+  function scanAll() {
+    const doc = safeRead(win, 'document');
+    if (doc !== null && typeof doc === 'object') scanRoot(doc, 0);
+  }
+  // A click or key inside a shadow tree: its composed path names each open shadow root on the
+  // way; a new one gets the media listeners and one scan [A: players in open shadow roots are
+  // started by a click or key]. The in-page reverb's gesture rules (§4.6) hang on here too.
+  function onGesture(event) {
+    if (quiet || inert) return;
+    let path = null;
+    try {
+      const fn = event.composedPath;
+      if (typeof fn === 'function') path = ReflectApply(fn, event, []);
+    } catch (e) {
+      path = null;
+    }
+    const length = path !== null && typeof path === 'object' ? safeRead(path, 'length') : 0;
+    const n = typeof length === 'number' ? clamp(length, 0, PATH_MAX) : 0;
+    for (let i = 0; i < n; i++) {
+      const node = safeRead(path, i);
+      if (isShadowRoot(node) && onShadowRoot(node)) scanRoot(node, 0);
+    }
+  }
+  function onVisibility() {
+    if (quiet || inert) return;
+    if (safeRead(safeRead(win, 'document'), 'visibilityState') === 'visible') scanAll();
+  }
+  function addDiscoveryListeners() {
+    for (let i = 0; i < GESTURE_EVENTS.length; i++) listen(GESTURE_EVENTS[i], onGesture, CAPTURE_PASSIVE);
+    listen('visibilitychange', onVisibility, CAPTURE_PASSIVE);
   }
 
   // ---------------------------------------------------------------------- the media registry
@@ -745,11 +971,21 @@ function createCrossfx(env) {
       pageRate: undefined,
       pageDefaultRate: undefined,
       pagePitch: [undefined, undefined, undefined],
-      givenUp: false,
+      givenUp: false,            // the fight's budget ran out (§2.1.5); until the next loadstart
       fights: [],
+      writes: [],
+      pitchWritten: false,       // the pitch flags hold our value (a change since is the page's)
       playingSince: -1,
-      // Set by later parts of the script (live detection, §2.1.3.1; the in-page reverb, §4.6).
+      // Live detection (§2.1.3.1), each for the current source.
+      siteLive: false,           // a per-site rule, read at loadstart and on duration changes
+      grownLive: false,          // a growth rule fired
+      growth: [newGrowth(), newGrowth()],   // duration, and the seekable end
+      stalled: false,            // the stall guard gave up on it
+      waits: [],
+      seekAt: -Infinity,
+      // Not ours to control: a MediaStream, live, given up or stalled (x, §2.1.7).
       uncontrolled: false,
+      // Set by the in-page reverb (§4.6).
       reverbed: false,
       pending: false,
     };
@@ -762,9 +998,11 @@ function createCrossfx(env) {
     weakMapSet(records, el, rec);
     setAdd(refs, NativeWeakRef ? new NativeWeakRef(el) : el);
     if (safeRead(el, 'paused') === false) rec.playingSince = now();
+    rec.siteLive = siteSaysLive(el);
     if (!dormant) {
       pollingWanted = true;
       applyOne(rec);
+      updateSweep();
       kick('new');
     }
     return rec;
@@ -797,28 +1035,130 @@ function createCrossfx(env) {
     });
     return found;
   }
-  function scanDocument() {
-    const doc = safeRead(win, 'document');
-    const tags = ['video', 'audio'];
-    for (let t = 0; t < tags.length; t++) {
-      let list;
-      try {
-        list = doc.getElementsByTagName(tags[t]);
-      } catch (e) {
-        continue;
-      }
-      for (let i = 0; i < list.length; i++) register(list[i]);
-    }
-  }
 
   // ---------------------------------------------------------------- apply and restore (§2.1.4)
   function effectiveRate() {
     if (applied === null || restored || quiet || inert) return null;
     return applied.rate;
   }
-  // Eligibility (§2.1.3), the parts this file has: not a MediaStream, duration finite and 10 s
-  // or more, not over a day (live), not given up for this source.
-  function eligible(rec) {
+
+  // ---------------------------------------------------------------- live detection (§2.1.3.1)
+  // `name=` as a parameter of a query string (`?name=` or `&name=`).
+  function queryHas(search, name) {
+    if (typeof search !== 'string') return false;
+    return strIndexOf(search, '?' + name + '=') >= 0 || strIndexOf(search, '&' + name + '=') >= 0;
+  }
+  // The per-site rules, read from `location` each time (single-page apps move between a VOD
+  // and a channel inside one document) [A; S8].
+  function siteSaysLive(el) {
+    if (hostIn(host, YOUTUBE_HOSTS)) {
+      try {
+        const closest = el.closest;
+        return typeof closest === 'function' && ReflectApply(closest, el, [YOUTUBE_LIVE_SELECTOR]) != null;
+      } catch (e) {
+        return false;
+      }
+    }
+    if (!hostIn(host, TWITCH_HOSTS) || host === 'clips.twitch.tv') return false;
+    const location = safeRead(win, 'location');
+    if (host === 'player.twitch.tv') {
+      const search = safeRead(location, 'search');
+      return queryHas(search, 'channel') && !queryHas(search, 'video');
+    }
+    const path = safeRead(location, 'pathname');
+    if (typeof path !== 'string') return false;
+    return !startsWith(path, '/videos/') && strIndexOf(path, '/clip/') < 0;
+  }
+  // One growth series (§2.1.3.1): `from`/`fromValue` open the window, `last` is the previous
+  // sweep's value, `riseAt` the last sweep that saw it rise.
+  function newGrowth() {
+    return { from: -1, fromValue: NaN, last: NaN, riseAt: -1 };
+  }
+  function resetGrowth(g, value, at) {
+    g.from = at;
+    g.fromValue = value;
+    g.last = value;
+    g.riseAt = at;
+  }
+  // True once the end has kept growing for 30 s (never falling, never idle for 12 s), rose by
+  // 15 s or more over the window, and playback stayed within 30 s of it on every sweep. A
+  // VOD's buffer runs ahead of currentTime while it grows; a live edge does not.
+  function growthSaysLive(g, value, current, at) {
+    if (!NumberIsFinite(value) || !NumberIsFinite(current) || value - current > GROWTH_EDGE_S
+      || g.from < 0 || !NumberIsFinite(g.last) || value < g.last) {
+      resetGrowth(g, value, at);
+      return false;
+    }
+    if (value > g.last) {
+      g.riseAt = at;
+    } else if (at - g.riseAt >= GROWTH_IDLE_MS) {
+      resetGrowth(g, value, at);
+      return false;
+    }
+    g.last = value;
+    return at - g.from >= GROWTH_WINDOW_MS && value - g.fromValue >= GROWTH_RISE_S;
+  }
+  function seekableEnd(el) {
+    const ranges = safeRead(el, 'seekable');
+    try {
+      const length = ranges.length;
+      if (typeof length !== 'number' || length < 1) return NaN;
+      const end = ReflectApply(ranges.end, ranges, [length - 1]);
+      return typeof end === 'number' ? end : NaN;
+    } catch (e) {
+      return NaN;
+    }
+  }
+  // Called from the sweep: only for a playing element whose source is not already settled.
+  function checkGrowth(rec, at) {
+    const el = rec.el;
+    if (rec.grownLive) return;
+    if (!isPlaying(el)) {
+      rec.growth[0].from = -1;
+      rec.growth[1].from = -1;
+      return;
+    }
+    const current = safeRead(el, 'currentTime');
+    const position = typeof current === 'number' ? current : NaN;
+    const duration = safeRead(el, 'duration');
+    const a = growthSaysLive(rec.growth[0], typeof duration === 'number' ? duration : NaN, position, at);
+    const b = growthSaysLive(rec.growth[1], seekableEnd(el), position, at);
+    if (a || b) rec.grownLive = true;
+  }
+  // A new source: everything decided for the old one starts over (§2.1.3.1, §2.1.5).
+  function newSource(rec) {
+    rec.givenUp = false;
+    rec.fights = [];
+    rec.writes = [];
+    rec.stalled = false;
+    rec.waits = [];
+    rec.grownLive = false;
+    rec.growth = [newGrowth(), newGrowth()];
+    rec.siteLive = siteSaysLive(rec.el);
+  }
+  // The stall guard: three waits in 30 s while the rate is ours, a wait within 1 s after a
+  // seek not counting, gives the element up for this source.
+  function onWaiting(rec) {
+    const at = now();
+    if (!rec.ours || at - rec.seekAt <= SEEK_GRACE_MS) return;
+    rec.waits = recent(rec.waits, at, STALL_WINDOW_MS);
+    rec.waits[rec.waits.length] = at;
+    if (rec.waits.length >= STALL_WAITS) {
+      rec.stalled = true;
+      restoreOne(rec);
+      kick('stall');
+    }
+  }
+  function recent(list, at, windowMs) {
+    const kept = [];
+    for (let i = 0; i < list.length; i++) if (at - list[i] < windowMs) kept[kept.length] = list[i];
+    return kept;
+  }
+
+  // ------------------------------------------------------------------- eligibility (§2.1.3)
+  // 'yes' (take it), 'no' (hands off, and put back what we changed) or 'wait' (the duration is
+  // not known yet: keep what is in place until loadedmetadata or durationchange says more).
+  function eligibility(rec) {
     const el = rec.el;
     const stream = safeRead(el, 'srcObject');
     let mediaStream = false;
@@ -828,27 +1168,46 @@ function createCrossfx(env) {
       mediaStream = true;
     }
     const duration = safeRead(el, 'duration');
-    const live = duration === Infinity || (typeof duration === 'number' && duration > LIVE_DURATION_S);
-    rec.uncontrolled = mediaStream || live || rec.givenUp;
-    if (rec.uncontrolled) return false;
-    return typeof duration === 'number' && NumberIsFinite(duration) && duration >= MIN_DURATION_S;
+    const longLive = duration === Infinity || (typeof duration === 'number' && duration > LIVE_DURATION_S);
+    rec.uncontrolled = mediaStream || longLive || rec.siteLive || rec.grownLive || rec.givenUp || rec.stalled;
+    if (rec.uncontrolled) return 'no';
+    if (typeof duration !== 'number' || duration !== duration) return 'wait';
+    return NumberIsFinite(duration) && duration >= MIN_DURATION_S ? 'yes' : 'no';
   }
   function writeValue(el, name, value) {
     try {
       el[name] = value;
     } catch (e) { /* the engine or the page refused */ }
   }
-  function writeRate(el, name, rate) {
+  // The write budget (§2.1.5): more than 60 writes to one element in 10 s gives it up until
+  // its next loadstart. Returns false when this write must not happen.
+  function spendWrite(rec) {
+    const at = now();
+    rec.writes = recent(rec.writes, at, FIGHT_WINDOW_MS);
+    if (rec.writes.length >= WRITES_MAX) {
+      rec.givenUp = true;
+      restoreOne(rec);
+      return false;
+    }
+    rec.writes[rec.writes.length] = at;
+    return true;
+  }
+  // Each rate write only when its value at three decimals differs, clamped to 0.0625-16.
+  function writeRate(rec, name, rate) {
+    const el = rec.el;
     const value = clamp(rate, WRITE_MIN, WRITE_MAX);
-    const current = safeRead(el, name);
-    if (typeof current === 'number' && NumberIsFinite(current) && fixed3(current) === fixed3(value)) return;
-    writeValue(el, name, value);
+    const current = readRateValue(el, name);
+    if (typeof current === 'number' && NumberIsFinite(current) && fixed3(current) === fixed3(value)) return true;
+    if (!spendWrite(rec)) return false;
+    writeRateValue(el, name, value);
+    return true;
   }
   function takeAndWrite(rec, rate) {
     const el = rec.el;
+    const pitch = applied !== null && applied.preservesPitch === true;
     if (!rec.ours) {
-      rec.pageRate = safeRead(el, 'playbackRate');
-      rec.pageDefaultRate = safeRead(el, 'defaultPlaybackRate');
+      rec.pageRate = readRateValue(el, 'playbackRate');
+      rec.pageDefaultRate = readRateValue(el, 'defaultPlaybackRate');
       for (let i = 0; i < PITCH_NAMES.length; i++) {
         const value = safeRead(el, PITCH_NAMES[i]);
         rec.pagePitch[i] = typeof value === 'boolean' ? value : undefined;
@@ -856,21 +1215,26 @@ function createCrossfx(env) {
       rec.ours = true;
     }
     rec.expected = clamp(rate, WRITE_MIN, WRITE_MAX);
-    const pitch = applied !== null && applied.preservesPitch === true;
-    // Only the names the engine has: no expando properties left on other engines.
+    // Only the names the engine has: no expando properties left on other engines. A pitch
+    // flag that is not ours any more was written by the page: that is its value now.
     for (let i = 0; i < PITCH_NAMES.length; i++) {
-      if (rec.pagePitch[i] !== undefined && safeRead(el, PITCH_NAMES[i]) !== pitch) {
-        writeValue(el, PITCH_NAMES[i], pitch);
-      }
+      if (rec.pagePitch[i] === undefined) continue;
+      const current = safeRead(el, PITCH_NAMES[i]);
+      if (current === pitch) continue;
+      if (typeof current === 'boolean' && rec.pitchWritten) rec.pagePitch[i] = current;
+      if (!spendWrite(rec)) return;
+      writeValue(el, PITCH_NAMES[i], pitch);
     }
-    writeRate(el, 'defaultPlaybackRate', rate);
-    writeRate(el, 'playbackRate', rate);
+    rec.pitchWritten = true;
+    if (!writeRate(rec, 'defaultPlaybackRate', rate)) return;
+    writeRate(rec, 'playbackRate', rate);
   }
   // Put back exactly what we changed, in the order pitch, default rate, rate; never a constant
   // 1.0, never an element we did not take.
   function restoreOne(rec) {
     if (!rec.ours) return;
     rec.ours = false;
+    rec.pitchWritten = false;
     const el = rec.el;
     for (let i = 0; i < PITCH_NAMES.length; i++) {
       const value = rec.pagePitch[i];
@@ -878,48 +1242,77 @@ function createCrossfx(env) {
     }
     const defaultRate = rec.pageDefaultRate;
     if (typeof defaultRate === 'number' && NumberIsFinite(defaultRate)
-      && safeRead(el, 'defaultPlaybackRate') !== defaultRate) writeValue(el, 'defaultPlaybackRate', defaultRate);
+      && readRateValue(el, 'defaultPlaybackRate') !== defaultRate) {
+      writeRateValue(el, 'defaultPlaybackRate', defaultRate);
+    }
     const rate = rec.pageRate;
     if (typeof rate === 'number' && NumberIsFinite(rate)
-      && safeRead(el, 'playbackRate') !== rate) writeValue(el, 'playbackRate', rate);
+      && readRateValue(el, 'playbackRate') !== rate) writeRateValue(el, 'playbackRate', rate);
   }
   function applyOne(rec) {
     const rate = effectiveRate();
-    if (rate === null || !eligible(rec)) {
+    if (rate === null) {
       restoreOne(rec);
       return;
     }
-    takeAndWrite(rec, rate);
+    const verdict = eligibility(rec);
+    if (verdict === 'yes') takeAndWrite(rec, rate);
+    else if (verdict === 'no') restoreOne(rec);
   }
   function applyAll() {
     forEachRecord(applyOne);
+    updateSweep();
   }
   function restoreAll() {
     forEachRecord(restoreOne);
+    updateSweep();
+  }
+  // The 1 s sweep (§2.1.4): only while a rate is in force and an element is registered. It
+  // re-applies (a write only where a value drifted) and runs the growth rules.
+  function updateSweep() {
+    const wanted = !dormant && effectiveRate() !== null && anyRegistered();
+    if (wanted && sweepTimer === null) {
+      sweepTimer = setTimer(sweep, SWEEP_MS);
+    } else if (!wanted && sweepTimer !== null) {
+      clearTimer(sweepTimer);
+      sweepTimer = null;
+    }
+  }
+  function sweep() {
+    sweepTimer = null;
+    if (effectiveRate() === null) return;
+    const at = now();
+    let changed = false;
+    forEachRecord(function (rec) {
+      const before = rec.uncontrolled;
+      checkGrowth(rec, at);
+      applyOne(rec);
+      if (rec.uncontrolled !== before) changed = true;
+    });
+    updateSweep();
+    if (changed) kick('live');
   }
   // The bounded fight (§2.1.5): a foreign ratechange while ours re-applies once; more than 20 in
   // 10 s gives the element up until its next loadstart.
   function spendFight(rec) {
     const at = now();
-    const kept = [];
-    for (let i = 0; i < rec.fights.length; i++) {
-      if (at - rec.fights[i] < FIGHT_WINDOW_MS) kept[kept.length] = rec.fights[i];
-    }
-    rec.fights = kept;
-    if (kept.length >= FIGHT_MAX) return false;
-    kept[kept.length] = at;
+    rec.fights = recent(rec.fights, at, FIGHT_WINDOW_MS);
+    if (rec.fights.length >= FIGHT_MAX) return false;
+    rec.fights[rec.fights.length] = at;
     return true;
   }
   function onRateChange(rec) {
     if (!rec.ours) return;
     const el = rec.el;
-    const rate = safeRead(el, 'playbackRate');
-    if (typeof rate === 'number' && NumberIsFinite(rate) && fixed3(rate) === fixed3(rec.expected)) return;
-    // The page wrote: its value is the one to put back later.
-    if (typeof rate === 'number' && NumberIsFinite(rate)) rec.pageRate = rate;
-    const defaultRate = safeRead(el, 'defaultPlaybackRate');
-    if (typeof defaultRate === 'number' && NumberIsFinite(defaultRate)
-      && fixed3(defaultRate) !== fixed3(rec.expected)) rec.pageDefaultRate = defaultRate;
+    const rate = readRateValue(el, 'playbackRate');
+    const defaultRate = readRateValue(el, 'defaultPlaybackRate');
+    const rateOurs = typeof rate === 'number' && NumberIsFinite(rate) && fixed3(rate) === fixed3(rec.expected);
+    const defaultOurs = typeof defaultRate === 'number' && NumberIsFinite(defaultRate)
+      && fixed3(defaultRate) === fixed3(rec.expected);
+    if (rateOurs && defaultOurs) return;
+    // The page wrote: its values are the ones to put back later.
+    if (!rateOurs && typeof rate === 'number' && NumberIsFinite(rate)) rec.pageRate = rate;
+    if (!defaultOurs && typeof defaultRate === 'number' && NumberIsFinite(defaultRate)) rec.pageDefaultRate = defaultRate;
     if (spendFight(rec)) {
       applyOne(rec);
     } else {
@@ -932,6 +1325,7 @@ function createCrossfx(env) {
     forEachRecord(function (rec) {
       rec.givenUp = false;
       rec.fights = [];
+      rec.writes = [];
     });
   }
 
@@ -958,18 +1352,32 @@ function createCrossfx(env) {
         break;
       case 'emptied':
         rec.playingSince = -1;
+        rec.growth = [newGrowth(), newGrowth()];
         break;
-      case 'loadstart':
-        rec.givenUp = false;
-        rec.fights = [];
+      case 'loadstart': {
+        // A new source re-arms the fight, the stall guard and the live rules (§2.1.3.1, 2.1.5).
+        const before = rec.uncontrolled;
+        newSource(rec);
         applyOne(rec);
+        if (rec.uncontrolled !== before) kick('live');
         break;
+      }
       case 'loadedmetadata':
-      case 'durationchange':
+      case 'durationchange': {
+        const before = rec.uncontrolled;
+        rec.siteLive = siteSaysLive(el);
         applyOne(rec);
+        if (rec.uncontrolled !== before) kick('live');
         break;
+      }
       case 'ratechange':
         onRateChange(rec);
+        break;
+      case 'seeking':
+        rec.seekAt = now();
+        break;
+      case 'waiting':
+        onWaiting(rec);
         break;
       case 'volumechange':
         kick('volume');
@@ -1183,6 +1591,8 @@ function createCrossfx(env) {
     if (net.watchdog !== null) clearTimer(net.watchdog);
     net.pollTimer = null;
     net.watchdog = null;
+    if (sweepTimer !== null) clearTimer(sweepTimer);
+    sweepTimer = null;
   }
   function schedulePoll(delay) {
     if (net.pollTimer !== null) clearTimer(net.pollTimer);
@@ -1363,8 +1773,12 @@ function createCrossfx(env) {
       dormantPlayListener = null;
     }
     if (allowHooks && world !== 'isolated' && !late && hostIn(host, sites.hook)) installHooks();
+    // The guard redefines accessors of the page's own prototype: the page world only (not
+    // through the Gecko content world's wrappers), early start, guard-list hosts.
+    if (allowHooks && world === 'page' && !late && hostIn(host, sites.guard)) installGuard();
     addMediaListeners();
-    scanDocument();
+    addDiscoveryListeners();
+    scanAll();
   }
   function onDormantPlay(event) {
     if (helloDone) return;
@@ -1443,6 +1857,8 @@ function createCrossfx(env) {
       hooksOn: hooksOn,
       hookMiss: hookMiss,
       hooks: installedHooks.length,
+      guard: installedGuard.length,
+      sweeping: sweepTimer !== null,
       sites: sites,
       seen: seenMemory,
       applied: applied,

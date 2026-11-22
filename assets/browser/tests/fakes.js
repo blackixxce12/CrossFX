@@ -116,6 +116,41 @@ function makeTarget(object) {
   return object;
 }
 
+// A document or shadow root as far as the script's scans go: `_media` (its video and audio
+// elements) and `_nodes` (other elements: shadow hosts, frames), and the three selectors the
+// script uses with querySelectorAll. `queries` logs them.
+function makeContainer(object) {
+  object._media = [];
+  object._nodes = [];
+  object.queries = [];
+  object.querySelectorAll = function (selector) {
+    this.queries.push(selector);
+    if (selector === 'video, audio') return this._media.slice();
+    if (selector === '*') return this._nodes.concat(this._media);
+    if (selector === 'iframe, frame') {
+      return this._nodes.filter(function (n) {
+        return n.localName === 'iframe' || n.localName === 'frame';
+      });
+    }
+    throw new Error('unexpected selector ' + selector);
+  };
+  return object;
+}
+
+// The ranges of `seekable` / `buffered`: [[start, end], ...].
+function timeRanges(list) {
+  return {
+    length: list.length,
+    start: function (i) {
+      return list[i][0];
+    },
+    end: function (i) {
+      if (i < 0 || i >= list.length) throw new Error('IndexSizeError');
+      return list[i][1];
+    },
+  };
+}
+
 function makeElement(localName, attributes) {
   var el = {
     localName: localName,
@@ -171,27 +206,36 @@ function makePage(options) {
   win.clearTimeout = function (id) {
     clock.clearTimer(id);
   };
-  var doc = {
+  var doc = makeContainer(makeTarget({
+    nodeType: 9,
+    URL: options.url || 'https://example.com/watch',
     readyState: options.readyState || 'loading',
+    visibilityState: 'visible',
     currentScript: options.currentScript || null,
     documentElement: options.noRoot ? null : makeElement('html'),
     _scripts: options.scripts || [],
-    _media: [],
     getElementsByTagName: function (tag) {
       if (tag === 'script') return this._scripts.slice();
       var out = [];
       for (var i = 0; i < this._media.length; i++) if (this._media[i].localName === tag) out.push(this._media[i]);
       return out;
     },
-  };
+  }));
   win.document = doc;
 
   function HTMLMediaElement() {}
   function Element() {}
   Element.prototype.attachShadow = function (init) {
-    var root = makeTarget({ host: this, mode: init && init.mode });
+    var root = makeContainer(makeTarget({ nodeType: 11, host: this, mode: init && init.mode }));
     this._shadowRootForTests = root;
+    if (init && init.mode === 'open') this.shadowRoot = root;
     return root;
+  };
+  // `closest(selector)` for the YouTube live rule: the classes of the element's ancestors.
+  Element.prototype.closest = function (selector) {
+    var classes = this._ancestorClasses || [];
+    for (var i = 0; i < classes.length; i++) if (selector === '.' + classes[i]) return { className: classes[i] };
+    return null;
   };
   Object.setPrototypeOf(HTMLMediaElement.prototype, Element.prototype);
   function queue(el, type) {
@@ -277,11 +321,15 @@ function makePage(options) {
       el._pitch = props.pitch === undefined ? true : props.pitch;
       el._writes = [];
       el._throwOn = {};
+      // `root`: a shadow root or a frame's document the element lives in (its events stop
+      // there); else attached to the page's document unless `attached` is false.
       el._attached = props.attached !== false && !props.root;
       el._root = props.root || null;
+      el._ancestorClasses = props.ancestorClasses || [];
       el.paused = props.paused === undefined ? true : props.paused;
       el.ended = false;
       el.duration = props.duration === undefined ? 180 : props.duration;
+      el.currentTime = props.currentTime === undefined ? 0 : props.currentTime;
       el.muted = !!props.muted;
       el.volume = props.volume === undefined ? 1 : props.volume;
       el.srcObject = props.srcObject === undefined ? null : props.srcObject;
@@ -289,10 +337,44 @@ function makePage(options) {
       el.controls = !!props.controls;
       el.fire = fire;
       var skip = { tag: 1, attached: 1, root: 1, duration: 1, paused: 1, muted: 1, volume: 1, rate: 1,
-        defaultRate: 1, pitch: 1, srcObject: 1, autoplay: 1, controls: 1 };
+        defaultRate: 1, pitch: 1, srcObject: 1, autoplay: 1, controls: 1, ancestorClasses: 1, currentTime: 1 };
       for (var name in props) if (!skip[name]) el[name] = props[name];
       if (el._attached) doc._media.push(el);
+      if (el._root && el._root._media) el._root._media.push(el);
       return el;
+    },
+    // An element hosting a shadow root (open: reachable as `shadowRoot`; closed: not), placed in
+    // `parent` (the document by default). Returns the root.
+    shadowRoot: function (mode, parent) {
+      var host = makeElement('div');
+      Object.setPrototypeOf(host, Element.prototype);
+      (parent || doc)._nodes.push(host);
+      return host.attachShadow({ mode: mode || 'open' });
+    },
+    // A child frame in `parent`: `url` 'about:blank', 'about:srcdoc' or a URL (same-origin with
+    // its own URL), or `crossOrigin` (contentDocument null). Returns the frame's document.
+    frame: function (url, parent, crossOrigin) {
+      var frame = makeElement('iframe');
+      var frameDoc = makeContainer(makeTarget({ nodeType: 9, URL: url || 'about:blank' }));
+      frame.contentDocument = crossOrigin ? null : frameDoc;
+      (parent || doc)._nodes.push(frame);
+      return frameDoc;
+    },
+    // A composed gesture: `path` is what composedPath() gives, from the target outwards.
+    gesture: function (type, path) {
+      var event = new FakeEvent(type);
+      event.target = path && path.length ? path[0] : win;
+      event.composedPath = function () {
+        return (path || []).slice();
+      };
+      win._fire(event, 'capture');
+    },
+    // The tab becomes visible (or hidden): a visibilitychange from the document.
+    visibility: function (state) {
+      doc.visibilityState = state;
+      var event = new FakeEvent('visibilitychange');
+      event.target = doc;
+      win._fire(event, 'capture');
     },
   };
   return page;
