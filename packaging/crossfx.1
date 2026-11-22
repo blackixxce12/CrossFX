@@ -936,9 +936,21 @@ stands over the noise),
 .B floor_db
 (the microphone's level in the far end's pauses),
 .BR erle_db ", " delay_ms ", " converged " and " echo_found
-(AEC3's own estimates, slow and no verdict) and
+(AEC3's own estimates, slow and no verdict),
 .B non_finite_samples
-(samples that were not numbers, taken as silence).
+(samples that were not numbers, taken as silence),
+.B delay_hint_ms
+(the delay hint the canceller started from, to read against
+.B delay_ms
+while the far end sounds alone) and
+.B far_fifo
+(the far end's FIFO since the stream started:
+.BR packets ", " gap_frames ", " late_frames ", " dropped_frames ", " jumps ,
+.BR discontinuities ", " quiet_spells ,
+and its drift control's
+.BR ppm ", " fill_ms " and " set_point_ms ;
+.B null
+while the canceller does not run).
 The text
 .B echo_cancel:
 line keeps
@@ -951,6 +963,9 @@ until an echo is heard,
 .I no echo heard
 when none is),
 .I delay <n> ms
+.RI ( "delay \-"
+before AEC3 has one),
+.I hint <n> ms
 and, while they hold,
 .IR "echo left" " and " "gain capped" .
 .TP
@@ -1644,9 +1659,11 @@ Experimental \(-> Microphone processing is gone. Echo cancellation (Settings
 echo from a loopback of the real playback device the user hears: the one picked
 under Settings \(-> Microphone \(-> Echo reference, else the device a call
 application recording from CrossFX's cable plays to, the device the output lane
-plays to (also while the original FxSound runs), the communications default, the
-default device, and the last device the output lane played to; with none, the
-microphone runs without it and
+plays to (also while the original FxSound runs: normally the device the original
+plays to, which CrossFX cannot read; if the user hears another, it is picked
+under Echo reference), the communications default, the default device, and
+the last device the output lane played to; with none, the microphone runs
+without it and
 .B detail
 says
 .IR "no device to take the echo from" .

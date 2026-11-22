@@ -14,16 +14,19 @@ whose entries keep the names of their time. The format follows
   "Noisy Room" has no echo to build a howl from. The echo is taken from what you hear: a loopback
   of the real playback device, chosen in this order: the one picked under Settings > Microphone >
   "Echo reference", the device a call application recording from CrossFX plays to, the device the
-  speakers' lane plays to (also while the original FxSound runs), the communications default, the
+  speakers' lane plays to (also while the original FxSound runs: normally the device the original
+  plays to; if you hear another, pick it under "Echo reference"), the communications default, the
   default device, and the last device the speakers' lane played to. "Automatic" leaves the choice
-  to these rules; with no device found, the microphone runs without cancellation and Settings
-  says so. Until the lane has found that no echo is left, the voice preset's makeup gain is held
-  up to 3 dB lower. The canceller is pure Rust (the `sonora` crates): nothing is installed for it.
+  to these rules; with no device found, the microphone runs without cancellation and Settings says
+  so. Until the lane has found that no echo is left, the voice preset's makeup gain is held up to
+  3 dB lower. The canceller is pure Rust (the `sonora` crates): nothing is installed for it.
   `--status --json` reports under `echo_cancel` where the echo is taken from and what the lane
   measured: `detail`, `far_end`, `far_end_from`, `echo_left`, `echo_heard`, `removed_db`,
-  `echo_removed`, `gain_capped`, `floor_db`, `erle_db`, `delay_ms`, `converged`, `echo_found` and
-  `non_finite_samples`; the text `--status` adds the far end, the echo removed and the delay to its
-  `echo_cancel:` line. `docs/1.1.0-windows-aec.md` describes the design.
+  `echo_removed`, `gain_capped`, `floor_db`, `erle_db`, `delay_ms`, `converged`, `echo_found`,
+  `non_finite_samples`, `delay_hint_ms` and `far_fifo` (the far end's FIFO: its packets, gaps,
+  late and dropped frames, jumps, quiet spells, drift and fill); the text `--status` adds the far
+  end, the echo removed, the delay and the delay hint to its `echo_cancel:` line.
+  `docs/1.1.0-windows-aec.md` describes the design.
 
 ### Changed
 - **Microphone processing on Windows is no longer experimental.** With its echo canceller, the

@@ -277,7 +277,9 @@ what you hear: a loopback of the real playback device, chosen in this order:
 2. the device a call application that records from CrossFX's cable plays to (AyuGram set to
    play to "Headphones", say);
 3. the device CrossFX's speakers' lane plays to — also while the original FxSound runs and the
-   lane stands aside, since the original then plays to that same device;
+   lane stands aside. CrossFX cannot read which device the original plays to (that is in the
+   original's own settings); normally it is the same one, and if you hear another, pick it under
+   **Echo reference**;
 4. the default playback device for communications, then the default device (a virtual one is
    skipped: nobody hears it directly);
 5. the last device the speakers' lane played to.

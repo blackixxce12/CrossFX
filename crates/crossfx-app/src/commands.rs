@@ -162,11 +162,12 @@ fn self_test_outcome(env: &crate::selftest::Environment, json: bool) -> Outcome 
 }
 
 /// Why a command about the microphone is refused while the microphone is hidden
-/// ([`App::microphone_hidden`]): at «Like the original FxSound LLC» = Everything, and where the
-/// microphone is not shown by default until Settings ▸ Experimental ▸ "Microphone processing"
-/// allows it (Windows in 1.0; neither platform since 1.1.0).
-pub const MICROPHONE_HIDDEN: &str = "the microphone is hidden: turn on Settings > Experimental > \
-                                     Microphone processing first";
+/// ([`App::microphone_hidden`]). Since 1.1.0 only «Like the original FxSound LLC» = Everything
+/// hides it — Settings ▸ Experimental ▸ "Microphone processing", which 1.0 named here, is drawn
+/// nowhere — and this version does not offer Everything, so the text is not reached today; it
+/// names the slider, the one way back once it is (review b6).
+pub const MICROPHONE_HIDDEN: &str = "the microphone is hidden: set Settings > Experimental > \
+                                     Like the original FxSound LLC below Everything first";
 
 /// Whether `command` acts on the microphone: its device, its lane, its noise suppression, or the
 /// window's edit direction moved onto it.

@@ -92,6 +92,8 @@ struct Run {
     read: usize,
     /// The far frames that were zeros, as runs: `(from s, to s)` of the microphone's time.
     zeros: Vec<(f64, f64)>,
+    /// Per microphone packet, its end and the drift control's rate offset after the read, ppm.
+    ppms: Vec<(f64, f64)>,
 }
 
 impl Run {
@@ -174,6 +176,7 @@ fn simulate(sim: &Sim) -> Run {
     let mut bytes = vec![0_u8; sim.packet * 4];
     let mut delays = Vec::new();
     let mut zeros: Vec<(f64, f64)> = Vec::new();
+    let mut ppms = Vec::new();
     let mut expected: Option<f64> = None;
     let (mut handed, mut read) = (0, 0);
     for (now, _, event) in events {
@@ -228,6 +231,7 @@ fn simulate(sim: &Sim) -> Run {
                     }
                 }
                 delays.push((end, delay));
+                ppms.push((end, fifo.ppm()));
             }
         }
     }
@@ -237,6 +241,7 @@ fn simulate(sim: &Sim) -> Run {
         handed,
         read,
         zeros,
+        ppms,
     }
 }
 
@@ -337,9 +342,16 @@ fn a_gap_in_the_loopback_is_filled_with_as_many_zeros_as_its_stamps_say() {
 
 #[test]
 fn a_quiet_far_end_is_made_up_with_zeros_and_comes_back_at_the_same_delay() {
-    let spans = [(20.0, 2.0), (30.0, 0.1), (40.0, 0.03), (50.0, 10.0)];
+    let spans = [
+        (20.0, 2.0),
+        (30.0, 0.1),
+        (40.0, 0.03),
+        (50.0, 10.0),
+        (64.0, 0.5),
+        (70.0, 5.0),
+    ];
     for ppm in [0.0, 300.0, -1000.0] {
-        let mut sim = Sim::new(ppm, 70.0);
+        let mut sim = Sim::new(ppm, 80.0);
         sim.quiet = spans
             .iter()
             .map(|&(from, length)| (from, from + length))
@@ -366,6 +378,19 @@ fn a_quiet_far_end_is_made_up_with_zeros_and_comes_back_at_the_same_delay() {
             );
             assert_eq!(stats.jumps, 0, "{stats:?}");
             assert!((run.fifo.ppm() - ppm).abs() <= 20.0, "{}", run.fifo.ppm());
+            // Q1-F8 (review a8): the loop holds still through the pause, so that it is within
+            // 20 ppm of the clocks at every read in the 0.3-3 s after it, not swinging back to
+            // them as the output lane's quiet path did.
+            let swing = run
+                .ppms
+                .iter()
+                .filter(|(at, _)| *at >= from + length + 0.3 && *at < from + length + 3.0)
+                .map(|(_, seen)| (seen - ppm).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                swing <= 20.0,
+                "{ppm} ppm, {length} s: {swing:.1} ppm off after it"
+            );
             assert_eq!(run.handed, run.read);
             // Zeros were handed over for the quiet spell.
             assert!(

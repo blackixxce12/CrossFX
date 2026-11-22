@@ -1135,8 +1135,11 @@ pub enum EchoGainPolicy {
     /// removed; held again whenever three in a row find an echo left, or the release came from
     /// seconds that heard nothing and one then hears an echo left in (Q2 (b)).
     CapMakeup { most_db: f32 },
-    /// Nothing in the lane; the presets with gain and a gate are marked "not for calls with
-    /// speakers" where they are offered (Q2 (c)).
+    /// Nothing in the lane; the presets with gain and a gate are to be marked "not for calls with
+    /// speakers" where they are offered (Q2 (c)). Only the predicate exists ([`Self::marks`]): no
+    /// preset list, Lite menu or tray draws the mark yet, and no translation table has its text,
+    /// so this answer needs that UI work before the constant may name it (review b1; a test
+    /// refuses it until then).
     MarkPresets,
 }
 
@@ -1161,13 +1164,28 @@ impl EchoGainPolicy {
     }
 }
 
-/// The owner's answer to Q2, pending: (b) until it comes. The one line to change for (a)
-/// ([`EchoGainPolicy::Nothing`]) or (c) ([`EchoGainPolicy::MarkPresets`]).
+/// The owner's answer to Q2, pending: (b) until it comes. (a) is the one line
+/// [`EchoGainPolicy::Nothing`] here; (c), [`EchoGainPolicy::MarkPresets`], is this line too but
+/// only once the preset mark is drawn (its doc): flipped alone it would take the cap away and
+/// mark nothing.
 pub const ECHO_GAIN_POLICY: EchoGainPolicy = EchoGainPolicy::CapMakeup { most_db: 3.0 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review b1: Q2 (c) is not a one-line change yet. Nothing draws the preset mark, so
+    /// `ECHO_GAIN_POLICY = MarkPresets` alone would take the makeup-gain cap away and mark nothing
+    /// — option (a) under another name. Whoever draws the mark (preset list, Lite menu, tray, a
+    /// string in all 29 tables) removes this test with it.
+    #[test]
+    fn the_preset_mark_is_not_chosen_while_nothing_draws_it() {
+        assert_ne!(
+            ECHO_GAIN_POLICY,
+            EchoGainPolicy::MarkPresets,
+            "Q2 (c) needs the preset mark drawn first"
+        );
+    }
 
     #[test]
     fn a_corrupt_input_snapshot_cannot_reach_a_filter_design() {

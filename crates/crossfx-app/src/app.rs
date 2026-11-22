@@ -2638,7 +2638,9 @@ impl App {
 
     /// [`App::detach_lane`] with the settings left as they are: the lane's default handed back
     /// and its processing stopped. What hiding the microphone does to a lane that runs
-    /// ([`App::set_windows_microphone`]), which keeps `input_enabled` for when it is shown again.
+    /// ([`App::set_windows_microphone`]), which keeps `input_enabled` in memory for when it is
+    /// shown again this session. The file is another matter on Windows: saved without the user's
+    /// yes, it has the lane off (`Settings::settle_for` in every sanitise).
     fn stop_lane(&mut self, direction: DeviceDirection) {
         // `Off` is the later word on the lane, wherever it was chosen — the window's list as the
         // tray's and the command line's: a device the lane was still waiting for the list with
@@ -5186,9 +5188,12 @@ impl App {
     /// Settings ▸ Experimental ▸ "Microphone processing", live: no restart. Turned on, the
     /// microphone's lane comes up as `input_enabled` and its saved device say, as at a start;
     /// turned off, a lane that runs stops and hands the recording default back, as `Off` does,
-    /// while the settings keep the lane's key for the next time. A window on the microphone goes
-    /// to the speakers, and the saved edit direction stays, so turned back on the window returns
-    /// to the microphone. On Linux the setting is stored and changes nothing.
+    /// while the settings in memory keep the lane's key for the rest of the session. On Windows
+    /// the file does not: saved without the yes it says `input_enabled = false`
+    /// (`Settings::settle_for`), so after a restart the lane comes up only once a microphone is
+    /// picked again. A window on the microphone goes to the speakers, and the saved edit direction
+    /// stays, so turned back on the window returns to the microphone. On Linux the setting is
+    /// stored and changes nothing.
     ///
     /// Since 1.1.0 the switch is drawn nowhere (`Platform::microphone_by_default`) and the key is
     /// Windows' record of the user's yes to the microphone (`Platform::microphone_consent`): taken
@@ -9605,11 +9610,15 @@ mod tests {
             assert!(asks_for_the_microphone(&engine.take_sent()));
             assert!(app.settings().lane_enabled(IN));
             // Taken back: the lane stops and hands the recording default back, as `Off` does,
-            // while the file keeps it on; nothing is hidden.
+            // while the settings in memory keep it on; nothing is hidden. The file, saved without
+            // the yes, has it off (review b5).
             app.set_windows_microphone(false);
             let sent = engine.take_sent();
             assert!(sent.contains(&UiToAudio::DetachLane(IN)), "{sent:?}");
             assert!(app.settings().input_enabled);
+            let mut saved = app.settings().clone();
+            saved.sanitise();
+            assert!(!saved.input_enabled, "what the file says");
             assert!(!app.settings().lane_enabled(IN));
             assert!(!app.state.microphone_hidden);
         }
@@ -9627,10 +9636,20 @@ mod tests {
     #[test]
     fn picking_a_microphone_is_the_users_yes_and_the_lane_comes_up() {
         // A fresh Windows install: the microphone is shown, its lane Off, and nothing captured;
-        // a pick is the yes, recorded for the next start.
+        // a pick is the yes, recorded for the next start. Started exactly as given — no yes —
+        // so that the test fails if the pick stops recording it (review b4).
         let engine = FakeEngine::new();
         let (store, dir) = music_store();
-        let mut app = App::start_for_tests(Settings::default(), store, voices(&dir), &engine);
+        let mut app = App::start_as_given_for_tests(
+            Settings {
+                windows_microphone: false,
+                ..Settings::default()
+            },
+            store,
+            voices(&dir),
+            &engine,
+        );
+        assert!(!app.settings().windows_microphone, "no yes before the pick");
         app.receive(AudioToUi::Devices(vec![
             device(HEADPHONES, OUT, true),
             device(MIC, IN, true),
@@ -9643,6 +9662,18 @@ mod tests {
         assert!(app.settings().lane_enabled(IN));
         assert_eq!(
             app.settings().windows_microphone,
+            crossfx_core::PLATFORM.microphone_consent
+        );
+        // Saved and read back as the next start reads it (`Settings::save_to`, `load_from`: both
+        // sanitise): the lane is still on.
+        let mut saved = app.settings().clone();
+        saved.sanitise();
+        let text = toml::to_string_pretty(&saved).expect("the settings serialise");
+        let mut loaded: Settings = toml::from_str(&text).expect("and read back");
+        loaded.sanitise();
+        assert!(loaded.lane_enabled(IN), "{text}");
+        assert_eq!(
+            loaded.windows_microphone,
             crossfx_core::PLATFORM.microphone_consent
         );
     }
