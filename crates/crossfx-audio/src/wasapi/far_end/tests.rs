@@ -55,6 +55,9 @@ struct Sim {
     backlog: f64,
     /// Packets marked as following a gap in the stream's data.
     flagged: Vec<usize>,
+    /// The loopback is read by polling: each packet is taken at the first microphone wake after
+    /// it came, with the packets before it that came since the last (fix round 2, R3).
+    polled: bool,
 }
 
 impl Sim {
@@ -74,6 +77,7 @@ impl Sim {
             burst_after_quiet: 1,
             backlog: 0.0,
             flagged: Vec::new(),
+            polled: false,
         }
     }
 
@@ -127,7 +131,7 @@ enum Event {
 
 fn simulate(sim: &Sim) -> Run {
     let far_rate = sim.far_rate();
-    let mut fifo = FarFifo::new(1, RATE, sim.packet, sim.read, false);
+    let mut fifo = FarFifo::new(1, RATE, sim.packet, sim.read, sim.polled);
     let mut events: Vec<(f64, u8, Event)> = Vec::new();
     let far_packets = (sim.seconds * far_rate) as usize / sim.packet;
     let in_quiet = |t: f64| sim.quiet.iter().any(|&(a, b)| t >= a && t < b);
@@ -151,6 +155,12 @@ fn simulate(sim: &Sim) -> Run {
         }
         if end < sim.backlog {
             at = sim.backlog + sim.delivery;
+        }
+        if sim.polled {
+            // Taken at the first microphone wake at or after it came.
+            let period = sim.read as f64 / f64::from(RATE);
+            let wake = ((at - sim.mic_delivery) / period).ceil().max(1.0) as usize;
+            at = (wake * sim.read) as f64 / f64::from(RATE) + sim.mic_delivery;
         }
         if after_quiet > 1 {
             held.push(index);
@@ -296,6 +306,75 @@ fn the_far_end_is_held_at_one_small_delay_whatever_the_two_clocks_do() {
             "{ppm} ppm: zeros at {:?}",
             run.zeros
         );
+    }
+}
+
+/// Fix round 2, R3: a loopback read by polling takes its packets at the microphone's wakes, and
+/// whenever the two clocks' phase brings a packet past a wake — once in about 33 s at 300 ppm, for
+/// seconds at a time with the stamps' jitter — one read finds none and the next two. That is the
+/// polling's phase, which the polled packet in the FIFO's fill is there for (`far_targets`), not
+/// a burst: counted as one, it raised the drift control's lift by a packet for the rest of the
+/// stream, the loop swung to -690 ppm for -300 and the far end's delay walked 2 ms over 15 s
+/// (AEC3 then had the echo only 16-26 dB down for about 10 s). The delay must stand still from
+/// the loop's acquisition on, the loop must stay with the clocks, and no read may run short.
+#[test]
+fn a_polled_loopback_holds_its_delay_through_the_polls_phase() {
+    for ppm in [0.0, 300.0, -300.0, 1000.0, -1000.0, -4000.0] {
+        let mut sim = Sim::new(ppm, 120.0);
+        sim.polled = true;
+        let run = simulate(&sim);
+        let (low, high) = run.spread(10.0, 120.0);
+        let swing = run
+            .ppms
+            .iter()
+            .filter(|(at, _)| *at >= 10.0)
+            .map(|(_, loop_ppm)| (loop_ppm - ppm).abs())
+            .fold(0.0, f64::max);
+        let stats = run.fifo.stats();
+        println!(
+            "polled, {ppm:+} ppm: delay {:.2}..{:.2} ms after 10 s, the loop at most {swing:.1} \
+             ppm off the clocks, {stats:?}",
+            low / MS,
+            high / MS
+        );
+        assert_eq!(run.handed, run.read);
+        assert!(
+            high - low <= 0.3 * MS,
+            "{ppm} ppm: the delay moves {:.2} ms",
+            (high - low) / MS
+        );
+        assert!(swing <= 30.0, "{ppm} ppm: the loop {swing:.1} ppm off");
+        assert_eq!(stats.late_frames, 0, "{ppm} ppm: {stats:?}");
+        assert_eq!(stats.jumps, 0, "{ppm} ppm: {stats:?}");
+        assert_eq!(stats.gap_frames, 0, "{ppm} ppm: {stats:?}");
+        // The start's zeros and nothing after.
+        assert!(
+            run.zeros.iter().all(|&(_, to)| to < 0.5),
+            "{ppm} ppm: zeros at {:?}",
+            run.zeros
+        );
+    }
+    // Pauses, and bursts after them, polled: the same delay on either side of each.
+    for (ppm, burst) in [(300.0, 1), (-300.0, 2), (-300.0, 4), (1000.0, 8)] {
+        let mut sim = Sim::new(ppm, 60.0);
+        sim.polled = true;
+        sim.quiet = vec![(20.0, 21.0), (35.0, 35.5), (45.0, 47.0)];
+        sim.burst_after_quiet = burst;
+        let run = simulate(&sim);
+        let (low, high) = run.spread(10.0, 60.0);
+        let stats = run.fifo.stats();
+        println!(
+            "polled, {ppm:+} ppm, pauses and bursts of {burst}: delay {:.2}..{:.2} ms, {stats:?}",
+            low / MS,
+            high / MS
+        );
+        assert_eq!(run.handed, run.read);
+        assert!(
+            high - low <= 0.5 * MS,
+            "{ppm} ppm, bursts of {burst}: the delay moves {:.2} ms",
+            (high - low) / MS
+        );
+        assert_eq!(stats.jumps, 0, "{ppm} ppm: {stats:?}");
     }
 }
 
@@ -767,6 +846,13 @@ mod with_the_canceller {
     /// `crates/crossfx-aec/tests/measurements.rs`'s steady target.
     const STEADY_DB: f64 = 25.0;
 
+    /// What the FIFO must keep of it: within a few dB of the 51-52 dB the bench gives with no
+    /// drift at all, so that a far end whose delay walks — as a polled loopback's did at 300 ppm
+    /// slow, 25.3 dB overall and 16 dB for seconds (fix round 2, R3) — fails here rather than
+    /// passing just above the steady target.
+    const THROUGH_FIFO_DB: f64 = 45.0;
+    const _: () = assert!(THROUGH_FIFO_DB > STEADY_DB);
+
     /// One run of the bench: a far device at `far_nominal` Hz on a clock `ppm` fast, its loopback
     /// packets of 10 ms stamped and delivered up to 2.5 ms late, each in a wake of its own when
     /// evented and at the microphone's wake when `polled`; the far end read through the FIFO for
@@ -914,7 +1000,7 @@ mod with_the_canceller {
             (-300.0, true),
         ] {
             let erle = through_the_fifo(RATE, ppm, polled);
-            assert!(erle >= STEADY_DB, "{ppm} ppm: {erle:.1} dB");
+            assert!(erle >= THROUGH_FIFO_DB, "{ppm} ppm: {erle:.1} dB");
         }
     }
 
@@ -930,7 +1016,7 @@ mod with_the_canceller {
             (-300.0, true),
         ] {
             let erle = through_the_fifo(44_100, ppm, polled);
-            assert!(erle >= STEADY_DB, "{ppm} ppm: {erle:.1} dB");
+            assert!(erle >= THROUGH_FIFO_DB, "{ppm} ppm: {erle:.1} dB");
         }
     }
 }

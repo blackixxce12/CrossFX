@@ -257,6 +257,8 @@ pub(crate) struct FarFifo {
     drained: (usize, usize),
     /// The most packets at once the drift control's lift has taken this stream: kept.
     bursts: usize,
+    /// The loopback is read by polling, at the microphone's wakes (`far_targets`).
+    polled: bool,
     /// What a read gives: up to [`MOST_READ_FRAMES`] frames.
     out: Box<[f32]>,
     /// A block of samples: a packet's decoded on the way in, or zeros.
@@ -305,6 +307,7 @@ impl FarFifo {
             started: false,
             drained: (0, 0),
             bursts: 0,
+            polled,
             out: vec![0.0; MOST_READ_FRAMES * channels].into_boxed_slice(),
             block: vec![0.0; MOST_READ_FRAMES * channels].into_boxed_slice(),
             stats: FarStats::default(),
@@ -447,7 +450,19 @@ impl FarFifo {
             // Once the lift has taken a burst size every window saw, it keeps it for the
             // stream: a lift that came and went with the packets' phase would walk the far
             // end's delay up and down, which the canceller has to follow each time.
-            self.drift.delivered(self.drained.0.max(self.bursts));
+            //
+            // A polled loopback's read takes what came since the last: two whenever the clocks'
+            // phase has brought a packet past a microphone wake — a read that found none before
+            // it — and that one packet more is what the polled fill holds already
+            // (`far_targets`). Counted as a burst it raised the lift by a packet for the rest of
+            // the stream, the loop swinging for seconds to walk the delay 2 ms up (fix round 2,
+            // R3); so a polled read counts a packet less.
+            let at_once = if self.polled {
+                self.drained.0 - 1
+            } else {
+                self.drained.0
+            };
+            self.drift.delivered(at_once.max(self.bursts));
             self.bursts = self.bursts.max(self.lifted_for());
             self.drained.0 = 0;
         }
