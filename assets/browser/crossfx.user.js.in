@@ -624,7 +624,7 @@ function createCrossfx(env) {
   // register the element and call the native. No disguise: no global patch of the functions'
   // text form, so a page can see them on these three hosts (§7.3).
   function defineHook(proto, name, wrapper, desc) {
-    if (world === 'gecko') {
+    if (world === 'gecko' && typeof env.exportFunction === 'function') {
       env.exportFunction(wrapper, proto, { defineAs: name });
     } else {
       ObjectDefineProperty(proto, name, {
@@ -1241,6 +1241,7 @@ function createCrossfx(env) {
       onFailedRound({ ok: false, saw503: false, lastGoodRefused: false });
       return;
     }
+    if (quiet) return;   // the served skip list named this host
     const at = now();
     net.lastGoodPort = result.port;
     net.lastValidAt = at;
