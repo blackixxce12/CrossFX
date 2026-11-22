@@ -215,7 +215,7 @@ impl LaneDsp {
     pub(crate) fn latency_frames(&self) -> usize {
         match self {
             Self::Output(dsp) => dsp.engine.latency_frames(),
-            Self::Input(dsp) => dsp.engine.latency_frames(),
+            Self::Input(dsp) => dsp.engine.latency_frames() + dsp.echo_latency_frames(),
         }
     }
 
@@ -540,6 +540,29 @@ pub(crate) struct InputDsp {
     boost: Boost,
     /// The node's volume up to unity and a new pair's fade in. See the module's "After the chain".
     tail: Tail,
+    /// The echo canceller in front of the voice chain, while the Windows microphone lane runs one
+    /// (`crate::wasapi`'s far end feeds it). See [`Echo`].
+    #[cfg(windows)]
+    echo: Option<Box<Echo>>,
+}
+
+/// The Windows microphone lane's echo canceller, with the two endpoints it was built for.
+///
+/// It sees the microphone first, before anything time-varying or nonlinear — the volume boost,
+/// the gate, the compressor, the gains, the limiter, `RNNoise` (`crossfx_aec`, "Bad samples and full
+/// scale") — so it runs right after the block is decoded ([`InputDsp::process_bytes`]), and the
+/// far end it is given for each microphone packet ([`InputDsp::analyze_far_end`]) reaches it
+/// before that packet does. Built, and dropped, on the stream thread before and after its loop
+/// (`crate::wasapi::stream`): building it allocates. It travels with the lane's DSP, so a new
+/// stream for the same two endpoints starts the next canceller at the delay this one learnt
+/// ([`crossfx_aec::EchoCanceller::delay_hint_ms`]).
+#[cfg(windows)]
+pub(crate) struct Echo {
+    pub(crate) canceller: crossfx_aec::EchoCanceller,
+    /// The microphone's endpoint ID.
+    pub(crate) microphone: String,
+    /// The far end's: the playback endpoint looped back.
+    pub(crate) far: String,
 }
 
 impl InputDsp {
@@ -567,7 +590,42 @@ impl InputDsp {
             system_muted: false,
             boost: Boost::new(),
             tail: Tail::new(),
+            #[cfg(windows)]
+            echo: None,
         }
+    }
+
+    /// Put `echo` in front of the voice chain, or none, and hand back the one it replaces, for
+    /// the caller to drop where dropping is allowed: the stream thread before or after its loop.
+    #[cfg(windows)]
+    pub(crate) fn install_echo(&mut self, echo: Option<Box<Echo>>) -> Option<Box<Echo>> {
+        std::mem::replace(&mut self.echo, echo)
+    }
+
+    /// The echo canceller in front of the voice chain, if any.
+    #[cfg(windows)]
+    pub(crate) fn echo(&self) -> Option<&Echo> {
+        self.echo.as_deref()
+    }
+
+    /// The far end for the next microphone packet, interleaved at the canceller's far-end
+    /// channels, on the microphone's clock (`crate::wasapi`'s far end): before the packet is
+    /// processed. Real-time safe (`crossfx_aec`, "Threads and real time").
+    #[cfg(windows)]
+    #[inline]
+    pub(crate) fn analyze_far_end(&mut self, far: &[f32]) {
+        if let Some(echo) = self.echo.as_mut() {
+            echo.canceller.analyze_render(far);
+        }
+    }
+
+    /// What the echo canceller adds to the lane's latency, in frames: none without one.
+    fn echo_latency_frames(&self) -> usize {
+        #[cfg(windows)]
+        if let Some(echo) = self.echo.as_ref() {
+            return echo.canceller.latency_frames();
+        }
+        0
     }
 
     /// The voice engine this lane runs, for tests that follow a chain through the main loop.
@@ -654,10 +712,15 @@ impl InputDsp {
         }
     }
 
-    /// See [`OutputDsp::process_bytes`].
+    /// See [`OutputDsp::process_bytes`]. The echo canceller, when there is one, takes the block
+    /// first, as the microphone gave it ([`Echo`]).
     #[inline]
     fn process_bytes(&mut self, block: &[u8], channels: usize) -> Option<&[f32]> {
         let scratch = decode(&mut self.scratch, block, channels)?;
+        #[cfg(windows)]
+        if let Some(echo) = self.echo.as_mut() {
+            echo.canceller.process_capture(scratch);
+        }
         self.boost.apply(scratch, channels);
         self.engine.process(scratch, channels);
         self.tail
@@ -2438,5 +2501,106 @@ pub(crate) mod tests {
         assert!(is_silent(&run_block(&mut first, 0)));
         assert!(!is_silent(&run_block(&mut second, 0)));
         assert!(!is_silent(&run_block(&mut w.lanes.output, 0)));
+    }
+
+    /// The Windows microphone lane's echo canceller stands in front of the voice chain: given the
+    /// far end before each block, it takes the far end's echo out of the microphone before the
+    /// boost and the chain see it (switched off here, so that the output is what it left), adds its latency to the lane's while it is installed, and goes
+    /// with [`InputDsp::install_echo`]`(None)`.
+    #[cfg(windows)]
+    #[test]
+    fn the_echo_canceller_takes_the_far_end_out_in_front_of_the_voice_chain() {
+        use crossfx_aec::{AecConfig, EchoCanceller};
+
+        const FRAMES: usize = 480;
+        const BLOCKS: usize = 600;
+        // A deterministic noise under a voice's band, low-passed twice at about 3 kHz.
+        let mut state = (0.0_f32, 0.0_f32);
+        let far: Vec<f32> = (0..BLOCKS * FRAMES)
+            .map(|n| {
+                let mut n = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                n ^= n >> 31;
+                n = n.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                n ^= n >> 29;
+                let x = (n >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+                state.0 += 0.33 * (x - state.0);
+                state.1 += 0.33 * (state.0 - state.1);
+                state.1
+            })
+            .collect();
+        let far_block = |index: usize| -> Vec<f32> {
+            far.get(index * FRAMES..(index + 1) * FRAMES)
+                .map(<[f32]>::to_vec)
+                .unwrap_or_default()
+        };
+        // The echo: the far end one block late, 20 dB down, in both microphone channels.
+        let mic_block = |index: usize| -> Vec<u8> {
+            let far = index.checked_sub(1).map(far_block);
+            (0..FRAMES)
+                .flat_map(|frame| {
+                    let echo = far.as_ref().map_or(0.0, |far| far[frame] * 0.1);
+                    [echo, echo]
+                })
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        };
+        let run = |canceller: bool| -> (f64, usize) {
+            // The chain switched off, so that what comes out is what the canceller left: the gate
+            // and the compressor would otherwise move the residual's level themselves.
+            let mut w = wired();
+            w.input_params.write(InputDspParams {
+                power: false,
+                ..InputDspParams::default()
+            });
+            let dsp = &mut w.lanes.input;
+            let before = dsp.latency_frames();
+            let input = dsp.as_input_mut().expect("the input lane");
+            if canceller {
+                let aec = EchoCanceller::new(AecConfig::new(48_000, 2, 1)).expect("a canceller");
+                assert!(
+                    input
+                        .install_echo(Some(Box::new(Echo {
+                            canceller: aec,
+                            microphone: "mic".to_owned(),
+                            far: "speakers".to_owned(),
+                        })))
+                        .is_none()
+                );
+            }
+            let added = dsp.latency_frames() - before;
+            let mut energy = 0.0;
+            for index in 0..BLOCKS {
+                dsp.refresh();
+                if let Some(input) = dsp.as_input_mut() {
+                    input.analyze_far_end(&far_block(index));
+                }
+                let out = dsp
+                    .process_bytes(&mic_block(index), 2)
+                    .expect("a block that fits");
+                if index >= BLOCKS - 200 {
+                    energy += out
+                        .iter()
+                        .map(|&x| f64::from(x) * f64::from(x))
+                        .sum::<f64>();
+                }
+            }
+            if canceller {
+                let input = dsp.as_input_mut().expect("the input lane");
+                assert!(input.echo().is_some());
+                assert!(
+                    input.install_echo(None).is_some(),
+                    "the canceller comes back out"
+                );
+                assert_eq!(dsp.latency_frames(), before, "and its latency with it");
+            }
+            (energy, added)
+        };
+        let (without, none) = run(false);
+        let (with, added) = run(true);
+        assert_eq!(none, 0);
+        assert_eq!(added, 910, "AEC3's 19 ms at 48 kHz");
+        let removed = 10.0 * (without / with.max(1e-30)).log10();
+        println!("the lane with the canceller: {removed:.1} dB less after the chain");
+        assert!(removed >= 20.0, "{removed:.1} dB");
     }
 }

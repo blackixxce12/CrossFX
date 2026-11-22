@@ -1075,13 +1075,34 @@ impl FrameRing {
     /// one the frames come out exactly as they went in. A jump's tail, while there is one, is
     /// cross-faded out as the new position fades in.
     pub(crate) fn pop_into(&mut self, out: &mut [u8], frames: usize, ratio: f64) -> usize {
-        let channels = self.channels;
         let (words, _) = out.as_chunks_mut::<{ size_of::<f32>() }>();
-        let frames = frames.min(words.len() / channels);
+        let frames = frames.min(words.len() / self.channels);
+        self.pop_with(frames, ratio, |at, sample| {
+            if let Some(word) = words.get_mut(at) {
+                *word = sample.to_le_bytes();
+            }
+        })
+    }
+
+    /// [`Self::pop_into`], into interleaved `f32`: the echo canceller's far end
+    /// (`super::far_end`), which hands the samples to the canceller rather than to a device.
+    pub(crate) fn pop_samples(&mut self, out: &mut [f32], frames: usize, ratio: f64) -> usize {
+        let frames = frames.min(out.len() / self.channels);
+        self.pop_with(frames, ratio, |at, sample| {
+            if let Some(slot) = out.get_mut(at) {
+                *slot = sample;
+            }
+        })
+    }
+
+    /// The read of [`Self::pop_into`] and [`Self::pop_samples`]: `frames` frames, each sample
+    /// handed to `put` with its index in the interleaved output, silence once the ring runs dry.
+    fn pop_with(&mut self, frames: usize, ratio: f64, mut put: impl FnMut(usize, f32)) -> usize {
+        let channels = self.channels;
         let step = step_of(ratio);
         self.step = step;
         let mut played = 0;
-        for out in words.chunks_exact_mut(channels).take(frames) {
+        while played < frames {
             if self.len() < needs(self.phase) {
                 break;
             }
@@ -1098,20 +1119,16 @@ impl FrameRing {
                 }
                 self.fade -= 1;
             }
-            for (word, &sample) in out.iter_mut().zip(self.frame.iter()) {
-                *word = sample.to_le_bytes();
+            for (channel, &sample) in self.frame.iter().enumerate() {
+                put(played * channels + channel, sample);
             }
             advance(&mut self.read, &mut self.phase, step);
             played += 1;
         }
         if played < frames {
             self.fade = 0;
-            for word in words
-                .iter_mut()
-                .take(frames * channels)
-                .skip(played * channels)
-            {
-                *word = 0.0_f32.to_le_bytes();
+            for at in played * channels..frames * channels {
+                put(at, 0.0);
             }
         }
         frames - played

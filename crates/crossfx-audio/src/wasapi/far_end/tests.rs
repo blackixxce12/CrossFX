@@ -1,0 +1,699 @@
+//! The far end's FIFO against modelled devices: a loopback on a clock `ppm` fast against the
+//! microphone's (whose clock the time line is), its packets stamped when they were recorded and
+//! delivered late by up to a few milliseconds, lost, late, in bursts or not at all; and a
+//! microphone read packet by packet. Pure: no device is opened.
+//!
+//! Every far frame carries its own index as a ramp (`1 + (n mod RAMP) / RAMP`), so that the frame
+//! the FIFO hands over with a microphone frame says how far behind it is: the far end's delay
+//! against the microphone, which must stand still.
+
+use super::*;
+
+const RATE: u32 = 48_000;
+const RAMP: usize = 16_384;
+
+fn value(n: usize) -> f32 {
+    1.0 + (n % RAMP) as f32 / RAMP as f32
+}
+
+/// A deterministic noise in `[0, 1)`.
+fn noise(n: u64, salt: u64) -> f64 {
+    let mut x = n
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(salt.wrapping_mul(0xD1B5_4A32_D192_ED03));
+    x ^= x >> 31;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 29;
+    (x >> 11) as f64 / (1u64 << 53) as f64
+}
+
+#[derive(Clone)]
+struct Sim {
+    /// How much faster the far device's clock runs than the microphone's.
+    ppm: f64,
+    /// Loopback packets, in far frames.
+    packet: usize,
+    /// Microphone packets.
+    read: usize,
+    seconds: f64,
+    /// How long after its last frame a loopback packet is delivered, and up to how much later.
+    delivery: f64,
+    jitter: f64,
+    /// The same for the microphone's packets.
+    mic_delivery: f64,
+    stamped: bool,
+    /// Spans of the far end's time, in seconds, in which the loopback delivers nothing.
+    quiet: Vec<(f64, f64)>,
+    /// Loopback packets lost: never delivered.
+    lost: Vec<usize>,
+    /// Loopback packets delivered a period late, with the next.
+    late: Vec<usize>,
+    /// The first loopback packets after each quiet span come this many at once.
+    burst_after_quiet: usize,
+    /// The packets recorded in the first this many seconds are delivered all at once then: a
+    /// backlog at the stream's start.
+    backlog: f64,
+    /// Packets marked as following a gap in the stream's data.
+    flagged: Vec<usize>,
+}
+
+impl Sim {
+    fn new(ppm: f64, seconds: f64) -> Self {
+        Self {
+            ppm,
+            packet: 480,
+            read: 480,
+            seconds,
+            delivery: 0.0005,
+            jitter: 0.002,
+            mic_delivery: 0.0005,
+            stamped: true,
+            quiet: Vec::new(),
+            lost: Vec::new(),
+            late: Vec::new(),
+            burst_after_quiet: 1,
+            backlog: 0.0,
+            flagged: Vec::new(),
+        }
+    }
+
+    fn far_rate(&self) -> f64 {
+        f64::from(RATE) * (1.0 + self.ppm * 1e-6)
+    }
+}
+
+/// What a run saw: per microphone packet, its end on the time line and the far end's delay
+/// behind it read off the frames handed over (`None` for zeros), and the FIFO at the end.
+struct Run {
+    delays: Vec<(f64, Option<f64>)>,
+    fifo: FarFifo,
+    /// How many far frames were handed over in all, and how many microphone frames were read.
+    handed: usize,
+    read: usize,
+    /// The far frames that were zeros, as runs: `(from s, to s)` of the microphone's time.
+    zeros: Vec<(f64, f64)>,
+}
+
+impl Run {
+    /// The delays in `[from, to)`, in seconds.
+    fn between(&self, from: f64, to: f64) -> Vec<f64> {
+        self.delays
+            .iter()
+            .filter(|(at, _)| *at >= from && *at < to)
+            .filter_map(|(_, delay)| *delay)
+            .collect()
+    }
+
+    fn spread(&self, from: f64, to: f64) -> (f64, f64) {
+        let delays = self.between(from, to);
+        let low = delays.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = delays.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (low, high)
+    }
+
+    fn mean(&self, from: f64, to: f64) -> f64 {
+        let delays = self.between(from, to);
+        delays.iter().sum::<f64>() / delays.len().max(1) as f64
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Far { index: usize },
+    Mic { index: usize },
+}
+
+fn simulate(sim: &Sim) -> Run {
+    let far_rate = sim.far_rate();
+    let mut fifo = FarFifo::new(1, RATE, sim.packet, sim.read, false);
+    let mut events: Vec<(f64, u8, Event)> = Vec::new();
+    let far_packets = (sim.seconds * far_rate) as usize / sim.packet;
+    let in_quiet = |t: f64| sim.quiet.iter().any(|&(a, b)| t >= a && t < b);
+    let mut after_quiet = 0;
+    let mut held: Vec<usize> = Vec::new();
+    for index in 0..far_packets {
+        let end = ((index + 1) * sim.packet) as f64 / far_rate;
+        if in_quiet(end) {
+            after_quiet = sim.burst_after_quiet;
+            continue;
+        }
+        if sim.lost.contains(&index) {
+            continue;
+        }
+        let mut at = end + sim.delivery + sim.jitter * noise(index as u64, 7);
+        if sim.late.contains(&index) {
+            // Delivered with the next one, in the same wake.
+            at = ((index + 2) * sim.packet) as f64 / far_rate
+                + sim.delivery
+                + sim.jitter * noise(index as u64 + 1, 7);
+        }
+        if end < sim.backlog {
+            at = sim.backlog + sim.delivery;
+        }
+        if after_quiet > 1 {
+            held.push(index);
+            after_quiet -= 1;
+            continue;
+        }
+        if after_quiet == 1 {
+            after_quiet = 0;
+            for &early in &held {
+                events.push((at, 0, Event::Far { index: early }));
+            }
+            held.clear();
+        }
+        events.push((at, 0, Event::Far { index }));
+    }
+    let mic_packets = (sim.seconds * f64::from(RATE)) as usize / sim.read;
+    for index in 0..mic_packets {
+        let end = ((index + 1) * sim.read) as f64 / f64::from(RATE);
+        events.push((end + sim.mic_delivery, 1, Event::Mic { index }));
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    let mut bytes = vec![0_u8; sim.packet * 4];
+    let mut delays = Vec::new();
+    let mut zeros: Vec<(f64, f64)> = Vec::new();
+    let mut expected: Option<f64> = None;
+    let (mut handed, mut read) = (0, 0);
+    for (now, _, event) in events {
+        match event {
+            Event::Far { index } => {
+                for (frame, word) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    word.copy_from_slice(&value(index * sim.packet + frame).to_le_bytes());
+                }
+                let end = ((index + 1) * sim.packet) as f64 / far_rate;
+                fifo.arrived(
+                    now,
+                    sim.stamped.then_some(end),
+                    sim.packet,
+                    Some(&bytes),
+                    sim.flagged.contains(&index),
+                );
+            }
+            Event::Mic { index } => {
+                let end = ((index + 1) * sim.read) as f64 / f64::from(RATE);
+                let out = fifo.read(now, Some(end), sim.read);
+                handed += out.len();
+                read += sim.read;
+                // The last frame of the read: the far frame handed over with the microphone frame
+                // recorded at `end`, less a frame.
+                let last = out.last().copied().unwrap_or(0.0);
+                let mic_time = end - 1.0 / f64::from(RATE);
+                let step = sim.read as f64 * (1.0 + sim.ppm * 1e-6);
+                let guess = expected.unwrap_or(mic_time * far_rate);
+                expected = Some(guess + step);
+                let delay = if last >= 1.0 {
+                    let fraction = f64::from(last - 1.0) * RAMP as f64;
+                    let wraps = ((guess - fraction) / RAMP as f64).round();
+                    let n = fraction + wraps * RAMP as f64;
+                    // Near the ramp's wrap the interpolator rings: the last three frames must
+                    // climb as the ramp does.
+                    let slope = (1.0 + sim.ppm * 1e-6) / RAMP as f64;
+                    let climbs = out.len() >= 3
+                        && out[out.len() - 3..].windows(2).all(|pair| {
+                            (f64::from(pair[1] - pair[0]) - slope).abs() < slope * 0.05
+                        });
+                    let near_wrap = !climbs || !(32.0..RAMP as f64 - 32.0).contains(&fraction);
+                    expected = Some(n + step);
+                    (!near_wrap).then(|| mic_time - n / far_rate)
+                } else {
+                    None
+                };
+                if out.contains(&0.0) {
+                    let from = end - sim.read as f64 / f64::from(RATE);
+                    match zeros.last_mut() {
+                        Some(span) if (span.1 - from).abs() < 1e-6 => span.1 = end,
+                        _ => zeros.push((from, end)),
+                    }
+                }
+                delays.push((end, delay));
+            }
+        }
+    }
+    Run {
+        delays,
+        fifo,
+        handed,
+        read,
+        zeros,
+    }
+}
+
+const MS: f64 = 1e-3;
+
+#[test]
+fn the_far_end_is_held_at_one_small_delay_whatever_the_two_clocks_do() {
+    let goal = far_targets(480, 480, RATE, false).goal() as f64 / f64::from(RATE);
+    assert!(goal <= 20.0 * MS, "the fill is {goal} s: more than 20 ms");
+    for ppm in [0.0, 300.0, -300.0, 1000.0, -4000.0] {
+        let run = simulate(&Sim::new(ppm, 120.0));
+        let (low, high) = run.spread(30.0, 120.0);
+        let (early, late) = (run.mean(59.0, 61.0), run.mean(118.0, 120.0));
+        println!(
+            "{ppm:+} ppm: delay {:.2}..{:.2} ms after 30 s, {:.3} -> {:.3} ms over the last \
+             minute, the loop at {:+.1} ppm, {:?}",
+            low / MS,
+            high / MS,
+            early / MS,
+            late / MS,
+            run.fifo.ppm(),
+            run.fifo.stats()
+        );
+        assert_eq!(
+            run.handed, run.read,
+            "one far frame for every microphone frame"
+        );
+        assert!(
+            high - low <= 2.0 * MS,
+            "{ppm} ppm: the delay moves {:.2} ms",
+            (high - low) / MS
+        );
+        // 20 ppm over a minute is 1.2 ms: the residual drift the canceller takes.
+        assert!(
+            (late - early).abs() <= 20e-6 * 60.0,
+            "{ppm} ppm: {:.3} ms of drift in the last minute",
+            (late - early) / MS
+        );
+        assert!(
+            (run.fifo.ppm() - ppm).abs() <= 20.0,
+            "{ppm} ppm: {}",
+            run.fifo.ppm()
+        );
+        assert!(high <= 20.0 * MS && low > 0.0, "{ppm} ppm: {low}..{high}");
+        let stats = run.fifo.stats();
+        assert_eq!(stats.jumps, 0, "{ppm} ppm: {stats:?}");
+        assert_eq!(stats.gap_frames, 0, "{ppm} ppm: {stats:?}");
+        assert_eq!(stats.quiet_spells, 0, "{ppm} ppm: {stats:?}");
+        // The start's zeros and nothing after.
+        assert!(
+            run.zeros.iter().all(|&(_, to)| to < 0.5),
+            "{ppm} ppm: zeros at {:?}",
+            run.zeros
+        );
+    }
+}
+
+#[test]
+fn a_gap_in_the_loopback_is_filled_with_as_many_zeros_as_its_stamps_say() {
+    for (ppm, lost) in [
+        (0.0, vec![1000, 1001]),
+        (300.0, vec![2000]),
+        (-300.0, vec![3000, 3001, 3002, 3003]),
+    ] {
+        let mut sim = Sim::new(ppm, 60.0);
+        sim.lost = lost.clone();
+        let run = simulate(&sim);
+        let at = (lost[0] * 480) as f64 / sim.far_rate();
+        let (before, after) = (run.mean(at - 2.0, at - 0.5), run.mean(at + 0.5, at + 2.0));
+        println!(
+            "{ppm:+} ppm, {} lost: delay {:.3} -> {:.3} ms, {:?}",
+            lost.len(),
+            before / MS,
+            after / MS,
+            run.fifo.stats()
+        );
+        assert!(
+            (after - before).abs() <= 0.1 * MS,
+            "{ppm} ppm: the delay moved"
+        );
+        let stats = run.fifo.stats();
+        // Zeros for the lost packets: by their stamps, made up at a read that found the FIFO
+        // short, or as the quiet far end they look like after 20 ms.
+        assert!(
+            stats.gap_frames + stats.late_frames > 0 || stats.quiet_spells > 0,
+            "{stats:?}"
+        );
+        assert_eq!(stats.jumps, 0, "{stats:?}");
+        let gap = run
+            .zeros
+            .iter()
+            .find(|&&(from, to)| to > at && from < at + 0.2)
+            .expect("zeros where the packets were lost");
+        assert!(gap.1 - gap.0 <= (lost.len() as f64 + 2.0) * 0.01, "{gap:?}");
+        assert_eq!(run.handed, run.read);
+    }
+}
+
+#[test]
+fn a_quiet_far_end_is_made_up_with_zeros_and_comes_back_at_the_same_delay() {
+    let spans = [(20.0, 2.0), (30.0, 0.1), (40.0, 0.03), (50.0, 10.0)];
+    for ppm in [0.0, 300.0, -1000.0] {
+        let mut sim = Sim::new(ppm, 70.0);
+        sim.quiet = spans
+            .iter()
+            .map(|&(from, length)| (from, from + length))
+            .collect();
+        let run = simulate(&sim);
+        let stats = run.fifo.stats();
+        assert_eq!(stats.quiet_spells, spans.len() as u64, "{stats:?}");
+        for (from, length) in spans {
+            // The far end's time line and the microphone's are one.
+            let before = run.mean(from - 3.0, from - 0.1);
+            let after = run.mean(from + length + 0.3, from + length + 3.0);
+            println!(
+                "{ppm:+} ppm, quiet for {length} s: delay {:.3} -> {:.3} ms, loop at {:+.1} ppm, \
+                 {stats:?}",
+                before / MS,
+                after / MS,
+                run.fifo.ppm()
+            );
+            assert!(
+                (after - before).abs() <= 0.25 * MS,
+                "{ppm} ppm, {length} s: {:.3} -> {:.3} ms",
+                before / MS,
+                after / MS
+            );
+            assert_eq!(stats.jumps, 0, "{stats:?}");
+            assert!((run.fifo.ppm() - ppm).abs() <= 20.0, "{}", run.fifo.ppm());
+            assert_eq!(run.handed, run.read);
+            // Zeros were handed over for the quiet spell.
+            assert!(
+                run.zeros
+                    .iter()
+                    .any(|&(a, b)| a <= from + length * 0.5 && b >= from + length * 0.5),
+                "{:?}",
+                run.zeros
+            );
+        }
+    }
+}
+
+#[test]
+fn a_burst_after_silence_lands_where_its_stamps_say() {
+    for burst in [2, 4, 8] {
+        let mut sim = Sim::new(300.0, 40.0);
+        sim.quiet = vec![(15.0, 16.0), (25.0, 25.5)];
+        sim.burst_after_quiet = burst;
+        let run = simulate(&sim);
+        let stats = run.fifo.stats();
+        let (low, high) = run.spread(10.0, 40.0);
+        println!(
+            "bursts of {burst} after a pause: delay {:.2}..{:.2} ms, {stats:?}",
+            low / MS,
+            high / MS
+        );
+        assert!(
+            high - low <= 2.0 * MS,
+            "{burst}: {:.2} ms",
+            (high - low) / MS
+        );
+        assert_eq!(stats.jumps, 0);
+        assert_eq!(run.handed, run.read);
+    }
+}
+
+#[test]
+fn a_late_packet_moves_nothing() {
+    let mut sim = Sim::new(-300.0, 40.0);
+    sim.late = (100..4000).step_by(37).collect();
+    let run = simulate(&sim);
+    let (low, high) = run.spread(10.0, 40.0);
+    let stats = run.fifo.stats();
+    println!(
+        "a packet a period late every 37th: delay {:.2}..{:.2} ms, {stats:?}",
+        low / MS,
+        high / MS
+    );
+    // Within the 2 ms either way the canceller is to be held to.
+    assert!(high - low <= 4.0 * MS);
+    assert_eq!(stats.jumps, 0);
+    assert_eq!(stats.gap_frames, 0);
+    assert_eq!(run.handed, run.read);
+}
+
+#[test]
+fn a_backlog_at_the_start_is_dropped_down_to_the_fill() {
+    let mut sim = Sim::new(0.0, 20.0);
+    sim.backlog = 0.15;
+    let run = simulate(&sim);
+    let goal = far_targets(480, 480, RATE, false).goal() as f64 / f64::from(RATE);
+    let (low, high) = run.spread(1.0, 20.0);
+    println!(
+        "a 150 ms backlog: delay {:.2}..{:.2} ms (goal {:.2}), {:?}",
+        low / MS,
+        high / MS,
+        goal / MS,
+        run.fifo.stats()
+    );
+    assert!(high <= goal + 6.0 * MS && low >= goal - 6.0 * MS);
+    assert!(run.fifo.stats().dropped_frames > 0);
+    assert_eq!(run.handed, run.read);
+}
+
+#[test]
+fn a_loopback_without_stamps_still_holds_its_delay() {
+    let mut sim = Sim::new(300.0, 60.0);
+    sim.stamped = false;
+    let run = simulate(&sim);
+    let (low, high) = run.spread(30.0, 60.0);
+    println!(
+        "no stamps: delay {:.2}..{:.2} ms, {:?}",
+        low / MS,
+        high / MS,
+        run.fifo.stats()
+    );
+    assert!(high - low <= 4.0 * MS);
+    assert_eq!(run.handed, run.read);
+}
+
+#[test]
+fn a_discontinuity_on_the_first_packet_after_the_start_is_not_counted() {
+    let mut sim = Sim::new(0.0, 2.0);
+    sim.flagged = vec![0];
+    assert_eq!(simulate(&sim).fifo.stats().discontinuities, 0);
+    sim.flagged = vec![0, 50];
+    assert_eq!(simulate(&sim).fifo.stats().discontinuities, 1);
+}
+
+#[test]
+fn the_delay_hint_errs_early_and_stays_in_range() {
+    use std::time::Duration;
+    // 20 ms of render, 10 ms of microphone, a 13.4 ms FIFO: 20 + 10 - 13.4 - 10.
+    assert_eq!(
+        delay_hint_ms(Duration::from_millis(20), 480, 641.0, RATE),
+        7
+    );
+    assert_eq!(delay_hint_ms(Duration::ZERO, 0, 641.0, RATE), 0);
+    assert_eq!(
+        delay_hint_ms(Duration::from_secs(2), 0, 0.0, RATE),
+        MAX_DELAY_HINT_MS
+    );
+    assert_eq!(
+        delay_hint_ms(Duration::from_millis(30), 0, f64::NAN, RATE),
+        20
+    );
+}
+
+mod allocations {
+    //! Nothing the stream thread calls on the FIFO allocates after [`FarFifo::new`]: through a
+    //! start, a quiet spell, a gap, a burst, a backlog and a late packet.
+
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    use super::*;
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn count() {
+        let _ = COUNTING.try_with(|on| {
+            if on.get() {
+                let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+            }
+        });
+    }
+
+    struct Counting;
+
+    // SAFETY: every call goes unchanged to the system allocator; this only counts them.
+    #[allow(unsafe_code)]
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count();
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            count();
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count();
+            // SAFETY: the caller's contract, passed on.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// Run `f` and say how many allocations this thread made in it.
+    fn allocations_in(f: impl FnOnce()) -> usize {
+        ALLOCATIONS.with(|n| n.set(0));
+        COUNTING.with(|on| on.set(true));
+        f();
+        COUNTING.with(|on| on.set(false));
+        ALLOCATIONS.with(Cell::get)
+    }
+
+    #[test]
+    fn the_fifo_allocates_nothing_after_it_is_made() {
+        let mut fifo = FarFifo::new(2, RATE, 480, 480, false);
+        let packet = vec![0_u8; 480 * 2 * 4];
+        let made = allocations_in(|| {
+            let mut sum = 0.0_f32;
+            let mut now = 0.0;
+            for index in 0..6000_usize {
+                now += 0.01;
+                let quiet = (1500..1700).contains(&index);
+                let lost = index % 997 == 0;
+                if !quiet && !lost {
+                    let backlog = index == 0 || index == 1700;
+                    let recorded = if backlog { now - 0.15 } else { now - 0.001 };
+                    fifo.arrived(now, Some(recorded), 480, Some(&packet), index == 3000);
+                    if index % 401 == 0 {
+                        // A burst: the next two at once.
+                        fifo.arrived(now, Some(now), 480, None, false);
+                    }
+                }
+                if index % 53 != 0 {
+                    sum += fifo.read(now + 0.0005, Some(now), 480).iter().sum::<f32>();
+                }
+            }
+            assert!(sum.is_finite());
+        });
+        assert_eq!(made, 0, "the FIFO allocated on the stream thread");
+    }
+}
+
+mod with_the_canceller {
+    //! The FIFO, its interpolator and its drift control in front of the canceller, against the
+    //! bench of `crossfx-aec`'s measurements (`crates/crossfx-aec/tests/common`): the far end on a
+    //! clock 300 ppm fast, its echo in the microphone on the microphone's clock, the far end
+    //! through the FIFO onto the microphone's clock. The echo must be cancelled as with no drift
+    //! (`tests/measurements.rs`, `STEADY_DB`), and the FIFO neither jump nor reset.
+
+    #[allow(dead_code, clippy::all, clippy::pedantic, clippy::nursery)]
+    #[path = "../../../../../../crossfx-aec/tests/common/mod.rs"]
+    mod common;
+
+    use crossfx_aec::{AecConfig, EchoCanceller};
+
+    use super::*;
+
+    /// `crates/crossfx-aec/tests/measurements.rs`'s steady target.
+    const STEADY_DB: f64 = 25.0;
+
+    #[test]
+    fn the_echo_is_cancelled_through_the_fifo_at_300_ppm() {
+        for (ppm, polled) in [(0.0, false), (300.0, false), (-300.0, false), (300.0, true)] {
+            let seconds = 40.0;
+            let far_rate = f64::from(RATE) * (1.0 + ppm * 1e-6);
+            let far_len = (seconds * far_rate) as usize + 4800;
+            let mic_len = (seconds * f64::from(RATE)) as usize;
+            let (far, active) = common::speech(RATE, far_len as f64 / f64::from(RATE), 11, -20.0);
+            // The far end as the microphone's clock hears it, delayed by the echo path.
+            let far_f64: Vec<f64> = far.iter().map(|&x| f64::from(x)).collect();
+            let heard = common::resample(&far_f64, 1.0 + ppm * 1e-6, mic_len);
+            let heard: Vec<f32> = heard.iter().map(|&x| x as f32).collect();
+            let h = common::impulse_response(common::Path::Crosstalk, RATE, 3);
+            let gain = 10f64.powf(-25.0 / 20.0);
+            let h: Vec<f64> = h.iter().map(|x| x * gain).collect();
+            let delay = (0.060 * f64::from(RATE)) as usize;
+            let echo = common::convolve(&heard, &h, delay);
+            let floor = common::noise(mic_len, 5, -90.0);
+            let mic: Vec<f32> = echo
+                .iter()
+                .zip(&floor)
+                .map(|(e, n)| (*e + f64::from(*n)) as f32)
+                .collect();
+
+            let mut fifo = FarFifo::new(1, RATE, 480, 480, polled);
+            let mut aec = EchoCanceller::new(AecConfig::new(RATE, 1, 1)).expect("a canceller");
+            aec.set_stream_delay_ms(delay_hint_ms(
+                std::time::Duration::from_millis(40),
+                480,
+                fifo.set_point(),
+                RATE,
+            ));
+            let mut out = mic.clone();
+            let (mut next_far, mut bytes) = (0_usize, vec![0_u8; 480 * 4]);
+            for (index, chunk) in out.chunks_mut(480).enumerate() {
+                let end = ((index + 1) * 480) as f64 / f64::from(RATE);
+                let now = end + 0.0005;
+                // Every loopback packet delivered by now, stamped: each in a wake of its own when
+                // the loopback is evented, all at the microphone's wake when it is polled.
+                loop {
+                    let far_end = ((next_far + 1) * 480) as f64 / far_rate;
+                    let came = far_end + 0.0005 + 0.002 * noise(next_far as u64, 3);
+                    if came > now {
+                        break;
+                    }
+                    for (frame, word) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let sample = far.get(next_far * 480 + frame).copied().unwrap_or(0.0);
+                        word.copy_from_slice(&sample.to_le_bytes());
+                    }
+                    let at = if polled { now } else { came };
+                    fifo.arrived(at, Some(far_end), 480, Some(&bytes), false);
+                    next_far += 1;
+                }
+                aec.analyze_render(fifo.read(now, Some(end), chunk.len()));
+                aec.process_capture(chunk);
+            }
+            // Echo against what is left of it, over 250 ms windows where the far end sounds,
+            // from 10 s on; the output lags the input by the canceller's latency.
+            let lag = aec.latency_frames();
+            let window = (0.25 * f64::from(RATE)) as usize;
+            let (mut e, mut o) = (0.0, 0.0);
+            let start = 10 * RATE as usize;
+            for from in (start..mic_len - window - lag).step_by(window) {
+                let far_at = (from as f64 * (1.0 + ppm * 1e-6)) as usize;
+                if !active
+                    .get(far_at.saturating_sub(delay)..far_at)
+                    .is_some_and(|a| a.iter().any(|&x| x))
+                {
+                    continue;
+                }
+                e += echo[from..from + window].iter().map(|x| x * x).sum::<f64>();
+                o += out[from + lag..from + lag + window]
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum::<f64>();
+            }
+            let erle = 10.0 * (e / o.max(1e-30)).log10();
+            let mut track = Vec::new();
+            for second in (0..mic_len / RATE as usize - 1).step_by(5) {
+                let (mut e, mut o) = (0.0, 0.0);
+                let a = second * RATE as usize;
+                let b = (a + 5 * RATE as usize).min(mic_len - lag);
+                for k in a..b {
+                    e += echo[k] * echo[k];
+                    o += f64::from(out[k + lag]) * f64::from(out[k + lag]);
+                }
+                track.push(format!("{:.1}", 10.0 * (e / o.max(1e-30)).log10()));
+            }
+            let stats = fifo.stats();
+            println!(
+                "{ppm:+} ppm through the FIFO, polled {polled}: echo down {erle:.1} dB from 10 s \
+                 on, per 5 s {track:?} dB; the loop at {:+.1} ppm; AEC3 {:?}; {stats:?}",
+                fifo.ppm(),
+                aec.stats()
+            );
+            assert!(erle >= STEADY_DB, "{ppm} ppm: {erle:.1} dB");
+            assert_eq!(stats.jumps, 0, "{stats:?}");
+            assert_eq!(aec.stats().capture_frames, aec.stats().render_frames);
+        }
+    }
+}

@@ -3439,15 +3439,89 @@ fn messages_with_no_windows_meaning_are_taken_and_change_nothing() {
     h.send(UiToAudio::SeedTargetVolumes(Vec::new()));
     assert_eq!(h.did(), []);
     assert_eq!(h.messages(), []);
+    // Echo cancellation has a Windows meaning now (`stream::EchoPlan`), and is answered at once,
+    // as the message promises: not running, with no stream to run it.
     h.send(UiToAudio::SetEchoCancel(true));
     assert_eq!(
         h.messages(),
         [AudioToUi::EchoCancel {
             running: false,
-            detail: "echo cancellation is not available on Windows".to_owned(),
+            detail: String::new(),
         }],
         "answered, as the message promises"
     );
+    assert_eq!(h.did(), [], "no stream to restart");
+}
+
+/// The microphone's stream runs the echo canceller with the output lane's real device as its far
+/// end while echo cancellation is on, and none while it is off; switching it while the stream
+/// runs restarts the stream with the new plan, never inside the running one.
+#[test]
+fn echo_cancellation_is_part_of_the_microphone_stream_s_plan_and_a_switch_restarts_it() {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            fxsound(),
+            microphone(),
+            cable_in.clone(),
+            cable_out.clone(),
+        ],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id,
+        direction: IN,
+    });
+    h.record_from(&cable_out.id);
+    let echo = |h: &Harness| {
+        h.engine
+            .lanes
+            .input
+            .stream
+            .as_ref()
+            .map(|stream| stream.plan().echo.clone())
+    };
+    assert_eq!(echo(&h), Some(None), "off until asked for");
+    assert!(
+        h.engine.lanes.output.target.is_some(),
+        "the speakers' lane has a target"
+    );
+
+    h.forget();
+    h.send(UiToAudio::SetEchoCancel(true));
+    assert_eq!(
+        h.did(),
+        [
+            Did::Stopped(IN, Duration::ZERO),
+            Did::Started(IN, microphone().id, cable_in.id.clone()),
+        ],
+        "restarted with the canceller"
+    );
+    assert_eq!(
+        echo(&h),
+        Some(Some(EchoPlan { far: speakers().id })),
+        "the far end is the device the output lane plays to"
+    );
+
+    h.forget();
+    h.send(UiToAudio::SetEchoCancel(true));
+    assert_eq!(h.did(), [], "the same again changes nothing");
+
+    h.forget();
+    h.send(UiToAudio::SetEchoCancel(false));
+    assert_eq!(
+        h.did(),
+        [
+            Did::Stopped(IN, Duration::ZERO),
+            Did::Started(IN, microphone().id, cable_in.id.clone()),
+        ],
+        "restarted without it"
+    );
+    assert_eq!(echo(&h), Some(None));
 }
 
 #[test]

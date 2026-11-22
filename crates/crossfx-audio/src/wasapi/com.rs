@@ -55,16 +55,16 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
-    AUDCLNT_SESSIONFLAGS_DISPLAY_HIDE, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-    AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionDisconnectReason, AudioSessionState,
-    AudioSessionStateActive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
-    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IAudioSessionControl,
-    IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
-    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SESSIONFLAGS_DISPLAY_HIDE,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIO_VOLUME_NOTIFICATION_DATA,
+    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+    IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl,
+    IAudioSessionManager2, IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
     PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
     eConsole, eMultimedia, eRender,
 };
@@ -553,6 +553,24 @@ impl Device {
     /// When the endpoint will not give a client, or the client no format.
     pub(crate) fn mix_format(&self) -> windows_core::Result<MixFormat> {
         MixFormatPtr::of(&self.client()?).map(|format| format.read())
+    }
+
+    /// The endpoint's default shared-mode period (`IAudioClient::GetDevicePeriod` of a client
+    /// that is never initialised, so nothing is opened on the device): twice it is the echo
+    /// canceller's guess at how long what the far end's loopback carries takes to be heard
+    /// (`super::far_end::delay_hint_ms`).
+    ///
+    /// # Errors
+    /// When the endpoint will not give a client, or the client no period.
+    #[allow(unsafe_code)]
+    pub(crate) fn default_period(&self) -> windows_core::Result<Duration> {
+        let mut period = 0_i64;
+        // SAFETY: a fresh client, which `GetDevicePeriod` may be asked before `Initialize`;
+        // `period` is a local.
+        unsafe { self.client()?.GetDevicePeriod(Some(&raw mut period), None) }?;
+        Ok(Duration::from_nanos(
+            u64::try_from(period).unwrap_or(0).saturating_mul(100),
+        ))
     }
 
     /// The endpoint's volume as it stands — the slider's position, its level in decibels, the
@@ -1069,6 +1087,11 @@ pub(crate) enum Source {
     Loopback,
     /// A microphone: the input lane, at 48 kHz and a stereo pair at least.
     Microphone,
+    /// What a real playback endpoint plays, looped back: the echo canceller's far end, on the
+    /// input lane's thread (`super::far_end`). Asked for at 48 kHz, as the microphone is, so that
+    /// the two nominal rates match and only the clocks' drift is left; at the endpoint's own mix
+    /// format when it refuses the conversion.
+    FarEnd,
 }
 
 /// A shared-mode capture stream, started and stopped by its owner.
@@ -1083,6 +1106,8 @@ pub(crate) struct CaptureStream {
     native_rate: u32,
     /// The performance counter's frequency, for the packets' time stamps; 0 without one.
     counter_hz: i64,
+    /// The stream's latency (`IAudioClient::GetStreamLatency`), in frames; 0 when it gave none.
+    latency: usize,
 }
 
 /// One packet the capture stream had for the lane.
@@ -1102,15 +1127,51 @@ impl CaptureStream {
     ///
     /// # Errors
     /// The `HRESULT` the endpoint refused the stream with, for the caller to name.
-    #[allow(unsafe_code)]
     pub(crate) fn open(device: &Device, source: Source) -> windows_core::Result<Self> {
         let mix = MixFormatPtr::of(&device.client()?)?;
         let mix_format = mix.read();
-        let format = match source {
-            Source::Loopback => StreamFormat::for_loopback(&mix_format)
-                .ok_or(windows::Win32::Media::Audio::AUDCLNT_E_UNSUPPORTED_FORMAT)?,
-            Source::Microphone => StreamFormat::for_microphone(&mix_format),
+        let at_mix = || {
+            StreamFormat::for_loopback(&mix_format)
+                .ok_or(windows::Win32::Media::Audio::AUDCLNT_E_UNSUPPORTED_FORMAT)
         };
+        match source {
+            Source::Loopback => Self::open_at(device, &mix, at_mix()?, true),
+            Source::Microphone => Self::open_at(
+                device,
+                &mix,
+                StreamFormat::for_microphone(&mix_format),
+                false,
+            ),
+            // 48 kHz with the endpoint's channels, as the microphone is asked for (the canceller
+            // downmixes the far end itself); the endpoint's own format when it will not convert —
+            // the canceller then resamples the nominal rate inside (`crossfx_aec::AecConfig`).
+            Source::FarEnd => {
+                match Self::open_at(
+                    device,
+                    &mix,
+                    StreamFormat::for_microphone(&mix_format),
+                    true,
+                ) {
+                    Err(error) if is_format_refused(&error) => {
+                        log::debug!("far end: no 48 kHz loopback ({error}); at the mix format");
+                        Self::open_at(device, &mix, at_mix()?, true)
+                    }
+                    opened => opened,
+                }
+            }
+        }
+    }
+
+    /// Open a capture stream on `device` at `format`, looped back or not, `mix` being the
+    /// endpoint's mix format.
+    #[allow(unsafe_code)]
+    fn open_at(
+        device: &Device,
+        mix: &MixFormatPtr,
+        format: StreamFormat,
+        looped: bool,
+    ) -> windows_core::Result<Self> {
+        let mix_format = mix.read();
         let wave = format.to_wave_format();
         let (pointer, convert) = if format.is(&mix_format) {
             (mix.0.cast_const(), 0)
@@ -1120,9 +1181,10 @@ impl CaptureStream {
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             )
         };
-        let loopback = match source {
-            Source::Loopback => AUDCLNT_STREAMFLAGS_LOOPBACK,
-            Source::Microphone => 0,
+        let loopback = if looped {
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+        } else {
+            0
         };
         // Event-driven first; a fresh client without the event when that is refused. The event is
         // made before the client, so that on every early return below the client — a local made
@@ -1178,6 +1240,8 @@ impl CaptureStream {
         if unsafe { QueryPerformanceFrequency(&raw mut counter_hz) }.is_err() {
             counter_hz = 0;
         }
+        // SAFETY: the client is initialised. A client that gives none reports 0.
+        let latency = unsafe { client.GetStreamLatency() }.unwrap_or(0);
         Ok(Self {
             capture,
             client,
@@ -1186,7 +1250,14 @@ impl CaptureStream {
             period: format.frames_in(period),
             native_rate: mix_format.rate,
             counter_hz,
+            latency: format.frames_in(latency),
         })
+    }
+
+    /// The stream's latency as WASAPI gives it (`IAudioClient::GetStreamLatency`), in frames: part
+    /// of the echo canceller's delay hint (`super::far_end::delay_hint_ms`).
+    pub(crate) const fn latency(&self) -> usize {
+        self.latency
     }
 
     pub(crate) const fn format(&self) -> StreamFormat {
@@ -1237,10 +1308,26 @@ impl CaptureStream {
     ///
     /// # Errors
     /// The `HRESULT` of a stream that has failed — `AUDCLNT_E_DEVICE_INVALIDATED` above all.
-    #[allow(unsafe_code)]
     pub(crate) fn drain(
         &self,
         mut take: impl FnMut(Packet<'_>, Option<Duration>),
+    ) -> windows_core::Result<()> {
+        self.drain_flagged(|packet, age, _| take(packet, age))
+    }
+
+    /// [`Self::drain`], with whether the stream marks each packet as following a gap in its data
+    /// (`AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`: a glitch, or frames the endpoint lost). The
+    /// echo canceller's far end counts them (`super::far_end`); its time stamps say how long the
+    /// gap was. The flag on a stream's first packet after its start says nothing: WASAPI may set
+    /// it there for no gap at all (Chromium's `audio_low_latency_input_win.cc` ignores it there
+    /// too), and the far end does not count it.
+    ///
+    /// # Errors
+    /// As [`Self::drain`].
+    #[allow(unsafe_code)]
+    pub(crate) fn drain_flagged(
+        &self,
+        mut take: impl FnMut(Packet<'_>, Option<Duration>, bool),
     ) -> windows_core::Result<()> {
         let block_align = self.format.block_align();
         // The counter now, in the 100-nanosecond units the stamps come in.
@@ -1283,14 +1370,15 @@ impl CaptureStream {
                 .and_then(|age| u64::try_from(age * 100).ok())
                 .map(Duration::from_nanos);
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            let gap = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
             if silent || data.is_null() {
-                take(Packet::Silence(frames as usize), age);
+                take(Packet::Silence(frames as usize), age, gap);
             } else {
                 // SAFETY: WASAPI hands `frames` whole frames of the stream's format at `data`,
                 // valid until the release below; the slice does not outlive this iteration.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data, frames as usize * block_align) };
-                take(Packet::Samples(bytes), age);
+                take(Packet::Samples(bytes), age, gap);
             }
             // SAFETY: releases exactly the packet taken above.
             unsafe { self.capture.ReleaseBuffer(frames) }?;

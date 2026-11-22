@@ -198,6 +198,7 @@
 mod com;
 mod defaults;
 mod endpoints;
+mod far_end;
 mod format;
 mod original;
 mod probe;
@@ -234,7 +235,8 @@ pub use probe::probe;
 use defaults::{Claim, Defaults, Echoes, Placed, Placements, Role};
 use endpoints::{Endpoint, VirtualDevice, VirtualKind};
 use stream::{
-    Ended, LeftBehind, Opened, Outcome, RingNow, StartFailure, StreamPlan, StreamShared, Totals,
+    EchoPlan, Ended, LeftBehind, Opened, Outcome, RingNow, StartFailure, StreamPlan, StreamShared,
+    Totals,
 };
 
 /// How often the control thread looks at everything whether or not anything woke it: the Linux
@@ -1192,6 +1194,9 @@ pub(crate) struct Engine<S: System> {
     /// The audio service went away, and the GUI has been told.
     disconnected: bool,
     generation: u64,
+    /// Echo cancellation is asked for (`UiToAudio::SetEchoCancel`): the microphone's stream runs
+    /// the canceller when it knows a far device ([`Self::echo_plan`]).
+    echo_cancel: bool,
 }
 
 impl<S: System> Engine<S> {
@@ -1266,6 +1271,7 @@ impl<S: System> Engine<S> {
             endpoint_retry: None,
             disconnected: false,
             generation: 0,
+            echo_cancel: false,
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -1810,17 +1816,16 @@ impl<S: System> Engine<S> {
                 self.mark_enabled_lanes();
             }
             UiToAudio::Shutdown => self.shutdown(),
-            // PipeWire's canceller, loaded into its context (`crate::aec`); Windows has none
-            // this engine can load. Answered all the same, as the message promises, so that
-            // whoever asked hears it is not running.
-            UiToAudio::SetEchoCancel(want) => self.notify(AudioToUi::EchoCancel {
-                running: false,
-                detail: if want {
-                    "echo cancellation is not available on Windows".to_owned()
-                } else {
-                    String::new()
-                },
-            }),
+            // The microphone stream's own canceller (`stream::EchoPlan`): a stream running with
+            // the other setting is restarted. Answered at once, as the message promises: not
+            // running yet, since a stream that runs it starts after this.
+            UiToAudio::SetEchoCancel(want) => {
+                self.set_echo_cancel(want);
+                self.notify(AudioToUi::EchoCancel {
+                    running: false,
+                    detail: String::new(),
+                });
+            }
             UiToAudio::SeedRememberedDefaults { output, input } => {
                 for (direction, name) in [
                     (DeviceDirection::Output, output),
@@ -3171,12 +3176,14 @@ impl<S: System> Engine<S> {
                 capture: virtual_device.render.clone(),
                 render: selection.target.clone(),
                 generation: 0,
+                echo: None,
             },
             DeviceDirection::Input => StreamPlan {
                 direction,
                 capture: selection.target.clone(),
                 render: virtual_device.render.clone(),
                 generation: 0,
+                echo: self.echo_plan(),
             },
         };
         let running = self
@@ -3185,7 +3192,9 @@ impl<S: System> Engine<S> {
             .stream
             .as_ref()
             .is_some_and(|stream| {
-                stream.plan().capture == plan.capture && stream.plan().render == plan.render
+                stream.plan().capture == plan.capture
+                    && stream.plan().render == plan.render
+                    && stream.plan().echo == plan.echo
             });
         if running {
             // Where it should be. A pick the lane follows is taken back: the desktop picked the
@@ -3220,6 +3229,42 @@ impl<S: System> Engine<S> {
                 self.lanes.get_mut(direction).retry_later(now);
                 self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
             }
+        }
+    }
+
+    /// The echo canceller the microphone's next stream runs, and where its far end comes from:
+    /// `None` while echo cancellation is off or no far device is known.
+    ///
+    /// The far end is the real playback device the output lane's rules chose last
+    /// (`Lane::target`), also while the lane is held — the power off, the original FxSound
+    /// running, which then renders to that same device: its loopback is what the user hears.
+    /// That is design §2.1's rule 3 alone; the user's pick, the call application's device, the
+    /// defaults and the last target are the rules the full choice adds.
+    fn echo_plan(&self) -> Option<EchoPlan> {
+        if !self.echo_cancel {
+            return None;
+        }
+        let far = self.lanes.output.target.clone()?;
+        Some(EchoPlan { far })
+    }
+
+    /// Echo cancellation was switched on or off: a microphone stream running with the other
+    /// setting is restarted with this one (`super::stream::EchoPlan`: never switched inside
+    /// the stream's loop). The cable's recorders record on through the gap.
+    fn set_echo_cancel(&mut self, want: bool) {
+        if self.echo_cancel == want {
+            return;
+        }
+        self.echo_cancel = want;
+        let running = self
+            .lanes
+            .input
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.plan().echo != self.echo_plan());
+        if running {
+            self.stop_lane(DeviceDirection::Input, Stop::Keep);
+            self.lanes.input.needs_rules = self.lanes.input.enabled;
         }
     }
 
