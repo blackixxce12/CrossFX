@@ -285,6 +285,26 @@ pub(crate) struct PacketClock {
     count: usize,
     /// Where the next packet's lateness goes.
     next: usize,
+    /// The source went quiet ([`Self::pause`]), and whether its packets were lost meanwhile or
+    /// only late is not yet told ([`Self::resume`]).
+    pause: Option<Pause>,
+}
+
+/// What a [`PacketClock`] knew of its packets when their source went quiet, and what the packets
+/// since show: lost packets leave every packet after them as late against the chain as they
+/// were long; late ones come after all, and the packets after them are as late as ever.
+#[derive(Debug, Clone, Copy)]
+struct Pause {
+    /// The least lateness before the pause: what the packets were due at, less the chain.
+    floor: f64,
+    /// The least lateness of the packets since, on the same chain.
+    since: f64,
+    /// Where on the chain the first packet since lay.
+    first: f64,
+    /// The packets since.
+    packets: usize,
+    /// The latest packet's length, in seconds.
+    length: f64,
 }
 
 impl Default for PacketClock {
@@ -296,6 +316,7 @@ impl Default for PacketClock {
             started: 0.0,
             count: 0,
             next: 0,
+            pause: None,
         }
     }
 }
@@ -312,6 +333,10 @@ impl PacketClock {
 
     /// Packets later than this many lengths: the expectation starts again from them.
     const GAP_PACKETS: f64 = 4.0;
+
+    /// Packets after a pause later than the packets before it by this many lengths are read as
+    /// coming after lost ones until the clock is told ([`Self::resume`]).
+    const LOST_LIKELY: f64 = 1.5;
 
     /// The most frames counted in flight either way, in packets, and the most packets counted as
     /// coming at once (`DriftControl::delivered`) — or [`Self::BURST_SECONDS`]' worth, if that is
@@ -348,17 +373,44 @@ impl PacketClock {
             return late > Self::BURST_SECONDS;
         }
         self.chain += length;
-        self.late[self.next] = (self.chain, at - self.chain);
+        let late = at - self.chain;
+        self.late[self.next] = (self.chain, late);
         self.next = (self.next + 1) % Self::WINDOW;
         self.count = (self.count + 1).min(Self::WINDOW);
+        if let Some(pause) = self.pause.as_mut() {
+            // After a pause, until it is told whether packets were lost in it (`Self::resume`):
+            // packets later than before by a packet and a half are due as the least late of
+            // those since say, as if the clock had started again from the first of them — that
+            // many lost, at least one, and likely more; packets less late than that are due as
+            // before — a packet that came a period late, or one lost: which, the packets after
+            // it tell.
+            if pause.packets == 0 {
+                pause.first = self.chain;
+            }
+            pause.packets += 1;
+            pause.since = pause.since.min(late);
+            pause.length = length;
+            let least = if pause.since - pause.floor > Self::LOST_LIKELY * length {
+                pause.since
+            } else {
+                pause.since.min(pause.floor)
+            };
+            self.due = Some(self.chain + least);
+            return false;
+        }
+        self.due = Some(self.chain + self.least());
+        false
+    }
+
+    /// The least lateness of the packets in the window: over the last [`Self::WINDOW_SECONDS`]
+    /// of the chain.
+    fn least(&self) -> f64 {
         let since = self.chain - Self::WINDOW_SECONDS;
-        let least = self.late[..self.count]
+        self.late[..self.count]
             .iter()
             .filter(|(on, _)| *on >= since)
             .map(|&(_, late)| late)
-            .fold(at - self.chain, f64::min);
-        self.due = Some(self.chain + least);
-        false
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Start the chain again from a packet that came at `at`, on time by definition.
@@ -367,6 +419,69 @@ impl PacketClock {
         (self.chain, self.started) = (at, at);
         self.late[0] = (at, 0.0);
         (self.count, self.next) = (1, 1);
+        self.pause = None;
+    }
+
+    /// The source went quiet (a loopback's application stopped its sound, or seemed to): its
+    /// packets from here on may have been lost, and if they were, the chain lags by them — the
+    /// least lateness of the packets before would read every packet after as due that much too
+    /// early, and the frames in flight that many too many, until the window had forgotten them.
+    /// Or they were only late, and come after all: then the window is as right as before. So the
+    /// clock goes on, and the packets after the pause tell which it was ([`Self::resume`]); until
+    /// then, nothing is in flight, and the packets after are due as they alone say. A pause again
+    /// before that was told settles what the packets since have told.
+    pub(crate) fn pause(&mut self) {
+        if self.pause.is_some_and(|pause| pause.packets == 0) {
+            return;
+        }
+        if self.pause.is_some() {
+            self.resume(0);
+        }
+        if let Some(due) = self.due {
+            self.pause = Some(Pause {
+                floor: due - self.chain,
+                since: f64::INFINITY,
+                first: self.chain,
+                packets: 0,
+                length: 0.0,
+            });
+        }
+    }
+
+    /// Tell whether packets were lost in the pause ([`Self::pause`]) once `need` packets have come
+    /// since — enough for a backlog of late packets to have come in full: the most that come at
+    /// once and one more — or at once with `need` 0: `None` while they have not, and otherwise
+    /// whether they were lost (as they were for a clock that has started again meanwhile, after a
+    /// gap, or that had no packets to go on; and are for one that is not paused).
+    ///
+    /// Lost: the packets since are later against the chain than the packets before were, by
+    /// half a packet's length or more — a lost packet makes them a whole length later, a jitter
+    /// does not. The clock then keeps only the packets since, from the first of them on, as if it
+    /// had started again there — it has not settled ([`Self::settled`]). Not lost: the packets
+    /// came late, and the clock goes on as if there had been no pause.
+    pub(crate) fn resume(&mut self, need: usize) -> Option<bool> {
+        let Some(pause) = self.pause else {
+            return Some(true);
+        };
+        if need > 0 && pause.packets < need {
+            return None;
+        }
+        self.pause = None;
+        if pause.packets == 0 {
+            self.forget();
+            return Some(true);
+        }
+        let lost = pause.since - pause.floor > pause.length / 2.0;
+        if lost {
+            // The packets since are the newest of the window: they alone are kept, in order.
+            let kept = pause.packets.min(self.count);
+            self.late
+                .rotate_left((self.next + Self::WINDOW - kept) % Self::WINDOW);
+            (self.count, self.next) = (kept, kept % Self::WINDOW);
+            self.started = pause.first;
+        }
+        self.due = Some(self.chain + self.least());
+        Some(lost)
     }
 
     /// The frames the capture side has recorded by `at` and not yet delivered, packets of
@@ -375,6 +490,10 @@ impl PacketClock {
     /// was due: read at a time the ring already holds frames recorded after it (module docs,
     /// "What the fill is read as").
     pub(crate) fn in_flight(&self, at: f64, packet: usize, rate: u32) -> f64 {
+        if self.pause.is_some_and(|pause| pause.packets == 0) {
+            // The source has gone quiet: what it records meanwhile, if anything, is not known.
+            return 0.0;
+        }
         let most = (Self::most_packets(packet, rate) * packet) as f64;
         self.due
             .map_or(0.0, |due| ((at - due) * f64::from(rate)).clamp(-most, most))
@@ -408,6 +527,7 @@ impl PacketClock {
     pub(crate) const fn forget(&mut self) {
         self.due = None;
         self.count = 0;
+        self.pause = None;
     }
 }
 

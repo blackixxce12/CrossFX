@@ -299,6 +299,21 @@ impl LaneRing {
         true
     }
 
+    /// The packets the lane awaits after a stall before it reads the fill again: the most that
+    /// came at once lately and one more — a capture side that delivers in bursts may hold its
+    /// next one back past the wake after.
+    fn resume_after(&self) -> usize {
+        self.drift.at_once().max(1) + 1
+    }
+
+    /// The packets after a pause that tell the packet clock whether packets were lost in it
+    /// (`PacketClock::resume`): twice the most that came at once lately — a burst that came late
+    /// and the whole of the next, the last of which is as late as the packets ever were; the
+    /// first of a burst is the rest of it late.
+    fn told_after(&self) -> usize {
+        2 * self.drift.at_once().max(1)
+    }
+
     /// Count a jump that dropped `dropped` frames, and start the drift control afresh from the
     /// fill the ring landed at.
     fn jumped(&mut self, shared: &StreamShared, dropped: usize) {
@@ -318,13 +333,19 @@ impl LaneRing {
     fn count_passes(&mut self, padding: usize, now: f64) {
         let taken = self.left.saturating_sub(padding);
         self.left = padding;
-        if !self.playing || taken == 0 {
+        if !self.playing {
             return;
         }
         let period = self.targets.period;
+        // Found empty — whether this wake's write is the first since it was, or the lane wrote
+        // nothing meanwhile, priming again with the stream still running: the device's clock ran
+        // on all the same.
         if padding == 0 && self.passes.due().is_some() {
             let length = period as f64 / f64::from(self.rate.max(1));
             self.passes.run_on(now, length);
+            return;
+        }
+        if taken == 0 {
             return;
         }
         let passes = taken.saturating_add(period / 2) / period;
@@ -397,7 +418,7 @@ impl LaneRing {
         let in_flight = self
             .packets
             .in_flight(self.last_pass(now), self.targets.packet, self.rate);
-        let ahead = (self.drift.target_fill() - in_flight).max(HALF_TAPS as f64 + 1.0);
+        let mut ahead = (self.drift.target_fill() - in_flight).max(HALF_TAPS as f64 + 1.0);
         let keep = ahead as usize + want;
         self.ring.set_landing(ahead as usize + self.targets.padding);
         let overflowed = self.settle_overflow(shared, keep);
@@ -434,35 +455,69 @@ impl LaneRing {
             // A ring kept at its fill with silence says nothing of the clocks: the drift control
             // starts afresh from the fill the source comes back to (`Targets::quiet`). Nor does
             // the packet clock know when the source's next packet is due: a loopback's packets
-            // in a pause are not late but lost, and the chain of their lengths would lag by them
-            // — the frames in flight would read packets too many until its window had forgotten
-            // the packets before the pause. It starts again from that packet, and the drift
-            // control waits for it to settle (`Self::awaiting`).
+            // in a pause are lost, and the chain of their lengths would lag by them — the frames
+            // in flight would read packets too many until its window had forgotten the packets
+            // before the pause — or they were only late, and come with the next: a source with
+            // no stamps whose packet comes a period late looks quiet for as long. So the clock
+            // waits to be told which by the packets after the pause (`PacketClock::pause`), and
+            // the drift control for those packets, and then for the clock to settle if it starts
+            // again (`Self::awaiting`).
             self.drift.reset();
-            self.packets.forget();
+            self.packets.pause();
             self.paused = true;
             self.quiet_spell = true;
-            (self.awaiting, self.awaiting_since) = (1, now);
-        } else if std::mem::take(&mut self.paused) && !starved {
-            // The source is back. What the ring holds above the fill the loop holds after this
-            // write is, as far as it goes, the silence made up for the pause, right before the
-            // source's first frames: cut out, so that nothing of the source is dropped and
-            // nothing is counted ([`FrameRing::cut`]). The ring is then where it was put, and the
-            // set point is held where the drift control finds it, once the packet clock has
-            // settled (`DriftControl::reset_where_put`): a capture side without stamps may have
-            // brought its first packet late, and the frames in flight are a jitter more than they
-            // were read as — no reason for a jump. What lies above even so, with the silence all
-            // cut, the drift control's first observation jumps back over, counted
-            // (`DriftControl::reset`).
+            (self.awaiting, self.awaiting_since) = (self.told_after(), now);
+        } else if self.paused && !starved {
+            // The source is back. Once its packets have told the packet clock whether packets
+            // were lost in the pause — the most that come at once and one more: a late packet's
+            // backlog in full (`PacketClock::resume`) — what the ring holds above the fill the
+            // loop holds after this write is, as far as it goes, the silence made up for the
+            // pause, right before the source's first frames: cut out, so that nothing of the
+            // source is dropped and nothing is counted ([`FrameRing::cut`]). The silence before
+            // the source's first frames plays meanwhile, as it would have. The ring is then where
+            // it was put, and the set point is held where the drift control finds it, once the
+            // packet clock has settled (`DriftControl::reset_resumed`): a capture side without
+            // stamps may have brought its first packet late, and the frames in flight are a
+            // jitter more than they were read as — no reason for a jump. What lies above even
+            // so, with the silence all cut, the drift control's first observation jumps back
+            // over, counted (`DriftControl::reset`).
+            let told = self.packets.resume(self.told_after());
+            if told == Some(true) && !self.packets.settled() {
+                // The clock starts again from the first packet after the pause.
+                self.awaiting = self.awaiting.max(1);
+            }
+            // Until the clock has told, it reads the frames in flight as if the packets since were
+            // only late, unless they are later than a packet and a half would make them: then as
+            // if packets had been lost (`PacketClock::pause`). The silence is cut at once by what
+            // that reading says lies above, so that as little of it plays as may, and again once
+            // the clock has told.
+            let in_flight =
+                self.packets
+                    .in_flight(self.last_pass(now), self.targets.packet, self.rate);
             let present = self
                 .silence
                 .min(self.ring.len().saturating_sub(self.newest));
             let resume = (self.drift.resume_fill() - in_flight).max(HALF_TAPS as f64 + 1.0);
             let excess = self.ring.len().saturating_sub(resume as usize + want);
-            self.ring.cut(self.newest, excess.min(present));
-            (self.silence, self.newest) = (0, 0);
-            if excess <= present {
-                self.drift.reset_resumed();
+            let cut = self.ring.cut(self.newest, excess.min(present));
+            self.silence -= cut.min(self.silence);
+            if told.is_some() {
+                if told == Some(false) && self.silence > 0 {
+                    // No packet was lost: they came late, and the silence made up that was not
+                    // cut out played — or is to play — where the source's frames belonged. That
+                    // is what a ring run dry plays: counted so, one gap.
+                    shared
+                        .underruns
+                        .fetch_add(self.silence as u64, Ordering::Relaxed);
+                    shared.resyncs.fetch_add(1, Ordering::Relaxed);
+                }
+                self.paused = false;
+                (self.silence, self.newest) = (0, 0);
+                if excess <= present + self.targets.packet / 8 {
+                    self.drift.reset_resumed();
+                }
+                // A jump at this write lands by the frames in flight as the clock now reads them.
+                ahead = (self.drift.target_fill() - in_flight).max(HALF_TAPS as f64 + 1.0);
             }
         } else if starved {
             // The device played silence for as long as the thread was away, and the capture side
@@ -484,9 +539,13 @@ impl LaneRing {
             // delivers in bursts may bring the backlog only a wake later, and what it then finds
             // above its region it jumps back over (`DriftControl::reset`).
             self.drift.reset();
-            self.awaiting = self.drift.at_once().max(1) + 1;
+            self.awaiting = self.resume_after();
             self.awaiting_since = now;
-            (self.paused, self.silence, self.newest) = (false, 0, 0);
+            if std::mem::take(&mut self.paused) {
+                // What the packets since a pause have told so far stands.
+                self.packets.resume(0);
+            }
+            (self.silence, self.newest) = (0, 0);
         }
         if !self.primed {
             // The start of a sound keeps what the ring holds, up to the band, so that the device
@@ -516,7 +575,7 @@ impl LaneRing {
                 shared.underruns.fetch_add(short as u64, Ordering::Relaxed);
                 shared.resyncs.fetch_add(1, Ordering::Relaxed);
                 self.primed = false;
-            } else if !quiet && !starved && self.awaiting == 0 {
+            } else if !quiet && !starved && !self.paused && self.awaiting == 0 {
                 // The fill with the frames in flight (`super::ring`, "What the fill is read as"),
                 // read at the device's last pass: the wake's own lateness is no fill. A ring kept
                 // at its target with silence says nothing of the clocks: the offset is held while
