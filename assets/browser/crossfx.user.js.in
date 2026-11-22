@@ -974,7 +974,7 @@ function createCrossfx(env) {
       givenUp: false,            // the fight's budget ran out (§2.1.5); until the next loadstart
       fights: [],
       writes: [],
-      pitchWritten: false,       // the pitch flags hold our value (a change since is the page's)
+      pitchWritten: null,        // the pitch value we last wrote; another value since is the page's
       playingSince: -1,
       // Live detection (§2.1.3.1), each for the current source.
       siteLive: false,           // a per-site rule, read at loadstart and on duration changes
@@ -1222,11 +1222,11 @@ function createCrossfx(env) {
       if (rec.pagePitch[i] === undefined) continue;
       const current = safeRead(el, PITCH_NAMES[i]);
       if (current === pitch) continue;
-      if (typeof current === 'boolean' && rec.pitchWritten) rec.pagePitch[i] = current;
+      if (typeof current === 'boolean' && rec.pitchWritten !== null && current !== rec.pitchWritten) rec.pagePitch[i] = current;
       if (!spendWrite(rec)) return;
       writeValue(el, PITCH_NAMES[i], pitch);
     }
-    rec.pitchWritten = true;
+    rec.pitchWritten = pitch;
     if (!writeRate(rec, 'defaultPlaybackRate', rate)) return;
     writeRate(rec, 'playbackRate', rate);
   }
@@ -1235,7 +1235,7 @@ function createCrossfx(env) {
   function restoreOne(rec) {
     if (!rec.ours) return;
     rec.ours = false;
-    rec.pitchWritten = false;
+    rec.pitchWritten = null;
     const el = rec.el;
     for (let i = 0; i < PITCH_NAMES.length; i++) {
       const value = rec.pagePitch[i];

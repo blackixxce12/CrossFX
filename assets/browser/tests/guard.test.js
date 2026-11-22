@@ -291,3 +291,20 @@ test('modes: with the power off CrossFX serves rate null and the page plays norm
   t.clock.advance(600);
   assert.equal(el.playbackRate, 1);
 });
+
+test('modes: a served preserves_pitch change is not taken for a page write', function () {
+  var t = boot();
+  var el = playingMedia(t, { duration: 300, pitch: true });
+  t.clock.advance(20);
+  assert.equal(el.preservesPitch, false);
+  t.server.state.preserves_pitch = true;
+  t.server.state.version++;
+  t.clock.advance(600);
+  assert.equal(el.preservesPitch, true, 'the served flag applied');
+  t.server.state.preserves_pitch = false;
+  t.server.state.version++;
+  t.clock.advance(600);
+  assert.equal(el.preservesPitch, false);
+  newMode(t, 'original', null);
+  assert.equal(el.preservesPitch, true, 'the page\'s own value, not ours, comes back');
+});
