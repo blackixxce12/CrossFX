@@ -128,10 +128,12 @@ pub(crate) struct LaneRing {
     /// The ring was kept with silence while its source was quiet, and the drift control has not
     /// observed it since: a jump it asks for then drops only that silence.
     paused: bool,
-    /// The device starved, and no packet has come since: what the ring and the frames in flight
-    /// add up to is not known until one does — a capture side that delivers in bursts may hold
-    /// its next one back past the wake after — so the drift control does not observe it yet.
-    awaiting: bool,
+    /// The device starved, and this many packets are still to come before the drift control
+    /// observes the fill again: what the ring and the frames in flight add up to is not known
+    /// until the packet clock has seen a burst after the stall — a capture side that delivers in
+    /// bursts may hold its next one back past the wake after — and one packet more, nor while the
+    /// packet clock, started again by the stall, has not settled (`PacketClock::settled`).
+    awaiting: usize,
 }
 
 /// The oldest a capture packet's time stamp is believed to be, in seconds: older than the capture
@@ -173,7 +175,7 @@ impl LaneRing {
             drained: 0,
             gapped: false,
             paused: false,
-            awaiting: false,
+            awaiting: 0,
         }
     }
 
@@ -211,7 +213,6 @@ impl LaneRing {
         sound: bool,
     ) -> Option<bool> {
         self.last_packet = now;
-        self.awaiting = false;
         let at = recorded
             .filter(|&at| at.is_finite() && at >= 0.0 && at <= now && now - at <= OLDEST_STAMP)
             .unwrap_or(now);
@@ -220,6 +221,13 @@ impl LaneRing {
             .arrived(at, frames, self.rate, self.drift.ratio())
         {
             self.gapped = true;
+        }
+        if self.awaiting > 0 {
+            // Counted down, and held at the last until the packet clock has settled.
+            self.awaiting -= 1;
+            if self.awaiting == 0 && !self.packets.settled() {
+                self.awaiting = 1;
+            }
         }
         self.drained += 1;
         let mut fade_in = false;
@@ -331,7 +339,7 @@ impl LaneRing {
             self.primed = false;
             self.packets.forget();
             (self.drained, self.gapped) = (0, false);
-            (self.paused, self.awaiting) = (false, false);
+            (self.paused, self.awaiting) = (false, 0);
             // Nothing is played, nothing is read: no offset and an empty ring.
             shared.publish_ring(0.0, 0.0, self.drift.set_point());
             return Ok(());
@@ -406,7 +414,7 @@ impl LaneRing {
             // delivers in bursts may bring the backlog only a wake later, and what it then finds
             // above its region it jumps back over (`DriftControl::reset`).
             self.drift.reset();
-            self.awaiting = true;
+            self.awaiting = self.drift.at_once().max(1) + 1;
         }
         if !self.primed {
             // The start of a sound keeps what the ring holds, up to the band, so that the device
@@ -436,7 +444,7 @@ impl LaneRing {
                 shared.underruns.fetch_add(short as u64, Ordering::Relaxed);
                 shared.resyncs.fetch_add(1, Ordering::Relaxed);
                 self.primed = false;
-            } else if !quiet && !starved && !self.awaiting {
+            } else if !quiet && !starved && self.awaiting == 0 {
                 // The fill with the frames in flight (`super::ring`, "What the fill is read as"),
                 // read at the device's last pass: the wake's own lateness is no fill. A ring kept
                 // at its target with silence says nothing of the clocks: the offset is held while
@@ -1153,7 +1161,9 @@ mod tests {
     #[test]
     fn a_stall_amid_bursts_without_stamps_costs_a_jump_or_two_and_no_minute_of_drain() {
         // Three packets at a time and no stamps: the burst after the stall may come a wake after
-        // the starved one, so the backlog is seen only then (`LaneRing::awaiting`).
+        // the starved one, so the backlog is seen only then, once the packet clock the stall
+        // started again has settled (`LaneRing::awaiting`): a second jump within a quarter of a
+        // second, if the first, in the stall's own gap, did not take it all.
         let targets = Targets::new(512, 480, 480);
         for (stall, direction) in [
             (0.018, DeviceDirection::Output),
@@ -1174,7 +1184,7 @@ mod tests {
                     && run
                         .jumped_at
                         .iter()
-                        .all(|&(at, _)| (80.0..80.1).contains(&at)),
+                        .all(|&(at, _)| (80.0..80.25).contains(&at)),
                 "{case}: {:?}",
                 run.jumped_at
             );
@@ -1290,21 +1300,34 @@ mod tests {
 
     #[test]
     fn wakes_late_by_up_to_4_ms_do_not_move_the_fill() {
-        for (wake_jitter, direction) in [
-            (0.003, DeviceDirection::Output),
-            (0.004, DeviceDirection::Output),
-            (0.004, DeviceDirection::Input),
+        // Stamped; and a microphone without stamps, its packets one, two or three at a time,
+        // whose arrivals alone say when they were due (`PacketClock`, the least lateness).
+        for (wake_jitter, direction, burst, stamped, limit) in [
+            (0.003, DeviceDirection::Output, 1, true, 30.0),
+            (0.004, DeviceDirection::Output, 1, true, 30.0),
+            (0.004, DeviceDirection::Input, 1, true, 30.0),
+            (0.004, DeviceDirection::Input, 1, false, 40.0),
+            (0.004, DeviceDirection::Input, 2, false, 30.0),
+            (0.003, DeviceDirection::Input, 3, false, 30.0),
+            (0.004, DeviceDirection::Input, 3, false, 30.0),
         ] {
             let mut scenario = Scenario::new(100.0, 480, 480, 150.0).on(direction);
-            scenario.wake_jitter = wake_jitter;
+            (scenario.wake_jitter, scenario.burst_size) = (wake_jitter, burst);
+            if !stamped {
+                scenario.stamps = None;
+            }
             let run = simulate(&scenario);
-            let case = format!("{} lane, wakes up to {wake_jitter} s late", direction.key());
+            let case = format!(
+                "{} lane, wakes up to {wake_jitter} s late, {burst} at a time, {}",
+                direction.key(),
+                if stamped { "stamped" } else { "not stamped" }
+            );
             assert_eq!(
                 (run.underruns, run.glitches, run.jumps),
                 (0, 0, 0),
                 "{case}"
             );
-            assert_locks(&run, &scenario, 30.0, &case);
+            assert_locks(&run, &scenario, limit, &case);
         }
     }
 

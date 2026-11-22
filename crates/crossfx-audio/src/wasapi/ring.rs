@@ -243,21 +243,55 @@ pub(crate) fn silence_lacking(
 /// arrivals (module docs, "What the fill is read as").
 ///
 /// A packet can come late — the thread woke late, the endpoint held it back to deliver it with
-/// the next — but never early: it is not there before it has been recorded. So each packet is
-/// expected a packet's length after the last one was due, at the capture side's rate as the drift
-/// control knows it; one that comes no later than that is taken as due when it came, and one that
-/// comes later moves the expectation only [`Self::CREEP`] of the way to it. What comes out is when
-/// the packets were due, give or take the least lateness among them, whatever their jitter: the
-/// frames in flight are then the time since, at the stream's rate.
-#[derive(Debug, Clone, Copy, Default)]
+/// the next — but never early: it is not there before it has been recorded. So the packets are
+/// laid on a chain of their lengths, at the capture side's rate as the drift control knows it,
+/// from the first one on, and each is taken to be as late against it as the least late of the
+/// last [`Self::WINDOW`]: what comes out is when the packets were due, give or take the least
+/// lateness among them, whatever their jitter — the frames in flight are then the time since, at
+/// the stream's rate. A minimum over a window, rather than an envelope that creeps towards late
+/// packets and snaps to early ones, does not wander with the jitter: a creeping envelope sits as
+/// far above the least lateness as the last early packet left it, which a jitter of a few
+/// milliseconds, or packets that come in bursts and so are mostly late, moves by tens of frames
+/// for seconds at a time.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct PacketClock {
     /// When the latest packet was due, in seconds on the lane's own time line.
     due: Option<f64>,
+    /// When the latest packet would have come had none been late: the chain of lengths.
+    chain: f64,
+    /// Where on the chain each of the last [`Self::WINDOW`] packets lay, and how late it came
+    /// against it, the oldest overwritten first.
+    late: [(f64, f64); Self::WINDOW],
+    /// Where on the chain it last started again.
+    started: f64,
+    /// How many of `late` hold a packet's.
+    count: usize,
+    /// Where the next packet's lateness goes.
+    next: usize,
+}
+
+impl Default for PacketClock {
+    fn default() -> Self {
+        Self {
+            due: None,
+            chain: 0.0,
+            late: [(0.0, 0.0); Self::WINDOW],
+            started: 0.0,
+            count: 0,
+            next: 0,
+        }
+    }
 }
 
 impl PacketClock {
-    /// How far towards a late packet's arrival the expectation moves.
-    const CREEP: f64 = 0.05;
+    /// The most packets the least lateness is taken over.
+    pub(crate) const WINDOW: usize = 64;
+
+    /// How far back the least lateness is taken, in seconds of the chain: long enough to hold a
+    /// few packets on time whatever the jitter or the bursts — 32 of 10 ms — and short enough to
+    /// follow the clocks' difference while the drift control is still learning it: a chain
+    /// laid at a rate 5000 ppm off moves 1.6 ms against the packets in that time.
+    pub(crate) const WINDOW_SECONDS: f64 = 0.32;
 
     /// Packets later than this many lengths: the expectation starts again from them.
     const GAP_PACKETS: f64 = 4.0;
@@ -287,22 +321,35 @@ impl PacketClock {
     /// rest of its burst late (`DriftControl::delivered`).
     pub(crate) fn arrived(&mut self, at: f64, frames: usize, rate: u32, ratio: f64) -> bool {
         let length = frames as f64 / (f64::from(rate.max(1)) * step_of(ratio));
-        let mut gap = false;
-        self.due = Some(match self.due {
-            Some(due) => {
-                let expected = due + length;
-                let late = at - expected;
-                let again = late > Self::GAP_PACKETS * length;
-                gap = again && late > Self::BURST_SECONDS;
-                if at <= expected || again {
-                    at
-                } else {
-                    expected + Self::CREEP * (at - expected)
-                }
-            }
-            None => at,
-        });
-        gap
+        let Some(due) = self.due else {
+            self.start(at);
+            return false;
+        };
+        let late = at - (due + length);
+        if late > Self::GAP_PACKETS * length {
+            self.start(at);
+            return late > Self::BURST_SECONDS;
+        }
+        self.chain += length;
+        self.late[self.next] = (self.chain, at - self.chain);
+        self.next = (self.next + 1) % Self::WINDOW;
+        self.count = (self.count + 1).min(Self::WINDOW);
+        let since = self.chain - Self::WINDOW_SECONDS;
+        let least = self.late[..self.count]
+            .iter()
+            .filter(|(on, _)| *on >= since)
+            .map(|&(_, late)| late)
+            .fold(at - self.chain, f64::min);
+        self.due = Some(self.chain + least);
+        false
+    }
+
+    /// Start the chain again from a packet that came at `at`, on time by definition.
+    const fn start(&mut self, at: f64) {
+        self.due = Some(at);
+        (self.chain, self.started) = (at, at);
+        self.late[0] = (at, 0.0);
+        (self.count, self.next) = (1, 1);
     }
 
     /// The frames the capture side has recorded by `at` and not yet delivered, packets of
@@ -321,6 +368,12 @@ impl PacketClock {
         self.due
     }
 
+    /// Whether the packets since the clock last started again span half its window: before
+    /// that, the least lateness is taken over a few of them only, and may lie a jitter late.
+    pub(crate) fn settled(&self) -> bool {
+        self.due.is_some() && self.chain - self.started >= Self::WINDOW_SECONDS / 2.0
+    }
+
     /// The clock went on unseen until `at`, a packet every `length` seconds: the latest is the
     /// last of them due by then. For the render device's passes over a starvation, which it made
     /// on its own clock while the thread was away (`super::pump`).
@@ -329,6 +382,7 @@ impl PacketClock {
             let passes = ((at - *due) / length).floor();
             if passes.is_finite() && passes >= 1.0 {
                 *due += passes * length;
+                self.chain += passes * length;
             }
         }
     }
@@ -336,6 +390,7 @@ impl PacketClock {
     /// Forget the packets: the lane went idle, and its next sound starts a new count.
     pub(crate) const fn forget(&mut self) {
         self.due = None;
+        self.count = 0;
     }
 }
 
@@ -1462,11 +1517,11 @@ mod tests {
             4800.0,
             "a tenth of a second at most"
         );
-        // A packet 3 ms late is taken as due a little after its time, not when it came; one on
-        // time after it is due when it came.
+        // A packet 3 ms late is taken as due at its time, not when it came; one on time after it
+        // is due when it came.
         assert!(!clock.arrived(1.013, 480, 48_000, 1.0));
         let late = clock.in_flight(1.013, 480, 48_000);
-        assert!((late - 0.95 * 144.0).abs() < 1e-6, "{late}");
+        assert!((late - 144.0).abs() < 1e-6, "{late}");
         assert!(!clock.arrived(1.020, 480, 48_000, 1.0));
         assert!(clock.in_flight(1.020, 480, 48_000).abs() < 1e-6);
         // After a gap it starts again from the packet that ends it.
