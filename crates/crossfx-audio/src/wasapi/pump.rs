@@ -149,6 +149,9 @@ pub(crate) struct LaneRing {
     awaiting: usize,
     /// When the lane started awaiting packets.
     awaiting_since: f64,
+    /// Frames of silence to go into the ring before the packet that just came: the length of the
+    /// loopback packets its stamp says were lost right before it ([`Self::take_lost`]).
+    lost: usize,
 }
 
 /// The oldest a capture packet's time stamp is believed to be, in seconds: older than the capture
@@ -195,6 +198,7 @@ impl LaneRing {
             newest: 0,
             awaiting: 0,
             awaiting_since: 0.0,
+            lost: 0,
         }
     }
 
@@ -224,6 +228,16 @@ impl LaneRing {
     /// stream's start, no later than now and no older than [`OLDEST_STAMP`] — and the arrival
     /// otherwise: a capture side read by polling delivers its packets at the render side's wakes,
     /// whatever their phase, and only the stamp says when they were recorded.
+    ///
+    /// Lost packets: a loopback's packet whose stamp says it was recorded packets later than due
+    /// came after packets that never will — the source stopped for less than the quiet wait, or
+    /// the capture side lost them (`PacketClock::fill_in`). Their length is made up with silence
+    /// right before it ([`Self::take_lost`]), where the source's own gap was, rather than left
+    /// to the packet clock to read as in flight until its window forgets them, and then to the
+    /// ring to run dry at the next late packet or to the loop to fill in at up to
+    /// [`super::ring::MAX_PPM`] off (verify round 4: 25 ms pauses every half second ran the ring
+    /// dry at almost every late packet). A microphone's packets are never lost, only late
+    /// (`quiet_after`), and a packet without a stamp does not say.
     pub(crate) fn arrived(
         &mut self,
         now: f64,
@@ -233,9 +247,18 @@ impl LaneRing {
     ) -> Option<bool> {
         self.last_packet = now;
         self.quiet_spell = false;
-        let at = recorded
-            .filter(|&at| at.is_finite() && at >= 0.0 && at <= now && now - at <= OLDEST_STAMP)
-            .unwrap_or(now);
+        self.lost = 0;
+        let stamp = recorded
+            .filter(|&at| at.is_finite() && at >= 0.0 && at <= now && now - at <= OLDEST_STAMP);
+        let at = stamp.unwrap_or(now);
+        if stamp.is_some() && self.quiet_after.is_some() {
+            let lost = self
+                .packets
+                .fill_in(at, frames, self.rate, self.drift.ratio());
+            if self.primed && !self.paused {
+                self.lost = lost.saturating_mul(frames);
+            }
+        }
         if self
             .packets
             .arrived(at, frames, self.rate, self.drift.ratio())
@@ -263,7 +286,18 @@ impl LaneRing {
             }
             self.last_sound = now;
         }
+        if self.idle {
+            self.lost = 0;
+        }
         (!self.idle).then_some(fade_in)
+    }
+
+    /// The frames of silence to run through the chain into the ring ([`Self::push`]) before the
+    /// packet that just came, if it is to go in: the length of the packets lost right before it
+    /// ([`Self::arrived`], "Lost packets"). Not counted as an underrun: it plays where the source
+    /// itself had none, as a quiet source's made-up silence does.
+    pub(crate) const fn take_lost(&mut self) -> usize {
+        std::mem::replace(&mut self.lost, 0)
     }
 
     /// Append what the chain made of a packet. A push the ring had no room for jumps
@@ -312,6 +346,22 @@ impl LaneRing {
     /// first of a burst is the rest of it late.
     fn told_after(&self) -> usize {
         2 * self.drift.at_once().max(1)
+    }
+
+    /// The packet clock has told what came of the last pause (`PacketClock::resume`): if no
+    /// packet was lost in it, they came late, and the silence made up that was not cut out
+    /// played — or is to play — where the source's frames belonged. That is what a ring run dry
+    /// plays: counted so, one gap, and no more silence is the pause's. Whether it is told when
+    /// the packets after the pause have come, or sooner, when the source goes quiet again or the
+    /// device starves (verify round 4: those two left such a gap uncounted).
+    fn told(&mut self, shared: &StreamShared, told: Option<bool>) {
+        if told == Some(false) && self.silence > 0 {
+            shared
+                .underruns
+                .fetch_add(self.silence as u64, Ordering::Relaxed);
+            shared.resyncs.fetch_add(1, Ordering::Relaxed);
+            (self.silence, self.newest) = (0, 0);
+        }
     }
 
     /// Count a jump that dropped `dropped` frames, and start the drift control afresh from the
@@ -438,6 +488,11 @@ impl LaneRing {
                 || (since >= quiet && self.primed && self.ring.len() < reads)
         });
         if quiet {
+            // Quiet again before the packets since the last pause had told the packet clock what
+            // came of it: what they have told so far stands (`PacketClock::pause`), and a late
+            // packet's gap is counted as once told (`Self::told`).
+            let told = self.packets.pause();
+            self.told(shared, told);
             // Not counted as a block of the source's: what the chain makes of the silence after
             // it, not a packet it delivered.
             let raised = self.drift.raised();
@@ -463,7 +518,6 @@ impl LaneRing {
             // the drift control for those packets, and then for the clock to settle if it starts
             // again (`Self::awaiting`).
             self.drift.reset();
-            self.packets.pause();
             self.paused = true;
             self.quiet_spell = true;
             (self.awaiting, self.awaiting_since) = (self.told_after(), now);
@@ -503,15 +557,7 @@ impl LaneRing {
             let cut = self.ring.cut(self.newest, excess.min(present));
             self.silence -= cut.min(self.silence);
             if told.is_some() {
-                if told == Some(false) && self.silence > 0 {
-                    // No packet was lost: they came late, and the silence made up that was not
-                    // cut out played — or is to play — where the source's frames belonged. That
-                    // is what a ring run dry plays: counted so, one gap.
-                    shared
-                        .underruns
-                        .fetch_add(self.silence as u64, Ordering::Relaxed);
-                    shared.resyncs.fetch_add(1, Ordering::Relaxed);
-                }
+                self.told(shared, told);
                 self.paused = false;
                 (self.silence, self.newest) = (0, 0);
                 if excess <= present + self.targets.packet / 8 {
@@ -544,7 +590,8 @@ impl LaneRing {
             self.awaiting_since = now;
             if std::mem::take(&mut self.paused) {
                 // What the packets since a pause have told so far stands.
-                self.packets.resume(0);
+                let told = self.packets.resume(0);
+                self.told(shared, told);
             }
             (self.silence, self.newest) = (0, 0);
         }
@@ -725,6 +772,10 @@ mod tests {
         /// The capture side delivers nothing in this span: the loopback's application stopped, or
         /// the microphone's packets came late — all at once at its end.
         gap: Option<(f64, f64)>,
+        /// (from, every, length): from then on, a loopback's packets are lost for `length` seconds
+        /// out of every `every` — its application stops its sound now and then, for less than the
+        /// quiet wait.
+        pauses: Option<(f64, f64, f64)>,
         /// Run real samples (a 1 kHz sine) through the interpolator, rather than only count.
         audio: bool,
     }
@@ -745,6 +796,7 @@ mod tests {
                 stamps: Some(0.000_2),
                 stall: None,
                 gap: None,
+                pauses: None,
                 audio: false,
             }
         }
@@ -869,6 +921,7 @@ mod tests {
             stamps,
             stall,
             gap,
+            pauses,
             audio,
         } = scenario.clone();
         let targets = Targets::new(quantum_frames(RATE), packet, period);
@@ -906,6 +959,10 @@ mod tests {
         let lost = |at: f64| {
             direction == DeviceDirection::Output
                 && gap.is_some_and(|(from, to)| (from..to).contains(&at))
+                || direction == DeviceDirection::Output
+                    && pauses.is_some_and(|(from, every, length)| {
+                        at >= from && (at - from) % every < length
+                    })
         };
         let ready = |n: u64| {
             let at = nominal(n).max(if n > 0 { nominal(n - 1) } else { 0.0 });
@@ -1001,6 +1058,13 @@ mod tests {
                     .map(|jitter| (n + 1) as f64 * capture_every + jitter * noise(n, 4))
                     .map(|at| at.min(now));
                 if lane.arrived(now, recorded, packet, true).is_some() {
+                    // What the chain makes of the silence for packets lost before it, as
+                    // `super::super::stream` runs it (`LaneRing::take_lost`).
+                    let lost = lane.take_lost();
+                    if lost > 0 {
+                        run.synthesized += lost;
+                        lane.push(&silence[..lost]);
+                    }
                     lane.push(&block);
                 }
             }
@@ -1387,6 +1451,36 @@ mod tests {
                 "{case}: no gap counted"
             );
             assert!(run.resyncs >= run.jumps, "{case}: a jump without its gap");
+        }
+    }
+
+    #[test]
+    fn short_stamped_loopback_pauses_amid_late_packets_neither_run_dry_nor_move_the_pitch() {
+        // Verify round 4: pauses shorter than the quiet wait, every half second or so, with a
+        // packet a period late every 37th. The packets lost in them were read as in flight until
+        // the packet clock's window forgot them, and the next late packet ran the ring dry —
+        // almost every one: 173-226 times in 150 s, the pitch 40-60 ppm about. A stamp says
+        // they were lost, and their length is made up with silence where they were
+        // (`LaneRing::arrived`, "Lost packets").
+        for ppm in [100.0, -1000.0] {
+            for (every, length) in [(0.5, 0.025), (0.25, 0.015)] {
+                let case = format!("{ppm} ppm, {length} s every {every} s");
+                let mut scenario = Scenario::new(ppm, 480, 480, 70.0);
+                (scenario.burst_every, scenario.jitter) = (37, 0.002);
+                scenario.pauses = Some((30.0, every, length));
+                let run = simulate(&scenario);
+                let (mean, sd) = run.ppm_spread(35.0);
+                let off = run.worst_ppm(35.0, ppm);
+                println!(
+                    "{case}: underruns {} resyncs {} jumps {} | mean {mean:.1} sd {sd:.1} \
+                     worst {off:.1} ppm off",
+                    run.underruns, run.resyncs, run.jumps
+                );
+                assert!(run.underruns < 480, "{case}: dry at {:?}", run.dry_at);
+                assert_eq!(run.jumps, 0, "{case}: {:?}", run.jumped_at);
+                assert!(sd < 5.0, "{case}: sd {sd:.1}");
+                assert!(off < 30.0, "{case}: {off:.1} ppm off");
+            }
         }
     }
 

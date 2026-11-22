@@ -342,6 +342,10 @@ impl PacketClock {
     /// coming after lost ones until the clock is told ([`Self::resume`]).
     const LOST_LIKELY: f64 = 1.5;
 
+    /// A stamped packet recorded later than due by this many lengths came after a lost one
+    /// ([`Self::fill_in`]).
+    const LOST_STAMPED: f64 = 0.75;
+
     /// The most frames counted in flight either way, in packets, and the most packets counted as
     /// coming at once (`DriftControl::delivered`) — or [`Self::BURST_SECONDS`]' worth, if that is
     /// more.
@@ -433,14 +437,18 @@ impl PacketClock {
     /// Or they were only late, and come after all: then the window is as right as before. So the
     /// clock goes on, and the packets after the pause tell which it was ([`Self::resume`]); until
     /// then, nothing is in flight, and the packets after are due as they alone say. A pause again
-    /// before that was told settles what the packets since have told.
-    pub(crate) fn pause(&mut self) {
+    /// before that was told settles what the packets since have told, and returns it as
+    /// [`Self::resume`] would — the lane counts a late packet's gap by it — and `None` when there
+    /// was nothing to settle.
+    pub(crate) fn pause(&mut self) -> Option<bool> {
         if self.pause.is_some_and(|pause| pause.packets == 0) {
-            return;
+            return None;
         }
-        if self.pause.is_some() {
-            self.resume(0);
-        }
+        let told = if self.pause.is_some() {
+            self.resume(0)
+        } else {
+            None
+        };
         if let Some(due) = self.due {
             self.pause = Some(Pause {
                 floor: due - self.chain,
@@ -450,6 +458,40 @@ impl PacketClock {
                 length: 0.0,
             });
         }
+        told
+    }
+
+    /// Packets lost right before one of `frames` at `rate` recorded at `at` — its time stamp: when
+    /// it was really recorded, however late it came — by a capture side whose clock runs `ratio`
+    /// times the render side's: how many lengths later than due it was recorded, from three
+    /// quarters of a length on (a stamp's jitter is a small part of one, and the clock's own
+    /// drift over its window less than that), and up to [`Self::GAP_PACKETS`] or
+    /// [`Self::BURST_SECONDS`], whichever is longer: a source quiet for longer than that has gone
+    /// quiet for the lane too, and the pause tells what came of it. The chain is moved on by
+    /// them, as if they had come: the lane makes their length up with silence before the packet
+    /// (`LaneRing::arrived`, "Lost packets"), and the frames in flight are then the packet's
+    /// alone. Without a stamp, a packet a period late looks the same as one after a lost packet
+    /// until the packets after it tell, and this is not asked; nor while the clock is paused
+    /// ([`Self::pause`]): the pause tells.
+    pub(crate) fn fill_in(&mut self, at: f64, frames: usize, rate: u32, ratio: f64) -> usize {
+        let length = frames as f64 / (f64::from(rate.max(1)) * step_of(ratio));
+        let Some(due) = self.due else {
+            return 0;
+        };
+        if self.pause.is_some() || !length.is_finite() || length <= 0.0 {
+            return 0;
+        }
+        let late = at - (due + length);
+        if !late.is_finite() || late > (Self::GAP_PACKETS * length).max(Self::BURST_SECONDS) {
+            return 0;
+        }
+        let lost = (late / length + 1.0 - Self::LOST_STAMPED).floor();
+        if lost < 1.0 {
+            return 0;
+        }
+        self.chain += lost * length;
+        self.due = Some(due + lost * length);
+        lost as usize
     }
 
     /// Tell whether packets were lost in the pause ([`Self::pause`]) once `need` packets have come
@@ -1888,6 +1930,58 @@ mod tests {
         );
         assert_eq!(clock.resume(2), Some(true));
         assert!(!clock.settled());
+    }
+
+    #[test]
+    fn a_pause_before_the_last_was_told_returns_what_the_packets_since_told() {
+        // The lane counts a late packet's gap by it (`LaneRing::told`): verify round 4 found the
+        // outcome thrown away when the source went quiet again before the clock was told.
+        let mut clock = paused_clock();
+        assert_eq!(clock.pause(), None, "paused already, nothing since");
+        clock.arrived(1.22, 480, 48_000, 1.0);
+        clock.arrived(1.22, 480, 48_000, 1.0);
+        assert_eq!(
+            clock.pause(),
+            Some(false),
+            "a packet a period late: none lost"
+        );
+        clock.arrived(1.25, 480, 48_000, 1.0);
+        assert_eq!(
+            clock.pause(),
+            Some(true),
+            "packets lost in the second pause"
+        );
+        assert_eq!(clock.resume(0), Some(true));
+        assert_eq!(clock.pause(), None, "not paused: nothing to settle");
+    }
+
+    #[test]
+    fn a_stamped_packet_recorded_packets_late_came_after_lost_ones() {
+        let clock = || {
+            let mut clock = PacketClock::default();
+            for n in 0..=20 {
+                clock.arrived(1.0 + f64::from(n) * 0.01, 480, 48_000, 1.0);
+            }
+            clock
+        };
+        // On time, or a jitter of a stamp late: nothing lost, and the chain is where it was.
+        for at in [1.21, 1.212, 1.217] {
+            let mut on_time = clock();
+            assert_eq!(on_time.fill_in(at, 480, 48_000, 1.0), 0, "{at}");
+            assert_eq!(on_time.due(), Some(1.2));
+        }
+        // One, two, three lost: the chain moves on by them, and the packet is then on time.
+        for (at, lost) in [(1.22, 1), (1.228, 2), (1.24, 3)] {
+            let mut late = clock();
+            assert_eq!(late.fill_in(at, 480, 48_000, 1.0), lost, "{at}");
+            assert!(!late.arrived(at, 480, 48_000, 1.0));
+            assert!(late.in_flight(at, 480, 48_000).abs() < 1e-6, "{at}");
+        }
+        // Beyond a burst's length the source has gone quiet for the lane; before a first packet,
+        // and while paused (the pause tells), nothing is asked.
+        assert_eq!(clock().fill_in(1.35, 480, 48_000, 1.0), 0);
+        assert_eq!(PacketClock::default().fill_in(1.0, 480, 48_000, 1.0), 0);
+        assert_eq!(paused_clock().fill_in(1.24, 480, 48_000, 1.0), 0);
     }
 
     #[test]

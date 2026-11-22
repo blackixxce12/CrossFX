@@ -918,6 +918,15 @@ impl Pump {
             dsp.fade_in();
         }
         let lane = &mut self.lane;
+        let lost = lane.take_lost();
+        if lost > 0 {
+            // Silence where the loopback's lost packets belonged, right before the packet after
+            // them (`LaneRing::arrived`, "Lost packets"): not a block of the source's.
+            self.chain
+                .run(dsp, Packet::Silence(lost), muted, |samples| {
+                    lane.push(samples)
+                });
+        }
         self.chain
             .run(dsp, packet, muted, |samples| lane.push(samples));
         shared.cycles.fetch_add(1, Ordering::Relaxed);
