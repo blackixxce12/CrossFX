@@ -13,12 +13,37 @@
 
 /// One platform's description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Platform {
     /// The D-Bus service, its methods and its properties, which "Always kept" names.
     pub dbus: bool,
-    /// PipeWire's echo canceller in front of the microphone (`module-echo-cancel`): Settings ▸
-    /// Microphone ▸ "Echo cancellation" and the line under it.
+    /// An echo canceller can stand in front of the voice chain — PipeWire's
+    /// (`module-echo-cancel`) on Linux, WebRTC's AEC3 in the microphone lane on Windows: Settings ▸
+    /// Microphone ▸ "Echo cancellation" and the line under it, with "Calibrate microphone…" under
+    /// them.
     pub echo_cancel: bool,
+    /// The microphone is an ordinary part of CrossFX, shown as the speakers' lane is. Where it is
+    /// not, it waits behind Settings ▸ Experimental ▸ "Microphone processing"
+    /// ([`crate::Settings::windows_microphone`]), which is drawn only there. Both platforms since
+    /// 1.1.0, when Windows got its echo canceller (the owner's decision, 2026-11-22); in 1.0
+    /// Windows was the one without.
+    pub microphone_by_default: bool,
+    /// The microphone lane captures nothing until the user has said yes to it once: picked a
+    /// microphone for it, or ticked 1.0's "Microphone processing" — both recorded as
+    /// [`crate::Settings::windows_microphone`]. Windows, where 1.0 kept the microphone behind that
+    /// switch: a 1.0 file whose microphone was never allowed must not start capturing it in 1.1,
+    /// whatever its `input_enabled` says. Linux never had the switch and never needs the key.
+    pub microphone_consent: bool,
+    /// Echo cancellation is on until the user switches it off ([`crate::Settings::echo_cancel`],
+    /// [`crate::Settings::echo_cancel_chosen`]). Windows, where the canceller is what makes the
+    /// microphone an ordinary feature (the owner's decision, 2026-11-22); on Linux it stays the
+    /// user's to tick, as before.
+    pub echo_cancel_by_default: bool,
+    /// The user can pick the device the echo canceller takes its far end from: Settings ▸
+    /// Microphone ▸ "Echo reference" ([`crate::Settings::echo_reference`]). Windows, where the far
+    /// end is a loopback of the device the user hears; on Linux PipeWire's canceller takes the
+    /// monitor of the device the output lane plays to.
+    pub echo_reference: bool,
     /// WirePlumber, and CrossFX's hook in it: Settings ▸ Experimental ▸ "Smooth moves in
     /// WirePlumber", the lines under it and "Restart WirePlumber".
     pub wireplumber: bool,
@@ -37,15 +62,24 @@ impl Platform {
     pub const LINUX: Self = Self {
         dbus: true,
         echo_cancel: true,
+        microphone_by_default: true,
+        microphone_consent: false,
+        echo_cancel_by_default: false,
+        echo_reference: false,
         wireplumber: true,
         app_presets: true,
         compositor_shortcuts: true,
     };
 
-    /// CrossFX on Windows: none of the Linux plumbing.
+    /// CrossFX on Windows: none of the Linux plumbing, and an echo canceller of its own in the
+    /// microphone lane.
     pub const WINDOWS: Self = Self {
         dbus: false,
-        echo_cancel: false,
+        echo_cancel: true,
+        microphone_by_default: true,
+        microphone_consent: true,
+        echo_cancel_by_default: true,
+        echo_reference: true,
         wireplumber: false,
         app_presets: false,
         compositor_shortcuts: false,
@@ -77,19 +111,35 @@ mod tests {
         let Platform {
             dbus,
             echo_cancel,
+            microphone_by_default,
+            microphone_consent,
+            echo_cancel_by_default,
+            echo_reference,
             wireplumber,
             app_presets,
             compositor_shortcuts,
         } = Platform::LINUX;
         assert!(dbus && echo_cancel && wireplumber && app_presets && compositor_shortcuts);
+        // Linux as it was: the microphone shown, echo cancellation the user's to tick, the far end
+        // the output lane's.
+        assert!(microphone_by_default);
+        assert!(!(microphone_consent || echo_cancel_by_default || echo_reference));
 
         let Platform {
             dbus,
             echo_cancel,
+            microphone_by_default,
+            microphone_consent,
+            echo_cancel_by_default,
+            echo_reference,
             wireplumber,
             app_presets,
             compositor_shortcuts,
         } = Platform::WINDOWS;
-        assert!(!(dbus || echo_cancel || wireplumber || app_presets || compositor_shortcuts));
+        assert!(!(dbus || wireplumber || app_presets || compositor_shortcuts));
+        // Windows' own echo canceller (1.1.0), and with it the microphone as an ordinary feature,
+        // behind the user's first yes, since 1.0 kept it behind a switch.
+        assert!(echo_cancel && microphone_by_default && echo_reference);
+        assert!(microphone_consent && echo_cancel_by_default);
     }
 }

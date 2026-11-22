@@ -903,8 +903,7 @@ impl App {
     /// are seeded from its own chain and nothing of one reaches the other. Called while toasts are
     /// still held back, so none of this is announced.
     fn adopt_saved_presets(&mut self) {
-        // The speakers' while the microphone is hidden, whatever the file says: a 1.0.0-rc.1 file
-        // left on the microphone opens on the speakers, with no microphone lane.
+        // The speakers' while the microphone is hidden, whatever the file says (at Everything).
         let edit = self.settings.edit_direction();
         self.state.direction = edit.other();
         self.enter_lane_for_the_first_time(edit.other());
@@ -4439,7 +4438,10 @@ fn unvoiced_input_params() -> InputDspParams {
 ///   CrossFX out of the path, and the engine, which starts wanting the default, would otherwise
 ///   take it with the first pair it builds. Said first with the engine as well
 ///   ([`engine_start_options`]); the messages repeat it.
-/// - Echo cancellation, when it was left on. It is otherwise sent only when the checkbox is
+/// - The echo reference, when the user picked one (Windows, Settings ▸ Microphone): the engine's
+///   own rules choose the far end otherwise, which is what "Automatic" means.
+/// - Echo cancellation, when it was left on — on Windows also when the user never chose, since it
+///   is on there by default (`Settings::settle_for`). It is otherwise sent only when the checkbox is
 ///   toggled, so a saved `echo_cancel = true` came back as a pane and a strip saying it had been
 ///   asked for, while the engine was never told and `module-echo-cancel` never loaded. Off is the
 ///   engine's own starting state and is not repeated.
@@ -4457,6 +4459,10 @@ fn startup_messages(settings: &Settings) -> Vec<UiToAudio> {
     }
     if !settings.lane_enabled(DeviceDirection::Output) {
         messages.push(UiToAudio::DetachLane(DeviceDirection::Output));
+    }
+    // The pick first, so that the canceller asked for next starts on the device the user chose.
+    if settings.echo_reference.is_some() {
+        messages.push(UiToAudio::SetEchoReference(settings.echo_reference.clone()));
     }
     if settings.echo_cancel {
         messages.push(UiToAudio::SetEchoCancel(true));
@@ -4661,8 +4667,8 @@ fn needs_a_virtual_cable(message: &str) -> bool {
 
 /// Why the engine says echo cancellation is not running, from the detail it sends: `None` for
 /// none, which is also the canceller not being needed yet. Recognised by the texts the engine's
-/// canceller supervisor writes (`crossfx-audio`, `aec.rs`); anything else is a reason the window
-/// cannot name and does not print.
+/// canceller supervisors write (`crossfx-audio`: `aec.rs` on Linux, `wasapi/echo.rs` on Windows);
+/// anything else is a reason the window cannot name and does not print.
 fn echo_cancel_trouble(detail: &str) -> Option<crossfx_ui::state::EchoCancelTrouble> {
     use crossfx_ui::state::EchoCancelTrouble;
     let detail = detail.trim();
@@ -4675,6 +4681,10 @@ fn echo_cancel_trouble(detail: &str) -> Option<crossfx_ui::state::EchoCancelTrou
         EchoCancelTrouble::Stopped
     } else if detail == "waiting for the speakers" {
         EchoCancelTrouble::WaitingForSpeakers
+    } else if detail == "the speakers are in use by another application" {
+        EchoCancelTrouble::SpeakersInUse
+    } else if detail == "no device to take the echo from" {
+        EchoCancelTrouble::NoReference
     } else {
         EchoCancelTrouble::Other
     })
@@ -5179,27 +5189,35 @@ impl App {
     /// while the settings keep the lane's key for the next time. A window on the microphone goes
     /// to the speakers, and the saved edit direction stays, so turned back on the window returns
     /// to the microphone. On Linux the setting is stored and changes nothing.
+    ///
+    /// Since 1.1.0 the switch is drawn nowhere (`Platform::microphone_by_default`) and the key is
+    /// Windows' record of the user's yes to the microphone (`Platform::microphone_consent`): taken
+    /// back, a lane that runs stops as above, though nothing is hidden; given, a lane switched on
+    /// comes up.
     pub fn set_windows_microphone(&mut self, on: bool) {
         let was_hidden = self.microphone_hidden();
+        let was_running = self.settings.lane_enabled(DeviceDirection::Input);
         self.settings.windows_microphone = on;
         let hidden = self.microphone_hidden();
+        let running = self.settings.lane_enabled(DeviceDirection::Input);
         self.state.microphone_hidden = hidden;
         self.persist_settings();
-        if hidden == was_hidden {
+        if hidden == was_hidden && running == was_running {
             return;
         }
-        if hidden {
-            if self.state.direction == DeviceDirection::Input {
-                self.set_edit_direction(DeviceDirection::Output);
-            }
-            // A lane that never came up has no default to hand back.
-            if self.settings.input_enabled {
-                self.stop_lane(DeviceDirection::Input);
-            }
-        } else {
+        if hidden && !was_hidden && self.state.direction == DeviceDirection::Input {
+            self.set_edit_direction(DeviceDirection::Output);
+        }
+        // A lane that never came up has no default to hand back.
+        if was_running && !running {
+            self.stop_lane(DeviceDirection::Input);
+        }
+        if (running && !was_running) || (!hidden && was_hidden) {
             for message in self.saved_devices_for_engine() {
                 self.send(message);
             }
+        }
+        if !hidden && was_hidden {
             // The window goes back to the lane the file keeps, as it was before it was hidden.
             self.set_edit_direction(self.settings.edit_direction());
         }
@@ -5480,14 +5498,26 @@ impl App {
                 self.microphone_setting_changed();
             }
             A::SetEchoCancel(on) => {
-                self.settings.echo_cancel = *on;
+                // The user's own choice from now on, also where it is on by default (Windows).
+                self.settings.choose_echo_cancel(*on);
                 state.settings.echo_cancel = *on;
-                // A module the audio thread loads, not a stage in the snapshot; it answers with
-                // `AudioToUi::EchoCancel`, which is how "unavailable" reaches the pane.
+                state.settings.echo_cancel_chosen = self.settings.echo_cancel_chosen;
+                // A module (Linux) or a canceller (Windows) the audio thread runs, not a stage in
+                // the snapshot; it answers with `AudioToUi::EchoCancel`, which is how
+                // "unavailable" reaches the pane.
                 if let Some(engine) = &self.engine {
                     engine.send(UiToAudio::SetEchoCancel(*on));
                 }
                 self.microphone_setting_changed();
+            }
+            A::SetEchoReference(pick) => {
+                self.settings.echo_reference.clone_from(pick);
+                state.settings.echo_reference.clone_from(pick);
+                // The engine re-chooses the far end and restarts the microphone if it moved.
+                if let Some(engine) = &self.engine {
+                    engine.send(UiToAudio::SetEchoReference(pick.clone()));
+                }
+                self.persist_settings();
             }
 
             // The window layer owns these: it has the viewport, the hotkey example is a
@@ -5622,6 +5652,13 @@ impl App {
         // And the Experimental pane's slider, which `--windows-parity` and D-Bus move too.
         state.settings.windows_parity = self.settings.windows_parity;
         state.echo_cancel_trouble = self.state.echo_cancel_trouble;
+        // The playback devices "Echo reference" offers, as the device list has them now.
+        let references = self.echo_references();
+        if state.echo_references != references {
+            state.echo_references = references;
+        }
+        // Picking a microphone is the yes Windows asks for (`Settings::windows_microphone`).
+        state.settings.windows_microphone = self.settings.windows_microphone;
         state.input_processing = self.state.input_active;
         state.has_microphone = self.microphone_description().is_some();
         // A calibration applied while the pane is open is the pane's last-calibration line.
@@ -5631,6 +5668,48 @@ impl App {
                 .calibration
                 .clone_from(&self.settings.calibration);
         }
+    }
+
+    /// What Settings ▸ Microphone ▸ "Echo reference" offers after "Automatic": the real playback
+    /// devices the engine lists (a cable is no device anybody hears), by their IDs, and the saved
+    /// pick when the list does not carry it now — named as the device memory names it, or by its
+    /// ID — so that the closed box can show it and the list can give it back. Empty where the
+    /// platform has no such choice ([`crossfx_core::Platform::echo_reference`]).
+    #[must_use]
+    pub fn echo_references(&self) -> Vec<crossfx_ui::dialogs::settings::EchoReferenceChoice> {
+        use crossfx_ui::dialogs::settings::EchoReferenceChoice;
+        if !crossfx_core::PLATFORM.echo_reference {
+            return Vec::new();
+        }
+        let mut choices: Vec<EchoReferenceChoice> = self
+            .state
+            .devices
+            .iter()
+            .filter(|device| device.direction == DeviceDirection::Output && !device.is_virtual)
+            .map(|device| EchoReferenceChoice {
+                id: device.name.clone(),
+                label: device.description.clone(),
+            })
+            .collect();
+        if let Some(pick) = self.settings.echo_reference.as_deref()
+            && !choices.iter().any(|choice| choice.id == pick)
+        {
+            let label = self
+                .settings
+                .device_configs
+                .iter()
+                .find(|config| {
+                    config.direction == DeviceDirection::Output
+                        && config.device_id == pick
+                        && !config.device_name.is_empty()
+                })
+                .map_or(pick, |config| config.device_name.as_str());
+            choices.push(EchoReferenceChoice {
+                id: pick.to_owned(),
+                label: label.to_owned(),
+            });
+        }
+        choices
     }
 
     /// The description of the microphone the input lane is attached to, which the calibration
@@ -9485,87 +9564,185 @@ mod tests {
     }
 
     #[test]
-    fn a_release_candidate_file_on_the_microphone_starts_on_the_speakers_with_no_microphone_lane() {
+    fn a_release_candidate_file_on_the_microphone_shows_it_with_its_lane_off_on_windows() {
         // A tester's 1.0.0-rc.1 file: the window last on the microphone, its lane on, and no
-        // word of microphone processing, which that version did not have.
+        // word of microphone processing, which that version did not have. Since 1.1.0 the
+        // microphone is shown on both platforms; Windows, which asks for the user's yes before it
+        // captures one (`Platform::microphone_consent`), keeps the lane off until it is given.
+        let mut settings = saved_settings(IN);
+        settings.windows_microphone = false;
+        let asks = cfg!(windows);
         let engine = FakeEngine::new();
         let (store, dir) = music_store();
-        let mut app =
-            App::start_as_given_for_tests(saved_settings(IN), store, voices(&dir), &engine);
-        let hidden = cfg!(windows);
-        assert_eq!(app.microphone_hidden(), hidden);
-        assert_eq!(app.state.microphone_hidden, hidden);
-        assert_eq!(app.tray_state().microphone_hidden, hidden);
-        // The window is on the speakers, but the file's key is kept for when it is turned on.
+        let mut app = App::start_as_given_for_tests(settings.clone(), store, voices(&dir), &engine);
+        assert!(!app.microphone_hidden());
+        assert!(!app.state.microphone_hidden);
+        assert!(!app.tray_state().microphone_hidden);
         assert_eq!(app.settings().device_direction, IN);
         app.receive(AudioToUi::Devices(vec![
             device(HEADPHONES, OUT, true),
             device(MIC, IN, true),
         ]));
         let sent = engine.take_sent();
-        assert_eq!(asks_for_the_microphone(&sent), !hidden, "{sent:?}");
+        assert_eq!(asks_for_the_microphone(&sent), !asks, "{sent:?}");
         assert!(
             sent.iter()
                 .any(|message| matches!(message, UiToAudio::SelectDevice { direction: OUT, .. }))
         );
-        assert_eq!(app.state.direction, if hidden { OUT } else { IN });
+        // The window is where the file left it, on the microphone, its lane Off on Windows.
+        assert_eq!(app.state.direction, IN);
         let status = crate::commands::status_document(&app);
-        assert_eq!(status.input.hidden, hidden);
-        assert_eq!(status.input.lane.enabled, !hidden);
-        // The tray has no microphone to offer either.
+        assert!(!status.input.hidden);
+        assert_eq!(status.input.lane.enabled, !asks);
+        // The tray offers the microphone on both.
         let tray = app.tray_state();
-        assert_eq!(
-            tray.devices.iter().any(|device| device.direction == IN),
-            !hidden
-        );
-        assert_eq!(tray.input.presets.is_empty(), hidden);
+        assert!(tray.devices.iter().any(|device| device.direction == IN));
 
-        // An error about the microphone's cable that was on its way says nothing.
-        app.state.notification = None;
-        app.receive(AudioToUi::Error {
-            direction: Some(IN),
-            message: crossfx_audio::AudioError::NoVirtualInputDevice.to_string(),
-        });
-        assert_eq!(app.state.notification.is_none(), hidden);
-        app.state.notification = None;
-
-        if hidden {
-            // Turned on: the lane comes up as the file says, with no restart.
+        if asks {
+            // The yes given (1.0's switch, or picking the microphone): the lane comes up as the
+            // file says, with no restart.
             app.set_windows_microphone(true);
             assert!(asks_for_the_microphone(&engine.take_sent()));
-            assert!(!app.state.microphone_hidden);
             assert!(app.settings().lane_enabled(IN));
-            assert!(app.settings().windows_microphone);
-            // ... and the window is back on the microphone, where the file left it.
-            assert_eq!(app.state.direction, IN);
+            // Taken back: the lane stops and hands the recording default back, as `Off` does,
+            // while the file keeps it on; nothing is hidden.
+            app.set_windows_microphone(false);
+            let sent = engine.take_sent();
+            assert!(sent.contains(&UiToAudio::DetachLane(IN)), "{sent:?}");
+            assert!(app.settings().input_enabled);
+            assert!(!app.settings().lane_enabled(IN));
+            assert!(!app.state.microphone_hidden);
         }
-        // Turned off: a lane that runs stops and hands the recording default back, as `Off`
-        // does, while the file keeps it on for the next time. On Linux nothing changes.
-        app.set_windows_microphone(false);
-        let sent = engine.take_sent();
+        // What the next start reads back: a file that never had the yes has its lane off.
+        let mut loaded = settings;
+        loaded.sanitise();
+        assert_eq!(loaded.input_enabled, !asks);
         assert_eq!(
-            sent.contains(&UiToAudio::DetachLane(IN)),
-            hidden,
-            "{sent:?}"
+            loaded.device_name(IN),
+            MIC,
+            "the microphone stays remembered"
         );
-        assert!(app.settings().input_enabled);
-        assert_eq!(app.settings().lane_enabled(IN), !hidden);
-        assert_eq!(app.state.microphone_hidden, hidden);
-        if hidden {
-            assert_eq!(app.state.direction, OUT);
-            assert_eq!(app.settings().device_direction, IN, "the key is kept");
-            let status = crate::commands::status_document(&app);
-            assert!(status.input.hidden && !status.input.lane.enabled);
-            // Nothing the engine says about the lane afterwards brings it back.
-            app.receive(AudioToUi::Devices(vec![
-                device(HEADPHONES, OUT, true),
-                device(MIC, IN, true),
-            ]));
-            assert!(!asks_for_the_microphone(&engine.take_sent()));
-            app.handle(&[UiAction::SelectInput(1), UiAction::SetEditDirection(IN)]);
-            assert!(!asks_for_the_microphone(&engine.take_sent()));
-            assert_eq!(app.state.direction, OUT);
+    }
+
+    #[test]
+    fn picking_a_microphone_is_the_users_yes_and_the_lane_comes_up() {
+        // A fresh Windows install: the microphone is shown, its lane Off, and nothing captured;
+        // a pick is the yes, recorded for the next start.
+        let engine = FakeEngine::new();
+        let (store, dir) = music_store();
+        let mut app = App::start_for_tests(Settings::default(), store, voices(&dir), &engine);
+        app.receive(AudioToUi::Devices(vec![
+            device(HEADPHONES, OUT, true),
+            device(MIC, IN, true),
+        ]));
+        assert!(!asks_for_the_microphone(&engine.take_sent()));
+        assert!(!app.settings().lane_enabled(IN));
+        assert!(!app.microphone_hidden());
+        app.handle(&[UiAction::SelectInput(1)]);
+        assert!(asks_for_the_microphone(&engine.take_sent()));
+        assert!(app.settings().lane_enabled(IN));
+        assert_eq!(
+            app.settings().windows_microphone,
+            crossfx_core::PLATFORM.microphone_consent
+        );
+    }
+
+    #[test]
+    fn a_saved_echo_reference_is_said_before_echo_cancellation_and_a_pick_reaches_the_engine() {
+        let settings = Settings {
+            echo_cancel: true,
+            echo_cancel_chosen: true,
+            echo_reference: Some("{0.0.0.00000000}.{headphones}".into()),
+            ..Settings::default()
+        };
+        let sent = startup_messages(&settings);
+        let reference = sent
+            .iter()
+            .position(|m| matches!(m, UiToAudio::SetEchoReference(Some(_))))
+            .expect("the pick is said");
+        let cancel = sent
+            .iter()
+            .position(|m| *m == UiToAudio::SetEchoCancel(true))
+            .expect("echo cancellation is asked for");
+        assert!(reference < cancel, "{sent:?}");
+        // "Automatic" is the engine's own starting state and is not said.
+        assert!(
+            !startup_messages(&Settings::default())
+                .iter()
+                .any(|m| matches!(m, UiToAudio::SetEchoReference(_)))
+        );
+
+        let engine = FakeEngine::new();
+        let (store, dir) = music_store();
+        let mut app = App::start_for_tests(Settings::default(), store, voices(&dir), &engine);
+        let _ = engine.take_sent();
+        let mut pane = SettingsState::new(app.settings().clone());
+        app.handle_settings(
+            &SettingsAction::SetEchoReference(Some("{speakers}".into())),
+            &mut pane,
+        );
+        assert_eq!(
+            engine.take_sent(),
+            [UiToAudio::SetEchoReference(Some("{speakers}".into()))]
+        );
+        assert_eq!(app.settings().echo_reference.as_deref(), Some("{speakers}"));
+        assert_eq!(pane.settings.echo_reference.as_deref(), Some("{speakers}"));
+        app.handle_settings(&SettingsAction::SetEchoReference(None), &mut pane);
+        assert_eq!(engine.take_sent(), [UiToAudio::SetEchoReference(None)]);
+        assert_eq!(app.settings().echo_reference, None);
+    }
+
+    #[test]
+    fn echo_cancellation_is_asked_for_at_a_fresh_windows_start_and_unticking_is_the_users_choice() {
+        let mut fresh = Settings::default();
+        fresh.sanitise();
+        assert_eq!(
+            startup_messages(&fresh).contains(&UiToAudio::SetEchoCancel(true)),
+            crossfx_core::PLATFORM.echo_cancel_by_default
+        );
+        let engine = FakeEngine::new();
+        let (store, dir) = music_store();
+        let mut app = App::start_for_tests(fresh, store, voices(&dir), &engine);
+        let mut pane = SettingsState::new(app.settings().clone());
+        app.handle_settings(&SettingsAction::SetEchoCancel(false), &mut pane);
+        assert!(!app.settings().echo_cancel);
+        assert_eq!(
+            app.settings().echo_cancel_chosen,
+            crossfx_core::PLATFORM.echo_cancel_by_default
+        );
+        // The next start keeps it off.
+        let mut next = app.settings().clone();
+        next.sanitise();
+        assert!(!next.echo_cancel);
+        assert!(!startup_messages(&next).contains(&UiToAudio::SetEchoCancel(true)));
+    }
+
+    #[test]
+    fn the_echo_reference_offers_the_real_playback_devices_and_a_pick_not_listed_now() {
+        let engine = FakeEngine::new();
+        let (store, dir) = music_store();
+        let mut app = App::start_for_tests(Settings::default(), store, voices(&dir), &engine);
+        let mut cable = device("{cable}", OUT, false);
+        cable.is_virtual = true;
+        app.receive(AudioToUi::Devices(vec![
+            device(HEADPHONES, OUT, true),
+            cable,
+            device(MIC, IN, true),
+        ]));
+        let ids = |app: &App| -> Vec<String> {
+            app.echo_references().into_iter().map(|c| c.id).collect()
+        };
+        if !crossfx_core::PLATFORM.echo_reference {
+            assert!(ids(&app).is_empty());
+            return;
         }
+        assert_eq!(ids(&app), [HEADPHONES]);
+        // A pick that is not plugged in now is still offered, so that the box can show it.
+        app.settings.echo_reference = Some("{gone}".into());
+        assert_eq!(ids(&app), [HEADPHONES, "{gone}"]);
+        let mut pane = SettingsState::new(app.settings().clone());
+        app.refresh_settings_state(&mut pane);
+        assert_eq!(pane.echo_references, app.echo_references());
     }
 
     /// A solo of `band` with every other band at `db`, on a curve of `count` bands.
@@ -15546,8 +15723,32 @@ mod tests {
             echo_cancel_trouble("waiting for the speakers"),
             Some(T::WaitingForSpeakers)
         );
+        // Windows' own canceller's (`crossfx-audio`, `wasapi/echo.rs`).
+        assert_eq!(
+            echo_cancel_trouble("the speakers are in use by another application"),
+            Some(T::SpeakersInUse)
+        );
+        assert_eq!(
+            echo_cancel_trouble("no device to take the echo from"),
+            Some(T::NoReference)
+        );
+        assert_eq!(
+            echo_cancel_trouble("the echo canceller does not take these devices' formats"),
+            Some(T::Other)
+        );
         assert_eq!(echo_cancel_trouble("something new"), Some(T::Other));
         assert_eq!(T::Other.reason(), None, "never printed as it came");
+        // The remedy is named, by the name the combo has.
+        let remedy = T::NoReference.reason().expect("a reason");
+        assert!(
+            remedy.contains(crossfx_ui::state::ECHO_REFERENCE),
+            "{remedy}"
+        );
+        assert!(
+            T::SpeakersInUse
+                .reason()
+                .is_some_and(|reason| reason.contains("in use"))
+        );
 
         let mut app = headless();
         app.receive(AudioToUi::EchoCancel {

@@ -162,8 +162,9 @@ fn self_test_outcome(env: &crate::selftest::Environment, json: bool) -> Outcome 
 }
 
 /// Why a command about the microphone is refused while the microphone is hidden
-/// ([`App::microphone_hidden`]): on Windows until Settings ▸ Experimental ▸ "Microphone
-/// processing" allows it.
+/// ([`App::microphone_hidden`]): at «Like the original FxSound LLC» = Everything, and where the
+/// microphone is not shown by default until Settings ▸ Experimental ▸ "Microphone processing"
+/// allows it (Windows in 1.0; neither platform since 1.1.0).
 pub const MICROPHONE_HIDDEN: &str = "the microphone is hidden: turn on Settings > Experimental > \
                                      Microphone processing first";
 
@@ -1187,6 +1188,107 @@ pub struct BandStatus {
     pub max_frequency: f64,
 }
 
+/// The echo canceller in the status document. `on` and `running` are schema 1's first keys; the
+/// rest came with Windows' own canceller (1.1.0) and are added, never renamed. The canceller's
+/// findings are those of the engine's last [`crossfx_core::messages::EchoCancelStats`], sent once
+/// a second while it runs (Windows): `null`, `false` and 0 while it does not, and always on Linux,
+/// whose PipeWire module reports none of them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EchoCancelStatus {
+    /// Asked for in Settings.
+    pub on: bool,
+    /// The canceller runs: PipeWire's module is loaded and its source is present (Linux), or the
+    /// microphone lane runs with the canceller fed by a far-end loopback (Windows).
+    pub running: bool,
+    /// Why it does not run while asked for, in the engine's own words; empty when there is
+    /// nothing to say.
+    pub detail: String,
+    /// The playback device the far end is taken from, by its name.
+    pub far_end: Option<String>,
+    /// Why that one: `"echo reference"` (the user's pick), `"call application"`, `"output
+    /// lane"`, `"communications default"`, `"default device"` or `"last output device"`.
+    pub far_end_from: Option<String>,
+    /// Three judged seconds in a row heard an echo and found it left in: the failure a report is
+    /// read for.
+    pub echo_left: bool,
+    /// The microphone follows the far end at the echo's delay (most of the last five judged
+    /// seconds); `null` until a second is judged.
+    pub echo_heard: Option<bool>,
+    /// Energy into the canceller over energy out of it on the last judged second with an echo
+    /// heard, dB; capped by what the echo stands over the noise floor.
+    pub removed_db: Option<f64>,
+    /// While an echo is heard: what is left of it is no louder than the noise around it.
+    pub echo_removed: Option<bool>,
+    /// The voice chain's makeup gain is held down until the echo is known to be gone or absent.
+    pub gain_capped: bool,
+    /// The microphone's level in the far end's pauses, dBFS.
+    pub floor_db: Option<f64>,
+    /// AEC3's estimate of its linear filter's enhancement, dB: never "how much echo is left".
+    pub erle_db: Option<f64>,
+    /// The delay AEC3 found between the far end and its echo, ms.
+    pub delay_ms: Option<u32>,
+    /// AEC3's linear filter has converged, by its own estimate.
+    pub converged: bool,
+    /// `converged` latched.
+    pub echo_found: bool,
+    /// Samples that were not numbers, taken as silence.
+    pub non_finite_samples: u64,
+}
+
+impl EchoCancelStatus {
+    /// What `app` knows of its echo canceller.
+    fn of(app: &App) -> Self {
+        let state = &app.state;
+        let stats = app
+            .echo_cancel_stats()
+            .filter(|_| state.echo_cancel_running);
+        let tenth = |db: Option<f32>| db.map(|db| (f64::from(db) * 10.0).round() / 10.0);
+        Self {
+            on: state.echo_cancel_on,
+            running: state.echo_cancel_running,
+            detail: app.echo_cancel_detail().trim().to_owned(),
+            far_end: stats.map(|s| s.far_end.clone()),
+            far_end_from: stats.map(|s| s.far_end_from.clone()),
+            echo_left: stats.is_some_and(|s| s.echo_left),
+            echo_heard: stats.and_then(|s| s.echo_heard),
+            removed_db: stats.and_then(|s| tenth(s.removed_db)),
+            echo_removed: stats.and_then(|s| s.echo_removed),
+            gain_capped: stats.is_some_and(|s| s.gain_capped),
+            floor_db: stats.and_then(|s| tenth(s.floor_db)),
+            erle_db: stats.and_then(|s| tenth(s.erle_db)),
+            delay_ms: stats.and_then(|s| s.delay_ms),
+            converged: stats.is_some_and(|s| s.converged),
+            echo_found: stats.is_some_and(|s| s.echo_found),
+            non_finite_samples: stats.map_or(0, |s| s.non_finite_samples),
+        }
+    }
+
+    /// The text `--status` line after `on, running`: while running with findings, `, far end
+    /// <name>`, then `, removed <n> dB` (`removed -` until a judged second heard an echo, `no echo
+    /// heard` when the last judged ones heard none), `, delay <n> ms` (`delay -` before AEC3 has
+    /// one), and `, echo left` and `, gain capped` while they hold. Nothing otherwise.
+    fn line_tail(&self) -> String {
+        let Some(far_end) = self.far_end.as_deref().filter(|_| self.running) else {
+            return String::new();
+        };
+        let removed = match (self.echo_heard, self.removed_db) {
+            (Some(false), _) => "no echo heard".to_owned(),
+            (_, Some(db)) => format!("removed {db:.1} dB"),
+            _ => "removed -".to_owned(),
+        };
+        let delay = self
+            .delay_ms
+            .map_or_else(|| "delay -".to_owned(), |ms| format!("delay {ms} ms"));
+        let mut tail = format!(", far end {far_end}, {removed}, {delay}");
+        if self.echo_left {
+            tail.push_str(", echo left");
+        }
+        if self.gain_capped {
+            tail.push_str(", gain capped");
+        }
+        tail
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct EqStatus {
     pub enabled: bool,
@@ -1278,8 +1380,9 @@ pub struct InputLaneStatus {
     /// The level the denoiser runs at once the override is applied.
     pub denoise_level: &'static str,
     /// Whether the microphone lane is hidden ([`App::microphone_hidden`]): by «Как в оригинальном
-    /// FxSound LLC» = Everything, and on Windows while Settings ▸ Experimental ▸ "Microphone
-    /// processing" is off. A hidden lane is never enabled.
+    /// FxSound LLC» = Everything, and where the microphone is not shown by default while Settings ▸
+    /// Experimental ▸ "Microphone processing" is off (Windows in 1.0; neither platform since
+    /// 1.1.0). A hidden lane is never enabled.
     pub hidden: bool,
 }
 
@@ -1298,14 +1401,6 @@ pub struct InputMeters {
     pub denoise_running: bool,
     /// Whether the de-esser is actually processing (the source has a sibilance band).
     pub deesser_running: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct EchoCancelStatus {
-    /// Asked for in Settings.
-    pub on: bool,
-    /// The module is loaded and its source is present.
-    pub running: bool,
 }
 
 /// The document `--status` reports, read from the controller.
@@ -1395,10 +1490,7 @@ pub fn status_document(app: &App) -> StatusDocument {
             hidden: app.microphone_hidden(),
         },
         input_meters: input_meters(state),
-        echo_cancel: EchoCancelStatus {
-            on: state.echo_cancel_on,
-            running: state.echo_cancel_running,
-        },
+        echo_cancel: EchoCancelStatus::of(app),
         presets: preset_lists(&state.presets),
         selected_preset: state.preset().map(|p| p.name.clone()),
         output_presets: presets(DeviceDirection::Output),
@@ -1681,9 +1773,10 @@ fn status_report(app: &App) -> String {
     );
     let _ = writeln!(
         out,
-        "echo_cancel: {}, {}",
+        "echo_cancel: {}, {}{}",
         on_off(doc.echo_cancel.on),
-        running(doc.echo_cancel.running)
+        running(doc.echo_cancel.running),
+        doc.echo_cancel.line_tail()
     );
 
     out.trim_end().to_owned()
@@ -2882,6 +2975,153 @@ mod tests {
         assert!(json["input"]["device"].is_null());
         assert!(json["input"]["node_name"].is_null());
         assert_eq!(line(&status_lines(&mut a), "input"), "(none)");
+    }
+
+    fn echo_stats(
+        echo_heard: Option<bool>,
+        removed_db: Option<f32>,
+    ) -> crossfx_core::messages::EchoCancelStats {
+        crossfx_core::messages::EchoCancelStats {
+            far_end: "Headphones (Realtek)".into(),
+            far_end_from: "call application".into(),
+            floor_db: Some(-71.26),
+            echo_heard,
+            removed_db,
+            echo_removed: echo_heard.filter(|heard| *heard),
+            echo_left: false,
+            gain_capped: true,
+            erle_db: Some(8.04),
+            delay_ms: Some(120),
+            converged: false,
+            echo_found: true,
+            non_finite_samples: 3,
+        }
+    }
+
+    #[test]
+    fn the_echo_cancellers_findings_are_added_to_the_json_and_after_its_line() {
+        let mut a = app();
+        // Asked for and not running: the engine's reason, and no findings.
+        let mut pane = a.settings_state();
+        a.handle_settings(
+            &crossfx_ui::dialogs::settings::SettingsAction::SetEchoCancel(true),
+            &mut pane,
+        );
+        a.receive(crossfx_core::messages::AudioToUi::EchoCancel {
+            running: false,
+            detail: "no device to take the echo from".into(),
+        });
+        let json = status(&mut a);
+        let echo = &json["echo_cancel"];
+        assert_eq!(echo["on"], true);
+        assert_eq!(echo["running"], false);
+        assert_eq!(echo["detail"], "no device to take the echo from");
+        for key in [
+            "far_end",
+            "far_end_from",
+            "echo_heard",
+            "removed_db",
+            "echo_removed",
+            "floor_db",
+            "erle_db",
+            "delay_ms",
+        ] {
+            assert!(echo[key].is_null(), "{key}: {echo}");
+        }
+        for key in ["echo_left", "gain_capped", "converged", "echo_found"] {
+            assert_eq!(echo[key], false, "{key}: {echo}");
+        }
+        assert_eq!(echo["non_finite_samples"], 0);
+        assert_eq!(line(&status_lines(&mut a), "echo_cancel"), "on, stopped");
+
+        // Running, with a second of findings: every key, rounded to a tenth of a decibel.
+        a.receive(crossfx_core::messages::AudioToUi::EchoCancel {
+            running: true,
+            detail: String::new(),
+        });
+        a.receive(crossfx_core::messages::AudioToUi::EchoCancelStats(
+            echo_stats(Some(true), Some(24.46)),
+        ));
+        let json = status(&mut a);
+        let echo = &json["echo_cancel"];
+        assert_eq!(echo["running"], true);
+        assert_eq!(echo["detail"], "");
+        assert_eq!(echo["far_end"], "Headphones (Realtek)");
+        assert_eq!(echo["far_end_from"], "call application");
+        assert_eq!(echo["echo_heard"], true);
+        assert_eq!(echo["echo_removed"], true);
+        assert_eq!(echo["echo_left"], false);
+        assert_eq!(echo["removed_db"].as_f64(), Some(24.5));
+        assert_eq!(echo["floor_db"].as_f64(), Some(-71.3));
+        assert_eq!(echo["erle_db"].as_f64(), Some(8.0));
+        assert_eq!(echo["delay_ms"], 120);
+        assert_eq!(echo["gain_capped"], true);
+        assert_eq!(echo["converged"], false);
+        assert_eq!(echo["echo_found"], true);
+        assert_eq!(echo["non_finite_samples"], 3);
+        // The line keeps `on, running` first, as scripts grep it.
+        assert_eq!(
+            line(&status_lines(&mut a), "echo_cancel"),
+            "on, running, far end Headphones (Realtek), removed 24.5 dB, delay 120 ms, gain capped"
+        );
+
+        // Nothing judged yet; nothing heard; an echo left in.
+        a.receive(crossfx_core::messages::AudioToUi::EchoCancelStats(
+            echo_stats(None, None),
+        ));
+        assert!(line(&status_lines(&mut a), "echo_cancel").contains(", removed -, delay 120 ms"));
+        a.receive(crossfx_core::messages::AudioToUi::EchoCancelStats(
+            echo_stats(Some(false), None),
+        ));
+        assert!(line(&status_lines(&mut a), "echo_cancel").contains(", no echo heard,"));
+        let mut left = echo_stats(Some(true), Some(3.1));
+        left.echo_left = true;
+        left.echo_removed = Some(false);
+        left.delay_ms = None;
+        a.receive(crossfx_core::messages::AudioToUi::EchoCancelStats(left));
+        let lines = status_lines(&mut a);
+        let text = line(&lines, "echo_cancel");
+        assert!(
+            text.ends_with(", removed 3.1 dB, delay -, echo left, gain capped"),
+            "{text}"
+        );
+        assert_eq!(status(&mut a)["echo_cancel"]["echo_left"], true);
+
+        // Stopped again: the findings are gone with it.
+        a.receive(crossfx_core::messages::AudioToUi::EchoCancel {
+            running: false,
+            detail: "waiting for the speakers".into(),
+        });
+        let json = status(&mut a);
+        assert!(json["echo_cancel"]["far_end"].is_null());
+        assert_eq!(json["echo_cancel"]["detail"], "waiting for the speakers");
+        assert_eq!(line(&status_lines(&mut a), "echo_cancel"), "on, stopped");
+    }
+
+    #[test]
+    fn every_key_the_echo_canceller_added_is_printed_beside_schema_ones() {
+        let json = status(&mut app());
+        let mut printed = std::collections::BTreeSet::new();
+        key_paths(&json, "", &mut printed);
+        for key in [
+            "echo_cancel.detail",
+            "echo_cancel.far_end",
+            "echo_cancel.far_end_from",
+            "echo_cancel.echo_left",
+            "echo_cancel.echo_heard",
+            "echo_cancel.removed_db",
+            "echo_cancel.echo_removed",
+            "echo_cancel.gain_capped",
+            "echo_cancel.floor_db",
+            "echo_cancel.erle_db",
+            "echo_cancel.delay_ms",
+            "echo_cancel.converged",
+            "echo_cancel.echo_found",
+            "echo_cancel.non_finite_samples",
+        ] {
+            assert!(printed.contains(key), "{key} missing: {printed:?}");
+        }
+        assert_eq!(STATUS_SCHEMA, 1, "added keys leave the schema alone");
     }
 
     #[test]
@@ -5265,69 +5505,34 @@ mod tests {
     }
 
     #[test]
-    fn with_microphone_processing_off_windows_hides_the_microphone_and_refuses_its_commands() {
+    fn with_microphone_processing_off_the_microphone_stays_shown_and_its_commands_run() {
+        // 1.0's switch hid the microphone on Windows; since 1.1.0 it is an ordinary feature on
+        // both platforms (`Platform::microphone_by_default`), and the key it left behind hides
+        // nothing. What a hidden microphone refuses is still refused at «Like the original
+        // FxSound LLC» = Everything, which this version does not offer.
         let mut a = app();
         a.handle(&[UiAction::SetEditDirection(DeviceDirection::Input)]);
         assert_eq!(a.state.direction, DeviceDirection::Input);
         a.set_windows_microphone(false);
-        let hidden = cfg!(windows);
-        assert_eq!(a.microphone_hidden(), hidden);
-        // The window went back to the speakers.
-        let edited = if hidden {
-            DeviceDirection::Output
-        } else {
-            DeviceDirection::Input
-        };
-        assert_eq!(a.state.direction, edited);
+        assert!(!a.microphone_hidden());
+        assert_eq!(a.state.direction, DeviceDirection::Input);
         let json = status(&mut a);
-        assert_eq!(json["input"]["hidden"], hidden);
+        assert_eq!(json["input"]["hidden"], false);
         assert_eq!(json["input"]["enabled"], false);
 
         for line in [
-            &["--input=off"][..],
             &["--next-input"][..],
             &["--edit=input"][..],
             &["--noise-suppression=strong"][..],
+            &["--input=off"][..],
         ] {
-            let before = a.settings().clone();
             let outcome = run_line(&mut a, line);
-            assert_eq!(outcome.failed, hidden, "{line:?}: {}", outcome.stderr);
-            if hidden {
-                assert_eq!(outcome.stderr, MICROPHONE_HIDDEN, "{line:?}");
-                assert_eq!(a.settings(), &before, "{line:?} changed nothing");
-                assert_eq!(a.state.direction, DeviceDirection::Output, "{line:?}");
-            }
+            assert!(!outcome.failed, "{line:?}: {}", outcome.stderr);
+            assert_ne!(outcome.stderr, MICROPHONE_HIDDEN, "{line:?}");
         }
-        // The speakers' side is still there to be set.
         assert!(!run_line(&mut a, &["--edit=output"]).failed);
-
-        // A line that edits the microphone is refused whole: the preset commands after
-        // `--edit=input` would otherwise land on the speakers' lane, which the window still edits.
-        if hidden {
-            for line in [
-                &["--edit=input", "--next-preset"][..],
-                &["--edit=input", "--save_preset=Voice"][..],
-                &["--edit=input", "--delete_preset"][..],
-            ] {
-                let before = a.settings().clone();
-                let preset = a.state.preset().map(|p| p.name.clone());
-                let outcome = run_line(&mut a, line);
-                assert!(outcome.failed, "{line:?}");
-                assert_eq!(outcome.stderr, MICROPHONE_HIDDEN, "{line:?}");
-                assert_eq!(a.settings(), &before, "{line:?} changed nothing");
-                assert_eq!(a.state.direction, DeviceDirection::Output, "{line:?}");
-                assert_eq!(
-                    a.state.preset().map(|p| p.name.clone()),
-                    preset,
-                    "{line:?} left the speakers' preset alone"
-                );
-            }
-        }
-
-        // Allowed again, the microphone is back and its commands with it.
         a.set_windows_microphone(true);
         assert!(!a.microphone_hidden());
-        assert_eq!(status(&mut a)["input"]["hidden"], false);
         assert!(!run_line(&mut a, &["--edit=input"]).failed);
         assert_eq!(a.state.direction, DeviceDirection::Input);
     }

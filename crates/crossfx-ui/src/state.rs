@@ -95,9 +95,22 @@ pub enum EchoCancelTrouble {
     Stopped,
     /// It waits for the speakers it takes the echo of.
     WaitingForSpeakers,
+    /// Another application holds the speakers it takes the echo of in exclusive mode (Windows).
+    SpeakersInUse,
+    /// No device the user hears was found to take the echo from (Windows): the remedy is a pick
+    /// under Settings ▸ Microphone ▸ "Echo reference", which the reason names.
+    NoReference,
     /// Something this version cannot name. Said as `unavailable` alone.
     Other,
 }
+
+/// Settings ▸ Microphone ▸ «Источник эха» / "Echo reference": the device the echo canceller
+/// takes its far end from (Windows). One key, which the reason of
+/// [`EchoCancelTrouble::NoReference`] names through `%s`, so that the name is changed in one place.
+pub const ECHO_REFERENCE: &str = "Echo reference";
+
+/// [`EchoCancelTrouble::NoReference`]'s reason, `%s` being [`ECHO_REFERENCE`] translated.
+pub const NO_ECHO_REFERENCE: &str = "choose a device under “%s”";
 
 impl EchoCancelTrouble {
     /// The short reason shown after `unavailable`, translated; `None` for [`Self::Other`].
@@ -105,10 +118,17 @@ impl EchoCancelTrouble {
     pub fn reason(self) -> Option<String> {
         match self {
             Self::Other => None,
+            Self::NoReference => Some(crossfx_core::i18n::tr_args(
+                NO_ECHO_REFERENCE,
+                &[&tr(ECHO_REFERENCE)],
+            )),
             named => Some(tr(match named {
                 Self::NotLoaded => "the echo canceller could not be loaded",
                 Self::Stopped => "the echo canceller stopped",
-                Self::WaitingForSpeakers | Self::Other => "waiting for the speakers",
+                Self::SpeakersInUse => "the speakers are in use by another application",
+                Self::WaitingForSpeakers | Self::NoReference | Self::Other => {
+                    "waiting for the speakers"
+                }
             })),
         }
     }
@@ -275,8 +295,9 @@ pub struct UiState {
     /// [`WindowsLook`] ([`UiState::windows_look`]); from Interface and sound on the effect sliders
     /// show and step through the stored values as the original maps them ([`UiState::dsp_compat`]).
     pub windows_parity: WindowsParity,
-    /// Whether the microphone is hidden (`Settings::microphone_hidden`): on Windows until
-    /// Settings ▸ Experimental ▸ "Microphone processing" allows it. Set by the application; the
+    /// Whether the microphone is hidden (`Settings::microphone_hidden`): at «Like the original
+    /// FxSound LLC» = Everything, and where it is not shown by default until Settings ▸
+    /// Experimental ▸ "Microphone processing" allows it (Windows in 1.0). Set by the application; the
     /// window then lists no microphone, offers no lane of it, and never edits it.
     pub microphone_hidden: bool,
 
