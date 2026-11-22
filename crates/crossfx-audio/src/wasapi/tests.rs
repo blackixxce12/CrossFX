@@ -4831,3 +4831,100 @@ fn the_running_canceller_s_findings_are_sent_once_a_second() {
     h.tick(echo::STATS_EVERY);
     assert_eq!(findings(&h).len(), 1);
 }
+
+/// Design §9.2's restart policy, the other half: a far end that goes quiet, loses packets or is
+/// marked discontinuous is the stream thread's own business (its FIFO fills the time with zeros,
+/// `super::far_end`). The control thread restarts nothing for it, probes nothing, builds no new
+/// canceller and tells the GUI nothing new: the same stream runs on, its canceller with it.
+#[test]
+fn a_quiet_or_broken_far_end_restarts_nothing_and_keeps_its_canceller() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.record_from(&cable_out.id);
+    assert_eq!(far_of(&h), Some(speakers().id));
+    let stream_at = |h: &Harness| {
+        h.engine
+            .lanes
+            .input
+            .stream
+            .as_ref()
+            .map(|stream| std::ptr::from_ref(stream.shared()))
+    };
+    let before = stream_at(&h);
+    assert!(before.is_some());
+    h.forget();
+    let stats = super::far_end::FarStats {
+        packets: 2_000,
+        gap_frames: 4_800,
+        late_frames: 960,
+        dropped_frames: 480,
+        jumps: 0,
+        discontinuities: 2,
+        quiet_spells: 5,
+    };
+    if let Some(stream) = h.engine.lanes.input.stream.as_ref() {
+        stream.shared().far.publish(&stats, 312.5, 641.0);
+    }
+    for _ in 0..10 {
+        h.tick(echo::CALLS_CHECK);
+    }
+    assert_eq!(h.did(), [], "nothing restarted");
+    assert_eq!(h.fake().probed, Vec::<String>::new(), "nothing probed");
+    assert_eq!(echo_reports(&h), [], "still running: nothing to tell");
+    assert_eq!(
+        stream_at(&h),
+        before,
+        "the same stream, so the same canceller"
+    );
+    assert!(!h.engine.far.forget_learnt);
+    assert_eq!(h.engine.far.attempts, 0);
+}
+
+/// `SetEchoCancel` on Windows is answered every time, with where the canceller stands then, and
+/// the report follows the microphone's stream after it: not running (and nothing to explain)
+/// while nobody records, running once a call application records and the stream is fed, not
+/// running again when the call ends or echo cancellation is switched off.
+#[test]
+fn echo_cancellation_is_answered_at_every_switch_and_its_report_follows_the_microphone() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    let quiet = (false, String::new());
+    let running = (true, String::new());
+    assert_eq!(
+        echo_reports(&h).last(),
+        Some(&quiet),
+        "answered: nobody records yet"
+    );
+    h.send(UiToAudio::SetEchoCancel(true));
+    assert_eq!(
+        echo_reports(&h),
+        std::slice::from_ref(&quiet),
+        "the same again, answered again"
+    );
+    h.record_from(&cable_out.id);
+    assert_eq!(
+        echo_reports(&h),
+        std::slice::from_ref(&running),
+        "fed: running"
+    );
+    h.tick(echo::CALLS_CHECK);
+    assert_eq!(echo_reports(&h), [], "told once");
+
+    h.send(UiToAudio::SetEchoCancel(false));
+    assert_eq!(echo_reports(&h), std::slice::from_ref(&quiet), "off");
+    assert_eq!(far_of(&h), None);
+    h.send(UiToAudio::SetEchoCancel(true));
+    assert_eq!(
+        echo_reports(&h),
+        [quiet.clone(), running.clone()],
+        "answered while its stream restarts, then running"
+    );
+    assert_eq!(far_of(&h), Some(speakers().id));
+
+    // The call ends: the microphone stays open a moment for a recorder that starts again, and
+    // running with it; then it closes.
+    h.stop_recording_from(&cable_out.id);
+    assert_eq!(echo_reports(&h), [], "still open");
+    h.tick(RECORDER_LINGER + SUPERVISOR_PERIOD);
+    assert_eq!(echo_reports(&h), [quiet], "the call ended");
+    h.record_from(&cable_out.id);
+    assert_eq!(echo_reports(&h), [running], "and the next one");
+}

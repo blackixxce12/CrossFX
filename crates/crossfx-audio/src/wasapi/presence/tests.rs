@@ -540,6 +540,31 @@ fn double_talk_never_releases_the_cap() {
         judged.iter().all(|j| j.removed != Some(true)),
         "a level test cannot tell the near end from an echo left in: {judged:?}"
     );
+    // `removed_db` is a lower bound then (design §9.5): it never says more came off than the
+    // same canceller takes off the same echo with the near end silent — the bench's ERLE of that
+    // second in the run without double talk.
+    let alone = Case {
+        near_from: None,
+        ..case
+    };
+    let single = self::run(&alone);
+    let mut bounded = 0;
+    for j in judged.iter().filter(|j| j.heard) {
+        let removed = f64::from(j.removed_db.expect("a removed_db where heard"));
+        let erle = single.erle[j.second as usize];
+        println!(
+            "measure: lane removed_db in double talk: second {} removed_db {removed:.1} dB, ERLE \
+             of the second without double talk {erle:.1} dB",
+            j.second
+        );
+        assert!(
+            removed <= erle,
+            "second {}: {removed:.1} dB over the {erle:.1} dB the canceller removes",
+            j.second
+        );
+        bounded += 1;
+    }
+    assert!(bounded > 0, "some judged second heard the echo: {judged:?}");
 }
 
 /// A far end that never pauses, as music: no floor block, so no floor, and nothing judged.
