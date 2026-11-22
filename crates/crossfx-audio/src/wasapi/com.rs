@@ -930,9 +930,9 @@ impl Device {
     }
 
     /// Whether a loopback of this playback endpoint can be opened for the echo canceller's far
-    /// end now: one is opened and closed at once, on the control thread, so that a far device
-    /// another application held in exclusive mode is tried without touching the running
-    /// microphone stream (integration design §2.2).
+    /// end now: one is opened and closed at once, on a probe's own thread (`super::deadline`), so
+    /// that a far device another application held in exclusive mode is tried without touching the
+    /// running microphone stream (integration design §2.2).
     ///
     /// # Errors
     /// Why it cannot: `AUDCLNT_E_DEVICE_IN_USE` while it is held ([`is_device_in_use`]).

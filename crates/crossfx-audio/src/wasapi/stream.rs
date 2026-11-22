@@ -64,7 +64,11 @@
 //! Inside the loop nothing allocates or locks: the ring, the chain's scratch and the block of
 //! silence are allocated before it, the control thread is heard through atomics, and the only
 //! calls out are WASAPI's own. Everything that may block — opening the streams, telling the control
-//! thread the stream ended — happens before the loop or after it.
+//! thread the stream ended — happens before the loop or after it. The one thing that may block for
+//! longer than a stream may wait, the echo canceller's far end, is opened on a thread of its own
+//! (`super::deadline`); a far end that comes after the loop has begun is installed by it once a
+//! stream — two moves, the canceller's empty slot filled, one log line — and is otherwise only
+//! looked for with a `try_recv` (fix round 2, R1).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -78,6 +82,7 @@ use super::Event;
 use super::com::{
     self, Apartment, CaptureStream, Packet, ProAudio, RenderStream, Source, WaitEvent, Woken,
 };
+use super::deadline::{Deadlined, Waited};
 use super::far_end::{FarFeed, FarFifo, delay_hint_ms};
 use super::format::StreamFormat;
 use super::presence::Presence;
@@ -90,6 +95,17 @@ use crossfx_aec::{AecConfig, EchoCanceller};
 /// How long a stream may take to open before the control thread gives up on it: an endpoint that
 /// takes longer is not going to work.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long the stream thread waits, before its loop, for the echo canceller's far end to open
+/// on its own thread (fix round 2, R1): well inside the capture buffer's 200 ms, so that the
+/// microphone loses nothing meanwhile. The usual far end is open by then and starts with the
+/// loop; a slower one is installed by the loop when it comes.
+const FAR_OPEN_GRACE: Duration = Duration::from_millis(100);
+
+/// How long the echo canceller's far end may take to open at all before the stream gives up on
+/// it and runs the microphone without the canceller (`EchoState::FarUnavailable`, retried on the
+/// engine's backoff): as long as the lanes' own streams get.
+const FAR_OPEN_TIMEOUT: Duration = OPEN_TIMEOUT;
 
 /// How long a stream may take to fade out and stop. A thread that has not ended by then is stuck
 /// in a call to WASAPI; it is left to end on its own, and its DSP with it.
@@ -891,53 +907,31 @@ fn stream(
     }
     // The microphone and its cable are open and the capture runs: the control thread hears so
     // now, before the echo canceller's far end is opened (design §2.2, "the mic is never held up
-    // for the far end"; review a7). A far device whose loopback activation stalls costs the
-    // canceller, never the microphone's open: the capture buffer (200 ms) holds what comes
-    // meanwhile, and a longer stall is a backlog the ring takes.
+    // for the far end"; review a7).
     let _ = ready.send(Ok(opened));
-    // The input lane's echo canceller: its far end's loopback opened beside the microphone and
-    // the canceller built for the two streams' formats, here, before the loop — both block and
-    // allocate (`super::far_end`, "Real time"). A canceller this plan has none for goes.
-    let mut far = plan.echo.as_ref().and_then(|echo| {
-        dsp.as_input_mut()
-            .and_then(|input| far_side(plan, echo, input, &capture, shared))
-    });
-    if far.is_none()
-        && let Some(input) = dsp.as_input_mut()
-    {
-        drop(input.install_echo(None));
-    }
-    if let Some(side) = far.as_ref()
-        && let Err(error) = side.capture.start()
-    {
-        log::warn!(
-            "{}: the echo canceller's far end did not start: {error}",
-            side.id
-        );
-        shared.far.set_state(EchoState::FarUnavailable);
-        if let Some(input) = dsp.as_input_mut() {
-            drop(input.install_echo(None));
-        }
-        far = None;
-    }
-    if let Some(side) = far.as_ref() {
-        shared.far.set_state(EchoState::Running);
-        log::info!(
-            "{} lane: echo cancelled against {}, {} ch @ {} Hz, packets of {} frames, the far end \
-             held {:.1} ms behind the microphone, a delay hint of {} ms (the microphone's stream \
-             latency of {:.1} ms left out of it), the microphone cancelled by {} AEC3",
-            plan.direction.key(),
-            side.id,
-            side.capture.format().channels,
-            side.capture.format().rate,
-            side.capture.period(),
-            side.fifo.set_point() * 1000.0 / f64::from(side.capture.format().rate.max(1)),
-            shared.far.hint_ms.load(Ordering::Relaxed),
-            capture.latency() as f64 * 1000.0 / f64::from(format.rate.max(1)),
-            dsp.as_input_mut()
-                .and_then(|input| input.echo())
-                .map_or(0, |echo| echo.canceller.cancelled_channels())
-        );
+    // The input lane's echo canceller: its far end's loopback opened and the canceller built for
+    // the two streams' formats on a thread of its own (`super::deadline`) — both block and
+    // allocate (`super::far_end`, "Real time") — while the microphone runs (fix round 2, R1). The
+    // usual far end is open within [`FAR_OPEN_GRACE`], well inside the capture buffer's 200 ms,
+    // and starts with the loop as before; a slower one is installed by the loop when it comes, and
+    // one not open after [`FAR_OPEN_TIMEOUT`] is given up: the microphone runs without the
+    // canceller (`EchoState::FarUnavailable`, retried on the engine's backoff). A stall costs the
+    // canceller, never the microphone, however long it lasts. A canceller this plan has none for
+    // goes.
+    let mut opening = dsp
+        .as_input_mut()
+        .and_then(|input| open_far_side(plan, input, &capture, shared));
+    let mut far = None;
+    if let Some(settled) = opening.as_ref().and_then(|pending| {
+        settle_far(
+            pending.wait(Instant::now() + FAR_OPEN_GRACE),
+            dsp,
+            shared,
+            &capture,
+        )
+    }) {
+        far = settled;
+        opening = None;
     }
     log::info!(
         "{} lane: {} → {}, {} ch @ {} Hz, packets of {} frames, periods of {}, ring at {} \
@@ -983,6 +977,7 @@ fn stream(
         started,
         muting: false,
         far,
+        opening,
     };
     let outcome = lane.run(dsp, shared, &capture, &render);
     render.stop();
@@ -1119,41 +1114,146 @@ impl FarSide {
     }
 }
 
-/// Open the echo canceller's far end for `plan`'s microphone stream `capture` and build the
-/// canceller into `input`, replacing the one it had; `None`, with the reason in
-/// [`StreamShared::far`], when the far device's loopback cannot be opened or the canceller cannot
-/// be built — the microphone then runs without (design §2.2: never held up for the far end).
-///
-/// A canceller for the same microphone and far device as the one it replaces starts at the delay
-/// that one learnt ([`crossfx_aec::EchoCanceller::delay_hint_ms`]); any other at the hint the
-/// two streams' latencies and the FIFO's fill give ([`delay_hint_ms`]).
-fn far_side(
+/// What the echo canceller's far end is opened from, off the stream thread: the two endpoints,
+/// the microphone stream's format, and what the canceller it replaces learnt.
+struct FarRequest {
+    /// The microphone's endpoint ID and the far device's.
+    microphone: String,
+    far: String,
+    mic: StreamFormat,
+    /// The microphone stream's packet, in frames.
+    mic_packet: usize,
+    /// The microphone is mono, opened as a pair of equal channels (review a6).
+    mic_mono: bool,
+    /// The formats the canceller it replaces was built for and the delay it learnt, when it was
+    /// built for the same two endpoints: the new one starts from that delay if the formats are
+    /// the same too.
+    learnt: Option<([(u32, u16); 2], u32)>,
+}
+
+impl FarRequest {
+    fn new(plan: &StreamPlan, echo: &EchoPlan, input: &InputDsp, capture: &CaptureStream) -> Self {
+        Self {
+            microphone: plan.capture.clone(),
+            far: echo.far.clone(),
+            mic: capture.format(),
+            mic_packet: capture.period(),
+            mic_mono: capture.native_mono(),
+            learnt: input
+                .echo()
+                .filter(|old| old.microphone == plan.capture && old.far == echo.far)
+                .and_then(|old| Some((old.formats, old.canceller.delay_hint_ms()?))),
+        }
+    }
+}
+
+/// The far end opened and started, and the canceller built for it: to be installed by the stream
+/// thread ([`settle_far`]).
+struct FarBuilt {
+    echo: Box<Echo>,
+    side: FarSide,
+    /// The delay hint the canceller was given, in milliseconds.
+    hint: u32,
+}
+
+// SAFETY: the loopback's COM objects (`IAudioClient`, `IAudioCaptureClient`) are made by the far
+// end's thread inside the multithreaded apartment ([`build_far`] joins it first) and then used
+// and released only by threads in that same apartment: the stream thread, which joined it before
+// anything else, or the far end's thread again when nobody took them. Within one apartment an
+// interface pointer needs no marshalling, so moving it between its threads is sound; the event
+// handle is `Send` already ([`WaitEvent`]). Everything else in it is plain Rust.
+#[allow(unsafe_code)]
+unsafe impl Send for FarBuilt {}
+
+/// What opening the far end came to: the far end and its canceller, or the state to show
+/// instead.
+type FarOpened = Result<FarBuilt, EchoState>;
+
+/// Start opening `plan`'s echo canceller's far end for the microphone stream `capture`, on a
+/// thread of its own ([`Deadlined`], due within [`FAR_OPEN_TIMEOUT`]); `None` when the plan has no
+/// canceller, or no thread could be started (the reason in [`StreamShared::far`]). The canceller
+/// `input` had goes here, before the loop, once what it learnt is read: the new one is installed
+/// when its far end is open (design §2.2: the microphone is never held up for the far end).
+fn open_far_side(
     plan: &StreamPlan,
-    echo: &EchoPlan,
     input: &mut InputDsp,
     capture: &CaptureStream,
     shared: &StreamShared,
-) -> Option<FarSide> {
+) -> Option<Deadlined<FarOpened>> {
+    let request = plan
+        .echo
+        .as_ref()
+        .map(|echo| FarRequest::new(plan, echo, input, capture));
+    drop(input.install_echo(None));
+    let request = request?;
     shared.far.set_state(EchoState::Starting);
-    let (loopback, render_latency) = match open_far(&echo.far) {
-        Ok(opened) => opened,
+    let far = request.far.clone();
+    match Deadlined::spawn("crossfx-far-end", FAR_OPEN_TIMEOUT, move |sender| {
+        build_far(&request, sender);
+    }) {
+        Ok(pending) => Some(pending),
         Err(error) => {
-            let state = if com::is_device_in_use(&error) {
-                log::warn!(
-                    "{}: no far end for the echo canceller: another application holds it in \
-                     exclusive mode",
-                    echo.far
-                );
-                EchoState::FarInUse
-            } else {
-                log::warn!("{}: no far end for the echo canceller: {error}", echo.far);
-                EchoState::FarUnavailable
-            };
-            shared.far.set_state(state);
-            return None;
+            log::warn!("{far}: no thread to open the echo canceller's far end on: {error}");
+            shared.far.set_state(EchoState::FarUnavailable);
+            None
+        }
+    }
+}
+
+/// The far end's thread: open the far device's loopback, build the canceller for the two
+/// streams' formats, start the loopback, and send it all to the stream thread — or, when nobody
+/// waits for it any more, release it here, inside the apartment it was made in.
+fn build_far(request: &FarRequest, sender: &Sender<FarOpened>) {
+    // Declared first, so dropped last.
+    let _apartment = match Apartment::join() {
+        Ok(apartment) => apartment,
+        Err(error) => {
+            log::warn!(
+                "{}: no far end for the echo canceller: {}",
+                request.far,
+                error.message()
+            );
+            let _ = sender.send(Err(EchoState::FarUnavailable));
+            return;
         }
     };
-    let (mic, far) = (capture.format(), loopback.format());
+    if let Err(late) = sender.send(far_built(request))
+        && let Ok(built) = late.into_inner()
+    {
+        log::info!(
+            "{}: the echo canceller's far end opened after the microphone's stream gave up on it \
+             or ended; released",
+            request.far
+        );
+        built.side.capture.stop();
+    }
+}
+
+/// Open and start the far end of `request` and build its canceller (on the far end's thread):
+/// the state to show instead when the far device's loopback cannot be opened or started, or the
+/// canceller cannot be built — the microphone then runs without (design §2.2).
+///
+/// A canceller for the same microphone and far device, at the same formats, as the one it
+/// replaces starts at the delay that one learnt ([`crossfx_aec::EchoCanceller::delay_hint_ms`]);
+/// any other at the hint the two streams' latencies and the FIFO's fill give ([`delay_hint_ms`]).
+fn far_built(request: &FarRequest) -> FarOpened {
+    let (loopback, render_latency) = open_far(&request.far).map_err(|error| {
+        if com::is_device_in_use(&error) {
+            log::warn!(
+                "{}: no far end for the echo canceller: another application holds it in \
+                 exclusive mode",
+                request.far
+            );
+            EchoState::FarInUse
+        } else {
+            log::warn!(
+                "{}: no far end for the echo canceller: {error}",
+                request.far
+            );
+            EchoState::FarUnavailable
+        }
+    })?;
+    let (mic, far) = (request.mic, loopback.format());
     let config = AecConfig {
         sample_rate: mic.rate,
         capture_channels: usize::from(mic.channels),
@@ -1162,24 +1262,20 @@ fn far_side(
     };
     // A mono microphone is opened as a pair of equal channels: cancelled once and copied, at half
     // the cost of one AEC3 per channel (review a6).
-    let built = if capture.native_mono() {
+    let built = if request.mic_mono {
         EchoCanceller::with_identical_capture_channels(config)
     } else {
         EchoCanceller::new(config)
     };
-    let mut canceller = match built {
-        Ok(canceller) => canceller,
-        Err(error) => {
-            log::warn!("{}: no echo canceller: {error}", plan.capture);
-            shared.far.set_state(EchoState::Refused);
-            return None;
-        }
-    };
+    let mut canceller = built.map_err(|error| {
+        log::warn!("{}: no echo canceller: {error}", request.microphone);
+        EchoState::Refused
+    })?;
     let fifo = FarFifo::new(
         usize::from(far.channels),
         far.rate,
         loopback.period(),
-        capture.period(),
+        request.mic_packet,
         loopback.event().is_none(),
     );
     let feed = FarFeed::new(far.rate, mic.rate);
@@ -1188,17 +1284,14 @@ fn far_side(
     // changed on the same device — a Bluetooth headset's call profile — changed its latency too
     // (our check of Qwen's Q3 report, F3). The control thread takes the old canceller out first
     // when the old loopback went under it.
-    let learnt = input
-        .echo()
-        .filter(|old| {
-            old.microphone == plan.capture && old.far == echo.far && old.formats == formats
-        })
-        .and_then(|old| old.canceller.delay_hint_ms());
+    let learnt = request
+        .learnt
+        .filter(|(old, _)| *old == formats)
+        .map(|(_, hint)| hint);
     let hint = learnt.unwrap_or_else(|| {
         delay_hint_ms(render_latency, fifo.set_point() / feed.nominal(), mic.rate)
     });
     canceller.set_stream_delay_ms(hint);
-    shared.far.hint_ms.store(hint, Ordering::Relaxed);
     let presence = Presence::new(
         mic.rate,
         usize::from(mic.channels),
@@ -1207,23 +1300,89 @@ fn far_side(
         canceller.latency_frames(),
         hint,
     );
-    // The one it replaces is dropped here, before the loop.
-    drop(input.install_echo(Some(Box::new(Echo {
-        canceller,
-        microphone: plan.capture.clone(),
-        far: echo.far.clone(),
-        formats,
-        presence,
-    }))));
-    Some(FarSide {
-        id: echo.far.clone(),
-        capture: loopback,
-        fifo,
-        feed,
-        live: true,
-        published: f64::NEG_INFINITY,
-        found: 0.0,
+    if let Err(error) = loopback.start() {
+        log::warn!(
+            "{}: the echo canceller's far end did not start: {error}",
+            request.far
+        );
+        return Err(EchoState::FarUnavailable);
+    }
+    Ok(FarBuilt {
+        echo: Box::new(Echo {
+            canceller,
+            microphone: request.microphone.clone(),
+            far: request.far.clone(),
+            formats,
+            presence,
+        }),
+        side: FarSide {
+            id: request.far.clone(),
+            capture: loopback,
+            fifo,
+            feed,
+            live: true,
+            published: f64::NEG_INFINITY,
+            found: 0.0,
+        },
+        hint,
     })
+}
+
+/// What the far end's opening came to, for the stream thread: `None` while it is under way;
+/// `Some` once it is settled — the far end installed with its canceller in front of `dsp`'s voice
+/// chain, or none, the reason in [`StreamShared::far`].
+///
+/// Called before the loop and at each of its wakes until it settles. Once a stream it moves a
+/// box and a far side into place (the canceller's slot is empty since [`open_far_side`]: nothing
+/// is dropped) and writes a log line; nothing else allocates, frees or blocks.
+fn settle_far(
+    waited: Waited<FarOpened>,
+    dsp: &mut LaneDsp,
+    shared: &StreamShared,
+    capture: &CaptureStream,
+) -> Option<Option<FarSide>> {
+    let built = match waited {
+        Waited::Pending => return None,
+        Waited::Done(Ok(built)) => built,
+        Waited::Done(Err(state)) => {
+            shared.far.set_state(state);
+            return Some(None);
+        }
+        Waited::Overdue => {
+            log::warn!(
+                "input lane: the echo canceller's far end took longer than {FAR_OPEN_TIMEOUT:?} \
+                 to open; the microphone runs without it"
+            );
+            shared.far.set_state(EchoState::FarUnavailable);
+            return Some(None);
+        }
+        Waited::Lost => {
+            log::warn!("input lane: the echo canceller's far end could not be opened");
+            shared.far.set_state(EchoState::FarUnavailable);
+            return Some(None);
+        }
+    };
+    let Some(input) = dsp.as_input_mut() else {
+        return Some(None);
+    };
+    let FarBuilt { echo, side, hint } = built;
+    let cancelled = echo.canceller.cancelled_channels();
+    shared.far.hint_ms.store(hint, Ordering::Relaxed);
+    drop(input.install_echo(Some(echo)));
+    shared.far.set_state(EchoState::Running);
+    let (far, mic) = (side.capture.format(), capture.format());
+    log::info!(
+        "input lane: echo cancelled against {}, {} ch @ {} Hz, packets of {} frames, the far end \
+         held {:.1} ms behind the microphone, a delay hint of {hint} ms (the microphone's stream \
+         latency of {:.1} ms left out of it), the microphone cancelled by {cancelled} AEC3",
+        side.id,
+        far.channels,
+        far.rate,
+        side.capture.period(),
+        side.fifo.set_point() * 1000.0 / f64::from(far.rate.max(1)),
+        capture.latency() as f64 * 1000.0 / f64::from(mic.rate.max(1)),
+    );
+    Some(Some(side))
 }
 
 /// The loopback of the playback endpoint `id` for the echo canceller's far end, and how long the
@@ -1288,6 +1447,9 @@ struct Pump {
     muting: bool,
     /// The input lane's echo canceller's far end, while it has one.
     far: Option<FarSide>,
+    /// Its far end still being opened, off the stream thread (fix round 2, R1): installed by the
+    /// loop when it comes, given up after [`FAR_OPEN_TIMEOUT`].
+    opening: Option<Deadlined<FarOpened>>,
 }
 
 /// What runs a packet through the lane's chain into the ring.
@@ -1357,6 +1519,12 @@ impl Pump {
                 capture.event().is_some() && far_events.is_none_or(|event| event.is_some()),
                 shared.wake.is_some(),
             );
+            // A far end being opened is looked for at the poll's pace: nothing signals its coming.
+            let timeout = if self.opening.is_some() {
+                timeout.min(POLL)
+            } else {
+                timeout
+            };
             let mut events = [render.event(); 4];
             let mut count = 1;
             for event in [capture.event(), far_events.flatten(), shared.wake.as_ref()]
@@ -1377,6 +1545,17 @@ impl Pump {
             let at = now.saturating_duration_since(self.started).as_secs_f64();
             let muted = shared.system_mute.load(Ordering::Relaxed) || self.muting;
             self.chain.gains.fill(shared.gain());
+            // A far end opened since the last wake is installed now, or given up once overdue: once
+            // a stream, with its one log line, and the channel it came by released (fix round 2,
+            // R1).
+            if let Some(settled) = self
+                .opening
+                .as_ref()
+                .and_then(|pending| settle_far(pending.poll(now), dsp, shared, capture))
+            {
+                self.far = settled;
+                self.opening = None;
+            }
             // The far end first: what the microphone's packets take of it should be in.
             if let Some(far) = self.far.as_mut() {
                 far.drain(at, shared);

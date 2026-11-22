@@ -20,8 +20,9 @@
 //! A far device held in exclusive mode, or whose loopback could not be opened, leaves the
 //! microphone running without the canceller (`super::stream::EchoState`); one that went while the
 //! stream ran leaves the canceller fed with silence. Either way the running stream is not touched:
-//! on the supervisor's backoff the control thread opens and closes a loopback of the device itself
-//! (`super::System::probe_far_end`), and only when that succeeds restarts the microphone's stream.
+//! on the supervisor's backoff the control thread has a loopback of the device opened and closed
+//! (`super::System::probe_far_end`, on a thread of the probe's own, waited for at most a second),
+//! and only when that succeeds restarts the microphone's stream.
 //! A loopback that went on a device that is still there — a Bluetooth headset that changed its
 //! format, the audio engine reset under it — starts the next canceller from the delay hint of the
 //! new streams, never from the one the last canceller learnt (our check of Qwen's Q3 report, F3).

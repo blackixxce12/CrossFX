@@ -209,6 +209,7 @@
 
 #[allow(unsafe_code)]
 mod com;
+mod deadline;
 mod defaults;
 mod echo;
 mod endpoints;
@@ -656,8 +657,11 @@ pub(crate) trait System {
     /// 2). None when that cannot be told.
     fn playing(&mut self, id: &str) -> Vec<u32>;
     /// Whether a loopback of the playback endpoint `id` can be opened for the echo canceller's
-    /// far end now: opened and closed at once, on the control thread, never touching a running
-    /// stream ([`echo`], "A far device that cannot be had").
+    /// far end now: opened and closed at once, never touching a running stream ([`echo`], "A far
+    /// device that cannot be had"). The control thread waits for it no longer than
+    /// [`FAR_PROBE_TIMEOUT`]: an activation that does not come back is left on a thread of its own
+    /// and answers [`FarRefused::Unavailable`], as does every probe while it is under way (fix
+    /// round 2, R1; [`deadline`]).
     ///
     /// # Errors
     /// Why it cannot.
@@ -744,6 +748,9 @@ struct Windows {
     sessions: HashMap<String, com::SessionWatch>,
     /// The recording endpoint whose recorders are watched ([`System::watch_recorders`]).
     recorders: Option<(String, com::SessionWatch)>,
+    /// A probe of a far device's loopback that did not come back in time
+    /// ([`System::probe_far_end`]): none other is started while it is under way.
+    far_probe: Option<deadline::Deadlined<Result<(), FarRefused>>>,
 }
 
 impl Windows {
@@ -769,6 +776,7 @@ impl Windows {
             original: None,
             sessions: HashMap::new(),
             recorders: None,
+            far_probe: None,
         })
     }
 
@@ -1009,17 +1017,64 @@ impl System for Windows {
     }
 
     fn probe_far_end(&mut self, id: &str) -> Result<(), FarRefused> {
-        match self
-            .enumerator
-            .device(id)
-            .and_then(|device| device.probe_loopback())
-        {
-            Ok(()) => Ok(()),
-            Err(error) if com::is_device_in_use(&error) => Err(FarRefused::InUse),
+        // One that has not come back is still in its activation: none other beside it.
+        if let Some(stuck) = self.far_probe.as_ref() {
+            if matches!(
+                stuck.poll(Instant::now()),
+                deadline::Waited::Pending | deadline::Waited::Overdue
+            ) {
+                log::debug!("{id}: the last probe of a far end's loopback has not come back");
+                return Err(FarRefused::Unavailable);
+            }
+            self.far_probe = None;
+        }
+        let device = id.to_owned();
+        let probe =
+            deadline::Deadlined::spawn("crossfx-far-probe", FAR_PROBE_TIMEOUT, move |sender| {
+                let _ = sender.send(probe_loopback(&device));
+            });
+        let probe = match probe {
+            Ok(probe) => probe,
             Err(error) => {
-                log::debug!("{id}: no loopback for the echo canceller yet ({error})");
+                log::debug!("{id}: no thread to probe its loopback on: {error}");
+                return Err(FarRefused::Unavailable);
+            }
+        };
+        match probe.wait(Instant::now() + FAR_PROBE_TIMEOUT) {
+            deadline::Waited::Done(answer) => answer,
+            deadline::Waited::Lost => Err(FarRefused::Unavailable),
+            deadline::Waited::Pending | deadline::Waited::Overdue => {
+                log::warn!(
+                    "{id}: a probe of its loopback for the echo canceller did not come back \
+                     within {FAR_PROBE_TIMEOUT:?}"
+                );
+                self.far_probe = Some(probe);
                 Err(FarRefused::Unavailable)
             }
+        }
+    }
+}
+
+/// How long the control thread waits for a probe of a far device's loopback
+/// ([`System::probe_far_end`]): an activation normally takes milliseconds.
+const FAR_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether a loopback of the playback endpoint `id` can be opened now: on a probe's own thread,
+/// in the apartment it joins first and leaves last.
+fn probe_loopback(id: &str) -> Result<(), FarRefused> {
+    let _apartment = com::Apartment::join().map_err(|error| {
+        log::debug!("{id}: no apartment to probe its loopback in ({error})");
+        FarRefused::Unavailable
+    })?;
+    match com::Enumerator::new()
+        .and_then(|enumerator| enumerator.device(id))
+        .and_then(|device| device.probe_loopback())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if com::is_device_in_use(&error) => Err(FarRefused::InUse),
+        Err(error) => {
+            log::debug!("{id}: no loopback for the echo canceller yet ({error})");
+            Err(FarRefused::Unavailable)
         }
     }
 }
