@@ -27,7 +27,8 @@ It processes what the machine plays and, at the same time, a microphone: each ha
 own, with its own device and preset. On Linux an application can have a preset of its own on either
 lane, and a running instance answers on the command line, over D-Bus and to compositor keybindings,
 and streams its changes to a status bar; on Windows the command line reaches it over a named pipe.
-On Windows the microphone is experimental and off by default ([Windows](#windows) says why).
+On Windows the microphone lane has an echo canceller of its own in front of its voice chain
+([Windows](#windows) says how it finds the echo).
 
 **On Windows, CrossFX needs a virtual playback device that you already have.** It ships no driver:
 it processes the sound that reaches VB-Audio's VB-CABLE (or another virtual cable), or the
@@ -262,21 +263,41 @@ preference:
   is (or was) installed on the machine; otherwise
 - a virtual cable: **VB-Audio's VB-CABLE**, which is donationware, or another virtual cable.
 
-**Microphone processing is experimental on Windows, and off by default.** CrossFX does not cancel
-echo on Windows yet (on Linux PipeWire's echo canceller can stand in front of the voice chain). In
-a call with headphones, the little of the headphones' sound that leaks into the microphone is what
-the call application's own echo canceller takes out; CrossFX's voice chain changes that leak in
-ways the canceller cannot follow — a gate, a compressor, makeup gain, noise suppression and a
-varying delay — so the other person may hear themselves, and a preset with gain such as
-"Noisy Room" can make it howl. Until you turn on **Settings ▸ Experimental ▸ Microphone
-processing**, CrossFX does not capture the microphone, takes no cable for it and does not take the
-recording default for it (it only moves one off a cable CrossFX itself is using, and gives back
-one an earlier run of CrossFX left there). The window, the tray and Settings show no microphone,
-`--status --json` reports the input lane as `"hidden": true` and not enabled, and a command line
-with `--input`, `--next-input`, `--edit=input` or `--noise-suppression` is refused whole. Turned
-on, the voice chain works as on Linux but with no echo cancellation in front of it, which suits
-recording and streaming; turned off again, a running microphone lane stops and gives the
-recording default back, with no restart. On Linux the switch does not exist.
+**The microphone and echo cancellation.** Since 1.1 the microphone lane is an ordinary part of
+CrossFX on Windows, as on Linux, and its voice chain has WebRTC's AEC3 echo canceller in front of
+it (pure Rust, nothing to install). In a call with headphones, a little of the headphones' sound
+leaks into the microphone; the call application's own canceller would take it out, but CrossFX's
+voice chain changes that leak in ways a canceller cannot follow (a gate, a compressor, makeup gain,
+noise suppression), so CrossFX takes it out first, where it is still a plain echo. **Settings ▸
+Microphone ▸ Echo cancellation** is on by default on Windows. The canceller takes the echo from
+what you hear: a loopback of the real playback device, chosen in this order:
+
+1. the device picked under **Settings ▸ Microphone ▸ Echo reference** («Источник эха» in Russian);
+   "Automatic", the default, leaves the choice to the rules below;
+2. the device a call application that records from CrossFX's cable plays to (AyuGram set to
+   play to "Headphones", say);
+3. the device CrossFX's speakers' lane plays to — also while the original FxSound runs and the
+   lane stands aside, since the original then plays to that same device;
+4. the default playback device for communications, then the default device (a virtual one is
+   skipped: nobody hears it directly);
+5. the last device the speakers' lane played to.
+
+With none of them, the microphone runs without cancellation and Settings says *unavailable ·
+choose a device under "Echo reference"*. Until the lane has found that no echo is left, the voice
+preset's makeup gain is held up to 3 dB lower, so that a preset with gain such as "Noisy Room" has
+no echo to build a howl from. `crossfx --status --json` says under `echo_cancel` which device the
+echo comes from and why (`far_end`, `far_end_from`) and what the lane measured: whether an echo
+is heard in the microphone at all (`echo_heard`; with headphones that do not leak there is none),
+whether what is left of it is no louder than the room's noise (`echo_removed`), how much came
+off (`removed_db`, which cannot exceed what the echo stands over the noise), and `echo_left`, set
+when three judged seconds in a row heard an echo left in — the one value that means something is
+wrong. AEC3's own `erle_db`, `converged` and `echo_found` follow a slow estimate of its own and
+are no verdict.
+
+The microphone lane is `Off` until you pick a microphone: CrossFX captures nothing and takes no
+cable for it before that. Whoever had 1.0's Settings ▸ Experimental ▸ Microphone processing off
+finds it so after the update, also when the 1.0 settings still had the lane switched on from
+before; that switch is gone.
 
 The microphone lane needs a virtual cable of its own besides (its playback side is where CrossFX
 writes the processed voice; its recording side is what applications record from), so the
@@ -324,10 +345,11 @@ its "System" entry follows the rule above.
 
 ### What Windows does not have in 1.0
 
-Echo cancellation, applications' presets (Settings ▸ Applications), the D-Bus interface, the
-WirePlumber hook and the compositor shortcuts are Linux's. Processing the sound through the real
-speakers' own system effects (an "APO" engine mode), a driver that CrossFX bundles, a selector
-between audio modes and per-application presets on Windows are not in 1.0.
+Applications' presets (Settings ▸ Applications), the D-Bus interface, the WirePlumber hook and
+the compositor shortcuts are Linux's; echo cancellation, Linux's alone in 1.0, is on Windows too
+since 1.1. Processing the sound through the real speakers' own system effects (an "APO" engine
+mode), a driver that CrossFX bundles, a selector between audio modes and per-application presets
+on Windows are not in 1.0.
 
 ## Fonts
 
@@ -621,7 +643,9 @@ argued in [`crates/crossfx-dsp/src/input/processor.rs`](crates/crossfx-dsp/src/i
 what the speakers actually play go in, and the voice chain records from the echo-cancelled result,
 so a call on speakers does not hear itself. It runs only while something records from
 `CrossFX (Input)`, and if the WebRTC module is missing the microphone keeps working and the window
-says so.
+says so. On Windows the canceller is WebRTC's AEC3 inside CrossFX's own microphone lane, fed a
+loopback of the device you hear ([Windows](#windows) has the details, and
+[`docs/1.1.0-windows-aec.md`](docs/1.1.0-windows-aec.md) the design).
 
 Added latency is the limiter's 1 ms, plus 20 ms for RNNoise and 10 ms for the de-reverb while they
 run. All of it is published to PipeWire and kept current, so a recording application is never told a
@@ -1050,7 +1074,7 @@ Settings tabs among them, stay as they are.
 | `crossfx-dsp` — biquads, graphic EQ, five effects, limiter, leveller, spectrum, engine, voice chain | complete |
 | `crossfx-rnnoise` — RNNoise, vendored from `nnnoiseless`, with an in-place reset and its band gains exposed | complete |
 | `crossfx-ui` — palettes, geometry, assets, widgets, views, dialogs | complete |
-| `crossfx-audio` — the PipeWire backend (Linux): two lanes, per-application routes, echo cancellation; the WASAPI backend (Windows): two lanes on a virtual device | Linux: complete, verified on a live PipeWire 1.6 session, its graph tests run a private daemon. Windows: what 1.0 has, as `docs/1.0.0-windows-port.md` lists it; the end-to-end check on a live machine is run by hand |
+| `crossfx-audio` — the PipeWire backend (Linux): two lanes, per-application routes, echo cancellation; the WASAPI backend (Windows): two lanes on a virtual device, echo cancellation in the microphone lane (`crossfx-aec`) | Linux: complete, verified on a live PipeWire 1.6 session, its graph tests run a private daemon. Windows: what 1.0 has, as `docs/1.0.0-windows-port.md` lists it, and the echo canceller of `docs/1.1.0-windows-aec.md`; the end-to-end checks on a live machine are run by hand |
 | `crossfx-app` — controller, CLI, IPC, D-Bus (Linux), event stream, tray, notifications, window shell | complete on both systems |
 
 The test counts are not kept here: `cargo test --workspace` is the count, and the Linux-only tests
@@ -1098,6 +1122,9 @@ against a Mesa driver before calling it an upstream bug.
 
 [`docs/1.0.0-windows-port.md`](docs/1.0.0-windows-port.md) is the porting matrix: each Linux feature and
 its state in CrossFX for Windows 1.0 — the same, different and how, or not in 1.0.
+[`docs/1.1.0-windows-audio.md`](docs/1.1.0-windows-audio.md) describes how the Windows lanes follow
+the drift between their two clocks, and [`docs/1.1.0-windows-aec.md`](docs/1.1.0-windows-aec.md)
+the Windows microphone lane's echo canceller.
 
 `man crossfx` ([`packaging/crossfx.1`](packaging/crossfx.1) in the tree, `man -l
 packaging/crossfx.1` to read it there) is the reference for using it: every option and its exit

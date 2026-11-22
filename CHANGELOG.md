@@ -7,7 +7,41 @@ whose entries keep the names of their time. The format follows
 
 ## [Unreleased]
 
+### Added
+- **Echo cancellation on Windows.** The microphone lane now runs WebRTC's AEC3 echo canceller in
+  front of the voice chain and every gain, so that the other side of a call does not hear
+  themselves when the headphones' sound leaks into the microphone, and a preset with gain such as
+  "Noisy Room" has no echo to build a howl from. The echo is taken from what you hear: a loopback
+  of the real playback device, chosen in this order: the one picked under Settings > Microphone >
+  "Echo reference", the device a call application recording from CrossFX plays to, the device the
+  speakers' lane plays to (also while the original FxSound runs), the communications default, the
+  default device, and the last device the speakers' lane played to. "Automatic" leaves the choice
+  to these rules; with no device found, the microphone runs without cancellation and Settings
+  says so. Until the lane has found that no echo is left, the voice preset's makeup gain is held
+  up to 3 dB lower. The canceller is pure Rust (the `sonora` crates): nothing is installed for it.
+  `--status --json` reports under `echo_cancel` where the echo is taken from and what the lane
+  measured: `detail`, `far_end`, `far_end_from`, `echo_left`, `echo_heard`, `removed_db`,
+  `echo_removed`, `gain_capped`, `floor_db`, `erle_db`, `delay_ms`, `converged`, `echo_found` and
+  `non_finite_samples`; the text `--status` adds the far end, the echo removed and the delay to its
+  `echo_cancel:` line. `docs/1.1.0-windows-aec.md` describes the design.
+
 ### Changed
+- **Microphone processing on Windows is no longer experimental.** With its echo canceller, the
+  microphone is an ordinary part of CrossFX on Windows, as on Linux: the window, the tray and
+  Settings > Microphone show it, and Settings > Experimental has no "Microphone processing" any
+  more. What a 1.0 user finds on the first start of 1.1:
+  - With "Microphone processing" off (the default), the microphone is shown, and its lane is
+    `Off` until you pick a microphone. Nothing is captured and no cable is taken before that,
+    also when the 1.0 settings still had the lane switched on from before.
+  - With it on, the lane comes up as in 1.0, now with echo cancellation.
+  - Echo cancellation is on on Windows until you switch it off in Settings > Microphone. A 1.0
+    settings file always says `echo_cancel = false`, which nobody on Windows could have chosen,
+    so it is read as on; your own choice is kept from then on (`echo_cancel_chosen`).
+  - Command lines with `--input`, `--next-input`, `--edit=input` or `--noise-suppression` are no
+    longer refused, and `--status --json` reports the input lane as not hidden.
+  The settings file gains `echo_cancel_chosen` and `echo_reference`, written only when set; 1.0's
+  `windows_microphone` is kept and is now also set when you pick a microphone, so a 1.0 that
+  reads the file again shows the microphone.
 - **The Windows lanes follow the drift between their two clocks smoothly.** A Windows lane
   captures on one device's clock and plays on another's. 1.0 made up the difference by skipping
   or repeating one frame per write, which covered at most about 2000 ppm at 48 kHz: devices

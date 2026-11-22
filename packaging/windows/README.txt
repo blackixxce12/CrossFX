@@ -13,6 +13,15 @@ or the FxSound Audio Enhancer driver that comes with the original FxSound. While
 FxSound runs, CrossFX leaves the speakers to it: it neither processes their sound nor changes the
 default playback device.
 
+The microphone has a lane of its own, which needs a second virtual cable: CrossFX writes the
+processed voice to its playback side, and call and recording applications record from its
+recording side. The lane is off until you pick a microphone. In front of its voice chain an echo
+canceller takes the sound you hear out of the microphone, so that the other side of a call does
+not hear themselves, even with headphones. It is on until you switch it off in Settings >
+Microphone > Echo cancellation, and it takes the echo from the playback device you hear, which
+CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under Echo reference
+on the same page.
+
 What is in this folder
 
   crossfx.exe       the program
@@ -54,6 +63,15 @@ CrossFX — это программа для улучшения звука FxSou
 FxSound Audio Enhancer из оригинального FxSound. Пока работает оригинальный FxSound, CrossFX
 уступает ему динамики: не обрабатывает их звук и не меняет устройство воспроизведения
 по умолчанию.
+
+У микрофона свой тракт, и ему нужен второй виртуальный кабель: CrossFX выводит обработанный
+голос на его сторону воспроизведения, а программы для звонков и записи берут звук с его стороны
+записи. Тракт выключен, пока вы не выберете микрофон. Перед голосовой цепочкой стоит
+эхоподавление: оно убирает из сигнала микрофона звук, который вы слышите, чтобы собеседник не
+слышал самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы не выключите его
+в разделе «Настройки ▸ Микрофон ▸ Эхоподавление», и берёт эхо с того устройства
+воспроизведения, которое вы слышите: CrossFX находит его сам. Если он выбрал не то устройство
+или не нашёл никакого, укажите нужное там же, в пункте «Источник эха».
 
 Содержимое этой папки
 
