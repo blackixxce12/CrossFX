@@ -18,8 +18,10 @@ whose entries keep the names of their time. The format follows
   plays to; if you hear another, pick it under "Echo reference"), the communications default, the
   default device, and the last device the speakers' lane played to. "Automatic" leaves the choice
   to these rules; with no device found, the microphone runs without cancellation and Settings says
-  so. Until the lane has found that no echo is left, the voice preset's makeup gain is held up to
-  3 dB lower. The canceller is pure Rust (the `sonora` crates): nothing is installed for it.
+  so. When that device changes, the microphone is restarted for it (a break of about a tenth of a
+  second) only once the new device has held for half a second, so a device that flickers costs
+  nothing. Until the lane has found that no echo is left, the voice preset's makeup gain is held
+  up to 3 dB lower. The canceller is pure Rust (the `sonora` crates): nothing is installed for it.
   `--status --json` reports under `echo_cancel` where the echo is taken from and what the lane
   measured: `detail`, `far_end`, `far_end_from`, `echo_left`, `echo_heard`, `removed_db`,
   `echo_removed`, `gain_capped`, `floor_db`, `erle_db`, `delay_ms`, `converged`, `echo_found`,

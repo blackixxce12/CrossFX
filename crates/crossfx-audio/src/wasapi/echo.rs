@@ -58,6 +58,15 @@ pub(crate) const STATS_EVERY: Duration = Duration::from_secs(1);
 /// growing backoff rather than every 200 ms: each restart is a hole in the user's voice.
 pub(crate) const FAR_STABLE: Duration = Duration::from_secs(30);
 
+/// How long a new choice of the far device ("Echo reference", or what the rules choose: the call
+/// application's device, the output lane's, the defaults) must hold before a running microphone
+/// stream is restarted for it (the owner's answer of 2026-11-23, «Да, 0,5 с», to Q3-F10). A
+/// choice that changes back within it restarts nothing, and another change starts the wait again:
+/// a flickering device costs no holes in the user's voice. Waited on the control thread's own
+/// beats (its 200 ms tick and every settle), never by blocking: the restart comes at the first
+/// settle after the hold, so within a tick of it. A stream that starts takes the choice at once.
+pub(crate) const FAR_CHANGE_HOLD: Duration = Duration::from_millis(500);
+
 /// The far device is gone, or its loopback could not be opened, for longer than
 /// [`SPEAKERS_GRACE`]: the Linux text, which the app knows.
 pub(crate) const WAITING_FOR_SPEAKERS: &str = "waiting for the speakers";
@@ -157,6 +166,9 @@ pub(crate) struct FarEnd {
     pub(crate) reported: Option<(bool, String)>,
     /// When the canceller's findings were last sent.
     pub(crate) stats_at: Option<Instant>,
+    /// A far device chosen otherwise than the running microphone stream's (its ID, `None` for no
+    /// far device), and since when: the change waits [`FAR_CHANGE_HOLD`] ([`FarEnd::holds`]).
+    pub(crate) change: Option<(Option<String>, Instant)>,
 }
 
 impl Default for FarEnd {
@@ -175,6 +187,7 @@ impl Default for FarEnd {
             forget_learnt: false,
             reported: None,
             stats_at: None,
+            change: None,
         }
     }
 }
@@ -194,6 +207,32 @@ impl FarEnd {
         self.reported = Some(report.clone());
         report
     }
+
+    /// Whether a running microphone stream whose canceller takes its far end from `running`
+    /// keeps it, at `now`, while `wanted` is chosen (`None`: no far device): `false` when the two
+    /// are the same, or when `wanted` has been chosen for [`FAR_CHANGE_HOLD`] — the stream is then
+    /// restarted for it — and `true` meanwhile. A choice other than the one waited for starts the
+    /// wait again; one back to `running` ends it.
+    pub(crate) fn holds(
+        &mut self,
+        running: Option<&str>,
+        wanted: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        if running == wanted {
+            self.change = None;
+            return false;
+        }
+        match &self.change {
+            Some((to, since)) if to.as_deref() == wanted => {
+                now.saturating_duration_since(*since) < FAR_CHANGE_HOLD
+            }
+            _ => {
+                self.change = Some((wanted.map(str::to_owned), now));
+                true
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,6 +245,54 @@ mod tests {
             id: "speakers".to_owned(),
             rule: FarRule::OutputLane,
         }
+    }
+
+    /// Q3-F10, «Да, 0,5 с»: a new far device is waited for [`FAR_CHANGE_HOLD`]; a flip back
+    /// within it ends the wait, another change starts it again, and the same device never waits.
+    #[test]
+    fn a_new_far_device_is_held_for_half_a_second_and_a_flip_back_ends_the_wait() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut far = FarEnd::default();
+        assert!(
+            !far.holds(Some("a"), Some("a"), at(0)),
+            "nothing to wait for"
+        );
+        assert_eq!(far.change, None);
+        // A to B: held until B has been chosen for the whole hold, then let go.
+        assert!(far.holds(Some("a"), Some("b"), at(0)));
+        assert!(far.holds(Some("a"), Some("b"), at(200)));
+        assert!(far.holds(Some("a"), Some("b"), at(499)));
+        assert!(!far.holds(Some("a"), Some("b"), at(500)));
+        // B, back to A within the hold: nothing to restart, and the wait is over.
+        let mut far = FarEnd::default();
+        assert!(far.holds(Some("a"), Some("b"), at(0)));
+        assert!(!far.holds(Some("a"), Some("a"), at(300)));
+        assert_eq!(far.change, None);
+        assert!(
+            far.holds(Some("a"), Some("b"), at(400)),
+            "B again: a new wait"
+        );
+        assert!(far.holds(Some("a"), Some("b"), at(800)));
+        assert!(!far.holds(Some("a"), Some("b"), at(900)));
+        // B then C: C waits its own hold from when it was chosen.
+        let mut far = FarEnd::default();
+        assert!(far.holds(Some("a"), Some("b"), at(0)));
+        assert!(far.holds(Some("a"), Some("c"), at(300)));
+        assert!(far.holds(Some("a"), Some("c"), at(600)));
+        assert!(!far.holds(Some("a"), Some("c"), at(800)));
+        // No far device chosen, or one chosen where there was none: a change like any other.
+        let mut far = FarEnd::default();
+        assert!(far.holds(Some("a"), None, at(0)));
+        assert!(!far.holds(Some("a"), None, at(500)));
+        let mut far = FarEnd::default();
+        assert!(far.holds(None, Some("a"), at(0)));
+        assert!(!far.holds(None, Some("a"), at(500)));
+        assert_eq!(
+            FAR_CHANGE_HOLD,
+            Duration::from_millis(500),
+            "the owner's 0.5 s"
+        );
     }
 
     /// Design §5's table: running only while the canceller is fed; off, closed or starting is

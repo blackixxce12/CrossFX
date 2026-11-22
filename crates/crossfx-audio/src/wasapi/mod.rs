@@ -3338,13 +3338,16 @@ impl<S: System> Engine<S> {
                 generation: 0,
                 echo: None,
             },
-            DeviceDirection::Input => StreamPlan {
-                direction,
-                capture: selection.target.clone(),
-                render: virtual_device.render.clone(),
-                generation: 0,
-                echo: self.echo_plan(),
-            },
+            DeviceDirection::Input => {
+                let echo = self.held_echo_plan(&selection.target, &virtual_device.render, now);
+                StreamPlan {
+                    direction,
+                    capture: selection.target.clone(),
+                    render: virtual_device.render.clone(),
+                    generation: 0,
+                    echo,
+                }
+            }
         };
         let running = self
             .lanes
@@ -3401,6 +3404,35 @@ impl<S: System> Engine<S> {
         }
         let far = self.far.choice.id()?.to_owned();
         Some(EchoPlan { far })
+    }
+
+    /// The echo canceller the input lane's rules give a microphone stream on `capture` and
+    /// `render`: the current choice ([`Self::echo_plan`]) for a stream that starts — none runs, or
+    /// the one that runs is on other devices, and starts again anyway — and while echo
+    /// cancellation is off; for the stream that runs there, the far device it runs with until
+    /// another one has been chosen for [`echo::FAR_CHANGE_HOLD`] ([`echo::FarEnd::holds`]).
+    fn held_echo_plan(&mut self, capture: &str, render: &str, now: Instant) -> Option<EchoPlan> {
+        let wanted = self.echo_plan();
+        let running = match self.lanes.input.stream.as_ref() {
+            Some(stream)
+                if self.echo_cancel
+                    && stream.plan().capture == capture
+                    && stream.plan().render == render =>
+            {
+                stream.plan().echo.clone()
+            }
+            _ => {
+                self.far.change = None;
+                return wanted;
+            }
+        };
+        let far = |plan: &Option<EchoPlan>| plan.as_ref().map(|plan| plan.far.clone());
+        let (from, to) = (far(&running), far(&wanted));
+        if self.far.holds(from.as_deref(), to.as_deref(), now) {
+            running
+        } else {
+            wanted
+        }
     }
 
     /// Choose the echo canceller's far device ([`endpoints::far_end`]) from what is known now —
@@ -3510,15 +3542,18 @@ impl<S: System> Engine<S> {
 
     /// Follow the echo canceller's far device while the microphone's stream runs with it on
     /// ([`echo`]): restart the stream when the device chosen is another than the one it runs
-    /// with; and when its far device could not be had — held in exclusive mode, gone, failed —
-    /// try it on the backoff by opening and closing a loopback of it here, restarting the stream
-    /// only once that succeeds. A far device gone has the endpoints read again: it may have been
-    /// unplugged, and another one is chosen.
+    /// with and has been chosen for [`echo::FAR_CHANGE_HOLD`] — until then nothing restarts and
+    /// nothing is probed, and a choice back to the running device ends the wait; and when its far
+    /// device could not be had — held in exclusive mode, gone, failed — try it on the backoff by
+    /// opening and closing a loopback of it here, restarting the stream only once that succeeds.
+    /// A far device gone has the endpoints read again: it may have been unplugged, and another one
+    /// is chosen.
     fn follow_far_end(&mut self, now: Instant) {
         let Some(stream) = self.lanes.input.stream.as_ref() else {
             self.far.waiting_since = None;
             self.far.next_probe = None;
             self.far.running_since = None;
+            self.far.change = None;
             return;
         };
         if !self.echo_cancel {
@@ -3528,6 +3563,13 @@ impl<S: System> Engine<S> {
         let running = stream.plan().echo.clone();
         self.choose_far(now);
         let wanted = self.echo_plan();
+        let far = |plan: &Option<EchoPlan>| plan.as_ref().map(|plan| plan.far.clone());
+        let (from, to) = (far(&running), far(&wanted));
+        if self.far.holds(from.as_deref(), to.as_deref(), now) {
+            // Another far device, chosen less than the hold ago (Q3-F10): the stream runs on as it
+            // is, and the next settle looks again.
+            return;
+        }
         if running != wanted {
             log::info!(
                 "input lane: the microphone's stream restarts with the echo canceller's far end \
