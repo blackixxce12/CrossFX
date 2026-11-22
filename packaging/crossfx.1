@@ -1668,7 +1668,9 @@ without it and
 says
 .IR "no device to take the echo from" .
 The lane captures nothing and takes no cable until a microphone is picked for
-it; a 1.0 settings file whose Microphone processing was off keeps the lane off.
+it. Whether it comes up is its own switch's alone, as on Linux: a 1.0 settings
+file whose lane is switched on brings it up at the first start of 1.1, whatever
+its Microphone processing said.
 .PP
 While the original FxSound (FxSound.exe) runs, the output lane stands aside: it
 takes no default and processes nothing, and says why. CrossFX never reads or

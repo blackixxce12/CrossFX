@@ -32,19 +32,26 @@ whose entries keep the names of their time. The format follows
 - **Microphone processing on Windows is no longer experimental.** With its echo canceller, the
   microphone is an ordinary part of CrossFX on Windows, as on Linux: the window, the tray and
   Settings > Microphone show it, and Settings > Experimental has no "Microphone processing" any
-  more. What a 1.0 user finds on the first start of 1.1:
-  - With "Microphone processing" off (the default), the microphone is shown, and its lane is
-    `Off` until you pick a microphone. Nothing is captured and no cable is taken before that,
-    also when the 1.0 settings still had the lane switched on from before.
-  - With it on, the lane comes up as in 1.0, now with echo cancellation.
+  more. Whether the microphone's lane comes up is decided by its own switch alone (the settings'
+  `input_enabled`), as on Linux. What a 1.0 user finds on the first start of 1.1:
+  - Never switched the microphone on (a fresh 1.0 install: "Microphone processing" off, the
+    lane off): the microphone is shown, and its lane is `Off` until you pick a microphone.
+    Nothing is captured and no cable is taken before that.
+  - **"Microphone processing" off, but the lane still switched on in the settings** (it was
+    turned on once and the switch turned off later; 1.0 kept the lane for next time): **the lane
+    comes up at once** on the microphone it remembers, now with echo cancellation, and captures
+    without asking again. Pick `Off` under Settings > Microphone to stop it.
+  - "Microphone processing" on and the lane on: the lane comes up as in 1.0, now with echo
+    cancellation. With the lane off, the microphone is shown and stays `Off`.
   - Echo cancellation is on on Windows until you switch it off in Settings > Microphone. A 1.0
     settings file always says `echo_cancel = false`, which nobody on Windows could have chosen,
     so it is read as on; your own choice is kept from then on (`echo_cancel_chosen`).
   - Command lines with `--input`, `--next-input`, `--edit=input` or `--noise-suppression` are no
     longer refused, and `--status --json` reports the input lane as not hidden.
-  The settings file gains `echo_cancel_chosen` and `echo_reference`, written only when set; 1.0's
-  `windows_microphone` is kept and is now also set when you pick a microphone, so a 1.0 that
-  reads the file again shows the microphone.
+  The settings file gains `echo_cancel_chosen` and `echo_reference`, written only when set, and
+  `input_enabled` is read and written as it is, never rewritten. 1.0's `windows_microphone` no
+  longer decides anything; it is kept, and is set when you switch the microphone on, so a 1.0
+  that reads the file again shows the microphone.
 - **The Windows lanes follow the drift between their two clocks smoothly.** A Windows lane
   captures on one device's clock and plays on another's. 1.0 made up the difference by skipping
   or repeating one frame per write, which covered at most about 2000 ppm at 48 kHz: devices

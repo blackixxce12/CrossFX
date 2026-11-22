@@ -297,9 +297,11 @@ wrong. AEC3's own `erle_db`, `converged` and `echo_found` follow a slow estimate
 are no verdict.
 
 The microphone lane is `Off` until you pick a microphone: CrossFX captures nothing and takes no
-cable for it before that. Whoever had 1.0's Settings ▸ Experimental ▸ Microphone processing off
-finds it so after the update, also when the 1.0 settings still had the lane switched on from
-before; that switch is gone.
+cable for it before that. Whether it comes up is its own switch's alone, as on Linux; 1.0's
+Settings ▸ Experimental ▸ Microphone processing is gone and decides nothing. So settings from 1.0
+that still have the lane switched on (it was turned on once, and Microphone processing turned off
+later) bring it up at the first start of 1.1, with echo cancellation; pick `Off` under Settings ▸
+Microphone to stop it.
 
 The microphone lane needs a virtual cable of its own besides (its playback side is where CrossFX
 writes the processed voice; its recording side is what applications record from), so the

@@ -28,12 +28,14 @@ pub struct Platform {
     /// 1.1.0, when Windows got its echo canceller (the owner's decision, 2026-11-22); in 1.0
     /// Windows was the one without.
     pub microphone_by_default: bool,
-    /// The microphone lane captures nothing until the user has said yes to it once: picked a
-    /// microphone for it, or ticked 1.0's "Microphone processing" — both recorded as
-    /// [`crate::Settings::windows_microphone`]. Windows, where 1.0 kept the microphone behind that
-    /// switch: a 1.0 file whose microphone was never allowed must not start capturing it in 1.1,
-    /// whatever its `input_enabled` says. Linux never had the switch and never needs the key.
-    pub microphone_consent: bool,
+    /// 1.0 on this platform kept the microphone behind Settings ▸ Experimental ▸ "Microphone
+    /// processing" ([`crate::Settings::windows_microphone`]): Windows. 1.1 decides nothing by that
+    /// key — whether the microphone lane comes up is `input_enabled`'s alone, as on Linux (the
+    /// owner's answer of 2026-11-23, «Включать сразу») — but still sets it when the user switches
+    /// the microphone on ([`crate::Settings::set_lane_enabled`]), so that going back to 1.0 shows
+    /// the microphone the user chose in 1.1 instead of hiding a lane they had switched on. Linux
+    /// never had the switch and never writes the key.
+    pub microphone_switch_in_1_0: bool,
     /// Echo cancellation is on until the user switches it off ([`crate::Settings::echo_cancel`],
     /// [`crate::Settings::echo_cancel_chosen`]). Windows, where the canceller is what makes the
     /// microphone an ordinary feature (the owner's decision, 2026-11-22); on Linux it stays the
@@ -63,7 +65,7 @@ impl Platform {
         dbus: true,
         echo_cancel: true,
         microphone_by_default: true,
-        microphone_consent: false,
+        microphone_switch_in_1_0: false,
         echo_cancel_by_default: false,
         echo_reference: false,
         wireplumber: true,
@@ -77,7 +79,7 @@ impl Platform {
         dbus: false,
         echo_cancel: true,
         microphone_by_default: true,
-        microphone_consent: true,
+        microphone_switch_in_1_0: true,
         echo_cancel_by_default: true,
         echo_reference: true,
         wireplumber: false,
@@ -112,7 +114,7 @@ mod tests {
             dbus,
             echo_cancel,
             microphone_by_default,
-            microphone_consent,
+            microphone_switch_in_1_0,
             echo_cancel_by_default,
             echo_reference,
             wireplumber,
@@ -123,13 +125,13 @@ mod tests {
         // Linux as it was: the microphone shown, echo cancellation the user's to tick, the far end
         // the output lane's.
         assert!(microphone_by_default);
-        assert!(!(microphone_consent || echo_cancel_by_default || echo_reference));
+        assert!(!(microphone_switch_in_1_0 || echo_cancel_by_default || echo_reference));
 
         let Platform {
             dbus,
             echo_cancel,
             microphone_by_default,
-            microphone_consent,
+            microphone_switch_in_1_0,
             echo_cancel_by_default,
             echo_reference,
             wireplumber,
@@ -138,8 +140,9 @@ mod tests {
         } = Platform::WINDOWS;
         assert!(!(dbus || wireplumber || app_presets || compositor_shortcuts));
         // Windows' own echo canceller (1.1.0), and with it the microphone as an ordinary feature,
-        // behind the user's first yes, since 1.0 kept it behind a switch.
+        // whose lane input_enabled alone brings up; 1.0 kept it behind a switch, whose key 1.1 still
+        // records for a downgrade.
         assert!(echo_cancel && microphone_by_default && echo_reference);
-        assert!(microphone_consent && echo_cancel_by_default);
+        assert!(microphone_switch_in_1_0 && echo_cancel_by_default);
     }
 }

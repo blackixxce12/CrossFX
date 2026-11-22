@@ -417,8 +417,11 @@ pub struct Settings {
     /// the engine never sees this. Whether a lane runs is [`Settings::input_enabled`]'s and
     /// [`Settings::output_enabled`]'s, never this key's.
     pub device_direction: DeviceDirection,
-    /// Whether the input lane comes up at start. `false` until the user gives the microphone lane
-    /// a device: what a fresh install does.
+    /// Whether the input lane comes up at start, on Windows as on Linux
+    /// ([`Settings::lane_enabled`]: only «Like the original FxSound LLC» = Everything keeps it
+    /// down). `false` until the user gives the microphone lane a device: what a fresh install
+    /// does. Read and written as the file has it, 1.0's included: 1.1 never rewrites it (the
+    /// owner's answer of 2026-11-23).
     pub input_enabled: bool,
     /// Whether the output lane comes up at start. `true` unless the user detached it: the
     /// original's behaviour, and what a fresh install does.
@@ -536,17 +539,17 @@ pub struct Settings {
     pub export_unshifted: bool,
 
     // ---- experimental ------------------------------------------------------------------------
-    /// Whether the user has said yes to the microphone lane on Windows. In 1.0 it was Settings ▸
-    /// Experimental ▸ «Обработка микрофона» / "Microphone processing", which kept the microphone
-    /// hidden until ticked, because nothing cancelled echo in front of the voice chain there. From
-    /// 1.1.0 Windows has its canceller and the microphone is shown as on Linux
-    /// ([`Platform::microphone_by_default`]); the key is kept, read and written as before, and is
-    /// now also set by picking a microphone ([`Settings::set_lane_enabled`]). Where the platform
-    /// asks for that yes ([`Platform::microphone_consent`]: Windows) the lane never comes up
-    /// without it ([`Settings::lane_enabled`]), so a 1.0 file whose microphone was never allowed
-    /// does not start capturing it. The switch itself is drawn only where the microphone is not
-    /// shown by default ([`Settings::microphone_hidden`]). Never set on Linux. Written only when
-    /// set.
+    /// 1.0's Settings ▸ Experimental ▸ «Обработка микрофона» / "Microphone processing" on
+    /// Windows, which kept the microphone hidden and its lane down until ticked, because nothing
+    /// cancelled echo in front of the voice chain there. From 1.1.0 Windows has its canceller and
+    /// the microphone is shown as on Linux ([`Platform::microphone_by_default`]), and whether its
+    /// lane comes up is [`Settings::input_enabled`]'s alone (the owner's answer of 2026-11-23):
+    /// this key decides nothing any more. It is kept, read and written as before, and is also set
+    /// when the user switches the microphone on ([`Settings::set_lane_enabled`],
+    /// [`Platform::microphone_switch_in_1_0`]: Windows), so that a downgrade to 1.0 shows the
+    /// microphone the user chose. The switch itself is drawn only where the microphone is not
+    /// shown by default ([`Settings::microphone_hidden`]): nowhere since 1.1.0. Never set on
+    /// Linux. Written only when set.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub windows_microphone: bool,
 
@@ -1028,7 +1031,7 @@ impl Settings {
     /// ([`ParityClass::Full`]), and on a platform where the microphone is not an ordinary
     /// feature ([`Platform::microphone_by_default`]: neither platform since 1.1.0, Windows in 1.0)
     /// until Settings ▸ Experimental ▸ "Microphone processing" allows it
-    /// ([`Settings::windows_microphone`]).
+    /// ([`Settings::windows_microphone`]). On both platforms since 1.1.0 only the first applies.
     ///
     /// The one question every place that shows or drives the microphone asks: the main window,
     /// the Lite view, Settings' Microphone pane, the tray, the notices, the status document, the
@@ -1041,32 +1044,27 @@ impl Settings {
             || (!platform.microphone_by_default && !self.windows_microphone)
     }
 
-    /// Whether the user has said yes to the microphone lane on `platform`: always where the
-    /// platform does not ask for it, and [`Settings::windows_microphone`] where it does
-    /// ([`Platform::microphone_consent`]: Windows).
-    #[must_use]
-    pub const fn microphone_allowed(&self, platform: Platform) -> bool {
-        !platform.microphone_consent || self.windows_microphone
-    }
-
-    /// Whether a lane comes up at start. The microphone's never does while it is hidden
-    /// ([`Settings::microphone_hidden`]), nor before the user has said yes to it
-    /// ([`Settings::microphone_allowed`]), whatever `input_enabled` says: the key is kept, and
-    /// decides again once it is shown.
+    /// Whether a lane comes up at start. The microphone's does when [`Settings::input_enabled`]
+    /// says so and it is not hidden ([`Settings::microphone_hidden`]: «Like the original FxSound
+    /// LLC» = Everything); nothing else decides, on Windows as on Linux (the owner's answer of
+    /// 2026-11-23). A hidden microphone keeps its key, which decides again once it is shown.
     #[must_use]
     pub fn lane_enabled(&self, direction: DeviceDirection) -> bool {
+        self.lane_enabled_on(direction, PLATFORM)
+    }
+
+    /// [`Settings::lane_enabled`] on `platform`: the seam the tests use.
+    #[must_use]
+    pub fn lane_enabled_on(&self, direction: DeviceDirection, platform: Platform) -> bool {
         match direction {
             DeviceDirection::Output => self.output_enabled,
-            DeviceDirection::Input => {
-                self.input_enabled
-                    && !self.microphone_hidden(PLATFORM)
-                    && self.microphone_allowed(PLATFORM)
-            }
+            DeviceDirection::Input => self.input_enabled && !self.microphone_hidden(platform),
         }
     }
 
-    /// Record whether a lane comes up at start. Switching the microphone's on is the user's yes
-    /// to it, which a platform that asks for one records ([`Settings::windows_microphone`]).
+    /// Record whether a lane comes up at start. Switching the microphone's on also sets 1.0's
+    /// "Microphone processing" where 1.0 had it ([`Platform::microphone_switch_in_1_0`]), so that
+    /// a downgrade to 1.0 shows the microphone; 1.1 decides nothing by it.
     pub fn set_lane_enabled(&mut self, direction: DeviceDirection, enabled: bool) {
         self.set_lane_enabled_on(direction, enabled, PLATFORM);
     }
@@ -1082,7 +1080,7 @@ impl Settings {
             DeviceDirection::Output => self.output_enabled = enabled,
             DeviceDirection::Input => {
                 self.input_enabled = enabled;
-                if enabled && platform.microphone_consent {
+                if enabled && platform.microphone_switch_in_1_0 {
                     self.windows_microphone = true;
                 }
             }
@@ -1100,18 +1098,13 @@ impl Settings {
     }
 
     /// What `platform` makes of a file written by 1.0 or by this version, run with every
-    /// [`Settings::sanitise`] on [`PLATFORM`]. Two things, both Windows' since 1.1.0:
-    ///
-    /// - Where the microphone needs the user's yes ([`Platform::microphone_consent`]), a
-    ///   microphone lane switched on without it is switched off: 1.0 kept `input_enabled` while
-    ///   "Microphone processing" was off (or was never on), and the lane was then hidden and
-    ///   down. Now that the microphone is shown, the file says what the window shows: `Off`.
-    /// - Where echo cancellation is on by default ([`Platform::echo_cancel_by_default`]), it is
-    ///   on unless the user chose otherwise ([`Settings::echo_cancel_chosen`]).
+    /// [`Settings::sanitise`] on [`PLATFORM`]: where echo cancellation is on by default
+    /// ([`Platform::echo_cancel_by_default`]: Windows since 1.1.0), it is on unless the user chose
+    /// otherwise ([`Settings::echo_cancel_chosen`]). Nothing else: [`Settings::input_enabled`] is
+    /// read and written as the file has it, so a 1.0 file whose "Microphone processing" was off
+    /// and whose lane was on brings the lane up at the first start of 1.1 (the owner's answer of
+    /// 2026-11-23, «Включать сразу»).
     pub fn settle_for(&mut self, platform: Platform) {
-        if !self.microphone_allowed(platform) {
-            self.input_enabled = false;
-        }
         if platform.echo_cancel_by_default && !self.echo_cancel_chosen {
             self.echo_cancel = true;
         }
@@ -1551,10 +1544,9 @@ num_bands = 4000000
         parsed.sanitise();
         assert!(!parsed.input_enabled);
         assert!(!parsed.lane_enabled(DeviceDirection::Input));
-        // And the converse: the lane on while the window edits the speakers (allowed, as Windows
-        // asks: `windows_microphone`).
-        let text = "device_direction = \"output\"\ninput_enabled = true\noutput_enabled = false\n\
-                    windows_microphone = true\n";
+        // And the converse: the lane on while the window edits the speakers, on Windows too without
+        // 1.0's "Microphone processing" (`input_enabled` alone decides since 1.1.0).
+        let text = "device_direction = \"output\"\ninput_enabled = true\noutput_enabled = false\n";
         let mut parsed: Settings = toml::from_str(text).expect("parse");
         parsed.sanitise();
         assert!(parsed.input_enabled);
@@ -1577,10 +1569,7 @@ num_bands = 4000000
 
     #[test]
     fn the_lane_switches_are_written_and_read_back() {
-        let mut s = Settings {
-            windows_microphone: true,
-            ..Settings::default()
-        };
+        let mut s = Settings::default();
         s.set_lane_enabled(DeviceDirection::Output, false);
         s.set_lane_enabled(DeviceDirection::Input, true);
         assert!(!s.lane_enabled(DeviceDirection::Output));
@@ -1647,66 +1636,165 @@ num_bands = 4000000
     }
 
     #[test]
-    fn a_release_candidate_file_on_the_microphone_opens_with_its_lane_off_on_windows() {
+    fn a_release_candidate_file_on_the_microphone_brings_its_lane_up_on_both() {
         // What 1.0.0-rc.1 wrote for a tester editing the microphone, with its lane on, and no
-        // "Microphone processing": 1.0 kept that lane hidden and down, and 1.1, which shows the
-        // microphone, does not start capturing it either. Linux, which never asked, keeps it on.
+        // "Microphone processing": 1.0 kept that lane hidden and down; 1.1 shows the microphone
+        // and, on Windows as on Linux, brings its lane up as `input_enabled` says (the owner's
+        // answer of 2026-11-23, «Включать сразу»).
         let text = "device_direction = \"input\"\ninput_enabled = true\n\
                     input_device_name = \"{0.0.1.00000000}.{mic}\"\ninput_preset = \"Noisy Room\"\n";
         let parsed: Settings = toml::from_str(text).expect("parse");
         assert!(!parsed.windows_microphone);
         assert!(parsed.input_enabled, "the key is read as written");
         assert!(!parsed.microphone_hidden(PLATFORM), "shown on both");
-        assert_eq!(
-            parsed.lane_enabled(DeviceDirection::Input),
-            cfg!(not(windows))
-        );
+        assert!(parsed.lane_enabled(DeviceDirection::Input));
         assert_eq!(parsed.edit_direction(), DeviceDirection::Input);
         assert_eq!(
             parsed.selected_preset(),
             parsed.preset_for_direction(DeviceDirection::Input)
         );
-        for (platform, kept) in [(Platform::WINDOWS, false), (Platform::LINUX, true)] {
+        for platform in [Platform::WINDOWS, Platform::LINUX] {
             let mut settled = parsed.clone();
             settled.settle_for(platform);
-            assert_eq!(settled.input_enabled, kept, "{platform:?}");
-            // The microphone it remembers stays remembered for when the lane is switched on.
+            assert!(settled.input_enabled, "{platform:?}: never rewritten");
+            assert!(settled.lane_enabled_on(DeviceDirection::Input, platform));
             assert_eq!(
                 settled.device_name(DeviceDirection::Input),
                 "{0.0.1.00000000}.{mic}"
             );
-            assert!(!settled.windows_microphone);
+            assert!(!settled.windows_microphone, "1.1 sets it only on a switch");
         }
     }
 
     #[test]
-    fn picking_a_microphone_is_the_yes_windows_asks_for_and_linux_never_records() {
+    fn every_1_0_file_brings_the_microphone_lane_up_exactly_when_input_enabled_says_so() {
+        // Every combination of the three keys a 1.0 file may carry, each absent, false or true,
+        // on both platforms: `input_enabled` alone decides whether the lane comes up (absent =
+        // false, a fresh install's), nothing rewrites it or `windows_microphone`, and
+        // `echo_cancel` is on on Windows (on by default, not chosen) and as written on Linux.
+        // A save and a load later the same holds.
+        let values: [Option<bool>; 3] = [None, Some(false), Some(true)];
+        let mut cases = 0;
+        for windows_microphone in values {
+            for input_enabled in values {
+                for echo_cancel in values {
+                    let mut text = String::new();
+                    for (key, value) in [
+                        ("windows_microphone", windows_microphone),
+                        ("input_enabled", input_enabled),
+                        ("echo_cancel", echo_cancel),
+                    ] {
+                        if let Some(value) = value {
+                            text.push_str(&format!("{key} = {value}\n"));
+                        }
+                    }
+                    let parsed: Settings = toml::from_str(&text).expect("parse");
+                    let lane = input_enabled.unwrap_or(false);
+                    for platform in [Platform::WINDOWS, Platform::LINUX] {
+                        let what = format!("{platform:?}\n{text}");
+                        let mut settled = parsed.clone();
+                        settled.settle_for(platform);
+                        assert_eq!(settled.input_enabled, lane, "{what}");
+                        assert_eq!(
+                            settled.lane_enabled_on(DeviceDirection::Input, platform),
+                            lane,
+                            "{what}"
+                        );
+                        assert_eq!(
+                            settled.windows_microphone,
+                            windows_microphone.unwrap_or(false),
+                            "{what}"
+                        );
+                        assert!(!settled.microphone_hidden(platform), "{what}");
+                        assert_eq!(
+                            settled.echo_cancel,
+                            platform.echo_cancel_by_default || echo_cancel.unwrap_or(false),
+                            "{what}"
+                        );
+                        // The parity rule is unchanged: Everything keeps the lane down where it
+                        // is offered (this version runs it as Interface and sound).
+                        let mut everything = settled.clone();
+                        everything.windows_parity = WindowsParity::Full;
+                        assert_eq!(
+                            everything.lane_enabled_on(DeviceDirection::Input, platform),
+                            lane && !WindowsParity::Full.offered(),
+                            "{what}"
+                        );
+                        // Saved and read back: the same lane, the key written as it was.
+                        let saved = toml::to_string_pretty(&settled).expect("serialise");
+                        assert!(
+                            saved.contains(&format!("input_enabled = {lane}")),
+                            "{what}\n{saved}"
+                        );
+                        let mut back: Settings = toml::from_str(&saved).expect("parse back");
+                        back.settle_for(platform);
+                        assert_eq!(
+                            back.lane_enabled_on(DeviceDirection::Input, platform),
+                            lane,
+                            "{what}"
+                        );
+                        cases += 1;
+                    }
+                    // This build's own sanitise, which load_from and save_to run, the same.
+                    let mut sanitised = parsed.clone();
+                    sanitised.sanitise();
+                    assert_eq!(sanitised.input_enabled, lane, "{text}");
+                    assert_eq!(
+                        sanitised.lane_enabled(DeviceDirection::Input),
+                        lane,
+                        "{text}"
+                    );
+                }
+            }
+        }
+        assert_eq!(cases, 54);
+        // A fresh install captures nothing on either platform.
+        for platform in [Platform::WINDOWS, Platform::LINUX] {
+            let mut fresh = Settings::default();
+            fresh.settle_for(platform);
+            assert!(!fresh.input_enabled, "{platform:?}");
+            assert!(!fresh.lane_enabled_on(DeviceDirection::Input, platform));
+            assert!(fresh.lane_enabled_on(DeviceDirection::Output, platform));
+            assert!(!fresh.windows_microphone);
+            assert_eq!(fresh.echo_cancel, platform.echo_cancel_by_default);
+        }
+        let mut fresh = Settings::default();
+        fresh.sanitise();
+        assert!(!fresh.lane_enabled(DeviceDirection::Input));
+    }
+
+    #[test]
+    fn switching_the_microphone_on_records_1_0_s_switch_on_windows_and_decides_nothing() {
         let mut windows = Settings::default();
         windows.set_lane_enabled_on(DeviceDirection::Input, true, Platform::WINDOWS);
         assert!(windows.input_enabled && windows.windows_microphone);
-        assert!(windows.microphone_allowed(Platform::WINDOWS));
-        // Switching it off does not take the yes back: picking it again needs no new one, and a
-        // 1.0 reading the file shows the microphone it was switched off on.
+        assert!(windows.lane_enabled_on(DeviceDirection::Input, Platform::WINDOWS));
+        // Switching it off keeps the record, so a 1.0 reading the file shows the microphone it
+        // was switched off on; the lane is down because `input_enabled` says so.
         windows.set_lane_enabled_on(DeviceDirection::Input, false, Platform::WINDOWS);
         assert!(!windows.input_enabled && windows.windows_microphone);
+        assert!(!windows.lane_enabled_on(DeviceDirection::Input, Platform::WINDOWS));
         let mut settled = windows.clone();
         settled.settle_for(Platform::WINDOWS);
+        assert_eq!(settled.input_enabled, windows.input_enabled);
         assert_eq!(settled.windows_microphone, windows.windows_microphone);
 
         let mut linux = Settings::default();
         linux.set_lane_enabled_on(DeviceDirection::Input, true, Platform::LINUX);
         assert!(linux.input_enabled && !linux.windows_microphone);
-        assert!(linux.microphone_allowed(Platform::LINUX));
         let text = toml::to_string_pretty(&linux).expect("serialise");
         assert!(!text.contains("windows_microphone"), "{text}");
-        // A 1.0 file allowed by "Microphone processing" with its lane on keeps it on.
-        let mut allowed = Settings {
-            windows_microphone: true,
+        // The record decides nothing: without it the lane is up, with it and the lane off, down.
+        let unrecorded = Settings {
             input_enabled: true,
             ..Settings::default()
         };
-        allowed.settle_for(Platform::WINDOWS);
-        assert!(allowed.input_enabled);
+        assert!(unrecorded.lane_enabled_on(DeviceDirection::Input, Platform::WINDOWS));
+        let recorded_off = Settings {
+            windows_microphone: true,
+            ..Settings::default()
+        };
+        assert!(!recorded_off.lane_enabled_on(DeviceDirection::Input, Platform::WINDOWS));
     }
 
     #[test]
