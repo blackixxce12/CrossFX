@@ -4,6 +4,7 @@ members = [
     "crates/crossfx-core",
     "crates/crossfx-dsp",
     "crates/crossfx-rnnoise",
+    "crates/crossfx-aec",
     "crates/crossfx-preset",
     "crates/crossfx-audio",
     "crates/crossfx-ui",
@@ -28,6 +29,10 @@ crossfx-dsp = { path = "crates/crossfx-dsp" }
 # an AGPL-3.0 work may incorporate; its `COPYING` travels with it, and the model weights are
 # embedded in the crate rather than loaded from a file.
 crossfx-rnnoise = { path = "crates/crossfx-rnnoise" }
+# The echo canceller of the Windows microphone lane: WebRTC AEC3 through `sonora`, a pure-Rust port
+# of WebRTC audio processing (BSD-3-Clause; no C++, meson or Python in the build). See
+# `crates/crossfx-aec`.
+sonora = { version = "0.3.0", default-features = false }
 crossfx-preset = { path = "crates/crossfx-preset" }
 crossfx-audio = { path = "crates/crossfx-audio" }
 crossfx-ui = { path = "crates/crossfx-ui" }
@@ -113,4 +118,9 @@ codegen-units = 1
 panic = "abort"
 
 [profile.dev.package."*"]
+opt-level = 2
+
+# The echo canceller's offline measurements (`crates/crossfx-aec/tests`) build minutes of signals
+# sample by sample, which an unoptimised test build takes over a minute for.
+[profile.dev.package.crossfx-aec]
 opt-level = 2

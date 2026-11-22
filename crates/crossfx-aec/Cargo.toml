@@ -1,0 +1,16 @@
+[package]
+name = "crossfx-aec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CrossFX's acoustic echo canceller for the Windows microphone lane (WebRTC AEC3, through the pure-Rust sonora port)"
+
+[dependencies]
+sonora = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# The offline measurements' FFT convolution of the echo paths (tests/common).
+realfft = { workspace = true }
