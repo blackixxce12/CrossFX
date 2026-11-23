@@ -44,32 +44,46 @@ pub fn of(stream: &TcpStream) -> Peer {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::net::TcpStream;
-    use std::os::unix::fs::MetadataExt;
 
-    use super::{Peer, owner_in};
+    use super::{Peer, judge};
 
     pub fn of(stream: &TcpStream) -> Peer {
         let (Ok(server), Ok(client)) = (stream.local_addr(), stream.peer_addr()) else {
             return Peer::Unknown;
         };
-        // `/proc/self` belongs to this process's effective user.
-        let Ok(me) = std::fs::metadata("/proc/self").map(|meta| meta.uid()) else {
-            return Peer::Unknown;
-        };
-        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            let Ok(text) = std::fs::read_to_string(table) else {
-                continue;
-            };
-            if let Some(owner) = owner_in(&text, client, server) {
-                return if owner == me {
-                    Peer::SameUser
-                } else {
-                    Peer::OtherUser
-                };
-            }
+        let tables: Vec<String> = ["/proc/net/tcp", "/proc/net/tcp6"]
+            .iter()
+            .filter_map(|table| std::fs::read_to_string(table).ok())
+            .collect();
+        let peer = judge(&tables, client, server);
+        if peer == Peer::Unknown {
+            log::debug!("browser server: the socket tables do not name both ends of {client}");
         }
-        log::debug!("browser server: no socket table names the client {client}");
-        Peer::Unknown
+        peer
+    }
+}
+
+/// Who is on the other end, from the kernel's socket tables: the owner of the client's socket
+/// against the owner of this server's own end of the same connection, which this process holds.
+/// That end's owner is exactly the user the kernel gives this process's sockets: not the owner of
+/// `/proc/self`, which is root for a process that is not dumpable (review finding N2), so that a
+/// lookup of "me" elsewhere could take the user's own browser for another user. Either end not
+/// found: [`Peer::Unknown`], served.
+#[cfg(any(target_os = "linux", test))]
+fn judge<T: AsRef<str>>(
+    tables: &[T],
+    client: std::net::SocketAddr,
+    server: std::net::SocketAddr,
+) -> Peer {
+    let find = |local, remote| {
+        tables
+            .iter()
+            .find_map(|table| owner_in(table.as_ref(), local, remote))
+    };
+    match (find(client, server), find(server, client)) {
+        (Some(owner), Some(me)) if owner == me => Peer::SameUser,
+        (Some(_), Some(_)) => Peer::OtherUser,
+        _ => Peer::Unknown,
     }
 }
 
@@ -173,6 +187,36 @@ mod tests {
         let client: SocketAddr = "127.0.0.1:51000".parse().unwrap();
         let text = table(&[(format!("{mapped}:C738"), format!("{mapped}:9C40"), 1002)]);
         assert_eq!(owner_in(&text, client, server), Some(1002));
+    }
+
+    /// "Me" is the owner of the server's own end of the connection, never a lookup elsewhere
+    /// (review finding N2): the same user is served whatever uid that is, another is not, and
+    /// a table missing either end decides nothing.
+    #[test]
+    fn the_client_is_judged_against_the_servers_own_end() {
+        let lo = word(127, 0, 0, 1);
+        let server: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let client: SocketAddr = "127.0.0.1:51000".parse().unwrap();
+        let rows = |server_uid, client_uid| {
+            table(&[
+                (format!("{lo}:9C40"), format!("{lo}:C738"), server_uid),
+                (format!("{lo}:C738"), format!("{lo}:9C40"), client_uid),
+            ])
+        };
+        assert_eq!(judge(&[rows(1000, 1000)], client, server), Peer::SameUser);
+        // Root's own sockets, as a process that is not dumpable would still have its user's.
+        assert_eq!(judge(&[rows(0, 0)], client, server), Peer::SameUser);
+        assert_eq!(judge(&[rows(1000, 1001)], client, server), Peer::OtherUser);
+        // The two ends in different tables (one read per family): still both found.
+        let server_only = table(&[(format!("{lo}:9C40"), format!("{lo}:C738"), 1000)]);
+        let client_only = table(&[(format!("{lo}:C738"), format!("{lo}:9C40"), 1001)]);
+        assert_eq!(
+            judge(&[server_only.clone(), client_only.clone()], client, server),
+            Peer::OtherUser
+        );
+        assert_eq!(judge(&[server_only], client, server), Peer::Unknown);
+        assert_eq!(judge(&[client_only], client, server), Peer::Unknown);
+        assert_eq!(judge::<String>(&[], client, server), Peer::Unknown);
     }
 
     #[test]
