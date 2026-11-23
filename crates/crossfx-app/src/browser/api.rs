@@ -833,12 +833,10 @@ impl Core {
     /// `S` on an answer to a request with the right `K`. Whoever learned `K` — a program that
     /// held a candidate port before CrossFX's while a script asked it — can therefore read `S`
     /// here too and then answer the scripts itself (design §7.3 and the "Port squatted" row of
-    /// §2.4, corrected for this): only another OS user on Linux, whose connections `peer` drops,
-    /// is kept from it. On Windows another user, and
-    /// on both systems a program of the same user in a sandbox (Flatpak, Snap, a WSL or Docker
-    /// forward), can (review finding pa1). Closing that needs the owner: a challenge-response
-    /// proof changes API 1 and the userscript; a Windows peer check could cut off the user's own
-    /// sandboxed browser.
+    /// §2.4): another OS user is kept from it, on Linux and on Windows, because `peer` drops its
+    /// connections before this is reached (review finding pa1, the owner's answer (б)). A program
+    /// of this same user in a sandbox (Flatpak, Snap) or behind a WSL or Docker forward passes
+    /// the peer check and can: the residual risk the design states. API 1 and `S` are unchanged.
     fn proof(&self, response: Response) -> Response {
         response.header("X-CrossFX-Proof", self.secrets.proof())
     }
