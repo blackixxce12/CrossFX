@@ -1007,6 +1007,30 @@ fn routed() -> (App, FakeEngine, tempfile::TempDir) {
 }
 
 #[test]
+fn no_playback_route_ever_carries_the_hall() {
+    // Item 3.10, design §4.5 (fix V-4, R-2): the Slowed + Reverb Hall sounds only on the output
+    // lane. Every music preset a route can run carries `Off`, and so do the routes the power
+    // switch turns off before it takes them away.
+    let (mut app, engine, _dir) = routed();
+    for preset in ["Music", "Gaming", "Volume Boost"] {
+        app.set_app_preset(&battlefield(), OUT, Some(preset))
+            .expect("a preset of the lane");
+        let routes = the_last_routes_sent(&engine);
+        assert_eq!(
+            output(route_of(&routes, &battlefield(), OUT)).mode_reverb,
+            crossfx_core::ModeReverb::Off,
+            "{preset}"
+        );
+    }
+    app.handle(&[UiAction::TogglePower]);
+    for routes in routes_sent(&engine) {
+        for route in routes.iter().filter(|route| route.direction == OUT) {
+            assert_eq!(output(route).mode_reverb, crossfx_core::ModeReverb::Off);
+        }
+    }
+}
+
+#[test]
 fn moving_a_level_the_speakers_share_resends_the_playback_routes_with_it() {
     let (mut app, engine, _dir) = routed();
     let game = |routes: &[AppRoute]| output(route_of(routes, &battlefield(), OUT));

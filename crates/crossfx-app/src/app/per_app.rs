@@ -1092,6 +1092,10 @@ impl App {
         // On, since routes are sent only while it is ([`App::refresh_app_routes`]); said all the
         // same, so a route never runs a power the lane does not.
         params.power = self.state.power;
+        // A route never plays the Slowed + Reverb Hall (item 3.10, design §4.5): `preset_params`
+        // starts from the default `Off` already, and this keeps it so whatever it does later. The
+        // engine builds a route's chain without the Hall too (`lane_dsp::route`).
+        params.mode_reverb = crossfx_core::ModeReverb::Off;
         params
     }
 
