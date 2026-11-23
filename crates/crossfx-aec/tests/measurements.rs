@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{Change, Path, Scenario, run};
+use common::{Change, Path, Scenario, run, run_with, signals};
 
 /// The ERLE every steady state must reach, and the least any 1 s block after convergence may
 /// show, in dB.
@@ -783,6 +783,47 @@ fn cost_per_frame() {
         let (us, rtf) = o.cost();
         println!(
             "measure: {name}: {us:.1} us per 10 ms frame, real-time factor {rtf:.4} ({} build)",
+            if release { "release" } else { "debug" }
+        );
+        assert!(
+            us < if release { 500.0 } else { 10_000.0 },
+            "{name}: {us:.1} us"
+        );
+    }
+}
+
+/// What a frame costs once the far end has gone silent (review a9, Q2-F5): ten seconds of speech
+/// and its echo, then thirty of exact zeros on the render side — what the lane's FIFO hands the
+/// canceller whenever nothing plays — with only the microphone's floor left. AEC3's filters and
+/// their state then decay towards zero, the case in which subnormal numbers would slow it down.
+/// Held to the same bounds as [`cost_per_frame`], and printed beside a run of speech throughout.
+#[test]
+fn cost_per_frame_with_a_silent_far_end() {
+    let release = !cfg!(debug_assertions);
+    for (name, capture, render) in [
+        ("48 kHz, mono mic, mono far end", 1usize, 1usize),
+        ("48 kHz, 2-ch mic, 2-ch far end", 2, 2),
+    ] {
+        let mut s = Scenario::base(120.0, Path::Room, -25.0);
+        s.seconds = 40.0;
+        s.capture_channels = capture;
+        s.render_channels = render;
+        let speech = run(&s).cost().0;
+        let mut quiet = signals(&s);
+        let from = 10 * s.rate as usize;
+        for sample in quiet.render.iter_mut().skip(from * render) {
+            *sample = 0.0;
+        }
+        // The echo gone with it, a quarter of a second of tail kept: the floor alone.
+        let tail = from + s.rate as usize / 4;
+        for (k, sample) in quiet.capture.iter_mut().enumerate().skip(tail * capture) {
+            *sample = quiet.noise[k / capture] as f32;
+        }
+        let o = run_with(&s, quiet);
+        let (us, rtf) = o.cost();
+        println!(
+            "measure: {name}, the far end silent from 10 s of 40: {us:.1} us per 10 ms frame, \
+             real-time factor {rtf:.4}; speech throughout {speech:.1} us ({} build)",
             if release { "release" } else { "debug" }
         );
         assert!(

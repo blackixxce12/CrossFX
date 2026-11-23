@@ -216,6 +216,129 @@ const EXTRA: [(&str, &str); 4] = [
     ),
 ];
 
+/// Crates published without the licence file their project's other crates of the same version
+/// ship, as `(crate, sibling)`: `sonora-aec3` 0.3.0 has neither a `LICENSE` nor `authors`, while
+/// `sonora` 0.3.0, of the same repository and under the same BSD-3-Clause, ships the project's
+/// `LICENSE` (as `-agc2`, `-common-audio`, `-fft`, `-ns` and `-simd` do, byte for byte). The
+/// crate is listed with its sibling's top-level licence files, which the list's line names.
+const SIBLING: [(&str, &str); 1] = [("sonora-aec3", "sonora")];
+
+/// Notices of code a crate bundles whose own sources do not carry them, as `(crate, label,
+/// note, text)`: `sonora-fft` is a Rust port of the PFFFT (from FFTPACK) and Ooura FFTs that
+/// WebRTC bundles, and sonora's crates ship WebRTC's `LICENSE` without them. Their texts as
+/// WebRTC ships them (`webrtc/third_party/pffft/LICENSE`, `common_audio/third_party/ooura/LICENSE`
+/// of webrtc-audio-processing): PFFFT's asks a binary to reproduce its notice.
+const BUNDLED: [(&str, &str, &str, &str); 2] = [
+    (
+        "sonora-fft",
+        "bundled: PFFFT, after FFTPACK",
+        "sonora-fft carries a Rust port of PFFFT, which is based on FFTPACK; its sources do not \
+         ship this notice, which WebRTC ships with PFFFT (webrtc/third_party/pffft/LICENSE)",
+        PFFFT,
+    ),
+    (
+        "sonora-fft",
+        "bundled: Ooura's FFT",
+        "sonora-fft carries a Rust port of Takuya Ooura's FFT; its sources do not ship this \
+         notice, which WebRTC ships with it (common_audio/third_party/ooura/LICENSE)",
+        OOURA,
+    ),
+];
+
+/// PFFFT's notice and FFTPACK's licence, as WebRTC ships them.
+const PFFFT: &str = r#"Copyright (c) 2013  Julien Pommier ( pommier@modartt.com )
+
+Based on original fortran 77 code from FFTPACKv4 from NETLIB,
+authored by Dr Paul Swarztrauber of NCAR, in 1985.
+
+As confirmed by the NCAR fftpack software curators, the following
+FFTPACKv5 license applies to FFTPACKv4 sources. My changes are
+released under the same terms.
+
+FFTPACK license:
+
+http://www.cisl.ucar.edu/css/software/fftpack5/ftpk.html
+
+Copyright (c) 2004 the University Corporation for Atmospheric
+Research ("UCAR"). All rights reserved. Developed by NCAR's
+Computational and Information Systems Laboratory, UCAR,
+www.cisl.ucar.edu.
+
+Redistribution and use of the Software in source and binary forms,
+with or without modification, is permitted provided that the
+following conditions are met:
+
+- Neither the names of NCAR's Computational and Information Systems
+Laboratory, the University Corporation for Atmospheric Research,
+nor the names of its sponsors or contributors may be used to
+endorse or promote products derived from this Software without
+specific prior written permission.
+
+- Redistributions of source code must retain the above copyright
+notices, this list of conditions, and the disclaimer below.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions, and the disclaimer below in the
+documentation and/or other materials provided with the
+distribution.
+
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING, BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE CONTRIBUTORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS WITH THE
+SOFTWARE."#;
+
+/// Ooura's notice, as WebRTC ships it.
+const OOURA: &str = r#"/*
+ * http://www.kurims.kyoto-u.ac.jp/~ooura/fft.html
+ * Copyright Takuya OOURA, 1996-2001
+ *
+ * You may use, copy, modify and distribute this code for any purpose (include
+ * commercial use) and without fee. Please refer to this package when you modify
+ * this code.
+ */"#;
+
+/// The top-level licence files of the sibling that stands in for `krate`'s ([`SIBLING`]), as
+/// `(name, text)`, the name saying whose they are; `None` for a crate with no sibling there.
+fn sibling_texts(
+    krate: &Krate,
+    crates: &BTreeMap<(String, String), Krate>,
+) -> Option<Vec<(String, String)>> {
+    let (_, sibling) = SIBLING.iter().find(|(name, _)| *name == krate.name)?;
+    let other = crates
+        .get(&(sibling.to_string(), krate.version.clone()))
+        .unwrap_or_else(|| {
+            panic!(
+                "{} stands in {sibling} {} for its licence file, which is not compiled in",
+                krate.label(),
+                krate.version
+            )
+        });
+    assert_eq!(
+        other.licence,
+        krate.licence,
+        "{} and {} are not under the same licence",
+        krate.label(),
+        other.label()
+    );
+    let texts: Vec<(String, String)> = texts_of(other)
+        .into_iter()
+        .filter(|(path, _)| !path.contains('/'))
+        .map(|(path, text)| (format!("{path} of {}", other.label()), text))
+        .collect();
+    assert!(
+        !texts.is_empty(),
+        "{}, which stands in for {}'s licence file, ships none",
+        other.label(),
+        krate.label()
+    );
+    Some(texts)
+}
+
 /// The standard text of the MIT licence, which follows the copyright line.
 const MIT: &str = r#"Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -390,11 +513,20 @@ fn generate() -> String {
             .map(|(name, text)| (None, name, text))
             .collect();
         if !files.iter().any(|(_, name, _)| !name.contains('/')) {
-            files.extend(
-                standard_texts(krate)
-                    .into_iter()
-                    .map(|(note, text)| (Some(note), "standard text".to_string(), text)),
-            );
+            if let Some(texts) = sibling_texts(krate, &crates) {
+                files.extend(texts.into_iter().map(|(name, text)| (None, name, text)));
+            } else {
+                files.extend(
+                    standard_texts(krate)
+                        .into_iter()
+                        .map(|(note, text)| (Some(note), "standard text".to_string(), text)),
+                );
+            }
+        }
+        for (name, label, note, text) in BUNDLED {
+            if name == krate.name {
+                files.push((Some(note.to_string()), label.to_string(), text.to_string()));
+            }
         }
         for (note, name, text) in files {
             let at = *index
@@ -435,7 +567,10 @@ fn generate() -> String {
          examples and benchmarks and of code the builds leave out. A text that several crates\n\
          ship is given once, with the crates that ship it. Where a crate ships no licence file\n\
          in its top folder, the standard text of its licence is given with the copyright line\n\
-         of the crate's authors field, and the text says so.\n\
+         of the crate's authors field, and the text says so; or, where another crate of its\n\
+         project, of the same version and licence, ships the project's licence file, that file,\n\
+         which the crate's line names. The notices of code a crate carries a port of, which its\n\
+         sources do not ship, are given too, and say so.\n\
          \n\
          This file is generated; do not edit it. With every target's crates on disk\n\
          (cargo fetch --locked), the test crates/crossfx-app/tests/third_party_notices.rs\n\
@@ -534,6 +669,13 @@ fn the_notices_are_the_same_on_every_machine_and_name_the_crates_that_ship_no_li
         "zbus ",
         "ksni ",
         "Copyright (c) Emil Ernerfeldt",
+        // The echo canceller of the Windows build: sonora-aec3 ships no licence file and takes
+        // sonora's, and sonora-fft's ports of PFFFT/FFTPACK and of Ooura's FFT carry their notices.
+        "sonora-aec3 0.3.0 (LICENSE of sonora 0.3.0)",
+        "sonora-fft 0.3.0 (bundled: PFFFT, after FFTPACK)",
+        "sonora-fft 0.3.0 (bundled: Ooura's FFT)",
+        "Julien Pommier",
+        "Copyright Takuya OOURA, 1996-2001",
     ] {
         assert!(text.contains(needed), "the file does not have {needed}");
     }

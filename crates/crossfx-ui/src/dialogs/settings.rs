@@ -62,7 +62,7 @@ use super::{
     draw_wrapped, link, normal_font, small_font, title_font,
 };
 use crate::assets::{AssetCache, FxImage, rasterise};
-use crate::state::{EchoCancelTrouble, GET_VB_CABLE, VB_CABLE_EXPLAINED};
+use crate::state::{ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE, VB_CABLE_EXPLAINED};
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
 use crate::widgets::icon_button::{self, IconButton};
@@ -461,7 +461,8 @@ impl SettingsTab {
     }
 
     /// Whether the tab has a button with `settings` on `platform`: offered there, and for
-    /// Microphone not hidden ([`Settings::microphone_hidden`]: on Windows until Experimental's
+    /// Microphone not hidden ([`Settings::microphone_hidden`]: at «Like the original FxSound LLC» =
+    /// Everything, and where the microphone is not shown by default until Experimental's
     /// "Microphone processing" allows it).
     #[must_use]
     pub fn shown(self, platform: Platform, settings: &Settings) -> bool {
@@ -908,6 +909,19 @@ pub struct SettingsState {
     /// device list. The app layer reads it and fills it in; never set on Linux, and not drawn
     /// there.
     pub cable_missing: bool,
+    /// Settings ▸ Microphone ▸ "Echo reference": the playback devices the echo canceller can take
+    /// its far end from, after "Automatic" — the real ones the engine lists, and a pick that is
+    /// not listed now ([`Platform::echo_reference`]: Windows). The app layer fills it in.
+    pub echo_references: Vec<EchoReferenceChoice>,
+}
+
+/// A playback device "Echo reference" offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EchoReferenceChoice {
+    /// The endpoint's ID: what `Settings::echo_reference` saves and the engine is told.
+    pub id: String,
+    /// Its name, as the device lists show it.
+    pub label: String,
 }
 
 /// What Settings ▸ General says about Gilroy under "Interface font".
@@ -1010,7 +1024,27 @@ impl SettingsState {
             font: FontPane::default(),
             platform: crossfx_core::PLATFORM,
             cable_missing: false,
+            echo_references: Vec::new(),
         }
+    }
+
+    /// The echo reference combo's items — "Automatic", then each device's name — and the one
+    /// selected: "Automatic" without a pick, the pick's row when it is listed, none when it is not
+    /// (the closed box then shows the saved ID).
+    #[must_use]
+    pub fn echo_reference_items(&self) -> (Vec<String>, Option<usize>) {
+        let items = std::iter::once(tr(AUTOMATIC))
+            .chain(self.echo_references.iter().map(|c| c.label.clone()))
+            .collect();
+        let selected = match self.settings.echo_reference.as_deref() {
+            None => Some(0),
+            Some(pick) => self
+                .echo_references
+                .iter()
+                .position(|c| c.id == pick)
+                .map(|at| at + 1),
+        };
+        (items, selected)
     }
 
     /// `"v1.1.25"` (`FxSettingsDialog.cpp:542`).
@@ -1145,9 +1179,13 @@ pub enum SettingsAction {
     SetDeEsserMode(DeEsserMode),
     /// Late-reverberation suppression on the microphone.
     SetDereverb(DereverbLevel),
-    /// PipeWire's echo canceller in front of the microphone. The app layer also tells the audio
-    /// thread, which answers with whether the module actually loaded.
+    /// The echo canceller in front of the microphone (PipeWire's on Linux, the lane's own on
+    /// Windows). The app layer also tells the audio thread, which answers with whether it
+    /// actually runs.
     SetEchoCancel(bool),
+    /// «Источник эха» / "Echo reference": the playback device the echo canceller takes its far
+    /// end from, by its ID, or `None` for "Automatic" ([`Platform::echo_reference`]: Windows).
+    SetEchoReference(Option<String>),
     /// Open the calibration wizard. Only emitted while a microphone is selected.
     OpenCalibration,
     /// Swap this row of the Input Device Preference with the one above.
@@ -1173,8 +1211,9 @@ pub enum SettingsAction {
     /// click on a position or its label, an arrow key, a wheel notch, a right-click (back to Off),
     /// or a drag let go — never the positions a drag passes on its way.
     SetWindowsParity(WindowsParity),
-    /// «Обработка микрофона» / "Microphone processing" ticked or unticked, where it is offered
-    /// (no echo canceller: Windows): `Settings::windows_microphone`.
+    /// «Обработка микрофона» / "Microphone processing" ticked or unticked, where it is offered:
+    /// on a platform whose microphone is not shown by default ([`Platform::microphone_by_default`],
+    /// Windows in 1.0; neither platform since 1.1.0): `Settings::windows_microphone`.
     SetWindowsMicrophone(bool),
     /// "Smooth moves in WirePlumber" ticked or unticked: install CrossFX's hook in the user's
     /// WirePlumber, or take it away. Only emitted while it is available.
@@ -2806,7 +2845,9 @@ pub fn cycle<T: Copy + PartialEq>(all: &[T], current: T, steps: isize) -> T {
 /// language switch's 30 points tall, the checkbox is `TOGGLE_BUTTON_HEIGHT`, and the button is the
 /// reset button's shape. Everything is ten points apart — the steppers' own gap, and the General
 /// pane's between its checkboxes — which is what leaves room under the calibration line for four
-/// rows of the microphones' priority list, each with its preset combo.
+/// rows of the microphones' priority list, each with its preset combo. On Windows, whose pane has
+/// the «Источник эха» row more, the grid is five points apart (`COMPACT_GAP`), so that the four
+/// rows stay (`microphone_gap`).
 pub mod microphone {
     /// y of the first row, as in every other pane.
     pub const FIRST_ROW_Y: f32 = 50.0;
@@ -2844,6 +2885,12 @@ pub mod microphone {
     pub const PREFERENCE_INSET: f32 = 5.0;
     /// Kept clear under the list, the pane's last ten points.
     pub const BOTTOM_MARGIN: f32 = 10.0;
+    /// The grid's gap where the pane has Windows' «Источник эха» row as well
+    /// (`microphone_gap`): half the ten points, the panes' own `Y_MARGIN`. Its seven gaps — three
+    /// between the steppers, and those above the checkbox, the button, the last-calibration line and
+    /// the list's heading — give back 35 points, more than the row's 30, and the four rows of the
+    /// list fit under it with eight to spare.
+    pub const COMPACT_GAP: f32 = 5.0;
 }
 
 /// `"Noise suppression"`.
@@ -2856,6 +2903,8 @@ pub const DE_ESSER: &str = "De-esser";
 pub const DE_REVERB: &str = "De-reverb";
 /// `"Echo cancellation"`.
 pub const ECHO_CANCELLATION: &str = "Echo cancellation";
+/// The echo reference's first item: the far end chosen by the engine's rules.
+pub const AUTOMATIC: &str = "Automatic";
 /// The wizard's entry point (0.4.0 design §8).
 pub const CALIBRATE_MICROPHONE: &str = "Calibrate microphone…";
 /// The heading of the microphones' priority list (U4), after the Audio pane's "Output Device
@@ -2864,13 +2913,35 @@ pub const INPUT_PREFERENCE_TITLE: &str = "Input Device Preference";
 /// What the last-calibration line says before the wizard has ever run.
 pub const NOT_CALIBRATED: &str = "Not calibrated yet";
 
+/// The ten-point gap of the Microphone pane's grid on `platform` — between the steppers, above
+/// the checkbox, the button and the last-calibration line, and above the list's heading — or
+/// [`microphone::COMPACT_GAP`] where the pane has Windows' «Источник эха» row as well
+/// ([`Platform::echo_reference`]): seven gaps five points shorter, so that the microphones'
+/// list keeps its four rows under it (the owner's answer of 2026-11-23, «Вернуть четыре строки»).
+/// Linux's pane is set as it always was.
+#[must_use]
+pub const fn microphone_gap(platform: Platform) -> f32 {
+    if platform.echo_cancel && platform.echo_reference {
+        microphone::COMPACT_GAP
+    } else {
+        microphone::GAP_BEFORE_TOGGLE
+    }
+}
+
 /// One of the four stepper rows: the whole row, caption and stepper together.
 #[must_use]
 pub fn microphone_row_rect(pane: Rect, index: usize) -> Rect {
+    microphone_row_rect_on(pane, index, Platform::LINUX)
+}
+
+/// [`microphone_row_rect`] on `platform`, whose grid is [`microphone_gap`] apart.
+#[must_use]
+pub fn microphone_row_rect_on(pane: Rect, index: usize, platform: Platform) -> Rect {
+    let pitch = microphone::ROW_HEIGHT + microphone_gap(platform);
     Rect::from_min_size(
         pos2(
             pane.left() + X_MARGIN,
-            pane.top() + microphone::FIRST_ROW_Y + index as f32 * microphone::ROW_PITCH,
+            pane.top() + microphone::FIRST_ROW_Y + index as f32 * pitch,
         ),
         vec2(pane.width() - X_MARGIN * 2.0, microphone::ROW_HEIGHT),
     )
@@ -2879,7 +2950,13 @@ pub fn microphone_row_rect(pane: Rect, index: usize) -> Rect {
 /// A row's stepper, flush with the pane's right margin.
 #[must_use]
 pub fn microphone_stepper_rect(pane: Rect, index: usize) -> Rect {
-    let row = microphone_row_rect(pane, index);
+    microphone_stepper_rect_on(pane, index, Platform::LINUX)
+}
+
+/// [`microphone_stepper_rect`] on `platform`.
+#[must_use]
+pub fn microphone_stepper_rect_on(pane: Rect, index: usize, platform: Platform) -> Rect {
+    let row = microphone_row_rect_on(pane, index, platform);
     Rect::from_min_size(
         pos2(row.right() - microphone::STEPPER_WIDTH, row.top()),
         vec2(microphone::STEPPER_WIDTH, row.height()),
@@ -2889,11 +2966,17 @@ pub fn microphone_stepper_rect(pane: Rect, index: usize) -> Rect {
 /// A row's caption, from the margin to a gap short of its stepper.
 #[must_use]
 pub fn microphone_label_rect(pane: Rect, index: usize) -> Rect {
-    let row = microphone_row_rect(pane, index);
+    microphone_label_rect_on(pane, index, Platform::LINUX)
+}
+
+/// [`microphone_label_rect`] on `platform`.
+#[must_use]
+pub fn microphone_label_rect_on(pane: Rect, index: usize, platform: Platform) -> Rect {
+    let row = microphone_row_rect_on(pane, index, platform);
     Rect::from_min_max(
         row.min,
         pos2(
-            microphone_stepper_rect(pane, index).left() - microphone::LABEL_GAP,
+            microphone_stepper_rect_on(pane, index, platform).left() - microphone::LABEL_GAP,
             row.bottom(),
         ),
     )
@@ -2903,9 +2986,15 @@ pub fn microphone_label_rect(pane: Rect, index: usize) -> Rect {
 /// grid.
 #[must_use]
 pub fn echo_toggle_rect(pane: Rect) -> Rect {
-    let last = microphone_row_rect(pane, microphone::STEPPER_ROWS - 1);
+    echo_toggle_rect_on(pane, Platform::LINUX)
+}
+
+/// [`echo_toggle_rect`] on `platform`: the fifth row of its grid.
+#[must_use]
+pub fn echo_toggle_rect_on(pane: Rect, platform: Platform) -> Rect {
+    let last = microphone_row_rect_on(pane, microphone::STEPPER_ROWS - 1, platform);
     Rect::from_min_size(
-        pos2(last.left(), last.bottom() + microphone::GAP_BEFORE_TOGGLE),
+        pos2(last.left(), last.bottom() + microphone_gap(platform)),
         vec2(last.width(), microphone::TOGGLE_HEIGHT),
     )
 }
@@ -2913,7 +3002,13 @@ pub fn echo_toggle_rect(pane: Rect) -> Rect {
 /// The echo canceller's status line, directly under the checkbox and indented to its caption.
 #[must_use]
 pub fn echo_status_rect(pane: Rect) -> Rect {
-    let toggle = echo_toggle_rect(pane);
+    echo_status_rect_on(pane, Platform::LINUX)
+}
+
+/// [`echo_status_rect`] on `platform`.
+#[must_use]
+pub fn echo_status_rect_on(pane: Rect, platform: Platform) -> Rect {
+    let toggle = echo_toggle_rect_on(pane, platform);
     let indent = TICK_BOX_SIDE + TICK_BOX_GAP;
     Rect::from_min_size(
         pos2(toggle.left() + indent, toggle.bottom()),
@@ -2933,11 +3028,58 @@ pub fn calibrate_button_rect(pane: Rect, size: Vec2) -> Rect {
     )
 }
 
+/// «Источник эха» / "Echo reference" ([`Platform::echo_reference`]): the row directly under the
+/// echo canceller's status line, from the status line's indent to the right margin, as tall as
+/// the checkbox — on Windows, the only platform that has it.
+#[must_use]
+pub fn echo_reference_row_rect(pane: Rect) -> Rect {
+    let status = echo_status_rect_on(pane, Platform::WINDOWS);
+    let row = microphone_row_rect_on(pane, 0, Platform::WINDOWS);
+    Rect::from_min_max(
+        pos2(status.left(), status.bottom()),
+        pos2(row.right(), status.bottom() + microphone::TOGGLE_HEIGHT),
+    )
+}
+
+/// The echo reference's combo, in the steppers' column: as wide as a stepper, flush with the
+/// right margin.
+#[must_use]
+pub fn echo_reference_combo_rect(pane: Rect) -> Rect {
+    let row = echo_reference_row_rect(pane);
+    Rect::from_min_size(
+        pos2(row.right() - microphone::STEPPER_WIDTH, row.top()),
+        vec2(microphone::STEPPER_WIDTH, row.height()),
+    )
+}
+
+/// The echo reference's caption, from the status line's indent to a gap short of its combo.
+#[must_use]
+pub fn echo_reference_label_rect(pane: Rect) -> Rect {
+    let row = echo_reference_row_rect(pane);
+    Rect::from_min_max(
+        row.min,
+        pos2(
+            echo_reference_combo_rect(pane).left() - microphone::LABEL_GAP,
+            row.bottom(),
+        ),
+    )
+}
+
 /// "Calibrate microphone…" on `platform`: under the echo canceller's line where the platform has
-/// one ([`Platform::echo_cancel`]), and ten points under the last stepper, in the checkbox's
-/// place, where it does not. What stands under the button follows it up.
+/// one ([`Platform::echo_cancel`]) — under the echo reference's row where there is one as well
+/// ([`Platform::echo_reference`]) — and ten points under the last stepper, in the checkbox's
+/// place, where it does not. What stands under the button follows it down or up.
 #[must_use]
 pub fn calibrate_button_rect_on(pane: Rect, size: Vec2, platform: Platform) -> Rect {
+    if platform.echo_cancel && platform.echo_reference {
+        return Rect::from_min_size(
+            pos2(
+                pane.left() + X_MARGIN,
+                echo_reference_row_rect(pane).bottom() + microphone_gap(platform),
+            ),
+            size,
+        );
+    }
     if platform.echo_cancel {
         return calibrate_button_rect(pane, size);
     }
@@ -2954,10 +3096,16 @@ pub fn calibrate_button_rect_on(pane: Rect, size: Vec2, platform: Platform) -> R
 /// The last calibration's one line, under the button.
 #[must_use]
 pub fn calibration_record_rect(pane: Rect, button: Rect) -> Rect {
+    calibration_record_rect_on(pane, button, Platform::LINUX)
+}
+
+/// [`calibration_record_rect`] on `platform`.
+#[must_use]
+pub fn calibration_record_rect_on(pane: Rect, button: Rect, platform: Platform) -> Rect {
     Rect::from_min_size(
         pos2(
             pane.left() + X_MARGIN,
-            button.bottom() + microphone::GAP_BEFORE_RECORD,
+            button.bottom() + microphone_gap(platform),
         ),
         vec2(pane.width() - X_MARGIN * 2.0, microphone::LINE_HEIGHT),
     )
@@ -2967,30 +3115,49 @@ pub fn calibration_record_rect(pane: Rect, button: Rect) -> Rect {
 /// under the last-calibration line, as wide as the Audio pane's list.
 #[must_use]
 pub fn input_preference_title_rect(pane: Rect, button: Rect) -> Rect {
-    let record = calibration_record_rect(pane, button);
+    input_preference_title_rect_on(pane, button, Platform::LINUX)
+}
+
+/// [`input_preference_title_rect`] on `platform`.
+#[must_use]
+pub fn input_preference_title_rect_on(pane: Rect, button: Rect, platform: Platform) -> Rect {
+    let record = calibration_record_rect_on(pane, button, platform);
     Rect::from_min_size(
         pos2(
             pane.left() + X_MARGIN,
-            record.bottom() + microphone::GAP_BEFORE_PREFERENCE,
+            record.bottom() + microphone_gap(platform),
         ),
         vec2(output_list_rect(pane).width(), audio::LABEL_HEIGHT),
     )
 }
 
 /// The microphones' priority list, ten points under its heading as the Audio pane's is: four
-/// rows tall, or whatever is left above the pane's bottom margin if that is less — which only a
-/// calibration button of two or three lines would leave, and no translation's label needs one.
+/// rows tall, or as many whole rows as are left above the pane's bottom margin if that is less —
+/// fewer only under a calibration button of two or three lines, which no translation's label
+/// needs. Whole rows, so that the last one shown is never cut through; the list scrolls to the
+/// rest.
 #[must_use]
 pub fn input_preference_list_rect(pane: Rect, button: Rect) -> Rect {
-    let title = input_preference_title_rect(pane, button);
+    input_preference_list_rect_on(pane, button, Platform::LINUX)
+}
+
+/// [`input_preference_list_rect`] on `platform`: four rows on Windows too, under its «Источник
+/// эха» row, since its grid is [`microphone_gap`] apart.
+#[must_use]
+pub fn input_preference_list_rect_on(pane: Rect, button: Rect, platform: Platform) -> Rect {
+    let title = input_preference_title_rect_on(pane, button, platform);
     let top = title.bottom() + 10.0;
-    let wanted = microphone::PREFERENCE_ROWS as f32 * microphone::PREFERENCE_ROW_HEIGHT
-        + microphone::PREFERENCE_INSET * 2.0;
+    let inset = microphone::PREFERENCE_INSET * 2.0;
     let room = (pane.bottom() - microphone::BOTTOM_MARGIN - top).max(0.0);
-    Rect::from_min_size(
-        pos2(title.left(), top),
-        vec2(title.width(), wanted.min(room)),
-    )
+    let rows = ((room - inset) / microphone::PREFERENCE_ROW_HEIGHT + 1e-3)
+        .floor()
+        .clamp(0.0, microphone::PREFERENCE_ROWS as f32);
+    let height = if rows >= 1.0 {
+        rows * microphone::PREFERENCE_ROW_HEIGHT + inset
+    } else {
+        room
+    };
+    Rect::from_min_size(pos2(title.left(), top), vec2(title.width(), height))
 }
 
 /// The four stepper rows as the pane draws them: caption, the value shown, and the action one
@@ -3060,12 +3227,12 @@ fn microphone_pane(
             &caption,
             normal_font(),
             palette.color(FxColor::HighlightedText),
-            microphone_label_rect(pane, index),
+            microphone_label_rect_on(pane, index, state.platform),
             Align2::LEFT_CENTER,
         );
         match stepper(
             ui,
-            microphone_stepper_rect(pane, index),
+            microphone_stepper_rect_on(pane, index, state.platform),
             &value,
             palette,
             assets,
@@ -3077,11 +3244,11 @@ fn microphone_pane(
         }
     }
 
-    // PipeWire's echo canceller, where there is one.
+    // The echo canceller, where there is one: PipeWire's on Linux, the lane's own on Windows.
     if state.platform.echo_cancel {
         if toggle(
             ui,
-            echo_toggle_rect(pane),
+            echo_toggle_rect_on(pane, state.platform),
             &tr(ECHO_CANCELLATION),
             state.settings.echo_cancel,
             true,
@@ -3096,9 +3263,12 @@ fn microphone_pane(
                 &status,
                 small_font(),
                 palette.color(FxColor::HintText),
-                echo_status_rect(pane),
+                echo_status_rect_on(pane, state.platform),
                 Align2::LEFT_CENTER,
             );
+        }
+        if state.platform.echo_reference {
+            echo_reference(ui, pane, state, palette, assets, id, response);
         }
     }
 
@@ -3122,7 +3292,7 @@ fn microphone_pane(
         &state.calibration_text(),
         small_font(),
         colour,
-        calibration_record_rect(pane, button),
+        calibration_record_rect_on(pane, button, state.platform),
         Align2::LEFT_CENTER,
     );
 
@@ -3131,18 +3301,66 @@ fn microphone_pane(
         &tr(INPUT_PREFERENCE_TITLE),
         normal_font(),
         palette.color(FxColor::HighlightedText),
-        input_preference_title_rect(pane, button),
+        input_preference_title_rect_on(pane, button, state.platform),
         Align2::LEFT_CENTER,
     );
     input_preference(
         ui,
-        input_preference_list_rect(pane, button),
+        input_preference_list_rect_on(pane, button, state.platform),
         state,
         palette,
         assets,
         id.with("microphones"),
         response,
     );
+}
+
+/// «Источник эха» / "Echo reference" and its combo: "Automatic" first, then the playback devices
+/// the user may hear ([`SettingsState::echo_references`]). Greyed out while echo cancellation is
+/// off: the pick is kept, and has nothing to choose for.
+fn echo_reference(
+    ui: &mut Ui,
+    pane: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    assets: &mut AssetCache,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    draw_truncated(
+        ui.painter(),
+        &tr(ECHO_REFERENCE),
+        normal_font(),
+        palette.color(FxColor::HighlightedText),
+        echo_reference_label_rect(pane),
+        Align2::LEFT_CENTER,
+    );
+    let (items, selected) = state.echo_reference_items();
+    let unlisted = state
+        .settings
+        .echo_reference
+        .as_deref()
+        .filter(|_| selected.is_none());
+    let (_, picked) = FxComboBox::new(&items, selected)
+        .enabled(state.settings.echo_cancel)
+        .current(unlisted)
+        .separator_before(Some(1))
+        .show(
+            ui,
+            echo_reference_combo_rect(pane),
+            palette,
+            assets,
+            id.with("echo-reference"),
+        );
+    if let Some(picked) = picked.filter(|&picked| Some(picked) != selected) {
+        let pick = picked
+            .checked_sub(1)
+            .and_then(|index| state.echo_references.get(index))
+            .map(|choice| choice.id.clone());
+        if picked == 0 || pick.is_some() {
+            response.push(SettingsAction::SetEchoReference(pick));
+        }
+    }
 }
 
 /// The microphones' priority list (U4): the Audio pane's list, in rows short enough for four to
@@ -3586,8 +3804,8 @@ pub mod experimental {
     pub const HOOK_LINE_HEIGHT: f32 = 54.0;
     /// Above "Restart WirePlumber", as above the Microphone pane's button.
     pub const GAP_BEFORE_RESTART: f32 = 10.0;
-    /// y of "Microphone processing": the hook's place, since the platform that offers it — the
-    /// one with no echo canceller, Windows — has no WirePlumber.
+    /// y of "Microphone processing": the hook's place, since the only platform that ever offered
+    /// it — Windows in 1.0, whose microphone was not shown by default — has no WirePlumber.
     pub const MICROPHONE_Y: f32 = HOOK_Y;
     /// Room for seven lines of the small font: the warning under the checkbox, in every language.
     pub const MICROPHONE_WARNING_HEIGHT: f32 = 126.0;
@@ -3631,14 +3849,16 @@ pub const WIREPLUMBER_RESTART_FAILED: &str =
 /// The button that restarts WirePlumber, after asking.
 pub const RESTART_WIREPLUMBER: &str = "Restart WirePlumber";
 
-/// The checkbox that allows the microphone where nothing cancels echo in front of it (Windows):
+/// The checkbox that allows the microphone where it is not shown by default
+/// ([`Platform::microphone_by_default`]; Windows in 1.0, neither platform since 1.1.0):
 /// `Settings::windows_microphone`.
 pub const MICROPHONE_PROCESSING: &str = "Microphone processing";
-/// The warning under it, always shown: why it is off, what it suits, and what it needs. No
-/// version and no date: echo cancellation on Windows is "not yet".
-pub const MICROPHONE_PROCESSING_WARNING: &str = "CrossFX does not cancel echo on Windows yet: in \
-a call the other person may hear themselves, even with headphones, and presets with gain such as \
-“Noisy Room” can howl. Suits recording and streaming. Needs a virtual cable of its own (VB-CABLE).";
+/// The warning under it, always shown where the checkbox is: what keeps a call free of echo, and
+/// what the lane needs. 1.0's text said CrossFX did not cancel echo on Windows yet; since 1.1.0 it
+/// does, so the warning points at the canceller instead (integration design §7.1).
+pub const MICROPHONE_PROCESSING_WARNING: &str = "In calls, keep “Echo cancellation” on in the \
+Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its \
+own (VB-CABLE).";
 
 /// "Smooth moves in WirePlumber": a checkbox the width of the row.
 #[must_use]
@@ -3939,14 +4159,14 @@ fn experimental_pane(
     if state.platform.wireplumber {
         wireplumber_hook(ui, pane, state.wireplumber_hook, palette, id, response);
     }
-    // Where nothing cancels echo in front of the voice chain, the microphone waits to be allowed.
-    if !state.platform.echo_cancel {
+    // Where the microphone is not an ordinary feature, it waits to be allowed.
+    if !state.platform.microphone_by_default {
         microphone_processing(ui, pane, state, palette, id, response);
     }
 }
 
 /// «Обработка микрофона» / "Microphone processing" and the warning under it, which is always
-/// there: ticked or not, it says what the microphone does in a call on Windows.
+/// there: ticked or not, it says what keeps a call free of echo.
 fn microphone_processing(
     ui: &mut Ui,
     pane: Rect,
@@ -4981,37 +5201,52 @@ mod tests {
         }
     }
 
-    /// Every rectangle the Microphone pane draws into, by name, for a button of `button_size`.
-    fn microphone_rects(pane: Rect, button_size: Vec2) -> Vec<(String, Rect)> {
+    /// Every rectangle the Microphone pane draws into on `platform`, by name, for a button of
+    /// `button_size`: on Windows with its «Источник эха» row, caption and combo.
+    fn microphone_rects(pane: Rect, button_size: Vec2, platform: Platform) -> Vec<(String, Rect)> {
         let mut rects = Vec::new();
         for index in 0..microphone::STEPPER_ROWS {
             rects.push((
                 format!("caption {index}"),
-                microphone_label_rect(pane, index),
+                microphone_label_rect_on(pane, index, platform),
             ));
             rects.push((
                 format!("stepper {index}"),
-                microphone_stepper_rect(pane, index),
+                microphone_stepper_rect_on(pane, index, platform),
             ));
         }
-        let button = calibrate_button_rect(pane, button_size);
+        let button = calibrate_button_rect_on(pane, button_size, platform);
         rects.extend([
-            ("echo".to_owned(), echo_toggle_rect(pane)),
-            ("echo status".to_owned(), echo_status_rect(pane)),
+            ("echo".to_owned(), echo_toggle_rect_on(pane, platform)),
+            (
+                "echo status".to_owned(),
+                echo_status_rect_on(pane, platform),
+            ),
             ("calibrate".to_owned(), button),
-            ("record".to_owned(), calibration_record_rect(pane, button)),
+            (
+                "record".to_owned(),
+                calibration_record_rect_on(pane, button, platform),
+            ),
             (
                 "preference heading".to_owned(),
-                input_preference_title_rect(pane, button),
+                input_preference_title_rect_on(pane, button, platform),
             ),
             (
                 "preference list".to_owned(),
-                input_preference_list_rect(pane, button),
+                input_preference_list_rect_on(pane, button, platform),
             ),
         ]);
+        if platform.echo_reference {
+            rects.extend([
+                ("echo reference".to_owned(), echo_reference_label_rect(pane)),
+                (
+                    "echo reference combo".to_owned(),
+                    echo_reference_combo_rect(pane),
+                ),
+            ]);
+        }
         rects
     }
-
     #[test]
     fn the_microphone_pane_lays_out_on_the_other_panes_grid() {
         let pane = pane_rect(content());
@@ -5424,9 +5659,13 @@ mod tests {
     #[test]
     fn nothing_in_the_microphone_pane_overlaps_or_leaves_it_even_with_a_three_line_button() {
         let pane = pane_rect(content());
-        // The smallest and the largest button `reset_button_size` can hand back.
-        for button in [vec2(220.0, 24.0), vec2(315.0, 72.0)] {
-            let rects = microphone_rects(pane, button);
+        // The smallest and the largest button `reset_button_size` can hand back, on Linux and on
+        // Windows with its «Источник эха» row on the compact grid.
+        for (button, platform) in [vec2(220.0, 24.0), vec2(315.0, 72.0)]
+            .into_iter()
+            .flat_map(|button| [(button, Platform::LINUX), (button, Platform::WINDOWS)])
+        {
+            let rects = microphone_rects(pane, button, platform);
             for (name, rect) in &rects {
                 assert!(pane.contains_rect(*rect), "{name} {rect:?} leaves the pane");
                 assert!(
@@ -7549,19 +7788,25 @@ mod tests {
         assert!(problems.is_empty(), "{}", problems.join("\n"));
     }
 
-    // ---- Microphone processing (Windows) ----------------------------------------------------
+    // ---- Microphone processing (Windows in 1.0) ---------------------------------------------
+
+    /// Windows as 1.0 was: the microphone not shown by default, the switch offered.
+    const WINDOWS_1_0: Platform = Platform {
+        microphone_by_default: false,
+        ..Platform::WINDOWS
+    };
 
     fn windows_experimental(allowed: bool) -> SettingsState {
         let mut state = experimental_state(WindowsParity::Off);
-        state.platform = Platform::WINDOWS;
+        state.platform = WINDOWS_1_0;
         state.settings.windows_microphone = allowed;
         state
     }
 
     #[test]
     fn microphone_processing_and_its_warning_are_windows_own_and_the_warning_is_always_there() {
-        // The platform with no echo canceller has no WirePlumber, whose place the box takes.
-        const { assert!(!Platform::WINDOWS.echo_cancel && !Platform::WINDOWS.wireplumber) };
+        // The only platform that ever offered the box has no WirePlumber, whose place it takes.
+        const { assert!(!WINDOWS_1_0.microphone_by_default && !Platform::WINDOWS.wireplumber) };
         for allowed in [false, true] {
             let drawn = experimental_texts(&windows_experimental(allowed)).join(" ");
             assert!(drawn.contains(MICROPHONE_PROCESSING), "{drawn}");
@@ -7575,6 +7820,57 @@ mod tests {
         let linux = experimental_texts(&experimental_state(WindowsParity::Off)).join(" ");
         assert!(!linux.contains(MICROPHONE_PROCESSING), "{linux}");
         assert!(!linux.contains("VB-CABLE"), "{linux}");
+    }
+
+    #[test]
+    fn the_switch_is_drawn_exactly_where_the_microphone_is_not_shown_by_default() {
+        // Since 1.1.0 neither platform draws it; a platform whose microphone is not an ordinary
+        // feature would, whatever its echo canceller.
+        for (platform, drawn) in [
+            (Platform::WINDOWS, false),
+            (Platform::LINUX, false),
+            (WINDOWS_1_0, true),
+            (
+                Platform {
+                    echo_cancel: false,
+                    ..WINDOWS_1_0
+                },
+                true,
+            ),
+            (
+                Platform {
+                    microphone_by_default: false,
+                    ..Platform::LINUX
+                },
+                true,
+            ),
+            (
+                Platform {
+                    echo_cancel: false,
+                    ..Platform::WINDOWS
+                },
+                false,
+            ),
+        ] {
+            for allowed in [false, true] {
+                let mut state = experimental_state(WindowsParity::Off);
+                state.platform = platform;
+                state.settings.windows_microphone = allowed;
+                let texts = experimental_texts(&state).join(" ");
+                assert_eq!(
+                    texts.contains(MICROPHONE_PROCESSING),
+                    drawn,
+                    "{platform:?} {allowed}: {texts}"
+                );
+                assert_eq!(texts.contains("VB-CABLE"), drawn, "{platform:?}: {texts}");
+            }
+        }
+        // And the pane keeps what it has without it: the parity slider, on Windows as on Linux.
+        let mut windows = experimental_state(WindowsParity::Off);
+        windows.platform = Platform::WINDOWS;
+        assert!(SettingsTab::Experimental.shown(Platform::WINDOWS, &windows.settings));
+        let texts = experimental_texts(&windows).join(" ");
+        assert!(texts.contains(LIKE_ORIGINAL_TITLE), "{texts}");
     }
 
     #[test]
@@ -7624,6 +7920,46 @@ mod tests {
                         "{code}: {text:?} is {size:?} in {:?}",
                         warning.size()
                     ));
+                }
+            }
+        });
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn every_language_fits_the_echo_reference_and_the_windows_cancellers_status_lines() {
+        use crossfx_core::i18n::{Catalogue, LANGUAGES};
+        let ctx = test_context();
+        let pane = pane_rect(content());
+        let caption = echo_reference_label_rect(pane).width();
+        // The combo's text, short of its arrow.
+        let combo = echo_reference_combo_rect(pane).width() - 30.0;
+        let status = echo_status_rect(pane).width();
+        let mut problems = Vec::new();
+        frame(&ctx, |ui| {
+            problems.extend(wider_than(ui, ECHO_REFERENCE, &normal_font(), caption));
+            problems.extend(wider_than(ui, AUTOMATIC, &normal_font(), combo));
+            // The status lines as the pane prints them, each language's words together.
+            for language in &LANGUAGES {
+                let table = Catalogue::for_language(language);
+                let say = |key: &str| table.get(key).unwrap_or(key).to_owned();
+                let reasons = [
+                    say(crate::state::NO_ECHO_REFERENCE).replacen("%s", &say(ECHO_REFERENCE), 1),
+                    say("the speakers are in use by another application"),
+                ];
+                for reason in reasons {
+                    let text = format!("{} · {reason}", say("unavailable"));
+                    let used = ui
+                        .painter()
+                        .layout_no_wrap(text.clone(), small_font(), Color32::PLACEHOLDER)
+                        .size()
+                        .x;
+                    if used > status {
+                        problems.push(format!(
+                            "{}: {text:?} is {used:.1} in {status:.1}",
+                            language.code
+                        ));
+                    }
                 }
             }
         });
@@ -7707,23 +8043,32 @@ mod tests {
     }
 
     #[test]
-    fn windows_hides_the_microphone_tab_until_microphone_processing_is_on_and_linux_never_does() {
+    fn the_microphone_tab_is_shown_on_both_and_hidden_only_where_it_is_not_by_default() {
+        // Since 1.1.0 the microphone is an ordinary feature on Windows as on Linux.
         let defaults = Settings::default();
-        assert!(!SettingsTab::Microphone.shown(Platform::WINDOWS, &defaults));
+        assert!(SettingsTab::Microphone.shown(Platform::WINDOWS, &defaults));
         assert!(SettingsTab::Microphone.shown(Platform::LINUX, &defaults));
-        // No gap where it was: Experimental moves up to Microphone's row.
+        // Where it is not shown by default (Windows in 1.0), the tab waits for "Microphone
+        // processing", with no gap where it was: Experimental moves up to Microphone's row.
+        let windows_1_0 = Platform {
+            microphone_by_default: false,
+            ..Platform::WINDOWS
+        };
+        assert!(!SettingsTab::Microphone.shown(windows_1_0, &defaults));
         let rows: Vec<usize> = SettingsTab::ALL
             .into_iter()
-            .filter(|tab| tab.shown(Platform::WINDOWS, &defaults))
-            .map(|tab| tab.row(Platform::WINDOWS, &defaults))
+            .filter(|tab| tab.shown(windows_1_0, &defaults))
+            .map(|tab| tab.row(windows_1_0, &defaults))
             .collect();
         assert_eq!(rows, (0..SettingsTab::ALL.len() - 2).collect::<Vec<_>>());
 
         // Asked for anyway — the tray's microphone item, a remembered tab — the hidden pane shows
         // the first one instead, and its tab is drawn nowhere; ticked, it is back.
         for (platform, allowed, shown) in [
-            (Platform::WINDOWS, false, false),
+            (Platform::WINDOWS, false, true),
             (Platform::WINDOWS, true, true),
+            (windows_1_0, false, false),
+            (windows_1_0, true, true),
             (Platform::LINUX, false, true),
         ] {
             let mut state = SettingsState {
@@ -7810,37 +8155,293 @@ mod tests {
     }
 
     #[test]
-    fn windows_has_no_echo_cancellation_and_the_calibration_button_takes_its_place() {
+    fn windows_has_its_echo_canceller_and_the_echo_reference_under_it_and_the_button_follows() {
         let pane = pane_rect(content());
         let size = vec2(200.0, 30.0);
         let on_linux = calibrate_button_rect_on(pane, size, Platform::LINUX);
         assert_eq!(on_linux, calibrate_button_rect(pane, size));
+        // Windows: the reference's row under the status line, the button a compact gap under that.
+        let row = echo_reference_row_rect(pane);
+        let status = echo_status_rect_on(pane, Platform::WINDOWS);
+        assert!((row.top() - status.bottom()).abs() < 1e-4);
+        assert!((row.left() - status.left()).abs() < 1e-4);
         let on_windows = calibrate_button_rect_on(pane, size, Platform::WINDOWS);
-        assert!(on_windows.top() < on_linux.top(), "{on_windows:?}");
+        assert!(
+            (on_windows.top() - row.bottom() - microphone_gap(Platform::WINDOWS)).abs() < 1e-4,
+            "{on_windows:?} {row:?}"
+        );
+        assert!((on_windows.left() - on_linux.left()).abs() < 1e-4);
+        // The combo in the steppers' column, the caption beside it.
+        let combo = echo_reference_combo_rect(pane);
+        let stepper = microphone_stepper_rect(pane, 0);
+        assert!((combo.left() - stepper.left()).abs() < 1e-4, "{combo:?}");
+        assert!((combo.right() - stepper.right()).abs() < 1e-4, "{combo:?}");
+        assert!(echo_reference_label_rect(pane).right() < combo.left());
+        // A platform with no canceller has the button in the checkbox's place.
+        let none = Platform {
+            echo_cancel: false,
+            ..Platform::WINDOWS
+        };
+        let in_its_place = calibrate_button_rect_on(pane, size, none);
+        assert!(in_its_place.top() < on_linux.top(), "{in_its_place:?}");
         let last = microphone_row_rect(pane, microphone::STEPPER_ROWS - 1);
-        assert!(on_windows.top() >= last.bottom(), "{on_windows:?} {last:?}");
+        assert!(in_its_place.top() >= last.bottom());
 
-        for (platform, echo) in [(Platform::LINUX, true), (Platform::WINDOWS, false)] {
-            let mut state = SettingsState {
+        for (platform, echo, reference) in [
+            (Platform::LINUX, true, false),
+            (Platform::WINDOWS, true, true),
+            (none, false, false),
+        ] {
+            let state = SettingsState {
                 tab: SettingsTab::Microphone,
                 platform,
                 has_microphone: true,
                 ..linux()
             };
-            // The pane Windows shows once microphone processing is on.
-            state.settings.windows_microphone = true;
             let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
             let texts = painted(&shapes);
             assert_eq!(
                 texts.iter().any(|text| text == ECHO_CANCELLATION),
                 echo,
-                "{texts:?}"
+                "{platform:?}: {texts:?}"
+            );
+            assert_eq!(
+                texts.iter().any(|text| text == ECHO_REFERENCE),
+                reference,
+                "{platform:?}: {texts:?}"
+            );
+            assert_eq!(
+                texts.iter().any(|text| text == AUTOMATIC),
+                reference,
+                "{platform:?}: {texts:?}"
             );
             assert!(
                 texts.iter().any(|text| text == CALIBRATE_MICROPHONE),
                 "{texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_microphones_list_keeps_four_whole_rows_under_the_echo_reference_too() {
+        // The owner's answer of 2026-11-23, «Вернуть четыре строки»: four rows on Windows, under
+        // its «Источник эха» row, as on Linux, for every width a one-line button can have.
+        let pane = pane_rect(content());
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            for width in [audio::RESET_MIN_WIDTH, audio::RESET_MAX_WIDTH] {
+                let button =
+                    calibrate_button_rect_on(pane, vec2(width, audio::RESET_LINE_HEIGHT), platform);
+                let list = input_preference_list_rect_on(pane, button, platform);
+                let fit = list.shrink(microphone::PREFERENCE_INSET).height()
+                    / microphone::PREFERENCE_ROW_HEIGHT;
+                assert!((fit - 4.0).abs() < 1e-4, "{platform:?}: {fit} rows");
+                assert!(list.bottom() <= pane.bottom() - microphone::BOTTOM_MARGIN + 1e-3);
+            }
+        }
+    }
+
+    #[test]
+    fn linux_keeps_its_microphone_pane_and_windows_sets_its_own_five_points_apart() {
+        let pane = pane_rect(content());
+        // Linux: every rectangle as it always was (the plain functions are Linux's, pinned by
+        // `the_microphone_pane_lays_out_on_the_other_panes_grid`).
+        assert!((microphone_gap(Platform::LINUX) - 10.0).abs() < 1e-6);
+        let button = calibrate_button_rect(pane, vec2(220.0, 24.0));
+        assert_eq!(
+            calibrate_button_rect_on(pane, button.size(), Platform::LINUX),
+            button
+        );
+        for index in 0..microphone::STEPPER_ROWS {
+            assert_eq!(
+                microphone_row_rect_on(pane, index, Platform::LINUX),
+                microphone_row_rect(pane, index)
+            );
+            assert_eq!(
+                microphone_label_rect_on(pane, index, Platform::LINUX),
+                microphone_label_rect(pane, index)
+            );
+            assert_eq!(
+                microphone_stepper_rect_on(pane, index, Platform::LINUX),
+                microphone_stepper_rect(pane, index)
+            );
+        }
+        assert_eq!(
+            echo_toggle_rect_on(pane, Platform::LINUX),
+            echo_toggle_rect(pane)
+        );
+        assert_eq!(
+            echo_status_rect_on(pane, Platform::LINUX),
+            echo_status_rect(pane)
+        );
+        assert_eq!(
+            calibration_record_rect_on(pane, button, Platform::LINUX),
+            calibration_record_rect(pane, button)
+        );
+        assert_eq!(
+            input_preference_title_rect_on(pane, button, Platform::LINUX),
+            input_preference_title_rect(pane, button)
+        );
+        assert_eq!(
+            input_preference_list_rect_on(pane, button, Platform::LINUX),
+            input_preference_list_rect(pane, button)
+        );
+
+        // Windows: the same grid five points apart, the reference's row under the status line.
+        let windows = Platform::WINDOWS;
+        assert!((microphone_gap(windows) - microphone::COMPACT_GAP).abs() < 1e-6);
+        for (index, top) in [(0, 50.0), (1, 85.0), (2, 120.0), (3, 155.0)] {
+            let row = local(pane, microphone_row_rect_on(pane, index, windows));
+            assert!((row.min - pos2(20.0, top)).length() < 1e-4, "{row:?}");
+            assert!((row.size() - vec2(407.0, 30.0)).length() < 1e-4);
+        }
+        let at = |rect: Rect| local(pane, rect).min;
+        assert!((at(echo_toggle_rect_on(pane, windows)) - pos2(20.0, 190.0)).length() < 1e-4);
+        assert!((at(echo_status_rect_on(pane, windows)) - pos2(48.0, 220.0)).length() < 1e-4);
+        assert!((at(echo_reference_row_rect(pane)) - pos2(48.0, 240.0)).length() < 1e-4);
+        let button = calibrate_button_rect_on(pane, vec2(220.0, 24.0), windows);
+        assert!(
+            (at(button) - pos2(20.0, 275.0)).length() < 1e-4,
+            "{button:?}"
+        );
+        let record = calibration_record_rect_on(pane, button, windows);
+        assert!(
+            (at(record) - pos2(20.0, 304.0)).length() < 1e-4,
+            "{record:?}"
+        );
+        let heading = input_preference_title_rect_on(pane, button, windows);
+        assert!(
+            (at(heading) - pos2(20.0, 329.0)).length() < 1e-4,
+            "{heading:?}"
+        );
+        let list = local(pane, input_preference_list_rect_on(pane, button, windows));
+        assert!((list.min - pos2(20.0, 353.0)).length() < 1e-4, "{list:?}");
+        assert!(
+            (list.size() - vec2(397.0, 4.0 * 32.0 + 10.0)).length() < 1e-4,
+            "{list:?}"
+        );
+        // Eight points to spare above the bottom margin.
+        assert!(
+            (pane.height() - microphone::BOTTOM_MARGIN - list.bottom() - 8.0).abs() < 1e-3,
+            "{list:?} in {pane:?}"
+        );
+    }
+
+    #[test]
+    fn the_fourth_microphone_of_the_windows_list_is_drawn_and_answers_its_arrows() {
+        // Five microphones on Windows: the fourth row is in view, under the «Источник эха» row,
+        // and its arrows move it; the fifth scrolls.
+        let row = |index: usize| DevicePriority {
+            id: format!("{{0.0.1.00000000}}.{{mic-{index}}}"),
+            name: format!("Microphone {index}"),
+            preset: None,
+            connected: index == 0,
+            present: true,
+        };
+        let state = SettingsState {
+            platform: Platform::WINDOWS,
+            microphones: (0..5).map(row).collect(),
+            ..microphone_state()
+        };
+        let pane = shown_pane();
+        let button = calibrate_button_rect_on(pane, vec2(220.0, 24.0), Platform::WINDOWS);
+        let list = input_preference_list_rect_on(pane, button, Platform::WINDOWS)
+            .shrink(microphone::PREFERENCE_INSET);
+        let at = |index: usize| {
+            Rect::from_min_size(
+                pos2(
+                    list.left(),
+                    list.top() + index as f32 * microphone::PREFERENCE_ROW_HEIGHT,
+                ),
+                vec2(list.width(), microphone::PREFERENCE_ROW_HEIGHT),
+            )
+        };
+        assert!(list.contains_rect(at(3)), "{list:?}");
+        assert!(!list.contains_rect(at(4)), "the fifth scrolls");
+        assert!(echo_reference_combo_rect(pane).bottom() <= list.top());
+        assert_eq!(
+            click_settings(&state, down_button_rect(at(3), 3, 5).center()),
+            [SettingsAction::MoveMicrophoneDown(3)]
+        );
+        assert_eq!(
+            click_settings(&state, up_button_rect(at(3), 3, 5).center()),
+            [SettingsAction::MoveMicrophoneUp(3)]
+        );
+        // The fourth row's number and name are drawn with the rest (the list numbers its rows).
+        let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+        assert!(
+            painted(&shapes)
+                .iter()
+                .any(|text| text == "4. Microphone 3")
+        );
+    }
+
+    fn echo_reference_state() -> SettingsState {
+        let mut state = SettingsState {
+            tab: SettingsTab::Microphone,
+            platform: Platform::WINDOWS,
+            has_microphone: true,
+            echo_references: vec![
+                EchoReferenceChoice {
+                    id: "{0.0.0.00000000}.{speakers}".into(),
+                    label: "Speakers (Realtek)".into(),
+                },
+                EchoReferenceChoice {
+                    id: "{0.0.0.00000000}.{headphones}".into(),
+                    label: "Headphones".into(),
+                },
+            ],
+            ..linux()
+        };
+        state.settings.echo_cancel = true;
+        state
+    }
+
+    #[test]
+    fn the_echo_reference_offers_automatic_first_and_picks_by_the_devices_id() {
+        let mut state = echo_reference_state();
+        let (items, selected) = state.echo_reference_items();
+        assert_eq!(items, ["Automatic", "Speakers (Realtek)", "Headphones"]);
+        assert_eq!(selected, Some(0), "no pick is Automatic");
+        state.settings.echo_reference = Some("{0.0.0.00000000}.{headphones}".into());
+        assert_eq!(state.echo_reference_items().1, Some(2));
+        // A pick that is not listed now selects nothing; the closed box shows what was saved.
+        state.settings.echo_reference = Some("{gone}".into());
+        assert_eq!(state.echo_reference_items().1, None);
+        let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+        assert!(painted(&shapes).iter().any(|t| t == "{gone}"));
+
+        // Opened, a row is a pick by its ID, the first one Automatic.
+        let combo = echo_reference_combo_rect(shown_pane());
+        state.settings.echo_reference = None;
+        assert_eq!(
+            Window::new(ThemeMode::Dark).pick(&state, combo, "Headphones"),
+            [SettingsAction::SetEchoReference(Some(
+                "{0.0.0.00000000}.{headphones}".into()
+            ))]
+        );
+        state.settings.echo_reference = Some("{0.0.0.00000000}.{headphones}".into());
+        assert_eq!(
+            Window::new(ThemeMode::Dark).pick(&state, combo, AUTOMATIC),
+            [SettingsAction::SetEchoReference(None)]
+        );
+        // Picking what it shows asks for nothing.
+        assert!(
+            Window::new(ThemeMode::Dark)
+                .pick(&state, combo, "Headphones")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_echo_reference_is_greyed_out_while_echo_cancellation_is_off() {
+        let mut state = echo_reference_state();
+        state.settings.echo_cancel = false;
+        let combo = echo_reference_combo_rect(shown_pane());
+        let mut window = Window::new(ThemeMode::Dark);
+        assert!(window.click(&state, combo.center()).is_empty());
+        // Nothing opened: "Headphones" is painted nowhere.
+        let (_, shapes) = window.frame(&state, Vec::new());
+        assert!(!painted(&shapes).iter().any(|t| t == "Headphones"));
     }
 
     #[test]

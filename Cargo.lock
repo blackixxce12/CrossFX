@@ -660,6 +660,7 @@ name = "crossfx-audio"
 version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
+ "crossfx-aec",
  "crossfx-core",
  "crossfx-dsp",
  "crossfx-preset",

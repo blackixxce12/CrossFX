@@ -55,18 +55,19 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR,
-    AUDCLNT_SESSIONFLAGS_DISPLAY_HIDE, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-    AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionDisconnectReason, AudioSessionState,
-    AudioSessionStateActive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
-    IAudioCaptureClient, IAudioClient, IAudioRenderClient, IAudioSessionControl,
-    IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
-    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
-    eConsole, eMultimedia, eRender,
+    AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SESSIONFLAGS_DISPLAY_HIDE,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_STREAMOPTIONS_RAW,
+    AUDIO_VOLUME_NOTIFICATION_DATA, AudioCategory_Other, AudioClientProperties,
+    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IAudioClient2,
+    IAudioRenderClient, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
+    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
+    IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantToGUID, PropVariantToStringAlloc, PropVariantToUInt32,
@@ -85,6 +86,7 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
 };
+use windows::Win32::System::Variant::{VT_BOOL, VT_EMPTY};
 use windows_core::{BOOL, GUID, HRESULT, Interface, PCWSTR, PWSTR};
 
 use super::Event;
@@ -92,6 +94,16 @@ use super::defaults::{Defaults, Role};
 use super::endpoints::Endpoint;
 use super::format::{MixFormat, StreamFormat, WAVE_FORMAT_EXTENSIBLE};
 use super::original::{self, Process};
+use super::raw::{self, PropertyValue, RawRefusal, RawSupport};
+
+/// `PKEY_Devices_AudioDevice_RawProcessingSupported` (`functiondiscoverykeys_devpkey.h`): whether
+/// the endpoint can be captured RAW, a `VT_BOOL`. Written out here, as the header has it, rather
+/// than taken from the `windows` crate, which files it under `Win32_Storage_EnhancedStorage`, a
+/// feature nothing else needs.
+const PKEY_RAW_PROCESSING_SUPPORTED: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x8943_b373_388c_4395_b557_bc6d_baff_afdb),
+    pid: 2,
+};
 
 /// `ERROR_NOT_FOUND` as an `HRESULT`, what `IMMDeviceEnumerator::GetDevice` and
 /// `GetDefaultAudioEndpoint` answer for an endpoint that is not there.
@@ -555,6 +567,50 @@ impl Device {
         MixFormatPtr::of(&self.client()?).map(|format| format.read())
     }
 
+    /// The endpoint's default shared-mode period (`IAudioClient::GetDevicePeriod` of a client
+    /// that is never initialised, so nothing is opened on the device): twice it is the echo
+    /// canceller's guess at how long what the far end's loopback carries takes to be heard
+    /// (`super::far_end::delay_hint_ms`).
+    ///
+    /// # Errors
+    /// When the endpoint will not give a client, or the client no period.
+    #[allow(unsafe_code)]
+    pub(crate) fn default_period(&self) -> windows_core::Result<Duration> {
+        let mut period = 0_i64;
+        // SAFETY: a fresh client, which `GetDevicePeriod` may be asked before `Initialize`;
+        // `period` is a local.
+        unsafe { self.client()?.GetDevicePeriod(Some(&raw mut period), None) }?;
+        Ok(Duration::from_nanos(
+            u64::try_from(period).unwrap_or(0).saturating_mul(100),
+        ))
+    }
+
+    /// What the endpoint says of capturing it RAW, without Windows' own processing
+    /// (`PKEY_Devices_AudioDevice_RawProcessingSupported` in its property store; `super::raw`).
+    #[allow(unsafe_code)]
+    pub(crate) fn raw_support(&self) -> RawSupport {
+        // SAFETY: the device is alive; the store is owned by this frame and only read. The
+        // variant returned owns what it holds and clears itself when dropped; its type tag is
+        // read first, and its `boolVal` only when the tag says `VT_BOOL`.
+        let value = unsafe {
+            self.0
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|store| store.GetValue(&PKEY_RAW_PROCESSING_SUPPORTED))
+        };
+        RawSupport::of(value.ok().map(|value| {
+            // SAFETY: as above.
+            let tag = unsafe { value.Anonymous.Anonymous.vt };
+            if tag == VT_EMPTY {
+                PropertyValue::Empty
+            } else if tag == VT_BOOL {
+                // SAFETY: a `VT_BOOL` variant holds a `VARIANT_BOOL`: 0 false, -1 true.
+                PropertyValue::Bool(unsafe { value.Anonymous.Anonymous.Anonymous.boolVal }.0 != 0)
+            } else {
+                PropertyValue::Other
+            }
+        }))
+    }
+
     /// The endpoint's volume as it stands — the slider's position, its level in decibels, the
     /// mute — and which of volume, mute and meter the device does itself
     /// (`ENDPOINT_HARDWARE_SUPPORT_*`). Read, and nothing registered: for the probe.
@@ -759,10 +815,13 @@ impl Drop for Followed {
 }
 
 /// What a recording endpoint's sessions say of who records from it ([`SessionWatch::recorders`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recorders {
     /// Another process holds a running session there: it records.
     pub(crate) recording: bool,
+    /// The processes that do, by the ID that created each running session (`session_pid`):
+    /// whose playback the echo canceller looks for (`super::endpoints::far_end`, rule 2).
+    pub(crate) pids: Vec<u32>,
     /// Every session of another process's there is followed, and a new one is told of: whatever
     /// changes who records is heard ([`Event::Session`]).
     pub(crate) followed: bool,
@@ -788,6 +847,7 @@ impl SessionWatch {
         } = self;
         let own = own_pid();
         let mut recording = false;
+        let mut pids = Vec::new();
         let mut every_one = client.is_some();
         let mut listed = Vec::new();
         // SAFETY: the manager is alive (owned by `self`); the enumerator and every session read
@@ -807,9 +867,8 @@ impl SessionWatch {
                     continue;
                 };
                 // `S_OK` for the system sounds' session, `S_FALSE` for any other.
-                if control.IsSystemSoundsSession() == S_OK
-                    || control.GetProcessId().ok() == Some(own)
-                {
+                let pid = session_pid(&control);
+                if control.IsSystemSoundsSession() == S_OK || pid == Some(own) {
                     continue;
                 }
                 if let Some(followed) = followed.as_mut() {
@@ -834,17 +893,89 @@ impl SessionWatch {
                     }
                 }
                 // Read once the session is followed: a change made since is read here or told.
-                recording |= session.GetState().ok() == Some(AudioSessionStateActive);
+                if session.GetState().ok() == Some(AudioSessionStateActive) {
+                    recording = true;
+                    pids.extend(pid);
+                }
             }
         }
         let follows = followed.is_some();
         if let Some(followed) = followed.as_mut() {
             followed.retain(|session| listed.contains(&session.id));
         }
+        pids.sort_unstable();
+        pids.dedup();
         Ok(Recorders {
             recording,
+            pids,
             followed: follows && every_one,
         })
+    }
+}
+
+/// The process a session is of: the one that created it. A session several processes share
+/// answers `AUDCLNT_S_NO_SINGLE_PROCESS`, a success code, with its creator's ID — so that is the
+/// ID taken for it, as for any other (our check of Qwen's Q3 report, F6). `None` when the session
+/// cannot say.
+#[allow(unsafe_code)]
+fn session_pid(control: &IAudioSessionControl2) -> Option<u32> {
+    // SAFETY: the session is alive for the call (the caller holds it); nothing is kept.
+    // `windows-core` takes every success code, `AUDCLNT_S_NO_SINGLE_PROCESS` among them, as `Ok`
+    // with the value the call wrote.
+    unsafe { control.GetProcessId() }
+        .ok()
+        .filter(|&pid| pid != 0)
+}
+
+impl Device {
+    /// The processes, other than this one, that hold an active session on this playback endpoint
+    /// — that play to it now — by the ID that created each (`session_pid`), the system sounds'
+    /// session left out: where a call application plays (`super::endpoints::far_end`, rule 2).
+    /// Read on the control thread, a fraction of a millisecond.
+    ///
+    /// # Errors
+    /// When the endpoint has no session manager, or its sessions cannot be listed.
+    #[allow(unsafe_code)]
+    pub(crate) fn playing(&self) -> windows_core::Result<Vec<u32>> {
+        let own = own_pid();
+        let mut pids = Vec::new();
+        // SAFETY: the device is alive; the manager, the enumerator and every session read from it
+        // are owned by this frame.
+        unsafe {
+            let manager = self.0.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            for index in 0..sessions.GetCount()? {
+                let Ok(session) = sessions.GetSession(index) else {
+                    continue;
+                };
+                if session.GetState().ok() != Some(AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(control) = session.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if control.IsSystemSoundsSession() == S_OK {
+                    continue;
+                }
+                if let Some(pid) = session_pid(&control).filter(|&pid| pid != own) {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        Ok(pids)
+    }
+
+    /// Whether a loopback of this playback endpoint can be opened for the echo canceller's far
+    /// end now: one is opened and closed at once, on a probe's own thread (`super::deadline`), so
+    /// that a far device another application held in exclusive mode is tried without touching the
+    /// running microphone stream (integration design §2.2).
+    ///
+    /// # Errors
+    /// Why it cannot: `AUDCLNT_E_DEVICE_IN_USE` while it is held ([`is_device_in_use`]).
+    pub(crate) fn probe_loopback(&self) -> windows_core::Result<()> {
+        CaptureStream::open(self, Source::FarEnd).map(drop)
     }
 }
 
@@ -1069,6 +1200,11 @@ pub(crate) enum Source {
     Loopback,
     /// A microphone: the input lane, at 48 kHz and a stereo pair at least.
     Microphone,
+    /// What a real playback endpoint plays, looped back: the echo canceller's far end, on the
+    /// input lane's thread (`super::far_end`). Asked for at 48 kHz, as the microphone is, so that
+    /// the two nominal rates match and only the clocks' drift is left; at the endpoint's own mix
+    /// format when it refuses the conversion.
+    FarEnd,
 }
 
 /// A shared-mode capture stream, started and stopped by its owner.
@@ -1081,8 +1217,42 @@ pub(crate) struct CaptureStream {
     period: usize,
     /// The rate the endpoint itself runs at: its mix format's.
     native_rate: u32,
+    /// The channels the endpoint itself carries: its mix format's (a mono microphone is opened
+    /// as a pair, `StreamFormat::for_microphone`).
+    native_channels: u16,
     /// The performance counter's frequency, for the packets' time stamps; 0 without one.
     counter_hz: i64,
+    /// The stream's latency (`IAudioClient::GetStreamLatency`), in frames; 0 when it gave none.
+    latency: usize,
+    /// For a microphone, whether it was opened RAW ([`CaptureStream::raw`]).
+    raw: Option<bool>,
+}
+
+/// The client properties a RAW microphone is opened with: no offload, the category the
+/// microphone was always opened in (Other, a client's default when it is given none), and
+/// `AUDCLNT_STREAMOPTIONS_RAW` (`super::raw`).
+fn raw_properties() -> AudioClientProperties {
+    AudioClientProperties {
+        cbSize: u32::try_from(size_of::<AudioClientProperties>()).unwrap_or(u32::MAX),
+        bIsOffload: BOOL(0),
+        eCategory: AudioCategory_Other,
+        Options: AUDCLNT_STREAMOPTIONS_RAW,
+    }
+}
+
+/// Give a fresh, uninitialised client `properties` (`IAudioClient2::SetClientProperties`, which
+/// must come before `Initialize`).
+///
+/// # Errors
+/// When the client has no `IAudioClient2` (before Windows 8), or refuses the properties.
+#[allow(unsafe_code)]
+fn set_properties(
+    client: &IAudioClient,
+    properties: &AudioClientProperties,
+) -> windows_core::Result<()> {
+    let client = client.cast::<IAudioClient2>()?;
+    // SAFETY: the client is alive and not yet initialised; `properties` outlives the call.
+    unsafe { client.SetClientProperties(properties) }
 }
 
 /// One packet the capture stream had for the lane.
@@ -1102,15 +1272,90 @@ impl CaptureStream {
     ///
     /// # Errors
     /// The `HRESULT` the endpoint refused the stream with, for the caller to name.
-    #[allow(unsafe_code)]
     pub(crate) fn open(device: &Device, source: Source) -> windows_core::Result<Self> {
         let mix = MixFormatPtr::of(&device.client()?)?;
         let mix_format = mix.read();
-        let format = match source {
-            Source::Loopback => StreamFormat::for_loopback(&mix_format)
-                .ok_or(windows::Win32::Media::Audio::AUDCLNT_E_UNSUPPORTED_FORMAT)?,
-            Source::Microphone => StreamFormat::for_microphone(&mix_format),
+        let at_mix = || {
+            StreamFormat::for_loopback(&mix_format)
+                .ok_or(windows::Win32::Media::Audio::AUDCLNT_E_UNSUPPORTED_FORMAT)
         };
+        match source {
+            Source::Loopback => Self::open_at(device, &mix, at_mix()?, true, None),
+            // RAW where the endpoint supports it, as in 1.0 otherwise (`super::raw`): only the
+            // microphone's own stream, never a loopback.
+            Source::Microphone => {
+                let id = device.id().unwrap_or_default();
+                raw::open_microphone(
+                    &id,
+                    device.raw_support(),
+                    || Self::open_raw_microphone(device),
+                    || {
+                        Self::open_at(
+                            device,
+                            &mix,
+                            StreamFormat::for_microphone(&mix_format),
+                            false,
+                            None,
+                        )
+                    },
+                )
+                .map(|(mut stream, capture)| {
+                    stream.raw = Some(capture.is_raw());
+                    stream
+                })
+            }
+            // 48 kHz with the endpoint's channels, as the microphone is asked for (the canceller
+            // downmixes the far end itself); the endpoint's own format when it will not convert —
+            // the canceller then resamples the nominal rate inside (`crossfx_aec::AecConfig`).
+            Source::FarEnd => {
+                match Self::open_at(
+                    device,
+                    &mix,
+                    StreamFormat::for_microphone(&mix_format),
+                    true,
+                    None,
+                ) {
+                    Err(error) if is_format_refused(&error) => {
+                        log::debug!("far end: no 48 kHz loopback ({error}); at the mix format");
+                        Self::open_at(device, &mix, at_mix()?, true, None)
+                    }
+                    opened => opened,
+                }
+            }
+        }
+    }
+
+    /// The microphone on `device`, RAW: every client it is opened on is given
+    /// [`raw_properties`] before `Initialize`, and the mix format is read from a client that has
+    /// them, since the raw format may differ from the processed one; the period is the
+    /// initialised client's, as for every stream.
+    fn open_raw_microphone(device: &Device) -> Result<Self, RawRefusal<windows_core::Error>> {
+        let properties = raw_properties();
+        let probe = device.client().map_err(RawRefusal::Open)?;
+        set_properties(&probe, &properties).map_err(RawRefusal::Properties)?;
+        let mix = MixFormatPtr::of(&probe).map_err(RawRefusal::Open)?;
+        let format = StreamFormat::for_microphone(&mix.read());
+        Self::open_at(device, &mix, format, false, Some(&properties)).map_err(RawRefusal::Open)
+    }
+
+    /// Open a capture stream on `device` at `format`, looped back or not, `mix` being the
+    /// endpoint's mix format, each fresh client given `properties` first when there are some.
+    #[allow(unsafe_code)]
+    fn open_at(
+        device: &Device,
+        mix: &MixFormatPtr,
+        format: StreamFormat,
+        looped: bool,
+        properties: Option<&AudioClientProperties>,
+    ) -> windows_core::Result<Self> {
+        let fresh = || -> windows_core::Result<IAudioClient> {
+            let client = device.client()?;
+            if let Some(properties) = properties {
+                set_properties(&client, properties)?;
+            }
+            Ok(client)
+        };
+        let mix_format = mix.read();
         let wave = format.to_wave_format();
         let (pointer, convert) = if format.is(&mix_format) {
             (mix.0.cast_const(), 0)
@@ -1120,18 +1365,19 @@ impl CaptureStream {
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             )
         };
-        let loopback = match source {
-            Source::Loopback => AUDCLNT_STREAMFLAGS_LOOPBACK,
-            Source::Microphone => 0,
+        let loopback = if looped {
+            AUDCLNT_STREAMFLAGS_LOOPBACK
+        } else {
+            0
         };
         // Event-driven first; a fresh client without the event when that is refused. The event is
         // made before the client, so that on every early return below the client — a local made
         // after it — is released first: tidiness, since the client holds a handle of its own to
         // the event (`WaitEvent`'s `Drop`).
         let event = WaitEvent::new()?;
-        let evented = device.client()?;
-        // SAFETY: a fresh client; `pointer` points at a format that outlives the call (`mix` or
-        // `wave`, both locals of this frame).
+        let evented = fresh()?;
+        // SAFETY: a fresh client (with `properties` set, when given); `pointer` points at a format
+        // that outlives the call (`mix` or `wave`, both locals of this frame).
         let started = unsafe {
             evented.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -1152,7 +1398,7 @@ impl CaptureStream {
             Ok(()) => (Some(event), evented),
             Err(error) => {
                 log::debug!("capture without an event ({error}); polling instead");
-                let polled = device.client()?;
+                let polled = fresh()?;
                 // SAFETY: as above, on another fresh client.
                 unsafe {
                     polled.Initialize(
@@ -1178,6 +1424,8 @@ impl CaptureStream {
         if unsafe { QueryPerformanceFrequency(&raw mut counter_hz) }.is_err() {
             counter_hz = 0;
         }
+        // SAFETY: the client is initialised. A client that gives none reports 0.
+        let latency = unsafe { client.GetStreamLatency() }.unwrap_or(0);
         Ok(Self {
             capture,
             client,
@@ -1185,8 +1433,23 @@ impl CaptureStream {
             format,
             period: format.frames_in(period),
             native_rate: mix_format.rate,
+            native_channels: mix_format.channels,
             counter_hz,
+            latency: format.frames_in(latency),
+            raw: None,
         })
+    }
+
+    /// For a microphone, whether it is captured RAW, without Windows' own processing
+    /// (`super::raw`); `None` for a loopback, which is never opened RAW.
+    pub(crate) const fn raw(&self) -> Option<bool> {
+        self.raw
+    }
+
+    /// The stream's latency as WASAPI gives it (`IAudioClient::GetStreamLatency`), in frames: logged
+    /// beside the echo canceller's delay hint, which leaves it out (`super::far_end::delay_hint_ms`).
+    pub(crate) const fn latency(&self) -> usize {
+        self.latency
     }
 
     pub(crate) const fn format(&self) -> StreamFormat {
@@ -1202,6 +1465,12 @@ impl CaptureStream {
         } else {
             Some(self.native_rate)
         }
+    }
+
+    /// Whether the endpoint itself carries one channel, which the stream gives as several equal
+    /// ones: the echo canceller then cancels it once (`crossfx_aec::EchoCanceller::with_identical_capture_channels`).
+    pub(crate) const fn native_mono(&self) -> bool {
+        self.native_channels == 1 && self.format.channels > 1
     }
 
     /// The frames one packet carries, about: the endpoint's period.
@@ -1237,10 +1506,26 @@ impl CaptureStream {
     ///
     /// # Errors
     /// The `HRESULT` of a stream that has failed — `AUDCLNT_E_DEVICE_INVALIDATED` above all.
-    #[allow(unsafe_code)]
     pub(crate) fn drain(
         &self,
         mut take: impl FnMut(Packet<'_>, Option<Duration>),
+    ) -> windows_core::Result<()> {
+        self.drain_flagged(|packet, age, _| take(packet, age))
+    }
+
+    /// [`Self::drain`], with whether the stream marks each packet as following a gap in its data
+    /// (`AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`: a glitch, or frames the endpoint lost). The
+    /// echo canceller's far end counts them (`super::far_end`); its time stamps say how long the
+    /// gap was. The flag on a stream's first packet after its start says nothing: WASAPI may set
+    /// it there for no gap at all (Chromium's `audio_low_latency_input_win.cc` ignores it there
+    /// too), and the far end does not count it.
+    ///
+    /// # Errors
+    /// As [`Self::drain`].
+    #[allow(unsafe_code)]
+    pub(crate) fn drain_flagged(
+        &self,
+        mut take: impl FnMut(Packet<'_>, Option<Duration>, bool),
     ) -> windows_core::Result<()> {
         let block_align = self.format.block_align();
         // The counter now, in the 100-nanosecond units the stamps come in.
@@ -1283,14 +1568,15 @@ impl CaptureStream {
                 .and_then(|age| u64::try_from(age * 100).ok())
                 .map(Duration::from_nanos);
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            let gap = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
             if silent || data.is_null() {
-                take(Packet::Silence(frames as usize), age);
+                take(Packet::Silence(frames as usize), age, gap);
             } else {
                 // SAFETY: WASAPI hands `frames` whole frames of the stream's format at `data`,
                 // valid until the release below; the slice does not outlive this iteration.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(data, frames as usize * block_align) };
-                take(Packet::Samples(bytes), age);
+                take(Packet::Samples(bytes), age, gap);
             }
             // SAFETY: releases exactly the packet taken above.
             unsafe { self.capture.ReleaseBuffer(frames) }?;

@@ -33,6 +33,7 @@ crossfx-rnnoise = { path = "crates/crossfx-rnnoise" }
 # of WebRTC audio processing (BSD-3-Clause; no C++, meson or Python in the build). See
 # `crates/crossfx-aec`.
 sonora = { version = "0.3.0", default-features = false }
+crossfx-aec = { path = "crates/crossfx-aec" }
 crossfx-preset = { path = "crates/crossfx-preset" }
 crossfx-audio = { path = "crates/crossfx-audio" }
 crossfx-ui = { path = "crates/crossfx-ui" }

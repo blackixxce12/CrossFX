@@ -643,9 +643,19 @@ lane's ring as
 .BR output_ring " and " input_ring ,
 and last
 .BR noise_suppression ", " echo_cancel
+(on Windows with where the echo is taken from and what the canceller found, as under
+.BR "STATUS DOCUMENT" )
 and the voice chain's telemetry as
 .B input_
-lines.
+lines, with
+.B input_raw
+.RI ( on ", " off " or " (none) :
+whether the microphone is captured RAW, as
+.B input.raw
+under
+.BR "STATUS DOCUMENT" ;
+1.1) before
+.BR echo_cancel .
 Every other option on the same command line is ignored.
 .TP
 .B \-\-json
@@ -890,7 +900,17 @@ adds
 .BR noise_suppression ", " denoise_level " and " hidden ,
 whether \(lqLike the original FxSound LLC\(rq at
 .B full
-hides the microphone lane (never in this version).
+hides the microphone lane (never in this version), and (1.1)
+.BR raw :
+.B true
+when the microphone is captured RAW, without Windows' own capture processing
+(Voice Clarity among it), where the device supports it;
+.B false
+when it is captured with that processing, as in 1.0, because the device does not
+support RAW or refused it (the log says which);
+.B null
+while the lane has no stream, and on Linux. Applications that record the
+microphone directly still get Windows' processing.
 A detached lane has
 .B null
 for its device.
@@ -906,7 +926,66 @@ until measured; the
 of the denoiser, gate, compressor and de-esser, the denoiser's 0 while it is
 not running; and whether the denoiser and
 the de-esser are running), and the echo canceller's
-.BR on " and " running .
+.BR on " and " running ,
+.B detail
+(why it does not run while asked for, in the engine's words; empty when there is nothing to say),
+and what the Windows canceller found, sent once a second while it runs and
+.BR null ", " false " or 0"
+otherwise and on Linux:
+.B far_end
+(the playback device the echo is taken from) and
+.B far_end_from
+(why that one:
+.IR "echo reference" ", " "call application" ", " "output lane" ", "
+.IR "communications default" ", " "default device" " or " "last output device" ),
+.B echo_left
+(three judged seconds in a row heard an echo left in: the one value that means something is
+wrong),
+.B echo_heard
+(the microphone follows the far end at the echo's delay; with headphones that do not leak there is
+no echo to hear),
+.B echo_removed
+(what is left of it is no louder than the room's noise),
+.B removed_db
+(how much came off on the last judged second with an echo, which cannot exceed what the echo
+stands over the noise),
+.B gain_capped
+(the voice preset's makeup gain is held lower until the echo is known to be gone or absent),
+.B floor_db
+(the microphone's level in the far end's pauses),
+.BR erle_db ", " delay_ms ", " converged " and " echo_found
+(AEC3's own estimates, slow and no verdict),
+.B non_finite_samples
+(samples that were not numbers, taken as silence),
+.B delay_hint_ms
+(the delay hint the canceller started from, to read against
+.B delay_ms
+while the far end sounds alone) and
+.B far_fifo
+(the far end's FIFO since the stream started:
+.BR packets ", " gap_frames ", " late_frames ", " dropped_frames ", " jumps ,
+.BR discontinuities ", " quiet_spells ,
+and its drift control's
+.BR ppm ", " fill_ms " and " set_point_ms ;
+.B null
+while the canceller does not run).
+The text
+.B echo_cancel:
+line keeps
+.I on, running
+first and adds, while the canceller runs with findings,
+.IR "far end <name>" ,
+.I removed <n> dB
+.RI ( "removed \-"
+until an echo is heard,
+.I no echo heard
+when none is),
+.I delay <n> ms
+.RI ( "delay \-"
+before AEC3 has one),
+.I hint <n> ms
+and, while they hold,
+.IR "echo left" " and " "gain capped" .
 .TP
 .B presets
 .RI ( original )
@@ -1591,19 +1670,28 @@ the lane processes nothing and the window says so, and offers
 VB-Audio's page
 .UE .
 .PP
-The microphone lane is experimental on Windows and off by default, because
-CrossFX does not cancel echo there yet: in a call the other person may hear
-themselves, even with headphones. Until Settings \(-> Experimental \(->
-Microphone processing is turned on, CrossFX does not capture the microphone or
-take a cable for it, the window and the tray show no microphone,
-.B "\-\-status \-\-json"
-reports the input lane as hidden and not enabled, and a command line with
-.BR \-\-input ,
-.BR \-\-next\-input ,
-.B \-\-edit=input
-or
-.B \-\-noise\-suppression
-is refused whole.
+The microphone lane has an echo canceller of its own on Windows, WebRTC's AEC3
+in front of the voice chain, and is no longer experimental (1.1): Settings \(->
+Experimental \(-> Microphone processing is gone. Echo cancellation (Settings
+\(-> Microphone) is on there until it is switched off. The canceller takes the
+echo from a loopback of the real playback device the user hears: the one picked
+under Settings \(-> Microphone \(-> Echo reference, else the device a call
+application recording from CrossFX's cable plays to, the device the output lane
+plays to (also while the original FxSound runs: normally the device the original
+plays to, which CrossFX cannot read; if the user hears another, it is picked
+under Echo reference), the communications default, the default device, and
+the last device the output lane played to; with none, the microphone runs
+without it and
+.B detail
+says
+.IR "no device to take the echo from" .
+When the device chosen changes, the microphone's stream restarts for it once
+the new choice has held for half a second; a choice that changes back sooner
+restarts nothing.
+The lane captures nothing and takes no cable until a microphone is picked for
+it. Whether it comes up is its own switch's alone, as on Linux: a 1.0 settings
+file whose lane is switched on brings it up at the first start of 1.1, whatever
+its Microphone processing said.
 .PP
 While the original FxSound (FxSound.exe) runs, the output lane stands aside: it
 takes no default and processes nothing, and says why. CrossFX never reads or
@@ -1618,7 +1706,7 @@ carries every option, including
 and
 .BR \-\-self\-test ,
 whose probes are the audio service and the playback endpoints. There is no D-Bus
-interface, no echo cancellation, no per-application preset
+interface, no per-application preset
 .RB ( \-\-app\-preset
 and the other application options are accepted, but nothing is routed), no
 WirePlumber script and no compositor. The shortcut targets

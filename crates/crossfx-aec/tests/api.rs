@@ -105,6 +105,49 @@ fn the_chunk_sizes_change_nothing() {
     assert!(outputs[0] == outputs[2], "random chunks differ");
 }
 
+/// A mono microphone the system opened as a pair (review a6): built with
+/// [`EchoCanceller::with_identical_capture_channels`], one AEC3 cancels both channels, and what
+/// comes out is exactly what a canceller of one AEC3 per channel gives for the same two equal
+/// channels.
+#[test]
+fn identical_channels_are_cancelled_once_with_the_same_output() {
+    let rate = 48_000u32;
+    let frame = 480;
+    let (far, _) = common::speech(rate, 4.0, 5, -20.0);
+    let echo = common::convolve(
+        &far,
+        &common::impulse_response(Path::Crosstalk, rate, 4),
+        2_400,
+    );
+    let mic: Vec<f32> = echo
+        .iter()
+        .zip(noise(far.len(), 7, -60.0))
+        .map(|(e, n)| (*e * 0.05) as f32 + n)
+        .flat_map(|v| [v, v])
+        .collect();
+    let config = AecConfig::new(rate, 2, 1);
+    let mut each = EchoCanceller::new(config).unwrap();
+    let mut once = EchoCanceller::with_identical_capture_channels(config).unwrap();
+    assert_eq!(each.cancelled_channels(), 2);
+    assert_eq!(once.cancelled_channels(), 1);
+    let (mut out_each, mut out_once) = (mic.clone(), mic.clone());
+    for (k, far_frame) in far.chunks(frame).enumerate() {
+        let span = k * frame * 2..((k + 1) * frame * 2).min(mic.len());
+        each.analyze_render(far_frame);
+        once.analyze_render(far_frame);
+        each.process_capture(&mut out_each[span.clone()]);
+        once.process_capture(&mut out_once[span]);
+    }
+    assert!(out_each == out_once, "the outputs differ");
+    assert_eq!(each.stats(), once.stats());
+    // Reset keeps the choice.
+    once.reset();
+    assert_eq!(once.cancelled_channels(), 1);
+    // One channel is one AEC3 either way.
+    let mono = EchoCanceller::with_identical_capture_channels(AecConfig::new(rate, 1, 1)).unwrap();
+    assert_eq!(mono.cancelled_channels(), 1);
+}
+
 /// With an echo the stats find its delay and say converged; without one, not; and the frames
 /// are counted.
 #[test]

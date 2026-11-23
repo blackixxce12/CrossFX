@@ -867,10 +867,21 @@ pub enum UiToAudio {
     Restart,
     /// Stop the audio engine and let the process exit.
     Shutdown,
-    /// Echo cancellation on or off for the input lane: PipeWire's `module-echo-cancel`, loaded
-    /// into CrossFX's own context, with the capture stream retargeted to its cancelled source.
-    /// Answered with [`AudioToUi::EchoCancel`], which is also how a missing backend is reported.
+    /// Echo cancellation on or off for the input lane: on Linux PipeWire's `module-echo-cancel`,
+    /// loaded into CrossFX's own context, with the capture stream retargeted to its cancelled
+    /// source; on Windows WebRTC AEC3 in the microphone's own stream, in front of the voice chain,
+    /// its far end a loopback of the device the user hears ([`Self::SetEchoReference`]).
+    /// Answered with [`AudioToUi::EchoCancel`], which is also how a missing backend is reported,
+    /// and followed by another whenever where it stands changes.
     SetEchoCancel(bool),
+    /// The device the echo canceller takes its far end from, as the user picked it under
+    /// Settings > Microphone > "Echo reference": a playback endpoint's ID (or its name), or
+    /// `None` for "Automatic". Windows only: there the far end is a loopback of the device the
+    /// user hears, chosen by rules this pick comes first in (`crossfx_audio`'s WASAPI engine). On
+    /// Linux the echo canceller takes the monitor of the device the output lane plays to, and the
+    /// message is taken and ignored. Never answered: the [`AudioToUi::EchoCancel`] and
+    /// [`AudioToUi::EchoCancelStats`] that follow say where the far end comes from.
+    SetEchoReference(Option<String>),
     /// What the session default was before CrossFX last took it, one name per direction.
     ///
     /// Sent once at start-up, from the settings file. The audio thread keeps this memory on its
@@ -1009,6 +1020,10 @@ pub enum AudioToUi {
     /// when it is not, why: the load error verbatim, so a missing `libspa-aec-webrtc` reads as
     /// `Echo  unavailable` in the strip rather than as a stage that silently did nothing.
     EchoCancel { running: bool, detail: String },
+    /// What the running echo canceller found, at most once a second while it runs (Windows: the
+    /// microphone lane's own canceller; never sent on Linux). Not sent while
+    /// [`AudioToUi::EchoCancel`] says it does not run.
+    EchoCancelStats(EchoCancelStats),
     /// The volume of CrossFX's own node changed while attached to this target (U10). The app
     /// persists it in `Settings::device_volumes`, replacing the entry for the same direction and
     /// target, so the next pair built for that device starts where the user left it.
@@ -1029,9 +1044,149 @@ pub enum AudioToUi {
     AppStreams(Vec<AppStream>),
 }
 
+/// What the Windows microphone lane's echo canceller found ([`AudioToUi::EchoCancelStats`]).
+///
+/// What the output holds is the lane's own measure, `removed_db` beside its presence test
+/// (`echo_heard`, `echo_removed`, `echo_left`): the canceller's own `erle_db`, `converged` and
+/// `echo_found` follow AEC3's slow linear-filter estimate and are here for the log and the
+/// status only, never for a verdict (`crossfx_aec`, "What its statistics mean").
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EchoCancelStats {
+    /// The device the far end comes from, by its name.
+    pub far_end: String,
+    /// Why that one, in a few English words: `"echo reference"` (the user's pick), `"call
+    /// application"`, `"output lane"`, `"communications default"`, `"default device"`, or
+    /// `"last output device"`.
+    pub far_end_from: String,
+    /// The microphone's level in the far end's pauses (its 10th percentile over the last 30 s),
+    /// in dBFS: `None` until half a second of such pauses has been heard.
+    pub floor_db: Option<f32>,
+    /// Whether the microphone follows the far end at the echo's delay, over the last judged
+    /// seconds (most of the last five): `None` until a second has been judged.
+    pub echo_heard: Option<bool>,
+    /// Energy into the canceller over energy out of it, in dB, over the last judged second with
+    /// an echo heard: `None` otherwise. It cannot exceed what the echo stands over the noise
+    /// floor, so a faint leak reads low however well it is removed.
+    pub removed_db: Option<f32>,
+    /// While an echo is heard: whether what is left of it is no louder than the noise around it,
+    /// over the last judged seconds (most of the last five).
+    pub echo_removed: Option<bool>,
+    /// Three judged seconds in a row heard an echo and found it not removed, and three have not
+    /// since cleared it: the failure a report is read for.
+    pub echo_left: bool,
+    /// The makeup gain is held down until the echo is known to be gone or absent
+    /// ([`ECHO_GAIN_POLICY`]).
+    pub gain_capped: bool,
+    /// AEC3's estimate of its linear filter's echo return loss enhancement, in dB.
+    pub erle_db: Option<f32>,
+    /// The delay between the far end and its echo AEC3 found, in milliseconds.
+    pub delay_ms: Option<u32>,
+    /// AEC3's linear filter has converged (its own estimate).
+    pub converged: bool,
+    /// `converged` latched: AEC3 has found the echo at some point.
+    pub echo_found: bool,
+    /// Samples that were not numbers, taken as silence.
+    pub non_finite_samples: u64,
+    /// The delay hint the canceller started from, in milliseconds: the streams' estimate, or the
+    /// delay the last canceller on the same two devices learnt. Read against `delay_ms` while the
+    /// far end sounds alone: AEC3 finds the echo from a hint about 30 ms early to 10 ms late.
+    pub delay_hint_ms: Option<u32>,
+    /// The far end's FIFO, which brings the far device's loopback onto the microphone's clock.
+    pub far_fifo: EchoFarFifo,
+}
+
+/// The Windows echo canceller's far-end FIFO, as its stream thread last published it (once a
+/// second): counted since the stream started.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct EchoFarFifo {
+    /// Loopback packets taken.
+    pub packets: u64,
+    /// Zeros put where a packet's stamp showed frames the endpoint lost.
+    pub gap_frames: u64,
+    /// Zeros made up for a packet that came late.
+    pub late_frames: u64,
+    /// Far frames dropped: their time had passed, or the FIFO jumped back to its fill.
+    pub dropped_frames: u64,
+    /// Times the FIFO jumped back to its fill.
+    pub jumps: u64,
+    /// Packets marked as following a gap in the loopback's data (the first after the start not
+    /// counted).
+    pub discontinuities: u64,
+    /// Times the far end went quiet after it had delivered.
+    pub quiet_spells: u64,
+    /// The drift control's rate offset, ppm: positive when the far device's clock runs fast
+    /// against the microphone's.
+    pub ppm: f32,
+    /// The fill as the drift control sees it, with the frames in flight, ms.
+    pub fill_ms: f32,
+    /// The fill it holds: how far the far end is held behind the microphone, ms.
+    pub set_point_ms: f32,
+}
+
+/// What the microphone lane does about a preset's gain while its echo canceller may still let an
+/// echo through (integration design §10, Q2: "Noisy Room" and other presets with gain and a gate).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EchoGainPolicy {
+    /// Nothing: the preset's gain applies from the canceller's first frame (Q2 (a)).
+    Nothing,
+    /// From each canceller's start, the voice chain's makeup gain is held at most `most_db` dB
+    /// under what the preset asks — never under unity, never over the preset's — until the
+    /// lane's presence test has three judged seconds in a row that heard no echo or found it
+    /// removed; held again whenever three in a row find an echo left, or the release came from
+    /// seconds that heard nothing and one then hears an echo left in (Q2 (b)).
+    CapMakeup { most_db: f32 },
+    /// Nothing in the lane; the presets with gain and a gate are to be marked "not for calls with
+    /// speakers" where they are offered (Q2 (c)). Only the predicate exists ([`Self::marks`]): no
+    /// preset list, Lite menu or tray draws the mark yet, and no translation table has its text,
+    /// so this answer needs that UI work before the constant may name it (review b1; a test
+    /// refuses it until then).
+    MarkPresets,
+}
+
+impl EchoGainPolicy {
+    /// The makeup gain the voice chain runs at while the cap holds, for a preset that asks for
+    /// `asked` dB: `asked` itself unless [`Self::CapMakeup`].
+    #[must_use]
+    pub fn capped_makeup_db(self, asked: f32) -> f32 {
+        match self {
+            Self::CapMakeup { most_db } if asked > 0.0 => {
+                (asked - most_db.max(0.0)).max(0.0).min(asked)
+            }
+            _ => asked,
+        }
+    }
+
+    /// Whether a voice preset of `params` is one to mark "not for calls with speakers": gain
+    /// after a gate, and only under [`Self::MarkPresets`].
+    #[must_use]
+    pub fn marks(self, params: &InputDspParams) -> bool {
+        self == Self::MarkPresets && params.gate_on && params.makeup_db > 0.0
+    }
+}
+
+/// The owner's answer to Q2: (b), a cap of at most 3 dB (2026-11-22, `AGENTS.md` §3.1: yes to all
+/// of the integration design's recommendations, §10). Should it change, (a) is the one line
+/// [`EchoGainPolicy::Nothing`] here; (c), [`EchoGainPolicy::MarkPresets`], is this line too but
+/// only once the preset mark is drawn (its doc): flipped alone it would take the cap away and
+/// mark nothing.
+pub const ECHO_GAIN_POLICY: EchoGainPolicy = EchoGainPolicy::CapMakeup { most_db: 3.0 };
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review b1: Q2 (c) is not a one-line change yet. Nothing draws the preset mark, so
+    /// `ECHO_GAIN_POLICY = MarkPresets` alone would take the makeup-gain cap away and mark nothing
+    /// — option (a) under another name. Whoever draws the mark (preset list, Lite menu, tray, a
+    /// string in all 29 tables) removes this test with it.
+    #[test]
+    fn the_preset_mark_is_not_chosen_while_nothing_draws_it() {
+        assert_ne!(
+            ECHO_GAIN_POLICY,
+            EchoGainPolicy::MarkPresets,
+            "Q2 (c) needs the preset mark drawn first"
+        );
+    }
 
     #[test]
     fn a_corrupt_input_snapshot_cannot_reach_a_filter_design() {
@@ -1672,5 +1827,37 @@ mod tests {
         params.band_center_hz[7] = 0.0;
         params.sanitise();
         assert_eq!(params.band_center_hz[7], 0.0);
+    }
+
+    /// Q2 (b) holds the makeup at most its size under the preset's, never under unity and never
+    /// over the preset's; (a) and (c) leave it alone, and only (c) marks presets with a gate and
+    /// gain.
+    #[test]
+    fn the_gain_policy_caps_the_makeup_by_at_most_its_size_and_only_c_marks_presets() {
+        let cap = EchoGainPolicy::CapMakeup { most_db: 3.0 };
+        assert_eq!(cap.capped_makeup_db(12.0), 9.0);
+        assert_eq!(cap.capped_makeup_db(2.0), 0.0, "not under unity");
+        assert_eq!(cap.capped_makeup_db(0.0), 0.0);
+        assert_eq!(cap.capped_makeup_db(-4.0), -4.0, "a cut is no gain to cap");
+        for other in [EchoGainPolicy::Nothing, EchoGainPolicy::MarkPresets] {
+            assert_eq!(other.capped_makeup_db(12.0), 12.0);
+        }
+        let noisy = InputDspParams {
+            gate_on: true,
+            makeup_db: 12.0,
+            ..InputDspParams::default()
+        };
+        assert!(EchoGainPolicy::MarkPresets.marks(&noisy));
+        assert!(!cap.marks(&noisy));
+        assert!(!EchoGainPolicy::Nothing.marks(&noisy));
+        let plain = InputDspParams {
+            gate_on: false,
+            ..noisy
+        };
+        assert!(!EchoGainPolicy::MarkPresets.marks(&plain));
+        assert!(
+            matches!(ECHO_GAIN_POLICY, EchoGainPolicy::CapMakeup { most_db } if most_db > 0.0),
+            "(b), the owner's answer to Q2"
+        );
     }
 }

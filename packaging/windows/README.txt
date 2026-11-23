@@ -13,6 +13,20 @@ or the FxSound Audio Enhancer driver that comes with the original FxSound. While
 FxSound runs, CrossFX leaves the speakers to it: it neither processes their sound nor changes the
 default playback device.
 
+The microphone has a lane of its own, which needs a second virtual cable: CrossFX writes the
+processed voice to its playback side, and call and recording applications record from its
+recording side. The lane is off until you pick a microphone. In front of its voice chain an echo
+canceller takes the sound you hear out of the microphone, so that the other side of a call does
+not hear themselves, even with headphones. It is on until you switch it off in Settings >
+Microphone > Echo cancellation, and it takes the echo from the playback device you hear, which
+CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under Echo reference
+on the same page. Where the microphone supports it, CrossFX captures it in RAW mode, without
+Windows' own processing such as Voice Clarity. The voice may then sound quieter than in 1.0: raise
+the voice preset's makeup gain, or run Settings > Microphone > Calibrate microphone... again. If
+you calibrated the microphone in 1.0, calibrate it again: that calibration was measured on the
+sound Windows had already processed. Settings from 1.0 that had the microphone lane switched on
+bring it up at the first start of 1.1, without asking again.
+
 What is in this folder
 
   crossfx.exe       the program
@@ -54,6 +68,21 @@ CrossFX — это программа для улучшения звука FxSou
 FxSound Audio Enhancer из оригинального FxSound. Пока работает оригинальный FxSound, CrossFX
 уступает ему динамики: не обрабатывает их звук и не меняет устройство воспроизведения
 по умолчанию.
+
+У микрофона свой тракт, и ему нужен второй виртуальный кабель: CrossFX выводит обработанный
+голос на его сторону воспроизведения, а программы для звонков и записи берут звук с его стороны
+записи. Тракт выключен, пока вы не выберете микрофон. Перед голосовой цепочкой стоит
+эхоподавление: оно убирает из сигнала микрофона звук, который вы слышите, чтобы собеседник не
+слышал самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы не выключите его
+в разделе «Настройки ▸ Микрофон ▸ Эхоподавление», и берёт эхо с того устройства
+воспроизведения, которое вы слышите: CrossFX находит его сам. Если он выбрал не то устройство
+или не нашёл никакого, укажите нужное там же, в пункте «Источник эха». Если микрофон
+поддерживает режим RAW, CrossFX записывает его без обработки Windows (например, без Voice
+Clarity). Голос тогда может звучать тише, чем в 1.0; громкость можно вернуть калибровкой
+микрофона («Настройки ▸ Микрофон ▸ Калибровать микрофон...») или компенсирующим усилением
+шаблона голоса. Если вы калибровали микрофон в 1.0, откалибруйте его заново: та калибровка
+сделана по звуку, уже обработанному Windows. Если в настройках 1.0 тракт микрофона был
+включён, при первом запуске 1.1 он заработает сразу, без нового вопроса.
 
 Содержимое этой папки
 
