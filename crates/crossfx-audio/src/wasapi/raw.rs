@@ -15,7 +15,10 @@
 //!
 //! For the echo canceller this means that nothing of Windows' — no suppressor, no gain control —
 //! stands in front of AEC3, which then sees the echo path as the room and the device make it. The
-//! level can be lower than with Windows' gain; the voice preset's own gain makes it up.
+//! level can be lower than with Windows' gain and the room's noise higher, and nothing follows
+//! the input level to make that up: the voice preset's makeup is a fixed gain, and a calibration
+//! made in 1.0 was measured on Windows' processed signal. The user raises the preset's makeup
+//! gain or calibrates again (Settings > Microphone > Calibrate microphone…), as the docs say.
 //!
 //! The decision is pure ([`open_microphone`]), so that the tests drive it without devices:
 //! `super::com::CaptureStream::open` hands it the property's reading and the two ways to open.

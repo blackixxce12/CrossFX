@@ -58,8 +58,11 @@ whose entries keep the names of their time. The format follows
   it.** CrossFX now opens the microphone in RAW mode wherever the device supports it, so Windows'
   own capture effects (Voice Clarity, the driver's noise suppression, gain or beamforming) no
   longer run in front of the echo canceller and the voice chain. **The microphone's sound changes
-  for 1.0 users** with such a device; its level may be lower than with Windows' gain, which the
-  voice preset's own gain makes up. Where the device does not support RAW, or refuses it, the
+  for 1.0 users** with such a device: the voice may be quieter than in 1.0, and the room's noise
+  louder, because nothing in CrossFX follows the input level to make up for Windows' gain. Raise
+  the voice preset's makeup gain, or run Settings > Microphone > *Calibrate microphone…* again.
+  **If you calibrated the microphone in 1.0, calibrate it again:** the 1.0 calibration was
+  measured with Windows' processing. Where the device does not support RAW, or refuses it, the
   microphone is opened as in 1.0, and the log says which. Applications that record the
   microphone directly still get Windows' processing. `--status --json` reports it as
   `input.raw` (`true`, `false`, or `null` without a stream), the text `--status` as `input_raw:`.

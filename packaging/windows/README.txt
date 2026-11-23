@@ -21,8 +21,11 @@ not hear themselves, even with headphones. It is on until you switch it off in S
 Microphone > Echo cancellation, and it takes the echo from the playback device you hear, which
 CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under Echo reference
 on the same page. Where the microphone supports it, CrossFX captures it in RAW mode, without
-Windows' own processing such as Voice Clarity; the level may then be lower, and the voice preset
-makes it up. Settings from 1.0 that have the microphone lane switched on bring it up at once.
+Windows' own processing such as Voice Clarity. The voice may then sound quieter than in 1.0: raise
+the voice preset's makeup gain, or run Settings > Microphone > Calibrate microphone... again. If
+you calibrated the microphone in 1.0, calibrate it again: that calibration was measured on the
+sound Windows had already processed. Settings from 1.0 that had the microphone lane switched on
+bring it up at the first start of 1.1, without asking again.
 
 What is in this folder
 
@@ -75,8 +78,11 @@ FxSound Audio Enhancer из оригинального FxSound. Пока раб�
 воспроизведения, которое вы слышите: CrossFX находит его сам. Если он выбрал не то устройство
 или не нашёл никакого, укажите нужное там же, в пункте «Источник эха». Если микрофон
 поддерживает режим RAW, CrossFX записывает его без обработки Windows (например, без Voice
-Clarity); громкость тогда может быть ниже, и шаблон голоса её восполняет. Если в настройках
-1.0 тракт микрофона включён, он включается сразу.
+Clarity). Голос тогда может звучать тише, чем в 1.0; громкость можно вернуть калибровкой
+микрофона («Настройки ▸ Микрофон ▸ Калибровать микрофон...») или компенсирующим усилением
+шаблона голоса. Если вы калибровали микрофон в 1.0, откалибруйте его заново: та калибровка
+сделана по звуку, уже обработанному Windows. Если в настройках 1.0 тракт микрофона был
+включён, при первом запуске 1.1 он заработает сразу, без нового вопроса.
 
 Содержимое этой папки
 

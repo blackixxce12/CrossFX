@@ -285,7 +285,9 @@ what you hear: a loopback of the real playback device, chosen in this order:
 5. the last device the speakers' lane played to.
 
 With none of them, the microphone runs without cancellation and Settings says *unavailable ·
-choose a device under "Echo reference"*. Until the lane has found that no echo is left, the voice
+choose a device under "Echo reference"*. When the device chosen changes, the microphone's stream
+restarts for it once the new choice has held for half a second, so the other side hears a short
+break in your voice then; a choice that changes back sooner restarts nothing. Until the lane has found that no echo is left, the voice
 preset's makeup gain is held up to 3 dB lower, so that a preset with gain such as "Noisy Room" has
 no echo to build a howl from. `crossfx --status --json` says under `echo_cancel` which device the
 echo comes from and why (`far_end`, `far_end_from`) and what the lane measured: whether an echo
@@ -305,10 +307,13 @@ Microphone to stop it.
 
 Where the microphone supports it, CrossFX captures it in RAW mode, without Windows' own capture
 processing (Voice Clarity, the driver's noise suppression or gain): nothing of Windows' stands in
-front of the echo canceller and the voice chain, and the voice preset does the work. The level
-may be lower than with Windows' gain, which the preset's own gain makes up. A microphone that does
-not support RAW is captured as in 1.0, with Windows' processing; `crossfx --status --json` says
-which as `input.raw`. Applications that record the microphone themselves still get Windows'
+front of the echo canceller and the voice chain, and the voice preset does the work. The voice
+may be quieter than in 1.0, and the room's noise louder: nothing in CrossFX follows the input level
+to make up for Windows' gain. Raise the voice preset's makeup gain, or run Settings ▸ Microphone
+▸ **Calibrate microphone…** again; if you calibrated the microphone in 1.0, calibrate it again,
+since that calibration was measured with Windows' processing. A microphone that does not support
+RAW is captured as in 1.0, with Windows' processing; `crossfx --status --json` says which as
+`input.raw`. Applications that record the microphone themselves still get Windows'
 processing.
 
 The microphone lane needs a virtual cable of its own besides (its playback side is where CrossFX

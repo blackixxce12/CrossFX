@@ -2634,8 +2634,8 @@ impl App {
 
     /// [`App::detach_lane`] with the settings left as they are: the lane's default handed back
     /// and its processing stopped. What hiding the microphone does to a lane that runs
-    /// ([`App::set_windows_microphone`], [`App::set_windows_parity`]), which keeps `input_enabled`
-    /// in memory and in the file for when it is shown again.
+    /// ([`App::set_windows_parity`]: «Like the original FxSound LLC» = Everything), which keeps
+    /// `input_enabled` in memory and in the file for when it is shown again.
     fn stop_lane(&mut self, direction: DeviceDirection) {
         // `Off` is the later word on the lane, wherever it was chosen — the window's list as the
         // tray's and the command line's: a device the lane was still waiting for the list with
@@ -5180,18 +5180,22 @@ impl App {
         self.settings.microphone_hidden(crossfx_core::PLATFORM)
     }
 
-    /// Settings ▸ Experimental ▸ "Microphone processing", live: no restart. Turned on, the
-    /// microphone's lane comes up as `input_enabled` and its saved device say, as at a start;
-    /// turned off, a lane that runs stops and hands the recording default back, as `Off` does,
-    /// while the settings keep the lane's key. A window on the microphone goes to the speakers,
-    /// and the saved edit direction stays, so turned back on the window returns to the
-    /// microphone. On Linux the setting is stored and changes nothing.
+    /// Settings ▸ Experimental ▸ "Microphone processing", 1.0's switch, kept as an action.
     ///
     /// Since 1.1.0 the switch is drawn nowhere (`Platform::microphone_by_default`) and the key
     /// decides nothing on either platform: whether the microphone's lane comes up is
     /// `input_enabled`'s alone (the owner's answer of 2026-11-23). It is still stored, so the
     /// action changes only what a downgrade to 1.0 shows
-    /// (`Platform::microphone_switch_in_1_0`).
+    /// (`Platform::microphone_switch_in_1_0`): with `microphone_by_default` true on both
+    /// platforms, neither `hidden` nor `running` below changes, and the function returns once
+    /// the key is saved.
+    ///
+    /// The rest is 1.0's live behaviour, which only a platform with `microphone_by_default`
+    /// false would still get (none since 1.1.0): turned on, the microphone's lane came up as
+    /// `input_enabled` and its saved device said, as at a start; turned off, a lane that ran
+    /// stopped and handed the recording default back, as `Off` does, while the settings kept the
+    /// lane's key, and a window on the microphone went to the speakers, back to the microphone
+    /// once turned on again.
     pub fn set_windows_microphone(&mut self, on: bool) {
         let was_hidden = self.microphone_hidden();
         let was_running = self.settings.lane_enabled(DeviceDirection::Input);

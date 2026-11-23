@@ -1685,6 +1685,9 @@ without it and
 .B detail
 says
 .IR "no device to take the echo from" .
+When the device chosen changes, the microphone's stream restarts for it once
+the new choice has held for half a second; a choice that changes back sooner
+restarts nothing.
 The lane captures nothing and takes no cable until a microphone is picked for
 it. Whether it comes up is its own switch's alone, as on Linux: a 1.0 settings
 file whose lane is switched on brings it up at the first start of 1.1, whatever
