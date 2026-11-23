@@ -1010,8 +1010,11 @@ fn routed() -> (App, FakeEngine, tempfile::TempDir) {
 fn no_playback_route_ever_carries_the_hall() {
     // Item 3.10, design §4.5 (fix V-4, R-2): the Slowed + Reverb Hall sounds only on the output
     // lane. Every music preset a route can run carries `Off`, and so do the routes the power
-    // switch turns off before it takes them away.
+    // switch turns off before it takes them away — with the Hall engaged on the lane itself, so
+    // that a route built from the lane's own snapshot would carry it and fail here.
     let (mut app, engine, _dir) = routed();
+    let hall = crossfx_core::ModeReverb::Hall { strength: 70 };
+    app.params.mode_reverb = hall;
     for preset in ["Music", "Gaming", "Volume Boost"] {
         app.set_app_preset(&battlefield(), OUT, Some(preset))
             .expect("a preset of the lane");
@@ -1022,12 +1025,20 @@ fn no_playback_route_ever_carries_the_hall() {
             "{preset}"
         );
     }
+    assert_eq!(app.params.mode_reverb, hall, "the lane kept its Hall");
     app.handle(&[UiAction::TogglePower]);
+    let mut seen = 0;
     for routes in routes_sent(&engine) {
         for route in routes.iter().filter(|route| route.direction == OUT) {
             assert_eq!(output(route).mode_reverb, crossfx_core::ModeReverb::Off);
+            seen += 1;
         }
     }
+    assert!(
+        seen > 0,
+        "the power switch sent no playback route to look at"
+    );
+    assert_eq!(app.params.mode_reverb, hall, "the lane kept its Hall");
 }
 
 #[test]
