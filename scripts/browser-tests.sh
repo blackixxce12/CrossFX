@@ -17,6 +17,8 @@ node="${NODE:-node}"
 # `node --check` refuses a file by its .in extension, so the template goes through stdin, where it
 # is checked as the classic script it is.
 "$node" --check - < assets/browser/crossfx.user.js.in
+# The landing page's own script, served by CrossFX beside the page (crates/crossfx-app/src/browser).
+"$node" --check assets/browser/page.js
 for file in assets/browser/tests/*.js; do
   "$node" --check "$file"
 done
