@@ -604,11 +604,22 @@ function lastQuery(server, path) {
 // itself then), resumeWorks (default true; or a function), sampleRate (48000), makeupGain (the
 // compressor has the attribute), noResponse (getFrequencyResponse throws), throwFor(el)
 // (createMediaElementSource throws for it), throwOnCreate.
+// `value` is the param's current value; setting it (like the real attribute) also makes it the
+// target, i.e. where the param ends up.
 function FakeParam(value) {
-  this.value = value;
+  this._value = value;
   this.target = value;
   this.calls = [];
 }
+Object.defineProperty(FakeParam.prototype, 'value', {
+  get: function () {
+    return this._value;
+  },
+  set: function (value) {
+    this._value = value;
+    this.target = value;
+  },
+});
 FakeParam.prototype.cancelScheduledValues = function (t) {
   this.calls.push(['cancel', t]);
 };

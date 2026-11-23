@@ -2113,7 +2113,7 @@ function createCrossfx(env) {
     fx.pendingTimer = setTimer(function () {
       fx.pendingTimer = null;
       reverbEvaluate(null, false);
-    }, next - at > 0 ? next - at : 0);
+    }, next - at > 1 ? next - at : 1);
   }
 
   // ----------------------------------------------------------------- talking to CrossFX (§2.1.6)

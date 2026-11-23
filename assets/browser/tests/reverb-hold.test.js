@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// The in-page reverb over time (design §4.6, §8.2): the hold on crossfx_engaged (V2-3), the
+// strength changes (wet_db ramp, rt60_s rebuild and crossfade, at most two convolvers and four
+// builds a second), and the way back to the direct path on power off, the fail-safe, the served
+// skip list and a given-up element.
+
+function holdRoute(t, el) {
+  return t.cf.debug().record(el).route;
+}
+function holdBus(t) {
+  return t.cf.debug().audio.bus;
+}
+function isIn(route) {
+  return route.state === 'reverb' && route.send.gain.target === 1 && route.direct.gain.target === 0;
+}
+function isOut(route) {
+  return route.state === 'direct' && route.send.gain.target === 0 && route.direct.gain.target === 1
+    && route.dry.gain.target === 0;
+}
+
+test('reverb hold: the wet stays at 0 while the answers say crossfx_engaged, and ramps in after the first false', function () {
+  var t = reverbBoot({ reverb: { crossfx_engaged: true } });
+  var el = playBlob(t);
+  var route = holdRoute(t, el);
+  assert(route !== null);
+  assert(isOut(route), 'held at the routing');
+  t.clock.advance(3000);
+  assert(isOut(route), 'held through the polls (204s keep the engaged state)');
+  assert(t.server.queries.length >= 6);
+  assert.equal(lastState(t).r, '1', 'reported as r all along: it never raises CrossFX\'s gate');
+  serve(t, { reverb: { crossfx_engaged: false } });
+  t.clock.advance(600);
+  assert(isIn(route), 'in at the first false');
+  assert.equal(route.send.gain.last()[0], 'target');
+  assert(Math.abs(route.send.gain.last()[3] - 0.1 / 3) < 1e-12, 'over 100 ms');
+});
+
+test('reverb hold: after the routing, the wet waits for an answer received after it', function () {
+  var t = reverbBoot();
+  var el = blobMedia(t);
+  el.fire('loadstart');
+  t.clock.advance(600);           // answered: Slowed + Reverb, nothing engaged
+  assert.equal(holdRoute(t, el), null, 'no gesture yet, no context');
+  t.page.gesture('pointerdown', [t.doc]);
+  var route = holdRoute(t, el);
+  assert(route !== null, 'routed at the gesture');
+  assert(isOut(route), 'the answer from before the routing is not trusted');
+  t.clock.advance(520);
+  assert(isIn(route), 'in at the next answer (a 204)');
+});
+
+test('reverb hold: with crossfx_available false the wet ramps in at the first answer after the routing', function () {
+  var t = reverbBoot({ reverb: { crossfx_available: false, crossfx_engaged: false } });
+  var el = playBlob(t);
+  var route = holdRoute(t, el);
+  assert(isOut(route), 'the answer that routed it came before the routing');
+  t.clock.advance(520);
+  assert(isIn(route), 'the next answer');
+});
+
+test('reverb hold: true arriving while the wet is in ramps it out within one poll', function () {
+  var t = reverbBoot();
+  var el = playBlob(t);
+  t.clock.advance(600);
+  var route = holdRoute(t, el);
+  assert(isIn(route));
+  serve(t, { reverb: { crossfx_engaged: true } });   // a Spotify tab engaged CrossFX's reverb
+  t.clock.advance(520);
+  assert(isOut(route), 'out at the next poll');
+  assert(Math.abs(route.direct.gain.last()[3] - 0.02 / 3) < 1e-12, 'the direct path back over 20 ms');
+  serve(t, { reverb: { crossfx_engaged: false } });
+  t.clock.advance(520);
+  assert(isIn(route), 'and in again when it ends');
+});
+
+test('reverb hold: taking over an element CrossFX was covering waits for its gate to fall', function () {
+  var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: true } });
+  var el = playBlob(t);
+  t.clock.advance(1600);
+  assert.equal(lastState(t).q, '0');
+  assert.equal(lastState(t).r, '0', 'in p only: CrossFX covers it, and its gate rises');
+  serve(t, { reverb: { crossfx_engaged: true } });
+  t.clock.advance(520);
+  t.page.gesture('keydown', [t.doc]);
+  t.clock.advance(10);
+  var route = holdRoute(t, el);
+  assert(route !== null, 'routed after the gesture');
+  t.clock.advance(1500);
+  assert(isOut(route), 'held while the gate is up');
+  assert.equal(lastState(t).r, '1');
+  serve(t, { reverb: { crossfx_engaged: false } });   // the gate fell 1.5 s after the last p > r + q
+  t.clock.advance(520);
+  assert(isIn(route));
+});
+
+test('reverb strength: a new wet_db ramps the wet gain over 100 ms', function () {
+  var t = reverbBoot();
+  playBlob(t);
+  t.clock.advance(600);
+  var bus = holdBus(t);
+  serve(t, { strength: 70, reverb: { strength: 70, wet_db: -2.5 } });
+  t.clock.advance(520);
+  var last = bus.wet.gain.last();
+  assert.equal(last[0], 'target');
+  assert(Math.abs(last[1] - Math.pow(10, -3.5 / 20)) < 1e-12, 'wet_db -2.5 plus the dry\'s -1 dB');
+  assert(Math.abs(last[3] - 0.1 / 3) < 1e-12);
+  assert.equal(t.cf.debug().audio.builds, 1, 'no new impulse for a level change');
+});
+
+test('reverb strength: a new rt60_s builds a second convolver and crossfades, then the old one goes', function () {
+  var t = reverbBoot();
+  playBlob(t);
+  t.clock.advance(600);
+  var bus = holdBus(t);
+  var old = bus.convolvers[0];
+  serve(t, { reverb: { rt60_s: 2.75 } });
+  t.clock.advance(520);
+  assert.equal(t.cf.debug().audio.builds, 1, 'under 0.1 s apart: the impulse stays');
+  serve(t, { reverb: { rt60_s: 3.1 } });
+  t.clock.advance(510);
+  assert.equal(bus.convolvers.length, 2, 'two while they crossfade');
+  var fresh = bus.convolvers[1];
+  assert.equal(fresh.rt60, 3.1);
+  assert.equal(fresh.node.buffer.length, Math.ceil(1.2 * 3.1 * 48000));
+  assert.deepEqual(fresh.out.gain.calls.slice(-2).map(function (c) { return c[0]; }), ['set', 'linear']);
+  assert.equal(fresh.out.gain.last()[1], fresh.gain, 'the new one fades in to its calibrated gain');
+  assert.equal(old.out.gain.last()[0], 'linear');
+  assert.equal(old.out.gain.last()[1], 0, 'the old one fades out to exactly 0');
+  var span = old.out.gain.last()[2] - old.out.gain.calls[old.out.gain.calls.length - 2][2];
+  assert(Math.abs(span - 0.1) < 1e-9, 'over 100 ms');
+  t.clock.advance(200);
+  assert.equal(bus.convolvers.length, 1);
+  assert.equal(bus.convolvers[0], fresh);
+  assert.equal(old.node.inputs.length + old.node.outputs.length + old.out.outputs.length, 0, 'disconnected');
+  assert.equal(t.audio.liveConvolvers().length, 1);
+  // A new damp_hz (a tuning change) rebuilds too.
+  serve(t, { reverb: { damp_hz: 7000 } });
+  t.clock.advance(520);
+  assert.equal(t.cf.debug().audio.builds, 3);
+});
+
+test('reverb strength: a drag rebuilds at most four times a second, never more than two convolvers', function () {
+  var t = reverbBoot();
+  var el = playBlob(t);
+  t.clock.advance(600);
+  var rt60 = 2.2;
+  var maxLive = 0;
+  var start = t.clock.t;
+  for (var i = 0; i < 40; i++) {
+    rt60 = Math.round((rt60 + 0.12) * 100) / 100;
+    if (rt60 > 4.9) rt60 = 2.2;
+    serve(t, { reverb: { rt60_s: rt60 } });
+    el.fire('volumechange');   // each event asks at once: answers every ~50 ms
+    t.clock.advance(50);
+    var live = t.audio.liveConvolvers().length;
+    if (live > maxLive) maxLive = live;
+    assert(holdBus(t).convolvers.length <= 2, 'never three convolvers');
+  }
+  var seconds = (t.clock.t - start) / 1000;
+  var builds = t.cf.debug().audio.builds - 1;
+  assert(t.server.queries.length > 40, 'the answers came that fast');
+  assert(builds <= Math.ceil(seconds * 4) + 1, builds + ' builds in ' + seconds + ' s');
+  assert(builds >= 4, 'but it does follow the drag: ' + builds);
+  assert(maxLive <= 2);
+  t.clock.advance(1500);
+  var bus = holdBus(t);
+  assert.equal(bus.convolvers.length, 1);
+  assert(Math.abs(bus.convolvers[0].rt60 - rt60) < 0.1, 'the last value wins: ' + bus.convolvers[0].rt60 + ' vs ' + rt60);
+});
+
+test('reverb strength: a new hp_hz re-calibrates the convolver gain; a new pre_ms glides the delay', function () {
+  var t = reverbBoot();
+  playBlob(t);
+  t.clock.advance(600);
+  var bus = holdBus(t);
+  var before = bus.convolvers[0].gain;
+  serve(t, { reverb: { hp_hz: 200, pre_ms: 22 } });
+  t.clock.advance(520);
+  assert.equal(bus.hp.frequency.value, 200);
+  assert(bus.convolvers[0].gain > before, 'less power through a higher high-pass: more gain');
+  assert.equal(bus.convolvers[0].out.gain.last()[1], bus.convolvers[0].gain);
+  assert.equal(bus.pre.delayTime.last()[0], 'target');
+  assert(Math.abs(bus.pre.delayTime.last()[1] - 0.022) < 1e-12);
+});
+
+test('reverb: power off, the fail-safe and the skip list put routed elements on their direct path', function () {
+  var t = reverbBoot();
+  var el = playBlob(t);
+  t.clock.advance(600);
+  var route = holdRoute(t, el);
+  assert(isIn(route));
+  serve(t, { mode: 'original', rate: null, reverb: null });   // CrossFX's power off
+  t.clock.advance(520);
+  assert(isOut(route), 'power off: plays normally');
+  assert.equal(el.playbackRate, 1);
+  serveMode(t, 'slowed_reverb');
+  t.clock.advance(520);
+  assert(isIn(route));
+  t.server.status = 'down';   // refused: one retry (about 1 s), since CrossFX answered just now
+  t.clock.advance(2000);
+  assert(t.cf.debug().restored, 'the fail-safe');
+  assert(isOut(route), 'no valid answer: no wet');
+  assert.equal(el.playbackRate, 1);
+  t.server.status = 'up';
+  el.fire('play');
+  t.clock.advance(100);
+  assert(isIn(route), 'back with the first valid answer');
+  t.server.state.sites = { rev: 2, hook: [], guard: [], skip: ['example.com'] };
+  serve(t, {});
+  t.clock.advance(520);
+  assert(t.cf.debug().quiet);
+  assert(isOut(route), 'the served skip list: hands off');
+});
+
+test('reverb: an element given up by the stall guard leaves the reverb at once', function () {
+  var t = reverbBoot();
+  var el = playBlob(t);
+  t.clock.advance(600);
+  var route = holdRoute(t, el);
+  assert(isIn(route));
+  for (var i = 0; i < 3; i++) {
+    el.fire('waiting');
+    t.clock.advance(2000);
+  }
+  assert.equal(el.playbackRate, 1, 'given up: the page\'s rate');
+  assert(isOut(route), 'and no wet');
+  t.clock.advance(600);
+  var q = lastState(t);
+  assert.equal(q.r, '0');
+  assert.equal(q.x, '1');
+});
