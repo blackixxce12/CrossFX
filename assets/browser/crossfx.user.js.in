@@ -1,0 +1,3062 @@
+// ==UserScript==
+// @name         CrossFX speed modes
+// @name:{LANG}  {NAME}
+// @namespace    https://github.com/blackixxce12/CrossFX
+// @version      {SCRIPT_REV}
+// @description  Normal / Slowed / Speed / Slowed + Reverb modes of CrossFX for web players
+// @description:{LANG} {DESCRIPTION}
+// @author       CrossFX contributors
+// @license      AGPL-3.0-or-later
+// @homepageURL  https://github.com/blackixxce12/CrossFX
+// @supportURL   https://github.com/blackixxce12/CrossFX/issues
+// @icon         data:image/png;base64,{ICON_32}
+// @match        *://*/*
+// @exclude      *://meet.google.com/*
+// @exclude      *://zoom.us/*
+// @exclude      *://*.zoom.us/*
+// @exclude      *://teams.microsoft.com/*
+// @exclude      *://teams.live.com/*
+// @exclude      *://teams.cloud.microsoft/*
+// @exclude      *://web.telegram.org/*
+// @exclude      *://web.whatsapp.com/*
+// @exclude      *://discord.com/*
+// @exclude      *://*.discord.com/*
+// @exclude      *://app.slack.com/*
+// @exclude      *://*.itch.zone/*
+// @exclude      *://itch.io/*
+// @exclude      *://*.itch.io/*
+// @exclude      *://poki.com/*
+// @exclude      *://*.poki.com/*
+// @exclude      *://*.poki-gdn.com/*
+// @exclude      *://crazygames.com/*
+// @exclude      *://*.crazygames.com/*
+// @run-at       document-start
+// @sandbox      raw
+// @inject-into  auto
+// @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_info
+// @connect      127.0.0.1
+// @updateURL    none
+// @downloadURL  none
+// ==/UserScript==
+// {FALLBACK_NOTE}
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 CrossFX contributors. Source: https://github.com/blackixxce12/CrossFX
+
+// ---------------------------------------------------------------------------------------------
+// The template (docs/1.1.0-speed-modes.md, "The browser script"; design §2.1).
+//
+// CrossFX serves this file with its placeholders filled. Each placeholder is a name in curly
+// braces where it stands; this note names them without the braces, so that a filler which
+// replaces every occurrence never touches the note:
+// - LANG / NAME and LANG / DESCRIPTION: the `@name:` and `@description:` lines are each written
+//   once per translation table (29 lines each), LANG being the manager's language tag (table
+//   `ua` -> `uk`, `no` -> `nb`, `pt-br` -> `pt-BR`), NAME and DESCRIPTION the table's strings.
+// - SCRIPT_REV: the integer script revision (1, 2, ...), the same value as `script_rev` below.
+// - ICON_32: the base64 of the 32 px PNG icon.
+// - FALLBACK_NOTE: the note in the interface language for a reader who sees this text instead
+//   of an install page. Its table string is one line (no newline, no `*/`); the filler wraps it
+//   into three to five lines. The placeholder already stands after `// `, so the first line is
+//   written as it is and each further line as a newline, `// `, then the line: every line of
+//   the note then starts with exactly one `// ` (fix sa11; design §2.1, §8.1).
+// - CONFIG: the one placeholder outside the comments, inside the string literal CONFIG_JSON
+//   below. It becomes the JSON of the per-install values written as the contents of a
+//   JavaScript string: serde_json's string escaping, plus every
+//   `<` as backslash, u, 0, 0, 3, c, and U+2028 / U+2029 as the same escapes (V2-5). Its fields:
+//     "key"        32 lower-case hex digits: K, sent as the X-CrossFX-Key header;
+//     "proof"      32 lower-case hex digits: S, expected back as the X-CrossFX-Proof header;
+//     "events"     16 lower-case hex digits: E, the duplicate guard's event token (§2.1.9);
+//     "ports"      the candidate ports in search order, each one of 27463, 21463, 23463,
+//                  25463, no repeats, CrossFX's `last_port` first;
+//     "script_rev" the integer revision, 1 to 999;
+//     "sites"      optional: {"hook": [...], "guard": [...], "skip": [...]}, the site lists
+//                  CrossFX had when it served the script (§2.1.2); each list validated alone,
+//                  and the script's own constants stand in for a missing or invalid one.
+//   Anything else in the object is ignored. A value that fails its check leaves the script
+//   inert: no listeners, no hooks, no requests.
+// Unfilled, the file is valid JavaScript: the metadata is comments and CONFIG_JSON is a plain
+// string that does not parse as JSON, so the bootstrap at the bottom stays inert, and the tests
+// (assets/browser/tests) load it as it is and call createCrossfx(env) with their own values.
+// ---------------------------------------------------------------------------------------------
+
+const CONFIG_JSON = "{CONFIG}";
+
+// The only ports a request can ever go to (owner's answer 9.13). A request URL is built from
+// these numbers, two path literals and checked query values, nothing else (§2.1.6).
+const CROSSFX_CANDIDATE_PORTS = Object.freeze([27463, 21463, 23463, 25463]);
+
+/**
+ * The whole script as one factory (§2.1.8). `env` supplies everything from the outside world:
+ *
+ * - `config`: the parsed configuration (the CONFIG fields above);
+ * - `request(options)`: GM_xmlhttpRequest;
+ * - `getValue(name, fallback)`, `setValue(name, value)`: GM_getValue / GM_setValue;
+ * - `info`: GM_info, or undefined;
+ * - `win`: the script's `window` (listeners, document, location, navigator, Event, and the
+ *   AudioContext of the in-page reverb, §4.6);
+ * - `page`: the page's own global (`unsafeWindow`), whose prototypes the hooks patch; `win`
+ *   when absent;
+ * - `exportFunction`: Firefox's exportFunction, present only in a Gecko content world;
+ * - `now()`: milliseconds of wall-clock time; `setTimer(fn, ms)` / `clearTimer(id)`;
+ * - `randomHex(n)`: n random lower-case hex digits (the frame id).
+ *
+ * It returns `{ start, debug }`. Nothing happens before `start()`.
+ */
+function createCrossfx(env) {
+  'use strict';
+
+  // ------------------------------------------------------------------ natives, taken at start
+  // A page that patches built-ins after this point cannot reach into the script (§2.1.1); one
+  // that patched them before a late start can, which §7.3 accepts. Every helper below calls a
+  // function value captured here, never a method looked up later.
+  const bindCall = (fn) => Function.prototype.call.bind(fn);
+  const ReflectApply = Reflect.apply;
+  const ObjectFreeze = Object.freeze;
+  const ObjectCreate = Object.create;
+  const ObjectDefineProperty = Object.defineProperty;
+  const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const ArrayIsArray = Array.isArray;
+  const JSONParse = JSON.parse;
+  const NumberIsFinite = Number.isFinite;
+  const NumberIsSafeInteger = Number.isSafeInteger;
+  const MathFloor = Math.floor;
+  const MathRandom = Math.random;
+  const hasOwn = bindCall(Object.prototype.hasOwnProperty);
+  const charCodeAt = bindCall(String.prototype.charCodeAt);
+  const strSlice = bindCall(String.prototype.slice);
+  const strToLowerCase = bindCall(String.prototype.toLowerCase);
+  const strIndexOf = bindCall(String.prototype.indexOf);
+  const NumberCtor = Number;
+  const numToFixed = bindCall(Number.prototype.toFixed);
+  const NativeSet = Set;
+  const setAdd = bindCall(Set.prototype.add);
+  const setDelete = bindCall(Set.prototype.delete);
+  const setForEach = bindCall(Set.prototype.forEach);
+  const NativeWeakMap = WeakMap;
+  const weakMapGet = bindCall(WeakMap.prototype.get);
+  const weakMapSet = bindCall(WeakMap.prototype.set);
+  const NativeWeakSet = WeakSet;
+  const weakSetAdd = bindCall(WeakSet.prototype.add);
+  const weakSetHas = bindCall(WeakSet.prototype.has);
+  const NativeWeakRef = typeof WeakRef === 'function' ? WeakRef : null;
+  const weakRefDeref = NativeWeakRef ? bindCall(NativeWeakRef.prototype.deref) : null;
+  const MathExp = Math.exp;
+  const MathLog = Math.log;
+  const MathPow = Math.pow;
+  const MathCos = Math.cos;
+  const MathSqrt = Math.sqrt;
+  const MathCeil = Math.ceil;
+  const MathAbs = Math.abs;
+  const MathPI = Math.PI;
+  const MathLN10 = Math.LN10;
+  const NativeFloat32Array = Float32Array;
+  const PromiseThen = typeof Promise === 'function' ? Promise.prototype.then : null;
+
+  const request = env.request;
+  const now = env.now;
+  const setTimer = env.setTimer;
+  const clearTimer = env.clearTimer;
+  const win = env.win;
+  const page = env.page || env.win;
+  // The receiver of the window's natives is probed once, here (fix R1). `undefined` comes first:
+  // a manager's wrapper window may hand out unbound natives, which throw "Illegal invocation"
+  // with the wrapper as `this`, while WebIDL takes an undefined receiver as the function's own
+  // global (fix sb6). Where that global is not a Window, as in Gecko's content-script world,
+  // whose Xray window gives natives of the sandbox, an undefined receiver throws a TypeError and
+  // `win` itself is the receiver that works. The probe removes a listener that was never added,
+  // which changes nothing. Neither working: undefined, and start() goes inert at its first
+  // listener [A; L0/L4: the receiver each manager's world takes].
+  const winAddListener = win.addEventListener;
+  const winRemoveListener = win.removeEventListener;
+  const winDispatch = win.dispatchEvent;
+  const winReceiver = crossfxPickReceiver(ReflectApply, winRemoveListener, win, ['crossfx-probe', function () {}, true]);
+  const EventCtor = win.Event;
+  // The in-page reverb's context (§4.6), taken now like the other natives; null where the
+  // engine has no Web Audio (the reverb then stays with CrossFX).
+  const AudioCtor = (function () {
+    const ctor = safeRead(win, 'AudioContext') || safeRead(win, 'webkitAudioContext');
+    return typeof ctor === 'function' ? ctor : null;
+  })();
+  // The limiter's constructor, for its makeupGain option (fix sc7); null where absent.
+  const CompressorCtor = (function () {
+    const ctor = safeRead(win, 'DynamicsCompressorNode');
+    return AudioCtor !== null && typeof ctor === 'function' ? ctor : null;
+  })();
+
+  // ------------------------------------------------------------------------------- constants
+  const PORTS = CROSSFX_CANDIDATE_PORTS;
+  const PATH_HELLO = '/v1/hello';
+  const PATH_STATE = '/v1/state';
+  const REQUEST_TIMEOUT_MS = 1500;
+  const DORMANT_AFTER_MS = 14 * 24 * 3600 * 1000;
+  const SEEN_WRITE_EVERY_MS = 3600 * 1000;
+  const SEEN_FUTURE_SLACK_MS = 24 * 3600 * 1000;
+  const BUSY_RECENT_MS = 5000;
+  const FAILSAFE_MS = 3000;
+  const DEFAULT_POLL_MS = 500;
+  const MIN_POLL_MS = 250;
+  const MAX_POLL_MS = 5000;
+  const PAUSED_POLL_MS = 5000;
+  const RETRY_MS = ObjectFreeze([1000, 2000, 4000, 8000, 15000]);
+  const KICK_GAP_MS = 50;
+  const RATE_MIN = 0.5;
+  const RATE_MAX = 2.0;
+  const WRITE_MIN = 0.0625;
+  const WRITE_MAX = 16;
+  const MIN_DURATION_S = 10;
+  const LIVE_DURATION_S = 86400;
+  const FIGHT_WINDOW_MS = 10000;
+  const FIGHT_MAX = 20;
+  const WRITES_MAX = 60;                 // writes to one element in FIGHT_WINDOW_MS (§2.1.5)
+  const SWEEP_MS = 1000;                 // the sweep while a rate is in force (§2.1.4)
+  const STALL_WINDOW_MS = 30000;         // the stall guard (§2.1.3.1): 3 waits in 30 s ...
+  const STALL_WAITS = 3;
+  const SEEK_GRACE_MS = 1000;            // ... not counting a wait within 1 s after a seek
+  const GROWTH_WINDOW_MS = 30000;        // the growth rules (§2.1.3.1): 30 s of growth,
+  const GROWTH_RISE_S = 15;              // at least 15 s over the window,
+  const GROWTH_EDGE_S = 30;              // with playback within 30 s of the end throughout;
+  const GROWTH_IDLE_MS = 12000;          // [A; S2] a pause in the growth this long restarts it
+  const FRAME_DEPTH_MAX = 3;             // [A] nesting of same-origin about:blank frames scanned
+  const SHADOW_DEPTH_MAX = 32;           // [A] nesting of open shadow roots followed by a scan
+  const PATH_MAX = 512;                  // nodes of a gesture's composed path looked at
+  const SILENT_AFTER_MS = 2000;
+  const COUNT_MAX = 999;
+  const VERSION_MAX = 999999999999;
+  const SITES_REV_MAX = 999999999;
+  const LIST_MAX = 32;
+  const HOOK_MISSES_TO_DROP = 2;
+  const KNOWN_HANDLERS = ObjectFreeze(['tampermonkey', 'violentmonkey', 'scriptcat']);
+  const PITCH_NAMES = ObjectFreeze(['preservesPitch', 'mozPreservesPitch', 'webkitPreservesPitch']);
+
+  // The site lists' constants (§2.1.2), used when neither the cache nor the configuration has a
+  // valid list. [A: Apple Music's players] The served lists replace them without a reinstall.
+  const CONST_SITES = ObjectFreeze({
+    rev: 0,
+    hook: ObjectFreeze(['open.spotify.com', 'soundcloud.com', 'music.apple.com']),
+    guard: ObjectFreeze(['open.spotify.com', 'music.apple.com']),
+    skip: ObjectFreeze([]),
+  });
+
+  // The in-script copy of @exclude (§2.1.3): a frame the manager still injects into, say after a
+  // redirect, stays untouched. Matching is exact host or a `.`-suffix, so each entry covers its
+  // subdomains too. A test keeps this list and the metadata block in step.
+  const EXCLUDED_HOSTS = ObjectFreeze([
+    'meet.google.com', 'zoom.us', 'teams.microsoft.com', 'teams.live.com', 'teams.cloud.microsoft',
+    'web.telegram.org', 'web.whatsapp.com', 'discord.com', 'app.slack.com', 'itch.zone', 'itch.io',
+    'poki.com', 'poki-gdn.com', 'crazygames.com',
+  ]);
+
+  // Media events do not bubble; a capture listener on the window still sees them (§2.1.2).
+  const MEDIA_EVENTS = ObjectFreeze([
+    'play', 'playing', 'pause', 'ended', 'ratechange', 'loadstart', 'loadedmetadata',
+    'durationchange', 'volumechange', 'waiting', 'seeking', 'emptied', 'timeupdate',
+  ]);
+  const CAPTURE_PASSIVE = ObjectFreeze({ capture: true, passive: true });
+  // Composed gestures that leave shadow trees: their path names the open roots (§2.1.2).
+  const GESTURE_EVENTS = ObjectFreeze(['pointerdown', 'keydown']);
+  const RATE_NAMES = ObjectFreeze(['playbackRate', 'defaultPlaybackRate']);
+
+  // The per-site live rules of §2.1.3.1 [A; S8]: the hosts, with their subdomains.
+  const YOUTUBE_HOSTS = ObjectFreeze(['youtube.com', 'youtube-nocookie.com']);
+  const YOUTUBE_LIVE_SELECTOR = '.ytp-live';
+  const TWITCH_HOSTS = ObjectFreeze(['twitch.tv']);
+
+  // The in-page reverb (§4.6). Ramps are setTargetAtTime with a time constant of a third of the
+  // ramp time (95 % there at its end); the convolvers' crossfade is linear, so the old one ends
+  // at exactly 0 before it is disconnected.
+  const REVERB_MODE = 'slowed_reverb';
+  const PENDING_MS = 1000;               // the in-page decision's time-out (q, §2.1.7)
+  const ATTEMPT_MS = 500;                // own timer on a context creation or resume()
+  const RAMP_PATH_S = 0.02;              // direct <-> dry crossfade
+  const RAMP_SEND_S = 0.1;               // the send, i.e. the wet in and out (the hold)
+  const RAMP_WET_S = 0.1;                // a new wet_db (strength), pre-delay
+  const XFADE_S = 0.1;                   // old impulse -> new impulse
+  const XFADE_DONE_MS = 150;             // after the warm-up: the old convolver out, 50 ms
+                                         // after the 100 ms crossfade ends
+  const REBUILD_GAP_MS = 250;            // at most four impulses a second (a slider drag)
+  const RT60_REBUILD_S = 0.1;            // a new rt60_s this far from the one in use rebuilds
+  const DRY_DB = -1;                     // as the Hall's dry (§4.1)
+  const WET_CAP_DB = -1;                 // the in-page wet never above -1 dB under the dry
+  const LIMITER_THRESHOLD_DB = -1;
+  const LIMITER_KNEE_DB = 0;
+  const LIMITER_RATIO = 20;
+  const LIMITER_ATTACK_S = 0.003;
+  const LIMITER_RELEASE_S = 0.25;
+  // A 2nd-order Butterworth: Q 1/sqrt(2). The high-pass's Q is in dB in Web Audio (spec:
+  // alpha = sin(w0) / (2 * 10^(Q / 20))), so it is 20 log10(1/sqrt(2)), about -3.01 (fix sc3).
+  const HP_Q_DB = 20 * Math.log(Math.SQRT1_2) / Math.LN10;
+  const ROUTE_SETTLE_MS = 300;           // [A; R0] playing this long before it is routed (sb3)
+  const SUSPEND_AFTER_MS = 8000;         // [A; R0] no routed element played: suspend (sa8)
+  const DETACH_AFTER_MS = 30000;         // [A] paused and out of the document this long (sc5)
+  // [A; R0] while a route is out: a local look, no requests (R2). A timer chain, so a throttled
+  // tab (Chrome: hidden 5 min and silent 30 s; Firefox: silent background) runs it as rarely as
+  // about once a minute, as it did the 5 s poll: there a replayed element waits that long (N1).
+  const REATTACH_WATCH_MS = 1000;
+  const WARM_PER_RT60 = 1 / 6;           // a new convolver's warm-up: about 90 % energy (sc6)
+  const PRE_MAX_S = 0.1;
+  const IMPULSE_TAIL = 1.2;              // impulse length: 1.2 x rt60_s
+  const LN_1000 = Math.log(1000);        // 60 dB in nepers; also ln(20 kHz / 20 Hz)
+  const BAND_LO_HZ = 20;
+  const BAND_HI_HZ = 20000;
+  const BAND_POINTS = 200;
+  // Seeds of the impulse's two noise channels: fixed, so a rebuilt impulse crossfades with one
+  // made of the same noise, and a calibration render is repeatable.
+  const IMPULSE_SEEDS = ObjectFreeze([0x2545f491, 0x6b8b4567]);
+
+  // ------------------------------------------------------------------------ small validators
+  // Character loops rather than regular expressions: RegExp.prototype.test looks `exec` up on
+  // the prototype at every call, which a page could replace after the start.
+  function own(object, name) {
+    return object !== null && typeof object === 'object' && hasOwn(object, name)
+      ? object[name] : undefined;
+  }
+  function isLowerHex(value, length) {
+    if (typeof value !== 'string' || value.length !== length) return false;
+    for (let i = 0; i < length; i++) {
+      const c = charCodeAt(value, i);
+      if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+    }
+    return true;
+  }
+  // [A-Za-z0-9._-]{min,max}: every query value and the instance id (§2.1.6, §2.3).
+  function isToken(value, min, max) {
+    if (typeof value !== 'string' || value.length < min || value.length > max) return false;
+    for (let i = 0; i < value.length; i++) {
+      const c = charCodeAt(value, i);
+      if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        || c === 46 || c === 95 || c === 45)) return false;
+    }
+    return true;
+  }
+  function isIntIn(value, min, max) {
+    return typeof value === 'number' && NumberIsSafeInteger(value) && value >= min && value <= max;
+  }
+  // ^(?=.{1,253}$)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+$, and not an IP literal (a numeric last
+  // label: no top-level domain is all digits). §2.1.2.
+  function isHost(value) {
+    if (typeof value !== 'string' || value.length < 1 || value.length > 253) return false;
+    let labels = 1;
+    let labelLength = 0;
+    let labelDigitsOnly = true;
+    for (let i = 0; i < value.length; i++) {
+      const c = charCodeAt(value, i);
+      if (c === 46) {
+        if (labelLength === 0) return false;
+        labels++;
+        labelLength = 0;
+        labelDigitsOnly = true;
+        continue;
+      }
+      const digit = c >= 48 && c <= 57;
+      if (!(digit || (c >= 97 && c <= 122) || c === 45)) return false;
+      if (!digit) labelDigitsOnly = false;
+      labelLength++;
+      if (labelLength > 63) return false;
+    }
+    return labels >= 2 && labelLength > 0 && !labelDigitsOnly;
+  }
+  function startsWith(value, prefix) {
+    return typeof value === 'string' && value.length >= prefix.length
+      && strSlice(value, 0, prefix.length) === prefix;
+  }
+  // Exact host or a `.`-suffix of it, on primitives only (§2.1.2).
+  function hostIn(host, list) {
+    if (typeof host !== 'string' || host.length === 0) return false;
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      if (host === entry) return true;
+      if (host.length > entry.length + 1
+        && strSlice(host, host.length - entry.length - 1) === '.' + entry) return true;
+    }
+    return false;
+  }
+  function indexIn(list, value) {
+    for (let i = 0; i < list.length; i++) if (list[i] === value) return i;
+    return -1;
+  }
+  function clamp(value, min, max) {
+    return value < min ? min : value > max ? max : value;
+  }
+  function fixed3(value) {
+    return numToFixed(value, 3);
+  }
+  function countValue(n) {
+    return '' + clamp(MathFloor(n), 0, COUNT_MAX);
+  }
+  function safeRead(object, name) {
+    try {
+      return object[name];
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  // ----------------------------------------------------------------------- the configuration
+  function readList(list) {
+    if (!ArrayIsArray(list) || list.length > LIST_MAX) return null;
+    const out = [];
+    for (let i = 0; i < list.length; i++) {
+      if (!isHost(list[i])) return null;
+      out[out.length] = list[i];
+    }
+    return ObjectFreeze(out);
+  }
+  // Each list on its own: a hostile or broken list falls back alone, to `fallback`'s.
+  function readSites(sites, rev, fallback) {
+    return ObjectFreeze({
+      rev: rev,
+      hook: readList(own(sites, 'hook')) || fallback.hook,
+      guard: readList(own(sites, 'guard')) || fallback.guard,
+      skip: readList(own(sites, 'skip')) || fallback.skip,
+    });
+  }
+  function readConfig(config) {
+    if (config === null || typeof config !== 'object') return null;
+    const key = own(config, 'key');
+    const proof = own(config, 'proof');
+    const events = own(config, 'events');
+    if (!isLowerHex(key, 32) || !isLowerHex(proof, 32) || !isLowerHex(events, 16)) return null;
+    const ports = own(config, 'ports');
+    if (!ArrayIsArray(ports) || ports.length < 1 || ports.length > PORTS.length) return null;
+    const order = [];
+    for (let i = 0; i < ports.length; i++) {
+      const at = indexIn(PORTS, ports[i]);
+      if (at < 0 || indexIn(order, PORTS[at]) >= 0) return null;
+      order[order.length] = PORTS[at];
+    }
+    const rev = own(config, 'script_rev');
+    if (!isIntIn(rev, 1, COUNT_MAX)) return null;
+    const sites = own(config, 'sites');
+    return ObjectFreeze({
+      key: key,
+      proof: proof,
+      events: events,
+      order: ObjectFreeze(order),
+      rev: rev,
+      sites: sites !== null && typeof sites === 'object' ? readSites(sites, 0, CONST_SITES) : CONST_SITES,
+    });
+  }
+
+  const cfg = readConfig(env.config);
+
+  // ------------------------------------------------------------------------------ the state
+  let started = false;
+  let inert = '';                // '' while working; else why the script does nothing here
+  let quiet = false;             // the served `skip` list now names this host
+  let dormant = false;
+  let world = 'page';
+  let engine = 'other';
+  let late = false;
+  let topFrame = 0;
+  let handler = 'other';
+  let host = '';
+  let landing = null;            // the landing page's nonce, or null
+  let frameId = '';
+  let answeredProbe = false;     // d=1: a second copy probed in this frame (§2.1.9)
+  let hooksOn = false;
+  let hookMiss = 0;              // o=1: the self-check dropped the hooks (§2.1.1)
+  let hookMisses = 0;
+  const installedHooks = [];
+  let sites = CONST_SITES;       // the lists in use; sites.rev is `k`
+  let storedSitesRev = 0;        // the `rev` last read from or written to GM storage
+  let seenMemory = null;         // the in-memory copy of `seen_ms`
+  let helloDone = false;         // one hello probe per page load at most
+  let dormantPlayListener = null;
+  let pollingWanted = false;     // a media element was registered: requests may go out
+  const records = new NativeWeakMap();
+  const refs = new NativeSet();
+  const seenByPlay = new NativeWeakSet();
+  const shadowRoots = new NativeWeakSet();
+  const frameDocs = new NativeWeakSet();   // same-origin about:blank / srcdoc documents we listen on
+  let sweepTimer = null;
+  // The guard (§2.1.5): the page's native rate accessors, captured when the guard is installed;
+  // the script's own reads and writes of the rates then go through them.
+  let guardOn = false;
+  let rateNatives = null;
+  const installedGuard = [];
+
+  // The last valid state answer (§2.3), kept across a fail-safe restore so that the first valid
+  // answer of a later round, even a 204, brings the rate back (§2.1.6).
+  let applied = null;
+  let restored = false;          // the fail-safe put every element back
+  // The in-page reverb (§4.6): this frame's one context, made on demand, and its shared bus.
+  const fx = {
+    ctx: null,
+    broken: false,               // no Web Audio here after all: the reverb stays with CrossFX
+    everRan: false,              // the context has been running (a later suspension resumes)
+    attemptTimer: null,          // a creation or resume() is waiting (own 500 ms timer)
+    attempts: 0,                 // creations and resume() calls, for the tests
+    bus: null,
+    answerSeq: 0,                // valid state answers so far (the hold, V2-3)
+    selfSuspended: false,        // the script suspended the context: nothing routed played (sa8)
+    suspends: 0,
+    idleTimer: null,
+    watchTimer: null,            // a route is out of the graph: re-evaluate every 1 s (R2)
+    attached: 0,                 // routed elements in the graph now (sc5)
+    unsafeSources: 0,            // later sources of routed elements the conditions refuse (sa5)
+    routed: 0,
+    builds: 0,                   // impulses built
+    lastBuildAt: -Infinity,
+    rebuildTimer: null,
+    removeTimer: null,
+    pendingTimer: null,
+  };
+  // Talking to CrossFX (§2.1.6).
+  const net = {
+    lastGoodPort: 0,
+    lastValidAt: -Infinity,
+    failStreak: 0,               // consecutive rounds without a valid answer
+    streakStartAt: 0,            // when the first of them started
+    inFlight: false,
+    again: false,                // a kick arrived while a round was in flight
+    lastRoundAt: -Infinity,
+    pollTimer: null,
+    watchdog: null,
+    seq: 0,
+    rounds: 0,
+  };
+  // The guarded listeners (fix sb5): one function each, so that a removal finds it again.
+  const mediaListener = guard(onMediaEvent);
+  const gestureListener = guard(onGesture);
+  const visibilityListener = guard(onVisibility);
+  const contextStateListener = guard(onContextState);
+
+  // ------------------------------------------------------------------------ listeners, events
+  function listen(type, fn, options) {
+    ReflectApply(winAddListener, winReceiver, [type, fn, options]);
+  }
+  function unlisten(type, fn, capture) {
+    ReflectApply(winRemoveListener, winReceiver, [type, fn, capture]);
+  }
+  function dispatch(name) {
+    ReflectApply(winDispatch, winReceiver, [new EventCtor(name)]);
+  }
+
+  // Every way into the script from outside (listeners, timers, a promise, the manager's
+  // callbacks, start) goes through guard(): an unexpected error never reaches the page's
+  // window.onerror or its error telemetry. The script then puts the media back as in Normal and
+  // goes inert for this page load (fix sb5); a routed element still gets its sound (§4.6).
+  function guard(fn) {
+    return function () {
+      try {
+        return ReflectApply(fn, this, arguments);
+      } catch (e) {
+        fault();
+        return undefined;
+      }
+    };
+  }
+  function later(fn, ms) {
+    return setTimer(guard(fn), ms);
+  }
+  function fault() {
+    if (inert === 'fault') return;
+    inert = 'fault';
+    const restoreEach = function () {
+      forEachRecord(function (rec) {
+        try {
+          restoreOne(rec);
+        } catch (e) { /* the other elements still go back */ }
+      });
+    };
+    const steps = [restoreEach, stopTimers, stopAudioTimers, keepAllAudible, dropGuard, dropHooks];
+    for (let i = 0; i < steps.length; i++) {
+      try {
+        steps[i]();
+      } catch (e) { /* the next step still runs */ }
+    }
+  }
+
+  // The landing page's markers: attributes on <html> that page.js reads (§2.1, §2.1.9, §5.3).
+  function markLanding(name, value) {
+    if (landing === null) return;
+    const doc = safeRead(win, 'document');
+    const set = function () {
+      const root = safeRead(doc, 'documentElement');
+      if (root) {
+        try {
+          root.setAttribute(name, value);
+        } catch (e) { /* the page goes without the marker */ }
+        return true;
+      }
+      return false;
+    };
+    if (!set()) {
+      const onLoaded = guard(function () {
+        unlisten('DOMContentLoaded', onLoaded, false);
+        set();
+      });
+      listen('DOMContentLoaded', onLoaded, false);
+    }
+  }
+
+  // ---------------------------------------------------------- one script in two managers (§2.1.9)
+  // Before any hook or listener: probe, and go inert if another copy of this install answers.
+  // Only then answer probes ourselves, so a copy never answers its own. The names carry E, so a
+  // page that does not know it can neither detect the guard nor fake an answer.
+  function handshake() {
+    const probe = 'crossfx-' + cfg.events + '-probe';
+    const present = 'crossfx-' + cfg.events + '-present';
+    let heard = false;
+    const onPresent = function () {
+      heard = true;
+    };
+    try {
+      listen(present, onPresent, true);
+      dispatch(probe);
+    } catch (e) { /* no answer, no duplicate */ }
+    try {
+      unlisten(present, onPresent, true);
+    } catch (e) { /* nothing to remove */ }
+    if (heard) return false;
+    listen(probe, guard(function () {
+      answeredProbe = true;
+      try {
+        dispatch(present);
+      } catch (e) { /* the other copy stays active; both poll */ }
+    }), true);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------- handler, world, start
+  // One rule everywhere (V2-8): a string, lower-cased, spaces to `_`, then [a-z0-9._-]{1,32}.
+  function normaliseHandler(info) {
+    const value = safeRead(info, 'scriptHandler');
+    if (typeof value !== 'string' || value.length < 1 || value.length > 64) return 'other';
+    const lower = strToLowerCase(value);
+    let out = '';
+    for (let i = 0; i < lower.length; i++) {
+      const c = charCodeAt(lower, i);
+      out += c === 32 ? '_' : strSlice(lower, i, i + 1);
+    }
+    for (let i = 0; i < out.length; i++) {
+      const c = charCodeAt(out, i);
+      if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c === 46 || c === 95 || c === 45)) {
+        return 'other';
+      }
+    }
+    return out.length <= 32 ? out : 'other';
+  }
+  function infoSetting(name) {
+    const value = safeRead(env.info, name);
+    return typeof value === 'string' ? strToLowerCase(value) : '';
+  }
+  // §2.1.1: the Gecko content world is the one observable sign; a handler setting that says
+  // isolated gives DOM-only; anything else is the page world, provisionally (the self-check
+  // decides). `window !== unsafeWindow` is not a sign: with grants both managers wrap `window`
+  // even in the page world (fix V-2).
+  function detectWorld() {
+    let gecko = typeof env.exportFunction === 'function';
+    if (!gecko) gecko = safeRead(win, 'wrappedJSObject') != null;
+    if (gecko) return 'gecko';
+    const sandbox = infoSetting('sandboxMode');      // [A: Tampermonkey's strings; L0]
+    const inject = infoSetting('injectInto');        // [A: Violentmonkey's strings; L0]
+    if (sandbox === 'js' || sandbox === 'dom' || inject === 'content') return 'isolated';
+    return 'page';
+  }
+  // [A: per engine] `e` is a count only; nothing depends on it.
+  function detectEngine() {
+    if (world === 'gecko' || typeof safeRead(page, 'mozInnerScreenX') === 'number') return 'gecko';
+    if (safeRead(safeRead(win, 'navigator'), 'userAgentData') != null) return 'chromium';
+    return 'other';
+  }
+  // A parser-inserted classic page script: http(s) source, none of async, defer, module. Inline
+  // scripts and extension, blob: and data: sources do not count (managers and blockers insert
+  // those at document-start) [A].
+  function isPageScript(script) {
+    try {
+      if (script.hasAttribute('async') || script.hasAttribute('defer')) return false;
+      const type = script.getAttribute('type');
+      if (typeof type === 'string' && strToLowerCase(type) === 'module') return false;
+      const src = script.src;
+      return startsWith(src, 'http:') || startsWith(src, 'https:');
+    } catch (e) {
+      return false;
+    }
+  }
+  // Late start (§2.1.1): the document is past loading, or a page script is already in it. The
+  // natives may then be the page's patched ones, so no hooks, only DOM discovery and a scan.
+  function detectLateStart() {
+    const doc = safeRead(win, 'document');
+    try {
+      if (doc.readyState !== 'loading') return true;
+      const scripts = doc.getElementsByTagName('script');
+      const current = doc.currentScript;
+      for (let i = 0; i < scripts.length; i++) {
+        if (scripts[i] !== current && isPageScript(scripts[i])) return true;
+      }
+      return false;
+    } catch (e) {
+      return true;   // unknown: the safe side is DOM-only
+    }
+  }
+  function frameHost() {
+    let value = safeRead(safeRead(win, 'location'), 'hostname');
+    if (typeof value !== 'string') return '';
+    value = strToLowerCase(value);
+    if (value.length > 0 && charCodeAt(value, value.length - 1) === 46) {
+      value = strSlice(value, 0, value.length - 1);
+    }
+    return value;
+  }
+  function isTopFrame() {
+    try {
+      return page.self === page.top ? 1 : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+  function makeFrameId() {
+    let id = '';
+    try {
+      if (typeof env.randomHex === 'function') id = env.randomHex(16);
+    } catch (e) { id = ''; }
+    if (!isLowerHex(id, 16)) {
+      id = '';
+      for (let i = 0; i < 16; i++) id += '0123456789abcdef'[MathFloor(MathRandom() * 16) & 15];
+    }
+    return id;
+  }
+
+  // ----------------------------------------------------------------- dormancy and `seen_ms`
+  function readSeen() {
+    let value;
+    try {
+      value = env.getValue('seen_ms', null);
+    } catch (e) {
+      value = null;
+    }
+    return typeof value === 'number' && NumberIsFinite(value) ? value : null;
+  }
+  // Dormant (§2.1.1): `seen_ms` unset, or older than 14 days. A value up to a day in the future
+  // (a clock set back a little) counts as recent; one further ahead counts as unset (fix sb7):
+  // written while the clock ran ahead, it would otherwise keep a script left behind after an
+  // uninstall awake for good. Either way the next valid answer rewrites it.
+  function isDormant(at) {
+    const seen = readSeen();
+    seenMemory = seen;
+    return seen === null || at - seen > DORMANT_AFTER_MS || seen - at > SEEN_FUTURE_SLACK_MS;
+  }
+  // Written only when the stored value is over an hour old (or in the future): each write is a
+  // broadcast to every tab of both managers (§2.1, "Write rate").
+  function noteSeen(at) {
+    seenMemory = at;
+    const stored = readSeen();
+    if (stored !== null && at - stored <= SEEN_WRITE_EVERY_MS && stored - at <= SEEN_FUTURE_SLACK_MS) {
+      return;
+    }
+    try {
+      env.setValue('seen_ms', at);
+    } catch (e) { /* the next answer tries again */ }
+  }
+
+  // --------------------------------------------------------------------- site lists (§2.1.2)
+  function loadSites() {
+    let cached;
+    try {
+      cached = env.getValue('sites', null);
+    } catch (e) {
+      cached = null;
+    }
+    const rev = own(cached, 'rev');
+    if (isIntIn(rev, 1, SITES_REV_MAX)) {
+      storedSitesRev = rev;
+      return readSites(cached, rev, cfg.sites);
+    }
+    return cfg.sites;
+  }
+  // Served lists come only inside a valid answer (the proof); they choose among behaviours the
+  // script has, and never reach a request. The hook and guard lists take effect at the next
+  // start (hooks are decided before any answer can arrive); `skip` at once.
+  function takeServedSites(served) {
+    const rev = own(served, 'rev');
+    if (!isIntIn(rev, 1, SITES_REV_MAX) || rev === sites.rev) return;
+    const next = readSites(served, rev, cfg.sites);
+    if (rev !== storedSitesRev) {
+      try {
+        env.setValue('sites', { rev: rev, hook: next.hook, guard: next.guard, skip: next.skip });
+        storedSitesRev = rev;
+      } catch (e) { /* cached next time */ }
+    }
+    sites = ObjectFreeze({ rev: rev, hook: sites.hook, guard: sites.guard, skip: next.skip });
+    if (hostIn(host, sites.skip)) goQuiet();
+  }
+  function goQuiet() {
+    if (quiet) return;
+    restoreAll();
+    quiet = true;
+    stopTimers();
+    stopAudioTimers();
+    keepAllAudible();
+  }
+
+  // ----------------------------------------------------------------------- hooks (§2.1.1-2.1.2)
+  // Only on hook-list hosts, early start, page or Gecko content world, not dormant. The hooks
+  // register the element and call the native. No disguise: no global patch of the functions'
+  // text form, so a page can see them on these three hosts (§7.3).
+  function defineHook(proto, name, wrapper, desc) {
+    if (world === 'gecko' && typeof env.exportFunction === 'function') {
+      env.exportFunction(wrapper, proto, { defineAs: name });
+    } else {
+      ObjectDefineProperty(proto, name, {
+        value: wrapper,
+        writable: desc.writable,
+        enumerable: desc.enumerable,
+        configurable: desc.configurable,
+      });
+    }
+    installedHooks[installedHooks.length] = { proto: proto, name: name, desc: desc, now: proto[name] };
+  }
+  function hookMethod(proto, name, onCall) {
+    let desc;
+    try {
+      desc = ObjectGetOwnPropertyDescriptor(proto, name);
+    } catch (e) {
+      return;
+    }
+    if (!desc || typeof desc.value !== 'function' || (!desc.configurable && !desc.writable)) return;
+    const native = desc.value;
+    const wrapper = function () {
+      if (hooksOn) {
+        try {
+          onCall(this);
+        } catch (e) { /* the native call goes on */ }
+      }
+      return ReflectApply(native, this, arguments);
+    };
+    try {
+      defineHook(proto, name, wrapper, desc);
+    } catch (e) { /* this one stays unhooked */ }
+  }
+  function hookShadow(proto) {
+    let desc;
+    try {
+      desc = ObjectGetOwnPropertyDescriptor(proto, 'attachShadow');
+    } catch (e) {
+      return;
+    }
+    if (!desc || typeof desc.value !== 'function' || (!desc.configurable && !desc.writable)) return;
+    const native = desc.value;
+    const wrapper = function () {
+      const root = ReflectApply(native, this, arguments);
+      if (hooksOn) {
+        try {
+          onShadowRoot(root);
+        } catch (e) { /* the root stays unknown */ }
+      }
+      return root;
+    };
+    try {
+      defineHook(proto, 'attachShadow', wrapper, desc);
+    } catch (e) { /* unhooked */ }
+  }
+  function installHooks() {
+    let mediaProto;
+    let elementProto;
+    try {
+      mediaProto = page.HTMLMediaElement.prototype;
+      elementProto = page.Element.prototype;
+    } catch (e) {
+      return;
+    }
+    hooksOn = true;
+    hookMethod(mediaProto, 'play', function (el) {
+      weakSetAdd(seenByPlay, el);
+      const rec = register(el) || (isMedia(el) ? weakMapGet(records, el) || null : null);
+      // A routed element played out of the document: its events reach no listener, so the
+      // hook puts it back into the graph and resumes the context (§4.6, sc5, sa8).
+      if (rec !== null && rec.route !== null) keepRoutedAudible(rec);
+    });
+    hookMethod(mediaProto, 'load', register);
+    hookMethod(mediaProto, 'pause', register);
+    hookShadow(elementProto);
+    if (installedHooks.length === 0) hooksOn = false;
+  }
+  // Put the natives back where ours are still in place; a wrapper the page wrapped again stays,
+  // and is a plain pass-through now that hooksOn is false.
+  function dropHooks() {
+    hooksOn = false;
+    for (let i = 0; i < installedHooks.length; i++) {
+      const hook = installedHooks[i];
+      try {
+        if (hook.proto[hook.name] === hook.now) ObjectDefineProperty(hook.proto, hook.name, hook.desc);
+      } catch (e) { /* left as a pass-through */ }
+    }
+    installedHooks.length = 0;
+  }
+  // The hook self-check (§2.1.1): a `play` for an element the patched play() never saw, with
+  // neither `autoplay` nor `controls` set, is a miss. Two misses in one load: o=1, DOM-only.
+  function selfCheck(el) {
+    if (!hooksOn || weakSetHas(seenByPlay, el)) return;
+    if (safeRead(el, 'autoplay') || safeRead(el, 'controls')) return;
+    hookMisses++;
+    if (hookMisses >= HOOK_MISSES_TO_DROP) {
+      hookMiss = 1;
+      dropHooks();
+      // The world is not the page's after all: the guard's accessors would only sit on a
+      // prototype the page never uses, so they go too.
+      dropGuard();
+    }
+  }
+
+  // ------------------------------------------------------------- the guard's accessors (§2.1.5)
+  // Only on guard-list hosts (Spotify, Apple Music), page world, early start, awake. While an
+  // element is ours, the page's writes of playbackRate / defaultPlaybackRate go to the record
+  // (the values restore puts back) and the page reads its own values; the element keeps ours.
+  // Elsewhere the accessors pass straight through to the natives.
+  function guardedRecord(el) {
+    if (!guardOn) return null;
+    const rec = weakMapGet(records, el);
+    return rec && rec.ours ? rec : null;
+  }
+  function guardAccessor(native, slot) {
+    return {
+      get: function () {
+        const rec = guardedRecord(this);
+        if (rec !== null) return rec[slot];
+        return ReflectApply(native.get, this, arguments);
+      },
+      set: function (value) {
+        const rec = guardedRecord(this);
+        if (rec !== null) {
+          const n = typeof value === 'number' ? value : NumberCtor(value);
+          // Only a value every engine takes is kept (0.0625-16 [A: per engine]). Any other one
+          // (not finite, negative, out of range, 0) goes to the native, which throws, or takes
+          // it, as it would without the guard (fix sb8): a stored value the native refuses
+          // would make the restore fail and leave the element at our rate.
+          if (NumberIsFinite(n) && n >= WRITE_MIN && n <= WRITE_MAX) {
+            rec[slot] = n;
+            return;
+          }
+        }
+        ReflectApply(native.set, this, arguments);
+      },
+    };
+  }
+  function installGuard() {
+    let proto;
+    try {
+      proto = page.HTMLMediaElement.prototype;
+    } catch (e) {
+      return;
+    }
+    const natives = {};
+    for (let i = 0; i < RATE_NAMES.length; i++) {
+      let desc;
+      try {
+        desc = ObjectGetOwnPropertyDescriptor(proto, RATE_NAMES[i]);
+      } catch (e) {
+        return;
+      }
+      // Both or neither: a half guard would split the page's view of the two rates.
+      if (!desc || typeof desc.get !== 'function' || typeof desc.set !== 'function' || !desc.configurable) return;
+      natives[RATE_NAMES[i]] = ObjectFreeze({ get: desc.get, set: desc.set, desc: desc });
+    }
+    rateNatives = ObjectFreeze(natives);
+    guardOn = true;
+    for (let i = 0; i < RATE_NAMES.length; i++) {
+      const name = RATE_NAMES[i];
+      const native = rateNatives[name];
+      const accessor = guardAccessor(native, name === 'playbackRate' ? 'pageRate' : 'pageDefaultRate');
+      try {
+        ObjectDefineProperty(proto, name, {
+          get: accessor.get,
+          set: accessor.set,
+          enumerable: native.desc.enumerable,
+          configurable: true,
+        });
+        installedGuard[installedGuard.length] = { proto: proto, name: name, desc: native.desc, get: accessor.get };
+      } catch (e) { /* this one stays native */ }
+    }
+    if (installedGuard.length === 0) guardOn = false;
+  }
+  // The natives back where our accessors are still in place; the captured natives stay in use
+  // for the script's own reads and writes (they are the real ones).
+  function dropGuard() {
+    guardOn = false;
+    for (let i = 0; i < installedGuard.length; i++) {
+      const entry = installedGuard[i];
+      try {
+        const desc = ObjectGetOwnPropertyDescriptor(entry.proto, entry.name);
+        if (desc && desc.get === entry.get) ObjectDefineProperty(entry.proto, entry.name, entry.desc);
+      } catch (e) { /* left as a pass-through */ }
+    }
+    installedGuard.length = 0;
+  }
+  // The script's own access to the two rates: through the natives once the guard has taken
+  // them, so that it sees and sets the element's real values.
+  function readRateValue(el, name) {
+    if (rateNatives !== null) {
+      try {
+        return ReflectApply(rateNatives[name].get, el, []);
+      } catch (e) { /* not an element of that prototype: read it plainly */ }
+    }
+    return safeRead(el, name);
+  }
+  function writeRateValue(el, name, value) {
+    if (rateNatives !== null) {
+      try {
+        ReflectApply(rateNatives[name].set, el, [value]);
+        return;
+      } catch (e) {
+        if (isRateElement(el)) return;   // the engine refused, as a plain write would
+      }
+    }
+    writeValue(el, name, value);
+  }
+  function isRateElement(el) {
+    try {
+      ReflectApply(rateNatives.playbackRate.get, el, []);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // ------------------------------------------------------------------- discovery (§2.1.2)
+  // A shadow root seen for the first time gets the media listeners. Only a real shadow root
+  // counts, and its own addEventListener is read and called inside a try: a page's accessor or
+  // own property there never throws into the page (fix sb5).
+  function onShadowRoot(root) {
+    if (!isShadowRoot(root) || weakSetHas(shadowRoots, root)) return false;
+    weakSetAdd(shadowRoots, root);
+    addMediaListenersTo(root);
+    return true;
+  }
+  function addMediaListenersTo(target) {
+    try {
+      const add = safeRead(target, 'addEventListener');
+      if (typeof add !== 'function') return;
+      for (let i = 0; i < MEDIA_EVENTS.length; i++) {
+        ReflectApply(add, target, [MEDIA_EVENTS[i], mediaListener, CAPTURE_PASSIVE]);
+      }
+    } catch (e) { /* known, not heard: scans still find its elements */ }
+  }
+  function queryAll(root, selector) {
+    try {
+      const fn = root.querySelectorAll;
+      if (typeof fn !== 'function') return [];
+      return ReflectApply(fn, root, [selector]) || [];
+    } catch (e) {
+      return [];
+    }
+  }
+  function lengthOf(list) {
+    const n = safeRead(list, 'length');
+    return typeof n === 'number' && n > 0 ? MathFloor(n) : 0;
+  }
+  // A DocumentFragment with a host: a shadow root (only open ones are ever in a composed path
+  // seen from outside, or in `shadowRoot`).
+  function isShadowRoot(node) {
+    return node !== null && typeof node === 'object' && safeRead(node, 'nodeType') === 11
+      && safeRead(node, 'host') != null;
+  }
+  // `video, audio` in a document or shadow root, then the open shadow roots inside it and the
+  // same-origin about:blank / srcdoc child frames (managers do not inject there [V, managers
+  // §6]); a frame with a URL of its own gets its own copy of the script. One pass visits each
+  // root once (`visited`) and follows shadow roots at most SHADOW_DEPTH_MAX deep, so a page's
+  // cyclic or fake `shadowRoot` values end the walk instead of overflowing the stack (fix sb5).
+  function scanRoot(root, depth, shadowDepth, visited) {
+    if (weakSetHas(visited, root)) return;
+    weakSetAdd(visited, root);
+    const media = queryAll(root, 'video, audio');
+    const mediaCount = lengthOf(media);
+    for (let i = 0; i < mediaCount; i++) register(safeRead(media, i));
+    const all = queryAll(root, '*');
+    const count = lengthOf(all);
+    for (let i = 0; i < count; i++) {
+      const node = safeRead(all, i);
+      const shadow = safeRead(node, 'shadowRoot');
+      if (shadowDepth < SHADOW_DEPTH_MAX && isShadowRoot(shadow)) {
+        onShadowRoot(shadow);
+        scanRoot(shadow, depth, shadowDepth + 1, visited);
+      }
+      const name = safeRead(node, 'localName');
+      if ((name === 'iframe' || name === 'frame') && depth < FRAME_DEPTH_MAX) scanFrame(node, depth + 1, visited);
+    }
+  }
+  function scanFrame(frame, depth, visited) {
+    const doc = safeRead(frame, 'contentDocument');
+    if (doc === null || typeof doc !== 'object') return;   // cross-origin, or not loaded
+    const url = safeRead(doc, 'URL');
+    if (url !== 'about:blank' && url !== 'about:srcdoc') return;
+    if (!weakSetHas(frameDocs, doc)) {
+      weakSetAdd(frameDocs, doc);
+      addMediaListenersTo(doc);
+    }
+    scanRoot(doc, depth, 0, visited);
+  }
+  function scanFrom(root) {
+    scanRoot(root, 0, 0, new NativeWeakSet());
+  }
+  function scanAll() {
+    const doc = safeRead(win, 'document');
+    if (doc !== null && typeof doc === 'object') scanFrom(doc);
+  }
+  // A click or key inside a shadow tree: its composed path names each open shadow root on the
+  // way; a new one gets the media listeners and one scan [A: players in open shadow roots are
+  // started by a click or key]. The in-page reverb's gesture rules (§4.6) hang on here too.
+  function onGesture(event) {
+    if (quiet || inert) {
+      keepRoutedAudible(null);   // a routed element's context, resumed (§4.6, fix sc9)
+      return;
+    }
+    let path = null;
+    try {
+      const fn = event.composedPath;
+      if (typeof fn === 'function') path = ReflectApply(fn, event, []);
+    } catch (e) {
+      path = null;
+    }
+    const length = path !== null && typeof path === 'object' ? safeRead(path, 'length') : 0;
+    const n = typeof length === 'number' ? clamp(length, 0, PATH_MAX) : 0;
+    for (let i = 0; i < n; i++) {
+      const node = safeRead(path, i);
+      if (onShadowRoot(node)) scanFrom(node);
+    }
+    // A gesture may make or resume this frame's audio context (transient activation, §4.6).
+    reverbEvaluate('gesture', false);
+  }
+  function onVisibility() {
+    if (quiet || inert) return;
+    if (safeRead(safeRead(win, 'document'), 'visibilityState') === 'visible') scanAll();
+  }
+  function addDiscoveryListeners() {
+    for (let i = 0; i < GESTURE_EVENTS.length; i++) listen(GESTURE_EVENTS[i], gestureListener, CAPTURE_PASSIVE);
+    listen('visibilitychange', visibilityListener, CAPTURE_PASSIVE);
+  }
+
+  // ---------------------------------------------------------------------- the media registry
+  // A Set of WeakRefs and a WeakMap element -> record (§2.1.2).
+  function isMedia(el) {
+    if (el === null || typeof el !== 'object') return false;
+    const name = safeRead(el, 'localName');
+    return name === 'video' || name === 'audio';
+  }
+  function newRecord(el) {
+    return {
+      el: el,
+      ours: false,
+      expected: 0,
+      pageRate: undefined,
+      pageDefaultRate: undefined,
+      takenRate: undefined,
+      takenDefaultRate: undefined,
+      pagePitch: [undefined, undefined, undefined],
+      givenUp: false,            // the fight's budget ran out (§2.1.5); until the next loadstart
+      fights: [],
+      writes: [],
+      pitchWritten: null,        // the pitch value we last wrote; another value since is the page's
+      playingSince: -1,
+      // Live detection (§2.1.3.1), each for the current source.
+      siteLive: false,           // a per-site rule, read at loadstart and on duration changes
+      grownLive: false,          // a growth rule fired
+      growth: [newGrowth(), newGrowth()],   // duration, and the seekable end
+      stalled: false,            // the stall guard gave up on it
+      waits: [],
+      seekAt: -Infinity,
+      // Not ours to control: a MediaStream, live, given up or stalled (x, §2.1.7).
+      uncontrolled: false,
+      // The in-page reverb (§4.6).
+      reverbed: false,           // r: routed, and wanting the reverb now
+      pending: false,            // q: wanting it, not routed yet, within the 1 s window
+      route: null,               // { source, direct, dry, send, seq, state, attached } once routed
+      playingAt: -1,             // its latest `playing` (the routing waits ROUTE_SETTLE_MS, sb3)
+      corsAtLoad: null,          // crossorigin set at this source's loadstart; null: not known
+      reverbNo: false,           // a lasting condition failed for the current source (EME, taint)
+      reverbNever: false,        // createMediaElementSource threw: the site has its own source
+      needKey: '',               // instance.mode_since of the current pending window
+      needSince: 0,
+    };
+  }
+  function register(el) {
+    if (quiet || inert || !isMedia(el)) return null;
+    let rec = weakMapGet(records, el);
+    if (rec) return rec;
+    rec = newRecord(el);
+    weakMapSet(records, el, rec);
+    setAdd(refs, NativeWeakRef ? new NativeWeakRef(el) : el);
+    if (safeRead(el, 'paused') === false) {
+      rec.playingSince = now();
+      rec.playingAt = rec.playingSince;
+    }
+    // Registered before its fetch could start (readyState 0): the attribute now is the one the
+    // fetch takes [A]. Later on, the next loadstart tells.
+    if (safeRead(el, 'readyState') === 0) rec.corsAtLoad = corsMode(el);
+    rec.siteLive = siteSaysLive(el);
+    if (!dormant) {
+      pollingWanted = true;
+      applyOne(rec);
+      updateSweep();
+      kick('new');
+    }
+    return rec;
+  }
+  function forEachRecord(fn) {
+    setForEach(refs, function (ref) {
+      const el = weakRefDeref ? weakRefDeref(ref) : ref;
+      if (!el) {
+        setDelete(refs, ref);
+        return;
+      }
+      const rec = weakMapGet(records, el);
+      if (rec) fn(rec);
+    });
+  }
+  function isPlaying(el) {
+    return safeRead(el, 'paused') === false && safeRead(el, 'ended') !== true;
+  }
+  function anyPlaying() {
+    let found = false;
+    forEachRecord(function (rec) {
+      if (!found && isPlaying(rec.el)) found = true;
+    });
+    return found;
+  }
+  function anyRegistered() {
+    let found = false;
+    forEachRecord(function () {
+      found = true;
+    });
+    return found;
+  }
+
+  // ---------------------------------------------------------------- apply and restore (§2.1.4)
+  function effectiveRate() {
+    if (applied === null || restored || quiet || inert) return null;
+    return applied.rate;
+  }
+
+  // ---------------------------------------------------------------- live detection (§2.1.3.1)
+  // `name=` as a parameter of a query string (`?name=` or `&name=`).
+  function queryHas(search, name) {
+    if (typeof search !== 'string') return false;
+    return strIndexOf(search, '?' + name + '=') >= 0 || strIndexOf(search, '&' + name + '=') >= 0;
+  }
+  // The per-site rules, read from `location` each time (single-page apps move between a VOD
+  // and a channel inside one document) [A; S8].
+  function siteSaysLive(el) {
+    if (hostIn(host, YOUTUBE_HOSTS)) {
+      try {
+        const closest = el.closest;
+        return typeof closest === 'function' && ReflectApply(closest, el, [YOUTUBE_LIVE_SELECTOR]) != null;
+      } catch (e) {
+        return false;
+      }
+    }
+    if (!hostIn(host, TWITCH_HOSTS) || host === 'clips.twitch.tv') return false;
+    const location = safeRead(win, 'location');
+    if (host === 'player.twitch.tv') {
+      const search = safeRead(location, 'search');
+      return queryHas(search, 'channel') && !queryHas(search, 'video');
+    }
+    const path = safeRead(location, 'pathname');
+    if (typeof path !== 'string') return false;
+    return !startsWith(path, '/videos/') && strIndexOf(path, '/clip/') < 0;
+  }
+  // One growth series (§2.1.3.1): `from`/`fromValue` open the window, `last` is the previous
+  // sweep's value, `riseAt` the last sweep that saw it rise.
+  function newGrowth() {
+    return { from: -1, fromValue: NaN, last: NaN, riseAt: -1 };
+  }
+  function resetGrowth(g, value, at) {
+    g.from = at;
+    g.fromValue = value;
+    g.last = value;
+    g.riseAt = at;
+  }
+  // True once the end has kept growing for 30 s (never falling, never idle for 12 s), rose by
+  // 15 s or more over the window, and playback stayed within 30 s of it on every sweep. A
+  // VOD's buffer runs ahead of currentTime while it grows; a live edge does not.
+  function growthSaysLive(g, value, current, at) {
+    if (!NumberIsFinite(value) || !NumberIsFinite(current) || value - current > GROWTH_EDGE_S
+      || g.from < 0 || !NumberIsFinite(g.last) || value < g.last) {
+      resetGrowth(g, value, at);
+      return false;
+    }
+    if (value > g.last) {
+      g.riseAt = at;
+    } else if (at - g.riseAt >= GROWTH_IDLE_MS) {
+      resetGrowth(g, value, at);
+      return false;
+    }
+    g.last = value;
+    return at - g.from >= GROWTH_WINDOW_MS && value - g.fromValue >= GROWTH_RISE_S;
+  }
+  function seekableEnd(el) {
+    const ranges = safeRead(el, 'seekable');
+    try {
+      const length = ranges.length;
+      if (typeof length !== 'number' || length < 1) return NaN;
+      const end = ReflectApply(ranges.end, ranges, [length - 1]);
+      return typeof end === 'number' ? end : NaN;
+    } catch (e) {
+      return NaN;
+    }
+  }
+  // Called from the sweep: only for a playing element whose source is not already settled.
+  function checkGrowth(rec, at) {
+    const el = rec.el;
+    if (rec.grownLive) return;
+    if (!isPlaying(el)) {
+      rec.growth[0].from = -1;
+      rec.growth[1].from = -1;
+      return;
+    }
+    const current = safeRead(el, 'currentTime');
+    const position = typeof current === 'number' ? current : NaN;
+    const duration = safeRead(el, 'duration');
+    const a = growthSaysLive(rec.growth[0], typeof duration === 'number' ? duration : NaN, position, at);
+    const b = growthSaysLive(rec.growth[1], seekableEnd(el), position, at);
+    if (a || b) rec.grownLive = true;
+  }
+  // A new source: everything decided for the old one starts over (§2.1.3.1, §2.1.5).
+  function newSource(rec) {
+    rec.givenUp = false;
+    rec.fights = [];
+    rec.writes = [];
+    rec.stalled = false;
+    rec.waits = [];
+    rec.grownLive = false;
+    rec.growth = [newGrowth(), newGrowth()];
+    rec.siteLive = siteSaysLive(rec.el);
+    // The in-page reverb's lasting conditions are per source, and so is its pending window.
+    rec.reverbNo = false;
+    rec.needKey = '';
+    rec.corsAtLoad = corsMode(rec.el);
+    rec.playingAt = -1;
+  }
+  // The stall guard: three waits in 30 s while the rate is ours, a wait within 1 s after a
+  // seek not counting, gives the element up for this source.
+  function onWaiting(rec) {
+    const at = now();
+    if (!rec.ours || at - rec.seekAt <= SEEK_GRACE_MS) return;
+    rec.waits = recent(rec.waits, at, STALL_WINDOW_MS);
+    rec.waits[rec.waits.length] = at;
+    if (rec.waits.length >= STALL_WAITS) {
+      rec.stalled = true;
+      restoreOne(rec);
+      kick('stall');
+    }
+  }
+  function recent(list, at, windowMs) {
+    const kept = [];
+    for (let i = 0; i < list.length; i++) if (at - list[i] < windowMs) kept[kept.length] = list[i];
+    return kept;
+  }
+
+  // ------------------------------------------------------------------- eligibility (§2.1.3)
+  // 'yes' (take it), 'no' (hands off, and put back what we changed) or 'wait' (the duration is
+  // not known yet: keep what is in place until loadedmetadata or durationchange says more).
+  function eligibility(rec) {
+    const el = rec.el;
+    // Duck-typed (§2.1.3); a srcObject that cannot be read counts as a stream: hands off.
+    let mediaStream = false;
+    try {
+      const stream = el.srcObject;
+      mediaStream = stream != null && typeof stream.getTracks === 'function';
+    } catch (e) {
+      mediaStream = true;
+    }
+    const duration = safeRead(el, 'duration');
+    const longLive = duration === Infinity || (typeof duration === 'number' && duration > LIVE_DURATION_S);
+    rec.uncontrolled = mediaStream || longLive || rec.siteLive || rec.grownLive || rec.givenUp || rec.stalled;
+    if (rec.uncontrolled) return 'no';
+    if (typeof duration !== 'number' || duration !== duration) return 'wait';
+    return NumberIsFinite(duration) && duration >= MIN_DURATION_S ? 'yes' : 'no';
+  }
+  function writeValue(el, name, value) {
+    try {
+      el[name] = value;
+    } catch (e) { /* the engine or the page refused */ }
+  }
+  // The write budget (§2.1.5): more than 60 writes to one element in 10 s gives it up until
+  // its next loadstart. Returns false when this write must not happen.
+  function spendWrite(rec) {
+    const at = now();
+    rec.writes = recent(rec.writes, at, FIGHT_WINDOW_MS);
+    if (rec.writes.length >= WRITES_MAX) {
+      rec.givenUp = true;
+      restoreOne(rec);
+      return false;
+    }
+    rec.writes[rec.writes.length] = at;
+    return true;
+  }
+  // Each rate write only when its value at three decimals differs, clamped to 0.0625-16.
+  function writeRate(rec, name, rate) {
+    const el = rec.el;
+    const value = clamp(rate, WRITE_MIN, WRITE_MAX);
+    const current = readRateValue(el, name);
+    if (typeof current === 'number' && NumberIsFinite(current) && fixed3(current) === fixed3(value)) return true;
+    if (!spendWrite(rec)) return false;
+    writeRateValue(el, name, value);
+    return true;
+  }
+  function takeAndWrite(rec, rate) {
+    const el = rec.el;
+    const pitch = applied !== null && applied.preservesPitch === true;
+    if (!rec.ours) {
+      rec.pageRate = readRateValue(el, 'playbackRate');
+      rec.pageDefaultRate = readRateValue(el, 'defaultPlaybackRate');
+      // The element's own values at the take: real values, so the engine takes them back.
+      rec.takenRate = rec.pageRate;
+      rec.takenDefaultRate = rec.pageDefaultRate;
+      for (let i = 0; i < PITCH_NAMES.length; i++) {
+        const value = safeRead(el, PITCH_NAMES[i]);
+        rec.pagePitch[i] = typeof value === 'boolean' ? value : undefined;
+      }
+      rec.ours = true;
+    }
+    rec.expected = clamp(rate, WRITE_MIN, WRITE_MAX);
+    // Only the names the engine has: no expando properties left on other engines. A pitch
+    // flag that is not ours any more was written by the page: that is its value now.
+    for (let i = 0; i < PITCH_NAMES.length; i++) {
+      if (rec.pagePitch[i] === undefined) continue;
+      const current = safeRead(el, PITCH_NAMES[i]);
+      if (current === pitch) continue;
+      if (typeof current === 'boolean' && rec.pitchWritten !== null && current !== rec.pitchWritten) rec.pagePitch[i] = current;
+      if (!spendWrite(rec)) return;
+      writeValue(el, PITCH_NAMES[i], pitch);
+    }
+    rec.pitchWritten = pitch;
+    if (!writeRate(rec, 'defaultPlaybackRate', rate)) return;
+    writeRate(rec, 'playbackRate', rate);
+  }
+  // Put back exactly what we changed, in the order pitch, default rate, rate; never a constant
+  // 1.0, never an element we did not take.
+  function restoreOne(rec) {
+    if (!rec.ours) {
+      syncRoute(rec);
+      return;
+    }
+    rec.ours = false;
+    // A routed element goes back to its direct path first (§4.6): no wet once it is not ours.
+    syncRoute(rec);
+    rec.pitchWritten = null;
+    const el = rec.el;
+    for (let i = 0; i < PITCH_NAMES.length; i++) {
+      const value = rec.pagePitch[i];
+      if (value !== undefined && safeRead(el, PITCH_NAMES[i]) !== value) writeValue(el, PITCH_NAMES[i], value);
+    }
+    restoreRate(el, 'defaultPlaybackRate', rec.pageDefaultRate, rec.takenDefaultRate);
+    restoreRate(el, 'playbackRate', rec.pageRate, rec.takenRate);
+  }
+  // One rate back: the page's value; if the engine refuses it (the element still differs),
+  // the element's own value from the take, which it had then (fix sb8).
+  function restoreRate(el, name, value, taken) {
+    const values = [value, taken];
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (typeof v !== 'number' || !NumberIsFinite(v)) continue;
+      if (readRateValue(el, name) === v) return;
+      writeRateValue(el, name, v);
+      if (readRateValue(el, name) === v) return;
+    }
+  }
+  function applyOne(rec) {
+    const rate = effectiveRate();
+    // Decided in Normal too: it keeps `uncontrolled` (x, §2.1.7) true to the current source,
+    // say after a loadstart that replaced a MediaStream while no rate was in force.
+    const verdict = eligibility(rec);
+    if (rate === null) {
+      restoreOne(rec);
+      return;
+    }
+    if (verdict === 'yes') takeAndWrite(rec, rate);
+    else if (verdict === 'no') restoreOne(rec);
+    syncRoute(rec);
+  }
+  function applyAll() {
+    forEachRecord(applyOne);
+    updateSweep();
+  }
+  function restoreAll() {
+    forEachRecord(restoreOne);
+    updateSweep();
+  }
+  // The 1 s sweep (§2.1.4): only while a rate is in force and an element is registered. It
+  // re-applies (a write only where a value drifted) and runs the growth rules.
+  function updateSweep() {
+    const wanted = !dormant && effectiveRate() !== null && anyRegistered();
+    if (wanted && sweepTimer === null) {
+      sweepTimer = later(sweep, SWEEP_MS);
+    } else if (!wanted && sweepTimer !== null) {
+      clearTimer(sweepTimer);
+      sweepTimer = null;
+    }
+  }
+  function sweep() {
+    sweepTimer = null;
+    if (effectiveRate() === null) return;
+    const at = now();
+    let changed = false;
+    forEachRecord(function (rec) {
+      const before = rec.uncontrolled;
+      checkGrowth(rec, at);
+      applyOne(rec);
+      if (rec.uncontrolled !== before) changed = true;
+    });
+    updateSweep();
+    if (changed) kick('live');
+  }
+  // The bounded fight (§2.1.5): a foreign ratechange while ours re-applies once; more than 20 in
+  // 10 s gives the element up until its next loadstart.
+  function spendFight(rec) {
+    const at = now();
+    rec.fights = recent(rec.fights, at, FIGHT_WINDOW_MS);
+    if (rec.fights.length >= FIGHT_MAX) return false;
+    rec.fights[rec.fights.length] = at;
+    return true;
+  }
+  function onRateChange(rec) {
+    if (!rec.ours) return;
+    const el = rec.el;
+    const rate = readRateValue(el, 'playbackRate');
+    const defaultRate = readRateValue(el, 'defaultPlaybackRate');
+    const rateOurs = typeof rate === 'number' && NumberIsFinite(rate) && fixed3(rate) === fixed3(rec.expected);
+    const defaultOurs = typeof defaultRate === 'number' && NumberIsFinite(defaultRate)
+      && fixed3(defaultRate) === fixed3(rec.expected);
+    if (rateOurs && defaultOurs) return;
+    // The page wrote: its values are the ones to put back later.
+    if (!rateOurs && typeof rate === 'number' && NumberIsFinite(rate)) rec.pageRate = rate;
+    if (!defaultOurs && typeof defaultRate === 'number' && NumberIsFinite(defaultRate)) rec.pageDefaultRate = defaultRate;
+    if (spendFight(rec)) {
+      applyOne(rec);
+    } else {
+      rec.givenUp = true;
+      restoreOne(rec);
+    }
+    kick('rate');
+  }
+  function rearmAll() {
+    forEachRecord(function (rec) {
+      rec.givenUp = false;
+      rec.fights = [];
+      rec.writes = [];
+    });
+  }
+
+  // --------------------------------------------------------------- media events (§2.1.2, 2.1.4)
+  function onMediaEvent(event) {
+    const type = safeRead(event, 'type');
+    const el = safeRead(event, 'target');
+    if (quiet || inert) {
+      // No more reverb, but a routed element keeps its sound (§4.6, fix sc9).
+      if ((type === 'play' || type === 'playing') && fx.routed > 0 && isMedia(el)) {
+        keepRoutedAudible(weakMapGet(records, el) || null);
+      }
+      return;
+    }
+    if (type === 'play') selfCheck(el);
+    const known = isMedia(el) ? weakMapGet(records, el) : undefined;
+    const rec = known || register(el);
+    if (!rec) return;
+    switch (type) {
+      case 'play':
+      case 'playing':
+        if (rec.playingSince < 0) rec.playingSince = now();
+        if (type === 'playing') rec.playingAt = now();
+        applyOne(rec);
+        if (type === 'play' && known) kick('play');
+        break;
+      case 'pause':
+      case 'ended':
+        rec.playingSince = -1;
+        rec.playingAt = -1;
+        kick('pause');
+        break;
+      case 'emptied':
+        rec.playingSince = -1;
+        rec.playingAt = -1;
+        rec.growth = [newGrowth(), newGrowth()];
+        break;
+      case 'loadstart': {
+        // A new source re-arms the fight, the stall guard and the live rules (§2.1.3.1, 2.1.5).
+        const before = rec.uncontrolled;
+        newSource(rec);
+        applyOne(rec);
+        if (rec.uncontrolled !== before) kick('live');
+        break;
+      }
+      case 'loadedmetadata':
+      case 'durationchange': {
+        const before = rec.uncontrolled;
+        rec.siteLive = siteSaysLive(el);
+        applyOne(rec);
+        if (rec.uncontrolled !== before) kick('live');
+        break;
+      }
+      case 'ratechange':
+        onRateChange(rec);
+        break;
+      case 'seeking':
+        rec.seekAt = now();
+        break;
+      case 'waiting':
+        onWaiting(rec);
+        break;
+      case 'volumechange':
+        kick('volume');
+        break;
+      default:
+        break;
+    }
+    // The in-page reverb's passing conditions (§4.6) on these events; loadedmetadata and
+    // durationchange too, since an element becomes ours there; pause, ended and emptied for the
+    // graph's upkeep (sc5) and the context's suspension (sa8).
+    switch (type) {
+      case 'play':
+      case 'playing':
+      case 'pause':
+      case 'ended':
+      case 'emptied':
+      case 'loadstart':
+      case 'volumechange':
+      case 'loadedmetadata':
+      case 'durationchange':
+        reverbEvaluate('event', false);
+        break;
+      default:
+        break;
+    }
+  }
+  function addMediaListeners() {
+    for (let i = 0; i < MEDIA_EVENTS.length; i++) listen(MEDIA_EVENTS[i], mediaListener, CAPTURE_PASSIVE);
+  }
+
+  // ---------------------------------------------------------------------- reports (§2.1.7)
+  // Audible: not muted, volume above 0, and an audio track where the engine tells [A].
+  function isAudible(rec) {
+    const el = rec.el;
+    if (safeRead(el, 'muted')) return false;
+    const volume = safeRead(el, 'volume');
+    if (!(typeof volume === 'number' && volume > 0)) return false;
+    if (safeRead(el, 'mozHasAudio') === false) return false;
+    const tracks = safeRead(el, 'audioTracks');
+    if (tracks !== null && typeof tracks === 'object' && safeRead(tracks, 'length') === 0) return false;
+    if (safeRead(el, 'webkitAudioDecodedByteCount') === 0 && rec.playingSince >= 0
+      && now() - rec.playingSince >= SILENT_AFTER_MS) return false;
+    return true;
+  }
+  function counts() {
+    const c = { m: 0, p: 0, r: 0, q: 0, x: 0 };
+    const at = now();
+    forEachRecord(function (rec) {
+      c.m++;
+      if (!isPlaying(rec.el)) return;
+      if (rec.ours) {
+        if (!isAudible(rec)) return;
+        refreshFlags(rec, at);
+        c.p++;
+        if (rec.reverbed) c.r++;
+        else if (rec.pending) c.q++;
+      } else if (rec.uncontrolled) {
+        c.x++;
+      }
+    });
+    return c;
+  }
+  function pair(name, value) {
+    return '&' + name + '=' + (isToken(value, 0, 32) ? value : '');
+  }
+  function commonQuery() {
+    return pair('t', '' + topFrame) + pair('h', handler) + pair('e', engine) + pair('j', late ? '1' : '0')
+      + pair('w', world) + pair('o', '' + hookMiss) + pair('s', '' + cfg.rev) + pair('d', answeredProbe ? '1' : '0');
+  }
+  function helloQuery() {
+    let query = '?c=' + frameId + commonQuery();
+    if (landing !== null) query += pair('l', '1') + pair('n', landing);
+    return query;
+  }
+  function stateQuery() {
+    const c = counts();
+    const r = c.r > c.p ? c.p : c.r;
+    const q = c.q > c.p - r ? c.p - r : c.q;
+    let query = '?c=' + frameId;
+    query += pair('v', applied !== null ? '' + applied.version : '0');
+    if (applied !== null) query += pair('i', applied.instance);
+    query += pair('m', countValue(c.m)) + pair('p', countValue(c.p)) + pair('r', countValue(r))
+      + pair('q', countValue(q)) + pair('x', countValue(c.x)) + commonQuery() + pair('k', '' + sites.rev);
+    return query;
+  }
+  // The last line of defence of §2.1.6: the URL as a whole must match
+  // ^http://127\.0\.0\.1:(27463|21463|23463|25463)/v1/(hello|state)(\?[a-z]=TOKEN(&[a-z]=TOKEN)*)?$
+  // with TOKEN = [A-Za-z0-9._-]{0,32}; anything else is never sent.
+  function urlIsSafe(url, port, path) {
+    const head = 'http://127.0.0.1:' + port + path;
+    if (indexIn(PORTS, port) < 0 || (path !== PATH_HELLO && path !== PATH_STATE)) return false;
+    if (typeof url !== 'string' || !startsWith(url, head)) return false;
+    if (url.length === head.length) return true;
+    let i = head.length;
+    let first = true;
+    while (i < url.length) {
+      if (charCodeAt(url, i) !== (first ? 63 : 38)) return false;
+      first = false;
+      const name = charCodeAt(url, i + 1);
+      if (!(name >= 97 && name <= 122) || charCodeAt(url, i + 2) !== 61) return false;
+      let end = i + 3;
+      while (end < url.length && charCodeAt(url, end) !== 38) end++;
+      if (!isToken(strSlice(url, i + 3, end), 0, 32)) return false;
+      i = end;
+    }
+    return true;
+  }
+
+  // ------------------------------------------------------------ the in-page reverb (§4.6)
+  // Slowed + Reverb only, per element, where the page can reverb it, so that only the tab that
+  // really plays a slowed track gets a reverb (owner's answers 3 and 9). One context per frame,
+  // made on demand; one shared wet bus and one limiter after the dry + wet sum (fix r-1, r-3):
+  //   per element:  source -> direct -> destination
+  //                 source -> dry -> sum;   source -> send -> wet in
+  //   per context:  wet in -> high-pass -> pre-delay -> convolver(s) -> wet -> sum
+  //                 sum -> limiter -> trim -> destination
+  // The routing is permanent for the element (Web Audio cannot give it back); outside the reverb
+  // state it plays on its direct path (direct 1, dry 0, send 0), bypassing the limiter. A paused
+  // routed element that left the document is taken out of the graph and put back when it plays
+  // again (fix sc5); the context is suspended while no routed element plays (fix sa8).
+  function reverbMode() {
+    return effectiveRate() !== null && applied.mode === REVERB_MODE && applied.reverb !== null;
+  }
+  function contextState() {
+    const state = fx.ctx !== null ? safeRead(fx.ctx, 'state') : '';
+    return typeof state === 'string' ? state : '';
+  }
+  function contextRunning() {
+    return contextState() === 'running';
+  }
+  function currentNeedKey() {
+    return applied.instance + '.' + applied.modeSince;
+  }
+  // The element wants the in-page reverb: Slowed + Reverb, ours (so not live and at least 10 s),
+  // audible, and not refused for good.
+  function wantsReverb(rec) {
+    return reverbMode() && rec.ours && !rec.reverbNever && isAudible(rec);
+  }
+  // r and q (§2.1.7). The pending window opens when the element first wants the reverb while
+  // playing, once per mode_since and source: a rate or strength change within one mode opens
+  // none. After 1 s the element counts for CrossFX (in p only) and keeps waiting for a context.
+  function refreshFlags(rec, at) {
+    const want = wantsReverb(rec);
+    const playing = want && isPlaying(rec.el);
+    if (playing && rec.needKey !== currentNeedKey()) {
+      rec.needKey = currentNeedKey();
+      rec.needSince = at;
+    }
+    rec.reverbed = want && rec.route !== null;
+    // Without Web Audio (or once it failed here) there is nothing to wait for: CrossFX at once.
+    rec.pending = playing && rec.route === null && !rec.reverbNo && AudioCtor !== null && !fx.broken
+      && rec.needKey === currentNeedKey()
+      && at - rec.needSince < PENDING_MS;
+  }
+  function flagsOf(rec) {
+    return (rec.reverbed ? 1 : 0) + (rec.pending ? 2 : 0);
+  }
+  // The reverb's own timers, for a fault (sb5) and the quiet state. A creation or resume() in
+  // flight just settles.
+  function stopAudioTimers() {
+    const names = ['attemptTimer', 'rebuildTimer', 'removeTimer', 'pendingTimer', 'idleTimer', 'watchTimer'];
+    for (let i = 0; i < names.length; i++) {
+      if (fx[names[i]] !== null && fx[names[i]] !== undefined) clearTimer(fx[names[i]]);
+      fx[names[i]] = null;
+    }
+  }
+
+  // The lasting conditions (§4.6), for the current source: 'yes', 'no' (not eligible for this
+  // source) or 'wait' (not decided yet: a CORS load still loading, fix sa6). A source whose
+  // sound a MediaElementAudioSourceNode may hear is blob: (MSE), or a CORS-mode load (the
+  // crossorigin attribute set at the source's loadstart) that loaded. A plain same-origin URL is
+  // not enough (fix sa1, sb1, sc1): `currentSrc` is the URL before redirects, and a no-cors load
+  // redirected to another origin, or answered by a service worker with an opaque response, is
+  // CORS-cross-origin for Web Audio, which then outputs silence for good. Such files stay with
+  // CrossFX's reverb. No EME, and no output device of the page's choice (`sinkId`, fix sa4,
+  // sc4): a routed element leaves through the context's destination, the default device.
+  function sourceVerdict(rec) {
+    const el = rec.el;
+    if (safeRead(el, 'mediaKeys') != null) return 'no';
+    const sink = safeRead(el, 'sinkId');
+    if (typeof sink === 'string' && sink.length > 0) return 'no';
+    const src = safeRead(el, 'currentSrc');
+    if (typeof src !== 'string' || src.length === 0) return 'no';
+    if (startsWith(src, 'blob:')) return 'yes';
+    if (rec.corsAtLoad !== true) return 'no';
+    const ready = safeRead(el, 'readyState');
+    if (typeof ready !== 'number') return 'no';
+    return ready >= 1 ? 'yes' : 'wait';
+  }
+  // The crossorigin attribute as the source's fetch uses it [A: read at loadstart, before the
+  // fetch takes it; a page that changes it in its own loadstart handler is not covered].
+  function corsMode(el) {
+    return typeof safeRead(el, 'crossOrigin') === 'string';
+  }
+  // Settled: playing for ROUTE_SETTLE_MS since its latest `playing`, so that a page which makes
+  // its own source in its play or playing handlers makes it first (fix sb3, sc2).
+  function settledAt(rec) {
+    return rec.playingAt >= 0 ? rec.playingAt + ROUTE_SETTLE_MS : Infinity;
+  }
+
+  // Context on demand. A context is made only for an element that wants the reverb, may have it
+  // and is playing (fix sc2): a page that plays nothing gets none, and that element's permission
+  // to play sound stands for the frame's [A: per engine; WP10]. A context that did not start is
+  // kept, with nothing routed into it, and resumed at the next gesture; one that ran before (and
+  // was suspended by the system, or by the script while nothing played) is resumed when a routed
+  // element plays. At most one attempt per call.
+  function watchAttempt(promise) {
+    if (promise !== null && typeof promise === 'object' && PromiseThen !== null) {
+      const settle = guard(function () {
+        if (fx.attemptTimer !== null) endAttempt();
+      });
+      try {
+        ReflectApply(PromiseThen, promise, [settle, settle]);
+      } catch (e) { /* not this realm's promise: statechange and the timer decide */ }
+    }
+    fx.attemptTimer = later(function () {
+      fx.attemptTimer = null;
+      endAttempt();
+    }, ATTEMPT_MS);
+  }
+  function endAttempt() {
+    if (fx.attemptTimer !== null) {
+      clearTimer(fx.attemptTimer);
+      fx.attemptTimer = null;
+    }
+    if (contextRunning()) {
+      fx.everRan = true;
+      fx.selfSuspended = false;
+      if (!quiet && !inert) reverbEvaluate(null, false);
+    }
+  }
+  function resumeContext() {
+    if (fx.ctx === null || fx.attemptTimer !== null) return;
+    fx.attempts++;
+    let promise = null;
+    try {
+      promise = ReflectApply(fx.ctx.resume, fx.ctx, []);
+    } catch (e) {
+      promise = null;
+    }
+    watchAttempt(promise);
+  }
+  function tryContext(gesture, need) {
+    if (AudioCtor === null || fx.broken || fx.attemptTimer !== null) return;
+    const state = contextState();
+    if (state === 'running') return;
+    if (state === 'closed') {
+      fx.broken = true;
+      return;
+    }
+    if (fx.ctx !== null) {
+      if (gesture || fx.everRan) resumeContext();
+      return;
+    }
+    if (!need) return;
+    fx.attempts++;
+    try {
+      fx.ctx = new AudioCtor();
+    } catch (e) {
+      fx.ctx = null;
+      fx.broken = true;
+      return;
+    }
+    try {
+      ReflectApply(fx.ctx.addEventListener, fx.ctx, ['statechange', contextStateListener, false]);
+    } catch (e) { /* the timer and the next gesture still decide */ }
+    if (contextRunning()) {
+      fx.everRan = true;
+      return;
+    }
+    // An allowed context starts by itself, a little later in some engines: wait for it.
+    watchAttempt(null);
+  }
+  // A context that ran and was suspended later (a device change, an interruption) is resumed
+  // once here, and again at the next gesture or play of a routed element [A; WP10]. The
+  // script's own suspension (nothing playing) is left alone. While quiet or inert only this
+  // keeps a routed element audible (fix sc9).
+  function onContextState() {
+    const state = contextState();
+    if (state === 'running') {
+      fx.everRan = true;
+      fx.selfSuspended = false;
+      if (fx.attemptTimer !== null) {
+        clearTimer(fx.attemptTimer);
+        fx.attemptTimer = null;
+      }
+      if (!quiet && !inert) reverbEvaluate('state', false);
+    } else if ((state === 'suspended' || state === 'interrupted') && fx.everRan && !fx.selfSuspended
+      && fx.routed > 0) {
+      resumeContext();
+    }
+  }
+  // Quiet or inert (the served skip list, a fault): no more reverb, but a routed element must
+  // keep its sound, since only the context can play it (fix sc9). On its play: back into the
+  // graph, and the context resumed. At a gesture: the context resumed.
+  function keepRoutedAudible(rec) {
+    if (rec !== null && rec.route !== null && !rec.route.attached) attachRoute(rec);
+    if (fx.routed === 0 || fx.ctx === null || contextRunning() || contextState() === 'closed') return;
+    if (fx.everRan) resumeContext();
+  }
+  // Quiet or inert for good: nothing watches the graph any more, so every routed element goes
+  // back into it and the script's own suspension is undone now (sa8, sc5, sc9).
+  function keepAllAudible() {
+    forEachRecord(function (rec) {
+      if (rec.route !== null && !rec.route.attached) attachRoute(rec);
+    });
+    if (fx.selfSuspended && fx.ctx !== null && !contextRunning()) resumeContext();
+  }
+  // The context is suspended once no routed element has played for SUSPEND_AFTER_MS, which
+  // also lets the wet tail ring out (fix sa8); it resumes when a routed element plays.
+  function armIdle(idle) {
+    if (!idle || !contextRunning() || quiet || inert) {
+      if (fx.idleTimer !== null) clearTimer(fx.idleTimer);
+      fx.idleTimer = null;
+      return;
+    }
+    if (fx.idleTimer !== null) return;
+    fx.idleTimer = later(function () {
+      fx.idleTimer = null;
+      if (quiet || inert || !contextRunning() || anyRoutedPlaying() || anyNeeding()) return;
+      const suspend = safeRead(fx.ctx, 'suspend');
+      if (typeof suspend !== 'function') return;
+      fx.selfSuspended = true;
+      fx.suspends++;
+      try {
+        ReflectApply(suspend, fx.ctx, []);
+      } catch (e) {
+        fx.selfSuspended = false;
+      }
+    }, SUSPEND_AFTER_MS);
+  }
+  function anyRoutedPlaying() {
+    let found = false;
+    forEachRecord(function (rec) {
+      if (!found && rec.route !== null && isPlaying(rec.el)) found = true;
+    });
+    return found;
+  }
+  function anyNeeding() {
+    let found = false;
+    forEachRecord(function (rec) {
+      if (!found && rec.route === null && !rec.reverbNo && wantsReverb(rec) && isPlaying(rec.el)) found = true;
+    });
+    return found;
+  }
+
+  // Gains and ramps.
+  function dbToGain(db) {
+    return MathPow(10, db / 20);
+  }
+  function glide(param, value, seconds) {
+    try {
+      const t = safeRead(fx.ctx, 'currentTime');
+      param.cancelScheduledValues(t);
+      param.setTargetAtTime(value, t, seconds / 3);
+    } catch (e) {
+      try {
+        param.value = value;
+      } catch (e2) { /* left as it is */ }
+    }
+  }
+  // A linear ramp from `from` to `to` over `seconds`, starting `delay` seconds from now.
+  function fade(param, from, to, seconds, delay) {
+    try {
+      const t = safeRead(fx.ctx, 'currentTime');
+      param.cancelScheduledValues(t);
+      param.setValueAtTime(from, t);
+      if (delay > 0) param.setValueAtTime(from, t + delay);
+      param.linearRampToValueAtTime(to, t + delay + seconds);
+    } catch (e) {
+      try {
+        param.value = to;
+      } catch (e2) { /* left as it is */ }
+    }
+  }
+  // The wet bus's own level: the served wet_db (relative to the dry), capped at -1 dB, plus the
+  // dry's -1 dB (fix R-1). The band correction c sits in each convolver's output gain.
+  function wetLevelDb(wetDb) {
+    return (wetDb < WET_CAP_DB ? wetDb : WET_CAP_DB) + DRY_DB;
+  }
+  // The limiter (§4.6). Where the engine has the `makeupGain` attribute, the node is built by
+  // its constructor with makeupGain 0 (fix sc7): the spec forbids writing makeupGain.value of a
+  // node with automatic makeup gain (InvalidStateError). The trim then undoes whatever makeup
+  // the node reports, 0 dB when the option was taken. Elsewhere the node comes from
+  // createDynamicsCompressor() and the trim undoes the spec's automatic makeup gain,
+  // (1 / curve(1.0))^0.6 with curve(1.0) at T + (0 - T) / ratio dB for a hard knee, about
+  // +0.57 dB here, so the trim is about -0.57 dB [A: WP10 measures].
+  function makeLimiter(ctx) {
+    let has = false;
+    try {
+      has = CompressorCtor !== null && 'makeupGain' in CompressorCtor.prototype;
+    } catch (e) {
+      has = false;
+    }
+    if (has) {
+      try {
+        const options = ObjectCreate(null);
+        options.threshold = LIMITER_THRESHOLD_DB;
+        options.knee = LIMITER_KNEE_DB;
+        options.ratio = LIMITER_RATIO;
+        options.attack = LIMITER_ATTACK_S;
+        options.release = LIMITER_RELEASE_S;
+        options.makeupGain = 0;
+        const node = new CompressorCtor(ctx, options);
+        const makeup = safeRead(safeRead(node, 'makeupGain'), 'value');
+        const db = typeof makeup === 'number' && NumberIsFinite(makeup) ? makeup : automaticMakeupDb();
+        return { node: node, trim: dbToGain(-db) };
+      } catch (e) { /* the factory method below */ }
+    }
+    const node = ctx.createDynamicsCompressor();
+    node.threshold.value = LIMITER_THRESHOLD_DB;
+    node.knee.value = LIMITER_KNEE_DB;
+    node.ratio.value = LIMITER_RATIO;
+    node.attack.value = LIMITER_ATTACK_S;
+    node.release.value = LIMITER_RELEASE_S;
+    return { node: node, trim: dbToGain(-automaticMakeupDb()) };
+  }
+  function automaticMakeupDb() {
+    const fullRangeDb = LIMITER_THRESHOLD_DB + (0 - LIMITER_THRESHOLD_DB) / LIMITER_RATIO;
+    return -0.6 * fullRangeDb;
+  }
+
+  // The impulse (§4.6): two channels of decorrelated noise under exp(-6.908 t / rt60), through a
+  // one-pole low-pass at damp_hz, each channel scaled to unit energy, 1.2 x rt60 long.
+  function makeImpulse(ctx, rate, rt60, damp) {
+    const length = MathCeil(IMPULSE_TAIL * rt60 * rate);
+    const buffer = ctx.createBuffer(2, length > 0 ? length : 1, rate);
+    const pole = MathExp(-2 * MathPI * damp / rate);
+    const step = MathExp(-LN_1000 / (rt60 * rate));
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let x = IMPULSE_SEEDS[ch] | 0;
+      let y = 0;
+      let envelope = 1;
+      let energy = 0;
+      for (let n = 0; n < data.length; n++) {
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        const noise = (x >>> 0) / 2147483648 - 1;
+        y = (1 - pole) * noise * envelope + pole * y;
+        envelope *= step;
+        data[n] = y;
+        energy += y * y;
+      }
+      const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
+      for (let n = 0; n < data.length; n++) data[n] *= scale;
+    }
+    return { buffer: buffer, pole: pole };
+  }
+  // The band correction c in dB (§4.6, fix V-1, R-1): c = 10 log10(ln(1000) / P), with P the
+  // pink-weighted power gain of the wet path over 20 Hz - 20 kHz, summed over 200 log-spaced
+  // points: |HP|^2 from the high-pass node's own response, A |G|^2 from the one-pole the impulse
+  // used (A = (1 + p) / (1 - p), G normalised to 1 at DC). Points at or above Nyquist are left
+  // out of both P and its reference.
+  function bandCorrectionDb(hp, hpHz, pole, rate) {
+    const freqs = new NativeFloat32Array(BAND_POINTS);
+    const mag = new NativeFloat32Array(BAND_POINTS);
+    const phase = new NativeFloat32Array(BAND_POINTS);
+    for (let i = 0; i < BAND_POINTS; i++) {
+      freqs[i] = BAND_LO_HZ * MathPow(BAND_HI_HZ / BAND_LO_HZ, (i + 0.5) / BAND_POINTS);
+    }
+    let measured = false;
+    try {
+      hp.getFrequencyResponse(freqs, mag, phase);
+      measured = true;
+    } catch (e) {
+      measured = false;
+    }
+    const passband = (1 + pole) / (1 - pole);
+    const nyquist = rate / 2;
+    let sum = 0;
+    let used = 0;
+    for (let i = 0; i < BAND_POINTS; i++) {
+      const f = freqs[i];
+      if (f >= nyquist) continue;
+      used++;
+      let h2;
+      if (measured && NumberIsFinite(mag[i])) {
+        h2 = mag[i] * mag[i];
+      } else {
+        const r = MathPow(f / hpHz, 4);   // the analog Butterworth, if the node cannot say
+        h2 = r / (1 + r);
+      }
+      const w = 2 * MathPI * f / rate;
+      const g2 = (1 - pole) * (1 - pole) / (1 - 2 * pole * MathCos(w) + pole * pole);
+      sum += h2 * passband * g2;
+    }
+    if (!(sum > 0) || used === 0) return 0;
+    return 10 * MathLog(used / sum) / MathLN10;
+  }
+
+  // A new convolver. One that replaces another (`fadeIn`) is fed at gain 0 for a warm-up of
+  // rt60 / 6 first, about 90 % of its steady energy, and only then crossfades in: a convolver
+  // starts with no history, so a fade-in at once would dip the wet by about 4 dB (fix sc6).
+  // Returns the warm-up in seconds.
+  function addConvolver(rt60, damp, fadeIn) {
+    const ctx = fx.ctx;
+    const bus = fx.bus;
+    const rate = safeRead(ctx, 'sampleRate');
+    if (typeof rate !== 'number' || !NumberIsFinite(rate) || rate <= 0) throw new Error('rate');
+    const impulse = makeImpulse(ctx, rate, rt60, damp);
+    const node = ctx.createConvolver();
+    node.normalize = false;              // before the buffer: the impulse applies as given
+    node.buffer = impulse.buffer;
+    const out = ctx.createGain();
+    const gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, impulse.pole, rate));
+    const warm = fadeIn ? rt60 * WARM_PER_RT60 : 0;
+    out.gain.value = fadeIn ? 0 : gain;
+    bus.pre.connect(node);
+    node.connect(out);
+    out.connect(bus.wet);
+    if (fadeIn) fade(out.gain, 0, gain, XFADE_S, warm);
+    const entry = { node: node, out: out, rt60: rt60, damp: damp, pole: impulse.pole, gain: gain, fading: false };
+    bus.convolvers[bus.convolvers.length] = entry;
+    fx.lastBuildAt = now();
+    fx.builds++;
+    return warm;
+  }
+  function buildBus(params) {
+    const ctx = fx.ctx;
+    try {
+      const wetIn = ctx.createGain();
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = params.hpHz;
+      hp.Q.value = HP_Q_DB;
+      const pre = ctx.createDelay(PRE_MAX_S);
+      pre.delayTime.value = params.preMs / 1000;
+      const wet = ctx.createGain();
+      wet.gain.value = dbToGain(wetLevelDb(params.wetDb));
+      const sum = ctx.createGain();
+      const made = makeLimiter(ctx);
+      const limiter = made.node;
+      const trim = ctx.createGain();
+      trim.gain.value = made.trim;
+      wetIn.connect(hp);
+      hp.connect(pre);
+      wet.connect(sum);
+      sum.connect(limiter);
+      limiter.connect(trim);
+      trim.connect(ctx.destination);
+      fx.bus = {
+        wetIn: wetIn, hp: hp, pre: pre, wet: wet, sum: sum, limiter: limiter, trim: trim,
+        convolvers: [], hpHz: params.hpHz, preMs: params.preMs, wetDb: params.wetDb,
+        wantRt60: params.rt60S, wantDamp: params.dampHz,
+      };
+      addConvolver(params.rt60S, params.dampHz, false);
+      return true;
+    } catch (e) {
+      fx.bus = null;
+      fx.broken = true;
+      return false;
+    }
+  }
+  // A new strength or tuning (§4.6): wet_db ramps over 100 ms; a new rt60_s 0.1 s or more from
+  // the impulse in use (or a new damp_hz) builds a second convolver, warms it up and crossfades
+  // over 100 ms, at most four builds a second and never more than two convolvers.
+  function updateBus(params) {
+    const bus = fx.bus;
+    if (params.hpHz !== bus.hpHz) {
+      bus.hpHz = params.hpHz;
+      try {
+        bus.hp.frequency.value = params.hpHz;
+      } catch (e) { /* keeps the old corner */ }
+      const rate = safeRead(fx.ctx, 'sampleRate');
+      for (let i = 0; i < bus.convolvers.length; i++) {
+        const entry = bus.convolvers[i];
+        if (entry.fading) continue;
+        entry.gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, entry.pole, rate));
+        glide(entry.out.gain, entry.gain, RAMP_WET_S);
+      }
+    }
+    if (params.preMs !== bus.preMs) {
+      bus.preMs = params.preMs;
+      glide(bus.pre.delayTime, params.preMs / 1000, RAMP_WET_S);
+    }
+    if (params.wetDb !== bus.wetDb) {
+      bus.wetDb = params.wetDb;
+      glide(bus.wet.gain, dbToGain(wetLevelDb(params.wetDb)), RAMP_WET_S);
+    }
+    bus.wantRt60 = params.rt60S;
+    bus.wantDamp = params.dampHz;
+    considerRebuild();
+  }
+  function considerRebuild() {
+    const bus = fx.bus;
+    if (bus === null || fx.rebuildTimer !== null || bus.convolvers.length === 0) return;
+    const newest = bus.convolvers[bus.convolvers.length - 1];
+    if (MathAbs(bus.wantRt60 - newest.rt60) < RT60_REBUILD_S && bus.wantDamp === newest.damp) return;
+    const wait = fx.lastBuildAt + REBUILD_GAP_MS - now();
+    if (wait > 0 || bus.convolvers.length >= 2) {
+      fx.rebuildTimer = later(function () {
+        fx.rebuildTimer = null;
+        considerRebuild();
+      }, wait > XFADE_DONE_MS ? wait : XFADE_DONE_MS);
+      return;
+    }
+    let warm;
+    try {
+      warm = addConvolver(bus.wantRt60, bus.wantDamp, true);
+    } catch (e) {
+      return;   // the impulse in use stays
+    }
+    for (let i = 0; i < bus.convolvers.length - 1; i++) {
+      const old = bus.convolvers[i];
+      old.fading = true;
+      fade(old.out.gain, old.gain, 0, XFADE_S, warm);
+    }
+    if (fx.removeTimer !== null) clearTimer(fx.removeTimer);
+    fx.removeTimer = later(function () {
+      fx.removeTimer = null;
+      const kept = [];
+      for (let i = 0; i < bus.convolvers.length; i++) {
+        const entry = bus.convolvers[i];
+        if (!entry.fading) {
+          kept[kept.length] = entry;
+          continue;
+        }
+        try {
+          entry.out.disconnect();
+          entry.node.disconnect();
+          bus.pre.disconnect(entry.node);
+        } catch (e) { /* already apart */ }
+      }
+      bus.convolvers = kept;
+    }, warm * 1000 + XFADE_DONE_MS);
+  }
+
+  // Routing an element: its three gains first, then the source node, which takes the element's
+  // sound from that moment on; the direct gain is 1, so nothing changes until syncRoute.
+  function route(rec) {
+    const ctx = fx.ctx;
+    if (fx.bus === null && !buildBus(applied.reverb)) return;
+    const bus = fx.bus;
+    let direct;
+    let dry;
+    let send;
+    try {
+      direct = ctx.createGain();
+      dry = ctx.createGain();
+      send = ctx.createGain();
+      dry.gain.value = 0;
+      send.gain.value = 0;
+      direct.connect(ctx.destination);
+      dry.connect(bus.sum);
+      send.connect(bus.wetIn);
+    } catch (e) {
+      fx.broken = true;
+      return;
+    }
+    let source;
+    try {
+      source = ctx.createMediaElementSource(rec.el);
+    } catch (e) {
+      // The site made its own source node for it (InvalidStateError), or the engine refuses:
+      // not eligible for good; CrossFX's reverb covers it.
+      rec.reverbNever = true;
+      try {
+        direct.disconnect();
+        dry.disconnect();
+        send.disconnect();
+      } catch (e2) { /* unused nodes */ }
+      return;
+    }
+    try {
+      source.connect(direct);
+      source.connect(dry);
+      source.connect(send);
+    } catch (e) { /* [A] never seen; the element would play through what did connect */ }
+    // Held until an answer received after this point (V2-3).
+    rec.route = { source: source, direct: direct, dry: dry, send: send, seq: fx.answerSeq, state: 'direct',
+      attached: true, goneSince: -1 };
+    fx.routed++;
+    fx.attached++;
+  }
+  // A paused routed element that left the document goes out of the graph (fix sc5): its source
+  // and gains are disconnected, so a page that drops it lets it go, and the audio thread no
+  // longer pulls it. The nodes stay in the record; the element's next play puts them back.
+  function detachRoute(rec) {
+    const r = rec.route;
+    try {
+      r.source.disconnect();
+      r.direct.disconnect();
+      r.dry.disconnect();
+      r.send.disconnect();
+    } catch (e) { /* apart already */ }
+    r.attached = false;
+    fx.attached--;
+  }
+  function attachRoute(rec) {
+    const r = rec.route;
+    try {
+      r.direct.connect(fx.ctx.destination);
+      r.dry.connect(fx.bus.sum);
+      r.send.connect(fx.bus.wetIn);
+      r.source.connect(r.direct);
+      r.source.connect(r.dry);
+      r.source.connect(r.send);
+    } catch (e) { /* [A] never seen */ }
+    r.attached = true;
+    fx.attached++;
+  }
+  // The hold (V2-3): no in-page wet before the first answer after the routing, nor while the
+  // latest answer says CrossFX's own reverb is engaged.
+  function held(rec) {
+    return fx.answerSeq <= rec.route.seq || applied.reverb.crossfxEngaged;
+  }
+  // The element's gains for its state: the reverb (direct 0, dry -1 dB, send 1) or the direct
+  // path (direct 1, dry 0, send 0); 20 ms between the paths, 100 ms for the send.
+  function syncRoute(rec) {
+    if (rec.route === null) return;
+    const reverb = reverbMode() && rec.ours && !held(rec);
+    const state = reverb ? 'reverb' : 'direct';
+    if (state === rec.route.state) return;
+    rec.route.state = state;
+    glide(rec.route.direct.gain, reverb ? 0 : 1, RAMP_PATH_S);
+    glide(rec.route.dry.gain, reverb ? dbToGain(DRY_DB) : 0, RAMP_PATH_S);
+    glide(rec.route.send.gain, reverb ? 1 : 0, RAMP_SEND_S);
+  }
+
+  // Re-evaluation (§4.6): on a gesture, a version change, loadstart, play, playing, pause,
+  // ended, emptied, volumechange (and metadata), and the context's statechange. `trigger` null
+  // makes no context attempt. `fromAnswer` leaves the report to the poll the answer schedules.
+  // An element is routed only at a point the page does not see first: an answer, a timer or
+  // the context's statechange, never inside a media event or gesture that the page's own
+  // handlers receive after the script's (fix sb3); those schedule a timer instead.
+  function reverbEvaluate(trigger, fromAnswer) {
+    if (!started || quiet || inert || dormant) return;
+    const at = now();
+    const mode = reverbMode();
+    if (mode && fx.bus !== null) updateBus(applied.reverb);
+    const mayRoute = trigger !== 'event' && trigger !== 'gesture';
+    const pass = { need: false, routedPlaying: false, detached: false, changed: false, next: Infinity };
+    evaluatePass(mode, at, pass, mayRoute);
+    // An element waiting for the context, or a routed one playing in a context that stopped.
+    // A context that ran before is resumed for a routed element that plays, at any
+    // re-evaluation, polls included (an element whose play event the script cannot hear).
+    const wanted = (trigger !== null && (pass.need || pass.routedPlaying)) || (pass.routedPlaying && fx.everRan);
+    if (wanted && !contextRunning()) {
+      tryContext(trigger === 'gesture', pass.need);
+      // A context that runs at once (an allowed frame) takes the waiting elements now, or at
+      // the timer the pass arms when this is a page event.
+      if (contextRunning()) evaluatePass(mode, at, pass, mayRoute);
+    }
+    armPendingTimer(at, pass.next);
+    armIdle(!pass.need && !pass.routedPlaying);
+    armWatch(pass.detached);
+    if (pass.changed && !fromAnswer) kick('reverb');
+  }
+  // While a routed element is out of the graph, a local re-evaluation every 1 s, with no
+  // request: the media events of an element out of the document reach no listener, and off the
+  // hook list nothing else would see it play again while no poll runs (CrossFX absent and
+  // nothing else playing, fix R2). It ends when no route is out any more (reattached, or the
+  // element collected), and with quiet or a fault, which put every route back.
+  function armWatch(on) {
+    if (!on) {
+      if (fx.watchTimer !== null) clearTimer(fx.watchTimer);
+      fx.watchTimer = null;
+      return;
+    }
+    if (fx.watchTimer !== null) return;
+    fx.watchTimer = later(function () {
+      fx.watchTimer = null;
+      reverbEvaluate(null, false);
+    }, REATTACH_WATCH_MS);
+  }
+  function evaluatePass(mode, at, pass, mayRoute) {
+    pass.need = false;
+    pass.routedPlaying = false;
+    pass.detached = false;
+    forEachRecord(function (rec) {
+      const before = flagsOf(rec);
+      const playing = isPlaying(rec.el);
+      if (rec.route !== null) {
+        // A later source of a routed element that the lasting conditions would refuse: if Web
+        // Audio cannot hear it (cross-origin without CORS, a redirect, EME), it plays silence
+        // in every mode until the page reloads (§4.6 caveats, fix sa5, sb2). Nothing can undo
+        // a routing; counted once per source, for the tests and diagnostics.
+        if (!rec.reverbNo) {
+          const verdict = sourceVerdict(rec);
+          if (verdict === 'no') {
+            rec.reverbNo = true;
+            fx.unsafeSources++;
+          }
+        }
+        if (playing) {
+          rec.route.goneSince = -1;
+          if (!rec.route.attached) attachRoute(rec);
+          pass.routedPlaying = true;
+        } else if (rec.route.attached && safeRead(rec.el, 'isConnected') === false) {
+          // Out only after DETACH_AFTER_MS: an element the page moves in the document, or plays
+          // again soon, stays in; one it dropped goes. Its next play puts it back: at once
+          // through the play() hook on the hook list's hosts, else within REATTACH_WATCH_MS
+          // through the watch (its events, out of the document, reach no listener), or sooner
+          // at a poll or any other re-evaluation [A; R0]. Until then it is silent.
+          if (rec.route.goneSince < 0) rec.route.goneSince = at;
+          else if (at - rec.route.goneSince >= DETACH_AFTER_MS) detachRoute(rec);
+        } else {
+          rec.route.goneSince = -1;
+        }
+        if (!rec.route.attached) pass.detached = true;
+      } else if (mode && wantsReverb(rec) && !rec.reverbNo) {
+        const verdict = sourceVerdict(rec);
+        if (verdict === 'no') rec.reverbNo = true;
+        if (verdict === 'yes' && playing) {
+          // An element whose `playing` the script cannot hear (out of the document, registered
+          // by a hook): settling starts when a pass first sees it playing with data.
+          if (rec.playingAt < 0 && safeRead(rec.el, 'readyState') >= 3) rec.playingAt = at;
+          const settled = settledAt(rec);
+          if (contextRunning() && mayRoute && at >= settled) {
+            route(rec);
+          } else if (contextRunning()) {
+            const due = at >= settled ? at : settled;
+            if (due < pass.next) pass.next = due;
+          }
+          if (rec.route !== null) pass.routedPlaying = true;
+          else if (!rec.reverbNever) pass.need = true;
+        }
+      }
+      syncRoute(rec);
+      refreshFlags(rec, at);
+      if (flagsOf(rec) !== before) pass.changed = true;
+    });
+  }
+  // When the next pending window ends, or the next element settles: re-evaluate and report, so
+  // q clears within 1 s and a settled element is routed then.
+  function armPendingTimer(at, settleAt) {
+    let next = settleAt;
+    forEachRecord(function (rec) {
+      if (rec.pending && rec.needSince + PENDING_MS < next) next = rec.needSince + PENDING_MS;
+    });
+    if (fx.pendingTimer !== null) {
+      clearTimer(fx.pendingTimer);
+      fx.pendingTimer = null;
+    }
+    if (next === Infinity) return;
+    fx.pendingTimer = later(function () {
+      fx.pendingTimer = null;
+      reverbEvaluate(null, false);
+    }, next - at > 1 ? next - at : 1);
+  }
+
+  // ----------------------------------------------------------------- talking to CrossFX (§2.1.6)
+  function hasProof(headers) {
+    if (typeof headers !== 'string') return false;
+    const name = 'x-crossfx-proof:';
+    let at = 0;
+    while (at < headers.length) {
+      let end = at;
+      while (end < headers.length && charCodeAt(headers, end) !== 10) end++;
+      let line = strSlice(headers, at, end);
+      if (line.length > 0 && charCodeAt(line, line.length - 1) === 13) line = strSlice(line, 0, line.length - 1);
+      if (startsWith(strToLowerCase(line), name)) {
+        let value = strSlice(line, name.length);
+        while (value.length > 0 && (charCodeAt(value, 0) === 32 || charCodeAt(value, 0) === 9)) value = strSlice(value, 1);
+        while (value.length > 0 && (charCodeAt(value, value.length - 1) === 32
+          || charCodeAt(value, value.length - 1) === 9)) value = strSlice(value, 0, value.length - 1);
+        if (value === cfg.proof) return true;
+      }
+      at = end + 1;
+    }
+    return false;
+  }
+  // One answer: 'valid' (with its body, or null for a 204), 'busy' (a 503), 'refused' (a
+  // connection error), or 'miss' (a 404, no proof, not CrossFX, unparsable, a timeout).
+  function classify(kind, response) {
+    if (kind === 'error') return { kind: 'refused' };
+    if (kind !== 'load') return { kind: 'miss' };
+    const status = safeRead(response, 'status');
+    if (status === 503) return { kind: 'busy' };
+    if (!hasProof(safeRead(response, 'responseHeaders'))) return { kind: 'miss' };
+    if (status === 204) return { kind: 'valid', body: null };
+    if (status !== 200) return { kind: 'miss' };
+    let body;
+    try {
+      body = JSONParse(safeRead(response, 'responseText'));
+    } catch (e) {
+      return { kind: 'miss' };
+    }
+    if (own(body, 'app') !== 'CrossFX' || own(body, 'api') !== 1) return { kind: 'miss' };
+    return { kind: 'valid', body: body };
+  }
+  // One request, with its own 1.5 s timer beside the manager's `timeout`: the first of the
+  // answer, the error and the timer settles it, and anything later is void. When the own timer
+  // settles it, the manager's request is aborted through the handle it returned, so a hung port
+  // holds no connection and no request state in the manager (fix sa9; `abort` is a method of
+  // the handle, not an option key).
+  // The options and the headers are built on a null prototype (fix sa2): in the page world a
+  // plain literal inherits the page's Object.prototype, where a page could add `onloadend`,
+  // `onreadystatechange`, `data`, `responseType`, enumerable header names and the like for a
+  // manager that reads them with plain property reads [A; L4: every manager takes such details].
+  function sendOne(port, path, query, done) {
+    const url = 'http://127.0.0.1:' + port + path + query;
+    if (!urlIsSafe(url, port, path)) {
+      done({ kind: 'miss' });
+      return;
+    }
+    const seq = ++net.seq;
+    let settled = false;
+    let timer = null;
+    let handle = null;
+    const abort = function () {
+      const h = handle;
+      handle = null;
+      const fn = own(h, 'abort');
+      if (typeof fn !== 'function') return;
+      try {
+        ReflectApply(fn, h, []);
+      } catch (e) { /* the manager ends it by its own timeout */ }
+    };
+    const finish = function (kind, response) {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimer(timer);
+      const outcome = classify(kind, response);
+      outcome.seq = seq;
+      done(outcome);
+    };
+    timer = later(function () {
+      timer = null;
+      finish('timeout');
+      abort();
+    }, REQUEST_TIMEOUT_MS);
+    const headers = ObjectCreate(null);
+    headers['X-CrossFX-Key'] = cfg.key;
+    const details = ObjectCreate(null);
+    details.method = 'GET';
+    details.url = url;
+    details.headers = headers;
+    details.anonymous = true;
+    details.timeout = REQUEST_TIMEOUT_MS;
+    details.onload = guard(function (response) {
+      finish('load', response);
+    });
+    details.onerror = guard(function () {
+      finish('error');
+    });
+    details.ontimeout = guard(function () {
+      finish('timeout');
+    });
+    try {
+      handle = request(details);
+    } catch (e) {
+      finish('error');
+    }
+  }
+  // The search order: the port that last worked in this frame, then the baked order (§2.1.6).
+  function searchOrder() {
+    const order = [];
+    if (net.lastGoodPort) order[order.length] = net.lastGoodPort;
+    for (let i = 0; i < cfg.order.length; i++) {
+      if (indexIn(order, cfg.order[i]) < 0) order[order.length] = cfg.order[i];
+    }
+    return order;
+  }
+  // One round: each candidate at most once, in order, stopping at the first valid answer.
+  function runRound(path, query, done) {
+    const order = searchOrder();
+    const lastGood = net.lastGoodPort;
+    const result = { ok: false, port: 0, body: null, saw503: false, lastGoodRefused: false };
+    let index = 0;
+    const next = function () {
+      if (index >= order.length) {
+        done(result);
+        return;
+      }
+      const port = order[index++];
+      sendOne(port, path, query, function (outcome) {
+        if (outcome.kind === 'valid') {
+          result.ok = true;
+          result.port = port;
+          result.body = outcome.body;
+          done(result);
+          return;
+        }
+        if (outcome.kind === 'busy') result.saw503 = true;
+        if (outcome.kind === 'refused' && port === lastGood) result.lastGoodRefused = true;
+        next();
+      });
+    };
+    next();
+  }
+  function stopTimers() {
+    if (net.pollTimer !== null) clearTimer(net.pollTimer);
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.pollTimer = null;
+    net.watchdog = null;
+    if (sweepTimer !== null) clearTimer(sweepTimer);
+    sweepTimer = null;
+  }
+  function schedulePoll(delay) {
+    if (net.pollTimer !== null) clearTimer(net.pollTimer);
+    net.pollTimer = later(function () {
+      net.pollTimer = null;
+      startStateRound();
+    }, delay);
+  }
+  // The fail-safe (§2.1.6, G5): every element back as in Normal; the cached state stays, so the
+  // first valid answer of a later round brings the rate back.
+  function failSafe() {
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.watchdog = null;
+    if (restored) return;
+    restored = true;
+    restoreAll();
+  }
+  // The 3 s rule, for rounds still waiting on a request and for busy rounds: restore 3 s after
+  // the later of the last valid answer and the start of the first unanswered round.
+  function armWatchdog() {
+    if (net.watchdog !== null || restored) return;
+    const from = net.lastValidAt > net.streakStartAt ? net.lastValidAt : net.streakStartAt;
+    const wait = from + FAILSAFE_MS - now();
+    net.watchdog = later(function () {
+      net.watchdog = null;
+      failSafe();
+    }, wait > 0 ? wait : 0);
+  }
+  function startStateRound() {
+    if (inert || quiet || dormant || !pollingWanted) return;
+    if (net.inFlight) {
+      net.again = true;
+      return;
+    }
+    if (net.pollTimer !== null) {
+      clearTimer(net.pollTimer);
+      net.pollTimer = null;
+    }
+    net.inFlight = true;
+    net.again = false;
+    net.rounds++;
+    const startedAt = now();
+    net.lastRoundAt = startedAt;
+    if (net.failStreak === 0) net.streakStartAt = startedAt;
+    if (applied !== null) armWatchdog();
+    runRound(PATH_STATE, stateQuery(), function (result) {
+      net.inFlight = false;
+      if (inert || quiet) return;
+      if (result.ok) onValidState(result);
+      else onFailedRound(result);
+    });
+  }
+  function onValidState(result) {
+    if (result.body !== null && !takeState(result.body)) {
+      // A proof but a broken state: no rate from it, a miss like any other.
+      onFailedRound({ ok: false, saw503: false, lastGoodRefused: false });
+      return;
+    }
+    if (quiet) return;   // the served skip list named this host
+    const at = now();
+    net.lastGoodPort = result.port;
+    net.lastValidAt = at;
+    net.failStreak = 0;
+    if (net.watchdog !== null) clearTimer(net.watchdog);
+    net.watchdog = null;
+    noteSeen(at);
+    restored = false;
+    // Every valid answer, a 204 too, ends the hold of elements routed before it (V2-3); a 200
+    // is a version change, a passing-condition event of the in-page reverb (§4.6).
+    fx.answerSeq++;
+    applyAll();
+    reverbEvaluate(result.body !== null ? 'version' : null, true);
+    if (net.again) {
+      startStateRound();
+      return;
+    }
+    if (!anyRegistered()) return;   // every element is gone: nothing to ask about until a new one
+    schedulePoll(anyPlaying() ? (applied !== null ? applied.pollMs : DEFAULT_POLL_MS) : PAUSED_POLL_MS);
+  }
+  // Busy (V2-2): a 503 in the round, or the last good port refusing in the first failed round
+  // while its valid answer is under 5 s old. A busy round waits for the 3 s rule; any other
+  // round without a valid answer restores at once, since all its requests have completed.
+  function onFailedRound(result) {
+    const at = now();
+    const busy = result.saw503
+      || (result.lastGoodRefused && net.failStreak === 0 && at - net.lastValidAt < BUSY_RECENT_MS);
+    net.failStreak++;
+    if (busy) armWatchdog();
+    else failSafe();
+    net.again = false;
+    if (anyPlaying()) {
+      schedulePoll(RETRY_MS[net.failStreak - 1 < RETRY_MS.length ? net.failStreak - 1 : RETRY_MS.length - 1]);
+    }
+  }
+  // An event that wants an answer now (§2.1.6 cadence). While CrossFX is absent the retries of
+  // onFailedRound (1, 2, 4, 8, 15 s while media plays) are the only rounds, plus one try at a
+  // `play` or a new element when nothing was playing, i.e. when no retry is scheduled, and only
+  // if something plays now (fix sa3): a feed that adds an autoplaying element every 300 ms
+  // makes no extra rounds.
+  function kick(reason) {
+    if (inert || quiet || dormant || !pollingWanted) return;
+    if (net.failStreak > 0) {
+      if (reason !== 'play' && reason !== 'new') return;
+      if (net.pollTimer !== null || net.inFlight || !anyPlaying()) return;
+    }
+    if (net.inFlight) {
+      net.again = true;
+      return;
+    }
+    const since = now() - net.lastRoundAt;
+    if (since >= KICK_GAP_MS) startStateRound();
+    else schedulePoll(KICK_GAP_MS - since);
+  }
+
+  // A 200's body (§2.3). Invalid essentials make it no answer at all; every other field falls
+  // back to its default or is clamped.
+  function readRate(value) {
+    return typeof value === 'number' && NumberIsFinite(value) && value >= RATE_MIN && value <= RATE_MAX
+      ? value : null;
+  }
+  function clampedNumber(value, min, max, fallback) {
+    return typeof value === 'number' && NumberIsFinite(value) ? clamp(value, min, max) : fallback;
+  }
+  // The reverb parameters for the in-page reverb (§2.3, §4.6), clamped to fixed ranges. The
+  // ranges of pre_ms, hp_hz and damp_hz are the Hall's tuning ranges (§4.1), damp_hz widened to
+  // its 9.2 kHz default. [L: tuned with the owner, R2]
+  function readReverb(value) {
+    if (value === null || typeof value !== 'object') return null;
+    return ObjectFreeze({
+      strength: clampedNumber(own(value, 'strength'), 10, 100, 50),
+      preMs: clampedNumber(own(value, 'pre_ms'), 20, 30, 25),
+      hpHz: clampedNumber(own(value, 'hp_hz'), 150, 200, 180),
+      dampHz: clampedNumber(own(value, 'damp_hz'), 5000, 9200, 9200),
+      rt60S: clampedNumber(own(value, 'rt60_s'), 1, 5, 2.7),
+      wetDb: clampedNumber(own(value, 'wet_db'), -20, -1, -4),
+      crossfxAvailable: own(value, 'crossfx_available') !== false,
+      crossfxEngaged: own(value, 'crossfx_engaged') === true,
+    });
+  }
+  function takeState(body) {
+    const instance = own(body, 'instance');
+    const version = own(body, 'version');
+    if (!isToken(instance, 1, 32) || !isIntIn(version, 0, VERSION_MAX)) return false;
+    const modeSince = own(body, 'mode_since');
+    const mode = own(body, 'mode');
+    const poll = own(body, 'poll_ms');
+    const previous = applied !== null && applied.instance === instance ? applied : null;
+    const next = ObjectFreeze({
+      instance: instance,
+      version: version,
+      modeSince: isIntIn(modeSince, 0, VERSION_MAX) ? modeSince : 0,
+      mode: isToken(mode, 1, 32) ? mode : 'original',
+      rate: readRate(own(body, 'rate')),
+      preservesPitch: own(body, 'preserves_pitch') === true,
+      pollMs: isIntIn(poll, 0, 60000) ? clamp(poll, MIN_POLL_MS, MAX_POLL_MS) : DEFAULT_POLL_MS,
+      reverb: readReverb(own(body, 'reverb')),
+    });
+    applied = next;
+    // A new instance drops the cached version and is taken as new (§2.1.6); a new mode re-arms
+    // every element's fight budget (§2.1.5).
+    if (previous === null || previous.modeSince !== next.modeSince) rearmAll();
+    const served = own(body, 'sites');
+    if (served !== undefined) takeServedSites(served);
+    return true;
+  }
+
+  // ----------------------------------------------------------------------- hello and dormancy
+  function helloRound(done) {
+    if (helloDone) return;
+    helloDone = true;
+    runRound(PATH_HELLO, helloQuery(), function (result) {
+      if (inert) return;
+      if (result.ok) {
+        const at = now();
+        net.lastGoodPort = result.port;
+        net.lastValidAt = at;
+        noteSeen(at);
+      }
+      if (done) done(result.ok);
+    });
+  }
+  // Out of dormancy (or never in it). Hooks only when the start allows them; a wake-up within
+  // the page load is DOM-only (hooks come with the next load).
+  function wake(allowHooks) {
+    dormant = false;
+    if (dormantPlayListener !== null) {
+      unlisten('play', dormantPlayListener, true);
+      dormantPlayListener = null;
+    }
+    // In the Gecko content world only through exportFunction: a plain defineProperty would put
+    // an unexported content-script function on the page's prototypes (fix sb4).
+    const geckoOk = world !== 'gecko' || typeof env.exportFunction === 'function';
+    if (allowHooks && world !== 'isolated' && geckoOk && !late && hostIn(host, sites.hook)) installHooks();
+    // The guard redefines accessors of the page's own prototype: the page world only (not
+    // through the Gecko content world's wrappers), early start, guard-list hosts.
+    if (allowHooks && world === 'page' && !late && hostIn(host, sites.guard)) installGuard();
+    addMediaListeners();
+    addDiscoveryListeners();
+    scanAll();
+  }
+  function onDormantPlay(event) {
+    if (helloDone) return;
+    const el = safeRead(event, 'target');
+    helloRound(function (ok) {
+      if (!ok || inert || !dormant) return;
+      wake(false);
+      register(el);
+    });
+  }
+
+  // ---------------------------------------------------------------------------------- start
+  function landingNonce() {
+    return crossfxLandingNonce(safeRead(win, 'location'));
+  }
+  function start() {
+    if (started) return api;
+    started = true;
+    try {
+      startNow();
+    } catch (e) {
+      fault();
+    }
+    return api;
+  }
+  function startNow() {
+    if (cfg === null) {
+      inert = 'config';
+      return;
+    }
+    host = frameHost();
+    if (hostIn(host, EXCLUDED_HOSTS)) {
+      inert = 'excluded';
+      return;
+    }
+    sites = loadSites();
+    if (hostIn(host, sites.skip)) {
+      inert = 'excluded';
+      return;
+    }
+    handler = normaliseHandler(env.info);
+    landing = landingNonce();
+    if (!handshake()) {
+      inert = 'duplicate';
+      markLanding('data-crossfx-duplicate', handler);
+      return;
+    }
+    frameId = makeFrameId();
+    world = detectWorld();
+    engine = detectEngine();
+    late = detectLateStart();
+    topFrame = isTopFrame();
+    dormant = isDormant(now());
+    if (landing !== null) {
+      markLanding('data-crossfx-handler', handler);
+      if (indexIn(KNOWN_HANDLERS, handler) < 0) markLanding('data-crossfx-unsupported', 'other');
+      helloRound(function (ok) {
+        if (ok && dormant && !inert) wake(false);
+      });
+    }
+    if (dormant) {
+      dormantPlayListener = guard(onDormantPlay);
+      listen('play', dormantPlayListener, CAPTURE_PASSIVE);
+      return;
+    }
+    wake(true);
+  }
+
+  // A read-only view for the tests; the bootstrap never exposes it to the page.
+  function debug() {
+    return {
+      inert: inert,
+      quiet: quiet,
+      dormant: dormant,
+      world: world,
+      engine: engine,
+      late: late,
+      top: topFrame,
+      handler: handler,
+      landing: landing,
+      frameId: frameId,
+      duplicateAnswered: answeredProbe,
+      hooksOn: hooksOn,
+      hookMiss: hookMiss,
+      hooks: installedHooks.length,
+      receiver: winReceiver === undefined ? 'undefined' : 'win',
+      guard: installedGuard.length,
+      sweeping: sweepTimer !== null,
+      sites: sites,
+      seen: seenMemory,
+      applied: applied,
+      restored: restored,
+      rate: effectiveRate(),
+      failStreak: net.failStreak,
+      rounds: net.rounds,
+      lastGoodPort: net.lastGoodPort,
+      polling: pollingWanted,
+      stateQuery: cfg !== null && started && !inert ? stateQuery() : '',
+      record: function (el) {
+        return weakMapGet(records, el) || null;
+      },
+      audio: {
+        context: fx.ctx,
+        state: contextState(),
+        broken: fx.broken,
+        attempts: fx.attempts,
+        waiting: fx.attemptTimer !== null,
+        routed: fx.routed,
+        builds: fx.builds,
+        bus: fx.bus,
+        convolvers: fx.bus !== null ? fx.bus.convolvers.length : 0,
+        answers: fx.answerSeq,
+        attached: fx.attached,
+        watching: fx.watchTimer !== null,
+        selfSuspended: fx.selfSuspended,
+        suspends: fx.suspends,
+        unsafeSources: fx.unsafeSources,
+      },
+    };
+  }
+
+  const api = ObjectFreeze({ start: start, debug: debug });
+  return api;
+}
+
+/**
+ * The receiver a window native takes (fix R1): `undefined` when a call with it works, else `win`
+ * when a call with `win` works, else `undefined`. `args` must make a call that changes nothing
+ * (a listener removed that was never added, timer 0 cleared). Shared by the factory and the
+ * bootstrap; `apply` is their own captured Reflect.apply.
+ */
+function crossfxPickReceiver(apply, fn, win, args) {
+  'use strict';
+  try {
+    apply(fn, undefined, args);
+    return undefined;
+  } catch (e) { /* not an undefined receiver: try the window itself */ }
+  try {
+    apply(fn, win, args);
+    return win;
+  } catch (e) { /* neither: the first real call fails and the script goes inert */ }
+  return undefined;
+}
+
+/**
+ * The landing page's nonce, or null: `http://127.0.0.1:<candidate>/install/<32 hex>/` (§2.1.6).
+ * Shared by the script and by the bootstrap's Greasemonkey branch.
+ */
+function crossfxLandingNonce(location) {
+  'use strict';
+  let protocol;
+  let hostname;
+  let port;
+  let path;
+  try {
+    protocol = location.protocol;
+    hostname = location.hostname;
+    port = location.port;
+    path = location.pathname;
+  } catch (e) {
+    return null;
+  }
+  if (protocol !== 'http:' || hostname !== '127.0.0.1' || typeof port !== 'string') return null;
+  let candidate = false;
+  for (let i = 0; i < CROSSFX_CANDIDATE_PORTS.length; i++) {
+    if (port === '' + CROSSFX_CANDIDATE_PORTS[i]) candidate = true;
+  }
+  if (!candidate || typeof path !== 'string' || path.length !== 9 + 32 + 1) return null;
+  const head = '/install/';
+  for (let i = 0; i < head.length; i++) if (path[i] !== head[i]) return null;
+  if (path[path.length - 1] !== '/') return null;
+  let nonce = '';
+  for (let i = head.length; i < head.length + 32; i++) {
+    const c = path.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return null;
+    nonce += path[i];
+  }
+  return nonce;
+}
+
+/**
+ * Starts the script with the manager's real functions, or stays inert: without
+ * GM_xmlhttpRequest (Greasemonkey 4 has only `GM.*`; the tests have nothing) and without a
+ * configuration that parses. Under Greasemonkey 4 it only marks the CrossFX landing page, so
+ * that the page can tell the user to use another manager (§2.1, §2.4).
+ */
+function crossfxBootstrap(scope) {
+  'use strict';
+  if (scope === null || typeof scope !== 'object') return null;
+  const win = scope.win;
+  if (typeof scope.xhr !== 'function' || typeof scope.getValue !== 'function'
+    || typeof scope.setValue !== 'function') {
+    if (scope.gm !== undefined && scope.xhr === undefined && win) {
+      let config = null;
+      try {
+        config = JSON.parse(scope.configJson);
+      } catch (e) {
+        config = null;
+      }
+      if (config !== null && crossfxLandingNonce(win.location) !== null) {
+        const mark = function () {
+          const root = win.document && win.document.documentElement;
+          if (!root) return false;
+          root.setAttribute('data-crossfx-unsupported', 'greasemonkey');
+          return true;
+        };
+        try {
+          if (!mark()) win.addEventListener('DOMContentLoaded', mark, { once: true });
+        } catch (e) { /* no marker */ }
+      }
+    }
+    return null;
+  }
+  if (!win) return null;
+  let config;
+  try {
+    config = JSON.parse(scope.configJson);
+  } catch (e) {
+    return null;
+  }
+  // Every native the wrappers below call is taken now, Reflect.apply included: a page that
+  // replaces Reflect.apply later must not receive the script's timer callbacks (fix sa10). The
+  // natives' receiver is probed once, as in the factory (fix sb6, R1): clearing timer 0, which
+  // no timer ever has, tries `undefined` first and then `win`.
+  const apply = Reflect.apply;
+  const nativeSetTimeout = win.setTimeout;
+  const nativeClearTimeout = win.clearTimeout;
+  const timerReceiver = crossfxPickReceiver(apply, nativeClearTimeout, win, [0]);
+  const nativeNow = Date.now;
+  const crypto = win.crypto;
+  const getRandomValues = crypto ? crypto.getRandomValues : undefined;
+  const Bytes = Uint8Array;
+  const cf = createCrossfx({
+    config: config,
+    request: scope.xhr,
+    getValue: scope.getValue,
+    setValue: scope.setValue,
+    info: scope.info,
+    win: win,
+    page: scope.page || win,
+    exportFunction: scope.exportFunction,
+    now: function () {
+      return nativeNow();
+    },
+    setTimer: function (fn, ms) {
+      return apply(nativeSetTimeout, timerReceiver, [fn, ms]);
+    },
+    clearTimer: function (id) {
+      apply(nativeClearTimeout, timerReceiver, [id]);
+    },
+    randomHex: function (n) {
+      const bytes = new Bytes(n / 2);
+      apply(getRandomValues, crypto, [bytes]);
+      const digits = '0123456789abcdef';
+      let out = '';
+      for (let i = 0; i < bytes.length; i++) out += digits[bytes[i] >> 4] + digits[bytes[i] & 15];
+      return out;
+    },
+  });
+  cf.start();
+  return cf;
+}
+
+crossfxBootstrap({
+  xhr: typeof GM_xmlhttpRequest === 'function' ? GM_xmlhttpRequest : undefined,
+  gm: typeof GM === 'object' && GM !== null ? GM : undefined,
+  getValue: typeof GM_getValue === 'function' ? GM_getValue : undefined,
+  setValue: typeof GM_setValue === 'function' ? GM_setValue : undefined,
+  info: typeof GM_info === 'object' && GM_info !== null ? GM_info : undefined,
+  win: typeof window === 'object' && window !== null ? window : undefined,
+  page: typeof unsafeWindow === 'object' && unsafeWindow !== null ? unsafeWindow : undefined,
+  exportFunction: typeof exportFunction === 'function' ? exportFunction : undefined,
+  configJson: CONFIG_JSON,
+});
