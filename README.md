@@ -890,8 +890,9 @@ browser allows it, and by CrossFX otherwise.
   window, the menu and the tray, players play at normal speed, and CrossFX closes its local port.
 - **Removing:** delete «CrossFX speed modes» in the manager. Uninstalling CrossFX does not remove
   it: without CrossFX the script leaves every player at normal speed, and after 14 days without an
-  answer it sleeps, asking once per page load with media. The script's key, `browser.toml` in `%LOCALAPPDATA%\CrossFX` or
-  `~/.local/share/crossfx`, stays behind on purpose, like the settings.
+  answer it sleeps, asking once per page load with media. The script's key, `browser.toml` in
+  `%LOCALAPPDATA%\CrossFX` or `~/.local/share/crossfx`, stays behind on purpose, like the
+  settings.
 
 **Privacy.** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
 25463) for its browser script; nothing is reachable from the network and nothing leaves the
