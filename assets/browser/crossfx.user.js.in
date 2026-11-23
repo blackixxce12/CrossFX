@@ -290,7 +290,10 @@ function createCrossfx(env) {
   const ROUTE_SETTLE_MS = 300;           // [A; R0] playing this long before it is routed (sb3)
   const SUSPEND_AFTER_MS = 8000;         // [A; R0] no routed element played: suspend (sa8)
   const DETACH_AFTER_MS = 30000;         // [A] paused and out of the document this long (sc5)
-  const REATTACH_WATCH_MS = 1000;        // while a route is out: a local look, no requests (R2)
+  // [A; R0] while a route is out: a local look, no requests (R2). A timer chain, so a throttled
+  // tab (Chrome: hidden 5 min and silent 30 s; Firefox: silent background) runs it as rarely as
+  // about once a minute, as it did the 5 s poll: there a replayed element waits that long (N1).
+  const REATTACH_WATCH_MS = 1000;
   const WARM_PER_RT60 = 1 / 6;           // a new convolver's warm-up: about 90 % energy (sc6)
   const PRE_MAX_S = 0.1;
   const IMPULSE_TAIL = 1.2;              // impulse length: 1.2 x rt60_s
