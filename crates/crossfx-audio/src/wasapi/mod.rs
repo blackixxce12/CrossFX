@@ -2269,7 +2269,7 @@ impl<S: System> Engine<S> {
             if self
                 .lane_events
                 .get(direction)
-                .try_send(DspEvent::ResetFilterState)
+                .try_send(DspEvent::ResetAfterWake)
                 .is_err()
             {
                 log::warn!(

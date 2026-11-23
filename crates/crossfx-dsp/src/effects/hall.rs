@@ -33,16 +33,19 @@
 //!   −120 dBFS, or after 1.5 × the RT60 of its decay ([`crossfx_core::reverb::rt60_from_decay`]),
 //!   whichever comes first.
 //! - **A fast stop** ([`Hall::reset`], [`Hall::set_sample_rate`]): the tail is dropped at once.
-//!   It comes only where the sound is broken anyway: CrossFX switched off or on (the engine's
-//!   dip), a new rate or channel count or a new stream (a format change or a stream restart), and
-//!   the engine's recovery from a non-finite block.
+//!   It comes only where the sound is broken or silent anyway: CrossFX switched off or on (the
+//!   engine's dip), a new rate or channel count or a new stream (a format change or a stream
+//!   restart), the engine's recovery from a non-finite block, and a system wake
+//!   ([`crossfx_core::messages::DspEvent::ResetAfterWake`], which the audio engine sends while
+//!   the lane is still silenced after the suspend; a device that is back at once keeps its
+//!   stream, and its lane is heard again as soon as its rules attach it, well inside the wake
+//!   mute's two seconds, which are only its upper bound).
 //! - **`ResetFilterState` leaves the Hall alone** ([`super::Chain::clear_filter_history`]). The
 //!   app sends it while music plays — a preset with another band count, the band count edited,
-//!   the power button's follow-up, a system wake — to clear stale filter history; the tank holds
-//!   valid, stable audio, and dropping it there would cut a tail up to 0.25 dB under the music
-//!   between two samples and leave the sound dry while a new one built. Engaged, it carries on;
-//!   ringing out, it rings on; after a wake the tail left from before the sleep dies away under
-//!   the engine's two-second wake mute.
+//!   the power button's follow-up, its own clearing on the resume — to clear stale filter
+//!   history; the tank holds valid, stable audio, and dropping it there would cut a tail up to
+//!   0.25 dB under the music between two samples and leave the sound dry while a new one built.
+//!   Engaged, it carries on; ringing out, it rings on.
 //! - **A new strength while engaged:** the wet gain glides over [`GLIDE_SECONDS`]; the decay
 //!   glides over [`DECAY_GLIDE_SECONDS`] in one step per block. It stays inside
 //!   [`crossfx_core::reverb::DECAY_MIN`]..=[`crossfx_core::reverb::DECAY_MAX`], far below one, so

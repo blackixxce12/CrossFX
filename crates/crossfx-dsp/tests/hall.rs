@@ -1097,6 +1097,57 @@ fn reset_filter_state_leaves_the_halls_tail_ringing() {
 }
 
 #[test]
+fn the_wake_drops_the_halls_tail_from_before_the_sleep() {
+    // The audio engine sends `ResetAfterWake` on waking, while the lane is still silent. A device
+    // that is back at once keeps its stream, so nothing else resets the chain, and the lane is
+    // heard again as soon as its rules attach it: the tail frozen at the suspend must not be the
+    // first thing heard. `ResetFilterState`, sent while music plays, keeps it; this drops it, for
+    // an engaged Hall and for one ringing out alike.
+    use crossfx_core::messages::DspEvent;
+    let after = |event: DspEvent, engaged: bool| {
+        let mut engine = Engine::new(48_000.0, 1_024, 2);
+        let mut params = DspParams {
+            mode_reverb: ModeReverb::Hall { strength: 50 },
+            ..DspParams::default()
+        };
+        engine.apply(&params);
+        let mut music = interleave(&pink(48_000 * 2, 48_000.0, 0.2, 53), 2);
+        for chunk in music.chunks_mut(960) {
+            engine.process(chunk, 2);
+        }
+        if !engaged {
+            params.mode_reverb = ModeReverb::Off;
+            engine.apply(&params);
+        }
+        // The suspend: the stream stands still, the tank holds the tail.
+        engine.handle_event(event);
+        assert_eq!(
+            engine.hall().is_engaged(),
+            engaged,
+            "the event changes no switch"
+        );
+        let mut silence = vec![0.0; 2 * 9_600];
+        for chunk in silence.chunks_mut(960) {
+            engine.process(chunk, 2);
+        }
+        (peak(&silence), engine.hall().is_active())
+    };
+    for engaged in [true, false] {
+        let (kept, _) = after(DspEvent::ResetFilterState, engaged);
+        assert!(
+            kept > 1e-3,
+            "ResetFilterState should keep the tail (engaged {engaged}): {kept}"
+        );
+        let (dropped, active) = after(DspEvent::ResetAfterWake, engaged);
+        assert!(
+            dropped < 1e-6,
+            "the wake kept the tail (engaged {engaged}): {dropped}"
+        );
+        assert_eq!(active, engaged, "a tail ringing out goes idle with it");
+    }
+}
+
+#[test]
 fn the_chain_clears_its_filter_history_without_the_hall_and_resets_it_with() {
     let mut chain = Chain::new(48_000.0);
     chain.apply(&DspParams {

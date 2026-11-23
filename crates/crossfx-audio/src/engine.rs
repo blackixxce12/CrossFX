@@ -185,13 +185,14 @@
 //! sleep, both lanes fall silent after their chains — the snapshots' own `mute` path, set from here
 //! rather than by the GUI (`Lane::system_mute`) — and no device rules run, so nothing chooses a
 //! device from a graph that is coming apart under the suspend. On waking, both chains' filter
-//! history is cleared, and every per-application route's with them (see "Applications"), and both
-//! lanes' rules run with the wait of "A device that blinks" in front of them: a lane whose device
-//! is not back yet waits up to `RETURN_WAIT` for it (`Lane::wake_wait`), card or no card,
-//! because a Bluetooth headset reconnects a few seconds after the system does. A lane is heard
-//! again once its rules have attached it, or after `WAKE_MUTE` at the latest. A wake that never
-//! comes is given up after `SLEEP_LIMIT`, so a lost signal cannot leave CrossFX silent. There is
-//! no sleep inhibitor, by the original's decision (its PR #533).
+//! history is cleared, the Slowed + Reverb Hall's tail with it (`DspEvent::ResetAfterWake`, while
+//! the lane is still silent), and every per-application route's with them (see "Applications"),
+//! and both lanes' rules run with the wait of "A device that blinks" in front of them: a lane
+//! whose device is not back yet waits up to `RETURN_WAIT` for it (`Lane::wake_wait`), card or no
+//! card, because a Bluetooth headset reconnects a few seconds after the system does. A lane is
+//! heard again once its rules have attached it, or after `WAKE_MUTE` at the latest. A wake that
+//! never comes is given up after `SLEEP_LIMIT`, so a lost signal cannot leave CrossFX silent.
+//! There is no sleep inhibitor, by the original's decision (its PR #533).
 //!
 //! # Applications
 //!
@@ -3232,10 +3233,14 @@ fn wake_up(shared: &mut Shared, now: Instant) {
     log::info!("the system woke: both lanes look for their devices again");
     for direction in DeviceDirection::ALL {
         // The filters, the leveller and the denoiser last saw the world from before the suspend;
-        // the first block after it must not ring with that. Through the lane's own event queue, so
-        // it lands on the block that is next whichever thread the chain is on.
+        // the first block after it must not ring with that, nor with the Slowed + Reverb Hall's
+        // tail from before the sleep, which `ResetFilterState` would leave ringing: a device that
+        // is back at once keeps its pair, so no new pair resets the chain, and the lane is heard
+        // again as soon as its rules attach it. The lane is silent while the event lands, so the
+        // tail goes unheard. Through the lane's own event queue, so it lands on the block that is
+        // next whichever thread the chain is on.
         if let Some(events) = shared.lane_events.get(direction)
-            && events.try_send(DspEvent::ResetFilterState).is_err()
+            && events.try_send(DspEvent::ResetAfterWake).is_err()
         {
             log::warn!(
                 "could not clear the {} lane's filter history after the wake",
@@ -11154,7 +11159,7 @@ mod tests {
         for (direction, queue) in queues.iter() {
             assert_eq!(
                 queue.try_iter().collect::<Vec<_>>(),
-                [DspEvent::ResetFilterState],
+                [DspEvent::ResetAfterWake],
                 "the {} lane",
                 direction.key()
             );
@@ -11665,7 +11670,7 @@ mod tests {
         assert_eq!(shared.asleep_since, None);
         assert_eq!(
             queues.output.try_iter().collect::<Vec<_>>(),
-            [DspEvent::ResetFilterState],
+            [DspEvent::ResetAfterWake],
             "woken as a wake would"
         );
         assert!(shared.lanes.output.wake_mute_until.is_some());

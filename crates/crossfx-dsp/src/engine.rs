@@ -535,6 +535,13 @@ impl Engine {
                 // a tail cut between two samples would click (`Chain::clear_filter_history`).
                 self.chain.clear_filter_history();
             }
+            DspEvent::ResetAfterWake => {
+                self.eq.reset();
+                self.leveller.reset();
+                // The Hall's tank too: the system has woken and the lane is still silent, so the
+                // tail from before the sleep is dropped where nobody hears it go.
+                self.chain.reset();
+            }
             DspEvent::ResetSpectrum => self.spectrum.reset(),
             DspEvent::ResetProcessedTime => self.processed_samples = 0,
             // The music chain keeps no capture statistics; the event is the microphone's.

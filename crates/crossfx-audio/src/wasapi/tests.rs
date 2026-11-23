@@ -310,7 +310,7 @@ struct Harness {
     ui: Receiver<AudioToUi>,
     now: Instant,
     log: Arc<std::sync::Mutex<Vec<Did>>>,
-    _events: PerDirection<Receiver<DspEvent>>,
+    events: PerDirection<Receiver<DspEvent>>,
 }
 
 fn all_roles(id: &str) -> Defaults {
@@ -419,7 +419,7 @@ fn harness_kept(
         ui,
         now: Instant::now(),
         log,
-        _events: events,
+        events,
     }
 }
 
@@ -3583,8 +3583,22 @@ fn the_sleep_silences_both_lanes_and_the_wake_rebuilds_them_silent_until_attache
             .map(|stream| stream.shared().system_muted())
     };
     assert_eq!(muted(&h), Some(true));
+    assert!(
+        h.events.output.is_empty() && h.events.input.is_empty(),
+        "nothing is cleared on the way down"
+    );
     h.forget();
     h.send(UiToAudio::SystemSleeping(false));
+    // Every tail goes with the filters, the Slowed + Reverb Hall's included: the event lands
+    // while the lane is still silent.
+    for (direction, queue) in h.events.iter() {
+        assert_eq!(
+            queue.try_iter().collect::<Vec<_>>(),
+            [DspEvent::ResetAfterWake],
+            "the {} lane",
+            direction.key()
+        );
+    }
     let did = h.did();
     assert_eq!(
         did,

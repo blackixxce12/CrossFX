@@ -328,8 +328,10 @@ impl Chain {
     }
 
     /// Clear every effect's history, the Hall's included. Until audio goes through again, a new
-    /// amount lands at once. For the power switch, a format change and the engine's recovery from
-    /// a non-finite block, where the sound is broken anyway.
+    /// amount lands at once. For the power switch, a format change, the engine's recovery from a
+    /// non-finite block and a system wake
+    /// ([`crossfx_core::messages::DspEvent::ResetAfterWake`]), where the sound is broken or
+    /// silent anyway.
     pub fn reset(&mut self) {
         self.clear_filter_history();
         self.hall.reset();

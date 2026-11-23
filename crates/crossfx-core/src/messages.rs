@@ -575,7 +575,19 @@ impl Default for InputDspParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DspEvent {
     /// Clear every filter's history — used when a preset changes the band layout.
+    ///
+    /// The app sends it while music plays, so it leaves the Slowed + Reverb Hall's tank ringing:
+    /// that holds valid audio rather than stale filter history, and cutting it would click.
     ResetFilterState,
+    /// Everything [`DspEvent::ResetFilterState`] clears, and every tail with it, the Slowed +
+    /// Reverb Hall's included.
+    ///
+    /// The audio engine sends it, never the GUI, when the system has woken from a sleep: the lane
+    /// is still silenced then (`system_mute`), so dropping the tail cuts nothing anyone hears, and
+    /// the first sound after the resume is not the reverb of what played before the suspend — a
+    /// device that is back at once keeps its pair, so no format change resets the chain. In
+    /// process only: no file, pipe or D-Bus message carries a `DspEvent`.
+    ResetAfterWake,
     /// Zero the spectrum analyser so the visualizer restarts from silence.
     ResetSpectrum,
     /// Zero the processed-audio-time accumulator.
