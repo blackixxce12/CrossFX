@@ -123,7 +123,12 @@ pub fn read_head(stream: &mut TcpStream, deadline: Instant) -> Result<Vec<u8>, R
         let read = match stream.read(&mut chunk[..room]) {
             Ok(0) => return Err(ReadError::Closed),
             Ok(read) => read,
-            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Err(ReadError::TimedOut);
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -297,11 +302,7 @@ fn parse_target(target: &str) -> Result<(String, Vec<(String, String)>), Refusal
         return Err(Refusal::TargetTooLong);
     }
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if !path.starts_with('/')
-        || !path
-            .bytes()
-            .all(|byte| byte == b'/' || is_token_byte(byte))
-    {
+    if !path.starts_with('/') || !path.bytes().all(|byte| byte == b'/' || is_token_byte(byte)) {
         return Err(Refusal::BadRequest);
     }
     let mut pairs = Vec::new();
@@ -494,7 +495,9 @@ mod tests {
 
     #[test]
     fn every_method_but_get_is_refused_with_405() {
-        for method in ["OPTIONS", "POST", "PUT", "HEAD", "DELETE", "PATCH", "CONNECT", "TRACE"] {
+        for method in [
+            "OPTIONS", "POST", "PUT", "HEAD", "DELETE", "PATCH", "CONNECT", "TRACE",
+        ] {
             let head = format!("{method} /v1/state HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n");
             assert_eq!(
                 parse(head.as_bytes()),

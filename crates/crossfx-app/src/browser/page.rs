@@ -9,9 +9,9 @@
 //! The strings are literal `tr` calls here, where the translation audit reads them; `tr` is a
 //! parameter so that the tests render every table.
 
+use super::NonceKind;
 use super::managers::{self, ManagerStatus};
 use super::script::{base64, manager_tag};
-use super::NonceKind;
 
 /// The landing page's template.
 const TEMPLATE: &str = include_str!("../../../../assets/browser/install.html.in");
@@ -91,7 +91,9 @@ pub struct Landing<'a> {
 pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String {
     let list = managers::recommended(page.scriptcat, tr);
     let lead = match page.kind {
-        NonceKind::Install => tr("CrossFX opened the script in the next tab: press “Install” there."),
+        NonceKind::Install => {
+            tr("CrossFX opened the script in the next tab: press “Install” there.")
+        }
         NonceKind::Link => {
             tr("Press “Install the script” below, then “Install” in the script manager.")
         }
@@ -132,7 +134,10 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
             "check_access",
             tr("the manager's site access: “On all sites”;"),
         ),
-        ("check_enabled", tr("the script is turned on in the manager;")),
+        (
+            "check_enabled",
+            tr("the script is turned on in the manager;"),
+        ),
         ("check_private", tr("this is not a private window;")),
         (
             "check_reload",
@@ -140,46 +145,62 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         ),
         (
             "late",
-            tr("The script starts late in this browser: in Violentmonkey turn on “Synchronous \
-                page mode” or “Alternative page mode”, or use Tampermonkey."),
+            tr(
+                "The script starts late in this browser: in Violentmonkey turn on “Synchronous \
+                page mode” or “Alternative page mode”, or use Tampermonkey.",
+            ),
         ),
         ("steps_title", tr("Set up the browser")),
         (
             "step_chrome",
-            tr("Chrome, Vivaldi and other Chromium browsers: install the manager from the Chrome \
+            tr(
+                "Chrome, Vivaldi and other Chromium browsers: install the manager from the Chrome \
                 Web Store, then in chrome://extensions open its Details and turn on “Allow User \
-                Scripts”."),
+                Scripts”.",
+            ),
         ),
         (
             "step_edge",
-            tr("Microsoft Edge: install the manager from Edge Add-ons, then in edge://extensions \
-                open its Details and turn on “Allow User Scripts”."),
+            tr(
+                "Microsoft Edge: install the manager from Edge Add-ons, then in edge://extensions \
+                open its Details and turn on “Allow User Scripts”.",
+            ),
         ),
         (
             "step_brave",
-            tr("Brave: install the manager from the Chrome Web Store, then in brave://extensions \
-                open its Details and turn on “Allow User Scripts”."),
+            tr(
+                "Brave: install the manager from the Chrome Web Store, then in brave://extensions \
+                open its Details and turn on “Allow User Scripts”.",
+            ),
         ),
         (
             "step_opera",
-            tr("Opera: install the manager, then in opera://extensions turn on Developer mode \
-                and the manager's “Allow user scripts”; Opera may need a restart."),
+            tr(
+                "Opera: install the manager, then in opera://extensions turn on Developer mode \
+                and the manager's “Allow user scripts”; Opera may need a restart.",
+            ),
         ),
         (
             "step_yandex",
-            tr("Yandex Browser: install the manager, then in browser://extensions allow it to \
-                run user scripts."),
+            tr(
+                "Yandex Browser: install the manager, then in browser://extensions allow it to \
+                run user scripts.",
+            ),
         ),
         (
             "step_firefox",
-            tr("Firefox: install the manager from addons.mozilla.org; Tampermonkey and \
-                Violentmonkey need nothing more."),
+            tr(
+                "Firefox: install the manager from addons.mozilla.org; Tampermonkey and \
+                Violentmonkey need nothing more.",
+            ),
         ),
         ("managers_label", tr("Script managers:")),
         (
             "fallback",
-            tr("If you see the script's text instead of an install page: in the script manager \
-                choose “Import from URL” or “Install from URL” and paste this link:"),
+            tr(
+                "If you see the script's text instead of an install page: in the script manager \
+                choose “Import from URL” or “Install from URL” and paste this link:",
+            ),
         ),
         ("script_url", page.script_url.to_owned()),
         ("copy", tr("Copy link")),
@@ -191,13 +212,17 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         ("expires", tr("This link expires in 10 minutes.")),
         (
             "installed",
-            tr("Installed (%s, revision %s). CrossFX now shows “connected” on its own. You can \
-                close this page."),
+            tr(
+                "Installed (%s, revision %s). CrossFX now shows “connected” on its own. You can \
+                close this page.",
+            ),
         ),
         (
             "expiring",
-            tr("This link is about to expire, or has expired: press “Install the browser \
-                script” in CrossFX again."),
+            tr(
+                "This link is about to expire, or has expired: press “Install the browser \
+                script” in CrossFX again.",
+            ),
         ),
         (
             "greasemonkey",
@@ -207,8 +232,10 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         (
             "other",
             fill_second(
-                &tr("This manager (%s) is not supported and may update the script over plain \
-                     HTTP from 127.0.0.1: remove the script there and use %s."),
+                &tr(
+                    "This manager (%s) is not supported and may update the script over plain \
+                     HTTP from 127.0.0.1: remove the script there and use %s.",
+                ),
                 &list,
             ),
         ),
@@ -218,9 +245,11 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         ),
         (
             "scriptcat_note",
-            tr("ScriptCat is not officially supported: it should work, but it has not passed \
-                every CrossFX check yet (see the README). More reliable: %s.")
-                .replacen("%s", &list, 1),
+            tr(
+                "ScriptCat is not officially supported: it should work, but it has not passed \
+                every CrossFX check yet (see the README). More reliable: %s.",
+            )
+            .replacen("%s", &list, 1),
         ),
     ];
     let mut html = TEMPLATE.replace("\r\n", "\n");

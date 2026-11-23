@@ -108,7 +108,13 @@ mod tests {
                 is_unsupported(SCRIPTCAT, status),
                 status == ManagerStatus::Unsupported
             );
-            for other in ["other", "greasemonkey", "adguard", "firemonkey", "userscripts"] {
+            for other in [
+                "other",
+                "greasemonkey",
+                "adguard",
+                "firemonkey",
+                "userscripts",
+            ] {
                 assert!(is_unsupported(other, status), "{other}");
             }
         }
@@ -125,7 +131,10 @@ mod tests {
         let english = |key: &str| key.to_owned();
         for status in ManagerStatus::ALL {
             let list = recommended(status, &english);
-            assert_eq!(list.contains("ScriptCat"), status == ManagerStatus::Official);
+            assert_eq!(
+                list.contains("ScriptCat"),
+                status == ManagerStatus::Official
+            );
             assert!(list.starts_with("Tampermonkey"));
         }
     }

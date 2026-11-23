@@ -98,6 +98,8 @@ const WORKERS: usize = 4;
 const WORKER_STACK: usize = 64 * 1024;
 /// How long `stop` serves Normal before it closes (design §2.2).
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
+/// The global rate limit (design §2.2): 200 requests a second, a burst of 100.
+pub const RATE_LIMIT: (f64, f64) = (200.0, 100.0);
 
 /// What a server starts with.
 pub struct ServerConfig {
@@ -116,6 +118,8 @@ pub struct ServerConfig {
     pub scriptcat: ManagerStatus,
     /// How long [`Server::stop`] serves Normal first ([`STOP_GRACE`]).
     pub stop_grace: Duration,
+    /// The global rate limit, requests a second and burst ([`RATE_LIMIT`]).
+    pub rate_limit: (f64, f64),
     /// Where the server's events go: the app's waking channel.
     pub notify: Arc<dyn Fn(BrowserEvent) + Send + Sync>,
 }
@@ -292,13 +296,15 @@ impl Server {
         let (listener, port) = config
             .ports
             .iter()
-            .find_map(|&port| match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-                Ok(listener) => Some((listener, port)),
-                Err(err) => {
-                    log::info!("browser server: 127.0.0.1:{port}: {err}");
-                    None
-                }
-            })
+            .find_map(
+                |&port| match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                    Ok(listener) => Some((listener, port)),
+                    Err(err) => {
+                        log::info!("browser server: 127.0.0.1:{port}: {err}");
+                        None
+                    }
+                },
+            )
             .ok_or(StartError::PortsBusy)?;
         let addr = listener.local_addr().map_err(StartError::Io)?;
         let preferred_port_taken = config.ports.first() != Some(&port);
@@ -327,7 +333,7 @@ impl Server {
         });
         let shared = Arc::new(Shared {
             core: Mutex::new(core),
-            bucket: Mutex::new(TokenBucket::new(200.0, 100.0)),
+            bucket: Mutex::new(TokenBucket::new(config.rate_limit.0, config.rate_limit.1)),
             file: Mutex::new((config.file, config.file_path, saved)),
             housekeeping: Housekeeping::default(),
             stopping: AtomicBool::new(false),
@@ -443,7 +449,11 @@ impl Server {
     /// working at the next start), or the random source failed.
     pub fn new_nonce(&self, kind: NonceKind) -> std::io::Result<String> {
         {
-            let mut file = self.shared.file.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut file = self
+                .shared
+                .file
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if !file.2 {
                 match file.1.clone() {
                     Some(path) => {
@@ -477,7 +487,11 @@ impl Server {
         std::thread::sleep(self.stop_grace);
         self.close();
         let port = self.addr.port();
-        let mut file = self.shared.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut file = self
+            .shared
+            .file
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if PORT_CANDIDATES.contains(&port) && file.0.last_port != Some(port) {
             file.0.last_port = Some(port);
             if let Some(path) = file.1.clone()
@@ -513,8 +527,9 @@ impl Drop for Server {
 /// A new instance id: 16 random hex digits.
 fn instance_id() -> std::io::Result<String> {
     let mut bytes = [0_u8; 8];
-    getrandom::fill(&mut bytes)
-        .map_err(|err| std::io::Error::other(format!("the system's random source failed: {err}")))?;
+    getrandom::fill(&mut bytes).map_err(|err| {
+        std::io::Error::other(format!("the system's random source failed: {err}"))
+    })?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 

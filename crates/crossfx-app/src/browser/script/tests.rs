@@ -129,7 +129,10 @@ fn the_config_literal_carries_every_field_and_round_trips() {
     assert_eq!(json["proof"], secrets.proof());
     assert_eq!(json["events"], secrets.events());
     assert_eq!(json["events"].as_str().unwrap().len(), 16);
-    assert_eq!(json["ports"], serde_json::json!([23463, 27463, 21463, 25463]));
+    assert_eq!(
+        json["ports"],
+        serde_json::json!([23463, 27463, 21463, 25463])
+    );
     assert_eq!(json["script_rev"], SCRIPT_REV);
     assert_eq!(
         json["sites"]["hook"],
@@ -202,11 +205,20 @@ fn the_metadata_is_the_designs() {
         .collect();
     assert_eq!(connects, [&"// @connect      127.0.0.1"]);
     for key in [
-        "@version", "@description", "@author", "@license", "@icon", "@match", "@exclude",
-        "@sandbox", "@inject-into", "@grant",
+        "@version",
+        "@description",
+        "@author",
+        "@license",
+        "@icon",
+        "@match",
+        "@exclude",
+        "@sandbox",
+        "@inject-into",
+        "@grant",
     ] {
         assert!(
-            meta.iter().any(|line| line.starts_with(&format!("// {key}"))),
+            meta.iter()
+                .any(|line| line.starts_with(&format!("// {key}"))),
             "{key}"
         );
     }
@@ -223,7 +235,10 @@ fn every_table_has_a_one_line_name_and_description_under_its_managers_tag() {
         let tag = manager_tag(language.code);
         for key in ["@name", "@description"] {
             let prefix = format!("// {key}:{tag} ");
-            let lines: Vec<_> = meta.iter().filter(|line| line.starts_with(&prefix)).collect();
+            let lines: Vec<_> = meta
+                .iter()
+                .filter(|line| line.starts_with(&prefix))
+                .collect();
             assert_eq!(lines.len(), 1, "{prefix}");
             assert!(lines[0].len() > prefix.len() + 2, "{prefix} empty");
         }
@@ -243,13 +258,25 @@ fn every_table_has_a_one_line_name_and_description_under_its_managers_tag() {
 fn the_fallback_note_is_three_to_five_comment_lines_in_every_language() {
     for language in &LANGUAGES {
         let catalogue = Catalogue::for_language(language);
-        let lookup = |key: &str| catalogue.get(key).map_or_else(|| key.to_owned(), str::to_owned);
+        let lookup = |key: &str| {
+            catalogue
+                .get(key)
+                .map_or_else(|| key.to_owned(), str::to_owned)
+        };
         for status in ManagerStatus::ALL {
             let note = fallback_note(status, &lookup);
-            assert!(!note.contains('\n') && !note.contains("*/"), "{}", language.code);
+            assert!(
+                !note.contains('\n') && !note.contains("*/"),
+                "{}",
+                language.code
+            );
             assert!(!note.contains("%s"), "{}", language.code);
             let wrapped = wrap_note(&note);
-            assert!((3..=5).contains(&wrapped.len()), "{}: {wrapped:?}", language.code);
+            assert!(
+                (3..=5).contains(&wrapped.len()),
+                "{}: {wrapped:?}",
+                language.code
+            );
             for line in &wrapped {
                 assert!(!line.is_empty() && !line.starts_with("//"), "{line:?}");
             }
@@ -268,7 +295,10 @@ fn the_fallback_note_is_three_to_five_comment_lines_in_every_language() {
         .unwrap();
     assert!((3..=5).contains(&(spdx - first)), "{}", spdx - first);
     for line in &lines[first..spdx] {
-        assert!(line.starts_with("// ") && !line.starts_with("// //"), "{line}");
+        assert!(
+            line.starts_with("// ") && !line.starts_with("// //"),
+            "{line}"
+        );
     }
 }
 

@@ -1,7 +1,7 @@
 <!doctype html>
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <!-- The landing page of the CrossFX browser script (design 1.1.0 item 3.10, section 5.3). CrossFX
-     fills every {{name}} with HTML-escaped text in the interface language
+     fills every placeholder (a name in double braces) with HTML-escaped text in the interface language
      (crates/crossfx-app/src/browser/page.rs) and serves it under a one-time install link. No
      external resource, no inline script: page.js is served beside it. -->
 <html lang="{{lang}}" dir="{{dir}}" data-nonce-kind="{{kind}}" data-crossfx-scriptcat="{{scriptcat}}">

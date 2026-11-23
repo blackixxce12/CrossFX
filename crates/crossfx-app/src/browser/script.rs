@@ -151,7 +151,7 @@ pub fn fallback_note(scriptcat: ManagerStatus, tr: &dyn Fn(&str) -> String) -> S
     tr(
         "If you see this text instead of an install page: install %s, or in the script manager \
          choose “Import from URL” or “Install from URL” and paste the address of this page. The \
-         CrossFX page in the other tab tells more.",
+         CrossFX page in the other tab explains more.",
     )
     .replacen("%s", &managers, 1)
 }
@@ -201,7 +201,13 @@ pub fn wrap_note(text: &str) -> Vec<String> {
                 (at, at)
             }
         };
-        out.push(chars[start..end].iter().collect::<String>().trim().to_owned());
+        out.push(
+            chars[start..end]
+                .iter()
+                .collect::<String>()
+                .trim()
+                .to_owned(),
+        );
         start = next;
     }
     out.push(chars[start..].iter().collect::<String>().trim().to_owned());
@@ -262,7 +268,10 @@ fn localised_metadata() -> &'static (String, String) {
             let (name, description) = script_strings(&lookup);
             let tag = manager_tag(language.code);
             names.push(format!("// @name:{tag}  {}", one_line(&name).trim()));
-            descriptions.push(format!("// @description:{tag} {}", one_line(&description).trim()));
+            descriptions.push(format!(
+                "// @description:{tag} {}",
+                one_line(&description).trim()
+            ));
         }
         (names.join("\n"), descriptions.join("\n"))
     })

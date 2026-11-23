@@ -13,12 +13,12 @@ use serde::Serialize;
 
 use crossfx_core::SpeedMode;
 
+use super::NonceKind;
 use super::http::{Request, Response};
 use super::managers::{self, ManagerStatus};
-use super::page::{self, Landing, EXPIRED_CSP, LANDING_CSP, PAGE_JS};
-use super::script::{self, SiteLists, SCRIPT_REV};
+use super::page::{self, EXPIRED_CSP, LANDING_CSP, Landing, PAGE_JS};
+use super::script::{self, SCRIPT_REV, SiteLists};
 use super::secrets::Secrets;
-use super::NonceKind;
 
 /// How long a nonce lives (design §2.2: 10 minutes, any number of fetches).
 pub const NONCE_LIFE_MS: u64 = 10 * 60 * 1000;
@@ -178,22 +178,35 @@ struct Client {
     s: u16,
     k: u64,
     v: u64,
+    /// The time and version of this frame's last report that asked for CrossFX's reverb: the gate
+    /// holds 1.5 s past it, whatever the frame reports since (design §2.3, §4.6).
+    need: Option<(u64, u64)>,
 }
 
 impl Client {
     /// Whether this report asks for CrossFX's reverb: an audible element at our rate that is
-    /// neither reverbed in the page nor pending, at a version the current mode began at or after.
-    fn needs_reverb(&self, mode_since: u64) -> bool {
-        u32::from(self.p) > u32::from(self.r) + u32::from(self.q) && self.v >= mode_since
+    /// neither reverbed in the page nor pending.
+    fn asks_reverb(&self) -> bool {
+        u32::from(self.p) > u32::from(self.r) + u32::from(self.q)
+    }
+
+    /// Whether this frame holds the gate at `now_ms`: a report asked for the reverb within the
+    /// last 1.5 s, at a version the current mode began at or after.
+    fn holds_gate(&self, now_ms: u64, mode_since: u64) -> bool {
+        self.need.is_some_and(|(at, version)| {
+            now_ms.saturating_sub(at) < GATE_HOLD_MS && version >= mode_since
+        })
     }
 
     /// The same report without its time, to tell a change from a repeat.
     fn same_counts(&self, other: &Self) -> bool {
         Self {
             seen_ms: 0,
+            need: None,
             ..self.clone()
         } == Self {
             seen_ms: 0,
+            need: None,
             ..other.clone()
         }
     }
@@ -385,7 +398,9 @@ fn count(request: &Request, name: &str) -> u16 {
     request
         .param(name)
         .and_then(|value| value.parse::<u64>().ok())
-        .map_or(0, |value| u16::try_from(value.min(u64::from(COUNT_MAX))).unwrap_or(COUNT_MAX))
+        .map_or(0, |value| {
+            u16::try_from(value.min(u64::from(COUNT_MAX))).unwrap_or(COUNT_MAX)
+        })
 }
 
 /// A flag from the query: `1` is true.
@@ -580,10 +595,9 @@ impl Core {
 
     /// Whether some live report asks for CrossFX's reverb now (the raw gate).
     fn gate(&self, now_ms: u64) -> bool {
-        self.clients.values().any(|client| {
-            now_ms.saturating_sub(client.seen_ms) < GATE_HOLD_MS
-                && client.needs_reverb(self.mode_since)
-        })
+        self.clients
+            .values()
+            .any(|client| client.holds_gate(now_ms, self.mode_since))
     }
 
     /// Whether the Hall should be engaged: the gate is up, the mode is Slowed + Reverb and
@@ -849,7 +863,7 @@ impl Core {
     fn state(&mut self, request: &Request, cx: &Context<'_>) -> Response {
         let now = cx.now_ms;
         if let Some(id) = request.param("c").filter(|id| !id.is_empty()) {
-            let report = Client {
+            let mut report = Client {
                 seen_ms: now,
                 d: flag(request, "d"),
                 m: count(request, "m"),
@@ -866,6 +880,12 @@ impl Core {
                 s: count(request, "s"),
                 k: number(request, "k").unwrap_or(0),
                 v: number(request, "v").unwrap_or(0),
+                need: None,
+            };
+            report.need = if report.asks_reverb() {
+                Some((now, report.v))
+            } else {
+                self.clients.get(id).and_then(|old| old.need)
             };
             self.note_script(report.s, cx.day);
             match self.clients.get(id) {
@@ -1017,7 +1037,11 @@ impl Core {
             if managers::is_unsupported(&client.h, self.scriptcat) {
                 status.unsupported_handlers += 1;
             }
-            let handler = if client.h.is_empty() { "other" } else { &client.h };
+            let handler = if client.h.is_empty() {
+                "other"
+            } else {
+                &client.h
+            };
             *status.handlers.entry(handler.to_owned()).or_default() += 1;
             if !client.e.is_empty() {
                 *status.engines.entry(client.e.clone()).or_default() += 1;
