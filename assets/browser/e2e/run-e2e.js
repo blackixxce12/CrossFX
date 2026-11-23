@@ -48,7 +48,8 @@ function launchOptions(engine) {
       args: [
         '--host-resolver-rules=MAP *.crossfx.test 127.0.0.1',
         '--autoplay-policy=document-user-activation-required',
-        '--disable-features=HttpsUpgrades',
+        // No --disable-features here: Playwright passes its own list (HttpsUpgrades among them),
+        // and a second switch could replace it rather than add to it (review ub12).
       ],
     };
   }

@@ -430,7 +430,7 @@ jobs:
           echo "$NODE_SHA256  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
           tar -xJf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/node-v${NODE_VERSION}-linux-x64/bin" >> "$GITHUB_PATH"
-      - name: Playwright and its browsers
+      - name: Playwright
         id: playwright
         working-directory: assets/browser/e2e
         run: |
@@ -446,14 +446,18 @@ jobs:
           fi
           npm ls --all
           npx --no-install playwright --version
-          npx --no-install playwright install --with-deps chromium firefox
+      # Kept even when a later step fails: the first run, the likeliest to fail in the browsers'
+      # install, is the one that writes it.
       - name: Keep the lockfile written here
-        if: steps.playwright.outputs.lockfile == 'written'
+        if: always() && steps.playwright.outputs.lockfile == 'written'
         uses: actions/upload-artifact@v7.0.1
         with:
           name: browser-e2e-package-lock
           path: assets/browser/e2e/package-lock.json
           if-no-files-found: error
+      - name: Playwright's browsers
+        working-directory: assets/browser/e2e
+        run: npx --no-install playwright install --with-deps chromium firefox
       - name: Sound server
         run: |
           set -euo pipefail

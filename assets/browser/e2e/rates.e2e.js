@@ -16,6 +16,19 @@ function readTop(page) {
     };
   });
 }
+// The element the page set to its own rate and pitch flag before any mode.
+function readOwn(page) {
+  return page.evaluate(() => {
+    const el = document.getElementById('own');
+    return { rate: el.playbackRate, pitch: el.preservesPitch, playing: !el.paused && el.currentTime > 0 };
+  });
+}
+async function ownAt(h, page, rate, pitch, what) {
+  return h.waitFor(what, async () => {
+    const s = await readOwn(page);
+    return s.rate === rate && s.pitch === pitch ? s : false;
+  });
+}
 function readFrame(frame) {
   return frame.evaluate(() => {
     const el = document.getElementById('inFrame');
@@ -39,6 +52,7 @@ async function startTop(h, page) {
     const states = await readTop(page);
     return every(states, (s) => s.playing) ? states : false;
   });
+  await h.waitFor('the page-set element playing', async () => ((await readOwn(page)).playing ? true : false));
 }
 function debugOf(page, index) {
   return page.evaluate((i) => {
@@ -52,7 +66,7 @@ function debugOf(page, index) {
 
 module.exports = [
   {
-    name: 'rates: attached, never-attached and closed-shadow elements; within-mode change; Normal restores',
+    name: 'rates: attached, never-attached and closed-shadow elements; within-mode change; Normal restores the page\'s own values',
     async run(h) {
       const page = await h.page();
       await startTop(h, page);
@@ -63,9 +77,12 @@ module.exports = [
       // Normal: the script leaves the elements as the page set them.
       const before = await readTop(page);
       h.assert(every(before, (s) => s.rate === 1 && s.pitch === true), 'Normal before any mode: ' + JSON.stringify(before));
+      const own = await readOwn(page);
+      h.assert(own.rate === 1.5 && own.pitch === false, 'Normal before any mode leaves the page\'s own 1.5 and false: ' + JSON.stringify(own));
 
       h.crossfx.serveMode('slowed', 0.85);
       await topAt(h, page, 0.85, false, 'Slowed (0.85, no pitch correction) on all three');
+      await ownAt(h, page, 0.85, false, 'Slowed on the page-set element too');
       // A rate change within the mode: the same mode_since, a new version.
       h.crossfx.serve({ rate: 0.9 });
       await topAt(h, page, 0.9, false, 'the new rate 0.9 within Slowed');
@@ -73,6 +90,8 @@ module.exports = [
       await topAt(h, page, 1.25, false, 'Speed (1.25)');
       h.crossfx.serveMode('original');
       await topAt(h, page, 1, true, 'Normal: rate 1 and pitch correction back');
+      // Not 1 and true: the page's own values, which a script writing the defaults would lose.
+      await ownAt(h, page, 1.5, false, 'Normal: the page\'s own 1.5 and pitch flag false back');
     },
   },
   {
