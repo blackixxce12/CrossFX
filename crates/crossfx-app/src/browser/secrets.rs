@@ -51,15 +51,15 @@ const EVENTS_BYTES: usize = 8;
 /// The newest script revision the file records; the script's own `@version` is 1–999.
 const MAX_SCRIPT_REV: u32 = 999;
 
-/// The keys this module reads; every other key of the file is kept as it was read.
-const KNOWN_KEYS: [&str; 6] = [
-    "key",
-    "proof",
-    "events",
-    "last_port",
-    "script_seen",
-    "last_seen_day",
-];
+/// Whether this module reads `key`; every other key of the file is kept as it was read. (A
+/// `match`, not a table of strings: the translation audit reads every string table of this crate
+/// as interface text.)
+fn is_known_key(key: &str) -> bool {
+    matches!(
+        key,
+        "key" | "proof" | "events" | "last_port" | "script_seen" | "last_seen_day"
+    )
+}
 
 /// The script's three secrets: the key `K` it sends, the proof `S` the server answers with, and
 /// the event token `E` of its duplicate guard. Made only by [`Secrets::generate`] or read whole
@@ -313,8 +313,13 @@ impl BrowserFile {
             .filter(|rev| *rev <= MAX_SCRIPT_REV)
             .unwrap_or(0);
         let last_seen_day = integer("last_seen_day").and_then(|day| u32::try_from(day).ok());
-        for known in KNOWN_KEYS {
-            table.remove(known);
+        let known: Vec<String> = table
+            .keys()
+            .filter(|key| is_known_key(key))
+            .cloned()
+            .collect();
+        for key in known {
+            table.remove(&key);
         }
         let (secrets, origin) =
             match Secrets::from_parts(key.as_deref(), proof.as_deref(), events.as_deref()) {
