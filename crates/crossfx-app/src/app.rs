@@ -47,7 +47,7 @@ use crate::notify::{Message, Notifier};
 use crate::priority;
 use crossfx_core::i18n::{self, tr, tr_args};
 use crossfx_core::settings::CalibrationRecord;
-use crossfx_ui::dialogs::settings::{DevicePriority, SettingsState};
+use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
 mod per_app;
 mod speed;
@@ -5585,6 +5585,48 @@ impl App {
                 self.persist_settings();
             }
 
+            // Settings ▸ Browser (item 3.10, design §5.2): the speed settings go the way the
+            // selector's and the menus' go, saved once per batch; the pane's copy follows at once.
+            A::SetSpeedModesShown(shown) => {
+                self.handle(&[UiAction::SetSpeedModesShown(*shown)]);
+                self.copy_speed_settings(state);
+            }
+            A::SetSpeedRate { mode, hundredths } => {
+                self.handle(&[UiAction::SetSpeedRate(
+                    *mode,
+                    crossfx_ui::speed::from_hundredths(*hundredths),
+                )]);
+                self.copy_speed_settings(state);
+            }
+            A::SetReverbStrength(percent) => {
+                self.handle(&[UiAction::SetReverbStrength(*percent)]);
+                self.copy_speed_settings(state);
+            }
+            A::SetSpeedRemember(on) => {
+                self.handle(&[UiAction::SetSpeedRemember(*on)]);
+                self.copy_speed_settings(state);
+            }
+            A::PickSpeedMode(mode) => state.speed_pick = Some(*mode),
+            A::InstallBrowserScript => {
+                state.browser_message = self
+                    .install_browser_script()
+                    .err()
+                    .map(|err| self.browser_button_failed(&err));
+            }
+            A::CheckBrowserScript => {
+                state.browser_message = self
+                    .check_browser_script()
+                    .err()
+                    .map(|err| self.browser_button_failed(&err));
+            }
+            A::CopyBrowserLink => match self.browser_link(crate::browser::NonceKind::Link) {
+                Ok(url) => {
+                    state.browser_clipboard = Some(url);
+                    state.browser_message = Some(tr(LINK_COPIED));
+                }
+                Err(err) => state.browser_message = Some(self.browser_button_failed(&err)),
+            },
+
             // The window layer owns these: it has the viewport, the hotkey example is a
             // dialog-local hint, and the changelog and the calibration wizard are panes of their
             // own.
@@ -5727,6 +5769,12 @@ impl App {
         state.settings.windows_microphone = self.settings.windows_microphone;
         state.input_processing = self.state.input_active;
         state.has_microphone = self.microphone_description().is_some();
+        // Settings ▸ Browser: the speed settings, which the selector, the menus, the trays, the
+        // command line and D-Bus change under an open pane too, and what the browser script does.
+        self.copy_speed_settings(state);
+        if state.browser != self.state.browser {
+            state.browser.clone_from(&self.state.browser);
+        }
         // A calibration applied while the pane is open is the pane's last-calibration line.
         if state.settings.calibration != self.settings.calibration {
             state

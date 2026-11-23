@@ -37,6 +37,7 @@ use crate::browser::{
     StartError, managers,
 };
 use crate::events::AppEvent;
+use crossfx_ui::dialogs::settings::SettingsState;
 use crossfx_ui::state::{
     BrowserSummary, NoticeLink, SCRIPT_NEEDED_NOTICE, SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
 };
@@ -208,6 +209,9 @@ pub(super) struct BrowserLink {
     original_running: bool,
     /// The reinstall notice was raised this run.
     reinstall_said: bool,
+    /// The key was made anew this run and no script has polled with it since: Settings ▸ Browser's
+    /// button says «Установить заново…» (design §5.2, §2.4 "Key changed").
+    key_lost: bool,
     /// When the notice that the browser script is needed is due (design §5.2): 10 s after a mode
     /// other than Normal was chosen while no script had ever connected.
     script_notice_at: Option<Instant>,
@@ -241,6 +245,7 @@ impl Default for BrowserLink {
             unwanted_since: None,
             original_running: false,
             reinstall_said: false,
+            key_lost: false,
             script_notice_at: None,
             script_notice_said: false,
             update_notice_said: false,
@@ -752,20 +757,58 @@ impl App {
         Ok(())
     }
 
+    /// «Проверить» in Settings ▸ Browser (design §5.2, item 6): a `check` link opened in the
+    /// browser — the landing page only, which says whether the script answers there. Never opens
+    /// the script's own tab.
+    ///
+    /// # Errors
+    /// As [`App::browser_link`], or the desktop could not open the link.
+    pub fn check_browser_script(&mut self) -> Result<(), String> {
+        let url = self.browser_link(NonceKind::Check)?;
+        if self
+            .browser
+            .host
+            .as_ref()
+            .is_some_and(|host| host.open_urls)
+        {
+            crate::platform::open_url(&url)?;
+        }
+        Ok(())
+    }
+
     /// The notice link buttons «Установить скрипт…» and «Обновить…» (design §5.2): an `install`
     /// link opened in the browser. What went wrong is a translated notice; the details go to the
     /// log.
     pub(super) fn install_browser_script_from_the_window(&mut self) {
         if let Err(err) = self.install_browser_script() {
-            log::warn!("the browser script's page could not be opened: {err}");
-            self.reflect_speed();
-            let notice = if self.state.browser.ports_busy {
-                crossfx_ui::speed::status_line(&self.state.browser)
-            } else {
-                crossfx_core::i18n::tr("Could not open the link")
-            };
+            let notice = self.browser_button_failed(&err);
             self.raise_notice(notice);
         }
+    }
+
+    /// What the window says when a browser-script button could not do its work (`err`, in
+    /// English, goes to the log): the ports-busy line, or "Could not open the link".
+    pub(super) fn browser_button_failed(&mut self, err: &str) -> String {
+        log::warn!("the browser script's page could not be opened: {err}");
+        self.reflect_speed();
+        if self.state.browser.ports_busy {
+            crossfx_ui::speed::status_line(&self.state.browser)
+        } else {
+            crossfx_core::i18n::tr("Could not open the link")
+        }
+    }
+
+    /// Bring the Settings pane's copy of the speed settings up to date with the live ones.
+    pub(super) fn copy_speed_settings(&self, state: &mut SettingsState) {
+        let live = &self.settings;
+        let pane = &mut state.settings;
+        pane.speed_modes_off = live.speed_modes_off;
+        pane.speed_mode_remember = live.speed_mode_remember;
+        pane.speed_mode = live.speed_mode;
+        pane.speed_rate_slowed = live.speed_rate_slowed;
+        pane.speed_rate_speed = live.speed_rate_speed;
+        pane.speed_rate_slowed_reverb = live.speed_rate_slowed_reverb;
+        pane.speed_reverb_strength = live.speed_reverb_strength;
     }
 
     // ------------------------------------------------------------------------------ the window
@@ -785,6 +828,17 @@ impl App {
                 // Normal.
                 ReverbReason::PowerOff => None,
             });
+        // A script polling with the new key: the copies that needed installing again have been.
+        if status.frames > 0 {
+            self.browser.key_lost = false;
+        }
+        let scriptcat_unofficial = matches!(
+            managers::SCRIPTCAT_STATUS,
+            managers::ManagerStatus::ShouldWork | managers::ManagerStatus::Unchecked
+        ) && status
+            .handlers
+            .get(managers::SCRIPTCAT)
+            .is_some_and(|&frames| frames > 0);
         let browser = BrowserSummary {
             listening: status.listening.is_some(),
             ports_busy: status.error.as_deref() == Some("ports_busy"),
@@ -800,6 +854,10 @@ impl App {
             last_seen_days: status.last_seen_days,
             reverb_trouble,
             port_line: self.browser_port_notice(),
+            stale_install_fetches: status.stale_install_fetches,
+            scriptcat_unofficial,
+            managers: managers::recommended(managers::SCRIPTCAT_STATUS, &crossfx_core::i18n::tr),
+            key_lost: self.browser.key_lost,
         };
         let effective = self.effective_speed_mode();
         let hidden = self.settings.speed_modes_hidden();
@@ -1083,6 +1141,7 @@ impl App {
                 }
                 if origin == Origin::Regenerated && !self.browser.reinstall_said {
                     self.browser.reinstall_said = true;
+                    self.browser.key_lost = true;
                     self.raise_notice(crossfx_core::i18n::tr(REINSTALL_NOTICE));
                 }
             }

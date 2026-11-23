@@ -62,14 +62,18 @@ use super::{
     draw_wrapped, link, normal_font, small_font, title_font,
 };
 use crate::assets::{AssetCache, FxImage, rasterise};
-use crate::state::{ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE, VB_CABLE_EXPLAINED};
+use crate::speed::Translate;
+use crate::state::{
+    BrowserSummary, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE, VB_CABLE_EXPLAINED,
+};
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
 use crate::widgets::icon_button::{self, IconButton};
 use crate::widgets::slider::{self, FxSlider};
 use crossfx_core::{
     AppKey, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection, InterfaceFont,
-    NoiseSuppressionOverride, ParityClass, Platform, Settings, WindowsLook, WindowsParity,
+    NoiseSuppressionOverride, ParityClass, Platform, Settings, SpeedMode, WindowsLook,
+    WindowsParity,
 };
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Key, Rect, Sense, Stroke, StrokeKind,
@@ -373,19 +377,24 @@ pub enum SettingsTab {
     Microphone,
     /// CrossFX's fifth: a preset of its own for each application (`docs/0.4.0-apps.md`).
     Applications,
-    /// CrossFX's sixth, and always the last: «Как в оригинальном FxSound LLC» / "Like the original
-    /// FxSound LLC" (`docs/0.5.0-windows-parity.md`).
+    /// CrossFX's sixth: «Браузер» / "Browser", the speed modes' settings and the browser script
+    /// (item 3.10, `speed-modes/design.md` §5.2). Shown to everyone, and hidden only at «Like the
+    /// original FxSound LLC» = Everything; it holds the switch that hides the speed modes.
+    Browser,
+    /// CrossFX's seventh, and always the last: «Как в оригинальном FxSound LLC» / "Like the
+    /// original FxSound LLC" (`docs/0.5.0-windows-parity.md`).
     Experimental,
 }
 
 impl SettingsTab {
     /// In nav order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Audio,
         Self::General,
         Self::Help,
         Self::Microphone,
         Self::Applications,
+        Self::Browser,
         Self::Experimental,
     ];
 
@@ -399,6 +408,7 @@ impl SettingsTab {
             Self::Help => "Help",
             Self::Microphone => "Microphone",
             Self::Applications => "Applications",
+            Self::Browser => "Browser",
             Self::Experimental => "Experimental",
         }
     }
@@ -413,6 +423,7 @@ impl SettingsTab {
             Self::Help => "Help",
             Self::Microphone => "Microphone",
             Self::Applications => "Applications",
+            Self::Browser => "Browser",
             Self::Experimental => "Experimental",
         }
     }
@@ -426,6 +437,7 @@ impl SettingsTab {
             Self::Help => NavIcon::Question,
             Self::Microphone => NavIcon::Microphone,
             Self::Applications => NavIcon::Applications,
+            Self::Browser => NavIcon::Browser,
             Self::Experimental => NavIcon::Experimental,
         }
     }
@@ -438,7 +450,8 @@ impl SettingsTab {
             Self::Help => 2,
             Self::Microphone => 3,
             Self::Applications => 4,
-            Self::Experimental => 5,
+            Self::Browser => 5,
+            Self::Experimental => 6,
         }
     }
 
@@ -454,20 +467,26 @@ impl SettingsTab {
     pub const fn offered_on(self, platform: Platform) -> bool {
         match self {
             Self::Applications => platform.app_presets,
-            Self::Audio | Self::General | Self::Help | Self::Microphone | Self::Experimental => {
-                true
-            }
+            Self::Audio
+            | Self::General
+            | Self::Help
+            | Self::Microphone
+            | Self::Browser
+            | Self::Experimental => true,
         }
     }
 
     /// Whether the tab has a button with `settings` on `platform`: offered there, and for
     /// Microphone not hidden ([`Settings::microphone_hidden`]: at «Like the original FxSound LLC» =
     /// Everything, and where the microphone is not shown by default until Experimental's
-    /// "Microphone processing" allows it).
+    /// "Microphone processing" allows it), and for Browser not hidden by Everything
+    /// ([`WindowsParity::speed_modes_hidden`]; its own switch, «Показывать режимы скорости», hides
+    /// the speed modes everywhere but in this tab, which holds it).
     #[must_use]
     pub fn shown(self, platform: Platform, settings: &Settings) -> bool {
         self.offered_on(platform)
             && !(self == Self::Microphone && settings.microphone_hidden(platform))
+            && !(self == Self::Browser && settings.windows_parity.speed_modes_hidden())
     }
 
     /// The row of the nav the tab's button takes on `platform` with `settings`: its place among
@@ -487,27 +506,27 @@ impl SettingsTab {
     /// does not compile until its level is decided.
     ///
     /// The original's three keep their place at every level — what changes inside them is
-    /// classified with the things themselves. CrossFX's Microphone and Applications panes are
-    /// hidden at Everything. Experimental never is: it is the way back.
+    /// classified with the things themselves. CrossFX's Microphone, Applications and Browser panes
+    /// are hidden at Everything. Experimental never is: it is the way back.
     #[must_use]
     pub const fn parity_class(self) -> ParityClass {
         match self {
             Self::Audio | Self::General | Self::Help | Self::Experimental => ParityClass::Never,
-            Self::Microphone | Self::Applications => ParityClass::Full,
+            Self::Microphone | Self::Applications | Self::Browser => ParityClass::Full,
         }
     }
 }
 
 // =============================================================================================
-// The six nav icons
+// The seven nav icons
 // =============================================================================================
 
 /// The side-nav artwork.
 ///
 /// The original's three are the only images in the app that `FxTheme`'s table does not hold: the
 /// dialog loads them straight from `BinaryData` (`FxSettingsDialog.cpp:92-105`), and they have no
-/// per-theme variant — they are drawn in the same neutral grey in both palettes. The fourth,
-/// fifth and sixth, `microphone.svg`, `applications.svg` and `experimental.svg`, are CrossFX's
+/// per-theme variant — they are drawn in the same neutral grey in both palettes. The other four,
+/// `microphone.svg`, `applications.svg`, `experimental.svg` and `browser.svg`, are CrossFX's
 /// own, drawn to match: a 24-point grid, one `#7E7E7E` fill and 1.5-point strokes, like
 /// `speaker.svg`.
 /// [`crate::AssetCache`] is keyed by [`FxImage`] and has nowhere to put them, so [`NavIcons`] is
@@ -526,15 +545,18 @@ pub enum NavIcon {
     Applications,
     /// `experimental.svg`: a flask.
     Experimental,
+    /// `browser.svg`: a browser window with a play mark: the speed modes' tab.
+    Browser,
 }
 
-const NAV_SVGS: [&[u8]; 6] = [
+const NAV_SVGS: [&[u8]; 7] = [
     include_bytes!("../../../../assets/images/speaker.svg"),
     include_bytes!("../../../../assets/images/settings.svg"),
     include_bytes!("../../../../assets/images/question.svg"),
     include_bytes!("../../../../assets/images/microphone.svg"),
     include_bytes!("../../../../assets/images/applications.svg"),
     include_bytes!("../../../../assets/images/experimental.svg"),
+    include_bytes!("../../../../assets/images/browser.svg"),
 ];
 
 impl NavIcon {
@@ -545,7 +567,7 @@ impl NavIcon {
     }
 }
 
-/// Textures for the six nav icons, one per physical size.
+/// Textures for the seven nav icons, one per physical size.
 ///
 /// Held by the application next to its [`crate::AssetCache`]; `load_texture` must never run per
 /// frame.
@@ -913,6 +935,18 @@ pub struct SettingsState {
     /// its far end from, after "Automatic" — the real ones the engine lists, and a pick that is
     /// not listed now ([`Platform::echo_reference`]: Windows). The app layer fills it in.
     pub echo_references: Vec<EchoReferenceChoice>,
+    /// Settings ▸ Browser: what is known of the browser script (`UiState::browser`), for the
+    /// status lines, the warnings and the install button's label. The app layer fills it in.
+    pub browser: BrowserSummary,
+    /// The rate mode Settings ▸ Browser's controls edit, as picked there; `None` until a pick:
+    /// the selected rate mode, else Slowed ([`SettingsState::picked_speed_mode`]).
+    pub speed_pick: Option<SpeedMode>,
+    /// The line under Settings ▸ Browser's buttons, translated: what the last of them came to
+    /// when it is worth saying («Ссылка скопирована», or why no page could be opened).
+    pub browser_message: Option<String>,
+    /// A link «Скопировать ссылку» made, for the window layer to put on the clipboard (it has
+    /// the egui context; the app layer does not). Taken by the window as soon as it is set.
+    pub browser_clipboard: Option<String>,
 }
 
 /// A playback device "Echo reference" offers.
@@ -1025,6 +1059,10 @@ impl SettingsState {
             platform: crossfx_core::PLATFORM,
             cable_missing: false,
             echo_references: Vec::new(),
+            browser: BrowserSummary::default(),
+            speed_pick: None,
+            browser_message: None,
+            browser_clipboard: None,
         }
     }
 
@@ -1045,6 +1083,17 @@ impl SettingsState {
                 .map(|at| at + 1),
         };
         (items, selected)
+    }
+
+    /// The rate mode Settings ▸ Browser's controls edit (design §5.2): the one picked there, else
+    /// the selected mode when it is a rate mode, else Slowed.
+    #[must_use]
+    pub fn picked_speed_mode(&self) -> SpeedMode {
+        match self.speed_pick {
+            Some(mode) if mode.is_rate_mode() => mode,
+            _ if self.settings.speed_mode.is_rate_mode() => self.settings.speed_mode,
+            _ => SpeedMode::Slowed,
+        }
     }
 
     /// `"v1.1.25"` (`FxSettingsDialog.cpp:542`).
@@ -1222,6 +1271,27 @@ pub enum SettingsAction {
     /// first: the sound stops for a moment. Only emitted while a restart is due.
     RestartWirePlumber,
 
+    // ---- browser pane (item 3.10, `speed-modes/design.md` §5.2) -------------------------------
+    /// «Показывать режимы скорости» ticked or unticked: `!Settings::speed_modes_off`.
+    SetSpeedModesShown(bool),
+    /// The three-way picker chose the rate mode the controls under it edit. Changes nothing but
+    /// the pane.
+    PickSpeedMode(SpeedMode),
+    /// A rate mode's rate, in hundredths (a quick value, the slider, or «По умолчанию»): whole
+    /// numbers, so that the action compares exactly.
+    SetSpeedRate { mode: SpeedMode, hundredths: u32 },
+    /// Slowed + Reverb's reverb strength, per cent.
+    SetReverbStrength(u8),
+    /// «Запоминать режим скорости после перезапуска».
+    SetSpeedRemember(bool),
+    /// «Установить скрипт для браузера…», «Обновить скрипт для браузера…» or «Установить
+    /// заново…»: an `install` link opened in the browser, the script following in its own tab.
+    InstallBrowserScript,
+    /// «Проверить»: a `check` link opened in the browser, the landing page only.
+    CheckBrowserScript,
+    /// «Скопировать ссылку»: a `link` link put on the clipboard, nothing opened.
+    CopyBrowserLink,
+
     /// Close the window — the ✕ or Escape (`FxSettingsDialog.cpp:78-88`). The caller then runs
     /// the equivalent of `FxController::refreshOutputList()` (`FxMainWindow.cpp:454`).
     Close,
@@ -1349,6 +1419,7 @@ impl<'a> SettingsDialog<'a> {
             SettingsTab::Applications => {
                 applications_pane(ui, pane, self.state, palette, assets, id, &mut response);
             }
+            SettingsTab::Browser => browser_pane(ui, pane, self.state, palette, id, &mut response),
             SettingsTab::Experimental => {
                 experimental_pane(ui, pane, self.state, palette, assets, id, &mut response);
             }
@@ -4274,6 +4345,847 @@ fn centred_wrapped(
     job.wrap.max_width = width.max(0.0);
     job.halign = egui::Align::Center;
     ctx.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+// =============================================================================================
+// Browser pane (item 3.10, `speed-modes/design.md` §3.3, §5.2)
+// =============================================================================================
+//
+// The speed modes' settings and the browser script, for everyone (the owner's answers 9.8 a and
+// 9.15 b): the switch that hides the speed modes, the rate of each rate mode and the reverb's
+// strength, the remember switch, what the script is doing, the three buttons and the notes. Laid
+// out top to bottom as one column ([`browser_layout`]) and drawn in a scroll area under the
+// title, because its height depends on what there is to say and on the language.
+
+/// «Показывать режимы скорости»: unticked hides the speed modes everywhere but in this tab, and
+/// stops CrossFX's local server.
+pub const SHOW_SPEED_MODES: &str = "Show the speed modes";
+/// The line under it.
+pub const SHOW_SPEED_MODES_NOTE: &str = "When off, the speed modes leave the window, the menu \
+                                         and the tray, players in the browser play at normal \
+                                         speed, and CrossFX stops its local server for the \
+                                         browser script.";
+/// The caption over the three-way picker.
+pub const SPEED_PICKER_CAPTION: &str = "Adjust the mode:";
+/// The strength's caption: it applies to Slowed + Reverb alone, whichever mode is picked.
+pub const REVERB_STRENGTH_OF: &str = "Reverb strength (%s)";
+/// «Запоминать режим скорости после перезапуска» (the owner's answer 9.5).
+pub const REMEMBER_SPEED_MODE: &str = "Remember the speed mode after a restart";
+/// The line under it (answers 9.5 and 9.N3 a).
+pub const REMEMBER_SPEED_MODE_NOTE: &str = "When on, CrossFX starts with the last speed mode, \
+                                            and the tray icon shows a mark while the mode is not \
+                                            Normal.";
+/// The status's first line while a script polls.
+pub const SCRIPT_CONNECTED: &str = "Connected, script revision %s";
+/// The key was made anew: every copy installed before is shut out (design §2.4).
+pub const SCRIPT_KEY_LOST: &str = "The script's key was lost: install the script again.";
+/// The heading of the short checklist under "never seen" and "silent" (design §2.4, §5.3).
+pub const SCRIPT_CHECKLIST: &str = "If the script does not connect, check:";
+/// A frame said its script started late (`j=1`): the window's twin of the landing page's hint.
+pub const SCRIPT_LATE: &str = "The script starts late on some pages: in Violentmonkey turn on \
+                               “Synchronous page mode” or “Alternative page mode”.";
+/// A manager CrossFX does not support runs the script (`unsupported_handlers`, design §2.1).
+pub const UNSUPPORTED_MANAGER: &str = "The script runs in a manager CrossFX does not support, \
+                                       which may update it over plain HTTP from 127.0.0.1: \
+                                       remove the script there and use %s.";
+/// Requests under a dead install link: Greasemonkey 4's update check (design §2.4).
+pub const GREASEMONKEY_UNSUPPORTED: &str =
+    "Greasemonkey is not supported: remove the script there and use %s.";
+/// A ScriptCat frame polls while ScriptCat is not official (design §2.1, 9.N2).
+pub const SCRIPTCAT_UNOFFICIAL: &str = "ScriptCat is not officially supported: it should work, \
+                                        but not every CrossFX check has confirmed it (see the \
+                                        README). More reliable: %s.";
+/// The install button (design §5.2, item 5).
+pub const INSTALL_BROWSER_SCRIPT: &str = "Install the browser script…";
+/// It, while a polling script is older than the one served.
+pub const UPDATE_BROWSER_SCRIPT: &str = "Update the browser script…";
+/// It, after the key was made anew.
+pub const INSTALL_AGAIN: &str = "Install again…";
+/// «Проверить» (item 6): the landing page only.
+pub const CHECK_SCRIPT: &str = "Check";
+/// Its hover note.
+pub const CHECK_SCRIPT_TIP: &str =
+    "Opens a CrossFX page in the browser that checks whether the script answers there.";
+/// «Скопировать ссылку» (item 7): the landing page's link on the clipboard, nothing opened.
+pub const COPY_LINK: &str = "Copy link";
+/// Its hover note.
+pub const COPY_LINK_TIP: &str = "Copies the link of a CrossFX page that installs the script, for \
+                                 a browser that is not your default one.";
+/// What «Скопировать ссылку» came to.
+pub const LINK_COPIED: &str = "Link copied";
+/// The managers line (item 8): the list follows `SCRIPTCAT_STATUS`.
+pub const NEEDS_MANAGER: &str = "Needs a script manager: %s.";
+/// The Chromium switch (item 8).
+pub const CHROMIUM_SWITCH: &str = "In Chrome, Edge, Brave and other Chromium browsers, turn on \
+                                   “Allow User Scripts” for the manager once (Opera: also \
+                                   Developer mode).";
+/// Reload the tabs (item 8).
+pub const RELOAD_TABS: &str = "Reload open tabs after installing.";
+/// One manager only (item 8).
+pub const ONE_MANAGER: &str = "Install the script in one manager only.";
+/// A site at normal speed (item 8).
+pub const PER_SITE: &str = "To keep a site at normal speed, turn the script off for that site in \
+                            the manager's menu.";
+/// Removal (item 9).
+pub const REMOVE_SCRIPT: &str = "To remove the script, delete “CrossFX speed modes” in the \
+                                 manager. Uninstalling CrossFX does not remove it: without \
+                                 CrossFX, players play at normal speed, and after 14 days the \
+                                 script goes to sleep.";
+/// The reverb's scope where the applications share one output lane: Linux keeps the whole output
+/// (the owner's answer 2), so nothing more is promised there (item 10, fix r-4).
+pub const REVERB_SCOPE_LINUX: &str = "Where the browser cannot add the reverb itself, CrossFX \
+                                      adds it to everything it plays.";
+/// The same where there are no per-application presets yet (Windows).
+pub const REVERB_SCOPE_WINDOWS: &str = "Where the browser cannot add the reverb itself, CrossFX \
+                                        adds it to everything it plays until per-application \
+                                        presets arrive.";
+
+/// The gap between two items of one group.
+pub const BROWSER_GAP: f32 = 6.0;
+/// The gap between two groups.
+pub const BROWSER_GROUP_GAP: f32 = 16.0;
+/// A switch's row.
+pub const BROWSER_SWITCH_HEIGHT: f32 = 24.0;
+/// The picker's row.
+pub const BROWSER_PICKER_HEIGHT: f32 = 28.0;
+/// The quick values' row.
+pub const BROWSER_QUICK_HEIGHT: f32 = 26.0;
+/// A caption with its value at the right.
+pub const BROWSER_VALUE_HEIGHT: f32 = 18.0;
+/// A slider's row.
+pub const BROWSER_SLIDER_HEIGHT: f32 = 20.0;
+/// A text button's height.
+pub const BROWSER_BUTTON_HEIGHT: f32 = 30.0;
+/// A text button's room either side of its label.
+pub const BROWSER_BUTTON_PAD: f32 = 14.0;
+/// The gap between two buttons of a row, and between two rows of buttons.
+pub const BROWSER_BUTTON_GAP: f32 = 8.0;
+/// How narrow a text button gets.
+pub const BROWSER_BUTTON_MIN: f32 = 72.0;
+/// How far below the pane's title the scroll area begins.
+pub const BROWSER_TOP_GAP: f32 = 10.0;
+/// The room kept at the right of the column for the scroll bar.
+pub const BROWSER_SCROLL_BAR: f32 = 12.0;
+/// The picker's labels, in points.
+pub const PICKER_LABEL_PX: f32 = 13.0;
+/// How far inside a picker segment its label keeps, each side.
+pub const PICKER_LABEL_PAD: f32 = 6.0;
+/// The gap between two quick values.
+pub const QUICK_GAP: f32 = 6.0;
+/// How wide a quick value gets at most.
+pub const QUICK_MAX: f32 = 72.0;
+
+/// The rate modes, in the picker's order: «Замедленный / Ускоренный / Замедленный + реверб».
+pub const PICKER_MODES: [SpeedMode; 3] =
+    [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb];
+
+/// How a text of the pane is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserTone {
+    /// A group's caption: the normal font, highlighted.
+    Heading,
+    /// A status line or a warning: the small font, in the text colour.
+    Status,
+    /// A note: the small font, in the hint colour.
+    Note,
+}
+
+/// One item of the pane, top to bottom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserItem {
+    /// «Показывать режимы скорости».
+    ShowSwitch,
+    /// A text wrapped to the column.
+    Text { text: String, tone: BrowserTone },
+    /// The three-way picker of the rate mode the controls under it edit.
+    Picker,
+    /// The picked mode's quick values.
+    QuickValues,
+    /// «Скорость» and the picked mode's rate.
+    RateValue,
+    /// Its slider.
+    RateSlider,
+    /// «Сила реверберации (Замедленный + реверб)» and the strength.
+    StrengthValue,
+    /// Its slider.
+    StrengthSlider,
+    /// «По умолчанию».
+    Defaults,
+    /// «Запоминать режим скорости после перезапуска».
+    RememberSwitch,
+    /// The install, check and copy-link buttons.
+    Buttons,
+    /// The gap between two groups.
+    Gap,
+}
+
+/// A button of the pane's button row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserButton {
+    /// «Установить скрипт для браузера…» / «Обновить…» / «Установить заново…».
+    Install,
+    /// «Проверить».
+    Check,
+    /// «Скопировать ссылку».
+    CopyLink,
+}
+
+/// The install button's label (design §5.2, item 5): «Установить заново…» after a key change,
+/// «Обновить скрипт для браузера…» while a polling script is older than the one served, else
+/// «Установить скрипт для браузера…».
+#[must_use]
+pub fn install_label(tr: Translate<'_>, browser: &BrowserSummary) -> String {
+    if browser.key_lost {
+        tr(INSTALL_AGAIN)
+    } else if browser
+        .oldest_script
+        .is_some_and(|oldest| oldest < browser.script)
+    {
+        tr(UPDATE_BROWSER_SCRIPT)
+    } else {
+        tr(INSTALL_BROWSER_SCRIPT)
+    }
+}
+
+/// The three buttons' labels, in their order.
+#[must_use]
+pub fn browser_button_labels(
+    tr: Translate<'_>,
+    browser: &BrowserSummary,
+) -> [(BrowserButton, String); 3] {
+    [
+        (BrowserButton::Install, install_label(tr, browser)),
+        (BrowserButton::Check, tr(CHECK_SCRIPT)),
+        (BrowserButton::CopyLink, tr(COPY_LINK)),
+    ]
+}
+
+/// The managers every recommendation names (`BrowserSummary::managers`), or the two-name form
+/// before the app has said.
+fn managers(tr: Translate<'_>, browser: &BrowserSummary) -> String {
+    if browser.managers.is_empty() {
+        tr("Tampermonkey or Violentmonkey")
+    } else {
+        browser.managers.clone()
+    }
+}
+
+/// `text` with its `%s` filled.
+fn filled(text: String, arg: &str) -> String {
+    text.replacen("%s", arg, 1)
+}
+
+/// Whether the short checklist is shown: no frame polls, the ports are free, and the script was
+/// never seen or has been silent for a day or more (design §2.4).
+#[must_use]
+pub fn shows_checklist(browser: &BrowserSummary) -> bool {
+    browser.frames == 0
+        && !browser.ports_busy
+        && (browser.script_seen == 0 || browser.last_seen_days.is_some_and(|days| days >= 1))
+}
+
+/// What the pane shows, top to bottom (design §5.2, items 1–10), in the translation `tr`.
+#[must_use]
+pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserItem> {
+    let text = |text: String, tone| BrowserItem::Text { text, tone };
+    let settings = &state.settings;
+    let browser = &state.browser;
+    let mut items = vec![
+        BrowserItem::ShowSwitch,
+        text(tr(SHOW_SPEED_MODES_NOTE), BrowserTone::Note),
+    ];
+    // Unticked: the switch and its note, nothing else (§5.2).
+    if settings.speed_modes_off {
+        return items;
+    }
+
+    // 2. The speed of each rate mode and the reverb's strength.
+    items.extend([
+        BrowserItem::Gap,
+        text(tr(SPEED_PICKER_CAPTION), BrowserTone::Heading),
+        BrowserItem::Picker,
+        BrowserItem::QuickValues,
+        BrowserItem::RateValue,
+        BrowserItem::RateSlider,
+        BrowserItem::StrengthValue,
+        BrowserItem::StrengthSlider,
+        BrowserItem::Defaults,
+    ]);
+
+    // 3. Remembering.
+    items.extend([
+        BrowserItem::Gap,
+        BrowserItem::RememberSwitch,
+        text(tr(REMEMBER_SPEED_MODE_NOTE), BrowserTone::Note),
+        BrowserItem::Gap,
+    ]);
+
+    // 4. What the script is doing.
+    if browser.frames > 0 {
+        let revision = browser.oldest_script.unwrap_or(browser.script);
+        items.push(text(
+            filled(tr(SCRIPT_CONNECTED), &revision.to_string()),
+            BrowserTone::Status,
+        ));
+    }
+    for line in crate::speed::status_lines_for(tr, settings.speed_mode, browser) {
+        items.push(text(line, BrowserTone::Status));
+    }
+    let list = managers(tr, browser);
+    if browser.key_lost {
+        items.push(text(tr(SCRIPT_KEY_LOST), BrowserTone::Status));
+    }
+    if browser.late > 0 {
+        items.push(text(tr(SCRIPT_LATE), BrowserTone::Status));
+    }
+    if browser.unsupported_handlers > 0 {
+        items.push(text(
+            filled(tr(UNSUPPORTED_MANAGER), &list),
+            BrowserTone::Status,
+        ));
+    }
+    if browser.stale_install_fetches > 0 {
+        items.push(text(
+            filled(tr(GREASEMONKEY_UNSUPPORTED), &list),
+            BrowserTone::Status,
+        ));
+    }
+    if browser.scriptcat_unofficial {
+        items.push(text(
+            filled(tr(SCRIPTCAT_UNOFFICIAL), &list),
+            BrowserTone::Status,
+        ));
+    }
+    if shows_checklist(browser) {
+        items.push(text(tr(SCRIPT_CHECKLIST), BrowserTone::Note));
+        for line in [
+            tr("the browser's “Allow User Scripts” switch for the manager (see the steps below);"),
+            tr("the manager's site access: “On all sites”;"),
+            tr("the script is turned on in the manager;"),
+            tr("this is not a private window;"),
+            tr("the tabs with players are reloaded after installing."),
+        ] {
+            items.push(text(format!("• {line}"), BrowserTone::Note));
+        }
+    }
+
+    // 5–7. The buttons, and what the last of them came to.
+    items.push(BrowserItem::Buttons);
+    if let Some(message) = &state.browser_message {
+        items.push(text(message.clone(), BrowserTone::Status));
+    }
+
+    // 8–10. The notes.
+    items.push(BrowserItem::Gap);
+    for note in [
+        filled(tr(NEEDS_MANAGER), &list),
+        tr(CHROMIUM_SWITCH),
+        tr(RELOAD_TABS),
+        tr(ONE_MANAGER),
+        tr(PER_SITE),
+        tr(REMOVE_SCRIPT),
+        if state.platform.app_presets {
+            tr(REVERB_SCOPE_LINUX)
+        } else {
+            tr(REVERB_SCOPE_WINDOWS)
+        },
+    ] {
+        items.push(text(note, BrowserTone::Note));
+    }
+    items
+}
+
+/// The font and colour of a text of `tone`.
+fn browser_text_style(tone: BrowserTone, palette: Palette) -> (egui::FontId, Color32) {
+    match tone {
+        BrowserTone::Heading => (normal_font(), palette.color(FxColor::HighlightedText)),
+        BrowserTone::Status => (small_font(), palette.color(FxColor::DefaultText)),
+        BrowserTone::Note => (small_font(), palette.color(FxColor::HintText)),
+    }
+}
+
+/// The pane's column: under the title, the pane's margin in from its left, and the scroll bar's
+/// room short of its right.
+#[must_use]
+pub fn browser_body_rect(pane: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(
+            pane.left() + X_MARGIN,
+            pane_title_rect(pane).bottom() + BROWSER_TOP_GAP,
+        ),
+        pos2(pane.right() - X_MARGIN / 2.0, pane.bottom() - Y_MARGIN),
+    )
+}
+
+/// The width the items are laid out at in `body`: the scroll bar keeps its room.
+#[must_use]
+pub fn browser_column_width(body: Rect) -> f32 {
+    body.width() - BROWSER_SCROLL_BAR
+}
+
+/// The pane's items with their rectangles, from `origin` down, `width` wide, and the column's
+/// whole height.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowserLayout {
+    pub items: Vec<(BrowserItem, Rect)>,
+    pub height: f32,
+}
+
+/// A text button's width for `label`: the label and its room, at least [`BROWSER_BUTTON_MIN`]
+/// and at most `room`.
+fn browser_button_width(ctx: &Context, label: &str, room: f32) -> f32 {
+    let text = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                label.to_owned(),
+                super::text_button_font(BROWSER_BUTTON_HEIGHT),
+                Color32::PLACEHOLDER,
+            )
+            .size()
+            .x
+    });
+    (text + 2.0 * BROWSER_BUTTON_PAD)
+        .max(BROWSER_BUTTON_MIN)
+        .min(room)
+}
+
+/// The three buttons in `rect`'s width, from its top left, left to right and on to a new row
+/// where the next one does not fit.
+#[must_use]
+pub fn browser_buttons(
+    ctx: &Context,
+    labels: &[(BrowserButton, String)],
+    rect: Rect,
+) -> Vec<(BrowserButton, Rect)> {
+    let mut placed = Vec::new();
+    let mut x = rect.left();
+    let mut y = rect.top();
+    for (button, label) in labels {
+        let width = browser_button_width(ctx, label, rect.width());
+        if x > rect.left() && x + width > rect.right() + 0.5 {
+            x = rect.left();
+            y += BROWSER_BUTTON_HEIGHT + BROWSER_BUTTON_GAP;
+        }
+        placed.push((
+            *button,
+            Rect::from_min_size(pos2(x, y), vec2(width, BROWSER_BUTTON_HEIGHT)),
+        ));
+        x += width + BROWSER_BUTTON_GAP;
+    }
+    placed
+}
+
+/// «По умолчанию»'s rectangle in its row.
+#[must_use]
+pub fn browser_defaults_rect(ctx: &Context, label: &str, row: Rect) -> Rect {
+    Rect::from_min_size(
+        row.min,
+        vec2(
+            browser_button_width(ctx, label, row.width()),
+            BROWSER_BUTTON_HEIGHT,
+        ),
+    )
+}
+
+/// The three picker segments in the picker's row, in [`PICKER_MODES`]' order.
+#[must_use]
+pub fn picker_segments(row: Rect) -> [(SpeedMode, Rect); 3] {
+    let width = row.width() / 3.0;
+    let mut at = 0.0;
+    PICKER_MODES.map(|mode| {
+        let left = row.left() + width * at;
+        at += 1.0;
+        (
+            mode,
+            Rect::from_min_max(pos2(left, row.top()), pos2(left + width, row.bottom())),
+        )
+    })
+}
+
+/// The quick values of `mode` in their row: equal, at most [`QUICK_MAX`] wide, from the left.
+#[must_use]
+pub fn quick_value_rects(mode: SpeedMode, row: Rect) -> Vec<(f64, Rect)> {
+    let values = mode.quick_values();
+    if values.is_empty() {
+        return Vec::new();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let count = values.len() as f32;
+    let width = ((row.width() - QUICK_GAP * (count - 1.0)) / count).min(QUICK_MAX);
+    let mut x = row.left();
+    values
+        .iter()
+        .map(|&value| {
+            let rect = Rect::from_min_size(pos2(x, row.top()), vec2(width, row.height()));
+            x += width + QUICK_GAP;
+            (value, rect)
+        })
+        .collect()
+}
+
+/// Lay `items` out from `origin` down, `width` wide, as the pane draws them in the translation
+/// `tr` (which the buttons' row needs, to know whether it wraps).
+#[must_use]
+pub fn browser_layout(
+    ctx: &Context,
+    tr: Translate<'_>,
+    state: &SettingsState,
+    items: Vec<BrowserItem>,
+    origin: egui::Pos2,
+    width: f32,
+) -> BrowserLayout {
+    let palette = Palette::new(crossfx_core::ThemeMode::Dark);
+    let labels = browser_button_labels(tr, &state.browser);
+    let mut placed = Vec::with_capacity(items.len());
+    let mut y = origin.y;
+    let mut after_item = false;
+    for item in items {
+        if item == BrowserItem::Gap {
+            y += BROWSER_GROUP_GAP;
+            after_item = false;
+            continue;
+        }
+        if after_item {
+            y += BROWSER_GAP;
+        }
+        let height = match &item {
+            BrowserItem::ShowSwitch | BrowserItem::RememberSwitch => BROWSER_SWITCH_HEIGHT,
+            BrowserItem::Text { text, tone } => {
+                let (font, colour) = browser_text_style(*tone, palette);
+                ctx.fonts_mut(|fonts| fonts.layout(text.clone(), font, colour, width))
+                    .size()
+                    .y
+            }
+            BrowserItem::Picker => BROWSER_PICKER_HEIGHT,
+            BrowserItem::QuickValues => BROWSER_QUICK_HEIGHT,
+            BrowserItem::RateValue | BrowserItem::StrengthValue => BROWSER_VALUE_HEIGHT,
+            BrowserItem::RateSlider | BrowserItem::StrengthSlider => BROWSER_SLIDER_HEIGHT,
+            BrowserItem::Defaults => BROWSER_BUTTON_HEIGHT,
+            BrowserItem::Buttons => {
+                let row = Rect::from_min_size(pos2(origin.x, 0.0), vec2(width, 0.0));
+                browser_buttons(ctx, &labels, row)
+                    .last()
+                    .map_or(BROWSER_BUTTON_HEIGHT, |(_, last)| last.bottom())
+            }
+            BrowserItem::Gap => 0.0,
+        };
+        placed.push((
+            item,
+            Rect::from_min_size(pos2(origin.x, y), vec2(width, height)),
+        ));
+        y += height;
+        after_item = true;
+    }
+    BrowserLayout {
+        items: placed,
+        height: y - origin.y,
+    }
+}
+
+/// Settings ▸ Browser (design §5.2).
+fn browser_pane(
+    ui: &mut Ui,
+    pane: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let body = browser_body_rect(pane);
+    let width = browser_column_width(body);
+    let items = browser_items(&tr, state);
+    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(id.with("browser-scroll"))
+            .auto_shrink([false, false])
+            .max_height(body.height())
+            .show(ui, |ui| {
+                let origin = ui.cursor().min;
+                let layout = browser_layout(ui.ctx(), &tr, state, items, origin, width);
+                ui.allocate_rect(
+                    Rect::from_min_size(origin, vec2(width, layout.height)),
+                    Sense::hover(),
+                );
+                for (item, rect) in &layout.items {
+                    browser_item(ui, item, *rect, state, palette, id, response);
+                }
+            });
+    });
+}
+
+/// Draw one item of the pane in `rect` and report what was done with it.
+#[allow(clippy::too_many_lines)]
+fn browser_item(
+    ui: &mut Ui,
+    item: &BrowserItem,
+    rect: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let settings = &state.settings;
+    let picked = state.picked_speed_mode();
+    let text_colour = palette.color(FxColor::DefaultText);
+    let strong = palette.color(FxColor::HighlightedText);
+    match item {
+        BrowserItem::ShowSwitch => {
+            let shown = !settings.speed_modes_off;
+            if toggle(
+                ui,
+                rect,
+                &tr(SHOW_SPEED_MODES),
+                shown,
+                true,
+                palette,
+                id.with("show-speed-modes"),
+            ) {
+                response.push(SettingsAction::SetSpeedModesShown(!shown));
+            }
+        }
+        BrowserItem::RememberSwitch => {
+            let on = settings.speed_mode_remember;
+            if toggle(
+                ui,
+                rect,
+                &tr(REMEMBER_SPEED_MODE),
+                on,
+                true,
+                palette,
+                id.with("remember-speed-mode"),
+            ) {
+                response.push(SettingsAction::SetSpeedRemember(!on));
+            }
+        }
+        BrowserItem::Text { text, tone } => {
+            let (font, colour) = browser_text_style(*tone, palette);
+            draw_wrapped(ui.painter(), text, font, colour, rect);
+        }
+        BrowserItem::Picker => {
+            let painter = ui.painter().clone();
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(6),
+                palette.color(FxColor::ControlBackground),
+            );
+            for (mode, segment) in picker_segments(rect) {
+                let selected = mode == picked;
+                let hit = ui.interact(segment, id.with(("speed-pick", mode.key())), Sense::click());
+                if selected {
+                    painter.rect_filled(
+                        segment.shrink(2.0),
+                        CornerRadius::same(5),
+                        palette.color(FxColor::ImageButton),
+                    );
+                } else if hit.hovered() {
+                    painter.rect_filled(
+                        segment.shrink(2.0),
+                        CornerRadius::same(5),
+                        palette.color(FxColor::MenuHighlightBackground),
+                    );
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                draw_fitted(
+                    &painter,
+                    &tr(mode.label()),
+                    crate::theme::semibold(PICKER_LABEL_PX),
+                    if selected { strong } else { text_colour },
+                    segment.shrink2(vec2(PICKER_LABEL_PAD, 0.0)),
+                    Align2::CENTER_CENTER,
+                );
+                if hit.clicked() && !selected {
+                    response.push(SettingsAction::PickSpeedMode(mode));
+                }
+            }
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, palette.divider()),
+                StrokeKind::Inside,
+            );
+        }
+        BrowserItem::QuickValues => {
+            let current = settings
+                .speed_rates()
+                .rate(picked)
+                .map(crate::speed::hundredths);
+            let painter = ui.painter().clone();
+            for (value, cell) in quick_value_rects(picked, rect) {
+                let hundredths = crate::speed::hundredths(value);
+                let on = current == Some(hundredths);
+                let hit = ui.interact(cell, id.with(("speed-quick", hundredths)), Sense::click());
+                let fill = if on {
+                    palette.color(FxColor::ImageButton)
+                } else if hit.hovered() {
+                    palette.color(FxColor::MenuHighlightBackground)
+                } else {
+                    palette.color(FxColor::ControlBackground)
+                };
+                painter.rect_filled(cell, CornerRadius::same(5), fill);
+                draw_fitted(
+                    &painter,
+                    &crate::speed::rate_text(value),
+                    crate::theme::semibold(12.0),
+                    if on { strong } else { text_colour },
+                    cell.shrink2(vec2(4.0, 0.0)),
+                    Align2::CENTER_CENTER,
+                );
+                if hit.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if hit.clicked() && !on {
+                    response.push(SettingsAction::SetSpeedRate {
+                        mode: picked,
+                        hundredths,
+                    });
+                }
+            }
+        }
+        BrowserItem::RateValue => {
+            let rate = settings.speed_rates().rate(picked).unwrap_or(1.0);
+            browser_value_line(
+                ui,
+                rect,
+                &tr("Playback speed"),
+                &crate::speed::rate_text(rate),
+                palette,
+            );
+        }
+        BrowserItem::StrengthValue => {
+            let caption = filled(tr(REVERB_STRENGTH_OF), &tr(SpeedMode::SlowedReverb.label()));
+            browser_value_line(
+                ui,
+                rect,
+                &caption,
+                &crate::speed::percent_text(settings.reverb_strength().percent()),
+                palette,
+            );
+        }
+        BrowserItem::RateSlider => {
+            let (Some(rate), Some(range)) =
+                (settings.speed_rates().rate(picked), picked.rate_range())
+            else {
+                return;
+            };
+            let mut value = rate;
+            let slider = egui::Slider::new(&mut value, range)
+                .step_by(crossfx_core::speed::RATE_STEP)
+                .show_value(false);
+            let changed = ui
+                .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                    ui.spacing_mut().slider_width = rect.width();
+                    ui.add(slider).changed()
+                })
+                .inner;
+            // Only a move to another step: the slider's own rounding of 0.85 to
+            // 0.8500000000000001 is none.
+            let hundredths = crate::speed::hundredths(value);
+            if changed && hundredths != crate::speed::hundredths(rate) {
+                response.push(SettingsAction::SetSpeedRate {
+                    mode: picked,
+                    hundredths,
+                });
+            }
+        }
+        BrowserItem::StrengthSlider => {
+            let percent = settings.reverb_strength().percent();
+            let mut strength = percent;
+            let slider = egui::Slider::new(&mut strength, crate::speed::strength_range())
+                .step_by(f64::from(crossfx_core::speed::STRENGTH_STEP))
+                .show_value(false);
+            let changed = ui
+                .scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+                    ui.spacing_mut().slider_width = rect.width();
+                    ui.add(slider).changed()
+                })
+                .inner;
+            if changed && strength != percent {
+                response.push(SettingsAction::SetReverbStrength(strength));
+            }
+        }
+        BrowserItem::Defaults => {
+            let label = tr("Default");
+            let button = browser_defaults_rect(ui.ctx(), &label, rect);
+            if TextButton::new(&label)
+                .show(ui, button, palette, id.with("speed-defaults"))
+                .clicked()
+            {
+                if let Some(rate) = picked.default_rate() {
+                    response.push(SettingsAction::SetSpeedRate {
+                        mode: picked,
+                        hundredths: crate::speed::hundredths(rate),
+                    });
+                }
+                if picked.has_reverb() {
+                    response.push(SettingsAction::SetReverbStrength(
+                        crossfx_core::ReverbStrength::DEFAULT.percent(),
+                    ));
+                }
+            }
+        }
+        BrowserItem::Buttons => {
+            let labels = browser_button_labels(&tr, &state.browser);
+            for ((button, rect), (_, label)) in browser_buttons(ui.ctx(), &labels, rect)
+                .into_iter()
+                .zip(&labels)
+            {
+                let mut clicked = TextButton::new(label).show(
+                    ui,
+                    rect,
+                    palette,
+                    id.with(("browser-button", button as u8)),
+                );
+                if !settings.hide_help_tooltips {
+                    let tip = match button {
+                        BrowserButton::Install => None,
+                        BrowserButton::Check => Some(tr(CHECK_SCRIPT_TIP)),
+                        BrowserButton::CopyLink => Some(tr(COPY_LINK_TIP)),
+                    };
+                    if let Some(tip) = tip {
+                        clicked = clicked.on_hover_text(icon_button::tooltip_text(&tip, palette));
+                    }
+                }
+                if clicked.clicked() {
+                    response.push(match button {
+                        BrowserButton::Install => SettingsAction::InstallBrowserScript,
+                        BrowserButton::Check => SettingsAction::CheckBrowserScript,
+                        BrowserButton::CopyLink => SettingsAction::CopyBrowserLink,
+                    });
+                }
+            }
+        }
+        BrowserItem::Gap => {}
+    }
+}
+
+/// A caption at the left of `rect` and its value at the right, the caption set smaller before
+/// it is cut where the two do not fit.
+fn browser_value_line(ui: &Ui, rect: Rect, caption: &str, value: &str, palette: Palette) {
+    let painter = ui.painter();
+    let strong = palette.color(FxColor::HighlightedText);
+    let value_font = crate::theme::semibold(13.0);
+    let value_width = painter
+        .layout_no_wrap(value.to_owned(), value_font.clone(), strong)
+        .size()
+        .x;
+    painter.text(
+        rect.right_center(),
+        Align2::RIGHT_CENTER,
+        value,
+        value_font,
+        strong,
+    );
+    draw_fitted(
+        painter,
+        caption,
+        crate::theme::regular(13.0),
+        palette.color(FxColor::DefaultText),
+        Rect::from_min_max(
+            rect.min,
+            pos2(rect.right() - value_width - 8.0, rect.bottom()),
+        ),
+        Align2::LEFT_CENTER,
+    );
 }
 
 // =============================================================================================

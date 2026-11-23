@@ -1,0 +1,13 @@
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <g id="24 / basic / browser">
+    <!-- Window frame -->
+    <rect x="3.75" y="4.75" width="16.5" height="14.5" rx="2.5" stroke="#7E7E7E" stroke-width="1.5" fill="none"/>
+
+    <!-- Tab strip: one tab, and the rule under it -->
+    <path d="M4.5 8.75H19.5" stroke="#7E7E7E" stroke-width="1.5" stroke-linecap="round" fill="none"/>
+    <path d="M6 8.75V6.5H11.5V8.75" stroke="#7E7E7E" stroke-width="1.5" stroke-linejoin="round" fill="none"/>
+
+    <!-- What it plays -->
+    <path d="M10.25 11.6V16.4C10.25 16.95 10.85 17.3 11.33 17.02L15.5 14.62C15.98 14.34 15.98 13.66 15.5 13.38L11.33 10.98C10.85 10.7 10.25 11.05 10.25 11.6Z" fill="#7E7E7E"/>
+  </g>
+</svg>

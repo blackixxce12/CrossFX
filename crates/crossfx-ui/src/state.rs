@@ -137,6 +137,20 @@ pub struct BrowserSummary {
     /// The preferred-port line (design §2.2), translated, while the server listens on a later
     /// candidate.
     pub port_line: Option<String>,
+    /// Requests for the script under a dead install link: a Greasemonkey 4 update check, or an
+    /// old link (design §2.4).
+    pub stale_install_fetches: u64,
+    /// A ScriptCat frame polls while ScriptCat is not an official manager but should work
+    /// (`SCRIPTCAT_STATUS` `ShouldWork` or `Unchecked`, design §2.1, 9.N2): Settings ▸ Browser
+    /// shows the note that says so.
+    pub scriptcat_unofficial: bool,
+    /// The managers every recommendation names, translated: "Tampermonkey or Violentmonkey", or
+    /// with ScriptCat while it is official (`managers::recommended`). Empty: the two-name form.
+    pub managers: String,
+    /// The script's key was made anew this run (`browser.toml` lost or damaged) and no script has
+    /// polled with it since: every copy installed before needs installing again (design §2.4,
+    /// "Key changed"), and the tab's button says «Установить заново…».
+    pub key_lost: bool,
 }
 
 /// One preset as the combo box needs it.

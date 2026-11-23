@@ -171,10 +171,21 @@ pub fn reverb_line(state: &UiState) -> Option<String> {
 /// [`reverb_line`] in the translation `tr`.
 #[must_use]
 pub fn reverb_line_in(tr: Translate<'_>, state: &UiState) -> Option<String> {
-    if state.speed_mode != SpeedMode::SlowedReverb || state.browser.reverb_in_page > 0 {
+    reverb_line_for(tr, state.speed_mode, &state.browser)
+}
+
+/// [`reverb_line_in`] for the selected mode `mode` and what is known of the browser: what
+/// Settings ▸ Browser shows, which has no [`UiState`].
+#[must_use]
+pub fn reverb_line_for(
+    tr: Translate<'_>,
+    mode: SpeedMode,
+    browser: &BrowserSummary,
+) -> Option<String> {
+    if mode != SpeedMode::SlowedReverb || browser.reverb_in_page > 0 {
         return None;
     }
-    Some(match state.browser.reverb_trouble? {
+    Some(match browser.reverb_trouble? {
         SpeedReverbTrouble::OriginalFxSound => {
             tr("Reverb unavailable: the original FxSound is running")
         }
@@ -196,14 +207,25 @@ pub fn status_lines(state: &UiState) -> Vec<String> {
 /// [`status_lines`] in the translation `tr`.
 #[must_use]
 pub fn status_lines_in(tr: Translate<'_>, state: &UiState) -> Vec<String> {
-    let mut lines = vec![status_line_in(tr, &state.browser)];
-    lines.extend(reverb_line_in(tr, state));
-    if state.browser.duplicates > 0 {
+    status_lines_for(tr, state.speed_mode, &state.browser)
+}
+
+/// [`status_lines_in`] for the selected mode `mode` and what is known of the browser: what
+/// Settings ▸ Browser shows, which has no [`UiState`].
+#[must_use]
+pub fn status_lines_for(
+    tr: Translate<'_>,
+    mode: SpeedMode,
+    browser: &BrowserSummary,
+) -> Vec<String> {
+    let mut lines = vec![status_line_in(tr, browser)];
+    lines.extend(reverb_line_for(tr, mode, browser));
+    if browser.duplicates > 0 {
         lines.push(tr(
             "The script is installed in more than one manager: keep it in one.",
         ));
     }
-    lines.extend(state.browser.port_line.clone());
+    lines.extend(browser.port_line.clone());
     lines
 }
 

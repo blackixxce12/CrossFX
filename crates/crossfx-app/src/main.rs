@@ -1931,6 +1931,11 @@ impl<'a> Shell<'a> {
         // the changelog is open on top, in which case Escape is its.
         let escaped = !self.changelog && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let closed = self.act_on_settings(&response.actions, &mut state);
+        // Settings ▸ Browser ▸ «Скопировать ссылку»: the link the controller made, on the
+        // clipboard through egui (design §5.2, item 7).
+        if let Some(link) = state.browser_clipboard.take() {
+            ctx.copy_text(link);
+        }
         if !(escaped || closed) {
             self.settings = Some(state);
         }
