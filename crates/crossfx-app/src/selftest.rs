@@ -507,7 +507,8 @@ fn check_browser_server(probe: &BrowserProbe) -> Check {
                     return Check::fail(
                         NAME,
                         format!(
-                            "ports {} all in use: a running CrossFX holds one, and if none runs \n                             the browser script cannot reach CrossFX",
+                            "ports {} all in use: a running CrossFX holds one, and if none runs \
+                             the browser script cannot reach CrossFX",
                             list(&held)
                         ),
                     );

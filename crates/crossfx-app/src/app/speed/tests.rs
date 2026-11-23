@@ -807,6 +807,19 @@ fn the_self_test_reports_the_instance_s_server() {
     env.browser = BrowserProbe::Ports(vec![held]);
     let report = crate::selftest::run(&env);
     assert!(!report.ok(), "every port held");
+    let rendered = report.render(false);
+    let line = rendered
+        .lines()
+        .find(|line| line.starts_with("browser_server:"))
+        .unwrap_or_else(|| panic!("{rendered}"));
+    assert_eq!(
+        line,
+        format!(
+            "browser_server: fail ports {held} all in use: a running CrossFX holds one, and if \
+             none runs the browser script cannot reach CrossFX"
+        ),
+        "one line, no stray break"
+    );
     env.browser = BrowserProbe::Skip;
     assert!(
         crate::selftest::run(&env)
