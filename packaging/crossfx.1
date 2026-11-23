@@ -583,6 +583,23 @@ With no CrossFX running, the list is read from the store,
 .IR ~/.config/crossfx/apps.toml ,
 nothing in it running, and nothing is started. Every other option on the
 same command line is ignored.
+.SS Speed modes
+.TP
+.BI \-\-speed\-mode= MODE
+Choose the speed mode the browser script plays every player in the browser at:
+.BR original " (also " normal "), " slowed ", " speed " or " slowed_reverb
+(also
+.BR slowed\-reverb " and " slowed+reverb ).
+It needs the browser script, installed once from Settings \(-> Browser in
+Tampermonkey or Violentmonkey; the rates, the reverb strength and whether the
+mode is remembered across restarts are set there. With the power off the
+browser plays at normal speed. Refused while the speed modes are hidden.
+.TP
+.B \-\-browser\-install\-url
+Print a fresh link to the browser script's installation page, valid for ten
+minutes, and exit. It asks the running CrossFX, as
+.B \-\-status
+does, opens nothing by itself, and is refused with no CrossFX running.
 .SS Shortcut targets
 .PP
 These exist so a compositor keybinding has something to call. They have no

@@ -211,3 +211,4 @@ countries: cn sg
 "the tabs with players are reloaded after installing." = "安装后已重新加载有播放器的标签页。"
 "this is not a private window;" = "这不是隐私窗口；"
 "Port %s is in use by another program. CrossFX is running on port %s." = "端口 %s 正被其他程序占用。CrossFX 正在端口 %s 上运行。"
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "浏览器脚本的密钥已丢失：请重新安装浏览器脚本（设置 > 浏览器）"

@@ -213,3 +213,4 @@ countries: fr
 "the tabs with players are reloaded after installing." = "les onglets avec des lecteurs ont été rechargés après l’installation."
 "this is not a private window;" = "ce n’est pas une fenêtre de navigation privée ;"
 "Port %s is in use by another program. CrossFX is running on port %s." = "Le port %s est utilisé par un autre programme. CrossFX fonctionne sur le port %s."
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "La clé du script pour navigateur a été perdue : réinstallez le script pour navigateur (Paramètres > Navigateur)"

@@ -211,3 +211,4 @@ countries: id
 "the tabs with players are reloaded after installing." = "tab dengan pemutar sudah dimuat ulang setelah pemasangan."
 "this is not a private window;" = "ini bukan jendela pribadi;"
 "Port %s is in use by another program. CrossFX is running on port %s." = "Port %s sedang dipakai program lain. CrossFX berjalan di port %s."
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "Kunci skrip peramban hilang: pasang ulang skrip peramban (Pengaturan > Peramban)"

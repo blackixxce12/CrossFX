@@ -210,3 +210,4 @@ countries: fi
 "the tabs with players are reloaded after installing." = "soitinten välilehdet on ladattu uudelleen asennuksen jälkeen."
 "this is not a private window;" = "tämä ei ole yksityinen ikkuna;"
 "Port %s is in use by another program. CrossFX is running on port %s." = "Toinen ohjelma käyttää porttia %s. CrossFX toimii portissa %s."
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "Selainskriptin avain katosi: asenna selainskripti uudelleen (Asetukset > Selain)"

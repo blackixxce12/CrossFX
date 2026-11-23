@@ -101,6 +101,29 @@ pub enum AppEvent {
     },
     /// «Как в оригинальном FxSound LLC» / "Like the original FxSound LLC" moved to another level.
     WindowsParity { level: WindowsParity },
+    /// The speed modes (item 3.10, design §5.4): the selected mode, the one in effect, the selected
+    /// mode's rate (`None` for Normal), the reverb strength in per cent, and the two switches. A
+    /// rate or strength drag says it at most once a second, and its last value always.
+    SpeedMode {
+        mode: crossfx_core::SpeedMode,
+        effective: crossfx_core::SpeedMode,
+        rate: Option<f64>,
+        strength: u8,
+        hidden: bool,
+        remember: bool,
+    },
+    /// The browser server and the reverb (design §5.4), at most once a second: where it listens
+    /// (`None` while it does not), why not, the frames polling and the players playing at the
+    /// mode's rate, the reverb's state and reason, and the newest script revision seen.
+    Browser {
+        listening: Option<String>,
+        error: Option<String>,
+        frames: u32,
+        playing: u32,
+        reverb: &'static str,
+        reverb_reason: Option<&'static str>,
+        script_seen: u32,
+    },
     /// The window was opened or hidden to the tray.
     Window { visible: bool },
     /// The instance is quitting; the stream ends right after this.
@@ -149,6 +172,8 @@ impl AppEvent {
             Self::Calibrated(_) => "calibrated",
             Self::AppRouted { .. } => "app_routed",
             Self::WindowsParity { .. } => "windows_parity",
+            Self::SpeedMode { .. } => "speed_mode",
+            Self::Browser { .. } => "browser",
             Self::Window { .. } => "window",
             Self::Quit => "quit",
         }
@@ -321,6 +346,38 @@ impl AppEvent {
                 ("preset", Value::from(preset.clone())),
             ],
             Self::WindowsParity { level } => vec![("level", Value::from(level.key()))],
+            Self::SpeedMode {
+                mode,
+                effective,
+                rate,
+                strength,
+                hidden,
+                remember,
+            } => vec![
+                ("mode", Value::from(mode.key())),
+                ("effective", Value::from(effective.key())),
+                ("rate", Value::from(*rate)),
+                ("strength", Value::from(*strength)),
+                ("hidden", Value::from(*hidden)),
+                ("remember", Value::from(*remember)),
+            ],
+            Self::Browser {
+                listening,
+                error,
+                frames,
+                playing,
+                reverb,
+                reverb_reason,
+                script_seen,
+            } => vec![
+                ("listening", Value::from(listening.clone())),
+                ("error", Value::from(error.clone())),
+                ("frames", Value::from(*frames)),
+                ("playing", Value::from(*playing)),
+                ("reverb", Value::from(*reverb)),
+                ("reverb_reason", Value::from(*reverb_reason)),
+                ("script_seen", Value::from(*script_seen)),
+            ],
             Self::Window { visible } => vec![("visible", Value::from(*visible))],
             Self::Quit => Vec::new(),
         }

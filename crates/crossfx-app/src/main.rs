@@ -408,6 +408,10 @@ fn main() -> eframe::Result<()> {
     let (sleep_tx, sleep_rx) = crossbeam_channel::unbounded();
     let sleep = SleepWatch::start(WakingSender::new(sleep_tx, waker.clone()));
 
+    // Step 7: the browser script's loopback server (item 3.10, design §2.2), in this primary instance
+    // only. It listens only while the speed modes want it; its events wake the pump.
+    app.serve_the_browser(&waker);
+
     let mut runtime = Runtime {
         app,
         #[cfg(target_os = "linux")]
@@ -933,6 +937,8 @@ impl Runtime {
         if let Some(dbus) = self.dbus.take() {
             dbus.shutdown();
         }
+        // The browser script hears `rate: null` for a second, then the port closes (design §2.2).
+        self.app.stop_the_browser_server();
         drop(self.sleep.take());
         self.app.shutdown();
         if let Some(tray) = &self.tray {

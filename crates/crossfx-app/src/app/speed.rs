@@ -1,0 +1,983 @@
+//! The speed modes in the controller (item 3.10, `speed-modes/design.md` §2.2, §3, §4.5–§4.6,
+//! §5.4; WP5): the mode, its rates and the reverb strength as the user sets them, the loopback
+//! server the browser script polls, and the reverb gate that engages CrossFX's Hall.
+//!
+//! - **The mode** lives in [`crossfx_core::Settings::speed_mode`] in memory. A save writes it only while
+//!   remembering is on ([`crossfx_core::Settings::sanitise`] on the saved copy), and a load restores it only
+//!   then (the owner's answer 9.5); nothing here calls `sanitise` on the live settings, which
+//!   would reset the selected mode.
+//! - **The effective mode** is Normal with the power off (answer 9.4), at «Like the original
+//!   FxSound LLC» = Everything and with the speed modes hidden by the user
+//!   ([`crossfx_core::Settings::effective_speed_mode`]).
+//! - **The server** ([`crate::browser::Server`]) runs only in the primary instance, which asks for
+//!   it with [`App::serve_the_browser`]; it listens while the speed modes are shown and the
+//!   selected mode is not Normal, a script was seen before, or an install link is alive (§2.2).
+//!   Every change of what it serves is published at once; the server itself coalesces rate and
+//!   strength changes to four a second (§2.2), so a slider drag may publish every frame.
+//! - **The gate** (§2.3, §4.5): the server tells the app its edges ([`BrowserEvent::Engaged`]);
+//!   while it is up, the speakers' snapshot carries [`ModeReverb::Hall`] at the strength, and
+//!   [`ModeReverb::Off`] otherwise — always with the power off, never on a per-application route
+//!   (those build their own parameters, `per_app::music_route_params`).
+//! - **The stream** (`--watch`, D-Bus): [`AppEvent::SpeedMode`] on every change, a rate or
+//!   strength change at most once a second (the last value always said), and
+//!   [`AppEvent::Browser`] at most once a second while the server's counts or the reverb's state
+//!   change (§5.4).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender};
+use crossfx_core::{DeviceDirection, ModeReverb, SpeedMode};
+
+use super::App;
+use crate::browser::secrets::{BrowserFile, Origin};
+use crate::browser::{
+    self, BrowserEvent, BrowserStatus, NonceKind, ReverbParams, Server, ServerConfig, Snapshot,
+    StartError, managers,
+};
+use crate::events::AppEvent;
+
+/// Why the command line and D-Bus refuse a mode while the speed modes are hidden (design §5.4).
+/// Plain English, as every refusal of theirs.
+pub const SPEED_MODES_HIDDEN: &str = "the speed modes are hidden: tick Settings > Browser > Show \
+                                      speed modes (and keep Settings > Experimental > Like the \
+                                      original FxSound LLC below Everything) first";
+
+/// At most one [`AppEvent::SpeedMode`] for a rate or strength change, and one
+/// [`AppEvent::Browser`], per this long (design §5.4).
+pub const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long a server that could not start (every port busy, `browser.toml` held by another
+/// program) waits before it tries again.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The reinstall notice: `browser.toml` was unreadable or damaged, so new secrets were made and
+/// every installed script now gets only `404`s (design §2.2, §2.4 "Key changed").
+pub const REINSTALL_NOTICE: &str = "The browser script's key was lost: install the browser \
+                                    script again (Settings > Browser)";
+
+/// The reverb's state, as `--status` names it (design §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverbState {
+    /// The effective mode is not Slowed + Reverb.
+    Off,
+    /// Slowed + Reverb, nothing audible needs CrossFX's reverb yet.
+    Waiting,
+    /// CrossFX's Hall is engaged by the gate.
+    On,
+    /// Only the pages' own reverb plays.
+    InPage,
+    /// CrossFX's reverb cannot sound ([`ReverbReason`]).
+    Unavailable,
+}
+
+impl ReverbState {
+    /// The spelling in the status and the stream.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Waiting => "waiting",
+            Self::On => "on",
+            Self::InPage => "in_page",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Why CrossFX's reverb cannot sound (design §2.3, §4.5, §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReverbReason {
+    /// Windows: the original FxSound runs, and the output lane stands aside for it.
+    OriginalFxSound,
+    /// No output lane: no engine, the lane switched off, or not attached to any device.
+    NoOutputLane,
+    /// Linux: every browser stream plays on a per-application route, off the lane the Hall runs
+    /// on.
+    BrowserNotOnLane,
+    /// The power is off: no reverb without the limiter (answer 9.4).
+    PowerOff,
+}
+
+impl ReverbReason {
+    /// The spelling in the status and the stream.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::OriginalFxSound => "original_fxsound",
+            Self::NoOutputLane => "no_output_lane",
+            Self::BrowserNotOnLane => "browser_not_on_lane",
+            Self::PowerOff => "power_off",
+        }
+    }
+}
+
+/// How the server is hosted: given by [`App::serve_the_browser`] (the primary instance) or a
+/// test's [`App::serve_the_browser_for_tests`]. Without one the server never starts.
+struct Host {
+    /// The ports to try; `None` for `browser.toml`'s order ([`browser::port_order`]).
+    ports: Option<Vec<u16>>,
+    /// `browser.toml`; `None` keeps the secrets in [`Host::memory`] only (tests).
+    file_path: Option<PathBuf>,
+    /// The secrets of a host without a file, reused at every start.
+    memory: Option<BrowserFile>,
+    /// What wakes the GUI thread for the server's events.
+    waker: Option<crate::wake::Waker>,
+    /// How long a stop serves Normal first.
+    stop_grace: Duration,
+    /// Stop on a thread of its own, so that the window does not wait out the grace (the
+    /// shutdown always waits).
+    stop_in_background: bool,
+    /// Open the install script's second tab in the browser ([`BrowserEvent::OpenScript`]).
+    open_urls: bool,
+}
+
+/// What `browser.toml` said while no server runs: for the status and for "a script was seen".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FileFacts {
+    key: bool,
+    script_seen: u32,
+    last_seen_day: Option<u32>,
+}
+
+/// What [`AppEvent::SpeedMode`] last said.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SpeedSaid {
+    mode: SpeedMode,
+    effective: SpeedMode,
+    rate: Option<f64>,
+    strength: u8,
+    hidden: bool,
+    remember: bool,
+}
+
+/// What [`AppEvent::Browser`] last said.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct BrowserSaid {
+    listening: Option<String>,
+    error: Option<String>,
+    frames: u32,
+    playing: u32,
+    reverb: &'static str,
+    reverb_reason: Option<&'static str>,
+    script_seen: u32,
+}
+
+/// The controller's side of the speed modes.
+pub(super) struct BrowserLink {
+    host: Option<Host>,
+    server: Option<Server>,
+    /// A server stopping in the background.
+    stopping: Option<std::thread::JoinHandle<()>>,
+    tx: Sender<BrowserEvent>,
+    rx: Receiver<BrowserEvent>,
+    /// The gate's state as the server last said it.
+    engaged: bool,
+    /// Why the server is not listening although it should: `ports_busy`, `secrets_unreadable`.
+    error: Option<&'static str>,
+    /// When a failed start is tried again.
+    retry_at: Option<Instant>,
+    facts: FileFacts,
+    /// The output lane stands aside for the original FxSound (Windows): its warning was heard and
+    /// the lane has not attached since.
+    original_running: bool,
+    /// The reinstall notice was raised this run.
+    reinstall_said: bool,
+    /// What the stream last said, and when each event may be said again.
+    said: Option<SpeedSaid>,
+    speed_due: Option<Instant>,
+    speed_last: Option<Instant>,
+    browser_said: BrowserSaid,
+    browser_due: Option<Instant>,
+    browser_last: Option<Instant>,
+}
+
+impl Default for BrowserLink {
+    fn default() -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Self {
+            host: None,
+            server: None,
+            stopping: None,
+            tx,
+            rx,
+            engaged: false,
+            error: None,
+            retry_at: None,
+            facts: FileFacts::default(),
+            original_running: false,
+            reinstall_said: false,
+            said: None,
+            speed_due: None,
+            speed_last: None,
+            browser_said: BrowserSaid::default(),
+            browser_due: None,
+            browser_last: None,
+        }
+    }
+}
+
+impl Drop for BrowserLink {
+    fn drop(&mut self) {
+        if let Some(stopping) = self.stopping.take() {
+            let _ = stopping.join();
+        }
+    }
+}
+
+/// Whether `binary` is a browser's program (design §2.3, `browser_not_on_lane`): its last path
+/// component, without `.exe` and in any case.
+#[must_use]
+pub fn is_browser_binary(binary: &str) -> bool {
+    let name = binary
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    matches!(
+        name,
+        "firefox"
+            | "firefox-bin"
+            | "firefox-esr"
+            | "firefox-nightly"
+            | "firefox-developer-edition"
+            | "librewolf"
+            | "waterfox"
+            | "floorp"
+            | "zen"
+            | "zen-bin"
+            | "chrome"
+            | "google-chrome"
+            | "google-chrome-stable"
+            | "chromium"
+            | "chromium-browser"
+            | "brave"
+            | "brave-browser"
+            | "msedge"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+            | "opera"
+            | "vivaldi"
+            | "vivaldi-bin"
+            | "yandex_browser"
+            | "browser"
+    )
+}
+
+impl App {
+    // ------------------------------------------------------------------------------- hosting
+
+    /// Run the browser server in this process, the primary instance (design §2.2), with
+    /// `browser.toml` in [`crossfx_core::Settings::local_dir`]. It listens only while it is wanted
+    /// ([`App::browser_server_wanted`]); `waker` wakes the GUI thread for its events.
+    pub fn serve_the_browser(&mut self, waker: &crate::wake::Waker) {
+        let file_path = BrowserFile::path();
+        self.browser.host = Some(Host {
+            ports: None,
+            file_path,
+            memory: None,
+            waker: Some(waker.clone()),
+            stop_grace: browser::STOP_GRACE,
+            stop_in_background: true,
+            open_urls: true,
+        });
+        self.read_browser_facts();
+        self.refresh_speed();
+    }
+
+    /// [`App::serve_the_browser`] for a test: `ports` only (port 0, or ports the test holds —
+    /// never the real candidates), the secrets of `file` in memory, a stop that waits out
+    /// `stop_grace` on the caller's thread, and no browser opened.
+    #[doc(hidden)]
+    pub fn serve_the_browser_for_tests(
+        &mut self,
+        ports: Vec<u16>,
+        file: BrowserFile,
+        stop_grace: Duration,
+    ) {
+        self.browser.facts = FileFacts {
+            key: true,
+            script_seen: file.script_seen,
+            last_seen_day: file.last_seen_day,
+        };
+        self.browser.host = Some(Host {
+            ports: Some(ports),
+            file_path: None,
+            memory: Some(file),
+            waker: None,
+            stop_grace,
+            stop_in_background: false,
+            open_urls: false,
+        });
+        self.refresh_speed();
+    }
+
+    /// Stop the server for good, serving Normal for its grace first: the shutdown, after D-Bus
+    /// and the control socket (design §2.2).
+    pub fn stop_the_browser_server(&mut self) {
+        if let Some(host) = self.browser.host.as_mut() {
+            host.stop_in_background = false;
+        }
+        self.stop_browser_server_now();
+        self.browser.host = None;
+        if let Some(stopping) = self.browser.stopping.take() {
+            let _ = stopping.join();
+        }
+    }
+
+    /// Read `browser.toml`'s facts (whether secrets exist, the script seen); a file held by
+    /// another program is read again at the next try.
+    fn read_browser_facts(&mut self) {
+        let Some(path) = self
+            .browser
+            .host
+            .as_ref()
+            .and_then(|host| host.file_path.clone())
+        else {
+            return;
+        };
+        match BrowserFile::load(&path) {
+            Ok((file, origin)) => {
+                self.browser.facts = FileFacts {
+                    key: origin == Origin::Read,
+                    script_seen: file.script_seen,
+                    last_seen_day: file.last_seen_day,
+                };
+            }
+            Err(err) => log::warn!("{}: {err}", path.display()),
+        }
+    }
+
+    // ------------------------------------------------------------------------------- reading
+
+    /// The selected speed mode (design §3).
+    #[must_use]
+    pub const fn speed_mode(&self) -> SpeedMode {
+        self.settings.speed_mode
+    }
+
+    /// The mode in effect: Normal with the power off, at Everything, or with the speed modes
+    /// hidden.
+    #[must_use]
+    pub fn effective_speed_mode(&self) -> SpeedMode {
+        if self.state.power && !self.speed_modes_hidden() {
+            self.settings.speed_mode
+        } else {
+            SpeedMode::Original
+        }
+    }
+
+    /// Whether the speed modes are hidden: by the user's opt-out, or at Everything.
+    #[must_use]
+    pub fn speed_modes_hidden(&self) -> bool {
+        self.settings.speed_modes_hidden()
+    }
+
+    /// Whether the browser server should listen now (design §2.2).
+    #[must_use]
+    pub fn browser_server_wanted(&self) -> bool {
+        self.browser.host.is_some()
+            && !self.speed_modes_hidden()
+            && (self.settings.speed_mode != SpeedMode::Original
+                || self.script_seen() > 0
+                || self
+                    .browser
+                    .server
+                    .as_ref()
+                    .is_some_and(Server::has_live_nonce))
+    }
+
+    /// The newest script revision ever seen polling.
+    fn script_seen(&self) -> u32 {
+        self.browser.facts.script_seen
+    }
+
+    /// Why CrossFX's own reverb cannot sound, if it cannot (design §2.3, §4.5). The power is not
+    /// among these: with it off the mode is Normal and nothing is served.
+    #[must_use]
+    pub fn crossfx_reverb_unavailable(&self) -> Option<ReverbReason> {
+        if self.browser.original_running {
+            return Some(ReverbReason::OriginalFxSound);
+        }
+        let slot = super::lane_index(DeviceDirection::Output);
+        if !self.has_audio()
+            || !self.settings.lane_enabled(DeviceDirection::Output)
+            || (self.attachment_heard[slot] && self.attached[slot].is_none())
+        {
+            return Some(ReverbReason::NoOutputLane);
+        }
+        if cfg!(target_os = "linux") && self.browser_off_the_lane() {
+            return Some(ReverbReason::BrowserNotOnLane);
+        }
+        None
+    }
+
+    /// Linux (fix r-14): browsers play, and every one of their streams is on a per-application
+    /// route. `false` when no browser stream is known, or one plays through the lane.
+    fn browser_off_the_lane(&self) -> bool {
+        let mut browsers = self
+            .app_streams()
+            .iter()
+            .filter(|stream| {
+                stream.direction == DeviceDirection::Output && is_browser_binary(&stream.app.binary)
+            })
+            .peekable();
+        browsers.peek().is_some()
+            && browsers.all(|stream| {
+                stream
+                    .route
+                    .as_deref()
+                    .is_some_and(|preset| !preset.is_empty())
+            })
+    }
+
+    /// The reverb's state and reason, as `--status` reports them (design §5.4).
+    #[must_use]
+    pub fn reverb_state(&self) -> (ReverbState, Option<ReverbReason>) {
+        let selected = self.settings.speed_mode;
+        if selected == SpeedMode::SlowedReverb && !self.state.power && !self.speed_modes_hidden() {
+            return (ReverbState::Unavailable, Some(ReverbReason::PowerOff));
+        }
+        if self.effective_speed_mode() != SpeedMode::SlowedReverb {
+            return (ReverbState::Off, None);
+        }
+        let reason = self.crossfx_reverb_unavailable();
+        if self.mode_reverb() != ModeReverb::Off {
+            return (ReverbState::On, None);
+        }
+        let in_page = self
+            .browser
+            .server
+            .as_ref()
+            .is_some_and(|server| server.status().reverb_in_page > 0);
+        match (in_page, reason) {
+            (true, reason) => (ReverbState::InPage, reason),
+            (false, Some(reason)) => (ReverbState::Unavailable, Some(reason)),
+            (false, None) => (ReverbState::Waiting, None),
+        }
+    }
+
+    /// What the speakers' chain runs for the speed modes: the Hall at the strength while the
+    /// gate is up, the effective mode is Slowed + Reverb, CrossFX's reverb can sound and the
+    /// power is on; off otherwise (design §4.5, answer 9.4).
+    #[must_use]
+    pub fn mode_reverb(&self) -> ModeReverb {
+        if self.browser.engaged
+            && self.state.power
+            && self.effective_speed_mode() == SpeedMode::SlowedReverb
+            && self.crossfx_reverb_unavailable().is_none()
+        {
+            ModeReverb::Hall {
+                strength: self.settings.reverb_strength().percent(),
+            }
+        } else {
+            ModeReverb::Off
+        }
+    }
+
+    /// The snapshot the server serves (design §2.3).
+    fn browser_snapshot(&self) -> Snapshot {
+        let mode = self.effective_speed_mode();
+        let strength = self.settings.reverb_strength().percent();
+        Snapshot {
+            mode,
+            rate: self.settings.speed_rates().rate(mode),
+            reverb: Some(ReverbParams::new(
+                strength,
+                &crossfx_core::reverb::HallTuning::current(),
+            )),
+            crossfx_available: self.crossfx_reverb_unavailable().is_none(),
+        }
+    }
+
+    /// The `speed_mode.browser` object of the status (design §5.4): the server's own, or what
+    /// `browser.toml` said while no server runs. Never a secret.
+    #[must_use]
+    pub fn browser_status(&self) -> BrowserStatus {
+        if let Some(server) = &self.browser.server {
+            return server.status();
+        }
+        let today = browser::secrets::unix_day(std::time::SystemTime::now());
+        BrowserStatus {
+            listening: None,
+            error: self
+                .browser_server_wanted()
+                .then_some(self.browser.error)
+                .flatten()
+                .map(str::to_owned),
+            key: self.browser.facts.key,
+            script: browser::script::SCRIPT_REV,
+            script_seen: self.browser.facts.script_seen,
+            last_seen_days: self
+                .browser
+                .facts
+                .last_seen_day
+                .map(|day| today.saturating_sub(day)),
+            sites_rev: browser::script::SiteLists::current().rev,
+            ..BrowserStatus::default()
+        }
+    }
+
+    /// The server's `version` and `mode_since` while it runs: for the tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn browser_versions(&self) -> Option<(u64, u64)> {
+        self.browser.server.as_ref().map(Server::versions)
+    }
+
+    /// The address the server listens on, while it does.
+    #[must_use]
+    pub fn browser_address(&self) -> Option<std::net::SocketAddr> {
+        self.browser.server.as_ref().map(Server::addr)
+    }
+
+    /// The preferred-port line for Settings ▸ Browser (design §2.2), while the server listens on
+    /// a later candidate.
+    #[must_use]
+    pub fn browser_port_notice(&self) -> Option<String> {
+        self.browser
+            .server
+            .as_ref()
+            .and_then(|server| server.port_notice(&crossfx_core::i18n::tr))
+    }
+
+    // ------------------------------------------------------------------------------ changing
+
+    /// Choose the speed mode (design §3.2): served at once (`version` and `mode_since` move), and
+    /// stored only while remembering is on.
+    ///
+    /// # Errors
+    /// [`SPEED_MODES_HIDDEN`] while the speed modes are hidden.
+    pub fn set_speed_mode(&mut self, mode: SpeedMode) -> Result<(), &'static str> {
+        if self.speed_modes_hidden() {
+            return Err(SPEED_MODES_HIDDEN);
+        }
+        if self.settings.speed_mode != mode {
+            self.settings.speed_mode = mode;
+            // The saved copy keeps the mode only while remembering, and drops it at Normal.
+            if self.settings.speed_mode_remember {
+                self.settings_dirty = true;
+            }
+        }
+        self.sync_params_from_state();
+        Ok(())
+    }
+
+    /// Set a rate mode's rate, snapped to its step and range (design §3.1). A change of the
+    /// selected mode's rate is served (`version` moves, `mode_since` does not); any other only
+    /// updates the setting.
+    pub fn set_speed_rate(&mut self, mode: SpeedMode, rate: f64) {
+        if self.settings.set_speed_rate(mode, rate) {
+            self.settings_dirty = true;
+            self.sync_params_from_state();
+        }
+    }
+
+    /// Set the reverb strength, in per cent, snapped to its step and range.
+    pub fn set_reverb_strength(&mut self, percent: u8) {
+        if self.settings.set_reverb_strength(percent) {
+            self.settings_dirty = true;
+            self.sync_params_from_state();
+        }
+    }
+
+    /// Remember the mode across restarts, or not (answer 9.5). Turning it off removes the stored
+    /// mode at this save and never changes the current one.
+    pub fn set_speed_mode_remember(&mut self, on: bool) {
+        if self.settings.speed_mode_remember != on {
+            self.settings.speed_mode_remember = on;
+            self.settings_dirty = true;
+            self.sync_params_from_state();
+        }
+    }
+
+    /// Hide the speed modes, or show them again (9.15 b): hidden stops the server, after it has
+    /// served Normal for its grace.
+    pub fn set_speed_modes_off(&mut self, off: bool) {
+        if self.settings.speed_modes_off != off {
+            self.settings.speed_modes_off = off;
+            self.settings_dirty = true;
+            self.sync_params_from_state();
+        }
+    }
+
+    /// A fresh landing-page link of `kind` (design §5.2): the server starts for it if needed (a
+    /// live link keeps it listening).
+    ///
+    /// # Errors
+    /// The speed modes are hidden, the server cannot listen, or the secrets cannot be saved.
+    pub fn browser_link(&mut self, kind: NonceKind) -> Result<String, String> {
+        if self.speed_modes_hidden() {
+            return Err(SPEED_MODES_HIDDEN.to_owned());
+        }
+        if self.browser.host.is_none() {
+            return Err("the browser server runs only in the running CrossFX".to_owned());
+        }
+        if self.browser.server.is_none() {
+            self.browser.retry_at = None;
+            self.start_browser_server();
+        }
+        let Some(server) = &self.browser.server else {
+            return Err(match self.browser.error {
+                Some("ports_busy") => {
+                    "the browser server cannot listen: all four of its ports are busy".to_owned()
+                }
+                _ => "the browser server cannot start: browser.toml cannot be read".to_owned(),
+            });
+        };
+        let url = server
+            .new_nonce(kind)
+            .map_err(|err| format!("no link for the browser script: {err}"))?;
+        self.refresh_speed();
+        Ok(url)
+    }
+
+    /// «Установить скрипт для браузера»: an `install` link opened in the browser; the script
+    /// follows in a second tab by itself (design §5.2).
+    ///
+    /// # Errors
+    /// As [`App::browser_link`], or the desktop could not open the link.
+    pub fn install_browser_script(&mut self) -> Result<(), String> {
+        let url = self.browser_link(NonceKind::Install)?;
+        if self
+            .browser
+            .host
+            .as_ref()
+            .is_some_and(|host| host.open_urls)
+        {
+            crate::platform::open_url(&url)?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------------ internal
+
+    /// The original FxSound's warning was heard (Windows): the output lane stands aside.
+    pub(super) fn original_fxsound_heard(&mut self, message: &str) {
+        if message == crossfx_core::i18n::tr(crossfx_audio::ORIGINAL_FXSOUND_RUNNING)
+            || message == crossfx_audio::ORIGINAL_FXSOUND_RUNNING
+        {
+            self.browser.original_running = true;
+        }
+    }
+
+    /// The output lane attached: the original FxSound, if it ran, has quit.
+    pub(super) fn output_lane_attached(&mut self) {
+        self.browser.original_running = false;
+    }
+
+    /// Act on what the server said, keep it listening as wanted, and say what is due. Every
+    /// poll.
+    pub(super) fn poll_browser(&mut self, now: Instant) {
+        self.refresh_speed_at(now);
+    }
+
+    /// Act on what the server said: the gate's edges, the install tab, the counts. Right after
+    /// every publish too, whose own gate edge it then hears at once.
+    fn take_browser_events(&mut self) {
+        let events: Vec<BrowserEvent> = self.browser.rx.try_iter().collect();
+        let mut counts = false;
+        for event in events {
+            match event {
+                BrowserEvent::Engaged(engaged) => self.browser.engaged = engaged,
+                BrowserEvent::OpenScript { url } => {
+                    if self
+                        .browser
+                        .host
+                        .as_ref()
+                        .is_some_and(|host| host.open_urls)
+                        && let Err(err) = crate::platform::open_url(&url)
+                    {
+                        log::warn!("could not open the browser script's install tab: {err}");
+                    }
+                }
+                BrowserEvent::Clients => counts = true,
+            }
+        }
+        if counts && let Some(server) = &self.browser.server {
+            let status = server.status();
+            self.browser.facts.script_seen = status.script_seen;
+            self.browser.facts.key = true;
+        }
+    }
+
+    /// When the stream has something to say that nothing will wake the controller for.
+    pub(super) fn speed_deadline(&self) -> Option<Instant> {
+        self.browser
+            .speed_due
+            .into_iter()
+            .chain(self.browser.browser_due)
+            .chain(
+                self.browser
+                    .retry_at
+                    .filter(|_| self.browser_server_wanted()),
+            )
+            .min()
+    }
+
+    /// Bring everything the speed modes drive up to date: the server running or not, what it
+    /// serves, the speakers' Hall, and the stream.
+    pub(super) fn refresh_speed(&mut self) {
+        self.refresh_speed_at(Instant::now());
+    }
+
+    fn refresh_speed_at(&mut self, now: Instant) {
+        self.keep_the_server_as_wanted(now);
+        if let Some(server) = &self.browser.server {
+            server.publish(self.browser_snapshot());
+        } else {
+            self.browser.engaged = false;
+        }
+        self.take_browser_events();
+        // The gate's edges and the lane's availability reach the speakers here; every other
+        // change of the snapshot goes through `sync_params_from_state`.
+        let reverb = self.mode_reverb();
+        if self.params_sent_reverb != reverb {
+            self.params_sent_reverb = reverb;
+            let params = self.played_params();
+            if let Some(engine) = self.engine.as_mut() {
+                engine.set_params(params);
+            }
+        }
+        self.say_speed(now);
+        self.say_browser(now);
+    }
+
+    /// Start or stop the server as [`App::browser_server_wanted`] says.
+    fn keep_the_server_as_wanted(&mut self, now: Instant) {
+        let wanted = self.browser_server_wanted();
+        if self.browser.server.is_some() {
+            if !wanted {
+                self.stop_browser_server_now();
+            }
+            return;
+        }
+        if !wanted {
+            self.browser.error = None;
+            self.browser.retry_at = None;
+            return;
+        }
+        if self.browser.retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.start_browser_server();
+    }
+
+    /// Start the server now; on failure, say why in the status and try again later.
+    fn start_browser_server(&mut self) {
+        let Some(host) = self.browser.host.as_mut() else {
+            return;
+        };
+        if let Some(stopping) = self.browser.stopping.take() {
+            let _ = stopping.join();
+        }
+        let loaded = match (&host.file_path, &host.memory) {
+            (Some(path), _) => BrowserFile::load(path),
+            (None, Some(file)) => Ok((file.clone(), Origin::Read)),
+            (None, None) => BrowserFile::new().map(|file| (file, Origin::Created)),
+        };
+        let (file, origin) = match loaded {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                log::warn!("the browser server cannot read its secrets: {err}");
+                self.browser.error = Some("secrets_unreadable");
+                self.browser.retry_at = Some(Instant::now() + RETRY_INTERVAL);
+                return;
+            }
+        };
+        let tx = self.browser.tx.clone();
+        let waker = host.waker.clone();
+        let notify = Arc::new(move |event: BrowserEvent| {
+            let _ = tx.send(event);
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+        });
+        let config = ServerConfig {
+            ports: host
+                .ports
+                .clone()
+                .unwrap_or_else(|| browser::port_order(file.last_port)),
+            file: file.clone(),
+            file_path: host.file_path.clone(),
+            file_origin: origin,
+            scriptcat: managers::SCRIPTCAT_STATUS,
+            stop_grace: host.stop_grace,
+            rate_limit: browser::RATE_LIMIT,
+            notify,
+        };
+        match Server::start(config) {
+            Ok(server) => {
+                log::info!("browser server: listening on {}", server.addr());
+                self.browser.error = None;
+                self.browser.retry_at = None;
+                self.browser.facts = FileFacts {
+                    key: true,
+                    script_seen: file.script_seen,
+                    last_seen_day: file.last_seen_day,
+                };
+                let port_notice = server.port_notice(&crossfx_core::i18n::tr);
+                server.publish(self.browser_snapshot());
+                self.browser.server = Some(server);
+                if let Some(notice) = port_notice {
+                    self.raise_notice(notice);
+                }
+                if origin == Origin::Regenerated && !self.browser.reinstall_said {
+                    self.browser.reinstall_said = true;
+                    self.raise_notice(crossfx_core::i18n::tr(REINSTALL_NOTICE));
+                }
+            }
+            Err(StartError::PortsBusy) => {
+                log::warn!("browser server: every port is busy");
+                self.browser.error = Some("ports_busy");
+                self.browser.retry_at = Some(Instant::now() + RETRY_INTERVAL);
+            }
+            Err(StartError::Io(err)) => {
+                log::warn!("browser server: {err}");
+                self.browser.error = Some("ports_busy");
+                self.browser.retry_at = Some(Instant::now() + RETRY_INTERVAL);
+            }
+        }
+    }
+
+    /// Stop the server: Normal served for its grace (on a thread of its own while the app runs),
+    /// then the port closed. The gate is down from now on.
+    fn stop_browser_server_now(&mut self) {
+        let Some(server) = self.browser.server.take() else {
+            return;
+        };
+        let status = server.status();
+        self.browser.facts.script_seen = status.script_seen;
+        self.browser.facts.last_seen_day = status.last_seen_days.map(|days| {
+            browser::secrets::unix_day(std::time::SystemTime::now()).saturating_sub(days)
+        });
+        self.browser.engaged = false;
+        let background = self
+            .browser
+            .host
+            .as_ref()
+            .is_some_and(|host| host.stop_in_background);
+        if background {
+            match std::thread::Builder::new()
+                .name("crossfx-browser-stop".to_owned())
+                .spawn(move || server.stop())
+            {
+                Ok(handle) => self.browser.stopping = Some(handle),
+                Err(err) => log::warn!("browser server: no thread to stop it on: {err}"),
+            }
+        } else {
+            server.stop();
+        }
+        log::info!("browser server: stopped");
+    }
+
+    /// What [`AppEvent::SpeedMode`] would say now.
+    fn speed_said_now(&self) -> SpeedSaid {
+        let mode = self.settings.speed_mode;
+        SpeedSaid {
+            mode,
+            effective: self.effective_speed_mode(),
+            rate: self.settings.speed_rates().rate(mode),
+            strength: self.settings.reverb_strength().percent(),
+            hidden: self.speed_modes_hidden(),
+            remember: self.settings.speed_mode_remember,
+        }
+    }
+
+    /// What [`AppEvent::Browser`] would say now.
+    fn browser_said_now(&self) -> BrowserSaid {
+        let status = self.browser_status();
+        let (reverb, reason) = self.reverb_state();
+        BrowserSaid {
+            listening: status.listening,
+            error: status.error,
+            frames: status.frames,
+            playing: status.playing,
+            reverb: reverb.key(),
+            reverb_reason: reason.map(ReverbReason::key),
+            script_seen: status.script_seen,
+        }
+    }
+
+    /// Take the stream's record from the controller as it is: start-up is not news.
+    pub(super) fn speed_stream_starts_here(&mut self) {
+        self.browser.said = Some(self.speed_said_now());
+        self.browser.browser_said = self.browser_said_now();
+        self.browser.speed_due = None;
+        self.browser.browser_due = None;
+        self.browser.speed_last = None;
+        self.browser.browser_last = None;
+    }
+
+    /// Say a speed-mode change: at once for the mode, the switches and the effective mode; a
+    /// rate or strength change at most once per [`WATCH_INTERVAL`], the last value always.
+    fn say_speed(&mut self, now: Instant) {
+        let current = self.speed_said_now();
+        let Some(said) = self.browser.said else {
+            self.browser.said = Some(current);
+            return;
+        };
+        if said == current {
+            self.browser.speed_due = None;
+            return;
+        }
+        let at_once = said.mode != current.mode
+            || said.effective != current.effective
+            || said.hidden != current.hidden
+            || said.remember != current.remember;
+        let free = self
+            .browser
+            .speed_last
+            .is_none_or(|last| now.duration_since(last) >= WATCH_INTERVAL);
+        if at_once || free || self.browser.speed_due.is_some_and(|due| due <= now) {
+            self.browser.said = Some(current);
+            self.browser.speed_last = Some(now);
+            self.browser.speed_due = None;
+            self.events.push(AppEvent::SpeedMode {
+                mode: current.mode,
+                effective: current.effective,
+                rate: current.rate,
+                strength: current.strength,
+                hidden: current.hidden,
+                remember: current.remember,
+            });
+        } else if self.browser.speed_due.is_none() {
+            self.browser.speed_due = self.browser.speed_last.map(|last| last + WATCH_INTERVAL);
+        }
+    }
+
+    /// Say the browser's state, at most once per [`WATCH_INTERVAL`].
+    fn say_browser(&mut self, now: Instant) {
+        let current = self.browser_said_now();
+        if current == self.browser.browser_said {
+            self.browser.browser_due = None;
+            return;
+        }
+        let free = self
+            .browser
+            .browser_last
+            .is_none_or(|last| now.duration_since(last) >= WATCH_INTERVAL);
+        if free || self.browser.browser_due.is_some_and(|due| due <= now) {
+            self.browser.browser_last = Some(now);
+            self.browser.browser_due = None;
+            self.events.push(AppEvent::Browser {
+                listening: current.listening.clone(),
+                error: current.error.clone(),
+                frames: current.frames,
+                playing: current.playing,
+                reverb: current.reverb,
+                reverb_reason: current.reverb_reason,
+                script_seen: current.script_seen,
+            });
+            self.browser.browser_said = current;
+        } else if self.browser.browser_due.is_none() {
+            self.browser.browser_due = self.browser.browser_last.map(|last| last + WATCH_INTERVAL);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

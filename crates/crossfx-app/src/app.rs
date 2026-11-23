@@ -50,10 +50,15 @@ use crossfx_core::settings::CalibrationRecord;
 use crossfx_ui::dialogs::settings::{DevicePriority, SettingsState};
 
 mod per_app;
+mod speed;
 mod wireplumber;
 
 pub use per_app::{
     AppRuleRefusal, ListedApp, NamedAppRule, apps_named, list_apps, unseen_description, unseen_key,
+};
+pub use speed::{
+    REINSTALL_NOTICE, RETRY_INTERVAL, ReverbReason, ReverbState, SPEED_MODES_HIDDEN,
+    WATCH_INTERVAL, is_browser_binary,
 };
 
 /// The characters `PresetNameInputFilter` strips from a typed preset name
@@ -686,6 +691,11 @@ pub struct App {
     cable_missing: bool,
     /// How that is read: [`crate::platform::cable_missing`], or a test's answer.
     read_cable_missing: fn() -> bool,
+    /// The speed modes' side: the browser server, the reverb gate, what the stream said of them
+    /// (item 3.10, [`speed`]).
+    browser: speed::BrowserLink,
+    /// The speed modes' reverb the speakers' chain was last given ([`App::mode_reverb`]).
+    params_sent_reverb: crossfx_core::ModeReverb,
 }
 
 impl App {
@@ -824,6 +834,8 @@ impl App {
             },
             cable_missing: crate::platform::cable_missing(),
             read_cable_missing: crate::platform::cable_missing,
+            browser: speed::BrowserLink::default(),
+            params_sent_reverb: crossfx_core::ModeReverb::Off,
         };
         // A hook an earlier CrossFX installed is this build's from now on.
         app.wireplumber.bring_up_to_date();
@@ -955,6 +967,7 @@ impl App {
             .chain(self.volume_save_due)
             .chain(self.autosave_due)
             .chain(self.app_rules_due())
+            .chain(self.speed_deadline())
             .min()
     }
 
@@ -990,6 +1003,8 @@ impl App {
         // The applications seen playing since the store was last written, likewise a while later;
         // a write that failed, again; a cold start's wait for the streams, over.
         self.app_rules_tick(now);
+        // The browser server's edges and counts, and the stream's held events.
+        self.poll_browser(now);
 
         self.meters_moved = false;
         let Some(engine) = self.engine.as_mut() else {
@@ -1042,6 +1057,23 @@ impl App {
     /// Act on one thing the audio thread said. Crate-visible so the tests of what follows from a
     /// message — `--watch`'s events among them — can say it without an engine.
     pub(crate) fn receive(&mut self, message: AudioToUi) {
+        // What the speed modes' reverb needs to know of the output lane (design §4.5).
+        match &message {
+            AudioToUi::Warning {
+                direction: Some(DeviceDirection::Output),
+                message,
+            } => self.original_fxsound_heard(message),
+            AudioToUi::Attached {
+                direction: DeviceDirection::Output,
+                node_name: Some(_),
+            } => self.output_lane_attached(),
+            _ => {}
+        }
+        self.receive_one(message);
+        self.refresh_speed();
+    }
+
+    fn receive_one(&mut self, message: AudioToUi) {
         match message {
             // In arrival order, so a device that vanished in one list and came back in the next
             // is announced afresh.
@@ -2415,6 +2447,8 @@ impl App {
     #[must_use]
     pub fn played_params(&self) -> DspParams {
         let mut params = self.params;
+        // The speed modes' Hall, while the gate holds it (design §4.5); never on a route.
+        params.mode_reverb = self.mode_reverb();
         let live = usize::from(params.num_bands).min(crossfx_core::eq::MAX_BANDS);
         self.solo_gains(
             DeviceDirection::Output,
@@ -2463,7 +2497,11 @@ impl App {
         apply_microphone_settings(&mut self.input_params, &self.input_voicing, &self.settings);
         self.reflect_input_params();
 
+        // The speed modes follow the power, the parity level and their own settings: the server
+        // first, whose gate decides the Hall in the snapshot below.
+        self.refresh_speed();
         let (params, input_params) = (self.played_params(), self.played_input_params());
+        self.params_sent_reverb = params.mode_reverb;
         if let Some(engine) = self.engine.as_mut() {
             engine.set_params(params);
             engine.set_input_params(input_params);
@@ -3190,6 +3228,8 @@ impl App {
             wireplumber: wireplumber::WirePlumberHost::none(),
             cable_missing: false,
             read_cable_missing: || false,
+            browser: speed::BrowserLink::default(),
+            params_sent_reverb: crossfx_core::ModeReverb::Off,
         };
         app.start_the_stream_here();
         app
@@ -3388,6 +3428,7 @@ impl App {
     fn start_the_stream_here(&mut self) {
         self.published = Published::of(self);
         self.events.clear();
+        self.speed_stream_starts_here();
         self.tray_stale = false;
     }
 

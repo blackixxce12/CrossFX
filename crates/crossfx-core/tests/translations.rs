@@ -123,6 +123,9 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
         "notice",
         &["Preset files not found in the selected folder."],
     ),
+    // The speed modes (`crossfx-app/src/app/speed.rs`) tell the Windows engine's warning about the
+    // original FxSound by its text; the string is the engine's, audited with `crossfx-audio`.
+    ("crossfx_audio::ORIGINAL_FXSOUND_RUNNING", &[]),
 ];
 
 // ---------------------------------------------------------------------------------------------

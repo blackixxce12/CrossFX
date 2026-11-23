@@ -249,6 +249,20 @@ pub struct Environment {
     /// must not depend on the host's devices.
     #[cfg(windows)]
     pub probe_audio: bool,
+    /// What the "browser_server" check looks at (item 3.10, design §5.4).
+    pub browser: BrowserProbe,
+}
+
+/// What the "browser_server" check looks at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserProbe {
+    /// Nothing: a scratch prefix in a test, whose report must not depend on this host's ports.
+    Skip,
+    /// The running instance's own server: the address it listens on, or `None` while it does not.
+    Instance(Option<String>),
+    /// Bind each of these ports on `127.0.0.1` and let it go at once: which are free for the
+    /// server.
+    Ports(Vec<u16>),
 }
 
 impl Environment {
@@ -275,6 +289,7 @@ impl Environment {
             control_pipe: crate::win::pipe::default_path().ok(),
             #[cfg(windows)]
             probe_audio: true,
+            browser: BrowserProbe::Ports(crate::browser::PORT_CANDIDATES.to_vec()),
             exe,
         }
     }
@@ -306,6 +321,7 @@ impl Environment {
             control_pipe: crate::win::pipe::path_in(prefix).ok(),
             #[cfg(windows)]
             probe_audio: false,
+            browser: BrowserProbe::Skip,
         }
     }
 }
@@ -354,6 +370,7 @@ pub fn run(env: &Environment) -> Report {
         checks.push(check_virtual_device(env.probe_audio, devices));
         checks.push(check_control_pipe(env.control_pipe.as_deref()));
     }
+    checks.push(check_browser_server(&env.browser));
     Report::new(checks)
 }
 
@@ -453,6 +470,51 @@ fn check_control_pipe(pipe: Option<&Path>) -> Check {
             Check::ok(NAME, format!("{} (free)", pipe.display()))
         }
         Err(err) => Check::fail(NAME, format!("{} cannot be created: {err}", pipe.display())),
+    }
+}
+
+/// The browser script's server (item 3.10, design §5.4): the running instance's listening state,
+/// or which of the four ports are free. A port another program holds is no failure while one is
+/// free; all four held is, since no script could reach CrossFX then.
+fn check_browser_server(probe: &BrowserProbe) -> Check {
+    const NAME: &str = "browser_server";
+    match probe {
+        BrowserProbe::Skip => Check::skip(NAME, "not probed"),
+        BrowserProbe::Instance(Some(address)) => Check::ok(NAME, format!("listening on {address}")),
+        BrowserProbe::Instance(None) => Check::ok(
+            NAME,
+            "not listening (it listens once a speed mode is chosen or a browser script was seen)",
+        ),
+        BrowserProbe::Ports(ports) => {
+            let (free, held): (Vec<u16>, Vec<u16>) = ports.iter().partition(|&&port| {
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+            });
+            let list = |ports: &[u16]| {
+                ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let detail = match (free.is_empty(), held.is_empty()) {
+                (_, true) => format!("ports {} free", list(&free)),
+                (false, false) => format!(
+                    "ports {} free; {} in use (by a running CrossFX or another program)",
+                    list(&free),
+                    list(&held)
+                ),
+                (true, false) => {
+                    return Check::fail(
+                        NAME,
+                        format!(
+                            "ports {} all in use: a running CrossFX holds one, and if none runs \n                             the browser script cannot reach CrossFX",
+                            list(&held)
+                        ),
+                    );
+                }
+            };
+            Check::ok(NAME, detail)
+        }
     }
 }
 

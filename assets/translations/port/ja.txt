@@ -210,3 +210,4 @@ countries: ja
 "the tabs with players are reloaded after installing." = "インストール後にプレーヤーのあるタブを再読み込みしたこと"
 "this is not a private window;" = "プライベートウィンドウではないこと"
 "Port %s is in use by another program. CrossFX is running on port %s." = "ポート %s は別のプログラムが使用中です。CrossFX はポート %s で動作しています。"
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "ブラウザースクリプトのキーが失われました。ブラウザースクリプトを再インストールしてください（設定 > ブラウザー）"

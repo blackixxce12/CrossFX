@@ -210,3 +210,4 @@ countries: ba
 "the tabs with players are reloaded after installing." = "kartice s plejerima su ponovo učitane nakon instalacije."
 "this is not a private window;" = "ovo nije privatni prozor;"
 "Port %s is in use by another program. CrossFX is running on port %s." = "Port %s koristi drugi program. CrossFX radi na portu %s."
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "Ključ skripte za preglednik je izgubljen: ponovo instalirajte skriptu za preglednik (Postavke > Preglednik)"

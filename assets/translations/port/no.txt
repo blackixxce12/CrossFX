@@ -215,3 +215,4 @@ countries: no
 "the tabs with players are reloaded after installing." = "fanene med spillere er lastet inn på nytt etter installasjonen."
 "this is not a private window;" = "dette er ikke et privat vindu;"
 "Port %s is in use by another program. CrossFX is running on port %s." = "Port %s er i bruk av et annet program. CrossFX kjører på port %s."
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "Nøkkelen til nettleserskriptet gikk tapt: installer nettleserskriptet på nytt (Innstillinger > Nettleser)"

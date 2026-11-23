@@ -210,3 +210,4 @@ countries: bg
 "the tabs with players are reloaded after installing." = "разделите с плейъри са презаредени след инсталирането."
 "this is not a private window;" = "това не е частен прозорец;"
 "Port %s is in use by another program. CrossFX is running on port %s." = "Портът %s се използва от друга програма. CrossFX работи на порт %s."
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "Ключът на скрипта за браузъра е изгубен: инсталирайте скрипта за браузъра отново (Настройки > Браузър)"

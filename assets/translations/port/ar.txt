@@ -212,3 +212,4 @@ countries: EG sa
 "the tabs with players are reloaded after installing." = "أُعيد تحميل علامات التبويب التي فيها مشغلات بعد التثبيت."
 "this is not a private window;" = "هذه ليست نافذة خاصة؛"
 "Port %s is in use by another program. CrossFX is running on port %s." = "المنفذ %s يستخدمه برنامج آخر. يعمل CrossFX على المنفذ %s."
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "فُقد مفتاح سكربت المتصفح: ثبّت سكربت المتصفح من جديد (الإعدادات > المتصفح)"

@@ -212,3 +212,4 @@ countries: ir
 "the tabs with players are reloaded after installing." = "زبانه‌های دارای پخش‌کننده پس از نصب دوباره بارگذاری شده‌اند."
 "this is not a private window;" = "این پنجرهٔ خصوصی نیست؛"
 "Port %s is in use by another program. CrossFX is running on port %s." = "درگاه %s در دست برنامهٔ دیگری است. CrossFX روی درگاه %s کار می‌کند."
+"The browser script's key was lost: install the browser script again (Settings > Browser)" = "کلید اسکریپت مرورگر از دست رفت: اسکریپت مرورگر را دوباره نصب کنید (تنظیمات > مرورگر)"

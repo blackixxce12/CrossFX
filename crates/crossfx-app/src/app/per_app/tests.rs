@@ -370,9 +370,14 @@ fn a_route_runs_exactly_what_its_lane_runs_on_the_same_preset() {
     let routes = the_last_routes_sent(&engine);
 
     pick(&mut app, OUT, "Volume Boost");
+    // Everything but the speed modes' Hall, which only the lane runs and no route ever does
+    // (item 3.10, design §4.5): the comparison leaves it out.
     assert_eq!(
         output(route_of(&routes, &battlefield(), OUT)),
-        *app.params()
+        DspParams {
+            mode_reverb: crossfx_core::ModeReverb::Off,
+            ..app.played_params()
+        }
     );
 
     pick(&mut app, IN, "Headset");

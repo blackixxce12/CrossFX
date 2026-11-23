@@ -205,7 +205,11 @@ fn run_one(app: &mut App, command: &Command) -> Outcome {
         // `main` answers this before the lock; a running instance handed one runs the same
         // checks, against its own installation, and answers with the same report.
         Command::SelfTest { json } => {
-            return self_test_outcome(&crate::selftest::Environment::detect(), *json);
+            let mut env = crate::selftest::Environment::detect();
+            env.browser = crate::selftest::BrowserProbe::Instance(
+                app.browser_address().map(|address| address.to_string()),
+            );
+            return self_test_outcome(&env, *json);
         }
 
         Command::ListApps { json } => {
@@ -240,6 +244,15 @@ fn run_one(app: &mut App, command: &Command) -> Outcome {
             app.handle(&[UiAction::SetEditDirection(*direction)]);
         }
         Command::NoiseSuppression(choice) => app.set_noise_suppression(*choice),
+        Command::SpeedMode(mode) => {
+            if let Err(refusal) = app.set_speed_mode(*mode) {
+                return Outcome::refused(refusal);
+            }
+        }
+        Command::BrowserInstallUrl => match app.browser_link(crate::browser::NonceKind::Link) {
+            Ok(url) => outcome.stdout = url,
+            Err(refusal) => return Outcome::refused(refusal),
+        },
         Command::AppPreset {
             direction,
             app: name,
@@ -864,7 +877,9 @@ pub fn answer_without_an_instance(
 ) -> Option<Outcome> {
     match commands {
         [Command::ListApps { json }] => Some(store_listing(store, *json)),
-        [Command::Status { .. } | Command::Watch { .. }] => Some(Outcome::refused(NOT_RUNNING)),
+        [Command::Status { .. } | Command::Watch { .. } | Command::BrowserInstallUrl] => {
+            Some(Outcome::refused(NOT_RUNNING))
+        }
         _ if commands.contains(&Command::Quit) => {
             let forgotten = forget_in_the_settings_file(commands, settings);
             let stderr = if forgotten.stderr.is_empty() {
@@ -1069,6 +1084,105 @@ pub struct StatusDocument {
     /// Whether the applications' own presets are hidden by «Как в оригинальном FxSound LLC» =
     /// Everything, so a panel widget can grey its part for them rather than fail.
     pub apps_hidden: bool,
+    /// The speed modes and the browser script (item 3.10, design §5.4), additive under schema 1.
+    pub speed_mode: SpeedModeStatus,
+}
+
+/// The rates of the three rate modes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SpeedRatesStatus {
+    pub slowed: f64,
+    pub speed: f64,
+    pub slowed_reverb: f64,
+}
+
+/// The `speed_mode` object of the status (design §5.4). Never a secret or a link: `browser.key`
+/// only says that the script's secrets exist.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SpeedModeStatus {
+    /// The selected mode: `original`, `slowed`, `speed` or `slowed_reverb`.
+    pub mode: &'static str,
+    /// The mode in effect: `original` with the power off or the modes hidden.
+    pub effective: &'static str,
+    /// The modes are hidden: «Like the original FxSound LLC» = Everything, or the user's opt-out.
+    pub hidden: bool,
+    /// The mode is remembered across restarts.
+    pub remember: bool,
+    /// The selected mode's rate; `null` for Normal.
+    pub rate: Option<f64>,
+    pub rates: SpeedRatesStatus,
+    /// Slowed + Reverb's reverb strength, per cent.
+    pub reverb_strength: u8,
+    /// `off`, `waiting`, `on`, `in_page` or `unavailable`.
+    pub reverb: &'static str,
+    /// `original_fxsound`, `no_output_lane`, `browser_not_on_lane`, `power_off`, or `null`.
+    pub reverb_reason: Option<&'static str>,
+    /// `env` while `CROSSFX_HALL_TUNE` overrides the Hall's tuning; `null` otherwise.
+    pub reverb_tune: Option<&'static str>,
+    pub browser: crate::browser::BrowserStatus,
+}
+
+impl SpeedModeStatus {
+    /// The controller's speed modes as they are now.
+    #[must_use]
+    pub fn of(app: &App) -> Self {
+        let settings = app.settings();
+        let rates = settings.speed_rates();
+        let (reverb, reason) = app.reverb_state();
+        Self {
+            mode: app.speed_mode().key(),
+            effective: app.effective_speed_mode().key(),
+            hidden: app.speed_modes_hidden(),
+            remember: settings.speed_mode_remember,
+            rate: rates.rate(app.speed_mode()),
+            rates: SpeedRatesStatus {
+                slowed: rates.slowed,
+                speed: rates.speed,
+                slowed_reverb: rates.slowed_reverb,
+            },
+            reverb_strength: settings.reverb_strength().percent(),
+            reverb: reverb.key(),
+            reverb_reason: reason.map(crate::app::ReverbReason::key),
+            reverb_tune: crossfx_core::reverb::HallTuning::from_env().map(|_| "env"),
+            browser: app.browser_status(),
+        }
+    }
+
+    /// The text `--status` line (design §5.4), when the mode is not Normal or a script was seen.
+    #[must_use]
+    pub fn line(&self) -> Option<String> {
+        if self.mode == crossfx_core::SpeedMode::Original.key() && self.browser.script_seen == 0 {
+            return None;
+        }
+        let mut detail = Vec::new();
+        if let Some(rate) = self.rate {
+            detail.push(format!("{rate:.2}x"));
+        }
+        if self.mode == crossfx_core::SpeedMode::SlowedReverb.key() {
+            let reason = self
+                .reverb_reason
+                .map_or_else(String::new, |reason| format!(": {reason}"));
+            detail.push(format!("reverb {}{reason}", self.reverb));
+            detail.push(format!("strength {}%", self.reverb_strength));
+        }
+        if self.effective != self.mode {
+            detail.push(format!("in effect {}", self.effective));
+        }
+        let detail = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", detail.join(", "))
+        };
+        let browser = match (&self.browser.listening, &self.browser.error) {
+            (Some(_), _) => format!(
+                "browser: {} of {} frames playing, script {}",
+                self.browser.playing, self.browser.frames, self.browser.script
+            ),
+            (None, Some(error)) => format!("browser: not listening, {error}"),
+            (None, None) => "browser: not listening".to_owned(),
+        };
+        Some(format!("speed_mode: {}{detail}, {browser}", self.mode))
+    }
 }
 
 /// A value on a control's own scale, as the document prints it: exactly, and a whole number
@@ -1572,6 +1686,7 @@ pub fn status_document(app: &App) -> StatusDocument {
         apps: app_statuses(app.app_rules(), app.app_streams()),
         windows_parity: parity.key(),
         apps_hidden: parity.changes(ParityClass::Full),
+        speed_mode: SpeedModeStatus::of(app),
     }
 }
 
@@ -1843,6 +1958,10 @@ fn status_report(app: &App) -> String {
         running(doc.echo_cancel.running),
         doc.echo_cancel.line_tail()
     );
+    // The speed modes (item 3.10), only when there is something to say.
+    if let Some(line) = doc.speed_mode.line() {
+        let _ = writeln!(out, "{line}");
+    }
 
     out.trim_end().to_owned()
 }
@@ -4229,7 +4348,7 @@ mod tests {
         }
         let report: Value =
             serde_json::from_str(&self_test_outcome(&env, true).stdout).expect("JSON");
-        assert_eq!(report["checks"].as_array().map(Vec::len), Some(10));
+        assert_eq!(report["checks"].as_array().map(Vec::len), Some(11));
     }
 
     #[cfg(target_os = "linux")]
