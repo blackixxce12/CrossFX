@@ -135,7 +135,7 @@ test('reverb graph: the convolver has normalize = false and each impulse channel
   near(10 * Math.log10(head / tail), 54, 3, 'about 54 dB of decay over 0.9 x rt60');
 });
 
-test('reverb graph: the limiter as designed; makeupGain 0 where the engine has it, else the trim', function () {
+test('reverb graph: the limiter as designed; makeupGain 0 where the engine has it, else the trim (sc7)', function () {
   var r = reverbed();
   var bus = busOf(r.t);
   assert.equal(bus.limiter.threshold.value, -1);
@@ -144,12 +144,60 @@ test('reverb graph: the limiter as designed; makeupGain 0 where the engine has i
   assert.equal(bus.limiter.attack.value, 0.003);
   assert.equal(bus.limiter.release.value, 0.25);
   assert.equal(bus.limiter.makeupGain, undefined, 'this fake engine has no makeupGain');
+  assert.equal(r.t.audio.compressorFactory, 1, 'made by createDynamicsCompressor()');
   // The spec's makeup gain for T = -1 dB, ratio 20, knee 0: 0.6 x 0.95 dB, undone by the trim.
   near(dB(bus.trim.gain.value), -0.57, 1e-9, 'trim');
+  // An engine with the attribute: the constructor with makeupGain 0, never a write of the
+  // value of an automatic one (the spec throws InvalidStateError then).
   var m = reverbed({ audio: { makeupGain: true } });
   var mbus = busOf(m.t);
+  assert.equal(m.t.audio.compressorFactory, 0, 'not the factory method');
+  assert.equal(mbus.limiter.constructedWith.makeupGain, 0, 'the option');
+  assert.equal(Object.getPrototypeOf(mbus.limiter.constructedWith), null, 'options on a null prototype');
+  assert.equal(mbus.limiter.threshold.value, -1, 'the settings through the options too');
+  assert.equal(mbus.limiter.knee.value, 0);
+  assert.equal(mbus.limiter.ratio.value, 20);
+  assert.equal(mbus.limiter.attack.value, 0.003);
+  assert.equal(mbus.limiter.release.value, 0.25);
   assert.equal(mbus.limiter.makeupGain.value, 0, 'makeupGain 0');
   assert.equal(mbus.trim.gain.value, 1, 'no trim then');
+  // A constructor that takes no makeupGain option: the node stays automatic, and the trim
+  // undoes what it reports.
+  var a = reverbed({ audio: { makeupGain: true, ignoreMakeupOption: true } });
+  var abus = busOf(a.t);
+  near(abus.limiter.makeupGain.value, 0.57, 1e-9, 'automatic');
+  near(dB(abus.trim.gain.value), -0.57, 1e-9, 'trimmed');
+  assert.throws(function () {
+    abus.limiter.makeupGain.value = 0;
+  }, 'the fake follows the spec: an automatic makeupGain refuses writes');
+});
+
+test('reverb graph: the high-pass is a Butterworth as the spec computes it: -3 dB at hp_hz, no peak (sc3)', function () {
+  [44100, 48000, 96000].forEach(function (rate) {
+    [150, 180, 200].forEach(function (hpHz) {
+      var r = reverbed({ audio: { sampleRate: rate }, reverb: { hp_hz: hpHz } });
+      var hp = busOf(r.t).hp;
+      var freqs = new Float32Array(400);
+      for (var i = 0; i < freqs.length; i++) freqs[i] = 20 * Math.pow(1000, i / (freqs.length - 1));
+      var mag = new Float32Array(freqs.length);
+      var phase = new Float32Array(freqs.length);
+      hp.getFrequencyResponse(freqs, mag, phase);
+      var peak = -Infinity;
+      for (var j = 0; j < mag.length; j++) if (dB(mag[j]) > peak) peak = dB(mag[j]);
+      assert(peak <= 0.01, rate + '/' + hpHz + ': no resonance above 0 dB, got ' + peak.toFixed(3));
+      var at = new Float32Array([hpHz]);
+      var m = new Float32Array(1);
+      hp.getFrequencyResponse(at, m, new Float32Array(1));
+      near(dB(m[0]), -3.01, 0.05, rate + '/' + hpHz + ': at the corner');
+    });
+  });
+  // The linear Q the code had before reads as a resonant filter in dB: what the test now rules out.
+  var r2 = reverbed();
+  var hp2 = busOf(r2.t).hp;
+  hp2.Q.value = Math.SQRT1_2;
+  var m2 = new Float32Array(1);
+  hp2.getFrequencyResponse(new Float32Array([237]), m2, new Float32Array(1));
+  assert(dB(m2[0]) > 1, 'a +1.7 dB bump near 240 Hz with Q 0.707 dB');
 });
 
 test('reverb graph: the wet never above -1 dB under the dry; the levels as served', function () {
@@ -166,7 +214,7 @@ test('reverb graph: the wet never above -1 dB under the dry; the levels as serve
   assert.equal(bus2.convolvers[0].damp, 9200);
   assert.equal(bus2.convolvers[0].rt60, 5);
   assert.equal(bus2.hp.type, 'highpass');
-  near(bus2.hp.Q.value, Math.SQRT1_2, 1e-12, 'Butterworth');
+  near(bus2.hp.Q.value, 20 * Math.log10(Math.SQRT1_2), 1e-12, 'Butterworth: Q 1/sqrt(2) in dB, as Web Audio reads it');
   var r3 = reverbed({ reverb: { hp_hz: 'x', pre_ms: null, damp_hz: NaN, rt60_s: -1, wet_db: {} } });
   var bus3 = busOf(r3.t);
   assert.equal(bus3.hp.frequency.value, 180, 'defaults for values that are not numbers');
@@ -204,7 +252,7 @@ test('reverb graph: c follows hp_hz and damp_hz, and the high-pass node\'s own r
   assert(hp > base, 'a higher high-pass leaves less power: c rises');
   // An engine whose node cannot give its response: the analog Butterworth stands in.
   var fallback = dB(busOf(reverbed({ audio: { noResponse: true } }).t).convolvers[0].gain);
-  near(fallback, base, 1e-4, 'the fake node is the analog Butterworth, so they agree');
+  near(fallback, base, 1e-3, 'the analog Butterworth agrees with the digital one of the spec at these corners');
 });
 
 test('reverb graph: c matches the impulse\'s own measured band power within 0.5 dB', function () {

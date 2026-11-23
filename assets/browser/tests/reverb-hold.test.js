@@ -20,7 +20,7 @@ function isOut(route) {
 
 test('reverb hold: the wet stays at 0 while the answers say crossfx_engaged, and ramps in after the first false', function () {
   var t = reverbBoot({ reverb: { crossfx_engaged: true } });
-  var el = playBlob(t);
+  var el = playRouted(t);
   var route = holdRoute(t, el);
   assert(route !== null);
   assert(isOut(route), 'held at the routing');
@@ -36,14 +36,15 @@ test('reverb hold: the wet stays at 0 while the answers say crossfx_engaged, and
 });
 
 test('reverb hold: after the routing, the wet waits for an answer received after it', function () {
-  var t = reverbBoot();
-  var el = blobMedia(t);
-  el.fire('loadstart');
-  t.clock.advance(600);           // answered: Slowed + Reverb, nothing engaged
-  assert.equal(holdRoute(t, el), null, 'no gesture yet, no context');
+  var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: true } });
+  var el = playBlob(t);
+  t.clock.advance(1600);          // answered: Slowed + Reverb, nothing engaged
+  assert.equal(holdRoute(t, el), null, 'the context waits for a gesture');
   t.page.gesture('pointerdown', [t.doc]);
+  assert.equal(holdRoute(t, el), null, 'never routed inside the gesture');
+  t.clock.advance(2);             // resume() settles: statechange, routed; the answer comes 1 ms later
   var route = holdRoute(t, el);
-  assert(route !== null, 'routed at the gesture');
+  assert(route !== null, 'routed at the statechange the gesture brought');
   assert(isOut(route), 'the answer from before the routing is not trusted');
   t.clock.advance(520);
   assert(isIn(route), 'in at the next answer (a 204)');
@@ -52,6 +53,7 @@ test('reverb hold: after the routing, the wet waits for an answer received after
 test('reverb hold: with crossfx_available false the wet ramps in at the first answer after the routing', function () {
   var t = reverbBoot({ reverb: { crossfx_available: false, crossfx_engaged: false } });
   var el = playBlob(t);
+  t.clock.advance(ROUTE_SETTLE_MS - 5);   // the routing's timer; its report is answered 1 ms later
   var route = holdRoute(t, el);
   assert(isOut(route), 'the answer that routed it came before the routing');
   t.clock.advance(520);
@@ -122,13 +124,23 @@ test('reverb strength: a new rt60_s builds a second convolver and crossfades, th
   var fresh = bus.convolvers[1];
   assert.equal(fresh.rt60, 3.1);
   assert.equal(fresh.node.buffer.length, Math.ceil(1.2 * 3.1 * 48000));
-  assert.deepEqual(fresh.out.gain.calls.slice(-2).map(function (c) { return c[0]; }), ['set', 'linear']);
+  // The warm-up (fix sc6): the new one is fed at 0 for rt60 / 6, then both crossfade.
+  var warm = 3.1 / 6;
+  var calls = fresh.out.gain.calls;
+  assert.deepEqual(calls.slice(-3).map(function (c) { return c[0]; }), ['set', 'set', 'linear']);
+  assert.equal(calls[calls.length - 3][1], 0, 'at 0 now');
+  assert.equal(calls[calls.length - 2][1], 0, 'still 0 when the crossfade starts');
+  assert(Math.abs(calls[calls.length - 2][2] - calls[calls.length - 3][2] - warm) < 1e-9, 'after rt60 / 6');
   assert.equal(fresh.out.gain.last()[1], fresh.gain, 'the new one fades in to its calibrated gain');
   assert.equal(old.out.gain.last()[0], 'linear');
   assert.equal(old.out.gain.last()[1], 0, 'the old one fades out to exactly 0');
   var span = old.out.gain.last()[2] - old.out.gain.calls[old.out.gain.calls.length - 2][2];
   assert(Math.abs(span - 0.1) < 1e-9, 'over 100 ms');
+  assert(Math.abs(old.out.gain.calls[old.out.gain.calls.length - 2][2] - calls[calls.length - 2][2]) < 1e-9,
+    'the two ramps start together, after the warm-up');
   t.clock.advance(200);
+  assert.equal(bus.convolvers.length, 2, 'still warming up');
+  t.clock.advance(Math.ceil(warm * 1000));
   assert.equal(bus.convolvers.length, 1);
   assert.equal(bus.convolvers[0], fresh);
   assert.equal(old.node.inputs.length + old.node.outputs.length + old.out.outputs.length, 0, 'disconnected');
@@ -160,9 +172,11 @@ test('reverb strength: a drag rebuilds at most four times a second, never more t
   var builds = t.cf.debug().audio.builds - 1;
   assert(t.server.queries.length > 40, 'the answers came that fast');
   assert(builds <= Math.ceil(seconds * 4) + 1, builds + ' builds in ' + seconds + ' s');
-  assert(builds >= 4, 'but it does follow the drag: ' + builds);
+  // Each rebuild warms up for rt60 / 6 before the crossfade (sc6), and two convolvers at most:
+  // a drag rebuilds about once per warm-up and crossfade.
+  assert(builds >= 2, 'but it does follow the drag: ' + builds);
   assert(maxLive <= 2);
-  t.clock.advance(1500);
+  t.clock.advance(3000);
   var bus = holdBus(t);
   assert.equal(bus.convolvers.length, 1);
   assert(Math.abs(bus.convolvers[0].rt60 - rt60) < 0.1, 'the last value wins: ' + bus.convolvers[0].rt60 + ' vs ' + rt60);

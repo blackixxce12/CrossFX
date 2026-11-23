@@ -555,7 +555,10 @@ function makeEnv(options) {
   var page = makePage({ url: options.url, readyState: options.readyState, scripts: options.scripts,
     clock: clock, top: options.top, navigator: options.navigator, pitchNames: options.pitchNames,
     noRoot: options.noRoot });
-  if (options.audio) page.win.AudioContext = options.audio.Ctor;
+  if (options.audio) {
+    page.win.AudioContext = options.audio.Ctor;
+    page.win.DynamicsCompressorNode = options.audio.Compressor;
+  }
   var store = new FakeStore(options.store === undefined ? { seen_ms: clock.t - 60000 } : options.store);
   var net = new FakeNet(clock);
   var server = options.server === undefined ? new FakeServer() : options.server;
@@ -756,13 +759,30 @@ function FakeAudio(options) {
     node.type = 'lowpass';
     node.frequency = new FakeParam(350);
     node.Q = new FakeParam(1);
-    // The analog 2nd-order Butterworth high-pass at the node's frequency.
+    // The spec's biquad (Web Audio, BiquadFilterNode): for lowpass and highpass Q is in dB,
+    // alpha = sin(w0) / (2 * 10^(Q / 20)) (fix sc3); |H| at each frequency of the digital filter.
+    var rate = this.sampleRate;
     node.getFrequencyResponse = function (freqs, mag, phase) {
       if (options.noResponse) throw new Error('not supported');
+      var w0 = 2 * Math.PI * node.frequency.value / rate;
+      var cos0 = Math.cos(w0);
+      var alpha = Math.sin(w0) / (2 * Math.pow(10, node.Q.value / 20));
+      var high = node.type === 'highpass';
+      var b0 = high ? (1 + cos0) / 2 : (1 - cos0) / 2;
+      var b1 = high ? -(1 + cos0) : 1 - cos0;
+      var b2 = b0;
+      var a0 = 1 + alpha;
+      var a1 = -2 * cos0;
+      var a2 = 1 - alpha;
       for (var i = 0; i < freqs.length; i++) {
-        var r = Math.pow(freqs[i] / node.frequency.value, 4);
-        mag[i] = Math.sqrt(r / (1 + r));
-        phase[i] = 0;
+        var w = 2 * Math.PI * freqs[i] / rate;
+        // z^-1 = e^(-jw), z^-2 = e^(-2jw)
+        var nr = b0 + b1 * Math.cos(w) + b2 * Math.cos(2 * w);
+        var ni = -b1 * Math.sin(w) - b2 * Math.sin(2 * w);
+        var dr = a0 + a1 * Math.cos(w) + a2 * Math.cos(2 * w);
+        var di = -a1 * Math.sin(w) - a2 * Math.sin(2 * w);
+        mag[i] = Math.sqrt((nr * nr + ni * ni) / (dr * dr + di * di));
+        phase[i] = Math.atan2(ni, nr) - Math.atan2(di, dr);
       }
     };
     return node;
@@ -790,15 +810,80 @@ function FakeAudio(options) {
     return node;
   };
   AudioContext.prototype.createDynamicsCompressor = function () {
-    var node = new FakeNode(this, 'compressor');
-    node.threshold = new FakeParam(-24);
-    node.knee = new FakeParam(30);
-    node.ratio = new FakeParam(12);
-    node.attack = new FakeParam(0.003);
-    node.release = new FakeParam(0.25);
-    if (options.makeupGain) node.makeupGain = new FakeParam(5);
-    return node;
+    audio.compressorFactory++;
+    return new DynamicsCompressorNode(this);
   };
+  // The compressor as the spec has it (fix sc7). With `makeupGain` (options.makeupGain): the
+  // attribute is on the prototype; automatic unless the constructor got a number for it, and
+  // an automatic one refuses every write of its value with InvalidStateError. Its value is the
+  // spec's automatic makeup for the node's settings at construction. options.ignoreMakeupOption:
+  // a constructor that takes no makeupGain option (stays automatic).
+  function DynamicsCompressorNode(ctx, opts) {
+    FakeNode.call(this, ctx, 'compressor');
+    opts = opts || {};
+    var pick = function (name, fallback) {
+      return typeof opts[name] === 'number' ? opts[name] : fallback;
+    };
+    this.threshold = new FakeParam(pick('threshold', -24));
+    this.knee = new FakeParam(pick('knee', 30));
+    this.ratio = new FakeParam(pick('ratio', 12));
+    this.attack = new FakeParam(pick('attack', 0.003));
+    this.release = new FakeParam(pick('release', 0.25));
+    this.constructedWith = opts;
+    if (options.makeupGain) {
+      var automatic = options.ignoreMakeupOption || typeof opts.makeupGain !== 'number';
+      var t = this.threshold.value;
+      var full = t + (0 - t) / this.ratio.value;   // a hard knee, as the script sets it
+      this._makeup = automatic ? -0.6 * full : opts.makeupGain;
+      this._automatic = automatic;
+    }
+  }
+  DynamicsCompressorNode.prototype = Object.create(FakeNode.prototype);
+  if (options.makeupGain) {
+    Object.defineProperty(DynamicsCompressorNode.prototype, 'makeupGain', {
+      get: function () {
+        var node = this;
+        var param = new FakeParam(node._makeup);
+        var locked = function () {
+          if (!node._automatic) return;
+          var error = new Error('InvalidStateError');
+          error.name = 'InvalidStateError';
+          throw error;
+        };
+        Object.defineProperty(param, 'value', {
+          get: function () {
+            return node._makeup;
+          },
+          set: function (value) {
+            locked();
+            node._makeup = value;
+          },
+        });
+        ['setValueAtTime', 'setTargetAtTime', 'linearRampToValueAtTime', 'cancelScheduledValues'].forEach(function (m) {
+          param[m] = function () {
+            locked();
+          };
+        });
+        return param;
+      },
+    });
+  }
+  this.compressorFactory = 0;
+  this.Compressor = DynamicsCompressorNode;
+  // suspend(): the context is suspended a moment later, with its statechange.
+  AudioContext.prototype.suspend = function () {
+    audio.suspends++;
+    var self = this;
+    return new Promise(function (resolve) {
+      if (clock) {
+        clock.setTimer(function () {
+          self.setState('suspended');
+          resolve();
+        }, 1);
+      }
+    });
+  };
+  this.suspends = 0;
   AudioContext.prototype.createBuffer = function (channels, length, sampleRate) {
     var data = [];
     for (var i = 0; i < channels; i++) data.push(new Float32Array(length));
@@ -881,6 +966,27 @@ function playBlob(t, props) {
   var el = blobMedia(t, props);
   el.play();
   t.clock.advance(5);
+  return el;
+}
+// The script routes an element once it has played ROUTE_SETTLE_MS since its latest `playing`
+// (fix sb3), at a timer, never inside a page event.
+var ROUTE_SETTLE_MS = 300;
+function settle(t) {
+  t.clock.advance(ROUTE_SETTLE_MS + 5);
+}
+function playRouted(t, props) {
+  var el = playBlob(t, props);
+  settle(t);
+  return el;
+}
+// A CORS-mode source as the engine loads it: crossorigin set, loadstart at readyState 0, then
+// the metadata.
+function corsMedia(t, props) {
+  props = props || {};
+  var all = { currentSrc: 'https://cdn.example.net/track.mp4', crossOrigin: 'anonymous', readyState: 0 };
+  for (var name in props) all[name] = props[name];
+  var el = t.page.media(all);
+  el.fire('loadstart');
   return el;
 }
 

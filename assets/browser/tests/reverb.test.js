@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The in-page reverb (design §4.6, §8.2): eligibility by blob: / same origin / crossOrigin / EME,
-// a throwing createMediaElementSource, the context on demand (sticky activation, the autoplay
-// policy, an element playing audibly, otherwise a gesture), one attempt per event, the pending
-// count q and its 1 s window, and the re-evaluation on gestures, versions and loadstart.
+// The in-page reverb (design §4.6, §8.2): eligibility by blob: / a CORS-mode load / EME /
+// sinkId, a throwing createMediaElementSource, the context on demand (only for a playing
+// element that wants it), the routing after the element settled and never inside a page
+// event, one attempt per event, the pending count q and its 1 s window, the re-evaluation on
+// gestures, versions and loadstart, and the context's suspension while nothing routed plays.
 
 function rec(t, el) {
   return t.cf.debug().record(el);
@@ -14,11 +15,15 @@ function gesture(t) {
   t.page.gesture('pointerdown', [t.doc]);
 }
 
-test('reverb: an MSE (blob:) element is routed in Slowed + Reverb and reported as r, not q', function () {
+test('reverb: an MSE (blob:) element is routed once it settled, and reported as r, not q', function () {
   var t = reverbBoot();
   var el = playBlob(t);
   assert.equal(t.audio.created, 1, 'one context, made at the first answer (the element plays audibly)');
-  assert(rec(t, el).route !== null, 'routed');
+  assert.equal(rec(t, el).route, null, 'not routed at once: the page\'s play-time setup goes first (sb3)');
+  t.clock.advance(ROUTE_SETTLE_MS - 20);
+  assert.equal(rec(t, el).route, null);
+  t.clock.advance(30);
+  assert(rec(t, el).route !== null, 'routed after ROUTE_SETTLE_MS of playing');
   assert.equal(el._audioSource.mediaElement, el);
   t.clock.advance(600);
   var q = lastState(t);
@@ -28,19 +33,20 @@ test('reverb: an MSE (blob:) element is routed in Slowed + Reverb and reported a
   assert.equal(el.playbackRate, 0.85, 'the rate is the browser\'s as in Slowed');
 });
 
-test('reverb: same-origin and loaded CORS sources are eligible; cross-origin without CORS and EME are not', function () {
+test('reverb: blob: and loaded CORS-mode sources are eligible; a same-origin URL alone is not (sa1, sb1, sc1)', function () {
   var cases = [
-    [{ currentSrc: 'https://example.com/media/track.mp4' }, true, 'same origin'],
-    [{ currentSrc: 'HTTPS://EXAMPLE.COM/media/track.mp4' }, true, 'same origin, any case'],
-    [{ currentSrc: 'https://cdn.example.net/track.mp4', crossOrigin: 'anonymous', readyState: 4 }, true, 'CORS, loaded'],
-    [{ currentSrc: 'https://cdn.example.net/track.mp4', crossOrigin: 'anonymous', readyState: 0 }, false, 'CORS, not loaded'],
+    [{}, true, 'blob: (MSE)'],
+    [{ currentSrc: 'https://example.com/media/track.mp4' }, false, 'same origin: it may redirect cross-origin'],
+    [{ currentSrc: 'https://example.com/download/x.mp3', tag: 'audio' }, false,
+      'a same-origin URL that the server redirects to its storage host'],
+    [{ currentSrc: 'https://cdn.example.net/track.mp4', crossOrigin: 'anonymous' }, false,
+      'crossorigin set, but not at the loadstart the script saw'],
     [{ currentSrc: 'https://cdn.example.net/track.mp4' }, false, 'cross-origin, no CORS'],
-    [{ currentSrc: 'https://example.com.evil.net/track.mp4' }, false, 'a look-alike host'],
-    [{ currentSrc: 'https://example.com:8443/track.mp4' }, false, 'another port'],
-    [{ currentSrc: 'http://example.com/track.mp4' }, false, 'another scheme'],
     [{ currentSrc: 'data:audio/wav;base64,AAAA' }, false, 'data:'],
     [{ currentSrc: '' }, false, 'no source URL (srcObject)'],
     [{ mediaKeys: {} }, false, 'EME'],
+    [{ sinkId: 'a1b2c3' }, false, 'an output device the page chose (sa4, sc4)'],
+    [{ sinkId: '' }, true, 'the default output device'],
   ];
   cases.forEach(function (c) {
     var t = reverbBoot();
@@ -53,6 +59,45 @@ test('reverb: same-origin and loaded CORS sources are eligible; cross-origin wit
     assert.equal(q.r, c[1] ? '1' : '0', c[2]);
     if (!c[1]) assert.equal(t.audio.created, 0, c[2] + ': no context for an element the page cannot reverb');
   });
+  // A CORS-mode load: crossorigin at its loadstart, eligible once it loaded.
+  var t = reverbBoot();
+  var el = corsMedia(t);
+  t.clock.advance(600);
+  assert.equal(rec(t, el).reverbNo, false, 'loading: not decided yet');
+  el.readyState = 4;
+  el.fire('loadedmetadata');
+  el.play();
+  t.clock.advance(600);
+  assert(rec(t, el).route !== null, 'a CORS-mode load that loaded');
+  // One that never loads (a CORS failure) is never routed, and not marked either.
+  var u = reverbBoot();
+  var fails = corsMedia(u);
+  fails.play();
+  u.clock.advance(2000);
+  assert.equal(rec(u, fails).route, null);
+  assert.equal(u.audio.created, 0);
+});
+
+test('reverb: a CORS-mode source checked at its loadstart is "not yet", not refused (sa6)', function () {
+  var t = reverbBoot();
+  // The first source, ours and not routed (paused), MSE.
+  var el = blobMedia(t);
+  el.fire('loadstart');
+  t.clock.advance(600);
+  assert.equal(el.playbackRate, 0.85, 'ours');
+  // The next source is CORS: at its loadstart readyState is 0 and the element is still ours.
+  el.currentSrc = 'https://cdn.example.net/next.mp4';
+  el.crossOrigin = 'anonymous';
+  el.readyState = 0;
+  el.fire('loadstart');
+  t.clock.advance(1);
+  assert.equal(rec(t, el).reverbNo, false, 'not refused for the source');
+  el.readyState = 1;
+  el.fire('loadedmetadata');
+  el.play();
+  t.clock.advance(600);
+  assert(rec(t, el).route !== null, 'routed once loaded and playing');
+  assert.equal(lastState(t).r, '1');
 });
 
 test('reverb: a lasting condition is per source and re-armed at loadstart', function () {
@@ -65,8 +110,11 @@ test('reverb: a lasting condition is per source and re-armed at loadstart', func
   el.currentSrc = TEST_BLOB;
   el.fire('loadstart');
   assert.equal(rec(t, el).reverbNo, false);
+  el.fire('playing');
   assert.equal(t.audio.created, 1, 'made without a gesture: the element plays audibly');
-  assert(rec(t, el).route !== null, 'routed after loadstart');
+  assert.equal(rec(t, el).route, null, 'not inside the event');
+  settle(t);
+  assert(rec(t, el).route !== null, 'routed after loadstart, once settled');
 });
 
 test('reverb: a throwing createMediaElementSource makes the element not eligible for good', function () {
@@ -91,12 +139,41 @@ test('reverb: a throwing createMediaElementSource makes the element not eligible
   assert.equal(el.playbackRate, 0.85);
 });
 
+test('reverb: a page that makes its own source in its play or playing handler makes it first (sb3, sc2)', function () {
+  ['play', 'playing'].forEach(function (type) {
+    var t = reverbBoot();
+    var own = new FakeAudio({ clock: t.clock });
+    var pageCtx = new own.Ctor();
+    var thrown = null;
+    var el = blobMedia(t);
+    el.fire('loadstart');
+    t.clock.advance(600);
+    assert.equal(el.playbackRate, 0.85, type + ': ours, paused');
+    // The page's own handler on the element (target phase: after the script's capture one).
+    el.addEventListener(type, function () {
+      try {
+        pageCtx.createMediaElementSource(el);
+      } catch (e) {
+        thrown = e;
+      }
+    });
+    gesture(t);                     // the click on the play button
+    assert.equal(t.audio.created, 0, type + ': a gesture with nothing playing makes no context');
+    el.play();
+    t.clock.advance(2000);
+    assert.equal(thrown, null, type + ': the page\'s own call worked');
+    assert.equal(el._audioSource.context, pageCtx, type + ': the page\'s source');
+    assert(rec(t, el).reverbNever, type + ': ours fell cleanly to "not eligible"');
+    assert.equal(lastState(t).r, '0');
+    assert.equal(lastState(t).p, '1', 'CrossFX covers it');
+  });
+});
+
 test('reverb: a suspended context is never used, and the element is not marked not eligible', function () {
   var resumes = false;
-  var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: function () { return resumes; } },
-    navigator: { userAgentData: {}, userActivation: { hasBeenActive: true } } });
+  var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: function () { return resumes; } } });
   var el = playBlob(t);
-  assert.equal(t.audio.created, 1, 'made: sticky activation');
+  assert.equal(t.audio.created, 1, 'made: the element plays');
   t.clock.advance(600);
   assert.equal(audioView(t).state, 'suspended');
   assert.equal(rec(t, el).route, null, 'nothing routed into a suspended context');
@@ -104,7 +181,7 @@ test('reverb: a suspended context is never used, and the element is not marked n
   assert.equal(rec(t, el).reverbNo, false);
   assert.equal(rec(t, el).reverbNever, false);
   t.clock.advance(2000);
-  assert.equal(t.audio.resumes, 0, 'no resume() outside a gesture');
+  assert.equal(t.audio.resumes, 0, 'no resume() outside a gesture for a context that never ran');
   assert.equal(lastState(t).q, '0', 'the window ended');
   assert.equal(lastState(t).p, '1', 'CrossFX covers it meanwhile');
   resumes = true;
@@ -112,35 +189,43 @@ test('reverb: a suspended context is never used, and the element is not marked n
   assert.equal(t.audio.resumes, 1);
   t.clock.advance(10);
   assert.equal(audioView(t).state, 'running');
-  assert(rec(t, el).route !== null, 'routed once the context runs');
+  assert(rec(t, el).route !== null, 'routed at the statechange once the context runs');
   assert.equal(t.audio.created, 1, 'the same context');
   t.clock.advance(600);
   assert.equal(lastState(t).r, '1');
 });
 
-test('reverb: without a gesture the context is made on sticky activation or the autoplay policy only', function () {
+test('reverb: a paused element never makes a context, whatever the policy or a gesture (sc2)', function () {
   var navigators = [
-    [{ userAgentData: {}, userActivation: { hasBeenActive: true } }, 1, 'sticky activation'],
-    [{ getAutoplayPolicy: function (kind) { return kind === 'audiocontext' ? 'allowed' : 'disallowed'; } }, 1,
-      'getAutoplayPolicy allowed'],
-    [{ getAutoplayPolicy: function () { return 'allowed-muted'; } }, 0, 'getAutoplayPolicy allowed-muted'],
-    [{ getAutoplayPolicy: function () { throw new Error('page'); } }, 0, 'a throwing getAutoplayPolicy'],
-    [{ userAgentData: {}, userActivation: { hasBeenActive: false } }, 0, 'no activation'],
-    [{ userAgentData: {} }, 0, 'nothing known'],
+    { userAgentData: {}, userActivation: { hasBeenActive: true } },
+    { getAutoplayPolicy: function () { return 'allowed'; } },
+    { userAgentData: {} },
   ];
-  navigators.forEach(function (c) {
-    var t = reverbBoot({ navigator: c[0] });
-    // A paused element, ours and audible: it wants the reverb, but does not play yet.
-    var el = blobMedia(t);
-    el.fire('loadstart');
+  navigators.forEach(function (nav, i) {
+    var t = reverbBoot({ navigator: nav });
+    var els = [blobMedia(t), blobMedia(t), blobMedia(t)];   // a page of preloaded players
+    els.forEach(function (el) {
+      el.fire('loadstart');
+    });
     t.clock.advance(600);
-    assert.equal(el.playbackRate, 0.85, c[2] + ': ours');
-    assert.equal(t.audio.created, c[1], c[2]);
-    assert.equal(rec(t, el).route !== null, c[1] === 1, c[2]);
+    assert.equal(els[0].playbackRate, 0.85, 'case ' + i + ': ours');
+    gesture(t);
+    t.page.gesture('keydown', [t.doc]);
+    t.clock.advance(600);
+    assert.equal(t.audio.created, 0, 'case ' + i + ': no context');
+    assert.equal(t.audio.sourceCalls, 0, 'case ' + i + ': nothing routed');
+    // The one the user plays gets it.
+    els[1].play();
+    t.clock.advance(5);
+    assert.equal(t.audio.created, 1, 'case ' + i + ': made at its play');
+    settle(t);
+    assert(rec(t, els[1]).route !== null);
+    assert.equal(rec(t, els[0]).route, null, 'case ' + i + ': the paused ones stay out');
+    assert.equal(rec(t, els[2]).route, null);
   });
 });
 
-test('reverb: the mode switched from CrossFX mid-play makes the context without a gesture', function () {
+test('reverb: the mode switched from CrossFX mid-play routes at the answer', function () {
   var t = reverbBoot({ state: { mode: 'slowed', reverb: undefined } });
   delete t.server.state.reverb;
   var el = playBlob(t);
@@ -148,40 +233,34 @@ test('reverb: the mode switched from CrossFX mid-play makes the context without 
   assert.equal(t.audio.created, 0, 'Slowed: no context');
   assert.equal(lastState(t).r, '0');
   serveMode(t, 'slowed_reverb');
-  t.clock.advance(600);
+  t.clock.advance(520);
   assert.equal(t.audio.created, 1, 'made: the element plays audibly');
-  assert(rec(t, el).route !== null);
+  assert(rec(t, el).route !== null, 'it has played for long: routed at the answer');
   t.clock.advance(600);
   assert.equal(lastState(t).r, '1');
 });
 
-test('reverb: no context until a gesture otherwise; muted autoplay never makes one', function () {
+test('reverb: muted autoplay never makes a context; unmuting routes it at a timer, not in the event', function () {
   var t = reverbBoot();
-  var paused = blobMedia(t);
-  paused.fire('loadstart');
   var preview = playBlob(t, { muted: true });
   t.clock.advance(3000);
-  assert.equal(t.audio.created, 0, 'a paused element and a muted preview');
+  assert.equal(t.audio.created, 0, 'a muted preview');
   assert.equal(audioView(t).attempts, 0);
   assert.equal(rec(t, preview).route, null);
-  gesture(t);
-  assert.equal(t.audio.created, 1, 'the gesture makes it');
-  assert(rec(t, paused).route !== null, 'the paused, audible element is routed');
-  assert.equal(rec(t, preview).route, null, 'the muted one is not');
   preview.muted = false;
   preview.fire('volumechange');
-  assert(rec(t, preview).route !== null, 'unmuted: routed at volumechange');
+  assert.equal(t.audio.created, 1, 'the context at volumechange');
+  assert.equal(rec(t, preview).route, null, 'not inside the page\'s volumechange');
+  t.clock.advance(2);
+  assert(rec(t, preview).route !== null, 'routed right after');
+  gesture(t);
   assert.equal(t.audio.created, 1, 'one context per frame');
 });
 
 test('reverb: at most one creation or resume() per gesture or event: no stream of attempts', function () {
   var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: false } });
-  var el = blobMedia(t);
-  el.fire('loadstart');
-  t.clock.advance(600);
-  assert.equal(t.audio.created, 0);
-  gesture(t);
-  assert.equal(t.audio.created, 1, 'made at the gesture, and it stays suspended');
+  var el = playBlob(t);
+  assert.equal(t.audio.created, 1, 'made at the first answer, and it stays suspended');
   assert.equal(t.audio.resumes, 0, 'a new context is not resumed at once');
   gesture(t);
   gesture(t);
@@ -189,9 +268,11 @@ test('reverb: at most one creation or resume() per gesture or event: no stream o
   t.clock.advance(600);
   gesture(t);
   assert.equal(t.audio.resumes, 1, 'the next gesture resumes it');
+  t.clock.advance(600);
   for (var i = 0; i < 10; i++) {
     el.fire('volumechange');
     el.fire('loadstart');
+    el.fire('playing');
   }
   serve(t, { rate: 0.8 });
   t.clock.advance(1200);
@@ -206,12 +287,14 @@ test('reverb: a context that starts a little later is used then (statechange)', 
   assert.equal(t.audio.created, 1);
   assert.equal(rec(t, el).route, null);
   t.clock.advance(40);
-  assert(rec(t, el).route !== null, 'routed at statechange');
+  assert.equal(audioView(t).state, 'running');
+  settle(t);
+  assert(rec(t, el).route !== null, 'routed once it settled in the running context');
 });
 
 test('reverb: a running context suspended later is resumed once at statechange and again at a gesture', function () {
   var t = reverbBoot({ audio: { resumeWorks: false } });
-  var el = playBlob(t);
+  var el = playRouted(t);
   assert(rec(t, el).route !== null);
   t.audio.context().setState('suspended');
   assert.equal(t.audio.resumes, 1, 'resumed at statechange');
@@ -226,8 +309,7 @@ test('reverb: a running context suspended later is resumed once at statechange a
 });
 
 test('reverb: q while pending from the first version >= mode_since, cleared within 1 s', function () {
-  var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: false },
-    navigator: { userAgentData: {}, userActivation: { hasBeenActive: true } } });
+  var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: false } });
   var el = playBlob(t);
   var since = t.clock.t;
   t.clock.advance(520);
@@ -260,8 +342,7 @@ test('reverb: q while pending from the first version >= mode_since, cleared with
 });
 
 test('reverb: loadstart opens a new pending window; a paused element is never pending', function () {
-  var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: false },
-    navigator: { userAgentData: {}, userActivation: { hasBeenActive: true } } });
+  var t = reverbBoot({ audio: { state: 'suspended', resumeWorks: false } });
   var el = playBlob(t);
   t.clock.advance(1600);
   assert.equal(lastState(t).q, '0');
@@ -276,9 +357,9 @@ test('reverb: loadstart opens a new pending window; a paused element is never pe
   assert.equal(lastState(t).q, '0', 'paused: not in p, never q');
 });
 
-test('reverb: re-evaluated on a gesture, a version change and loadstart', function () {
-  // A gesture: shown above. A version change: the element becomes audible between polls and
-  // the next 200 routes it (no event of its own).
+test('reverb: re-evaluated on a version change and loadstart', function () {
+  // A version change: the element becomes audible between polls and the next 200 routes it
+  // (no event of its own).
   var t = reverbBoot();
   var el = playBlob(t, { volume: 0 });
   t.clock.advance(600);
@@ -293,7 +374,9 @@ test('reverb: re-evaluated on a gesture, a version change and loadstart', functi
   assert.equal(rec(t, other).route, null);
   other.currentSrc = TEST_BLOB;
   other.fire('loadstart');
-  assert(rec(t, other).route !== null, 'routed at loadstart');
+  other.fire('playing');
+  settle(t);
+  assert(rec(t, other).route !== null, 'routed after loadstart');
 });
 
 test('reverb: one context per frame however many elements and mode changes', function () {

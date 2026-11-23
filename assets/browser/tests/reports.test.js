@@ -82,7 +82,7 @@ test('reports: r and q come from the in-page reverb\'s records, and r + q never 
   var t = reverbBoot({ audio: { resumeWorks: false } });
   playBlob(t);                                  // routed: r
   var c = playBlob(t);                          // routed, then muted: not audible, not in p
-  t.clock.advance(20);
+  settle(t);
   c.muted = true;
   c.fire('volumechange');
   t.audio.context().setState('suspended');      // the system suspends the context
