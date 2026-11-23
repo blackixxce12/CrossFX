@@ -890,9 +890,11 @@ function createCrossfx(env) {
         const rec = guardedRecord(this);
         if (rec !== null) {
           const n = typeof value === 'number' ? value : NumberCtor(value);
-          // A value the native would refuse (not finite) goes to the native, which throws as
-          // it would without the guard; the element stays unchanged either way.
-          if (NumberIsFinite(n)) {
+          // Only a value every engine takes is kept (0.0625-16 [A: per engine]). Any other one
+          // (not finite, negative, out of range, 0) goes to the native, which throws, or takes
+          // it, as it would without the guard (fix sb8): a stored value the native refuses
+          // would make the restore fail and leave the element at our rate.
+          if (NumberIsFinite(n) && n >= WRITE_MIN && n <= WRITE_MAX) {
             rec[slot] = n;
             return;
           }
@@ -1105,6 +1107,8 @@ function createCrossfx(env) {
       expected: 0,
       pageRate: undefined,
       pageDefaultRate: undefined,
+      takenRate: undefined,
+      takenDefaultRate: undefined,
       pagePitch: [undefined, undefined, undefined],
       givenUp: false,            // the fight's budget ran out (§2.1.5); until the next loadstart
       fights: [],
@@ -1352,6 +1356,9 @@ function createCrossfx(env) {
     if (!rec.ours) {
       rec.pageRate = readRateValue(el, 'playbackRate');
       rec.pageDefaultRate = readRateValue(el, 'defaultPlaybackRate');
+      // The element's own values at the take: real values, so the engine takes them back.
+      rec.takenRate = rec.pageRate;
+      rec.takenDefaultRate = rec.pageDefaultRate;
       for (let i = 0; i < PITCH_NAMES.length; i++) {
         const value = safeRead(el, PITCH_NAMES[i]);
         rec.pagePitch[i] = typeof value === 'boolean' ? value : undefined;
@@ -1389,14 +1396,20 @@ function createCrossfx(env) {
       const value = rec.pagePitch[i];
       if (value !== undefined && safeRead(el, PITCH_NAMES[i]) !== value) writeValue(el, PITCH_NAMES[i], value);
     }
-    const defaultRate = rec.pageDefaultRate;
-    if (typeof defaultRate === 'number' && NumberIsFinite(defaultRate)
-      && readRateValue(el, 'defaultPlaybackRate') !== defaultRate) {
-      writeRateValue(el, 'defaultPlaybackRate', defaultRate);
+    restoreRate(el, 'defaultPlaybackRate', rec.pageDefaultRate, rec.takenDefaultRate);
+    restoreRate(el, 'playbackRate', rec.pageRate, rec.takenRate);
+  }
+  // One rate back: the page's value; if the engine refuses it (the element still differs),
+  // the element's own value from the take, which it had then (fix sb8).
+  function restoreRate(el, name, value, taken) {
+    const values = [value, taken];
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (typeof v !== 'number' || !NumberIsFinite(v)) continue;
+      if (readRateValue(el, name) === v) return;
+      writeRateValue(el, name, v);
+      if (readRateValue(el, name) === v) return;
     }
-    const rate = rec.pageRate;
-    if (typeof rate === 'number' && NumberIsFinite(rate)
-      && readRateValue(el, 'playbackRate') !== rate) writeRateValue(el, 'playbackRate', rate);
   }
   function applyOne(rec) {
     const rate = effectiveRate();

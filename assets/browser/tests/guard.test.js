@@ -188,6 +188,48 @@ test('guard: on Spotify and Apple Music the page writes to the record and reads 
   });
 });
 
+test('guard: a page value the engine refuses goes to the native and throws; Normal still restores (fix sb8)', function () {
+  var c = slowedGuarded('https://open.spotify.com/album/x', { duration: 300, rate: 1, defaultRate: 1 });
+  var t = c.t;
+  var el = c.el;
+  assert.equal(el._rate, 0.85);
+  [20, -1, 0.01, 1e6].forEach(function (value) {
+    assert.throws(function () {
+      el.playbackRate = value;
+    }, value + ' is refused as the native refuses it');
+    assert.equal(el._rate, 0.85, 'the element unchanged');
+    assert.equal(el.playbackRate, 1, 'and the page still reads its last good value');
+  });
+  el.playbackRate = 1.5;          // a value the engine takes is kept by the guard
+  assert.equal(el._rate, 0.85);
+  newMode(t, 'original', null);
+  assert.equal(el._rate, 1.5, 'Normal puts back the page\'s last valid value');
+  // 0 is taken by this engine: it goes to the element, and the page's own value is then 0.
+  var d = slowedGuarded('https://music.apple.com/us/album/x', { duration: 300, rate: 1, defaultRate: 1 });
+  d.el.playbackRate = 0;
+  d.t.clock.advance(20);
+  assert.equal(d.el.playbackRate, 0, 'the page reads its 0');
+  newMode(d.t, 'original', null);
+  assert.equal(d.el._rate, 0, 'and gets it back in Normal');
+});
+
+test('restore: a page value the engine refuses falls back to the element\'s own value at the take (fix sb8)', function () {
+  var t = boot();
+  var el = playingMedia(t, { rate: 1.1, defaultRate: 1.1 });
+  t.clock.advance(600);
+  assert.equal(el._rate, 0.85);
+  var rec = t.cf.debug().record(el);
+  rec.pageRate = 40;               // however it came there: not a value the engine takes
+  rec.pageDefaultRate = -2;
+  t.server.state.mode = 'original';
+  t.server.state.rate = null;
+  t.server.state.version++;
+  t.server.state.mode_since = t.server.state.version;
+  t.clock.advance(600);
+  assert.equal(el._rate, 1.1, 'the rate it had when taken, not ours');
+  assert.equal(el._defaultRate, 1.1);
+});
+
 test('guard: an element not ours passes straight through, a registered short one too', function () {
   var c = slowedGuarded('https://open.spotify.com/', { duration: 5, rate: 1 });
   c.el.playbackRate = 1.5;

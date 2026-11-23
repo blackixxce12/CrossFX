@@ -268,6 +268,12 @@ function makePage(options) {
         if (this._throwOn[name]) throw new Error('refused');
         value = Number(value);   // WebIDL double: converted, and a non-finite value refused
         if (!isFinite(value)) throw new TypeError('The provided double value is non-finite.');
+        // Chromium's range: 0 is taken (it pauses), anything else outside 0.0625-16 refused.
+        if (value !== 0 && (value < 0.0625 || value > 16)) {
+          var error = new Error('The provided playback rate (' + value + ') is not in the supported playback range.');
+          error.name = 'NotSupportedError';
+          throw error;
+        }
         this._writes.push([name, value]);
         var changed = this[slot] !== value;
         this[slot] = value;
