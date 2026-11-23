@@ -1,0 +1,100 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- The landing page of the CrossFX browser script (design 1.1.0 item 3.10, section 5.3). CrossFX
+     fills every {{name}} with HTML-escaped text in the interface language
+     (crates/crossfx-app/src/browser/page.rs) and serves it under a one-time install link. No
+     external resource, no inline script: page.js is served beside it. -->
+<html lang="{{lang}}" dir="{{dir}}" data-nonce-kind="{{kind}}" data-crossfx-scriptcat="{{scriptcat}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{{title}}</title>
+<style>
+:root { color-scheme: light dark; --fg: #1c1d22; --muted: #5d6070; --bg: #f6f7fb; --card: #ffffff;
+  --accent: #5b3df5; --accent-fg: #ffffff; --warn-bg: #fff4d6; --warn-fg: #5a4300; --line: #dcdfe8; }
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #eceef4; --muted: #a3a7b7; --bg: #15161b; --card: #1f2128; --accent: #8c78ff;
+    --accent-fg: #0f0f14; --warn-bg: #3d3214; --warn-fg: #f6e3a6; --line: #343744; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 48px; }
+header { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }
+header img { width: 48px; height: 48px; }
+h1 { font-size: 1.6rem; line-height: 1.2; margin: 0; }
+h2 { font-size: 1.1rem; margin: 0 0 8px; }
+section, .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+  padding: 16px 18px; margin: 16px 0; }
+.lead { font-size: 1.15rem; margin: 16px 0; }
+.status { font-weight: 600; }
+.warn { background: var(--warn-bg); color: var(--warn-fg); border-radius: 8px; padding: 10px 14px;
+  margin: 10px 0; }
+a { color: var(--accent); }
+a.primary { display: inline-block; background: var(--accent); color: var(--accent-fg);
+  text-decoration: none; font-weight: 600; padding: 10px 18px; border-radius: 8px; }
+ul { margin: 6px 0; padding-inline-start: 22px; }
+li { margin: 4px 0; }
+li.here { font-weight: 600; }
+code { overflow-wrap: anywhere; font-size: 0.9rem; }
+button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--card); color: var(--fg); cursor: pointer; }
+.small { color: var(--muted); font-size: 0.92rem; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+<header>
+<img src="data:image/png;base64,{{icon}}" width="48" height="48" alt="">
+<h1>{{title}}</h1>
+</header>
+<p class="lead">{{lead}}</p>
+<p><a id="install" class="{{install_class}}" href="crossfx.user.js" target="_blank" rel="noopener">{{install}}</a></p>
+<p id="status" class="status" role="status" aria-live="polite">{{waiting}}</p>
+<div id="warnings"></div>
+<section id="checklist" hidden>
+<p>{{check_head}}</p>
+<ul>
+<li>{{check_switch}}</li>
+<li>{{check_access}}</li>
+<li>{{check_enabled}}</li>
+<li>{{check_private}}</li>
+<li>{{check_reload}}</li>
+<li id="late" hidden>{{late}}</li>
+</ul>
+</section>
+<section>
+<h2>{{steps_title}}</h2>
+<ul id="steps">
+<li data-family="chrome">{{step_chrome}}</li>
+<li data-family="edge">{{step_edge}}</li>
+<li data-family="brave">{{step_brave}}</li>
+<li data-family="opera">{{step_opera}}</li>
+<li data-family="yandex">{{step_yandex}}</li>
+<li data-family="firefox">{{step_firefox}}</li>
+{{step_firefox_permission}}
+</ul>
+<p>{{managers_label}} <a href="https://www.tampermonkey.net/" target="_blank" rel="noopener noreferrer">Tampermonkey</a>,
+<a href="https://violentmonkey.github.io/" target="_blank" rel="noopener noreferrer">Violentmonkey</a>{{scriptcat_link}}</p>
+</section>
+<section>
+<p>{{fallback}}</p>
+<p><code id="link">{{script_url}}</code></p>
+<p><button id="copy" type="button">{{copy}}</button> <span id="copied" class="small" hidden>{{copied}}</span></p>
+</section>
+<p class="small">{{removal}}</p>
+<p class="small" id="expiry">{{expires}}</p>
+<div hidden>
+<span id="t-installed">{{installed}}</span>
+<span id="t-expiring">{{expiring}}</span>
+<span id="t-greasemonkey">{{greasemonkey}}</span>
+<span id="t-other">{{other}}</span>
+<span id="t-duplicate">{{duplicate}}</span>
+<span id="t-scriptcat">{{scriptcat_note}}</span>
+</div>
+</main>
+<script src="page.js"></script>
+</body>
+</html>

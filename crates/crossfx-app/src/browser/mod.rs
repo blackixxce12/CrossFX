@@ -5,14 +5,40 @@
 //! user installs once in Tampermonkey, Violentmonkey or ScriptCat. The script asks CrossFX for the
 //! mode over HTTP on `127.0.0.1`, on one of four fixed ports ([`PORT_CANDIDATES`]).
 //!
-//! What is here so far:
-//!
 //! - [`secrets`]: `browser.toml`, the script's key, proof and event token, generated together and
-//!   kept out of every URL, status, log and page.
+//!   kept out of every URL, status, log and page;
+//! - [`http`]: the HTTP/1.1 subset, its limits and the rate limit;
+//! - [`api`]: the routes, the request checks of §7.2 in order, the served snapshot with its
+//!   `version` and `mode_since`, the clients table and the reverb gate, the install nonces;
+//! - [`script`]: the served userscript, its template filled;
+//! - [`page`]: the landing page and the "Link expired" page;
+//! - [`managers`]: the managers CrossFX knows, and ScriptCat's release-time switch;
+//! - [`Server`]: the threads — one accepting, four serving — bound to `127.0.0.1` only.
 //!
-//! The server itself (`http`, `api`, `script`, `page`, `managers`) arrives with WP2.
+//! Who runs it and when it listens is the app's to decide (design §2.2: the primary instance,
+//! while the speed modes are shown and a mode is chosen, a script was seen, or a link is alive).
 
+pub mod api;
+pub mod http;
+pub mod managers;
+pub mod page;
+pub mod script;
 pub mod secrets;
+
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+
+use crossbeam_channel::{RecvTimeoutError, TrySendError};
+
+pub use api::{BrowserEvent, BrowserStatus, ReverbParams, Snapshot};
+use api::{Context, Core, CoreSetup};
+use http::{ReadError, Response, TokenBucket};
+use managers::ManagerStatus;
+use secrets::{BrowserFile, Origin};
 
 /// The ports the server tries, and the scripts search, in order: IANA-unassigned, below both
 /// ephemeral ranges, and in different thousands, so that one excluded range of Hyper-V cannot
@@ -38,18 +64,459 @@ pub fn port_order(last_port: Option<u16>) -> Vec<u16> {
     order
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The kind of request that made an install link (design §5.2, V2-1). Only an `install` link
+/// opens the script in a second tab; the landing page's first line differs per kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NonceKind {
+    /// «Установить скрипт для браузера…», «Обновить…», «Установить заново…», the notices'
+    /// buttons.
+    Install,
+    /// «Проверить»: the landing page only, to see whether the script answers.
+    Check,
+    /// «Скопировать ссылку», `--browser-install-url`, D-Bus `BrowserInstallUrl()`.
+    Link,
+}
 
-    #[test]
-    fn the_last_port_leads_and_every_candidate_comes_once() {
-        assert_eq!(port_order(None), [27463, 21463, 23463, 25463]);
-        assert_eq!(port_order(Some(27463)), [27463, 21463, 23463, 25463]);
-        assert_eq!(port_order(Some(23463)), [23463, 27463, 21463, 25463]);
-        assert_eq!(port_order(Some(25463)), [25463, 27463, 21463, 23463]);
-        // A port that is not a candidate is ignored: the scripts would never search it.
-        assert_eq!(port_order(Some(8080)), [27463, 21463, 23463, 25463]);
-        assert_eq!(port_order(Some(0)), [27463, 21463, 23463, 25463]);
+impl NonceKind {
+    /// The page's `data-nonce-kind`.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Check => "check",
+            Self::Link => "link",
+        }
     }
 }
+
+/// The queue between the accepting thread and the workers (design §2.2: a full queue drops the
+/// connection).
+const QUEUE: usize = 32;
+/// The workers.
+const WORKERS: usize = 4;
+/// A worker's stack.
+const WORKER_STACK: usize = 64 * 1024;
+/// How long `stop` serves Normal before it closes (design §2.2).
+pub const STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// What a server starts with.
+pub struct ServerConfig {
+    /// The ports to try, in order: [`port_order`] of `browser.toml`'s `last_port` in CrossFX;
+    /// port 0 or test-only ports in the tests, never the real candidates.
+    pub ports: Vec<u16>,
+    /// `browser.toml` as loaded.
+    pub file: BrowserFile,
+    /// Where it lives, for the writes of `script_seen`, `last_seen_day` and `last_port`; `None`
+    /// writes nothing (the tests).
+    pub file_path: Option<PathBuf>,
+    /// Where its secrets came from: new ones are written before any script carrying them is
+    /// served.
+    pub file_origin: Origin,
+    /// ScriptCat's status ([`managers::SCRIPTCAT_STATUS`]).
+    pub scriptcat: ManagerStatus,
+    /// How long [`Server::stop`] serves Normal first ([`STOP_GRACE`]).
+    pub stop_grace: Duration,
+    /// Where the server's events go: the app's waking channel.
+    pub notify: Arc<dyn Fn(BrowserEvent) + Send + Sync>,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("ports", &self.ports)
+            .field("file", &self.file)
+            .field("file_origin", &self.file_origin)
+            .field("scriptcat", &self.scriptcat)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why the server did not start.
+#[derive(Debug)]
+pub enum StartError {
+    /// Every port was held by another program (status `ports_busy`).
+    PortsBusy,
+    /// A thread could not be started.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PortsBusy => f.write_str("every port of the browser server is in use"),
+            Self::Io(err) => write!(f, "the browser server could not start: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// The claim on a housekeeping round: at most one worker every 250 ms, whichever comes first
+/// after a request or on a timeout (design §2.2, fix r-11).
+#[derive(Debug, Default)]
+pub struct Housekeeping {
+    last_ms: AtomicU64,
+}
+
+impl Housekeeping {
+    /// Claim the round due at `now_ms`: true for exactly one caller once 250 ms have passed
+    /// since the last claimed round.
+    pub fn claim(&self, now_ms: u64) -> bool {
+        let last = self.last_ms.load(Ordering::Acquire);
+        now_ms.saturating_sub(last) >= api::HOUSEKEEPING_MS
+            && self
+                .last_ms
+                .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+}
+
+/// What the threads share.
+struct Shared {
+    core: Mutex<Core>,
+    bucket: Mutex<TokenBucket>,
+    file: Mutex<(BrowserFile, Option<PathBuf>, bool)>,
+    housekeeping: Housekeeping,
+    stopping: AtomicBool,
+    start: Instant,
+    notify: Arc<dyn Fn(BrowserEvent) + Send + Sync>,
+}
+
+impl Shared {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn core(&self) -> MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn dispatch(&self, events: Vec<BrowserEvent>) {
+        for event in events {
+            (self.notify)(event);
+        }
+    }
+
+    /// One housekeeping round, if this worker claims it.
+    fn maybe_housekeep(&self) {
+        let now = self.now_ms();
+        if !self.housekeeping.claim(now) {
+            return;
+        }
+        let (events, file_update) = {
+            let mut core = self.core();
+            core.housekeep(now);
+            (core.take_events(), core.take_file_update())
+        };
+        self.dispatch(events);
+        if let Some((seen, day)) = file_update {
+            let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            file.0.script_seen = seen;
+            file.0.last_seen_day = day;
+            if let Some(path) = file.1.clone()
+                && let Err(err) = file.0.save(&path)
+            {
+                log::warn!("{}: {err}", path.display());
+            }
+        }
+    }
+
+    /// Serve one connection.
+    fn serve(&self, mut stream: TcpStream) {
+        let deadline = Instant::now() + http::READ_DEADLINE;
+        let response = match http::read_head(&mut stream, deadline) {
+            Ok(head) => self.answer(&head),
+            Err(ReadError::TooLarge) => Response::empty(431),
+            Err(ReadError::TimedOut | ReadError::Closed) => return,
+        };
+        http::write_response(&mut stream, &response);
+    }
+
+    fn answer(&self, head: &[u8]) -> Response {
+        let now = self.now_ms();
+        let allowed = self
+            .bucket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(now);
+        if !allowed {
+            return Response::empty(503).header("Retry-After", "1");
+        }
+        let request = match http::parse(head) {
+            Ok(request) => request,
+            Err(refusal) => return Response::empty(refusal.status()),
+        };
+        let language = crossfx_core::i18n::current();
+        let context = Context {
+            now_ms: now,
+            day: secrets::unix_day(SystemTime::now()),
+            language: &language,
+            tr: &crossfx_core::i18n::tr,
+        };
+        let (response, events) = {
+            let mut core = self.core();
+            let response = core.handle(&request, &context);
+            (response, core.take_events())
+        };
+        self.dispatch(events);
+        response
+    }
+}
+
+/// The running server.
+pub struct Server {
+    shared: Arc<Shared>,
+    addr: SocketAddr,
+    preferred_port_taken: bool,
+    stop_grace: Duration,
+    accept: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("addr", &self.addr)
+            .field("preferred_port_taken", &self.preferred_port_taken)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Server {
+    /// Bind the first free port of `config.ports` on `127.0.0.1` and start serving Normal.
+    ///
+    /// # Errors
+    /// [`StartError::PortsBusy`] when no port could be bound; [`StartError::Io`] when a thread
+    /// could not be started.
+    pub fn start(config: ServerConfig) -> Result<Self, StartError> {
+        let (listener, port) = config
+            .ports
+            .iter()
+            .find_map(|&port| match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(listener) => Some((listener, port)),
+                Err(err) => {
+                    log::info!("browser server: 127.0.0.1:{port}: {err}");
+                    None
+                }
+            })
+            .ok_or(StartError::PortsBusy)?;
+        let addr = listener.local_addr().map_err(StartError::Io)?;
+        let preferred_port_taken = config.ports.first() != Some(&port);
+
+        // New secrets reach the disk before any script carrying them is served.
+        let mut saved = true;
+        if config.file_origin != Origin::Read
+            && let Some(path) = &config.file_path
+            && let Err(err) = config.file.save(path)
+        {
+            log::warn!("{}: {err}", path.display());
+            saved = false;
+        }
+        // The heavy one-time work off the workers' small stacks.
+        script::warm_up();
+
+        let core = Core::new(CoreSetup {
+            instance: instance_id().map_err(StartError::Io)?,
+            secrets: config.file.secrets().clone(),
+            port: addr.port(),
+            ports: port_order(config.file.last_port),
+            scriptcat: config.scriptcat,
+            sites: script::SiteLists::current(),
+            script_seen: config.file.script_seen,
+            last_seen_day: config.file.last_seen_day,
+        });
+        let shared = Arc::new(Shared {
+            core: Mutex::new(core),
+            bucket: Mutex::new(TokenBucket::new(200.0, 100.0)),
+            file: Mutex::new((config.file, config.file_path, saved)),
+            housekeeping: Housekeeping::default(),
+            stopping: AtomicBool::new(false),
+            start: Instant::now(),
+            notify: config.notify,
+        });
+
+        let (tx, rx) = crossbeam_channel::bounded::<TcpStream>(QUEUE);
+        let mut workers = Vec::with_capacity(WORKERS);
+        for index in 0..WORKERS {
+            let rx = rx.clone();
+            let shared = Arc::clone(&shared);
+            let worker = std::thread::Builder::new()
+                .name(format!("crossfx-browser-{index}"))
+                .stack_size(WORKER_STACK)
+                .spawn(move || {
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(api::HOUSEKEEPING_MS)) {
+                            Ok(stream) => {
+                                shared.serve(stream);
+                                shared.maybe_housekeep();
+                            }
+                            Err(RecvTimeoutError::Timeout) => shared.maybe_housekeep(),
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                })
+                .map_err(StartError::Io)?;
+            workers.push(worker);
+        }
+        drop(rx);
+        let accept_shared = Arc::clone(&shared);
+        let accept = std::thread::Builder::new()
+            .name("crossfx-browser-accept".to_owned())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    if accept_shared.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(stream) = stream else {
+                        // Out of handles for a moment: do not spin.
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    match tx.try_send(stream) {
+                        Ok(()) => {}
+                        // A full queue drops the connection (design §2.2).
+                        Err(TrySendError::Full(stream)) => drop(stream),
+                        Err(TrySendError::Disconnected(_)) => break,
+                    }
+                }
+            })
+            .map_err(StartError::Io)?;
+        Ok(Self {
+            shared,
+            addr,
+            preferred_port_taken,
+            stop_grace: config.stop_grace,
+            accept: Some(accept),
+            workers,
+        })
+    }
+
+    /// The address listened on.
+    #[must_use]
+    pub const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Whether the first port of the order was held by another program, so that CrossFX
+    /// listens on a later one (design §2.2: the notice, and `preferred_port_taken`).
+    #[must_use]
+    pub const fn preferred_port_taken(&self) -> bool {
+        self.preferred_port_taken
+    }
+
+    /// Serve a new snapshot ([`api::Core::publish`]).
+    pub fn publish(&self, snapshot: Snapshot) {
+        let now = self.shared.now_ms();
+        let events = {
+            let mut core = self.shared.core();
+            core.publish(snapshot, now);
+            core.take_events()
+        };
+        self.shared.dispatch(events);
+    }
+
+    /// Whether CrossFX's Hall is engaged by the gate.
+    #[must_use]
+    pub fn engaged(&self) -> bool {
+        self.shared.core().engaged()
+    }
+
+    /// The served `version` and `mode_since`.
+    #[must_use]
+    pub fn versions(&self) -> (u64, u64) {
+        let core = self.shared.core();
+        (core.version(), core.mode_since())
+    }
+
+    /// Whether an install link is alive.
+    #[must_use]
+    pub fn has_live_nonce(&self) -> bool {
+        let now = self.shared.now_ms();
+        self.shared.core().has_live_nonce(now)
+    }
+
+    /// A new install link of `kind`; its landing URL. An `install` link opens the script in a
+    /// second tab by itself ([`BrowserEvent::OpenScript`]).
+    ///
+    /// # Errors
+    /// New secrets could not be written to `browser.toml` (a script served now would stop
+    /// working at the next start), or the random source failed.
+    pub fn new_nonce(&self, kind: NonceKind) -> std::io::Result<String> {
+        {
+            let mut file = self.shared.file.lock().unwrap_or_else(PoisonError::into_inner);
+            if !file.2 {
+                match file.1.clone() {
+                    Some(path) => {
+                        file.0.save(&path)?;
+                        file.2 = true;
+                    }
+                    None => file.2 = true,
+                }
+            }
+        }
+        let now = self.shared.now_ms();
+        self.shared.core().new_nonce(kind, now)
+    }
+
+    /// The server's part of the status.
+    #[must_use]
+    pub fn status(&self) -> BrowserStatus {
+        let now = self.shared.now_ms();
+        let today = secrets::unix_day(SystemTime::now());
+        let mut status = self.shared.core().status(now, today);
+        status.listening = Some(self.addr.to_string());
+        status.preferred_port_taken = self.preferred_port_taken;
+        status
+    }
+
+    /// Stop: serve Normal (`rate: null`, a new version) for the grace time, so that playing
+    /// frames restore within one poll, then close the port and join the threads. A port that
+    /// served the whole run becomes `browser.toml`'s `last_port`.
+    pub fn stop(mut self) {
+        self.publish(Snapshot::normal());
+        std::thread::sleep(self.stop_grace);
+        self.close();
+        let port = self.addr.port();
+        let mut file = self.shared.file.lock().unwrap_or_else(PoisonError::into_inner);
+        if PORT_CANDIDATES.contains(&port) && file.0.last_port != Some(port) {
+            file.0.last_port = Some(port);
+            if let Some(path) = file.1.clone()
+                && let Err(err) = file.0.save(&path)
+            {
+                log::warn!("{}: {err}", path.display());
+            }
+        }
+    }
+
+    /// Close the port and join the threads, with no grace.
+    fn close(&mut self) {
+        self.shared.stopping.store(true, Ordering::Release);
+        // Wake the accepting thread with one connection to its own port.
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(500));
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.join();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if self.accept.is_some() {
+            self.close();
+        }
+    }
+}
+
+/// A new instance id: 16 random hex digits.
+fn instance_id() -> std::io::Result<String> {
+    let mut bytes = [0_u8; 8];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| std::io::Error::other(format!("the system's random source failed: {err}")))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests;
