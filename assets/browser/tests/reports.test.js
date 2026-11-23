@@ -62,6 +62,22 @@ test('reports: m counts registered elements; x the playing ones we do not contro
   assert.equal(q.x, '3', 'a MediaStream and two live ones, playing');
 });
 
+test('reports: x follows the current source in Normal too', function () {
+  var t = boot();
+  var stream = { getTracks: function () { return []; } };
+  var el = playingMedia(t, { srcObject: stream, duration: 300 });
+  assert.equal(reportAfter(t).x, '1', 'a MediaStream while Slowed');
+  t.server.state.mode = 'original';
+  t.server.state.rate = null;
+  t.server.state.version++;
+  t.server.state.mode_since = t.server.state.version;
+  assert.equal(reportAfter(t).x, '1', 'still a stream in Normal');
+  el.srcObject = null;
+  el.fire('loadstart');
+  assert.equal(reportAfter(t).x, '0', 'a file now: nothing left uncontrolled');
+  assert.equal(el._writes.length, 0, 'Normal never writes');
+});
+
 test('reports: r and q come from the in-page reverb\'s records, and r + q never exceeds p', function () {
   var t = boot();
   var a = playingMedia(t);
