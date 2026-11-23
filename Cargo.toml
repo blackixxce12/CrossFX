@@ -88,6 +88,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"
 dirs = "7.0.0"
+# The browser script's secrets (`crossfx-app/src/browser/secrets.rs`, item 3.10): the system's own
+# random source. Already in the tree through ahash; made a direct dependency at the version the lock
+# file has.
+getrandom = "0.3.4"
 thiserror = "2.0.21"
 log = "0.4.35"
 # The local time a deleted preset's `.trashinfo` records (the FreeDesktop.org Trash specification

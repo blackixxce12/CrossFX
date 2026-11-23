@@ -31,6 +31,8 @@ serde_json = { workspace = true }
 # aside, and a self-test must not write anything.
 toml = { workspace = true }
 dirs = { workspace = true }
+# The browser script's key, proof and event token (`src/browser/secrets.rs`).
+getrandom = { workspace = true }
 log = { workspace = true }
 # The tray's status icons, rasterised once at start-up for hosts that do not look them up by name
 # in the icon theme (0.4.0 design §11), and for the Windows notification area, which has no icon

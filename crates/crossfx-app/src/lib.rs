@@ -23,6 +23,7 @@
 
 pub mod app;
 pub mod audio_link;
+pub mod browser;
 pub mod calibration;
 pub mod cli;
 pub mod commands;
