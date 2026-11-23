@@ -197,10 +197,17 @@ fn main() -> eframe::Result<()> {
     // running CrossFX and in a container with no session, and it leaves no trace in either.
     if cli.self_test {
         let mut env = selftest::Environment::detect();
-        // Beside a running instance, the browser check binds no port it may be about to take.
+        // Beside a running instance, the browser check binds no port it may be about to take: it
+        // reports the instance's own listening state from its status (design §5.4), and only
+        // where the instance does not say (no answer, or a CrossFX before 1.1) connects to the
+        // ports instead.
         if selftest::instance_runs(&env) {
-            env.browser =
-                selftest::BrowserProbe::Connect(crossfx_app::browser::PORT_CANDIDATES.to_vec());
+            env.browser = match selftest::instance_browser(&env) {
+                Some(listening) => selftest::BrowserProbe::Instance(listening),
+                None => {
+                    selftest::BrowserProbe::Connect(crossfx_app::browser::PORT_CANDIDATES.to_vec())
+                }
+            };
         }
         let report = selftest::run(&env);
         println!("{}", report.render(cli.json));
