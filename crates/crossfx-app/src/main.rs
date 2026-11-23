@@ -4845,11 +4845,12 @@ mod popup_tests {
                 ..RawInput::default()
             };
             let palette = shell.rt.app.palette();
-            let output = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 shell.sync_view_size(ui.ctx());
                 menu = shell.show_menu(ui.ctx(), palette);
             });
-            shapes = output.shapes;
+            shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
         }
         let menu = menu.expect("the menu is open");
         let texts = visible_texts(&shapes);
