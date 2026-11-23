@@ -180,7 +180,7 @@ pub(super) struct BrowserLink {
     retry_at: Option<Instant>,
     facts: FileFacts,
     /// The output lane stands aside for the original FxSound (Windows): its warning was heard and
-    /// the lane has not attached since.
+    /// the lane has not processed since.
     original_running: bool,
     /// The reinstall notice was raised this run.
     reinstall_said: bool,
@@ -664,8 +664,9 @@ impl App {
         }
     }
 
-    /// The output lane attached: the original FxSound, if it ran, has quit.
-    pub(super) fn output_lane_attached(&mut self) {
+    /// The output lane processes: the original FxSound, if it ran, has quit. Not its attaching:
+    /// while the original runs the lane stays on its device, playing nothing (`wasapi`).
+    pub(super) fn output_lane_processing(&mut self) {
         self.browser.original_running = false;
     }
 

@@ -1063,10 +1063,10 @@ impl App {
                 direction: Some(DeviceDirection::Output),
                 message,
             } => self.original_fxsound_heard(message),
-            AudioToUi::Attached {
+            AudioToUi::Status {
                 direction: DeviceDirection::Output,
-                node_name: Some(_),
-            } => self.output_lane_attached(),
+                status,
+            } if status.processing => self.output_lane_processing(),
             _ => {}
         }
         self.receive_one(message);

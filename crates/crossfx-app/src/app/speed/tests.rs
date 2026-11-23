@@ -448,10 +448,24 @@ fn the_original_fxsound_makes_the_reverb_unavailable_until_the_lane_attaches() {
             Some(ReverbReason::OriginalFxSound)
         )
     );
-    // FxSound quits: the lane attaches, the reverb is available again, with a new version.
+    // While FxSound runs the lane stays on its device, playing nothing: attaching is no sign.
     engine.feed(AudioToUi::Attached {
         direction: OUT,
         node_name: Some("alsa_output.speakers".to_owned()),
+    });
+    app.poll_audio();
+    assert_eq!(
+        app.crossfx_reverb_unavailable(),
+        Some(ReverbReason::OriginalFxSound),
+        "attached, the lane still stands aside"
+    );
+    // FxSound quits: the lane processes, and the reverb is available again, with a new version.
+    engine.feed(AudioToUi::Status {
+        direction: OUT,
+        status: crossfx_core::AudioStatus {
+            processing: true,
+            ..crossfx_core::AudioStatus::default()
+        },
     });
     app.poll_audio();
     assert_eq!(app.crossfx_reverb_unavailable(), None);

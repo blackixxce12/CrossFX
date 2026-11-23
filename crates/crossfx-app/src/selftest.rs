@@ -1301,6 +1301,7 @@ pub(crate) mod tests {
                 "runtime_dir",
                 "pipewire",
                 "dbus",
+                "browser_server",
             ]
         );
     }
@@ -1323,6 +1324,7 @@ pub(crate) mod tests {
                 "windows_audio",
                 "virtual_device",
                 "control_pipe",
+                "browser_server",
             ]
         );
     }
