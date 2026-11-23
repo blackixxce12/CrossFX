@@ -5229,3 +5229,46 @@ fn echo_cancellation_is_answered_at_every_switch_and_its_report_follows_the_micr
     h.record_from(&cable_out.id);
     assert_eq!(echo_reports(&h), [running], "and the next one");
 }
+
+/// No message in the lanes' sources breaks a line by mistake: a string meant to go on with a
+/// backslash at its line's end, written instead as an escaped line break and the next line's
+/// indentation, logs one entry split over two lines, the second without the timestamp and lane
+/// a line-based reader of crossfx.log looks for (fix round 3, N1: the far end's stop line).
+#[test]
+fn no_message_breaks_its_line_by_mistake() {
+    let sources = [
+        ("com.rs", include_str!("com.rs")),
+        ("deadline.rs", include_str!("deadline.rs")),
+        ("defaults.rs", include_str!("defaults.rs")),
+        ("echo.rs", include_str!("echo.rs")),
+        ("endpoints.rs", include_str!("endpoints.rs")),
+        ("far_end.rs", include_str!("far_end.rs")),
+        ("format.rs", include_str!("format.rs")),
+        ("mod.rs", include_str!("mod.rs")),
+        ("original.rs", include_str!("original.rs")),
+        ("presence.rs", include_str!("presence.rs")),
+        ("probe.rs", include_str!("probe.rs")),
+        ("pump.rs", include_str!("pump.rs")),
+        ("raw.rs", include_str!("raw.rs")),
+        ("record.rs", include_str!("record.rs")),
+        ("ring.rs", include_str!("ring.rs")),
+        ("stream.rs", include_str!("stream.rs")),
+    ];
+    // An escaped line break followed by indentation; built here so this file never matches.
+    let broken = format!("{}n  ", char::from(0x5c));
+    let found: Vec<String> = sources
+        .iter()
+        .flat_map(|(name, source)| {
+            source
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| line.contains(&broken))
+                .map(move |(n, _)| format!("{name}:{}", n + 1))
+        })
+        .collect();
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "a message split by an escaped line break"
+    );
+}

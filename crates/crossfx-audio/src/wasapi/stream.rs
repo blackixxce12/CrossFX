@@ -990,7 +990,8 @@ fn stream(
         side.capture.stop();
         let stats = side.fifo.stats();
         log::info!(
-            "{} lane: the echo canceller's far end stopped ({:?}); {:+.1} ppm off the microphone, \n             {stats:?}",
+            "{} lane: the echo canceller's far end stopped ({:?}); {:+.1} ppm off the microphone, \
+             {stats:?}",
             plan.direction.key(),
             shared.echo_state(),
             side.fifo.ppm()
