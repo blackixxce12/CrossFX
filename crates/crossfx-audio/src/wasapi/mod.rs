@@ -1953,7 +1953,8 @@ impl<S: System> Engine<S> {
             }
             // The user's pick of the far device ("Echo reference"): the far end's first rule
             // (`endpoints::far_end`). A stream running with another far device is restarted with
-            // this one as the rules settle ([`Self::follow_far_end`]).
+            // this one once the pick has held for `echo::FAR_CHANGE_HOLD` ([`Self::follow_far_end`],
+            // `echo::FarEnd::holds`); a pick taken back within the hold restarts nothing.
             UiToAudio::SetEchoReference(pick) => {
                 if pick != self.far.pick {
                     log::info!(

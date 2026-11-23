@@ -4924,6 +4924,64 @@ fn a_busy_far_device_is_probed_and_the_microphone_restarted_once_it_is_free() {
     assert_eq!(echo_reports(&h).last(), Some(&(true, String::new())));
 }
 
+/// Fix round 3, ra4: while another far device waits its [`echo::FAR_CHANGE_HOLD`], the running
+/// stream's far device that cannot be had is not probed, and its backoff is left as it was — a
+/// choice taken back within the hold finds the next probe where it was due; a choice that holds
+/// restarts the microphone once, with no probe of the old device in between.
+#[test]
+fn a_far_device_change_that_waits_its_hold_leaves_the_old_device_s_probe_alone() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.record_from(&cable_out.id);
+    assert_eq!(far_of(&h), Some(speakers().id));
+    h.fake().far_refused = Some(FarRefused::Unavailable);
+    far_state_now(&h, stream::EchoState::FarUnavailable);
+    h.forget();
+    // Seen at the next tick, probed a backoff's first step later, and refused.
+    h.tick(SUPERVISOR_PERIOD);
+    h.tick(Duration::from_millis(BACKOFF_MS[0]));
+    assert_eq!(h.fake().probed, [speakers().id], "probed once");
+    let (attempts, due) = (h.engine.far.attempts, h.engine.far.next_probe);
+    assert_eq!(attempts, 1);
+    assert_eq!(due, Some(h.now + Duration::from_millis(BACKOFF_MS[1])));
+
+    // The user picks the headphones: two ticks reach the old device's next probe, and neither
+    // probes it nor restarts anything.
+    h.send(UiToAudio::SetEchoReference(Some(headphones().id)));
+    h.tick(SUPERVISOR_PERIOD);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(Some(h.now), due, "the old device's probe is due by now");
+    assert_eq!(
+        h.fake().probed.len(),
+        1,
+        "not probed while the change waits"
+    );
+    assert_eq!(h.did(), [], "nothing restarted");
+    assert_eq!(
+        (h.engine.far.attempts, h.engine.far.next_probe),
+        (attempts, due),
+        "the backoff left as it was"
+    );
+
+    // Taken back to "Automatic" within the hold: no restart, and the old device is probed at
+    // the probe that was due, on the backoff it had.
+    h.send(UiToAudio::SetEchoReference(None));
+    assert_eq!(h.engine.far.change, None, "nothing left waiting");
+    assert_eq!(h.fake().probed.len(), 2, "probed at the old next probe");
+    assert_eq!(h.engine.far.attempts, attempts + 1, "the backoff goes on");
+    assert_eq!(h.did(), [], "refused again: nothing restarted");
+
+    // Picked again, and held: exactly one restart, with no probe in between.
+    h.send(UiToAudio::SetEchoReference(Some(headphones().id)));
+    assert!(restarted_after_the_hold(&mut h), "{:?}", h.did());
+    assert_eq!(h.fake().probed.len(), 2, "no probe during the hold");
+    assert_eq!(far_of(&h), Some(headphones().id));
+    h.forget();
+    for _ in 0..10 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert_eq!(h.did(), [], "once");
+}
+
 /// A far device gone under the running stream: the endpoints are read again, the report waits
 /// for the speakers once the grace is up, and when the device can be looped back again the
 /// stream restarts, its canceller started from the hint rather than from the delay the last one
