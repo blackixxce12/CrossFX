@@ -460,3 +460,95 @@ fn the_read_deadline_runs_from_the_accept() {
     assert!(matches!(read, Err(http::ReadError::TimedOut)), "{read:?}");
     assert!(started.elapsed() < Duration::from_millis(200));
 }
+
+/// One full, valid request to a server that refuses its client: what came back (nothing, or a
+/// reset — the server closes a connection whose request it never read), as bytes.
+fn refused_answer(addr: SocketAddr, key: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    // The server may close before or while the request goes out: a refusal either way.
+    let _ = stream.write_all(
+        format!("GET /v1/hello?c=a&s=1 HTTP/1.1\r\nHost: {addr}\r\nX-CrossFX-Key: {key}\r\n\r\n")
+            .as_bytes(),
+    );
+    let mut answer = Vec::new();
+    match stream.read_to_end(&mut answer) {
+        Ok(_) => {}
+        Err(err) => assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+            ),
+            "{err}"
+        ),
+    }
+    answer
+}
+
+/// A client the peer check refuses gets not one byte back — not the proof, not an empty 404 —
+/// and is counted where the status says (review finding v5-4): another OS user under
+/// `other_users`, a client not proven this user's under `unidentified_clients`, its reason
+/// logged. The same request from a client the check accepts gets the proof. Port 0 only.
+#[test]
+fn a_refused_client_gets_no_byte_and_is_counted() {
+    type Check = fn(&TcpStream) -> peer::Peer;
+    let cases: [(Check, (u64, u64), Option<peer::Unproven>); 3] = [
+        (|_| peer::Peer::OtherUser, (2, 0), None),
+        (
+            |_| peer::Peer::Unproven(peer::Unproven::Token),
+            (0, 2),
+            Some(peer::Unproven::Token),
+        ),
+        (
+            |_| peer::Peer::Unproven(peer::Unproven::Reused),
+            (0, 2),
+            Some(peer::Unproven::Reused),
+        ),
+    ];
+    for (check, counts, reason) in cases {
+        let (config, _) = setup(vec![0]);
+        let key = config.file.secrets().key().to_owned();
+        let server = Server::start_checked(config, check).unwrap();
+        let addr = server.addr();
+        for _ in 0..2 {
+            let answer = refused_answer(addr, &key);
+            assert!(answer.is_empty(), "{:?}", String::from_utf8_lossy(&answer));
+        }
+        // The worker counts after it closed the connection: wait for it, briefly.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut status = server.status();
+        while (status.other_users, status.unidentified_clients) != counts
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+            status = server.status();
+        }
+        assert_eq!((status.other_users, status.unidentified_clients), counts);
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(
+            json.contains(&format!(r#""other_users":{}"#, counts.0))
+                && json.ends_with(&format!(r#""unidentified_clients":{}}}"#, counts.1)),
+            "{json}"
+        );
+        // An unproven client's reason reached the log (once a run: `peer`'s own test).
+        if let Some(why) = reason {
+            assert!(why.was_logged(), "{why:?}");
+        }
+        server.stop();
+    }
+    // The control: the same request, accepted, gets the proof.
+    let (config, _) = setup(vec![0]);
+    let (key, proof) = (
+        config.file.secrets().key().to_owned(),
+        config.file.secrets().proof().to_owned(),
+    );
+    let server = Server::start_checked(config, |_| peer::Peer::SameUser).unwrap();
+    let (status, head, _) = get(server.addr(), "/v1/hello?c=a&s=1", Some(&key));
+    assert_eq!(status, 200);
+    assert!(head.contains(&format!("X-CrossFX-Proof: {proof}")));
+    let status = server.status();
+    assert_eq!((status.other_users, status.unidentified_clients), (0, 0));
+    server.stop();
+}

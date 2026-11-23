@@ -188,6 +188,9 @@ struct Shared {
     /// Connections on Windows whose client could not be proven this user's, dropped unanswered
     /// ([`peer::Peer::Unproven`]).
     unidentified_clients: AtomicU64,
+    /// Who is on the other end of a connection: [`peer::of`]; a stand-in in the tests, which
+    /// cannot be another user.
+    check: fn(&TcpStream) -> peer::Peer,
     start: Instant,
     notify: Arc<dyn Fn(BrowserEvent) + Send + Sync>,
 }
@@ -237,7 +240,7 @@ impl Shared {
     /// all, on Linux and Windows; on Windows neither does one whose client process could not be
     /// proven this user's (counted apart, its reason logged once).
     fn serve(&self, mut stream: TcpStream, accepted: Instant) {
-        match peer::of(&stream) {
+        match (self.check)(&stream) {
             peer::Peer::SameUser | peer::Peer::Unknown => {}
             peer::Peer::OtherUser => {
                 self.other_users.fetch_add(1, Ordering::Relaxed);
@@ -316,6 +319,14 @@ impl Server {
     /// [`StartError::PortsBusy`] when no port could be bound; [`StartError::Io`] when a thread
     /// could not be started.
     pub fn start(config: ServerConfig) -> Result<Self, StartError> {
+        Self::start_checked(config, peer::of)
+    }
+
+    /// [`Self::start`], with `check` judging each connection before a byte is read.
+    fn start_checked(
+        config: ServerConfig,
+        check: fn(&TcpStream) -> peer::Peer,
+    ) -> Result<Self, StartError> {
         let (listener, port) = config
             .ports
             .iter()
@@ -362,6 +373,7 @@ impl Server {
             stopping: AtomicBool::new(false),
             other_users: AtomicU64::new(0),
             unidentified_clients: AtomicU64::new(0),
+            check,
             start: Instant::now(),
             notify: config.notify,
         });

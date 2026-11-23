@@ -332,8 +332,9 @@ pub struct BrowserStatus {
     pub other_users: u64,
     /// Windows: connections dropped unanswered because their client process could not be proven
     /// this user's — usually another account's program, which a standard user cannot inspect,
-    /// but also this user's own browser run elevated beside a CrossFX that is not. Its reasons
-    /// are logged, once each. Always 0 on Linux.
+    /// but possibly also this user's own program run elevated beside a CrossFX that is not (for
+    /// example Firefox run as administrator) or a security product proxying local connections.
+    /// Its reasons are logged, once each. Always 0 on Linux.
     pub unidentified_clients: u64,
 }
 

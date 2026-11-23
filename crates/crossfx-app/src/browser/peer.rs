@@ -16,11 +16,15 @@
 //!   answered only when its client process is proven to be this user's. A standard user cannot
 //!   open another account's process at all, so "could not read it" is what another user's
 //!   program normally gives, and a check that let it through would stop nobody. Every refusal
-//!   of that kind is [`Peer::Unproven`], with its reason: no row, a system process (id 0 or 4),
-//!   a process or token that could not be read, or a process made after the socket — a process
-//!   id reused once the socket's own process had gone, which says nothing about the socket's
-//!   user. The cost: a client CrossFX cannot inspect — a browser run elevated beside a CrossFX
-//!   that is not, a security product that proxies local connections — is refused too.
+//!   of that kind is [`Peer::Unproven`], with its reason: no live row (a closed connection's
+//!   `TIME_WAIT` row of the same ends is passed over), more than one, a system process (id 0 or
+//!   4), a process or token that could not be read, or a process made after the socket — a
+//!   process id reused once the socket's own process had gone, which says nothing about the
+//!   socket's user. The cost: a client CrossFX cannot inspect is refused too — a program run
+//!   elevated beside a CrossFX that is not may be (for example Firefox run as administrator,
+//!   whose sockets its elevated main process holds; Chromium's belong to its network service,
+//!   which a standard token can read even when the browser runs elevated — `windows-probe.md`
+//!   of review round 5), and so is a security product that proxies local connections.
 //!
 //! On both systems a program of this same user — in a sandbox (Flatpak, Snap) or behind a WSL or
 //! Docker port forward — is this user's and is served: the residual risk design §7.3 states.
@@ -49,7 +53,8 @@ pub enum Unproven {
     Table,
     /// The table has no row for the client's end of this connection.
     NoRow,
-    /// The row names the idle or the system process (id 0 or 4), not a program.
+    /// The client's rows name no program: only the idle or the system process (id 0 or 4), or
+    /// only closed connections of the same ends (`TIME_WAIT`).
     System,
     /// The client's process could not be opened, or its times not read: what another account's
     /// process gives a standard user.
@@ -62,7 +67,14 @@ pub enum Unproven {
     /// The process was made after the socket, or the row gives no time: its id was reused once
     /// the socket's own process had gone, and its user says nothing about the socket's.
     Reused,
+    /// The table has more than one live row for the client's end of this connection: which
+    /// process holds it is not known. (A live connection's ends are unique, so this is a fault
+    /// of the table, never what an honest client gives.)
+    Ambiguous,
 }
+
+/// The reasons already logged in this run, one bit each ([`Unproven::log_once`]).
+static LOGGED: AtomicU16 = AtomicU16::new(0);
 
 impl Unproven {
     /// The reason, as the log gives it.
@@ -71,26 +83,43 @@ impl Unproven {
         match self {
             Self::Table => "the TCP table could not be read",
             Self::NoRow => "the TCP table has no row for the client",
-            Self::System => "the TCP table names a system process",
+            Self::System => "the TCP table names no program for the client",
             Self::Process => "the client's process could not be opened",
             Self::Token => "the client's process token could not be read",
             Self::Me => "this process's own user could not be read",
             Self::Reused => "the client's process id was reused after its socket was made",
+            Self::Ambiguous => "the TCP table has more than one live row for the client",
         }
     }
 
     /// Log the reason once per run: a hostile program can make refusals as fast as it connects,
     /// and the log must not grow with them. The count is in the status (`unidentified_clients`).
     pub fn log_once(self) {
-        static LOGGED: AtomicU16 = AtomicU16::new(0);
-        let bit = 1_u16 << (self as u16);
-        if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-            log::warn!(
+        self.log_once_in(&LOGGED, |line| log::warn!("{line}"));
+    }
+
+    /// [`Self::log_once`] against the bits of `logged`, writing the line with `write`: the
+    /// first refusal of each reason is written, every later one of the same reason is not.
+    fn log_once_in(self, logged: &AtomicU16, write: impl FnOnce(&str)) {
+        let bit = self.bit();
+        if logged.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            write(&format!(
                 "browser server: a connection was refused: {} (logged once; status: \
                  speed_mode.browser.unidentified_clients)",
                 self.reason()
-            );
+            ));
         }
+    }
+
+    /// The reason's bit in a mask of reasons.
+    const fn bit(self) -> u16 {
+        1_u16 << (self as u16)
+    }
+
+    /// Whether this reason has been logged in this run (tests: a refusal logs).
+    #[cfg(test)]
+    pub(crate) fn was_logged(self) -> bool {
+        LOGGED.load(Ordering::Relaxed) & self.bit() != 0
     }
 }
 
@@ -158,6 +187,8 @@ const SAME_PROCESS_TOLERANCE: i64 = 10_000;
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Row {
+    /// The connection's state (`MIB_TCP_STATE`: 5 established, 11 `TIME_WAIT`, …).
+    state: u32,
     local: std::net::SocketAddrV4,
     remote: std::net::SocketAddrV4,
     pid: u32,
@@ -165,8 +196,8 @@ struct Row {
     created: i64,
 }
 
-/// The rows of a `MIB_TCPTABLE_OWNER_MODULE` as Windows stores it: the count and the process id
-/// in the machine's (little-endian) order, each address as an `in_addr` (network order, byte for
+/// The rows of a `MIB_TCPTABLE_OWNER_MODULE` as Windows stores it: the count, the state and the
+/// process id in the machine's (little-endian) order, each address as an `in_addr` (network order, byte for
 /// byte), each port in the low 16 bits of its `u32` in network order. Only the rows the bytes
 /// hold in full are read, whatever the count says.
 #[cfg(any(windows, test))]
@@ -197,6 +228,7 @@ fn rows(table: &[u8]) -> impl Iterator<Item = Row> + '_ {
         let mut created = [0_u8; 8];
         created.copy_from_slice(&row[24..32]);
         Row {
+            state: u32::from_le_bytes(word(0)),
             local: end(4),
             remote: end(12),
             pid: u32::from_le_bytes(word(20)),
@@ -205,10 +237,20 @@ fn rows(table: &[u8]) -> impl Iterator<Item = Row> + '_ {
     })
 }
 
-/// Who is on the other end on Windows, from the TCP table's bytes: the row whose local end is
-/// `client` and whose remote end is `server` names the client's process; `user_of` gives that
-/// process's user and creation time, `me` this process's user. Fails closed: anything short of a
-/// proof is [`Peer::Unproven`].
+/// `MIB_TCP_STATE_TIME_WAIT`: a closed connection the system keeps for a while, process id 0.
+#[cfg(any(windows, test))]
+const TIME_WAIT: u32 = 11;
+/// `MIB_TCP_STATE_DELETE_TCB`: a connection being deleted.
+#[cfg(any(windows, test))]
+const DELETE_TCB: u32 = 12;
+
+/// Who is on the other end on Windows, from the TCP table's bytes: the live row whose local end
+/// is `client` and whose remote end is `server` names the client's process; `user_of` gives that
+/// process's user and creation time, `me` this process's user. A row of the same ends that no
+/// process holds — a closed earlier connection in `TIME_WAIT`, listed before the live one
+/// (review finding v5-1) — is passed over: it names no process, so it can neither prove nor
+/// disprove anything. Fails closed: anything short of a proof is [`Peer::Unproven`], more than
+/// one live row included.
 #[cfg(any(windows, test))]
 fn judge_windows<U, M>(
     table: &[u8],
@@ -226,10 +268,21 @@ where
     let (SocketAddr::V4(client), SocketAddr::V4(server)) = (client, server) else {
         return Peer::Unproven(Unproven::NoRow);
     };
-    let Some(row) = rows(table).find(|row| row.local == client && row.remote == server) else {
+    let mut matching = rows(table)
+        .filter(|row| row.local == client && row.remote == server)
+        .peekable();
+    if matching.peek().is_none() {
         return Peer::Unproven(Unproven::NoRow);
+    }
+    let mut live =
+        matching.filter(|row| row.pid != 0 && !matches!(row.state, TIME_WAIT | DELETE_TCB));
+    let Some(row) = live.next() else {
+        return Peer::Unproven(Unproven::System);
     };
-    if matches!(row.pid, 0 | 4) {
+    if live.next().is_some() {
+        return Peer::Unproven(Unproven::Ambiguous);
+    }
+    if row.pid == 4 {
         return Peer::Unproven(Unproven::System);
     }
     let Some(me) = me else {
@@ -461,8 +514,16 @@ mod tests {
     /// One `MIB_TCPROW_OWNER_MODULE` byte for byte as Windows stores it on a little-endian
     /// machine, written out by hand rather than by the parser's own rules.
     fn mib_row(local: [u8; 6], remote: [u8; 6], pid: u32, created: i64) -> Vec<u8> {
+        mib_row_in(ESTABLISHED, local, remote, pid, created)
+    }
+
+    /// `MIB_TCP_STATE_ESTAB`.
+    const ESTABLISHED: u32 = 5;
+
+    /// [`mib_row`] in connection state `state`.
+    fn mib_row_in(state: u32, local: [u8; 6], remote: [u8; 6], pid: u32, created: i64) -> Vec<u8> {
         let mut row = Vec::with_capacity(ROW_BYTES);
-        row.extend_from_slice(&5_u32.to_le_bytes()); // dwState: MIB_TCP_STATE_ESTAB
+        row.extend_from_slice(&state.to_le_bytes()); // dwState
         for [a, b, c, d, hi, lo] in [local, remote] {
             // dwXxxAddr: an `in_addr`, network order; dwXxxPort: network order in the low 16
             // bits, the high 16 bits left as Windows may leave them (not zeroed).
@@ -515,6 +576,7 @@ mod tests {
         assert_eq!(
             found,
             [Row {
+                state: ESTABLISHED,
                 local: "127.0.0.1:51000".parse().unwrap(),
                 remote: "10.1.2.3:443".parse().unwrap(),
                 pid: 4321,
@@ -652,6 +714,7 @@ mod tests {
             Unproven::Token,
             Unproven::Me,
             Unproven::Reused,
+            Unproven::Ambiguous,
         ];
         let bits: std::collections::BTreeSet<u16> = all.iter().map(|&why| why as u16).collect();
         assert_eq!(bits.len(), all.len());
@@ -660,8 +723,133 @@ mod tests {
             assert!(!why.reason().chars().any(|c| c.is_ascii_digit()), "{why:?}");
             why.log_once();
             why.log_once();
+            assert!(why.was_logged(), "{why:?}");
         }
         assert!(Peer::Unproven(Unproven::Process) != Peer::OtherUser);
+    }
+
+    /// The log gets one line per reason, however often a client is refused for it (review
+    /// finding v5-4): a hostile program connecting in a loop cannot grow the log. The line names
+    /// the reason and where the count is, nothing of the client.
+    #[test]
+    fn a_reason_is_written_once_however_often_it_is_refused() {
+        let logged = AtomicU16::new(0);
+        let mut lines = Vec::new();
+        for _ in 0..1000 {
+            Unproven::Process.log_once_in(&logged, |line| lines.push(line.to_owned()));
+        }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "browser server: a connection was refused: the client's process could not be opened \
+             (logged once; status: speed_mode.browser.unidentified_clients)"
+        );
+        // Another reason gets its own one line; the first stays written once.
+        for why in [Unproven::Token, Unproven::Process, Unproven::Token] {
+            why.log_once_in(&logged, |line| lines.push(line.to_owned()));
+        }
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains(Unproven::Token.reason()), "{lines:?}");
+        assert_eq!(
+            logged.load(Ordering::Relaxed),
+            Unproven::Process.bit() | Unproven::Token.bit()
+        );
+    }
+
+    /// A closed earlier connection of the same ends (`TIME_WAIT`, id 0), listed before the live
+    /// row, is passed over (review finding v5-1): the user's own client is still served, and its
+    /// process is the one asked about. Rows that name no process prove nothing either way.
+    #[test]
+    fn a_closed_connection_of_the_same_ends_is_passed_over() {
+        let (client, server) = ends();
+        let at_start = SOCKET_MADE - 5_000_000;
+        let ask = |pid: u32| {
+            move |asked: u32| -> Result<(Vec<u8>, i64), Unproven> {
+                assert_eq!(asked, pid, "only the live row's process is asked about");
+                Ok((ME.to_vec(), at_start))
+            }
+        };
+        let earlier = SOCKET_MADE - 600_000_000; // a minute before
+        for dead in [
+            mib_row_in(TIME_WAIT, CLIENT, SERVER, 0, earlier),
+            // A dead row that still carries an id (not seen on Windows; passed over all the same).
+            mib_row_in(TIME_WAIT, CLIENT, SERVER, 999, earlier),
+            mib_row_in(DELETE_TCB, CLIENT, SERVER, 999, earlier),
+            // An orphaned connection no process holds any more.
+            mib_row_in(ESTABLISHED, CLIENT, SERVER, 0, earlier),
+        ] {
+            let table = mib_table(
+                3,
+                &[
+                    dead.clone(),
+                    mib_row(SERVER, CLIENT, 1000, SOCKET_MADE),
+                    mib_row(CLIENT, SERVER, 4242, SOCKET_MADE),
+                ],
+            );
+            assert_eq!(
+                judge_windows(&table, client, server, Some(ME), ask(4242)),
+                Peer::SameUser
+            );
+            // Another user's live client is still another user's, after the dead row as well.
+            let table = mib_table(
+                2,
+                &[dead.clone(), mib_row(CLIENT, SERVER, 4242, SOCKET_MADE)],
+            );
+            assert_eq!(
+                judge_windows(&table, client, server, Some(ME), |_| Ok((
+                    SOMEONE.to_vec(),
+                    at_start
+                ))),
+                Peer::OtherUser
+            );
+            // The dead row alone names no program: refused, nothing asked.
+            let table = mib_table(1, std::slice::from_ref(&dead));
+            assert_eq!(
+                judge_windows(
+                    &table,
+                    client,
+                    server,
+                    Some(ME),
+                    |_| -> Result<(Vec<u8>, i64), Unproven> { panic!("no process is looked up") }
+                ),
+                Peer::Unproven(Unproven::System)
+            );
+        }
+        // The system process holding the live row beside a dead one: refused.
+        let table = mib_table(
+            2,
+            &[
+                mib_row_in(TIME_WAIT, CLIENT, SERVER, 0, earlier),
+                mib_row(CLIENT, SERVER, 4, SOCKET_MADE),
+            ],
+        );
+        assert_eq!(
+            judge_windows(&table, client, server, Some(ME), ask(4)),
+            Peer::Unproven(Unproven::System)
+        );
+    }
+
+    /// Two live rows of the same ends cannot both be the client's: which process holds the
+    /// connection is not known, and nothing is asked — whichever of them comes first.
+    #[test]
+    fn two_live_rows_of_the_same_ends_prove_nothing() {
+        let (client, server) = ends();
+        let never =
+            |_: u32| -> Result<(Vec<u8>, i64), Unproven> { panic!("no process is looked up") };
+        for (first, second) in [(4242, 5151), (5151, 4242), (4242, 4242)] {
+            let table = mib_table(
+                2,
+                &[
+                    mib_row(CLIENT, SERVER, first, SOCKET_MADE),
+                    mib_row(CLIENT, SERVER, second, SOCKET_MADE),
+                ],
+            );
+            assert_eq!(
+                judge_windows(&table, client, server, Some(ME), never),
+                Peer::Unproven(Unproven::Ambiguous),
+                "{first} {second}"
+            );
+        }
     }
 
     /// The real table: this process's own connection is found, both its ends, with this
