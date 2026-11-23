@@ -52,7 +52,8 @@
 .PARAMETER Version
     The version the three files are named after, as build-tarball.sh's argument is; the tree's
     when omitted. What the installers report is always the tree's version, which is the
-    binary's.
+    binary's. A release candidate's version (ending in -rc, -rc.N or -rcN) also builds the
+    binary with the cargo feature rc-test-knobs, the knobs of the owner's live checks.
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1
@@ -390,7 +391,16 @@ if ($Binary) {
         } else {
             $env:RUSTFLAGS = (@($env:RUSTFLAGS, '-C target-feature=+crt-static') | Where-Object { $_ }) -join ' '
         }
-        Invoke-Tool $cargo.Source @('build', '--release', '--locked', '-p', 'crossfx-app', '--bin', 'crossfx')
+        # A release candidate (a -Version such as 1.1.0-rc.1) gets the cargo feature rc-test-knobs:
+        # with it, CROSSFX_SCRIPT_REV_BUMP=1 serves the browser script one revision higher for the
+        # owner's update check (L7). A release never does: packages.yml passes no -Version, and
+        # crates/crossfx-app/tests/rc_test_knobs.rs holds both.
+        $cargoArgs = @('build', '--release', '--locked', '-p', 'crossfx-app', '--bin', 'crossfx')
+        if ($Version -match '-rc(\.?[0-9]+)?$') {
+            $cargoArgs += @('--features', 'rc-test-knobs')
+            Write-Host 'Release candidate: built with the cargo feature rc-test-knobs'
+        }
+        Invoke-Tool $cargo.Source $cargoArgs
     } finally {
         foreach ($name in $saved.Keys) {
             # $null removes a variable that was not set before.

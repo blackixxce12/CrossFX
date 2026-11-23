@@ -593,7 +593,7 @@ impl App {
                 .flatten()
                 .map(str::to_owned),
             key: self.browser.facts.key,
-            script: browser::script::SCRIPT_REV,
+            script: browser::script::served_rev(),
             script_seen: self.browser.facts.script_seen,
             last_seen_days: self
                 .browser

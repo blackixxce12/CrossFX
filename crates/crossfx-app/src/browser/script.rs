@@ -3,7 +3,7 @@
 //!
 //! - `@name:xx` / `@description:xx`: one line per translation table, in the manager's language
 //!   tag ([`manager_tag`]);
-//! - `@version`: [`SCRIPT_REV`];
+//! - `@version`: [`served_rev`], i.e. [`SCRIPT_REV`] in every build but a release candidate's;
 //! - `@icon`: the 32 px icon as a `data:` URL;
 //! - the fallback note, in the interface language, wrapped into 3–5 comment lines;
 //! - `CONFIG_JSON`: the per-install values (`K`, `S`, `E`, the ports in search order, the
@@ -25,6 +25,36 @@ use super::secrets::Secrets;
 /// The script's revision: its `@version`, its `script_rev`, and what `hello` reports as
 /// `script`. Raised with every change to the template (the checksum test says when).
 pub const SCRIPT_REV: u32 = 1;
+
+/// The variable a release candidate built with the cargo feature `rc-test-knobs` reads: `1`
+/// serves the script one revision above [`SCRIPT_REV`] (`@version`, `script_rev`, `hello`'s
+/// `script` and the status), so that the owner's live check L7 can try a manager's update
+/// without a second installer (design §8.3, fix r-7). Any other value, and every build without
+/// the feature, serves [`SCRIPT_REV`].
+pub const REV_BUMP_VARIABLE: &str = "CROSSFX_SCRIPT_REV_BUMP";
+
+/// How much the variable's `value` raises the served revision: 1 for `1` in a build with the
+/// feature `rc-test-knobs`, 0 in every other case.
+#[must_use]
+pub fn revision_bump(value: Option<&str>) -> u32 {
+    u32::from(cfg!(feature = "rc-test-knobs") && value.map(str::trim) == Some("1"))
+}
+
+/// The revision this CrossFX serves: [`SCRIPT_REV`], plus [`revision_bump`] of
+/// [`REV_BUMP_VARIABLE`] read once per process in a build with `rc-test-knobs` (a build without
+/// it does not read the variable at all).
+#[must_use]
+pub fn served_rev() -> u32 {
+    static SERVED: OnceLock<u32> = OnceLock::new();
+    *SERVED.get_or_init(|| {
+        let value = if cfg!(feature = "rc-test-knobs") {
+            std::env::var(REV_BUMP_VARIABLE).ok()
+        } else {
+            None
+        };
+        SCRIPT_REV + revision_bump(value.as_deref())
+    })
+}
 
 /// FNV-1a (64 bit) of the template with its line ends as LF, the revision it belongs to.
 pub const TEMPLATE_CHECKSUM: (u32, u64) = (1, 0xf33b_a938_b148_af56);
@@ -110,7 +140,7 @@ pub fn config_literal(secrets: &Secrets, ports: &[u16], sites: &SiteLists) -> St
         proof: secrets.proof(),
         events: secrets.events(),
         ports,
-        script_rev: SCRIPT_REV,
+        script_rev: served_rev(),
         sites: ConfigSites {
             hook: &sites.hook,
             guard: &sites.guard,
@@ -316,7 +346,7 @@ pub fn fill_template(template: &str, values: &Fill<'_>) -> String {
                 out.push_str(&note);
             }
             line if line.contains("{SCRIPT_REV}") => {
-                out.push_str(&line.replacen("{SCRIPT_REV}", &SCRIPT_REV.to_string(), 1));
+                out.push_str(&line.replacen("{SCRIPT_REV}", &served_rev().to_string(), 1));
             }
             line if line.contains("{ICON_32}") => {
                 out.push_str(&line.replacen("{ICON_32}", icon_base64(), 1));

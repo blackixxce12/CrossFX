@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::browser::http;
+use crate::browser::script::SCRIPT_REV;
 
 /// The port the core believes it is bound to (nothing is bound here).
 const PORT: u16 = 40_000;

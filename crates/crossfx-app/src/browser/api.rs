@@ -17,7 +17,7 @@ use super::NonceKind;
 use super::http::{Request, Response};
 use super::managers::{self, ManagerStatus};
 use super::page::{self, EXPIRED_CSP, LANDING_CSP, Landing, PAGE_JS};
-use super::script::{self, SCRIPT_REV, SiteLists};
+use super::script::{self, SiteLists};
 use super::secrets::{Secrets, constant_time_eq};
 
 /// How long a nonce lives (design §2.2: 10 minutes, any number of fetches).
@@ -864,7 +864,7 @@ impl Core {
         // An older revision answering an update's page is not the update installed: the page
         // keeps waiting, and reloads itself once the new one is (review finding pc3).
         if flag(request, "l")
-            && u32::from(revision) >= SCRIPT_REV
+            && u32::from(revision) >= script::served_rev()
             && let Some(id) = request.param("n").map(str::to_owned)
             && let Some(nonce) = self.live_nonce(&id, cx.now_ms)
         {
@@ -878,7 +878,7 @@ impl Core {
             "app": "CrossFX",
             "version": env!("CARGO_PKG_VERSION"),
             "api": 1,
-            "script": SCRIPT_REV,
+            "script": script::served_rev(),
             "instance": self.instance,
         });
         self.proof(Response::with_body(
@@ -1044,7 +1044,7 @@ impl Core {
         let mut status = BrowserStatus {
             key: true,
             sites_rev: self.sites.rev,
-            script: SCRIPT_REV,
+            script: script::served_rev(),
             script_seen: self.script_seen,
             last_seen_days: self.last_seen_day.map(|day| today.saturating_sub(day)),
             stale_install_fetches: self.stale_install_fetches,

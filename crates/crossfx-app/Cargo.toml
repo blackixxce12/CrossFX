@@ -14,6 +14,13 @@ path = "src/lib.rs"
 name = "crossfx"
 path = "src/main.rs"
 
+[features]
+# Knobs for the owner's live checks on a release candidate, never in a release: with it,
+# CROSSFX_SCRIPT_REV_BUMP=1 serves the browser script one revision higher, so a manager's update
+# can be tried (design of the speed modes, §8.3 L7). packaging/windows/build-windows.ps1 turns it
+# on only for an `-rc` version; the release workflows never do (tests/rc_test_knobs.rs).
+rc-test-knobs = []
+
 [dependencies]
 crossfx-core = { workspace = true }
 crossfx-ui = { workspace = true }
