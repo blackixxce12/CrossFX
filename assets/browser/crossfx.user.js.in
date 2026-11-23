@@ -160,13 +160,18 @@ function createCrossfx(env) {
   const clearTimer = env.clearTimer;
   const win = env.win;
   const page = env.page || env.win;
-  // The window's natives are called with `undefined` as receiver, never with `win`: a manager's
-  // wrapper window may hand out unbound natives, which throw "Illegal invocation" with the
-  // wrapper as `this`, while WebIDL takes an undefined receiver as the function's own global, so
-  // bound and unbound functions both work (fix sb6).
+  // The receiver of the window's natives is probed once, here (fix R1). `undefined` comes first:
+  // a manager's wrapper window may hand out unbound natives, which throw "Illegal invocation"
+  // with the wrapper as `this`, while WebIDL takes an undefined receiver as the function's own
+  // global (fix sb6). Where that global is not a Window, as in Gecko's content-script world,
+  // whose Xray window gives natives of the sandbox, an undefined receiver throws a TypeError and
+  // `win` itself is the receiver that works. The probe removes a listener that was never added,
+  // which changes nothing. Neither working: undefined, and start() goes inert at its first
+  // listener [A; L0/L4: the receiver each manager's world takes].
   const winAddListener = win.addEventListener;
   const winRemoveListener = win.removeEventListener;
   const winDispatch = win.dispatchEvent;
+  const winReceiver = crossfxPickReceiver(ReflectApply, winRemoveListener, win, ['crossfx-probe', function () {}, true]);
   const EventCtor = win.Event;
   // The in-page reverb's context (§4.6), taken now like the other natives; null where the
   // engine has no Web Audio (the reverb then stays with CrossFX).
@@ -514,13 +519,13 @@ function createCrossfx(env) {
 
   // ------------------------------------------------------------------------ listeners, events
   function listen(type, fn, options) {
-    ReflectApply(winAddListener, undefined, [type, fn, options]);
+    ReflectApply(winAddListener, winReceiver, [type, fn, options]);
   }
   function unlisten(type, fn, capture) {
-    ReflectApply(winRemoveListener, undefined, [type, fn, capture]);
+    ReflectApply(winRemoveListener, winReceiver, [type, fn, capture]);
   }
   function dispatch(name) {
-    ReflectApply(winDispatch, undefined, [new EventCtor(name)]);
+    ReflectApply(winDispatch, winReceiver, [new EventCtor(name)]);
   }
 
   // Every way into the script from outside (listeners, timers, a promise, the manager's
@@ -2839,6 +2844,7 @@ function createCrossfx(env) {
       hooksOn: hooksOn,
       hookMiss: hookMiss,
       hooks: installedHooks.length,
+      receiver: winReceiver === undefined ? 'undefined' : 'win',
       guard: installedGuard.length,
       sweeping: sweepTimer !== null,
       sites: sites,
@@ -2875,6 +2881,25 @@ function createCrossfx(env) {
 
   const api = ObjectFreeze({ start: start, debug: debug });
   return api;
+}
+
+/**
+ * The receiver a window native takes (fix R1): `undefined` when a call with it works, else `win`
+ * when a call with `win` works, else `undefined`. `args` must make a call that changes nothing
+ * (a listener removed that was never added, timer 0 cleared). Shared by the factory and the
+ * bootstrap; `apply` is their own captured Reflect.apply.
+ */
+function crossfxPickReceiver(apply, fn, win, args) {
+  'use strict';
+  try {
+    apply(fn, undefined, args);
+    return undefined;
+  } catch (e) { /* not an undefined receiver: try the window itself */ }
+  try {
+    apply(fn, win, args);
+    return win;
+  } catch (e) { /* neither: the first real call fails and the script goes inert */ }
+  return undefined;
 }
 
 /**
@@ -2955,10 +2980,12 @@ function crossfxBootstrap(scope) {
   }
   // Every native the wrappers below call is taken now, Reflect.apply included: a page that
   // replaces Reflect.apply later must not receive the script's timer callbacks (fix sa10). The
-  // natives are called with `undefined` as receiver (fix sb6, as in the factory).
+  // natives' receiver is probed once, as in the factory (fix sb6, R1): clearing timer 0, which
+  // no timer ever has, tries `undefined` first and then `win`.
   const apply = Reflect.apply;
   const nativeSetTimeout = win.setTimeout;
   const nativeClearTimeout = win.clearTimeout;
+  const timerReceiver = crossfxPickReceiver(apply, nativeClearTimeout, win, [0]);
   const nativeNow = Date.now;
   const crypto = win.crypto;
   const getRandomValues = crypto ? crypto.getRandomValues : undefined;
@@ -2976,10 +3003,10 @@ function crossfxBootstrap(scope) {
       return nativeNow();
     },
     setTimer: function (fn, ms) {
-      return apply(nativeSetTimeout, undefined, [fn, ms]);
+      return apply(nativeSetTimeout, timerReceiver, [fn, ms]);
     },
     clearTimer: function (id) {
-      apply(nativeClearTimeout, undefined, [id]);
+      apply(nativeClearTimeout, timerReceiver, [id]);
     },
     randomHex: function (n) {
       const bytes = new Bytes(n / 2);

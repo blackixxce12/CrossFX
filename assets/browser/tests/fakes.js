@@ -1022,3 +1022,39 @@ function serveMode(t, mode) {
 function lastState(t) {
   return lastQuery(t.server, '/v1/state');
 }
+
+// ------------------------------------------------------------------- window wrappers (sb6, R1)
+var WINDOW_NATIVES = ['addEventListener', 'removeEventListener', 'dispatchEvent', 'setTimeout', 'clearTimeout'];
+// Gecko's content-script world as the script sees it (fix R1): `window` is an Xray of the page's
+// window, and the natives read through it are made in the sandbox's compartment. Called with
+// an undefined receiver, Gecko takes the callee's global, the sandbox, which is not a Window:
+// TypeError. Called with the Xray itself, they act on the real window. `calls` counts the calls
+// per receiver kind.
+function xrayWindow(win) {
+  var xray = Object.create(win);
+  xray.calls = { undefined: 0, xray: 0 };
+  WINDOW_NATIVES.forEach(function (name) {
+    var impl = win[name];
+    xray[name] = function () {
+      'use strict';
+      if (this === undefined || this === null) {
+        xray.calls.undefined++;
+        throw new TypeError('\'' + name + '\' called on an object that does not implement interface Window.');
+      }
+      if (this !== xray) throw new TypeError('Illegal invocation');
+      xray.calls.xray++;
+      return impl.apply(win, arguments);
+    };
+  });
+  return xray;
+}
+// A window whose natives take no receiver at all: every call throws.
+function refusingWindow(win) {
+  var wrapper = Object.create(win);
+  WINDOW_NATIVES.forEach(function (name) {
+    wrapper[name] = function () {
+      throw new TypeError('refused');
+    };
+  });
+  return wrapper;
+}

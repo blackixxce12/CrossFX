@@ -170,3 +170,54 @@ test('hardening: a page that replaces Reflect.apply after the start gets none of
     Reflect.apply = native;
   }
 });
+
+test('hardening: in Gecko\'s content world (an Xray window), the natives take the window itself as receiver (fix R1)', function () {
+  // The factory: the probe finds that undefined throws and the Xray works, and uses it.
+  var t = makeEnv({});
+  var xray = xrayWindow(t.win);
+  assert.throws(function () {
+    xray.addEventListener.call(undefined, 'x', function () {});
+  }, 'the fake really refuses an undefined receiver');
+  xray.calls.undefined = 0;
+  t.env.win = xray;
+  t.env.page = t.win;
+  t.cf = createCrossfx(t.env).start();
+  assert.equal(t.cf.debug().inert, '', 'not inert: the handshake and the listeners work');
+  assert.equal(t.cf.debug().receiver, 'win');
+  assert.equal(xray.calls.undefined, 1, 'undefined was tried once, by the probe');
+  var el = playingMedia(t);
+  t.clock.advance(600);
+  assert.equal(el.playbackRate, 0.85, 'media events reach the script through listeners on the real window');
+  // A plain window, and the unbound wrapper of sb6, keep the undefined receiver.
+  var plain = boot({});
+  assert.equal(plain.cf.debug().receiver, 'undefined');
+  // The bootstrap's timers in the same world.
+  var b = makeEnv({ store: { seen_ms: Date.now() } });
+  var bx = xrayWindow(b.win);
+  var cf = crossfxBootstrap({ xhr: b.net.request, getValue: b.env.getValue, setValue: b.env.setValue,
+    win: bx, page: b.win, configJson: JSON.stringify(testConfig()) });
+  assert(cf !== null);
+  assert.equal(cf.debug().inert, '');
+  assert.equal(cf.debug().receiver, 'win');
+  var bel = b.page.media({ duration: 200 });
+  bel.play();
+  b.clock.advance(1200);
+  assert(b.net.count('/v1/state') >= 2, 'the bootstrap\'s timers run: polls go on');
+  assert.equal(bel.playbackRate, 0.85);
+  assert.equal(bx.calls.undefined, 2, 'one probe each: the factory\'s listeners and the bootstrap\'s timers');
+});
+
+test('hardening: a window whose natives take no receiver at all leaves the script inert, and nothing escapes (fix R1)', function () {
+  var t = makeEnv({});
+  t.env.win = refusingWindow(t.win);
+  t.env.page = t.win;
+  var thrown = escapes(function () {
+    t.cf = createCrossfx(t.env).start();
+  });
+  assert.equal(thrown, null);
+  assert(t.cf.debug().inert !== '', 'inert: ' + t.cf.debug().inert);
+  var el = t.page.media({ duration: 200 });
+  el.play();
+  t.clock.advance(2000);
+  assert.equal(el.playbackRate, 1, 'the page plays normally');
+});
