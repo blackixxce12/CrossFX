@@ -187,6 +187,7 @@ function parseLocation(url) {
     port: match[3] || '',
     pathname: match[4] || '/',
     search: match[5] || '',
+    origin: match[1] + '//' + match[2] + (match[3] ? ':' + match[3] : ''),
   };
 }
 
@@ -517,13 +518,15 @@ FakeNet.prototype.count = function (path) {
 // --------------------------------------------------------------------------------- environment
 // options: url, readyState, scripts, store (initial GM values; default: seen a minute ago),
 // info (GM_info; default Tampermonkey raw), config, server (FakeServer or false), ports (extra
-// per-port behaviours), page (override env.page), exportFunction, noStart.
+// per-port behaviours), page (override env.page), exportFunction, noStart, clock, navigator,
+// audio (a FakeAudio: its constructor becomes the window's AudioContext).
 function makeEnv(options) {
   options = options || {};
   var clock = options.clock || new FakeClock();
   var page = makePage({ url: options.url, readyState: options.readyState, scripts: options.scripts,
     clock: clock, top: options.top, navigator: options.navigator, pitchNames: options.pitchNames,
     noRoot: options.noRoot });
+  if (options.audio) page.win.AudioContext = options.audio.Ctor;
   var store = new FakeStore(options.store === undefined ? { seen_ms: clock.t - 60000 } : options.store);
   var net = new FakeNet(clock);
   var server = options.server === undefined ? new FakeServer() : options.server;
@@ -591,4 +594,285 @@ function lastQuery(server, path) {
     if (!path || server.queries[i].path === path) return server.queries[i].query;
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------------- Web Audio
+// A fake Web Audio for the in-page reverb (design §4.6, §8.2): contexts whose initial state the
+// test chooses, nodes that remember their connections, AudioParams that log their automation,
+// buffers with real Float32Array channels. options: clock (for currentTime and the timers),
+// state ('running' default, or 'suspended'), startAfter (ms: a suspended context starts by
+// itself then), resumeWorks (default true; or a function), sampleRate (48000), makeupGain (the
+// compressor has the attribute), noResponse (getFrequencyResponse throws), throwFor(el)
+// (createMediaElementSource throws for it), throwOnCreate.
+function FakeParam(value) {
+  this.value = value;
+  this.target = value;
+  this.calls = [];
+}
+FakeParam.prototype.cancelScheduledValues = function (t) {
+  this.calls.push(['cancel', t]);
+};
+FakeParam.prototype.setTargetAtTime = function (value, t, timeConstant) {
+  this.calls.push(['target', value, t, timeConstant]);
+  this.target = value;
+};
+FakeParam.prototype.setValueAtTime = function (value, t) {
+  this.calls.push(['set', value, t]);
+  this.target = value;
+};
+FakeParam.prototype.linearRampToValueAtTime = function (value, t) {
+  this.calls.push(['linear', value, t]);
+  this.target = value;
+};
+FakeParam.prototype.last = function () {
+  return this.calls.length ? this.calls[this.calls.length - 1] : null;
+};
+
+function FakeNode(ctx, kind) {
+  this.context = ctx;
+  this.kind = kind;
+  this.outputs = [];
+  this.inputs = [];
+  ctx.nodes.push(this);
+}
+FakeNode.prototype.connect = function (destination) {
+  if (!(destination instanceof FakeNode)) throw new TypeError('not a node');
+  this.outputs.push(destination);
+  destination.inputs.push(this);
+  return destination;
+};
+FakeNode.prototype.disconnect = function (destination) {
+  var self = this;
+  var keep = [];
+  this.outputs.forEach(function (out) {
+    if (destination !== undefined && out !== destination) {
+      keep.push(out);
+      return;
+    }
+    var at = out.inputs.indexOf(self);
+    if (at >= 0) out.inputs.splice(at, 1);
+  });
+  this.outputs = keep;
+};
+
+function FakeAudio(options) {
+  options = options || {};
+  var audio = this;
+  var clock = options.clock;
+  this.contexts = [];
+  this.created = 0;
+  this.resumes = 0;
+  this.sources = [];
+  this.sourceCalls = 0;
+  this.options = options;
+  function AudioContext() {
+    if (options.throwOnCreate) throw new Error('NotSupportedError');
+    audio.created++;
+    makeTarget(this);
+    this.state = options.state || 'running';
+    this.sampleRate = options.sampleRate || 48000;
+    this._t0 = clock ? clock.t : 0;
+    this.nodes = [];
+    this.destination = new FakeNode(this, 'destination');
+    audio.contexts.push(this);
+    var self = this;
+    if (this.state === 'suspended' && options.startAfter !== undefined && clock) {
+      clock.setTimer(function () {
+        self.setState('running');
+      }, options.startAfter);
+    }
+  }
+  Object.defineProperty(AudioContext.prototype, 'currentTime', {
+    get: function () {
+      return clock ? (clock.t - this._t0) / 1000 : 0;
+    },
+  });
+  AudioContext.prototype.setState = function (state) {
+    this.state = state;
+    var event = new FakeEvent('statechange');
+    event.target = this;
+    this._fire(event, 'target');
+  };
+  AudioContext.prototype.resume = function () {
+    audio.resumes++;
+    var self = this;
+    var works = typeof options.resumeWorks === 'function' ? options.resumeWorks() : options.resumeWorks !== false;
+    return new Promise(function (resolve) {
+      if (works && clock) {
+        clock.setTimer(function () {
+          self.setState('running');
+          resolve();
+        }, 2);
+      }
+    });
+  };
+  AudioContext.prototype.createGain = function () {
+    var node = new FakeNode(this, 'gain');
+    node.gain = new FakeParam(1);
+    return node;
+  };
+  AudioContext.prototype.createBiquadFilter = function () {
+    var node = new FakeNode(this, 'biquad');
+    node.type = 'lowpass';
+    node.frequency = new FakeParam(350);
+    node.Q = new FakeParam(1);
+    // The analog 2nd-order Butterworth high-pass at the node's frequency.
+    node.getFrequencyResponse = function (freqs, mag, phase) {
+      if (options.noResponse) throw new Error('not supported');
+      for (var i = 0; i < freqs.length; i++) {
+        var r = Math.pow(freqs[i] / node.frequency.value, 4);
+        mag[i] = Math.sqrt(r / (1 + r));
+        phase[i] = 0;
+      }
+    };
+    return node;
+  };
+  AudioContext.prototype.createDelay = function (max) {
+    var node = new FakeNode(this, 'delay');
+    node.maxDelayTime = max === undefined ? 1 : max;
+    node.delayTime = new FakeParam(0);
+    return node;
+  };
+  AudioContext.prototype.createConvolver = function () {
+    var node = new FakeNode(this, 'convolver');
+    var buffer = null;
+    node.normalize = true;
+    node.normalizeAtSet = null;
+    Object.defineProperty(node, 'buffer', {
+      get: function () {
+        return buffer;
+      },
+      set: function (value) {
+        node.normalizeAtSet = node.normalize;
+        buffer = value;
+      },
+    });
+    return node;
+  };
+  AudioContext.prototype.createDynamicsCompressor = function () {
+    var node = new FakeNode(this, 'compressor');
+    node.threshold = new FakeParam(-24);
+    node.knee = new FakeParam(30);
+    node.ratio = new FakeParam(12);
+    node.attack = new FakeParam(0.003);
+    node.release = new FakeParam(0.25);
+    if (options.makeupGain) node.makeupGain = new FakeParam(5);
+    return node;
+  };
+  AudioContext.prototype.createBuffer = function (channels, length, sampleRate) {
+    var data = [];
+    for (var i = 0; i < channels; i++) data.push(new Float32Array(length));
+    return {
+      numberOfChannels: channels,
+      length: length,
+      sampleRate: sampleRate,
+      getChannelData: function (i) {
+        return data[i];
+      },
+    };
+  };
+  AudioContext.prototype.createMediaElementSource = function (el) {
+    audio.sourceCalls++;
+    if (el._audioSource || (options.throwFor && options.throwFor(el))) {
+      var error = new Error('InvalidStateError');
+      error.name = 'InvalidStateError';
+      throw error;
+    }
+    var node = new FakeNode(this, 'source');
+    node.mediaElement = el;
+    el._audioSource = node;
+    audio.sources.push(node);
+    return node;
+  };
+  this.Ctor = AudioContext;
+}
+FakeAudio.prototype.context = function () {
+  return this.contexts.length ? this.contexts[this.contexts.length - 1] : null;
+};
+FakeAudio.prototype.nodes = function (kind) {
+  var out = [];
+  this.contexts.forEach(function (ctx) {
+    ctx.nodes.forEach(function (node) {
+      if (!kind || node.kind === kind) out.push(node);
+    });
+  });
+  return out;
+};
+// Convolvers still connected to the graph (an input and an output).
+FakeAudio.prototype.liveConvolvers = function () {
+  return this.nodes('convolver').filter(function (node) {
+    return node.inputs.length > 0 && node.outputs.length > 0;
+  });
+};
+
+// The in-page reverb's test setup: a page whose CrossFX serves Slowed + Reverb with the
+// defaults of design §2.3, and a FakeAudio on its window. options: audio (FakeAudio options),
+// navigator, reverb (overrides of the served reverb), state (overrides of the served state),
+// url, store.
+var REVERB_DEFAULTS = { strength: 50, pre_ms: 25, hp_hz: 180, damp_hz: 9200, rt60_s: 2.7, wet_db: -4,
+  crossfx_available: true, crossfx_engaged: false };
+var TEST_BLOB = 'blob:https://example.com/7d1c5a0e-1b2c-4d3e-8f90-a1b2c3d4e5f6';
+
+function reverbBoot(options) {
+  options = options || {};
+  var clock = new FakeClock();
+  var audioOptions = { clock: clock };
+  for (var a in options.audio || {}) audioOptions[a] = options.audio[a];
+  var audio = new FakeAudio(audioOptions);
+  var reverb = {};
+  for (var r in REVERB_DEFAULTS) reverb[r] = REVERB_DEFAULTS[r];
+  for (var o in options.reverb || {}) reverb[o] = options.reverb[o];
+  var state = { mode: 'slowed_reverb', rate: 0.85, reverb: reverb };
+  for (var s in options.state || {}) state[s] = options.state[s];
+  var t = boot({ clock: clock, audio: audio, server: new FakeServer(state),
+    navigator: options.navigator || { userAgentData: {} }, url: options.url, store: options.store });
+  t.audio = audio;
+  return t;
+}
+
+// A media element whose source is an MSE blob: URL unless `props.currentSrc` says otherwise.
+function blobMedia(t, props) {
+  props = props || {};
+  if (!Object.prototype.hasOwnProperty.call(props, 'currentSrc')) props.currentSrc = TEST_BLOB;
+  if (!Object.prototype.hasOwnProperty.call(props, 'readyState')) props.readyState = 4;
+  return t.page.media(props);
+}
+function playBlob(t, props) {
+  var el = blobMedia(t, props);
+  el.play();
+  t.clock.advance(5);
+  return el;
+}
+
+// CrossFX changes something: a new version; `mode` changes also move mode_since. `reverb`
+// fields are merged into the served reverb; `reverb: null` drops it.
+function serve(t, changes) {
+  var state = t.server.state;
+  for (var name in changes) {
+    if (name === 'reverb' && changes.reverb !== null) {
+      var next = {};
+      for (var a in state.reverb || REVERB_DEFAULTS) next[a] = (state.reverb || REVERB_DEFAULTS)[a];
+      for (var b in changes.reverb) next[b] = changes.reverb[b];
+      state.reverb = next;
+    } else if (name === 'reverb') {
+      delete state.reverb;
+    } else {
+      state[name] = changes[name];
+    }
+  }
+  state.version++;
+  if (changes.mode !== undefined) state.mode_since = state.version;
+}
+// The modes as CrossFX serves them (§2.3): reverb only in Slowed + Reverb.
+function serveMode(t, mode) {
+  if (mode === 'slowed_reverb') {
+    serve(t, { mode: mode, rate: 0.85, reverb: {} });
+  } else if (mode === 'original') {
+    serve(t, { mode: mode, rate: null, reverb: null });
+  } else {
+    serve(t, { mode: mode, rate: mode === 'speed' ? 1.25 : 0.85, reverb: null });
+  }
+}
+function lastState(t) {
+  return lastQuery(t.server, '/v1/state');
 }

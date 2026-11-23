@@ -79,18 +79,22 @@ test('reports: x follows the current source in Normal too', function () {
 });
 
 test('reports: r and q come from the in-page reverb\'s records, and r + q never exceeds p', function () {
-  var t = boot();
-  var a = playingMedia(t);
-  var b = playingMedia(t);
-  var c = playingMedia(t, { muted: true });
+  var t = reverbBoot({ audio: { resumeWorks: false } });
+  playBlob(t);                                  // routed: r
+  var c = playBlob(t);                          // routed, then muted: not audible, not in p
   t.clock.advance(20);
-  t.cf.debug().record(a).reverbed = true;
-  t.cf.debug().record(b).pending = true;
-  t.cf.debug().record(c).reverbed = true;
-  var q = reportAfter(t);
+  c.muted = true;
+  c.fire('volumechange');
+  t.audio.context().setState('suspended');      // the system suspends the context
+  playBlob(t);                                  // waits for it: q
+  var q = reportAfter(t, 400);
   assert.equal(q.p, '2');
   assert.equal(q.r, '1');
   assert.equal(q.q, '1');
+  q = reportAfter(t, 1200);
+  assert.equal(q.p, '2');
+  assert.equal(q.r, '1');
+  assert.equal(q.q, '0', 'the window ended: it counts for CrossFX');
 });
 
 test('reports: counts are clamped to 999', function () {

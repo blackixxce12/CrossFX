@@ -91,7 +91,8 @@ const CROSSFX_CANDIDATE_PORTS = Object.freeze([27463, 21463, 23463, 25463]);
  * - `request(options)`: GM_xmlhttpRequest;
  * - `getValue(name, fallback)`, `setValue(name, value)`: GM_getValue / GM_setValue;
  * - `info`: GM_info, or undefined;
- * - `win`: the script's `window` (listeners, document, location, navigator, Event);
+ * - `win`: the script's `window` (listeners, document, location, navigator, Event, and the
+ *   AudioContext of the in-page reverb, §4.6);
  * - `page`: the page's own global (`unsafeWindow`), whose prototypes the hooks patch; `win`
  *   when absent;
  * - `exportFunction`: Firefox's exportFunction, present only in a Gecko content world;
@@ -137,6 +138,17 @@ function createCrossfx(env) {
   const weakSetHas = bindCall(WeakSet.prototype.has);
   const NativeWeakRef = typeof WeakRef === 'function' ? WeakRef : null;
   const weakRefDeref = NativeWeakRef ? bindCall(NativeWeakRef.prototype.deref) : null;
+  const MathExp = Math.exp;
+  const MathLog = Math.log;
+  const MathPow = Math.pow;
+  const MathCos = Math.cos;
+  const MathSqrt = Math.sqrt;
+  const MathCeil = Math.ceil;
+  const MathAbs = Math.abs;
+  const MathPI = Math.PI;
+  const MathLN10 = Math.LN10;
+  const NativeFloat32Array = Float32Array;
+  const PromiseThen = typeof Promise === 'function' ? Promise.prototype.then : null;
 
   const request = env.request;
   const now = env.now;
@@ -148,6 +160,12 @@ function createCrossfx(env) {
   const winRemoveListener = win.removeEventListener;
   const winDispatch = win.dispatchEvent;
   const EventCtor = win.Event;
+  // The in-page reverb's context (§4.6), taken now like the other natives; null where the
+  // engine has no Web Audio (the reverb then stays with CrossFX).
+  const AudioCtor = (function () {
+    const ctor = safeRead(win, 'AudioContext') || safeRead(win, 'webkitAudioContext');
+    return typeof ctor === 'function' ? ctor : null;
+  })();
 
   // ------------------------------------------------------------------------------- constants
   const PORTS = CROSSFX_CANDIDATE_PORTS;
@@ -225,6 +243,37 @@ function createCrossfx(env) {
   const YOUTUBE_HOSTS = ObjectFreeze(['youtube.com', 'youtube-nocookie.com']);
   const YOUTUBE_LIVE_SELECTOR = '.ytp-live';
   const TWITCH_HOSTS = ObjectFreeze(['twitch.tv']);
+
+  // The in-page reverb (§4.6). Ramps are setTargetAtTime with a time constant of a third of the
+  // ramp time (95 % there at its end); the convolvers' crossfade is linear, so the old one ends
+  // at exactly 0 before it is disconnected.
+  const REVERB_MODE = 'slowed_reverb';
+  const PENDING_MS = 1000;               // the in-page decision's time-out (q, §2.1.7)
+  const ATTEMPT_MS = 500;                // own timer on a context creation or resume()
+  const RAMP_PATH_S = 0.02;              // direct <-> dry crossfade
+  const RAMP_SEND_S = 0.1;               // the send, i.e. the wet in and out (the hold)
+  const RAMP_WET_S = 0.1;                // a new wet_db (strength), pre-delay
+  const XFADE_S = 0.1;                   // old impulse -> new impulse
+  const XFADE_DONE_MS = 150;             // then the old convolver is disconnected
+  const REBUILD_GAP_MS = 250;            // at most four impulses a second (a slider drag)
+  const RT60_REBUILD_S = 0.1;            // a new rt60_s this far from the one in use rebuilds
+  const DRY_DB = -1;                     // as the Hall's dry (§4.1)
+  const WET_CAP_DB = -1;                 // the in-page wet never above -1 dB under the dry
+  const LIMITER_THRESHOLD_DB = -1;
+  const LIMITER_KNEE_DB = 0;
+  const LIMITER_RATIO = 20;
+  const LIMITER_ATTACK_S = 0.003;
+  const LIMITER_RELEASE_S = 0.25;
+  const HP_Q = Math.SQRT1_2;             // 2nd-order Butterworth
+  const PRE_MAX_S = 0.1;
+  const IMPULSE_TAIL = 1.2;              // impulse length: 1.2 x rt60_s
+  const LN_1000 = Math.log(1000);        // 60 dB in nepers; also ln(20 kHz / 20 Hz)
+  const BAND_LO_HZ = 20;
+  const BAND_HI_HZ = 20000;
+  const BAND_POINTS = 200;
+  // Seeds of the impulse's two noise channels: fixed, so a rebuilt impulse crossfades with one
+  // made of the same noise, and a calibration render is repeatable.
+  const IMPULSE_SEEDS = ObjectFreeze([0x2545f491, 0x6b8b4567]);
 
   // ------------------------------------------------------------------------ small validators
   // Character loops rather than regular expressions: RegExp.prototype.test looks `exec` up on
@@ -402,6 +451,22 @@ function createCrossfx(env) {
   // answer of a later round, even a 204, brings the rate back (§2.1.6).
   let applied = null;
   let restored = false;          // the fail-safe put every element back
+  // The in-page reverb (§4.6): this frame's one context, made on demand, and its shared bus.
+  const fx = {
+    ctx: null,
+    broken: false,               // no Web Audio here after all: the reverb stays with CrossFX
+    everRan: false,              // the context has been running (a later suspension resumes)
+    attemptTimer: null,          // a creation or resume() is waiting (own 500 ms timer)
+    attempts: 0,                 // creations and resume() calls, for the tests
+    bus: null,
+    answerSeq: 0,                // valid state answers so far (the hold, V2-3)
+    routed: 0,
+    builds: 0,                   // impulses built
+    lastBuildAt: -Infinity,
+    rebuildTimer: null,
+    removeTimer: null,
+    pendingTimer: null,
+  };
   // Talking to CrossFX (§2.1.6).
   const net = {
     lastGoodPort: 0,
@@ -946,6 +1011,8 @@ function createCrossfx(env) {
       const node = safeRead(path, i);
       if (isShadowRoot(node) && onShadowRoot(node)) scanRoot(node, 0);
     }
+    // A gesture may make or resume this frame's audio context (transient activation, §4.6).
+    reverbEvaluate('gesture', false);
   }
   function onVisibility() {
     if (quiet || inert) return;
@@ -985,9 +1052,14 @@ function createCrossfx(env) {
       seekAt: -Infinity,
       // Not ours to control: a MediaStream, live, given up or stalled (x, §2.1.7).
       uncontrolled: false,
-      // Set by the in-page reverb (§4.6).
-      reverbed: false,
-      pending: false,
+      // The in-page reverb (§4.6).
+      reverbed: false,           // r: routed, and wanting the reverb now
+      pending: false,            // q: wanting it, not routed yet, within the 1 s window
+      route: null,               // { source, direct, dry, send, seq, state } once routed (for good)
+      reverbNo: false,           // a lasting condition failed for the current source (EME, taint)
+      reverbNever: false,        // createMediaElementSource threw: the site has its own source
+      needKey: '',               // instance.mode_since of the current pending window
+      needSince: 0,
     };
   }
   function register(el) {
@@ -1135,6 +1207,9 @@ function createCrossfx(env) {
     rec.grownLive = false;
     rec.growth = [newGrowth(), newGrowth()];
     rec.siteLive = siteSaysLive(rec.el);
+    // The in-page reverb's lasting conditions are per source, and so is its pending window.
+    rec.reverbNo = false;
+    rec.needKey = '';
   }
   // The stall guard: three waits in 30 s while the rate is ours, a wait within 1 s after a
   // seek not counting, gives the element up for this source.
@@ -1233,8 +1308,13 @@ function createCrossfx(env) {
   // Put back exactly what we changed, in the order pitch, default rate, rate; never a constant
   // 1.0, never an element we did not take.
   function restoreOne(rec) {
-    if (!rec.ours) return;
+    if (!rec.ours) {
+      syncRoute(rec);
+      return;
+    }
     rec.ours = false;
+    // A routed element goes back to its direct path first (§4.6): no wet once it is not ours.
+    syncRoute(rec);
     rec.pitchWritten = null;
     const el = rec.el;
     for (let i = 0; i < PITCH_NAMES.length; i++) {
@@ -1261,6 +1341,7 @@ function createCrossfx(env) {
     }
     if (verdict === 'yes') takeAndWrite(rec, rate);
     else if (verdict === 'no') restoreOne(rec);
+    syncRoute(rec);
   }
   function applyAll() {
     forEachRecord(applyOne);
@@ -1388,6 +1469,20 @@ function createCrossfx(env) {
       default:
         break;
     }
+    // The in-page reverb's passing conditions (§4.6) on these events; loadedmetadata and
+    // durationchange too, since an element becomes ours there.
+    switch (type) {
+      case 'play':
+      case 'playing':
+      case 'loadstart':
+      case 'volumechange':
+      case 'loadedmetadata':
+      case 'durationchange':
+        reverbEvaluate('event', false);
+        break;
+      default:
+        break;
+    }
   }
   function addMediaListeners() {
     for (let i = 0; i < MEDIA_EVENTS.length; i++) listen(MEDIA_EVENTS[i], onMediaEvent, CAPTURE_PASSIVE);
@@ -1409,11 +1504,13 @@ function createCrossfx(env) {
   }
   function counts() {
     const c = { m: 0, p: 0, r: 0, q: 0, x: 0 };
+    const at = now();
     forEachRecord(function (rec) {
       c.m++;
       if (!isPlaying(rec.el)) return;
       if (rec.ours) {
         if (!isAudible(rec)) return;
+        refreshFlags(rec, at);
         c.p++;
         if (rec.reverbed) c.r++;
         else if (rec.pending) c.q++;
@@ -1467,6 +1564,556 @@ function createCrossfx(env) {
       i = end;
     }
     return true;
+  }
+
+  // ------------------------------------------------------------ the in-page reverb (§4.6)
+  // Slowed + Reverb only, per element, where the page can reverb it, so that only the tab that
+  // really plays a slowed track gets a reverb (owner's answers 3 and 9). One context per frame,
+  // made on demand; one shared wet bus and one limiter after the dry + wet sum (fix r-1, r-3):
+  //   per element:  source -> direct -> destination
+  //                 source -> dry -> sum;   source -> send -> wet in
+  //   per context:  wet in -> high-pass -> pre-delay -> convolver(s) -> wet -> sum
+  //                 sum -> limiter -> trim -> destination
+  // The routing is permanent for the element (Web Audio cannot give it back); outside the reverb
+  // state it plays on its direct path (direct 1, dry 0, send 0), bypassing the limiter.
+  function reverbMode() {
+    return effectiveRate() !== null && applied.mode === REVERB_MODE && applied.reverb !== null;
+  }
+  function contextState() {
+    const state = fx.ctx !== null ? safeRead(fx.ctx, 'state') : '';
+    return typeof state === 'string' ? state : '';
+  }
+  function contextRunning() {
+    return contextState() === 'running';
+  }
+  function currentNeedKey() {
+    return applied.instance + '.' + applied.modeSince;
+  }
+  // The element wants the in-page reverb: Slowed + Reverb, ours (so not live and at least 10 s),
+  // audible, and not refused for good.
+  function wantsReverb(rec) {
+    return reverbMode() && rec.ours && !rec.reverbNever && isAudible(rec);
+  }
+  // r and q (§2.1.7). The pending window opens when the element first wants the reverb while
+  // playing, once per mode_since and source: a rate or strength change within one mode opens
+  // none. After 1 s the element counts for CrossFX (in p only) and keeps waiting for a context.
+  function refreshFlags(rec, at) {
+    const want = wantsReverb(rec);
+    const playing = want && isPlaying(rec.el);
+    if (playing && rec.needKey !== currentNeedKey()) {
+      rec.needKey = currentNeedKey();
+      rec.needSince = at;
+    }
+    rec.reverbed = want && rec.route !== null;
+    // Without Web Audio (or once it failed here) there is nothing to wait for: CrossFX at once.
+    rec.pending = playing && rec.route === null && !rec.reverbNo && AudioCtor !== null && !fx.broken
+      && rec.needKey === currentNeedKey()
+      && at - rec.needSince < PENDING_MS;
+  }
+  function flagsOf(rec) {
+    return (rec.reverbed ? 1 : 0) + (rec.pending ? 2 : 0);
+  }
+
+  // The lasting conditions (§4.6), for the current source: no EME, and a source whose sound a
+  // MediaElementAudioSourceNode may hear: blob: (MSE), the frame's own origin, or a CORS load
+  // that loaded.
+  function originOf(value) {
+    const url = strToLowerCase(value);
+    const scheme = startsWith(url, 'https:') ? 6 : startsWith(url, 'http:') ? 5 : 0;
+    if (scheme === 0 || strSlice(url, scheme, scheme + 2) !== '//') return '';
+    let end = scheme + 2;
+    while (end < url.length) {
+      const c = charCodeAt(url, end);
+      if (c === 47 || c === 63 || c === 35) break;
+      end++;
+    }
+    return strSlice(url, 0, end);
+  }
+  function frameOrigin() {
+    const value = safeRead(safeRead(win, 'location'), 'origin');
+    return typeof value === 'string' ? strToLowerCase(value) : '';
+  }
+  function sourceAllowed(rec) {
+    const el = rec.el;
+    if (safeRead(el, 'mediaKeys') != null) return false;
+    const src = safeRead(el, 'currentSrc');
+    if (typeof src !== 'string' || src.length === 0) return false;
+    if (startsWith(src, 'blob:')) return true;
+    const origin = originOf(src);
+    if (origin !== '' && origin === frameOrigin()) return true;
+    const mode = safeRead(el, 'crossOrigin');
+    const ready = safeRead(el, 'readyState');
+    return typeof mode === 'string' && typeof ready === 'number' && ready >= 1;
+  }
+
+  // Context on demand. Outside a gesture a context is made only where the frame may already play
+  // sound: the engine says so, the frame has sticky activation, or a wanting element is playing
+  // audibly right now [A: per engine; WP10]. A context that did not start is kept, with nothing
+  // routed into it, and resumed at the next gesture. At most one attempt per call.
+  function mayStartAudio(gesture, playing) {
+    if (gesture || playing) return true;
+    const nav = safeRead(win, 'navigator');
+    try {
+      const policy = nav.getAutoplayPolicy;
+      if (typeof policy === 'function' && ReflectApply(policy, nav, ['audiocontext']) === 'allowed') return true;
+    } catch (e) { /* not known here: sticky activation decides */ }
+    return safeRead(safeRead(nav, 'userActivation'), 'hasBeenActive') === true;
+  }
+  function watchAttempt(promise) {
+    if (promise !== null && typeof promise === 'object' && PromiseThen !== null) {
+      const settle = function () {
+        if (fx.attemptTimer !== null) endAttempt();
+      };
+      try {
+        ReflectApply(PromiseThen, promise, [settle, settle]);
+      } catch (e) { /* not this realm's promise: statechange and the timer decide */ }
+    }
+    fx.attemptTimer = setTimer(function () {
+      fx.attemptTimer = null;
+      endAttempt();
+    }, ATTEMPT_MS);
+  }
+  function endAttempt() {
+    if (fx.attemptTimer !== null) {
+      clearTimer(fx.attemptTimer);
+      fx.attemptTimer = null;
+    }
+    if (contextRunning()) reverbEvaluate(null, false);
+  }
+  function resumeContext() {
+    fx.attempts++;
+    let promise = null;
+    try {
+      promise = ReflectApply(fx.ctx.resume, fx.ctx, []);
+    } catch (e) {
+      promise = null;
+    }
+    watchAttempt(promise);
+  }
+  function tryContext(gesture, playing) {
+    if (AudioCtor === null || fx.broken || fx.attemptTimer !== null) return;
+    const state = contextState();
+    if (state === 'running') return;
+    if (state === 'closed') {
+      fx.broken = true;
+      return;
+    }
+    if (fx.ctx !== null) {
+      if (gesture) resumeContext();
+      return;
+    }
+    if (!mayStartAudio(gesture, playing)) return;
+    fx.attempts++;
+    try {
+      fx.ctx = new AudioCtor();
+    } catch (e) {
+      fx.ctx = null;
+      fx.broken = true;
+      return;
+    }
+    try {
+      ReflectApply(fx.ctx.addEventListener, fx.ctx, ['statechange', onContextState, false]);
+    } catch (e) { /* the timer and the next gesture still decide */ }
+    if (contextRunning()) {
+      fx.everRan = true;
+      return;
+    }
+    // An allowed context starts by itself, a little later in some engines: wait for it.
+    watchAttempt(null);
+  }
+  // A context that ran and was suspended later (a device change, an interruption) is resumed
+  // once here, and again at the next gesture [A; WP10].
+  function onContextState() {
+    if (quiet || inert) return;
+    const state = contextState();
+    if (state === 'running') {
+      fx.everRan = true;
+      if (fx.attemptTimer !== null) {
+        clearTimer(fx.attemptTimer);
+        fx.attemptTimer = null;
+      }
+      reverbEvaluate('state', false);
+    } else if ((state === 'suspended' || state === 'interrupted') && fx.everRan && fx.attemptTimer === null) {
+      resumeContext();
+    }
+  }
+
+  // Gains and ramps.
+  function dbToGain(db) {
+    return MathPow(10, db / 20);
+  }
+  function glide(param, value, seconds) {
+    try {
+      const t = safeRead(fx.ctx, 'currentTime');
+      param.cancelScheduledValues(t);
+      param.setTargetAtTime(value, t, seconds / 3);
+    } catch (e) {
+      try {
+        param.value = value;
+      } catch (e2) { /* left as it is */ }
+    }
+  }
+  function fade(param, from, to, seconds) {
+    try {
+      const t = safeRead(fx.ctx, 'currentTime');
+      param.cancelScheduledValues(t);
+      param.setValueAtTime(from, t);
+      param.linearRampToValueAtTime(to, t + seconds);
+    } catch (e) {
+      try {
+        param.value = to;
+      } catch (e2) { /* left as it is */ }
+    }
+  }
+  // The wet bus's own level: the served wet_db (relative to the dry), capped at -1 dB, plus the
+  // dry's -1 dB (fix R-1). The band correction c sits in each convolver's output gain.
+  function wetLevelDb(wetDb) {
+    return (wetDb < WET_CAP_DB ? wetDb : WET_CAP_DB) + DRY_DB;
+  }
+  // The compressor's automatic makeup gain is turned off where the engine has the option, else
+  // undone by the trim: the spec's (1 / curve(1.0))^0.6, with curve(1.0) at T + (0 - T) / ratio dB
+  // for a hard knee, i.e. about +0.57 dB here, so the trim is about -0.57 dB [A: WP10 measures].
+  function undoMakeup(limiter) {
+    let has = false;
+    try {
+      has = 'makeupGain' in limiter;
+    } catch (e) {
+      has = false;
+    }
+    if (has) {
+      try {
+        const makeup = limiter.makeupGain;
+        if (makeup !== null && typeof makeup === 'object') makeup.value = 0;
+        else limiter.makeupGain = 0;
+        return 1;
+      } catch (e) { /* set nothing: the trim undoes it */ }
+    }
+    const fullRangeDb = LIMITER_THRESHOLD_DB + (0 - LIMITER_THRESHOLD_DB) / LIMITER_RATIO;
+    return dbToGain(0.6 * fullRangeDb);
+  }
+
+  // The impulse (§4.6): two channels of decorrelated noise under exp(-6.908 t / rt60), through a
+  // one-pole low-pass at damp_hz, each channel scaled to unit energy, 1.2 x rt60 long.
+  function makeImpulse(ctx, rate, rt60, damp) {
+    const length = MathCeil(IMPULSE_TAIL * rt60 * rate);
+    const buffer = ctx.createBuffer(2, length > 0 ? length : 1, rate);
+    const pole = MathExp(-2 * MathPI * damp / rate);
+    const step = MathExp(-LN_1000 / (rt60 * rate));
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buffer.getChannelData(ch);
+      let x = IMPULSE_SEEDS[ch] | 0;
+      let y = 0;
+      let envelope = 1;
+      let energy = 0;
+      for (let n = 0; n < data.length; n++) {
+        x ^= x << 13;
+        x ^= x >>> 17;
+        x ^= x << 5;
+        const noise = (x >>> 0) / 2147483648 - 1;
+        y = (1 - pole) * noise * envelope + pole * y;
+        envelope *= step;
+        data[n] = y;
+        energy += y * y;
+      }
+      const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
+      for (let n = 0; n < data.length; n++) data[n] *= scale;
+    }
+    return { buffer: buffer, pole: pole };
+  }
+  // The band correction c in dB (§4.6, fix V-1, R-1): c = 10 log10(ln(1000) / P), with P the
+  // pink-weighted power gain of the wet path over 20 Hz - 20 kHz, summed over 200 log-spaced
+  // points: |HP|^2 from the high-pass node's own response, A |G|^2 from the one-pole the impulse
+  // used (A = (1 + p) / (1 - p), G normalised to 1 at DC). Points at or above Nyquist are left
+  // out of both P and its reference.
+  function bandCorrectionDb(hp, hpHz, pole, rate) {
+    const freqs = new NativeFloat32Array(BAND_POINTS);
+    const mag = new NativeFloat32Array(BAND_POINTS);
+    const phase = new NativeFloat32Array(BAND_POINTS);
+    for (let i = 0; i < BAND_POINTS; i++) {
+      freqs[i] = BAND_LO_HZ * MathPow(BAND_HI_HZ / BAND_LO_HZ, (i + 0.5) / BAND_POINTS);
+    }
+    let measured = false;
+    try {
+      hp.getFrequencyResponse(freqs, mag, phase);
+      measured = true;
+    } catch (e) {
+      measured = false;
+    }
+    const passband = (1 + pole) / (1 - pole);
+    const nyquist = rate / 2;
+    let sum = 0;
+    let used = 0;
+    for (let i = 0; i < BAND_POINTS; i++) {
+      const f = freqs[i];
+      if (f >= nyquist) continue;
+      used++;
+      let h2;
+      if (measured && NumberIsFinite(mag[i])) {
+        h2 = mag[i] * mag[i];
+      } else {
+        const r = MathPow(f / hpHz, 4);   // the analog Butterworth, if the node cannot say
+        h2 = r / (1 + r);
+      }
+      const w = 2 * MathPI * f / rate;
+      const g2 = (1 - pole) * (1 - pole) / (1 - 2 * pole * MathCos(w) + pole * pole);
+      sum += h2 * passband * g2;
+    }
+    if (!(sum > 0) || used === 0) return 0;
+    return 10 * MathLog(used / sum) / MathLN10;
+  }
+
+  function addConvolver(rt60, damp, fadeIn) {
+    const ctx = fx.ctx;
+    const bus = fx.bus;
+    const rate = safeRead(ctx, 'sampleRate');
+    if (typeof rate !== 'number' || !NumberIsFinite(rate) || rate <= 0) throw new Error('rate');
+    const impulse = makeImpulse(ctx, rate, rt60, damp);
+    const node = ctx.createConvolver();
+    node.normalize = false;              // before the buffer: the impulse applies as given
+    node.buffer = impulse.buffer;
+    const out = ctx.createGain();
+    const gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, impulse.pole, rate));
+    out.gain.value = fadeIn ? 0 : gain;
+    bus.pre.connect(node);
+    node.connect(out);
+    out.connect(bus.wet);
+    if (fadeIn) fade(out.gain, 0, gain, XFADE_S);
+    const entry = { node: node, out: out, rt60: rt60, damp: damp, pole: impulse.pole, gain: gain, fading: false };
+    bus.convolvers[bus.convolvers.length] = entry;
+    fx.lastBuildAt = now();
+    fx.builds++;
+    return entry;
+  }
+  function buildBus(params) {
+    const ctx = fx.ctx;
+    try {
+      const wetIn = ctx.createGain();
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = params.hpHz;
+      hp.Q.value = HP_Q;
+      const pre = ctx.createDelay(PRE_MAX_S);
+      pre.delayTime.value = params.preMs / 1000;
+      const wet = ctx.createGain();
+      wet.gain.value = dbToGain(wetLevelDb(params.wetDb));
+      const sum = ctx.createGain();
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = LIMITER_THRESHOLD_DB;
+      limiter.knee.value = LIMITER_KNEE_DB;
+      limiter.ratio.value = LIMITER_RATIO;
+      limiter.attack.value = LIMITER_ATTACK_S;
+      limiter.release.value = LIMITER_RELEASE_S;
+      const trim = ctx.createGain();
+      trim.gain.value = undoMakeup(limiter);
+      wetIn.connect(hp);
+      hp.connect(pre);
+      wet.connect(sum);
+      sum.connect(limiter);
+      limiter.connect(trim);
+      trim.connect(ctx.destination);
+      fx.bus = {
+        wetIn: wetIn, hp: hp, pre: pre, wet: wet, sum: sum, limiter: limiter, trim: trim,
+        convolvers: [], hpHz: params.hpHz, preMs: params.preMs, wetDb: params.wetDb,
+        wantRt60: params.rt60S, wantDamp: params.dampHz,
+      };
+      addConvolver(params.rt60S, params.dampHz, false);
+      return true;
+    } catch (e) {
+      fx.bus = null;
+      fx.broken = true;
+      return false;
+    }
+  }
+  // A new strength or tuning (§4.6): wet_db ramps over 100 ms; a new rt60_s 0.1 s or more from
+  // the impulse in use (or a new damp_hz) builds a second convolver and crossfades over 100 ms,
+  // at most four builds a second and never more than two convolvers.
+  function updateBus(params) {
+    const bus = fx.bus;
+    if (params.hpHz !== bus.hpHz) {
+      bus.hpHz = params.hpHz;
+      try {
+        bus.hp.frequency.value = params.hpHz;
+      } catch (e) { /* keeps the old corner */ }
+      const rate = safeRead(fx.ctx, 'sampleRate');
+      for (let i = 0; i < bus.convolvers.length; i++) {
+        const entry = bus.convolvers[i];
+        if (entry.fading) continue;
+        entry.gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, entry.pole, rate));
+        glide(entry.out.gain, entry.gain, RAMP_WET_S);
+      }
+    }
+    if (params.preMs !== bus.preMs) {
+      bus.preMs = params.preMs;
+      glide(bus.pre.delayTime, params.preMs / 1000, RAMP_WET_S);
+    }
+    if (params.wetDb !== bus.wetDb) {
+      bus.wetDb = params.wetDb;
+      glide(bus.wet.gain, dbToGain(wetLevelDb(params.wetDb)), RAMP_WET_S);
+    }
+    bus.wantRt60 = params.rt60S;
+    bus.wantDamp = params.dampHz;
+    considerRebuild();
+  }
+  function considerRebuild() {
+    const bus = fx.bus;
+    if (bus === null || fx.rebuildTimer !== null || bus.convolvers.length === 0) return;
+    const newest = bus.convolvers[bus.convolvers.length - 1];
+    if (MathAbs(bus.wantRt60 - newest.rt60) < RT60_REBUILD_S && bus.wantDamp === newest.damp) return;
+    const wait = fx.lastBuildAt + REBUILD_GAP_MS - now();
+    if (wait > 0 || bus.convolvers.length >= 2) {
+      fx.rebuildTimer = setTimer(function () {
+        fx.rebuildTimer = null;
+        considerRebuild();
+      }, wait > XFADE_DONE_MS ? wait : XFADE_DONE_MS);
+      return;
+    }
+    try {
+      addConvolver(bus.wantRt60, bus.wantDamp, true);
+    } catch (e) {
+      return;   // the impulse in use stays
+    }
+    for (let i = 0; i < bus.convolvers.length - 1; i++) {
+      const old = bus.convolvers[i];
+      old.fading = true;
+      fade(old.out.gain, old.gain, 0, XFADE_S);
+    }
+    if (fx.removeTimer !== null) clearTimer(fx.removeTimer);
+    fx.removeTimer = setTimer(function () {
+      fx.removeTimer = null;
+      const kept = [];
+      for (let i = 0; i < bus.convolvers.length; i++) {
+        const entry = bus.convolvers[i];
+        if (!entry.fading) {
+          kept[kept.length] = entry;
+          continue;
+        }
+        try {
+          entry.out.disconnect();
+          entry.node.disconnect();
+          bus.pre.disconnect(entry.node);
+        } catch (e) { /* already apart */ }
+      }
+      bus.convolvers = kept;
+    }, XFADE_DONE_MS);
+  }
+
+  // Routing an element: its three gains first, then the source node, which takes the element's
+  // sound from that moment on; the direct gain is 1, so nothing changes until syncRoute.
+  function route(rec) {
+    const ctx = fx.ctx;
+    if (fx.bus === null && !buildBus(applied.reverb)) return;
+    const bus = fx.bus;
+    let direct;
+    let dry;
+    let send;
+    try {
+      direct = ctx.createGain();
+      dry = ctx.createGain();
+      send = ctx.createGain();
+      dry.gain.value = 0;
+      send.gain.value = 0;
+      direct.connect(ctx.destination);
+      dry.connect(bus.sum);
+      send.connect(bus.wetIn);
+    } catch (e) {
+      fx.broken = true;
+      return;
+    }
+    let source;
+    try {
+      source = ctx.createMediaElementSource(rec.el);
+    } catch (e) {
+      // The site made its own source node for it (InvalidStateError), or the engine refuses:
+      // not eligible for good; CrossFX's reverb covers it.
+      rec.reverbNever = true;
+      try {
+        direct.disconnect();
+        dry.disconnect();
+        send.disconnect();
+      } catch (e2) { /* unused nodes */ }
+      return;
+    }
+    try {
+      source.connect(direct);
+      source.connect(dry);
+      source.connect(send);
+    } catch (e) { /* [A] never seen; the element would play through what did connect */ }
+    // Held until an answer received after this point (V2-3).
+    rec.route = { source: source, direct: direct, dry: dry, send: send, seq: fx.answerSeq, state: 'direct' };
+    fx.routed++;
+  }
+  // The hold (V2-3): no in-page wet before the first answer after the routing, nor while the
+  // latest answer says CrossFX's own reverb is engaged.
+  function held(rec) {
+    return fx.answerSeq <= rec.route.seq || applied.reverb.crossfxEngaged;
+  }
+  // The element's gains for its state: the reverb (direct 0, dry -1 dB, send 1) or the direct
+  // path (direct 1, dry 0, send 0); 20 ms between the paths, 100 ms for the send.
+  function syncRoute(rec) {
+    if (rec.route === null) return;
+    const reverb = reverbMode() && rec.ours && !held(rec);
+    const state = reverb ? 'reverb' : 'direct';
+    if (state === rec.route.state) return;
+    rec.route.state = state;
+    glide(rec.route.direct.gain, reverb ? 0 : 1, RAMP_PATH_S);
+    glide(rec.route.dry.gain, reverb ? dbToGain(DRY_DB) : 0, RAMP_PATH_S);
+    glide(rec.route.send.gain, reverb ? 1 : 0, RAMP_SEND_S);
+  }
+
+  // Re-evaluation (§4.6): on a gesture, a version change, loadstart, play, playing,
+  // volumechange (and metadata), and the context's statechange. `trigger` null makes no context
+  // attempt. `fromAnswer` leaves the report to the poll the answer schedules.
+  function reverbEvaluate(trigger, fromAnswer) {
+    if (!started || quiet || inert || dormant) return;
+    const at = now();
+    const mode = reverbMode();
+    if (mode && fx.bus !== null) updateBus(applied.reverb);
+    const pass = { wanting: false, playing: false, changed: false };
+    evaluatePass(mode, at, pass);
+    // An element waiting for the context, or routed ones in a context that stopped running.
+    if (trigger !== null && (pass.wanting || (fx.routed > 0 && !contextRunning()))) {
+      tryContext(trigger === 'gesture', pass.playing);
+      // A context that runs at once (an allowed frame) takes the waiting elements now.
+      if (contextRunning()) evaluatePass(mode, at, pass);
+    }
+    armPendingTimer(at);
+    if (pass.changed && !fromAnswer) kick('reverb');
+  }
+  function evaluatePass(mode, at, pass) {
+    pass.wanting = false;
+    pass.playing = false;
+    forEachRecord(function (rec) {
+      const before = flagsOf(rec);
+      if (mode && rec.route === null && wantsReverb(rec)) {
+        if (!rec.reverbNo && !sourceAllowed(rec)) rec.reverbNo = true;
+        if (!rec.reverbNo) {
+          if (contextRunning()) route(rec);
+          if (rec.route === null && !rec.reverbNever) {
+            pass.wanting = true;
+            if (isPlaying(rec.el)) pass.playing = true;
+          }
+        }
+      }
+      syncRoute(rec);
+      refreshFlags(rec, at);
+      if (flagsOf(rec) !== before) pass.changed = true;
+    });
+  }
+  // When the next pending window ends: re-evaluate and report, so q clears within 1 s.
+  function armPendingTimer(at) {
+    let next = Infinity;
+    forEachRecord(function (rec) {
+      if (rec.pending && rec.needSince + PENDING_MS < next) next = rec.needSince + PENDING_MS;
+    });
+    if (fx.pendingTimer !== null) {
+      clearTimer(fx.pendingTimer);
+      fx.pendingTimer = null;
+    }
+    if (next === Infinity) return;
+    fx.pendingTimer = setTimer(function () {
+      fx.pendingTimer = null;
+      reverbEvaluate(null, false);
+    }, next - at > 0 ? next - at : 0);
   }
 
   // ----------------------------------------------------------------- talking to CrossFX (§2.1.6)
@@ -1663,7 +2310,11 @@ function createCrossfx(env) {
     net.watchdog = null;
     noteSeen(at);
     restored = false;
+    // Every valid answer, a 204 too, ends the hold of elements routed before it (V2-3); a 200
+    // is a version change, a passing-condition event of the in-page reverb (§4.6).
+    fx.answerSeq++;
     applyAll();
+    reverbEvaluate(result.body !== null ? 'version' : null, true);
     if (net.again) {
       startStateRound();
       return;
@@ -1874,6 +2525,18 @@ function createCrossfx(env) {
       stateQuery: cfg !== null && started && !inert ? stateQuery() : '',
       record: function (el) {
         return weakMapGet(records, el) || null;
+      },
+      audio: {
+        context: fx.ctx,
+        state: contextState(),
+        broken: fx.broken,
+        attempts: fx.attempts,
+        waiting: fx.attemptTimer !== null,
+        routed: fx.routed,
+        builds: fx.builds,
+        bus: fx.bus,
+        convolvers: fx.bus !== null ? fx.bus.convolvers.length : 0,
+        answers: fx.answerSeq,
       },
     };
   }
