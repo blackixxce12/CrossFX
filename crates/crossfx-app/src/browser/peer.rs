@@ -6,25 +6,92 @@
 //! - **Linux:** the kernel's socket tables (`/proc/net/tcp`, `/proc/net/tcp6`) name the owner of
 //!   every socket of this network namespace, the client's included; a connection from another
 //!   user is dropped unanswered. Reading them needs no privilege.
-//! - **Windows:** not checked here: the connecting process is found only through the TCP table's
-//!   process id, and reading its user needs a handle a sandboxed browser process may refuse,
-//!   which would cut off the user's own browser (an owner decision, `fix-1.md`).
+//!   Anything the tables do not answer — unreadable, or no row for the connection — is let
+//!   through: another user's socket on this loopback is always in them, so only a fault of this
+//!   check could give that, and the check must never be what stops the user's own browser.
+//! - **Windows** (the owner's answer (б) to pa1, 2026-11-23): the TCP table
+//!   (`GetExtendedTcpTable`, `TCP_TABLE_OWNER_MODULE_CONNECTIONS`) names the process holding the
+//!   client's socket and when the socket was made; that process's token names its user, compared
+//!   with this process's own (`win::peer`). Here the check **fails closed**: a connection is
+//!   answered only when its client process is proven to be this user's. A standard user cannot
+//!   open another account's process at all, so "could not read it" is what another user's
+//!   program normally gives, and a check that let it through would stop nobody. Every refusal
+//!   of that kind is [`Peer::Unproven`], with its reason: no row, a system process (id 0 or 4),
+//!   a process or token that could not be read, or a process made after the socket — a process
+//!   id reused once the socket's own process had gone, which says nothing about the socket's
+//!   user. The cost: a client CrossFX cannot inspect — a browser run elevated beside a CrossFX
+//!   that is not, a security product that proxies local connections — is refused too.
 //!
-//! Anything the tables do not answer — unreadable, or no row for the connection — is let through:
-//! another user's socket on this loopback is always in them, so only a fault of this check could
-//! give that, and the check must never be what stops the user's own browser.
+//! On both systems a program of this same user — in a sandbox (Flatpak, Snap) or behind a WSL or
+//! Docker port forward — is this user's and is served: the residual risk design §7.3 states.
 
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 /// What the check found for one connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Peer {
-    /// The client's socket belongs to this process's user.
+    /// The client's socket belongs to this process's user: served.
     SameUser,
-    /// It belongs to another user: no answer.
+    /// It is proven to belong to another user: no answer.
     OtherUser,
-    /// Not known (not Linux, or the tables did not say): served.
+    /// Linux only: the tables did not say: served (see the module's documentation).
     Unknown,
+    /// Windows only: the client could not be proven this user's: no answer.
+    Unproven(Unproven),
+}
+
+/// Why a client on Windows could not be proven this user's. Each says only what failed: never a
+/// process id, a name, a path or a SID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unproven {
+    /// The TCP table could not be read.
+    Table,
+    /// The table has no row for the client's end of this connection.
+    NoRow,
+    /// The row names the idle or the system process (id 0 or 4), not a program.
+    System,
+    /// The client's process could not be opened, or its times not read: what another account's
+    /// process gives a standard user.
+    Process,
+    /// The process's token, or its user, could not be read: what an elevated process gives a
+    /// CrossFX that is not.
+    Token,
+    /// This process's own user could not be read.
+    Me,
+    /// The process was made after the socket, or the row gives no time: its id was reused once
+    /// the socket's own process had gone, and its user says nothing about the socket's.
+    Reused,
+}
+
+impl Unproven {
+    /// The reason, as the log gives it.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Table => "the TCP table could not be read",
+            Self::NoRow => "the TCP table has no row for the client",
+            Self::System => "the TCP table names a system process",
+            Self::Process => "the client's process could not be opened",
+            Self::Token => "the client's process token could not be read",
+            Self::Me => "this process's own user could not be read",
+            Self::Reused => "the client's process id was reused after its socket was made",
+        }
+    }
+
+    /// Log the reason once per run: a hostile program can make refusals as fast as it connects,
+    /// and the log must not grow with them. The count is in the status (`unidentified_clients`).
+    pub fn log_once(self) {
+        static LOGGED: AtomicU16 = AtomicU16::new(0);
+        let bit = 1_u16 << (self as u16);
+        if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            log::warn!(
+                "browser server: a connection was refused: {} (logged once; status: \
+                 speed_mode.browser.unidentified_clients)",
+                self.reason()
+            );
+        }
+    }
 }
 
 /// Who is on the other end of `stream`, an accepted loopback connection.
@@ -34,10 +101,151 @@ pub fn of(stream: &TcpStream) -> Peer {
     {
         linux::of(stream)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        windows::of(stream)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = stream;
         Peer::Unknown
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::net::TcpStream;
+
+    use super::{Peer, Unproven, judge_windows};
+    use crate::win::peer;
+
+    pub fn of(stream: &TcpStream) -> Peer {
+        let (Ok(server), Ok(client)) = (stream.local_addr(), stream.peer_addr()) else {
+            return Peer::Unproven(Unproven::NoRow);
+        };
+        let Some(table) = peer::tcp_table() else {
+            return Peer::Unproven(Unproven::Table);
+        };
+        judge_windows(&table, client, server, peer::own_user(), |pid| {
+            peer::process(pid).map(|process| (process.user, process.created))
+        })
+    }
+}
+
+/// The offset of the first row in a `MIB_TCPTABLE_OWNER_MODULE`: a `u32` count, then the rows at
+/// their 8-byte alignment.
+#[cfg(any(windows, test))]
+pub(crate) const ROWS_AT: usize = 8;
+
+/// The size of one `MIB_TCPROW_OWNER_MODULE`: state, local address, local port, remote address,
+/// remote port, process id (`u32` each), the socket's creation time (`i64`), 16 `u64`s of module
+/// information.
+#[cfg(any(windows, test))]
+pub(crate) const ROW_BYTES: usize = 160;
+
+/// How much later than its socket a client's process may seem to have been made and still count
+/// as the socket's own, in 100 ns units (1 ms). Both times are the system clock's, kept to well
+/// under a millisecond (measured on Windows 11: sockets 0.3 ms apart carry times 0.3 ms apart,
+/// and a process's own first socket a few milliseconds after its creation time; `fix-5.md`), so
+/// this only absorbs rounding. A process id reused within it would need the socket's own process
+/// to have exited and its id to have been handed out again within that millisecond. The one
+/// honest client it can refuse: a process made shortly before the clock was set back, for its
+/// sockets made until the clock has caught up again.
+#[cfg(any(windows, test))]
+const SAME_PROCESS_TOLERANCE: i64 = 10_000;
+
+/// One row of the table: the ends of one connection as the process at its local end sees them.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Row {
+    local: std::net::SocketAddrV4,
+    remote: std::net::SocketAddrV4,
+    pid: u32,
+    /// When the socket was made (a `FILETIME`: 100 ns since 1601, UTC); 0 when not given.
+    created: i64,
+}
+
+/// The rows of a `MIB_TCPTABLE_OWNER_MODULE` as Windows stores it: the count and the process id
+/// in the machine's (little-endian) order, each address as an `in_addr` (network order, byte for
+/// byte), each port in the low 16 bits of its `u32` in network order. Only the rows the bytes
+/// hold in full are read, whatever the count says.
+#[cfg(any(windows, test))]
+fn rows(table: &[u8]) -> impl Iterator<Item = Row> + '_ {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    let count = table
+        .first_chunk::<4>()
+        .map_or(0, |&bytes| u32::from_le_bytes(bytes)) as usize;
+    let (whole, _) = table
+        .get(ROWS_AT..)
+        .unwrap_or_default()
+        .as_chunks::<ROW_BYTES>();
+    whole.iter().take(count).map(|row| {
+        let word = |offset: usize| {
+            [
+                row[offset],
+                row[offset + 1],
+                row[offset + 2],
+                row[offset + 3],
+            ]
+        };
+        let end = |offset: usize| {
+            SocketAddrV4::new(
+                Ipv4Addr::from(word(offset)),
+                u16::from_be_bytes([row[offset + 4], row[offset + 5]]),
+            )
+        };
+        let mut created = [0_u8; 8];
+        created.copy_from_slice(&row[24..32]);
+        Row {
+            local: end(4),
+            remote: end(12),
+            pid: u32::from_le_bytes(word(20)),
+            created: i64::from_le_bytes(created),
+        }
+    })
+}
+
+/// Who is on the other end on Windows, from the TCP table's bytes: the row whose local end is
+/// `client` and whose remote end is `server` names the client's process; `user_of` gives that
+/// process's user and creation time, `me` this process's user. Fails closed: anything short of a
+/// proof is [`Peer::Unproven`].
+#[cfg(any(windows, test))]
+fn judge_windows<U, M>(
+    table: &[u8],
+    client: std::net::SocketAddr,
+    server: std::net::SocketAddr,
+    me: Option<&M>,
+    user_of: impl FnOnce(u32) -> Result<(U, i64), Unproven>,
+) -> Peer
+where
+    U: PartialEq<M>,
+    M: ?Sized,
+{
+    use std::net::SocketAddr;
+    // The server binds `127.0.0.1` only: both ends are IPv4, and only the IPv4 table is read.
+    let (SocketAddr::V4(client), SocketAddr::V4(server)) = (client, server) else {
+        return Peer::Unproven(Unproven::NoRow);
+    };
+    let Some(row) = rows(table).find(|row| row.local == client && row.remote == server) else {
+        return Peer::Unproven(Unproven::NoRow);
+    };
+    if matches!(row.pid, 0 | 4) {
+        return Peer::Unproven(Unproven::System);
+    }
+    let Some(me) = me else {
+        return Peer::Unproven(Unproven::Me);
+    };
+    let (user, created) = match user_of(row.pid) {
+        Ok(found) => found,
+        Err(why) => return Peer::Unproven(why),
+    };
+    if row.created <= 0 || created > row.created.saturating_add(SAME_PROCESS_TOLERANCE) {
+        return Peer::Unproven(Unproven::Reused);
+    }
+    if user == *me {
+        Peer::SameUser
+    } else {
+        Peer::OtherUser
     }
 }
 
@@ -233,18 +441,352 @@ mod tests {
         }
     }
 
-    /// The tables name this process's own connection as this user's (Linux only: elsewhere the
-    /// check says nothing). Port 0 only.
+    /// The tables name this process's own connection as this user's, on Linux and on Windows.
+    /// Port 0 only.
     #[test]
     fn a_connection_of_this_process_is_this_users() {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (accepted, _) = listener.accept().unwrap();
-        let expected = if cfg!(target_os = "linux") {
+        let expected = if cfg!(any(target_os = "linux", windows)) {
             Peer::SameUser
         } else {
             Peer::Unknown
         };
         assert_eq!(of(&accepted), expected);
+    }
+
+    // --- Windows: the table's bytes and the judge, on every system -----------------------------
+
+    /// One `MIB_TCPROW_OWNER_MODULE` byte for byte as Windows stores it on a little-endian
+    /// machine, written out by hand rather than by the parser's own rules.
+    fn mib_row(local: [u8; 6], remote: [u8; 6], pid: u32, created: i64) -> Vec<u8> {
+        let mut row = Vec::with_capacity(ROW_BYTES);
+        row.extend_from_slice(&5_u32.to_le_bytes()); // dwState: MIB_TCP_STATE_ESTAB
+        for [a, b, c, d, hi, lo] in [local, remote] {
+            // dwXxxAddr: an `in_addr`, network order; dwXxxPort: network order in the low 16
+            // bits, the high 16 bits left as Windows may leave them (not zeroed).
+            row.extend_from_slice(&[a, b, c, d]);
+            row.extend_from_slice(&[hi, lo, 0xEE, 0xEE]);
+        }
+        row.extend_from_slice(&pid.to_le_bytes());
+        row.extend_from_slice(&created.to_le_bytes());
+        row.resize(ROW_BYTES, 0xAB); // OwningModuleInfo
+        row
+    }
+
+    fn mib_table(count: u32, rows: &[Vec<u8>]) -> Vec<u8> {
+        let mut table = count.to_le_bytes().to_vec();
+        table.resize(ROWS_AT, 0);
+        for row in rows {
+            table.extend_from_slice(row);
+        }
+        table
+    }
+
+    const SERVER: [u8; 6] = [127, 0, 0, 1, 0x9C, 0x40]; // 127.0.0.1:40000
+    const CLIENT: [u8; 6] = [127, 0, 0, 1, 0xC7, 0x38]; // 127.0.0.1:51000
+    const SOCKET_MADE: i64 = 134_000_000_000_000_000;
+
+    fn ends() -> (SocketAddr, SocketAddr) {
+        (
+            "127.0.0.1:51000".parse().unwrap(),
+            "127.0.0.1:40000".parse().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_mib_row_is_read_in_windows_byte_order() {
+        let table = mib_table(
+            1,
+            &[mib_row(
+                CLIENT,
+                [10, 1, 2, 3, 0x01, 0xBB],
+                4321,
+                SOCKET_MADE,
+            )],
+        );
+        // The bytes as written out above: address 7F 00 00 01, port C7 38 then the junk half.
+        assert_eq!(
+            &table[ROWS_AT + 4..ROWS_AT + 12],
+            &[0x7F, 0, 0, 1, 0xC7, 0x38, 0xEE, 0xEE]
+        );
+        let found: Vec<Row> = rows(&table).collect();
+        assert_eq!(
+            found,
+            [Row {
+                local: "127.0.0.1:51000".parse().unwrap(),
+                remote: "10.1.2.3:443".parse().unwrap(),
+                pid: 4321,
+                created: SOCKET_MADE,
+            }]
+        );
+    }
+
+    #[test]
+    fn only_whole_rows_are_read_whatever_the_count_says() {
+        let row = mib_row(CLIENT, SERVER, 77, SOCKET_MADE);
+        // The count claims three rows; the bytes hold one and a half.
+        let mut table = mib_table(3, std::slice::from_ref(&row));
+        table.extend_from_slice(&row[..ROW_BYTES / 2]);
+        assert_eq!(rows(&table).count(), 1);
+        // A count of zero reads none; a table too short for its header reads none.
+        assert_eq!(rows(&mib_table(0, &[row])).count(), 0);
+        for short in [&[][..], &[1, 0][..], &[1, 0, 0, 0, 0, 0][..]] {
+            assert_eq!(rows(short).count(), 0);
+        }
+    }
+
+    const ME: &[u8] = &[1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE8, 3, 0, 0];
+    const SOMEONE: &[u8] = &[1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, 0xE9, 3, 0, 0];
+
+    /// The judge with a table of the server's own end, the client's end (process `pid`) and an
+    /// unrelated connection, and `user_of` standing in for the process lookup.
+    fn judged(pid: u32, user_of: Result<(Vec<u8>, i64), Unproven>) -> Peer {
+        let table = mib_table(
+            3,
+            &[
+                mib_row(SERVER, CLIENT, 1000, SOCKET_MADE),
+                mib_row([127, 0, 0, 1, 0xC7, 0x39], SERVER, 2000, SOCKET_MADE),
+                mib_row(CLIENT, SERVER, pid, SOCKET_MADE),
+            ],
+        );
+        let (client, server) = ends();
+        judge_windows(&table, client, server, Some(ME), |asked| {
+            assert_eq!(asked, pid, "the client's row is the one asked about");
+            user_of
+        })
+    }
+
+    #[test]
+    fn on_windows_only_a_client_proven_this_users_is_served() {
+        let at_start = SOCKET_MADE - 5_000_000; // the process half a second before its socket
+        assert_eq!(judged(4242, Ok((ME.to_vec(), at_start))), Peer::SameUser);
+        // Made in the same tick as its socket: still the socket's own process.
+        assert_eq!(
+            judged(
+                4242,
+                Ok((ME.to_vec(), SOCKET_MADE + SAME_PROCESS_TOLERANCE))
+            ),
+            Peer::SameUser
+        );
+        assert_eq!(
+            judged(4242, Ok((SOMEONE.to_vec(), at_start))),
+            Peer::OtherUser
+        );
+        // What another account's process gives a standard user, and an elevated one's token.
+        for why in [Unproven::Process, Unproven::Token] {
+            assert_eq!(judged(4242, Err(why)), Peer::Unproven(why));
+        }
+    }
+
+    #[test]
+    fn a_reused_process_id_proves_nothing() {
+        // The socket's own process has gone, and this user's process got its id after the socket
+        // was made: refused, however much the user matches.
+        let later = SOCKET_MADE + SAME_PROCESS_TOLERANCE + 1;
+        assert_eq!(
+            judged(4242, Ok((ME.to_vec(), later))),
+            Peer::Unproven(Unproven::Reused)
+        );
+        // A row without a time cannot show the process is the socket's.
+        let table = mib_table(1, &[mib_row(CLIENT, SERVER, 4242, 0)]);
+        let (client, server) = ends();
+        assert_eq!(
+            judge_windows(&table, client, server, Some(ME), |_| Ok((ME.to_vec(), 1))),
+            Peer::Unproven(Unproven::Reused)
+        );
+    }
+
+    #[test]
+    fn no_row_a_system_process_or_no_own_user_is_refused() {
+        let (client, server) = ends();
+        let never =
+            |_: u32| -> Result<(Vec<u8>, i64), Unproven> { panic!("no process is looked up") };
+        // Only the server's own end and an unrelated connection: no row for the client.
+        let table = mib_table(
+            2,
+            &[
+                mib_row(SERVER, CLIENT, 1000, SOCKET_MADE),
+                mib_row(CLIENT, [127, 0, 0, 1, 0x9C, 0x41], 4242, SOCKET_MADE),
+            ],
+        );
+        assert_eq!(
+            judge_windows(&table, client, server, Some(ME), never),
+            Peer::Unproven(Unproven::NoRow)
+        );
+        assert_eq!(
+            judge_windows(&[], client, server, Some(ME), never),
+            Peer::Unproven(Unproven::NoRow)
+        );
+        // A TIME_WAIT row (id 0) or the system process (id 4).
+        for pid in [0, 4] {
+            let table = mib_table(1, &[mib_row(CLIENT, SERVER, pid, SOCKET_MADE)]);
+            assert_eq!(
+                judge_windows(&table, client, server, Some(ME), never),
+                Peer::Unproven(Unproven::System),
+                "{pid}"
+            );
+        }
+        // This process's own user unknown: nothing can be proven.
+        let table = mib_table(1, &[mib_row(CLIENT, SERVER, 4242, SOCKET_MADE)]);
+        assert_eq!(
+            judge_windows::<Vec<u8>, [u8]>(&table, client, server, None, never),
+            Peer::Unproven(Unproven::Me)
+        );
+        // An IPv6 end is never in the IPv4 table.
+        let v6: SocketAddr = "[::1]:51000".parse().unwrap();
+        assert_eq!(
+            judge_windows(&table, v6, server, Some(ME), never),
+            Peer::Unproven(Unproven::NoRow)
+        );
+    }
+
+    #[test]
+    fn every_reason_is_logged_under_its_own_bit_and_names_nothing() {
+        let all = [
+            Unproven::Table,
+            Unproven::NoRow,
+            Unproven::System,
+            Unproven::Process,
+            Unproven::Token,
+            Unproven::Me,
+            Unproven::Reused,
+        ];
+        let bits: std::collections::BTreeSet<u16> = all.iter().map(|&why| why as u16).collect();
+        assert_eq!(bits.len(), all.len());
+        assert!(bits.iter().all(|&bit| bit < 16));
+        for why in all {
+            assert!(!why.reason().chars().any(|c| c.is_ascii_digit()), "{why:?}");
+            why.log_once();
+            why.log_once();
+        }
+        assert!(Peer::Unproven(Unproven::Process) != Peer::OtherUser);
+    }
+
+    /// The real table: this process's own connection is found, both its ends, with this
+    /// process's id and a creation time on the same clock as the process's — after this process
+    /// was made, and not after now. Port 0 only.
+    #[cfg(windows)]
+    #[test]
+    fn the_real_table_names_this_process_and_a_time_on_the_process_clock() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let table = crate::win::peer::tcp_table().expect("the table");
+        let (client_at, server_at) = (client.local_addr().unwrap(), accepted.local_addr().unwrap());
+        let row = rows(&table)
+            .find(|row| {
+                SocketAddr::V4(row.local) == client_at && SocketAddr::V4(row.remote) == server_at
+            })
+            .expect("the client's row");
+        assert_eq!(row.pid, std::process::id());
+        assert!(
+            rows(&table).any(|row| SocketAddr::V4(row.local) == server_at
+                && SocketAddr::V4(row.remote) == client_at
+                && row.pid == std::process::id()),
+            "the server's own end"
+        );
+        let me = crate::win::peer::process(std::process::id()).expect("this process");
+        assert_eq!(Some(me.user.as_slice()), crate::win::peer::own_user());
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                / 100,
+        )
+        .unwrap()
+            + 116_444_736_000_000_000;
+        println!(
+            "socket made {} ms after the process; now {} ms after the socket",
+            (row.created - me.created) / 10_000,
+            (now - row.created) / 10_000
+        );
+        assert!(
+            me.created <= row.created + SAME_PROCESS_TOLERANCE,
+            "{me_created} {row:?}",
+            me_created = me.created
+        );
+        assert!(row.created <= now + SAME_PROCESS_TOLERANCE, "{now} {row:?}");
+    }
+
+    /// Set in the child half of the test below: the port its parent listens on.
+    #[cfg(windows)]
+    const PEER_CHILD_PORT: &str = "CROSSFX_TEST_PEER_CHILD_PORT";
+
+    /// Another process of this user — this test binary run again — connects to a port-0
+    /// listener: the table names the child's id, not this process's, and its user is read as
+    /// this user's. The child holds the connection until the parent closes it (20 s at most).
+    #[cfg(windows)]
+    #[test]
+    fn a_child_process_of_this_user_is_found_and_served() {
+        use std::io::Read as _;
+        use std::time::{Duration, Instant};
+
+        if let Ok(port) = std::env::var(PEER_CHILD_PORT) {
+            let port: u16 = port.parse().expect("a port");
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the parent's port");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let _ = stream.read(&mut [0_u8; 1]);
+            println!("peer child ran");
+            return;
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_, module) = module_path!()
+            .split_once("::")
+            .expect("a module of the crate");
+        let name = format!("{module}::a_child_process_of_this_user_is_found_and_served");
+        let mut command =
+            crossfx_core::test_support::command(std::env::current_exe().expect("this test binary"));
+        command
+            .args([name.as_str(), "--exact", "--test-threads=1", "--nocapture"])
+            .env(PEER_CHILD_PORT, port.to_string())
+            .stdout(std::process::Stdio::piped());
+        let mut child = crossfx_core::test_support::spawn(command).expect("the child starts");
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let accepted = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "the child never connected");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => panic!("accept: {err}"),
+            }
+        };
+        accepted.set_nonblocking(false).unwrap();
+        assert_eq!(of(&accepted), Peer::SameUser);
+        let table = crate::win::peer::tcp_table().expect("the table");
+        let (client_at, server_at) = (
+            accepted.peer_addr().unwrap(),
+            accepted.local_addr().unwrap(),
+        );
+        let row = rows(&table)
+            .find(|row| {
+                SocketAddr::V4(row.local) == client_at && SocketAddr::V4(row.remote) == server_at
+            })
+            .expect("the child's row");
+        assert_eq!(row.pid, child.id(), "the child's own process, not this one");
+        assert_ne!(row.pid, std::process::id());
+        let process = crate::win::peer::process(row.pid).expect("the child's process");
+        println!(
+            "the child's socket was made {} ms after the child",
+            (row.created - process.created) / 10_000
+        );
+        assert!(process.created <= row.created + SAME_PROCESS_TOLERANCE);
+        drop(accepted);
+        let mut stdout = String::new();
+        child
+            .take_stdout()
+            .expect("piped")
+            .read_to_string(&mut stdout)
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "{stdout}");
+        assert!(stdout.contains("peer child ran"), "{stdout}");
     }
 }

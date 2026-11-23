@@ -327,8 +327,14 @@ pub struct BrowserStatus {
     pub origins: Origins,
     /// `Sec-Fetch-Site` values seen on the API paths.
     pub fetch_site: FetchSites,
-    /// Connections from another OS user, dropped unanswered (Linux; review findings pa1, pa2).
+    /// Connections proven to come from another OS user, dropped unanswered (Linux and Windows;
+    /// review findings pa1, pa2; `browser::peer`).
     pub other_users: u64,
+    /// Windows: connections dropped unanswered because their client process could not be proven
+    /// this user's — usually another account's program, which a standard user cannot inspect,
+    /// but also this user's own browser run elevated beside a CrossFX that is not. Its reasons
+    /// are logged, once each. Always 0 on Linux.
+    pub unidentified_clients: u64,
 }
 
 /// The routes, parsed from a path that passed the parser.

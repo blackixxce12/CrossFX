@@ -104,6 +104,11 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    # The browser server's peer check (`win::peer`): the TCP table that names the process at each
+    # end of a loopback connection (`GetExtendedTcpTable`, `AF_INET`); the process's user is read
+    # with the token calls above.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     # Notifications: a toast through the WinRT notification manager.
     "Foundation",
     "Data_Xml_Dom",

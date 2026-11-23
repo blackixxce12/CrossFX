@@ -183,8 +183,11 @@ struct Shared {
     file: Mutex<(BrowserFile, Option<PathBuf>, bool)>,
     housekeeping: Housekeeping,
     stopping: AtomicBool,
-    /// Connections from another OS user, dropped unanswered ([`peer`]).
+    /// Connections proven to come from another OS user, dropped unanswered ([`peer`]).
     other_users: AtomicU64,
+    /// Connections on Windows whose client could not be proven this user's, dropped unanswered
+    /// ([`peer::Peer::Unproven`]).
+    unidentified_clients: AtomicU64,
     start: Instant,
     notify: Arc<dyn Fn(BrowserEvent) + Send + Sync>,
 }
@@ -229,12 +232,22 @@ impl Shared {
     }
 
     /// Serve one connection, accepted at `accepted`: the head must have come within 2 s of the
-    /// accept, however long it waited in the queue (§2.2, review finding pa8). Another OS user's
-    /// connection gets no answer at all ([`peer`]).
+    /// accept, however long it waited in the queue (§2.2, review finding pa8). Before a byte is
+    /// read, the client is checked ([`peer`]): another OS user's connection gets no answer at
+    /// all, on Linux and Windows; on Windows neither does one whose client process could not be
+    /// proven this user's (counted apart, its reason logged once).
     fn serve(&self, mut stream: TcpStream, accepted: Instant) {
-        if peer::of(&stream) == peer::Peer::OtherUser {
-            self.other_users.fetch_add(1, Ordering::Relaxed);
-            return;
+        match peer::of(&stream) {
+            peer::Peer::SameUser | peer::Peer::Unknown => {}
+            peer::Peer::OtherUser => {
+                self.other_users.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            peer::Peer::Unproven(why) => {
+                self.unidentified_clients.fetch_add(1, Ordering::Relaxed);
+                why.log_once();
+                return;
+            }
         }
         let deadline = accepted + http::READ_DEADLINE;
         let response = match http::read_head(&mut stream, deadline) {
@@ -348,6 +361,7 @@ impl Server {
             housekeeping: Housekeeping::default(),
             stopping: AtomicBool::new(false),
             other_users: AtomicU64::new(0),
+            unidentified_clients: AtomicU64::new(0),
             start: Instant::now(),
             notify: config.notify,
         });
@@ -502,6 +516,7 @@ impl Server {
         status.listening = Some(self.addr.to_string());
         status.preferred_port_taken = self.preferred_port_taken();
         status.other_users = self.shared.other_users.load(Ordering::Relaxed);
+        status.unidentified_clients = self.shared.unidentified_clients.load(Ordering::Relaxed);
         status
     }
 

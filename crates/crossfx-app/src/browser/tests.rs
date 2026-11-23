@@ -103,6 +103,16 @@ fn the_server_listens_on_loopback_only_and_answers_with_the_proof() {
     let status = server.status();
     assert_eq!(status.listening, Some(addr.to_string()));
     assert!(status.key && !status.preferred_port_taken);
+    // This process's own connections were all proven this user's, on Windows as on Linux
+    // (review finding pa1): none refused; both counters in the status object, the new one last.
+    assert_eq!((status.other_users, status.unidentified_clients), (0, 0));
+    let json = serde_json::to_string(&status).unwrap();
+    let (other, unidentified) = (
+        json.find(r#""other_users":0"#).expect("other_users"),
+        json.find(r#""unidentified_clients":0"#)
+            .expect("unidentified_clients"),
+    );
+    assert!(other < unidentified && json.ends_with(r#""unidentified_clients":0}"#));
     assert_eq!(server.port_notice(&|key: &str| key.to_owned()), None);
     server.stop();
 }
