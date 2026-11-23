@@ -1,0 +1,108 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- The in-page reverb's cases (WP10): a blob: element (the tone fetched into a Blob), an MSE
+     element (a few seconds of an oscillator recorded with MediaRecorder and appended to a
+     MediaSource), a cross-origin element without CORS and a cross-origin one in CORS mode. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CrossFX e2e: in-page reverb</title>
+</head>
+<body>
+<audio id="blob" loop></audio>
+<audio id="mse"></audio>
+<audio id="xorigin" loop preload="auto" src="http://cdn.crossfx.test:{PORT}/tone.wav"></audio>
+<audio id="cors" loop preload="auto" crossorigin="anonymous" src="http://cdn.crossfx.test:{PORT}/cors/tone.wav"></audio>
+<button id="play-blob" type="button">Play the blob: element</button>
+<button id="prepare-mse" type="button">Record the MSE element's source</button>
+<button id="play-rest" type="button">Play the MSE and cross-origin elements</button>
+<script>
+  window.e2e = { blobReady: false, mseReady: false, mseError: '' };
+
+  fetch('/tone.wav').then(function (response) {
+    return response.blob();
+  }).then(function (blob) {
+    document.getElementById('blob').src = URL.createObjectURL(blob);
+    window.e2e.blobReady = true;
+  });
+
+  document.getElementById('play-blob').addEventListener('click', function () {
+    document.getElementById('blob').play();
+  });
+  document.getElementById('play-rest').addEventListener('click', function () {
+    document.getElementById('mse').play();
+    document.getElementById('xorigin').play();
+    document.getElementById('cors').play();
+  });
+
+  function sleep(ms) {
+    return new Promise(function (resolve) {
+      setTimeout(resolve, ms);
+    });
+  }
+  function appendTo(buffer, data) {
+    return new Promise(function (resolve, reject) {
+      buffer.addEventListener('updateend', resolve, { once: true });
+      buffer.addEventListener('error', function () {
+        reject(new Error('the SourceBuffer refused the recording'));
+      }, { once: true });
+      buffer.appendBuffer(data);
+    });
+  }
+  // Six seconds of a 330 Hz tone, recorded as WebM/Opus (both engines record it, and both
+  // engines' MSE take it), appended to a MediaSource whose duration is then set to 30 s: the
+  // script leaves media under 10 s alone. The element plays the six seconds, then waits.
+  async function prepareMse() {
+    var type = 'audio/webm;codecs=opus';
+    if (typeof MediaRecorder !== 'function' || !MediaRecorder.isTypeSupported(type)) {
+      throw new Error('MediaRecorder cannot record ' + type);
+    }
+    if (typeof MediaSource !== 'function' || !MediaSource.isTypeSupported('audio/webm; codecs="opus"')) {
+      throw new Error('MediaSource does not take audio/webm; codecs="opus"');
+    }
+    var ctx = new AudioContext();
+    await ctx.resume();
+    var osc = new OscillatorNode(ctx, { frequency: 330 });
+    var gain = new GainNode(ctx, { gain: 0.3 });
+    var destination = ctx.createMediaStreamDestination();
+    osc.connect(gain);
+    gain.connect(destination);
+    osc.start();
+    var recorder = new MediaRecorder(destination.stream, { mimeType: type });
+    var chunks = [];
+    recorder.ondataavailable = function (event) {
+      if (event.data && event.data.size > 0) chunks.push(event.data);
+    };
+    var stopped = new Promise(function (resolve) {
+      recorder.onstop = resolve;
+    });
+    recorder.start();
+    await sleep(6000);
+    recorder.stop();
+    await stopped;
+    osc.stop();
+    await ctx.close();
+    var data = await new Blob(chunks, { type: type }).arrayBuffer();
+
+    var source = new MediaSource();
+    var el = document.getElementById('mse');
+    el.src = URL.createObjectURL(source);
+    await new Promise(function (resolve) {
+      source.addEventListener('sourceopen', resolve, { once: true });
+    });
+    var buffer = source.addSourceBuffer('audio/webm; codecs="opus"');
+    await appendTo(buffer, data);
+    if (buffer.buffered.length === 0) throw new Error('nothing buffered from the recording');
+    source.duration = 30;
+    el.currentTime = buffer.buffered.start(0);
+  }
+  document.getElementById('prepare-mse').addEventListener('click', function () {
+    prepareMse().then(function () {
+      window.e2e.mseReady = true;
+    }, function (error) {
+      window.e2e.mseError = String(error && error.message ? error.message : error);
+    });
+  });
+</script>
+</body>
+</html>

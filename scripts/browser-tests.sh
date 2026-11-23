@@ -22,5 +22,10 @@ node="${NODE:-node}"
 for file in assets/browser/tests/*.js; do
   "$node" --check "$file"
 done
+# The end-to-end tests (assets/browser/e2e) run in CI only, under Playwright (ci.yml, job
+# browser-e2e); here only their syntax is checked, which needs no package.
+for file in assets/browser/e2e/*.js; do
+  "$node" --check "$file"
+done
 
 "$node" assets/browser/tests/run-node.js

@@ -396,6 +396,79 @@ jobs:
       - name: Tests
         run: scripts/browser-tests.sh
 
+  # The same script in real engines (design 1.1.0 item 3.10 §8.2, WP10; assets/browser/e2e):
+  # Playwright's Chromium and Firefox, headless — rates on attached, never-attached and
+  # shadow-root elements, a cross-origin frame, two copies in one frame, the in-page reverb's
+  # routing (MSE, CORS, a context made without a gesture) and its level and calibration rendered
+  # in an OfflineAudioContext. Under the same pinned Node.js as the job above. Playwright is pinned
+  # exactly in assets/browser/e2e/package.json, and its browsers are the builds that version pins;
+  # both come onto this runner only, never onto a developer's PC. With a committed
+  # package-lock.json `npm ci` installs exactly that; until one is committed, `npm install`
+  # resolves the exact pins (playwright pins playwright-core exactly), the run warns, and the
+  # lockfile it wrote is kept as an artifact to commit. `--ignore-scripts`: no package runs code at
+  # install time; the browsers come from Playwright's own installer, as its documentation does it.
+  # A PulseAudio daemon with its null sink gives both engines an output device, as a desktop has:
+  # media elements and AudioContexts then run on a real device clock rather than whatever each
+  # engine does without one.
+  browser-e2e:
+    name: Browser script in Chromium and Firefox
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Node.js
+        env:
+          NODE_VERSION: 26.13.1
+          NODE_SHA256: 5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864
+        run: |
+          set -euo pipefail
+          tarball="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+            "https://nodejs.org/dist/v${NODE_VERSION}/$tarball"
+          echo "$NODE_SHA256  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
+          tar -xJf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/node-v${NODE_VERSION}-linux-x64/bin" >> "$GITHUB_PATH"
+      - name: Playwright and its browsers
+        id: playwright
+        working-directory: assets/browser/e2e
+        run: |
+          set -euo pipefail
+          node --version
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts --no-audit --no-fund
+            echo "lockfile=committed" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning file=assets/browser/e2e/package.json::no package-lock.json: the exact pins were resolved without integrity hashes; commit the lockfile kept as this run's artifact"
+            npm install --ignore-scripts --no-audit --no-fund
+            echo "lockfile=written" >> "$GITHUB_OUTPUT"
+          fi
+          npm ls --all
+          npx --no-install playwright --version
+          npx --no-install playwright install --with-deps chromium firefox
+      - name: Keep the lockfile written here
+        if: steps.playwright.outputs.lockfile == 'written'
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: browser-e2e-package-lock
+          path: assets/browser/e2e/package-lock.json
+          if-no-files-found: error
+      - name: Sound server
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --daemonize=yes --exit-idle-time=-1 --log-target=stderr
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if pactl info > /dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          pactl info
+          pactl list short sinks
+      - name: Tests
+        run: node assets/browser/e2e/run-e2e.js
+
   # «Like the original FxSound LLC» at Off leaves the output lane as 0.4.0 left it: every shipped
   # preset, as the application plays it, on 10, 20 and 31 bands, over preset_drift's material, in
   # blocks of 480 to 2048 frames, from a cold start and with a preset, the band count and an effect

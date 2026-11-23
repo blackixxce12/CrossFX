@@ -1,0 +1,13 @@
+{
+  "name": "crossfx-browser-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "The CrossFX browser script's end-to-end tests in Playwright's Chromium and Firefox, run in CI only (docs/1.1.0-speed-modes.md, Tests).",
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "test": "node run-e2e.js"
+  },
+  "devDependencies": {
+    "playwright": "1.55.0"
+  }
+}
