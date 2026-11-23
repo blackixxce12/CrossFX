@@ -602,9 +602,11 @@ modes are hidden (Settings \(-> Browser \(-> Show the speed modes unticked:
 .B speed_modes_off
 in the settings file). Works at a cold start too.
 .IP
-For the script CrossFX listens on 127.0.0.1 only, on the first free one of the
-ports 27463, 21463, 23463 and 25463, while the modes are shown and a mode other
-than
+For the script CrossFX listens on 127.0.0.1 only, on the port it last used for a
+whole run (kept in
+.IR browser.toml )
+while that one is free, else on the first free one of the ports 27463, 21463,
+23463 and 25463, while the modes are shown and a mode other than
 .B original
 is chosen, a script has been seen before, or an installation link is alive;
 nothing is reachable from the network. Slowed + Reverb's reverb is added in the

@@ -1167,6 +1167,10 @@ const MEAN_THE_ORIGINAL: [&str; 4] = [
      process the sound",
 ];
 
+/// The browser script's name in English (`@name`), which a removal note may quote beside the
+/// translated name (`@name:xx`): a manager shows the one in its browser's language (review ua4).
+const SCRIPT_NAME: &str = "CrossFX speed modes";
+
 /// The port translations that name CrossFX less often than their English does, as (language,
 /// key). Russian and Ukrainian say that Gilroy is not included without naming the program that
 /// leaves it out, a sentence that reads as well without the name (S5 of the rename's string
@@ -1204,6 +1208,28 @@ fn a_translation_names_crossfx_or_the_original_only_where_its_key_does() {
 }
 
 #[test]
+fn a_removal_note_names_the_script_as_the_manager_shows_it_in_either_language() {
+    // Review ua4: the served script carries `@name:xx` per table, and a manager shows the one in
+    // its browser's language. A removal note in Russian that named only «Режимы скорости
+    // CrossFX» was no help in a browser in English, and the other way round.
+    let mut missing = Vec::new();
+    for language in &LANGUAGES[1..] {
+        let port = language.port_catalogue();
+        let translated = port.get(SCRIPT_NAME).unwrap_or(SCRIPT_NAME);
+        for key in port.keys() {
+            if !(key.starts_with("To remove the script") && key.contains(SCRIPT_NAME)) {
+                continue;
+            }
+            let value = port.get(key).unwrap_or_default();
+            if !value.contains(translated) || !value.contains(SCRIPT_NAME) {
+                missing.push(format!("{}: {value:?}", language.code));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
+#[test]
 fn every_port_translation_names_crossfx_as_often_as_its_english_and_the_original_where_it_does() {
     // The name audit the other way round, over the translations CrossFX wrote by hand. One that
     // drops CrossFX, or says "this FxSound" where it stood — CrossFX's own wording before the
@@ -1226,9 +1252,16 @@ fn every_port_translation_names_crossfx_as_often_as_its_english_and_the_original
         let port = language.port_catalogue();
         for key in port.keys() {
             let value = port.get(key).unwrap_or_default();
+            // The browser script's English name beside its translated one, where the English names
+            // the script: a manager in English shows that name (review ua4).
+            let quoted = if key.contains(SCRIPT_NAME) {
+                value.matches(SCRIPT_NAME).count()
+            } else {
+                0
+            };
             let (wanted, named) = (
                 key.matches(NAMES[0]).count(),
-                value.matches(NAMES[0]).count(),
+                value.matches(NAMES[0]).count() - quoted,
             );
             let (original, original_named) = (
                 key.matches(NAMES[1]).count(),

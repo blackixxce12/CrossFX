@@ -290,3 +290,104 @@ fn the_privacy_sentence_names_the_ports_the_server_tries() {
     assert_eq!(ports("or"), "27463, 21463, 23463 or 25463");
     assert_eq!(ports("или"), "27463, 21463, 23463 или 25463");
 }
+
+/// The managers parenthesis of the man page's `--speed-mode` and of the CHANGELOG entry, for one
+/// status: its fixed part (for `ShouldWork` and `Unsupported` a free text follows).
+fn parenthesis(status: ManagerStatus) -> &'static str {
+    match status {
+        ManagerStatus::Official => {
+            "Tampermonkey, Violentmonkey or ScriptCat (Greasemonkey is not supported)"
+        }
+        ManagerStatus::ShouldWork => {
+            "Tampermonkey or Violentmonkey (ScriptCat should work but is not officially supported:"
+        }
+        ManagerStatus::Unsupported => {
+            "Tampermonkey or Violentmonkey (ScriptCat and Greasemonkey are not supported"
+        }
+        ManagerStatus::Unchecked => {
+            "Tampermonkey or Violentmonkey (ScriptCat should work but is not officially supported \
+             yet; Greasemonkey is not supported)"
+        }
+    }
+}
+
+/// The managers the docs file's first paragraph names, for one status.
+fn intro(status: ManagerStatus) -> &'static str {
+    match status {
+        ManagerStatus::Official => "(Tampermonkey, Violentmonkey or ScriptCat)",
+        ManagerStatus::ShouldWork | ManagerStatus::Unsupported | ManagerStatus::Unchecked => {
+            "(Tampermonkey or Violentmonkey)"
+        }
+    }
+}
+
+/// Every way `text` (named `name`) does not say `wanted` for the status, or says what another
+/// status's `phrase` does.
+fn phrase_shortfalls(
+    name: &str,
+    text: &str,
+    phrase: fn(ManagerStatus) -> &'static str,
+) -> Vec<String> {
+    let wanted = phrase(SCRIPTCAT_STATUS);
+    let mut wrong = Vec::new();
+    if !text.contains(wanted) {
+        wrong.push(format!("{name}: no {wanted:?}"));
+    }
+    for other in ManagerStatus::ALL {
+        let theirs = phrase(other);
+        if theirs != wanted && text.contains(theirs) {
+            wrong.push(format!(
+                "{name}: {theirs:?} belongs to ScriptCat's status {other:?}"
+            ));
+        }
+    }
+    wrong
+}
+
+#[test]
+fn the_man_page_the_changelog_and_the_docs_intro_name_the_managers_of_scriptcats_status() {
+    // Review ub8: three more texts state the status by hand, and nothing held them to it; after
+    // the sittings they could ship still saying ScriptCat is not officially supported.
+    let mut wrong = phrase_shortfalls(
+        "packaging/crossfx.1",
+        &flowing("packaging/crossfx.1"),
+        parenthesis,
+    );
+    wrong.extend(phrase_shortfalls(
+        "CHANGELOG.md",
+        &flowing("CHANGELOG.md"),
+        parenthesis,
+    ));
+    let docs = fs::read_to_string(repo().join("docs/1.1.0-speed-modes.md"))
+        .expect("the docs file can be read");
+    let first = docs
+        .split("\n\n")
+        .find(|paragraph| !paragraph.trim_start().starts_with('#'))
+        .expect("the docs file has a first paragraph");
+    let first = first.split_whitespace().collect::<Vec<_>>().join(" ");
+    wrong.extend(phrase_shortfalls(
+        "docs/1.1.0-speed-modes.md (first paragraph)",
+        &first,
+        intro,
+    ));
+    assert!(
+        wrong.is_empty(),
+        "SCRIPTCAT_STATUS is {SCRIPTCAT_STATUS:?}, and the docs disagree:\n{}",
+        wrong.join("\n")
+    );
+}
+
+#[test]
+fn each_status_has_a_parenthesis_of_its_own() {
+    for status in ManagerStatus::ALL {
+        for other in ManagerStatus::ALL
+            .into_iter()
+            .filter(|&other| other != status)
+        {
+            assert!(
+                !parenthesis(status).contains(parenthesis(other)),
+                "{status:?} {other:?}"
+            );
+        }
+    }
+}

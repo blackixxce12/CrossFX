@@ -525,15 +525,15 @@ busctl --user monitor io.github.blackixxce12.CrossFX
 ```
 
 Each method does what its option does — `TogglePower`, `SetPreset`, `SetOutput`, `SetInput`,
-`SetNoiseSuppression`, `SetAppPreset`, `SetSpeedMode`, `GetStatus` and the rest — and `Apply` runs a whole command
-line and answers with what it printed. Properties carry the power, the edited lane's preset, both
-lanes' devices and the edit direction, and signals say when they change. A call with no CrossFX
-running starts it in the tray, through the systemd user unit, so anything that only reads — a bar
-module above all — should ask the bus not to (`busctl --auto-start=no call`, or the `NO_AUTO_START`
-flag), or it brings CrossFX back seconds after you quit it. Read a property with `call` and
-`org.freedesktop.DBus.Properties Get`, as above: `busctl get-property` and `busctl introspect`
-start CrossFX whatever `--auto-start` says (systemd 262). The command line keeps to its own socket
-and works without a session bus.
+`SetNoiseSuppression`, `SetAppPreset`, `SetSpeedMode`, `GetStatus` and the rest — and `Apply`
+runs a whole command line and answers with what it printed. Properties carry the power, the
+edited lane's preset, both lanes' devices and the edit direction, and signals say when they
+change. A call with no CrossFX running starts it in the tray, through the systemd user unit, so
+anything that only reads — a bar module above all — should ask the bus not to
+(`busctl --auto-start=no call`, or the `NO_AUTO_START` flag), or it brings CrossFX back seconds
+after you quit it. Read a property with `call` and `org.freedesktop.DBus.Properties Get`, as
+above: `busctl get-property` and `busctl introspect` start CrossFX whatever `--auto-start` says
+(systemd 262). The command line keeps to its own socket and works without a session bus.
 
 `crossfx --self-test` checks an installation without a display, a session or a sound server —
 presets, settings, both chains run offline, the desktop entry, icons, unit, activation file, man
@@ -888,7 +888,8 @@ browser allows it, and by CrossFX otherwise.
   site at normal speed, turn the script off for that site in the manager's menu.
 - **Turning it off:** untick Settings ▸ Browser ▸ *Show the speed modes*. The modes leave the
   window, the menu and the tray, players play at normal speed, and CrossFX closes its local port.
-- **Removing:** delete «CrossFX speed modes» in the manager. Uninstalling CrossFX does not remove
+- **Removing:** delete "CrossFX speed modes" in the manager (a manager in another language shows
+  the name translated, such as «Режимы скорости CrossFX»). Uninstalling CrossFX does not remove
   it: without CrossFX the script leaves every player at normal speed, and after 14 days without an
   answer it sleeps, asking once per page load with media. The script's key, `browser.toml` in
   `%LOCALAPPDATA%\CrossFX` or `~/.local/share/crossfx`, stays behind on purpose, like the
@@ -897,12 +898,13 @@ browser allows it, and by CrossFX otherwise.
 **Privacy.** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
 25463) for its browser script; nothing is reachable from the network and nothing leaves the
 computer. In Tampermonkey and Violentmonkey the script never updates itself from that port. The
-script sends CrossFX only counts (how many players play, whether a reverb is needed), never an
-address, a title or a page. Web pages can tell that the script is installed and which mode is on:
-they can read the playback rate of their own media, and on Spotify, SoundCloud and Apple Music the
-script's hooks are visible. A web page may also be able to tell that the port is open. While the
-script sleeps, or on a page without media, a page cannot detect it: the only listener it keeps
-answers an event name that is secret to each install.
+script sends CrossFX only anonymous counts and flags (how many players play, whether a reverb is
+needed, which manager and browser engine, the script's version, a random id for each frame it
+runs in), never an address, a title or a page. Web pages can tell that the script is installed
+and which mode is on: they can read the playback rate of their own media, and on Spotify,
+SoundCloud and Apple Music the script's hooks are visible. A web page may also be able to tell
+that the port is open. While the script sleeps, or on a page without media, a page cannot detect
+it: the only listener it keeps answers an event name that is secret to each install.
 
 **Unsupported managers.** Greasemonkey is not supported: it always updates a script from the
 address it was installed from, which for this script is a plain-HTTP address on 127.0.0.1 that any
@@ -988,8 +990,9 @@ point says otherwise; what is different on Windows is in
   its genre.
 - **No update check and no telemetry.** Nothing contacts the network; updates come from your package
   manager. The speed modes' server listens on 127.0.0.1 only, for the browser script, and neither
-  CrossFX nor the supported script managers check that script for updates. The original's keys for the update check, the hotkey chords, the window position and
-  always-on-top are read from an older `settings.toml` without complaint and no longer written back.
+  CrossFX nor the supported script managers check that script for updates. The original's keys
+  for the update check, the hotkey chords, the window position and always-on-top are read from an
+  older `settings.toml` without complaint and no longer written back.
 - **Deterministic preset ordering.** The original lists presets in filesystem-glob order, which is
   arbitrary. CrossFX lists the factory presets first, the numbered ones in the vendor's order and
   the rest by name, then the user's own presets by name; a user's copy of a factory preset keeps

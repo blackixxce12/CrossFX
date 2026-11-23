@@ -33,7 +33,7 @@ whose entries keep the names of their time. The format follows
   browser play slower or faster, the pitch moving with the speed, as the "slowed" and "sped up"
   versions of songs are made; Slowed + Reverb adds a hall reverb. A live output stream cannot be
   slowed down, so the speed is set in the browser's own player, by a small script CrossFX serves
-  to a script manager: Tampermonkey or Violentmonkey (ScriptCat should work, but is not
+  to a script manager: Tampermonkey or Violentmonkey (ScriptCat should work but is not
   officially supported yet; Greasemonkey is not supported). Settings > Browser installs it with
   one button and one press of "Install" in the manager, and offers an update when CrossFX brings
   a newer script; the script never updates itself. The modes are chosen with four buttons in the
