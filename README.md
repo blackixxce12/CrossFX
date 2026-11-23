@@ -1209,10 +1209,10 @@ them beside `LICENSE` as `UFL.ubuntu`, `MIT.hack` and `MIT.emoji-icons` (the `.d
 `copyright` file).
 
 The interface artwork in `assets/images` is FxSound LLC's, from the original's repository and under
-its licence, apart from `microphone.svg`, `applications.svg` and `experimental.svg`, which CrossFX
-drew to match. CrossFX's icon — the application icon in `assets/icons/apps`, the tray's status
-icons in `assets/icons/status` and `assets/windows/crossfx.ico` — is CrossFX's own, under CrossFX's
-licence: none of it is FxSound LLC's.
+its licence, apart from `microphone.svg`, `applications.svg`, `experimental.svg` and `browser.svg`,
+which CrossFX drew to match. CrossFX's icon — the application icon in `assets/icons/apps`, the
+tray's status icons in `assets/icons/status` and `assets/windows/crossfx.ico` — is CrossFX's own,
+under CrossFX's licence: none of it is FxSound LLC's.
 
 Gilroy, the original's typeface, is not in the tree, and CrossFX neither ships nor downloads it: it
 is Radomir Tinkov's commercial typeface, which the window uses only when the user adds the files

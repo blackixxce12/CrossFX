@@ -4894,23 +4894,29 @@ fn browser_pane(
     let body = browser_body_rect(pane);
     let width = browser_column_width(body);
     let items = browser_items(&tr, state);
-    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt(id.with("browser-scroll"))
-            .auto_shrink([false, false])
-            .max_height(body.height())
-            .show(ui, |ui| {
-                let origin = ui.cursor().min;
-                let layout = browser_layout(ui.ctx(), &tr, state, items, origin, width);
-                ui.allocate_rect(
-                    Rect::from_min_size(origin, vec2(width, layout.height)),
-                    Sense::hover(),
-                );
-                for (item, rect) in &layout.items {
-                    browser_item(ui, item, *rect, state, palette, id, response);
-                }
-            });
-    });
+    // Taller than the pane in most states and languages: the column scrolls under the title,
+    // its bar thin and in the room the column leaves at the right, as the General pane's.
+    ui.scope_builder(
+        UiBuilder::new().max_rect(body).id_salt(id.with("browser")),
+        |ui| {
+            ui.style_mut().spacing.scroll = egui::style::ScrollStyle::thin();
+            egui::ScrollArea::vertical()
+                .id_salt(id.with("browser-scroll"))
+                .auto_shrink([false, false])
+                .max_height(body.height())
+                .show(ui, |ui| {
+                    let origin = ui.cursor().min;
+                    let layout = browser_layout(ui.ctx(), &tr, state, items, origin, width);
+                    ui.allocate_rect(
+                        Rect::from_min_size(origin, vec2(width, layout.height)),
+                        Sense::hover(),
+                    );
+                    for (item, rect) in &layout.items {
+                        browser_item(ui, item, *rect, state, palette, id, response);
+                    }
+                });
+        },
+    );
 }
 
 /// Draw one item of the pane in `rect` and report what was done with it.
@@ -5052,7 +5058,9 @@ fn browser_item(
             );
         }
         BrowserItem::StrengthValue => {
-            let caption = filled(tr(REVERB_STRENGTH_OF), &tr(SpeedMode::SlowedReverb.label()));
+            // The strength is Slowed + Reverb's alone, whichever mode is picked.
+            let mode = SpeedMode::SlowedReverb;
+            let caption = filled(tr(REVERB_STRENGTH_OF), &tr(mode.label()));
             browser_value_line(
                 ui,
                 rect,
@@ -5424,9 +5432,10 @@ mod tests {
     }
 
     #[test]
-    fn the_original_three_tab_buttons_keep_their_rows_and_crossfx_three_take_the_next() {
+    fn the_original_three_tab_buttons_keep_their_rows_and_crossfx_four_take_the_next() {
         // FxSettingsDialog.cpp:121-123, in content-local coordinates, and CrossFX's fourth to
-        // sixth on the same sixty-point pitch: Experimental at (20, 350, 150, 40).
+        // seventh on the same sixty-point pitch: Browser at (20, 350, 150, 40), Experimental at
+        // (20, 410, 150, 40).
         let content = content();
         for (index, top) in [
             (0, 50.0),
@@ -5435,6 +5444,7 @@ mod tests {
             (3, 230.0),
             (4, 290.0),
             (5, 350.0),
+            (6, 410.0),
         ] {
             let button = local(content, nav_button_rect(content, index));
             assert!((button.min - pos2(20.0, top)).length() < 1e-4, "{button:?}");
@@ -5442,7 +5452,7 @@ mod tests {
         }
         assert_eq!(
             SettingsTab::ALL.map(SettingsTab::index),
-            [0, 1, 2, 3, 4, 5],
+            [0, 1, 2, 3, 4, 5, 6],
             "the nav order is the index order"
         );
         assert_eq!(SettingsTab::ALL[3], SettingsTab::Microphone);
@@ -5451,14 +5461,17 @@ mod tests {
         assert_eq!(SettingsTab::Applications.icon(), NavIcon::Applications);
         assert_eq!(SettingsTab::Applications.nav_label(), "Applications");
         assert_eq!(SettingsTab::Applications.pane_title(), "Applications");
-        assert_eq!(SettingsTab::ALL[5], SettingsTab::Experimental);
+        assert_eq!(SettingsTab::ALL[5], SettingsTab::Browser);
+        assert_eq!(SettingsTab::Browser.icon(), NavIcon::Browser);
+        assert_eq!(SettingsTab::Browser.nav_label(), "Browser");
+        assert_eq!(SettingsTab::Browser.pane_title(), "Browser");
+        assert_eq!(SettingsTab::ALL[6], SettingsTab::Experimental);
         assert_eq!(SettingsTab::Experimental.icon(), NavIcon::Experimental);
         assert_eq!(SettingsTab::Experimental.nav_label(), "Experimental");
         assert_eq!(SettingsTab::Experimental.pane_title(), "Experimental");
-        // The sixth button ends above the content's bottom with a row to spare, in the same
-        // column: a seventh, Customization, fits at (20, 410, 150, 40) and ends at 450 of 510.
-        let last = nav_button_rect(content, 5);
-        assert!(nav_button_rect(content, 6).bottom() < content.bottom());
+        // The seventh button, Experimental, ends at 450 of the content's 510, in the same column.
+        let last = nav_button_rect(content, 6);
+        assert!((local(content, last).bottom() - 450.0).abs() < 1e-4);
         assert!(last.bottom() < content.bottom());
         assert!((last.left() - nav_button_rect(content, 0).left()).abs() < 1e-4);
     }
@@ -6014,7 +6027,7 @@ mod tests {
         let cached = icons.len();
         icons.clear();
         assert!(icons.is_empty());
-        assert_eq!(cached, 6);
+        assert_eq!(cached, 7);
     }
 
     #[test]
@@ -6037,13 +6050,15 @@ mod tests {
     }
 
     #[test]
-    fn the_five_nav_icons_rasterise() {
+    fn the_seven_nav_icons_rasterise() {
         for icon in [
             NavIcon::Speaker,
             NavIcon::Settings,
             NavIcon::Question,
             NavIcon::Microphone,
             NavIcon::Applications,
+            NavIcon::Experimental,
+            NavIcon::Browser,
         ] {
             let raster = rasterise(icon.svg_bytes(), 20, 20)
                 .unwrap_or_else(|| panic!("{icon:?} failed to render"));
@@ -6059,7 +6074,12 @@ mod tests {
     fn crossfx_own_icons_are_the_same_single_grey_as_the_others() {
         // Every inked pixel of CrossFX's icons is #7E7E7E, as in `speaker.svg`: no second colour,
         // and nothing themed, because the nav icons have no per-theme variant.
-        for icon in [NavIcon::Microphone, NavIcon::Applications] {
+        for icon in [
+            NavIcon::Microphone,
+            NavIcon::Applications,
+            NavIcon::Experimental,
+            NavIcon::Browser,
+        ] {
             let raster = rasterise(icon.svg_bytes(), 48, 48).expect("renders");
             let mut inked = 0;
             for pixel in &raster.pixels {
@@ -8112,10 +8132,13 @@ mod tests {
         for tab in SettingsTab::ALL {
             let row = nav_button_rect(content, tab.index()).center().y;
             assert!(app_list_rect(pane).y_range().contains(row), "{tab:?}");
-            // The Audio pane's list starts below the first row and ends above the sixth.
+            // The Audio pane's list starts below the first row and ends above the sixth, Browser.
             assert_eq!(
                 output_list_rect(pane).y_range().contains(row),
-                !matches!(tab, SettingsTab::Audio | SettingsTab::Experimental),
+                !matches!(
+                    tab,
+                    SettingsTab::Audio | SettingsTab::Browser | SettingsTab::Experimental
+                ),
                 "{tab:?}"
             );
         }
@@ -8192,11 +8215,13 @@ mod tests {
     fn the_experimental_tab_button_selects_the_experimental_pane() {
         let outer = Rect::from_min_size(pos2(0.0, 0.0), WINDOW_SIZE);
         let content = super::super::content_rect(outer);
-        let actions = click_settings(&populated(), nav_button_rect(content, 5).center());
+        let actions = click_settings(&populated(), nav_button_rect(content, 6).center());
         assert_eq!(
             actions,
             [SettingsAction::SelectTab(SettingsTab::Experimental)]
         );
+        let actions = click_settings(&populated(), nav_button_rect(content, 5).center());
+        assert_eq!(actions, [SettingsAction::SelectTab(SettingsTab::Browser)]);
     }
 
     #[test]
@@ -8209,7 +8234,9 @@ mod tests {
                 | SettingsTab::General
                 | SettingsTab::Help
                 | SettingsTab::Experimental => ParityClass::Never,
-                SettingsTab::Microphone | SettingsTab::Applications => ParityClass::Full,
+                SettingsTab::Microphone | SettingsTab::Applications | SettingsTab::Browser => {
+                    ParityClass::Full
+                }
             };
             assert_eq!(tab.parity_class(), expected, "{tab:?}");
         }
@@ -9575,5 +9602,543 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    // ---- the browser pane (item 3.10) ------------------------------------------------------
+
+    fn browser_state(platform: Platform) -> SettingsState {
+        SettingsState {
+            tab: SettingsTab::Browser,
+            platform,
+            ..SettingsState::default()
+        }
+    }
+
+    /// A script connected: three frames, two players.
+    fn connected() -> BrowserSummary {
+        BrowserSummary {
+            listening: true,
+            frames: 3,
+            playing: 2,
+            script: 1,
+            oldest_script: Some(1),
+            script_seen: 1,
+            ..BrowserSummary::default()
+        }
+    }
+
+    fn texts(items: &[BrowserItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                BrowserItem::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn english(key: &str) -> String {
+        key.to_owned()
+    }
+
+    /// The pane's items with their rectangles where the window draws them unscrolled.
+    fn browser_rects(state: &SettingsState) -> Vec<(BrowserItem, Rect)> {
+        let ctx = test_context();
+        let body = browser_body_rect(shown_pane());
+        let mut items = Vec::new();
+        frame(&ctx, |ui| {
+            items = browser_layout(
+                ui.ctx(),
+                &english,
+                state,
+                browser_items(&english, state),
+                body.min,
+                browser_column_width(body),
+            )
+            .items;
+        });
+        items
+    }
+
+    fn browser_rect(state: &SettingsState, wanted: &BrowserItem) -> Rect {
+        browser_rects(state)
+            .into_iter()
+            .find(|(item, _)| item == wanted)
+            .map(|(_, rect)| rect)
+            .unwrap_or_else(|| panic!("no {wanted:?}"))
+    }
+
+    #[test]
+    fn the_browser_tab_sits_before_experimental_and_everyone_has_it() {
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            let mut settings = Settings::default();
+            assert!(SettingsTab::Browser.shown(platform, &settings));
+            // Its own switch never hides it: it holds the switch.
+            settings.speed_modes_off = true;
+            assert!(SettingsTab::Browser.shown(platform, &settings));
+            assert_eq!(
+                SettingsTab::Experimental.row(platform, &settings),
+                SettingsTab::Browser.row(platform, &settings) + 1,
+                "Experimental stays last"
+            );
+            // Hidden exactly where «Like the original FxSound LLC» hides the speed modes.
+            for level in WindowsParity::ALL {
+                settings.windows_parity = level;
+                assert_eq!(
+                    SettingsTab::Browser.shown(platform, &settings),
+                    !level.speed_modes_hidden(),
+                    "{level:?}"
+                );
+            }
+        }
+        assert_eq!(SettingsTab::Browser.parity_class(), ParityClass::Full);
+        assert!(!SettingsTab::Browser.windows_has());
+    }
+
+    #[test]
+    fn unticked_the_tab_shows_its_switch_and_note_and_nothing_else() {
+        let mut state = browser_state(Platform::LINUX);
+        state.settings.speed_modes_off = true;
+        state.browser = connected();
+        assert_eq!(
+            browser_items(&english, &state),
+            [
+                BrowserItem::ShowSwitch,
+                BrowserItem::Text {
+                    text: SHOW_SPEED_MODES_NOTE.to_owned(),
+                    tone: BrowserTone::Note,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tab_lists_the_designs_items_in_their_order() {
+        let state = browser_state(Platform::LINUX);
+        let items = browser_items(&english, &state);
+        let kinds: Vec<&BrowserItem> = items
+            .iter()
+            .filter(|item| !matches!(item, BrowserItem::Text { .. } | BrowserItem::Gap))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                &BrowserItem::ShowSwitch,
+                &BrowserItem::Picker,
+                &BrowserItem::QuickValues,
+                &BrowserItem::RateValue,
+                &BrowserItem::RateSlider,
+                &BrowserItem::StrengthValue,
+                &BrowserItem::StrengthSlider,
+                &BrowserItem::Defaults,
+                &BrowserItem::RememberSwitch,
+                &BrowserItem::Buttons,
+            ]
+        );
+        let lines = texts(&items);
+        assert_eq!(lines[0], SHOW_SPEED_MODES_NOTE);
+        assert_eq!(lines[1], SPEED_PICKER_CAPTION);
+        assert_eq!(lines[2], REMEMBER_SPEED_MODE_NOTE);
+        // Never seen: the status line, then the short checklist of §5.3.
+        assert_eq!(lines[3], "The browser script has not connected yet");
+        assert_eq!(lines[4], SCRIPT_CHECKLIST);
+        assert!(lines[5..10].iter().all(|line| line.starts_with("• ")));
+        // The notes after the buttons, the managers line first and the reverb's scope last.
+        let notes = &lines[lines.len() - 7..];
+        assert_eq!(
+            notes[0],
+            "Needs a script manager: Tampermonkey or Violentmonkey."
+        );
+        assert_eq!(
+            &notes[1..6],
+            [
+                CHROMIUM_SWITCH,
+                RELOAD_TABS,
+                ONE_MANAGER,
+                PER_SITE,
+                REMOVE_SCRIPT
+            ]
+        );
+        assert_eq!(notes[6], REVERB_SCOPE_LINUX);
+        // Without per-application presets (Windows), the scope note says until when.
+        let windows = browser_items(&english, &browser_state(Platform::WINDOWS));
+        assert_eq!(texts(&windows).last().copied(), Some(REVERB_SCOPE_WINDOWS));
+        // The managers line follows what the app says of ScriptCat's status.
+        let mut official = browser_state(Platform::LINUX);
+        official.browser.managers = "Tampermonkey, Violentmonkey or ScriptCat".to_owned();
+        assert!(
+            texts(&browser_items(&english, &official))
+                .contains(&"Needs a script manager: Tampermonkey, Violentmonkey or ScriptCat.")
+        );
+    }
+
+    #[test]
+    fn the_status_says_each_thing_only_while_it_applies() {
+        let mut state = browser_state(Platform::LINUX);
+        state.browser = connected();
+        let plain: Vec<String> = texts(&browser_items(&english, &state))
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(plain.contains(&"Connected, script revision 1".to_owned()));
+        assert!(plain.contains(&"Players in this mode: 2".to_owned()));
+        for absent in [
+            SCRIPT_CHECKLIST,
+            SCRIPT_LATE,
+            SCRIPT_KEY_LOST,
+            "The script is installed in more than one manager: keep it in one.",
+        ] {
+            assert!(!plain.iter().any(|line| line == absent), "{absent}");
+        }
+        for start in ["The script runs in a manager", "Greasemonkey", "ScriptCat"] {
+            assert!(!plain.iter().any(|line| line.starts_with(start)), "{start}");
+        }
+
+        state.browser = BrowserSummary {
+            late: 1,
+            duplicates: 1,
+            unsupported_handlers: 2,
+            stale_install_fetches: 1,
+            scriptcat_unofficial: true,
+            key_lost: true,
+            reverb_trouble: Some(crate::state::SpeedReverbTrouble::NoOutputLane),
+            ..connected()
+        };
+        state.settings.speed_mode = SpeedMode::SlowedReverb;
+        let all: Vec<String> = texts(&browser_items(&english, &state))
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let list = "Tampermonkey or Violentmonkey";
+        for present in [
+            "Reverb unavailable: CrossFX has no output device".to_owned(),
+            "The script is installed in more than one manager: keep it in one.".to_owned(),
+            SCRIPT_KEY_LOST.to_owned(),
+            SCRIPT_LATE.to_owned(),
+            UNSUPPORTED_MANAGER.replace("%s", list),
+            GREASEMONKEY_UNSUPPORTED.replace("%s", list),
+            SCRIPTCAT_UNOFFICIAL.replace("%s", list),
+        ] {
+            assert!(all.contains(&present), "{present}");
+        }
+
+        // Silent for days: the checklist again; the ports busy: their line and no checklist.
+        state.browser = BrowserSummary {
+            script: 1,
+            script_seen: 1,
+            last_seen_days: Some(4),
+            ..BrowserSummary::default()
+        };
+        let silent = texts(&browser_items(&english, &state)).join("\n");
+        assert!(silent.contains("The browser script has been silent for days: 4"));
+        assert!(silent.contains(SCRIPT_CHECKLIST));
+        state.browser = BrowserSummary {
+            ports_busy: true,
+            ..BrowserSummary::default()
+        };
+        let busy = texts(&browser_items(&english, &state)).join("\n");
+        assert!(busy.contains("all of CrossFX's ports are busy"));
+        assert!(!busy.contains(SCRIPT_CHECKLIST));
+        // What the last button came to, right under the buttons.
+        state.browser_message = Some(LINK_COPIED.to_owned());
+        let items = browser_items(&english, &state);
+        let buttons = items
+            .iter()
+            .position(|item| *item == BrowserItem::Buttons)
+            .expect("the buttons");
+        assert_eq!(
+            items[buttons + 1],
+            BrowserItem::Text {
+                text: LINK_COPIED.to_owned(),
+                tone: BrowserTone::Status,
+            }
+        );
+    }
+
+    #[test]
+    fn the_install_button_says_install_update_or_install_again() {
+        let mut browser = connected();
+        assert_eq!(install_label(&english, &browser), INSTALL_BROWSER_SCRIPT);
+        browser.script = 2;
+        assert_eq!(install_label(&english, &browser), UPDATE_BROWSER_SCRIPT);
+        browser.key_lost = true;
+        assert_eq!(install_label(&english, &browser), INSTALL_AGAIN);
+        assert_eq!(
+            install_label(&english, &BrowserSummary::default()),
+            INSTALL_BROWSER_SCRIPT
+        );
+        let labels = browser_button_labels(&english, &connected());
+        assert_eq!(labels[1], (BrowserButton::Check, CHECK_SCRIPT.to_owned()));
+        assert_eq!(labels[2], (BrowserButton::CopyLink, COPY_LINK.to_owned()));
+    }
+
+    #[test]
+    fn the_picker_edits_the_selected_rate_mode_else_slowed_until_a_pick() {
+        let mut state = browser_state(Platform::LINUX);
+        assert_eq!(state.picked_speed_mode(), SpeedMode::Slowed);
+        state.settings.speed_mode = SpeedMode::Speed;
+        assert_eq!(state.picked_speed_mode(), SpeedMode::Speed);
+        state.speed_pick = Some(SpeedMode::SlowedReverb);
+        assert_eq!(state.picked_speed_mode(), SpeedMode::SlowedReverb);
+        // Normal is no pick.
+        state.speed_pick = Some(SpeedMode::Original);
+        assert_eq!(state.picked_speed_mode(), SpeedMode::Speed);
+        assert_eq!(
+            PICKER_MODES,
+            [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb]
+        );
+    }
+
+    #[test]
+    fn the_column_lays_its_items_out_top_to_bottom_without_overlap_in_every_language() {
+        use crate::speed::tests::table;
+        let ctx = test_context();
+        let body = browser_body_rect(shown_pane());
+        let width = browser_column_width(body);
+        let mut states = Vec::new();
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            let mut state = browser_state(platform);
+            states.push(state.clone());
+            state.browser = BrowserSummary {
+                late: 1,
+                duplicates: 1,
+                unsupported_handlers: 1,
+                stale_install_fetches: 1,
+                scriptcat_unofficial: true,
+                key_lost: true,
+                ..connected()
+            };
+            state.browser_message = Some(LINK_COPIED.to_owned());
+            states.push(state);
+        }
+        for language in &crossfx_core::i18n::LANGUAGES {
+            let tr = table(language.code);
+            for state in &states {
+                frame(&ctx, |ui| {
+                    let layout = browser_layout(
+                        ui.ctx(),
+                        &tr,
+                        state,
+                        browser_items(&tr, state),
+                        body.min,
+                        width,
+                    );
+                    let mut bottom = body.top();
+                    for (item, rect) in &layout.items {
+                        assert!(rect.top() >= bottom - 0.01, "{}: {item:?}", language.code);
+                        assert!(
+                            rect.left() >= body.left() && rect.right() <= body.right(),
+                            "{}: {item:?} {rect:?}",
+                            language.code
+                        );
+                        bottom = rect.bottom();
+                    }
+                    assert!((layout.height - (bottom - body.top())).abs() < 0.01);
+                    // The buttons keep to the column, two rows at most.
+                    let labels = browser_button_labels(&tr, &state.browser);
+                    let row = Rect::from_min_size(body.min, vec2(width, 0.0));
+                    let placed = browser_buttons(ui.ctx(), &labels, row);
+                    for (button, rect) in &placed {
+                        assert!(
+                            rect.right() <= row.right() + 0.5,
+                            "{}: {button:?}",
+                            language.code
+                        );
+                    }
+                    let last_row = placed.last().expect("three buttons").1.top();
+                    assert!(
+                        last_row <= row.top() + BROWSER_BUTTON_HEIGHT + BROWSER_BUTTON_GAP + 0.5,
+                        "{}: three rows of buttons",
+                        language.code
+                    );
+                    // Every picker label fits its segment at the size it is fitted to.
+                    let picker = Rect::from_min_size(body.min, vec2(width, BROWSER_PICKER_HEIGHT));
+                    for (mode, segment) in picker_segments(picker) {
+                        let label = tr(mode.label());
+                        let room = segment.width() - 2.0 * PICKER_LABEL_PAD;
+                        let font = super::super::fitted_font(
+                            ui.ctx(),
+                            &label,
+                            crate::theme::semibold(PICKER_LABEL_PX),
+                            room,
+                        );
+                        let drawn = ui
+                            .painter()
+                            .layout_no_wrap(label.clone(), font, Color32::WHITE)
+                            .size()
+                            .x;
+                        assert!(
+                            drawn <= room + 0.5,
+                            "{}: {label} {drawn} > {room}",
+                            language.code
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn the_browser_panes_controls_ask_for_what_they_show() {
+        let state = browser_state(Platform::LINUX);
+        let tick = |row: Rect| pos2(row.left() + TICK_BOX_SIDE / 2.0, row.center().y);
+        // The switch, ticked: hides.
+        let switch = browser_rect(&state, &BrowserItem::ShowSwitch);
+        assert_eq!(
+            click_settings(&state, tick(switch)),
+            [SettingsAction::SetSpeedModesShown(false)]
+        );
+        // The picker: another mode is a pick; the picked one asks for nothing.
+        let segments = picker_segments(browser_rect(&state, &BrowserItem::Picker));
+        assert_eq!(
+            click_settings(&state, segments[1].1.center()),
+            [SettingsAction::PickSpeedMode(SpeedMode::Speed)]
+        );
+        assert!(click_settings(&state, segments[0].1.center()).is_empty());
+        // A quick value of the picked mode (Slowed at 0.85): 0.80.
+        let quick = quick_value_rects(
+            SpeedMode::Slowed,
+            browser_rect(&state, &BrowserItem::QuickValues),
+        );
+        assert_eq!(
+            click_settings(&state, quick[1].1.center()),
+            [SettingsAction::SetSpeedRate {
+                mode: SpeedMode::Slowed,
+                hundredths: 80
+            }]
+        );
+        assert!(
+            click_settings(&state, quick[2].1.center()).is_empty(),
+            "0.85 is the rate"
+        );
+        // Remembering, off: on.
+        let remember = browser_rect(&state, &BrowserItem::RememberSwitch);
+        assert_eq!(
+            click_settings(&state, tick(remember)),
+            [SettingsAction::SetSpeedRemember(true)]
+        );
+        // «По умолчанию» on Slowed + Reverb: its rate and the strength.
+        let mut reverb = state.clone();
+        reverb.speed_pick = Some(SpeedMode::SlowedReverb);
+        reverb.settings.speed_rate_slowed_reverb = 0.7;
+        reverb.settings.speed_reverb_strength = 70;
+        let defaults = browser_rect(&reverb, &BrowserItem::Defaults);
+        assert_eq!(
+            click_settings(&reverb, pos2(defaults.left() + 20.0, defaults.center().y)),
+            [
+                SettingsAction::SetSpeedRate {
+                    mode: SpeedMode::SlowedReverb,
+                    hundredths: 85
+                },
+                SettingsAction::SetReverbStrength(50),
+            ]
+        );
+        // On Speed, the rate alone.
+        let mut speed = state;
+        speed.speed_pick = Some(SpeedMode::Speed);
+        speed.settings.speed_rate_speed = 1.4;
+        let defaults = browser_rect(&speed, &BrowserItem::Defaults);
+        assert_eq!(
+            click_settings(&speed, pos2(defaults.left() + 20.0, defaults.center().y)),
+            [SettingsAction::SetSpeedRate {
+                mode: SpeedMode::Speed,
+                hundredths: 125
+            }]
+        );
+    }
+
+    #[test]
+    fn the_three_buttons_ask_for_install_check_and_a_link() {
+        // The buttons come after the speed controls and the status (design §5.2), under the
+        // pane's edge: the column is turned to its end first, then each label is clicked where it
+        // is painted.
+        let mut state = browser_state(Platform::LINUX);
+        state.browser = connected();
+        let body = browser_body_rect(shown_pane());
+        let mut window = Window::new(ThemeMode::Dark);
+        let over = body.center();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -10_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::default(),
+        };
+        window.frame(&state, vec![egui::Event::PointerMoved(over)]);
+        window.frame(&state, vec![egui::Event::PointerMoved(over), wheel]);
+        let mut shapes = Vec::new();
+        for _ in 0..30 {
+            shapes = window.frame(&state, Vec::new()).1;
+        }
+        let painted = |label: &str| {
+            shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} is painted"))
+        };
+        for (label, action) in [
+            (INSTALL_BROWSER_SCRIPT, SettingsAction::InstallBrowserScript),
+            (CHECK_SCRIPT, SettingsAction::CheckBrowserScript),
+            (COPY_LINK, SettingsAction::CopyBrowserLink),
+        ] {
+            let at = painted(label);
+            assert!(body.contains(at), "{label} at {at:?}, in sight");
+            let mut actions = Vec::new();
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![
+                    egui::Event::PointerMoved(at),
+                    pointer(at, egui::PointerButton::Primary, true),
+                ],
+                vec![pointer(at, egui::PointerButton::Primary, false)],
+            ] {
+                actions.extend(window.frame(&state, events).0);
+            }
+            assert_eq!(actions, [action], "{label}");
+        }
+    }
+
+    #[test]
+    fn the_browser_column_scrolls_to_its_last_note() {
+        // Never seen, with the checklist: taller than the pane; a long turn of the wheel brings
+        // the last note into sight and keeps it inside the column.
+        let state = browser_state(Platform::WINDOWS);
+        let body = browser_body_rect(shown_pane());
+        let last = browser_rects(&state).last().expect("items").1;
+        assert!(last.bottom() > body.bottom(), "taller than the pane");
+        let mut window = Window::new(ThemeMode::Dark);
+        let over = body.center();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -10_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::default(),
+        };
+        window.frame(&state, vec![egui::Event::PointerMoved(over)]);
+        window.frame(&state, vec![egui::Event::PointerMoved(over), wheel]);
+        let mut shapes = Vec::new();
+        for _ in 0..30 {
+            shapes = window.frame(&state, Vec::new()).1;
+        }
+        let note = tr(REVERB_SCOPE_WINDOWS);
+        let (rect, clip) = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == note => {
+                    Some((text.visual_bounding_rect(), clipped.clip_rect))
+                }
+                _ => None,
+            })
+            .expect("the last note is painted");
+        assert!(
+            clip.contains_rect(rect.shrink(0.5)) && clip.bottom() <= body.bottom() + 0.5,
+            "{rect:?} in {clip:?}"
+        );
     }
 }

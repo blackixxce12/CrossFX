@@ -1361,3 +1361,182 @@ fn the_window_reads_the_scripts_counts_and_the_reverbs_trouble() {
     );
     app.stop_the_browser_server();
 }
+
+// ------------------------------------------------------------------------ Settings ▸ Browser
+
+/// One frame's poll by a script in the manager `handler`, one player playing at our rate.
+fn poll_from(app: &App, key: &str, frame: &str, version: u64, handler: &str) -> u16 {
+    let addr = app.browser_address().expect("the server listens");
+    let instance = app.browser_instance().expect("the server listens");
+    get(
+        addr,
+        &format!(
+            "/v1/state?c={frame}&v={version}&i={instance}&m=1&p=1&r=0&q=0&x=0&t=1\
+             &h={handler}&e=chromium&j=0&w=page&o=0&s=1&d=0&k=1"
+        ),
+        key,
+    )
+    .0
+}
+
+/// Refresh until `done` holds of the window's summary, for at most 5 s.
+fn refresh_until(app: &mut App, done: impl Fn(&crossfx_ui::state::BrowserSummary) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done(&app.state.browser) && Instant::now() < deadline {
+        app.refresh_speed();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_browser_panes_speed_settings_reach_the_controller_and_the_pane_follows() {
+    use crossfx_ui::dialogs::settings::SettingsAction as A;
+    let (mut app, _engine, _dir) = started();
+    let mut pane = app.settings_state();
+    assert_eq!(
+        pane.picked_speed_mode(),
+        SpeedMode::Slowed,
+        "Normal: Slowed"
+    );
+
+    app.handle_settings(
+        &A::SetSpeedRate {
+            mode: SpeedMode::Slowed,
+            hundredths: 80,
+        },
+        &mut pane,
+    );
+    assert_eq!(
+        app.settings.speed_rates().rate(SpeedMode::Slowed),
+        Some(0.8)
+    );
+    assert_eq!(app.state.speed_rates.rate(SpeedMode::Slowed), Some(0.8));
+    assert_eq!(
+        pane.settings.speed_rates().rate(SpeedMode::Slowed),
+        Some(0.8)
+    );
+
+    app.handle_settings(&A::SetReverbStrength(70), &mut pane);
+    assert_eq!(app.settings.reverb_strength().percent(), 70);
+    assert_eq!(pane.settings.reverb_strength().percent(), 70);
+
+    app.handle_settings(&A::SetSpeedRemember(true), &mut pane);
+    assert!(app.settings.speed_mode_remember && pane.settings.speed_mode_remember);
+
+    app.handle_settings(&A::PickSpeedMode(SpeedMode::Speed), &mut pane);
+    assert_eq!(pane.picked_speed_mode(), SpeedMode::Speed);
+    assert_eq!(
+        app.settings.speed_mode,
+        SpeedMode::Original,
+        "a pick selects nothing"
+    );
+
+    app.handle_settings(&A::SetSpeedModesShown(false), &mut pane);
+    assert!(app.settings.speed_modes_off && pane.settings.speed_modes_off);
+    assert!(app.state.speed_modes_hidden);
+    app.handle_settings(&A::SetSpeedModesShown(true), &mut pane);
+    assert!(!pane.settings.speed_modes_off);
+
+    // What the selector, a tray or the command line change under the open pane shows in it.
+    app.handle(&[
+        UiAction::SetSpeedMode(SpeedMode::Speed),
+        UiAction::SetSpeedRate(SpeedMode::Speed, 1.3),
+    ]);
+    app.refresh_settings_state(&mut pane);
+    assert_eq!(pane.settings.speed_mode, SpeedMode::Speed);
+    assert_eq!(
+        pane.settings.speed_rates().rate(SpeedMode::Speed),
+        Some(1.3)
+    );
+    assert_eq!(pane.browser, app.state.browser);
+}
+
+#[test]
+fn the_browser_panes_buttons_say_in_the_pane_what_they_came_to() {
+    use crossfx_ui::dialogs::settings::SettingsAction as A;
+    // No server in this process (a second instance, or a test): no link, and the pane says so.
+    let (mut app, _engine, _dir) = started();
+    let mut pane = app.settings_state();
+    app.handle_settings(&A::CopyBrowserLink, &mut pane);
+    assert_eq!(pane.browser_clipboard, None);
+    assert_eq!(
+        pane.browser_message.as_deref(),
+        Some("Could not open the link")
+    );
+    app.handle_settings(&A::CheckBrowserScript, &mut pane);
+    assert_eq!(
+        pane.browser_message.as_deref(),
+        Some("Could not open the link")
+    );
+
+    // Serving: «Скопировать ссылку» hands the window a landing-page link and says so; «Проверить»
+    // and the install button open theirs (the test host opens no browser) and say nothing.
+    let (mut app, _engine, _dir, _key) = serving();
+    let mut pane = app.settings_state();
+    app.handle_settings(&A::CopyBrowserLink, &mut pane);
+    let link = pane.browser_clipboard.take().expect("a link to copy");
+    assert!(link.starts_with("http://127.0.0.1:"), "{link}");
+    assert!(link.contains("/install/"), "{link}");
+    assert_eq!(pane.browser_message.as_deref(), Some("Link copied"));
+    app.handle_settings(&A::CheckBrowserScript, &mut pane);
+    assert_eq!(pane.browser_message, None);
+    app.handle_settings(&A::InstallBrowserScript, &mut pane);
+    assert_eq!(pane.browser_message, None);
+
+    // Hidden, no link at all.
+    app.handle_settings(&A::SetSpeedModesShown(false), &mut pane);
+    app.handle_settings(&A::CopyBrowserLink, &mut pane);
+    assert_eq!(pane.browser_clipboard, None);
+    assert_eq!(
+        pane.browser_message.as_deref(),
+        Some("Could not open the link")
+    );
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn a_scriptcat_frame_brings_the_note_while_scriptcat_is_not_official() {
+    use crate::browser::managers::{ManagerStatus, SCRIPTCAT_STATUS};
+    let (mut app, _engine, _dir, key) = serving();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert_eq!(
+        app.state.browser.managers,
+        crate::browser::managers::recommended(SCRIPTCAT_STATUS, &crossfx_core::i18n::tr)
+    );
+    assert!(!app.state.browser.scriptcat_unofficial);
+    let (_, since) = app.browser_versions().unwrap();
+    assert!(matches!(
+        poll_from(&app, &key, "f1", since, "scriptcat"),
+        200 | 204
+    ));
+    refresh_until(&mut app, |browser| browser.frames > 0);
+    assert_eq!(app.state.browser.frames, 1);
+    assert_eq!(
+        app.state.browser.scriptcat_unofficial,
+        matches!(
+            SCRIPTCAT_STATUS,
+            ManagerStatus::ShouldWork | ManagerStatus::Unchecked
+        )
+    );
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn a_lost_key_asks_for_the_script_again_until_a_frame_polls_with_the_new_one() {
+    let (mut app, _engine, _dir, key) = serving();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    app.browser.key_lost = true;
+    app.refresh_speed();
+    assert!(app.state.browser.key_lost);
+    let (_, since) = app.browser_versions().unwrap();
+    assert!(matches!(
+        poll_from(&app, &key, "f1", since, "violentmonkey"),
+        200 | 204
+    ));
+    refresh_until(&mut app, |browser| browser.frames > 0);
+    assert!(!app.state.browser.key_lost);
+    // And it stays so when the frames are gone.
+    app.refresh_speed();
+    assert!(!app.browser.key_lost);
+    app.stop_the_browser_server();
+}
