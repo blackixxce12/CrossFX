@@ -1221,6 +1221,114 @@ mod tests {
             .collect()
     }
 
+    fn speeding(remember: bool) -> TrayState {
+        TrayState {
+            speed: crate::tray::TraySpeed {
+                hidden: false,
+                mode: crossfx_core::SpeedMode::Slowed,
+                rate: Some(83),
+                effective: crossfx_core::SpeedMode::Slowed,
+                remember,
+            },
+            ..populated()
+        }
+    }
+
+    #[test]
+    fn the_speed_mode_submenu_follows_the_preset_submenus_with_the_modes_and_the_quick_values() {
+        let rows = menu_rows(&speeding(false));
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open",
+                "Turn Off",
+                "Output Presets",
+                "Input Presets",
+                "Speed mode",
+                "---",
+                "Playback Device Select",
+                "Recording Device Select",
+                "---",
+                "Settings",
+                "Theme",
+                "Exit",
+            ]
+        );
+        let speed = submenu(&rows, "Speed mode");
+        assert_eq!(
+            labels(speed),
+            [
+                "Normal",
+                "Slowed",
+                "Speed",
+                "Slowed + Reverb",
+                "---",
+                "0.75×",
+                "0.80×",
+                "0.83×",
+                "0.85×",
+                "0.90×"
+            ]
+        );
+        assert_eq!(ticked(speed), ["Slowed", "0.83×"]);
+        assert!(speed.contains(&Row::Check(
+            "0.75×".to_owned(),
+            false,
+            TrayCommand::SetSpeedRate(crossfx_core::SpeedMode::Slowed, 75)
+        )));
+        // Hidden: no submenu.
+        let mut hidden = speeding(false);
+        hidden.speed.hidden = true;
+        assert!(!labels(&menu_rows(&hidden)).contains(&"Speed mode".to_owned()));
+        // The tooltip says the mode.
+        assert!(tooltip(&speeding(false)).contains("Speed mode: Slowed, 0.83×"));
+    }
+
+    #[test]
+    fn the_badge_is_a_picture_of_its_own_drawn_again_when_it_comes_or_goes() {
+        let icon = Recorder::default();
+        let mut tray = tray(speeding(false), false, || false);
+        tray.draw(&icon, speeding(true), false);
+        assert_eq!(*icon.badges.borrow(), [Some(SpeedBadge::Down)]);
+        // Normal chosen with remembering still on: the plain icon at once.
+        let mut normal = speeding(true);
+        normal.speed.mode = crossfx_core::SpeedMode::Original;
+        normal.speed.effective = crossfx_core::SpeedMode::Original;
+        normal.speed.rate = None;
+        tray.draw(&icon, normal, false);
+        assert_eq!(*icon.badges.borrow(), [Some(SpeedBadge::Down), None]);
+        // Speed: the arrow up.
+        let mut speed = speeding(true);
+        speed.speed.mode = crossfx_core::SpeedMode::Speed;
+        speed.speed.effective = crossfx_core::SpeedMode::Speed;
+        speed.speed.rate = Some(125);
+        tray.draw(&icon, speed.clone(), false);
+        assert_eq!(icon.badges.borrow().last(), Some(&Some(SpeedBadge::Up)));
+        assert_eq!(
+            tray.shown.picture,
+            Some((TrayIcon::On, false, Some(SpeedBadge::Up)))
+        );
+        // The same again draws nothing new.
+        let drawn = icon.badges.borrow().len();
+        tray.draw(&icon, speed, false);
+        assert_eq!(icon.badges.borrow().len(), drawn);
+        // An icon with a badge is made at the size the taskbar asks for, as the plain one is.
+        for size in [16, 20, 24, 32] {
+            let icons = Icons::rasterised(size);
+            assert!(icons.icon(TrayIcon::On, false, None).is_some());
+            assert!(
+                icons
+                    .icon(TrayIcon::On, false, Some(SpeedBadge::Up))
+                    .is_some()
+            );
+            assert!(
+                icons
+                    .icon(TrayIcon::Off, true, Some(SpeedBadge::Down))
+                    .is_some()
+            );
+        }
+    }
+
     #[test]
     fn the_menu_has_the_linux_trays_rows_in_its_order() {
         assert_eq!(
@@ -1230,6 +1338,7 @@ mod tests {
                 "Turn Off",
                 "Output Presets",
                 "Input Presets",
+                "Speed mode",
                 "---",
                 "Playback Device Select",
                 "Recording Device Select",

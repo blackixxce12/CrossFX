@@ -1110,3 +1110,254 @@ fn the_original_fxsound_survives_a_detach_and_a_reattach() {
     assert!(!app.browser.original_running);
     app.stop_the_browser_server();
 }
+
+// ------------------------------------------------------- the window, the menus and the trays (WP6)
+
+/// The power as asked, through the window's own toggle.
+fn power(app: &mut App, on: bool) {
+    if app.state.power != on {
+        app.handle(&[UiAction::TogglePower]);
+    }
+}
+
+#[test]
+fn the_tray_badge_shows_exactly_while_remembering_and_the_mode_in_effect_is_not_normal() {
+    use crossfx_ui::speed::SpeedBadge;
+    // remember × mode × power × parity × opt-out (design §8.1, fix r-12; answers 9.5 and 9.N3 a).
+    for remember in [false, true] {
+        for mode in SpeedMode::ALL {
+            for on in [true, false] {
+                for parity in WindowsParity::ALL {
+                    for off in [false, true] {
+                        let (mut app, _engine, _dir) = started();
+                        app.handle(&[UiAction::SetSpeedRemember(remember)]);
+                        app.handle(&[UiAction::SetSpeedMode(mode)]);
+                        power(&mut app, on);
+                        app.settings.windows_parity = parity;
+                        app.handle(&[UiAction::SetSpeedModesShown(!off)]);
+                        let hidden = off || parity.speed_modes_hidden();
+                        let expected = match mode {
+                            _ if !remember || !on || hidden => None,
+                            SpeedMode::Original => None,
+                            SpeedMode::Slowed | SpeedMode::SlowedReverb => Some(SpeedBadge::Down),
+                            SpeedMode::Speed => Some(SpeedBadge::Up),
+                        };
+                        let tray = app.tray_state();
+                        let case = format!(
+                            "remember {remember}, {mode}, power {on}, {parity:?}, opt-out {off}"
+                        );
+                        assert_eq!(tray.badge(), expected, "{case}");
+                        assert_eq!(tray.speed.hidden, hidden, "{case}");
+                        assert_eq!(tray.speed.mode, mode, "{case}: the choice is kept");
+                        // The window shows the same.
+                        assert_eq!(app.state.speed_mode, mode, "{case}");
+                        assert_eq!(app.state.speed_mode_remember, remember, "{case}");
+                        assert_eq!(app.state.speed_modes_hidden, hidden, "{case}");
+                        assert_eq!(
+                            app.state.speed_effective,
+                            app.effective_speed_mode(),
+                            "{case}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn with_remembering_on_normal_takes_the_badge_away_at_once_and_another_mode_brings_it_back() {
+    use crossfx_ui::speed::SpeedBadge;
+    let (mut app, _engine, _dir) = started();
+    app.handle(&[UiAction::SetSpeedRemember(true)]);
+    assert_eq!(app.tray_state().badge(), None, "Normal: no badge");
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert_eq!(app.tray_state().badge(), Some(SpeedBadge::Down));
+    // The tray is redrawn for it: the event that says the mode touches the tray.
+    let events = app.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AppEvent::SpeedMode { .. }) && event.touches_tray()),
+        "{events:?}"
+    );
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Original)]);
+    assert_eq!(app.tray_state().badge(), None);
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    assert_eq!(app.tray_state().badge(), Some(SpeedBadge::Up));
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::SlowedReverb)]);
+    assert_eq!(app.tray_state().badge(), Some(SpeedBadge::Down));
+    // Remembering off: never a badge, the tooltip alone says the mode.
+    app.handle(&[UiAction::SetSpeedRemember(false)]);
+    let tray = app.tray_state();
+    assert_eq!(tray.badge(), None);
+    assert!(
+        tray.tooltip()
+            .contains("Speed mode: Slowed + Reverb, 0.85×")
+    );
+}
+
+#[test]
+fn the_window_shows_what_each_speed_action_set() {
+    let (mut app, _engine, _dir) = started();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    assert_eq!(app.state.speed_mode, SpeedMode::Speed);
+    assert_eq!(app.state.speed_effective, SpeedMode::Speed);
+    app.handle(&[UiAction::SetSpeedRate(SpeedMode::Speed, 1.333)]);
+    assert_eq!(app.state.speed_rates.rate(SpeedMode::Speed), Some(1.33));
+    assert_eq!(
+        app.settings.speed_rates().rate(SpeedMode::Speed),
+        Some(1.33)
+    );
+    // A rate of a mode that is not selected is kept for it.
+    app.handle(&[UiAction::SetSpeedRate(SpeedMode::Slowed, 0.6)]);
+    assert_eq!(app.state.speed_rates.rate(SpeedMode::Slowed), Some(0.6));
+    app.handle(&[UiAction::SetReverbStrength(72)]);
+    assert_eq!(
+        app.state.reverb_strength.percent(),
+        70,
+        "snapped to the step"
+    );
+    app.handle(&[UiAction::SetSpeedRemember(true)]);
+    assert!(app.state.speed_mode_remember);
+    app.handle(&[UiAction::SetSpeedModesShown(false)]);
+    assert!(app.state.speed_modes_hidden);
+    assert_eq!(app.state.speed_effective, SpeedMode::Original);
+    // Hidden, a mode is refused, and the window keeps the one chosen before.
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert_eq!(app.state.speed_mode, SpeedMode::Speed);
+    app.handle(&[UiAction::SetSpeedModesShown(true)]);
+    assert_eq!(app.state.speed_effective, SpeedMode::Speed);
+    // The power off: Normal in effect, the choice kept.
+    power(&mut app, false);
+    assert_eq!(app.state.speed_effective, SpeedMode::Original);
+    assert_eq!(app.state.speed_mode, SpeedMode::Speed);
+    // The tray's quick value: the rate of the mode it was drawn for.
+    power(&mut app, true);
+    app.handle_tray(crate::tray::TrayCommand::SetSpeedRate(
+        SpeedMode::Speed,
+        115,
+    ));
+    assert_eq!(app.state.speed_rates.rate(SpeedMode::Speed), Some(1.15));
+    app.handle_tray(crate::tray::TrayCommand::SetSpeedMode(SpeedMode::Original));
+    assert_eq!(app.state.speed_mode, SpeedMode::Original);
+}
+
+#[test]
+fn a_mode_chosen_with_no_script_ever_seen_says_once_after_ten_seconds_that_one_is_needed() {
+    use crossfx_ui::state::{NoticeLink, SCRIPT_NEEDED_NOTICE};
+    let (mut app, _engine, _dir) = started();
+    let chosen = Instant::now();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    let due = app.speed_deadline().expect("the notice is due");
+    assert!(due >= chosen + SCRIPT_NOTICE_WAIT, "{due:?}");
+    app.refresh_speed_at(chosen + SCRIPT_NOTICE_WAIT - Duration::from_secs(1));
+    assert_eq!(app.state.notification, None, "not before 10 s");
+    app.refresh_speed_at(due);
+    assert_eq!(
+        app.state.notification.as_deref(),
+        Some(SCRIPT_NEEDED_NOTICE)
+    );
+    assert_eq!(app.state.notice_link, Some(NoticeLink::BrowserScript));
+    assert!(app.drain_events().iter().any(|event| matches!(
+        event,
+        AppEvent::Notice { message } if message == SCRIPT_NEEDED_NOTICE
+    )));
+    // Once a run.
+    app.state.dismiss_notification();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Original)]);
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    app.refresh_speed_at(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
+    assert_eq!(app.state.notification, None);
+}
+
+#[test]
+fn no_notice_comes_when_normal_is_back_or_a_script_was_seen() {
+    let (mut app, _engine, _dir) = started();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Original)]);
+    app.refresh_speed_at(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
+    assert_eq!(app.state.notification, None, "Normal again: nothing to say");
+
+    let (mut app, _engine, _dir) = started();
+    app.browser.facts.script_seen = 3;
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    app.refresh_speed_at(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
+    assert_eq!(app.state.notification, None, "a script was seen before");
+
+    // A frame that polls in the meantime is the script, connected.
+    let (mut app, _engine, _dir) = started();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    app.browser.script_notice_at = Some(Instant::now());
+    app.state.browser.frames = 1;
+    app.speed_notices(Instant::now());
+    assert_eq!(app.state.notification, None, "a frame polls");
+}
+
+#[test]
+fn an_older_script_polling_says_once_that_a_new_version_is_there() {
+    use crossfx_ui::state::{NoticeLink, SCRIPT_UPDATE_NOTICE};
+    let (mut app, _engine, _dir) = started();
+    app.state.browser.script = 5;
+    app.state.browser.oldest_script = Some(5);
+    app.speed_notices(Instant::now());
+    assert_eq!(app.state.notification, None, "the served revision polls");
+    app.state.browser.oldest_script = Some(4);
+    app.speed_notices(Instant::now());
+    assert_eq!(
+        app.state.notification.as_deref(),
+        Some(SCRIPT_UPDATE_NOTICE)
+    );
+    assert_eq!(app.state.notice_link, Some(NoticeLink::BrowserScriptUpdate));
+    app.state.dismiss_notification();
+    app.speed_notices(Instant::now());
+    assert_eq!(app.state.notification, None, "once a run");
+}
+
+#[test]
+fn the_notices_link_opens_an_install_link_and_says_so_when_it_cannot() {
+    use crossfx_ui::state::NoticeLink;
+    // No server here (not the primary instance): the link cannot be made, which the window
+    // says in words of the user's language.
+    let (mut app, _engine, _dir) = started();
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::BrowserScript)]);
+    assert_eq!(
+        app.state.notification.as_deref(),
+        Some("Could not open the link")
+    );
+    // With a server: an install link, and nothing to say (the test host opens no browser).
+    let (mut app, _engine, _dir, _key) = serving();
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::BrowserScriptUpdate)]);
+    assert_eq!(app.state.notification, None);
+    assert!(app.state.browser.listening);
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn the_window_reads_the_scripts_counts_and_the_reverbs_trouble() {
+    use crossfx_ui::state::SpeedReverbTrouble;
+    let (mut app, _engine, _dir, key) = serving();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::SlowedReverb)]);
+    assert!(app.state.browser.listening);
+    assert_eq!(app.state.browser.frames, 0);
+    let (_, since) = app.browser_versions().unwrap();
+    assert_eq!(poll(&app, &key, "f1", since, 2), 200);
+    // The counts reach the window at the next refresh.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.state.browser.playing == 0 && Instant::now() < deadline {
+        app.refresh_speed();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.state.browser.frames, 1);
+    assert_eq!(app.state.browser.playing, 2);
+    assert_eq!(app.state.browser.script_seen, app.state.browser.script);
+    assert_eq!(app.state.browser.reverb_trouble, None);
+    // No engine: no output lane, said in the window's words.
+    app.engine = None;
+    app.refresh_speed();
+    assert_eq!(
+        app.state.browser.reverb_trouble,
+        Some(SpeedReverbTrouble::NoOutputLane)
+    );
+    app.stop_the_browser_server();
+}

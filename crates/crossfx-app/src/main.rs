@@ -1877,12 +1877,10 @@ impl<'a> Shell<'a> {
                     self.rt.app.handle(&[UiAction::ToggleTheme]);
                 }
             }
-            MenuChoice::SpeedMode(mode) => self.rt.app.handle(&[UiAction::SetSpeedMode(mode)]),
-            MenuChoice::SpeedRate(mode, hundredths) => {
-                self.rt.app.handle(&[UiAction::SetSpeedRate(
-                    mode,
-                    crossfx_ui::speed::from_hundredths(hundredths),
-                )])
+            MenuChoice::SpeedMode(_) | MenuChoice::SpeedRate(..) => {
+                if let Some(action) = speed_action(choice) {
+                    self.rt.app.handle(&[action]);
+                }
             }
             // Dealt with in `show_menu`: it keeps the menu open.
             MenuChoice::Editor(_) => {}
@@ -2594,6 +2592,18 @@ fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<(String, bool, Option<Men
             tray::SpeedRow::Separator => (String::new(), false, None),
         })
         .collect()
+}
+
+/// What a speed row of the Lite menu asks the controller for: the selector's own actions.
+fn speed_action(choice: MenuChoice) -> Option<UiAction> {
+    match choice {
+        MenuChoice::SpeedMode(mode) => Some(UiAction::SetSpeedMode(mode)),
+        MenuChoice::SpeedRate(mode, hundredths) => Some(UiAction::SetSpeedRate(
+            mode,
+            crossfx_ui::speed::from_hundredths(hundredths),
+        )),
+        _ => None,
+    }
 }
 
 /// Decoration on a menu row.
@@ -4886,6 +4896,62 @@ mod popup_tests {
     }
 
     #[test]
+    fn the_lite_menu_lists_the_speed_modes_and_the_quick_values_and_acts_on_them() {
+        let mut state = crossfx_ui::UiState {
+            view: ViewMode::Lite,
+            speed_mode: SpeedMode::SlowedReverb,
+            ..crossfx_ui::UiState::default()
+        };
+        assert!(state.speed_rates.set_rate(SpeedMode::SlowedReverb, 0.83));
+        let rows = speed_menu_rows(&state);
+        let shown: Vec<String> = rows
+            .iter()
+            .map(|(label, checked, choice)| match choice {
+                None => "---".to_owned(),
+                Some(_) if *checked => format!("[x] {label}"),
+                Some(_) => label.clone(),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "Normal",
+                "Slowed",
+                "Speed",
+                "[x] Slowed + Reverb",
+                "---",
+                "0.75×",
+                "0.80×",
+                "[x] 0.83×",
+                "0.85×",
+                "0.90×"
+            ]
+        );
+        assert_eq!(rows[0].2, Some(MenuChoice::SpeedMode(SpeedMode::Original)));
+        assert_eq!(
+            rows[5].2,
+            Some(MenuChoice::SpeedRate(SpeedMode::SlowedReverb, 75))
+        );
+        // Normal: the modes alone.
+        state.speed_mode = SpeedMode::Original;
+        assert_eq!(speed_menu_rows(&state).len(), 4);
+        // Hidden: none.
+        state.speed_modes_hidden = true;
+        assert!(speed_menu_rows(&state).is_empty());
+
+        // A row chosen asks for what the selector asks for (the controller's side: the app's tests).
+        assert_eq!(
+            speed_action(MenuChoice::SpeedMode(SpeedMode::Speed)),
+            Some(UiAction::SetSpeedMode(SpeedMode::Speed))
+        );
+        assert_eq!(
+            speed_action(MenuChoice::SpeedRate(SpeedMode::Speed, 130)),
+            Some(UiAction::SetSpeedRate(SpeedMode::Speed, 1.30))
+        );
+        assert_eq!(speed_action(MenuChoice::Settings), None);
+    }
+
+    #[test]
     fn the_menu_is_as_wide_as_its_longest_item_in_every_language() {
         // E6b: German "Voreinstellungs-Änderung verwerfen" ran over the 244-point menu's edge.
         let ctx = context();
@@ -4901,6 +4967,12 @@ mod popup_tests {
             ("Theme", false),
             ("Dark", false),
             ("Light", false),
+            // The Lite menu's speed rows (item 3.10).
+            ("Speed mode", false),
+            ("Normal", false),
+            ("Slowed", false),
+            ("Speed", false),
+            ("Slowed + Reverb", false),
         ];
         let mut problems = Vec::new();
         ctx.run_ui(RawInput::default(), |ui| {
