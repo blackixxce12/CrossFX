@@ -885,8 +885,15 @@ impl App {
                 && !self.speed_modes_hidden()
             {
                 self.browser.script_notice_said = true;
-                self.raise_notice(crossfx_core::i18n::tr(SCRIPT_NEEDED_NOTICE));
-                self.state.notice_link = Some(NoticeLink::BrowserScript);
+                if browser.ports_busy {
+                    // Every port is held by another program: no script could connect, and an
+                    // install link could not be made. Say why instead (review ua5).
+                    let line = crossfx_ui::speed::status_line(browser);
+                    self.raise_notice(line);
+                } else {
+                    self.raise_notice(crossfx_core::i18n::tr(SCRIPT_NEEDED_NOTICE));
+                    self.state.notice_link = Some(NoticeLink::BrowserScript);
+                }
             }
         }
         let browser = &self.state.browser;

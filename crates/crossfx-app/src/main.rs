@@ -1493,8 +1493,18 @@ impl<'a> Shell<'a> {
             || self.confirm.is_some()
     }
 
+    /// A pane owns the window: the Pro title bar's speed popup goes. The view under the panes is
+    /// still drawn every frame, and the popup is a foreground area above the panes' content
+    /// layer, so it would float over Settings and take its clicks.
+    fn close_overlays_under_panes(&mut self) {
+        if self.pane_open() {
+            self.scratch.speed_popup = None;
+        }
+    }
+
     fn open_settings(&mut self) {
         self.menu.close();
+        self.scratch.speed_popup = None;
         if self.settings.is_none() {
             self.settings = Some(self.rt.app.settings_state());
         }
@@ -1667,6 +1677,26 @@ impl<'a> Shell<'a> {
                             }
                             menu_separator(ui, palette, width);
 
+                            let tick = |on: bool| if on { Mark::Tick } else { Mark::None };
+                            // `Speed mode ▸ the modes | the quick values` (item 3.10, design §5.2):
+                            // the Lite window's, which has no room for the Pro title bar's selector.
+                            // Right under Settings: the Lite menu shows about four rows, and this
+                            // is the window's only control for the modes (answer 7).
+                            if let Some(speed) = &speed {
+                                menu_row(ui, &tr("Speed mode"), false, Mark::None, palette, width);
+                                for (label, checked, choice) in speed {
+                                    if let Some(choice) = choice {
+                                        if menu_row(ui, label, true, tick(*checked), palette, width)
+                                        {
+                                            chosen = Some(*choice);
+                                        }
+                                    } else {
+                                        menu_separator(ui, palette, width);
+                                    }
+                                }
+                                menu_separator(ui, palette, width);
+                            }
+
                             let saving = editor
                                 .as_ref()
                                 .is_some_and(|e| e.purpose == EditorPurpose::SaveNew);
@@ -1769,29 +1799,11 @@ impl<'a> Shell<'a> {
                             // `Theme ▸ Dark / Light`, ticked by the current mode, flattened into the
                             // menu under a heading.
                             menu_row(ui, &tr("Theme"), false, Mark::None, palette, width);
-                            let tick = |on: bool| if on { Mark::Tick } else { Mark::None };
                             if menu_row(ui, &tr("Dark"), true, tick(dark), palette, width) {
                                 chosen = Some(MenuChoice::Theme(ThemeMode::Dark));
                             }
                             if menu_row(ui, &tr("Light"), true, tick(!dark), palette, width) {
                                 chosen = Some(MenuChoice::Theme(ThemeMode::Light));
-                            }
-
-                            // `Speed mode ▸ the modes | the quick values` (item 3.10, design §5.2):
-                            // the Lite window's, which has no room for the Pro title bar's selector.
-                            if let Some(speed) = &speed {
-                                menu_separator(ui, palette, width);
-                                menu_row(ui, &tr("Speed mode"), false, Mark::None, palette, width);
-                                for (label, checked, choice) in speed {
-                                    if let Some(choice) = choice {
-                                        if menu_row(ui, label, true, tick(*checked), palette, width)
-                                        {
-                                            chosen = Some(*choice);
-                                        }
-                                    } else {
-                                        menu_separator(ui, palette, width);
-                                    }
-                                }
                             }
                         });
                     });
@@ -1912,6 +1924,10 @@ impl<'a> Shell<'a> {
         // What the audio thread has said since the pane opened: the echo canceller's state and
         // whether there is still a microphone to calibrate.
         self.rt.app.refresh_settings_state(&mut state);
+        // The line under Settings ▸ Browser's buttons goes on time even with nothing else to draw.
+        if let Some(left) = state.browser_message_remaining(Instant::now()) {
+            ctx.request_repaint_after(left);
+        }
         let response = SettingsDialog::new(&state).show(
             ui,
             outer,
@@ -2253,6 +2269,7 @@ impl eframe::App for Shell<'_> {
         );
         let ui = &mut content_ui;
 
+        self.close_overlays_under_panes();
         let response = match self.rt.app.state.view {
             ViewMode::Pro => crossfx_ui::views::pro::show(
                 ui,
@@ -4779,6 +4796,106 @@ mod popup_tests {
             assert!(menu.height() > 3.0 * MENU_ROW_HEIGHT, "{menu:?}");
         }
         assert_eq!(shell.window_size(), lite);
+    }
+
+    /// Every text the frame painted where it can be seen: each text shape with the part of it
+    /// its clip rectangle leaves showing.
+    fn visible_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
+        fn walk(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = text.visual_bounding_rect();
+                    out.push((text.galley.text().to_owned(), rect, clip));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, clipped.clip_rect, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn the_lite_menu_shows_the_speed_modes_right_under_settings_without_scrolling() {
+        // Review ua3: the Lite menu shows about four rows, and its speed section — the Lite
+        // window's only control for the modes (answer 7) — came after thirteen other rows.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        rt.app.state.view = ViewMode::Lite;
+        rt.app.state.speed_modes_hidden = false;
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        let lite = layout::lite::WINDOW_SIZE;
+        let ctx = context();
+        let _ = sized_frame(&mut shell, &ctx, lite);
+        settle(&mut shell);
+        shell.menu.toggle();
+
+        let mut shapes = Vec::new();
+        let mut menu = None;
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, lite)),
+                ..RawInput::default()
+            };
+            let palette = shell.rt.app.palette();
+            let output = ctx.run_ui(input, |ui| {
+                shell.sync_view_size(ui.ctx());
+                menu = shell.show_menu(ui.ctx(), palette);
+            });
+            shapes = output.shapes;
+        }
+        let menu = menu.expect("the menu is open");
+        let texts = visible_texts(&shapes);
+        for label in ["Settings", "Speed mode", "Normal"] {
+            let (_, rect, clip) = texts
+                .iter()
+                .find(|(text, _, _)| text == label)
+                .unwrap_or_else(|| panic!("no {label:?} painted: {texts:?}"));
+            assert!(
+                clip.contains_rect(*rect) && menu.contains_rect(*rect),
+                "{label:?} at {rect:?} is not in sight (clip {clip:?}, menu {menu:?})"
+            );
+        }
+        let heading = texts.iter().find(|(text, _, _)| text == "Speed mode");
+        let save = texts.iter().find(|(text, _, _)| text == "Save New Preset");
+        if let (Some((_, heading, _)), Some((_, save, _))) = (heading, save) {
+            assert!(heading.top() < save.top(), "{heading:?} {save:?}");
+        }
+    }
+
+    #[test]
+    fn a_pane_closes_the_speed_popup_so_that_it_does_not_float_over_it() {
+        // Review ua2: the popup is a foreground area over the panes' content layer, and the Pro
+        // view is drawn under every pane.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let popup = Some(crossfx_ui::views::speed::SpeedPopup {
+            mode: crossfx_core::SpeedMode::Slowed,
+            just_opened: false,
+        });
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        shell.scratch.speed_popup = popup;
+        shell.close_overlays_under_panes();
+        assert_eq!(shell.scratch.speed_popup, popup, "no pane: it stays");
+
+        shell.open_settings();
+        assert_eq!(shell.scratch.speed_popup, None, "Settings closes it");
+
+        shell.settings = None;
+        shell.scratch.speed_popup = popup;
+        shell.open_import();
+        shell.close_overlays_under_panes();
+        assert_eq!(
+            shell.scratch.speed_popup, None,
+            "and so does any other pane"
+        );
     }
 
     #[test]

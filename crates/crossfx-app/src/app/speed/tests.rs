@@ -1295,6 +1295,31 @@ fn no_notice_comes_when_normal_is_back_or_a_script_was_seen() {
 }
 
 #[test]
+fn with_every_port_busy_the_ten_second_notice_says_so_rather_than_offer_an_install() {
+    // Review ua5: «install the script» with «Установить скрипт…», whose link then failed, while
+    // no script could connect because other programs held every port.
+    let (mut app, _engine, _dir) = started();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    let due = app.speed_deadline().expect("the notice is due");
+    app.state.browser.ports_busy = true;
+    app.speed_notices(due);
+    let busy = crossfx_ui::speed::status_line(&app.state.browser);
+    assert_eq!(
+        busy,
+        "The browser script cannot connect: all of CrossFX's ports are busy"
+    );
+    assert_eq!(app.state.notification.as_deref(), Some(busy.as_str()));
+    assert_eq!(app.state.notice_link, None, "no link that cannot work");
+    // Once a run, as the install notice.
+    app.state.dismiss_notification();
+    app.state.browser.ports_busy = false;
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Original)]);
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    app.speed_notices(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
+    assert_eq!(app.state.notification, None);
+}
+
+#[test]
 fn an_older_script_polling_says_once_that_a_new_version_is_there() {
     use crossfx_ui::state::{NoticeLink, SCRIPT_UPDATE_NOTICE};
     let (mut app, _engine, _dir) = started();
@@ -1478,6 +1503,10 @@ fn the_browser_panes_buttons_say_in_the_pane_what_they_came_to() {
     assert!(link.starts_with("http://127.0.0.1:"), "{link}");
     assert!(link.contains("/install/"), "{link}");
     assert_eq!(pane.browser_message.as_deref(), Some("Link copied"));
+    // The server the link started is the connection the line met: the next frame keeps it.
+    app.refresh_settings_state(&mut pane);
+    assert_eq!(pane.browser_message.as_deref(), Some("Link copied"));
+    assert!(pane.browser_message_at.is_some());
     app.handle_settings(&A::CheckBrowserScript, &mut pane);
     assert_eq!(pane.browser_message, None);
     app.handle_settings(&A::InstallBrowserScript, &mut pane);

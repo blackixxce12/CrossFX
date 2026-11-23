@@ -944,6 +944,9 @@ pub struct SettingsState {
     /// The line under Settings ▸ Browser's buttons, translated: what the last of them came to
     /// when it is worth saying («Ссылка скопирована», or why no page could be opened).
     pub browser_message: Option<String>,
+    /// When [`SettingsState::browser_message`] was set: it goes [`BROWSER_MESSAGE_LIFETIME`]
+    /// later, or as soon as the connection it speaks of changes.
+    pub browser_message_at: Option<std::time::Instant>,
     /// A link «Скопировать ссылку» made, for the window layer to put on the clipboard (it has
     /// the egui context; the app layer does not). Taken by the window as soon as it is set.
     pub browser_clipboard: Option<String>,
@@ -1062,8 +1065,44 @@ impl SettingsState {
             browser: BrowserSummary::default(),
             speed_pick: None,
             browser_message: None,
+            browser_message_at: None,
             browser_clipboard: None,
         }
+    }
+
+    /// Set the line under Settings ▸ Browser's buttons (`None`: no line), its clock started at
+    /// `now`.
+    pub fn set_browser_message(&mut self, message: Option<String>, now: std::time::Instant) {
+        self.browser_message_at = message.is_some().then_some(now);
+        self.browser_message = message;
+    }
+
+    /// Take the line under Settings ▸ Browser's buttons down once it has been up for
+    /// [`BROWSER_MESSAGE_LIFETIME`] at `now`, or once `live` — what is known of the browser script
+    /// now — differs in the connection the line spoke of: whether the server listens, whether all
+    /// its ports are busy, whether a script polls. Then take `live` in.
+    pub fn refresh_browser(&mut self, live: &BrowserSummary, now: std::time::Instant) {
+        let connection = |b: &BrowserSummary| (b.listening, b.ports_busy, b.frames > 0);
+        if connection(&self.browser) != connection(live) {
+            self.set_browser_message(None, now);
+        }
+        if self.browser != *live {
+            self.browser.clone_from(live);
+        }
+        if self.browser_message_remaining(now) == Some(std::time::Duration::ZERO) {
+            self.set_browser_message(None, now);
+        }
+    }
+
+    /// How long the line under Settings ▸ Browser's buttons has left at `now`, while it is up:
+    /// what the window wakes for.
+    #[must_use]
+    pub fn browser_message_remaining(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let at = self.browser_message_at?;
+        Some(BROWSER_MESSAGE_LIFETIME.saturating_sub(now.saturating_duration_since(at)))
     }
 
     /// The echo reference combo's items — "Automatic", then each device's name — and the one
@@ -4413,6 +4452,9 @@ pub const COPY_LINK_TIP: &str = "Copies the link of a CrossFX page that installs
                                  a browser that is not your default one.";
 /// What «Скопировать ссылку» came to.
 pub const LINK_COPIED: &str = "Link copied";
+/// How long the line under the buttons («Ссылка скопирована», or why no page could be opened)
+/// stays up, unless the connection it speaks of changes first (review ua6).
+pub const BROWSER_MESSAGE_LIFETIME: std::time::Duration = std::time::Duration::from_secs(8);
 /// The managers line (item 8): the list follows `SCRIPTCAT_STATUS`.
 pub const NEEDS_MANAGER: &str = "Needs a script manager: %s.";
 /// The Chromium switch (item 8).
@@ -9853,6 +9895,50 @@ mod tests {
                 tone: BrowserTone::Status,
             }
         );
+    }
+
+    #[test]
+    fn the_line_under_the_browser_buttons_goes_with_its_time_or_its_connection() {
+        // Review ua6: «Ссылка скопирована» and the failure lines stayed for as long as the pane was
+        // open, the ports-busy line even after the ports were free and the status said connected.
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let busy = BrowserSummary {
+            ports_busy: true,
+            ..BrowserSummary::default()
+        };
+        let mut state = SettingsState {
+            browser: busy.clone(),
+            ..SettingsState::default()
+        };
+        state.set_browser_message(Some("busy".to_owned()), start);
+        state.refresh_browser(&busy, start + Duration::from_secs(1));
+        assert_eq!(state.browser_message.as_deref(), Some("busy"));
+        assert_eq!(
+            state.browser_message_remaining(start + Duration::from_secs(1)),
+            Some(BROWSER_MESSAGE_LIFETIME - Duration::from_secs(1))
+        );
+        // Counts that change while the connection stays: the line stays.
+        let busy_counted = BrowserSummary {
+            last_seen_days: Some(2),
+            ..busy.clone()
+        };
+        state.refresh_browser(&busy_counted, start + Duration::from_secs(2));
+        assert_eq!(state.browser_message.as_deref(), Some("busy"));
+        assert_eq!(state.browser, busy_counted, "the counts are taken in");
+        // The ports free and a script polls: the line goes at once.
+        let connected = connected();
+        state.refresh_browser(&connected, start + Duration::from_secs(3));
+        assert_eq!(state.browser_message, None);
+        assert_eq!(state.browser_message_at, None);
+        assert_eq!(state.browser, connected);
+        assert_eq!(state.browser_message_remaining(start), None);
+        // «Ссылка скопирована» goes on time.
+        state.set_browser_message(Some(LINK_COPIED.to_owned()), start);
+        state.refresh_browser(&connected, start + BROWSER_MESSAGE_LIFETIME / 2);
+        assert_eq!(state.browser_message.as_deref(), Some(LINK_COPIED));
+        state.refresh_browser(&connected, start + BROWSER_MESSAGE_LIFETIME);
+        assert_eq!(state.browser_message, None);
     }
 
     #[test]

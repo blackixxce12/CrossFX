@@ -5607,25 +5607,35 @@ impl App {
                 self.copy_speed_settings(state);
             }
             A::PickSpeedMode(mode) => state.speed_pick = Some(*mode),
+            // The line under the buttons speaks of the connection as the button met it: the pane
+            // takes that in now, so that only a later change takes the line down (review ua6).
             A::InstallBrowserScript => {
-                state.browser_message = self
+                let message = self
                     .install_browser_script()
                     .err()
                     .map(|err| self.browser_button_failed(&err));
+                state.set_browser_message(message, Instant::now());
+                state.browser.clone_from(&self.state.browser);
             }
             A::CheckBrowserScript => {
-                state.browser_message = self
+                let message = self
                     .check_browser_script()
                     .err()
                     .map(|err| self.browser_button_failed(&err));
+                state.set_browser_message(message, Instant::now());
+                state.browser.clone_from(&self.state.browser);
             }
-            A::CopyBrowserLink => match self.browser_link(crate::browser::NonceKind::Link) {
-                Ok(url) => {
-                    state.browser_clipboard = Some(url);
-                    state.browser_message = Some(tr(LINK_COPIED));
-                }
-                Err(err) => state.browser_message = Some(self.browser_button_failed(&err)),
-            },
+            A::CopyBrowserLink => {
+                let message = match self.browser_link(crate::browser::NonceKind::Link) {
+                    Ok(url) => {
+                        state.browser_clipboard = Some(url);
+                        tr(LINK_COPIED)
+                    }
+                    Err(err) => self.browser_button_failed(&err),
+                };
+                state.set_browser_message(Some(message), Instant::now());
+                state.browser.clone_from(&self.state.browser);
+            }
 
             // The window layer owns these: it has the viewport, the hotkey example is a
             // dialog-local hint, and the changelog and the calibration wizard are panes of their
@@ -5772,9 +5782,9 @@ impl App {
         // Settings ▸ Browser: the speed settings, which the selector, the menus, the trays, the
         // command line and D-Bus change under an open pane too, and what the browser script does.
         self.copy_speed_settings(state);
-        if state.browser != self.state.browser {
-            state.browser.clone_from(&self.state.browser);
-        }
+        // The line under the Browser tab's buttons goes after a while, or with the connection it
+        // spoke of (review ua6); the window wakes for it through `browser_message_at`.
+        state.refresh_browser(&self.state.browser, Instant::now());
         // A calibration applied while the pane is open is the pane's last-calibration line.
         if state.settings.calibration != self.settings.calibration {
             state
