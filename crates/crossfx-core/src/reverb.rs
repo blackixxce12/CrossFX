@@ -6,11 +6,15 @@
 //!
 //! - the stage itself (`crossfx_dsp::effects::hall::Hall`), which turns a strength into a wet
 //!   gain and a tank decay;
-//! - the setting (`ReverbStrength` in `speed.rs`), whose `wet_db` and `decay` are these
-//!   functions;
-//! - the loopback server's `/v1/state` `reverb` object, which hands the browser script the same
-//!   effective values ([`HallTuning::settings`]), so one setting and one tuning drive both the
-//!   Hall and the in-page reverb.
+//!
+//! and, once the later packages of item 3.10 land (they do not exist yet on this branch), the
+//! contract they are to meet:
+//!
+//! - the setting (`ReverbStrength` in `speed.rs`, WP1) is to take its `wet_db` and `decay` from
+//!   these functions rather than keep a copy;
+//! - the loopback server's `/v1/state` `reverb` object (WP2) is to hand the browser script the
+//!   same effective values ([`HallTuning::settings`]), so that one setting and one tuning drive
+//!   both the Hall and the in-page reverb.
 //!
 //! # The mapping
 //!
@@ -234,8 +238,9 @@ impl HallTuning {
     }
 
     /// The tuning `CROSSFX_HALL_TUNE` asks for, read once per process and kept: `None` while the
-    /// variable is unset, not Unicode, or does not parse ([`Self::parse`]). Status shows
-    /// `"reverb_tune": "env"` exactly while this is `Some`.
+    /// variable is unset, not Unicode, or does not parse ([`Self::parse`]). The contract for the
+    /// status of WP2/WP5, which does not show it yet: `"reverb_tune": "env"` exactly while this is
+    /// `Some`.
     #[must_use]
     pub fn from_env() -> Option<Self> {
         static TUNING: OnceLock<Option<HallTuning>> = OnceLock::new();

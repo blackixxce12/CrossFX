@@ -12,7 +12,7 @@ use crossfx_core::messages::{DspParams, ModeReverb};
 use crossfx_core::reverb::{self, HallTuning};
 use crossfx_dsp::biquad::{Section, calc_butterworth_highpass, calc_butterworth_lowpass};
 use crossfx_dsp::effects::dynamic_boost::MAX_OUTPUT;
-use crossfx_dsp::effects::hall::DRY_GAIN;
+use crossfx_dsp::effects::hall::{DRY_GAIN, MONO_FOLD};
 use crossfx_dsp::effects::{Chain, Hall};
 use crossfx_dsp::{Effect as _, Engine};
 use realfft::RealFftPlanner;
@@ -316,15 +316,26 @@ fn the_wet_starts_after_the_pre_delay_and_the_dry_is_never_delayed() {
 
 // ---- switching -------------------------------------------------------------------------------
 
-/// A steady 220 Hz tone at −6 dBFS on both channels through a stage, `seconds` long in 480-frame
-/// blocks, `change` called before each block with its index; the left channel out.
+/// The click tests' tone: 220 Hz at −6 dBFS, a cosine. Every fifth 480-frame block starts on a
+/// whole number of its cycles, so a switch at such a block lands on the tone's **peak**: a gain
+/// that stepped there instead of gliding would step the sample by the most it can. (A sine would
+/// put every such switch on a zero crossing, where a gain step does not move the sample at all.)
+fn peak_tone(frames: usize) -> Vec<f32> {
+    (0..frames)
+        .map(|n| 0.5 * (std::f32::consts::TAU * 220.0 * n as f32 / 48_000.0).cos())
+        .collect()
+}
+
+/// [`peak_tone`] on both channels through a stage, `seconds` long in 480-frame blocks, `change`
+/// called before each block with its index; the left channel out. The switches the tests make
+/// (blocks 100, 200, 230, 300) all land on a peak; 230 is 2.3 s, 506 cycles.
 fn tone_through(
     hall: &mut Hall,
     seconds: f32,
     mut change: impl FnMut(&mut Hall, usize),
 ) -> Vec<f32> {
     let frames = (48_000.0 * seconds) as usize;
-    let mut out = interleave(&sine(frames, 48_000.0, 220.0, 0.5), 2);
+    let mut out = interleave(&peak_tone(frames), 2);
     for (block, chunk) in out.chunks_mut(480 * 2).enumerate() {
         change(hall, block);
         hall.process(chunk, 2);
@@ -355,7 +366,7 @@ fn engaging_fades_the_reverb_in_without_a_click() {
         "engaging stepped by {transition}, the steady sounds by {bound}"
     );
     // Before the switch the stage did not touch the tone.
-    assert_eq!(before, &sine(48_000, 48_000.0, 220.0, 0.5)[..]);
+    assert_eq!(before, &peak_tone(48_000)[..]);
 }
 
 #[test]
@@ -377,10 +388,7 @@ fn disengaging_lets_the_tail_ring_out_without_a_click_and_stops_after_it() {
     assert!(!hall.is_active());
     let ring = (1.5 * reverb::rt60_from_decay(f64::from(reverb::decay(100))) * 48_000.0) as usize;
     let after = 48_000 * 3 + ring + 480;
-    assert_eq!(
-        &out[after..],
-        &sine(48_000 * 9, 48_000.0, 220.0, 0.5)[after..]
-    );
+    assert_eq!(&out[after..], &peak_tone(48_000 * 9)[after..]);
 }
 
 #[test]
@@ -473,6 +481,135 @@ fn a_new_strength_glides_the_wet_and_the_decay_without_a_click() {
         assert_ne!(decays[311], target, "{from} -> {to}: landed after 100 ms");
         assert_eq!(decays[321], target, "{from} -> {to}: not landed by 200 ms");
         assert_eq!(hall.strength(), Some(to));
+    }
+}
+
+// ---- the ramps themselves ---------------------------------------------------------------------
+//
+// The click tests above bound the largest step; these pin each ramp's length and shape, so that a
+// ramp shortened to a jump fails here whatever the tone does at the switch.
+
+/// The dry gain a stage plays on each of its first `frames` frames: a constant input, so the
+/// output over the input is the gain while the wet has not arrived (the pre-delay alone is 25 ms,
+/// 1 200 frames; the first wet sample comes about 9 ms after it).
+fn dry_gains(hall: &mut Hall, frames: usize) -> Vec<f32> {
+    let mut buffer = vec![0.5_f32; frames * 2];
+    hall.process(&mut buffer, 2);
+    channel(&buffer, 2, 0).iter().map(|s| s / 0.5).collect()
+}
+
+/// `gains` is a straight line from `from` to `to` over `frames` frames, landed from then on.
+fn assert_linear(gains: &[f32], from: f32, to: f32, frames: usize, what: &str) {
+    for (n, &gain) in gains.iter().enumerate() {
+        let expected = if n + 1 >= frames {
+            to
+        } else {
+            from + (to - from) * (n + 1) as f32 / frames as f32
+        };
+        // A frame's step is 1.1e-4; the ramp's own rounding over 960 steps stays well under it.
+        assert!(
+            (gain - expected).abs() < 5e-5,
+            "{what}, frame {n}: {gain} against {expected}"
+        );
+    }
+}
+
+#[test]
+fn the_dry_glides_in_a_straight_line_over_twenty_ms_both_ways() {
+    let glide = crossfx_dsp::smooth::glide_frames(48_000.0) as usize;
+    assert_eq!(glide, 960);
+    // Engaging from rest: 0 dB down to −1 dB.
+    let mut hall = Hall::new(48_000.0);
+    hall.set_mode(ModeReverb::DEFAULT_HALL);
+    assert_linear(
+        &dry_gains(&mut hall, 1_100),
+        1.0,
+        DRY_GAIN,
+        glide,
+        "engaging",
+    );
+    // Disengaging, on a tank nothing has reached yet: −1 dB back up to 0 dB.
+    let mut hall = engaged(48_000.0, 50, HallTuning::DEFAULT);
+    hall.set_mode(ModeReverb::Off);
+    assert_linear(
+        &dry_gains(&mut hall, 1_100),
+        DRY_GAIN,
+        1.0,
+        glide,
+        "disengaging",
+    );
+}
+
+/// Two stereo runs of one input in one block each: the second's wet over the first's, frame by
+/// frame, wherever the first's is large enough to divide by, from frame `from` on.
+fn wet_ratios(reference: &[f32], other: &[f32], from: usize) -> Vec<(usize, f32)> {
+    channel(reference, 2, 0)
+        .iter()
+        .zip(channel(other, 2, 0))
+        .enumerate()
+        .skip(from)
+        .filter(|(_, (r, _))| r.abs() > 1e-4)
+        .map(|(n, (r, o))| (n, o / r))
+        .collect()
+}
+
+#[test]
+fn engaged_from_rest_the_wet_fades_in_over_a_hundred_ms() {
+    // One impulse, into a stage engaged from rest and into one whose wet has landed, once the
+    // feed's own 20 ms fade-in is over. Their tanks hear the same thing, so the ratio of their
+    // outputs after the impulse is the wet's fade-in itself.
+    let frames = 9_600;
+    let mut impulse = vec![0.0_f32; frames * 2];
+    impulse[1_920] = 1.0;
+    impulse[1_921] = 1.0;
+    let mut landed = engaged(48_000.0, 50, HallTuning::DEFAULT);
+    let mut reference = impulse.clone();
+    landed.process(&mut reference, 2);
+    let mut fading = Hall::new(48_000.0);
+    fading.set_mode(ModeReverb::DEFAULT_HALL);
+    let mut faded = impulse;
+    fading.process(&mut faded, 2);
+
+    let engage = (48_000.0 * crossfx_dsp::effects::hall::ENGAGE_SECONDS).round() as usize;
+    assert_eq!(engage, 4_800);
+    let ratios = wet_ratios(&reference, &faded, 961);
+    // Compared both while the fade is under way (the impulse's wet arrives about 34 ms after it,
+    // at 54 ms) and after.
+    assert!(ratios.iter().filter(|(n, _)| *n < 4_000).count() > 100);
+    assert!(ratios.iter().filter(|(n, _)| *n >= engage).count() > 1_000);
+    for (n, ratio) in ratios {
+        let expected = ((n + 1) as f32 / engage as f32).min(1.0);
+        assert!(
+            (ratio - expected).abs() < 1e-3,
+            "frame {n}: the wet at {ratio} of its level, {expected} wanted"
+        );
+    }
+}
+
+#[test]
+fn disengaging_fades_the_feed_into_the_tank_over_twenty_ms() {
+    // An impulse 480 frames after the switch, half way down the feed's fade, against the same
+    // impulse into a stage still engaged: its tail is the feed's value there times the other's.
+    let frames = 9_600;
+    let mut impulse = vec![0.0_f32; frames * 2];
+    impulse[960] = 1.0;
+    impulse[961] = 1.0;
+    let mut on = engaged(48_000.0, 50, HallTuning::DEFAULT);
+    let mut reference = impulse.clone();
+    on.process(&mut reference, 2);
+    let mut off = engaged(48_000.0, 50, HallTuning::DEFAULT);
+    off.set_mode(ModeReverb::Off);
+    let mut fed = impulse;
+    off.process(&mut fed, 2);
+
+    let feed = 1.0 - 481.0 / 960.0;
+    let ratios = wet_ratios(&reference, &fed, 481);
+    assert!(ratios.len() > 1_000, "too little wet to compare");
+    for (n, ratio) in ratios {
+        assert!(
+            (ratio - feed).abs() < 1e-3,
+            "frame {n}: {ratio} of the engaged tail, the feed is at {feed}"
+        );
     }
 }
 
@@ -684,17 +821,42 @@ fn a_stage_without_an_arena_never_engages() {
 }
 
 #[test]
-fn mono_folds_both_wet_sides_into_the_one_channel() {
-    let input = pink(48_000, 48_000.0, 0.1, 13);
-    let mut mono_hall = engaged(48_000.0, 50, HallTuning::DEFAULT);
-    let mut mono = input.clone();
-    run(&mut mono_hall, &mut mono, 1, 480);
-    let mut stereo_hall = engaged(48_000.0, 50, HallTuning::DEFAULT);
-    let mut stereo = interleave(&input, 2);
-    run(&mut stereo_hall, &mut stereo, 2, 480);
-    for (n, &m) in mono.iter().enumerate() {
-        let folded = (stereo[n * 2] + stereo[n * 2 + 1]) * 0.5;
-        assert!((m - folded).abs() < 1e-5, "frame {n}: {m} against {folded}");
+fn mono_folds_both_wet_sides_into_the_one_channel_at_the_strengths_level() {
+    let input = pink(48_000 * 6, 48_000.0, 0.1, 13);
+    for strength in [10, 50, 100] {
+        let mut mono_hall = engaged(48_000.0, strength, HallTuning::DEFAULT);
+        let mut mono = input.clone();
+        run(&mut mono_hall, &mut mono, 1, 480);
+        let mut stereo_hall = engaged(48_000.0, strength, HallTuning::DEFAULT);
+        let mut stereo = interleave(&input, 2);
+        run(&mut stereo_hall, &mut stereo, 2, 480);
+        // The one channel is the dry and both wet sides at −3 dB each.
+        for (n, (&m, &x)) in mono.iter().zip(&input).enumerate() {
+            let dry = x * DRY_GAIN;
+            let wet = (stereo[n * 2] - dry + stereo[n * 2 + 1] - dry) * MONO_FOLD;
+            assert!(
+                (m - (dry + wet)).abs() < 1e-5,
+                "{strength} %, frame {n}: {m} against {}",
+                dry + wet
+            );
+        }
+        // The sides are decorrelated, so that sum plays at the level a stereo channel does: the
+        // strength's, not 3 dB under it.
+        let skip = 48_000 * 2;
+        let wet: Vec<f32> = mono
+            .iter()
+            .zip(&input)
+            .skip(skip)
+            .map(|(m, x)| m - x * DRY_GAIN)
+            .collect();
+        let dry: Vec<f32> = input.iter().skip(skip).map(|x| x * DRY_GAIN).collect();
+        let level = 20.0 * (rms(&wet) / rms(&dry)).log10();
+        let wanted = f64::from(reverb::wet_db(strength));
+        println!("mono, {strength} %: wet {level:.2} dB, {wanted:.2} wanted");
+        assert!(
+            (level - wanted).abs() <= 0.5,
+            "mono, {strength} %: wet {level:.2} dB against {wanted:.2}"
+        );
     }
 }
 
@@ -864,6 +1026,101 @@ fn a_hall_engaged_before_anything_is_heard_lands_at_once() {
         buffer.iter().zip(&dry).all(|(a, b)| (a - b).abs() < 1e-6),
         "the Hall faded in on a chain nobody had heard"
     );
+}
+
+/// Two engines with the Hall engaged at 100 % play the same loud tone in 480-frame blocks; at
+/// 2 s, `act` is done to the first one. Their left channels out, and the 2 s point in frames.
+fn two_engines(act: impl FnOnce(&mut Engine)) -> (Vec<f32>, Vec<f32>, usize) {
+    let params = DspParams {
+        mode_reverb: ModeReverb::Hall { strength: 100 },
+        ..DspParams::default()
+    };
+    let mut told = Engine::new(48_000.0, 1_024, 2);
+    told.apply(&params);
+    let mut untold = Engine::new(48_000.0, 1_024, 2);
+    untold.apply(&params);
+    let input = interleave(&peak_tone(48_000 * 4), 2);
+    let (mut a, mut b) = (input.clone(), input);
+    let mut act = Some(act);
+    for (block, (x, y)) in a.chunks_mut(960).zip(b.chunks_mut(960)).enumerate() {
+        if block == 200
+            && let Some(act) = act.take()
+        {
+            act(&mut told);
+        }
+        told.process(x, 2);
+        untold.process(y, 2);
+    }
+    (channel(&a, 2, 0), channel(&b, 2, 0), 96_000)
+}
+
+#[test]
+fn reset_filter_state_leaves_the_halls_tail_ringing() {
+    // The app sends `ResetFilterState` while music plays: a preset with another band count, the
+    // band count edited, the power button's follow-up, a system wake. It clears the equalizer, the
+    // leveller and the five effects as it always did, the limiter's look-ahead included, which
+    // refills within 36 frames; the Hall keeps its tank. So from a few milliseconds after the
+    // event on, the engine plays what an engine never told plays, the reverb included: no cut
+    // tail, no stretch of dry sound while a new one builds.
+    use crossfx_core::messages::DspEvent;
+    let (told, untold, at) = two_engines(|engine| {
+        engine.handle_event(DspEvent::ResetFilterState);
+        assert!(engine.hall().is_engaged());
+    });
+    let wet_level = rms(&untold[at..at + 48_000]
+        .iter()
+        .zip(peak_tone(48_000 * 4)[at..].iter())
+        .map(|(out, x)| out - x * DRY_GAIN)
+        .collect::<Vec<f32>>());
+    assert!(wet_level > 0.1, "the wet should be loud here: {wet_level}");
+    let after = |a: &[f32], b: &[f32]| {
+        let difference: Vec<f32> = a[at + 96..at + 48_000]
+            .iter()
+            .zip(&b[at + 96..at + 48_000])
+            .map(|(x, y)| x - y)
+            .collect();
+        (rms(&difference), peak(&difference))
+    };
+    let (difference, largest) = after(&told, &untold);
+    assert!(
+        difference < wet_level * 1e-3 && largest < 1e-3,
+        "the Hall's tail changed after ResetFilterState: {difference} RMS, {largest} peak, the wet \
+         {wet_level}"
+    );
+    // The hard reset of a format change does drop it: the measure tells the two apart.
+    let (dropped, untold, _) = two_engines(Engine::reset);
+    let (difference, _) = after(&dropped, &untold);
+    assert!(
+        difference > wet_level * 0.1,
+        "a hard reset should drop the tail: {difference} against the wet {wet_level}"
+    );
+}
+
+#[test]
+fn the_chain_clears_its_filter_history_without_the_hall_and_resets_it_with() {
+    let mut chain = Chain::new(48_000.0);
+    chain.apply(&DspParams {
+        mode_reverb: ModeReverb::Hall { strength: 100 },
+        ..DspParams::default()
+    });
+    let mut music = interleave(&pink(48_000, 48_000.0, 0.2, 47), 2);
+    chain.process(&mut music, 2);
+    chain.clear_filter_history();
+    // The Hall still rings into silence, and a new strength glides rather than landing, the
+    // Hall having been heard.
+    chain.apply(&DspParams {
+        mode_reverb: ModeReverb::Hall { strength: 10 },
+        ..DspParams::default()
+    });
+    assert_ne!(chain.hall().decay(), reverb::decay(10), "landed at once");
+    let mut silence = vec![0.0; 2 * 4_800];
+    chain.process(&mut silence, 2);
+    assert!(peak(&silence) > 1e-3, "the tail was cut");
+    // A reset drops it.
+    chain.reset();
+    let mut silence = vec![0.0; 2 * 4_800];
+    chain.process(&mut silence, 2);
+    assert!(peak(&silence) < 1e-6, "a reset kept the tail");
 }
 
 #[test]

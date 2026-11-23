@@ -531,7 +531,9 @@ impl Engine {
             DspEvent::ResetFilterState => {
                 self.eq.reset();
                 self.leveller.reset();
-                self.chain.reset();
+                // Not the Slowed + Reverb Hall's tank: the app sends this while music plays, and
+                // a tail cut between two samples would click (`Chain::clear_filter_history`).
+                self.chain.clear_filter_history();
             }
             DspEvent::ResetSpectrum => self.spectrum.reset(),
             DspEvent::ResetProcessedTime => self.processed_samples = 0,

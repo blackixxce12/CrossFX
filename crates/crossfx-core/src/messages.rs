@@ -101,7 +101,8 @@ pub struct DspParams {
 /// and tank decay — is [`crate::reverb`]'s, shared with the setting and the browser script.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ModeReverb {
-    /// No reverb: the stage is not run, and a tail still ringing from before rings out.
+    /// No reverb. A tail still ringing from before rings out — the chain runs the stage for that
+    /// long, with nothing more fed into it — and then the stage stops and is not run at all.
     #[default]
     Off,
     /// The Hall at `strength` per cent, [`crate::reverb::STRENGTH_MIN`] to

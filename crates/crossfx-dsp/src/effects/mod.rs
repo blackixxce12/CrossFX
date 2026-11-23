@@ -145,6 +145,9 @@ pub struct Chain {
     /// because an effect switched off is heard too, as the signal it lets through, and only the
     /// chain sees that.
     heard: bool,
+    /// The same for the Hall alone: cleared only when the Hall's own history is
+    /// ([`Chain::reset`]), not by [`Chain::clear_filter_history`], which leaves a tail ringing.
+    hall_heard: bool,
 }
 
 impl Chain {
@@ -180,6 +183,7 @@ impl Chain {
             sample_rate,
             power: true,
             heard: false,
+            hall_heard: false,
         }
     }
 
@@ -190,10 +194,10 @@ impl Chain {
     }
 
     /// Engage, disengage or move the Hall ([`Hall::set_mode`]); landed at once until the chain has
-    /// been heard, as a new amount is.
+    /// been heard since the Hall was last cleared, as a new amount is.
     pub fn set_mode_reverb(&mut self, mode: ModeReverb) {
         self.hall.set_mode(mode);
-        if !self.heard {
+        if !self.hall_heard {
             self.hall.settle();
         }
     }
@@ -323,13 +327,26 @@ impl Chain {
         self.set_mode_reverb(params.mode_reverb);
     }
 
-    /// Clear every effect's history. Until audio goes through again, a new amount lands at once.
+    /// Clear every effect's history, the Hall's included. Until audio goes through again, a new
+    /// amount lands at once. For the power switch, a format change and the engine's recovery from
+    /// a non-finite block, where the sound is broken anyway.
     pub fn reset(&mut self) {
+        self.clear_filter_history();
+        self.hall.reset();
+        self.hall_heard = false;
+    }
+
+    /// Clear the five effects' history and leave the Hall's tank alone: what
+    /// [`crossfx_core::messages::DspEvent::ResetFilterState`] asks for, which the app sends while
+    /// music plays. The Hall's tank holds valid, stable audio rather than stale filter history,
+    /// and dropping it there would cut its tail between two samples (see the module documentation
+    /// of [`hall`]). Until audio goes through again, a new amount of the five lands at once; the
+    /// Hall, still ringing, keeps gliding.
+    pub fn clear_filter_history(&mut self) {
         self.fidelity.reset();
         self.ambience.reset();
         self.surround.reset();
         self.bass.reset();
-        self.hall.reset();
         self.dynamic_boost.reset();
         self.heard = false;
     }
@@ -353,6 +370,7 @@ impl Chain {
         }
         if !buffer.is_empty() {
             self.heard = true;
+            self.hall_heard = true;
         }
         if self.fidelity.is_active() {
             self.fidelity.process(buffer, channels);

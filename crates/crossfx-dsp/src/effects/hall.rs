@@ -24,8 +24,8 @@
 //! # Switching
 //!
 //! - **Engage** ([`Hall::set_mode`] with [`ModeReverb::Hall`]): the tank is emptied before it next
-//!   runs, the wet fades in from nothing over [`ENGAGE_SECONDS`] and the dry from 0 dB to −1 dB
-//!   over [`GLIDE_SECONDS`]. Engaged again while a tail is still ringing, it never stopped, so the
+//!   runs, the wet fades in from nothing over [`ENGAGE_SECONDS`], and the feed into the tank fades
+//!   in and the dry from 0 dB to −1 dB, both over [`GLIDE_SECONDS`]. Engaged again while a tail is still ringing, it never stopped, so the
 //!   tank is kept and only the feed and the dry glide back.
 //! - **Disengage** ([`ModeReverb::Off`]): the feed into the tank fades to nothing and the dry back
 //!   to 0 dB, both over [`GLIDE_SECONDS`]; the tail rings out at its own pace. The stage goes
@@ -33,8 +33,16 @@
 //!   −120 dBFS, or after 1.5 × the RT60 of its decay ([`crossfx_core::reverb::rt60_from_decay`]),
 //!   whichever comes first.
 //! - **A fast stop** ([`Hall::reset`], [`Hall::set_sample_rate`]): the tail is dropped at once.
-//!   The engine makes both inside its existing dip or format change: CrossFX switched off or on,
-//!   a device change, `ResetFilterState`, a new rate.
+//!   It comes only where the sound is broken anyway: CrossFX switched off or on (the engine's
+//!   dip), a new rate or channel count or a new stream (a format change or a stream restart), and
+//!   the engine's recovery from a non-finite block.
+//! - **`ResetFilterState` leaves the Hall alone** ([`super::Chain::clear_filter_history`]). The
+//!   app sends it while music plays — a preset with another band count, the band count edited,
+//!   the power button's follow-up, a system wake — to clear stale filter history; the tank holds
+//!   valid, stable audio, and dropping it there would cut a tail up to 0.25 dB under the music
+//!   between two samples and leave the sound dry while a new one built. Engaged, it carries on;
+//!   ringing out, it rings on; after a wake the tail left from before the sleep dies away under
+//!   the engine's two-second wake mute.
 //! - **A new strength while engaged:** the wet gain glides over [`GLIDE_SECONDS`]; the decay
 //!   glides over [`DECAY_GLIDE_SECONDS`] in one step per block. It stays inside
 //!   [`crossfx_core::reverb::DECAY_MIN`]..=[`crossfx_core::reverb::DECAY_MAX`], far below one, so
@@ -46,7 +54,10 @@
 //! # Real time
 //!
 //! One arena, sized at construction for [`MAX_SAMPLE_RATE`] and never grown, holds every line;
-//! a rate change re-slices it and clears it. Nothing per sample allocates, locks, divides or calls
+//! it is written once at construction, off the audio thread, so that none of its pages is first
+//! touched in an audio callback. A rate change re-slices it. Clearing it is deferred to the next
+//! block the stage runs, and covers only as much of it as has been written since it was last
+//! clear: a reset of a stage that never engaged writes nothing. Nothing per sample allocates, locks, divides or calls
 //! a transcendental function: the two LFOs are one rotating phasor, renormalised once a block;
 //! the decay's glide and the gate's bookkeeping run once a block. The crate forbids `unsafe`, so
 //! there is no flush-to-zero: [`DENORM_BIAS`] on the tank's input keeps every recursion above the
@@ -55,7 +66,9 @@
 //! # Layout
 //!
 //! Like Ambience and Surround, the stage works on the front pair ([`Hall::set_front_pair`]). Mono:
-//! the tank hears the one channel and both wet sides are summed back into it at half each. 5.1 and
+//! the tank hears the one channel and both wet sides are summed back into it at −3 dB each
+//! (`1/√2`): the two sides are decorrelated, so that sum has one side's RMS and the wet plays at
+//! the strength's level, as it does on each channel of a stereo device. 5.1 and
 //! 7.1: the tank hears the front pair and the centre at −3 dB ([`Hall::set_centre_channel`]);
 //! the wet goes to the front pair only, and the centre, the subwoofer and the surrounds keep their
 //! signal untouched.
@@ -115,6 +128,9 @@ const BANDWIDTH_HZ: f64 = 9_000.0;
 const OUTPUT_SCALE: Real = 0.6;
 /// −3 dB, the centre's share of the tank's input on 5.1 and 7.1.
 const CENTRE_SEND: Real = std::f32::consts::FRAC_1_SQRT_2;
+/// −3 dB, each wet side's share of a mono device's one channel. Public so that the tests can fold
+/// a stereo run the way the stage folds.
+pub const MONO_FOLD: Real = std::f32::consts::FRAC_1_SQRT_2;
 
 /// The lines, by index into [`Layout::lengths`].
 const PRE: usize = 0;
@@ -158,7 +174,13 @@ const RIGHT_TAPS: [(usize, f64, Real); 7] = [
 /// The wet path's gain on pink noise with unity output gain, dB, against the decay: what the wet
 /// gain is divided by so that the wet's RMS lands on the strength's level. Measured on 30 s of
 /// band-limited (20 Hz–20 kHz) pink noise at 48 kHz, the same in both channels, with the default
-/// tuning (`hall_calibration` in the stage's tests prints it again); linear between the points.
+/// tuning; linear between the points. Nothing re-measures the table: after a change to the tank or
+/// the tuning, `at_the_default_strength_the_tail_and_the_level_are_the_designs_at_every_rate`,
+/// `at_the_ends_of_the_slider_the_tail_and_the_level_are_the_designs` and
+/// `the_tuning_moves_the_centre_and_the_strength_moves_around_it` in `tests/hall.rs` say whether it
+/// still holds. They print the levels they measure (`--nocapture`), and a level `x` dB away from
+/// the strength's [`crossfx_core::reverb::wet_db`] is the table `x` dB off at that strength's decay:
+/// add `x` to the point to correct it.
 const TANK_GAIN_DB: [(Real, Real); 5] = [
     (0.53, -0.550),
     (0.57, -0.247),
@@ -371,6 +393,9 @@ pub struct Hall {
     phase: Phase,
     /// The tank still holds a previous engagement's audio and is to be emptied before it runs.
     clear_pending: bool,
+    /// How much of the arena, from its start, may hold anything but zeros: the most the lines
+    /// have covered since it was last cleared, whatever the rate. A clear writes this much.
+    dirty_len: usize,
     /// The tail gate has stopped the tank (see the module documentation).
     parked: bool,
     quiet_frames: u64,
@@ -396,7 +421,9 @@ impl Hall {
     #[must_use]
     pub fn with_tuning(sample_rate: Real, tuning: HallTuning) -> Self {
         let arena_len = Layout::for_rate(MAX_SAMPLE_RATE).total();
-        Self::build(sample_rate, tuning, vec![0.0; arena_len].into_boxed_slice())
+        let mut arena = vec![0.0; arena_len].into_boxed_slice();
+        prefault(&mut arena);
+        Self::build(sample_rate, tuning, arena)
     }
 
     /// A stage with no arena, for an engine that never plays the reverb (a per-application route):
@@ -434,6 +461,7 @@ impl Hall {
             strength: None,
             phase: Phase::Idle,
             clear_pending: false,
+            dirty_len: 0,
             parked: false,
             quiet_frames: 0,
             glide_frames: 1,
@@ -585,7 +613,10 @@ impl Hall {
                 self.decay_frames_left = 0;
                 self.gains.wet = Ramp::new(0.0);
                 self.gains.wet.glide_to(self.wet_target, self.engage_frames);
-                self.gains.feed = Ramp::new(1.0);
+                // The feed fades in too: music switched into an empty tank mid-waveform is a
+                // step, and its transient would reach the output through the fading wet.
+                self.gains.feed = Ramp::new(0.0);
+                self.gains.feed.glide_to(1.0, frames);
                 self.gains.dry.glide_to(DRY_GAIN, frames);
             }
             Phase::Engaged | Phase::Ringing(_) => {
@@ -639,8 +670,11 @@ impl Hall {
 
     /// Clear all history — a fast stop. A tail ringing out is dropped and the stage goes idle; an
     /// engaged stage stays engaged, its glides landed, on an empty tank.
+    ///
+    /// The delay memory itself is emptied when the stage next runs, and only as far as it has been
+    /// written ([`Hall::process`]): the chain resets on every power switch and format change, on
+    /// every lane, and a stage idle since its last clear has nothing to write.
     pub fn reset(&mut self) {
-        self.arena.fill(0.0);
         self.clear_state();
         self.gains.settle();
         self.decay = self.decay_target;
@@ -648,8 +682,8 @@ impl Hall {
         if self.phase != Phase::Engaged {
             self.go_idle();
         }
-        // Whatever the phase, the tank is empty now.
-        self.clear_pending = false;
+        // Whatever the phase, the tank is empty before it runs again.
+        self.clear_pending = true;
     }
 
     /// Everything but the delay memory.
@@ -667,13 +701,14 @@ impl Hall {
         self.quiet_frames = 0;
     }
 
-    /// Empty the part of the arena the current rate's lines occupy: the rest is zero already,
-    /// since a rate change clears it all.
+    /// Empty as much of the arena as the lines have written since it was last clear, at this rate
+    /// or an earlier one (`dirty_len`); the rest is zero already.
     fn clear_tank(&mut self) {
-        let used = self.layout.total().min(self.arena.len());
-        if let Some(tank) = self.arena.get_mut(..used) {
+        let dirty = self.dirty_len.min(self.arena.len());
+        if let Some(tank) = self.arena.get_mut(..dirty) {
             tank.fill(0.0);
         }
+        self.dirty_len = 0;
         self.clear_state();
         self.clear_pending = false;
     }
@@ -844,6 +879,8 @@ impl Hall {
         if self.clear_pending {
             self.clear_tank();
         }
+        // What this block's ticks are about to write.
+        self.dirty_len = self.dirty_len.max(self.layout.total());
         self.begin_block(frames);
         let decay = self.decay;
         let gliding = self.gains.is_gliding();
@@ -860,7 +897,8 @@ impl Hall {
                     .tick_general(0, dry * self.gains.feed.value())
                     + DENORM_BIAS;
                 let (l, r) = self.tick(fed, decay);
-                let wet = (l + r) * 0.5 * self.gains.wet.value();
+                // −3 dB each: the sides are decorrelated, so the sum keeps one side's level.
+                let wet = (l + r) * MONO_FOLD * self.gains.wet.value();
                 wet_peak = wet_peak.max(wet.abs());
                 *sample = dry * self.gains.dry.value() + wet;
             }
@@ -939,6 +977,20 @@ impl Hall {
     }
 }
 
+/// Write one float in every 4 KiB page of a freshly allocated arena, so that the system backs each
+/// page now, on the thread that builds the stage, and none is first touched — a page fault, and on
+/// Windows a demand-zero fault — inside an audio callback. `vec![0.0; n]` gets pages that are only
+/// mapped, and a store of a zero the compiler can see would be dropped as redundant: the value goes
+/// through [`std::hint::black_box`].
+fn prefault(arena: &mut [Real]) {
+    const FLOATS_PER_PAGE: usize = 4_096 / std::mem::size_of::<Real>();
+    for page in arena.chunks_mut(FLOATS_PER_PAGE) {
+        if let Some(first) = page.first_mut() {
+            *first = std::hint::black_box(0.0);
+        }
+    }
+}
+
 /// `seconds` at `sample_rate` in frames, never zero.
 fn frames_for(seconds: Real, sample_rate: Real) -> u32 {
     let frames = (sample_rate * seconds).round();
@@ -961,5 +1013,73 @@ impl fmt::Debug for Hall {
             .field("tuning", &self.tuning)
             .field("arena_floats", &self.arena.len())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn music(frames: usize) -> Vec<Real> {
+        (0..frames * 2)
+            .map(|n| ((n as Real) * 0.013).sin() * 0.4)
+            .collect()
+    }
+
+    #[test]
+    fn a_reset_of_a_stage_that_never_engaged_writes_nothing() {
+        let mut hall = Hall::new(48_000.0);
+        hall.reset();
+        hall.set_sample_rate(96_000.0);
+        hall.reset();
+        assert_eq!(hall.dirty_len, 0);
+        assert!(!hall.is_active());
+        let mut block = music(480);
+        let before = block.clone();
+        // Idle: the chain would not run it, and run all the same it leaves the block alone.
+        hall.process(&mut block, 2);
+        assert_eq!(block, before);
+        assert_eq!(hall.dirty_len, 0, "an idle stage wrote its arena");
+    }
+
+    #[test]
+    fn a_reset_defers_the_clear_and_the_clear_covers_what_an_earlier_rate_wrote() {
+        let mut hall = Hall::new(192_000.0);
+        hall.set_mode(ModeReverb::Hall { strength: 100 });
+        hall.settle();
+        let mut block = music(4_800);
+        hall.process(&mut block, 2);
+        let wide = hall.layout.total();
+        assert_eq!(hall.dirty_len, wide);
+        assert!(hall.arena[..wide].iter().any(|s| *s != 0.0));
+
+        // A new rate: nothing is written yet, the clear waits for the next block.
+        hall.set_sample_rate(48_000.0);
+        assert!(hall.clear_pending);
+        let narrow = hall.layout.total();
+        assert!(narrow < wide);
+        let mut block = music(480);
+        hall.process(&mut block, 2);
+        assert!(
+            hall.arena[narrow..].iter().all(|s| *s == 0.0),
+            "what the higher rate wrote beyond the new lines was not cleared"
+        );
+        assert_eq!(hall.dirty_len, narrow);
+
+        // A reset of an engaged stage clears on its next block too, and leaves the tank empty.
+        hall.reset();
+        assert!(hall.is_engaged());
+        assert!(hall.clear_pending);
+        let mut silence = vec![0.0; 2 * 480];
+        hall.process(&mut silence, 2);
+        assert!(silence.iter().all(|s| s.abs() < 1e-20));
+    }
+
+    #[test]
+    fn the_arena_is_written_at_construction() {
+        // Every page holds a written zero: nothing to observe but the values, which must be zero.
+        let hall = Hall::new(48_000.0);
+        assert!(hall.arena.iter().all(|s| *s == 0.0));
+        assert_eq!(hall.dirty_len, 0);
     }
 }
