@@ -271,7 +271,8 @@ impl InputEngine {
     /// does not have to branch on direction.
     pub fn handle_event(&mut self, event: DspEvent) {
         match event {
-            DspEvent::ResetFilterState => self.chain.reset(),
+            // The voice chain has no reverb to keep ringing: both clear everything.
+            DspEvent::ResetFilterState | DspEvent::ResetAfterWake => self.chain.reset(),
             DspEvent::ResetSpectrum => self.spectrum.reset(),
             DspEvent::ResetProcessedTime => self.processed_samples = 0,
             DspEvent::ResetCaptureStats => self.reset_capture_stats(),

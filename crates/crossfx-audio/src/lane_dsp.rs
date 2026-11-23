@@ -321,7 +321,12 @@ pub(crate) fn build(
 ) -> (PerDirection<LaneDsp>, ChainHandover) {
     let (handover, replacement, retired) = ChainHandover::new();
     let dsp = PerDirection {
-        output: LaneDsp::Output(OutputDsp::new(params, meters.output, events.output)),
+        output: LaneDsp::Output(OutputDsp::new(
+            params,
+            meters.output,
+            events.output,
+            Hall::Lane,
+        )),
         input: LaneDsp::Input(InputDsp::new(
             input_params,
             meters.input,
@@ -402,7 +407,8 @@ pub(crate) fn route(
     match params {
         RouteParams::Output(params) => {
             let (writer, reader) = TripleBuffer::new(&params).split();
-            let dsp = LaneDsp::Output(OutputDsp::new(reader, meters, events));
+            // A route never plays the Slowed + Reverb Hall (design 3.10, 4.5): built without it.
+            let dsp = LaneDsp::Output(OutputDsp::new(reader, meters, events, Hall::Absent));
             (dsp, RouteParamsWriter::Output(writer), None, sender)
         }
         RouteParams::Input(params) => {
@@ -418,6 +424,18 @@ pub(crate) fn route(
             )
         }
     }
+}
+
+/// Whether a music chain carries the Slowed + Reverb Hall (item 3.10, design §4.5).
+///
+/// The output lane's does ([`build`]): CrossFX's reverb plays wherever that lane plays. A
+/// per-application route's does not ([`route`]): its parameters come from the route's own preset
+/// with [`crossfx_core::ModeReverb::Off`], and its engine is built without the Hall's arena
+/// (about 600 kB), so even a snapshot that carried a `Hall` value would change no sample there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hall {
+    Lane,
+    Absent,
 }
 
 /// The output lane's DSP: the music chain and the paths that address it.
@@ -441,13 +459,25 @@ pub(crate) struct OutputDsp {
 }
 
 impl OutputDsp {
-    fn new(params: Output<DspParams>, meters: Input<Meters>, events: Receiver<DspEvent>) -> Self {
+    fn new(
+        params: Output<DspParams>,
+        meters: Input<Meters>,
+        events: Receiver<DspEvent>,
+        hall: Hall,
+    ) -> Self {
         Self {
-            engine: Box::new(DspEngine::new(
-                DEFAULT_SAMPLE_RATE as f32,
-                MAX_QUANTUM_FRAMES,
-                MIN_CHANNELS as usize,
-            )),
+            engine: Box::new(match hall {
+                Hall::Lane => DspEngine::new(
+                    DEFAULT_SAMPLE_RATE as f32,
+                    MAX_QUANTUM_FRAMES,
+                    MIN_CHANNELS as usize,
+                ),
+                Hall::Absent => DspEngine::without_hall(
+                    DEFAULT_SAMPLE_RATE as f32,
+                    MAX_QUANTUM_FRAMES,
+                    MIN_CHANNELS as usize,
+                ),
+            }),
             params,
             meters,
             events,
@@ -472,6 +502,7 @@ impl OutputDsp {
     fn set_layout(&mut self, positions: &crate::devices::ChannelMap) {
         self.engine.set_lfe_channel(positions.lfe_index());
         self.engine.set_front_pair(positions.front_pair());
+        self.engine.set_centre_channel(positions.centre_index());
         let (sides, len) = positions.sides();
         self.engine.set_channel_sides(Some(&sides[..len]));
     }
@@ -2397,6 +2428,49 @@ pub(crate) mod tests {
         assert!(is_silent(&run_block(&mut dsp, 4)), "and changed nothing");
         assert!(writer.write(RouteParams::Output(busy_output_params(false))));
         assert!(!is_silent(&run_block(&mut dsp, 5)));
+    }
+
+    /// The music engine inside an output lane or route.
+    fn music_engine(dsp: &LaneDsp) -> &DspEngine {
+        match dsp {
+            LaneDsp::Output(output) => &output.engine,
+            LaneDsp::Input(_) => panic!("not an output chain"),
+        }
+    }
+
+    #[test]
+    fn a_route_never_plays_the_hall_and_holds_no_memory_for_it() {
+        // Item 3.10, design §4.5 (fix V-4): the Hall sounds only on the output lane. A route built
+        // here has no arena, and a snapshot that carried a `Hall` anyway plays bit for bit what
+        // `Off` plays.
+        let hall = DspParams {
+            mode_reverb: crossfx_core::ModeReverb::Hall { strength: 100 },
+            ..busy_output_params(false)
+        };
+        let (mut with_hall, _, _, _) = route(RouteParams::Output(hall), ChainSpec::voice());
+        let (mut off, _, _, _) = route(
+            RouteParams::Output(busy_output_params(false)),
+            ChainSpec::voice(),
+        );
+        assert!(!music_engine(&with_hall).hall().has_arena());
+        with_hall.set_format(48_000.0, 2);
+        off.set_format(48_000.0, 2);
+        for block in 0..100 {
+            let a = run_block(&mut with_hall, block);
+            let b = run_block(&mut off, block);
+            assert!(
+                a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "block {block} differs"
+            );
+            assert!(!music_engine(&with_hall).hall().is_active());
+        }
+
+        // The lane's own chain has the arena, and engages.
+        let mut w = wired();
+        assert!(music_engine(&w.lanes.output).hall().has_arena());
+        w.params.write(hall);
+        run_block(&mut w.lanes.output, 0);
+        assert!(music_engine(&w.lanes.output).hall().is_engaged());
     }
 
     #[test]

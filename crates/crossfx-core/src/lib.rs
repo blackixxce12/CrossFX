@@ -20,13 +20,14 @@ pub mod identity;
 pub mod messages;
 pub mod parity;
 pub mod platform;
+pub mod reverb;
 pub mod settings;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
 pub use apps::{AppKey, AppPreset, AppRule, AppRules, MAX_ROUTES_PER_LANE};
 pub use messages::{
-    AppRoute, AppStream, AudioToUi, DspCompat, RouteParams, TargetVolume, UiToAudio,
+    AppRoute, AppStream, AudioToUi, DspCompat, ModeReverb, RouteParams, TargetVolume, UiToAudio,
 };
 pub use parity::{LaterFeature, ParityClass, WindowsLook, WindowsParity};
 pub use platform::{PLATFORM, Platform};

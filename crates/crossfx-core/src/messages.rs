@@ -77,6 +77,65 @@ pub struct DspParams {
     /// Which DSP the music chain plays: CrossFX's, or the original's that
     /// «Like the original FxSound LLC» brings back at Interface and sound ([`DspCompat`]).
     pub compat: DspCompat,
+    /// The Hall reverb of the Slowed + Reverb speed mode ([`ModeReverb`]): engaged by the app only
+    /// while a slowed track is really audible in a browser and CrossFX's own reverb is wanted for
+    /// it, and only on the output lane's snapshot. Per-application routes always carry
+    /// [`ModeReverb::Off`], and their engines are built without the stage.
+    ///
+    /// Deliberately not an [`Effect`] and not in [`DspParams::effects`]: the `.fac` presets, the
+    /// slider column, the 29 translation tables and the bit-exactness harness's
+    /// `snapshot_numbers` all hang off that array, and none of them changes. With
+    /// [`ModeReverb::Off`] the chain never runs the stage, so a snapshot without it plays bit for
+    /// bit what it played before the field existed.
+    ///
+    /// The APO of item 3.3 does not exist yet. When it lands and ships this snapshot to the audio
+    /// engine as a versioned parameter blob, `mode_reverb` goes into a new blob version, and an
+    /// older APO that reads a newer blob takes it as [`ModeReverb::Off`].
+    pub mode_reverb: ModeReverb,
+}
+
+/// The Hall reverb's switch and strength, as the output lane's snapshot carries it
+/// ([`DspParams::mode_reverb`]).
+///
+/// `Copy` and heap-free, as everything in [`DspParams`] is. The strength's meaning — wet level
+/// and tank decay — is [`crate::reverb`]'s, shared with the setting and the browser script.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ModeReverb {
+    /// No reverb. A tail still ringing from before rings out — the chain runs the stage for that
+    /// long, with nothing more fed into it — and then the stage stops and is not run at all.
+    #[default]
+    Off,
+    /// The Hall at `strength` per cent, [`crate::reverb::STRENGTH_MIN`] to
+    /// [`crate::reverb::STRENGTH_MAX`] ([`DspParams::sanitise`] clamps it).
+    Hall {
+        /// Per cent, 10–100.
+        strength: u8,
+    },
+}
+
+impl ModeReverb {
+    /// The Hall at the default strength.
+    pub const DEFAULT_HALL: Self = Self::Hall {
+        strength: crate::reverb::STRENGTH_DEFAULT,
+    };
+
+    /// The strength while the Hall is engaged, clamped to 10–100; `None` while it is off.
+    #[must_use]
+    pub const fn strength(self) -> Option<u8> {
+        match self {
+            Self::Off => None,
+            Self::Hall { strength } => Some(crate::reverb::clamp_strength(strength)),
+        }
+    }
+
+    /// The same switch with its strength clamped to 10–100.
+    #[must_use]
+    pub const fn sanitised(self) -> Self {
+        match self.strength() {
+            None => Self::Off,
+            Some(strength) => Self::Hall { strength },
+        }
+    }
 }
 
 /// Which build's DSP a music chain plays.
@@ -206,6 +265,7 @@ impl DspParams {
             limits::VOLUME_LEVELING,
             default.volume_leveling_db,
         );
+        self.mode_reverb = self.mode_reverb.sanitised();
         // `power`, `eq_on` and `mute` are left as they are: a `bool` has no value that means
         // nothing, and a sleeping system's mute must survive the trip to the audio thread.
     }
@@ -230,6 +290,7 @@ impl Default for DspParams {
             balance: 0.0,
             volume_leveling_db: 0.0,
             compat: DspCompat::Linux,
+            mode_reverb: ModeReverb::Off,
         }
     }
 }
@@ -514,7 +575,19 @@ impl Default for InputDspParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DspEvent {
     /// Clear every filter's history — used when a preset changes the band layout.
+    ///
+    /// The app sends it while music plays, so it leaves the Slowed + Reverb Hall's tank ringing:
+    /// that holds valid audio rather than stale filter history, and cutting it would click.
     ResetFilterState,
+    /// Everything [`DspEvent::ResetFilterState`] clears, and every tail with it, the Slowed +
+    /// Reverb Hall's included.
+    ///
+    /// The audio engine sends it, never the GUI, when the system has woken from a sleep: the lane
+    /// is still silenced then (`system_mute`), so dropping the tail cuts nothing anyone hears, and
+    /// the first sound after the resume is not the reverb of what played before the suspend — a
+    /// device that is back at once keeps its pair, so no format change resets the chain. In
+    /// process only: no file, pipe or D-Bus message carries a `DspEvent`.
+    ResetAfterWake,
     /// Zero the spectrum analyser so the visualizer restarts from silence.
     ResetSpectrum,
     /// Zero the processed-audio-time accumulator.
@@ -1444,6 +1517,29 @@ mod tests {
         // silence anything.
         assert!(!DspParams::default().mute);
         assert!(!InputDspParams::default().mute);
+    }
+
+    #[test]
+    fn the_hall_is_off_by_default_and_sanitising_clamps_its_strength() {
+        assert_eq!(DspParams::default().mode_reverb, ModeReverb::Off);
+        assert_eq!(ModeReverb::default(), ModeReverb::Off);
+        for (asked, kept) in [(0, 10), (9, 10), (10, 10), (50, 50), (100, 100), (101, 100)] {
+            let mut params = DspParams {
+                mode_reverb: ModeReverb::Hall { strength: asked },
+                ..DspParams::default()
+            };
+            params.sanitise();
+            assert_eq!(params.mode_reverb, ModeReverb::Hall { strength: kept });
+        }
+        let mut params = DspParams::default();
+        params.sanitise();
+        assert_eq!(params.mode_reverb, ModeReverb::Off);
+        assert_eq!(ModeReverb::Off.strength(), None);
+        assert_eq!(ModeReverb::DEFAULT_HALL.strength(), Some(50));
+        // Still a memcpy to hand to the audio thread.
+        const fn assert_copy<T: Copy>() {}
+        assert_copy::<DspParams>();
+        assert!(!std::mem::needs_drop::<DspParams>());
     }
 
     #[test]

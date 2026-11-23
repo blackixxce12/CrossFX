@@ -17,7 +17,7 @@
 //! a state is built, and each test here builds on its own thread and processes on another, as the
 //! main loop and the data thread do, so a first-use cost of any kind shows up as a count.
 
-use crossfx_core::messages::{DspEvent, DspParams, InputDspParams};
+use crossfx_core::messages::{DspEvent, DspParams, InputDspParams, ModeReverb};
 use crossfx_core::{DenoiseChannelMode, DenoiseLevel, DereverbLevel, Effect, EqBand};
 use crossfx_dsp::input::dereverb::Dereverb;
 use crossfx_dsp::input::{Denoiser, InputChain};
@@ -769,4 +769,202 @@ fn a_muted_microphone_leaves_the_whole_voice_chain_no_subnormal_arithmetic() {
         );
         std::hint::black_box(engine.meters());
     }
+}
+
+// ---- the Slowed + Reverb Hall (item 3.10) ------------------------------------------------------
+
+/// The snapshots a Slowed + Reverb session sends: engaged, a strength dragged, disengaged with the
+/// tail ringing, engaged again while it rings, the power switched off and on under it.
+fn hall_session() -> Vec<DspParams> {
+    let mut snapshots = Vec::new();
+    for mode in [
+        ModeReverb::DEFAULT_HALL,
+        ModeReverb::Hall { strength: 70 },
+        ModeReverb::Hall { strength: 100 },
+        ModeReverb::Hall { strength: 10 },
+        ModeReverb::Off,
+        ModeReverb::DEFAULT_HALL,
+        ModeReverb::Off,
+    ] {
+        let mut params = DspParams {
+            mode_reverb: mode,
+            ..DspParams::default()
+        };
+        params.set_effect(Effect::Bass, 0.5);
+        params.set_effect(Effect::DynamicBoost, 0.6);
+        params.sanitise();
+        snapshots.push(params);
+    }
+    let mut off = snapshots[0];
+    off.power = false;
+    snapshots.push(off);
+    snapshots.push(snapshots[0]);
+    snapshots
+}
+
+#[test]
+fn the_hall_allocates_nothing_from_engaging_to_ringing_out() {
+    // Engaging empties the tank on the data thread, a strength glides the decay once a block, a
+    // tail rings out and stops, the tail gate parks and clears the tank in silence, and a reset or
+    // a new rate drops everything: none of it may allocate. On 5.1 with a centre, so the tank's
+    // centre send runs too.
+    let channels = 6;
+    let mut engine = Engine::new(FS, 1_024, channels);
+    let input: Vec<f32> = stereo_fixture(1_024 * 8)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|frame| [frame[0], frame[1], frame[0], frame[0], frame[0], frame[1]])
+        .collect();
+    let mut block = input.clone();
+    let silence = vec![0.0_f32; 1_024 * channels];
+    let snapshots = hall_session();
+    let mut hall = crossfx_dsp::effects::Hall::new(FS);
+
+    let n = allocations_on_a_fresh_thread(|| {
+        engine.set_lfe_channel(Some(3));
+        engine.set_centre_channel(Some(2));
+        for params in &snapshots {
+            engine.apply(params);
+            block.copy_from_slice(&input);
+            for chunk in block.chunks_mut(1_024 * channels) {
+                engine.process(chunk, channels);
+            }
+        }
+        // `ResetFilterState` under an engaged, ringing Hall: the five effects cleared, the tank
+        // left as it is (`Chain::clear_filter_history`).
+        assert!(engine.hall().is_engaged() && !engine.hall().is_parked());
+        engine.handle_event(DspEvent::ResetFilterState);
+        block.copy_from_slice(&input);
+        for chunk in block.chunks_mut(1_024 * channels) {
+            engine.process(chunk, channels);
+        }
+        // Silence long enough for the tail gate (engaged) or the ring-out (disengaged) to act.
+        engine.apply(&snapshots[0]);
+        for _ in 0..400 {
+            block[..silence.len()].copy_from_slice(&silence);
+            engine.process(&mut block[..silence.len()], channels);
+        }
+        assert!(engine.hall().is_parked(), "the tail gate closed");
+        engine.handle_event(DspEvent::ResetFilterState);
+
+        // The stage on its own, through a rate change.
+        hall.set_mode(ModeReverb::Hall { strength: 100 });
+        for rate in [96_000.0, 44_100.0, 192_000.0] {
+            hall.set_sample_rate(rate);
+            block.copy_from_slice(&input);
+            for chunk in block.chunks_mut(1_024 * channels) {
+                hall.process(chunk, channels);
+            }
+        }
+        hall.reset();
+        let _ = std::hint::black_box(engine.meters());
+    });
+    assert_eq!(n, 0, "the Hall allocated {n} times on the audio path");
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_halls_tail_does_no_subnormal_arithmetic_as_it_dies_away_in_silence() {
+    // A tail rings for seconds after the music stops, and a 2.6 s tail falls through 120 dB in
+    // about five: every recursion in the tank would end in the subnormals without the bias on its
+    // input. Watched from the last block of music to the tail gate closing, engaged at full
+    // strength, and again ringing out after the reverb was disengaged; and behind a boosted
+    // equalizer, whose bias residue is what silence is there.
+    use crossfx_dsp::effects::Hall;
+    let music = stereo_fixture(96_000);
+    for disengage in [false, true] {
+        let mut hall = Hall::new(FS);
+        hall.set_mode(ModeReverb::Hall { strength: 100 });
+        hall.settle();
+        let mut block = vec![0.0_f32; 960];
+        for chunk in music.as_chunks::<960>().0 {
+            block.copy_from_slice(chunk);
+            hall.process(&mut block, 2);
+        }
+        if disengage {
+            hall.set_mode(ModeReverb::Off);
+        }
+        let slow = subnormal_arithmetic_in(|| {
+            for _ in 0..1_200 {
+                block.fill(0.0);
+                hall.process(&mut block, 2);
+                std::hint::black_box(&block);
+            }
+        });
+        assert!(
+            !slow,
+            "the Hall did subnormal arithmetic on its tail (disengaged: {disengage})"
+        );
+        if disengage {
+            assert!(!hall.is_active(), "the tail stopped");
+        } else {
+            assert!(hall.is_parked(), "the tail gate closed");
+        }
+    }
+
+    let mut eq = boosted_equalizer();
+    let mut hall = Hall::new(FS);
+    hall.set_mode(ModeReverb::Hall { strength: 100 });
+    hall.settle();
+    assert!(
+        !subnormal_arithmetic_behind(&mut |block| eq.process(block, 2), &mut |block| hall
+            .process(block, 2)),
+        "the Hall did subnormal arithmetic on the equalizer's silence"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn the_halls_tank_does_no_subnormal_arithmetic_while_only_the_subwoofer_plays() {
+    // The one state in which the tank runs on for good with nothing coming in: on 5.1, the front
+    // pair and the centre — all the tank hears — in digital silence while the subwoofer (or the
+    // surrounds) carry sound. The input is not silent, so the tail gate never parks the stage,
+    // and the tank's tail falls by over 250 dB in 15 s at full strength: without the bias on the
+    // tank's input every recursion in it would end in the subnormals and stay there.
+    use crossfx_dsp::effects::Hall;
+    const CHANNELS: usize = 6;
+    const FC: usize = 2;
+    const LFE: usize = 3;
+    let mut hall = Hall::new(FS);
+    hall.set_front_pair(Some((0, 1)));
+    hall.set_centre_channel(Some(FC));
+    hall.set_mode(ModeReverb::Hall { strength: 100 });
+    hall.settle();
+    // Two seconds of music on the fronts and the centre.
+    let music = stereo_fixture(96_000);
+    let mut block = vec![0.0_f32; 480 * CHANNELS];
+    for chunk in music.as_chunks::<960>().0 {
+        for (frame, pair) in block
+            .as_chunks_mut::<CHANNELS>()
+            .0
+            .iter_mut()
+            .zip(chunk.as_chunks::<2>().0)
+        {
+            *frame = [pair[0], pair[1], pair[0], 0.0, 0.0, 0.0];
+        }
+        hall.process(&mut block, CHANNELS);
+    }
+    // Then 15 s of a 50 Hz tone on the subwoofer alone.
+    let mut n = 0_usize;
+    let slow = subnormal_arithmetic_in(|| {
+        for _ in 0..1_500 {
+            for frame in block.as_chunks_mut::<CHANNELS>().0 {
+                *frame = [0.0; CHANNELS];
+                frame[LFE] = 0.5 * (std::f32::consts::TAU * 50.0 * n as f32 / FS).sin();
+                n += 1;
+            }
+            hall.process(&mut block, CHANNELS);
+            std::hint::black_box(&block);
+        }
+    });
+    assert!(
+        !slow,
+        "the Hall's tank did subnormal arithmetic behind a silent front pair"
+    );
+    assert!(hall.is_engaged(), "still engaged");
+    assert!(
+        !hall.is_parked(),
+        "the gate must not park a stage whose input plays"
+    );
 }

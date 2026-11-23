@@ -593,6 +593,15 @@ impl ChannelMap {
         (left != right).then_some((left, right))
     }
 
+    /// Index of the front-centre channel, if the layout has one: what the Slowed + Reverb Hall
+    /// feeds its tank at −3 dB beside the front pair ([`crossfx_dsp::Engine::set_centre_channel`]).
+    #[must_use]
+    pub fn centre_index(&self) -> Option<usize> {
+        self.ids()
+            .iter()
+            .position(|&id| id == crate::spa_channels::SPA_AUDIO_CHANNEL_FC)
+    }
+
     /// Which side of the listener each channel stands on, for the balance and for Dynamic Boost's
     /// linked limiter (0.4.0 audit #44, R2): every left-hand position — front, side, rear, wide,
     /// high, top — is [`ChannelSide::Left`], every right-hand one [`ChannelSide::Right`], and the
@@ -1496,6 +1505,21 @@ mod tests {
         let map = ChannelMap::parse(text).expect("a layout");
         let (sides, len) = map.sides();
         sides[..len].to_vec()
+    }
+
+    #[test]
+    fn the_front_centre_is_found_wherever_the_layout_puts_it() {
+        // The Slowed + Reverb Hall feeds its tank the front centre beside the front pair.
+        let centre = |text: &str| ChannelMap::parse(text).expect("a layout").centre_index();
+        assert_eq!(centre("FL,FR,FC,LFE,RL,RR"), Some(2));
+        assert_eq!(centre("RL,RR,FL,FR,FC,LFE"), Some(4));
+        assert_eq!(centre("FL,FR"), None);
+        assert_eq!(centre("MONO"), None);
+        assert_eq!(
+            centre("FL,FR,RC,LFE"),
+            None,
+            "the rear centre is not the front's"
+        );
     }
 
     #[test]

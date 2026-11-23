@@ -241,6 +241,33 @@ impl Engine {
     #[must_use]
     pub fn new(sample_rate: f32, max_block_frames: usize, channels: usize) -> Self {
         let sample_rate = sample_rate.max(1.0);
+        Self::with_chain(
+            sample_rate,
+            max_block_frames,
+            channels,
+            Chain::new(sample_rate),
+        )
+    }
+
+    /// An engine whose chain never plays the Slowed + Reverb Hall and holds no memory for it
+    /// ([`Chain::without_hall`]): a per-application route's. Otherwise [`Engine::new`].
+    #[must_use]
+    pub fn without_hall(sample_rate: f32, max_block_frames: usize, channels: usize) -> Self {
+        let sample_rate = sample_rate.max(1.0);
+        Self::with_chain(
+            sample_rate,
+            max_block_frames,
+            channels,
+            Chain::without_hall(sample_rate),
+        )
+    }
+
+    fn with_chain(
+        sample_rate: f32,
+        max_block_frames: usize,
+        channels: usize,
+        chain: Chain,
+    ) -> Self {
         let max_block_frames = max_block_frames.clamp(1, MAX_BLOCK_FRAMES);
         let mut eq = GraphicEq::new();
         eq.set_sample_rate(sample_rate);
@@ -248,7 +275,7 @@ impl Engine {
         let mut engine = Self {
             eq,
             leveller: VolumeLeveller::new(sample_rate),
-            chain: Chain::new(sample_rate),
+            chain,
             spectrum: SpectrumAnalyser::new(sample_rate, max_block_frames),
             sample_rate,
             channels: channels.clamp(1, crate::biquad::MAX_CHANNELS),
@@ -325,6 +352,19 @@ impl Engine {
         self.front_pair = pair;
         self.chain.set_front_pair(pair);
         self.refresh_sides();
+    }
+
+    /// Name the front centre, which the Slowed + Reverb Hall's tank hears at −3 dB beside the
+    /// front pair on 5.1 and 7.1. `None`, the default, leaves it out of the tank; the centre
+    /// channel itself is never touched either way.
+    pub fn set_centre_channel(&mut self, channel: Option<usize>) {
+        self.chain.set_centre_channel(channel);
+    }
+
+    /// The Slowed + Reverb Hall, to look at.
+    #[must_use]
+    pub const fn hall(&self) -> &crate::effects::Hall {
+        self.chain.hall()
     }
 
     /// Name the side of every channel, from the device's own channel positions, so the balance
@@ -491,6 +531,15 @@ impl Engine {
             DspEvent::ResetFilterState => {
                 self.eq.reset();
                 self.leveller.reset();
+                // Not the Slowed + Reverb Hall's tank: the app sends this while music plays, and
+                // a tail cut between two samples would click (`Chain::clear_filter_history`).
+                self.chain.clear_filter_history();
+            }
+            DspEvent::ResetAfterWake => {
+                self.eq.reset();
+                self.leveller.reset();
+                // The Hall's tank too: the system has woken and the lane is still silent, so the
+                // tail from before the sleep is dropped where nobody hears it go.
                 self.chain.reset();
             }
             DspEvent::ResetSpectrum => self.spectrum.reset(),

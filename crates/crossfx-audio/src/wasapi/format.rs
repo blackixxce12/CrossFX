@@ -340,6 +340,7 @@ mod tests {
         let map = channel_map(0x60F, 6);
         assert_eq!(map.lfe_index(), Some(3));
         assert_eq!(map.front_pair(), Some((0, 1)));
+        assert_eq!(map.centre_index(), Some(2));
         // A mask with the front pair alone, on a device that orders it after the centre: there is
         // no such Windows ordering, the bits fix it — FL is always channel 0.
         let map = channel_map(0x7, 3);
