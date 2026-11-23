@@ -18,13 +18,15 @@
 //!   program normally gives, and a check that let it through would stop nobody. Every refusal
 //!   of that kind is [`Peer::Unproven`], with its reason: no live row (a row of the same ends
 //!   that names no live connection is passed over: one in `TIME_WAIT` or `DELETE_TCB`, or one
-//!   held by process id 0, whatever its state), more than one, a system process (id 4), a process or token that could not be read, or a process made after the socket — a
-//!   process id reused once the socket's own process had gone, which says nothing about the
-//!   socket's user. The cost: a client CrossFX cannot inspect is refused too — a program run
-//!   elevated beside a CrossFX that is not may be (for example Firefox run as administrator,
-//!   whose sockets its elevated main process holds; Chromium's belong to its network service,
-//!   which a standard token can read even when the browser runs elevated — `windows-probe.md`
-//!   of review round 5), and so is a security product that proxies local connections.
+//!   held by process id 0, whatever its state), more than one, a system process (id 4), a
+//!   process or token that could not be read, or a process made after the socket — a process
+//!   id reused once the socket's own process had gone, which says nothing about the socket's
+//!   user. The cost: a client CrossFX cannot inspect is refused too — a program run elevated
+//!   beside a CrossFX that is not may be (for example Firefox run as administrator, whose
+//!   sockets its elevated main process holds; in Brave and Edge, the two Chromium browsers
+//!   measured, the sockets belong to the network service, which a standard token could read
+//!   with the browser's main process elevated — `windows-probe.md` of review round 5), and so
+//!   is a security product that proxies local connections.
 //!
 //! On both systems a program of this same user — in a sandbox (Flatpak, Snap) or behind a WSL or
 //! Docker port forward — is this user's and is served: the residual risk design §7.3 states.
@@ -196,9 +198,9 @@ struct Row {
 }
 
 /// The rows of a `MIB_TCPTABLE_OWNER_MODULE` as Windows stores it: the count, the state and the
-/// process id in the machine's (little-endian) order, each address as an `in_addr` (network order, byte for
-/// byte), each port in the low 16 bits of its `u32` in network order. Only the rows the bytes
-/// hold in full are read, whatever the count says.
+/// process id in the machine's (little-endian) order, each address as an `in_addr` (network
+/// order, byte for byte), each port in the low 16 bits of its `u32` in network order. Only the
+/// rows the bytes hold in full are read, whatever the count says.
 #[cfg(any(windows, test))]
 fn rows(table: &[u8]) -> impl Iterator<Item = Row> + '_ {
     use std::net::{Ipv4Addr, SocketAddrV4};
