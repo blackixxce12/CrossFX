@@ -105,6 +105,8 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
     ("shown.hint()", &[]),
     ("shown.label()", &[]),
     ("level.label()", &[]),
+    // The speed modes (`SpeedMode::label`, item 3.10).
+    ("mode.label()", &[]),
     // The line under "Smooth moves in WirePlumber" (`WirePlumberHook::line` in
     // `dialogs/settings.rs`).
     (
@@ -963,6 +965,10 @@ fn a_string_that_ends_in_a_space_keeps_the_space_in_every_language() {
 /// the effect names the Polish original keeps as the original's own. Any other string a table
 /// translates as itself is a string nobody translated.
 const SPELLED_AS_IN_ENGLISH: &[&str] = &[
+    // The speed modes' number formats (item 3.10): a rate and a percentage where the language
+    // writes them as English does.
+    "%s%",
+    "%s.%s×",
     "Ambience",
     "Applications",
     "Audio",
@@ -1076,6 +1082,8 @@ const TOLD_APART: &[(&str, &[&str])] = &[
             "Settings",
             "Theme",
             "Exit",
+            // The speed modes' submenu (item 3.10).
+            "Speed mode",
         ],
     ),
 ];
@@ -1147,9 +1155,11 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 3] = [
+const MEAN_THE_ORIGINAL: [&str; 4] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
+    // The speed modes' reverb cannot sound beside it (item 3.10, `crossfx-ui/src/speed.rs`).
+    "Reverb unavailable: the original FxSound is running",
     "The original FxSound is running and is using the virtual device: quit it so that CrossFX can \
      process the sound",
 ];
