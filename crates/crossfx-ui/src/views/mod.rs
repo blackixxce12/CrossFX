@@ -24,6 +24,7 @@
 pub mod equalizer_controls;
 pub mod lite;
 pub mod pro;
+pub mod speed;
 pub mod titlebar;
 
 use crate::assets::AssetCache;
@@ -86,6 +87,8 @@ pub struct ViewScratch {
     pub logo_fade: f32,
     /// Which face of the effect column the flip button last turned up.
     pub column_face: ColumnFace,
+    /// The Pro window's speed popup, while it is open ([`speed::SpeedPopup`]).
+    pub speed_popup: Option<speed::SpeedPopup>,
 }
 
 impl ViewScratch {

@@ -1,0 +1,539 @@
+//! What every view of the speed modes shows (item 3.10, `speed-modes/design.md` §3.3, §5.2): the
+//! numbers as each language writes them, the status line, and the quick-value rows of the Lite
+//! menu and the trays.
+//!
+//! The Pro window's title-bar selector and its popup ([`crate::views::speed`]), the Lite window's
+//! menu and both trays (`crossfx-app`) and Settings ▸ Browser all read these, so that a rate reads
+//! «0,85×» and a status reads the same wherever it is shown.
+//!
+//! Each text has a form that takes the translation to use (`*_in`), so that a test can read
+//! every table without changing the process's language under the other tests; the plain form
+//! uses the interface language.
+
+use crossfx_core::i18n::tr;
+use crossfx_core::{ReverbStrength, SpeedMode, SpeedRates};
+
+use crate::state::{BrowserSummary, SpeedReverbTrouble, UiState};
+
+/// A translation: [`tr`], or one table's lookup in a test.
+pub type Translate<'a> = &'a dyn Fn(&str) -> String;
+
+/// `text`, a translation, with its `%s` filled in order, as [`crossfx_core::i18n::tr_args`] fills
+/// them.
+fn fill(mut text: String, args: &[&str]) -> String {
+    for arg in args {
+        text = text.replacen("%s", arg, 1);
+    }
+    text
+}
+
+/// A rate as a whole number of hundredths, the form a tray command carries it in (a command is
+/// compared for equality, which a float is not). A rate that is not a number is 1×, which is
+/// what a player plays then.
+#[must_use]
+pub fn hundredths(rate: f64) -> u32 {
+    if rate.is_finite() {
+        // Clamped first: the cast is then exact.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let value = (rate * 100.0).round().clamp(0.0, 100_000.0) as u32;
+        value
+    } else {
+        100
+    }
+}
+
+/// A rate from its hundredths: [`hundredths`] backwards.
+#[must_use]
+pub fn from_hundredths(hundredths: u32) -> f64 {
+    f64::from(hundredths) / 100.0
+}
+
+/// A rate as the language writes it: the whole part and the two decimals around the table's own
+/// separator, then «×» (U+00D7): «0,85×», "0.85×".
+#[must_use]
+pub fn rate_text(rate: f64) -> String {
+    rate_text_in(&tr, rate)
+}
+
+/// [`rate_text`] in the translation `tr`.
+#[must_use]
+pub fn rate_text_in(tr: Translate<'_>, rate: f64) -> String {
+    let hundredths = hundredths(rate);
+    let whole = (hundredths / 100).to_string();
+    let fraction = format!("{:02}", hundredths % 100);
+    fill(tr("%s.%s×"), &[&whole, &fraction])
+}
+
+/// A strength as the language writes a percentage: «50 %», "50%", Turkish "%50".
+#[must_use]
+pub fn percent_text(percent: u8) -> String {
+    percent_text_in(&tr, percent)
+}
+
+/// [`percent_text`] in the translation `tr`.
+#[must_use]
+pub fn percent_text_in(tr: Translate<'_>, percent: u8) -> String {
+    fill(tr("%s%"), &[&percent.to_string()])
+}
+
+/// A mode's label in the interface language.
+#[must_use]
+pub fn mode_label(mode: SpeedMode) -> String {
+    tr(mode.label())
+}
+
+/// A mode and, for a rate mode, its rate: «Замедленный, 0,85×», «Обычный».
+#[must_use]
+pub fn mode_with_rate(mode: SpeedMode, rates: &SpeedRates) -> String {
+    mode_with_rate_in(&tr, mode, rates)
+}
+
+/// [`mode_with_rate`] in the translation `tr`.
+#[must_use]
+pub fn mode_with_rate_in(tr: Translate<'_>, mode: SpeedMode, rates: &SpeedRates) -> String {
+    match rates.rate(mode) {
+        Some(rate) => format!("{}, {}", tr(mode.label()), rate_text_in(tr, rate)),
+        None => tr(mode.label()),
+    }
+}
+
+/// The rows a menu lists under the modes for `mode` at `rate`: the mode's quick values in order,
+/// the one equal to `rate` checked, and a rate that is no quick value as one extra checked row in
+/// its place among them (design §5.2: «0,83×»). Empty for Normal.
+#[must_use]
+pub fn quick_rows(mode: SpeedMode, rate: Option<f64>) -> Vec<(f64, bool)> {
+    let quick = mode.quick_values();
+    if quick.is_empty() {
+        return Vec::new();
+    }
+    let current = rate.and_then(|rate| mode.snap_rate(rate)).map(hundredths);
+    let mut rows: Vec<(f64, bool)> = quick
+        .iter()
+        .map(|&value| (value, current == Some(hundredths(value))))
+        .collect();
+    if let Some(rate) = current
+        && !quick.iter().any(|&value| hundredths(value) == rate)
+    {
+        let rate = from_hundredths(rate);
+        let at = rows
+            .iter()
+            .position(|&(value, _)| value > rate)
+            .unwrap_or(rows.len());
+        rows.insert(at, (rate, true));
+    }
+    rows
+}
+
+/// The status line of the speed modes (design §3.3), the first line of Settings ▸ Browser's
+/// status and of the selector's tooltip: whether the browser script is connected, and if it is,
+/// how many players play in the mode. Plural-free: the tables have no plural forms.
+#[must_use]
+pub fn status_line(browser: &BrowserSummary) -> String {
+    status_line_in(&tr, browser)
+}
+
+/// [`status_line`] in the translation `tr`.
+#[must_use]
+pub fn status_line_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
+    if browser.ports_busy {
+        return tr("The browser script cannot connect: all of CrossFX's ports are busy");
+    }
+    if browser.frames > 0 {
+        return if browser.playing > 0 {
+            fill(
+                tr("Players in this mode: %s"),
+                &[&browser.playing.to_string()],
+            )
+        } else {
+            tr("No player is playing in the browser")
+        };
+    }
+    if browser.script_seen == 0 {
+        return tr("The browser script has not connected yet");
+    }
+    match browser.last_seen_days {
+        Some(days) if days >= 1 => fill(
+            tr("The browser script has been silent for days: %s"),
+            &[&days.to_string()],
+        ),
+        _ => tr("The browser script is not connected"),
+    }
+}
+
+/// Why CrossFX cannot add the reverb, as one line (design §3.3), while that matters: the
+/// selected mode is Slowed + Reverb, the page plays no reverb of its own, and CrossFX's cannot
+/// sound.
+#[must_use]
+pub fn reverb_line(state: &UiState) -> Option<String> {
+    reverb_line_in(&tr, state)
+}
+
+/// [`reverb_line`] in the translation `tr`.
+#[must_use]
+pub fn reverb_line_in(tr: Translate<'_>, state: &UiState) -> Option<String> {
+    if state.speed_mode != SpeedMode::SlowedReverb || state.browser.reverb_in_page > 0 {
+        return None;
+    }
+    Some(match state.browser.reverb_trouble? {
+        SpeedReverbTrouble::OriginalFxSound => {
+            tr("Reverb unavailable: the original FxSound is running")
+        }
+        SpeedReverbTrouble::NoOutputLane => tr("Reverb unavailable: CrossFX has no output device"),
+        SpeedReverbTrouble::BrowserNotOnLane => {
+            tr("Reverb unavailable: the browser does not play through CrossFX")
+        }
+    })
+}
+
+/// Every line of the speed modes' status (design §3.3), in order: [`status_line`], the reverb's
+/// trouble ([`reverb_line`]), the script installed in more than one manager, and the preferred
+/// port taken by another program (the app's own line, translated already).
+#[must_use]
+pub fn status_lines(state: &UiState) -> Vec<String> {
+    status_lines_in(&tr, state)
+}
+
+/// [`status_lines`] in the translation `tr`.
+#[must_use]
+pub fn status_lines_in(tr: Translate<'_>, state: &UiState) -> Vec<String> {
+    let mut lines = vec![status_line_in(tr, &state.browser)];
+    lines.extend(reverb_line_in(tr, state));
+    if state.browser.duplicates > 0 {
+        lines.push(tr(
+            "The script is installed in more than one manager: keep it in one.",
+        ));
+    }
+    lines.extend(state.browser.port_line.clone());
+    lines
+}
+
+/// The selector's tooltip on `mode`'s segment (design §5.2): the mode and its rate (and, for
+/// Slowed + Reverb, the strength), the status lines, and on a rate segment the hint that a second
+/// click chooses the speed.
+#[must_use]
+pub fn segment_tip(state: &UiState, mode: SpeedMode) -> String {
+    segment_tip_in(&tr, state, mode)
+}
+
+/// [`segment_tip`] in the translation `tr`.
+#[must_use]
+pub fn segment_tip_in(tr: Translate<'_>, state: &UiState, mode: SpeedMode) -> String {
+    let mut first = mode_with_rate_in(tr, mode, &state.speed_rates);
+    if mode.has_reverb() {
+        first = format!(
+            "{first}, {}",
+            fill(
+                tr("Reverb strength: %s"),
+                &[&percent_text_in(tr, state.reverb_strength.percent())]
+            )
+        );
+    }
+    let mut lines = vec![first];
+    lines.extend(status_lines_in(tr, state));
+    if mode.is_rate_mode() {
+        lines.push(tr("Click again to choose the speed"));
+    }
+    lines.join("\n")
+}
+
+/// The tray tooltip's line for the mode in effect (design §3.3), while it is not Normal:
+/// «Режим скорости: Замедленный, 0,85×».
+#[must_use]
+pub fn tray_line(mode: SpeedMode, rate: Option<f64>) -> Option<String> {
+    tray_line_in(&tr, mode, rate)
+}
+
+/// [`tray_line`] in the translation `tr`.
+#[must_use]
+pub fn tray_line_in(tr: Translate<'_>, mode: SpeedMode, rate: Option<f64>) -> Option<String> {
+    if !mode.is_rate_mode() {
+        return None;
+    }
+    let shown = match rate {
+        Some(rate) => format!("{}, {}", tr(mode.label()), rate_text_in(tr, rate)),
+        None => tr(mode.label()),
+    };
+    Some(fill(tr("Speed mode: %s"), &[&shown]))
+}
+
+/// The mark the tray icon carries for the speed mode (design §5.2, the owner's answers 9.5 and
+/// 9.N3 a): only while remembering is on and the mode in effect is not Normal; an arrow down for
+/// the slowed modes, up for Speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpeedBadge {
+    /// Slowed and Slowed + Reverb.
+    Down,
+    /// Speed.
+    Up,
+}
+
+impl SpeedBadge {
+    /// The badge for `effective` (the mode in effect: Normal with the power off, at Everything
+    /// and with the speed modes hidden), with remembering `remember`. `None` at Normal, and
+    /// always without remembering.
+    #[must_use]
+    pub const fn of(remember: bool, effective: SpeedMode) -> Option<Self> {
+        if !remember {
+            return None;
+        }
+        match effective {
+            SpeedMode::Original => None,
+            SpeedMode::Slowed | SpeedMode::SlowedReverb => Some(Self::Down),
+            SpeedMode::Speed => Some(Self::Up),
+        }
+    }
+}
+
+/// The strength's slider range, per cent.
+#[must_use]
+pub const fn strength_range() -> std::ops::RangeInclusive<u8> {
+    ReverbStrength::MIN.percent()..=ReverbStrength::MAX.percent()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crossfx_core::i18n::{Catalogue, LANGUAGES};
+
+    /// English: the keys themselves.
+    pub(crate) fn english(key: &str) -> String {
+        key.to_owned()
+    }
+
+    /// The table of `code`, read without touching the process's language, which the other tests
+    /// draw with.
+    pub(crate) fn table(code: &str) -> impl Fn(&str) -> String {
+        let language = crossfx_core::i18n::language(code).expect("a language");
+        let catalogue = Catalogue::for_language(language);
+        move |key: &str| {
+            catalogue
+                .get(key)
+                .unwrap_or(key)
+                .replace(crossfx_core::i18n::BREAK, "")
+        }
+    }
+
+    #[test]
+    fn a_rate_reads_with_the_tables_own_separator_and_two_decimals() {
+        assert_eq!(rate_text_in(&english, 0.85), "0.85×");
+        assert_eq!(rate_text_in(&english, 0.8), "0.80×");
+        assert_eq!(rate_text_in(&english, 1.25), "1.25×");
+        assert_eq!(percent_text_in(&english, 50), "50%");
+        let ru = table("ru");
+        assert_eq!(rate_text_in(&ru, 0.85), "0,85×");
+        assert_eq!(rate_text_in(&ru, 1.3), "1,30×");
+        assert_eq!(percent_text_in(&ru, 50), "50\u{a0}%");
+        assert_eq!(percent_text_in(&table("tr"), 50), "%50");
+        assert_eq!(rate_text_in(&table("de"), 0.85), "0,85×");
+        assert_eq!(rate_text_in(&table("ja"), 0.85), "0.85×");
+        // A rate that is not a number is what a player then plays.
+        assert_eq!(rate_text_in(&english, f64::NAN), "1.00×");
+    }
+
+    #[test]
+    fn every_table_writes_a_rate_and_a_percentage_with_its_number_in_it() {
+        for language in &LANGUAGES[1..] {
+            let t = table(language.code);
+            let rate = rate_text_in(&t, 0.85);
+            assert!(
+                rate.starts_with('0') && rate.contains("85") && rate.ends_with('×'),
+                "{}: {rate:?}",
+                language.code
+            );
+            assert_eq!(rate.chars().count(), 5, "{}: {rate:?}", language.code);
+            let percent = percent_text_in(&t, 50);
+            assert!(
+                percent.contains("50") && percent.contains(['%', '٪']),
+                "{}: {percent:?}",
+                language.code
+            );
+        }
+    }
+
+    #[test]
+    fn the_russian_mode_reads_with_its_rate_as_the_design_shows_it() {
+        let ru = table("ru");
+        let rates = SpeedRates::default();
+        assert_eq!(
+            mode_with_rate_in(&ru, SpeedMode::Slowed, &rates),
+            "Замедленный, 0,85×"
+        );
+        assert_eq!(
+            mode_with_rate_in(&ru, SpeedMode::Original, &rates),
+            "Обычный"
+        );
+        assert_eq!(
+            mode_with_rate_in(&ru, SpeedMode::Speed, &rates),
+            "Ускоренный, 1,25×"
+        );
+    }
+
+    #[test]
+    fn the_quick_rows_check_the_rate_and_an_off_step_rate_is_one_extra_checked_row() {
+        assert_eq!(
+            quick_rows(SpeedMode::Slowed, Some(0.85)),
+            vec![(0.75, false), (0.80, false), (0.85, true), (0.90, false)]
+        );
+        // 0.83 is no quick value: one extra row, checked, in its place.
+        assert_eq!(
+            quick_rows(SpeedMode::SlowedReverb, Some(0.83)),
+            vec![
+                (0.75, false),
+                (0.80, false),
+                (0.83, true),
+                (0.85, false),
+                (0.90, false)
+            ]
+        );
+        // Below and above every quick value.
+        assert_eq!(quick_rows(SpeedMode::Slowed, Some(0.5))[0], (0.5, true));
+        assert_eq!(
+            quick_rows(SpeedMode::Speed, Some(1.5)).last(),
+            Some(&(1.5, true))
+        );
+        assert_eq!(quick_rows(SpeedMode::Speed, Some(1.25)).len(), 5);
+        // Normal has none.
+        assert!(quick_rows(SpeedMode::Original, None).is_empty());
+        // Exactly one row is checked whatever the rate, and the rows stay in order.
+        for mode in [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb] {
+            let range = mode.rate_range().unwrap();
+            for step in hundredths(*range.start())..=hundredths(*range.end()) {
+                let rate = from_hundredths(step);
+                let rows = quick_rows(mode, Some(rate));
+                assert_eq!(
+                    rows.iter().filter(|(_, checked)| *checked).count(),
+                    1,
+                    "{mode:?} at {rate}"
+                );
+                assert!(rows.windows(2).all(|w| w[0].0 < w[1].0), "{rows:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hundredths_round_trip_every_slider_position() {
+        for value in 50..=150 {
+            assert_eq!(hundredths(from_hundredths(value)), value);
+        }
+        assert_eq!(hundredths(f64::NAN), 100);
+        assert_eq!(hundredths(-1.0), 0);
+    }
+
+    #[test]
+    fn the_status_line_says_what_the_browser_script_is_doing() {
+        let never = BrowserSummary::default();
+        assert_eq!(
+            status_line_in(&english, &never),
+            "The browser script has not connected yet"
+        );
+        let silent = BrowserSummary {
+            script_seen: 1,
+            last_seen_days: Some(3),
+            ..BrowserSummary::default()
+        };
+        assert_eq!(
+            status_line_in(&english, &silent),
+            "The browser script has been silent for days: 3"
+        );
+        let today = BrowserSummary {
+            script_seen: 1,
+            last_seen_days: Some(0),
+            ..BrowserSummary::default()
+        };
+        assert_eq!(
+            status_line_in(&english, &today),
+            "The browser script is not connected"
+        );
+        let idle = BrowserSummary {
+            frames: 2,
+            script_seen: 1,
+            ..BrowserSummary::default()
+        };
+        assert_eq!(
+            status_line_in(&english, &idle),
+            "No player is playing in the browser"
+        );
+        let playing = BrowserSummary {
+            playing: 2,
+            ..idle.clone()
+        };
+        assert_eq!(
+            status_line_in(&english, &playing),
+            "Players in this mode: 2"
+        );
+        let busy = BrowserSummary {
+            ports_busy: true,
+            ..playing
+        };
+        assert_eq!(
+            status_line_in(&english, &busy),
+            "The browser script cannot connect: all of CrossFX's ports are busy"
+        );
+        assert_eq!(
+            status_line_in(&table("ru"), &silent),
+            "Скрипт для браузера молчит, дней: 3"
+        );
+    }
+
+    #[test]
+    fn the_reverbs_trouble_is_a_line_only_in_slowed_reverb_without_the_pages_own() {
+        let mut state = UiState {
+            speed_mode: SpeedMode::SlowedReverb,
+            ..UiState::default()
+        };
+        state.browser.reverb_trouble = Some(SpeedReverbTrouble::OriginalFxSound);
+        assert_eq!(
+            reverb_line_in(&english, &state).as_deref(),
+            Some("Reverb unavailable: the original FxSound is running")
+        );
+        state.browser.reverb_in_page = 1;
+        assert_eq!(
+            reverb_line_in(&english, &state),
+            None,
+            "the page reverbs itself"
+        );
+        state.browser.reverb_in_page = 0;
+        state.speed_mode = SpeedMode::Slowed;
+        assert_eq!(
+            reverb_line_in(&english, &state),
+            None,
+            "no reverb asked for"
+        );
+        state.speed_mode = SpeedMode::SlowedReverb;
+        state.browser.reverb_trouble = None;
+        assert_eq!(reverb_line_in(&english, &state), None);
+        state.browser.duplicates = 1;
+        state.browser.port_line = Some("port line".to_owned());
+        assert_eq!(
+            status_lines_in(&english, &state),
+            [
+                "The browser script has not connected yet",
+                "The script is installed in more than one manager: keep it in one.",
+                "port line"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_segments_tip_names_the_mode_the_rate_the_status_and_on_a_rate_mode_the_second_click() {
+        let state = UiState::default();
+        assert_eq!(
+            segment_tip_in(&english, &state, SpeedMode::Speed),
+            "Speed, 1.25×\nThe browser script has not connected yet\nClick again to choose the speed"
+        );
+        assert_eq!(
+            segment_tip_in(&english, &state, SpeedMode::Original),
+            "Normal\nThe browser script has not connected yet"
+        );
+        let tip = segment_tip_in(&english, &state, SpeedMode::SlowedReverb);
+        assert!(
+            tip.starts_with("Slowed + Reverb, 0.85×, Reverb strength: 50%\n"),
+            "{tip}"
+        );
+        let ru = segment_tip_in(&table("ru"), &state, SpeedMode::SlowedReverb);
+        assert!(
+            ru.starts_with("Замедленный + реверб, 0,85×, Сила реверберации: 50\u{a0}%\n"),
+            "{ru}"
+        );
+    }
+}

@@ -1606,7 +1606,23 @@ impl App {
             }
             UiAction::DismissNotice => self.state.dismiss_notification(),
             UiAction::HoldNotice => self.state.hold_notification(Instant::now()),
-            UiAction::OpenNoticeLink(link) => self.open_link(link.url()),
+            UiAction::OpenNoticeLink(link) => match link.url() {
+                Some(url) => self.open_link(url),
+                // The browser script's page is CrossFX's own, made for this click (design §5.2).
+                None => self.install_browser_script_from_the_window(),
+            },
+
+            // The speed modes (item 3.10, design §5.2): the selector, the menus, the trays and
+            // Settings ▸ Browser.
+            UiAction::SetSpeedMode(mode) => {
+                if let Err(err) = self.set_speed_mode(mode) {
+                    log::info!("speed mode {mode} not chosen: {err}");
+                }
+            }
+            UiAction::SetSpeedRate(mode, rate) => self.set_speed_rate(mode, rate),
+            UiAction::SetReverbStrength(percent) => self.set_reverb_strength(percent),
+            UiAction::SetSpeedRemember(on) => self.set_speed_mode_remember(on),
+            UiAction::SetSpeedModesShown(shown) => self.set_speed_modes_off(!shown),
 
             // The five effects, the balance and the volume leveller are the music chain's alone,
             // so they go to the speakers whichever lane the window shows: a command line or a
@@ -3677,6 +3693,7 @@ impl App {
             language: i18n::current(),
             windows_parity: self.windows_parity(),
             microphone_hidden: hidden,
+            speed: self.tray_speed(),
         }
     }
 
@@ -3753,6 +3770,11 @@ impl App {
                 }
             }
             TrayCommand::OpenSettings => self.handle(&[UiAction::OpenSettings]),
+            TrayCommand::SetSpeedMode(mode) => self.handle(&[UiAction::SetSpeedMode(mode)]),
+            TrayCommand::SetSpeedRate(mode, hundredths) => self.handle(&[UiAction::SetSpeedRate(
+                mode,
+                crossfx_ui::speed::from_hundredths(hundredths),
+            )]),
             // Handled by the shell.
             TrayCommand::ToggleWindow | TrayCommand::Open | TrayCommand::Exit => {}
         }

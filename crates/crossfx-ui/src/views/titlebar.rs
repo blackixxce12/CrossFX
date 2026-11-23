@@ -199,10 +199,12 @@ pub fn show(
         palette.color(FxColor::ControlBackground),
     );
 
+    let selector = crate::views::speed::selector_rect(state, origin);
     drag_region(
         ui,
         scratch,
         chrome,
+        selector,
         origin,
         bar_rect(origin, width),
         &mut response,
@@ -286,6 +288,16 @@ pub fn show(
         response.push(UiAction::Close);
     }
 
+    // The speed-mode selector, after the bar so that it wins the bar's clicks (design §5.2).
+    crate::views::speed::show(
+        ui,
+        state,
+        &mut scratch.speed_popup,
+        palette,
+        origin,
+        &mut response,
+    );
+
     response
 }
 
@@ -294,6 +306,7 @@ fn drag_region(
     ui: &mut Ui,
     scratch: &mut ViewScratch,
     chrome: Chrome,
+    selector: Option<Rect>,
     origin: Pos2,
     bar: Rect,
     response: &mut UiResponse,
@@ -304,9 +317,10 @@ fn drag_region(
         Sense::click_and_drag(),
     );
     if drag.drag_started()
-        && drag
-            .interact_pointer_pos()
-            .is_some_and(|point| is_draggable(chrome, origin, point))
+        && drag.interact_pointer_pos().is_some_and(|point| {
+            is_draggable(chrome, origin, point)
+                && !selector.is_some_and(|selector| selector.contains(point))
+        })
     {
         scratch.window_drag = true;
         response.push(UiAction::DragWindow);

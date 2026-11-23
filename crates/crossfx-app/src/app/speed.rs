@@ -37,6 +37,9 @@ use crate::browser::{
     StartError, managers,
 };
 use crate::events::AppEvent;
+use crossfx_ui::state::{
+    BrowserSummary, NoticeLink, SCRIPT_NEEDED_NOTICE, SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
+};
 
 /// Why the command line and D-Bus refuse a mode while the speed modes are hidden (design §5.4).
 /// Plain English, as every refusal of theirs.
@@ -61,6 +64,10 @@ pub const SERVER_LINGER: Duration = Duration::from_secs(10);
 /// How soon a start that found the last server still stopping looks again, rather than wait for
 /// it on the GUI thread.
 const STOPPING_POLL: Duration = Duration::from_millis(50);
+
+/// How long after a mode other than Normal is chosen, with no browser script ever seen, the window
+/// says that one is needed, unless one polls first (design §5.2).
+pub const SCRIPT_NOTICE_WAIT: Duration = Duration::from_secs(10);
 
 /// The reinstall notice: `browser.toml` was unreadable or damaged, so new secrets were made and
 /// every installed script now gets only `404`s (design §2.2, §2.4 "Key changed").
@@ -201,6 +208,13 @@ pub(super) struct BrowserLink {
     original_running: bool,
     /// The reinstall notice was raised this run.
     reinstall_said: bool,
+    /// When the notice that the browser script is needed is due (design §5.2): 10 s after a mode
+    /// other than Normal was chosen while no script had ever connected.
+    script_notice_at: Option<Instant>,
+    /// That notice was raised this run.
+    script_notice_said: bool,
+    /// The notice that a newer script is served was raised this run.
+    update_notice_said: bool,
     /// What the stream last said, and when each event may be said again.
     said: Option<SpeedSaid>,
     speed_due: Option<Instant>,
@@ -227,6 +241,9 @@ impl Default for BrowserLink {
             unwanted_since: None,
             original_running: false,
             reinstall_said: false,
+            script_notice_at: None,
+            script_notice_said: false,
+            update_notice_said: false,
             said: None,
             speed_due: None,
             speed_last: None,
@@ -630,6 +647,16 @@ impl App {
             if self.settings.speed_mode_remember {
                 self.settings_dirty = true;
             }
+            // No script has ever connected: the notice that one is needed, unless one polls within
+            // 10 s (design §5.2). Once a run.
+            if mode.is_rate_mode()
+                && self.script_seen() == 0
+                && !self.browser.facts_unread
+                && !self.browser.script_notice_said
+                && self.browser.script_notice_at.is_none()
+            {
+                self.browser.script_notice_at = Some(Instant::now() + SCRIPT_NOTICE_WAIT);
+            }
         }
         self.sync_params_from_state();
         Ok(())
@@ -725,6 +752,114 @@ impl App {
         Ok(())
     }
 
+    /// The notice link buttons «Установить скрипт…» and «Обновить…» (design §5.2): an `install`
+    /// link opened in the browser. What went wrong is a translated notice; the details go to the
+    /// log.
+    pub(super) fn install_browser_script_from_the_window(&mut self) {
+        if let Err(err) = self.install_browser_script() {
+            log::warn!("the browser script's page could not be opened: {err}");
+            self.reflect_speed();
+            let notice = if self.state.browser.ports_busy {
+                crossfx_ui::speed::status_line(&self.state.browser)
+            } else {
+                crossfx_core::i18n::tr("Could not open the link")
+            };
+            self.raise_notice(notice);
+        }
+    }
+
+    // ------------------------------------------------------------------------------ the window
+
+    /// Bring what the window, the menus and the trays show of the speed modes up to date
+    /// (design §3.3, §5.2): the selected and the effective mode, the rates, the strength, the two
+    /// switches, and what the browser script is doing.
+    pub(super) fn reflect_speed(&mut self) {
+        let status = self.browser_status();
+        let reverb_trouble = self
+            .crossfx_reverb_unavailable()
+            .and_then(|reason| match reason {
+                ReverbReason::OriginalFxSound => Some(SpeedReverbTrouble::OriginalFxSound),
+                ReverbReason::NoOutputLane => Some(SpeedReverbTrouble::NoOutputLane),
+                ReverbReason::BrowserNotOnLane => Some(SpeedReverbTrouble::BrowserNotOnLane),
+                // Never said by `crossfx_reverb_unavailable`: with the power off the mode is
+                // Normal.
+                ReverbReason::PowerOff => None,
+            });
+        let browser = BrowserSummary {
+            listening: status.listening.is_some(),
+            ports_busy: status.error.as_deref() == Some("ports_busy"),
+            frames: status.frames,
+            playing: status.playing,
+            reverb_in_page: status.reverb_in_page,
+            late: status.late,
+            duplicates: status.duplicates,
+            unsupported_handlers: status.unsupported_handlers,
+            script: status.script,
+            oldest_script: status.oldest_script,
+            script_seen: status.script_seen,
+            last_seen_days: status.last_seen_days,
+            reverb_trouble,
+            port_line: self.browser_port_notice(),
+        };
+        let effective = self.effective_speed_mode();
+        let hidden = self.settings.speed_modes_hidden();
+        let state = &mut self.state;
+        state.speed_mode = self.settings.speed_mode;
+        state.speed_rates = self.settings.speed_rates();
+        state.reverb_strength = self.settings.reverb_strength();
+        state.speed_mode_remember = self.settings.speed_mode_remember;
+        state.speed_modes_hidden = hidden;
+        state.speed_effective = effective;
+        state.browser = browser;
+    }
+
+    /// The two notices of the speed modes (design §5.2), each once a run: a mode other than Normal
+    /// chosen and no script connected 10 s later, with «Установить скрипт…»; and a polling script
+    /// older than the one served, with «Обновить…». Read off what [`App::reflect_speed`] set.
+    fn speed_notices(&mut self, now: Instant) {
+        if self.browser.script_notice_at.is_some_and(|at| now >= at) {
+            self.browser.script_notice_at = None;
+            let browser = &self.state.browser;
+            if !self.browser.script_notice_said
+                && browser.script_seen == 0
+                && browser.frames == 0
+                && self.settings.speed_mode.is_rate_mode()
+                && !self.speed_modes_hidden()
+            {
+                self.browser.script_notice_said = true;
+                self.raise_notice(crossfx_core::i18n::tr(SCRIPT_NEEDED_NOTICE));
+                self.state.notice_link = Some(NoticeLink::BrowserScript);
+            }
+        }
+        let browser = &self.state.browser;
+        if !self.browser.update_notice_said
+            && browser
+                .oldest_script
+                .is_some_and(|oldest| oldest < browser.script)
+        {
+            self.browser.update_notice_said = true;
+            self.raise_notice(crossfx_core::i18n::tr(SCRIPT_UPDATE_NOTICE));
+            self.state.notice_link = Some(NoticeLink::BrowserScriptUpdate);
+        }
+    }
+
+    /// The speed modes as the trays show them ([`crate::tray::TraySpeed`]).
+    #[must_use]
+    pub fn tray_speed(&self) -> crate::tray::TraySpeed {
+        let mode = self.settings.speed_mode;
+        crate::tray::TraySpeed {
+            hidden: self.speed_modes_hidden(),
+            mode,
+            rate: self
+                .settings
+                .speed_rates()
+                .rate(mode)
+                .map(crossfx_ui::speed::hundredths),
+            effective: self.effective_speed_mode(),
+            remember: self.settings.speed_mode_remember,
+        }
+    }
+
     // ------------------------------------------------------------------------------ internal
 
     /// The original FxSound's warning was heard (Windows): the output lane stands aside.
@@ -788,6 +923,8 @@ impl App {
                     .retry_at
                     .filter(|_| self.browser_server_wanted()),
             )
+            // The notice that the browser script is needed.
+            .chain(self.browser.script_notice_at)
             // The end of a linger, when the server is to stop.
             .chain(self.browser.unwanted_since.and_then(|since| {
                 let linger = self.browser.host.as_ref()?.linger;
@@ -817,6 +954,8 @@ impl App {
             self.browser.engaged = false;
         }
         self.take_browser_events();
+        self.reflect_speed();
+        self.speed_notices(now);
         // The gate's edges and the lane's availability reach the speakers here; every other
         // change of the snapshot goes through `sync_params_from_state`.
         let reverb = self.mode_reverb();

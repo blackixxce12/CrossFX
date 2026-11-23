@@ -125,7 +125,7 @@ use crossfx_app::{
     tray::{self, TrayCommand, TrayHandle},
     wake::{Waker, WakingSender},
 };
-use crossfx_core::{ThemeMode, ViewMode, i18n::tr, identity};
+use crossfx_core::{SpeedMode, ThemeMode, ViewMode, i18n::tr, identity};
 use crossfx_ui::{
     FxColor, Palette, UiAction,
     dialogs::{
@@ -1591,23 +1591,26 @@ impl<'a> Shell<'a> {
         };
         let dark = palette.is_dark();
         let presets = &app.state.presets;
-        let width = menu_width(
-            ctx,
-            &[
-                (tr("Settings"), false),
-                (tr("Save New Preset"), true),
-                (overwrite_label.clone(), false),
-                (tr("Undo Preset Changes"), false),
-                (tr("Rename Preset"), true),
-                (tr("Delete Preset"), false),
-                (tr("Export Presets"), false),
-                (tr("Import Presets"), false),
-                (tr("Theme"), false),
-                (tr("Dark"), false),
-                (tr("Light"), false),
-            ],
-            &[tr(SAVE_NEW_HINT), tr(RENAME_HINT)],
-        );
+        let speed = (app.state.view == ViewMode::Lite && !app.state.speed_modes_hidden)
+            .then(|| speed_menu_rows(&app.state));
+        let mut measured = vec![
+            (tr("Settings"), false),
+            (tr("Save New Preset"), true),
+            (overwrite_label.clone(), false),
+            (tr("Undo Preset Changes"), false),
+            (tr("Rename Preset"), true),
+            (tr("Delete Preset"), false),
+            (tr("Export Presets"), false),
+            (tr("Import Presets"), false),
+            (tr("Theme"), false),
+            (tr("Dark"), false),
+            (tr("Light"), false),
+        ];
+        if let Some(speed) = &speed {
+            measured.push((tr("Speed mode"), false));
+            measured.extend(speed.iter().map(|(label, _, _)| (label.clone(), false)));
+        }
+        let width = menu_width(ctx, &measured, &[tr(SAVE_NEW_HINT), tr(RENAME_HINT)]);
 
         if self.menu.editor.as_ref().is_some_and(|editor| {
             !editor.still_applies(
@@ -1773,6 +1776,23 @@ impl<'a> Shell<'a> {
                             if menu_row(ui, &tr("Light"), true, tick(!dark), palette, width) {
                                 chosen = Some(MenuChoice::Theme(ThemeMode::Light));
                             }
+
+                            // `Speed mode ▸ the modes | the quick values` (item 3.10, design §5.2):
+                            // the Lite window's, which has no room for the Pro title bar's selector.
+                            if let Some(speed) = &speed {
+                                menu_separator(ui, palette, width);
+                                menu_row(ui, &tr("Speed mode"), false, Mark::None, palette, width);
+                                for (label, checked, choice) in speed {
+                                    if let Some(choice) = choice {
+                                        if menu_row(ui, label, true, tick(*checked), palette, width)
+                                        {
+                                            chosen = Some(*choice);
+                                        }
+                                    } else {
+                                        menu_separator(ui, palette, width);
+                                    }
+                                }
+                            }
                         });
                     });
 
@@ -1856,6 +1876,13 @@ impl<'a> Shell<'a> {
                 if mode != self.rt.app.state.theme {
                     self.rt.app.handle(&[UiAction::ToggleTheme]);
                 }
+            }
+            MenuChoice::SpeedMode(mode) => self.rt.app.handle(&[UiAction::SetSpeedMode(mode)]),
+            MenuChoice::SpeedRate(mode, hundredths) => {
+                self.rt.app.handle(&[UiAction::SetSpeedRate(
+                    mode,
+                    crossfx_ui::speed::from_hundredths(hundredths),
+                )])
             }
             // Dealt with in `show_menu`: it keeps the menu open.
             MenuChoice::Editor(_) => {}
@@ -2526,6 +2553,47 @@ enum MenuChoice {
     Export,
     Import,
     Theme(ThemeMode),
+    /// A speed mode (item 3.10).
+    SpeedMode(SpeedMode),
+    /// A quick value of the selected rate mode, in hundredths ([`crossfx_ui::speed::hundredths`]).
+    SpeedRate(SpeedMode, u32),
+}
+
+/// The Lite menu's speed rows under its «Режим скорости» heading (item 3.10, design §5.2): the
+/// four modes, the selected one ticked; then, for a rate mode, a separator (`None`) and its quick
+/// values, the current one ticked and a rate that is no quick value one extra ticked row
+/// ([`crossfx_ui::speed::quick_rows`]) — the trays' submenu ([`tray::speed_rows`]), row for row.
+fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<(String, bool, Option<MenuChoice>)> {
+    let speed = tray::TraySpeed {
+        hidden: state.speed_modes_hidden,
+        mode: state.speed_mode,
+        rate: state
+            .speed_rates
+            .rate(state.speed_mode)
+            .map(crossfx_ui::speed::hundredths),
+        effective: state.speed_effective,
+        remember: state.speed_mode_remember,
+    };
+    tray::speed_rows(&speed)
+        .into_iter()
+        .map(|row| match row {
+            tray::SpeedRow::Check {
+                label,
+                checked,
+                command,
+            } => {
+                let choice = match command {
+                    tray::TrayCommand::SetSpeedMode(mode) => Some(MenuChoice::SpeedMode(mode)),
+                    tray::TrayCommand::SetSpeedRate(mode, hundredths) => {
+                        Some(MenuChoice::SpeedRate(mode, hundredths))
+                    }
+                    _ => None,
+                };
+                (label, checked, choice)
+            }
+            tray::SpeedRow::Separator => (String::new(), false, None),
+        })
+        .collect()
 }
 
 /// Decoration on a menu row.

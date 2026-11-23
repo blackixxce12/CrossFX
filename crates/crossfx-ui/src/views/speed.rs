@@ -1,0 +1,795 @@
+//! The Pro window's speed-mode selector and its speed popup (item 3.10, `speed-modes/design.md`
+//! §5.2; the owner's answer 9.7 a).
+//!
+//! Four segments in the title bar's empty span between the menu button and the power button,
+//! one per mode, the selected one filled. A click on a segment that is not selected selects that
+//! mode, so one click still switches. A click on the selected rate segment, or a secondary click
+//! on any rate segment, opens the popup under the title bar: the mode's quick values, the
+//! «Скорость» slider, for Slowed + Reverb the «Сила реверберации» slider, and «По умолчанию».
+//! Normal has no popup. The popup closes on a click outside it and on Esc.
+//!
+//! The selector's rectangle is no part of the title bar's drag region
+//! ([`crate::views::titlebar::is_draggable`]'s companion check in `titlebar::drag_region`), so a
+//! press on it is never a window move. It is not drawn while the speed modes are hidden
+//! (`UiState::speed_modes_hidden`: the opt-out of 9.15 b, or «Like the original FxSound LLC» =
+//! Everything), and the bar is then draggable there again.
+
+use crate::dialogs::draw_fitted;
+use crate::layout;
+use crate::speed::{
+    Translate, mode_label, percent_text_in, rate_text_in, segment_tip, strength_range,
+};
+use crate::state::{UiAction, UiResponse, UiState};
+use crate::theme::{self, FxColor, Palette};
+use crate::views::at;
+use crate::widgets::icon_button;
+use crossfx_core::i18n::tr;
+use crossfx_core::{SpeedMode, ViewMode};
+use egui::{
+    Align2, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
+};
+
+/// The selector's rectangle, window-local: 520 × 28 points centred in the span between the menu
+/// button (ends at x = 166) and the power button (starts at x = 868), on the buttons' centre line
+/// (y = 28). No rectangle of the original moves.
+pub const SELECTOR: Rect = Rect {
+    min: pos2(257.0, 14.0),
+    max: pos2(777.0, 42.0),
+};
+
+/// The segments' label size, in points.
+pub const LABEL_PX: f32 = 13.0;
+
+/// How far inside a segment its label keeps from the segment's edges, each side.
+pub const LABEL_PAD: f32 = 6.0;
+
+/// The popup's width, in points.
+pub const POPUP_WIDTH: f32 = 340.0;
+
+/// How far under the title bar's rule the popup begins.
+pub const POPUP_GAP: f32 = 4.0;
+
+/// The popup's distance from the window's edges, at least.
+pub const POPUP_MARGIN: f32 = 8.0;
+
+/// The popup's inner margin.
+const POPUP_PADDING: f32 = 12.0;
+
+/// The open popup: which rate mode it edits, and whether it opened this frame (the click that
+/// opened it is no click outside it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeedPopup {
+    /// The mode whose rate (and strength) the popup edits.
+    pub mode: SpeedMode,
+    /// Opened this frame.
+    pub just_opened: bool,
+}
+
+/// The selector's rectangle in a window whose origin is `origin`, while it is drawn: the Pro
+/// window with the speed modes shown.
+#[must_use]
+pub fn selector_rect(state: &UiState, origin: Pos2) -> Option<Rect> {
+    (state.view == ViewMode::Pro && !state.speed_modes_hidden).then(|| at(origin, SELECTOR))
+}
+
+/// The four segments' rectangles inside `selector`, in [`SpeedMode::ALL`]'s order.
+#[must_use]
+pub fn segments(selector: Rect) -> [(SpeedMode, Rect); 4] {
+    let width = selector.width() / 4.0;
+    SpeedMode::ALL.map(|mode| {
+        let at = SpeedMode::ALL
+            .iter()
+            .position(|&other| other == mode)
+            .unwrap_or(0);
+        #[allow(clippy::cast_precision_loss)]
+        let left = selector.left() + width * at as f32;
+        (
+            mode,
+            Rect::from_min_max(
+                pos2(left, selector.top()),
+                pos2(left + width, selector.bottom()),
+            ),
+        )
+    })
+}
+
+/// The room a segment's label has.
+#[must_use]
+pub fn label_room(segment: Rect) -> f32 {
+    segment.width() - 2.0 * LABEL_PAD
+}
+
+/// Where the popup for the segment `segment` opens in a window `window` wide (both in the same
+/// coordinates): under the title bar, its left edge under the segment's, moved left as far as it
+/// must to stay [`POPUP_MARGIN`] inside the window.
+#[must_use]
+pub fn popup_pos(segment: Rect, window: Rect) -> Pos2 {
+    let top =
+        window.top() + layout::TITLE_BAR_HEIGHT + layout::TITLE_BAR_DIVIDER_HEIGHT + POPUP_GAP;
+    let left = segment
+        .left()
+        .min(window.right() - POPUP_MARGIN - POPUP_WIDTH)
+        .max(window.left() + POPUP_MARGIN);
+    pos2(left, top)
+}
+
+/// Draw the selector and, if one is open, its popup, and report what the user did.
+pub fn show(
+    ui: &mut Ui,
+    state: &UiState,
+    popup: &mut Option<SpeedPopup>,
+    palette: Palette,
+    origin: Pos2,
+    response: &mut UiResponse,
+) {
+    let Some(selector) = selector_rect(state, origin) else {
+        *popup = None;
+        return;
+    };
+    let painter = ui.painter().clone();
+    let radius = CornerRadius::same(6);
+    painter.rect_filled(selector, radius, palette.color(FxColor::ControlBackground));
+
+    for (mode, rect) in segments(selector) {
+        let selected = state.speed_mode == mode;
+        let id = Id::unique(("crossfx.speed.segment", mode.key()));
+        let mut hit = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if state.crossfx_tips_shown() {
+            hit = hit.on_hover_text(icon_button::tooltip_text(
+                &segment_tip(state, mode),
+                palette,
+            ));
+        }
+        if selected {
+            painter.rect_filled(
+                rect.shrink(2.0),
+                CornerRadius::same(5),
+                palette.color(FxColor::ImageButton),
+            );
+        } else if hit.hovered() {
+            painter.rect_filled(
+                rect.shrink(2.0),
+                CornerRadius::same(5),
+                palette.color(FxColor::MenuHighlightBackground),
+            );
+        }
+        let colour = if selected {
+            palette.color(FxColor::HighlightedText)
+        } else {
+            palette.color(FxColor::DefaultText)
+        };
+        draw_fitted(
+            &painter,
+            &mode_label(mode),
+            theme::semibold(LABEL_PX),
+            colour,
+            rect.shrink2(vec2(LABEL_PAD, 0.0)),
+            Align2::CENTER_CENTER,
+        );
+
+        if hit.clicked() {
+            if !selected {
+                *popup = None;
+                response.push(UiAction::SetSpeedMode(mode));
+            } else if mode.is_rate_mode() {
+                *popup = match popup {
+                    Some(open) if open.mode == mode => None,
+                    _ => Some(SpeedPopup {
+                        mode,
+                        just_opened: true,
+                    }),
+                };
+            }
+        }
+        if hit.secondary_clicked() && mode.is_rate_mode() {
+            *popup = Some(SpeedPopup {
+                mode,
+                just_opened: true,
+            });
+        }
+    }
+    painter.rect_stroke(
+        selector,
+        radius,
+        Stroke::new(1.0, palette.divider()),
+        StrokeKind::Inside,
+    );
+
+    if let Some(open) = *popup {
+        let segment = segments(selector)
+            .into_iter()
+            .find(|(mode, _)| *mode == open.mode)
+            .map_or(selector, |(_, rect)| rect);
+        let window = Rect::from_min_size(origin, crate::views::window_size(ViewMode::Pro));
+        let close = show_popup(
+            ui,
+            state,
+            open,
+            popup_pos(segment, window),
+            palette,
+            response,
+            &tr,
+        );
+        *popup = if close {
+            None
+        } else {
+            Some(SpeedPopup {
+                just_opened: false,
+                ..open
+            })
+        };
+    }
+}
+
+/// The popup for `open` at `pos`, its texts in the translation `tr`. Whether it is to close: a
+/// click outside it, or Esc.
+#[allow(clippy::too_many_arguments)]
+fn show_popup(
+    ui: &Ui,
+    state: &UiState,
+    open: SpeedPopup,
+    pos: Pos2,
+    palette: Palette,
+    response: &mut UiResponse,
+    tr: Translate<'_>,
+) -> bool {
+    let mode = open.mode;
+    let mut close = false;
+    egui::Area::new(Id::unique("crossfx.speed.popup"))
+        .fixed_pos(pos)
+        .constrain(false)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::NONE
+                .fill(palette.color(FxColor::DefaultFill))
+                .stroke(Stroke::new(1.0, palette.divider()))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(POPUP_PADDING as i8))
+                .show(ui, |ui| {
+                    // The frame's one-point stroke on either side is part of the width too.
+                    let inner = POPUP_WIDTH - 2.0 * POPUP_PADDING - 2.0;
+                    ui.set_width(inner);
+                    popup_contents(ui, state, mode, inner, palette, response, tr);
+                });
+            if !open.just_opened
+                && ui.ctx().input(|i| i.pointer.any_click())
+                && !ui.rect_contains_pointer(ui.min_rect())
+            {
+                close = true;
+            }
+        });
+    if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    close
+}
+
+/// What the popup holds (design §5.2): the mode's name, its quick values, the speed slider, the
+/// strength slider for Slowed + Reverb, and «По умолчанию».
+#[allow(clippy::too_many_arguments)]
+fn popup_contents(
+    ui: &mut Ui,
+    state: &UiState,
+    mode: SpeedMode,
+    width: f32,
+    palette: Palette,
+    response: &mut UiResponse,
+    tr: Translate<'_>,
+) {
+    let text = palette.color(FxColor::DefaultText);
+    let strong = palette.color(FxColor::HighlightedText);
+    let (Some(rate), Some(range)) = (state.speed_rates.rate(mode), mode.rate_range()) else {
+        return;
+    };
+    ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+    ui.label(
+        egui::RichText::new(tr(mode.label()))
+            .font(theme::semibold(14.0))
+            .color(strong),
+    );
+
+    // The quick values, the current one highlighted.
+    ui.horizontal(|ui| {
+        let current = crate::speed::hundredths(rate);
+        for &value in mode.quick_values() {
+            let on = crate::speed::hundredths(value) == current;
+            let button = egui::Button::new(
+                egui::RichText::new(rate_text_in(tr, value))
+                    .font(theme::semibold(12.0))
+                    .color(if on { strong } else { text }),
+            )
+            .selected(on)
+            .min_size(vec2(52.0, 24.0));
+            if ui.add(button).clicked() && !on {
+                response.push(UiAction::SetSpeedRate(mode, value));
+            }
+        }
+    });
+
+    // «Скорость».
+    labelled_value(
+        ui,
+        &tr("Playback speed"),
+        &rate_text_in(tr, rate),
+        width,
+        text,
+        strong,
+    );
+    let mut value = rate;
+    let slider = egui::Slider::new(&mut value, range)
+        .step_by(crossfx_core::speed::RATE_STEP)
+        .show_value(false);
+    ui.spacing_mut().slider_width = width;
+    // Only a move to another step: the slider's own rounding of 0.85 to 0.8500000000000001 is
+    // none.
+    if ui.add(slider).changed() && crate::speed::hundredths(value) != crate::speed::hundredths(rate)
+    {
+        response.push(UiAction::SetSpeedRate(mode, value));
+    }
+
+    // «Сила реверберации», for Slowed + Reverb.
+    if mode.has_reverb() {
+        let percent = state.reverb_strength.percent();
+        labelled_value(
+            ui,
+            &tr("Reverb strength"),
+            &percent_text_in(tr, percent),
+            width,
+            text,
+            strong,
+        );
+        let mut strength = percent;
+        let slider = egui::Slider::new(&mut strength, strength_range())
+            .step_by(f64::from(crossfx_core::speed::STRENGTH_STEP))
+            .show_value(false);
+        if ui.add(slider).changed() && strength != percent {
+            response.push(UiAction::SetReverbStrength(strength));
+        }
+    }
+
+    // «По умолчанию»: the mode's rate, and in Slowed + Reverb the strength.
+    let defaults = egui::Button::new(
+        egui::RichText::new(tr("Default"))
+            .font(theme::semibold(12.0))
+            .color(text),
+    );
+    if ui.add(defaults).clicked() {
+        if let Some(rate) = mode.default_rate() {
+            response.push(UiAction::SetSpeedRate(mode, rate));
+        }
+        if mode.has_reverb() {
+            response.push(UiAction::SetReverbStrength(
+                crossfx_core::ReverbStrength::DEFAULT.percent(),
+            ));
+        }
+    }
+}
+
+/// A line with `label` on the left and `value` on the right, `width` wide.
+fn labelled_value(
+    ui: &mut Ui,
+    label: &str,
+    value: &str,
+    width: f32,
+    text: egui::Color32,
+    strong: egui::Color32,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    let painter = ui.painter();
+    let value_font = theme::semibold(13.0);
+    let value_width = painter
+        .layout_no_wrap(value.to_owned(), value_font.clone(), strong)
+        .size()
+        .x;
+    painter.text(
+        rect.right_center(),
+        Align2::RIGHT_CENTER,
+        value,
+        value_font,
+        strong,
+    );
+    draw_fitted(
+        painter,
+        label,
+        theme::regular(13.0),
+        text,
+        Rect::from_min_max(
+            rect.min,
+            pos2(rect.right() - value_width - 8.0, rect.bottom()),
+        ),
+        Align2::LEFT_CENTER,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::UiState;
+    use crossfx_core::i18n::{Catalogue, LANGUAGES};
+    use egui::{Event, FontId, PointerButton, RawInput};
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::font_definitions());
+        ctx
+    }
+
+    fn pro() -> UiState {
+        UiState {
+            view: ViewMode::Pro,
+            ..UiState::default()
+        }
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        state: &UiState,
+        popup: &mut Option<SpeedPopup>,
+        events: Vec<Event>,
+    ) -> Vec<UiAction> {
+        let mut response = UiResponse::default();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                crate::views::window_size(ViewMode::Pro),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            show(
+                ui,
+                state,
+                popup,
+                Palette::new(crossfx_core::ThemeMode::Dark),
+                Pos2::ZERO,
+                &mut response,
+            );
+        })
+        .drop_without_applying_deltas();
+        response.actions
+    }
+
+    fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// Hover, press and release at `pos` with `which`, the actions of the three frames.
+    fn click(
+        ctx: &egui::Context,
+        state: &UiState,
+        popup: &mut Option<SpeedPopup>,
+        pos: Pos2,
+        which: PointerButton,
+    ) -> Vec<UiAction> {
+        let mut actions = Vec::new();
+        for events in [
+            vec![Event::PointerMoved(pos)],
+            vec![Event::PointerMoved(pos), button(pos, which, true)],
+            vec![button(pos, which, false)],
+        ] {
+            actions.extend(frame(ctx, state, popup, events));
+        }
+        actions
+    }
+
+    fn segment(mode: SpeedMode) -> Rect {
+        segments(SELECTOR)
+            .into_iter()
+            .find(|(m, _)| *m == mode)
+            .map(|(_, rect)| rect)
+            .expect("a segment")
+    }
+
+    #[test]
+    fn the_selector_sits_centred_between_the_menu_and_the_power_button_and_moves_nothing() {
+        let pro = layout::Chrome::PRO;
+        let menu_end = pro.menu.rect().right();
+        let power_start = pro.power.rect().left();
+        assert_eq!(menu_end, 166.0);
+        assert_eq!(power_start, 868.0);
+        assert!((SELECTOR.center().x - (menu_end + power_start) / 2.0).abs() < 0.01);
+        assert!((SELECTOR.center().y - pro.power.rect().center().y).abs() < 0.01);
+        assert_eq!(SELECTOR.size(), vec2(520.0, 28.0));
+        // Clear of every button's enlarged hit area, and inside the bar.
+        for button in pro.buttons() {
+            let hit = icon_button::hit_rect(button.rect(), icon_button::MIN_HIT_SIZE);
+            assert!(!hit.intersects(SELECTOR), "{button:?}");
+        }
+        assert!(SELECTOR.top() > 0.0 && SELECTOR.bottom() < layout::TITLE_BAR_HEIGHT);
+        // The wordmark too.
+        assert!(!pro.logo.rect().intersects(SELECTOR));
+        // Four segments, side by side, covering it.
+        let parts = segments(SELECTOR);
+        assert_eq!(parts.map(|(mode, _)| mode), SpeedMode::ALL);
+        assert_eq!(parts[0].1.left(), SELECTOR.left());
+        assert!((parts[3].1.right() - SELECTOR.right()).abs() < 0.01);
+        for pair in parts.windows(2) {
+            assert!((pair[0].1.right() - pair[1].1.left()).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn it_is_drawn_only_in_the_pro_window_with_the_speed_modes_shown() {
+        assert_eq!(selector_rect(&pro(), Pos2::ZERO), Some(SELECTOR));
+        let lite = UiState {
+            view: ViewMode::Lite,
+            ..UiState::default()
+        };
+        assert_eq!(selector_rect(&lite, Pos2::ZERO), None);
+        let hidden = UiState {
+            speed_modes_hidden: true,
+            ..pro()
+        };
+        assert_eq!(selector_rect(&hidden, Pos2::ZERO), None);
+        // Hidden, it reports nothing and an open popup goes.
+        let ctx = context();
+        let mut popup = Some(SpeedPopup {
+            mode: SpeedMode::Slowed,
+            just_opened: false,
+        });
+        let actions = click(
+            &ctx,
+            &hidden,
+            &mut popup,
+            segment(SpeedMode::Speed).center(),
+            PointerButton::Primary,
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(popup, None);
+    }
+
+    #[test]
+    fn every_label_fits_its_segment_in_every_language() {
+        let ctx = context();
+        let room = label_room(segment(SpeedMode::SlowedReverb));
+        let smallest = LABEL_PX * crate::dialogs::MIN_FIT_SCALE;
+        let mut problems = Vec::new();
+        ctx.run_ui(RawInput::default(), |ui| {
+            for language in &LANGUAGES {
+                let catalogue = Catalogue::for_language(language);
+                for mode in SpeedMode::ALL {
+                    let label = catalogue.get(mode.label()).unwrap_or(mode.label());
+                    let width = |size: f32| {
+                        ui.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    label.to_owned(),
+                                    FontId::new(size, theme::semibold(size).family),
+                                    egui::Color32::PLACEHOLDER,
+                                )
+                                .size()
+                                .x
+                        })
+                    };
+                    if width(smallest) > room {
+                        problems.push(format!(
+                            "{}: {label:?} is {:.1} wide at {smallest} pt, room {room}",
+                            language.code,
+                            width(smallest)
+                        ));
+                    }
+                }
+            }
+        })
+        .drop_without_applying_deltas();
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn a_click_on_another_segment_selects_its_mode_and_opens_nothing() {
+        let ctx = context();
+        let mut popup = None;
+        for mode in SpeedMode::ALL {
+            let state = UiState {
+                speed_mode: if mode == SpeedMode::Original {
+                    SpeedMode::Speed
+                } else {
+                    SpeedMode::Original
+                },
+                ..pro()
+            };
+            let actions = click(
+                &ctx,
+                &state,
+                &mut popup,
+                segment(mode).center(),
+                PointerButton::Primary,
+            );
+            assert_eq!(actions, vec![UiAction::SetSpeedMode(mode)], "{mode:?}");
+            assert_eq!(popup, None);
+        }
+    }
+
+    #[test]
+    fn a_second_click_on_the_selected_rate_segment_opens_the_popup_and_a_third_closes_it() {
+        let ctx = context();
+        let state = UiState {
+            speed_mode: SpeedMode::Slowed,
+            ..pro()
+        };
+        let mut popup = None;
+        let at = segment(SpeedMode::Slowed).center();
+        let actions = click(&ctx, &state, &mut popup, at, PointerButton::Primary);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(popup.map(|p| p.mode), Some(SpeedMode::Slowed));
+        let _ = click(&ctx, &state, &mut popup, at, PointerButton::Primary);
+        assert_eq!(popup, None);
+        // Normal has none.
+        let normal = UiState {
+            speed_mode: SpeedMode::Original,
+            ..pro()
+        };
+        let _ = click(
+            &ctx,
+            &normal,
+            &mut popup,
+            segment(SpeedMode::Original).center(),
+            PointerButton::Primary,
+        );
+        assert_eq!(popup, None);
+    }
+
+    #[test]
+    fn a_secondary_click_on_any_rate_segment_opens_its_popup_without_selecting_it() {
+        let ctx = context();
+        let state = pro();
+        let mut popup = None;
+        let actions = click(
+            &ctx,
+            &state,
+            &mut popup,
+            segment(SpeedMode::SlowedReverb).center(),
+            PointerButton::Secondary,
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(popup.map(|p| p.mode), Some(SpeedMode::SlowedReverb));
+        // Esc closes it.
+        let _ = frame(
+            &ctx,
+            &state,
+            &mut popup,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert_eq!(popup, None);
+        // Not for Normal.
+        let _ = click(
+            &ctx,
+            &state,
+            &mut popup,
+            segment(SpeedMode::Original).center(),
+            PointerButton::Secondary,
+        );
+        assert_eq!(popup, None);
+    }
+
+    #[test]
+    fn a_click_outside_the_popup_closes_it() {
+        let ctx = context();
+        let state = pro();
+        let mut popup = Some(SpeedPopup {
+            mode: SpeedMode::Speed,
+            just_opened: false,
+        });
+        let _ = frame(&ctx, &state, &mut popup, Vec::new());
+        assert!(popup.is_some());
+        let actions = click(
+            &ctx,
+            &state,
+            &mut popup,
+            pos2(900.0, 500.0),
+            PointerButton::Primary,
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(popup, None);
+    }
+
+    #[test]
+    fn the_popup_stays_inside_the_window_under_every_segment() {
+        let window = Rect::from_min_size(Pos2::ZERO, crate::views::window_size(ViewMode::Pro));
+        for (mode, rect) in segments(SELECTOR) {
+            let pos = popup_pos(rect, window);
+            let popup = Rect::from_min_size(pos, vec2(POPUP_WIDTH, 1.0));
+            assert!(popup.left() >= POPUP_MARGIN, "{mode:?}");
+            assert!(popup.right() <= window.right() - POPUP_MARGIN, "{mode:?}");
+            assert!(pos.y > layout::TITLE_BAR_HEIGHT, "{mode:?}");
+        }
+    }
+
+    /// The popup of `mode`, drawn in `code`'s table, after a frame to lay it out: its rectangle.
+    fn drawn_popup(mode: SpeedMode, code: &str) -> Rect {
+        let table = crate::speed::tests::table(code);
+        let ctx = context();
+        let state = pro();
+        let open = SpeedPopup {
+            mode,
+            just_opened: false,
+        };
+        let window = Rect::from_min_size(Pos2::ZERO, crate::views::window_size(ViewMode::Pro));
+        let pos = popup_pos(segment(mode), window);
+        for _ in 0..2 {
+            let input = RawInput {
+                screen_rect: Some(window),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                let mut response = UiResponse::default();
+                let _ = show_popup(
+                    ui,
+                    &state,
+                    open,
+                    pos,
+                    Palette::new(crossfx_core::ThemeMode::Dark),
+                    &mut response,
+                    &table,
+                );
+            })
+            .drop_without_applying_deltas();
+        }
+        ctx.memory(|memory| memory.area_rect(Id::unique("crossfx.speed.popup")))
+            .expect("the popup is drawn")
+    }
+
+    #[test]
+    fn the_popup_renders_in_every_language_inside_the_window() {
+        let window = Rect::from_min_size(Pos2::ZERO, crate::views::window_size(ViewMode::Pro));
+        for language in &LANGUAGES {
+            for mode in [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb] {
+                let rect = drawn_popup(mode, language.code);
+                assert!(
+                    window.contains_rect(rect),
+                    "{} {mode:?}: {rect:?} outside {window:?}",
+                    language.code
+                );
+                assert!(
+                    (rect.width() - POPUP_WIDTH).abs() < 1.0,
+                    "{} {mode:?}: {} wide",
+                    language.code,
+                    rect.width()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_quick_value_sets_the_rate_exactly() {
+        let ctx = context();
+        let state = UiState {
+            speed_mode: SpeedMode::Slowed,
+            ..pro()
+        };
+        let mut popup = Some(SpeedPopup {
+            mode: SpeedMode::Slowed,
+            just_opened: false,
+        });
+        let _ = frame(&ctx, &state, &mut popup, Vec::new());
+        let _ = frame(&ctx, &state, &mut popup, Vec::new());
+        let area = ctx
+            .memory(|memory| memory.area_rect(Id::unique("crossfx.speed.popup")))
+            .expect("the popup");
+        // The first quick value's button: the row under the title, at its left.
+        let first = pos2(
+            area.left() + POPUP_PADDING + 20.0,
+            area.top() + POPUP_PADDING + 34.0,
+        );
+        let actions = click(&ctx, &state, &mut popup, first, PointerButton::Primary);
+        assert_eq!(
+            actions,
+            vec![UiAction::SetSpeedRate(SpeedMode::Slowed, 0.75)]
+        );
+        assert!(popup.is_some(), "a click in the popup keeps it open");
+    }
+}

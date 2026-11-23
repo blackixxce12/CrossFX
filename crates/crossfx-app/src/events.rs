@@ -196,6 +196,8 @@ impl AppEvent {
                 | Self::DeviceChanged { .. }
                 | Self::DevicesChanged { .. }
                 | Self::Direction { .. }
+                // The speed modes' submenu, tooltip line and badge (item 3.10).
+                | Self::SpeedMode { .. }
         )
     }
 
