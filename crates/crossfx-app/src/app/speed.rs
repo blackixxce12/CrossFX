@@ -468,8 +468,11 @@ impl App {
         None
     }
 
-    /// No engine, or the output lane switched off: nothing of the lane runs, so the original
-    /// FxSound's warning, if it came, says nothing any more (the lane checks again as it starts).
+    /// No engine, or the output lane switched off: nothing of the lane runs, and the reason is
+    /// `no_output_lane` whatever the original FxSound's flag holds. The flag itself is kept
+    /// while only the lane is off: a lane started again on the same engine does not warn again,
+    /// so the flag is what still knows the original runs (review finding R1). Only with no
+    /// engine is it forgotten (`refresh_speed_at`), since a new engine warns afresh.
     fn output_lane_off(&self) -> bool {
         !self.has_audio() || !self.settings.lane_enabled(DeviceDirection::Output)
     }
