@@ -824,6 +824,14 @@ impl Core {
         }
     }
 
+    /// `S` on an answer to a request with the right `K`. Whoever learned `K` — a program that
+    /// held a candidate port before CrossFX's while a script asked it — can therefore read `S`
+    /// here too and then answer the scripts itself: design §7.3's "cannot obtain `S`" holds only
+    /// for another OS user on Linux, whose connections `peer` drops. On Windows another user, and
+    /// on both systems a program of the same user in a sandbox (Flatpak, Snap, a WSL or Docker
+    /// forward), can (review finding pa1). Closing that needs the owner: a challenge-response
+    /// proof changes API 1 and the userscript; a Windows peer check could cut off the user's own
+    /// sandboxed browser.
     fn proof(&self, response: Response) -> Response {
         response.header("X-CrossFX-Proof", self.secrets.proof())
     }

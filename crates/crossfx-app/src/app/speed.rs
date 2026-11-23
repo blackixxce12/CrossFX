@@ -287,13 +287,26 @@ pub fn is_browser_binary(binary: &str) -> bool {
 }
 
 /// Whether `message` is the output lane's "the original FxSound is running" warning, in English
-/// or in any interface language.
+/// or in any interface language. The current language is asked first; the other tables are read
+/// once, the first time a warning matches neither, and kept (review finding N1).
 fn is_original_fxsound_warning(message: &str) -> bool {
+    static TRANSLATED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let key = crossfx_audio::ORIGINAL_FXSOUND_RUNNING;
     message == key
-        || crossfx_core::i18n::LANGUAGES.iter().any(|language| {
-            crossfx_core::i18n::Catalogue::for_language(language).get(key) == Some(message)
-        })
+        || message == crossfx_core::i18n::tr(key)
+        || TRANSLATED
+            .get_or_init(|| {
+                crossfx_core::i18n::LANGUAGES
+                    .iter()
+                    .filter_map(|language| {
+                        crossfx_core::i18n::Catalogue::for_language(language)
+                            .get(key)
+                            .map(str::to_owned)
+                    })
+                    .collect()
+            })
+            .iter()
+            .any(|translated| translated == message)
 }
 
 impl App {
@@ -787,7 +800,11 @@ impl App {
     }
 
     fn refresh_speed_at(&mut self, now: Instant) {
-        if self.output_lane_off() {
+        // Forgotten only with no engine: a new engine looks for the original afresh and says it
+        // again if it still runs. A lane switched off and on again keeps the engine's own memory
+        // of the original, which says nothing new as the lane stands aside again, so the flag is
+        // kept; while the lane is off, `no_output_lane` wins anyway (review finding R1).
+        if !self.has_audio() {
             self.browser.original_running = false;
         }
         self.keep_the_server_as_wanted(now);
@@ -927,18 +944,19 @@ impl App {
                     self.raise_notice(crossfx_core::i18n::tr(REINSTALL_NOTICE));
                 }
             }
-            Err(StartError::PortsBusy) => {
-                log::warn!("browser server: every port is busy");
-                self.browser.error = Some("ports_busy");
-                self.browser.retry_at = Some(Instant::now() + RETRY_INTERVAL);
-            }
-            Err(StartError::Io(err)) => {
-                // A thread or the random source, not a port (pa10, pb7).
-                log::warn!("browser server: {err}");
-                self.browser.error = Some("start_failed");
-                self.browser.retry_at = Some(Instant::now() + RETRY_INTERVAL);
-            }
+            Err(err) => self.browser_start_failed(&err),
         }
+    }
+
+    /// A start that failed: why, in the status, and a retry later. Busy ports are `ports_busy`;
+    /// a thread or the random source is `start_failed`, never reported as busy ports (pa10, pb7).
+    fn browser_start_failed(&mut self, err: &StartError) {
+        log::warn!("browser server: {err}");
+        self.browser.error = Some(match err {
+            StartError::PortsBusy => "ports_busy",
+            StartError::Io(_) => "start_failed",
+        });
+        self.browser.retry_at = Some(Instant::now() + RETRY_INTERVAL);
     }
 
     /// Stop the server: Normal served for its grace (on a thread of its own while the app runs),

@@ -1009,15 +1009,23 @@ fn unread_facts_keep_the_server_wanted() {
     app.stop_the_browser_server();
 }
 
-/// A start that fails for a thread or the random source is no busy port (pa10, pb7).
+/// A start that fails for a thread or the random source is no busy port (pa10, pb7): the failure
+/// goes through the same mapping `start_browser_server` uses (review finding N3).
 #[test]
 fn a_failed_start_is_not_reported_as_busy_ports() {
     let (mut app, _engine, _dir) = started();
     let file = BrowserFile::new().unwrap();
     app.serve_the_browser_for_tests(vec![0], file, Duration::from_millis(100));
     app.browser.facts.script_seen = 1;
-    app.browser.error = Some("start_failed");
+    app.browser_start_failed(&StartError::Io(std::io::Error::other("no thread")));
     assert_eq!(app.browser_status().error.as_deref(), Some("start_failed"));
+    assert!(app.browser.retry_at.is_some(), "tried again later");
+    assert!(
+        app.speed_deadline().is_some(),
+        "the retry wakes the controller"
+    );
+    app.browser_start_failed(&StartError::PortsBusy);
+    assert_eq!(app.browser_status().error.as_deref(), Some("ports_busy"));
     app.stop_the_browser_server();
 }
 
@@ -1050,5 +1058,55 @@ fn no_output_lane_wins_over_a_stale_original_fxsound() {
         app.crossfx_reverb_unavailable(),
         Some(ReverbReason::NoOutputLane)
     );
-    assert!(!app.browser.original_running, "forgotten with the lane off");
+}
+
+/// The lane detached while the original FxSound runs, then attached again: the engine, which
+/// remembers the original, says nothing new as the lane stands aside again, so the reason must
+/// survive the detach (review finding R1).
+#[test]
+fn the_original_fxsound_survives_a_detach_and_a_reattach() {
+    let (mut app, engine, _dir, key) = serving();
+    app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
+    let addr = app.browser_address().unwrap();
+    engine.feed(AudioToUi::Warning {
+        direction: Some(OUT),
+        message: crossfx_core::i18n::tr(crossfx_audio::ORIGINAL_FXSOUND_RUNNING),
+    });
+    app.poll_audio();
+    assert_eq!(
+        app.crossfx_reverb_unavailable(),
+        Some(ReverbReason::OriginalFxSound)
+    );
+    app.detach_lane(OUT);
+    app.refresh_speed();
+    assert_eq!(
+        app.crossfx_reverb_unavailable(),
+        Some(ReverbReason::NoOutputLane),
+        "detached: no lane"
+    );
+    // A device picked again: the lane is on and attaches, standing aside, playing nothing.
+    app.settings.set_lane_enabled(OUT, true);
+    engine.feed(AudioToUi::Attached {
+        direction: OUT,
+        node_name: Some("alsa_output.speakers".to_owned()),
+    });
+    app.poll_audio();
+    assert_eq!(
+        app.crossfx_reverb_unavailable(),
+        Some(ReverbReason::OriginalFxSound),
+        "standing aside again"
+    );
+    let body = state_until(addr, &key, |body| {
+        body["reverb"]["crossfx_available"] == false
+    });
+    assert_eq!(body["reverb"]["crossfx_available"], false);
+    let (_, since) = app.browser_versions().unwrap();
+    poll(&app, &key, "f1", since, 1);
+    app.poll_audio();
+    assert_eq!(hall(&engine), ModeReverb::Off, "no Hall on a silent lane");
+    // No engine at all: forgotten, as a new engine looks for the original afresh.
+    app.engine = None;
+    app.refresh_speed();
+    assert!(!app.browser.original_running);
+    app.stop_the_browser_server();
 }
