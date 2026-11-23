@@ -211,3 +211,4 @@ countries: ir
 "the script is turned on in the manager;" = "اسکریپت در مدیر روشن است؛"
 "the tabs with players are reloaded after installing." = "زبانه‌های دارای پخش‌کننده پس از نصب دوباره بارگذاری شده‌اند."
 "this is not a private window;" = "این پنجرهٔ خصوصی نیست؛"
+"Port %s is in use by another program. CrossFX is running on port %s." = "درگاه %s در دست برنامهٔ دیگری است. CrossFX روی درگاه %s کار می‌کند."

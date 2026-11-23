@@ -103,6 +103,7 @@ fn the_server_listens_on_loopback_only_and_answers_with_the_proof() {
     let status = server.status();
     assert_eq!(status.listening, Some(addr.to_string()));
     assert!(status.key && !status.preferred_port_taken);
+    assert_eq!(server.port_notice(&|key: &str| key.to_owned()), None);
     server.stop();
 }
 
@@ -115,6 +116,14 @@ fn a_held_port_is_skipped_and_said() {
     assert_ne!(server.addr().port(), held);
     assert!(server.preferred_port_taken());
     assert!(server.status().preferred_port_taken);
+    let english = |key: &str| key.to_owned();
+    assert_eq!(
+        server.port_notice(&english),
+        Some(format!(
+            "Port {held} is in use by another program. CrossFX is running on port {}.",
+            server.addr().port()
+        ))
+    );
     server.stop();
     // Every port held: not listening.
     let (config, _) = setup(vec![held]);

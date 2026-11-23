@@ -271,7 +271,8 @@ impl Shared {
 pub struct Server {
     shared: Arc<Shared>,
     addr: SocketAddr,
-    preferred_port_taken: bool,
+    /// The preferred port (the first of the order) when another program held it.
+    taken_port: Option<u16>,
     stop_grace: Duration,
     accept: Option<JoinHandle<()>>,
     workers: Vec<JoinHandle<()>>,
@@ -281,7 +282,7 @@ impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
             .field("addr", &self.addr)
-            .field("preferred_port_taken", &self.preferred_port_taken)
+            .field("taken_port", &self.taken_port)
             .finish_non_exhaustive()
     }
 }
@@ -307,7 +308,7 @@ impl Server {
             )
             .ok_or(StartError::PortsBusy)?;
         let addr = listener.local_addr().map_err(StartError::Io)?;
-        let preferred_port_taken = config.ports.first() != Some(&port);
+        let taken_port = config.ports.first().copied().filter(|&first| first != port);
 
         // New secrets reach the disk before any script carrying them is served.
         let mut saved = true;
@@ -390,7 +391,7 @@ impl Server {
         Ok(Self {
             shared,
             addr,
-            preferred_port_taken,
+            taken_port,
             stop_grace: config.stop_grace,
             accept: Some(accept),
             workers,
@@ -407,7 +408,15 @@ impl Server {
     /// listens on a later one (design §2.2: the notice, and `preferred_port_taken`).
     #[must_use]
     pub const fn preferred_port_taken(&self) -> bool {
-        self.preferred_port_taken
+        self.taken_port.is_some()
+    }
+
+    /// The notice for the window and Settings ▸ Browser while the preferred port is held by
+    /// another program (design §2.2, [`page::port_notice`]); `None` on the preferred port.
+    #[must_use]
+    pub fn port_notice(&self, tr: &dyn Fn(&str) -> String) -> Option<String> {
+        self.taken_port
+            .map(|taken| page::port_notice(taken, self.addr.port(), tr))
     }
 
     /// Serve a new snapshot ([`api::Core::publish`]).
@@ -475,7 +484,7 @@ impl Server {
         let today = secrets::unix_day(SystemTime::now());
         let mut status = self.shared.core().status(now, today);
         status.listening = Some(self.addr.to_string());
-        status.preferred_port_taken = self.preferred_port_taken;
+        status.preferred_port_taken = self.preferred_port_taken();
         status
     }
 

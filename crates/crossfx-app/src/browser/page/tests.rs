@@ -207,3 +207,105 @@ fn the_policies_are_the_designs() {
         "no inline script"
     );
 }
+
+/// The single-quoted literals that follow `call` in `source`.
+fn literal_arguments<'a>(source: &'a str, call: &str) -> Vec<&'a str> {
+    source
+        .match_indices(call)
+        .filter_map(|(at, _)| {
+            let rest = &source[at + call.len()..];
+            rest.find('\'').map(|end| &rest[..end])
+        })
+        .collect()
+}
+
+#[test]
+fn every_element_page_js_reads_is_in_the_page() {
+    let ids = literal_arguments(PAGE_JS, "byId('")
+        .into_iter()
+        .chain(literal_arguments(PAGE_JS, "text('"))
+        // `w-<id>`: the warnings page.js makes itself.
+        .filter(|id| *id != "w-")
+        .collect::<Vec<_>>();
+    assert!(ids.len() >= 15, "{ids:?}");
+    for id in ids {
+        assert!(
+            TEMPLATE.contains(&format!("id=\"{id}\"")),
+            "page.js reads #{id}, which install.html.in lacks"
+        );
+    }
+    // The markers it reads are the ones the browser script sets (design §2.1, §2.1.9).
+    for marker in [
+        "data-crossfx-duplicate",
+        "data-crossfx-handler",
+        "data-crossfx-unsupported",
+        "data-nonce-kind",
+        "data-crossfx-scriptcat",
+    ] {
+        assert!(PAGE_JS.contains(&format!("'{marker}'")), "{marker}");
+    }
+    let script = include_str!("../../../../../assets/browser/crossfx.user.js.in");
+    for marker in [
+        "'data-crossfx-duplicate'",
+        "'data-crossfx-handler'",
+        "'data-crossfx-unsupported'",
+    ] {
+        assert!(script.contains(marker), "{marker}");
+    }
+}
+
+#[test]
+fn the_port_notice_names_both_ports_in_every_language() {
+    for language in &LANGUAGES {
+        let catalogue = Catalogue::for_language(language);
+        let lookup = |key: &str| {
+            catalogue
+                .get(key)
+                .map_or_else(|| key.to_owned(), str::to_owned)
+        };
+        let notice = port_notice(27463, 21463, &lookup);
+        let first = notice.find("27463");
+        let second = notice.find("21463");
+        assert!(
+            first.is_some() && second.is_some() && first < second,
+            "{}: {notice}",
+            language.code
+        );
+        assert!(
+            !notice.contains("%s") && !notice.contains('\n'),
+            "{}",
+            language.code
+        );
+        assert!(notice.contains("CrossFX"), "{}", language.code);
+    }
+    assert_eq!(
+        port_notice(27463, 21463, &|key: &str| key.to_owned()),
+        "Port 27463 is in use by another program. CrossFX is running on port 21463."
+    );
+    let russian = table("ru");
+    assert_eq!(
+        port_notice(27463, 21463, &|key: &str| russian
+            .get(key)
+            .unwrap_or(key)
+            .to_owned()),
+        "Порт 27463 занят другой программой. CrossFX работает на порту 21463."
+    );
+}
+
+#[test]
+fn the_expired_page_offers_both_ways_back() {
+    let english = |key: &str| key.to_owned();
+    let html = render_expired("en", &english);
+    assert!(html.contains("<title>Link expired</title>"));
+    assert!(html.contains("“Install the browser script”") && html.contains("“Copy link”"));
+    let russian = table("ru");
+    let html = render_expired("ru", &|key: &str| {
+        russian.get(key).unwrap_or(key).to_owned()
+    });
+    assert!(
+        html.contains(
+            "Ссылка устарела. Нажмите «Установить скрипт для браузера» в CrossFX ещё раз"
+        )
+    );
+    assert!(html.contains("<html lang=\"ru\" dir=\"ltr\">"));
+}

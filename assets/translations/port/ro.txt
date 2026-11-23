@@ -211,3 +211,4 @@ countries: ro
 "the script is turned on in the manager;" = "scriptul este activat în manager;"
 "the tabs with players are reloaded after installing." = "filele cu playere au fost reîncărcate după instalare."
 "this is not a private window;" = "aceasta nu este o fereastră privată;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Portul %s este folosit de alt program. CrossFX rulează pe portul %s."

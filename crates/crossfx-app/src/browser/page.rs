@@ -297,6 +297,16 @@ pub fn render_expired(language: &str, tr: &dyn Fn(&str) -> String) -> String {
     )
 }
 
+/// The notice of design §2.2 when the port CrossFX prefers is held by another program, for the
+/// window and Settings ▸ Browser: «Порт 27463 занят другой программой. CrossFX работает на порту
+/// 21463.» Plain text (the window draws it; nothing here is HTML).
+#[must_use]
+pub fn port_notice(preferred: u16, port: u16, tr: &dyn Fn(&str) -> String) -> String {
+    tr("Port %s is in use by another program. CrossFX is running on port %s.")
+        .replacen("%s", &preferred.to_string(), 1)
+        .replacen("%s", &port.to_string(), 1)
+}
+
 /// The page's icon in base64, made once.
 fn icon_base64() -> &'static str {
     static ICON: std::sync::OnceLock<String> = std::sync::OnceLock::new();

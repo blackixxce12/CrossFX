@@ -210,3 +210,4 @@ countries: ru
 "the script is turned on in the manager;" = "скрипт включён в менеджере;"
 "the tabs with players are reloaded after installing." = "вкладки с плеерами перезагружены после установки."
 "this is not a private window;" = "это не приватное окно (не инкогнито);"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Порт %s занят другой программой. CrossFX работает на порту %s."

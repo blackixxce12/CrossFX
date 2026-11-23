@@ -209,3 +209,4 @@ countries: fi
 "the script is turned on in the manager;" = "skripti on käytössä hallinnassa;"
 "the tabs with players are reloaded after installing." = "soitinten välilehdet on ladattu uudelleen asennuksen jälkeen."
 "this is not a private window;" = "tämä ei ole yksityinen ikkuna;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Toinen ohjelma käyttää porttia %s. CrossFX toimii portissa %s."

@@ -209,3 +209,4 @@ countries: kr
 "the script is turned on in the manager;" = "관리자에서 스크립트가 켜져 있는지"
 "the tabs with players are reloaded after installing." = "설치 후 플레이어가 있는 탭을 새로 고쳤는지"
 "this is not a private window;" = "시크릿 창이 아닌지"
+"Port %s is in use by another program. CrossFX is running on port %s." = "포트 %s을(를) 다른 프로그램이 사용 중입니다. CrossFX는 포트 %s에서 실행 중입니다."

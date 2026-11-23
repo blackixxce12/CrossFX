@@ -210,3 +210,4 @@ countries: tr
 "the script is turned on in the manager;" = "komut dosyası yöneticide açık;"
 "the tabs with players are reloaded after installing." = "oynatıcı içeren sekmeler yüklemeden sonra yeniden yüklendi."
 "this is not a private window;" = "bu bir gizli pencere değil;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "%s numaralı bağlantı noktası başka bir program tarafından kullanılıyor. CrossFX %s numaralı bağlantı noktasında çalışıyor."

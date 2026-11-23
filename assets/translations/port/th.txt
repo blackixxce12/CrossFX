@@ -209,3 +209,4 @@ countries: th
 "the script is turned on in the manager;" = "เปิดสคริปต์ในตัวจัดการแล้ว;"
 "the tabs with players are reloaded after installing." = "โหลดแท็บที่มีเครื่องเล่นใหม่หลังติดตั้งแล้ว"
 "this is not a private window;" = "นี่ไม่ใช่หน้าต่างส่วนตัว;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "พอร์ต %s ถูกโปรแกรมอื่นใช้อยู่ CrossFX ทำงานบนพอร์ต %s"

@@ -23,6 +23,14 @@ function load(file) {
 // The template's own text, for the tests that read the metadata and grep the code. A browser
 // page has no such global; those tests then say so and pass nothing.
 context.CROSSFX_TEMPLATE_SOURCE = fs.readFileSync(template, 'utf8');
+// The landing page's own script (page.test.js): run once per simulated page load in a context of
+// its own, whose globals are the fake window the test hands over. A browser page has no such
+// global; page.test.js then says so and passes nothing.
+const pageJs = path.join(here, '..', 'page.js');
+const pageJsSource = fs.readFileSync(pageJs, 'utf8');
+context.CROSSFX_RUN_PAGE_JS = function (globals) {
+  vm.runInContext(pageJsSource, vm.createContext(globals), { filename: pageJs });
+};
 load(template);
 load(path.join(here, 'harness.js'));
 load(path.join(here, 'fakes.js'));

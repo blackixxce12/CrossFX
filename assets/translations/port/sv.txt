@@ -210,3 +210,4 @@ countries: se
 "the script is turned on in the manager;" = "skriptet är påslaget i hanteraren;"
 "the tabs with players are reloaded after installing." = "flikarna med spelare har laddats om efter installationen."
 "this is not a private window;" = "detta är inget privat fönster;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Port %s används av ett annat program. CrossFX körs på port %s."

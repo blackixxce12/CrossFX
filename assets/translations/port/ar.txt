@@ -211,3 +211,4 @@ countries: EG sa
 "the script is turned on in the manager;" = "السكربت مُفعّل في المدير؛"
 "the tabs with players are reloaded after installing." = "أُعيد تحميل علامات التبويب التي فيها مشغلات بعد التثبيت."
 "this is not a private window;" = "هذه ليست نافذة خاصة؛"
+"Port %s is in use by another program. CrossFX is running on port %s." = "المنفذ %s يستخدمه برنامج آخر. يعمل CrossFX على المنفذ %s."

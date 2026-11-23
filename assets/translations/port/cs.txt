@@ -209,3 +209,4 @@ countries: cz
 "the script is turned on in the manager;" = "skript je ve správci zapnutý;"
 "the tabs with players are reloaded after installing." = "karty s přehrávači jsou po instalaci znovu načteny."
 "this is not a private window;" = "nejde o anonymní okno;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Port %s používá jiný program. CrossFX běží na portu %s."

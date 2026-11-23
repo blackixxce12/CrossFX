@@ -211,3 +211,4 @@ countries: sl
 "the script is turned on in the manager;" = "skript je v upravitelju vklopljen;"
 "the tabs with players are reloaded after installing." = "zavihki s predvajalniki so bili po namestitvi znova naloženi."
 "this is not a private window;" = "to ni zasebno okno;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Vrata %s uporablja drug program. CrossFX deluje na vratih %s."

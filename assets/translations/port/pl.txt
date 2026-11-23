@@ -210,3 +210,4 @@ countries: pl
 "the script is turned on in the manager;" = "skrypt jest włączony w menedżerze;"
 "the tabs with players are reloaded after installing." = "karty z odtwarzaczami zostały odświeżone po instalacji."
 "this is not a private window;" = "to nie jest okno prywatne;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Port %s jest używany przez inny program. CrossFX działa na porcie %s."

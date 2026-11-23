@@ -18,6 +18,9 @@
 
   var state = { fetched: false, seen: false, script: null, handler: null, late: false };
   var deadline = null;
+  // No more reloads: the link has under 30 s left, or is gone (the expiry line is up).
+  var noReload = false;
+  // No more questions either: `seen` answered 404, the link is gone.
   var stopped = false;
   var lastReload = 0;
   var checkShown = false;
@@ -33,7 +36,13 @@
 
   function fill(template, values) {
     var out = template;
-    for (var i = 0; i < values.length; i++) out = out.replace('%s', values[i]);
+    // A function replacement: a value is inserted as it is, never read as a `$` pattern.
+    var value = function (i) {
+      return function () {
+        return String(values[i]);
+      };
+    };
+    for (var i = 0; i < values.length; i++) out = out.replace('%s', value(i));
     return out;
   }
 
@@ -68,30 +77,40 @@
     return Object.prototype.hasOwnProperty.call(NAMES, handler) ? NAMES[handler] : handler;
   }
 
-  function markers() {
-    if (root.hasAttribute('data-crossfx-duplicate')) warn('duplicate', text('t-duplicate'));
-    var unsupported = root.getAttribute('data-crossfx-unsupported');
-    if (unsupported === 'greasemonkey') warn('greasemonkey', text('t-greasemonkey'));
-    if (unsupported === 'other') {
-      var handler = root.getAttribute('data-crossfx-handler') || 'other';
-      warn('other', fill(text('t-other'), [handlerName(handler)]));
-    }
-  }
-
+  // ScriptCat's note or warning by CrossFX's status for it (design §2.1, 9.N2): from the
+  // handler marker at once, and again from `seen`.
   function scriptcatNote(handler) {
     if (handler !== 'scriptcat') return;
     if (scriptcat === 'should_work') warn('scriptcat', text('t-scriptcat'));
     else if (scriptcat === 'unsupported') warn('other', fill(text('t-other'), ['ScriptCat']));
   }
 
+  function markers() {
+    if (root.hasAttribute('data-crossfx-duplicate')) warn('duplicate', text('t-duplicate'));
+    var handler = root.getAttribute('data-crossfx-handler');
+    var unsupported = root.getAttribute('data-crossfx-unsupported');
+    if (unsupported === 'greasemonkey') warn('greasemonkey', text('t-greasemonkey'));
+    if (unsupported === 'other') warn('other', fill(text('t-other'), [handlerName(handler || 'other')]));
+    scriptcatNote(handler);
+  }
+
   // --------------------------------------------------------------------------- expiry
+  // The link has under 30 s left, or is gone: no more reloads, and unless the script has already
+  // answered from this page, the expiry line in place of "This link expires in 10 minutes".
   function expiring() {
-    stopped = true;
+    noReload = true;
+    if (state.seen) return;
     var expiry = byId('expiry');
     if (expiry) {
       expiry.textContent = text('t-expiring');
       expiry.className = 'warn';
     }
+  }
+
+  // `seen` answered 404: the link is gone, CrossFX is asked nothing more.
+  function gone() {
+    stopped = true;
+    expiring();
   }
 
   function leftMs() {
@@ -110,6 +129,8 @@
     state.script = typeof answer.script === 'number' ? answer.script : null;
     state.handler = typeof answer.handler === 'string' ? answer.handler : null;
     if (state.seen) {
+      var expiry = byId('expiry');
+      if (expiry) expiry.hidden = true;
       setStatus(fill(text('t-installed'), [handlerName(state.handler || 'other'),
         String(state.script === null ? '?' : state.script)]));
       var checklist = byId('checklist');
@@ -132,7 +153,7 @@
       if (!response.ok) return null;
       return response.json();
     }).then(function (answer) {
-      if (answer === 'gone') expiring();
+      if (answer === 'gone') gone();
       else apply(answer);
       return answer;
     }, function () {
@@ -140,9 +161,10 @@
     });
   }
 
+  // Every 2 s until the link is gone: an install in its last 30 s still says "Installed".
   function poll() {
-    if (leftMs() < MIN_LEFT_MS && !state.seen) expiring();
     if (stopped) return;
+    if (leftMs() < MIN_LEFT_MS) expiring();
     ask();
   }
 
@@ -163,7 +185,7 @@
   }
 
   function maybeReload() {
-    if (stopped || state.seen || !state.fetched) return;
+    if (noReload || stopped || state.seen || !state.fetched) return;
     var now = Date.now();
     if (now - Math.max(lastReload, readReloadAt()) < 3000) return;
     lastReload = now;
@@ -173,7 +195,7 @@
     }
     // Ask once more right before reloading: reload only on an answer that leaves at least 30 s.
     ask().then(function (answer) {
-      if (!answer || answer === 'gone' || stopped) return;
+      if (!answer || answer === 'gone' || noReload || stopped) return;
       if (answer.seen === true) return;
       if (typeof answer.expires_in_s !== 'number' || answer.expires_in_s * 1000 < MIN_LEFT_MS) {
         expiring();
@@ -194,11 +216,17 @@
 
   function selfCheck() {
     if (checkShown) return;
-    window.setTimeout(function () {
+    var show = function () {
       if (state.seen || checkShown) return;
       checkShown = true;
       var checklist = byId('checklist');
       if (checklist) checklist.hidden = false;
+    };
+    // At 5 s, one fresh question first: a `hello` just before then must not show the list.
+    window.setTimeout(function () {
+      if (state.seen || checkShown) return;
+      if (stopped) show();
+      else ask().then(show);
     }, 5000);
   }
 

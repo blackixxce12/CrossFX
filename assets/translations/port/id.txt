@@ -210,3 +210,4 @@ countries: id
 "the script is turned on in the manager;" = "skrip aktif di pengelola;"
 "the tabs with players are reloaded after installing." = "tab dengan pemutar sudah dimuat ulang setelah pemasangan."
 "this is not a private window;" = "ini bukan jendela pribadi;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Port %s sedang dipakai program lain. CrossFX berjalan di port %s."

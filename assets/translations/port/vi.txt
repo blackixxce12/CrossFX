@@ -210,3 +210,4 @@ countries: vn
 "the script is turned on in the manager;" = "tập lệnh đang bật trong trình quản lý;"
 "the tabs with players are reloaded after installing." = "các thẻ có trình phát đã được tải lại sau khi cài đặt."
 "this is not a private window;" = "đây không phải là cửa sổ riêng tư;"
+"Port %s is in use by another program. CrossFX is running on port %s." = "Cổng %s đang được chương trình khác sử dụng. CrossFX đang chạy trên cổng %s."
