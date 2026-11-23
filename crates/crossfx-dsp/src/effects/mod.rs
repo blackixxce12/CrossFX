@@ -12,6 +12,19 @@
 //! catch the headroom that Surround and Bass give away, and Ambience feeds the widener rather than
 //! the other way round.
 //!
+//! CrossFX adds one stage the original does not have, the [`Hall`] of the Slowed + Reverb speed
+//! mode, between Bass and Dynamic Boost:
+//!
+//! ```text
+//! Fidelity -> Ambience -> Surround -> Bass -> [Hall] -> Dynamic Boost
+//! ```
+//!
+//! After the equalizer and the leveller, so the leveller does not pump on the tail; after
+//! Surround, so a diffuse tail is not widened twice; before Dynamic Boost, whose look-ahead limiter
+//! catches the dB or three the wet adds. It is not one of the five effects: it runs only while
+//! [`DspParams::mode_reverb`] engages it or its tail rings out, and otherwise the chain does not
+//! call it at all.
+//!
 //! Two effects the original still compiles are permanently disabled in the shipping build and are
 //! not ported: vocal reduction (`Play32.c:442-637`, always off) and the eight-tap headphone delay
 //! (`Play32.c:763-860`, always off).
@@ -20,15 +33,21 @@ pub mod ambience;
 pub mod bass;
 pub mod dynamic_boost;
 pub mod fidelity;
+pub mod hall;
 pub mod surround;
 
 use crate::biquad::Real;
-use crossfx_core::{Effect as EffectId, messages::DspParams};
+use crossfx_core::reverb::HallTuning;
+use crossfx_core::{
+    Effect as EffectId,
+    messages::{DspParams, ModeReverb},
+};
 
 pub use ambience::Ambience;
 pub use bass::Bass;
 pub use dynamic_boost::DynamicBoost;
 pub use fidelity::Fidelity;
+pub use hall::Hall;
 
 /// Two distinct samples of one frame, by index.
 ///
@@ -110,13 +129,14 @@ pub trait Effect {
     }
 }
 
-/// The five effects wired up in processing order.
+/// The five effects, and the Hall between Bass and Dynamic Boost, wired up in processing order.
 #[derive(Debug)]
 pub struct Chain {
     fidelity: Fidelity,
     ambience: Ambience,
     surround: Surround,
     bass: Bass,
+    hall: Hall,
     dynamic_boost: DynamicBoost,
     sample_rate: Real,
     power: bool,
@@ -128,18 +148,53 @@ pub struct Chain {
 }
 
 impl Chain {
+    /// The chain of an output lane: the five effects and the Hall, built with the tuning
+    /// `CROSSFX_HALL_TUNE` asks for ([`HallTuning::current`]).
     #[must_use]
     pub fn new(sample_rate: Real) -> Self {
         let sample_rate = sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE);
+        Self::with_hall(
+            sample_rate,
+            Hall::with_tuning(sample_rate, HallTuning::current()),
+        )
+    }
+
+    /// A chain whose Hall has no arena and never engages ([`Hall::absent`]): a per-application
+    /// route's, which never plays the reverb.
+    #[must_use]
+    pub fn without_hall(sample_rate: Real) -> Self {
+        let sample_rate = sample_rate.clamp(MIN_SAMPLE_RATE, MAX_SAMPLE_RATE);
+        let mut hall = Hall::absent();
+        hall.set_sample_rate(sample_rate);
+        Self::with_hall(sample_rate, hall)
+    }
+
+    fn with_hall(sample_rate: Real, hall: Hall) -> Self {
         Self {
             fidelity: Fidelity::new(sample_rate),
             ambience: Ambience::new(sample_rate),
             surround: Surround::new(sample_rate),
             bass: Bass::new(sample_rate),
+            hall,
             dynamic_boost: DynamicBoost::new(sample_rate),
             sample_rate,
             power: true,
             heard: false,
+        }
+    }
+
+    /// The Hall, to look at.
+    #[must_use]
+    pub const fn hall(&self) -> &Hall {
+        &self.hall
+    }
+
+    /// Engage, disengage or move the Hall ([`Hall::set_mode`]); landed at once until the chain has
+    /// been heard, as a new amount is.
+    pub fn set_mode_reverb(&mut self, mode: ModeReverb) {
+        self.hall.set_mode(mode);
+        if !self.heard {
+            self.hall.settle();
         }
     }
 
@@ -171,6 +226,7 @@ impl Chain {
     pub fn set_front_pair(&mut self, pair: Option<(usize, usize)>) {
         self.surround.set_front_pair(pair);
         self.ambience.set_front_pair(pair);
+        self.hall.set_front_pair(pair);
         self.dynamic_boost.set_front_pair(pair);
     }
 
@@ -182,6 +238,12 @@ impl Chain {
     /// ([`Chain::set_channel_sides`]).
     pub fn set_lfe_channel(&mut self, channel: Option<usize>) {
         self.fidelity.set_lfe_channel(channel);
+    }
+
+    /// Tell the Hall which channel is the front centre, which its tank hears at −3 dB beside the
+    /// front pair ([`Hall::set_centre_channel`]). No other stage uses it.
+    pub fn set_centre_channel(&mut self, channel: Option<usize>) {
+        self.hall.set_centre_channel(channel);
     }
 
     /// Tell Dynamic Boost which side of the room each channel stands on, so that its limiter
@@ -219,6 +281,7 @@ impl Chain {
         self.ambience.set_sample_rate(sample_rate);
         self.surround.set_sample_rate(sample_rate);
         self.bass.set_sample_rate(sample_rate);
+        self.hall.set_sample_rate(sample_rate);
         self.dynamic_boost.set_sample_rate(sample_rate);
     }
 
@@ -257,6 +320,7 @@ impl Chain {
         for id in EffectId::ALL {
             self.set_effect(id, params.effect(id));
         }
+        self.set_mode_reverb(params.mode_reverb);
     }
 
     /// Clear every effect's history. Until audio goes through again, a new amount lands at once.
@@ -265,6 +329,7 @@ impl Chain {
         self.ambience.reset();
         self.surround.reset();
         self.bass.reset();
+        self.hall.reset();
         self.dynamic_boost.reset();
         self.heard = false;
     }
@@ -276,6 +341,7 @@ impl Chain {
             + self.ambience.latency_frames()
             + self.surround.latency_frames()
             + self.bass.latency_frames()
+            + self.hall.latency_frames()
             + self.dynamic_boost.latency_frames()
     }
 
@@ -299,6 +365,10 @@ impl Chain {
         }
         if self.bass.is_active() {
             self.bass.process(buffer, channels);
+        }
+        // Off, the Hall is never called, so not a sample of arithmetic is added.
+        if self.hall.is_active() {
+            self.hall.process(buffer, channels);
         }
         // Dynamic Boost always runs: it is the safety net for everything above it.
         self.dynamic_boost.process(buffer, channels);
