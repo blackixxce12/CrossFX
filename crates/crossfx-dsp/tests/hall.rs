@@ -164,7 +164,7 @@ fn octave_rt60(response: &[f32], sample_rate: f32, centre: f32) -> f64 {
     filters[2].coeffs = calc_butterworth_lowpass(sample_rate, centre * 1.414);
     filters[3].coeffs = calc_butterworth_lowpass(sample_rate, centre * 1.414);
     let mut band = response.to_vec();
-    for frame in band.chunks_exact_mut(2) {
+    for frame in band.as_chunks_mut::<2>().0 {
         for (side, sample) in frame.iter_mut().enumerate() {
             for filter in &mut filters {
                 *sample = filter.tick_general(side, *sample);
@@ -720,7 +720,7 @@ fn on_surround_only_the_front_pair_gets_the_wet_and_the_centre_feeds_the_tank() 
     }
     // A centre alone, the front pair silent: the fronts get its reverb, the centre stays as it is.
     let mut centre_only = vec![0.0; frames * 6];
-    for frame in centre_only.chunks_exact_mut(6) {
+    for frame in centre_only.as_chunks_mut::<6>().0 {
         frame[FC] = noise.white() * 0.3;
     }
     let mut hall = engaged(48_000.0, 50, HallTuning::DEFAULT);
@@ -935,7 +935,7 @@ fn the_stage_costs_a_small_share_of_a_block() {
     let input = interleave(&pink(48_000, 48_000.0, 0.2, 43), 2);
     let mut block = vec![0.0; 960];
     let mut times = Vec::new();
-    for chunk in input.chunks_exact(960).cycle().take(500) {
+    for chunk in input.as_chunks::<960>().0.iter().cycle().take(500) {
         block.copy_from_slice(chunk);
         let start = std::time::Instant::now();
         hall.process(&mut block, 2);
