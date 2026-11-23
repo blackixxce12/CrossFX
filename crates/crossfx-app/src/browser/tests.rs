@@ -491,6 +491,9 @@ fn refused_answer(addr: SocketAddr, key: &str) -> Vec<u8> {
 /// and is counted where the status says (review finding v5-4): another OS user under
 /// `other_users`, a client not proven this user's under `unidentified_clients`, its reason
 /// logged. The same request from a client the check accepts gets the proof. Port 0 only.
+///
+/// Each server logs against a mask of its own, so what the mask holds is what this server's
+/// `serve` logged — no other test's refusals (review finding v6-1).
 #[test]
 fn a_refused_client_gets_no_byte_and_is_counted() {
     type Check = fn(&TcpStream) -> peer::Peer;
@@ -510,7 +513,8 @@ fn a_refused_client_gets_no_byte_and_is_counted() {
     for (check, counts, reason) in cases {
         let (config, _) = setup(vec![0]);
         let key = config.file.secrets().key().to_owned();
-        let server = Server::start_checked(config, check).unwrap();
+        let logged: &'static AtomicU16 = Box::leak(Box::new(AtomicU16::new(0)));
+        let server = Server::start_checked(config, check, logged).unwrap();
         let addr = server.addr();
         for _ in 0..2 {
             let answer = refused_answer(addr, &key);
@@ -532,10 +536,13 @@ fn a_refused_client_gets_no_byte_and_is_counted() {
                 && json.ends_with(&format!(r#""unidentified_clients":{}}}"#, counts.1)),
             "{json}"
         );
-        // An unproven client's reason reached the log (once a run: `peer`'s own test).
-        if let Some(why) = reason {
-            assert!(why.was_logged(), "{why:?}");
-        }
+        // An unproven client's reason reached the log, once for its two refusals (`peer`'s own
+        // test pins the line); a proven other user logs nothing.
+        assert_eq!(
+            logged.load(Ordering::Relaxed),
+            reason.map_or(0, peer::Unproven::bit),
+            "{reason:?}"
+        );
         server.stop();
     }
     // The control: the same request, accepted, gets the proof.
@@ -544,11 +551,13 @@ fn a_refused_client_gets_no_byte_and_is_counted() {
         config.file.secrets().key().to_owned(),
         config.file.secrets().proof().to_owned(),
     );
-    let server = Server::start_checked(config, |_| peer::Peer::SameUser).unwrap();
+    let logged: &'static AtomicU16 = Box::leak(Box::new(AtomicU16::new(0)));
+    let server = Server::start_checked(config, |_| peer::Peer::SameUser, logged).unwrap();
     let (status, head, _) = get(server.addr(), "/v1/hello?c=a&s=1", Some(&key));
     assert_eq!(status, 200);
     assert!(head.contains(&format!("X-CrossFX-Proof: {proof}")));
     let status = server.status();
     assert_eq!((status.other_users, status.unidentified_clients), (0, 0));
+    assert_eq!(logged.load(Ordering::Relaxed), 0);
     server.stop();
 }

@@ -28,7 +28,7 @@ pub mod secrets;
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
@@ -191,6 +191,10 @@ struct Shared {
     /// Who is on the other end of a connection: [`peer::of`]; a stand-in in the tests, which
     /// cannot be another user.
     check: fn(&TcpStream) -> peer::Peer,
+    /// The reasons of refusal already logged ([`peer::Unproven::log_once_to`]): the run's own
+    /// [`peer::LOGGED`]; a mask of their own in the tests, so a test sees what this server
+    /// logged and nothing another test did (review finding v6-1).
+    logged: &'static AtomicU16,
     start: Instant,
     notify: Arc<dyn Fn(BrowserEvent) + Send + Sync>,
 }
@@ -248,7 +252,7 @@ impl Shared {
             }
             peer::Peer::Unproven(why) => {
                 self.unidentified_clients.fetch_add(1, Ordering::Relaxed);
-                why.log_once();
+                why.log_once_to(self.logged);
                 return;
             }
         }
@@ -319,13 +323,15 @@ impl Server {
     /// [`StartError::PortsBusy`] when no port could be bound; [`StartError::Io`] when a thread
     /// could not be started.
     pub fn start(config: ServerConfig) -> Result<Self, StartError> {
-        Self::start_checked(config, peer::of)
+        Self::start_checked(config, peer::of, &peer::LOGGED)
     }
 
-    /// [`Self::start`], with `check` judging each connection before a byte is read.
+    /// [`Self::start`], with `check` judging each connection before a byte is read and the
+    /// reasons of its refusals logged once each against `logged`.
     fn start_checked(
         config: ServerConfig,
         check: fn(&TcpStream) -> peer::Peer,
+        logged: &'static AtomicU16,
     ) -> Result<Self, StartError> {
         let (listener, port) = config
             .ports
@@ -374,6 +380,7 @@ impl Server {
             other_users: AtomicU64::new(0),
             unidentified_clients: AtomicU64::new(0),
             check,
+            logged,
             start: Instant::now(),
             notify: config.notify,
         });

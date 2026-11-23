@@ -16,9 +16,9 @@
 //!   answered only when its client process is proven to be this user's. A standard user cannot
 //!   open another account's process at all, so "could not read it" is what another user's
 //!   program normally gives, and a check that let it through would stop nobody. Every refusal
-//!   of that kind is [`Peer::Unproven`], with its reason: no live row (a closed connection's
-//!   `TIME_WAIT` row of the same ends is passed over), more than one, a system process (id 0 or
-//!   4), a process or token that could not be read, or a process made after the socket — a
+//!   of that kind is [`Peer::Unproven`], with its reason: no live row (a row of the same ends
+//!   that names no live connection is passed over: one in `TIME_WAIT` or `DELETE_TCB`, or one
+//!   held by process id 0, whatever its state), more than one, a system process (id 4), a process or token that could not be read, or a process made after the socket — a
 //!   process id reused once the socket's own process had gone, which says nothing about the
 //!   socket's user. The cost: a client CrossFX cannot inspect is refused too — a program run
 //!   elevated beside a CrossFX that is not may be (for example Firefox run as administrator,
@@ -53,8 +53,10 @@ pub enum Unproven {
     Table,
     /// The table has no row for the client's end of this connection.
     NoRow,
-    /// The client's rows name no program: only the idle or the system process (id 0 or 4), or
-    /// only closed connections of the same ends (`TIME_WAIT`).
+    /// The client's rows name no program: the one live row is the system process's (id 4), or
+    /// every row of the same ends is passed over as naming no live connection — closed
+    /// (`TIME_WAIT`), being deleted (`DELETE_TCB`), or held by the idle process (id 0, whatever
+    /// its state).
     System,
     /// The client's process could not be opened, or its times not read: what another account's
     /// process gives a standard user.
@@ -73,8 +75,9 @@ pub enum Unproven {
     Ambiguous,
 }
 
-/// The reasons already logged in this run, one bit each ([`Unproven::log_once`]).
-static LOGGED: AtomicU16 = AtomicU16::new(0);
+/// The reasons already logged in this run, one bit each ([`Unproven::log_once_to`]): the mask
+/// [`super::Server::start`] gives its connections to log against.
+pub(super) static LOGGED: AtomicU16 = AtomicU16::new(0);
 
 impl Unproven {
     /// The reason, as the log gives it.
@@ -94,11 +97,13 @@ impl Unproven {
 
     /// Log the reason once per run: a hostile program can make refusals as fast as it connects,
     /// and the log must not grow with them. The count is in the status (`unidentified_clients`).
-    pub fn log_once(self) {
-        self.log_once_in(&LOGGED, |line| log::warn!("{line}"));
+    /// `logged` holds the reasons already logged: [`LOGGED`] for the server, a mask of their
+    /// own for the tests (review finding v6-1).
+    pub(super) fn log_once_to(self, logged: &AtomicU16) {
+        self.log_once_in(logged, |line| log::warn!("{line}"));
     }
 
-    /// [`Self::log_once`] against the bits of `logged`, writing the line with `write`: the
+    /// [`Self::log_once_to`], writing the line with `write`: the
     /// first refusal of each reason is written, every later one of the same reason is not.
     fn log_once_in(self, logged: &AtomicU16, write: impl FnOnce(&str)) {
         let bit = self.bit();
@@ -112,14 +117,8 @@ impl Unproven {
     }
 
     /// The reason's bit in a mask of reasons.
-    const fn bit(self) -> u16 {
+    pub(super) const fn bit(self) -> u16 {
         1_u16 << (self as u16)
-    }
-
-    /// Whether this reason has been logged in this run (tests: a refusal logs).
-    #[cfg(test)]
-    pub(crate) fn was_logged(self) -> bool {
-        LOGGED.load(Ordering::Relaxed) & self.bit() != 0
     }
 }
 
@@ -721,9 +720,10 @@ mod tests {
         assert!(bits.iter().all(|&bit| bit < 16));
         for why in all {
             assert!(!why.reason().chars().any(|c| c.is_ascii_digit()), "{why:?}");
-            why.log_once();
-            why.log_once();
-            assert!(why.was_logged(), "{why:?}");
+            let logged = AtomicU16::new(0);
+            why.log_once_to(&logged);
+            why.log_once_to(&logged);
+            assert_eq!(logged.load(Ordering::Relaxed), why.bit(), "{why:?}");
         }
         assert!(Peer::Unproven(Unproven::Process) != Peer::OtherUser);
     }
