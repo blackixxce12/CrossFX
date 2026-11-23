@@ -208,6 +208,18 @@ function makePage(options) {
   win.clearTimeout = function (id) {
     clock.clearTimer(id);
   };
+  // The window's natives as WebIDL makes them: an undefined (or null) receiver is the window
+  // itself, the window is fine, anything else, such as a manager's wrapper object, throws
+  // "Illegal invocation". The script calls them with undefined (fix sb6).
+  ['addEventListener', 'removeEventListener', 'dispatchEvent', 'setTimeout', 'clearTimeout'].forEach(function (name) {
+    var impl = win[name];
+    win[name] = function () {
+      'use strict';   // an undefined receiver stays undefined
+      var self = this === undefined || this === null ? win : this;
+      if (self !== win) throw new TypeError('Illegal invocation');
+      return impl.apply(win, arguments);
+    };
+  });
   var doc = makeContainer(makeTarget({
     nodeType: 9,
     URL: options.url || 'https://example.com/watch',
@@ -491,18 +503,29 @@ function FakeNet(clock) {
       response = behaviour(parsed, options);
     }
     if (response && typeof response === 'object' && response.delay !== undefined) latency = response.delay;
+    // The manager's handle: abort() ends the request, and no callback of it runs afterwards
+    // (the script passes no onabort).
+    var handle = { aborted: false, url: options.url };
+    handle.abort = function () {
+      handle.aborted = true;
+      self.aborts.push(options.url);
+    };
+    self.handles.push(handle);
     if (response === 'refuse') {
       clock.setTimer(function () {
-        options.onerror({});
+        if (!handle.aborted) options.onerror({});
       }, 1);
     } else if (response === 'hang') {
       // never answers
     } else {
       clock.setTimer(function () {
-        options.onload(response);
+        if (!handle.aborted) options.onload(response);
       }, latency);
     }
+    return handle;
   };
+  this.aborts = [];
+  this.handles = [];
 }
 FakeNet.prototype.urls = function () {
   return this.log.map(function (o) {

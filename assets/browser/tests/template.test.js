@@ -111,6 +111,25 @@ test('template: exactly one code placeholder, a string literal', function () {
   assert.deepEqual(braces, ['{CONFIG}'], 'placeholders outside the comments');
 });
 
+// Fix sa11: the note placeholder stands after "// ", and the filler writes the first line as it
+// is and each further one as a newline, "// ", the line. Every note line then has one marker.
+test('template: the fallback note placeholder, filled as documented, gives lines with one comment marker each', function () {
+  var source = templateSource();
+  if (source === null) return;
+  var lines = source.split(/\r?\n/);
+  var at = lines.indexOf('// ==/UserScript==');
+  assert.equal(lines[at + 1], '// {FALLBACK_NOTE}', 'the placeholder line right after the metadata');
+  assert.equal(source.split('{FALLBACK_NOTE}').length - 1, 1, 'once');
+  var wrapped = ['If you see this text instead of an install page:', 'install Tampermonkey or Violentmonkey,',
+    'or choose Import from URL in the manager.'];
+  var filled = source.replace('{FALLBACK_NOTE}', wrapped.join('\n// ')).split(/\r?\n/);
+  for (var i = 0; i < wrapped.length; i++) {
+    assert.equal(filled[at + 1 + i], '// ' + wrapped[i]);
+    assert(filled[at + 1 + i].indexOf('// //') !== 0, 'no doubled marker');
+  }
+  assert.equal(filled[at + 1 + wrapped.length], '// SPDX-License-Identifier: AGPL-3.0-or-later');
+});
+
 test('template: none of the forbidden tokens (Trusted Types, no observers, no text-form patch)', function () {
   var source = templateSource();
   if (source === null) return;

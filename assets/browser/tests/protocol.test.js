@@ -34,8 +34,39 @@ test('requests: the options are a fresh literal with the fixed keys, the key hea
     assert.deepEqual(Object.keys(o.headers), ['X-CrossFX-Key']);
     assert.equal(o.headers['X-CrossFX-Key'], TEST_KEY);
     assert(URL_PATTERN.test(o.url), o.url);
+    // Fix sa2: nothing inherited from the page's Object.prototype.
+    assert.equal(Object.getPrototypeOf(o), null, 'the options on a null prototype');
+    assert.equal(Object.getPrototypeOf(o.headers), null, 'the headers on a null prototype');
   });
   assert(t.net.log[0] !== t.net.log[1], 'a fresh object per request');
+});
+
+test('requests: keys a page adds to Object.prototype never reach the manager (fix sa2)', function () {
+  var added = ['onloadend', 'onreadystatechange', 'onprogress', 'onloadstart', 'onabort', 'data',
+    'responseType', 'fetch', 'redirect', 'user', 'password', 'X-Tracker'];
+  var t = boot();
+  try {
+    added.forEach(function (name) {
+      Object.defineProperty(Object.prototype, name, { value: function () {}, enumerable: true,
+        configurable: true, writable: true });
+    });
+    playingMedia(t);
+    t.clock.advance(1200);
+    assert(t.net.log.length > 1);
+    t.net.log.forEach(function (o) {
+      added.forEach(function (name) {
+        assert.equal(name in o, false, 'options: ' + name);
+        assert.equal(name in o.headers, false, 'headers: ' + name);
+      });
+      var names = [];
+      for (var key in o.headers) names.push(key);
+      assert.deepEqual(names, ['X-CrossFX-Key'], 'a for...in over the headers');
+    });
+  } finally {
+    added.forEach(function (name) {
+      delete Object.prototype[name];
+    });
+  }
 });
 
 test('requests: a fuzz of hostile element properties, location, DOM and answers keeps the pattern', function () {
@@ -219,6 +250,36 @@ test('requests: an answer after the request\'s own 1.5 s timer is void', functio
   assert.equal(el._writes.length, 0);
 });
 
+test('requests: the own 1.5 s timer aborts the hung request in the manager; an answered one is never aborted (fix sa9)', function () {
+  var t = boot({ server: false, ports: { 27463: 'hang', 21463: 'hang' } });
+  playingMedia(t);
+  t.clock.advance(1490);
+  assert.equal(t.net.aborts.length, 0, 'not before the timer');
+  t.clock.advance(10);
+  assert.deepEqual(t.net.aborts, [t.net.log[0].url], 'the hung request, once');
+  t.clock.advance(1500);
+  assert.equal(t.net.aborts.length, 2, 'the second hung port too');
+  t.clock.advance(60000);
+  var hung = t.net.log.filter(function (o) {
+    var port = parseUrl(o.url).port;
+    return port === 27463 || port === 21463;
+  }).length;
+  assert.equal(t.net.aborts.length, hung, 'every hung request ends: nothing piles up in the manager');
+  var up = boot();
+  playingMedia(up);
+  up.clock.advance(5000);
+  assert.equal(up.net.aborts.length, 0, 'answers and refusals need no abort');
+  // A handle without its own abort (or none at all) is fine.
+  var odd = makeEnv({ server: false, ports: { 27463: 'hang' } });
+  var request = odd.env.request;
+  var cf = createCrossfx({ config: odd.env.config, request: function (o) { request(o); return 7; },
+    getValue: odd.env.getValue, setValue: odd.env.setValue, info: odd.env.info, win: odd.win, now: odd.env.now,
+    setTimer: odd.env.setTimer, clearTimer: odd.env.clearTimer }).start();
+  odd.page.media().play();
+  odd.clock.advance(4000);
+  assert.equal(cf.debug().inert, '');
+});
+
 test('backoff: while CrossFX is absent, retries after 1, 2, 4, 8 s, then every 15 s, while playing', function () {
   var t = boot({ server: false });
   playingMedia(t);
@@ -235,6 +296,36 @@ test('backoff: while CrossFX is absent, retries after 1, 2, 4, 8 s, then every 1
   var gaps = [];
   for (var i = 1; i < starts.length; i++) gaps.push(Math.round((starts[i] - starts[i - 1]) / 1000));
   assert.deepEqual(gaps.slice(0, 7), [1, 2, 4, 8, 15, 15, 15]);
+});
+
+test('backoff: a feed adding autoplaying elements every 300 ms keeps the 1, 2, 4, 8, 15 s pattern (fix sa3)', function () {
+  var t = boot({ server: false, store: { seen_ms: new FakeClock().t - DAY_MS } });
+  playingMedia(t);
+  var starts = [];
+  var seen = 0;
+  for (var ms = 0; ms < 60000; ms += 10) {
+    t.clock.advance(10);
+    if (ms % 300 === 0) t.page.media({ duration: 30 }).play();   // the feed, each one plays
+    var rounds = Math.floor(t.net.log.length / 4);
+    if (rounds > seen) {
+      seen = rounds;
+      starts.push(t.clock.t);
+    }
+  }
+  assert.equal(t.net.log.length % 4, 0, 'whole rounds only');
+  var gaps = [];
+  for (var i = 1; i < starts.length; i++) gaps.push(Math.round((starts[i] - starts[i - 1]) / 1000));
+  assert.deepEqual(gaps.slice(0, 6), [1, 2, 4, 8, 15, 15]);
+  assert(seen <= 8, seen + ' rounds in 60 s, as by the backoff alone');
+  // A paused known element played again while a retry waits: no extra round either.
+  var before = t.net.log.length;
+  var el = t.page.media({ duration: 30 });
+  el.play();
+  t.clock.advance(5);
+  el.pause();
+  el.play();
+  t.clock.advance(5);
+  assert.equal(t.net.log.length, before, 'the scheduled retry covers it');
 });
 
 test('backoff: none while everything is paused; the next play tries once', function () {

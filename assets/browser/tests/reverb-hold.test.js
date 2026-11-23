@@ -204,7 +204,9 @@ test('reverb: power off, the fail-safe and the skip list put routed elements on 
   t.server.status = 'up';
   el.fire('play');
   t.clock.advance(100);
-  assert(isIn(route), 'back with the first valid answer');
+  assert(isOut(route), 'a play while a retry is scheduled waits for it (fix sa3)');
+  t.clock.advance(4000);
+  assert(isIn(route), 'back with the first valid answer, at the next retry');
   t.server.state.sites = { rev: 2, hook: [], guard: [], skip: ['example.com'] };
   serve(t, {});
   t.clock.advance(520);

@@ -56,8 +56,11 @@
 //   `ua` -> `uk`, `no` -> `nb`, `pt-br` -> `pt-BR`), NAME and DESCRIPTION the table's strings.
 // - SCRIPT_REV: the integer script revision (1, 2, ...), the same value as `script_rev` below.
 // - ICON_32: the base64 of the 32 px PNG icon.
-// - FALLBACK_NOTE: three to five comment lines in the interface language, each starting with
-//   `// `, telling a reader who sees this text instead of an install page what to do.
+// - FALLBACK_NOTE: the note in the interface language for a reader who sees this text instead
+//   of an install page. Its table string is one line (no newline, no `*/`); the filler wraps it
+//   into three to five lines. The placeholder already stands after `// `, so the first line is
+//   written as it is and each further line as a newline, `// `, then the line: every line of
+//   the note then starts with exactly one `// ` (fix sa11; design §2.1, §8.1).
 // - CONFIG: the one placeholder outside the comments, inside the string literal CONFIG_JSON
 //   below. It becomes the JSON of the per-install values written as the contents of a
 //   JavaScript string: serde_json's string escaping, plus every
@@ -111,6 +114,7 @@ function createCrossfx(env) {
   const bindCall = (fn) => Function.prototype.call.bind(fn);
   const ReflectApply = Reflect.apply;
   const ObjectFreeze = Object.freeze;
+  const ObjectCreate = Object.create;
   const ObjectDefineProperty = Object.defineProperty;
   const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const ArrayIsArray = Array.isArray;
@@ -156,6 +160,10 @@ function createCrossfx(env) {
   const clearTimer = env.clearTimer;
   const win = env.win;
   const page = env.page || env.win;
+  // The window's natives are called with `undefined` as receiver, never with `win`: a manager's
+  // wrapper window may hand out unbound natives, which throw "Illegal invocation" with the
+  // wrapper as `this`, while WebIDL takes an undefined receiver as the function's own global, so
+  // bound and unbound functions both work (fix sb6).
   const winAddListener = win.addEventListener;
   const winRemoveListener = win.removeEventListener;
   const winDispatch = win.dispatchEvent;
@@ -201,6 +209,7 @@ function createCrossfx(env) {
   const GROWTH_EDGE_S = 30;              // with playback within 30 s of the end throughout;
   const GROWTH_IDLE_MS = 12000;          // [A; S2] a pause in the growth this long restarts it
   const FRAME_DEPTH_MAX = 3;             // [A] nesting of same-origin about:blank frames scanned
+  const SHADOW_DEPTH_MAX = 32;           // [A] nesting of open shadow roots followed by a scan
   const PATH_MAX = 512;                  // nodes of a gesture's composed path looked at
   const SILENT_AFTER_MS = 2000;
   const COUNT_MAX = 999;
@@ -481,16 +490,56 @@ function createCrossfx(env) {
     seq: 0,
     rounds: 0,
   };
+  // The guarded listeners (fix sb5): one function each, so that a removal finds it again.
+  const mediaListener = guard(onMediaEvent);
+  const gestureListener = guard(onGesture);
+  const visibilityListener = guard(onVisibility);
+  const contextStateListener = guard(onContextState);
 
   // ------------------------------------------------------------------------ listeners, events
   function listen(type, fn, options) {
-    ReflectApply(winAddListener, win, [type, fn, options]);
+    ReflectApply(winAddListener, undefined, [type, fn, options]);
   }
   function unlisten(type, fn, capture) {
-    ReflectApply(winRemoveListener, win, [type, fn, capture]);
+    ReflectApply(winRemoveListener, undefined, [type, fn, capture]);
   }
   function dispatch(name) {
-    ReflectApply(winDispatch, win, [new EventCtor(name)]);
+    ReflectApply(winDispatch, undefined, [new EventCtor(name)]);
+  }
+
+  // Every way into the script from outside (listeners, timers, a promise, the manager's
+  // callbacks, start) goes through guard(): an unexpected error never reaches the page's
+  // window.onerror or its error telemetry. The script then puts the media back as in Normal and
+  // goes inert for this page load (fix sb5); a routed element still gets its sound (§4.6).
+  function guard(fn) {
+    return function () {
+      try {
+        return ReflectApply(fn, this, arguments);
+      } catch (e) {
+        fault();
+        return undefined;
+      }
+    };
+  }
+  function later(fn, ms) {
+    return setTimer(guard(fn), ms);
+  }
+  function fault() {
+    if (inert === 'fault') return;
+    inert = 'fault';
+    const restoreEach = function () {
+      forEachRecord(function (rec) {
+        try {
+          restoreOne(rec);
+        } catch (e) { /* the other elements still go back */ }
+      });
+    };
+    const steps = [restoreEach, stopTimers, stopAudioTimers, dropGuard, dropHooks];
+    for (let i = 0; i < steps.length; i++) {
+      try {
+        steps[i]();
+      } catch (e) { /* the next step still runs */ }
+    }
   }
 
   // The landing page's markers: attributes on <html> that page.js reads (§2.1, §2.1.9, §5.3).
@@ -508,11 +557,11 @@ function createCrossfx(env) {
       return false;
     };
     if (!set()) {
-      const later = function () {
-        unlisten('DOMContentLoaded', later, false);
+      const onLoaded = guard(function () {
+        unlisten('DOMContentLoaded', onLoaded, false);
         set();
-      };
-      listen('DOMContentLoaded', later, false);
+      });
+      listen('DOMContentLoaded', onLoaded, false);
     }
   }
 
@@ -535,12 +584,12 @@ function createCrossfx(env) {
       unlisten(present, onPresent, true);
     } catch (e) { /* nothing to remove */ }
     if (heard) return false;
-    listen(probe, function () {
+    listen(probe, guard(function () {
       answeredProbe = true;
       try {
         dispatch(present);
       } catch (e) { /* the other copy stays active; both poll */ }
-    }, true);
+    }), true);
     return true;
   }
 
@@ -654,12 +703,14 @@ function createCrossfx(env) {
     }
     return typeof value === 'number' && NumberIsFinite(value) ? value : null;
   }
-  // Dormant (§2.1.1): `seen_ms` unset, or older than 14 days. A value in the future (a clock
-  // set back) counts as recent; the next valid answer rewrites it.
+  // Dormant (§2.1.1): `seen_ms` unset, or older than 14 days. A value up to a day in the future
+  // (a clock set back a little) counts as recent; one further ahead counts as unset (fix sb7):
+  // written while the clock ran ahead, it would otherwise keep a script left behind after an
+  // uninstall awake for good. Either way the next valid answer rewrites it.
   function isDormant(at) {
     const seen = readSeen();
     seenMemory = seen;
-    return seen === null || at - seen > DORMANT_AFTER_MS;
+    return seen === null || at - seen > DORMANT_AFTER_MS || seen - at > SEEN_FUTURE_SLACK_MS;
   }
   // Written only when the stored value is over an hour old (or in the future): each write is a
   // broadcast to every tab of both managers (§2.1, "Write rate").
@@ -931,14 +982,23 @@ function createCrossfx(env) {
   }
 
   // ------------------------------------------------------------------- discovery (§2.1.2)
+  // A shadow root seen for the first time gets the media listeners. Only a real shadow root
+  // counts, and its own addEventListener is read and called inside a try: a page's accessor or
+  // own property there never throws into the page (fix sb5).
   function onShadowRoot(root) {
-    if (root === null || typeof root !== 'object' || weakSetHas(shadowRoots, root)) return false;
+    if (!isShadowRoot(root) || weakSetHas(shadowRoots, root)) return false;
     weakSetAdd(shadowRoots, root);
-    const add = root.addEventListener;
-    for (let i = 0; i < MEDIA_EVENTS.length; i++) {
-      ReflectApply(add, root, [MEDIA_EVENTS[i], onMediaEvent, CAPTURE_PASSIVE]);
-    }
+    addMediaListenersTo(root);
     return true;
+  }
+  function addMediaListenersTo(target) {
+    try {
+      const add = safeRead(target, 'addEventListener');
+      if (typeof add !== 'function') return;
+      for (let i = 0; i < MEDIA_EVENTS.length; i++) {
+        ReflectApply(add, target, [MEDIA_EVENTS[i], mediaListener, CAPTURE_PASSIVE]);
+      }
+    } catch (e) { /* known, not heard: scans still find its elements */ }
   }
   function queryAll(root, selector) {
     try {
@@ -949,6 +1009,10 @@ function createCrossfx(env) {
       return [];
     }
   }
+  function lengthOf(list) {
+    const n = safeRead(list, 'length');
+    return typeof n === 'number' && n > 0 ? MathFloor(n) : 0;
+  }
   // A DocumentFragment with a host: a shadow root (only open ones are ever in a composed path
   // seen from outside, or in `shadowRoot`).
   function isShadowRoot(node) {
@@ -957,41 +1021,45 @@ function createCrossfx(env) {
   }
   // `video, audio` in a document or shadow root, then the open shadow roots inside it and the
   // same-origin about:blank / srcdoc child frames (managers do not inject there [V, managers
-  // §6]); a frame with a URL of its own gets its own copy of the script.
-  function scanRoot(root, depth) {
+  // §6]); a frame with a URL of its own gets its own copy of the script. One pass visits each
+  // root once (`visited`) and follows shadow roots at most SHADOW_DEPTH_MAX deep, so a page's
+  // cyclic or fake `shadowRoot` values end the walk instead of overflowing the stack (fix sb5).
+  function scanRoot(root, depth, shadowDepth, visited) {
+    if (weakSetHas(visited, root)) return;
+    weakSetAdd(visited, root);
     const media = queryAll(root, 'video, audio');
-    for (let i = 0; i < media.length; i++) register(media[i]);
+    const mediaCount = lengthOf(media);
+    for (let i = 0; i < mediaCount; i++) register(safeRead(media, i));
     const all = queryAll(root, '*');
-    for (let i = 0; i < all.length; i++) {
-      const node = all[i];
+    const count = lengthOf(all);
+    for (let i = 0; i < count; i++) {
+      const node = safeRead(all, i);
       const shadow = safeRead(node, 'shadowRoot');
-      if (shadow !== null && typeof shadow === 'object') {
+      if (shadowDepth < SHADOW_DEPTH_MAX && isShadowRoot(shadow)) {
         onShadowRoot(shadow);
-        scanRoot(shadow, depth);
+        scanRoot(shadow, depth, shadowDepth + 1, visited);
       }
       const name = safeRead(node, 'localName');
-      if ((name === 'iframe' || name === 'frame') && depth < FRAME_DEPTH_MAX) scanFrame(node, depth + 1);
+      if ((name === 'iframe' || name === 'frame') && depth < FRAME_DEPTH_MAX) scanFrame(node, depth + 1, visited);
     }
   }
-  function scanFrame(frame, depth) {
+  function scanFrame(frame, depth, visited) {
     const doc = safeRead(frame, 'contentDocument');
     if (doc === null || typeof doc !== 'object') return;   // cross-origin, or not loaded
     const url = safeRead(doc, 'URL');
     if (url !== 'about:blank' && url !== 'about:srcdoc') return;
     if (!weakSetHas(frameDocs, doc)) {
       weakSetAdd(frameDocs, doc);
-      try {
-        const add = doc.addEventListener;
-        for (let i = 0; i < MEDIA_EVENTS.length; i++) {
-          ReflectApply(add, doc, [MEDIA_EVENTS[i], onMediaEvent, CAPTURE_PASSIVE]);
-        }
-      } catch (e) { /* scanned, not heard */ }
+      addMediaListenersTo(doc);
     }
-    scanRoot(doc, depth);
+    scanRoot(doc, depth, 0, visited);
+  }
+  function scanFrom(root) {
+    scanRoot(root, 0, 0, new NativeWeakSet());
   }
   function scanAll() {
     const doc = safeRead(win, 'document');
-    if (doc !== null && typeof doc === 'object') scanRoot(doc, 0);
+    if (doc !== null && typeof doc === 'object') scanFrom(doc);
   }
   // A click or key inside a shadow tree: its composed path names each open shadow root on the
   // way; a new one gets the media listeners and one scan [A: players in open shadow roots are
@@ -1009,7 +1077,7 @@ function createCrossfx(env) {
     const n = typeof length === 'number' ? clamp(length, 0, PATH_MAX) : 0;
     for (let i = 0; i < n; i++) {
       const node = safeRead(path, i);
-      if (isShadowRoot(node) && onShadowRoot(node)) scanRoot(node, 0);
+      if (onShadowRoot(node)) scanFrom(node);
     }
     // A gesture may make or resume this frame's audio context (transient activation, §4.6).
     reverbEvaluate('gesture', false);
@@ -1019,8 +1087,8 @@ function createCrossfx(env) {
     if (safeRead(safeRead(win, 'document'), 'visibilityState') === 'visible') scanAll();
   }
   function addDiscoveryListeners() {
-    for (let i = 0; i < GESTURE_EVENTS.length; i++) listen(GESTURE_EVENTS[i], onGesture, CAPTURE_PASSIVE);
-    listen('visibilitychange', onVisibility, CAPTURE_PASSIVE);
+    for (let i = 0; i < GESTURE_EVENTS.length; i++) listen(GESTURE_EVENTS[i], gestureListener, CAPTURE_PASSIVE);
+    listen('visibilitychange', visibilityListener, CAPTURE_PASSIVE);
   }
 
   // ---------------------------------------------------------------------- the media registry
@@ -1356,7 +1424,7 @@ function createCrossfx(env) {
   function updateSweep() {
     const wanted = !dormant && effectiveRate() !== null && anyRegistered();
     if (wanted && sweepTimer === null) {
-      sweepTimer = setTimer(sweep, SWEEP_MS);
+      sweepTimer = later(sweep, SWEEP_MS);
     } else if (!wanted && sweepTimer !== null) {
       clearTimer(sweepTimer);
       sweepTimer = null;
@@ -1485,7 +1553,7 @@ function createCrossfx(env) {
     }
   }
   function addMediaListeners() {
-    for (let i = 0; i < MEDIA_EVENTS.length; i++) listen(MEDIA_EVENTS[i], onMediaEvent, CAPTURE_PASSIVE);
+    for (let i = 0; i < MEDIA_EVENTS.length; i++) listen(MEDIA_EVENTS[i], mediaListener, CAPTURE_PASSIVE);
   }
 
   // ---------------------------------------------------------------------- reports (§2.1.7)
@@ -1613,6 +1681,14 @@ function createCrossfx(env) {
   function flagsOf(rec) {
     return (rec.reverbed ? 1 : 0) + (rec.pending ? 2 : 0);
   }
+  // The reverb's own timers, for a fault (sb5). A creation or resume() in flight just settles.
+  function stopAudioTimers() {
+    const names = ['attemptTimer', 'rebuildTimer', 'removeTimer', 'pendingTimer', 'idleTimer'];
+    for (let i = 0; i < names.length; i++) {
+      if (fx[names[i]] !== null && fx[names[i]] !== undefined) clearTimer(fx[names[i]]);
+      fx[names[i]] = null;
+    }
+  }
 
   // The lasting conditions (§4.6), for the current source: no EME, and a source whose sound a
   // MediaElementAudioSourceNode may hear: blob: (MSE), the frame's own origin, or a CORS load
@@ -1661,14 +1737,14 @@ function createCrossfx(env) {
   }
   function watchAttempt(promise) {
     if (promise !== null && typeof promise === 'object' && PromiseThen !== null) {
-      const settle = function () {
+      const settle = guard(function () {
         if (fx.attemptTimer !== null) endAttempt();
-      };
+      });
       try {
         ReflectApply(PromiseThen, promise, [settle, settle]);
       } catch (e) { /* not this realm's promise: statechange and the timer decide */ }
     }
-    fx.attemptTimer = setTimer(function () {
+    fx.attemptTimer = later(function () {
       fx.attemptTimer = null;
       endAttempt();
     }, ATTEMPT_MS);
@@ -1712,7 +1788,7 @@ function createCrossfx(env) {
       return;
     }
     try {
-      ReflectApply(fx.ctx.addEventListener, fx.ctx, ['statechange', onContextState, false]);
+      ReflectApply(fx.ctx.addEventListener, fx.ctx, ['statechange', contextStateListener, false]);
     } catch (e) { /* the timer and the next gesture still decide */ }
     if (contextRunning()) {
       fx.everRan = true;
@@ -1961,7 +2037,7 @@ function createCrossfx(env) {
     if (MathAbs(bus.wantRt60 - newest.rt60) < RT60_REBUILD_S && bus.wantDamp === newest.damp) return;
     const wait = fx.lastBuildAt + REBUILD_GAP_MS - now();
     if (wait > 0 || bus.convolvers.length >= 2) {
-      fx.rebuildTimer = setTimer(function () {
+      fx.rebuildTimer = later(function () {
         fx.rebuildTimer = null;
         considerRebuild();
       }, wait > XFADE_DONE_MS ? wait : XFADE_DONE_MS);
@@ -1978,7 +2054,7 @@ function createCrossfx(env) {
       fade(old.out.gain, old.gain, 0, XFADE_S);
     }
     if (fx.removeTimer !== null) clearTimer(fx.removeTimer);
-    fx.removeTimer = setTimer(function () {
+    fx.removeTimer = later(function () {
       fx.removeTimer = null;
       const kept = [];
       for (let i = 0; i < bus.convolvers.length; i++) {
@@ -2110,7 +2186,7 @@ function createCrossfx(env) {
       fx.pendingTimer = null;
     }
     if (next === Infinity) return;
-    fx.pendingTimer = setTimer(function () {
+    fx.pendingTimer = later(function () {
       fx.pendingTimer = null;
       reverbEvaluate(null, false);
     }, next - at > 1 ? next - at : 1);
@@ -2157,7 +2233,14 @@ function createCrossfx(env) {
     return { kind: 'valid', body: body };
   }
   // One request, with its own 1.5 s timer beside the manager's `timeout`: the first of the
-  // answer, the error and the timer settles it, and anything later is void.
+  // answer, the error and the timer settles it, and anything later is void. When the own timer
+  // settles it, the manager's request is aborted through the handle it returned, so a hung port
+  // holds no connection and no request state in the manager (fix sa9; `abort` is a method of
+  // the handle, not an option key).
+  // The options and the headers are built on a null prototype (fix sa2): in the page world a
+  // plain literal inherits the page's Object.prototype, where a page could add `onloadend`,
+  // `onreadystatechange`, `data`, `responseType`, enumerable header names and the like for a
+  // manager that reads them with plain property reads [A; L4: every manager takes such details].
   function sendOne(port, path, query, done) {
     const url = 'http://127.0.0.1:' + port + path + query;
     if (!urlIsSafe(url, port, path)) {
@@ -2167,6 +2250,16 @@ function createCrossfx(env) {
     const seq = ++net.seq;
     let settled = false;
     let timer = null;
+    let handle = null;
+    const abort = function () {
+      const h = handle;
+      handle = null;
+      const fn = own(h, 'abort');
+      if (typeof fn !== 'function') return;
+      try {
+        ReflectApply(fn, h, []);
+      } catch (e) { /* the manager ends it by its own timeout */ }
+    };
     const finish = function (kind, response) {
       if (settled) return;
       settled = true;
@@ -2175,27 +2268,30 @@ function createCrossfx(env) {
       outcome.seq = seq;
       done(outcome);
     };
-    timer = setTimer(function () {
+    timer = later(function () {
       timer = null;
       finish('timeout');
+      abort();
     }, REQUEST_TIMEOUT_MS);
+    const headers = ObjectCreate(null);
+    headers['X-CrossFX-Key'] = cfg.key;
+    const details = ObjectCreate(null);
+    details.method = 'GET';
+    details.url = url;
+    details.headers = headers;
+    details.anonymous = true;
+    details.timeout = REQUEST_TIMEOUT_MS;
+    details.onload = guard(function (response) {
+      finish('load', response);
+    });
+    details.onerror = guard(function () {
+      finish('error');
+    });
+    details.ontimeout = guard(function () {
+      finish('timeout');
+    });
     try {
-      request({
-        method: 'GET',
-        url: url,
-        headers: { 'X-CrossFX-Key': cfg.key },
-        anonymous: true,
-        timeout: REQUEST_TIMEOUT_MS,
-        onload: function (response) {
-          finish('load', response);
-        },
-        onerror: function () {
-          finish('error');
-        },
-        ontimeout: function () {
-          finish('timeout');
-        },
-      });
+      handle = request(details);
     } catch (e) {
       finish('error');
     }
@@ -2246,7 +2342,7 @@ function createCrossfx(env) {
   }
   function schedulePoll(delay) {
     if (net.pollTimer !== null) clearTimer(net.pollTimer);
-    net.pollTimer = setTimer(function () {
+    net.pollTimer = later(function () {
       net.pollTimer = null;
       startStateRound();
     }, delay);
@@ -2266,7 +2362,7 @@ function createCrossfx(env) {
     if (net.watchdog !== null || restored) return;
     const from = net.lastValidAt > net.streakStartAt ? net.lastValidAt : net.streakStartAt;
     const wait = from + FAILSAFE_MS - now();
-    net.watchdog = setTimer(function () {
+    net.watchdog = later(function () {
       net.watchdog = null;
       failSafe();
     }, wait > 0 ? wait : 0);
@@ -2337,11 +2433,17 @@ function createCrossfx(env) {
       schedulePoll(RETRY_MS[net.failStreak - 1 < RETRY_MS.length ? net.failStreak - 1 : RETRY_MS.length - 1]);
     }
   }
-  // An event that wants an answer now (§2.1.6 cadence). While CrossFX is absent only `play` and
-  // a new element try (the retries above cover the rest).
+  // An event that wants an answer now (§2.1.6 cadence). While CrossFX is absent the retries of
+  // onFailedRound (1, 2, 4, 8, 15 s while media plays) are the only rounds, plus one try at a
+  // `play` or a new element when nothing was playing, i.e. when no retry is scheduled, and only
+  // if something plays now (fix sa3): a feed that adds an autoplaying element every 300 ms
+  // makes no extra rounds.
   function kick(reason) {
     if (inert || quiet || dormant || !pollingWanted) return;
-    if (net.failStreak > 0 && reason !== 'play' && reason !== 'new') return;
+    if (net.failStreak > 0) {
+      if (reason !== 'play' && reason !== 'new') return;
+      if (net.pollTimer !== null || net.inFlight || !anyPlaying()) return;
+    }
     if (net.inFlight) {
       net.again = true;
       return;
@@ -2426,7 +2528,10 @@ function createCrossfx(env) {
       unlisten('play', dormantPlayListener, true);
       dormantPlayListener = null;
     }
-    if (allowHooks && world !== 'isolated' && !late && hostIn(host, sites.hook)) installHooks();
+    // In the Gecko content world only through exportFunction: a plain defineProperty would put
+    // an unexported content-script function on the page's prototypes (fix sb4).
+    const geckoOk = world !== 'gecko' || typeof env.exportFunction === 'function';
+    if (allowHooks && world !== 'isolated' && geckoOk && !late && hostIn(host, sites.hook)) installHooks();
     // The guard redefines accessors of the page's own prototype: the page world only (not
     // through the Gecko content world's wrappers), early start, guard-list hosts.
     if (allowHooks && world === 'page' && !late && hostIn(host, sites.guard)) installGuard();
@@ -2451,26 +2556,34 @@ function createCrossfx(env) {
   function start() {
     if (started) return api;
     started = true;
+    try {
+      startNow();
+    } catch (e) {
+      fault();
+    }
+    return api;
+  }
+  function startNow() {
     if (cfg === null) {
       inert = 'config';
-      return api;
+      return;
     }
     host = frameHost();
     if (hostIn(host, EXCLUDED_HOSTS)) {
       inert = 'excluded';
-      return api;
+      return;
     }
     sites = loadSites();
     if (hostIn(host, sites.skip)) {
       inert = 'excluded';
-      return api;
+      return;
     }
     handler = normaliseHandler(env.info);
     landing = landingNonce();
     if (!handshake()) {
       inert = 'duplicate';
       markLanding('data-crossfx-duplicate', handler);
-      return api;
+      return;
     }
     frameId = makeFrameId();
     world = detectWorld();
@@ -2486,12 +2599,11 @@ function createCrossfx(env) {
       });
     }
     if (dormant) {
-      dormantPlayListener = onDormantPlay;
+      dormantPlayListener = guard(onDormantPlay);
       listen('play', dormantPlayListener, CAPTURE_PASSIVE);
-      return api;
+      return;
     }
     wake(true);
-    return api;
   }
 
   // A read-only view for the tests; the bootstrap never exposes it to the page.
@@ -2621,10 +2733,16 @@ function crossfxBootstrap(scope) {
   } catch (e) {
     return null;
   }
+  // Every native the wrappers below call is taken now, Reflect.apply included: a page that
+  // replaces Reflect.apply later must not receive the script's timer callbacks (fix sa10). The
+  // natives are called with `undefined` as receiver (fix sb6, as in the factory).
+  const apply = Reflect.apply;
   const nativeSetTimeout = win.setTimeout;
   const nativeClearTimeout = win.clearTimeout;
   const nativeNow = Date.now;
   const crypto = win.crypto;
+  const getRandomValues = crypto ? crypto.getRandomValues : undefined;
+  const Bytes = Uint8Array;
   const cf = createCrossfx({
     config: config,
     request: scope.xhr,
@@ -2638,14 +2756,14 @@ function crossfxBootstrap(scope) {
       return nativeNow();
     },
     setTimer: function (fn, ms) {
-      return Reflect.apply(nativeSetTimeout, win, [fn, ms]);
+      return apply(nativeSetTimeout, undefined, [fn, ms]);
     },
     clearTimer: function (id) {
-      Reflect.apply(nativeClearTimeout, win, [id]);
+      apply(nativeClearTimeout, undefined, [id]);
     },
     randomHex: function (n) {
-      const bytes = new Uint8Array(n / 2);
-      crypto.getRandomValues(bytes);
+      const bytes = new Bytes(n / 2);
+      apply(getRandomValues, crypto, [bytes]);
       const digits = '0123456789abcdef';
       let out = '';
       for (let i = 0; i < bytes.length; i++) out += digits[bytes[i] >> 4] + digits[bytes[i] & 15];

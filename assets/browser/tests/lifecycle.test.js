@@ -51,8 +51,17 @@ test('dormancy: 14 days old is dormant, just under 14 days is not', function () 
   assert.equal(old.cf.debug().dormant, true);
   var recent = boot({ store: { seen_ms: new FakeClock().t - 14 * DAY_MS + 60000 } });
   assert.equal(recent.cf.debug().dormant, false);
+  var behind = boot({ store: { seen_ms: new FakeClock().t + DAY_MS - 60000 } });
+  assert.equal(behind.cf.debug().dormant, false, 'a clock set back by under a day counts as recent');
+  // Written while the clock ran far ahead (fix sb7): unset, or a script left behind after an
+  // uninstall would never become dormant.
   var future = boot({ store: { seen_ms: new FakeClock().t + 30 * DAY_MS } });
-  assert.equal(future.cf.debug().dormant, false, 'a clock set back counts as recent');
+  assert.equal(future.cf.debug().dormant, true, 'a month in the future counts as unset');
+  var year = boot({ store: { seen_ms: new FakeClock().t + 365 * DAY_MS }, server: false });
+  year.page.media({ duration: 300 }).play();
+  year.clock.advance(20);
+  assert.equal(year.net.count('/v1/hello'), 4, 'dormant: one probe on the first play');
+  assert.equal(year.net.count('/v1/state'), 0);
   var junk = boot({ store: { seen_ms: 'yesterday' } });
   assert.equal(junk.cf.debug().dormant, true);
 });
@@ -206,8 +215,16 @@ test('world: each Gecko sign alone gives w=gecko', function () {
   assert.deepEqual(exported.sort(), ['attachShadow', 'load', 'pause', 'play']);
   var b = makeEnv({ url: 'https://soundcloud.com/' });
   b.win.wrappedJSObject = {};
+  var nativePlay = b.page.HTMLMediaElement.prototype.play;
   b.cf = createCrossfx(b.env).start();
   assert.equal(b.cf.debug().world, 'gecko');
+  // Fix sb4: without exportFunction the Gecko world stays DOM-only, no plain defineProperty.
+  assert.equal(b.cf.debug().hooks, 0, 'wrappedJSObject alone: no hooks');
+  assert(b.page.HTMLMediaElement.prototype.play === nativePlay, 'the prototype of the page is untouched');
+  var bel = b.page.media();
+  bel.play();
+  b.clock.advance(20);
+  assert.equal(bel.playbackRate, 0.85, 'DOM-only still works');
   var c = boot({ exportFunction: exportFunction, info: { scriptHandler: 'Violentmonkey', injectInto: 'content' } });
   assert.equal(c.cf.debug().world, 'gecko', 'the Gecko sign comes before the setting');
 });
@@ -303,12 +320,17 @@ test('hooks: only on the hook list\'s hosts; never a patch of the functions\' te
   [['https://example.com/', 0], ['https://www.youtube.com/watch', 0], ['https://soundcloud.com/a', 4],
     ['https://m.soundcloud.com/a', 4], ['https://open.spotify.com/', 4], ['https://music.apple.com/', 4],
     ['https://spotify.com/', 0], ['https://notsoundcloud.com/', 0]].forEach(function (c) {
-    var t = boot({ url: c[0] });
-    var nativePlay = t.page.HTMLMediaElement.prototype.play;
+    // The natives are read before the script starts (fix sa12): a patch off the hook list,
+    // recorded or not, shows as a changed prototype.
+    var t = makeEnv({ url: c[0] });
+    var media = t.page.HTMLMediaElement.prototype;
+    var natives = { play: media.play, pause: media.pause, load: media.load,
+      attachShadow: t.page.Element.prototype.attachShadow };
+    t.cf = createCrossfx(t.env).start();
     assert.equal(t.cf.debug().hooks, c[1], c[0]);
-    if (c[1] === 0) {
-      assert(t.page.HTMLMediaElement.prototype.play === nativePlay);
-    }
+    var changed = [media.play !== natives.play, media.pause !== natives.pause, media.load !== natives.load,
+      t.page.Element.prototype.attachShadow !== natives.attachShadow].filter(Boolean).length;
+    assert.equal(changed, c[1], c[0] + ': the prototypes themselves');
   });
   assert(Function.prototype[['to', 'String'].join('')] === textForm);
 });
