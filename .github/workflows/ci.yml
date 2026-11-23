@@ -74,6 +74,23 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # The same pinned Node.js as the `userscript` job, for crossfx-app's browser_script test: it
+      # fills the script as the server serves it and runs the suite's checks on it in every
+      # language. NODE names it, and CROSSFX_REQUIRE_NODE=1 in the test step makes a missing NODE
+      # a failure rather than a printed skip.
+      - name: Node.js
+        env:
+          NODE_VERSION: 26.13.1
+          NODE_SHA256: 5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864
+        run: |
+          set -euo pipefail
+          tarball="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$RUNNER_TEMP/$tarball" \
+            "https://nodejs.org/dist/v${NODE_VERSION}/$tarball"
+          echo "$NODE_SHA256  $RUNNER_TEMP/$tarball" | sha256sum --check --strict
+          tar -xJf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+          echo "NODE=$RUNNER_TEMP/node-v${NODE_VERSION}-linux-x64/bin/node" >> "$GITHUB_ENV"
+
       - name: Formatting
         run: cargo fmt --all --check
 
@@ -115,6 +132,7 @@ jobs:
         env:
           CROSSFX_REQUIRE_PIPEWIRE_TOOLS: "1"
           CROSSFX_CHECK_NOTICES: "1"
+          CROSSFX_REQUIRE_NODE: "1"
 
       # Release as well: the DSP is full of arithmetic whose rounding differs between opt-levels,
       # and `panic = "abort"` only applies to the release profile.
