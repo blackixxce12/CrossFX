@@ -27,6 +27,23 @@ you calibrated the microphone in 1.0, calibrate it again: that calibration was m
 sound Windows had already processed. Settings from 1.0 that had the microphone lane switched on
 bring it up at the first start of 1.1, without asking again.
 
+The speed modes Normal, Slowed, Speed and Slowed + Reverb play tracks in web players slower or
+faster, the pitch moving with the speed; Slowed + Reverb adds a hall reverb. They work through a
+small script CrossFX gives the browser. Requires Tampermonkey or Violentmonkey (one manager per
+browser profile). ScriptCat should work but is not officially supported: it has not been checked
+yet. Install the script once with Settings > Browser > Install the browser script... and press
+Install in the manager; in Chrome, Edge, Brave and the other Chromium browsers, also turn on the
+manager's "Allow User Scripts" switch once. The same page sets each mode's speed, the reverb
+strength, whether the mode is remembered after a restart, and whether the speed modes are shown
+at all. With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or 25463)
+for its browser script; nothing is reachable from the network and nothing leaves the computer.
+In Tampermonkey and Violentmonkey the script never updates itself from that port. Greasemonkey
+is not supported. CrossFX answers only programs of your own account: a browser started as
+administrator while CrossFX is not may get no answer and play at normal speed, so start both the
+same way. To remove the script, delete "CrossFX speed modes" in the manager: uninstalling CrossFX
+does not remove it (players then play at normal speed). The script's key, browser.toml in
+%LOCALAPPDATA%\CrossFX, stays behind on purpose, like the settings.
+
 What is in this folder
 
   crossfx.exe       the program
@@ -83,6 +100,26 @@ Clarity). Голос тогда может звучать тише, чем в 1.
 шаблона голоса. Если вы калибровали микрофон в 1.0, откалибруйте его заново: та калибровка
 сделана по звуку, уже обработанному Windows. Если в настройках 1.0 тракт микрофона был
 включён, при первом запуске 1.1 он заработает сразу, без нового вопроса.
+
+Режимы скорости «Обычный», «Замедленный», «Ускоренный» и «Замедленный + реверб» замедляют или
+ускоряют треки в веб-плеерах, а высота звука меняется вместе со скоростью; «Замедленный +
+реверб» добавляет ещё и реверберацию. Они работают через небольшой скрипт, который CrossFX
+передаёт браузеру. Нужен Tampermonkey или Violentmonkey (один менеджер на профиль браузера).
+ScriptCat должен работать, но официально не поддерживается: он ещё не проверен. Установите
+скрипт один раз кнопкой «Настройки > Браузер > Установить скрипт для браузера...» и нажмите
+«Установить» в менеджере; в Chrome, Edge, Brave и других браузерах на Chromium один раз включите
+ещё у менеджера переключатель «Allow User Scripts» («Разрешить пользовательские скрипты»). На
+той же странице настраиваются скорость каждого режима, сила реверберации, запоминание режима
+после перезапуска и то, показывать ли режимы скорости вообще. Когда режимы скорости
+используются, CrossFX слушает адрес 127.0.0.1 (порт 27463, 21463, 23463 или 25463) для своего
+скрипта для браузера; из сети к нему не подключиться, и ничего не уходит с компьютера. В
+Tampermonkey и Violentmonkey скрипт никогда не обновляется с этого порта. Greasemonkey не
+поддерживается. CrossFX отвечает только программам вашей учётной записи: браузер, запущенный
+от имени администратора, когда CrossFX запущен без этих прав, может не получить ответа и будет
+играть с обычной скоростью, поэтому запускайте их одинаково. Чтобы удалить скрипт, удалите
+«CrossFX speed modes» в менеджере: удаление CrossFX его не убирает (плееры тогда играют с
+обычной скоростью). Ключ скрипта, файл browser.toml в %LOCALAPPDATA%\CrossFX, намеренно
+остаётся, как и настройки.
 
 Содержимое этой папки
 
