@@ -105,8 +105,8 @@ impl Unproven {
         self.log_once_in(logged, |line| log::warn!("{line}"));
     }
 
-    /// [`Self::log_once_to`], writing the line with `write`: the
-    /// first refusal of each reason is written, every later one of the same reason is not.
+    /// [`Self::log_once_to`], writing the line with `write`: the first refusal of each reason is
+    /// written, every later one of the same reason is not.
     fn log_once_in(self, logged: &AtomicU16, write: impl FnOnce(&str)) {
         let bit = self.bit();
         if logged.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
@@ -247,11 +247,12 @@ const DELETE_TCB: u32 = 12;
 
 /// Who is on the other end on Windows, from the TCP table's bytes: the live row whose local end
 /// is `client` and whose remote end is `server` names the client's process; `user_of` gives that
-/// process's user and creation time, `me` this process's user. A row of the same ends that no
-/// process holds — a closed earlier connection in `TIME_WAIT`, listed before the live one
-/// (review finding v5-1) — is passed over: it names no process, so it can neither prove nor
-/// disprove anything. Fails closed: anything short of a proof is [`Peer::Unproven`], more than
-/// one live row included.
+/// process's user and creation time, `me` this process's user. A row of the same ends that
+/// names no live connection — one in `TIME_WAIT` (a closed earlier connection, which may be
+/// listed before the live one: review finding v5-1) or `DELETE_TCB`, or one held by process
+/// id 0 whatever its state — is passed over: it names no process of the connection, so it can
+/// neither prove nor disprove anything. Fails closed: anything short of a proof is
+/// [`Peer::Unproven`], more than one live row included.
 #[cfg(any(windows, test))]
 fn judge_windows<U, M>(
     table: &[u8],
@@ -682,7 +683,8 @@ mod tests {
             judge_windows(&[], client, server, Some(ME), never),
             Peer::Unproven(Unproven::NoRow)
         );
-        // A TIME_WAIT row (id 0) or the system process (id 4).
+        // An established row held by the idle process (id 0: passed over as naming no live
+        // connection, so no row is left) or by the system process (id 4).
         for pid in [0, 4] {
             let table = mib_table(1, &[mib_row(CLIENT, SERVER, pid, SOCKET_MADE)]);
             assert_eq!(
