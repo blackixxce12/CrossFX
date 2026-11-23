@@ -22,6 +22,7 @@ pub mod api;
 pub mod http;
 pub mod managers;
 pub mod page;
+pub mod peer;
 pub mod script;
 pub mod secrets;
 
@@ -182,6 +183,8 @@ struct Shared {
     file: Mutex<(BrowserFile, Option<PathBuf>, bool)>,
     housekeeping: Housekeeping,
     stopping: AtomicBool,
+    /// Connections from another OS user, dropped unanswered ([`peer`]).
+    other_users: AtomicU64,
     start: Instant,
     notify: Arc<dyn Fn(BrowserEvent) + Send + Sync>,
 }
@@ -225,9 +228,15 @@ impl Shared {
         }
     }
 
-    /// Serve one connection.
-    fn serve(&self, mut stream: TcpStream) {
-        let deadline = Instant::now() + http::READ_DEADLINE;
+    /// Serve one connection, accepted at `accepted`: the head must have come within 2 s of the
+    /// accept, however long it waited in the queue (§2.2, review finding pa8). Another OS user's
+    /// connection gets no answer at all ([`peer`]).
+    fn serve(&self, mut stream: TcpStream, accepted: Instant) {
+        if peer::of(&stream) == peer::Peer::OtherUser {
+            self.other_users.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let deadline = accepted + http::READ_DEADLINE;
         let response = match http::read_head(&mut stream, deadline) {
             Ok(head) => self.answer(&head),
             Err(ReadError::TooLarge) => Response::empty(431),
@@ -338,11 +347,12 @@ impl Server {
             file: Mutex::new((config.file, config.file_path, saved)),
             housekeeping: Housekeeping::default(),
             stopping: AtomicBool::new(false),
+            other_users: AtomicU64::new(0),
             start: Instant::now(),
             notify: config.notify,
         });
 
-        let (tx, rx) = crossbeam_channel::bounded::<TcpStream>(QUEUE);
+        let (tx, rx) = crossbeam_channel::bounded::<(TcpStream, Instant)>(QUEUE);
         let mut workers = Vec::with_capacity(WORKERS);
         for index in 0..WORKERS {
             let rx = rx.clone();
@@ -353,8 +363,8 @@ impl Server {
                 .spawn(move || {
                     loop {
                         match rx.recv_timeout(Duration::from_millis(api::HOUSEKEEPING_MS)) {
-                            Ok(stream) => {
-                                shared.serve(stream);
+                            Ok((stream, accepted)) => {
+                                shared.serve(stream, accepted);
                                 shared.maybe_housekeep();
                             }
                             Err(RecvTimeoutError::Timeout) => shared.maybe_housekeep(),
@@ -379,7 +389,7 @@ impl Server {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
                     };
-                    match tx.try_send(stream) {
+                    match tx.try_send((stream, Instant::now())) {
                         Ok(()) => {}
                         // A full queue drops the connection (design §2.2).
                         Err(TrySendError::Full(stream)) => drop(stream),
@@ -436,6 +446,12 @@ impl Server {
         self.shared.core().engaged()
     }
 
+    /// The instance id (no secret: every answer carries it).
+    #[must_use]
+    pub fn instance(&self) -> String {
+        self.shared.core().instance().to_owned()
+    }
+
     /// The served `version` and `mode_since`.
     #[must_use]
     pub fn versions(&self) -> (u64, u64) {
@@ -485,6 +501,7 @@ impl Server {
         let mut status = self.shared.core().status(now, today);
         status.listening = Some(self.addr.to_string());
         status.preferred_port_taken = self.preferred_port_taken();
+        status.other_users = self.shared.other_users.load(Ordering::Relaxed);
         status
     }
 

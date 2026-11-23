@@ -324,6 +324,7 @@ fn housekeeping_keeps_its_pace_under_continuous_load() {
         0,
     );
     let since = core.mode_since();
+    let instance = core.instance().to_owned();
     let english = |key: &str| key.to_owned();
     let mut rounds = Vec::new();
     let mut fell_at = None;
@@ -338,7 +339,7 @@ fn housekeeping_keeps_its_pace_under_continuous_load() {
             ("feed", 0)
         };
         let head = format!(
-            "GET /v1/state?c={frame}&v={since}&p={p}&r=0&q=0 HTTP/1.1\r\nHost: 127.0.0.1:40000\r\n\
+            "GET /v1/state?c={frame}&v={since}&i={instance}&p={p}&r=0&q=0 HTTP/1.1\r\nHost: 127.0.0.1:40000\r\n\
              X-CrossFX-Key: {key}\r\n\r\n"
         );
         let request = http::parse(head.as_bytes()).unwrap();
@@ -394,4 +395,58 @@ fn nothing_secret_is_in_the_servers_debug_output() {
         assert!(!status.contains(secret));
     }
     server.stop();
+}
+
+/// The write deadline bounds the whole answer, not each call: a client that never reads a large
+/// answer holds the writer no longer than the deadline (review finding pa8). Port 0 only.
+#[test]
+fn a_reader_that_never_reads_holds_the_writer_only_until_the_deadline() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut accepted, _) = listener.accept().unwrap();
+    // Far more than any socket buffer takes without a read.
+    let response = http::Response::with_body(200, "text/plain", vec![b'x'; 64 * 1024 * 1024]);
+    let started = Instant::now();
+    let complete = http::write_response_by(
+        &mut accepted,
+        &response,
+        started + Duration::from_millis(400),
+    );
+    let took = started.elapsed();
+    assert!(!complete, "nothing read it all");
+    assert!(took < Duration::from_secs(2), "took {took:?}");
+    drop(client);
+    // A reader that reads gets all of it.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let addr = listener.local_addr().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut all = Vec::new();
+        client.read_to_end(&mut all).unwrap();
+        tx.send(all.len()).unwrap();
+    });
+    let (mut accepted, _) = listener.accept().unwrap();
+    let small = http::Response::with_body(200, "text/plain", vec![b'y'; 300 * 1024]);
+    assert!(http::write_response_by(
+        &mut accepted,
+        &small,
+        Instant::now() + Duration::from_secs(5)
+    ));
+    drop(accepted);
+    reader.join().unwrap();
+    assert!(rx.recv().unwrap() > 300 * 1024);
+}
+
+/// A connection that waited in the queue past the read deadline is not given a fresh 2 s: the
+/// deadline runs from the accept (§2.2, pa8).
+#[test]
+fn the_read_deadline_runs_from_the_accept() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut accepted, _) = listener.accept().unwrap();
+    let accepted_at = Instant::now() - http::READ_DEADLINE;
+    let started = Instant::now();
+    let read = http::read_head(&mut accepted, accepted_at + http::READ_DEADLINE);
+    assert!(matches!(read, Err(http::ReadError::TimedOut)), "{read:?}");
+    assert!(started.elapsed() < Duration::from_millis(200));
 }

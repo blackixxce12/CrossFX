@@ -168,7 +168,7 @@ fn is_hex(text: &str, len: usize) -> bool {
 
 /// Whether `a` and `b` are equal, comparing every byte whatever the first difference. A
 /// difference in length is answered at once: the length of `K` is no secret.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -272,7 +272,23 @@ impl BrowserFile {
     /// wait ([`crossfx_core::held`]): its secrets may well be good, so nothing is decided now;
     /// try again later. Or the system's random source failed.
     pub fn load(path: &Path) -> std::io::Result<(Self, Origin)> {
-        let text = match crossfx_core::held::read_to_string(path) {
+        Self::load_with(path, crossfx_core::held::read_to_string)
+    }
+
+    /// [`BrowserFile::load`] with no wait for a holder: a retry on the GUI thread, which already
+    /// waited once (review finding pb6).
+    ///
+    /// # Errors
+    /// As [`BrowserFile::load`], at the first held read.
+    pub fn load_now(path: &Path) -> std::io::Result<(Self, Origin)> {
+        Self::load_with(path, |path| std::fs::read_to_string(path))
+    }
+
+    fn load_with(
+        path: &Path,
+        read: impl Fn(&Path) -> std::io::Result<String>,
+    ) -> std::io::Result<(Self, Origin)> {
+        let text = match read(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok((Self::new()?, Origin::Created));

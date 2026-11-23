@@ -18,7 +18,7 @@ use super::http::{Request, Response};
 use super::managers::{self, ManagerStatus};
 use super::page::{self, EXPIRED_CSP, LANDING_CSP, Landing, PAGE_JS};
 use super::script::{self, SCRIPT_REV, SiteLists};
-use super::secrets::Secrets;
+use super::secrets::{Secrets, constant_time_eq};
 
 /// How long a nonce lives (design §2.2: 10 minutes, any number of fetches).
 pub const NONCE_LIFE_MS: u64 = 10 * 60 * 1000;
@@ -280,7 +280,7 @@ pub struct Worlds {
 pub struct BrowserStatus {
     /// `"127.0.0.1:<port>"` while listening.
     pub listening: Option<String>,
-    /// Why not listening: `ports_busy`, `secrets_unreadable`, or null.
+    /// Why not listening: `ports_busy`, `secrets_unreadable`, `start_failed`, or null.
     pub error: Option<String>,
     /// Whether the preferred port (the first of the search order) was held by another program.
     pub preferred_port_taken: bool,
@@ -327,6 +327,8 @@ pub struct BrowserStatus {
     pub origins: Origins,
     /// `Sec-Fetch-Site` values seen on the API paths.
     pub fetch_site: FetchSites,
+    /// Connections from another OS user, dropped unanswered (Linux; review findings pa1, pa2).
+    pub other_users: u64,
 }
 
 /// The routes, parsed from a path that passed the parser.
@@ -558,13 +560,17 @@ impl Core {
     }
 
     /// Take a new snapshot from the app. A change of the effective mode is served at once, with
-    /// a new `mode_since`; any other change (a rate, the strength, the reverb parameters,
-    /// `crossfx_available`) bumps `version` at most every 250 ms, the last value served once
-    /// the changes stop ([`Core::housekeep`]).
+    /// a new `mode_since`, and so is a change of `crossfx_available` (without one); any other
+    /// change (a rate, the strength, the reverb parameters: a slider drag) bumps `version` at most
+    /// every 250 ms, the last value served once the changes stop ([`Core::housekeep`]).
     pub fn publish(&mut self, snapshot: Snapshot, now_ms: u64) {
         let snapshot = snapshot.normalised();
         if snapshot.mode != self.served.mode {
             self.apply(snapshot, true, now_ms);
+        } else if snapshot.crossfx_available != self.served.crossfx_available {
+            // Not a slider drag: the frames learn at their next poll whether CrossFX's reverb can
+            // sound (§2.3, V2-4), as the speakers already do (review finding pb4).
+            self.apply(snapshot, false, now_ms);
         } else if snapshot == self.served {
             self.pending = None;
         } else if self
@@ -716,9 +722,11 @@ impl Core {
     }
 
     fn live_nonce(&mut self, id: &str, now_ms: u64) -> Option<&mut Nonce> {
-        self.nonces
-            .iter_mut()
-            .find(|nonce| nonce.id == id && now_ms.saturating_sub(nonce.created_ms) < NONCE_LIFE_MS)
+        self.nonces.iter_mut().find(|nonce| {
+            // The nonce is the install paths' secret: compared in constant time (§7.1).
+            constant_time_eq(nonce.id.as_bytes(), id.as_bytes())
+                && now_ms.saturating_sub(nonce.created_ms) < NONCE_LIFE_MS
+        })
     }
 
     /// The landing page has loaded (its `page.js` or `seen` was asked for): an `install` nonce
@@ -826,6 +834,9 @@ impl Core {
         if revision > self.script_seen {
             self.script_seen = revision;
             self.file_dirty = true;
+            // The app keeps the server listening for a script seen: it learns this one with the
+            // next counts event, whatever the frames report (review finding pa7).
+            self.counts_dirty = true;
         }
         if self.last_seen_day != Some(day) {
             self.last_seen_day = Some(day);
@@ -836,7 +847,10 @@ impl Core {
     fn hello(&mut self, request: &Request, cx: &Context<'_>) -> Response {
         let revision = count(request, "s");
         self.note_script(revision, cx.day);
+        // An older revision answering an update's page is not the update installed: the page
+        // keeps waiting, and reloads itself once the new one is (review finding pc3).
         if flag(request, "l")
+            && u32::from(revision) >= SCRIPT_REV
             && let Some(id) = request.param("n").map(str::to_owned)
             && let Some(nonce) = self.live_nonce(&id, cx.now_ms)
         {
@@ -882,7 +896,10 @@ impl Core {
                 v: number(request, "v").unwrap_or(0),
                 need: None,
             };
-            report.need = if report.asks_reverb() {
+            // A version means something only from this instance: a frame still on the last
+            // instance's answer has applied nothing of this one (review finding pa6).
+            let this_instance = request.param("i") == Some(self.instance.as_str());
+            report.need = if this_instance && report.asks_reverb() {
                 Some((now, report.v))
             } else {
                 self.clients.get(id).and_then(|old| old.need)

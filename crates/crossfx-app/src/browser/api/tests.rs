@@ -999,3 +999,138 @@ fn nothing_secret_is_in_the_debug_output() {
         assert!(!status.contains(secret));
     }
 }
+
+// ------------------------------------------------------------------------- review round 1
+
+/// A frame still holding the last instance's answer reports that instance's `i` and version: the
+/// gate takes nothing from it until it reports this instance's (review finding pa6).
+#[test]
+fn a_report_from_another_instance_never_raises_the_gate() {
+    let mut rig = rig();
+    rig.slowed_reverb(0, true);
+    let since = rig.core.mode_since();
+    // The old instance's version is far above this one's mode_since.
+    let foreign = "/v1/state?c=f1&v=40&i=fedcba9876543210&m=1&p=1&r=0&q=0&x=0&s=1&k=1";
+    let body = json(&rig.api(100, foreign));
+    assert_eq!(body["reverb"]["crossfx_engaged"], false);
+    assert!(!rig.core.engaged());
+    rig.core.housekeep(300);
+    assert!(!rig.core.engaged());
+    // No `i` at all (a frame that applied nothing yet) is no better.
+    rig.api(400, "/v1/state?c=f2&v=40&m=1&p=1&r=0&q=0&x=0&s=1&k=1");
+    assert!(!rig.core.engaged());
+    assert!(
+        !rig.core
+            .take_events()
+            .contains(&BrowserEvent::Engaged(true))
+    );
+    // The same frame on this instance's answer does.
+    let body = json(&rig.poll(600, "f1", since, 1, 0, 0));
+    assert_eq!(body["reverb"]["crossfx_engaged"], true);
+}
+
+/// A script seen for the first time is news for the app even when no frame's counts change: the
+/// server keeps listening for it (review finding pa7).
+#[test]
+fn a_newly_seen_script_raises_the_counts_event() {
+    let mut rig = rig();
+    rig.core.housekeep(0);
+    let _ = rig.core.take_events();
+    // A landing page's hello: no frame entry, no counts.
+    rig.api(
+        100,
+        &format!("/v1/hello?c=a&s=1&h=tampermonkey&l=1&n={NONCE}"),
+    );
+    rig.core.housekeep(2000);
+    assert!(
+        rig.core.take_events().contains(&BrowserEvent::Clients),
+        "script_seen 0 -> 1 is said"
+    );
+    assert_eq!(rig.core.status(2000, DAY).script_seen, 1);
+    // The same revision again is not.
+    rig.api(2100, "/v1/hello?c=b&s=1&h=tampermonkey");
+    rig.core.housekeep(4000);
+    assert!(!rig.core.take_events().contains(&BrowserEvent::Clients));
+}
+
+/// `crossfx_available` is no slider: its change is served at once even right after a strength
+/// bump, which the coalescing would otherwise hold for up to half a second (review finding pb4).
+#[test]
+fn a_change_of_availability_is_never_held_by_the_coalescing() {
+    let mut rig = rig();
+    rig.slowed_reverb(0, true);
+    let tuning = crossfx_core::reverb::HallTuning::DEFAULT;
+    let at = |strength: u8, available: bool| Snapshot {
+        mode: SpeedMode::SlowedReverb,
+        rate: Some(0.85),
+        reverb: Some(ReverbParams::new(strength, &tuning)),
+        crossfx_available: available,
+    };
+    rig.core.publish(at(60, true), 300);
+    let version = rig.core.version();
+    // 50 ms later the lane is lost: served now, with the strength it carries.
+    rig.core.publish(at(70, false), 350);
+    assert_eq!(rig.core.version(), version + 1);
+    assert!(!rig.core.served().crossfx_available);
+    assert_eq!(
+        rig.core.served().reverb.map(|reverb| reverb.strength),
+        Some(70)
+    );
+    // A strength change right after it still waits its turn.
+    rig.core.publish(at(80, false), 400);
+    assert_eq!(rig.core.version(), version + 1);
+    rig.core.housekeep(600);
+    assert_eq!(rig.core.version(), version + 2);
+}
+
+/// An update's landing page is `seen` only by the revision CrossFX serves: the older script
+/// already installed answers there first, and must not make the page say "Installed" (review
+/// finding pc3).
+#[test]
+fn only_the_served_revision_makes_a_landing_page_seen() {
+    let mut rig = rig();
+    rig.core.add_nonce(NONCE.to_owned(), NonceKind::Install, 0);
+    let seen = format!("/install/{NONCE}/seen");
+    let older = SCRIPT_REV - 1;
+    rig.api(
+        1000,
+        &format!("/v1/hello?c=a&s={older}&h=tampermonkey&l=1&n={NONCE}"),
+    );
+    assert_eq!(json(&rig.get(1000, &seen, &[]))["seen"], false);
+    rig.api(
+        2000,
+        &format!("/v1/hello?c=a&s={SCRIPT_REV}&h=tampermonkey&l=1&n={NONCE}"),
+    );
+    let body = json(&rig.get(2000, &seen, &[]));
+    assert_eq!(body["seen"], true);
+    assert_eq!(body["script"], SCRIPT_REV);
+    // A newer one (a CrossFX downgraded under it) answers too.
+    rig.core
+        .add_nonce(OTHER_NONCE.to_owned(), NonceKind::Check, 3000);
+    rig.api(
+        3000,
+        &format!(
+            "/v1/hello?c=a&s={}&h=tampermonkey&l=1&n={OTHER_NONCE}",
+            SCRIPT_REV + 1
+        ),
+    );
+    let body = json(&rig.get(3000, &format!("/install/{OTHER_NONCE}/seen"), &[]));
+    assert_eq!(body["seen"], true);
+}
+
+/// A nonce that differs from a live one anywhere, the last digit included, opens nothing
+/// (the comparison is constant-time, review finding pa11).
+#[test]
+fn a_nonce_one_digit_off_is_dead() {
+    let mut rig = rig();
+    rig.core.add_nonce(NONCE.to_owned(), NonceKind::Install, 0);
+    let near = format!("{}e", &NONCE[..31]);
+    assert_eq!(
+        rig.get(1000, &format!("/install/{near}/seen"), &[]).status,
+        404
+    );
+    assert_eq!(
+        rig.get(1000, &format!("/install/{NONCE}/seen"), &[]).status,
+        200
+    );
+}

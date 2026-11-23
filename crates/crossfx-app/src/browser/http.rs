@@ -21,7 +21,7 @@ pub const MAX_VALUE: usize = 32;
 pub const MAX_QUERY_PAIRS: usize = 32;
 /// The time from the accept within which the whole head must have arrived.
 pub const READ_DEADLINE: Duration = Duration::from_secs(2);
-/// The time the answer may take to write.
+/// The time the whole answer may take to write.
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Why a request was refused before any route saw it, with its status code.
@@ -417,13 +417,42 @@ const fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Write `response` to `stream` within [`WRITE_DEADLINE`] and close the sending side.
+/// The most one write call hands the socket, so that a slow reader meets the deadline between
+/// calls.
+const WRITE_CHUNK: usize = 16 * 1024;
+
+/// Write `response` to `stream` within [`WRITE_DEADLINE`] in all and close the sending side.
 pub fn write_response(stream: &mut TcpStream, response: &Response) {
-    let _ = stream.set_write_timeout(Some(WRITE_DEADLINE));
-    if stream.write_all(&response.to_bytes()).is_ok() {
-        let _ = stream.flush();
+    write_response_by(stream, response, Instant::now() + WRITE_DEADLINE);
+}
+
+/// [`write_response`] by `deadline`: the whole answer, not each call (a reader taking a few bytes
+/// now and then would otherwise hold a worker for ever, review finding pa8). Whatever is not
+/// written by then is dropped with the connection. Returns whether all of it was written.
+pub fn write_response_by(stream: &mut TcpStream, response: &Response, deadline: Instant) -> bool {
+    let bytes = response.to_bytes();
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stream.set_write_timeout(Some(left)).is_err() {
+            break;
+        }
+        let end = (sent + WRITE_CHUNK).min(bytes.len());
+        match stream.write(&bytes[sent..end]) {
+            Ok(0) => break,
+            Ok(written) => sent += written,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
     }
-    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let complete = sent == bytes.len();
+    if complete {
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+    } else {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    complete
 }
 
 /// The global rate limit: `rate` tokens a second, at most `burst` saved (design §2.2: 200 a
