@@ -273,7 +273,8 @@ function createCrossfx(env) {
   const RAMP_SEND_S = 0.1;               // the send, i.e. the wet in and out (the hold)
   const RAMP_WET_S = 0.1;                // a new wet_db (strength), pre-delay
   const XFADE_S = 0.1;                   // old impulse -> new impulse
-  const XFADE_DONE_MS = 150;             // then the old convolver is disconnected
+  const XFADE_DONE_MS = 150;             // after the warm-up: the old convolver out, 50 ms
+                                         // after the 100 ms crossfade ends
   const REBUILD_GAP_MS = 250;            // at most four impulses a second (a slider drag)
   const RT60_REBUILD_S = 0.1;            // a new rt60_s this far from the one in use rebuilds
   const DRY_DB = -1;                     // as the Hall's dry (§4.1)
@@ -289,6 +290,7 @@ function createCrossfx(env) {
   const ROUTE_SETTLE_MS = 300;           // [A; R0] playing this long before it is routed (sb3)
   const SUSPEND_AFTER_MS = 8000;         // [A; R0] no routed element played: suspend (sa8)
   const DETACH_AFTER_MS = 30000;         // [A] paused and out of the document this long (sc5)
+  const REATTACH_WATCH_MS = 1000;        // while a route is out: a local look, no requests (R2)
   const WARM_PER_RT60 = 1 / 6;           // a new convolver's warm-up: about 90 % energy (sc6)
   const PRE_MAX_S = 0.1;
   const IMPULSE_TAIL = 1.2;              // impulse length: 1.2 x rt60_s
@@ -488,6 +490,7 @@ function createCrossfx(env) {
     selfSuspended: false,        // the script suspended the context: nothing routed played (sa8)
     suspends: 0,
     idleTimer: null,
+    watchTimer: null,            // a route is out of the graph: re-evaluate every 1 s (R2)
     attached: 0,                 // routed elements in the graph now (sc5)
     unsafeSources: 0,            // later sources of routed elements the conditions refuse (sa5)
     routed: 0,
@@ -1751,7 +1754,7 @@ function createCrossfx(env) {
   // The reverb's own timers, for a fault (sb5) and the quiet state. A creation or resume() in
   // flight just settles.
   function stopAudioTimers() {
-    const names = ['attemptTimer', 'rebuildTimer', 'removeTimer', 'pendingTimer', 'idleTimer'];
+    const names = ['attemptTimer', 'rebuildTimer', 'removeTimer', 'pendingTimer', 'idleTimer', 'watchTimer'];
     for (let i = 0; i < names.length; i++) {
       if (fx[names[i]] !== null && fx[names[i]] !== undefined) clearTimer(fx[names[i]]);
       fx[names[i]] = null;
@@ -2324,7 +2327,7 @@ function createCrossfx(env) {
     const mode = reverbMode();
     if (mode && fx.bus !== null) updateBus(applied.reverb);
     const mayRoute = trigger !== 'event' && trigger !== 'gesture';
-    const pass = { need: false, routedPlaying: false, changed: false, next: Infinity };
+    const pass = { need: false, routedPlaying: false, detached: false, changed: false, next: Infinity };
     evaluatePass(mode, at, pass, mayRoute);
     // An element waiting for the context, or a routed one playing in a context that stopped.
     // A context that ran before is resumed for a routed element that plays, at any
@@ -2338,11 +2341,30 @@ function createCrossfx(env) {
     }
     armPendingTimer(at, pass.next);
     armIdle(!pass.need && !pass.routedPlaying);
+    armWatch(pass.detached);
     if (pass.changed && !fromAnswer) kick('reverb');
+  }
+  // While a routed element is out of the graph, a local re-evaluation every 1 s, with no
+  // request: the media events of an element out of the document reach no listener, and off the
+  // hook list nothing else would see it play again while no poll runs (CrossFX absent and
+  // nothing else playing, fix R2). It ends when no route is out any more (reattached, or the
+  // element collected), and with quiet or a fault, which put every route back.
+  function armWatch(on) {
+    if (!on) {
+      if (fx.watchTimer !== null) clearTimer(fx.watchTimer);
+      fx.watchTimer = null;
+      return;
+    }
+    if (fx.watchTimer !== null) return;
+    fx.watchTimer = later(function () {
+      fx.watchTimer = null;
+      reverbEvaluate(null, false);
+    }, REATTACH_WATCH_MS);
   }
   function evaluatePass(mode, at, pass, mayRoute) {
     pass.need = false;
     pass.routedPlaying = false;
+    pass.detached = false;
     forEachRecord(function (rec) {
       const before = flagsOf(rec);
       const playing = isPlaying(rec.el);
@@ -2364,14 +2386,16 @@ function createCrossfx(env) {
           pass.routedPlaying = true;
         } else if (rec.route.attached && safeRead(rec.el, 'isConnected') === false) {
           // Out only after DETACH_AFTER_MS: an element the page moves in the document, or plays
-          // again soon, stays in; one it dropped goes. Its next play puts it back: the play
-          // event, the play() hook, or at the latest the next poll for an element whose events
-          // the script cannot hear (out of the document, off the hook list) [A; R0].
+          // again soon, stays in; one it dropped goes. Its next play puts it back: at once
+          // through the play() hook on the hook list's hosts, else within REATTACH_WATCH_MS
+          // through the watch (its events, out of the document, reach no listener), or sooner
+          // at a poll or any other re-evaluation [A; R0]. Until then it is silent.
           if (rec.route.goneSince < 0) rec.route.goneSince = at;
           else if (at - rec.route.goneSince >= DETACH_AFTER_MS) detachRoute(rec);
         } else {
           rec.route.goneSince = -1;
         }
+        if (!rec.route.attached) pass.detached = true;
       } else if (mode && wantsReverb(rec) && !rec.reverbNo) {
         const verdict = sourceVerdict(rec);
         if (verdict === 'no') rec.reverbNo = true;
@@ -2872,6 +2896,7 @@ function createCrossfx(env) {
         convolvers: fx.bus !== null ? fx.bus.convolvers.length : 0,
         answers: fx.answerSeq,
         attached: fx.attached,
+        watching: fx.watchTimer !== null,
         selfSuspended: fx.selfSuspended,
         suspends: fx.suspends,
         unsafeSources: fx.unsafeSources,

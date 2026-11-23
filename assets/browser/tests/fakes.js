@@ -318,12 +318,13 @@ function makePage(options) {
 
   // Event path of a media event: the open shadow root it lives in (media events are not
   // composed and stop there), else the window when the element is in the document, else none;
-  // then the element itself.
+  // then the element itself. An element the page took out of the document (`isConnected` set
+  // false by a test) has no path to the window either: its events reach no window listener.
   function fire(type) {
     var event = new FakeEvent(type);
     event.target = this;
     if (this._root) this._root._fire(event, 'capture');
-    else if (this._attached) win._fire(event, 'capture');
+    else if (this._attached && this.isConnected !== false) win._fire(event, 'capture');
     this._fire(event, 'target');
   }
 
