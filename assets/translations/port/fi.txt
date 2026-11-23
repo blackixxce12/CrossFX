@@ -190,7 +190,7 @@ countries: fi
 "Opera: install the manager, then in opera://extensions turn on Developer mode and the manager's “Allow user scripts”; Opera may need a restart." = "Opera: asenna hallinta, ota sitten opera://extensions-sivulla käyttöön kehittäjätila ja hallinnan ”Allow user scripts”; Opera voi vaatia uudelleenkäynnistyksen."
 "Press “Install the script” below, then “Install” in the script manager." = "Paina alta ”Asenna skripti” ja sitten skriptien hallinnassa ”Asenna”."
 "Script managers:" = "Skriptien hallinnat:"
-"ScriptCat is not officially supported: it should work, but it has not passed every CrossFX check yet (see the README). More reliable: %s." = "ScriptCatia ei tueta virallisesti: sen pitäisi toimia, mutta se ei ole vielä läpäissyt kaikkia CrossFX-tarkistuksia (katso README). Varmempi valinta: %s."
+"ScriptCat is not officially supported: it should work, but not every CrossFX check has confirmed it (see the README). More reliable: %s." = "ScriptCatia ei tueta virallisesti: sen pitäisi toimia, mutta kaikki CrossFX-tarkistukset eivät ole vahvistaneet sitä (katso README). Varmempi valinta: %s."
 "Set up the browser" = "Valmistele selain"
 "Tampermonkey or Violentmonkey" = "Tampermonkey tai Violentmonkey"
 "Tampermonkey, Violentmonkey or ScriptCat" = "Tampermonkey, Violentmonkey tai ScriptCat"

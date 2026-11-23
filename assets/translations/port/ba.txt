@@ -190,7 +190,7 @@ countries: ba
 "Opera: install the manager, then in opera://extensions turn on Developer mode and the manager's “Allow user scripts”; Opera may need a restart." = "Opera: instalirajte menadžer, zatim u opera://extensions uključite način rada za programere i „Allow user scripts” menadžera; Operu će možda trebati ponovo pokrenuti."
 "Press “Install the script” below, then “Install” in the script manager." = "Pritisnite „Instaliraj skriptu” ispod, a zatim „Instaliraj” u menadžeru skripti."
 "Script managers:" = "Menadžeri skripti:"
-"ScriptCat is not officially supported: it should work, but it has not passed every CrossFX check yet (see the README). More reliable: %s." = "ScriptCat nije zvanično podržan: trebao bi raditi, ali još nije prošao sve provjere CrossFX (vidi README). Pouzdanije: %s."
+"ScriptCat is not officially supported: it should work, but not every CrossFX check has confirmed it (see the README). More reliable: %s." = "ScriptCat nije zvanično podržan: trebao bi raditi, ali ga nisu potvrdile sve provjere CrossFX (vidi README). Pouzdanije: %s."
 "Set up the browser" = "Pripremite preglednik"
 "Tampermonkey or Violentmonkey" = "Tampermonkey ili Violentmonkey"
 "Tampermonkey, Violentmonkey or ScriptCat" = "Tampermonkey, Violentmonkey ili ScriptCat"

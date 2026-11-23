@@ -194,7 +194,7 @@ countries: it
 "Opera: install the manager, then in opera://extensions turn on Developer mode and the manager's “Allow user scripts”; Opera may need a restart." = "Opera: installa il gestore, poi in opera://extensions attiva la modalità sviluppatore e «Allow user scripts» del gestore; potrebbe servire riavviare Opera."
 "Press “Install the script” below, then “Install” in the script manager." = "Premi «Installa lo script» qui sotto, poi «Installa» nel gestore di script."
 "Script managers:" = "Gestori di script:"
-"ScriptCat is not officially supported: it should work, but it has not passed every CrossFX check yet (see the README). More reliable: %s." = "ScriptCat non è supportato ufficialmente: dovrebbe funzionare, ma non ha ancora superato tutti i controlli di CrossFX (vedi il README). Più affidabile: %s."
+"ScriptCat is not officially supported: it should work, but not every CrossFX check has confirmed it (see the README). More reliable: %s." = "ScriptCat non è supportato ufficialmente: dovrebbe funzionare, ma non è confermato da tutti i controlli di CrossFX (vedi il README). Più affidabile: %s."
 "Set up the browser" = "Prepara il browser"
 "Tampermonkey or Violentmonkey" = "Tampermonkey o Violentmonkey"
 "Tampermonkey, Violentmonkey or ScriptCat" = "Tampermonkey, Violentmonkey o ScriptCat"

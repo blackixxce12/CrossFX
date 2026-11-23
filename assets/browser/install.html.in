@@ -57,12 +57,11 @@ button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid
 <section id="checklist" hidden>
 <p>{{check_head}}</p>
 <ul>
-<li>{{check_switch}}</li>
+<li data-not-family="firefox">{{check_switch}}</li>
 <li>{{check_access}}</li>
 <li>{{check_enabled}}</li>
 <li>{{check_private}}</li>
 <li>{{check_reload}}</li>
-<li id="late" hidden>{{late}}</li>
 </ul>
 </section>
 <section>
@@ -93,6 +92,7 @@ button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid
 <span id="t-other">{{other}}</span>
 <span id="t-duplicate">{{duplicate}}</span>
 <span id="t-scriptcat">{{scriptcat_note}}</span>
+<span id="t-late">{{late}}</span>
 </div>
 </main>
 <script src="page.js"></script>

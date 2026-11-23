@@ -190,7 +190,7 @@ countries: kr
 "Opera: install the manager, then in opera://extensions turn on Developer mode and the manager's “Allow user scripts”; Opera may need a restart." = "Opera: 관리자를 설치한 다음 opera://extensions에서 개발자 모드와 관리자의 'Allow user scripts'를 켜세요. Opera를 다시 시작해야 할 수 있습니다."
 "Press “Install the script” below, then “Install” in the script manager." = "아래의 '스크립트 설치'를 누른 다음 스크립트 관리자에서 '설치'를 누르세요."
 "Script managers:" = "스크립트 관리자:"
-"ScriptCat is not officially supported: it should work, but it has not passed every CrossFX check yet (see the README). More reliable: %s." = "ScriptCat은 공식적으로 지원되지 않습니다. 작동해야 하지만 아직 CrossFX의 모든 검사를 통과하지 못했습니다(README 참조). 더 안정적인 선택: %s."
+"ScriptCat is not officially supported: it should work, but not every CrossFX check has confirmed it (see the README). More reliable: %s." = "ScriptCat은 공식적으로 지원되지 않습니다. 작동해야 하지만 CrossFX의 모든 검사로 확인되지는 않았습니다(README 참조). 더 안정적인 선택: %s."
 "Set up the browser" = "브라우저 준비"
 "Tampermonkey or Violentmonkey" = "Tampermonkey 또는 Violentmonkey"
 "Tampermonkey, Violentmonkey or ScriptCat" = "Tampermonkey, Violentmonkey 또는 ScriptCat"

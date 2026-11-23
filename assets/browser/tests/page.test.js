@@ -12,7 +12,8 @@ var PAGE_TEXTS = {
   't-other': 'This manager (%s) is not supported: use Tampermonkey or Violentmonkey.',
   't-duplicate': 'The script is installed in more than one manager: keep it in one.',
   't-scriptcat': 'ScriptCat is not officially supported. More reliable: Tampermonkey or Violentmonkey.',
-  late: 'The script starts late in this browser.',
+  't-late': 'The script starts late in this browser.',
+  'check-switch': 'the browser\'s “Allow User Scripts” switch for the manager;',
   status: 'Waiting for the script…',
   expiry: 'This link expires in 10 minutes.',
   link: 'http://127.0.0.1:27463/install/00112233445566778899aabbccddeeff/crossfx.user.js'
@@ -87,15 +88,17 @@ function PageDocument(kind, scriptcat) {
   var body = new PageElement(this, 'body');
   this.documentElement.appendChild(body);
   var self = this;
-  ['install', 'status', 'warnings', 'checklist', 'late', 'link', 'copy', 'copied', 'expiry',
-    't-installed', 't-expiring', 't-greasemonkey', 't-other', 't-duplicate', 't-scriptcat']
+  ['install', 'status', 'warnings', 'checklist', 'check-switch', 'link', 'copy', 'copied',
+    'expiry', 't-installed', 't-expiring', 't-greasemonkey', 't-other', 't-duplicate',
+    't-scriptcat', 't-late']
     .forEach(function (id) {
       var el = new PageElement(self, id === 'copy' ? 'button' : 'p', id);
       el.textContent = PAGE_TEXTS[id] || '';
       body.appendChild(el);
     });
   this.ids.checklist.hidden = true;
-  this.ids.late.hidden = true;
+  // The self-check's "Allow User Scripts" line, which Firefox does not have.
+  this.ids['check-switch'].attributes['data-not-family'] = 'firefox';
   this.ids.copied.hidden = true;
   var steps = new PageElement(this, 'ul', 'steps');
   PAGE_FAMILIES.forEach(function (family, i) {
@@ -108,6 +111,17 @@ function PageDocument(kind, scriptcat) {
 }
 PageDocument.prototype.getElementById = function (id) {
   return Object.prototype.hasOwnProperty.call(this.ids, id) ? this.ids[id] : null;
+};
+PageDocument.prototype.querySelectorAll = function (selector) {
+  var match = /^\[data-not-family="([a-z]+)"\]$/.exec(selector);
+  if (!match) throw new Error('unexpected selector ' + selector);
+  var found = [];
+  var walk = function (el) {
+    if (el.getAttribute('data-not-family') === match[1]) found.push(el);
+    el.children.forEach(walk);
+  };
+  walk(this.documentElement);
+  return found;
 };
 PageDocument.prototype.createElement = function (tag) {
   return new PageElement(this, tag);
@@ -342,13 +356,14 @@ test('page.js: the self-check comes 5 s after a reload with no hello, not after 
     assert.equal(tab.el('checklist').hidden, true, 'a first load is not a self-check');
     tab.wall += 10000;
     tab.load('reload');
-    tab.answer = { fetched: true, seen: false, late: true, expires_in_s: 480 };
+    tab.answer = { fetched: true, seen: false, expires_in_s: 480 };
     return tab.settle();
   }).then(function () {
     return tab.advance(5000);
   }).then(function () {
     assert.equal(tab.el('checklist').hidden, false, 'the checklist after 5 s');
-    assert.equal(tab.el('late').hidden, false, 'with the late-start hint');
+    assert.equal(tab.el('check-switch').hidden, false, 'Chrome has the switch the list names');
+    assert.deepEqual(tab.warnings(), [], 'no late-start hint without an answer');
     // Another reload where the hello lands at 4.9 s, between two polls.
     tab.wall += 10000;
     tab.load('reload');
@@ -421,6 +436,27 @@ test('page.js: Installed names the manager from a fixed map, others as they are'
       assert.equal(other.el('status').textContent,
         'Installed (fire.monkey, revision 2). CrossFX now shows “connected” on its own.');
     });
+  });
+});
+
+test('page.js: a late start is a warning under Installed, as CrossFX reports it with seen', function () {
+  var tab = pageTab({ answer: { fetched: true, seen: true, late: true, script: 1,
+    handler: 'violentmonkey', expires_in_s: 300 } });
+  if (tab === null) return;
+  return tab.settle().then(function () {
+    assert(tab.el('status').textContent.indexOf('Violentmonkey') >= 0, 'Installed');
+    assert.deepEqual(tab.warnings(), [PAGE_TEXTS['t-late']]);
+    assert.equal(tab.el('checklist').hidden, true, 'no self-check after an answer');
+  });
+});
+
+test('page.js: Firefox hides the self-check\'s "Allow User Scripts" line', function () {
+  var tab = pageTab({ kind: 'check', userAgent: 'Mozilla/5.0 (Windows NT 10.0; rv:147.0) Gecko/20100101 Firefox/147.0',
+    answer: { fetched: false, seen: false, expires_in_s: 600 } });
+  if (tab === null) return;
+  return tab.advance(5000).then(function () {
+    assert.equal(tab.el('checklist').hidden, false);
+    assert.equal(tab.el('check-switch').hidden, true);
   });
 });
 

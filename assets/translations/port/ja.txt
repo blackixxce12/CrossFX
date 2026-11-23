@@ -190,7 +190,7 @@ countries: ja
 "Opera: install the manager, then in opera://extensions turn on Developer mode and the manager's “Allow user scripts”; Opera may need a restart." = "Opera: マネージャーをインストールし、opera://extensions で開発者モードとマネージャーの「Allow user scripts」をオンにします。Opera の再起動が必要な場合があります。"
 "Press “Install the script” below, then “Install” in the script manager." = "下の「スクリプトをインストール」を押し、次にスクリプトマネージャーで「インストール」を押してください。"
 "Script managers:" = "スクリプトマネージャー:"
-"ScriptCat is not officially supported: it should work, but it has not passed every CrossFX check yet (see the README). More reliable: %s." = "ScriptCat は公式にはサポートされていません。動作するはずですが、CrossFX のすべての確認にはまだ合格していません（README を参照）。より確実なのは %s です。"
+"ScriptCat is not officially supported: it should work, but not every CrossFX check has confirmed it (see the README). More reliable: %s." = "ScriptCat は公式にはサポートされていません。動作するはずですが、CrossFX のすべての確認で確かめられてはいません（README を参照）。より確実なのは %s です。"
 "Set up the browser" = "ブラウザーの準備"
 "Tampermonkey or Violentmonkey" = "Tampermonkey または Violentmonkey"
 "Tampermonkey, Violentmonkey or ScriptCat" = "Tampermonkey、Violentmonkey または ScriptCat"

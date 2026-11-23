@@ -137,13 +137,9 @@
       if (checklist) checklist.hidden = true;
       scriptcatNote(state.handler);
     }
-    if (state.late) {
-      var late = byId('late');
-      if (late) {
-        late.hidden = false;
-        if (state.seen) warn('late', late.textContent);
-      }
-    }
+    // CrossFX says `late` only with the `hello` that makes `seen`: the hint is a warning under
+    // "Installed", never a line of the self-check (which is hidden by then).
+    if (state.seen && state.late) warn('late', text('t-late'));
   }
 
   // One question to CrossFX: the parsed answer, 'gone' for a 404 (the link expired), or null.
@@ -255,7 +251,12 @@
   function orderSteps() {
     var list = byId('steps');
     var current = family();
-    if (!list || !current) return;
+    if (!current) return;
+    // Lines that name a switch this browser does not have (the self-check's "Allow User Scripts"
+    // in Firefox).
+    var absent = document.querySelectorAll('[data-not-family="' + current + '"]');
+    for (var j = 0; j < absent.length; j++) absent[j].hidden = true;
+    if (!list) return;
     var items = list.querySelectorAll('li[data-family="' + current + '"]');
     for (var i = items.length - 1; i >= 0; i--) {
       items[i].className = 'here';

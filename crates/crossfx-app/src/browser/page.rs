@@ -99,17 +99,19 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         }
         NonceKind::Check => tr("Checking whether the browser script answers in this browser…"),
     };
-    let firefox_permission = if managers::FIREFOX_PERMISSION_STEP {
-        format!(
-            "<li data-family=\"firefox\">{}</li>",
-            escape(&tr(
-                "Firefox with ScriptCat: if the manager asks for it, allow its user scripts \
+    // No ScriptCat step while ScriptCat is not supported: the page warns against it then.
+    let firefox_permission =
+        if managers::FIREFOX_PERMISSION_STEP && page.scriptcat != ManagerStatus::Unsupported {
+            format!(
+                "<li data-family=\"firefox\">{}</li>",
+                escape(&tr(
+                    "Firefox with ScriptCat: if the manager asks for it, allow its user scripts \
                  permission once in about:addons > the manager > Permissions."
-            ))
-        )
-    } else {
-        String::new()
-    };
+                ))
+            )
+        } else {
+            String::new()
+        };
     let scriptcat_link = if page.scriptcat.recommended() {
         ",\n<a href=\"https://scriptcat.org/\" target=\"_blank\" rel=\"noopener noreferrer\">\
          ScriptCat</a>"
@@ -246,8 +248,8 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         (
             "scriptcat_note",
             tr(
-                "ScriptCat is not officially supported: it should work, but it has not passed \
-                every CrossFX check yet (see the README). More reliable: %s.",
+                "ScriptCat is not officially supported: it should work, but not every CrossFX \
+                check has confirmed it (see the README). More reliable: %s.",
             )
             .replacen("%s", &list, 1),
         ),

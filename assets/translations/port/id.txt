@@ -191,7 +191,7 @@ countries: id
 "Opera: install the manager, then in opera://extensions turn on Developer mode and the manager's “Allow user scripts”; Opera may need a restart." = "Opera: pasang pengelola, lalu di opera://extensions aktifkan mode pengembang dan “Allow user scripts” milik pengelola; Opera mungkin perlu dimulai ulang."
 "Press “Install the script” below, then “Install” in the script manager." = "Tekan “Pasang skrip” di bawah, lalu “Pasang” di pengelola skrip."
 "Script managers:" = "Pengelola skrip:"
-"ScriptCat is not officially supported: it should work, but it has not passed every CrossFX check yet (see the README). More reliable: %s." = "ScriptCat tidak didukung secara resmi: seharusnya berfungsi, tetapi belum lulus semua pemeriksaan CrossFX (lihat README). Lebih andal: %s."
+"ScriptCat is not officially supported: it should work, but not every CrossFX check has confirmed it (see the README). More reliable: %s." = "ScriptCat tidak didukung secara resmi: seharusnya berfungsi, tetapi tidak dikonfirmasi oleh semua pemeriksaan CrossFX (lihat README). Lebih andal: %s."
 "Set up the browser" = "Siapkan browser"
 "Tampermonkey or Violentmonkey" = "Tampermonkey atau Violentmonkey"
 "Tampermonkey, Violentmonkey or ScriptCat" = "Tampermonkey, Violentmonkey, atau ScriptCat"

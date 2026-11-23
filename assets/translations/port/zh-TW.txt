@@ -191,7 +191,7 @@ countries: Taiwan
 "Opera: install the manager, then in opera://extensions turn on Developer mode and the manager's “Allow user scripts”; Opera may need a restart." = "Opera：安裝管理器，然後在 opera://extensions 開啟開發人員模式以及管理器的「Allow user scripts」；可能需要重新啟動 Opera。"
 "Press “Install the script” below, then “Install” in the script manager." = "請按下方的「安裝指令碼」，然後在指令碼管理器中按「安裝」。"
 "Script managers:" = "指令碼管理器："
-"ScriptCat is not officially supported: it should work, but it has not passed every CrossFX check yet (see the README). More reliable: %s." = "ScriptCat 未獲官方支援：它應該可以運作，但尚未通過 CrossFX 的所有檢查（請參閱 README）。較可靠的選擇：%s。"
+"ScriptCat is not officially supported: it should work, but not every CrossFX check has confirmed it (see the README). More reliable: %s." = "ScriptCat 未獲官方支援：它應該可以運作，但未經 CrossFX 的所有檢查確認（請參閱 README）。較可靠的選擇：%s。"
 "Set up the browser" = "設定瀏覽器"
 "Tampermonkey or Violentmonkey" = "Tampermonkey 或 Violentmonkey"
 "Tampermonkey, Violentmonkey or ScriptCat" = "Tampermonkey、Violentmonkey 或 ScriptCat"

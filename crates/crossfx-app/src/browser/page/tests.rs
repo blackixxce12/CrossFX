@@ -219,6 +219,27 @@ fn literal_arguments<'a>(source: &'a str, call: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// The Firefox + ScriptCat step never stands beside the page's own "ScriptCat is not supported"
+/// warning, and the self-check's "Allow User Scripts" line is marked for page.js to hide in
+/// Firefox, which has no such switch (review finding pc9).
+#[test]
+fn the_scriptcat_firefox_step_follows_scriptcats_status() {
+    let english = |key: &str| key.to_owned();
+    for status in ManagerStatus::ALL {
+        let html = render_landing(&landing(NonceKind::Install, status, "en"), &english);
+        assert_eq!(
+            html.contains("Firefox with ScriptCat:"),
+            managers::FIREFOX_PERMISSION_STEP && status != ManagerStatus::Unsupported,
+            "{status:?}"
+        );
+        assert!(
+            html.contains("<li data-not-family=\"firefox\">the browser&#39;s “Allow User Scripts”"),
+            "{status:?}"
+        );
+    }
+    assert!(PAGE_JS.contains("[data-not-family=\"' + current + '\"]"));
+}
+
 #[test]
 fn every_element_page_js_reads_is_in_the_page() {
     let ids = literal_arguments(PAGE_JS, "byId('")

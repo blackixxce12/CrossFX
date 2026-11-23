@@ -191,7 +191,7 @@ countries: vn
 "Opera: install the manager, then in opera://extensions turn on Developer mode and the manager's “Allow user scripts”; Opera may need a restart." = "Opera: cài trình quản lý, sau đó trong opera://extensions bật chế độ nhà phát triển và “Allow user scripts” của trình quản lý; có thể cần khởi động lại Opera."
 "Press “Install the script” below, then “Install” in the script manager." = "Nhấn “Cài đặt tập lệnh” bên dưới, rồi nhấn “Cài đặt” trong trình quản lý tập lệnh."
 "Script managers:" = "Trình quản lý tập lệnh:"
-"ScriptCat is not officially supported: it should work, but it has not passed every CrossFX check yet (see the README). More reliable: %s." = "ScriptCat không được hỗ trợ chính thức: nó sẽ hoạt động, nhưng chưa vượt qua mọi bước kiểm tra của CrossFX (xem README). Đáng tin cậy hơn: %s."
+"ScriptCat is not officially supported: it should work, but not every CrossFX check has confirmed it (see the README). More reliable: %s." = "ScriptCat không được hỗ trợ chính thức: nó sẽ hoạt động, nhưng không được mọi bước kiểm tra của CrossFX xác nhận (xem README). Đáng tin cậy hơn: %s."
 "Set up the browser" = "Chuẩn bị trình duyệt"
 "Tampermonkey or Violentmonkey" = "Tampermonkey hoặc Violentmonkey"
 "Tampermonkey, Violentmonkey or ScriptCat" = "Tampermonkey, Violentmonkey hoặc ScriptCat"
