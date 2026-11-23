@@ -165,3 +165,7 @@ countries: bg
 "Your changes are not saved: CrossFX cannot read %s" = "Промените ви не се запазват: CrossFX не може да прочете файла %s"
 "Microphone processing" = "Обработка на микрофона"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "При разговори оставяйте „Потискане на ехото“ включено в настройките на микрофона: без него отсрещният човек може да чува себе си. Нужен е отделен виртуален кабел (VB-CABLE)."
+"Normal" = "Нормален"
+"Slowed" = "Забавен"
+"Speed" = "Ускорен"
+"Slowed + Reverb" = "Забавен + реверб"

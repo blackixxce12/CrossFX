@@ -166,3 +166,7 @@ countries: pt
 "Your changes are not saved: CrossFX cannot read %s" = "As suas alterações não estão a ser guardadas: o CrossFX não consegue ler o ficheiro %s"
 "Microphone processing" = "Processamento do microfone"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "Nas chamadas, mantenha o «Cancelamento de eco» ativado nas definições do microfone: sem ele, a outra pessoa pode ouvir a própria voz. Precisa de um cabo virtual próprio (VB-CABLE)."
+"Normal" = "Normal"
+"Slowed" = "Abrandado"
+"Speed" = "Acelerado"
+"Slowed + Reverb" = "Abrandado + reverberação"

@@ -167,3 +167,7 @@ countries: EG sa
 "Your changes are not saved: CrossFX cannot read %s" = "لا تُحفظ تغييراتك: لا يستطيع CrossFX قراءة الملف %s"
 "Microphone processing" = "معالجة الميكروفون"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "في المكالمات، أبقِ «إلغاء الصدى» مفعّلًا في إعدادات الميكروفون: بدونه قد يسمع الطرف الآخر صوته. يحتاج إلى كبل ظاهري خاص به (VB-CABLE)."
+"Normal" = "عادي"
+"Slowed" = "مُبطّأ"
+"Speed" = "مُسرّع"
+"Slowed + Reverb" = "مُبطّأ + صدى"

@@ -170,3 +170,7 @@ countries: no
 "Your changes are not saved: CrossFX cannot read %s" = "Endringene dine lagres ikke: CrossFX kan ikke lese filen %s"
 "Microphone processing" = "Mikrofonbehandling"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "Ha «Ekkokansellering» slått på i mikrofoninnstillingene under samtaler: uten den kan den andre høre seg selv. Trenger en egen virtuell kabel (VB-CABLE)."
+"Normal" = "Normal"
+"Slowed" = "Saktere"
+"Speed" = "Raskere"
+"Slowed + Reverb" = "Saktere + romklang"

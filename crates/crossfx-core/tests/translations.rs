@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use crossfx_core::i18n::{Catalogue, LANGUAGES, RENAMED_ORIGINALS};
 use crossfx_core::{
     DeEsserMode, DenoiseChannelMode, DenoiseChannelsOverride, DenoiseLevel, DereverbLevel,
-    DeviceDirection, Effect, NoiseSuppressionOverride, WindowsParity,
+    DeviceDirection, Effect, NoiseSuppressionOverride, SpeedMode, WindowsParity,
 };
 
 /// The crates that draw text, relative to this one. Everything else passes strings *to* them.
@@ -597,6 +597,7 @@ fn core_labels() -> BTreeSet<&'static str> {
     keys.extend(Effect::ALL.iter().map(|e| e.tooltip()));
     keys.extend(WindowsParity::ALL.iter().map(|level| level.label()));
     keys.extend(WindowsParity::ALL.iter().map(|level| level.hint()));
+    keys.extend(SpeedMode::ALL.iter().map(|mode| mode.label()));
     keys
 }
 
@@ -955,8 +956,9 @@ fn a_string_that_ends_in_a_space_keeps_the_space_in_every_language() {
 /// (`Gate`, `De-esser`, `Mono`), words the two languages share (Dutch `Help`, Spanish `No`,
 /// Romanian `General`, the German, French and Spanish `Balance`, the Spanish, Portuguese and
 /// Romanian `Experimental`, the French, Dutch and Portuguese `Interface`, the Dutch `CrossFX is
-/// %s.`), and the effect names the Polish original keeps as the original's own. Any other string a
-/// table translates as itself is a string nobody translated.
+/// %s.`, the speed mode `Normal` in German, French, Spanish, Swedish, Turkish and others), and
+/// the effect names the Polish original keeps as the original's own. Any other string a table
+/// translates as itself is a string nobody translated.
 const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     "Ambience",
     "Applications",
@@ -984,6 +986,7 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     "Microphone",
     "Mono",
     "No",
+    "Normal",
     "OK",
     "Preset",
     "Preset: ",

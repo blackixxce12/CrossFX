@@ -166,3 +166,7 @@ countries: id
 "Your changes are not saved: CrossFX cannot read %s" = "Perubahan Anda tidak disimpan: CrossFX tidak dapat membaca berkas %s"
 "Microphone processing" = "Pemrosesan mikrofon"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "Saat panggilan, biarkan “Pembatalan gema” aktif di pengaturan mikrofon: tanpanya lawan bicara bisa mendengar suaranya sendiri. Membutuhkan kabel virtual tersendiri (VB-CABLE)."
+"Normal" = "Normal"
+"Slowed" = "Diperlambat"
+"Speed" = "Dipercepat"
+"Slowed + Reverb" = "Diperlambat + reverb"

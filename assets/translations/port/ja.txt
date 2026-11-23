@@ -165,3 +165,7 @@ countries: ja
 "Your changes are not saved: CrossFX cannot read %s" = "変更は保存されません。CrossFX はファイル %s を読み取れません"
 "Microphone processing" = "マイク処理"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "通話中は、マイク設定の「エコーキャンセル」をオンのままにしてください。オフにすると相手に自分の声が聞こえることがあります。専用の仮想ケーブル (VB-CABLE) が必要です。"
+"Normal" = "通常"
+"Slowed" = "スロー"
+"Speed" = "スピードアップ"
+"Slowed + Reverb" = "スロー + リバーブ"

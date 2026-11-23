@@ -166,3 +166,7 @@ countries: tr
 "Your changes are not saved: CrossFX cannot read %s" = "Değişiklikleriniz kaydedilmiyor: CrossFX %s dosyasını okuyamıyor"
 "Microphone processing" = "Mikrofon işleme"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "Görüşmelerde mikrofon ayarlarındaki “Yankı engelleme”yi açık tutun: o olmadan karşı taraf kendi sesini duyabilir. Kendine ait bir sanal kablo gerekir (VB-CABLE)."
+"Normal" = "Normal"
+"Slowed" = "Yavaşlatılmış"
+"Speed" = "Hızlandırılmış"
+"Slowed + Reverb" = "Yavaşlatılmış + reverb"

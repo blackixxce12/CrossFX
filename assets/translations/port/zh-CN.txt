@@ -166,3 +166,7 @@ countries: cn sg
 "Your changes are not saved: CrossFX cannot read %s" = "您的更改未保存：CrossFX 无法读取文件 %s"
 "Microphone processing" = "麦克风处理"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "通话时，请在麦克风设置中保持“回声消除”开启：否则对方可能听到自己的声音。需要一条专用的虚拟线缆（VB-CABLE）。"
+"Normal" = "正常"
+"Slowed" = "慢速"
+"Speed" = "加速"
+"Slowed + Reverb" = "慢速 + 混响"

@@ -165,3 +165,7 @@ countries: cz
 "Your changes are not saved: CrossFX cannot read %s" = "Vaše změny se neukládají: CrossFX nemůže přečíst soubor %s"
 "Microphone processing" = "Zpracování mikrofonu"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "Při hovorech nechte „Potlačení ozvěny“ zapnuté v nastavení mikrofonu: bez něj se druhá strana může slyšet sama. Vyžaduje vlastní virtuální kabel (VB-CABLE)."
+"Normal" = "Normální"
+"Slowed" = "Zpomalený"
+"Speed" = "Zrychlený"
+"Slowed + Reverb" = "Zpomalený + dozvuk"

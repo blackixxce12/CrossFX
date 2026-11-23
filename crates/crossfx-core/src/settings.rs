@@ -553,6 +553,58 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub windows_microphone: bool,
 
+    // ---- speed modes -------------------------------------------------------------------------
+    // Item 3.10 (`crate::speed`). Every key reads leniently: a value this version cannot read
+    // costs that key only, never the file, and each is written only when it is not its default.
+    /// «Показывать режимы скорости» unticked: the speed modes hidden everywhere but Settings ▸
+    /// Browser, which holds the switch, and stopped ([`Settings::speed_modes_hidden`]). The
+    /// feature is visible to everyone by default (the owner's answer 9.15 b). Written only when
+    /// set.
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::speed_modes_off",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_modes_off: bool,
+    /// «Запоминать режим скорости после перезапуска»: off by default, so every start begins with
+    /// Normal (the owner's answer 9.5). Written only when set.
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::speed_mode_remember",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub speed_mode_remember: bool,
+    /// The speed mode: in memory the one selected, on disk the one remembered. It is written only
+    /// while [`Settings::speed_mode_remember`] is on and the mode is not Normal, and a load reads
+    /// it only while remembering is on ([`Settings::sanitise`] makes it Normal otherwise), so
+    /// turning remembering off removes it at the next save without changing the mode in use. An
+    /// unknown value is Normal ([`crate::SpeedMode::from_toml`]).
+    #[serde(skip_serializing_if = "crate::SpeedMode::is_normal")]
+    pub speed_mode: crate::SpeedMode,
+    /// Slowed's rate, 0.50–0.95 in steps of 0.01. Written only when not 0.85.
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::rate_slowed",
+        skip_serializing_if = "crate::speed::serde_fields::is_slowed_default"
+    )]
+    pub speed_rate_slowed: f64,
+    /// Speed's rate, 1.05–1.50 in steps of 0.01. Written only when not 1.25.
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::rate_speed",
+        skip_serializing_if = "crate::speed::serde_fields::is_speed_default"
+    )]
+    pub speed_rate_speed: f64,
+    /// Slowed + Reverb's rate, 0.50–0.95 in steps of 0.01. Written only when not 0.85.
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::rate_slowed_reverb",
+        skip_serializing_if = "crate::speed::serde_fields::is_slowed_reverb_default"
+    )]
+    pub speed_rate_slowed_reverb: f64,
+    /// Slowed + Reverb's reverb strength, per cent, 10–100 in steps of 5
+    /// ([`crate::ReverbStrength`]). Written only when not 50.
+    #[serde(
+        deserialize_with = "crate::speed::serde_fields::strength",
+        skip_serializing_if = "crate::speed::serde_fields::is_strength_default"
+    )]
+    pub speed_reverb_strength: u8,
+
     /// Every key of the file this version does not know, kept and written back as it was read.
     /// This is the file's top level; a key inside an entry of `device_configs` or
     /// `device_volumes`, or inside `[calibration]`, is kept by that entry's own `extra`.
@@ -610,6 +662,14 @@ impl Default for Settings {
             windows_parity: WindowsParity::Off,
             export_unshifted: false,
             windows_microphone: false,
+
+            speed_modes_off: false,
+            speed_mode_remember: false,
+            speed_mode: crate::SpeedMode::Original,
+            speed_rate_slowed: crate::speed::SLOWED_DEFAULT,
+            speed_rate_speed: crate::speed::SPEED_DEFAULT,
+            speed_rate_slowed_reverb: crate::speed::SLOWED_REVERB_DEFAULT,
+            speed_reverb_strength: crate::reverb::STRENGTH_DEFAULT,
             extra: toml::Table::new(),
         }
     }
@@ -940,6 +1000,19 @@ impl Settings {
             self.echo_reference = None;
         }
 
+        // The speed modes: the rates and the strength on their steps and in their ranges, and the
+        // mode only while it is remembered. A load therefore starts with Normal unless
+        // remembering is on (the owner's answer 9.5), and a save writes no mode then.
+        let rates = self.speed_rates().sanitised();
+        self.speed_rate_slowed = rates.slowed;
+        self.speed_rate_speed = rates.speed;
+        self.speed_rate_slowed_reverb = rates.slowed_reverb;
+        self.speed_reverb_strength =
+            crate::ReverbStrength::new(self.speed_reverb_strength).percent();
+        if !self.speed_mode_remember {
+            self.speed_mode = crate::SpeedMode::Original;
+        }
+
         self.settle_for(PLATFORM);
     }
 
@@ -1042,6 +1115,68 @@ impl Settings {
             .offered_or_below()
             .changes(ParityClass::Full)
             || (!platform.microphone_by_default && !self.windows_microphone)
+    }
+
+    /// Whether the speed modes are hidden and stopped: by «Like the original FxSound LLC» =
+    /// Everything, which hides what only CrossFX has ([`crate::parity::SPEED_MODES`]), read as it
+    /// runs ([`WindowsParity::offered_or_below`]), or by the user's «Показывать режимы скорости»
+    /// unticked ([`Settings::speed_modes_off`]).
+    ///
+    /// Hidden means: no selector, menu or tray rows, the command line and D-Bus refuse, the
+    /// effective mode is Normal and the loopback server is stopped. Settings ▸ Browser stays (it
+    /// holds the switch that brings the modes back) unless Everything hides it
+    /// ([`WindowsParity::speed_modes_hidden`]).
+    #[must_use]
+    pub fn speed_modes_hidden(&self) -> bool {
+        self.windows_parity.speed_modes_hidden() || self.speed_modes_off
+    }
+
+    /// The mode in effect: the selected one ([`Settings::speed_mode`]), or Normal with the power
+    /// off (the owner's answer 9.4) or the speed modes hidden ([`Settings::speed_modes_hidden`]).
+    #[must_use]
+    pub fn effective_speed_mode(&self) -> crate::SpeedMode {
+        if self.power && !self.speed_modes_hidden() {
+            self.speed_mode
+        } else {
+            crate::SpeedMode::Original
+        }
+    }
+
+    /// The three rate modes' rates.
+    #[must_use]
+    pub const fn speed_rates(&self) -> crate::SpeedRates {
+        crate::SpeedRates {
+            slowed: self.speed_rate_slowed,
+            speed: self.speed_rate_speed,
+            slowed_reverb: self.speed_rate_slowed_reverb,
+        }
+    }
+
+    /// Set `mode`'s rate, snapped to its step and range ([`crate::SpeedMode::snap_rate`]).
+    /// Whether anything changed: never for Normal or a rate that is not a finite number.
+    pub fn set_speed_rate(&mut self, mode: crate::SpeedMode, rate: f64) -> bool {
+        let mut rates = self.speed_rates();
+        if !rates.set_rate(mode, rate) {
+            return false;
+        }
+        self.speed_rate_slowed = rates.slowed;
+        self.speed_rate_speed = rates.speed;
+        self.speed_rate_slowed_reverb = rates.slowed_reverb;
+        true
+    }
+
+    /// Slowed + Reverb's reverb strength.
+    #[must_use]
+    pub const fn reverb_strength(&self) -> crate::ReverbStrength {
+        crate::ReverbStrength::new(self.speed_reverb_strength)
+    }
+
+    /// Set the reverb strength, snapped to its step and range. Whether anything changed.
+    pub fn set_reverb_strength(&mut self, percent: u8) -> bool {
+        let percent = crate::ReverbStrength::new(percent).percent();
+        let changed = percent != self.speed_reverb_strength;
+        self.speed_reverb_strength = percent;
+        changed
     }
 
     /// Whether a lane comes up at start. The microphone's does when [`Settings::input_enabled`]

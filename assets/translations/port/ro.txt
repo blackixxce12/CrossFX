@@ -167,3 +167,7 @@ countries: ro
 "Your changes are not saved: CrossFX cannot read %s" = "Modificările dvs. nu sunt salvate: CrossFX nu poate citi fișierul %s"
 "Microphone processing" = "Procesarea microfonului"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "În apeluri, păstrați „Anularea ecoului” pornită în setările microfonului: fără ea, cealaltă persoană se poate auzi pe sine. Necesită un cablu virtual propriu (VB-CABLE)."
+"Normal" = "Normal"
+"Slowed" = "Încetinit"
+"Speed" = "Accelerat"
+"Slowed + Reverb" = "Încetinit + reverb"

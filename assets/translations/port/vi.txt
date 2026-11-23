@@ -166,3 +166,7 @@ countries: vn
 "Your changes are not saved: CrossFX cannot read %s" = "Các thay đổi của bạn không được lưu: CrossFX không thể đọc tệp %s"
 "Microphone processing" = "Xử lý micrô"
 "In calls, keep “Echo cancellation” on in the Microphone settings: without it the other person may hear themselves. Needs a virtual cable of its own (VB-CABLE)." = "Trong cuộc gọi, hãy bật “Khử tiếng vọng” trong cài đặt micrô: nếu tắt, người bên kia có thể nghe thấy chính mình. Cần một cáp ảo riêng (VB-CABLE)."
+"Normal" = "Bình thường"
+"Slowed" = "Chậm lại"
+"Speed" = "Tăng tốc"
+"Slowed + Reverb" = "Chậm lại + vang"
