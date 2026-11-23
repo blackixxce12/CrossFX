@@ -415,7 +415,7 @@ fn the_gate_engages_the_hall_on_the_speakers_and_power_off_takes_it_away() {
 }
 
 #[test]
-fn the_original_fxsound_makes_the_reverb_unavailable_until_the_lane_attaches() {
+fn the_original_fxsound_makes_the_reverb_unavailable_until_the_lane_processes() {
     let (mut app, engine, _dir, key) = serving();
     app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
     let addr = app.browser_address().unwrap();

@@ -1493,7 +1493,6 @@ fn parse_language(value: &str) -> Result<String, String> {
         })
 }
 
-/// `--noise-suppression`'s value; D-Bus's `SetNoiseSuppression` reads its argument with it too.
 /// `--speed-mode`'s value, and D-Bus's `SetSpeedMode`'s: a mode's key or one of its aliases, in any
 /// case ([`crossfx_core::SpeedMode::parse`]).
 pub(crate) fn parse_speed_mode(value: &str) -> Result<crossfx_core::SpeedMode, String> {
@@ -1502,6 +1501,7 @@ pub(crate) fn parse_speed_mode(value: &str) -> Result<crossfx_core::SpeedMode, S
     })
 }
 
+/// `--noise-suppression`'s value; D-Bus's `SetNoiseSuppression` reads its argument with it too.
 pub(crate) fn parse_noise_suppression(value: &str) -> Result<NoiseSuppressionOverride, String> {
     let key = value.trim().to_ascii_lowercase();
     // The window says "Mild"; the key says `light` (see `DenoiseLevel::label`).
