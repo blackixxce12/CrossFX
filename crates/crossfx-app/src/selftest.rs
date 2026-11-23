@@ -263,6 +263,10 @@ pub enum BrowserProbe {
     /// Bind each of these ports on `127.0.0.1` and let it go at once: which are free for the
     /// server.
     Ports(Vec<u16>),
+    /// An instance runs beside this self-test (`main`, [`instance_runs`]): connect to each of these
+    /// ports and hang up, never bind one, so that nothing here holds a port the instance may be
+    /// starting its server on (review finding pa3). Its own `--status` says which one it holds.
+    Connect(Vec<u16>),
 }
 
 impl Environment {
@@ -336,6 +340,24 @@ fn installed_presets(prefix: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         prefix.join("presets")
+    }
+}
+
+/// Whether a CrossFX instance seems to run beside this self-test: its control pipe's name is in
+/// use (Windows; nothing connects to it), or something answers on its control socket (Linux;
+/// connected to and hung up at once, as `runtime_dir`'s check does). A program squatting the
+/// name looks the same, which only makes the browser check connect rather than bind.
+#[must_use]
+pub fn instance_runs(env: &Environment) -> bool {
+    #[cfg(windows)]
+    {
+        env.control_pipe
+            .as_deref()
+            .is_some_and(crate::win::pipe::exists)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        socket_answers(&env.runtime_dir.join(crate::ipc::SOCKET_NAME)).is_ok()
     }
 }
 
@@ -485,6 +507,35 @@ fn check_browser_server(probe: &BrowserProbe) -> Check {
             NAME,
             "not listening (it listens once a speed mode is chosen or a browser script was seen)",
         ),
+        BrowserProbe::Connect(ports) => {
+            let (held, free): (Vec<u16>, Vec<u16>) = ports.iter().partition(|&&port| {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                    std::time::Duration::from_millis(300),
+                )
+                .is_ok()
+            });
+            let list = |ports: &[u16]| {
+                if ports.is_empty() {
+                    "none".to_owned()
+                } else {
+                    ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            Check::ok(
+                NAME,
+                format!(
+                    "a CrossFX runs (`crossfx --status` says the port it listens on, if any): \
+                     ports {} in use, {} not in use (not bound, so as not to take one from it)",
+                    list(&held),
+                    list(&free)
+                ),
+            )
+        }
         BrowserProbe::Ports(ports) => {
             let (free, held): (Vec<u16>, Vec<u16>) = ports.iter().partition(|&&port| {
                 std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
@@ -1305,6 +1356,38 @@ pub(crate) mod tests {
                 "browser_server",
             ]
         );
+    }
+
+    /// Beside a running instance the browser check only connects: a port held stays held, a free
+    /// one stays free and unbound, and the line points at the instance's own status (pa3). Ports
+    /// of this test only, never the real candidates.
+    #[test]
+    fn beside_an_instance_the_browser_check_connects_and_binds_nothing() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let free_port = {
+            let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let check = check_browser_server(&BrowserProbe::Connect(vec![held_port, free_port]));
+        assert_eq!(check.status, Status::Ok, "{check:?}");
+        assert!(check.detail.contains("crossfx --status"), "{check:?}");
+        assert!(
+            check
+                .detail
+                .contains(&format!("ports {held_port} in use, {free_port} not in use")),
+            "{check:?}"
+        );
+        // The held port's listener saw a connection, and nothing kept the free one.
+        held.set_nonblocking(true).unwrap();
+        assert!(
+            held.accept().is_ok(),
+            "the check connected to the held port"
+        );
+        assert!(std::net::TcpListener::bind(("127.0.0.1", free_port)).is_ok());
+        // With no instance, a held port is bound and found held.
+        let alone = check_browser_server(&BrowserProbe::Ports(vec![held_port]));
+        assert_eq!(alone.status, Status::Fail, "{alone:?}");
     }
 
     #[cfg(windows)]

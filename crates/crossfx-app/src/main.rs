@@ -196,7 +196,13 @@ fn main() -> eframe::Result<()> {
     // Step 1½: the self-test belongs to this process, not to an instance. It runs beside a
     // running CrossFX and in a container with no session, and it leaves no trace in either.
     if cli.self_test {
-        let report = selftest::run(&selftest::Environment::detect());
+        let mut env = selftest::Environment::detect();
+        // Beside a running instance, the browser check binds no port it may be about to take.
+        if selftest::instance_runs(&env) {
+            env.browser =
+                selftest::BrowserProbe::Connect(crossfx_app::browser::PORT_CANDIDATES.to_vec());
+        }
+        let report = selftest::run(&env);
         println!("{}", report.render(cli.json));
         std::process::exit(report.exit_code());
     }

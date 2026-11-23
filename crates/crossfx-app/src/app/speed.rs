@@ -52,6 +52,16 @@ pub const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// program) waits before it tries again.
 pub const RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How long the server keeps listening once it is no longer wanted only because Normal was
+/// chosen (no script seen, no live link): a quick pass through Normal neither closes the port
+/// nor makes the next mode wait for the stop (review findings pb6, pa7). Hiding the speed modes
+/// and the shutdown stop at once.
+pub const SERVER_LINGER: Duration = Duration::from_secs(10);
+
+/// How soon a start that found the last server still stopping looks again, rather than wait for
+/// it on the GUI thread.
+const STOPPING_POLL: Duration = Duration::from_millis(50);
+
 /// The reinstall notice: `browser.toml` was unreadable or damaged, so new secrets were made and
 /// every installed script now gets only `404`s (design §2.2, §2.4 "Key changed").
 pub const REINSTALL_NOTICE: &str = "The browser script's key was lost: install the browser \
@@ -126,6 +136,8 @@ struct Host {
     waker: Option<crate::wake::Waker>,
     /// How long a stop serves Normal first.
     stop_grace: Duration,
+    /// How long the server stays after Normal is chosen ([`SERVER_LINGER`]).
+    linger: Duration,
     /// Stop on a thread of its own, so that the window does not wait out the grace (the
     /// shutdown always waits).
     stop_in_background: bool,
@@ -179,6 +191,11 @@ pub(super) struct BrowserLink {
     /// When a failed start is tried again.
     retry_at: Option<Instant>,
     facts: FileFacts,
+    /// `browser.toml` was held by another program when its facts were to be read: a script may
+    /// have been seen, so the server is wanted and its start reads the file again (pb3).
+    facts_unread: bool,
+    /// Since when the running server has not been wanted (it lingers, [`SERVER_LINGER`]).
+    unwanted_since: Option<Instant>,
     /// The output lane stands aside for the original FxSound (Windows): its warning was heard and
     /// the lane has not processed since.
     original_running: bool,
@@ -206,6 +223,8 @@ impl Default for BrowserLink {
             error: None,
             retry_at: None,
             facts: FileFacts::default(),
+            facts_unread: false,
+            unwanted_since: None,
             original_running: false,
             reinstall_said: false,
             said: None,
@@ -267,6 +286,16 @@ pub fn is_browser_binary(binary: &str) -> bool {
     )
 }
 
+/// Whether `message` is the output lane's "the original FxSound is running" warning, in English
+/// or in any interface language.
+fn is_original_fxsound_warning(message: &str) -> bool {
+    let key = crossfx_audio::ORIGINAL_FXSOUND_RUNNING;
+    message == key
+        || crossfx_core::i18n::LANGUAGES.iter().any(|language| {
+            crossfx_core::i18n::Catalogue::for_language(language).get(key) == Some(message)
+        })
+}
+
 impl App {
     // ------------------------------------------------------------------------------- hosting
 
@@ -281,6 +310,7 @@ impl App {
             memory: None,
             waker: Some(waker.clone()),
             stop_grace: browser::STOP_GRACE,
+            linger: SERVER_LINGER,
             stop_in_background: true,
             open_urls: true,
         });
@@ -309,6 +339,7 @@ impl App {
             memory: Some(file),
             waker: None,
             stop_grace,
+            linger: Duration::ZERO,
             stop_in_background: false,
             open_urls: false,
         });
@@ -328,8 +359,9 @@ impl App {
         }
     }
 
-    /// Read `browser.toml`'s facts (whether secrets exist, the script seen); a file held by
-    /// another program is read again at the next try.
+    /// Read `browser.toml`'s facts (whether secrets exist, the script seen). A file held by
+    /// another program leaves them unread: the server is then wanted as if a script had been
+    /// seen, and its start reads the file again, every [`RETRY_INTERVAL`] while it is held (pb3).
     fn read_browser_facts(&mut self) {
         let Some(path) = self
             .browser
@@ -346,8 +378,12 @@ impl App {
                     script_seen: file.script_seen,
                     last_seen_day: file.last_seen_day,
                 };
+                self.browser.facts_unread = false;
             }
-            Err(err) => log::warn!("{}: {err}", path.display()),
+            Err(err) => {
+                log::warn!("{}: {err}", path.display());
+                self.browser.facts_unread = true;
+            }
         }
     }
 
@@ -383,6 +419,7 @@ impl App {
             && !self.speed_modes_hidden()
             && (self.settings.speed_mode != SpeedMode::Original
                 || self.script_seen() > 0
+                || self.browser.facts_unread
                 || self
                     .browser
                     .server
@@ -399,20 +436,29 @@ impl App {
     /// among these: with it off the mode is Normal and nothing is served.
     #[must_use]
     pub fn crossfx_reverb_unavailable(&self) -> Option<ReverbReason> {
+        // No lane at all first: without one, whether the original FxSound still runs is not
+        // known, and closing it would change nothing (review finding pb9). A lane standing aside
+        // for the original may be off its device meanwhile, which says nothing of the original.
+        if self.output_lane_off() {
+            return Some(ReverbReason::NoOutputLane);
+        }
         if self.browser.original_running {
             return Some(ReverbReason::OriginalFxSound);
         }
         let slot = super::lane_index(DeviceDirection::Output);
-        if !self.has_audio()
-            || !self.settings.lane_enabled(DeviceDirection::Output)
-            || (self.attachment_heard[slot] && self.attached[slot].is_none())
-        {
+        if self.attachment_heard[slot] && self.attached[slot].is_none() {
             return Some(ReverbReason::NoOutputLane);
         }
         if cfg!(target_os = "linux") && self.browser_off_the_lane() {
             return Some(ReverbReason::BrowserNotOnLane);
         }
         None
+    }
+
+    /// No engine, or the output lane switched off: nothing of the lane runs, so the original
+    /// FxSound's warning, if it came, says nothing any more (the lane checks again as it starts).
+    fn output_lane_off(&self) -> bool {
+        !self.has_audio() || !self.settings.lane_enabled(DeviceDirection::Output)
     }
 
     /// Linux (fix r-14): browsers play, and every one of their streams is on a per-application
@@ -528,6 +574,13 @@ impl App {
         self.browser.server.as_ref().map(Server::versions)
     }
 
+    /// The server's instance id while it runs: for the tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn browser_instance(&self) -> Option<String> {
+        self.browser.server.as_ref().map(Server::instance)
+    }
+
     /// The address the server listens on, while it does.
     #[must_use]
     pub fn browser_address(&self) -> Option<std::net::SocketAddr> {
@@ -618,12 +671,15 @@ impl App {
         }
         if self.browser.server.is_none() {
             self.browser.retry_at = None;
-            self.start_browser_server();
+            self.start_browser_server(true);
         }
         let Some(server) = &self.browser.server else {
             return Err(match self.browser.error {
                 Some("ports_busy") => {
                     "the browser server cannot listen: all four of its ports are busy".to_owned()
+                }
+                Some("start_failed") => {
+                    "the browser server could not start (see the log)".to_owned()
                 }
                 _ => "the browser server cannot start: browser.toml cannot be read".to_owned(),
             });
@@ -656,10 +712,10 @@ impl App {
     // ------------------------------------------------------------------------------ internal
 
     /// The original FxSound's warning was heard (Windows): the output lane stands aside.
+    /// The audio thread translates the warning in the language of its moment: it is recognised in
+    /// any of the tables, so that a language changed in between does not hide it (pb9).
     pub(super) fn original_fxsound_heard(&mut self, message: &str) {
-        if message == crossfx_core::i18n::tr(crossfx_audio::ORIGINAL_FXSOUND_RUNNING)
-            || message == crossfx_audio::ORIGINAL_FXSOUND_RUNNING
-        {
+        if is_original_fxsound_warning(message) {
             self.browser.original_running = true;
         }
     }
@@ -716,6 +772,11 @@ impl App {
                     .retry_at
                     .filter(|_| self.browser_server_wanted()),
             )
+            // The end of a linger, when the server is to stop.
+            .chain(self.browser.unwanted_since.and_then(|since| {
+                let linger = self.browser.host.as_ref()?.linger;
+                self.browser.server.as_ref().map(|_| since + linger)
+            }))
             .min()
     }
 
@@ -726,6 +787,9 @@ impl App {
     }
 
     fn refresh_speed_at(&mut self, now: Instant) {
+        if self.output_lane_off() {
+            self.browser.original_running = false;
+        }
         self.keep_the_server_as_wanted(now);
         if let Some(server) = &self.browser.server {
             server.publish(self.browser_snapshot());
@@ -751,11 +815,17 @@ impl App {
     fn keep_the_server_as_wanted(&mut self, now: Instant) {
         let wanted = self.browser_server_wanted();
         if self.browser.server.is_some() {
-            if !wanted {
+            if wanted {
+                self.browser.unwanted_since = None;
+            } else if self.browser_lingers(now) {
+                // Normal chosen a moment ago: still listening, serving Normal.
+            } else {
+                self.browser.unwanted_since = None;
                 self.stop_browser_server_now();
             }
             return;
         }
+        self.browser.unwanted_since = None;
         if !wanted {
             self.browser.error = None;
             self.browser.retry_at = None;
@@ -764,18 +834,43 @@ impl App {
         if self.browser.retry_at.is_some_and(|at| now < at) {
             return;
         }
-        self.start_browser_server();
+        self.start_browser_server(false);
     }
 
-    /// Start the server now; on failure, say why in the status and try again later.
-    fn start_browser_server(&mut self) {
+    /// Whether a server no longer wanted stays a little longer: only while the speed modes are
+    /// shown (hiding them stops it at once) and for [`SERVER_LINGER`] since it stopped being
+    /// wanted.
+    fn browser_lingers(&mut self, now: Instant) -> bool {
+        let Some(linger) = self.browser.host.as_ref().map(|host| host.linger) else {
+            return false;
+        };
+        if self.speed_modes_hidden() || linger.is_zero() {
+            return false;
+        }
+        let since = *self.browser.unwanted_since.get_or_insert(now);
+        now.duration_since(since) < linger
+    }
+
+    /// Start the server now; on failure, say why in the status and try again later. A server
+    /// still stopping on its thread is waited for only when `wait_for_stop` (an explicit request
+    /// for a link); otherwise the start comes back for it shortly, and the GUI thread never waits
+    /// out its grace (pb6).
+    fn start_browser_server(&mut self, wait_for_stop: bool) {
         let Some(host) = self.browser.host.as_mut() else {
             return;
         };
         if let Some(stopping) = self.browser.stopping.take() {
+            if !wait_for_stop && !stopping.is_finished() {
+                self.browser.stopping = Some(stopping);
+                self.browser.retry_at = Some(Instant::now() + STOPPING_POLL);
+                return;
+            }
             let _ = stopping.join();
         }
+        // A retry after a held file does not wait for the holder on the GUI thread again.
+        let retrying = self.browser.error.is_some();
         let loaded = match (&host.file_path, &host.memory) {
+            (Some(path), _) if retrying => BrowserFile::load_now(path),
             (Some(path), _) => BrowserFile::load(path),
             (None, Some(file)) => Ok((file.clone(), Origin::Read)),
             (None, None) => BrowserFile::new().map(|file| (file, Origin::Created)),
@@ -815,6 +910,7 @@ impl App {
                 log::info!("browser server: listening on {}", server.addr());
                 self.browser.error = None;
                 self.browser.retry_at = None;
+                self.browser.facts_unread = false;
                 self.browser.facts = FileFacts {
                     key: true,
                     script_seen: file.script_seen,
@@ -837,8 +933,9 @@ impl App {
                 self.browser.retry_at = Some(Instant::now() + RETRY_INTERVAL);
             }
             Err(StartError::Io(err)) => {
+                // A thread or the random source, not a port (pa10, pb7).
                 log::warn!("browser server: {err}");
-                self.browser.error = Some("ports_busy");
+                self.browser.error = Some("start_failed");
                 self.browser.retry_at = Some(Instant::now() + RETRY_INTERVAL);
             }
         }

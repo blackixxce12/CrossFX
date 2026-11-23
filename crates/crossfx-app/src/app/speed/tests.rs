@@ -92,12 +92,29 @@ fn state(addr: SocketAddr, key: &str) -> Value {
     serde_json::from_slice(&body).expect("JSON")
 }
 
-/// One frame's poll: `p` audible elements at our rate, none reverbed or pending in the page.
-fn poll(addr: SocketAddr, key: &str, frame: &str, version: u64, playing: u16) -> u16 {
+/// [`state`], asked again every 25 ms until `done` holds, for at most 3 s (review finding pb1): a
+/// held change is applied in a housekeeping round, one at most every 250 ms and at least 250 ms
+/// after the last bump, so a fixed sleep races the workers' phase on a loaded machine.
+fn state_until(addr: SocketAddr, key: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let body = state(addr, key);
+        if done(&body) || Instant::now() >= until {
+            return body;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// One frame's poll on the answer of the running instance (`app`'s): `p` audible elements at our
+/// rate, none reverbed or pending in the page.
+fn poll(app: &App, key: &str, frame: &str, version: u64, playing: u16) -> u16 {
+    let addr = app.browser_address().expect("the server listens");
+    let instance = app.browser_instance().expect("the server listens");
     get(
         addr,
         &format!(
-            "/v1/state?c={frame}&v={version}&m={playing}&p={playing}&r=0&q=0&x=0&t=1\
+            "/v1/state?c={frame}&v={version}&i={instance}&m={playing}&p={playing}&r=0&q=0&x=0&t=1\
              &h=tampermonkey&e=chromium&j=0&w=page&o=0&s=1&d=0&k=1"
         ),
         key,
@@ -204,9 +221,10 @@ fn a_rate_or_strength_change_bumps_the_version_but_not_mode_since() {
         (version + 1, since),
         "a drag is coalesced to four a second"
     );
-    // The last value lands within 250 ms, by the server's own housekeeping.
-    std::thread::sleep(Duration::from_millis(600));
-    let body = state(addr, &key);
+    // The last value lands by the server's own housekeeping, within about half a second.
+    let body = state_until(addr, &key, |body| {
+        body["rate"] == 0.75 && body["reverb"]["strength"] == 70
+    });
     assert_eq!(body["rate"], 0.75);
     assert_eq!(body["reverb"]["strength"], 70);
     assert_eq!(body["mode_since"], since);
@@ -238,12 +256,26 @@ fn power_off_the_opt_out_and_everything_make_the_effective_mode_normal() {
         "the command line and D-Bus are refused while hidden"
     );
     app.set_speed_modes_off(false);
-    // Everything is not offered in this version, so its settings value is what hides them.
+    // Everything is not offered in 1.1: a later version's `full` in settings.toml runs as
+    // Interface and sound here, and hides and stops nothing (review finding pb10). The core's
+    // ParityClass tests cover the level once it is offered.
     app.settings.windows_parity = WindowsParity::Full;
-    assert_eq!(
-        app.speed_modes_hidden(),
-        app.settings.windows_parity.speed_modes_hidden()
-    );
+    assert!(!app.speed_modes_hidden());
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    assert_eq!(app.effective_speed_mode(), SpeedMode::Slowed);
+}
+
+/// The same with a server: `full` stored keeps it listening and serving the selected mode.
+#[test]
+fn a_stored_everything_keeps_the_server_serving_in_this_version() {
+    let (mut app, _engine, _dir, key) = serving();
+    app.settings.windows_parity = WindowsParity::Full;
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    let addr = app
+        .browser_address()
+        .expect("listening at a stored Everything");
+    assert_eq!(state(addr, &key)["mode"], "slowed");
+    app.stop_the_browser_server();
 }
 
 #[test]
@@ -386,10 +418,10 @@ fn the_gate_engages_the_hall_on_the_speakers_and_power_off_takes_it_away() {
     assert_eq!(app.reverb_state(), (ReverbState::Waiting, None));
 
     // A frame below mode_since does not count; one at it does.
-    poll(addr, &key, "f0", since - 1, 1);
+    poll(&app, &key, "f0", since - 1, 1);
     app.poll_audio();
     assert_eq!(hall(&engine), ModeReverb::Off);
-    poll(addr, &key, "f1", since, 1);
+    poll(&app, &key, "f1", since, 1);
     app.poll_audio();
     assert_eq!(hall(&engine), ModeReverb::Hall { strength: 70 });
     assert_eq!(app.reverb_state(), (ReverbState::On, None));
@@ -432,13 +464,16 @@ fn the_original_fxsound_makes_the_reverb_unavailable_until_the_lane_processes() 
         app.crossfx_reverb_unavailable(),
         Some(ReverbReason::OriginalFxSound)
     );
-    std::thread::sleep(Duration::from_millis(400));
-    let version = state(addr, &key)["version"].as_u64().unwrap();
+    let version = state_until(addr, &key, |body| {
+        body["reverb"]["crossfx_available"] == false
+    })["version"]
+        .as_u64()
+        .unwrap();
     let body = state(addr, &key);
     assert_eq!(body["reverb"]["crossfx_available"], false);
     // A playing frame does not engage the Hall while it cannot sound.
     let (_, since) = app.browser_versions().unwrap();
-    poll(addr, &key, "f1", since, 1);
+    poll(&app, &key, "f1", since, 1);
     app.poll_audio();
     assert_eq!(hall(&engine), ModeReverb::Off);
     assert_eq!(
@@ -469,9 +504,10 @@ fn the_original_fxsound_makes_the_reverb_unavailable_until_the_lane_processes() 
     });
     app.poll_audio();
     assert_eq!(app.crossfx_reverb_unavailable(), None);
-    // A change other than the mode is served within 250 ms (the server's coalescing).
-    std::thread::sleep(Duration::from_millis(400));
-    let body = state(addr, &key);
+    // Served at once: `crossfx_available` is no slider drag the server coalesces (pb4).
+    let body = state_until(addr, &key, |body| {
+        body["reverb"]["crossfx_available"] == true
+    });
     assert_eq!(body["reverb"]["crossfx_available"], true);
     assert!(body["version"].as_u64().unwrap() > version);
     app.stop_the_browser_server();
@@ -551,7 +587,7 @@ fn the_route_params_stay_dry_while_the_lane_runs_the_hall() {
     let (mut app, engine, _dir, key) = serving();
     app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
     let (_, since) = app.browser_versions().unwrap();
-    poll(app.browser_address().unwrap(), &key, "f1", since, 1);
+    poll(&app, &key, "f1", since, 1);
     app.poll_audio();
     assert_eq!(hall(&engine), ModeReverb::DEFAULT_HALL);
     assert_eq!(app.played_params().mode_reverb, ModeReverb::DEFAULT_HALL);
@@ -826,4 +862,193 @@ fn the_self_test_reports_the_instance_s_server() {
             .render(false)
             .contains("browser_server: skip")
     );
+}
+
+// ------------------------------------------------------------------------- review round 1
+
+/// `K`, `S`, `E` and a live install nonce reach no status, no `--watch` line and no D-Bus answer
+/// (`GetStatus` is the JSON document): §8.1, fix r-2; review finding pa12.
+#[test]
+fn no_secret_and_no_live_nonce_reaches_status_watch_or_d_bus() {
+    let (mut app, _engine, _dir) = started();
+    let file = BrowserFile::new().unwrap();
+    let secrets = file.secrets().clone();
+    app.serve_the_browser_for_tests(vec![0], file, Duration::from_millis(100));
+    let _ = app.drain_events();
+    app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
+    app.set_reverb_strength(70);
+    let url = app
+        .browser_link(crate::browser::NonceKind::Install)
+        .unwrap();
+    let nonce = url
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(nonce.len(), 32, "{url}");
+    let key = secrets.key().to_owned();
+    poll(&app, &key, "f1", 0, 1);
+    std::thread::sleep(Duration::from_millis(50));
+    app.poll_browser(Instant::now() + Duration::from_secs(5));
+    let mut said = vec![
+        commands::status_json(&app),
+        commands::run(&mut app, &[Command::Status { json: false }]).stdout,
+        format!("{:?}", app.browser_status()),
+    ];
+    for event in app.drain_events() {
+        said.push(event.to_json(0));
+        said.push(event.to_plain());
+    }
+    assert!(said.len() > 3, "the stream said something");
+    for text in &said {
+        for (name, secret) in [
+            ("K", secrets.key()),
+            ("S", secrets.proof()),
+            ("E", secrets.events()),
+            ("the nonce", nonce.as_str()),
+        ] {
+            assert!(!text.contains(secret), "{name} in {text}");
+        }
+    }
+    app.stop_the_browser_server();
+}
+
+/// Choosing Normal leaves the server listening a moment, so that a quick pass through Normal
+/// neither closes the port nor makes the next mode wait for the stop on the GUI thread; hiding
+/// the speed modes still stops it at once (review findings pb6, pa7).
+#[test]
+fn normal_lets_the_server_linger_and_hiding_stops_it_at_once() {
+    let (mut app, _engine, _dir, _key) = serving();
+    app.browser.host.as_mut().unwrap().linger = Duration::from_secs(10);
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    let addr = app.browser_address().unwrap();
+    app.set_speed_mode(SpeedMode::Original).unwrap();
+    assert_eq!(app.browser_address(), Some(addr), "still listening");
+    let due = app
+        .speed_deadline()
+        .expect("the linger's end is a deadline");
+    assert!(due <= Instant::now() + Duration::from_secs(10));
+    let started = Instant::now();
+    app.set_speed_mode(SpeedMode::Speed).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "no stop waited for"
+    );
+    assert_eq!(
+        app.browser_address(),
+        Some(addr),
+        "the same server, the same port"
+    );
+    // Normal again, and the linger runs out.
+    app.set_speed_mode(SpeedMode::Original).unwrap();
+    app.poll_browser(Instant::now() + Duration::from_secs(11));
+    assert!(app.browser_address().is_none(), "stopped after the linger");
+    // Hidden: no linger.
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    assert!(app.browser_address().is_some());
+    app.set_speed_modes_off(true);
+    assert!(app.browser_address().is_none());
+    app.stop_the_browser_server();
+}
+
+/// A start while the last server is still stopping on its thread does not wait for it: it comes
+/// back once that thread is done (pb6).
+#[test]
+fn a_start_during_a_background_stop_never_blocks() {
+    let (mut app, _engine, _dir, _key) = serving();
+    {
+        let host = app.browser.host.as_mut().unwrap();
+        host.stop_in_background = true;
+        host.stop_grace = Duration::from_millis(600);
+    }
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    app.set_speed_mode(SpeedMode::Original).unwrap();
+    assert!(app.browser.stopping.is_some(), "stopping in the background");
+    let started = Instant::now();
+    app.set_speed_mode(SpeedMode::Speed).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "the GUI thread did not wait"
+    );
+    assert!(app.browser_address().is_none(), "not yet");
+    assert!(
+        app.speed_deadline().is_some(),
+        "it comes back for the start"
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while app.browser_address().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+        app.poll_browser(Instant::now());
+    }
+    assert!(
+        app.browser_address().is_some(),
+        "started once the stop was done"
+    );
+    app.stop_the_browser_server();
+}
+
+/// `browser.toml` held at start: its facts unread mean "a script may have been seen", so the
+/// server is wanted even in Normal, and its start reads the file again (pb3).
+#[test]
+fn unread_facts_keep_the_server_wanted() {
+    let (mut app, _engine, _dir) = started();
+    let file = BrowserFile::new().unwrap();
+    app.serve_the_browser_for_tests(vec![0], file, Duration::from_millis(100));
+    assert!(!app.browser_server_wanted(), "Normal, no script seen");
+    app.browser.facts_unread = true;
+    assert!(app.browser_server_wanted());
+    app.refresh_speed();
+    assert!(app.browser_address().is_some(), "started for the file");
+    assert!(!app.browser.facts_unread, "the start read it");
+    app.refresh_speed();
+    assert!(
+        app.browser_address().is_none(),
+        "nothing seen after all: stopped"
+    );
+    app.stop_the_browser_server();
+}
+
+/// A start that fails for a thread or the random source is no busy port (pa10, pb7).
+#[test]
+fn a_failed_start_is_not_reported_as_busy_ports() {
+    let (mut app, _engine, _dir) = started();
+    let file = BrowserFile::new().unwrap();
+    app.serve_the_browser_for_tests(vec![0], file, Duration::from_millis(100));
+    app.browser.facts.script_seen = 1;
+    app.browser.error = Some("start_failed");
+    assert_eq!(app.browser_status().error.as_deref(), Some("start_failed"));
+    app.stop_the_browser_server();
+}
+
+/// No output lane wins over the original FxSound (whose warning, with the lane off, may be long
+/// stale), and the warning is recognised in a language other than the current one (pb9).
+#[test]
+fn no_output_lane_wins_over_a_stale_original_fxsound() {
+    let (mut app, engine, _dir) = started();
+    let russian = crossfx_core::i18n::LANGUAGES
+        .iter()
+        .find(|language| language.code == "ru")
+        .unwrap();
+    let message = crossfx_core::i18n::Catalogue::for_language(russian)
+        .get(crossfx_audio::ORIGINAL_FXSOUND_RUNNING)
+        .expect("translated")
+        .to_owned();
+    assert_ne!(message, crossfx_audio::ORIGINAL_FXSOUND_RUNNING);
+    engine.feed(AudioToUi::Warning {
+        direction: Some(OUT),
+        message,
+    });
+    app.poll_audio();
+    assert_eq!(
+        app.crossfx_reverb_unavailable(),
+        Some(ReverbReason::OriginalFxSound)
+    );
+    app.settings.set_lane_enabled(OUT, false);
+    app.refresh_speed();
+    assert_eq!(
+        app.crossfx_reverb_unavailable(),
+        Some(ReverbReason::NoOutputLane)
+    );
+    assert!(!app.browser.original_running, "forgotten with the lane off");
 }
