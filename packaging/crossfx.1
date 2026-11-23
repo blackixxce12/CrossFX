@@ -591,9 +591,32 @@ Choose the speed mode the browser script plays every player in the browser at:
 (also
 .BR slowed\-reverb " and " slowed+reverb ).
 It needs the browser script, installed once from Settings \(-> Browser in
-Tampermonkey or Violentmonkey; the rates, the reverb strength and whether the
-mode is remembered across restarts are set there. With the power off the
-browser plays at normal speed. Refused while the speed modes are hidden.
+Tampermonkey or Violentmonkey (ScriptCat should work but is not officially
+supported yet; Greasemonkey is not supported); the rates, the reverb strength
+and whether the mode is remembered across restarts are set there, and kept in
+the settings file as
+.BR speed_rate_slowed ", " speed_rate_speed ", " speed_rate_slowed_reverb ,
+.BR speed_reverb_strength ", " speed_mode_remember " and " speed_mode .
+With the power off the browser plays at normal speed. Refused while the speed
+modes are hidden (Settings \(-> Browser \(-> Show the speed modes unticked:
+.B speed_modes_off
+in the settings file). Works at a cold start too.
+.IP
+For the script CrossFX listens on 127.0.0.1 only, on the first free one of the
+ports 27463, 21463, 23463 and 25463, while the modes are shown and a mode other
+than
+.B original
+is chosen, a script has been seen before, or an installation link is alive;
+nothing is reachable from the network. Slowed + Reverb's reverb is added in the
+browser's tab where it can be, and otherwise by CrossFX's output chain while a
+slowed track needs it.
+The browser script is answered only on 127.0.0.1 and only for programs of the
+same user: connections from other accounts are dropped unread
+.RB ( speed_mode.browser.other_users ).
+On Windows a connection whose program cannot be confirmed to run as the user
+is dropped too, which may include a browser started as administrator while
+CrossFX is not
+.RB ( speed_mode.browser.unidentified_clients ).
 .TP
 .B \-\-browser\-install\-url
 Print a fresh link to the browser script's installation page, valid for ten
@@ -673,6 +696,12 @@ under
 .BR "STATUS DOCUMENT" ;
 1.1) before
 .BR echo_cancel .
+A last
+.B speed_mode:
+line follows when the speed mode is not
+.B original
+or a browser script was ever seen, for example
+.IR "speed_mode: slowed_reverb (0.85x, reverb waiting, strength 50%), browser: 0 of 2 frames playing, script 1" .
 Every other option on the same command line is ignored.
 .TP
 .B \-\-json
@@ -711,11 +740,21 @@ until it succeeds keeps it running. The first event is
 document); after that
 .BR power ", " preset_changed ", " device_changed ", " devices_changed ", "
 .BR audio_state ", " direction ", " notice ", " echo_cancel ", " calibrated ", "
-.BR app_routed ", " windows_parity ", " window " and " quit
+.BR app_routed ", " windows_parity ", " speed_mode ", " browser ", " window " and " quit
 as they happen;
 .B windows_parity
 carries the new
 .BR level ;
+.B speed_mode
+carries
+.BR mode ", " effective ", " rate ", " strength ", " hidden " and " remember
+(a slider drag at most once a second, and its last value always);
+.B browser
+carries
+.BR listening ", " error ", " frames ", " playing ", " reverb ", " reverb_reason
+and
+.BR script_seen ,
+at most once a second while they change;
 .B app_routed
 says where an application's streams went
 .RB ( app ", " binary ", " flatpak ", " direction ", " preset ,
@@ -745,7 +784,12 @@ that the settings file parses; an offline run of both processing chains with
 RNNoise instantiated; that the desktop entry, the icons (application and
 status), the systemd unit, the D-Bus activation file, this manual page and the
 AppStream metainfo are present, and that the unit and the activation file
-start this binary; that the runtime directory can be created. Run from a source tree,
+start this binary; that the runtime directory can be created; and, as
+.BR browser_server ,
+the speed modes' local server: with a CrossFX running, where it listens, as its
+own status says; otherwise which of the ports 27463, 21463, 23463 and 25463 are
+free, each bound and released at once, a failure only when all four are held.
+Run from a source tree,
 the install-only files are reported as
 .BR skip .
 PipeWire and the session bus are reported as
@@ -756,7 +800,12 @@ answers on their sockets. It writes nothing, not even a broken settings file
 aside. One
 .I name: ok|skip|fail detail
 line per check. It runs before the single-instance lock is taken,
-so it works beside a running CrossFX and never forwards anything to it. The
+so it works beside a running CrossFX and forwards nothing to it; it only asks
+it for its status, as
+.B \-\-status
+does, for the
+.B browser_server
+line. The
 exit status is 0 if and only if every check that was not skipped passed.
 .TP
 .B \-\-quit
@@ -1094,6 +1143,89 @@ and whether it hides the applications' presets, so that a status bar can grey
 its microphone and application parts instead of failing; always
 .B false
 in this version.
+.TP
+.B speed_mode
+The speed modes (1.1):
+.B mode
+(the one chosen:
+.BR original ", " slowed ", " speed " or " slowed_reverb ),
+.B effective
+(the one in force:
+.B original
+with the power off or the modes hidden),
+.B hidden
+(Settings \(-> Browser \(-> Show the speed modes unticked),
+.B remember
+(the mode is remembered after a restart),
+.B rate
+(the chosen mode's speed, or
+.B null
+for
+.BR original ),
+.B rates
+.RB ( slowed ", " speed " and " slowed_reverb ),
+.B reverb_strength
+(per cent),
+.B reverb
+.RB ( off ", " waiting " (Slowed + Reverb chosen, no slowed track needs CrossFX's reverb), " on ,
+.B in_page
+(only the browser's own reverb plays) or
+.BR unavailable ),
+.B reverb_reason
+.RB ( original_fxsound ", " no_output_lane ", " browser_not_on_lane " (Linux: no browser stream reaches the speakers' lane), " power_off
+or
+.BR null ),
+.B reverb_tune
+.RB ( env
+while
+.B CROSSFX_HALL_TUNE
+is in force, else
+.BR null )
+and
+.BR browser ,
+the local server and the scripts that poll it:
+.B listening
+(the address, or
+.BR null ),
+.B error
+.RB ( ports_busy ": all four ports are held by other programs; " secrets_unreadable :
+.I browser.toml
+could not be read;
+.BR start_failed ,
+see the log; or
+.BR null ),
+.B preferred_port_taken
+(the port the scripts try first is held by another program),
+.B key
+(the script's secrets exist; never the secrets themselves),
+.BR frames " and " playing
+(the frames that polled in the last 90 seconds and the players at the mode's
+speed),
+.BR reverb_in_page ", " pending_in_page ", " uncontrolled ", " late ,
+.BR sites_rev ,
+.B unsupported_handlers
+(frames of a manager CrossFX does not support),
+.B duplicates
+(the script runs in two managers of one profile),
+.BR handlers ", " engines ", " worlds " and " hook_misses ,
+.B script
+(the revision served),
+.B oldest_script
+and
+.B script_seen
+(the oldest polling and the newest ever seen),
+.BR last_seen_days ,
+.B stale_install_fetches
+(requests for the script under a dead link, such as Greasemonkey's update
+checks),
+.BR origins " and " fetch_site
+(counts of the request headers seen),
+.B other_users
+(connections from other accounts, dropped unread) and
+.B unidentified_clients
+(Windows: connections whose program could not be confirmed as the user's,
+dropped; always 0 on Linux). The counts of the last three groups run since
+CrossFX started.
 .SS Compatibility
 The JSON CrossFX prints \(en this document and D-Bus
 .BR GetStatus ,
@@ -1162,6 +1294,7 @@ ListPresets() \(-> s          ListDevices() \(-> s
 SetAppPreset(s app, s direction, s preset)
 ListApps() \(-> s             ForgetDevice(s)
 SetWindowsParity(s level, b force)
+SetSpeedMode(s)            BrowserInstallUrl() \(-> s
 .EE
 .RE
 .PP
@@ -1209,6 +1342,14 @@ the application as they take it, the direction as
 takes it, and the preset by name, or
 .BR default ", " follow
 or the empty string to have the application follow the lane again.
+.B SetSpeedMode
+is
+.B \-\-speed\-mode
+and
+.B BrowserInstallUrl
+answers with what
+.B \-\-browser\-install\-url
+prints.
 Unlike a typed command line, no method raises the window but
 .BR Show " and " ToggleWindow .
 A command the running instance refuses fails with
@@ -1254,7 +1395,7 @@ of the status document.
 .PP
 Properties:
 .BR Version " (s, constant), " Power " (b), " Preset " (s), "
-.BR Output " (s), " Input " (s), " Direction " (s) and " WindowsParity " (s)."
+.BR Output " (s), " Input " (s), " Direction " (s), " WindowsParity " (s) and " SpeedMode " (s)."
 .B Preset
 is the edit direction's preset, without the
 .B *
@@ -1268,6 +1409,10 @@ is the edit direction;
 .B WindowsParity
 is the level of \(lqLike the original FxSound LLC\(rq, as
 .B SetWindowsParity
+takes it;
+.B SpeedMode
+is the speed mode chosen, as
+.B SetSpeedMode
 takes it.
 .PP
 Signals:
@@ -1372,6 +1517,30 @@ Log filter, in the usual
 .B env_logger
 syntax, for example
 .BR RUST_LOG=debug .
+.TP
+.B CROSSFX_HALL_TUNE
+A developer knob for tuning Slowed + Reverb's reverb by ear without a rebuild,
+read once at start: comma-separated
+.IB key = value
+pairs of
+.B pre_ms
+(20\(en30),
+.B hp_hz
+(150\(en200),
+.B damp_hz
+(5000\(en9200),
+.B decay
+(0.56\(en0.66) and
+.B wet_db
+(\-6 to \-2), the last two being the 50% point the strength moves around, for
+example
+.BR pre_ms=22,hp_hz=160,damp_hz=7000,decay=0.63,wet_db=\-3 .
+Unknown keys are ignored, each value is clamped to its range, and a value that
+does not parse is ignored as a whole. While it is in force the status's
+.B speed_mode.reverb_tune
+is
+.BR \(dqenv\(dq .
+Not a setting.
 .SH FILES
 .TP
 .I /usr/share/crossfx/presets/Factsoft/
@@ -1445,6 +1614,15 @@ than 500 of those. One that does not load is moved aside to
 .I apps.toml.2.bad
 and so on, never over an earlier one) when CrossFX starts, and the list starts
 empty.
+.TP
+.I ~/.local/share/crossfx/browser.toml
+The speed modes' browser script secrets \(en the key the script sends, the
+proof CrossFX answers with and the token of its duplicate guard \(en and the
+port CrossFX last listened on, the newest script revision seen and the day a
+script last polled. Mode 600, never shown in the status, the log or a URL. Kept
+apart from the settings because those may be shared or published. A missing or
+damaged file gets new secrets, and the window asks for the browser script to be
+installed again. Uninstalling CrossFX leaves it, like the settings.
 .TP
 .I ~/.local/state/crossfx/handover.toml
 The volume of each application CrossFX is fading out to move it, from before
@@ -1745,6 +1923,19 @@ and what CrossFX keeps for this machine alone in
 .B CrossFX
 under
 .IR HKCU\eSoftware\eMicrosoft\eWindows\eCurrentVersion\eRun .
+.PP
+The speed modes work as on Linux. The browser script's secrets are in
+.IR %LOCALAPPDATA%\eCrossFX\ebrowser.toml ,
+readable by the user's account only. A connection to the local server is
+answered only when CrossFX can confirm that the program that opened it runs as
+the user, from the TCP table and that program's token; a browser started as
+administrator beside a CrossFX that is not, or a security product that
+intercepts local connections, may therefore get no answer and play at normal
+speed, counted in
+.BR speed_mode.browser.unidentified_clients .
+Until per-application presets come to Windows, CrossFX's reverb for Slowed +
+Reverb is on the whole output lane while a slowed track needs it, and a browser
+set to play to a device CrossFX does not process may get no reverb in a tab.
 .PP
 The interface language (\c
 .B \-\-language=system

@@ -64,8 +64,7 @@ fn english(status: ManagerStatus) -> Sentences {
     const SHOULD_WORK: &str = "ScriptCat should work but is not officially supported:";
     const NOT_CHECKED: &str = "it has not been checked yet.";
     const UNSUPPORTED: &str = "ScriptCat is not supported:";
-    const UPDATES_THREE: &str =
-        "In Tampermonkey, Violentmonkey and ScriptCat the script never updates itself from that port.";
+    const UPDATES_THREE: &str = "In Tampermonkey, Violentmonkey and ScriptCat the script never updates itself from that port.";
     const UPDATES_TWO: &str =
         "In Tampermonkey and Violentmonkey the script never updates itself from that port.";
     const INSTEAD_THREE: &str = "remove it there and use Tampermonkey, Violentmonkey or ScriptCat.";
@@ -227,7 +226,11 @@ fn the_docs_say_of_scriptcat_what_its_status_says() {
         instead: "",
         ..english(SCRIPTCAT_STATUS)
     };
-    wrong.extend(shortfalls("packaging/windows/README.txt (en)", &en, &windows));
+    wrong.extend(shortfalls(
+        "packaging/windows/README.txt (en)",
+        &en,
+        &windows,
+    ));
     wrong.extend(shortfalls(
         "packaging/windows/README.txt (ru)",
         &ru,
@@ -264,7 +267,10 @@ fn each_status_has_sentences_of_its_own() {
                 Vec::<String>::new(),
                 "{status:?}"
             );
-            for other in ManagerStatus::ALL.into_iter().filter(|&other| other != status) {
+            for other in ManagerStatus::ALL
+                .into_iter()
+                .filter(|&other| other != status)
+            {
                 let theirs = if language == "en" {
                     english(other)
                 } else {

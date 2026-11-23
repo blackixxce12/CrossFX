@@ -29,6 +29,34 @@ whose entries keep the names of their time. The format follows
   late and dropped frames, jumps, quiet spells, drift and fill); the text `--status` adds the far
   end, the echo removed, the delay and the delay hint to its `echo_cancel:` line.
   `docs/1.1.0-windows-aec.md` describes the design.
+- **Speed modes for web players: Normal, Slowed, Speed and Slowed + Reverb.** Tracks in the
+  browser play slower or faster, the pitch moving with the speed, as the "slowed" and "sped up"
+  versions of songs are made; Slowed + Reverb adds a hall reverb. A live output stream cannot be
+  slowed down, so the speed is set in the browser's own player, by a small script CrossFX serves
+  to a script manager: Tampermonkey or Violentmonkey (ScriptCat should work, but is not
+  officially supported yet; Greasemonkey is not supported). Settings > Browser installs it with
+  one button and one press of "Install" in the manager, and offers an update when CrossFX brings
+  a newer script; the script never updates itself. The modes are chosen with four buttons in the
+  Pro window's title bar (a second click opens a mode's speeds), in the Lite view's menu and in
+  the tray menu, each with quick values. Settings > Browser sets each mode's speed (Slowed and
+  Slowed + Reverb 0.85x, Speed 1.25x by default), the reverb strength (50 % by default),
+  whether the mode is remembered after a restart (off by default; while it is on, the tray icon
+  carries a small arrow whenever the mode is not Normal) and whether the speed modes are shown
+  at all. The reverb is added in the tab itself where the browser allows it, and otherwise by a
+  new reverb stage in CrossFX's output chain, which runs only while a slowed track needs it:
+  with the speed modes unused, the output is bit for bit what it was. Games, calls, web
+  messengers, native players and live streams are left alone. For the script CrossFX listens on
+  127.0.0.1 only, on port 27463, 21463, 23463 or 25463, and only while the modes are in use or a
+  script has been installed; it answers only programs of the user's own account (on Windows a
+  browser started as administrator beside a CrossFX that is not may get no answer). Nothing leaves
+  the computer. New options `--speed-mode` and `--browser-install-url`; `--status --json` gains a
+  `speed_mode` object, `--watch` the `speed_mode` and `browser` events, D-Bus `SetSpeedMode`,
+  `BrowserInstallUrl` and the property `SpeedMode`, and `--self-test` a `browser_server` check. The
+  settings file gains `speed_modes_off`, `speed_mode_remember`, `speed_mode`, the three
+  `speed_rate_*` keys and `speed_reverb_strength`, each written only when set; the script's key is
+  kept in `browser.toml` beside the settings that stay on this computer. Uninstalling CrossFX does
+  not remove the script from the browser: delete "CrossFX speed modes" in the manager.
+  `docs/1.1.0-speed-modes.md` describes the design.
 
 ### Changed
 - **Microphone processing on Windows is no longer experimental.** With its echo canceller, the

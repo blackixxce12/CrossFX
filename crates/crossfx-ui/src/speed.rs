@@ -372,6 +372,56 @@ pub(crate) mod tests {
         }
     }
 
+    /// Design §5.5 ("Glyphs"): «×» (U+00D7), each table's decimal separator and percent sign,
+    /// and the no-break space before «%» must exist in the faces the window draws them in, or
+    /// they would show as empty boxes. Checked in every table, in both looks (CrossFX's face and
+    /// the original's) and every weight, through egui's own fallback chain.
+    #[test]
+    fn every_tables_speeds_and_mode_names_have_a_glyph_in_the_window_faces() {
+        let mut missing = Vec::new();
+        for original_look in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::typeface::shown_definitions(original_look));
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .drop_without_applying_deltas();
+            assert!(
+                ctx.fonts_mut(|fonts| !fonts.has_glyph(&crate::theme::regular(14.0), '▸')),
+                "the check sees a glyph no face carries"
+            );
+            for language in &LANGUAGES {
+                let t = table(language.code);
+                let mut texts = vec![
+                    rate_text_in(&t, 0.85),
+                    rate_text_in(&t, 1.25),
+                    percent_text_in(&t, 50),
+                    t("Speed mode"),
+                ];
+                texts.extend(SpeedMode::ALL.iter().map(|mode| t(mode.label())));
+                for font in [
+                    crate::theme::regular(14.0),
+                    crate::theme::semibold(14.0),
+                    crate::theme::bold(14.0),
+                ] {
+                    ctx.fonts_mut(|fonts| {
+                        for text in &texts {
+                            for c in text.chars() {
+                                if c != ' ' && !fonts.has_glyph(&font, c) {
+                                    missing.push(format!(
+                                        "{} ({}): {c:?} U+{:04X} in {text:?}",
+                                        language.code,
+                                        if original_look { "original" } else { "CrossFX" },
+                                        u32::from(c)
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        assert!(missing.is_empty(), "no glyph for:\n{}", missing.join("\n"));
+    }
+
     #[test]
     fn the_russian_mode_reads_with_its_rate_as_the_design_shows_it() {
         let ru = table("ru");
