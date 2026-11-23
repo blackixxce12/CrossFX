@@ -287,16 +287,16 @@ what you hear: a loopback of the real playback device, chosen in this order:
 With none of them, the microphone runs without cancellation and Settings says *unavailable ·
 choose a device under "Echo reference"*. When the device chosen changes, the microphone's stream
 restarts for it once the new choice has held for half a second, so the other side hears a short
-break in your voice then; a choice that changes back sooner restarts nothing. Until the lane has found that no echo is left, the voice
-preset's makeup gain is held up to 3 dB lower, so that a preset with gain such as "Noisy Room" has
-no echo to build a howl from. `crossfx --status --json` says under `echo_cancel` which device the
-echo comes from and why (`far_end`, `far_end_from`) and what the lane measured: whether an echo
-is heard in the microphone at all (`echo_heard`; with headphones that do not leak there is none),
-whether what is left of it is no louder than the room's noise (`echo_removed`), how much came
-off (`removed_db`, which cannot exceed what the echo stands over the noise), and `echo_left`, set
-when three judged seconds in a row heard an echo left in — the one value that means something is
-wrong. AEC3's own `erle_db`, `converged` and `echo_found` follow a slow estimate of its own and
-are no verdict.
+break in your voice then; a choice that changes back sooner restarts nothing. Until the lane has
+found that no echo is left, the voice preset's makeup gain is held up to 3 dB lower, so that a
+preset with gain such as "Noisy Room" has no echo to build a howl from. `crossfx --status --json`
+says under `echo_cancel` which device the echo comes from and why (`far_end`, `far_end_from`)
+and what the lane measured: whether an echo is heard in the microphone at all (`echo_heard`; with
+headphones that do not leak there is none), whether what is left of it is no louder than the room's
+noise (`echo_removed`), how much came off (`removed_db`, which cannot exceed what the echo stands
+over the noise), and `echo_left`, set when three judged seconds in a row heard an echo left in —
+the one value that means something is wrong. AEC3's own `erle_db`, `converged` and `echo_found`
+follow a slow estimate of its own and are no verdict.
 
 The microphone lane is `Off` until you pick a microphone: CrossFX captures nothing and takes no
 cable for it before that. Whether it comes up is its own switch's alone, as on Linux; 1.0's
