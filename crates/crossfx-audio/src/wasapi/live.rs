@@ -351,9 +351,8 @@ fn who_records_from_each_endpoint_is_watched_and_read_without_changing_anything(
         );
         assert_eq!(again.recording, heard.recording);
         // Whether the original FxSound records its driver right now is another program's live
-        // state, not this test's: its streams start and stop as it decides (it stops its playback
-        // stream while no audio plays, `docs/spec/12-audio-io.md` §10), and on 2026-11-24 a
-        // running original held no session at all on its driver's endpoint. Said, never asserted.
+        // state, not this test's: on 2026-11-24 a running original held no session at all on its
+        // driver's endpoint («FxSound Speakers»: recording false). Said, never asserted.
         if endpoint.direction == DeviceDirection::Output
             && endpoint.virtual_kind() == Some(endpoints::VirtualKind::FxSound)
         {
