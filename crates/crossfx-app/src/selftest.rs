@@ -1347,17 +1347,23 @@ pub(crate) mod tests {
         report.checks.iter().map(|c| (c.name, c.status)).collect()
     }
 
+    /// A complete installation passes every check that runs. A scratch prefix
+    /// ([`Environment::for_prefix`]) probes neither PipeWire and the bus, nor on Windows the
+    /// host's audio, nor the browser server's four ports ([`BrowserProbe::Skip`]: the report must
+    /// not depend on this host's ports, and a test never binds the real candidates): those report
+    /// "not probed". The browser server's check does run where it must — with its ports probed,
+    /// here one port of this test only that nothing holds, the same installation passes it too
+    /// (design §5.4: with no instance running, which candidates are free).
     #[test]
     fn a_complete_installation_passes_every_check_that_runs() {
-        let (_tmp, env) = installed();
+        let (_tmp, mut env) = installed();
         let report = run(&env);
         assert!(report.ok(), "{}", report.to_text());
         assert_eq!(report.exit_code(), 0);
         for (name, status) in statuses(&report) {
-            // Neither PipeWire and the bus nor, on Windows, the host's audio is probed here.
             let expected = if matches!(
                 name,
-                "pipewire" | "dbus" | "windows_audio" | "virtual_device"
+                "pipewire" | "dbus" | "windows_audio" | "virtual_device" | "browser_server"
             ) {
                 Status::Skip
             } else {
@@ -1365,6 +1371,21 @@ pub(crate) mod tests {
             };
             assert_eq!(status, expected, "{name}: {}", report.to_text());
         }
+        assert_eq!(check(&report, "browser_server").detail, "not probed");
+
+        let free = {
+            let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        env.browser = BrowserProbe::Ports(vec![free]);
+        let report = run(&env);
+        assert!(report.ok(), "{}", report.to_text());
+        assert_eq!(report.exit_code(), 0);
+        let browser = check(&report, "browser_server");
+        assert_eq!(browser.status, Status::Ok, "{}", report.to_text());
+        assert_eq!(browser.detail, format!("ports {free} free"));
+        // Bound and let go at once: the port is free again.
+        assert!(std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, free)).is_ok());
     }
 
     #[cfg(target_os = "linux")]

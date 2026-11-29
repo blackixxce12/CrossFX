@@ -350,13 +350,23 @@ fn who_records_from_each_endpoint_is_watched_and_read_without_changing_anything(
             endpoint.label()
         );
         assert_eq!(again.recording, heard.recording);
-        // The original FxSound captures its driver with a loopback stream it runs for as long as
-        // it does: a running session of another process's on the driver's endpoint.
-        if original.is_some()
-            && endpoint.direction == DeviceDirection::Output
+        // Whether the original FxSound records its driver right now is another program's live
+        // state, not this test's: its streams start and stop as it decides (it stops its playback
+        // stream while no audio plays, `docs/spec/12-audio-io.md` §10), and on 2026-11-24 a
+        // running original held no session at all on its driver's endpoint. Said, never asserted.
+        if endpoint.direction == DeviceDirection::Output
             && endpoint.virtual_kind() == Some(endpoints::VirtualKind::FxSound)
         {
-            assert!(heard.recording, "{}: {original:?}", endpoint.label());
+            eprintln!(
+                "{}: the original FxSound {}; recording there: {}",
+                endpoint.label(),
+                if original.is_some() {
+                    "runs"
+                } else {
+                    "does not run"
+                },
+                heard.recording
+            );
         }
     }
 }
