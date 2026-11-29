@@ -17,7 +17,14 @@ node="${NODE:-node}"
 # `node --check` refuses a file by its .in extension, so the template goes through stdin, where it
 # is checked as the classic script it is.
 "$node" --check - < assets/browser/crossfx.user.js.in
+# The landing page's own script, served by CrossFX beside the page (crates/crossfx-app/src/browser).
+"$node" --check assets/browser/page.js
 for file in assets/browser/tests/*.js; do
+  "$node" --check "$file"
+done
+# The end-to-end tests (assets/browser/e2e) run in CI only, under Playwright (ci.yml, job
+# browser-e2e); here only their syntax is checked, which needs no package.
+for file in assets/browser/e2e/*.js; do
   "$node" --check "$file"
 done
 

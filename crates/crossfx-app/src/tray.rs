@@ -82,7 +82,8 @@
 #[cfg(target_os = "linux")]
 use crate::wake::WakingSender;
 use crossfx_core::i18n::{tr, tr_args};
-use crossfx_core::{DeviceDirection, ThemeMode, WindowsLook, WindowsParity};
+use crossfx_core::{DeviceDirection, SpeedMode, ThemeMode, WindowsLook, WindowsParity};
+use crossfx_ui::speed::SpeedBadge;
 #[cfg(target_os = "linux")]
 use ksni::blocking::{Handle, TrayMethods as _};
 #[cfg(target_os = "linux")]
@@ -197,6 +198,9 @@ pub struct TrayPixmaps {
     pub off: Vec<Icon>,
     pub on: Vec<Icon>,
     pub processing: Vec<Icon>,
+    /// Each icon with each speed badge ([`draw_badge`]), at the same sizes: the speed modes' mark
+    /// while remembering is on (design §5.2).
+    pub badged: Vec<((TrayIcon, SpeedBadge), Vec<Icon>)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -211,11 +215,35 @@ impl TrayPixmaps {
                 .filter_map(|&size| rasterise(icon.svg(), size))
                 .collect()
         };
+        let badged = TrayIcon::ALL
+            .into_iter()
+            .flat_map(|icon| [SpeedBadge::Down, SpeedBadge::Up].map(|badge| (icon, badge)))
+            .map(|(icon, badge)| {
+                let icons = PIXMAP_SIZES
+                    .iter()
+                    .filter_map(|&size| argb(&badged_rgba(icon, size, Some(badge))?, size))
+                    .collect();
+                ((icon, badge), icons)
+            })
+            .collect();
         Self {
             off: at_every_size(TrayIcon::Off),
             on: at_every_size(TrayIcon::On),
             processing: at_every_size(TrayIcon::Processing),
+            badged,
         }
+    }
+
+    /// The pixmaps of `icon` with `badge`, or the plain ones without.
+    #[must_use]
+    pub fn for_badged(&self, icon: TrayIcon, badge: Option<SpeedBadge>) -> &[Icon] {
+        let Some(badge) = badge else {
+            return self.for_icon(icon);
+        };
+        self.badged
+            .iter()
+            .find(|(key, _)| *key == (icon, badge))
+            .map_or(&[], |(_, icons)| icons.as_slice())
     }
 
     #[must_use]
@@ -234,7 +262,12 @@ impl TrayPixmaps {
 #[must_use]
 pub fn rasterise(svg: &[u8], size: u32) -> Option<Icon> {
     // tiny-skia keeps premultiplied RGBA and hands back straight RGBA; the item wants A, R, G, B.
-    let rgba = render(svg, size)?.take_demultiplied();
+    argb(&render(svg, size)?.take_demultiplied(), size)
+}
+
+/// Straight RGBA `size` pixels square as the item's ARGB32 in network byte order.
+#[cfg(target_os = "linux")]
+fn argb(rgba: &[u8], size: u32) -> Option<Icon> {
     let data = rgba
         .as_chunks::<4>()
         .0
@@ -280,6 +313,114 @@ pub(crate) fn render(svg: &[u8], size: u32) -> Option<tiny_skia::Pixmap> {
     Some(pixmap)
 }
 
+/// The badge's disc: CrossFX's cyan, the processing icon's.
+const BADGE_FILL: [u8; 3] = [0x2d, 0xd4, 0xe6];
+/// The badge's arrow and rim: near black, so that the mark reads on a light and a dark panel.
+const BADGE_INK: [u8; 3] = [0x10, 0x10, 0x10];
+
+/// The square the badge covers in an icon `size` pixels square: its lower right corner, a little
+/// more than half the side (design §5.2: "a small mark in its lower corner").
+#[must_use]
+pub const fn badge_corner(size: u32) -> (u32, u32) {
+    let side = (size * 9).div_ceil(16);
+    (size - side, side)
+}
+
+/// Draw `badge` into `rgba`, a straight-alpha RGBA icon `size` pixels square: a cyan disc with a
+/// dark rim in the lower right corner ([`badge_corner`]), an arrow in it — down for the slowed
+/// modes, up for Speed. Drawn into the pixels, never a font glyph (design §5.2), anti-aliased
+/// by four-by-four supersampling, and composited over what is there. Nothing outside the corner
+/// changes. A buffer of another length is left as it is.
+pub fn draw_badge(rgba: &mut [u8], size: u32, badge: SpeedBadge) {
+    if size == 0 || rgba.len() != (size as usize).pow(2) * 4 {
+        return;
+    }
+    let (start, side) = badge_corner(size);
+    #[allow(clippy::cast_precision_loss)]
+    let (origin, side_f) = (start as f32, side as f32);
+    let radius = side_f / 2.0;
+    let (cx, cy) = (origin + radius, origin + radius);
+    // The rim's width: a pixel at the small sizes, a little more at the large ones.
+    let rim = (side_f / 12.0).max(1.0);
+    let flip = match badge {
+        SpeedBadge::Down => 1.0,
+        SpeedBadge::Up => -1.0,
+    };
+    let inside_arrow = |x: f32, y: f32| -> bool {
+        // In the arrow's own frame, y grows towards its point.
+        let (dx, dy) = ((x - cx) / radius, flip * (y - cy) / radius);
+        let head = (-0.05..=0.62).contains(&dy) && dx.abs() <= 0.58 * (0.62 - dy) / 0.67;
+        let stem = (-0.62..=-0.05).contains(&dy) && dx.abs() <= 0.2;
+        head || stem
+    };
+    const SAMPLES: u32 = 4;
+    for py in start..size {
+        for px in start..size {
+            let (mut fill, mut ink) = (0_u32, 0_u32);
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    #[allow(clippy::cast_precision_loss)]
+                    let (x, y) = (
+                        px as f32 + (sx as f32 + 0.5) / SAMPLES as f32,
+                        py as f32 + (sy as f32 + 0.5) / SAMPLES as f32,
+                    );
+                    let distance = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+                    if distance > radius {
+                        continue;
+                    }
+                    if distance > radius - rim || inside_arrow(x, y) {
+                        ink += 1;
+                    } else {
+                        fill += 1;
+                    }
+                }
+            }
+            let total = SAMPLES * SAMPLES;
+            if fill + ink == 0 {
+                continue;
+            }
+            let at = ((py * size + px) * 4) as usize;
+            let pixel = &mut rgba[at..at + 4];
+            // "Over", in straight alpha: the badge's colour, weighted by its coverage, over the
+            // icon's pixel.
+            #[allow(clippy::cast_precision_loss)]
+            let coverage = (fill + ink) as f32 / total as f32;
+            let colour: [f32; 3] = std::array::from_fn(|channel| {
+                (f32::from(BADGE_FILL[channel]) * fill as f32
+                    + f32::from(BADGE_INK[channel]) * ink as f32)
+                    / (fill + ink) as f32
+            });
+            let below = f32::from(pixel[3]) / 255.0;
+            let alpha = coverage + below * (1.0 - coverage);
+            for channel in 0..3 {
+                let value = (colour[channel] * coverage
+                    + f32::from(pixel[channel]) * below * (1.0 - coverage))
+                    / alpha;
+                // In range by construction; the cast rounds a value in 0..=255.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    pixel[channel] = value.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                pixel[3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// `icon` drawn `size` pixels square as straight-alpha RGBA, with `badge` in its corner if any:
+/// what both trays show.
+#[must_use]
+pub fn badged_rgba(icon: TrayIcon, size: u32, badge: Option<SpeedBadge>) -> Option<Vec<u8>> {
+    let mut rgba = rasterise_rgba(icon.svg(), size)?;
+    if let Some(badge) = badge {
+        draw_badge(&mut rgba, size, badge);
+    }
+    Some(rgba)
+}
+
 /// One row of a preset submenu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayPreset {
@@ -318,6 +459,100 @@ pub struct TrayLane {
     pub unlisted: Option<String>,
 }
 
+/// The speed modes as the tray shows them (item 3.10, `speed-modes/design.md` §3.3, §5.2): the
+/// «Режим скорости» submenu, the tooltip's line and the icon's badge. Rates are whole hundredths
+/// ([`crossfx_ui::speed::hundredths`]), so that the mirror compares exactly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TraySpeed {
+    /// The speed modes are hidden (the opt-out of 9.15 b, or «Like the original FxSound LLC» =
+    /// Everything): no submenu, no line, no badge.
+    pub hidden: bool,
+    /// The selected mode: the submenu's checked row.
+    pub mode: SpeedMode,
+    /// The selected mode's rate, `None` for Normal: the checked quick-value row.
+    pub rate: Option<u32>,
+    /// The mode in effect: Normal with the power off. The tooltip's line and the badge follow it.
+    pub effective: SpeedMode,
+    /// «Запоминать режим скорости после перезапуска»: the badge is shown only while it is on.
+    pub remember: bool,
+}
+
+impl TraySpeed {
+    /// The icon's badge (design §5.2, the owner's answers 9.5 and 9.N3 a): while remembering is on
+    /// and the mode in effect is not Normal; never while the speed modes are hidden.
+    #[must_use]
+    pub const fn badge(&self) -> Option<SpeedBadge> {
+        if self.hidden {
+            return None;
+        }
+        SpeedBadge::of(self.remember, self.effective)
+    }
+
+    /// The tooltip's line for the mode in effect, while it is not Normal: «Режим скорости:
+    /// Замедленный, 0,85×». The rate is the effective mode's, which is the selected one's whenever
+    /// the mode in effect is not Normal.
+    #[must_use]
+    pub fn line(&self) -> Option<String> {
+        if self.hidden {
+            return None;
+        }
+        crossfx_ui::speed::tray_line(
+            self.effective,
+            self.rate.map(crossfx_ui::speed::from_hundredths),
+        )
+    }
+}
+
+/// One row of the «Режим скорости» submenu, before a tray makes it a menu item of its own kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpeedRow {
+    /// A mode or a rate, ticked when it is the one in use.
+    Check {
+        label: String,
+        checked: bool,
+        command: TrayCommand,
+    },
+    /// Between the modes and the rates.
+    Separator,
+}
+
+/// The «Режим скорости» submenu of both trays (design §5.2): the four modes, the selected one
+/// ticked; then, for a rate mode, a separator and its quick values, the current one ticked and a
+/// rate that is no quick value one extra ticked row in its place ([`crossfx_ui::speed::quick_rows`]).
+/// Empty while the speed modes are hidden.
+#[must_use]
+pub fn speed_rows(speed: &TraySpeed) -> Vec<SpeedRow> {
+    if speed.hidden {
+        return Vec::new();
+    }
+    let mut rows: Vec<SpeedRow> = SpeedMode::ALL
+        .into_iter()
+        .map(|mode| SpeedRow::Check {
+            label: tr(mode.label()),
+            checked: speed.mode == mode,
+            command: TrayCommand::SetSpeedMode(mode),
+        })
+        .collect();
+    let quick = crossfx_ui::speed::quick_rows(
+        speed.mode,
+        speed.rate.map(crossfx_ui::speed::from_hundredths),
+    );
+    if !quick.is_empty() {
+        rows.push(SpeedRow::Separator);
+        rows.extend(quick.into_iter().map(|(rate, checked)| SpeedRow::Check {
+            label: crossfx_ui::speed::rate_text(rate),
+            checked,
+            command: TrayCommand::SetSpeedRate(speed.mode, crossfx_ui::speed::hundredths(rate)),
+        }));
+    }
+    rows
+}
+
+/// The speed modes' submenu, by its label.
+pub(crate) fn speed_menu_label() -> String {
+    tr("Speed mode")
+}
+
 /// The tray's mirror of the model.
 ///
 /// Everything the menu and the tooltip need, and nothing else. The application owns the real
@@ -344,6 +579,8 @@ pub struct TrayState {
     /// the tray no microphone, no voice presets and an empty input lane, and the tooltip has no
     /// `Input:` line.
     pub microphone_hidden: bool,
+    /// The speed modes ([`TraySpeed`]).
+    pub speed: TraySpeed,
 }
 
 impl Default for TrayState {
@@ -359,6 +596,7 @@ impl Default for TrayState {
             language: String::new(),
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,
+            speed: TraySpeed::default(),
         }
     }
 }
@@ -430,7 +668,17 @@ impl TrayState {
     /// bad translation a memory-safety bug (`:79`); Rust's formatting cannot be induced to do that.
     #[must_use]
     pub fn tooltip(&self) -> String {
-        format!("{}\n\n{}", self.status_line(), self.device_lines())
+        match self.speed.line() {
+            // The speed mode under the status line, while it is not Normal (design §3.3).
+            Some(speed) => format!("{}\n{speed}\n\n{}", self.status_line(), self.device_lines()),
+            None => format!("{}\n\n{}", self.status_line(), self.device_lines()),
+        }
+    }
+
+    /// The badge the icon carries for the speed mode, if any ([`TraySpeed::badge`]).
+    #[must_use]
+    pub const fn badge(&self) -> Option<SpeedBadge> {
+        self.speed.badge()
     }
 
     /// `CrossFX is %s.` with `on`/`off`: the original's status line (`FxSystemTrayView.cpp:76-79`),
@@ -478,6 +726,12 @@ pub enum TrayCommand {
     OpenSettings,
     /// Menu ▸ Theme ▸ Dark | Light (`:267-273`).
     SetTheme(ThemeMode),
+    /// Menu ▸ Speed mode ▸ a mode (item 3.10, design §5.2).
+    SetSpeedMode(SpeedMode),
+    /// Menu ▸ Speed mode ▸ a quick value of the mode the menu was drawn for, in hundredths
+    /// ([`crossfx_ui::speed::hundredths`]): the mode, not the selected one at the click, so that a
+    /// mode changed in between keeps its own rate.
+    SetSpeedRate(SpeedMode, u32),
     /// Menu ▸ Exit. The only way to quit from the UI in the original (`:285-287`).
     Exit,
 }
@@ -738,6 +992,64 @@ impl FxTray {
         )
     }
 
+    /// `Speed mode ▸ the four modes | the quick values` (item 3.10, design §5.2), as two radio
+    /// groups around a separator ([`speed_rows`]). None while the speed modes are hidden.
+    fn speed_menu(&self) -> Option<MenuItem<Self>> {
+        let rows = speed_rows(&self.state.speed);
+        if rows.is_empty() {
+            return None;
+        }
+        let mut submenu: Vec<MenuItem<Self>> = Vec::new();
+        for group in rows.split(|row| *row == SpeedRow::Separator) {
+            let mut options = Vec::new();
+            let mut commands = Vec::new();
+            let mut selected = 0;
+            for row in group {
+                if let SpeedRow::Check {
+                    label,
+                    checked,
+                    command,
+                } = row
+                {
+                    if *checked {
+                        selected = options.len();
+                    }
+                    options.push(RadioItem {
+                        label: label.clone(),
+                        ..Default::default()
+                    });
+                    commands.push(command.clone());
+                }
+            }
+            if options.is_empty() {
+                continue;
+            }
+            if !submenu.is_empty() {
+                submenu.push(MenuItem::Separator);
+            }
+            submenu.push(
+                RadioGroup {
+                    selected,
+                    select: Box::new(move |tray: &mut Self, index| {
+                        if let Some(command) = commands.get(index) {
+                            tray.send(command.clone());
+                        }
+                    }),
+                    options,
+                }
+                .into(),
+            );
+        }
+        Some(
+            SubMenu {
+                label: speed_menu_label(),
+                submenu,
+                ..Default::default()
+            }
+            .into(),
+        )
+    }
+
     /// `Theme ▸ Dark | Light` (`FxSystemTrayView.cpp:289-290`, `:319`).
     fn theme_menu(&self) -> MenuItem<Self> {
         // `FxThemeMode { Dark = 0, Light }` (`FxTheme.h:28`); keep that order so the radio index
@@ -801,12 +1113,19 @@ impl Tray for FxTray {
         Status::Active
     }
 
+    /// No name while the icon carries the speed badge: a host that has a name draws the themed icon
+    /// and never the pixmap, and the themed icons have no badge (design §5.2).
     fn icon_name(&self) -> String {
+        if self.state.badge().is_some() {
+            return String::new();
+        }
         self.state.icon().name().to_owned()
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        self.pixmaps.for_icon(self.state.icon()).to_vec()
+        self.pixmaps
+            .for_badged(self.state.icon(), self.state.badge())
+            .to_vec()
     }
 
     /// Many panels render only the tooltip's `title`, so the line that changes with the power goes
@@ -817,7 +1136,11 @@ impl Tray for FxTray {
             icon_name: self.icon_name(),
             icon_pixmap: Vec::new(),
             title: self.state.status_line(),
-            description: self.state.device_lines(),
+            // The speed mode first, while it is not Normal (design §3.3).
+            description: match self.state.speed.line() {
+                Some(speed) => format!("{speed}\n{}", self.state.device_lines()),
+                None => self.state.device_lines(),
+            },
         }
     }
 
@@ -859,6 +1182,7 @@ impl Tray for FxTray {
         ];
 
         menu.extend(self.preset_menus());
+        menu.extend(self.speed_menu());
         let devices = self.device_menus();
         if !devices.is_empty() {
             // The separator that wraps the device section in the original (`:344-347`, `:380`).
@@ -1219,6 +1543,7 @@ mod tests {
                 "Turn Off",
                 "Output Presets",
                 "Input Presets",
+                "Speed mode",
                 "---",
                 "Playback Device Select",
                 "Recording Device Select",
@@ -1291,6 +1616,77 @@ mod tests {
             assert_eq!(off[1], "Turn On", "the item says what it will do");
             assert!(off.contains(&tr("Playback Device Select")));
         }
+    }
+
+    #[test]
+    fn the_speed_submenu_is_two_radio_groups_and_the_badge_is_the_pixmap_without_a_name() {
+        let speed = TraySpeed {
+            hidden: false,
+            mode: SpeedMode::Slowed,
+            rate: Some(83),
+            effective: SpeedMode::Slowed,
+            remember: true,
+        };
+        let (mut tray, rx) = with_state(TrayState {
+            speed,
+            ..populated()
+        });
+        tray.pixmaps = TrayPixmaps::rasterised();
+        let menu = tray.menu();
+        let submenu = submenu_of(&menu, "Speed mode");
+        assert_eq!(labels(submenu), ["<radio>", "---", "<radio>"]);
+        let groups = radio_groups(submenu);
+        assert_eq!(
+            options(groups[0]),
+            ["Normal", "Slowed", "Speed", "Slowed + Reverb"]
+        );
+        assert_eq!(groups[0].selected, 1);
+        assert_eq!(
+            options(groups[1]),
+            ["0.75×", "0.80×", "0.83×", "0.85×", "0.90×"]
+        );
+        assert_eq!(groups[1].selected, 2);
+        (groups[1].select)(&mut tray, 0);
+        (groups[0].select)(&mut tray, 2);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                TrayCommand::SetSpeedRate(SpeedMode::Slowed, 75),
+                TrayCommand::SetSpeedMode(SpeedMode::Speed)
+            ]
+        );
+        // Badged: no icon name, so that the host draws the pixmap, which differs from the plain
+        // one only in its corner (the shared drawing's test checks the corner).
+        assert_eq!(tray.icon_name(), "");
+        let badged = tray.icon_pixmap();
+        assert_eq!(badged.len(), PIXMAP_SIZES.len());
+        let plain = tray.pixmaps.for_icon(tray.state.icon()).to_vec();
+        assert_eq!(plain.len(), badged.len());
+        for (plain, badged) in plain.iter().zip(&badged) {
+            assert_eq!((plain.width, plain.height), (badged.width, badged.height));
+            assert_ne!(plain.data, badged.data);
+        }
+        assert!(
+            tray.tool_tip()
+                .description
+                .starts_with("Speed mode: Slowed, 0.83×\n")
+        );
+        // Normal: the themed icon by its name again, and no submenu rates.
+        tray.state.speed.mode = SpeedMode::Original;
+        tray.state.speed.effective = SpeedMode::Original;
+        assert_eq!(tray.icon_name(), tray.state.icon().name());
+        let data = |icons: &[Icon]| {
+            icons
+                .iter()
+                .map(|icon| icon.data.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(data(&tray.icon_pixmap()), data(&plain));
+        let menu = tray.menu();
+        assert_eq!(labels(submenu_of(&menu, "Speed mode")), ["<radio>"]);
+        // Hidden: no submenu at all.
+        tray.state.speed.hidden = true;
+        assert!(!labels(&tray.menu()).contains(&"Speed mode".to_owned()));
     }
 
     #[test]
@@ -2120,5 +2516,247 @@ mod name_tests {
         ] {
             assert_eq!(icon, format!("{APP_ID}-{state}"));
         }
+    }
+}
+
+// The speed modes' rows, line and badge: both systems' trays draw them from here.
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    fn speed(mode: SpeedMode, rate: Option<f64>) -> TraySpeed {
+        TraySpeed {
+            hidden: false,
+            mode,
+            rate: rate.map(crossfx_ui::speed::hundredths),
+            effective: mode,
+            remember: false,
+        }
+    }
+
+    /// Each row as its label, `[x] ` before a ticked one, `---` for the separator.
+    fn shown(rows: &[SpeedRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                SpeedRow::Check { label, checked, .. } => {
+                    format!("{}{label}", if *checked { "[x] " } else { "" })
+                }
+                SpeedRow::Separator => "---".to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_submenu_lists_the_modes_then_the_selected_rate_modes_quick_values() {
+        assert_eq!(
+            shown(&speed_rows(&speed(SpeedMode::Original, None))),
+            ["[x] Normal", "Slowed", "Speed", "Slowed + Reverb"],
+            "no rates for Normal"
+        );
+        assert_eq!(
+            shown(&speed_rows(&speed(SpeedMode::Slowed, Some(0.85)))),
+            [
+                "Normal",
+                "[x] Slowed",
+                "Speed",
+                "Slowed + Reverb",
+                "---",
+                "0.75×",
+                "0.80×",
+                "[x] 0.85×",
+                "0.90×"
+            ]
+        );
+        let rows = speed_rows(&speed(SpeedMode::Speed, Some(1.25)));
+        assert_eq!(
+            shown(&rows)[5..],
+            ["1.15×", "1.20×", "[x] 1.25×", "1.30×", "1.35×"]
+        );
+        // Each row sends its mode, or its rate for the mode the menu was drawn for.
+        let commands: Vec<TrayCommand> = rows
+            .iter()
+            .filter_map(|row| match row {
+                SpeedRow::Check { command, .. } => Some(command.clone()),
+                SpeedRow::Separator => None,
+            })
+            .collect();
+        assert_eq!(commands[0], TrayCommand::SetSpeedMode(SpeedMode::Original));
+        assert_eq!(
+            commands[3],
+            TrayCommand::SetSpeedMode(SpeedMode::SlowedReverb)
+        );
+        assert_eq!(
+            commands[4],
+            TrayCommand::SetSpeedRate(SpeedMode::Speed, 115)
+        );
+        assert_eq!(
+            commands[8],
+            TrayCommand::SetSpeedRate(SpeedMode::Speed, 135)
+        );
+        // Hidden: nothing at all.
+        let hidden = TraySpeed {
+            hidden: true,
+            ..speed(SpeedMode::Slowed, Some(0.85))
+        };
+        assert!(speed_rows(&hidden).is_empty());
+    }
+
+    #[test]
+    fn an_off_step_rate_is_one_extra_ticked_row_that_goes_once_a_quick_value_is_chosen() {
+        assert_eq!(
+            shown(&speed_rows(&speed(SpeedMode::SlowedReverb, Some(0.83))))[5..],
+            ["0.75×", "0.80×", "[x] 0.83×", "0.85×", "0.90×"]
+        );
+        assert_eq!(
+            shown(&speed_rows(&speed(SpeedMode::SlowedReverb, Some(0.80))))[5..],
+            ["0.75×", "[x] 0.80×", "0.85×", "0.90×"]
+        );
+    }
+
+    #[test]
+    fn the_tooltip_names_the_mode_in_effect_and_its_rate_while_it_is_not_normal() {
+        let mut state = TrayState {
+            speed: speed(SpeedMode::Slowed, Some(0.85)),
+            ..TrayState::default()
+        };
+        let tip = state.tooltip();
+        assert!(
+            tip.starts_with("CrossFX is on.\nSpeed mode: Slowed, 0.85×\n\n"),
+            "{tip}"
+        );
+        // The power off: Normal in effect, no line.
+        state.speed.effective = SpeedMode::Original;
+        assert!(
+            !state.tooltip().contains("Speed mode"),
+            "{}",
+            state.tooltip()
+        );
+        state.speed.effective = SpeedMode::Slowed;
+        state.speed.hidden = true;
+        assert!(!state.tooltip().contains("Speed mode"));
+    }
+
+    #[test]
+    fn the_badge_follows_remembering_and_the_mode_in_effect() {
+        for remember in [false, true] {
+            for hidden in [false, true] {
+                for effective in SpeedMode::ALL {
+                    let speed = TraySpeed {
+                        hidden,
+                        mode: effective,
+                        rate: None,
+                        effective,
+                        remember,
+                    };
+                    let expected = match effective {
+                        _ if !remember || hidden => None,
+                        SpeedMode::Original => None,
+                        SpeedMode::Slowed | SpeedMode::SlowedReverb => Some(SpeedBadge::Down),
+                        SpeedMode::Speed => Some(SpeedBadge::Up),
+                    };
+                    assert_eq!(speed.badge(), expected, "{speed:?}");
+                    let state = TrayState {
+                        speed,
+                        ..TrayState::default()
+                    };
+                    assert_eq!(state.badge(), expected);
+                }
+            }
+        }
+    }
+
+    /// The count of dark pixels (the arrow and the rim) in each row of the badge's corner, from
+    /// its top.
+    fn ink_rows(rgba: &[u8], size: u32) -> Vec<usize> {
+        let (start, side) = badge_corner(size);
+        (start..start + side)
+            .map(|y| {
+                (start..start + side)
+                    .filter(|&x| {
+                        let at = ((y * size + x) * 4) as usize;
+                        let p = &rgba[at..at + 4];
+                        p[3] > 200 && u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) < 150
+                    })
+                    .count()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_badge_changes_only_the_icons_corner_at_every_size_and_points_the_right_way() {
+        for size in PIXMAP_SIZES.into_iter().chain([20, 40]) {
+            for icon in TrayIcon::ALL {
+                let plain = badged_rgba(icon, size, None).expect("the icon draws");
+                assert_eq!(plain, rasterise_rgba(icon.svg(), size).unwrap());
+                let (start, side) = badge_corner(size);
+                assert!(side * 2 > size && side < size, "{size}: {side}");
+                for badge in [SpeedBadge::Down, SpeedBadge::Up] {
+                    let marked = badged_rgba(icon, size, Some(badge)).unwrap();
+                    assert_eq!(marked.len(), plain.len());
+                    let mut changed_inside = 0;
+                    for y in 0..size {
+                        for x in 0..size {
+                            let at = ((y * size + x) * 4) as usize;
+                            let inside = x >= start && y >= start;
+                            if marked[at..at + 4] != plain[at..at + 4] {
+                                assert!(inside, "{size} {icon:?} {badge:?}: ({x}, {y}) changed");
+                                changed_inside += 1;
+                            }
+                        }
+                    }
+                    assert!(changed_inside > 0, "{size} {icon:?} {badge:?}");
+                    // The disc's cyan is there, opaque.
+                    let cyan = marked
+                        .chunks(4)
+                        .any(|p| p[3] == 255 && p[0] < 0x60 && p[1] > 0xb0 && p[2] > 0xc0);
+                    assert!(cyan, "{size} {icon:?} {badge:?}: no cyan");
+                }
+                // Down points down: its head, the larger part of the arrow, is in the lower half of the
+                // disc, Up's in the upper one; the rim is the same in both halves. Up is Down upside
+                // down.
+                if size >= 22 {
+                    let halves = |badge| {
+                        let rows = ink_rows(&badged_rgba(icon, size, Some(badge)).unwrap(), size);
+                        let half = rows.len() / 2;
+                        let top: usize = rows[..half].iter().sum();
+                        let bottom: usize = rows[rows.len() - half..].iter().sum();
+                        (top, bottom)
+                    };
+                    let (top, bottom) = halves(SpeedBadge::Down);
+                    assert!(
+                        bottom > top,
+                        "{size} {icon:?}: down {top} above, {bottom} below"
+                    );
+                    let (top, bottom) = halves(SpeedBadge::Up);
+                    assert!(
+                        top > bottom,
+                        "{size} {icon:?}: up {top} above, {bottom} below"
+                    );
+                    // On nothing, Up is Down upside down, pixel for pixel.
+                    let blank = |badge| {
+                        let mut rgba = vec![0_u8; (size * size * 4) as usize];
+                        draw_badge(&mut rgba, size, badge);
+                        rgba
+                    };
+                    let (down, up) = (blank(SpeedBadge::Down), blank(SpeedBadge::Up));
+                    let row = (size * 4) as usize;
+                    // Flipped about the disc's centre, the corner's: the corner's rows swap.
+                    let (start, side) = badge_corner(size);
+                    for y in 0..side {
+                        let a = ((start + y) * size * 4) as usize;
+                        let b = ((start + side - 1 - y) * size * 4) as usize;
+                        assert_eq!(
+                            up[a..a + row],
+                            down[b..b + row],
+                            "{size}: row {y} of the corner"
+                        );
+                    }
+                }
+            }
+        }
+        // A buffer of the wrong length is left alone.
+        let mut short = vec![0_u8; 10];
+        draw_badge(&mut short, 16, SpeedBadge::Up);
+        assert_eq!(short, vec![0_u8; 10]);
     }
 }

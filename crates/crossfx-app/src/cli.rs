@@ -404,6 +404,27 @@ pub struct Cli {
     )]
     pub noise_suppression: Option<NoiseSuppressionOverride>,
 
+    /// The speed mode the browser script plays every player at: `original` (also `normal`),
+    /// `slowed`, `speed` or `slowed_reverb` (also `slowed-reverb`, `slowed+reverb`).
+    ///
+    /// A CrossFX addition (item 3.10). It needs the browser script, installed from Settings >
+    /// Browser; the rates, the reverb strength and remembering the mode are set there. Refused
+    /// while the speed modes are hidden.
+    #[arg(
+        long = "speed-mode",
+        alias = "speed_mode",
+        value_name = "MODE",
+        value_parser = parse_speed_mode
+    )]
+    pub speed_mode: Option<crossfx_core::SpeedMode>,
+
+    /// Print a fresh link to the browser script's landing page, valid for ten minutes, and exit.
+    ///
+    /// A CrossFX addition (item 3.10), for a browser on which the window's button cannot open the
+    /// page. It asks the running CrossFX, like `--status`, and opens nothing by itself.
+    #[arg(long = "browser-install-url", alias = "browser_install_url")]
+    pub browser_install_url: bool,
+
     /// Give an application a playback preset of its own, `APP=PRESET`, or `APP=default` to have
     /// it follow the output lane's preset again. May be given more than once.
     ///
@@ -787,6 +808,9 @@ pub enum Command {
         /// One JSON object rather than one line per application.
         json: bool,
     },
+    /// Print a fresh landing-page link of the `link` kind for the browser script and do nothing
+    /// else (item 3.10, design §5.4). A question for the running instance, like `Status`.
+    BrowserInstallUrl,
     Power(PowerCommand),
     Preset(PresetCommand),
     Output(OutputCommand),
@@ -798,6 +822,8 @@ pub enum Command {
     EditDirection(DeviceDirection),
     /// The microphone's global noise-suppression override.
     NoiseSuppression(NoiseSuppressionOverride),
+    /// The speed mode the browser script applies (`--speed-mode`, item 3.10).
+    SpeedMode(crossfx_core::SpeedMode),
     /// The preset an application runs through in one direction (`--app-preset`,
     /// `--app-input-preset`). `app` is the text the user named it by; the store resolves it.
     AppPreset {
@@ -938,6 +964,9 @@ impl Cli {
         if self.list_apps {
             return vec![Command::ListApps { json: self.json }];
         }
+        if self.browser_install_url {
+            return vec![Command::BrowserInstallUrl];
+        }
         if self.watch {
             return vec![Command::Watch {
                 json: self.json,
@@ -994,6 +1023,9 @@ impl Cli {
         }
         if let Some(choice) = self.noise_suppression {
             commands.push(Command::NoiseSuppression(choice));
+        }
+        if let Some(mode) = self.speed_mode {
+            commands.push(Command::SpeedMode(mode));
         }
         if let Some(bands) = self.num_bands {
             commands.push(Command::NumBands(bands));
@@ -1126,7 +1158,7 @@ impl Cli {
     /// `--list-apps` — rather than something to do, so the window is left alone.
     #[must_use]
     pub const fn is_query(&self) -> bool {
-        self.status || self.watch || self.self_test || self.list_apps
+        self.status || self.watch || self.self_test || self.list_apps || self.browser_install_url
     }
 
     fn power_command(&self) -> Option<PowerCommand> {
@@ -1260,6 +1292,9 @@ impl Command {
             // application's preset is one too, and like `--preset` it is chosen once the preset
             // lists are read, so a name neither list has is still refused, on stderr.
             Self::EditDirection(_) | Self::NoiseSuppression(_) | Self::AppPreset { .. } => true,
+            // Chosen at start like any setting; a stored mode is the settings file's, while
+            // remembering is on.
+            Self::SpeedMode(_) => true,
             // A toggle of a window that is not there yet brings it up: `main` reads it as `--show`.
             Self::Window(window) => matches!(window, WindowCommand::Hide | WindowCommand::Toggle),
             // Questions for a running instance, which a cold start proves there is not; `main`
@@ -1268,6 +1303,7 @@ impl Command {
             | Self::Watch { .. }
             | Self::SelfTest { .. }
             | Self::ListApps { .. }
+            | Self::BrowserInstallUrl
             | Self::Quit => false,
         }
     }
@@ -1297,6 +1333,8 @@ impl Command {
             // Answers with the applications hidden at Everything rather than refusing, as D-Bus's
             // `ListApps` does.
             Self::ListApps { .. } => ParityClass::Full,
+            // The speed modes are CrossFX's own, hidden at Everything (design §5.4).
+            Self::SpeedMode(_) | Self::BrowserInstallUrl => ParityClass::Full,
             Self::Power(power) => match power {
                 PowerCommand::On | PowerCommand::Off => ParityClass::Interface,
                 // `--toggle-power` is the stand-in for the original's hotkey, which never raised
@@ -1453,6 +1491,14 @@ fn parse_language(value: &str) -> Result<String, String> {
                 codes.join(", ")
             )
         })
+}
+
+/// `--speed-mode`'s value, and D-Bus's `SetSpeedMode`'s: a mode's key or one of its aliases, in any
+/// case ([`crossfx_core::SpeedMode::parse`]).
+pub(crate) fn parse_speed_mode(value: &str) -> Result<crossfx_core::SpeedMode, String> {
+    crossfx_core::SpeedMode::parse(value).ok_or_else(|| {
+        format!("expected original, normal, slowed, speed or slowed_reverb, got `{value}`")
+    })
 }
 
 /// `--noise-suppression`'s value; D-Bus's `SetNoiseSuppression` reads its argument with it too.

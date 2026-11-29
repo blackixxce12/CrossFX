@@ -24,14 +24,14 @@
 
 use crossfx_core::i18n::{self, LANGUAGES};
 use crossfx_core::{
-    AppKey, AudioDevice, DeviceDirection, InterfaceFont, Platform, Settings, ThemeMode, ViewMode,
-    WindowsParity,
+    AppKey, AudioDevice, DeviceDirection, InterfaceFont, Platform, Settings, SpeedMode, ThemeMode,
+    ViewMode, WindowsParity,
 };
 use crossfx_ui::dialogs::settings::{
     self, AppLane, AppRow, DevicePriority, FontMessage, FontPane, GilroyFound, NavIcons,
     SettingsDialog, SettingsState, SettingsTab, WINDOW_SIZE,
 };
-use crossfx_ui::state::PresetEntry;
+use crossfx_ui::state::{BrowserSummary, PresetEntry, SpeedReverbTrouble};
 use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, typeface, views};
 use egui::epaint::ClippedShape;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2, pos2};
@@ -171,6 +171,19 @@ fn problems(
         }
     }
     found
+}
+
+/// A text of Settings ▸ Browser that begins above its scroll area's edge and runs under it, because
+/// the column scrolls. The pane draws every item whole, and
+/// `every_language_fits_the_browser_pane_in_each_of_its_states` reads it scrolled to its end too.
+/// Sideways it is held to the rule like any text.
+fn scrolled_under(window: &str, painted: &Painted) -> bool {
+    window.contains("settings-browser")
+        && !painted.elided
+        && painted.rect.left() >= painted.clip.left() - SLACK
+        && painted.rect.right() <= painted.clip.right() + SLACK
+        && painted.rect.top() < painted.clip.bottom()
+        && painted.rect.bottom() > painted.clip.bottom()
 }
 
 /// The cuts the design makes on purpose.
@@ -351,6 +364,7 @@ fn tab_name(tab: SettingsTab) -> &'static str {
         SettingsTab::Help => "help",
         SettingsTab::Microphone => "microphone",
         SettingsTab::Applications => "applications",
+        SettingsTab::Browser => "browser",
         SettingsTab::Experimental => "experimental",
     }
 }
@@ -444,8 +458,150 @@ fn every_language_fits_every_settings_pane_on_both_platforms() {
                         &window,
                         WINDOW_SIZE,
                         &settings_window(&state),
-                        |p| designed_cut(&window, p),
+                        |p| designed_cut(&window, p) || scrolled_under(&window, p),
                     ));
+                }
+            }
+        }
+        found
+    });
+}
+
+/// Settings ▸ Browser over each thing it can have to say (item 3.10): never seen, silent for
+/// days, connected with every warning at once and a message under the buttons, an older script
+/// polling, a lost key, the ports busy, and the speed modes hidden.
+fn browser_states(platform: Platform) -> Vec<(&'static str, SettingsState)> {
+    let base = || settings_state(platform, SettingsTab::Browser, WindowsParity::Off);
+    let with = |what, browser: BrowserSummary, edit: &dyn Fn(&mut SettingsState)| {
+        let mut state = base();
+        state.browser = browser;
+        edit(&mut state);
+        (what, state)
+    };
+    let none = |_: &mut SettingsState| {};
+    let connected = BrowserSummary {
+        listening: true,
+        frames: 3,
+        playing: 2,
+        late: 1,
+        duplicates: 1,
+        unsupported_handlers: 1,
+        stale_install_fetches: 2,
+        scriptcat_unofficial: true,
+        script: 1,
+        oldest_script: Some(1),
+        script_seen: 1,
+        reverb_trouble: Some(SpeedReverbTrouble::OriginalFxSound),
+        port_line: Some(i18n::tr_args(
+            "Port %s is in use by another program. CrossFX is running on port %s.",
+            &["27463", "21463"],
+        )),
+        ..BrowserSummary::default()
+    };
+    vec![
+        with("never seen", BrowserSummary::default(), &none),
+        with(
+            "silent",
+            BrowserSummary {
+                listening: true,
+                script: 1,
+                script_seen: 1,
+                last_seen_days: Some(12),
+                ..BrowserSummary::default()
+            },
+            &|state| state.speed_pick = Some(SpeedMode::Speed),
+        ),
+        with("connected, every warning", connected.clone(), &|state| {
+            state.settings.speed_mode = SpeedMode::SlowedReverb;
+            state.speed_pick = Some(SpeedMode::SlowedReverb);
+            state.browser_message = Some(i18n::tr("Link copied"));
+        }),
+        with(
+            "an older script",
+            BrowserSummary {
+                script: 2,
+                oldest_script: Some(1),
+                ..connected.clone()
+            },
+            &none,
+        ),
+        with(
+            "key lost",
+            BrowserSummary {
+                key_lost: true,
+                script: 1,
+                script_seen: 1,
+                last_seen_days: Some(0),
+                ..BrowserSummary::default()
+            },
+            &|state| state.browser_message = Some(i18n::tr("Could not open the link")),
+        ),
+        with(
+            "ports busy",
+            BrowserSummary {
+                ports_busy: true,
+                ..BrowserSummary::default()
+            },
+            &none,
+        ),
+        with("hidden", BrowserSummary::default(), &|state| {
+            state.settings.speed_modes_off = true;
+        }),
+    ]
+}
+
+/// Every text of the Settings window over `state`, its scrolling column turned to its end.
+fn settings_window_scrolled(state: &SettingsState) -> Vec<Painted> {
+    let palette = Palette::new(ThemeMode::Dark);
+    let mut icons = NavIcons::new();
+    let mut assets = AssetCache::new();
+    let outer = Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE);
+    let pane = settings::pane_rect(crossfx_ui::dialogs::content_rect(outer));
+    let over = settings::browser_body_rect(pane).center();
+    let wheel = Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -10_000.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: egui::Modifiers::default(),
+    };
+    let mut frames = vec![
+        vec![Event::PointerMoved(over)],
+        vec![Event::PointerMoved(over), wheel],
+    ];
+    frames.extend(std::iter::repeat_with(Vec::new).take(30));
+    paint(WINDOW_SIZE, &frames, |ui| {
+        let _ = SettingsDialog::new(state).show(ui, outer, palette, &mut assets, &mut icons);
+    })
+}
+
+#[test]
+fn every_language_fits_the_browser_pane_in_each_of_its_states() {
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            let system = if platform == Platform::LINUX {
+                "linux"
+            } else {
+                "windows"
+            };
+            for (what, state) in browser_states(platform) {
+                for (scrolled, painted) in [
+                    ("top", settings_window(&state)),
+                    ("end", settings_window_scrolled(&state)),
+                ] {
+                    let window = format!("{code} {system} settings-browser {what} {scrolled}");
+                    // Turned to its end, a text that begins above the column's top is one
+                    // scrolled out of sight there.
+                    found.extend(problems(&window, WINDOW_SIZE, &painted, |p| {
+                        designed_cut(&window, p)
+                            || scrolled_under(&window, p)
+                            || (scrolled == "end"
+                                && !p.elided
+                                && p.rect.top() < p.clip.top()
+                                && p.rect.left() >= p.clip.left() - SLACK
+                                && p.rect.right() <= p.clip.right() + SLACK)
+                    }));
                 }
             }
         }

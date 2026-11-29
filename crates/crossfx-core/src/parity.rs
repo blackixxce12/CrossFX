@@ -466,6 +466,22 @@ impl WindowsParity {
     }
 }
 
+/// The speed modes' class (item 3.10, design §5.1): a feature the original does not have, hidden
+/// and stopped at Everything — the selector, the menu and tray rows, Settings ▸ Browser, the
+/// command line (refused), the D-Bus method and the loopback server.
+pub const SPEED_MODES: ParityClass = ParityClass::Full;
+
+impl WindowsParity {
+    /// Whether this level hides and stops the speed modes ([`SPEED_MODES`]), read as it runs
+    /// ([`WindowsParity::offered_or_below`]): Everything, which this version does not offer, runs
+    /// as Interface and sound and hides nothing. The user's own switch is the other half of
+    /// `Settings::speed_modes_hidden`.
+    #[must_use]
+    pub const fn speed_modes_hidden(self) -> bool {
+        self.offered_or_below().changes(SPEED_MODES)
+    }
+}
+
 /// What the command line and D-Bus answer to Everything, which this version does not offer
 /// ([`WindowsParity::offered`]). Plain English, as every refusal of theirs, and the same on both
 /// platforms: the mode's name is the interface's, «Like the original FxSound LLC», on both.

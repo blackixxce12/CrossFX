@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- The rate cases (WP10): an element in the document, one never attached, one in a closed
+     shadow root, one the page set to its own rate and pitch flag (1.5, false) before any mode,
+     and a cross-origin frame with its own. The button starts all four here; the frame has its
+     own button. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CrossFX e2e: rates</title>
+</head>
+<body>
+<audio id="attached" src="/tone.wav" loop preload="auto"></audio>
+<audio id="own" src="/tone.wav" loop preload="auto"></audio>
+<button id="play" type="button">Play</button>
+<div id="host"></div>
+<iframe id="frame" src="http://cdn.crossfx.test:{PORT}/frame.html" width="300" height="80"></iframe>
+<script>
+  window.e2e = { detached: null, inShadow: null };
+  document.getElementById('play').addEventListener('click', function () {
+    document.getElementById('attached').play();
+    // The page's own rate and pitch flag, which Normal must put back as they were (review ub11).
+    var own = document.getElementById('own');
+    own.playbackRate = 1.5;
+    own.preservesPitch = false;
+    own.play();
+    // Never attached: only the play() hook can see it.
+    var detached = new Audio('/tone.wav');
+    detached.loop = true;
+    detached.play();
+    window.e2e.detached = detached;
+    // In a closed shadow root, started by `autoplay`, not by play(): only the attachShadow hook's
+    // listeners on the root see its events.
+    var root = document.getElementById('host').attachShadow({ mode: 'closed' });
+    var inShadow = document.createElement('audio');
+    inShadow.loop = true;
+    inShadow.autoplay = true;
+    inShadow.src = '/tone.wav';
+    root.appendChild(inShadow);
+    window.e2e.inShadow = inShadow;
+  });
+</script>
+</body>
+</html>

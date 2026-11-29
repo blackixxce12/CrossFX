@@ -1,0 +1,1106 @@
+//! The routes and the state behind them (design §2.2, §2.3, §7.2): everything the server answers,
+//! with no thread and no socket, so that the tests drive it with a fake clock.
+//!
+//! [`Core`] holds the served snapshot (`version`, `mode_since`, the effective mode and rate, the
+//! reverb parameters, `crossfx_available`, `crossfx_engaged`), the clients table the scripts'
+//! heartbeats fill, the install nonces and the counters of the status. The server
+//! ([`super::Server`]) keeps one behind a mutex; workers call [`Core::handle`] per request and
+//! [`Core::housekeep`] at most every 250 ms.
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::Serialize;
+
+use crossfx_core::SpeedMode;
+
+use super::NonceKind;
+use super::http::{Request, Response};
+use super::managers::{self, ManagerStatus};
+use super::page::{self, EXPIRED_CSP, LANDING_CSP, Landing, PAGE_JS};
+use super::script::{self, SiteLists};
+use super::secrets::{Secrets, constant_time_eq};
+
+/// How long a nonce lives (design §2.2: 10 minutes, any number of fetches).
+pub const NONCE_LIFE_MS: u64 = 10 * 60 * 1000;
+/// The fallback for opening the install tab when the landing page never loads (design §5.2).
+pub const OPEN_FALLBACK_MS: u64 = 10_000;
+/// How long a client entry lives after its last poll (Chrome's once-a-minute timers included).
+pub const CLIENT_LIFE_MS: u64 = 90_000;
+/// The most client entries kept; the least recently seen goes first.
+pub const MAX_CLIENTS: usize = 256;
+/// The most live nonces kept; the oldest goes first.
+pub const MAX_NONCES: usize = 32;
+/// How long a report keeps the reverb gate up (design §2.3: the falling edge 1.5 s after the
+/// last report that needed it).
+pub const GATE_HOLD_MS: u64 = 1500;
+/// The shortest spacing of version bumps for a rate, strength or reverb-state change (a slider
+/// drag): at most four a second, and the last value once the drag stops (design §2.2).
+pub const COALESCE_MS: u64 = 250;
+/// The spacing of housekeeping rounds.
+pub const HOUSEKEEPING_MS: u64 = 250;
+/// The shortest spacing of the "clients changed" event to the app.
+pub const COUNTS_EVENT_MS: u64 = 1000;
+/// The fastest and slowest rate the server ever serves.
+pub const RATE_LIMITS: (f64, f64) = (0.5, 2.0);
+/// The poll interval the scripts are told while playing.
+pub const POLL_MS: u32 = 500;
+/// The largest count a report may carry; larger values are clamped (versions are not).
+pub const COUNT_MAX: u16 = 999;
+
+/// The reverb parameters served in Slowed + Reverb: the strength and what the Hall plays at it
+/// ([`crossfx_core::reverb::HallTuning::settings`]), so that the in-page reverb follows the
+/// strength slider and a tuning override with no script change (design §2.3).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ReverbParams {
+    /// The strength, 10–100 % (informational for the script).
+    pub strength: u8,
+    /// Pre-delay, ms.
+    pub pre_ms: f32,
+    /// High-pass corner, Hz.
+    pub hp_hz: f32,
+    /// Damping corner, Hz.
+    pub damp_hz: f32,
+    /// The tail length of the Hall's effective decay, s.
+    pub rt60_s: f32,
+    /// The Hall's effective wet level, dB (−12–0; the page caps its own at −1).
+    pub wet_db: f32,
+}
+
+impl ReverbParams {
+    /// The parameters at `strength` under `tuning`, rounded for the wire.
+    #[must_use]
+    pub fn new(strength: u8, tuning: &crossfx_core::reverb::HallTuning) -> Self {
+        let settings = tuning.settings(strength);
+        let round = |value: f32, places: i32| {
+            let scale = 10_f32.powi(places);
+            (value * scale).round() / scale
+        };
+        Self {
+            strength: crossfx_core::reverb::clamp_strength(strength),
+            pre_ms: round(settings.pre_ms, 1),
+            hp_hz: round(settings.hp_hz, 1),
+            damp_hz: round(settings.damp_hz, 0),
+            rt60_s: round(settings.rt60_s, 2),
+            wet_db: round(settings.wet_db, 2),
+        }
+    }
+}
+
+/// What the app hands the server: the effective state (design §2.3). `mode` and `rate` are the
+/// effective ones: Normal (no rate) with the power off, at «Like the original» = Everything, or
+/// with Normal selected.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Snapshot {
+    /// The effective mode.
+    pub mode: SpeedMode,
+    /// The selected mode's rate; ignored in Normal.
+    pub rate: Option<f64>,
+    /// The reverb parameters; served only in Slowed + Reverb.
+    pub reverb: Option<ReverbParams>,
+    /// Whether CrossFX's own reverb can sound: false with `reverb_reason` `original_fxsound`,
+    /// `no_output_lane` or `browser_not_on_lane` (design §2.3, §5.4).
+    pub crossfx_available: bool,
+}
+
+impl Snapshot {
+    /// Normal speed, nothing else: what the server serves before the app's first snapshot and
+    /// while it stops.
+    #[must_use]
+    pub const fn normal() -> Self {
+        Self {
+            mode: SpeedMode::Original,
+            rate: None,
+            reverb: None,
+            crossfx_available: true,
+        }
+    }
+
+    /// The snapshot as served: no rate or reverb in Normal, the rate clamped to
+    /// [`RATE_LIMITS`] and rounded to the setting's step, the reverb only in Slowed + Reverb.
+    #[must_use]
+    pub fn normalised(self) -> Self {
+        if self.mode == SpeedMode::Original {
+            return Self {
+                rate: None,
+                reverb: None,
+                ..self
+            };
+        }
+        let rate = self
+            .rate
+            .filter(|rate| rate.is_finite())
+            .or_else(|| self.mode.default_rate())
+            .map(|rate| (rate.clamp(RATE_LIMITS.0, RATE_LIMITS.1) * 100.0).round() / 100.0);
+        Self {
+            rate,
+            reverb: if self.mode == SpeedMode::SlowedReverb {
+                self.reverb
+            } else {
+                None
+            },
+            ..self
+        }
+    }
+}
+
+/// What the server tells the app, through the existing waking channel (design §2.2: edges at
+/// once, counts at most once a second).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserEvent {
+    /// Open the install script in a second tab, once per `install` nonce: the landing page has
+    /// loaded (its `page.js` or `seen` was asked for), or 10 s passed without it (design §5.2).
+    OpenScript {
+        /// `http://127.0.0.1:<port>/install/<N>/crossfx.user.js`.
+        url: String,
+    },
+    /// The reverb gate's edge: CrossFX's Hall should engage (true) or disengage (false).
+    Engaged(bool),
+    /// The clients or the status counts changed.
+    Clients,
+}
+
+/// One frame's last report (design §2.3, the clients table).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Client {
+    seen_ms: u64,
+    d: bool,
+    m: u16,
+    p: u16,
+    r: u16,
+    q: u16,
+    x: u16,
+    t: bool,
+    h: String,
+    e: String,
+    j: bool,
+    w: String,
+    o: bool,
+    s: u16,
+    k: u64,
+    v: u64,
+    /// The time and version of this frame's last report that asked for CrossFX's reverb: the gate
+    /// holds 1.5 s past it, whatever the frame reports since (design §2.3, §4.6).
+    need: Option<(u64, u64)>,
+}
+
+impl Client {
+    /// Whether this report asks for CrossFX's reverb: an audible element at our rate that is
+    /// neither reverbed in the page nor pending.
+    fn asks_reverb(&self) -> bool {
+        u32::from(self.p) > u32::from(self.r) + u32::from(self.q)
+    }
+
+    /// Whether this frame holds the gate at `now_ms`: a report asked for the reverb within the
+    /// last 1.5 s, at a version the current mode began at or after.
+    fn holds_gate(&self, now_ms: u64, mode_since: u64) -> bool {
+        self.need.is_some_and(|(at, version)| {
+            now_ms.saturating_sub(at) < GATE_HOLD_MS && version >= mode_since
+        })
+    }
+
+    /// The same report without its time, to tell a change from a repeat.
+    fn same_counts(&self, other: &Self) -> bool {
+        Self {
+            seen_ms: 0,
+            need: None,
+            ..self.clone()
+        } == Self {
+            seen_ms: 0,
+            need: None,
+            ..other.clone()
+        }
+    }
+}
+
+/// What a landing page's `hello` said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    script: u16,
+    handler: String,
+    late: bool,
+}
+
+/// One install link.
+#[derive(Debug, Clone)]
+struct Nonce {
+    id: String,
+    kind: NonceKind,
+    created_ms: u64,
+    fetched: bool,
+    seen: Option<Seen>,
+    opened: bool,
+}
+
+/// The status's `origins`: the `Origin` values seen since start, by kind (design §7.2, for L4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Origins {
+    /// No `Origin`.
+    pub absent: u64,
+    /// An extension scheme (`chrome-extension:`, `moz-extension:`, …).
+    pub extension: u64,
+    /// `http:` or `https:`.
+    pub web: u64,
+    /// `null`.
+    pub null: u64,
+}
+
+/// The status's `fetch_site`: the `Sec-Fetch-Site` values seen on the API paths since start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct FetchSites {
+    /// No `Sec-Fetch-Site`.
+    pub absent: u64,
+    /// `none`.
+    pub none: u64,
+    /// `same-origin`.
+    #[serde(rename = "same-origin")]
+    pub same_origin: u64,
+    /// `same-site`.
+    #[serde(rename = "same-site")]
+    pub same_site: u64,
+    /// `cross-site`.
+    #[serde(rename = "cross-site")]
+    pub cross_site: u64,
+}
+
+/// Frames by the world they run in (design §2.1.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Worlds {
+    /// The page world.
+    pub page: u32,
+    /// Firefox's content world.
+    pub gecko: u32,
+    /// An isolated world.
+    pub isolated: u32,
+}
+
+/// The `speed_mode.browser` object of `--status --json` (design §5.4), the part the server
+/// knows: everything but the reverb's own lines. Additive under schema 1. Never a secret or a
+/// nonce: `key` only says that the secrets exist.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BrowserStatus {
+    /// `"127.0.0.1:<port>"` while listening.
+    pub listening: Option<String>,
+    /// Why not listening: `ports_busy`, `secrets_unreadable`, `start_failed`, or null.
+    pub error: Option<String>,
+    /// Whether the preferred port (the first of the search order) was held by another program.
+    pub preferred_port_taken: bool,
+    /// Whether the script's secrets exist.
+    pub key: bool,
+    /// Frames that polled within the last 90 s.
+    pub frames: u32,
+    /// Audible elements playing at our rate, over all frames.
+    pub playing: u32,
+    /// Of those, reverbed in the page.
+    pub reverb_in_page: u32,
+    /// Of those, still pending in the page.
+    pub pending_in_page: u32,
+    /// Playing elements the script does not control.
+    pub uncontrolled: u32,
+    /// Frames whose script started late.
+    pub late: u32,
+    /// The revision of the site lists served.
+    pub sites_rev: u64,
+    /// Frames of a manager that is not supported.
+    pub unsupported_handlers: u32,
+    /// Frames whose script answered a second copy's probe.
+    pub duplicates: u32,
+    /// Frames by manager.
+    pub handlers: BTreeMap<String, u32>,
+    /// Frames by engine.
+    pub engines: BTreeMap<String, u32>,
+    /// Frames by world.
+    pub worlds: Worlds,
+    /// Frames whose hooks failed their self-check.
+    pub hook_misses: u32,
+    /// The revision served.
+    pub script: u32,
+    /// The oldest revision among the frames, if any polls.
+    pub oldest_script: Option<u32>,
+    /// The newest revision ever seen polling (`browser.toml`), 0 for never.
+    pub script_seen: u32,
+    /// Days since a script last polled, if one ever did.
+    pub last_seen_days: Option<u32>,
+    /// Requests for the script under a dead install link (a Greasemonkey 4 update check, or an
+    /// old link).
+    pub stale_install_fetches: u64,
+    /// `Origin` values seen.
+    pub origins: Origins,
+    /// `Sec-Fetch-Site` values seen on the API paths.
+    pub fetch_site: FetchSites,
+    /// Connections proven to come from another OS user, dropped unanswered (Linux and Windows;
+    /// review findings pa1, pa2; `browser::peer`).
+    pub other_users: u64,
+    /// Windows: connections dropped unanswered because their client process could not be proven
+    /// this user's — usually another account's program, which a standard user cannot inspect,
+    /// but possibly also this user's own program run elevated beside a CrossFX that is not (for
+    /// example Firefox run as administrator) or a security product proxying local connections.
+    /// Its reasons are logged, once each. Always 0 on Linux.
+    pub unidentified_clients: u64,
+}
+
+/// The routes, parsed from a path that passed the parser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    Hello,
+    State,
+    Landing(String),
+    PageJs(String),
+    Seen(String),
+    Script(String),
+    Other,
+}
+
+impl Route {
+    fn of(path: &str) -> Self {
+        match path {
+            "/v1/hello" => return Self::Hello,
+            "/v1/state" => return Self::State,
+            _ => {}
+        }
+        let Some(rest) = path.strip_prefix("/install/") else {
+            return Self::Other;
+        };
+        let Some((nonce, file)) = rest.split_once('/') else {
+            return Self::Other;
+        };
+        if !is_nonce(nonce) {
+            return Self::Other;
+        }
+        let nonce = nonce.to_owned();
+        match file {
+            "" => Self::Landing(nonce),
+            "page.js" => Self::PageJs(nonce),
+            "seen" => Self::Seen(nonce),
+            "crossfx.user.js" => Self::Script(nonce),
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Whether `text` is a nonce: 32 lower-case hex digits.
+fn is_nonce(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// The destinations an install page or script may never be loaded as (design §7.2).
+fn forbidden_dest(dest: &str) -> bool {
+    matches!(
+        dest,
+        "script"
+            | "style"
+            | "worker"
+            | "sharedworker"
+            | "serviceworker"
+            | "iframe"
+            | "frame"
+            | "object"
+            | "embed"
+            | "image"
+    )
+}
+
+/// A count from the query: an integer clamped to 0–999, 0 when absent or not a number.
+fn count(request: &Request, name: &str) -> u16 {
+    request
+        .param(name)
+        .and_then(|value| value.parse::<u64>().ok())
+        .map_or(0, |value| {
+            u16::try_from(value.min(u64::from(COUNT_MAX))).unwrap_or(COUNT_MAX)
+        })
+}
+
+/// A flag from the query: `1` is true.
+fn flag(request: &Request, name: &str) -> bool {
+    request.param(name) == Some("1")
+}
+
+/// A version-like number from the query, unclamped (design §2.3; WP3's report: a version
+/// clamped at 999 would break the gate after minutes of slider drags).
+fn number(request: &Request, name: &str) -> Option<u64> {
+    request.param(name).and_then(|value| value.parse().ok())
+}
+
+/// A word from the query (already checked against `[A-Za-z0-9._-]{0,32}` by the parser).
+fn word(request: &Request, name: &str) -> String {
+    request.param(name).unwrap_or_default().to_owned()
+}
+
+/// What one request is handled with besides the request itself.
+pub struct Context<'a> {
+    /// Milliseconds on the server's clock.
+    pub now_ms: u64,
+    /// Today, in Unix days, for `last_seen_day`.
+    pub day: u32,
+    /// The interface language's table code.
+    pub language: &'a str,
+    /// The interface language's translation.
+    pub tr: &'a dyn Fn(&str) -> String,
+}
+
+/// The server's state (see the module's notes).
+pub struct Core {
+    instance: String,
+    secrets: Secrets,
+    port: u16,
+    ports: Vec<u16>,
+    scriptcat: ManagerStatus,
+    sites: SiteLists,
+    version: u64,
+    mode_since: u64,
+    served: Snapshot,
+    pending: Option<Snapshot>,
+    last_bump_ms: Option<u64>,
+    engaged: bool,
+    clients: HashMap<String, Client>,
+    nonces: Vec<Nonce>,
+    stale_install_fetches: u64,
+    origins: Origins,
+    fetch_site: FetchSites,
+    script_seen: u32,
+    last_seen_day: Option<u32>,
+    file_dirty: bool,
+    counts_dirty: bool,
+    last_counts_event_ms: Option<u64>,
+    events: Vec<BrowserEvent>,
+}
+
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the secrets or a nonce.
+        f.debug_struct("Core")
+            .field("port", &self.port)
+            .field("version", &self.version)
+            .field("mode_since", &self.mode_since)
+            .field("served", &self.served)
+            .field("engaged", &self.engaged)
+            .field("clients", &self.clients.len())
+            .field("nonces", &self.nonces.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where the core starts from.
+#[derive(Debug, Clone)]
+pub struct CoreSetup {
+    /// The instance id: 16 random hex digits, new with every start.
+    pub instance: String,
+    /// `K`, `S`, `E`.
+    pub secrets: Secrets,
+    /// The port bound (the `Host` check, and the URLs it hands out).
+    pub port: u16,
+    /// The candidate ports in the scripts' search order, `last_port` first.
+    pub ports: Vec<u16>,
+    /// ScriptCat's status.
+    pub scriptcat: ManagerStatus,
+    /// The site lists served.
+    pub sites: SiteLists,
+    /// `script_seen` from `browser.toml`.
+    pub script_seen: u32,
+    /// `last_seen_day` from `browser.toml`.
+    pub last_seen_day: Option<u32>,
+}
+
+impl Core {
+    /// A core serving Normal at version 1.
+    #[must_use]
+    pub fn new(setup: CoreSetup) -> Self {
+        Self {
+            instance: setup.instance,
+            secrets: setup.secrets,
+            port: setup.port,
+            ports: setup.ports,
+            scriptcat: setup.scriptcat,
+            sites: setup.sites,
+            version: 1,
+            mode_since: 1,
+            served: Snapshot::normal(),
+            pending: None,
+            last_bump_ms: None,
+            engaged: false,
+            clients: HashMap::new(),
+            nonces: Vec::new(),
+            stale_install_fetches: 0,
+            origins: Origins::default(),
+            fetch_site: FetchSites::default(),
+            script_seen: setup.script_seen,
+            last_seen_day: setup.last_seen_day,
+            file_dirty: false,
+            counts_dirty: false,
+            last_counts_event_ms: None,
+            events: Vec::new(),
+        }
+    }
+
+    // ----------------------------------------------------------------------- the snapshot
+
+    /// The served version.
+    #[must_use]
+    pub const fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// The version at which the current effective mode began.
+    #[must_use]
+    pub const fn mode_since(&self) -> u64 {
+        self.mode_since
+    }
+
+    /// Whether CrossFX's Hall is engaged by the gate (`crossfx_engaged`).
+    #[must_use]
+    pub const fn engaged(&self) -> bool {
+        self.engaged
+    }
+
+    /// The snapshot served now (a coalesced change not yet applied is not in it).
+    #[must_use]
+    pub const fn served(&self) -> Snapshot {
+        self.served
+    }
+
+    /// The instance id.
+    #[must_use]
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    /// Take a new snapshot from the app. A change of the effective mode is served at once, with
+    /// a new `mode_since`, and so is a change of `crossfx_available` (without one); any other
+    /// change (a rate, the strength, the reverb parameters: a slider drag) bumps `version` at most
+    /// every 250 ms, the last value served once the changes stop ([`Core::housekeep`]).
+    pub fn publish(&mut self, snapshot: Snapshot, now_ms: u64) {
+        let snapshot = snapshot.normalised();
+        if snapshot.mode != self.served.mode {
+            self.apply(snapshot, true, now_ms);
+        } else if snapshot.crossfx_available != self.served.crossfx_available {
+            // Not a slider drag: the frames learn at their next poll whether CrossFX's reverb can
+            // sound (§2.3, V2-4), as the speakers already do (review finding pb4).
+            self.apply(snapshot, false, now_ms);
+        } else if snapshot == self.served {
+            self.pending = None;
+        } else if self
+            .last_bump_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= COALESCE_MS)
+        {
+            self.apply(snapshot, false, now_ms);
+        } else {
+            self.pending = Some(snapshot);
+        }
+    }
+
+    fn apply(&mut self, snapshot: Snapshot, new_mode: bool, now_ms: u64) {
+        self.served = snapshot;
+        self.pending = None;
+        self.version += 1;
+        if new_mode {
+            self.mode_since = self.version;
+        }
+        self.last_bump_ms = Some(now_ms);
+        // Within the same version: the gate's state follows the new snapshot.
+        let engaged = self.wants_engaged(now_ms);
+        if engaged != self.engaged {
+            self.engaged = engaged;
+            self.events.push(BrowserEvent::Engaged(engaged));
+        }
+    }
+
+    /// Whether some live report asks for CrossFX's reverb now (the raw gate).
+    fn gate(&self, now_ms: u64) -> bool {
+        self.clients
+            .values()
+            .any(|client| client.holds_gate(now_ms, self.mode_since))
+    }
+
+    /// Whether the Hall should be engaged: the gate is up, the mode is Slowed + Reverb and
+    /// CrossFX's reverb can sound (with it unavailable, `crossfx_engaged` stays false, §4.6).
+    fn wants_engaged(&self, now_ms: u64) -> bool {
+        self.served.mode == SpeedMode::SlowedReverb
+            && self.served.crossfx_available
+            && self.gate(now_ms)
+    }
+
+    /// Follow the gate: an edge changes `crossfx_engaged`, bumps `version` (never `mode_since`)
+    /// and tells the app.
+    fn follow_gate(&mut self, now_ms: u64) {
+        let engaged = self.wants_engaged(now_ms);
+        if engaged != self.engaged {
+            self.engaged = engaged;
+            self.version += 1;
+            self.events.push(BrowserEvent::Engaged(engaged));
+        }
+    }
+
+    // ----------------------------------------------------------------------- housekeeping
+
+    /// One housekeeping round: a coalesced change whose time has come, the gate's falling edge,
+    /// clients and nonces that expired, the install tab's 10 s fallback, and the counts event.
+    pub fn housekeep(&mut self, now_ms: u64) {
+        if let Some(pending) = self.pending
+            && self
+                .last_bump_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= COALESCE_MS)
+        {
+            self.apply(pending, false, now_ms);
+        }
+        self.follow_gate(now_ms);
+        let before = self.clients.len();
+        self.clients
+            .retain(|_, client| now_ms.saturating_sub(client.seen_ms) < CLIENT_LIFE_MS);
+        if self.clients.len() != before {
+            self.counts_dirty = true;
+        }
+        let port = self.port;
+        for nonce in &mut self.nonces {
+            if nonce.kind == NonceKind::Install
+                && !nonce.opened
+                && now_ms.saturating_sub(nonce.created_ms) >= OPEN_FALLBACK_MS
+                && now_ms.saturating_sub(nonce.created_ms) < NONCE_LIFE_MS
+            {
+                nonce.opened = true;
+                self.events.push(BrowserEvent::OpenScript {
+                    url: script_url(port, &nonce.id),
+                });
+            }
+        }
+        self.nonces
+            .retain(|nonce| now_ms.saturating_sub(nonce.created_ms) < NONCE_LIFE_MS);
+        if self.counts_dirty
+            && self
+                .last_counts_event_ms
+                .is_none_or(|last| now_ms.saturating_sub(last) >= COUNTS_EVENT_MS)
+        {
+            self.counts_dirty = false;
+            self.last_counts_event_ms = Some(now_ms);
+            self.events.push(BrowserEvent::Clients);
+        }
+    }
+
+    /// The events gathered since the last call, oldest first.
+    pub fn take_events(&mut self) -> Vec<BrowserEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// `script_seen` and `last_seen_day` when they changed since the last call, to be written to
+    /// `browser.toml`.
+    pub fn take_file_update(&mut self) -> Option<(u32, Option<u32>)> {
+        std::mem::take(&mut self.file_dirty).then_some((self.script_seen, self.last_seen_day))
+    }
+
+    // ----------------------------------------------------------------------- nonces
+
+    /// A new install link of `kind`, made from 16 random bytes; returns its landing URL.
+    ///
+    /// # Errors
+    /// The system's random source failed.
+    pub fn new_nonce(&mut self, kind: NonceKind, now_ms: u64) -> std::io::Result<String> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|err| {
+            std::io::Error::other(format!("the system's random source failed: {err}"))
+        })?;
+        let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        Ok(self.add_nonce(id, kind, now_ms))
+    }
+
+    /// [`Core::new_nonce`] with a given id (the tests').
+    pub fn add_nonce(&mut self, id: String, kind: NonceKind, now_ms: u64) -> String {
+        if self.nonces.len() >= MAX_NONCES {
+            self.nonces.remove(0);
+        }
+        let url = landing_url(self.port, &id);
+        self.nonces.push(Nonce {
+            id,
+            kind,
+            created_ms: now_ms,
+            fetched: false,
+            seen: None,
+            opened: false,
+        });
+        url
+    }
+
+    /// Whether an install link is alive (the server keeps listening for one).
+    #[must_use]
+    pub fn has_live_nonce(&self, now_ms: u64) -> bool {
+        self.nonces
+            .iter()
+            .any(|nonce| now_ms.saturating_sub(nonce.created_ms) < NONCE_LIFE_MS)
+    }
+
+    fn live_nonce(&mut self, id: &str, now_ms: u64) -> Option<&mut Nonce> {
+        self.nonces.iter_mut().find(|nonce| {
+            // The nonce is the install paths' secret: compared in constant time (§7.1).
+            constant_time_eq(nonce.id.as_bytes(), id.as_bytes())
+                && now_ms.saturating_sub(nonce.created_ms) < NONCE_LIFE_MS
+        })
+    }
+
+    /// The landing page has loaded (its `page.js` or `seen` was asked for): an `install` nonce
+    /// opens its script tab now, once.
+    fn landing_loaded(&mut self, id: &str, now_ms: u64) {
+        let port = self.port;
+        let mut url = None;
+        if let Some(nonce) = self.live_nonce(id, now_ms)
+            && nonce.kind == NonceKind::Install
+            && !nonce.opened
+        {
+            nonce.opened = true;
+            url = Some(script_url(port, &nonce.id));
+        }
+        if let Some(url) = url {
+            self.events.push(BrowserEvent::OpenScript { url });
+        }
+    }
+
+    // ----------------------------------------------------------------------- requests
+
+    /// Answer one parsed request, the checks of design §7.2 in order: `Host`, Fetch Metadata,
+    /// `Origin` (counted only), the secret.
+    pub fn handle(&mut self, request: &Request, cx: &Context<'_>) -> Response {
+        // 1. Host: exactly the address bound, which defeats DNS rebinding.
+        if request.host != format!("127.0.0.1:{}", self.port) {
+            return Response::empty(421);
+        }
+        let route = Route::of(&request.path);
+
+        // 2. Fetch Metadata, refused only when present.
+        let site = request.fetch_site.as_deref();
+        let dest = request.fetch_dest.as_deref();
+        match &route {
+            Route::Landing(_) | Route::PageJs(_) | Route::Seen(_)
+                if matches!(site, Some("cross-site" | "same-site")) =>
+            {
+                return Response::empty(403);
+            }
+            Route::Landing(_) | Route::Script(_) if dest.is_some_and(forbidden_dest) => {
+                return Response::empty(403);
+            }
+            Route::Hello | Route::State => {
+                let slot = match site {
+                    None => &mut self.fetch_site.absent,
+                    Some("none") => &mut self.fetch_site.none,
+                    Some("same-origin") => &mut self.fetch_site.same_origin,
+                    Some("same-site") => &mut self.fetch_site.same_site,
+                    Some("cross-site") => &mut self.fetch_site.cross_site,
+                    Some(_) => &mut self.fetch_site.absent,
+                };
+                *slot += 1;
+            }
+            _ => {}
+        }
+
+        // 3. Origin: informational only, on every path.
+        let origin = match request.origin.as_deref() {
+            None => &mut self.origins.absent,
+            Some("null") => &mut self.origins.null,
+            Some(value) if value.starts_with("http://") || value.starts_with("https://") => {
+                &mut self.origins.web
+            }
+            Some(_) => &mut self.origins.extension,
+        };
+        *origin += 1;
+
+        // 4. The secret: the key for the API, a live nonce for the install paths.
+        match route {
+            Route::Hello | Route::State => {
+                let key_ok = request
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| self.secrets.key_matches(key));
+                if !key_ok {
+                    return Response::empty(404);
+                }
+                if route == Route::Hello {
+                    self.hello(request, cx)
+                } else {
+                    self.state(request, cx)
+                }
+            }
+            Route::Landing(id) => self.landing(&id, cx),
+            Route::PageJs(id) => {
+                if self.live_nonce(&id, cx.now_ms).is_none() {
+                    return Response::empty(404);
+                }
+                self.landing_loaded(&id, cx.now_ms);
+                Response::with_body(200, "text/javascript; charset=utf-8", PAGE_JS)
+            }
+            Route::Seen(id) => self.seen(&id, cx),
+            Route::Script(id) => self.script(&id, cx),
+            Route::Other => Response::empty(404),
+        }
+    }
+
+    /// `S` on an answer to a request with the right `K`. Whoever learned `K` — a program that
+    /// held a candidate port before CrossFX's while a script asked it — can therefore read `S`
+    /// here too and then answer the scripts itself (design §7.3 and the "Port squatted" row of
+    /// §2.4): another OS user is kept from it, on Linux and on Windows, because `peer` drops its
+    /// connections before this is reached (review finding pa1, the owner's answer (б)). A program
+    /// of this same user in a sandbox (Flatpak, Snap) or behind a WSL or Docker forward passes
+    /// the peer check and can: the residual risk the design states. API 1 and `S` are unchanged.
+    fn proof(&self, response: Response) -> Response {
+        response.header("X-CrossFX-Proof", self.secrets.proof())
+    }
+
+    /// A script was seen polling: its revision and today, for `browser.toml`.
+    fn note_script(&mut self, revision: u16, day: u32) {
+        let revision = u32::from(revision);
+        if revision > self.script_seen {
+            self.script_seen = revision;
+            self.file_dirty = true;
+            // The app keeps the server listening for a script seen: it learns this one with the
+            // next counts event, whatever the frames report (review finding pa7).
+            self.counts_dirty = true;
+        }
+        if self.last_seen_day != Some(day) {
+            self.last_seen_day = Some(day);
+            self.file_dirty = true;
+        }
+    }
+
+    fn hello(&mut self, request: &Request, cx: &Context<'_>) -> Response {
+        let revision = count(request, "s");
+        self.note_script(revision, cx.day);
+        // An older revision answering an update's page is not the update installed: the page
+        // keeps waiting, and reloads itself once the new one is (review finding pc3).
+        if flag(request, "l")
+            && u32::from(revision) >= script::served_rev()
+            && let Some(id) = request.param("n").map(str::to_owned)
+            && let Some(nonce) = self.live_nonce(&id, cx.now_ms)
+        {
+            nonce.seen = Some(Seen {
+                script: revision,
+                handler: word(request, "h"),
+                late: flag(request, "j"),
+            });
+        }
+        let body = serde_json::json!({
+            "app": "CrossFX",
+            "version": env!("CARGO_PKG_VERSION"),
+            "api": 1,
+            "script": script::served_rev(),
+            "instance": self.instance,
+        });
+        self.proof(Response::with_body(
+            200,
+            "application/json",
+            body.to_string(),
+        ))
+    }
+
+    fn state(&mut self, request: &Request, cx: &Context<'_>) -> Response {
+        let now = cx.now_ms;
+        if let Some(id) = request.param("c").filter(|id| !id.is_empty()) {
+            let mut report = Client {
+                seen_ms: now,
+                d: flag(request, "d"),
+                m: count(request, "m"),
+                p: count(request, "p"),
+                r: count(request, "r"),
+                q: count(request, "q"),
+                x: count(request, "x"),
+                t: flag(request, "t"),
+                h: word(request, "h"),
+                e: word(request, "e"),
+                j: flag(request, "j"),
+                w: word(request, "w"),
+                o: flag(request, "o"),
+                s: count(request, "s"),
+                k: number(request, "k").unwrap_or(0),
+                v: number(request, "v").unwrap_or(0),
+                need: None,
+            };
+            // A version means something only from this instance: a frame still on the last
+            // instance's answer has applied nothing of this one (review finding pa6).
+            let this_instance = request.param("i") == Some(self.instance.as_str());
+            report.need = if this_instance && report.asks_reverb() {
+                Some((now, report.v))
+            } else {
+                self.clients.get(id).and_then(|old| old.need)
+            };
+            self.note_script(report.s, cx.day);
+            match self.clients.get(id) {
+                Some(old) if old.same_counts(&report) => {}
+                _ => self.counts_dirty = true,
+            }
+            if !self.clients.contains_key(id) && self.clients.len() >= MAX_CLIENTS {
+                let oldest = self
+                    .clients
+                    .iter()
+                    .min_by_key(|(_, client)| client.seen_ms)
+                    .map(|(id, _)| id.clone());
+                if let Some(oldest) = oldest {
+                    self.clients.remove(&oldest);
+                }
+            }
+            self.clients.insert(id.to_owned(), report);
+            // A rising edge reaches this very answer.
+            self.follow_gate(now);
+        }
+
+        let same_instance = request.param("i") == Some(self.instance.as_str());
+        let same_version = number(request, "v") == Some(self.version);
+        let same_sites = number(request, "k") == Some(self.sites.rev);
+        if same_instance && same_version && same_sites {
+            return self.proof(Response::empty(204));
+        }
+        let served = self.served;
+        let mut body = serde_json::json!({
+            "app": "CrossFX",
+            "api": 1,
+            "instance": self.instance,
+            "version": self.version,
+            "mode": served.mode.key(),
+            "mode_since": self.mode_since,
+            "rate": served.rate,
+            "preserves_pitch": served.rate.is_none(),
+            "poll_ms": POLL_MS,
+        });
+        if served.mode == SpeedMode::SlowedReverb
+            && let Some(reverb) = served.reverb
+        {
+            let mut value = serde_json::to_value(reverb).unwrap_or_default();
+            value["crossfx_available"] = served.crossfx_available.into();
+            value["crossfx_engaged"] = self.engaged.into();
+            body["reverb"] = value;
+        }
+        if !same_sites {
+            body["sites"] = serde_json::to_value(&self.sites).unwrap_or_default();
+        }
+        self.proof(Response::with_body(
+            200,
+            "application/json",
+            body.to_string(),
+        ))
+    }
+
+    fn landing(&mut self, id: &str, cx: &Context<'_>) -> Response {
+        let port = self.port;
+        let scriptcat = self.scriptcat;
+        let Some(nonce) = self.live_nonce(id, cx.now_ms) else {
+            // A well-formed dead link: the static, secret-free "Link expired" page.
+            return Response::with_body(
+                410,
+                "text/html; charset=utf-8",
+                page::render_expired(cx.language, cx.tr),
+            )
+            .header("Content-Security-Policy", EXPIRED_CSP);
+        };
+        let url = script_url(port, &nonce.id);
+        let html = page::render_landing(
+            &Landing {
+                kind: nonce.kind,
+                script_url: &url,
+                scriptcat,
+                language: cx.language,
+            },
+            cx.tr,
+        );
+        Response::with_body(200, "text/html; charset=utf-8", html)
+            .header("Content-Security-Policy", LANDING_CSP)
+    }
+
+    fn seen(&mut self, id: &str, cx: &Context<'_>) -> Response {
+        let now = cx.now_ms;
+        let Some(nonce) = self.live_nonce(id, now) else {
+            return Response::empty(404);
+        };
+        let left_ms = NONCE_LIFE_MS.saturating_sub(now.saturating_sub(nonce.created_ms));
+        let body = serde_json::json!({
+            "fetched": nonce.fetched,
+            "seen": nonce.seen.is_some(),
+            "script": nonce.seen.as_ref().map(|seen| seen.script),
+            "handler": nonce.seen.as_ref().map(|seen| seen.handler.clone()),
+            "late": nonce.seen.as_ref().is_some_and(|seen| seen.late),
+            "expires_in_s": left_ms / 1000,
+        });
+        self.landing_loaded(id, now);
+        Response::with_body(200, "application/json", body.to_string())
+    }
+
+    fn script(&mut self, id: &str, cx: &Context<'_>) -> Response {
+        let Some(nonce) = self.live_nonce(id, cx.now_ms) else {
+            self.stale_install_fetches += 1;
+            self.counts_dirty = true;
+            return Response::empty(404);
+        };
+        nonce.fetched = true;
+        let note = script::fallback_note(self.scriptcat, cx.tr);
+        let text = script::fill(&script::Fill {
+            secrets: &self.secrets,
+            ports: &self.ports,
+            sites: &self.sites,
+            note: &note,
+        });
+        Response::with_body(200, "text/plain; charset=utf-8", text)
+    }
+
+    // ----------------------------------------------------------------------- status
+
+    /// The server's part of the status at `now_ms`, with `today` in Unix days (`listening`,
+    /// `error` and `preferred_port_taken` are the server's to fill).
+    #[must_use]
+    pub fn status(&self, now_ms: u64, today: u32) -> BrowserStatus {
+        let mut status = BrowserStatus {
+            key: true,
+            sites_rev: self.sites.rev,
+            script: script::served_rev(),
+            script_seen: self.script_seen,
+            last_seen_days: self.last_seen_day.map(|day| today.saturating_sub(day)),
+            stale_install_fetches: self.stale_install_fetches,
+            origins: self.origins,
+            fetch_site: self.fetch_site,
+            ..BrowserStatus::default()
+        };
+        for client in self
+            .clients
+            .values()
+            .filter(|client| now_ms.saturating_sub(client.seen_ms) < CLIENT_LIFE_MS)
+        {
+            status.frames += 1;
+            status.playing += u32::from(client.p);
+            status.reverb_in_page += u32::from(client.r);
+            status.pending_in_page += u32::from(client.q);
+            status.uncontrolled += u32::from(client.x);
+            status.late += u32::from(client.j);
+            status.duplicates += u32::from(client.d);
+            status.hook_misses += u32::from(client.o);
+            if managers::is_unsupported(&client.h, self.scriptcat) {
+                status.unsupported_handlers += 1;
+            }
+            let handler = if client.h.is_empty() {
+                "other"
+            } else {
+                &client.h
+            };
+            *status.handlers.entry(handler.to_owned()).or_default() += 1;
+            if !client.e.is_empty() {
+                *status.engines.entry(client.e.clone()).or_default() += 1;
+            }
+            match client.w.as_str() {
+                "page" => status.worlds.page += 1,
+                "gecko" => status.worlds.gecko += 1,
+                "isolated" => status.worlds.isolated += 1,
+                _ => {}
+            }
+            let revision = u32::from(client.s);
+            status.oldest_script = Some(status.oldest_script.map_or(revision, |r| r.min(revision)));
+        }
+        status
+    }
+}
+
+/// The landing page of nonce `id` on `port`.
+#[must_use]
+pub fn landing_url(port: u16, id: &str) -> String {
+    format!("http://127.0.0.1:{port}/install/{id}/")
+}
+
+/// The install script of nonce `id` on `port`.
+#[must_use]
+pub fn script_url(port: u16, id: &str) -> String {
+    format!("http://127.0.0.1:{port}/install/{id}/crossfx.user.js")
+}
+
+#[cfg(test)]
+mod tests;

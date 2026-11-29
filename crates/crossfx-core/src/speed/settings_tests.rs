@@ -1,0 +1,378 @@
+//! The speed fields of `settings.toml` ([`crate::Settings`]): defaults, the write rules, lenient
+//! reading, compatibility with 1.0, and the hidden helper (design §5.1, §8.1 "core").
+
+use serde::{Deserialize, Serialize};
+
+use crate::parity::{ParityClass, WindowsParity};
+use crate::{ReverbStrength, Settings, SpeedMode, SpeedRates};
+
+/// What a save writes for `settings`: the sanitised file text, as [`Settings::save_to`] writes it.
+fn written(settings: &Settings) -> String {
+    let mut checked = settings.clone();
+    checked.sanitise();
+    toml::to_string_pretty(&checked).expect("serialise")
+}
+
+/// `text` loaded as a file on disk, and whether the file was moved aside.
+fn load_text(text: &str) -> (Settings, bool) {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, text).expect("write");
+    let loaded = Settings::load_from(&path);
+    (loaded, Settings::bad_path(&path).exists())
+}
+
+const SPEED_KEYS: [&str; 7] = [
+    "speed_modes_off",
+    "speed_mode_remember",
+    "speed_mode",
+    "speed_rate_slowed",
+    "speed_rate_speed",
+    "speed_rate_slowed_reverb",
+    "speed_reverb_strength",
+];
+
+/// The lines of `text` that set one of the speed keys.
+fn speed_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            SPEED_KEYS
+                .iter()
+                .any(|key| line.split(" = ").next() == Some(*key))
+        })
+        .collect()
+}
+
+#[test]
+fn the_speed_settings_default_to_the_owners_values_and_write_nothing() {
+    let s = Settings::default();
+    assert!(!s.speed_modes_off, "visible to everyone (9.15 b)");
+    assert!(!s.speed_mode_remember, "off by default (9.5)");
+    assert_eq!(s.speed_mode, SpeedMode::Original);
+    assert_eq!(s.speed_rate_slowed, 0.85);
+    assert_eq!(s.speed_rate_speed, 1.25);
+    assert_eq!(s.speed_rate_slowed_reverb, 0.85);
+    assert_eq!(s.speed_reverb_strength, 50);
+    assert_eq!(s.reverb_strength(), ReverbStrength::DEFAULT);
+    assert_eq!(s.speed_rates(), SpeedRates::default());
+    let text = written(&s);
+    assert!(speed_lines(&text).is_empty(), "{text}");
+}
+
+#[test]
+fn a_1_0_file_loads_with_the_speed_defaults() {
+    let (loaded, moved) = load_text(
+        "power = true\noutput_preset = \"Rock\"\nlanguage = \"ru\"\nwindows_microphone = true\n",
+    );
+    assert!(!moved);
+    assert_eq!(loaded.output_preset, "Rock");
+    assert_eq!(loaded.speed_mode, SpeedMode::Original);
+    assert_eq!(loaded.speed_rates(), SpeedRates::default());
+    assert_eq!(loaded.speed_reverb_strength, 50);
+    assert!(!loaded.speed_modes_off && !loaded.speed_mode_remember);
+    assert!(loaded.extra.is_empty());
+}
+
+#[test]
+fn each_speed_field_is_written_only_when_it_differs_from_its_default() {
+    let one = |change: &dyn Fn(&mut Settings), expected: &[&str]| {
+        let mut s = Settings::default();
+        change(&mut s);
+        let text = written(&s);
+        assert_eq!(speed_lines(&text), expected, "{text}");
+        let back: Settings = toml::from_str(&text).expect("parse");
+        let mut sanitised = s.clone();
+        sanitised.sanitise();
+        assert_eq!(back, sanitised, "{expected:?}");
+    };
+    one(&|s| s.speed_modes_off = true, &["speed_modes_off = true"]);
+    one(
+        &|s| s.speed_mode_remember = true,
+        &["speed_mode_remember = true"],
+    );
+    one(
+        &|s| {
+            s.speed_mode_remember = true;
+            s.speed_mode = SpeedMode::SlowedReverb;
+        },
+        &[
+            "speed_mode_remember = true",
+            "speed_mode = \"slowed_reverb\"",
+        ],
+    );
+    // The text pinned: no `f32` artefact such as 0.800000011920929.
+    one(
+        &|s| assert!(s.set_speed_rate(SpeedMode::Slowed, 0.8)),
+        &["speed_rate_slowed = 0.8"],
+    );
+    one(
+        &|s| assert!(s.set_speed_rate(SpeedMode::Speed, 1.3)),
+        &["speed_rate_speed = 1.3"],
+    );
+    one(
+        &|s| assert!(s.set_speed_rate(SpeedMode::SlowedReverb, 0.75)),
+        &["speed_rate_slowed_reverb = 0.75"],
+    );
+    one(
+        &|s| assert!(s.set_reverb_strength(70)),
+        &["speed_reverb_strength = 70"],
+    );
+    // A rate computed the long way round still writes its shortest decimal.
+    one(
+        &|s| assert!(s.set_speed_rate(SpeedMode::Slowed, 0.1 + 0.73)),
+        &["speed_rate_slowed = 0.83"],
+    );
+    // Back at a default: nothing written again.
+    let mut s = Settings::default();
+    assert!(s.set_speed_rate(SpeedMode::Speed, 1.3));
+    assert!(s.set_speed_rate(SpeedMode::Speed, 1.25));
+    assert!(s.set_reverb_strength(70));
+    assert!(s.set_reverb_strength(50));
+    assert!(!s.set_reverb_strength(52), "52 is 50 on the step");
+    let text = written(&s);
+    assert!(speed_lines(&text).is_empty(), "{text}");
+}
+
+#[test]
+fn the_mode_is_written_only_while_remembered_and_read_only_while_remembering() {
+    // Selected, not remembered: in memory, not in the file.
+    let mut s = Settings {
+        speed_mode: SpeedMode::Slowed,
+        ..Settings::default()
+    };
+    assert!(speed_lines(&written(&s)).is_empty(), "{}", written(&s));
+    assert_eq!(
+        s.speed_mode,
+        SpeedMode::Slowed,
+        "a save never changes the mode in use"
+    );
+
+    // Remembered: written, and read back at the next start.
+    s.speed_mode_remember = true;
+    let text = written(&s);
+    assert!(text.contains("speed_mode = \"slowed\"\n"), "{text}");
+    let (loaded, moved) = load_text(&text);
+    assert!(!moved);
+    assert_eq!(loaded.speed_mode, SpeedMode::Slowed);
+
+    // Normal chosen: the key goes.
+    s.speed_mode = SpeedMode::Original;
+    assert_eq!(
+        speed_lines(&written(&s)),
+        ["speed_mode_remember = true"],
+        "{}",
+        written(&s)
+    );
+
+    // Remembering turned off: the key goes at the next save, the mode in use stays.
+    s.speed_mode = SpeedMode::Speed;
+    s.speed_mode_remember = false;
+    let text = written(&s);
+    assert!(speed_lines(&text).is_empty(), "{text}");
+    assert_eq!(s.speed_mode, SpeedMode::Speed);
+
+    // A stored mode with remembering off (a hand edit) is ignored at load.
+    let (loaded, moved) = load_text("speed_mode = \"speed\"\n");
+    assert!(!moved);
+    assert_eq!(loaded.speed_mode, SpeedMode::Original);
+    let (loaded, _) = load_text("speed_mode = \"speed\"\nspeed_mode_remember = true\n");
+    assert_eq!(loaded.speed_mode, SpeedMode::Speed);
+}
+
+#[test]
+fn the_mode_reads_leniently_with_its_aliases_and_is_written_canonically() {
+    for (value, mode) in [
+        ("\"slowed-reverb\"", SpeedMode::SlowedReverb),
+        ("\"slowed+reverb\"", SpeedMode::SlowedReverb),
+        ("\"SPEED\"", SpeedMode::Speed),
+        ("\"normal\"", SpeedMode::Original),
+        ("\"turbo\"", SpeedMode::Original),
+        ("3", SpeedMode::Original),
+        ("{ a = 1 }", SpeedMode::Original),
+    ] {
+        let (loaded, moved) = load_text(&format!(
+            "speed_mode_remember = true\nspeed_mode = {value}\nlanguage = \"ru\"\n"
+        ));
+        assert!(!moved, "{value}: the file is kept");
+        assert_eq!(loaded.speed_mode, mode, "{value}");
+        assert_eq!(loaded.language, "ru", "{value}: the other keys read");
+        let text = written(&loaded);
+        let mut expected = vec!["speed_mode_remember = true".to_owned()];
+        if mode != SpeedMode::Original {
+            expected.push(format!("speed_mode = \"{}\"", mode.key()));
+        }
+        assert_eq!(speed_lines(&text), expected, "{text}");
+    }
+}
+
+#[test]
+fn the_numbers_read_leniently_and_a_bad_one_costs_only_its_key() {
+    for (line, slowed, strength) in [
+        ("speed_rate_slowed = 0.8", 0.8, 50),
+        ("speed_rate_slowed = 1", 0.95, 50),
+        ("speed_rate_slowed = 0.2", 0.5, 50),
+        ("speed_rate_slowed = 0.8349", 0.83, 50),
+        ("speed_rate_slowed = nan", 0.85, 50),
+        ("speed_rate_slowed = \"0.8\"", 0.85, 50),
+        ("speed_rate_slowed = { x = 1 }", 0.85, 50),
+        ("speed_rate_slowed = true", 0.85, 50),
+        ("speed_reverb_strength = 70", 0.85, 70),
+        ("speed_reverb_strength = 72.4", 0.85, 70),
+        ("speed_reverb_strength = 3", 0.85, 10),
+        ("speed_reverb_strength = 400", 0.85, 100),
+        ("speed_reverb_strength = -20", 0.85, 10),
+        ("speed_reverb_strength = \"strong\"", 0.85, 50),
+        ("speed_reverb_strength = [1]", 0.85, 50),
+    ] {
+        let (loaded, moved) = load_text(&format!(
+            "output_preset = \"Jazz\"\n{line}\nspeed_rate_speed = 1.4\n"
+        ));
+        assert!(!moved, "{line}: the file is kept");
+        assert_eq!(loaded.output_preset, "Jazz", "{line}");
+        assert_eq!(loaded.speed_rate_speed, 1.4, "{line}");
+        assert_eq!(loaded.speed_rate_slowed, slowed, "{line}");
+        assert_eq!(loaded.speed_reverb_strength, strength, "{line}");
+        assert!(loaded.extra.is_empty(), "{line}: {:?}", loaded.extra);
+    }
+    for (line, speed) in [
+        ("speed_rate_speed = 2", 1.5),
+        ("speed_rate_speed = 1", 1.05),
+        ("speed_rate_speed = 1.333", 1.33),
+        ("speed_rate_speed = \"x\"", 1.25),
+    ] {
+        let (loaded, moved) = load_text(&format!("{line}\n"));
+        assert!(!moved, "{line}");
+        assert_eq!(loaded.speed_rate_speed, speed, "{line}");
+    }
+    for (line, rate) in [
+        ("speed_rate_slowed_reverb = 0.7", 0.7),
+        ("speed_rate_slowed_reverb = 0", 0.5),
+        ("speed_rate_slowed_reverb = inf", 0.85),
+    ] {
+        let (loaded, moved) = load_text(&format!("{line}\n"));
+        assert!(!moved, "{line}");
+        assert_eq!(loaded.speed_rate_slowed_reverb, rate, "{line}");
+    }
+    for (line, off, remember) in [
+        ("speed_modes_off = true", true, false),
+        ("speed_modes_off = \"yes\"", false, false),
+        ("speed_mode_remember = true", false, true),
+        ("speed_mode_remember = 1", false, false),
+    ] {
+        let (loaded, moved) = load_text(&format!("{line}\nlanguage = \"de\"\n"));
+        assert!(!moved, "{line}");
+        assert_eq!(loaded.language, "de", "{line}");
+        assert_eq!(
+            (loaded.speed_modes_off, loaded.speed_mode_remember),
+            (off, remember),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn values_set_out_of_range_in_memory_are_snapped_before_they_are_written() {
+    let s = Settings {
+        speed_rate_slowed: 0.123,
+        speed_rate_speed: f64::NAN,
+        speed_rate_slowed_reverb: 0.871,
+        speed_reverb_strength: 3,
+        ..Settings::default()
+    };
+    assert_eq!(
+        speed_lines(&written(&s)),
+        [
+            "speed_rate_slowed = 0.5",
+            "speed_rate_slowed_reverb = 0.87",
+            "speed_reverb_strength = 10",
+        ]
+    );
+}
+
+#[test]
+fn a_1_1_file_round_trips_through_1_0s_extra() {
+    // 1.0's `Settings` has none of these fields: they land in its flattened `extra` and are
+    // written back by its saves. A struct of that shape stands in for it.
+    #[derive(Serialize, Deserialize)]
+    struct OneOh {
+        #[serde(default)]
+        language: String,
+        #[serde(flatten)]
+        extra: toml::Table,
+    }
+    let mut s = Settings {
+        speed_modes_off: true,
+        speed_mode_remember: true,
+        speed_mode: SpeedMode::Speed,
+        language: "ru".into(),
+        ..Settings::default()
+    };
+    assert!(s.set_speed_rate(SpeedMode::Slowed, 0.8));
+    assert!(s.set_speed_rate(SpeedMode::Speed, 1.3));
+    assert!(s.set_speed_rate(SpeedMode::SlowedReverb, 0.75));
+    assert!(s.set_reverb_strength(70));
+    let text = written(&s);
+    assert_eq!(speed_lines(&text).len(), SPEED_KEYS.len(), "{text}");
+    let old: OneOh = toml::from_str(&text).expect("1.0 reads it");
+    for key in SPEED_KEYS {
+        assert!(old.extra.contains_key(key), "{key} not kept by 1.0");
+    }
+    let resaved = toml::to_string_pretty(&old).expect("1.0 writes it");
+    let (back, moved) = load_text(&resaved);
+    assert!(!moved);
+    let mut expected = s.clone();
+    expected.sanitise();
+    assert_eq!(back, expected);
+    assert!(
+        back.extra.is_empty(),
+        "every key known again: {:?}",
+        back.extra
+    );
+}
+
+#[test]
+fn the_speed_modes_are_hidden_at_everything_or_by_the_switch() {
+    let mut s = Settings::default();
+    assert!(!s.speed_modes_hidden());
+    for level in WindowsParity::ALL {
+        s.windows_parity = level;
+        for off in [false, true] {
+            s.speed_modes_off = off;
+            // Everything hides them, read as it runs: this version runs a stored `full` as
+            // Interface and sound, which hides nothing.
+            let by_level = level == WindowsParity::Full && level.offered();
+            assert_eq!(
+                s.speed_modes_hidden(),
+                by_level || off,
+                "{level:?} off {off}"
+            );
+            assert_eq!(level.speed_modes_hidden(), by_level, "{level:?}");
+        }
+    }
+    assert_eq!(crate::parity::SPEED_MODES, ParityClass::Full);
+    // Were Everything offered, it would hide them.
+    assert!(WindowsParity::Full.changes(crate::parity::SPEED_MODES));
+    assert!(!WindowsParity::Sound.changes(crate::parity::SPEED_MODES));
+}
+
+#[test]
+fn the_effective_mode_is_normal_with_the_power_off_or_the_modes_hidden() {
+    for mode in SpeedMode::ALL {
+        for power in [false, true] {
+            for off in [false, true] {
+                let s = Settings {
+                    speed_mode: mode,
+                    power,
+                    speed_modes_off: off,
+                    ..Settings::default()
+                };
+                let expected = if power && !off {
+                    mode
+                } else {
+                    SpeedMode::Original
+                };
+                assert_eq!(s.effective_speed_mode(), expected, "{mode:?} {power} {off}");
+            }
+        }
+    }
+}

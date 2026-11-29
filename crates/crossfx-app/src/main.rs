@@ -125,7 +125,7 @@ use crossfx_app::{
     tray::{self, TrayCommand, TrayHandle},
     wake::{Waker, WakingSender},
 };
-use crossfx_core::{ThemeMode, ViewMode, i18n::tr, identity};
+use crossfx_core::{SpeedMode, ThemeMode, ViewMode, i18n::tr, identity};
 use crossfx_ui::{
     FxColor, Palette, UiAction,
     dialogs::{
@@ -196,7 +196,20 @@ fn main() -> eframe::Result<()> {
     // Step 1½: the self-test belongs to this process, not to an instance. It runs beside a
     // running CrossFX and in a container with no session, and it leaves no trace in either.
     if cli.self_test {
-        let report = selftest::run(&selftest::Environment::detect());
+        let mut env = selftest::Environment::detect();
+        // Beside a running instance, the browser check binds no port it may be about to take: it
+        // reports the instance's own listening state from its status (design §5.4), and only
+        // where the instance does not say (no answer, or a CrossFX before 1.1) connects to the
+        // ports instead.
+        if selftest::instance_runs(&env) {
+            env.browser = match selftest::instance_browser(&env) {
+                Some(listening) => selftest::BrowserProbe::Instance(listening),
+                None => {
+                    selftest::BrowserProbe::Connect(crossfx_app::browser::PORT_CANDIDATES.to_vec())
+                }
+            };
+        }
+        let report = selftest::run(&env);
         println!("{}", report.render(cli.json));
         std::process::exit(report.exit_code());
     }
@@ -407,6 +420,10 @@ fn main() -> eframe::Result<()> {
     // starts them clean on the way up. Nothing holds the suspend up (the original's PR #533).
     let (sleep_tx, sleep_rx) = crossbeam_channel::unbounded();
     let sleep = SleepWatch::start(WakingSender::new(sleep_tx, waker.clone()));
+
+    // Step 7: the browser script's loopback server (item 3.10, design §2.2), in this primary instance
+    // only. It listens only while the speed modes want it; its events wake the pump.
+    app.serve_the_browser(&waker);
 
     let mut runtime = Runtime {
         app,
@@ -933,6 +950,8 @@ impl Runtime {
         if let Some(dbus) = self.dbus.take() {
             dbus.shutdown();
         }
+        // The browser script hears `rate: null` for a second, then the port closes (design §2.2).
+        self.app.stop_the_browser_server();
         drop(self.sleep.take());
         self.app.shutdown();
         if let Some(tray) = &self.tray {
@@ -1474,8 +1493,18 @@ impl<'a> Shell<'a> {
             || self.confirm.is_some()
     }
 
+    /// A pane owns the window: the Pro title bar's speed popup goes. The view under the panes is
+    /// still drawn every frame, and the popup is a foreground area above the panes' content
+    /// layer, so it would float over Settings and take its clicks.
+    fn close_overlays_under_panes(&mut self) {
+        if self.pane_open() {
+            self.scratch.speed_popup = None;
+        }
+    }
+
     fn open_settings(&mut self) {
         self.menu.close();
+        self.scratch.speed_popup = None;
         if self.settings.is_none() {
             self.settings = Some(self.rt.app.settings_state());
         }
@@ -1572,23 +1601,26 @@ impl<'a> Shell<'a> {
         };
         let dark = palette.is_dark();
         let presets = &app.state.presets;
-        let width = menu_width(
-            ctx,
-            &[
-                (tr("Settings"), false),
-                (tr("Save New Preset"), true),
-                (overwrite_label.clone(), false),
-                (tr("Undo Preset Changes"), false),
-                (tr("Rename Preset"), true),
-                (tr("Delete Preset"), false),
-                (tr("Export Presets"), false),
-                (tr("Import Presets"), false),
-                (tr("Theme"), false),
-                (tr("Dark"), false),
-                (tr("Light"), false),
-            ],
-            &[tr(SAVE_NEW_HINT), tr(RENAME_HINT)],
-        );
+        let speed = (app.state.view == ViewMode::Lite && !app.state.speed_modes_hidden)
+            .then(|| speed_menu_rows(&app.state));
+        let mut measured = vec![
+            (tr("Settings"), false),
+            (tr("Save New Preset"), true),
+            (overwrite_label.clone(), false),
+            (tr("Undo Preset Changes"), false),
+            (tr("Rename Preset"), true),
+            (tr("Delete Preset"), false),
+            (tr("Export Presets"), false),
+            (tr("Import Presets"), false),
+            (tr("Theme"), false),
+            (tr("Dark"), false),
+            (tr("Light"), false),
+        ];
+        if let Some(speed) = &speed {
+            measured.push((tr("Speed mode"), false));
+            measured.extend(speed.iter().map(|(label, _, _)| (label.clone(), false)));
+        }
+        let width = menu_width(ctx, &measured, &[tr(SAVE_NEW_HINT), tr(RENAME_HINT)]);
 
         if self.menu.editor.as_ref().is_some_and(|editor| {
             !editor.still_applies(
@@ -1644,6 +1676,26 @@ impl<'a> Shell<'a> {
                                 chosen = Some(MenuChoice::Settings);
                             }
                             menu_separator(ui, palette, width);
+
+                            let tick = |on: bool| if on { Mark::Tick } else { Mark::None };
+                            // `Speed mode ▸ the modes | the quick values` (item 3.10, design §5.2):
+                            // the Lite window's, which has no room for the Pro title bar's selector.
+                            // Right under Settings: the Lite menu shows about four rows, and this
+                            // is the window's only control for the modes (answer 7).
+                            if let Some(speed) = &speed {
+                                menu_row(ui, &tr("Speed mode"), false, Mark::None, palette, width);
+                                for (label, checked, choice) in speed {
+                                    if let Some(choice) = choice {
+                                        if menu_row(ui, label, true, tick(*checked), palette, width)
+                                        {
+                                            chosen = Some(*choice);
+                                        }
+                                    } else {
+                                        menu_separator(ui, palette, width);
+                                    }
+                                }
+                                menu_separator(ui, palette, width);
+                            }
 
                             let saving = editor
                                 .as_ref()
@@ -1747,7 +1799,6 @@ impl<'a> Shell<'a> {
                             // `Theme ▸ Dark / Light`, ticked by the current mode, flattened into the
                             // menu under a heading.
                             menu_row(ui, &tr("Theme"), false, Mark::None, palette, width);
-                            let tick = |on: bool| if on { Mark::Tick } else { Mark::None };
                             if menu_row(ui, &tr("Dark"), true, tick(dark), palette, width) {
                                 chosen = Some(MenuChoice::Theme(ThemeMode::Dark));
                             }
@@ -1838,6 +1889,11 @@ impl<'a> Shell<'a> {
                     self.rt.app.handle(&[UiAction::ToggleTheme]);
                 }
             }
+            MenuChoice::SpeedMode(_) | MenuChoice::SpeedRate(..) => {
+                if let Some(action) = speed_action(choice) {
+                    self.rt.app.handle(&[action]);
+                }
+            }
             // Dealt with in `show_menu`: it keeps the menu open.
             MenuChoice::Editor(_) => {}
         }
@@ -1868,6 +1924,10 @@ impl<'a> Shell<'a> {
         // What the audio thread has said since the pane opened: the echo canceller's state and
         // whether there is still a microphone to calibrate.
         self.rt.app.refresh_settings_state(&mut state);
+        // The line under Settings ▸ Browser's buttons goes on time even with nothing else to draw.
+        if let Some(left) = state.browser_message_remaining(Instant::now()) {
+            ctx.request_repaint_after(left);
+        }
         let response = SettingsDialog::new(&state).show(
             ui,
             outer,
@@ -1887,6 +1947,11 @@ impl<'a> Shell<'a> {
         // the changelog is open on top, in which case Escape is its.
         let escaped = !self.changelog && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let closed = self.act_on_settings(&response.actions, &mut state);
+        // Settings ▸ Browser ▸ «Скопировать ссылку»: the link the controller made, on the
+        // clipboard through egui (design §5.2, item 7).
+        if let Some(link) = state.browser_clipboard.take() {
+            ctx.copy_text(link);
+        }
         if !(escaped || closed) {
             self.settings = Some(state);
         }
@@ -2204,6 +2269,7 @@ impl eframe::App for Shell<'_> {
         );
         let ui = &mut content_ui;
 
+        self.close_overlays_under_panes();
         let response = match self.rt.app.state.view {
             ViewMode::Pro => crossfx_ui::views::pro::show(
                 ui,
@@ -2507,6 +2573,59 @@ enum MenuChoice {
     Export,
     Import,
     Theme(ThemeMode),
+    /// A speed mode (item 3.10).
+    SpeedMode(SpeedMode),
+    /// A quick value of the selected rate mode, in hundredths ([`crossfx_ui::speed::hundredths`]).
+    SpeedRate(SpeedMode, u32),
+}
+
+/// The Lite menu's speed rows under its «Режим скорости» heading (item 3.10, design §5.2): the
+/// four modes, the selected one ticked; then, for a rate mode, a separator (`None`) and its quick
+/// values, the current one ticked and a rate that is no quick value one extra ticked row
+/// ([`crossfx_ui::speed::quick_rows`]) — the trays' submenu ([`tray::speed_rows`]), row for row.
+fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<(String, bool, Option<MenuChoice>)> {
+    let speed = tray::TraySpeed {
+        hidden: state.speed_modes_hidden,
+        mode: state.speed_mode,
+        rate: state
+            .speed_rates
+            .rate(state.speed_mode)
+            .map(crossfx_ui::speed::hundredths),
+        effective: state.speed_effective,
+        remember: state.speed_mode_remember,
+    };
+    tray::speed_rows(&speed)
+        .into_iter()
+        .map(|row| match row {
+            tray::SpeedRow::Check {
+                label,
+                checked,
+                command,
+            } => {
+                let choice = match command {
+                    tray::TrayCommand::SetSpeedMode(mode) => Some(MenuChoice::SpeedMode(mode)),
+                    tray::TrayCommand::SetSpeedRate(mode, hundredths) => {
+                        Some(MenuChoice::SpeedRate(mode, hundredths))
+                    }
+                    _ => None,
+                };
+                (label, checked, choice)
+            }
+            tray::SpeedRow::Separator => (String::new(), false, None),
+        })
+        .collect()
+}
+
+/// What a speed row of the Lite menu asks the controller for: the selector's own actions.
+fn speed_action(choice: MenuChoice) -> Option<UiAction> {
+    match choice {
+        MenuChoice::SpeedMode(mode) => Some(UiAction::SetSpeedMode(mode)),
+        MenuChoice::SpeedRate(mode, hundredths) => Some(UiAction::SetSpeedRate(
+            mode,
+            crossfx_ui::speed::from_hundredths(hundredths),
+        )),
+        _ => None,
+    }
 }
 
 /// Decoration on a menu row.
@@ -4679,6 +4798,107 @@ mod popup_tests {
         assert_eq!(shell.window_size(), lite);
     }
 
+    /// Every text the frame painted where it can be seen: each text shape with the part of it
+    /// its clip rectangle leaves showing.
+    fn visible_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, Rect, Rect)> {
+        fn walk(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let rect = text.visual_bounding_rect();
+                    out.push((text.galley.text().to_owned(), rect, clip));
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, clipped.clip_rect, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn the_lite_menu_shows_the_speed_modes_right_under_settings_without_scrolling() {
+        // Review ua3: the Lite menu shows about four rows, and its speed section — the Lite
+        // window's only control for the modes (answer 7) — came after thirteen other rows.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        rt.app.state.view = ViewMode::Lite;
+        rt.app.state.speed_modes_hidden = false;
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        let lite = layout::lite::WINDOW_SIZE;
+        let ctx = context();
+        let _ = sized_frame(&mut shell, &ctx, lite);
+        settle(&mut shell);
+        shell.menu.toggle();
+
+        let mut shapes = Vec::new();
+        let mut menu = None;
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, lite)),
+                ..RawInput::default()
+            };
+            let palette = shell.rt.app.palette();
+            let mut output = ctx.run_ui(input, |ui| {
+                shell.sync_view_size(ui.ctx());
+                menu = shell.show_menu(ui.ctx(), palette);
+            });
+            shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+        }
+        let menu = menu.expect("the menu is open");
+        let texts = visible_texts(&shapes);
+        for label in ["Settings", "Speed mode", "Normal"] {
+            let (_, rect, clip) = texts
+                .iter()
+                .find(|(text, _, _)| text == label)
+                .unwrap_or_else(|| panic!("no {label:?} painted: {texts:?}"));
+            assert!(
+                clip.contains_rect(*rect) && menu.contains_rect(*rect),
+                "{label:?} at {rect:?} is not in sight (clip {clip:?}, menu {menu:?})"
+            );
+        }
+        let heading = texts.iter().find(|(text, _, _)| text == "Speed mode");
+        let save = texts.iter().find(|(text, _, _)| text == "Save New Preset");
+        if let (Some((_, heading, _)), Some((_, save, _))) = (heading, save) {
+            assert!(heading.top() < save.top(), "{heading:?} {save:?}");
+        }
+    }
+
+    #[test]
+    fn a_pane_closes_the_speed_popup_so_that_it_does_not_float_over_it() {
+        // Review ua2: the popup is a foreground area over the panes' content layer, and the Pro
+        // view is drawn under every pane.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let popup = Some(crossfx_ui::views::speed::SpeedPopup {
+            mode: crossfx_core::SpeedMode::Slowed,
+            just_opened: false,
+        });
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        shell.scratch.speed_popup = popup;
+        shell.close_overlays_under_panes();
+        assert_eq!(shell.scratch.speed_popup, popup, "no pane: it stays");
+
+        shell.open_settings();
+        assert_eq!(shell.scratch.speed_popup, None, "Settings closes it");
+
+        shell.settings = None;
+        shell.scratch.speed_popup = popup;
+        shell.open_import();
+        shell.close_overlays_under_panes();
+        assert_eq!(
+            shell.scratch.speed_popup, None,
+            "and so does any other pane"
+        );
+    }
+
     #[test]
     fn the_menu_in_the_pro_window_grows_to_hold_an_editor_opened_in_it_and_keeps_every_row() {
         // The pre-tag look in Italian: with Save New Preset's editor open the menu kept the
@@ -4799,6 +5019,62 @@ mod popup_tests {
     }
 
     #[test]
+    fn the_lite_menu_lists_the_speed_modes_and_the_quick_values_and_acts_on_them() {
+        let mut state = crossfx_ui::UiState {
+            view: ViewMode::Lite,
+            speed_mode: SpeedMode::SlowedReverb,
+            ..crossfx_ui::UiState::default()
+        };
+        assert!(state.speed_rates.set_rate(SpeedMode::SlowedReverb, 0.83));
+        let rows = speed_menu_rows(&state);
+        let shown: Vec<String> = rows
+            .iter()
+            .map(|(label, checked, choice)| match choice {
+                None => "---".to_owned(),
+                Some(_) if *checked => format!("[x] {label}"),
+                Some(_) => label.clone(),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "Normal",
+                "Slowed",
+                "Speed",
+                "[x] Slowed + Reverb",
+                "---",
+                "0.75×",
+                "0.80×",
+                "[x] 0.83×",
+                "0.85×",
+                "0.90×"
+            ]
+        );
+        assert_eq!(rows[0].2, Some(MenuChoice::SpeedMode(SpeedMode::Original)));
+        assert_eq!(
+            rows[5].2,
+            Some(MenuChoice::SpeedRate(SpeedMode::SlowedReverb, 75))
+        );
+        // Normal: the modes alone.
+        state.speed_mode = SpeedMode::Original;
+        assert_eq!(speed_menu_rows(&state).len(), 4);
+        // Hidden: none.
+        state.speed_modes_hidden = true;
+        assert!(speed_menu_rows(&state).is_empty());
+
+        // A row chosen asks for what the selector asks for (the controller's side: the app's tests).
+        assert_eq!(
+            speed_action(MenuChoice::SpeedMode(SpeedMode::Speed)),
+            Some(UiAction::SetSpeedMode(SpeedMode::Speed))
+        );
+        assert_eq!(
+            speed_action(MenuChoice::SpeedRate(SpeedMode::Speed, 130)),
+            Some(UiAction::SetSpeedRate(SpeedMode::Speed, 1.30))
+        );
+        assert_eq!(speed_action(MenuChoice::Settings), None);
+    }
+
+    #[test]
     fn the_menu_is_as_wide_as_its_longest_item_in_every_language() {
         // E6b: German "Voreinstellungs-Änderung verwerfen" ran over the 244-point menu's edge.
         let ctx = context();
@@ -4814,6 +5090,12 @@ mod popup_tests {
             ("Theme", false),
             ("Dark", false),
             ("Light", false),
+            // The Lite menu's speed rows (item 3.10).
+            ("Speed mode", false),
+            ("Normal", false),
+            ("Slowed", false),
+            ("Speed", false),
+            ("Slowed + Reverb", false),
         ];
         let mut problems = Vec::new();
         ctx.run_ui(RawInput::default(), |ui| {

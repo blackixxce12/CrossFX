@@ -252,6 +252,7 @@ fn tab_name(tab: SettingsTab) -> &'static str {
         SettingsTab::Help => "help",
         SettingsTab::Microphone => "microphone",
         SettingsTab::Applications => "applications",
+        SettingsTab::Browser => "browser",
         SettingsTab::Experimental => "experimental",
     }
 }

@@ -79,10 +79,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::tray::{
-    TrayCommand, TrayIcon, TrayState, device_menu_label, device_row_label, preset_label,
-    preset_menu_label, rasterise_rgba,
+    SpeedRow, TrayCommand, TrayIcon, TrayState, device_menu_label, device_row_label, draw_badge,
+    preset_label, preset_menu_label, rasterise_rgba, speed_menu_label, speed_rows,
 };
 use crate::wake::WakingSender;
+use crossfx_ui::speed::SpeedBadge;
 
 use super::wide;
 
@@ -372,7 +373,15 @@ impl Icons {
         }
     }
 
-    fn icon(&self, icon: TrayIcon, light: bool) -> Option<tray_icon::Icon> {
+    /// The picture of `icon` for a light or a dark taskbar, with the speed modes' `badge` drawn
+    /// into its corner at this size if any (design §5.2): an icon made for each size the taskbar
+    /// asks for, as the plain ones are.
+    fn icon(
+        &self,
+        icon: TrayIcon,
+        light: bool,
+        badge: Option<SpeedBadge>,
+    ) -> Option<tray_icon::Icon> {
         let rgba = match (icon, light) {
             (TrayIcon::Off, _) => &self.off,
             (TrayIcon::On, false) => &self.on_dark,
@@ -382,7 +391,11 @@ impl Icons {
         if rgba.is_empty() {
             return None;
         }
-        tray_icon::Icon::from_rgba(rgba.clone(), self.size, self.size)
+        let mut rgba = rgba.clone();
+        if let Some(badge) = badge {
+            draw_badge(&mut rgba, self.size, badge);
+        }
+        tray_icon::Icon::from_rgba(rgba, self.size, self.size)
             .map_err(|err| log::warn!("the tray icon could not be made: {err}"))
             .ok()
     }
@@ -456,6 +469,21 @@ pub fn menu_rows(state: &TrayState) -> Vec<Row> {
                 .into_iter()
                 .filter_map(|direction| preset_rows(state, direction)),
         );
+    }
+    // The speed modes (item 3.10, design §5.2), the Linux tray's submenu.
+    let speed: Vec<Row> = speed_rows(&state.speed)
+        .into_iter()
+        .map(|row| match row {
+            SpeedRow::Check {
+                label,
+                checked,
+                command,
+            } => Row::Check(label, checked, command),
+            SpeedRow::Separator => Row::Separator,
+        })
+        .collect();
+    if !speed.is_empty() {
+        rows.push(Row::Submenu(speed_menu_label(), speed));
     }
     let devices: Vec<Row> = DeviceDirection::ALL
         .into_iter()
@@ -849,9 +877,9 @@ fn create_window() -> Result<HWND, String> {
 /// The notification area's icon as the tray thread changes it: tray-icon's ([`Notification`]),
 /// or a test's stand-in.
 trait Notify {
-    /// Show the picture of `icon`, drawn for a light taskbar or a dark one. Whether the shell
-    /// took it.
-    fn picture(&self, icon: TrayIcon, light: bool) -> bool;
+    /// Show the picture of `icon`, drawn for a light taskbar or a dark one, with the speed modes'
+    /// `badge` if any. Whether the shell took it.
+    fn picture(&self, icon: TrayIcon, light: bool, badge: Option<SpeedBadge>) -> bool;
     /// Show `tip` as the tooltip. Whether the shell took it.
     fn tip(&self, tip: &str) -> bool;
     /// Put `menu` behind the right button.
@@ -867,8 +895,8 @@ struct Notification {
 }
 
 impl Notify for Notification {
-    fn picture(&self, icon: TrayIcon, light: bool) -> bool {
-        let picture = self.icons.borrow().icon(icon, light);
+    fn picture(&self, icon: TrayIcon, light: bool, badge: Option<SpeedBadge>) -> bool {
+        let picture = self.icons.borrow().icon(icon, light, badge);
         self.icon
             .set_icon(picture)
             .map_err(|err| log::warn!("the tray icon could not be changed: {err}"))
@@ -898,8 +926,8 @@ impl Notify for Notification {
 /// may show otherwise, which the next look sets again ([`Tray::show`]).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Shown {
-    /// The icon and whether it was drawn for a light taskbar.
-    picture: Option<(TrayIcon, bool)>,
+    /// The icon, whether it was drawn for a light taskbar, and its speed badge.
+    picture: Option<(TrayIcon, bool, Option<SpeedBadge>)>,
     tip: Option<String>,
 }
 
@@ -998,9 +1026,11 @@ impl Tray {
     /// notification area shows ([`Shown`]) is set, and kept as shown once the shell has taken it.
     /// One it refuses is set again at the next look, rather than taken for drawn.
     fn show(&mut self, icon: &impl Notify) {
-        let picture = (self.state.icon(), self.light);
+        let picture = (self.state.icon(), self.light, self.state.badge());
         if self.shown.picture != Some(picture) {
-            self.shown.picture = icon.picture(picture.0, picture.1).then_some(picture);
+            self.shown.picture = icon
+                .picture(picture.0, picture.1, picture.2)
+                .then_some(picture);
         }
         let tip = tooltip(&self.state);
         if self.shown.tip.as_ref() != Some(&tip) {
@@ -1040,7 +1070,7 @@ fn run(
         .with_menu(Box::new(menu))
         // The left button toggles the window; the right one opens the menu.
         .with_menu_on_left_click(false);
-    let picture = icons.icon(state.icon(), light);
+    let picture = icons.icon(state.icon(), light, state.badge());
     let pictured = picture.is_some();
     if let Some(image) = picture {
         builder = builder.with_icon(image);
@@ -1074,7 +1104,7 @@ fn run(
         // What the builder gave tray-icon is what the notification area shows, or will once a
         // taskbar is there to add it to.
         shown: Shown {
-            picture: pictured.then_some((state.icon(), light)),
+            picture: pictured.then_some((state.icon(), light, state.badge())),
             tip: Some(tip),
         },
         state,
@@ -1191,6 +1221,114 @@ mod tests {
             .collect()
     }
 
+    fn speeding(remember: bool) -> TrayState {
+        TrayState {
+            speed: crate::tray::TraySpeed {
+                hidden: false,
+                mode: crossfx_core::SpeedMode::Slowed,
+                rate: Some(83),
+                effective: crossfx_core::SpeedMode::Slowed,
+                remember,
+            },
+            ..populated()
+        }
+    }
+
+    #[test]
+    fn the_speed_mode_submenu_follows_the_preset_submenus_with_the_modes_and_the_quick_values() {
+        let rows = menu_rows(&speeding(false));
+        assert_eq!(
+            labels(&rows),
+            [
+                "Open",
+                "Turn Off",
+                "Output Presets",
+                "Input Presets",
+                "Speed mode",
+                "---",
+                "Playback Device Select",
+                "Recording Device Select",
+                "---",
+                "Settings",
+                "Theme",
+                "Exit",
+            ]
+        );
+        let speed = submenu(&rows, "Speed mode");
+        assert_eq!(
+            labels(speed),
+            [
+                "Normal",
+                "Slowed",
+                "Speed",
+                "Slowed + Reverb",
+                "---",
+                "0.75×",
+                "0.80×",
+                "0.83×",
+                "0.85×",
+                "0.90×"
+            ]
+        );
+        assert_eq!(ticked(speed), ["Slowed", "0.83×"]);
+        assert!(speed.contains(&Row::Check(
+            "0.75×".to_owned(),
+            false,
+            TrayCommand::SetSpeedRate(crossfx_core::SpeedMode::Slowed, 75)
+        )));
+        // Hidden: no submenu.
+        let mut hidden = speeding(false);
+        hidden.speed.hidden = true;
+        assert!(!labels(&menu_rows(&hidden)).contains(&"Speed mode".to_owned()));
+        // The tooltip says the mode.
+        assert!(tooltip(&speeding(false)).contains("Speed mode: Slowed, 0.83×"));
+    }
+
+    #[test]
+    fn the_badge_is_a_picture_of_its_own_drawn_again_when_it_comes_or_goes() {
+        let icon = Recorder::default();
+        let mut tray = tray(speeding(false), false, || false);
+        tray.draw(&icon, speeding(true), false);
+        assert_eq!(*icon.badges.borrow(), [Some(SpeedBadge::Down)]);
+        // Normal chosen with remembering still on: the plain icon at once.
+        let mut normal = speeding(true);
+        normal.speed.mode = crossfx_core::SpeedMode::Original;
+        normal.speed.effective = crossfx_core::SpeedMode::Original;
+        normal.speed.rate = None;
+        tray.draw(&icon, normal, false);
+        assert_eq!(*icon.badges.borrow(), [Some(SpeedBadge::Down), None]);
+        // Speed: the arrow up.
+        let mut speed = speeding(true);
+        speed.speed.mode = crossfx_core::SpeedMode::Speed;
+        speed.speed.effective = crossfx_core::SpeedMode::Speed;
+        speed.speed.rate = Some(125);
+        tray.draw(&icon, speed.clone(), false);
+        assert_eq!(icon.badges.borrow().last(), Some(&Some(SpeedBadge::Up)));
+        assert_eq!(
+            tray.shown.picture,
+            Some((TrayIcon::On, false, Some(SpeedBadge::Up)))
+        );
+        // The same again draws nothing new.
+        let drawn = icon.badges.borrow().len();
+        tray.draw(&icon, speed, false);
+        assert_eq!(icon.badges.borrow().len(), drawn);
+        // An icon with a badge is made at the size the taskbar asks for, as the plain one is.
+        for size in [16, 20, 24, 32] {
+            let icons = Icons::rasterised(size);
+            assert!(icons.icon(TrayIcon::On, false, None).is_some());
+            assert!(
+                icons
+                    .icon(TrayIcon::On, false, Some(SpeedBadge::Up))
+                    .is_some()
+            );
+            assert!(
+                icons
+                    .icon(TrayIcon::Off, true, Some(SpeedBadge::Down))
+                    .is_some()
+            );
+        }
+    }
+
     #[test]
     fn the_menu_has_the_linux_trays_rows_in_its_order() {
         assert_eq!(
@@ -1200,6 +1338,7 @@ mod tests {
                 "Turn Off",
                 "Output Presets",
                 "Input Presets",
+                "Speed mode",
                 "---",
                 "Playback Device Select",
                 "Recording Device Select",
@@ -1335,14 +1474,17 @@ mod tests {
         /// The shell refuses everything, as it does while Explorer's taskbar is gone.
         refusing: Cell<bool>,
         pictures: RefCell<Vec<(TrayIcon, bool)>>,
+        /// The badge of each picture.
+        badges: RefCell<Vec<Option<SpeedBadge>>>,
         tips: RefCell<Vec<String>>,
         menus: Cell<usize>,
         sizes: RefCell<Vec<u32>>,
     }
 
     impl Notify for Recorder {
-        fn picture(&self, icon: TrayIcon, light: bool) -> bool {
+        fn picture(&self, icon: TrayIcon, light: bool, badge: Option<SpeedBadge>) -> bool {
             self.pictures.borrow_mut().push((icon, light));
+            self.badges.borrow_mut().push(badge);
             !self.refusing.get()
         }
 
@@ -1364,7 +1506,7 @@ mod tests {
     fn tray(state: TrayState, light: bool, taskbar_light: fn() -> bool) -> Tray {
         Tray {
             shown: Shown {
-                picture: Some((state.icon(), light)),
+                picture: Some((state.icon(), light, state.badge())),
                 tip: Some(tooltip(&state)),
             },
             commands: build_menu(&menu_rows(&state)).1,
@@ -1597,7 +1739,7 @@ mod tests {
             assert_eq!(
                 tray.shown,
                 Shown {
-                    picture: Some((TrayIcon::Off, false)),
+                    picture: Some((TrayIcon::Off, false, None)),
                     tip: Some(tooltip(&off)),
                 }
             );

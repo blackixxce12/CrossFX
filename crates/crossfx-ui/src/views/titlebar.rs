@@ -199,10 +199,12 @@ pub fn show(
         palette.color(FxColor::ControlBackground),
     );
 
+    let selector = crate::views::speed::selector_rect(state, origin);
     drag_region(
         ui,
         scratch,
         chrome,
+        selector,
         origin,
         bar_rect(origin, width),
         &mut response,
@@ -286,6 +288,16 @@ pub fn show(
         response.push(UiAction::Close);
     }
 
+    // The speed-mode selector, after the bar so that it wins the bar's clicks (design §5.2).
+    crate::views::speed::show(
+        ui,
+        state,
+        &mut scratch.speed_popup,
+        palette,
+        origin,
+        &mut response,
+    );
+
     response
 }
 
@@ -294,6 +306,7 @@ fn drag_region(
     ui: &mut Ui,
     scratch: &mut ViewScratch,
     chrome: Chrome,
+    selector: Option<Rect>,
     origin: Pos2,
     bar: Rect,
     response: &mut UiResponse,
@@ -303,10 +316,16 @@ fn drag_region(
         Id::unique("fx_title_bar_drag"),
         Sense::click_and_drag(),
     );
+    // The selector is judged by where the press began: a drag starts a few points away from it,
+    // and a press on the selector's edge that slides off it is still no window move.
+    let pressed_at = ui.input(|input| input.pointer.press_origin());
     if drag.drag_started()
-        && drag
-            .interact_pointer_pos()
-            .is_some_and(|point| is_draggable(chrome, origin, point))
+        && drag.interact_pointer_pos().is_some_and(|point| {
+            is_draggable(chrome, origin, point)
+                && !selector.is_some_and(|selector| {
+                    selector.contains(point) || pressed_at.is_some_and(|at| selector.contains(at))
+                })
+        })
     {
         scratch.window_drag = true;
         response.push(UiAction::DragWindow);
@@ -801,8 +820,8 @@ mod tests {
         let mut scratch = ViewScratch::new();
         let mut assets = AssetCache::new();
         let state = state(ViewMode::Pro);
-        // In the long gap between the hamburger and the power button, clear of every hit area.
-        let start = pos2(500.0, 28.0);
+        // In the gap between the speed-mode selector and the power button, clear of every hit area.
+        let start = pos2(815.0, 28.0);
         let mut actions = Vec::new();
 
         actions.extend(frame(
@@ -846,6 +865,86 @@ mod tests {
             vec![press(end, false)],
         );
         assert!(!scratch.is_dragging_window());
+    }
+
+    /// Press at `start`, move 48 points right over four frames: every action.
+    fn drag_from(state: &UiState, start: Pos2) -> Vec<UiAction> {
+        let ctx = test_context();
+        let mut scratch = ViewScratch::new();
+        let mut assets = AssetCache::new();
+        let mut actions = frame(
+            &ctx,
+            state,
+            &mut scratch,
+            &mut assets,
+            vec![Event::PointerMoved(start)],
+        );
+        actions.extend(frame(
+            &ctx,
+            state,
+            &mut scratch,
+            &mut assets,
+            vec![Event::PointerMoved(start), press(start, true)],
+        ));
+        for step in 1..=4 {
+            let to = start + Vec2::new(12.0 * step as f32, 4.0);
+            actions.extend(frame(
+                &ctx,
+                state,
+                &mut scratch,
+                &mut assets,
+                vec![Event::PointerMoved(to)],
+            ));
+        }
+        actions
+    }
+
+    #[test]
+    fn a_press_on_the_speed_selector_never_moves_the_window_and_the_hidden_one_frees_the_bar() {
+        let state = state(ViewMode::Pro);
+        let selector = crate::views::speed::SELECTOR;
+        for point in [
+            selector.left_center() + Vec2::new(2.0, 0.0),
+            selector.center(),
+            selector.right_center() - Vec2::new(2.0, 0.0),
+        ] {
+            let actions = drag_from(&state, point);
+            assert!(
+                !actions.contains(&UiAction::DragWindow),
+                "{point:?}: {actions:?}"
+            );
+        }
+        // With the speed modes hidden the span is the bar's again, as before 1.1.
+        let hidden = UiState {
+            speed_modes_hidden: true,
+            ..state
+        };
+        assert_eq!(
+            drag_from(&hidden, selector.center()),
+            vec![UiAction::DragWindow]
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_speed_segment_chooses_its_mode_from_the_title_bar() {
+        let state = state(ViewMode::Pro);
+        let selector = crate::views::speed::SELECTOR;
+        let (mode, segment) = crate::views::speed::segments(selector)[1];
+        assert_eq!(
+            click_at(&state, segment.center()),
+            vec![UiAction::SetSpeedMode(mode)]
+        );
+        // The Lite bar has none: the same point is only the bar.
+        assert!(
+            click_at(
+                &UiState {
+                    view: ViewMode::Lite,
+                    ..state
+                },
+                segment.center()
+            )
+            .is_empty()
+        );
     }
 
     #[test]

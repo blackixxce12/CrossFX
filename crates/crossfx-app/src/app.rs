@@ -47,13 +47,18 @@ use crate::notify::{Message, Notifier};
 use crate::priority;
 use crossfx_core::i18n::{self, tr, tr_args};
 use crossfx_core::settings::CalibrationRecord;
-use crossfx_ui::dialogs::settings::{DevicePriority, SettingsState};
+use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
 mod per_app;
+mod speed;
 mod wireplumber;
 
 pub use per_app::{
     AppRuleRefusal, ListedApp, NamedAppRule, apps_named, list_apps, unseen_description, unseen_key,
+};
+pub use speed::{
+    REINSTALL_NOTICE, RETRY_INTERVAL, ReverbReason, ReverbState, SPEED_MODES_HIDDEN,
+    WATCH_INTERVAL, is_browser_binary,
 };
 
 /// The characters `PresetNameInputFilter` strips from a typed preset name
@@ -686,6 +691,11 @@ pub struct App {
     cable_missing: bool,
     /// How that is read: [`crate::platform::cable_missing`], or a test's answer.
     read_cable_missing: fn() -> bool,
+    /// The speed modes' side: the browser server, the reverb gate, what the stream said of them
+    /// (item 3.10, [`speed`]).
+    browser: speed::BrowserLink,
+    /// The speed modes' reverb the speakers' chain was last given ([`App::mode_reverb`]).
+    params_sent_reverb: crossfx_core::ModeReverb,
 }
 
 impl App {
@@ -824,6 +834,8 @@ impl App {
             },
             cable_missing: crate::platform::cable_missing(),
             read_cable_missing: crate::platform::cable_missing,
+            browser: speed::BrowserLink::default(),
+            params_sent_reverb: crossfx_core::ModeReverb::Off,
         };
         // A hook an earlier CrossFX installed is this build's from now on.
         app.wireplumber.bring_up_to_date();
@@ -955,6 +967,7 @@ impl App {
             .chain(self.volume_save_due)
             .chain(self.autosave_due)
             .chain(self.app_rules_due())
+            .chain(self.speed_deadline())
             .min()
     }
 
@@ -990,6 +1003,8 @@ impl App {
         // The applications seen playing since the store was last written, likewise a while later;
         // a write that failed, again; a cold start's wait for the streams, over.
         self.app_rules_tick(now);
+        // The browser server's edges and counts, and the stream's held events.
+        self.poll_browser(now);
 
         self.meters_moved = false;
         let Some(engine) = self.engine.as_mut() else {
@@ -1042,6 +1057,23 @@ impl App {
     /// Act on one thing the audio thread said. Crate-visible so the tests of what follows from a
     /// message — `--watch`'s events among them — can say it without an engine.
     pub(crate) fn receive(&mut self, message: AudioToUi) {
+        // What the speed modes' reverb needs to know of the output lane (design §4.5).
+        match &message {
+            AudioToUi::Warning {
+                direction: Some(DeviceDirection::Output),
+                message,
+            } => self.original_fxsound_heard(message),
+            AudioToUi::Status {
+                direction: DeviceDirection::Output,
+                status,
+            } if status.processing => self.output_lane_processing(),
+            _ => {}
+        }
+        self.receive_one(message);
+        self.refresh_speed();
+    }
+
+    fn receive_one(&mut self, message: AudioToUi) {
         match message {
             // In arrival order, so a device that vanished in one list and came back in the next
             // is announced afresh.
@@ -1574,7 +1606,23 @@ impl App {
             }
             UiAction::DismissNotice => self.state.dismiss_notification(),
             UiAction::HoldNotice => self.state.hold_notification(Instant::now()),
-            UiAction::OpenNoticeLink(link) => self.open_link(link.url()),
+            UiAction::OpenNoticeLink(link) => match link.url() {
+                Some(url) => self.open_link(url),
+                // The browser script's page is CrossFX's own, made for this click (design §5.2).
+                None => self.install_browser_script_from_the_window(),
+            },
+
+            // The speed modes (item 3.10, design §5.2): the selector, the menus, the trays and
+            // Settings ▸ Browser.
+            UiAction::SetSpeedMode(mode) => {
+                if let Err(err) = self.set_speed_mode(mode) {
+                    log::info!("speed mode {mode} not chosen: {err}");
+                }
+            }
+            UiAction::SetSpeedRate(mode, rate) => self.set_speed_rate(mode, rate),
+            UiAction::SetReverbStrength(percent) => self.set_reverb_strength(percent),
+            UiAction::SetSpeedRemember(on) => self.set_speed_mode_remember(on),
+            UiAction::SetSpeedModesShown(shown) => self.set_speed_modes_off(!shown),
 
             // The five effects, the balance and the volume leveller are the music chain's alone,
             // so they go to the speakers whichever lane the window shows: a command line or a
@@ -2415,6 +2463,8 @@ impl App {
     #[must_use]
     pub fn played_params(&self) -> DspParams {
         let mut params = self.params;
+        // The speed modes' Hall, while the gate holds it (design §4.5); never on a route.
+        params.mode_reverb = self.mode_reverb();
         let live = usize::from(params.num_bands).min(crossfx_core::eq::MAX_BANDS);
         self.solo_gains(
             DeviceDirection::Output,
@@ -2463,7 +2513,11 @@ impl App {
         apply_microphone_settings(&mut self.input_params, &self.input_voicing, &self.settings);
         self.reflect_input_params();
 
+        // The speed modes follow the power, the parity level and their own settings: the server
+        // first, whose gate decides the Hall in the snapshot below.
+        self.refresh_speed();
         let (params, input_params) = (self.played_params(), self.played_input_params());
+        self.params_sent_reverb = params.mode_reverb;
         if let Some(engine) = self.engine.as_mut() {
             engine.set_params(params);
             engine.set_input_params(input_params);
@@ -3190,6 +3244,8 @@ impl App {
             wireplumber: wireplumber::WirePlumberHost::none(),
             cable_missing: false,
             read_cable_missing: || false,
+            browser: speed::BrowserLink::default(),
+            params_sent_reverb: crossfx_core::ModeReverb::Off,
         };
         app.start_the_stream_here();
         app
@@ -3388,6 +3444,7 @@ impl App {
     fn start_the_stream_here(&mut self) {
         self.published = Published::of(self);
         self.events.clear();
+        self.speed_stream_starts_here();
         self.tray_stale = false;
     }
 
@@ -3636,6 +3693,7 @@ impl App {
             language: i18n::current(),
             windows_parity: self.windows_parity(),
             microphone_hidden: hidden,
+            speed: self.tray_speed(),
         }
     }
 
@@ -3712,6 +3770,11 @@ impl App {
                 }
             }
             TrayCommand::OpenSettings => self.handle(&[UiAction::OpenSettings]),
+            TrayCommand::SetSpeedMode(mode) => self.handle(&[UiAction::SetSpeedMode(mode)]),
+            TrayCommand::SetSpeedRate(mode, hundredths) => self.handle(&[UiAction::SetSpeedRate(
+                mode,
+                crossfx_ui::speed::from_hundredths(hundredths),
+            )]),
             // Handled by the shell.
             TrayCommand::ToggleWindow | TrayCommand::Open | TrayCommand::Exit => {}
         }
@@ -5522,6 +5585,58 @@ impl App {
                 self.persist_settings();
             }
 
+            // Settings ▸ Browser (item 3.10, design §5.2): the speed settings go the way the
+            // selector's and the menus' go, saved once per batch; the pane's copy follows at once.
+            A::SetSpeedModesShown(shown) => {
+                self.handle(&[UiAction::SetSpeedModesShown(*shown)]);
+                self.copy_speed_settings(state);
+            }
+            A::SetSpeedRate { mode, hundredths } => {
+                self.handle(&[UiAction::SetSpeedRate(
+                    *mode,
+                    crossfx_ui::speed::from_hundredths(*hundredths),
+                )]);
+                self.copy_speed_settings(state);
+            }
+            A::SetReverbStrength(percent) => {
+                self.handle(&[UiAction::SetReverbStrength(*percent)]);
+                self.copy_speed_settings(state);
+            }
+            A::SetSpeedRemember(on) => {
+                self.handle(&[UiAction::SetSpeedRemember(*on)]);
+                self.copy_speed_settings(state);
+            }
+            A::PickSpeedMode(mode) => state.speed_pick = Some(*mode),
+            // The line under the buttons speaks of the connection as the button met it: the pane
+            // takes that in now, so that only a later change takes the line down (review ua6).
+            A::InstallBrowserScript => {
+                let message = self
+                    .install_browser_script()
+                    .err()
+                    .map(|err| self.browser_button_failed(&err));
+                state.set_browser_message(message, Instant::now());
+                state.browser.clone_from(&self.state.browser);
+            }
+            A::CheckBrowserScript => {
+                let message = self
+                    .check_browser_script()
+                    .err()
+                    .map(|err| self.browser_button_failed(&err));
+                state.set_browser_message(message, Instant::now());
+                state.browser.clone_from(&self.state.browser);
+            }
+            A::CopyBrowserLink => {
+                let message = match self.browser_link(crate::browser::NonceKind::Link) {
+                    Ok(url) => {
+                        state.browser_clipboard = Some(url);
+                        tr(LINK_COPIED)
+                    }
+                    Err(err) => self.browser_button_failed(&err),
+                };
+                state.set_browser_message(Some(message), Instant::now());
+                state.browser.clone_from(&self.state.browser);
+            }
+
             // The window layer owns these: it has the viewport, the hotkey example is a
             // dialog-local hint, and the changelog and the calibration wizard are panes of their
             // own.
@@ -5664,6 +5779,12 @@ impl App {
         state.settings.windows_microphone = self.settings.windows_microphone;
         state.input_processing = self.state.input_active;
         state.has_microphone = self.microphone_description().is_some();
+        // Settings ▸ Browser: the speed settings, which the selector, the menus, the trays, the
+        // command line and D-Bus change under an open pane too, and what the browser script does.
+        self.copy_speed_settings(state);
+        // The line under the Browser tab's buttons goes after a while, or with the connection it
+        // spoke of (review ua6); the window wakes for it through `browser_message_at`.
+        state.refresh_browser(&self.state.browser, Instant::now());
         // A calibration applied while the pane is open is the pane's last-calibration line.
         if state.settings.calibration != self.settings.calibration {
             state

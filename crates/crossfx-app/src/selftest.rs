@@ -249,6 +249,26 @@ pub struct Environment {
     /// must not depend on the host's devices.
     #[cfg(windows)]
     pub probe_audio: bool,
+    /// What the "browser_server" check looks at (item 3.10, design §5.4).
+    pub browser: BrowserProbe,
+}
+
+/// What the "browser_server" check looks at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserProbe {
+    /// Nothing: a scratch prefix in a test, whose report must not depend on this host's ports.
+    Skip,
+    /// The running instance's own server: the address it listens on, or `None` while it does not.
+    Instance(Option<String>),
+    /// Bind each of these ports on `127.0.0.1` and let it go at once: which are free for the
+    /// server.
+    Ports(Vec<u16>),
+    /// An instance runs beside this self-test (`main`, [`instance_runs`]) but did not say its
+    /// listening state ([`instance_browser`]: no answer in time, or a CrossFX before 1.1):
+    /// connect to each of these ports and hang up, never bind one, so that nothing here holds a
+    /// port the instance may be starting its server on (review finding pa3). Its own `--status`
+    /// says which one it holds.
+    Connect(Vec<u16>),
 }
 
 impl Environment {
@@ -275,6 +295,7 @@ impl Environment {
             control_pipe: crate::win::pipe::default_path().ok(),
             #[cfg(windows)]
             probe_audio: true,
+            browser: BrowserProbe::Ports(crate::browser::PORT_CANDIDATES.to_vec()),
             exe,
         }
     }
@@ -306,6 +327,7 @@ impl Environment {
             control_pipe: crate::win::pipe::path_in(prefix).ok(),
             #[cfg(windows)]
             probe_audio: false,
+            browser: BrowserProbe::Skip,
         }
     }
 }
@@ -320,6 +342,61 @@ fn installed_presets(prefix: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         prefix.join("presets")
+    }
+}
+
+/// Whether a CrossFX instance seems to run beside this self-test: its control pipe's name is in
+/// use (Windows; nothing connects to it), or something answers on its control socket (Linux;
+/// connected to and hung up at once, as `runtime_dir`'s check does). A program squatting the
+/// name looks the same, which only makes the browser check connect rather than bind.
+#[must_use]
+pub fn instance_runs(env: &Environment) -> bool {
+    #[cfg(windows)]
+    {
+        env.control_pipe
+            .as_deref()
+            .is_some_and(crate::win::pipe::exists)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        socket_answers(&env.runtime_dir.join(crate::ipc::SOCKET_NAME)).is_ok()
+    }
+}
+
+/// How long the self-test waits for a running instance's `--status --json`.
+const INSTANCE_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The running instance's browser server as its own `--status --json` says it (design §5.4,
+/// review finding R2): `Some(listening)` — the address, or `None` while it does not listen — when
+/// the instance answered with a `speed_mode.browser` block; `None` when nothing answered in time,
+/// or the answer had no such block (a CrossFX before 1.1). Only reads: `--status` changes nothing
+/// in the instance.
+#[must_use]
+pub fn instance_browser(env: &Environment) -> Option<Option<String>> {
+    #[cfg(windows)]
+    let channel = env.control_pipe.clone()?;
+    #[cfg(target_os = "linux")]
+    let channel = env.runtime_dir.join(crate::ipc::SOCKET_NAME);
+    let argv = vec![
+        "crossfx".to_owned(),
+        "--status".to_owned(),
+        "--json".to_owned(),
+    ];
+    let response =
+        crate::ipc::forward_to(&channel, &argv, Path::new("/"), INSTANCE_ASK_TIMEOUT).ok()?;
+    if !response.ok {
+        return None;
+    }
+    browser_listening_in_status(&response.stdout)
+}
+
+/// `speed_mode.browser.listening` of a `--status --json` document: `Some(None)` for its `null`.
+fn browser_listening_in_status(json: &str) -> Option<Option<String>> {
+    let doc: serde_json::Value = serde_json::from_str(json).ok()?;
+    match doc.get("speed_mode")?.get("browser")?.get("listening")? {
+        serde_json::Value::Null => Some(None),
+        serde_json::Value::String(address) => Some(Some(address.clone())),
+        _ => None,
     }
 }
 
@@ -354,6 +431,7 @@ pub fn run(env: &Environment) -> Report {
         checks.push(check_virtual_device(env.probe_audio, devices));
         checks.push(check_control_pipe(env.control_pipe.as_deref()));
     }
+    checks.push(check_browser_server(&env.browser));
     Report::new(checks)
 }
 
@@ -453,6 +531,81 @@ fn check_control_pipe(pipe: Option<&Path>) -> Check {
             Check::ok(NAME, format!("{} (free)", pipe.display()))
         }
         Err(err) => Check::fail(NAME, format!("{} cannot be created: {err}", pipe.display())),
+    }
+}
+
+/// The browser script's server (item 3.10, design §5.4): the running instance's listening state,
+/// or which of the four ports are free. A port another program holds is no failure while one is
+/// free; all four held is, since no script could reach CrossFX then.
+fn check_browser_server(probe: &BrowserProbe) -> Check {
+    const NAME: &str = "browser_server";
+    match probe {
+        BrowserProbe::Skip => Check::skip(NAME, "not probed"),
+        BrowserProbe::Instance(Some(address)) => Check::ok(NAME, format!("listening on {address}")),
+        BrowserProbe::Instance(None) => Check::ok(
+            NAME,
+            "not listening (it listens once a speed mode is chosen or a browser script was seen)",
+        ),
+        BrowserProbe::Connect(ports) => {
+            let (held, free): (Vec<u16>, Vec<u16>) = ports.iter().partition(|&&port| {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+                    std::time::Duration::from_millis(300),
+                )
+                .is_ok()
+            });
+            let list = |ports: &[u16]| {
+                if ports.is_empty() {
+                    "none".to_owned()
+                } else {
+                    ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            };
+            Check::ok(
+                NAME,
+                format!(
+                    "a CrossFX runs (`crossfx --status` says the port it listens on, if any): \
+                     ports {} in use, {} not in use (not bound, so as not to take one from it)",
+                    list(&held),
+                    list(&free)
+                ),
+            )
+        }
+        BrowserProbe::Ports(ports) => {
+            let (free, held): (Vec<u16>, Vec<u16>) = ports.iter().partition(|&&port| {
+                std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+            });
+            let list = |ports: &[u16]| {
+                ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let detail = match (free.is_empty(), held.is_empty()) {
+                (_, true) => format!("ports {} free", list(&free)),
+                (false, false) => format!(
+                    "ports {} free; {} in use (by a running CrossFX or another program)",
+                    list(&free),
+                    list(&held)
+                ),
+                (true, false) => {
+                    return Check::fail(
+                        NAME,
+                        format!(
+                            "ports {} all in use: a running CrossFX holds one, and if none runs \
+                             the browser script cannot reach CrossFX",
+                            list(&held)
+                        ),
+                    );
+                }
+            };
+            Check::ok(NAME, detail)
+        }
     }
 }
 
@@ -1194,17 +1347,23 @@ pub(crate) mod tests {
         report.checks.iter().map(|c| (c.name, c.status)).collect()
     }
 
+    /// A complete installation passes every check that runs. A scratch prefix
+    /// ([`Environment::for_prefix`]) probes neither PipeWire and the bus, nor on Windows the
+    /// host's audio, nor the browser server's four ports ([`BrowserProbe::Skip`]: the report must
+    /// not depend on this host's ports, and a test never binds the real candidates): those report
+    /// "not probed". The browser server's check does run where it must — with its ports probed,
+    /// here one port of this test only that nothing holds, the same installation passes it too
+    /// (design §5.4: with no instance running, which candidates are free).
     #[test]
     fn a_complete_installation_passes_every_check_that_runs() {
-        let (_tmp, env) = installed();
+        let (_tmp, mut env) = installed();
         let report = run(&env);
         assert!(report.ok(), "{}", report.to_text());
         assert_eq!(report.exit_code(), 0);
         for (name, status) in statuses(&report) {
-            // Neither PipeWire and the bus nor, on Windows, the host's audio is probed here.
             let expected = if matches!(
                 name,
-                "pipewire" | "dbus" | "windows_audio" | "virtual_device"
+                "pipewire" | "dbus" | "windows_audio" | "virtual_device" | "browser_server"
             ) {
                 Status::Skip
             } else {
@@ -1212,6 +1371,21 @@ pub(crate) mod tests {
             };
             assert_eq!(status, expected, "{name}: {}", report.to_text());
         }
+        assert_eq!(check(&report, "browser_server").detail, "not probed");
+
+        let free = {
+            let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        env.browser = BrowserProbe::Ports(vec![free]);
+        let report = run(&env);
+        assert!(report.ok(), "{}", report.to_text());
+        assert_eq!(report.exit_code(), 0);
+        let browser = check(&report, "browser_server");
+        assert_eq!(browser.status, Status::Ok, "{}", report.to_text());
+        assert_eq!(browser.detail, format!("ports {free} free"));
+        // Bound and let go at once: the port is free again.
+        assert!(std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, free)).is_ok());
     }
 
     #[cfg(target_os = "linux")]
@@ -1239,7 +1413,113 @@ pub(crate) mod tests {
                 "runtime_dir",
                 "pipewire",
                 "dbus",
+                "browser_server",
             ]
+        );
+    }
+
+    /// Beside a running instance the browser check only connects: a port held stays held, a free
+    /// one stays free and unbound, and the line points at the instance's own status (pa3). Ports
+    /// of this test only, never the real candidates.
+    #[test]
+    fn beside_an_instance_the_browser_check_connects_and_binds_nothing() {
+        let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let held_port = held.local_addr().unwrap().port();
+        let free_port = {
+            let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let check = check_browser_server(&BrowserProbe::Connect(vec![held_port, free_port]));
+        assert_eq!(check.status, Status::Ok, "{check:?}");
+        assert!(check.detail.contains("crossfx --status"), "{check:?}");
+        assert!(
+            check
+                .detail
+                .contains(&format!("ports {held_port} in use, {free_port} not in use")),
+            "{check:?}"
+        );
+        // The held port's listener saw a connection, and nothing kept the free one.
+        held.set_nonblocking(true).unwrap();
+        assert!(
+            held.accept().is_ok(),
+            "the check connected to the held port"
+        );
+        assert!(std::net::TcpListener::bind(("127.0.0.1", free_port)).is_ok());
+        // With no instance, a held port is bound and found held.
+        let alone = check_browser_server(&BrowserProbe::Ports(vec![held_port]));
+        assert_eq!(alone.status, Status::Fail, "{alone:?}");
+    }
+
+    /// The listening state is read from the instance's `--status --json` (design §5.4, R2): an
+    /// address, `null`, and anything else — a CrossFX before 1.1, or no document — says nothing.
+    #[test]
+    fn the_listening_state_is_read_from_the_instances_status() {
+        assert_eq!(
+            browser_listening_in_status(
+                r#"{"power":true,"speed_mode":{"mode":"slowed","browser":{"listening":"127.0.0.1:21463","error":null}}}"#
+            ),
+            Some(Some("127.0.0.1:21463".to_owned()))
+        );
+        assert_eq!(
+            browser_listening_in_status(
+                r#"{"speed_mode":{"browser":{"listening":null,"error":"ports_busy"}}}"#
+            ),
+            Some(None)
+        );
+        for answer in [
+            r#"{"version":"1.0.0","power":true}"#,
+            r#"{"speed_mode":{"browser":{}}}"#,
+            r#"{"speed_mode":{"browser":{"listening":27463}}}"#,
+            "not json",
+            "",
+        ] {
+            assert_eq!(browser_listening_in_status(answer), None, "{answer}");
+        }
+        assert_eq!(
+            check_browser_server(&BrowserProbe::Instance(Some("127.0.0.1:21463".to_owned())))
+                .detail,
+            "listening on 127.0.0.1:21463"
+        );
+    }
+
+    /// Beside an instance the self-test asks it for its status over the control channel and
+    /// reports what it says (R2). The instance is this test's own, in a scratch directory.
+    #[test]
+    fn beside_an_instance_the_browser_check_asks_the_instance() {
+        use crate::ipc::{Instance, Response};
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let Instance::Primary(listener) = Instance::acquire_in(dir.path()).expect("acquire") else {
+            panic!("expected to be primary");
+        };
+        let server = listener.serve().expect("serve");
+        let mut env = Environment::for_prefix(dir.path());
+        #[cfg(windows)]
+        {
+            env.control_pipe = Some(server.path().to_path_buf());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            env.runtime_dir = server.path().parent().expect("a directory").to_path_buf();
+        }
+        let asking = std::thread::spawn(move || instance_browser(&env));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let forwarded = loop {
+            if let Some(forwarded) = server.try_recv() {
+                break forwarded;
+            }
+            assert!(std::time::Instant::now() < deadline, "never asked");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(
+            forwarded.commands(),
+            [crate::cli::Command::Status { json: true }]
+        );
+        forwarded.reply(Response::output(
+            r#"{"speed_mode":{"browser":{"listening":"127.0.0.1:23463"}}}"#,
+        ));
+        assert_eq!(
+            asking.join().expect("the asking thread"),
+            Some(Some("127.0.0.1:23463".to_owned()))
         );
     }
 
@@ -1261,6 +1541,7 @@ pub(crate) mod tests {
                 "windows_audio",
                 "virtual_device",
                 "control_pipe",
+                "browser_server",
             ]
         );
     }

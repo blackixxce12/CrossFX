@@ -11,3 +11,5 @@
 /dist/
 # Claude Code session state, never part of the source tree
 /.claude/
+# The browser end-to-end tests' packages, installed on the CI runner only
+/assets/browser/e2e/node_modules/

@@ -8,8 +8,8 @@
 
 use crossfx_core::i18n::tr;
 use crossfx_core::{
-    AudioDevice, DenoiseLevel, DeviceDirection, DspCompat, Effect, EqBand, SpectrumFrame,
-    ThemeMode, ViewMode, WindowsLook, WindowsParity,
+    AudioDevice, DenoiseLevel, DeviceDirection, DspCompat, Effect, EqBand, ReverbStrength,
+    SpectrumFrame, SpeedMode, SpeedRates, ThemeMode, ViewMode, WindowsLook, WindowsParity,
 };
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,31 @@ pub enum NoticeLink {
     /// virtual device to work through, on a Windows whose active endpoints hold no virtual cable
     /// of any maker's (the app's `platform::cable_missing`).
     VbCable,
+    /// «Установить скрипт…»: CrossFX's landing page that installs the browser script, with the
+    /// notice that a speed mode was chosen and no script has ever connected (design §5.2).
+    BrowserScript,
+    /// «Обновить…»: the same page, with the notice that a script older than the one CrossFX
+    /// serves is polling.
+    BrowserScriptUpdate,
 }
+
+/// The link button of the notice that a speed mode was chosen while no browser script has ever
+/// connected (design §5.2, §5.5): shorter than the Browser tab's «Установить скрипт для
+/// браузера…».
+pub const INSTALL_SCRIPT_LINK: &str = "Install the script…";
+/// What [`INSTALL_SCRIPT_LINK`] does, on hover.
+pub const INSTALL_SCRIPT_NOTE: &str =
+    "Opens a CrossFX page in the browser that installs the script into your script manager.";
+/// The link button of the notice that a newer browser script is served.
+pub const UPDATE_SCRIPT_LINK: &str = "Update…";
+/// What [`UPDATE_SCRIPT_LINK`] does, on hover.
+pub const UPDATE_SCRIPT_NOTE: &str =
+    "Opens a CrossFX page in the browser that installs the new version over the old one.";
+/// The notice that a speed mode was chosen and no browser script has connected (design §5.2).
+pub const SCRIPT_NEEDED_NOTICE: &str =
+    "To change the speed of players in the browser, install the browser script";
+/// The notice that a script older than the one CrossFX serves is polling (design §5.2).
+pub const SCRIPT_UPDATE_NOTICE: &str = "A new version of the browser script is available";
 
 impl NoticeLink {
     /// The button's label, translated.
@@ -42,6 +66,8 @@ impl NoticeLink {
     pub fn label(self) -> String {
         match self {
             Self::VbCable => tr(GET_VB_CABLE),
+            Self::BrowserScript => tr(INSTALL_SCRIPT_LINK),
+            Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_LINK),
         }
     }
 
@@ -50,16 +76,81 @@ impl NoticeLink {
     pub fn note(self) -> String {
         match self {
             Self::VbCable => tr(VB_CABLE_EXPLAINED),
+            Self::BrowserScript => tr(INSTALL_SCRIPT_NOTE),
+            Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_NOTE),
         }
     }
 
-    /// The page the button opens.
+    /// The page the button opens, where it is a fixed one: VB-Audio's. The browser script's
+    /// page is CrossFX's own, made fresh for each click (`None`): the application opens it.
     #[must_use]
-    pub const fn url(self) -> &'static str {
+    pub const fn url(self) -> Option<&'static str> {
         match self {
-            Self::VbCable => VB_CABLE_PAGE,
+            Self::VbCable => Some(VB_CABLE_PAGE),
+            Self::BrowserScript | Self::BrowserScriptUpdate => None,
         }
     }
+}
+
+/// Why CrossFX's own reverb cannot sound (`--status`'s `reverb_reason`, design §2.3, §3.3), as
+/// far as the window says it. The power is not among them: with it off the mode is Normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeedReverbTrouble {
+    /// The original FxSound runs, and CrossFX's output lane stands aside for it.
+    OriginalFxSound,
+    /// CrossFX has no output lane.
+    NoOutputLane,
+    /// Linux: every browser stream is on a per-application route.
+    BrowserNotOnLane,
+}
+
+/// What the window knows of the browser script (the application's `BrowserStatus`, design
+/// §5.4), for the status lines of §3.3.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BrowserSummary {
+    /// The loopback server listens.
+    pub listening: bool,
+    /// It cannot: all four of its ports are held by other programs.
+    pub ports_busy: bool,
+    /// Frames that polled within the last 90 s.
+    pub frames: u32,
+    /// Players playing at the mode's rate, over all frames.
+    pub playing: u32,
+    /// Of those, reverbed in the page.
+    pub reverb_in_page: u32,
+    /// Frames whose script started late.
+    pub late: u32,
+    /// Frames whose script answered a second copy's probe.
+    pub duplicates: u32,
+    /// Frames of a manager that is not supported.
+    pub unsupported_handlers: u32,
+    /// The script revision CrossFX serves.
+    pub script: u32,
+    /// The oldest revision among the polling frames, if any polls.
+    pub oldest_script: Option<u32>,
+    /// The newest revision ever seen polling, 0 for never.
+    pub script_seen: u32,
+    /// Days since a script last polled, if one ever did.
+    pub last_seen_days: Option<u32>,
+    /// Why CrossFX's reverb cannot sound now, if it cannot.
+    pub reverb_trouble: Option<SpeedReverbTrouble>,
+    /// The preferred-port line (design §2.2), translated, while the server listens on a later
+    /// candidate.
+    pub port_line: Option<String>,
+    /// Requests for the script under a dead install link: a Greasemonkey 4 update check, or an
+    /// old link (design §2.4).
+    pub stale_install_fetches: u64,
+    /// A ScriptCat frame polls while ScriptCat is not an official manager but should work
+    /// (`SCRIPTCAT_STATUS` `ShouldWork` or `Unchecked`, design §2.1, 9.N2): Settings ▸ Browser
+    /// shows the note that says so.
+    pub scriptcat_unofficial: bool,
+    /// The managers every recommendation names, translated: "Tampermonkey or Violentmonkey", or
+    /// with ScriptCat while it is official (`managers::recommended`). Empty: the two-name form.
+    pub managers: String,
+    /// The script's key was made anew this run (`browser.toml` lost or damaged) and no script has
+    /// polled with it since: every copy installed before needs installing again (design §2.4,
+    /// "Key changed"), and the tab's button says «Установить заново…».
+    pub key_lost: bool,
 }
 
 /// One preset as the combo box needs it.
@@ -305,6 +396,23 @@ pub struct UiState {
     /// Every application the engine has moved onto a route of its own, both lanes, in the order
     /// it reported them. The preset list's tooltip lists the edit direction's.
     pub routed_apps: Vec<RoutedApp>,
+
+    // ---- speed modes (item 3.10) -------------------------------------------------------------
+    /// The selected speed mode (design §3): the selector's segment, the menus' checked row.
+    pub speed_mode: SpeedMode,
+    /// The mode in effect: Normal with the power off or the speed modes hidden.
+    pub speed_effective: SpeedMode,
+    /// Each rate mode's rate.
+    pub speed_rates: SpeedRates,
+    /// Slowed + Reverb's reverb strength.
+    pub reverb_strength: ReverbStrength,
+    /// «Запоминать режим скорости после перезапуска».
+    pub speed_mode_remember: bool,
+    /// The speed modes are hidden: by «Показывать режимы скорости» or at «Like the original
+    /// FxSound LLC» = Everything. No selector, no menu rows.
+    pub speed_modes_hidden: bool,
+    /// What the window knows of the browser script.
+    pub browser: BrowserSummary,
 }
 
 impl Default for UiState {
@@ -362,6 +470,13 @@ impl Default for UiState {
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,
             routed_apps: Vec::new(),
+            speed_mode: SpeedMode::Original,
+            speed_effective: SpeedMode::Original,
+            speed_rates: SpeedRates::default(),
+            reverb_strength: ReverbStrength::DEFAULT,
+            speed_mode_remember: false,
+            speed_modes_hidden: false,
+            browser: BrowserSummary::default(),
         }
     }
 }
@@ -712,6 +827,17 @@ pub enum UiAction {
     SetMasterGain(f32),
     SetBalance(f32),
     SetVolumeLeveling(f32),
+
+    /// Choose the speed mode (design §3.2).
+    SetSpeedMode(SpeedMode),
+    /// Set a rate mode's rate; the application snaps it to the step and the range.
+    SetSpeedRate(SpeedMode, f64),
+    /// Set Slowed + Reverb's reverb strength, per cent; snapped likewise.
+    SetReverbStrength(u8),
+    /// «Запоминать режим скорости после перезапуска».
+    SetSpeedRemember(bool),
+    /// «Показывать режимы скорости».
+    SetSpeedModesShown(bool),
 
     /// Open the settings window.
     OpenSettings,

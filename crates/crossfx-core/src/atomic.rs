@@ -52,6 +52,20 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// anyone, as on every file in the Nix store — fails with [`io::ErrorKind::PermissionDenied`],
 /// and nothing is written anywhere.
 pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_as(path, contents, false)
+}
+
+/// As [`write()`], for a file only this user may read: on Unix the temporary file is made with
+/// mode 600 before anything is written into it, so the secret is never readable by others, not
+/// even for a moment, and the rename keeps that mode. On Windows the file takes its folder's
+/// permissions, as every file in the user's profile does (`%LOCALAPPDATA%` is the user's own).
+///
+/// For the browser script's secrets (`browser.toml`, item 3.10).
+pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_as(path, contents, true)
+}
+
+fn write_as(path: &Path, contents: &[u8], private: bool) -> io::Result<()> {
     let target = follow_links(path);
     if target.as_path() != path {
         refuse_read_only(&target)?;
@@ -73,7 +87,7 @@ pub fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
 
-    match write_and_sync(&temp, contents).and_then(|()| std::fs::rename(&temp, path)) {
+    match write_and_sync(&temp, contents, private).and_then(|()| std::fs::rename(&temp, path)) {
         Ok(()) => {}
         Err(err) => {
             let _ = std::fs::remove_file(&temp);
@@ -106,10 +120,22 @@ pub fn write_with_backup(path: &Path, contents: &[u8]) -> io::Result<()> {
     write(path, contents)
 }
 
-fn write_and_sync(temp: &Path, contents: &[u8]) -> io::Result<()> {
+fn write_and_sync(temp: &Path, contents: &[u8], private: bool) -> io::Result<()> {
     use std::io::Write as _;
 
-    let mut file = std::fs::File::create(temp)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // A mode applies only to a file the open creates: a stale temporary file of a crashed
+        // process with this id would keep its own, so it goes first, and the open must create.
+        let _ = std::fs::remove_file(temp);
+        options.create_new(true).mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(temp)?;
     file.write_all(contents)?;
     file.sync_all()
 }
@@ -302,6 +328,28 @@ pub(crate) mod tests {
             std::fs::read(dir.path().join("My Preset.fac.bak")).expect("read the backup"),
             b"first"
         );
+    }
+
+    #[test]
+    fn a_private_write_replaces_the_file_and_leaves_nothing_behind() {
+        let dir = temp_dir("private");
+        let path = dir.path().join("browser.toml");
+        write_private(&path, b"one").expect("write");
+        write_private(&path, b"two").expect("overwrite");
+        assert_eq!(std::fs::read(&path).expect("read"), b"two");
+        assert_eq!(listing(dir.path()), ["browser.toml"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+            // Over a file another write made readable by all, too.
+            write(&path, b"three").expect("a plain write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+            write_private(&path, b"four").expect("write");
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+        }
     }
 
     /// Every name in `dir`, sorted.

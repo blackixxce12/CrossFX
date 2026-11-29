@@ -636,6 +636,7 @@ dependencies = [
  "dirs",
  "eframe",
  "env_logger",
+ "getrandom 0.3.4",
  "ksni",
  "log",
  "notify-rust",

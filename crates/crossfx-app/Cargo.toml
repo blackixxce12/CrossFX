@@ -14,6 +14,13 @@ path = "src/lib.rs"
 name = "crossfx"
 path = "src/main.rs"
 
+[features]
+# Knobs for the owner's live checks on a release candidate, never in a release: with it,
+# CROSSFX_SCRIPT_REV_BUMP=1 serves the browser script one revision higher, so a manager's update
+# can be tried (design of the speed modes, §8.3 L7). packaging/windows/build-windows.ps1 turns it
+# on only for an `-rc` version; the release workflows never do (tests/rc_test_knobs.rs).
+rc-test-knobs = []
+
 [dependencies]
 crossfx-core = { workspace = true }
 crossfx-ui = { workspace = true }
@@ -31,6 +38,8 @@ serde_json = { workspace = true }
 # aside, and a self-test must not write anything.
 toml = { workspace = true }
 dirs = { workspace = true }
+# The browser script's key, proof and event token (`src/browser/secrets.rs`).
+getrandom = { workspace = true }
 log = { workspace = true }
 # The tray's status icons, rasterised once at start-up for hosts that do not look them up by name
 # in the icon theme (0.4.0 design §11), and for the Windows notification area, which has no icon
@@ -102,6 +111,11 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    # The browser server's peer check (`win::peer`): the TCP table that names the process at each
+    # end of a loopback connection (`GetExtendedTcpTable`, `AF_INET`); the process's user is read
+    # with the token calls above.
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     # Notifications: a toast through the WinRT notification manager.
     "Foundation",
     "Data_Xml_Dom",

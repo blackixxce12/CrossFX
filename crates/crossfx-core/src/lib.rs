@@ -22,6 +22,7 @@ pub mod parity;
 pub mod platform;
 pub mod reverb;
 pub mod settings;
+pub mod speed;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
@@ -32,6 +33,7 @@ pub use messages::{
 pub use parity::{LaterFeature, ParityClass, WindowsLook, WindowsParity};
 pub use platform::{PLATFORM, Platform};
 pub use settings::{InterfaceFont, Settings, ThemeMode, ViewMode};
+pub use speed::{ReverbStrength, SpeedMode, SpeedRates};
 
 /// The five user-facing effects, in the order the GUI lays them out.
 ///

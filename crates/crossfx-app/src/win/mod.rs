@@ -18,6 +18,7 @@
 //! | `~/.config/autostart/io.github.blackixxce12.CrossFX.desktop` | `HKCU\…\CurrentVersion\Run`, value `CrossFX` | [`autostart`] |
 //! | `--self-test`'s PipeWire and session-bus probes | the audio service and its playback endpoints | [`audio`] |
 //! | `LANG` and friends, the session's language | the user's preferred languages | [`language`] |
+//! | the browser server's peer check: `/proc/net/tcp` names a socket's user | `GetExtendedTcpTable` names its process, the process token its user | [`peer`] |
 //!
 //! There is no D-Bus interface on Windows: the control pipe, which carries every command line, is
 //! the scripting surface there.
@@ -34,6 +35,7 @@
 pub mod audio;
 pub mod autostart;
 pub mod language;
+pub mod peer;
 pub mod pipe;
 pub mod power;
 pub mod session;

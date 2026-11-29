@@ -1,0 +1,18 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- The cross-origin frame of rate.html (WP10), served from cdn.crossfx.test. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CrossFX e2e: frame</title>
+</head>
+<body>
+<audio id="inFrame" src="/tone.wav" loop preload="auto"></audio>
+<button id="play" type="button">Play</button>
+<script>
+  document.getElementById('play').addEventListener('click', function () {
+    document.getElementById('inFrame').play();
+  });
+</script>
+</body>
+</html>

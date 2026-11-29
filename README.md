@@ -366,7 +366,9 @@ Applications' presets (Settings ▸ Applications), the D-Bus interface, the Wire
 the compositor shortcuts are Linux's; echo cancellation, Linux's alone in 1.0, is on Windows too
 since 1.1. Processing the sound through the real speakers' own system effects (an "APO" engine
 mode), a driver that CrossFX bundles, a selector between audio modes and per-application presets
-on Windows are not in 1.0.
+on Windows are not in 1.0. Without per-application presets, the reverb CrossFX adds for the
+[speed modes](#speed-modes-in-the-browser) cannot be kept to the browser on Windows: it is on the
+whole speakers' lane while a slowed track needs it.
 
 ## Fonts
 
@@ -499,6 +501,11 @@ crossfx --watch --json | jq --unbuffered -c -n '
 The module hides while CrossFX is not running, and `restart-interval` picks the stream up again
 once it is. `--meters` adds the microphone's readouts, at most four times a second.
 
+The [speed modes](#speed-modes-in-the-browser) have `crossfx --speed-mode=slowed` (`original`,
+`slowed`, `speed` or `slowed_reverb`), the `speed_mode` object of the status, the `speed_mode` and
+`browser` events of `--watch`, and `crossfx --browser-install-url`, which prints a fresh link to
+the script's install page for a browser that is not the default one.
+
 The JSON is meant to be built on. Its `schema` (1), and `v` in each event, are compatibility
 numbers: a new key never changes them, so read the keys you know and ignore the rest; a key
 removed, renamed or given another meaning or type would raise them, and CrossFX gives a changed
@@ -518,15 +525,15 @@ busctl --user monitor io.github.blackixxce12.CrossFX
 ```
 
 Each method does what its option does — `TogglePower`, `SetPreset`, `SetOutput`, `SetInput`,
-`SetNoiseSuppression`, `SetAppPreset`, `GetStatus` and the rest — and `Apply` runs a whole command
-line and answers with what it printed. Properties carry the power, the edited lane's preset, both
-lanes' devices and the edit direction, and signals say when they change. A call with no CrossFX
-running starts it in the tray, through the systemd user unit, so anything that only reads — a bar
-module above all — should ask the bus not to (`busctl --auto-start=no call`, or the `NO_AUTO_START`
-flag), or it brings CrossFX back seconds after you quit it. Read a property with `call` and
-`org.freedesktop.DBus.Properties Get`, as above: `busctl get-property` and `busctl introspect`
-start CrossFX whatever `--auto-start` says (systemd 262). The command line keeps to its own socket
-and works without a session bus.
+`SetNoiseSuppression`, `SetAppPreset`, `SetSpeedMode`, `GetStatus` and the rest — and `Apply`
+runs a whole command line and answers with what it printed. Properties carry the power, the
+edited lane's preset, both lanes' devices and the edit direction, and signals say when they
+change. A call with no CrossFX running starts it in the tray, through the systemd user unit, so
+anything that only reads — a bar module above all — should ask the bus not to
+(`busctl --auto-start=no call`, or the `NO_AUTO_START` flag), or it brings CrossFX back seconds
+after you quit it. Read a property with `call` and `org.freedesktop.DBus.Properties Get`, as
+above: `busctl get-property` and `busctl introspect` start CrossFX whatever `--auto-start` says
+(systemd 262). The command line keeps to its own socket and works without a session bus.
 
 `crossfx --self-test` checks an installation without a display, a session or a sound server —
 presets, settings, both chains run offline, the desktop entry, icons, unit, activation file, man
@@ -849,6 +856,116 @@ one of these nodes is moved back to where its application's preset puts it — g
 instead — while a stream moved anywhere else, or a recorder pointed at such a node's monitor, stays
 where you put it.
 
+## Speed modes in the browser
+
+The speed modes play tracks in web players slower or faster, as the "slowed" and "sped up"
+versions of songs are made: **Normal**, **Slowed** (0.85×), **Speed** (1.25×) and **Slowed +
+Reverb** (0.85× with a hall reverb), the pitch moving with the speed. A live output stream cannot
+be slowed down, so the tempo changes where the track is played, in the browser's own player,
+through a small script CrossFX gives the browser. The reverb is added in the tab itself where the
+browser allows it, and by CrossFX otherwise.
+
+- **Choosing a mode:** the four buttons in the Pro window's title bar (a second click or a right
+  click on a mode opens its speeds), *Speed mode* in the Lite view's menu, and the tray menu on both
+  systems, each with the mode's quick values. **Settings ▸ Browser** sets each mode's speed (Slowed
+  0.50×–0.95×, Speed 1.05×–1.50×), the reverb strength of Slowed + Reverb (10–100 %, 50 % by
+  default) and *Remember the speed mode after a restart*, off by default; while it is on, the tray
+  icon carries a small arrow whenever the mode is not Normal. With the power off, players play at
+  normal speed.
+- **What it needs:** Requires Tampermonkey or Violentmonkey (one manager per browser profile).
+  ScriptCat should work but is not officially supported: it has not been checked yet. In Chrome,
+  Edge, Brave and the other Chromium browsers the manager also needs its "Allow User Scripts"
+  switch turned on once (Opera: Developer mode as well).
+- **Installing:** Settings ▸ Browser ▸ *Install the browser script…* opens a CrossFX page in your
+  default browser, and the manager asks you once to press *Install*. *Copy link* gives the same page
+  for another browser. Reload the tabs that were already open. The script never updates itself:
+  when a CrossFX update brings a new one, Settings ▸ Browser offers *Update the browser script…*,
+  which is the same single press.
+- **Browsers:** checked in Brave, Microsoft Edge and Firefox Nightly; Chrome, Firefox, Opera,
+  Vivaldi, Yandex Browser and the other Chromium and Gecko browsers are expected to work.
+- **Not covered:** games, calls and web messengers (Telegram, WhatsApp, Discord, Slack: the script
+  skips them), native players, live streams, and web players that play through Web Audio. To keep a
+  site at normal speed, turn the script off for that site in the manager's menu.
+- **Turning it off:** untick Settings ▸ Browser ▸ *Show the speed modes*. The modes leave the
+  window, the menu and the tray, players play at normal speed, and CrossFX closes its local port.
+- **Removing:** delete "CrossFX speed modes" in the manager (a manager in another language shows
+  the name translated, such as «Режимы скорости CrossFX»). Uninstalling CrossFX does not remove
+  it: without CrossFX the script leaves every player at normal speed, and after 14 days without an
+  answer it sleeps, asking once per page load with media. The script's key, `browser.toml` in
+  `%LOCALAPPDATA%\CrossFX` or `~/.local/share/crossfx`, stays behind on purpose, like the
+  settings.
+
+**Privacy.** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
+25463) for its browser script; nothing is reachable from the network and nothing leaves the
+computer. In Tampermonkey and Violentmonkey the script never updates itself from that port. The
+script sends CrossFX only anonymous counts and flags (how many players play, whether a reverb is
+needed, which manager and browser engine, the script's version, a random id for each frame it
+runs in), never an address, a title or a page. Web pages can tell that the script is installed
+and which mode is on: they can read the playback rate of their own media, and on Spotify,
+SoundCloud and Apple Music the script's hooks are visible. A web page may also be able to tell
+that the port is open. While the script sleeps, or on a page without media, a page cannot detect
+it: the only listener it keeps answers an event name that is secret to each install.
+
+**Unsupported managers.** Greasemonkey is not supported: it always updates a script from the
+address it was installed from, which for this script is a plain-HTTP address on 127.0.0.1 that any
+program may hold once CrossFX is closed or uninstalled. If you installed the script in
+Greasemonkey, remove it there and use Tampermonkey or Violentmonkey. Other managers are not
+checked and may do the same; CrossFX's page warns when it sees one.
+
+**Other accounts on this PC.** CrossFX talks to the browser script only on `127.0.0.1`, and only
+with programs of your own user account. On Linux and on Windows it drops every connection that
+comes from another account of the PC before reading it. A program of another user therefore cannot
+change the playback speed or the reverb in your browser, even if it once held one of CrossFX's
+ports and learned the script's key.
+
+**What remains.** A program of your own account counts as yours: a Flatpak or Snap app with
+network access, or a WSL or Docker service forwarded to localhost. If such a program holds one of
+CrossFX's four ports while your browser script is looking for CrossFX, it learns the script's key,
+and can then set the playback speed, the reverb and the script's site lists in your browser, and
+send CrossFX false reports (for example keeping the reverb on). It cannot install or change code,
+read your pages or data, or reach anything else.
+
+**Windows: programs run as administrator.** On Windows, CrossFX answers a connection only when it
+can confirm that the program that opened it runs as your user. It may not be able to confirm this
+for a program with higher rights than its own — for example Firefox started "as administrator"
+while CrossFX is not — or for a security product that intercepts local connections. (Brave and
+Edge, checked on Windows 11, keep their connections in a helper process that CrossFX can still
+check even when the browser runs as administrator; other Chromium-based browsers, as a rule, do the
+same.) Such a browser gets no answer and plays at normal speed; start the browser and CrossFX the
+same way, both normally or both as administrator. These refusals are counted in
+`crossfx --status --json` as `speed_mode.browser.unidentified_clients`, and CrossFX's log names the
+reason once.
+
+**The reverb's reach.** Where a tab cannot add the reverb itself, CrossFX's reverb is on everything
+the speakers' lane plays while such a slowed track is heard (on Windows until per-application
+presets arrive there). On Windows, if the browser is set to play to an output device that CrossFX
+does not process, a tab may get no reverb while another player in the browser has CrossFX's reverb
+on. This goes away with per-application presets.
+
+**When the script does not connect.** Settings ▸ Browser says what CrossFX sees: connected (with
+the script's revision), no player playing, not connected yet, silent for some days, or all ports
+busy, and below it the checks that usually explain it — the "Allow User Scripts" switch, the
+manager's site access ("On all sites"), the script turned on, not a private window, the tabs
+reloaded. *Check* opens a page that tests the script in that browser. `crossfx --status --json`
+has the details under `speed_mode.browser`:
+
+- `listening` is the address while CrossFX listens; `error` says why it does not: `ports_busy`
+  (other programs hold all four ports), `secrets_unreadable` (`browser.toml` could not be read,
+  for example while another program holds it) or `start_failed` (see the log);
+  `preferred_port_taken` is true while the port the script tries first is held by another program
+  (the window says which port CrossFX took instead);
+- `frames` and `playing` count the tabs and frames that poll and the players at the mode's speed;
+  `script` and `oldest_script` the revisions served and polling;
+- `duplicates` above 0: the script is installed in two managers of one profile, keep it in one;
+  `unsupported_handlers` or `stale_install_fetches` above 0: a manager CrossFX does not support
+  (such as Greasemonkey) has the script, remove it there; `late` above 0: Violentmonkey starts the
+  script late, turn on its "Synchronous page mode" or "Alternative page mode", or use Tampermonkey;
+- `other_users` counts connections from other accounts of the PC, dropped; on Windows
+  `unidentified_clients` counts connections whose program could not be confirmed as yours (above).
+
+[`docs/1.1.0-speed-modes.md`](docs/1.1.0-speed-modes.md) describes the design: the script, the
+local server and its protocol, the reverb and the security checks.
+
 ## Deliberate differences from the original FxSound
 
 Each of these is a considered decision, not an oversight. They describe CrossFX on Linux unless a
@@ -872,8 +989,10 @@ point says otherwise; what is different on Windows is in
   full level. No shipped preset was re-voiced, and each genre preset still ranks where it did for
   its genre.
 - **No update check and no telemetry.** Nothing contacts the network; updates come from your package
-  manager. The original's keys for the update check, the hotkey chords, the window position and
-  always-on-top are read from an older `settings.toml` without complaint and no longer written back.
+  manager. The speed modes' server listens on 127.0.0.1 only, for the browser script, and neither
+  CrossFX nor the supported script managers check that script for updates. The original's keys
+  for the update check, the hotkey chords, the window position and always-on-top are read from an
+  older `settings.toml` without complaint and no longer written back.
 - **Deterministic preset ordering.** The original lists presets in filesystem-glob order, which is
   arbitrary. CrossFX lists the factory presets first, the numbered ones in the vendor's order and
   the rest by name, then the user's own presets by name; a user's copy of a factory preset keeps
@@ -1140,8 +1259,10 @@ against a Mesa driver before calling it an upstream bug.
 [`docs/1.0.0-windows-port.md`](docs/1.0.0-windows-port.md) is the porting matrix: each Linux feature and
 its state in CrossFX for Windows 1.0 — the same, different and how, or not in 1.0.
 [`docs/1.1.0-windows-audio.md`](docs/1.1.0-windows-audio.md) describes how the Windows lanes follow
-the drift between their two clocks, and [`docs/1.1.0-windows-aec.md`](docs/1.1.0-windows-aec.md)
-the Windows microphone lane's echo canceller.
+the drift between their two clocks, [`docs/1.1.0-windows-aec.md`](docs/1.1.0-windows-aec.md)
+the Windows microphone lane's echo canceller, and
+[`docs/1.1.0-speed-modes.md`](docs/1.1.0-speed-modes.md) the speed modes: the browser script, the
+local server and its protocol, the reverb and the interface.
 
 `man crossfx` ([`packaging/crossfx.1`](packaging/crossfx.1) in the tree, `man -l
 packaging/crossfx.1` to read it there) is the reference for using it: every option and its exit
@@ -1209,10 +1330,10 @@ them beside `LICENSE` as `UFL.ubuntu`, `MIT.hack` and `MIT.emoji-icons` (the `.d
 `copyright` file).
 
 The interface artwork in `assets/images` is FxSound LLC's, from the original's repository and under
-its licence, apart from `microphone.svg`, `applications.svg` and `experimental.svg`, which CrossFX
-drew to match. CrossFX's icon — the application icon in `assets/icons/apps`, the tray's status
-icons in `assets/icons/status` and `assets/windows/crossfx.ico` — is CrossFX's own, under CrossFX's
-licence: none of it is FxSound LLC's.
+its licence, apart from `microphone.svg`, `applications.svg`, `experimental.svg` and `browser.svg`,
+which CrossFX drew to match. CrossFX's icon — the application icon in `assets/icons/apps`, the
+tray's status icons in `assets/icons/status` and `assets/windows/crossfx.ico` — is CrossFX's own,
+under CrossFX's licence: none of it is FxSound LLC's.
 
 Gilroy, the original's typeface, is not in the tree, and CrossFX neither ships nor downloads it: it
 is Radomir Tinkov's commercial typeface, which the window uses only when the user adds the files

@@ -16,9 +16,9 @@
 //!            ToggleWindow(), Quit(), Apply(as argv) → (b ok, s stdout, s stderr),
 //!            ListPresets() → s, ListDevices() → s,
 //!            SetAppPreset(s app, s direction, s preset), ListApps() → s, ForgetDevice(s),
-//!            SetWindowsParity(s level, b force)
+//!            SetWindowsParity(s level, b force), SetSpeedMode(s), BrowserInstallUrl() → s
 //! properties Version (s, const), Power (b), Preset (s), Output (s), Input (s), Direction (s),
-//!            WindowsParity (s)
+//!            WindowsParity (s), SpeedMode (s)
 //! signals    PowerChanged(b), PresetChanged(s direction, s name),
 //!            DeviceChanged(s direction, s node_name, s description), AudioStateChanged(s json),
 //!            Notice(s message), AppRouted(s app, s direction, s preset)
@@ -176,6 +176,10 @@ pub enum Call {
         level: String,
         force: bool,
     },
+    /// The speed mode, as `--speed-mode` takes it (item 3.10).
+    SetSpeedMode(String),
+    /// A fresh landing-page link of the `link` kind, as `--browser-install-url` prints it.
+    BrowserInstallUrl,
 }
 
 impl Call {
@@ -207,6 +211,8 @@ impl Call {
             Self::ListApps => "ListApps",
             Self::ForgetDevice(_) => "ForgetDevice",
             Self::SetWindowsParity { .. } => "SetWindowsParity",
+            Self::SetSpeedMode(_) => "SetSpeedMode",
+            Self::BrowserInstallUrl => "BrowserInstallUrl",
         }
     }
 
@@ -286,6 +292,8 @@ impl Call {
                 level: cli::parse_windows_parity(level)?,
                 force: *force,
             }],
+            Self::SetSpeedMode(mode) => vec![Command::SpeedMode(cli::parse_speed_mode(mode)?)],
+            Self::BrowserInstallUrl => vec![Command::BrowserInstallUrl],
         })
     }
 
@@ -307,7 +315,9 @@ impl Call {
             | Self::SetNoiseSuppression(_)
             | Self::SetEditDirection(_)
             | Self::SetAppPreset { .. }
-            | Self::ListApps => ParityClass::Full,
+            | Self::ListApps
+            | Self::SetSpeedMode(_)
+            | Self::BrowserInstallUrl => ParityClass::Full,
             Self::TogglePower
             | Self::SetPower(_)
             | Self::NextPreset
@@ -529,6 +539,8 @@ pub struct Properties {
     pub devices: [Option<(String, String)>; 2],
     /// The level of «Как в оригинальном FxSound LLC».
     pub windows_parity: WindowsParity,
+    /// The selected speed mode (item 3.10).
+    pub speed_mode: crossfx_core::SpeedMode,
 }
 
 /// One of the properties that can change. `Version` cannot.
@@ -540,6 +552,7 @@ pub enum Property {
     Input,
     Direction,
     WindowsParity,
+    SpeedMode,
 }
 
 impl Property {
@@ -553,6 +566,7 @@ impl Property {
             Self::Input => "Input",
             Self::Direction => "Direction",
             Self::WindowsParity => "WindowsParity",
+            Self::SpeedMode => "SpeedMode",
         }
     }
 
@@ -640,6 +654,7 @@ impl Properties {
             power: state.power,
             direction: state.direction,
             windows_parity: app.windows_parity(),
+            speed_mode: app.speed_mode(),
             ..Self::default()
         };
         for direction in DeviceDirection::ALL {
@@ -745,6 +760,16 @@ impl Properties {
                     changed,
                 }
             }
+            AppEvent::SpeedMode { mode, .. } => {
+                if self.speed_mode == *mode {
+                    return Update::default();
+                }
+                self.speed_mode = *mode;
+                Update {
+                    signal: None,
+                    changed: vec![Property::SpeedMode],
+                }
+            }
             AppEvent::WindowsParity { level } => {
                 if self.windows_parity == *level {
                     return Update::default();
@@ -783,6 +808,7 @@ impl Properties {
             | AppEvent::InputMeters(_)
             | AppEvent::EchoCancel { .. }
             | AppEvent::Calibrated(_)
+            | AppEvent::Browser { .. }
             | AppEvent::Window { .. }
             | AppEvent::Quit => Update::default(),
         }
@@ -997,6 +1023,18 @@ impl Service {
         .await
     }
 
+    /// Choose the speed mode — `original` (`normal`), `slowed`, `speed` or `slowed_reverb` — as
+    /// `--speed-mode` does; refused while the speed modes are hidden.
+    async fn set_speed_mode(&self, mode: &str) -> Result<(), MethodError> {
+        self.run_quietly(Call::SetSpeedMode(mode.to_owned())).await
+    }
+
+    /// A fresh link to the browser script's landing page, valid for ten minutes, as
+    /// `--browser-install-url` prints it. It opens nothing by itself.
+    async fn browser_install_url(&self) -> Result<String, MethodError> {
+        self.run(Call::BrowserInstallUrl).await
+    }
+
     /// The version `--status` reports.
     #[zbus(property(emits_changed_signal = "const"))]
     fn version(&self) -> String {
@@ -1038,6 +1076,12 @@ impl Service {
     #[zbus(property)]
     fn windows_parity(&self) -> String {
         self.read(|properties| properties.windows_parity.key().to_owned())
+    }
+
+    /// The selected speed mode: `original`, `slowed`, `speed` or `slowed_reverb`.
+    #[zbus(property)]
+    fn speed_mode(&self) -> String {
+        self.read(|properties| properties.speed_mode.key().to_owned())
     }
 
     /// Processing was turned on or off.
@@ -1164,6 +1208,7 @@ async fn emit(iface: &InterfaceRef<Service>, update: Update) -> zbus::Result<()>
                 Property::Input => service.input_changed(emitter).await?,
                 Property::Direction => service.direction_changed(emitter).await?,
                 Property::WindowsParity => service.windows_parity_changed(emitter).await?,
+                Property::SpeedMode => service.speed_mode_changed(emitter).await?,
             }
         }
     }
@@ -1784,6 +1829,8 @@ mod tests {
                 level: "sound".to_owned(),
                 force: false,
             },
+            Call::SetSpeedMode("slowed".to_owned()),
+            Call::BrowserInstallUrl,
         ]
     }
 
@@ -1809,7 +1856,7 @@ mod tests {
         let mut members: Vec<_> = every_call().iter().map(Call::member).collect();
         members.sort_unstable();
         members.dedup();
-        assert_eq!(members.len(), 24);
+        assert_eq!(members.len(), 26);
     }
 
     fn argv(args: &[&str]) -> Vec<String> {
@@ -2210,6 +2257,7 @@ mod tests {
                 None,
             ],
             windows_parity: WindowsParity::Off,
+            speed_mode: crossfx_core::SpeedMode::Original,
         }
     }
 
@@ -2602,7 +2650,7 @@ mod tests {
     #[test]
     fn every_method_is_served_with_its_documented_signature() {
         let xml = introspection();
-        let signatures: [(&str, &[&str]); 24] = [
+        let signatures: [(&str, &[&str]); 26] = [
             ("TogglePower", &[r#"type="b" direction="out""#]),
             ("SetPower", &[r#"type="b" direction="in""#]),
             ("NextPreset", &[]),
@@ -2648,6 +2696,8 @@ mod tests {
                     r#"name="force" type="b" direction="in""#,
                 ],
             ),
+            ("SetSpeedMode", &[r#"type="s" direction="in""#]),
+            ("BrowserInstallUrl", &[r#"type="s" direction="out""#]),
         ];
         for (member, args) in signatures {
             let method = element(&xml, "method", member);
@@ -2660,7 +2710,7 @@ mod tests {
                 assert!(method.contains(arg), "{member} has no {arg}: {method}");
             }
         }
-        assert_eq!(xml.matches("<method ").count(), 24, "{xml}");
+        assert_eq!(xml.matches("<method ").count(), 26, "{xml}");
         for call in every_call() {
             element(&xml, "method", call.member());
         }
@@ -2677,6 +2727,7 @@ mod tests {
             ("Input", "s"),
             ("Direction", "s"),
             ("WindowsParity", "s"),
+            ("SpeedMode", "s"),
         ] {
             let property = element(&xml, "property", name);
             assert!(
