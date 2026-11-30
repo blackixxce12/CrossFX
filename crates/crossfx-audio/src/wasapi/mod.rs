@@ -141,9 +141,11 @@
 //! among them, by the `sndDevicesRestoreDefaultDevice` order — and one a lane does stand behind is
 //! adopted. "Left" is what CrossFX's own record says ([`record`]): every claim is written down
 //! before its first write and struck out after its hand-back, so that a default on a cable CrossFX
-//! never held — the user's, or Windows' — is never taken for one a killed run left. A default on
-//! The original FxSound's own driver needs no record: nothing plays it while neither the original
-//! nor CrossFX runs.
+//! never held — the user's, or Windows' — is never taken for one a killed run left. So it is on an
+//! FxSound endpoint too: other programs run on FxSound LLC's driver, and the original's device and
+//! defaults are its own (the driver design §4.8, K8), so a default found there is given back only
+//! where the record names it (or the same device under a new id, §4.3), or where this run saw
+//! Windows' fallback put it there (`Engine::left_behind`).
 //!
 //! The desktop picking another default while a lane holds it is the user picking a device, as the
 //! original takes it (`sndDevicesDeviceCallbacks.cpp:95-156`): a lane that follows the system's
@@ -255,7 +257,7 @@ mod live;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
@@ -1581,10 +1583,14 @@ pub(crate) struct Engine<S: System> {
     /// stands on one ([`driver::DriverFacts::ours`]); the rest of the FxSound endpoints are entry 4's.
     crossfx_ours: Vec<String>,
     /// An FxSound playback endpoint this run saw a default left on by no program: Windows' fallback
-    /// onto it after the device the role was on went, or the original FxSound quitting while it held
-    /// it. Beside the claimed-defaults record, the only FxSound endpoint [`Self::left_behind`] gives
+    /// onto it after the device the role was on went ([`Self::decide_default`]), or an original
+    /// FxSound that is not installed quitting while it held it. Beside the claimed-defaults record, the only FxSound endpoint [`Self::left_behind`] gives
     /// a default back from (the driver design §4.8, "the record or the lane says").
     seen_left: Option<String>,
+    /// Every FxSound endpoint id this run has listed, gone or not: whether a role Windows moved
+    /// came off the original FxSound's own device ([`Self::decide_default`]), whose defaults are its
+    /// own (K8).
+    fxsound_listed: HashSet<String>,
     /// The FxSound driver's devnodes and the install's facts as last read ([`System::driver_scan`]).
     scan: driver::Scan,
     /// This session is the active console session (the console rule, [`coexist`]).
@@ -1695,6 +1701,7 @@ impl<S: System> Engine<S> {
             crossfx_owned: Vec::new(),
             crossfx_ours: Vec::new(),
             seen_left: None,
+            fxsound_listed: HashSet::new(),
             scan: driver::Scan::default(),
             // Read at the start ([`Self::start`]).
             console: true,
@@ -1804,6 +1811,14 @@ impl<S: System> Engine<S> {
                 self.clear_latches_on_change(&before);
                 // The driver's devnodes and the install, read on every device change (§4.2).
                 self.scan = self.system.driver_scan(&self.endpoints);
+                self.fxsound_listed.extend(
+                    self.endpoints
+                        .iter()
+                        .filter(|endpoint| {
+                            endpoint.virtual_kind() == Some(endpoints::VirtualKind::FxSound)
+                        })
+                        .map(|endpoint| endpoint.id.clone()),
+                );
                 self.connection_error = None;
                 self.endpoint_retry = None;
             }
@@ -2966,10 +2981,13 @@ impl<S: System> Engine<S> {
     /// * The endpoint the role was on is gone: Windows' fallback (the device unplugged, disabled,
     ///   its driver reinstalled), not a pick. The saved device stays as it is, as for any device
     ///   the lane loses ([`AudioToUi::DesktopPick`] is never sent for it), and the lane's rules run
-    ///   on the new default as on any change of the devices. A fallback onto a virtual device that
-    ///   nothing plays — the power off, the default left behind on FxSound's driver — has the
-    ///   default given back at once ([`Self::repair_defaults`]): nothing would be heard. A fallback
-    ///   onto a cable is Windows' placement besides.
+    ///   on the new default as on any change of the devices. A fallback onto an FxSound endpoint
+    ///   that nothing plays — no lane claiming it, the original FxSound not running — is seen by
+    ///   this run ([`Self::seen_left`]) and has the default given back at once
+    ///   ([`Self::repair_defaults`]): nothing would be heard. So it is with the original installed
+    ///   too, but for a role that fell off one FxSound endpoint onto another, or onto one that
+    ///   arrived with the move: the original's own device under a new id, whose default is the
+    ///   original's (K8). A fallback onto a cable is Windows' placement besides.
     /// * The role went to a cable that arrived with the change, or less than [`PICK_WAIT`] before
     ///   it — Windows giving a device just installed the first chance at the default (module docs,
     ///   "Whose default it is") — or to a side of a cable one of CrossFX's lanes stands on, never a
@@ -3084,11 +3102,20 @@ impl<S: System> Engine<S> {
                  gone; no pick of the user's",
                 direction.key()
             );
+            // Seen by this run: Windows' fallback, no program's pick (`Self::seen_left`) — whether
+            // the original FxSound is installed or not, while it does not run (a change made while
+            // it runs is decided above), as 1.0 gave it back (review R2). Except with the original
+            // installed, a role that fell off one FxSound endpoint onto another, or onto one that
+            // arrived with the move: the original's own device under a new id, its installer
+            // creating it again (K8, §4.5's window), whose default is the original's.
+            let from_fxsound = change
+                .before
+                .as_deref()
+                .is_some_and(|before| self.fxsound_listed.contains(before));
             if direction == DeviceDirection::Output
                 && self.is_driver(&id)
-                && !self.scan.install.original_installed
+                && (!self.scan.install.original_installed || !(from_fxsound || arriving))
             {
-                // Seen by this run: Windows' fallback, no program's pick (`Self::seen_left`).
                 self.seen_left = Some(id.clone());
             }
             let current = self.defaults.get(direction).clone();
@@ -4974,11 +5001,18 @@ impl<S: System> Engine<S> {
                 "{} lane: a run before this one left the default on {endpoint}; giving it back",
                 direction.key()
             );
-            self.give_back(direction, &Claim::new(endpoint.clone()));
-            if self.claimed.get(direction).is_some()
+            let claim = Claim::new(endpoint.clone());
+            self.give_back(direction, &claim);
+            if self.claimed.get(direction).is_some() && claim.holds(self.defaults.get(direction)) {
+                // Nothing to give it back to yet: the record goes on naming the endpoint it stays
+                // on, under the id it has now (the same device under a new id, §4.3), so that the
+                // next start gives it back once there is somewhere to.
+                self.keep_claimed(direction, Some(&endpoint));
+            } else if self.claimed.get(direction).is_some()
                 && self.claimed.get(direction).as_deref() != Some(endpoint.as_str())
             {
-                // The record named the same device under an id that is gone.
+                // Given back: the record named the same device under an id that is gone, or a
+                // device that no longer holds a role.
                 self.keep_claimed(direction, None);
             }
         }
@@ -5023,8 +5057,9 @@ impl<S: System> Engine<S> {
     /// defaults are the original's (K8).
     ///
     /// And an FxSound endpoint this run saw a default left on by no program ([`Self::seen_left`]:
-    /// Windows' fallback onto it after the device the role was on went, or an original FxSound that
-    /// is not installed quitting while it held it) is given back as 1.0 gave it back: nothing plays
+    /// Windows' fallback onto it after the device the role was on went, the original installed or
+    /// not, unless it is the original's own device under a new id; or an original FxSound that is
+    /// not installed quitting while it held it) is given back as 1.0 gave it back: nothing plays
     /// it then.
     fn left_behind(&self, direction: DeviceDirection, current: &Defaults) -> Option<String> {
         let seen = || {

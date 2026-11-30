@@ -138,6 +138,51 @@ fn the_driver_crossfx_installed_under_a_new_endpoint_id_is_still_the_record_s() 
     }
     // A devnode at the record's instance id that is not CrossFX's by its tag (another program's,
     // created later at a freed id, review pb4) is not the record's device.
+    a_freed_instance_id_is_not_the_record_s(gone);
+}
+
+/// The record names the driver CrossFX installed under an id that is gone, the same device holds
+/// the defaults under its new id, and no real playback device is there to give them back to
+/// (review R1): nothing is written, and the record names the endpoint under its new id — never
+/// struck — so the next start, with a real device back, gives the defaults back.
+#[test]
+fn a_new_endpoint_id_with_nowhere_to_give_back_to_stays_in_the_record() {
+    let gone = "{0.0.0.00000000}.{c0ffee99}".to_owned();
+    let mut h = harness_recorded(
+        vec![our_fxsound(), microphone()],
+        all_roles(&our_fxsound().id),
+        all_roles(&microphone().id),
+        &guard_options(),
+        PerDirection {
+            output: Some(gone),
+            input: None,
+        },
+    );
+    h.fake().scan = driver::Scan {
+        devnodes: vec![our_devnode()],
+        install: setup_install(),
+    };
+    h.engine.repair_once(h.now, remembered("", ""));
+    assert_eq!(h.did(), [], "no real device: nothing written");
+    assert_eq!(h.defaults(OUT), all_roles(&our_fxsound().id));
+    assert_eq!(
+        h.fake().record.output,
+        Some(our_fxsound().id),
+        "the record follows the device to its new id"
+    );
+    // The next start, the speakers plugged in again.
+    h.fake().endpoints.insert(0, speakers());
+    let mut next = harness_after(&mut h, &guard_options());
+    next.fake().scan = driver::Scan {
+        devnodes: vec![our_devnode()],
+        install: setup_install(),
+    };
+    next.engine.repair_once(next.now, remembered("", ""));
+    assert_eq!(next.did(), every_role(OUT, &speakers().id));
+    assert_eq!(next.fake().record.output, None, "struck once given back");
+}
+
+fn a_freed_instance_id_is_not_the_record_s(gone: String) {
     let mut h = harness_recorded(
         vec![speakers(), our_fxsound(), microphone()],
         all_roles(&our_fxsound().id),

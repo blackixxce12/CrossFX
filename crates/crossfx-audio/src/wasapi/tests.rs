@@ -1911,8 +1911,17 @@ fn windows_moving_a_default_off_a_device_that_went_is_no_pick_and_the_saved_devi
     );
 }
 
+/// The power off, the original FxSound not running — installed or not (review R2: 1.0 gave it back
+/// in both cases, and Windows' fallback is no program's pick, K8's "never move that default" being
+/// the original's own default).
 #[test]
 fn a_fallback_onto_fxsound_s_driver_with_the_power_off_is_given_back_rather_than_left_silent() {
+    for original_installed in [false, true] {
+        a_fallback_onto_fxsound_s_driver_is_given_back(original_installed);
+    }
+}
+
+fn a_fallback_onto_fxsound_s_driver_is_given_back(original_installed: bool) {
     // The power is off: the lane plays nothing, the default is on the headphones.
     let mut h = harness_with(
         vec![speakers(), headphones(), fxsound(), microphone()],
@@ -1923,6 +1932,7 @@ fn a_fallback_onto_fxsound_s_driver_with_the_power_off_is_given_back_rather_than
             ..StartOptions::default()
         },
     );
+    h.fake().scan.install.original_installed = original_installed;
     h.start();
     h.forget();
     // They are unplugged, and Windows falls back to the endpoint last made the default before
@@ -1945,13 +1955,90 @@ fn a_fallback_onto_fxsound_s_driver_with_the_power_off_is_given_back_rather_than
     assert_eq!(
         h.defaults(OUT),
         all_roles(&speakers().id),
-        "given back to a device that plays"
+        "original installed {original_installed}: given back to a device that plays"
     );
     assert!(
         !h.messages()
             .iter()
             .any(|message| matches!(message, AudioToUi::DesktopPick { .. }))
     );
+}
+
+/// The original FxSound installed and not running (K8, §4.5's window): a role that falls off its
+/// device onto another FxSound endpoint — its device under a new id — or onto an FxSound endpoint
+/// that arrives with the move — its installer creating the device again — is the original's
+/// default, and stays where Windows put it. Not installed, both are given back (review R2).
+#[test]
+fn with_the_original_installed_its_device_under_a_new_id_keeps_the_default() {
+    let new_id = || {
+        let mut endpoint = fxsound();
+        endpoint.id = "{0.0.0.00000000}.{f5f5f5f5}".to_owned();
+        endpoint
+    };
+    for original_installed in [true, false] {
+        for arrives in [false, true] {
+            let mut listed = vec![speakers(), fxsound(), microphone()];
+            if !arrives {
+                listed.push(new_id());
+            }
+            let (from, to) = if arrives {
+                (speakers().id, new_id())
+            } else {
+                (fxsound().id, new_id())
+            };
+            let mut h = harness_with(
+                listed,
+                all_roles(&from),
+                all_roles(&microphone().id),
+                &StartOptions {
+                    want_default: false,
+                    ..StartOptions::default()
+                },
+            );
+            h.fake().scan.install.original_installed = original_installed;
+            h.start();
+            h.tick(PICK_WAIT + REPAIR_PATIENCE);
+            h.forget();
+            if arrives {
+                // The original's installer: the old device and the speakers' role go, the new
+                // device comes, Windows gives it every role.
+                h.fake()
+                    .endpoints
+                    .retain(|endpoint| endpoint.id != speakers().id);
+                h.fake().endpoints.push(to.clone());
+                h.fake().endpoints.push(headphones());
+            } else {
+                h.fake()
+                    .endpoints
+                    .retain(|endpoint| endpoint.id != fxsound().id);
+                h.fake().endpoints.push(headphones());
+            }
+            h.fake().defaults.output = all_roles(&to.id);
+            let id = to.id.clone();
+            h.burst(
+                std::iter::once(Event::Devices).chain(Role::ALL.into_iter().map(|role| {
+                    Event::DefaultChanged {
+                        direction: OUT,
+                        role,
+                        id: Some(id.clone()),
+                    }
+                })),
+            );
+            h.tick(SUPERVISOR_PERIOD);
+            h.tick(REPAIR_PATIENCE);
+            let label = format!("installed {original_installed}, arrives {arrives}");
+            if original_installed {
+                assert_eq!(h.defaults(OUT), all_roles(&to.id), "{label}: {:?}", h.did());
+            } else {
+                assert_ne!(
+                    h.defaults(OUT).get(Role::Console),
+                    Some(to.id.as_str()),
+                    "{label}: given back: {:?}",
+                    h.did()
+                );
+            }
+        }
+    }
 }
 
 #[test]

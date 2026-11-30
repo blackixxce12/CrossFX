@@ -10,8 +10,12 @@
 //! default recording device, or play into "CABLE Input" on purpose, and a start that moved those
 //! defaults away would break their setup at every start — the input lane, detached until a
 //! microphone is picked, never stands behind its cable. So a default left on a cable is given back
-//! only when the record says a run of CrossFX put it there. A default on the original FxSound's
-//! driver needs no record: nothing plays that device while neither the original nor CrossFX runs.
+//! only when the record says a run of CrossFX put it there. So it is with a default on an FxSound
+//! endpoint: other programs run on FxSound LLC's driver, and the original FxSound's device and its
+//! defaults are its own, so the start gives one back only where the record names that endpoint
+//! (or, its id gone, the endpoint of the driver CrossFX installed — the same device under a new
+//! id) or where the run saw Windows' fallback put it there (`super`, `Engine::left_behind`; the
+//! driver design §4.8).
 //! (A lane that comes to stand on a cable later decides for itself whose each default it finds
 //! there is — the user's, or one Windows put there by itself: `super`, "Whose default it is".)
 //!
