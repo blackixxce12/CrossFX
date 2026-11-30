@@ -1705,7 +1705,8 @@ var
   Verb: String;
   Again: Boolean;
 begin
-  UninstallProgressForm.StatusLabel.Caption := CustomMessage('FxvadRemoving');
+  if UninstallProgressForm <> nil then
+    UninstallProgressForm.StatusLabel.Caption := CustomMessage('FxvadRemoving');
   repeat
     Again := False;
     if not RunHelper('remove --dry-run', Code, Lines) then
