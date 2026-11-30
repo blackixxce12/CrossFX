@@ -28,6 +28,8 @@
 ;                             step that records a helper's failure runs (R2)
 ;   /DIconFile=<file>         assets\windows\crossfx.ico
 ;   /DOutputDir=<dir> /DOutputBaseFilename=<name>
+;   /DOutputManifestFile=<file>  where ISCC lists the files it compiled in, which the build
+;                             holds to the stage (T-B2); a path outside OutputDir
 ;
 ; Its identity is its own, never the original's: FxSound LLC's FxSound may be installed and
 ; running beside it. Another AppId, name, publisher, folder and Start menu entry. A build with the
@@ -152,7 +154,12 @@ VersionInfoProductVersion={#AppVersionNumeric}
 VersionInfoProductTextVersion={#AppVersion}
 VersionInfoCompany={#AppPublisher}
 VersionInfoProductName={#AppName}
+#ifdef CiServerDriverTest
+; Read back from the built file by build-windows.ps1 (T-B4): the published setup never says this.
+VersionInfoDescription={#AppName} Setup (CI-only server test build, never published)
+#else
 VersionInfoDescription={#AppName} Setup
+#endif
 #ifdef Fxvad
 VersionInfoCopyright=Copyright (C) CrossFX contributors, portions (C) FxSound LLC. GNU AGPL v3 or later; includes FxSound LLC's driver under its own licences.
 #else
@@ -180,6 +187,11 @@ SetupIconFile={#IconFile}
 WizardStyle=modern
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
+#ifdef OutputManifestFile
+; The list of the files compiled into the setup, which build-windows.ps1 holds to the stage (T-B2,
+; T-B4, T-B7): a full path outside OutputDir, so that it is never uploaded with the setup.
+OutputManifestFile={#OutputManifestFile}
+#endif
 Compression=lzma2/max
 SolidCompression=yes
 ; A running CrossFX holds crossfx.exe open; offer to close it rather than fail or ask for a reboot.
