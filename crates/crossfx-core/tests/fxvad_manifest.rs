@@ -623,8 +623,8 @@ fn no_text_calls_the_tag_the_binarys_source() {
     }
 }
 
-/// The HTML elements a README may use, as GitHub renders them (its sanitizer's list, with `picture`
-/// and `video`, and the old `center`, `u` and `tt` that READMEs still use); any other
+/// The HTML elements a README may use, as GitHub renders them (the common sanitizer list, with
+/// `picture` and `video`, and the old `center` and `u` that READMEs still use); any other
 /// angle-bracketed word outside code is a placeholder. Sorted, lower case. Deliberately absent:
 /// the elements a placeholder may be named after (`time`, `var`, `data`, `source`, `title`,
 /// `label`, `link`, `input`, `option`), which a README never needs bare: `<source media=...>`
