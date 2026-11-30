@@ -397,9 +397,14 @@ fn ci_runs_the_driver_legs_on_a_hosted_runner_only() {
         "driver-legs.ps1 -Leg T-C2 -PublishedMsi",
         "driver-legs.ps1 -Leg T-C3, T-C4, T-C4m, T-C4r, T-C10m -Branch none",
         "driver-legs.ps1 -Leg T-C15 -CrashTestExe",
+        // T-C13 and T-C14 need neither the package nor branch A or B (pb1).
+        "driver-legs.ps1 -Leg T-C13, T-C14 -PublishedSetup $setup[0].FullName -PublishedMsi $msi[0].FullName `\n            -DecoyDll $decoy",
+        "rustc --edition 2021 --crate-type cdylib -C panic=abort -C opt-level=2 -C target-feature=+crt-static -o $decoy packaging\\windows\\decoy-dll.rs",
     ] {
         assert!(legs.contains(leg), "{name}: {leg}");
     }
+    assert!(at(legs, "-Leg T-C2 ") < at(legs, "-Leg T-C13, T-C14"));
+    assert!(at(legs, "-Leg T-C13, T-C14") < at(legs, "name: The logs hold no driver bytes"));
     // T-C15's binary: the feature, its own target folder, never target\release.
     let feature: Vec<&str> = code(legs)
         .into_iter()
@@ -606,6 +611,124 @@ fn ci_runs_the_release_checks_fixture_test() {
     ] {
         assert!(test.contains(case), "test-check-release-assets.sh: {case}");
     }
+}
+
+/// The parameters a script under `packaging/windows` declares in its top-level `param(` block,
+/// lower-cased, with the common parameters every `[CmdletBinding()]` script takes.
+fn declared_parameters(script: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(repo().join("packaging/windows").join(script))
+        .unwrap_or_else(|e| panic!("{script}: {e}"))
+        .replace("\r\n", "\n");
+    let start = text
+        .find("\nparam(\n")
+        .unwrap_or_else(|| panic!("{script}: no param( block"));
+    let end = start
+        + text[start..]
+            .find("\n)\n")
+            .unwrap_or_else(|| panic!("{script}: the param( block does not end"));
+    let mut names: Vec<String> = text[start..end]
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = &line[line.rfind(']')? + 1..];
+            let name = rest.strip_prefix('$')?;
+            let name: String = name
+                .chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect();
+            (!name.is_empty()).then(|| name.to_ascii_lowercase())
+        })
+        .collect();
+    names.extend(["verbose", "debug", "erroraction"].map(str::to_owned));
+    names
+}
+
+/// Every `-Name` a workflow passes to a script under `packaging\windows` at the top level of its
+/// command (outside parentheses and quotes), with the script's name, line by line (a line ending
+/// in a backtick continues on the next).
+fn script_calls(text: &str) -> Vec<(String, String, String)> {
+    let mut calls = Vec::new();
+    let lines = code(text);
+    let mut i = 0;
+    while i < lines.len() {
+        let mut command = lines[i].trim().to_owned();
+        while command.ends_with('`') && i + 1 < lines.len() {
+            command.pop();
+            i += 1;
+            command.push(' ');
+            command.push_str(lines[i].trim());
+        }
+        i += 1;
+        let Some(at) = command.find("packaging\\windows\\") else {
+            continue;
+        };
+        let after = &command[at + "packaging\\windows\\".len()..];
+        let Some(end) = after.find(".ps1") else {
+            continue;
+        };
+        let script = format!("{}.ps1", &after[..end]);
+        let mut depth = 0i32;
+        let mut quote: Option<char> = None;
+        for token in after[end + 4..].split_whitespace() {
+            let top = depth == 0 && quote.is_none();
+            if top
+                && let Some(name) = token.strip_prefix('-')
+                && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && name.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                calls.push((script.clone(), name.to_ascii_lowercase(), command.clone()));
+            }
+            for c in token.chars() {
+                match (quote, c) {
+                    (None, '\'' | '"') => quote = Some(c),
+                    (Some(q), c) if c == q => quote = None,
+                    (None, '(') => depth += 1,
+                    (None, ')') => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    calls
+}
+
+/// No workflow passes a script a parameter it does not declare (fix round 1 of wave 3b: ci.yml
+/// passed `-CrashTestExe` to driver-legs.ps1, whose `param(` block lacked it, so T-C15 would have
+/// stopped at its first run on the binding error).
+#[test]
+fn every_script_call_in_the_workflows_names_declared_parameters() {
+    let dir = repo().join(".github/workflows");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if !file.ends_with(".yml") {
+            continue;
+        }
+        for (script, name, command) in script_calls(&workflow(&file)) {
+            seen += 1;
+            assert!(
+                declared_parameters(&script).contains(&name),
+                "{file}: {script} declares no -{name}: {command}"
+            );
+        }
+    }
+    assert!(seen > 30, "only {seen} parameters found in the workflows");
+    // The legs' own: T-C13, T-C14 and T-C15 with what they need.
+    let legs = declared_parameters("driver-legs.ps1");
+    for name in [
+        "crashtestexe",
+        "n11line",
+        "n11log",
+        "decoydll",
+        "publishedsetup",
+    ] {
+        assert!(legs.iter().any(|n| n == name), "driver-legs.ps1: -{name}");
+    }
+    let calls = script_calls(
+        "        run: packaging\\windows\\x.ps1 -A b `\n            -C (Join-Path $d '-E') -F 'g -H' \"-I\"\n",
+    );
+    let names: Vec<&str> = calls.iter().map(|(_, n, _)| n.as_str()).collect();
+    assert_eq!(names, ["a", "c", "f"]);
 }
 
 #[test]

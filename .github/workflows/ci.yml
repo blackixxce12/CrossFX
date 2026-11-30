@@ -399,10 +399,15 @@ jobs:
   #   T-C3   the published setup program, then the CI-only one, both silent without a task switch
   #   T-C4   the CI-only setup program with /MERGETASKS="fxvad"
   #   T-C4m  the CI-only .msi with ADDLOCAL=ALL; T-C4r its rollback; T-C10m bundle = true to false
+  #   T-C13  both published installers upgraded (or rewritten) and uninstalled while CrossFX runs
+  #   T-C14  the published helper beside decoy newdev, cfgmgr32, msi and bcryptprimitives DLLs
   #   T-C15  the crash guard's restart, with the crash-test build of crossfx.exe (cargo feature
   #          crash-test; never shipped, never uploaded: T-B10, T-R10)
   #   and the live tests of the helper and the hardening crate (wave 2), which write HKLM and
   #   create kernel objects: #[ignore]d everywhere else, run here only.
+  #   Not yet: T-C5 (faults at each crash point) needs the helper's CI-only feature ci-faults and
+  #   T-C6 (a foreign, driverless FXVAD devnode) the CI-only tool examples/foreign-devnode.rs, which no
+  #   wave has built; T-C0, T-C7 to T-C12 need branch A or B (rev 2 section 6.3: T-M15 until then).
   #
   # The CI-only installers (build-windows.ps1 -CiVariants: CiServerDriverTest, a second build of
   # its .msi, the .msi without the driver with its licences) are built here, into
@@ -495,6 +500,23 @@ jobs:
           $msi = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'published') -Filter '*-windows-x64.msi')
           if ($msi.Count -ne 1) { throw "the published artefact holds $($msi.Count) .msi files" }
           packaging\windows\driver-legs.ps1 -Leg T-C2 -PublishedMsi $msi[0].FullName -LogDir (Join-Path $env:RUNNER_TEMP 'driver-legs')
+
+      # T-C13 (an upgrade and an uninstall of both installers while crossfx.exe and its guard run)
+      # and T-C14 (the published helper beside decoy DLLs loads none of them): neither needs the
+      # driver package nor branch A or B. The decoy is packaging\windows\decoy-dll.rs built with
+      # rustc alone into RUNNER_TEMP: no crate of the workspace, never uploaded.
+      - name: T-C13, T-C14
+        run: |
+          $published = Join-Path $env:RUNNER_TEMP 'published'
+          $setup = @(Get-ChildItem -LiteralPath $published -Filter '*-windows-x64-setup.exe')
+          $msi = @(Get-ChildItem -LiteralPath $published -Filter '*-windows-x64.msi')
+          if ($setup.Count -ne 1 -or $msi.Count -ne 1) { throw "the published artefact holds $($setup.Count) setup programs and $($msi.Count) .msi files" }
+          $decoy = Join-Path $env:RUNNER_TEMP 'decoy\decoy.dll'
+          New-Item -ItemType Directory -Path (Split-Path -Parent $decoy) -Force | Out-Null
+          rustc --edition 2021 --crate-type cdylib -C panic=abort -C opt-level=2 -C target-feature=+crt-static -o $decoy packaging\windows\decoy-dll.rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          packaging\windows\driver-legs.ps1 -Leg T-C13, T-C14 -PublishedSetup $setup[0].FullName -PublishedMsi $msi[0].FullName `
+            -DecoyDll $decoy -LogDir (Join-Path $env:RUNNER_TEMP 'driver-legs')
 
       - name: T-C3, T-C4, T-C4m, T-C4r, T-C10m
         if: steps.pins.outputs.pinned == 'true'

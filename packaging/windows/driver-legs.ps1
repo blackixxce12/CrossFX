@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-    The driver's CI legs for the setup program, T-C3 and T-C4, and for the .msi, T-C2, T-C4m,
-    T-C4r and T-C10m (driver design rev 3, section 7.2; rev 2, section 6.3). They install and uninstall CrossFX for real, on a throw-away GitHub-hosted
-    runner only, and refuse everywhere else.
+    The driver's CI legs for the setup program, T-C3 and T-C4, for the .msi, T-C2, T-C4m, T-C4r and
+    T-C10m, for both while CrossFX runs, T-C13, for the helper's DLL search, T-C14, and for the crash
+    guard, T-C15 (driver design rev 3, section 7.2; rev 2, section 6.3). They install and uninstall
+    CrossFX for real, on a throw-away GitHub-hosted runner only, and refuse everywhere else.
 
 .DESCRIPTION
     T-C3: the published setup.exe, silent, without a task switch; then the CI-only setup program
@@ -89,13 +90,38 @@
     last-panic.txt are W7's (the panic hook and the notice): asserted when -N11Line is given,
     reported as not yet asserted otherwise. No repair of the defaults is asserted here.
 
+    T-C13 (rev 2 section 6.3, R28; wave 1's guard): the published setup program installed, CrossFX
+    started from it (crossfx.exe --hide and its guard), Restart Manager's RmGetList for crossfx.exe
+    logged (each process's ApplicationType and the reboot reasons: how Restart Manager classes the
+    guard's hidden window is [open]), then the same setup program run again over it, silent: exit
+    code 0, 'Need to restart Windows? No' in its log, both processes closed and none started again
+    (no --after-crash start, RestartApplications=no); CrossFX started again and uninstalled: both
+    closed, nothing left for a restart (the folder gone). Then the published .msi: installed,
+    CrossFX started, every file rewritten (REINSTALL=ALL REINSTALLMODE=amus, standing in for an
+    upgrade, as no second version is at hand here) and then uninstalled, each while CrossFX runs:
+    msiexec 0, never 3010, both processes closed, no --after-crash start, the folder gone.
+
+    T-C14 (rev 2 section 6.3, R26): the published helper, taken from the .msi's administrative
+    image (msiexec /a, no install), copied alone into one folder and beside four copies of the
+    decoy DLL (-DecoyDll, packaging\windows\decoy-dll.rs: it writes <its path>.loaded when loaded)
+    named newdev.dll, cfgmgr32.dll, msi.dll and bcryptprimitives.dll into another, the working
+    directory that folder too; 'plan --summary' and 'plan --json' run in both: the same exit codes,
+    and no mark. A control copy of the decoy, loaded on purpose, has to leave its mark, and the
+    decoy may import none of the four names itself.
+
+    Not here (fix round 1 of wave 3b, pb1): T-C5 (faults injected at each crash point) needs the
+    helper's CI-only cargo feature ci-faults, and T-C6 (a foreign, driverless FXVAD devnode)
+    the CI-only tool examples/foreign-devnode.rs with its guards; no wave has built either. Both
+    wait for a later wave or, as rev 2 section 6.3 allows for the legs that need branch A or B,
+    the manual gate (T-M15). T-C0's probe and T-C7 to T-C12 wait for branch A or B.
+
     Wired into the windows-driver-legs job by W4 (section 3.9). Never run on a developer's or the
     owner's computer: no driver, no setup program, no .msi and no uninstaller runs there
     (section 7.5).
 
 .PARAMETER Leg
-    The legs to run: any of T-C2, T-C3, T-C4, T-C4m, T-C4r, T-C10m, T-C15 (the default: the
-    setup program's T-C3 and T-C4).
+    The legs to run: any of T-C2, T-C3, T-C4, T-C4m, T-C4r, T-C10m, T-C13, T-C14, T-C15 (the
+    default: the setup program's T-C3 and T-C4).
 
 .PARAMETER PublishedSetup
     The published crossfx-<v>-windows-x64-setup.exe (T-C3's first half).
@@ -122,6 +148,9 @@
 .PARAMETER Branch
     T-C0's branch: none, A or B.
 
+.PARAMETER DecoyDll
+    T-C14: the decoy DLL built from packaging\windows\decoy-dll.rs (rustc alone; never shipped).
+
 .PARAMETER CrashTestExe
     T-C15: the test-only crossfx.exe built with the cargo feature crash-test, in a folder laid out
     like the .zip's (presets beside it); never uploaded, never shipped (T-B10).
@@ -138,7 +167,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m', 'T-C15')]
+    [ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m', 'T-C13', 'T-C14', 'T-C15')]
     [string[]]$Leg = @('T-C3', 'T-C4'),
     [string]$PublishedSetup,
     [string]$CiServerSetup,
@@ -148,6 +177,10 @@ param(
     [string]$NoDriverMsi,
     [ValidateSet('none', 'A', 'B')]
     [string]$Branch = 'none',
+    [string]$DecoyDll,
+    [string]$CrashTestExe,
+    [string]$N11Line,
+    [string]$N11Log,
     [string]$LogDir
 )
 
@@ -773,6 +806,286 @@ if ($Leg -contains 'T-C10m') {
     Assert-Uninstalled $name
     Write-PnpListing "$name-uninstalled"
     Write-Host "  $name`: branch $Branch, the device and the record removed by the version without the driver"
+}
+
+# --------------------------------------- T-C13: an upgrade and an uninstall while CrossFX runs
+
+# Restart Manager's view of a file: who has it open, how RmGetList classes each (ApplicationType:
+# 0 unknown, 1 main window, 2 other window, 3 service, 4 Explorer, 5 console, 1000 critical) and
+# the reboot reasons. Read only: a session that registers the file and lists, never shuts down.
+function Get-RmList([string]$file) {
+    if (-not ('CrossFxLegs.Rm' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace CrossFxLegs {
+    public static class Rm {
+        [StructLayout(LayoutKind.Sequential)]
+        struct RM_UNIQUE_PROCESS {
+            public int dwProcessId;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct RM_PROCESS_INFO {
+            public RM_UNIQUE_PROCESS Process;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName;
+            public int ApplicationType;
+            public uint AppStatus;
+            public uint TSSessionId;
+            [MarshalAs(UnmanagedType.Bool)] public bool bRestartable;
+        }
+
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        static extern int RmStartSession(out uint session, int flags, StringBuilder key);
+
+        [DllImport("rstrtmgr.dll")]
+        static extern int RmEndSession(uint session);
+
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        static extern int RmRegisterResources(uint session, uint files, string[] fileNames,
+            uint applications, IntPtr uniqueProcesses, uint services, string[] serviceNames);
+
+        [DllImport("rstrtmgr.dll")]
+        static extern int RmGetList(uint session, out uint needed, ref uint count,
+            [In, Out] RM_PROCESS_INFO[] processes, out uint rebootReasons);
+
+        public static string[] List(string file) {
+            uint session;
+            int rc = RmStartSession(out session, 0, new StringBuilder(64));
+            if (rc != 0) { throw new InvalidOperationException("RmStartSession: " + rc); }
+            try {
+                rc = RmRegisterResources(session, 1, new string[] { file }, 0, IntPtr.Zero, 0, null);
+                if (rc != 0) { throw new InvalidOperationException("RmRegisterResources: " + rc); }
+                uint needed = 0, count = 0, reasons = 0;
+                RM_PROCESS_INFO[] processes = new RM_PROCESS_INFO[0];
+                for (int attempt = 0; attempt < 5; attempt++) {
+                    count = (uint)processes.Length;
+                    rc = RmGetList(session, out needed, ref count, processes.Length == 0 ? null : processes, out reasons);
+                    if (rc != 234) { break; }
+                    processes = new RM_PROCESS_INFO[needed];
+                }
+                if (rc != 0) { throw new InvalidOperationException("RmGetList: " + rc); }
+                List<string> lines = new List<string>();
+                lines.Add("reboot reasons " + reasons + ", " + count + " processes");
+                for (int i = 0; i < count; i++) {
+                    RM_PROCESS_INFO p = processes[i];
+                    lines.Add(string.Format("pid {0}, ApplicationType {1}, AppStatus {2}, session {3}, restartable {4}, app '{5}'",
+                        p.Process.dwProcessId, p.ApplicationType, p.AppStatus, p.TSSessionId, p.bRestartable, p.strAppName));
+                }
+                return lines.ToArray();
+            } finally {
+                RmEndSession(session);
+            }
+        }
+    }
+}
+'@
+    }
+    return [CrossFxLegs.Rm]::List($file)
+}
+
+# The crossfx.exe processes running now: id, parent, command line.
+function Get-CrossFxProcesses {
+    return @(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'" | ForEach-Object {
+            [pscustomobject]@{ Id = [int]$_.ProcessId; Parent = [int]$_.ParentProcessId; Line = [string]$_.CommandLine }
+        })
+}
+
+# The installed crossfx.exe, hidden, and its guard; both ids.
+function Start-InstalledCrossFx([string]$what) {
+    $exe = Join-Path $installDir 'crossfx.exe'
+    Assert (Test-Path -LiteralPath $exe -PathType Leaf) "${what}: no $exe"
+    $main = Start-Process -FilePath $exe -ArgumentList '--hide' -PassThru
+    $null = $main.Handle
+    $deadline = (Get-Date).AddSeconds(30)
+    $guard = @()
+    while ((Get-Date) -lt $deadline) {
+        $guard = @(Get-CrossFxProcesses | Where-Object { $_.Line -match "\s--guard\s+$($main.Id)(\s|$)" })
+        if ($guard.Count -gt 0 -or $main.HasExited) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    Assert (-not $main.HasExited) "${what}: crossfx.exe --hide ended at once ($($main.ExitCode))"
+    Assert ($guard.Count -eq 1) "${what}: crossfx.exe ($($main.Id)) started $($guard.Count) guards, not 1"
+    Write-Host "  ${what}: crossfx.exe $($main.Id) runs, its guard $($guard[0].Id)"
+    return @($main.Id, $guard[0].Id)
+}
+
+# Restart Manager's list for the installed crossfx.exe, into the log folder and the job's output.
+function Write-RmList([string]$what) {
+    $lines = Get-RmList (Join-Path $installDir 'crossfx.exe')
+    [System.IO.File]::WriteAllLines((Join-Path $LogDir "$what-rmgetlist.txt"), [string[]]$lines)
+    foreach ($line in $lines) {
+        Write-Host "    RmGetList ($what): $line"
+    }
+    return $lines
+}
+
+# The two processes ended within a minute, and in the 15 s after nothing started again with
+# --after-crash (the guard leaves at WM_CLOSE and the end-session messages: no restart, D30's
+# exception 4). Returns the crossfx.exe processes left (a Restart Manager restart, logged).
+function Assert-EndedWithoutRestart([int[]]$ids, [string]$what) {
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline -and @($ids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }).Count -gt 0) {
+        Start-Sleep -Milliseconds 500
+    }
+    $alive = @($ids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+    Assert ($alive.Count -eq 0) "${what}: crossfx.exe or its guard still runs ($($alive -join ', ')): it was not closed"
+    Start-Sleep -Seconds 15
+    $left = @(Get-CrossFxProcesses)
+    $restarts = @($left | Where-Object { $_.Line -match '\s--after-crash(\s|$)' })
+    Assert ($restarts.Count -eq 0) "${what}: the guard started CrossFX again after it was closed: $(@($restarts | ForEach-Object { $_.Line }) -join '; ')"
+    foreach ($p in $left) {
+        Write-Host "    ${what}: crossfx.exe $($p.Id) runs afterwards: $($p.Line)"
+    }
+    return $left
+}
+
+function Stop-CrossFxProcesses {
+    foreach ($p in @(Get-CrossFxProcesses)) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($Leg -contains 'T-C13') {
+    Write-Step 'T-C13: an upgrade and an uninstall while crossfx.exe and its guard run'
+    Assert ($PublishedSetup -and (Test-Path -LiteralPath $PublishedSetup -PathType Leaf)) 'T-C13 needs -PublishedSetup'
+    Assert ($PublishedMsi -and (Test-Path -LiteralPath $PublishedMsi -PathType Leaf)) 'T-C13 needs -PublishedMsi'
+    Assert (@(Get-CrossFxProcesses).Count -eq 0) 'T-C13 needs a runner where no crossfx.exe runs'
+    try {
+        # The setup program: installed, then run again over itself while CrossFX runs (Setup's
+        # CloseApplications, RestartApplications=no), then uninstalled while CrossFX runs
+        # (the uninstaller's CloseRunningProgram).
+        $name = 'T-C13-setup'
+        Assert-CleanRunner $name
+        $code = Invoke-Setup $PublishedSetup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$(Join-Path $LogDir "$name-install.log")`""
+        Assert ($code -eq 0) "${name}: the install exited with $code"
+        [void](Assert-SetupInstalled $name)
+        $ids = Start-InstalledCrossFx $name
+        [void](Write-RmList "$name-before-upgrade")
+        $log = Join-Path $LogDir "$name-upgrade.log"
+        $code = Invoke-Setup $PublishedSetup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$log`""
+        $text = Get-LogText $log
+        foreach ($line in @($text -split "`r?`n" | Where-Object { $_ -match 'applications|restart' })) {
+            Write-Host "    upgrade log: $line"
+        }
+        Assert ($code -eq 0) "${name}: the upgrade over a running CrossFX exited with $code"
+        Assert ($text.Contains('Need to restart Windows? No')) "${name}: the upgrade over a running CrossFX asks for a restart (its log has no 'Need to restart Windows? No')"
+        [void](Assert-SetupInstalled $name)
+        $left = @(Assert-EndedWithoutRestart $ids "$name upgrade")
+        Assert ($left.Count -eq 0) "${name}: the setup program started CrossFX again (RestartApplications=no)"
+        $ids = Start-InstalledCrossFx $name
+        [void](Write-RmList "$name-before-uninstall")
+        Invoke-Uninstall (Join-Path $LogDir "$name-uninstall.log")
+        $left = @(Assert-EndedWithoutRestart $ids "$name uninstall")
+        Assert ($left.Count -eq 0) "${name}: crossfx.exe runs after the uninstall"
+        Assert-Uninstalled $name
+        Write-Host "  ${name}: upgraded and uninstalled while CrossFX ran: closed, no restart asked, nothing left"
+
+        # The .msi: installed, then every file rewritten while CrossFX runs (REINSTALL=ALL
+        # REINSTALLMODE=amus, standing in for an upgrade: the published .msi has no second
+        # version here; T-C4m's same-version upgrade runs without CrossFX), then uninstalled while
+        # CrossFX runs. Windows Installer closes it through Restart Manager; 3010 would be the
+        # restart request this leg refuses.
+        $name = 'T-C13-msi'
+        Assert-CleanRunner $name
+        $code = Install-Msi $PublishedMsi '' (Join-Path $LogDir "$name-install.log")
+        Assert ($code -eq 0) "${name}: the install exited with $code"
+        [void](Assert-SetupInstalled $name 'msi')
+        $ids = Start-InstalledCrossFx $name
+        [void](Write-RmList "$name-before-repair")
+        $code = Invoke-Msi "/i `"$PublishedMsi`" /qn /norestart REINSTALL=ALL REINSTALLMODE=amus /l*v `"$(Join-Path $LogDir "$name-repair.log")`""
+        Assert ($code -eq 0) "${name}: rewriting every file over a running CrossFX exited with $code (3010: a restart asked)"
+        [void](Assert-SetupInstalled $name 'msi')
+        [void](Assert-EndedWithoutRestart $ids "$name repair")
+        Stop-CrossFxProcesses
+        $ids = Start-InstalledCrossFx $name
+        [void](Write-RmList "$name-before-uninstall")
+        $code = Invoke-Msi "/x `"$PublishedMsi`" /qn /norestart /l*v `"$(Join-Path $LogDir "$name-uninstall.log")`""
+        Assert ($code -eq 0) "${name}: the uninstall of a running CrossFX exited with $code (3010: a restart asked)"
+        $left = @(Assert-EndedWithoutRestart $ids "$name uninstall")
+        Assert ($left.Count -eq 0) "${name}: crossfx.exe runs after the uninstall"
+        Assert (@(Get-UninstallEntries).Count -eq 0) "${name}: the uninstall left its Apps and Features entry behind"
+        Assert (-not (Test-Path -LiteralPath $installDir)) "${name}: the uninstall left $installDir behind (a file in use, for the next restart)"
+        Assert-Uninstalled $name
+        Write-Host "  ${name}: rewritten and uninstalled while CrossFX ran: closed, no restart asked, nothing left"
+    } finally {
+        Stop-CrossFxProcesses
+    }
+}
+
+# ------------------------------------------- T-C14: no DLL beside the helper is ever loaded
+
+if ($Leg -contains 'T-C14') {
+    Write-Step 'T-C14: the published helper beside decoy DLLs: plan loads none of them'
+    Assert ($PublishedMsi -and (Test-Path -LiteralPath $PublishedMsi -PathType Leaf)) 'T-C14 needs -PublishedMsi'
+    Assert ($DecoyDll -and (Test-Path -LiteralPath $DecoyDll -PathType Leaf)) 'T-C14 needs -DecoyDll'
+    $name = 'T-C14'
+    . (Join-Path $PSScriptRoot 'payload-checks.ps1')
+    $decoyNames = @('newdev.dll', 'cfgmgr32.dll', 'msi.dll', 'bcryptprimitives.dll')
+    # A decoy that imported one of these names would fail to load as that DLL before its DllMain
+    # ran, and leave no mark for the wrong reason.
+    $imports = @(@(Get-ImportedDlls $DecoyDll) + @(Get-DelayLoadedDlls $DecoyDll) | ForEach-Object { $_.ToLowerInvariant() })
+    Write-Host "  the decoy imports: $($imports -join ', ')"
+    foreach ($decoy in $decoyNames) {
+        Assert ($imports -notcontains $decoy) "${name}: the decoy itself imports $decoy"
+    }
+
+    # The published helper, as the .msi carries it: its administrative image (no install).
+    $work = Join-Path $env:RUNNER_TEMP 't-c14'
+    if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+    $image = Join-Path $work 'image'
+    $code = Invoke-Msi "/a `"$PublishedMsi`" /qn TARGETDIR=`"$image`" /l*v `"$(Join-Path $LogDir "$name-admin-image.log")`""
+    Assert ($code -eq 0) "${name}: msiexec /a exited with $code"
+    $helpers = @(Get-ChildItem -LiteralPath $image -Recurse -File -Filter 'crossfx-driver-setup.exe')
+    Assert ($helpers.Count -eq 1) "${name}: the administrative image holds $($helpers.Count) helpers"
+
+    # The positive control: a decoy loaded on purpose leaves its mark.
+    $controlDir = Join-Path $work 'control'
+    [void](New-Item -ItemType Directory -Path $controlDir -Force)
+    $control = Join-Path $controlDir 'control-decoy.dll'
+    Copy-Item -LiteralPath $DecoyDll -Destination $control
+    if (-not ('CrossFxLegs.Loader' -as [type])) {
+        Add-Type -Namespace CrossFxLegs -Name Loader -MemberDefinition '[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr LoadLibraryW(string name);'
+    }
+    $module = [CrossFxLegs.Loader]::LoadLibraryW($control)
+    Assert ($module -ne [IntPtr]::Zero) "${name}: the control decoy did not load ($([System.Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+    Assert (Test-Path -LiteralPath "$control.loaded" -PathType Leaf) "${name}: the control decoy loaded and left no mark: the leg could not see a decoy load"
+
+    # The helper alone, then beside the four decoys, working directory the same folder (the
+    # current directory is a place a careless search would look too): the same exit codes, and no
+    # mark.
+    $results = @{}
+    foreach ($form in @('alone', 'decoys')) {
+        $dir = Join-Path $work $form
+        [void](New-Item -ItemType Directory -Path $dir -Force)
+        $copy = Join-Path $dir 'crossfx-driver-setup.exe'
+        Copy-Item -LiteralPath $helpers[0].FullName -Destination $copy
+        if ($form -eq 'decoys') {
+            foreach ($decoy in $decoyNames) {
+                Copy-Item -LiteralPath $DecoyDll -Destination (Join-Path $dir $decoy)
+            }
+        }
+        foreach ($arguments in @('plan --summary', 'plan --json')) {
+            $out = Join-Path $LogDir ("$name-$form-" + ($arguments -replace '[^a-z]+', '-') + '.txt')
+            $process = Start-Process -FilePath $copy -ArgumentList $arguments -WorkingDirectory $dir -Wait -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError "$out.err"
+            $results["$form $arguments"] = $process.ExitCode
+            Write-Host ("  {0,-7} {1,-15} exit code {2}" -f $form, $arguments, $process.ExitCode)
+            Assert ($process.ExitCode -ge 0 -and $process.ExitCode -lt 256) ("${name}: {0} {1} ended with 0x{2:X8} (a DLL it could not load?)" -f $form, $arguments, $process.ExitCode)
+        }
+        if ($form -eq 'decoys') {
+            $marks = @(Get-ChildItem -LiteralPath $dir -Filter '*.loaded' -File)
+            Assert ($marks.Count -eq 0) "${name}: the helper loaded decoys from its folder: $(@($marks | ForEach-Object { $_.Name }) -join ', ')"
+        }
+    }
+    foreach ($arguments in @('plan --summary', 'plan --json')) {
+        Assert ($results["alone $arguments"] -eq $results["decoys $arguments"]) "${name}: $arguments exits $($results["alone $arguments"]) alone and $($results["decoys $arguments"]) beside the decoys"
+    }
+    Write-Host "  ${name}: no decoy loaded (newdev, cfgmgr32, msi, bcryptprimitives); plan's exit codes unchanged"
 }
 
 # ------------------------------------------------------------------ T-C15: the guard's restart

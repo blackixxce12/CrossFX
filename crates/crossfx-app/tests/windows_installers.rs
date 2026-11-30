@@ -1172,9 +1172,22 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
     assert!(iss.contains("Log('The driver plan ran elevated: exit code ' + IntToStr(Code));"));
     // The .msi's legs (W3m): T-C2 without ADDLOCAL, T-C4m and T-C10m with ADDLOCAL=ALL, T-C4r
     // with the CI-only build's failing action, whose property the package names.
-    assert!(
-        legs.contains("[ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m', 'T-C15')]")
-    );
+    assert!(legs.contains(
+        "[ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m', 'T-C13', 'T-C14', 'T-C15')]"
+    ));
+    // T-C13 (fix round 1 of wave 3b, pb1): both installers over a running CrossFX, Restart
+    // Manager's list logged, no restart asked, nothing left; T-C14: the published helper beside
+    // the decoys, a control that shows a load would be seen.
+    assert!(legs.contains("Assert ($text.Contains('Need to restart Windows? No'))"));
+    assert!(legs.contains("REINSTALL=ALL REINSTALLMODE=amus"));
+    assert!(legs.contains("return [CrossFxLegs.Rm]::List($file)"));
+    assert!(legs.contains(
+        "$decoyNames = @('newdev.dll', 'cfgmgr32.dll', 'msi.dll', 'bcryptprimitives.dll')"
+    ));
+    assert!(legs.contains("Assert (Test-Path -LiteralPath \"$control.loaded\" -PathType Leaf)"));
+    let decoy = text("decoy-dll.rs");
+    assert!(decoy.contains("pub unsafe extern \"system\" fn DllMain("));
+    assert!(decoy.contains("b'.' as u16,"));
     assert!(legs.contains("$code = Install-Msi $PublishedMsi '' $log"));
     assert!(legs.contains("Install-Msi $CiServerMsi 'ADDLOCAL=ALL' $log"));
     // The old version's FxvadRemove is looked for as an op that ran (pb4), never as a "Skipping
