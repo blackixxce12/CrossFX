@@ -19,9 +19,12 @@
 //! **Entry 1, «APO», is shown but not selectable** in 1.1.0 (D33): drawn greyed, it takes keyboard
 //! focus and hover, so that its panel and its reason can be read, and a click, Space or Enter on it
 //! changes nothing. An entry that cannot run says why on the status line while it is hovered or
-//! focused. The panel under the rows is the hovered or focused entry's, else the selected one's.
-//! Every long explanation is in the entry's Details dialog ([`super::mode_details`]), which this
-//! pane opens with [`SettingsAction::ShowModeDetails`].
+//! focused. The panel under the rows is the hovered or focused entry's, else the selected one's;
+//! the entry looked at last keeps it while the pointer or the keyboard focus stays in the selector
+//! (design deviation: without that, the buttons of an entry that is not selected — «APO» never is
+//! in 1.1.0 — could not be reached from its row). Every long explanation is in the entry's Details
+//! dialog ([`super::mode_details`]), which this pane opens with
+//! [`SettingsAction::ShowModeDetails`].
 
 use super::settings::{SettingsAction, SettingsState, experimental, parity_row};
 use super::{
