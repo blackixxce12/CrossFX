@@ -27,7 +27,7 @@ commit = "37463e50a1ac3cda3baff8445a6070a37bf495e4"
 
 # The source FxSound LLC publishes for the driver. The shipped binary was built by FxSound LLC in
 # 2021 and predates this tag (design §12): nothing may call the tag the binary's exact source. The
-# archive is the tag as is (make-fxvad-source-zip.ps1); there is no mirror, and the package is
+# archive is the tag as is (fetch-fxvad.ps1 -SourceZip); there is no mirror, and the package is
 # never offered anywhere but inside CrossFX's two installers (design D10).
 [source]
 repository = "https://github.com/fxsound2/fxsound-driver"

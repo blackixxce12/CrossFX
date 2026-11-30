@@ -1,0 +1,145 @@
+# The release gate for the FxSound driver (fxvad) in CrossFX's Windows installers (driver design
+# rev 3, section 7.4; package W1 wrote the form, package W9 fills in the owner's checks).
+#
+# What it decides (crates/crossfx-core/tests/support/release_gate.rs is the rule's one place):
+# - manifest.toml's `bundle = true` stands only beside this record when it passes section 7.4's
+#   rule for the pins below (T-U1): T-M1, T-M4, T-M5 and T-M6 passed on the owner's PC (T-M1 and
+#   T-M6 for both installers, T-M1's defaults fields true), T-M2, T-M3 and T-M14 recorded as not
+#   performed by the owner's decisions, no other gate row not performed;
+# - every release with a Windows asset, bundle = false included, needs T-M8a passed (T-R8,
+#   release.yml; the owner's answer to DR-6, 2026-11-30);
+# - the rows with gate = false (T-M7 to T-M12, T-M8a) are not conditions of bundle = true; a
+#   failed one is a bug fixed and checked again before the RC; one the owner declines is recorded
+#   not_performed with decided_by, decision_date and reason.
+#
+# The parser is strict: an unknown key, a value of the wrong type, a placeholder date or a row not
+# of section 7.4 is refused, never defaulted. result is passed | failed | not_performed | pending;
+# pending (not run yet) is what every row holds until the owner's sitting, and every rule refuses
+# it. A pending row carries no result's fields.
+#
+# The fields W9 writes when a row has run (section 7.4's template; dates YYYY-MM-DD, Baku time):
+#   gate rows:  installer = ["setup", "msi"]   (T-M1 and T-M6: both; T-M4 too, A1 and A2)
+#               date, machine (names no person, AGENTS.md section 2.9), crossfx_build =
+#               "CI run <id>, <version>" (the gate's build: the first B-D sitting's run, kept after
+#               a T-M8a repeat that C1 and C3 pass), apo_step = false (D25), memory_integrity and
+#               secure_boot "on" | "off" as A0 read them (never switched, OD23, OD24),
+#               leftover_fxsound_package (DR-3: false when B6 deleted it before T-M1), notes
+#   T-M1 only, D28 per installer (the two editions restore at different moments):
+#               defaults_moved_setup            = the roles C1 saw moved (console, multimedia,
+#                                                 communications; [] when none moved)
+#               defaults_restored_setup         = every moved role back on A0's device after the
+#                                                 settle window, the record saying
+#                                                 DefaultsRestore = done
+#               defaults_moved_msi_interactive  = C4's interactive install, as observed
+#               defaults_moved_msi_addlocal     = C4-msi-silent-addlocal.cmd, as observed
+#               defaults_restored_msi           = true only if, after EACH of the two installs, no
+#                                                 role is left on the endpoint after the first
+#                                                 start's one-shot and the record said pending
+#               msi_session0_matches_user       = true only if, for EACH install, the record's
+#                                                 DefaultsBefore equals C4's own read before it
+#               msi_session0_diverged_in        = the install(s) that diverged ("interactive",
+#                                                 "addlocal"); [] exactly when the line above is
+#                                                 true
+#   T-M8a:      date, crossfx_build = "CI run <id>, <version>-crashtest" (the kit's crash-test
+#               setup.exe), restored_build = "CI run <id>, <version>" (the gate's setup.exe put
+#               back after it; both of the same run, after a repeat the fixed commit's run),
+#               effective_mode = "fxsound-crossfx" | "cable" | "none", exit_code = "0xC0000409"
+#               (an error-severity NTSTATUS, never 1), restarted_with = "--hide --after-crash",
+#               restarts = 1, n11_shown = true, last_panic_file = true (only for a last-panic.txt
+#               written after C2-crash-test.cmd's start, its version the crash-test one), notes
+#
+# A pin bump (rev 2 section 2.10, section 2.11) invalidates this record: the three pins must be
+# manifest.toml's, and the owner's PC gate runs again on the new pins.
+schema = 1
+package_commit = "37463e50a1ac3cda3baff8445a6070a37bf495e4"
+sys_git_blob   = "8c44e42bd6d69c2368cb1b0393ac573847346592"
+source_commit  = "2771cd2836a9dd8a3948bba9e0ecf02a8370c52c"
+
+# C1 (setup.exe) and C4 (.msi): the driver installed on a PC without FxSound; the defaults (D28).
+[[check]]
+id = "T-M1"
+result = "pending"
+
+# Secure Boot on: the driver loads. Not performed (OD24).
+[[check]]
+id = "T-M2"
+result = "not_performed"
+decided_by = "owner"
+decision_date = "2026-11-29"
+reason = "A third-party report (https://github.com/fxsound2/fxsound-app/issues/701) shows the 14.1.0.0 package installing and loading with a valid attestation signature on Windows 11 build 26300 with Secure Boot on; the owner decided not to check Secure Boot on this PC (AGENTS.md §3.4)."
+
+# Memory integrity; T-M3a is not performed either (OD23).
+[[check]]
+id = "T-M3"
+result = "not_performed"
+decided_by = "owner"
+decision_date = "2026-11-29"
+reason = "FxSound LLC confirmed that fxvad.sys loads and runs normally on Windows 11 with Memory Integrity enabled (https://github.com/fxsound2/fxsound-driver/issues/10); the owner decided not to check it on this PC (AGENTS.md §3.4)."
+
+# A1 and A2: with the original FxSound installed, neither installer installs the driver.
+[[check]]
+id = "T-M4"
+result = "pending"
+
+# C7: FxSound's installer over CrossFX's driver, and back.
+[[check]]
+id = "T-M5"
+result = "pending"
+
+# C3 (setup.exe), C4 (.msi), C8: the uninstall removes what CrossFX added and nothing else.
+[[check]]
+id = "T-M6"
+result = "pending"
+
+# T-M7 ... T-M12: planned in Phase C (DR-5), not gate rows.
+# An exclusive-mode client takes the driver's endpoint: one back-off (F8).
+[[check]]
+id = "T-M7"
+gate = false
+result = "pending"
+
+# CrossFX killed in the driver mode: the defaults come back (the guard).
+[[check]]
+id = "T-M8"
+gate = false
+result = "pending"
+
+# powercfg /requests with CrossFX idle in the driver mode; the PC sleeps on schedule.
+[[check]]
+id = "T-M9"
+gate = false
+result = "pending"
+
+# Upgrade over itself, downgrade, setup-to-.msi switch, upgrade and uninstall while running.
+[[check]]
+id = "T-M10"
+gate = false
+result = "pending"
+
+# Two accounts with fast user switching (needs a second account the owner creates).
+[[check]]
+id = "T-M11"
+gate = false
+result = "pending"
+
+# Upgrade with CrossFX's device, or its endpoint, disabled: nothing changes.
+[[check]]
+id = "T-M12"
+gate = false
+result = "pending"
+
+# 18.4 live (DR-6 (b), OD30; section 4.8, section 8 C2): not a condition of bundle = true, but
+# T-R8 refuses every release with a Windows asset without it passed.
+[[check]]
+id = "T-M8a"
+gate = false
+release_required = true
+result = "pending"
+
+# Windows 10 (OD7).
+[[check]]
+id = "T-M14"
+result = "not_performed"
+decided_by = "owner"
+decision_date = "2026-11-17"
+reason = "No Windows 10 PC; the owner decided that the driver ships on Windows 10 without a manual check (AGENTS.md §3.4)."
