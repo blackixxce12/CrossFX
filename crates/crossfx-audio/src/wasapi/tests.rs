@@ -42,6 +42,12 @@ mod coexistence;
 // 18.3's level rule: the FxSound endpoint after the original (the driver design §4.13).
 mod fxsound_level;
 
+// The crash guard's one repair of the defaults a killed run left (the driver design §4.8).
+mod crash_guard;
+
+// T-U14 and T-U15 in every lane mode: the original FxSound running.
+mod original_runs;
+
 /// The system the tests describe.
 struct Fake {
     endpoints: Vec<Endpoint>,

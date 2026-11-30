@@ -127,8 +127,9 @@
 //!
 //! The release profile aborts on a panic, and a process can be killed, so no `Drop` can be counted
 //! on: a run that dies holding the default leaves it on the virtual device, which swallows every
-//! sound. The next start repairs it, as the Linux engine does with the default a killed run left
-//! naming its node: once the app has had its moment to attach the lanes ([`REPAIR_PATIENCE`]), a
+//! sound. The crash guard, `crossfx.exe --guard <pid>`, repairs it the moment the run ends
+//! ([`guard`], [`Engine::repair_once`]); and the next start repairs it, as the Linux engine does with
+//! the default a killed run left naming its node: once the app has had its moment to attach the lanes ([`REPAIR_PATIENCE`]), a
 //! default left on a virtual endpoint that no lane stands behind is given back — to the device the
 //! rules remember, the default the settings remembered ([`UiToAudio::SeedRememberedDefaults`])
 //! among them, by the `sndDevicesRestoreDefaultDevice` order — and one a lane does stand behind is
@@ -232,6 +233,7 @@ mod endpoints;
 mod far_end;
 mod first_defaults;
 mod format;
+pub mod guard;
 mod level;
 mod original;
 pub(crate) mod presence;
@@ -538,6 +540,35 @@ pub(crate) fn start(options: StartOptions) -> Result<EngineHandle, AudioError> {
             ))
         }
     }
+}
+
+/// The crash guard's one repair of the defaults a run left (`guard`, the driver design §4.8): an
+/// engine of its own on this thread, with no lane attached, that reads the endpoints, the defaults
+/// and the record, takes the settings' remembered defaults, gives back every default left on a
+/// virtual endpoint, and ends. No stream is started and no default claimed.
+fn repair_once(
+    mut options: StartOptions,
+    remembered: PerDirection<String>,
+) -> Result<(), AudioError> {
+    // No lane is attached: the output lane is the only one that starts on by itself.
+    options.output_enabled = false;
+    options.want_default = false;
+    let (_, params_out) = TripleBuffer::new(&DspParams::default()).split();
+    let (_, input_params_out) = TripleBuffer::new(&InputDspParams::default()).split();
+    let (meters_in, _) =
+        PerDirection::from_fn(|_| TripleBuffer::new(&Meters::default()).split()).unzip();
+    let (events_tx, events_rx) =
+        PerDirection::from_fn(|_| crossbeam_channel::bounded(EVENT_QUEUE_LEN)).unzip();
+    let (dsp, handover) = lane_dsp::build(params_out, input_params_out, meters_in, events_rx);
+    // Declared before the engine, so left after it: every COM object is released first.
+    let _apartment = com::Apartment::join()
+        .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))?;
+    let (system_events, _events) = crossbeam_channel::unbounded();
+    let system = Windows::new(system_events)?;
+    let (notify, _ui) = crossbeam_channel::unbounded();
+    let mut engine = Engine::new(system, notify, dsp, handover, events_tx, &options);
+    engine.repair_once(Instant::now(), remembered);
+    Ok(())
 }
 
 /// Everything the control thread is started with.
@@ -4860,6 +4891,27 @@ impl<S: System> Engine<S> {
             );
             self.give_back(direction, &Claim::new(endpoint));
         }
+    }
+
+    /// The crash guard's repair (`guard`, the driver design §4.8): read the endpoints and the
+    /// defaults, take the settings' remembered defaults (`remembered`, empty for none) as the app's
+    /// first word would give them, and give back every default a run left on a virtual endpoint —
+    /// [`Self::repair_defaults`], at once rather than after [`REPAIR_PATIENCE`]: no lane of this
+    /// engine will stand behind one. Nothing while the original FxSound runs, nothing when the
+    /// endpoints cannot be read.
+    pub(crate) fn repair_once(&mut self, now: Instant, remembered: PerDirection<String>) {
+        self.original = self.system.original_fxsound();
+        if let Some(original) = self.original.as_ref() {
+            log::info!("the original FxSound runs ({original}): its defaults are its own");
+            return;
+        }
+        if !self.refresh_endpoints(now) {
+            log::warn!("the endpoints cannot be read: no default can be given back");
+            return;
+        }
+        let PerDirection { output, input } = remembered;
+        self.control(UiToAudio::SeedRememberedDefaults { output, input }, now);
+        self.repair_defaults();
     }
 
     /// The virtual endpoint a run that did not hand back left a default of `direction` on, as

@@ -612,6 +612,12 @@ pub struct Cli {
     #[cfg_attr(windows, arg(hide = true))]
     pub activated: bool,
 
+    /// How the crash guard starts CrossFX again after an unexpected stop (the driver design §4.8,
+    /// D30): always with `--hide`, once. Hidden from help, as the guard's own `--guard` is; the
+    /// restarted instance's one notice (N11) is the application's.
+    #[arg(long = "after-crash", hide = true)]
+    pub after_crash: bool,
+
     /// Show and raise the window of the running instance, or start with it showing.
     ///
     /// A CrossFX addition (`docs/spec/07-startup-tray.md` §4.7). The original has no such option

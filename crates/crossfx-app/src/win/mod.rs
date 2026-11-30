@@ -34,6 +34,7 @@
 
 pub mod audio;
 pub mod autostart;
+pub mod guard;
 pub mod language;
 pub mod peer;
 pub mod pipe;

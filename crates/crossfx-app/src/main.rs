@@ -182,6 +182,16 @@ const ZOOM_TOLERANCE: f32 = 0.01;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 fn main() -> eframe::Result<()> {
+    // The crash guard of a running instance (the driver design §4.8): before anything else, and
+    // never an instance, a window or a console of its own.
+    #[cfg(windows)]
+    if let Some(pid) = crossfx_app::guard::guard_pid(&std::env::args_os().collect::<Vec<_>>()) {
+        env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or(crossfx_app::DEFAULT_LOG_FILTER),
+        )
+        .init();
+        std::process::exit(crossfx_app::win::guard::run(pid));
+    }
     // Before anything reads it: Windows says the desktop's language where Linux's session does.
     crossfx_app::platform::adopt_desktop_language();
     // Before anything prints: a GUI build started from a terminal prints there.
@@ -324,6 +334,10 @@ fn main() -> eframe::Result<()> {
             None
         }
     };
+    // Its crash guard, once, whatever the sound mode and whether or not the engine came up (the
+    // driver design §4.8, K10): it gives the defaults back and starts CrossFX again after a crash.
+    #[cfg(windows)]
+    crossfx_app::win::guard::spawn_for_this_instance();
 
     let mut app = App::new(engine, &waker);
 

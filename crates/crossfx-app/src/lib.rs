@@ -31,6 +31,7 @@ pub mod commands;
 pub mod dbus;
 pub mod events;
 pub mod fonts;
+pub mod guard;
 pub mod icon;
 pub mod ipc;
 pub mod notify;

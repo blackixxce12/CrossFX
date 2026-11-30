@@ -234,6 +234,11 @@ pub use devices::{
     MIN_CHANNELS, Preference, Selection, SelectionMemory,
 };
 pub use locale::{node_description, sink_description, source_description};
+/// What the crash guard (`crossfx.exe --guard <pid>`) asks of the audio side: whether a run left a
+/// claim in the record, whether the original FxSound runs, and the start-up repair of the defaults
+/// run once (`wasapi::guard`; the driver design §4.8).
+#[cfg(windows)]
+pub use wasapi::guard as wasapi_guard;
 /// What the Windows engine sees, as a report for a person to read: every endpoint as the engine
 /// classifies it, the virtual device each lane would stand on, the formats, the defaults and the
 /// original FxSound. Read only: nothing is changed (`wasapi::probe`).
