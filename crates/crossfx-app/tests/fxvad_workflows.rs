@@ -482,6 +482,40 @@ fn the_release_checks_what_it_publishes_before_it_publishes() {
         "cargo test --locked -p crossfx-core --test release_gate -- --exact the_release_gate_admits_this_release"
     ));
     assert!(verify.contains("cargo test --locked -p crossfx-core --test fxvad_manifest"));
+    // Each of the two tests' own last line is required (pc4): a renamed test runs zero tests.
+    for (needle, file, function) in [
+        (
+            "grep -q 'T-R8: release-gate.toml admits this release' \"$RUNNER_TEMP/t-r8.log\"",
+            "crates/crossfx-core/tests/release_gate.rs",
+            "\nfn the_release_gate_admits_this_release() {\n",
+        ),
+        (
+            "grep -q 'T-R4 (release half): ' \"$RUNNER_TEMP/t-r4.log\"",
+            "crates/crossfx-core/tests/fxvad_manifest.rs",
+            "\nfn a_driver_release_names_the_drivers_source_honestly() {\n",
+        ),
+    ] {
+        assert!(verify.contains(needle), "{name}: {needle}");
+        let source = std::fs::read_to_string(repo().join(file))
+            .unwrap()
+            .replace("\r\n", "\n");
+        assert!(
+            source.contains(&format!("#[test]{function}")),
+            "{file}: a top-level #[test]{function}"
+        );
+    }
+    let gate =
+        std::fs::read_to_string(repo().join("crates/crossfx-core/tests/release_gate.rs")).unwrap();
+    assert!(gate.contains("\"T-R8: release-gate.toml admits this release (bundle = {}"));
+    let texts = std::fs::read_to_string(repo().join("crates/crossfx-core/tests/fxvad_manifest.rs"))
+        .unwrap();
+    // Both branches (bundle = false, and the texts checked) print the line the step requires.
+    assert_eq!(texts.matches("\"T-R4 (release half): ").count(), 2);
+    assert_eq!(texts.matches("\"T-R4 (release half): README.md").count(), 1);
+    // With the driver, the fork holds the tag at the commit (pc5), before the tests.
+    assert!(verify.contains("        if: steps.driver.outputs.bundle == 'true'\n"));
+    assert!(verify.contains("refs=$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags \"$fork\")"));
+    assert!(at(verify, "git ls-remote --tags") < at(verify, "--test release_gate"));
     let publish = job(&text, "publish");
     let order = [
         "pattern: package-*",
@@ -537,7 +571,10 @@ fn every_workflow_reads_the_bundle_line_by_the_one_rule() {
         }
     }
     let script = std::fs::read_to_string(repo().join("packaging/manifest-bundle.sh")).unwrap();
-    assert!(script.contains("line ~ /^[ \\t]*\\[/ { exit }"), "top level only");
+    assert!(
+        script.contains("line ~ /^[ \\t]*\\[/ { exit }"),
+        "top level only"
+    );
     assert!(
         script.contains("sub(/[ \\t]*(#.*)?$/, \"\", v)"),
         "a comment after the value"
@@ -567,10 +604,7 @@ fn ci_runs_the_release_checks_fixture_test() {
         "the marker in a .zip entry named a[1].fac",
         "a .msi 7z cannot read",
     ] {
-        assert!(
-            test.contains(case),
-            "test-check-release-assets.sh: {case}"
-        );
+        assert!(test.contains(case), "test-check-release-assets.sh: {case}");
     }
 }
 

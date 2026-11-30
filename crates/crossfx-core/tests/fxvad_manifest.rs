@@ -623,11 +623,73 @@ fn no_text_calls_the_tag_the_binarys_source() {
     }
 }
 
+/// The HTML tags a README may use; any other angle-bracketed word outside code is a placeholder.
+const HTML_TAGS: [&str; 26] = [
+    "a", "b", "br", "code", "details", "div", "em", "hr", "i", "img", "kbd", "li", "ol", "p",
+    "picture", "pre", "small", "span", "strong", "sub", "summary", "sup", "table", "td", "tr",
+    "ul",
+];
+
+/// The placeholders a text still holds (`<fork URL>`, `<date>`, `<TODO>`): angle-bracketed words
+/// outside fenced blocks and code spans that are no HTML tag. A Markdown autolink or an e-mail
+/// address (`/`, `:`, `@` inside) is no placeholder.
+fn placeholders(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let mut visible = String::new();
+        let mut code = false;
+        for c in line.chars() {
+            if c == '`' {
+                code = !code;
+            } else if !code {
+                visible.push(c);
+            }
+        }
+        let mut rest = visible.as_str();
+        while let Some(start) = rest.find('<') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('>') else { break };
+            let inner = &after[..end];
+            let word = inner
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || " _.-".contains(c));
+            if word && !HTML_TAGS.contains(&inner.to_ascii_lowercase().as_str()) {
+                found.push(format!("<{inner}>"));
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    found
+}
+
+#[test]
+fn placeholders_are_found_outside_code_and_html() {
+    let text = "a <fork URL> b `<id>` <br> <code>x</code> <TODO> <https://x.y/z> <a@b.c>\n\
+                ```\n<inside a fence>\n```\n<p align=\"center\"> <date>";
+    assert_eq!(placeholders(text), ["<fork URL>", "<TODO>", "<date>"]);
+}
+
 /// T-R4's release half: a release whose installers carry the driver (`bundle = true`) names its
 /// source in the README, `NOTICE` and `README.txt` as §12 writes it — the tag's URL, the commit,
-/// the predates clause, the attached archive and the fork. `release.yml`'s verify job runs it with
-/// `CROSSFX_RELEASE_GATE` set (as it runs `release_gate.rs`'s entry); without the variable, or with
-/// `bundle = false`, there is nothing to check and it says so.
+/// the predates clause, the attached archive and the fork — and carries what FxSound LLC's
+/// conditions and rev 3 §2.6 ask of all three (fix round 1 of wave 3b, pc2): both copyright lines,
+/// the redistribution consent (fxsound-driver#10, fxsound-app#668, now Discussion #683), the
+/// sentence that CrossFX is not affiliated with FxSound LLC, and no placeholder left. The wording
+/// is W8's. `release.yml`'s verify job runs it with `CROSSFX_RELEASE_GATE` set (as it runs
+/// `release_gate.rs`'s entry) and requires its last line, which says what it did; without the
+/// variable there is nothing to check and it says so.
 #[test]
 fn a_driver_release_names_the_drivers_source_honestly() {
     let m = manifest();
@@ -636,7 +698,9 @@ fn a_driver_release_names_the_drivers_source_honestly() {
         return;
     }
     if !bundle(&m) {
-        eprintln!("bundle = false: the release carries no driver, nothing to check");
+        eprintln!(
+            "T-R4 (release half): bundle = false, the release carries no driver: nothing to check"
+        );
         return;
     }
     let source = table(&m, "source");
@@ -654,15 +718,28 @@ fn a_driver_release_names_the_drivers_source_honestly() {
             "predates that tag".to_owned(),
             archive.to_owned(),
             fork.to_owned(),
+            // Both copyright lines (rev 2 §2.6, §6.4 T-R4).
+            "Copyright (C) 2021 FxSound LLC".to_owned(),
+            "Portions Copyright (c) 1997-2000 Microsoft Corporation".to_owned(),
+            // The redistribution consent (rev 3 §2.6, OD1; AGENTS.md §3.4).
+            "https://github.com/fxsound2/fxsound-driver/issues/10".to_owned(),
+            "https://github.com/fxsound2/fxsound-app/discussions/683".to_owned(),
+            // F5, F6: the credit with no suggestion of affiliation.
+            "not affiliated with FxSound LLC".to_owned(),
         ] {
             assert!(
                 flat.contains(&needle),
-                "{name} lacks {needle:?} (design §12.3, §12.4, T-R4)"
+                "{name} lacks {needle:?} (design §2.6, §12.3, §12.4, T-R4)"
             );
         }
+        let left = placeholders(&text);
         assert!(
-            !flat.contains("<fork URL>"),
-            "{name} keeps the <fork URL> placeholder"
+            left.is_empty(),
+            "{name} keeps placeholders: {left:?} (T-R4)"
         );
     }
+    eprintln!(
+        "T-R4 (release half): README.md, NOTICE and packaging/windows/README.txt name the driver's \
+         source, licences and consent as section 12 and section 2.6 write them"
+    );
 }

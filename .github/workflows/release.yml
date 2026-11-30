@@ -159,6 +159,35 @@ jobs:
           echo "Both Windows installers carry the driver: $bundle"
           echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
 
+      # With the driver the release notes say "a copy of the tag, as is, is kept at <fork>" (the
+      # AGPL's written offer, section 2.8, OA1): the fork has to hold the manifest's tag at the
+      # manifest's commit, read from the network as anyone would (fix round 1 of wave 3b, pc5).
+      - name: The fork holds the driver's tag
+        if: steps.driver.outputs.bundle == 'true'
+        run: |
+          set -euo pipefail
+          src() {
+            awk -v key="$1" '
+              /^\[/ { in_source = ($0 ~ /^\[source\]/); next }
+              in_source && $0 ~ "^" key " *= *\"" { split($0, a, "\""); print a[2]; exit }
+            ' packaging/windows/fxvad/manifest.toml
+          }
+          tag=$(src tag); commit=$(src commit); fork=$(src fork)
+          case "$fork" in
+            https://github.com/*) ;;
+            *) echo "::error::the manifest's fork is '$fork', not a https://github.com/ URL (OA1)"; exit 1 ;;
+          esac
+          if ! refs=$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags "$fork"); then
+            echo "::error::git cannot list the tags of the fork $fork"
+            exit 1
+          fi
+          if ! awk -v ref="refs/tags/$tag" -v commit="$commit" \
+              '($2 == ref || $2 == ref "^{}") && $1 == commit { found = 1 } END { exit !found }' <<< "$refs"; then
+            echo "::error::the fork $fork has no tag $tag at $commit: the release notes would point at a copy that is not there"
+            exit 1
+          fi
+          echo "The fork $fork holds $tag at $commit"
+
       # T-R8's record half: packaging/windows/fxvad/release-gate.toml admits this release (every
       # gate row of section 7.4 passed for these very pins, T-M8a included, and bundle = true only
       # with them and the fork); and T-R4's release half and T-R6: the README, NOTICE and
@@ -170,8 +199,14 @@ jobs:
         run: |
           set -euo pipefail
           rustup toolchain install
-          cargo test --locked -p crossfx-core --test release_gate -- --exact the_release_gate_admits_this_release --nocapture
-          cargo test --locked -p crossfx-core --test fxvad_manifest -- --nocapture
+          # Each test's own last line is required: a renamed or moved test would run zero tests
+          # and pass (fix round 1 of wave 3b, pc4).
+          cargo test --locked -p crossfx-core --test release_gate -- --exact the_release_gate_admits_this_release --nocapture 2>&1 | tee "$RUNNER_TEMP/t-r8.log"
+          grep -q 'T-R8: release-gate.toml admits this release' "$RUNNER_TEMP/t-r8.log" \
+            || { echo "::error::T-R8's record half did not run (no 'T-R8: release-gate.toml admits this release' line)"; exit 1; }
+          cargo test --locked -p crossfx-core --test fxvad_manifest -- --nocapture 2>&1 | tee "$RUNNER_TEMP/t-r4.log"
+          grep -q 'T-R4 (release half): ' "$RUNNER_TEMP/t-r4.log" \
+            || { echo "::error::T-R4's release half did not run (no 'T-R4 (release half):' line)"; exit 1; }
 
   packages:
     name: Packages
