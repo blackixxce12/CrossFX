@@ -39,6 +39,7 @@ pub enum Command {
 
 /// The usage text.
 pub const USAGE: &str = "usage: crossfx-driver-setup plan [--json] [--summary] [--owned-only]
+       crossfx-driver-setup status [--json]
        crossfx-driver-setup install [--owned-only] [--record-id <GUID>]
        crossfx-driver-setup remove [--dry-run]
        crossfx-driver-setup forget
@@ -85,6 +86,16 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 json: has("--json"),
                 summary: has("--summary"),
                 owned_only: has("--owned-only"),
+            })
+        }
+        // rev 2's read-only `status`: the same read as `plan`, for the `.msi`'s log (rev 3 §3.5's
+        // table, "status --json").
+        "status" => {
+            allow(&["--json"], false)?;
+            Ok(Command::Plan {
+                json: has("--json"),
+                summary: false,
+                owned_only: false,
             })
         }
         "install" => {
@@ -155,6 +166,14 @@ mod tests {
             Ok(Command::Remove { dry_run: true })
         );
         assert_eq!(line("forget"), Ok(Command::Forget));
+        assert_eq!(
+            line("status --json"),
+            Ok(Command::Plan {
+                json: true,
+                summary: false,
+                owned_only: false
+            })
+        );
         assert_eq!(
             line(&format!("rollback --record-id {ID}")),
             Ok(Command::Rollback {
