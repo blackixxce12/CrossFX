@@ -742,6 +742,26 @@ fn the_outcome_reads_as_a_failure_or_a_restart_still_due() {
     assert!(!restart_pending(None, Some(written), Some(written - 1)));
 }
 
+/// The `.msi`'s restart (driver design rev 3 §3.5 item 5, open point 6): only this run's exit 30.
+#[test]
+fn the_msi_asks_for_a_restart_only_after_its_own_runs_exit_30() {
+    let start = 133_000_000_000_000_000;
+    assert!(restart_after_run(Some(30), Some(start), start));
+    assert!(restart_after_run(Some(30), Some(start + 1), start));
+    assert!(
+        !restart_after_run(Some(30), Some(start - 1), start),
+        "an earlier run's"
+    );
+    assert!(!restart_after_run(Some(30), None, start), "no time");
+    assert!(!restart_after_run(None, Some(start + 1), start));
+    for code in [0, 2, 3, 12, 13, 20, 21] {
+        assert!(
+            !restart_after_run(Some(code), Some(start + 1), start),
+            "{code}"
+        );
+    }
+}
+
 /// The product rule the helper and the engine share (wave 2 fix round 2, r3): only a per-machine
 /// registration of FxSound's UpgradeCode counts; a failed query counts as installed (fail closed).
 #[test]

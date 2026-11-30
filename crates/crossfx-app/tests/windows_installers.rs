@@ -536,6 +536,204 @@ fn the_packages_driver_feature_is_1_1_0s() {
     assert!(!common.contains("<ui:WixUI Id=\"WixUI_FeatureTree\""));
 }
 
+/// The .msi's driver steps (driver design rev 3, section 3.5 items 5 to 7): the helper in every
+/// form; FxvadInstallRollback, FxvadInstall and FxvadRemove as deferred, unimpersonated WixQuietExec
+/// actions that never fail the installation, in their places; the install with this run's id only
+/// in the driver-bearing form, the removal in every form and never in a major upgrade's removal of
+/// the old version; the run's id and the restart from crossfx_msi_actions.dll; no APO action
+/// (D25); the upgrade's feature states carried over; the exit texts; the licence page's sentence.
+/// (The helper's own test `msi_lines` parses each command line.)
+#[test]
+fn the_packages_driver_steps_are_1_1_0s() {
+    let wxs = text("crossfx.wxs");
+    let common = outside_wix_fxvad(&wxs);
+    // The helper, in every form, by name.
+    let helper = tag_with(&common, "File", "Id", "CrossFxDriverSetup");
+    assert_eq!(attribute(helper, "Source"), Some("$(var.HelperFile)"));
+    assert_eq!(attribute(helper, "Name"), Some("crossfx-driver-setup.exe"));
+    // The three steps: WiX's WixQuietExec, as LocalSystem, never failing the installation.
+    for (id, execute) in [
+        ("FxvadInstallRollback", "rollback"),
+        ("FxvadInstall", "deferred"),
+        ("FxvadRemove", "deferred"),
+    ] {
+        let action = tag_with(&wxs, "CustomAction", "Id", id);
+        assert_eq!(
+            attribute(action, "BinaryRef"),
+            Some("Wix4UtilCA_$(sys.BUILDARCHSHORT)"),
+            "{id}"
+        );
+        assert_eq!(attribute(action, "DllEntry"), Some("WixQuietExec"), "{id}");
+        assert_eq!(attribute(action, "Execute"), Some(execute), "{id}");
+        assert_eq!(attribute(action, "Impersonate"), Some("no"), "{id}");
+        assert_eq!(attribute(action, "Return"), Some("ignore"), "{id}");
+    }
+    for id in ["FxvadRunInit", "FxvadRestartCheck"] {
+        let action = tag_with(&wxs, "CustomAction", "Id", id);
+        assert_eq!(attribute(action, "BinaryRef"), Some("CrossFxMsiActions"));
+        assert_eq!(attribute(action, "DllEntry"), Some(id));
+        assert_eq!(attribute(action, "Execute"), Some("immediate"));
+        assert_eq!(attribute(action, "Return"), Some("ignore"));
+    }
+    let binary = tag_with(&wxs, "Binary", "Id", "CrossFxMsiActions");
+    assert_eq!(
+        attribute(binary, "SourceFile"),
+        Some("$(var.MsiActionsFile)")
+    );
+    // The install only where the package is; the removal in every form.
+    for id in [
+        "FxvadInstall",
+        "FxvadInstallRollback",
+        "FxvadRunInit",
+        "FxvadRestartCheck",
+    ] {
+        assert!(
+            !common.contains(&format!("\"{id}\"")),
+            "{id} outside <?ifdef Fxvad?>"
+        );
+    }
+    tag_with(&common, "CustomAction", "Id", "FxvadRemove");
+    // Their places: the rollback before the install, the install before InstallFinalize, the
+    // removal before RemoveFiles, the restart after InstallFinalize, the run's id before the
+    // script.
+    let custom = |action: &str| -> Vec<&str> {
+        tags(&wxs, "Custom")
+            .into_iter()
+            .filter(|tag| attribute(tag, "Action") == Some(action))
+            .collect()
+    };
+    let place = |action: &str, side: &str, of: &str| {
+        let found = custom(action);
+        assert!(!found.is_empty(), "{action} is not scheduled");
+        for tag in found {
+            assert_eq!(attribute(tag, side), Some(of), "{action}");
+        }
+    };
+    place("FxvadInstallRollback", "Before", "FxvadInstall");
+    place("FxvadInstall", "Before", "InstallFinalize");
+    place("FxvadRemove", "Before", "RemoveFiles");
+    place("FxvadRestartCheck", "After", "InstallFinalize");
+    place("FxvadRunInit", "Before", "InstallInitialize");
+    let condition = |tag: &str| attribute(tag, "Condition").unwrap_or("").to_owned();
+    let new_device = "&amp;FxvadDriver=3";
+    let owned = "NOT REMOVE AND FXVADRECORD AND !FxvadDriver=3 AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2)";
+    assert_eq!(
+        condition(custom("FxvadInstall")[0]),
+        format!("{new_device} OR ({owned})")
+    );
+    assert_eq!(
+        condition(custom("FxvadInstallRollback")[0]),
+        format!("{new_device} AND FXVADRUNID")
+    );
+    let removal: Vec<String> = custom("FxvadRemove").into_iter().map(condition).collect();
+    assert_eq!(
+        removal,
+        [
+            "NOT UPGRADINGPRODUCTCODE AND (REMOVE~=&quot;ALL&quot; OR (!FxvadDriver=3 AND &amp;FxvadDriver=2))",
+            "REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE",
+        ],
+        "the driver-bearing form's, then the other's"
+    );
+    // The command lines: the install with this run's id and the account the setup ran for, the
+    // repair, the rollback of this run only, and the uninstall's silent defaults (rev 2 section
+    // 3.4.3): remove on 0 and 3, forget on 4, nothing else.
+    let set = |action: &str| -> String {
+        let tag = tags(&wxs, "SetProperty")
+            .into_iter()
+            .find(|tag| {
+                attribute(tag, "Action") == Some(action)
+                    || (attribute(tag, "Action").is_none()
+                        && attribute(tag, "Id").map(|id| format!("Set{id}")).as_deref()
+                            == Some(action))
+            })
+            .unwrap_or_else(|| panic!("no SetProperty {action}"));
+        assert_eq!(attribute(tag, "Sequence"), Some("execute"), "{action}");
+        attribute(tag, "Value").expect("a value").to_owned()
+    };
+    let helper = "&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot;";
+    assert_eq!(
+        set("SetFxvadInstallNew"),
+        format!("{helper} install --record-id [FXVADRUNID] --msi-user &quot;[UserSID]&quot;")
+    );
+    assert_eq!(
+        set("SetFxvadInstallOwned"),
+        format!("{helper} install --owned-only --msi-user &quot;[UserSID]&quot;")
+    );
+    assert_eq!(
+        set("SetFxvadInstallRollback"),
+        format!("{helper} rollback --record-id [FXVADRUNID]")
+    );
+    let remove = set("SetFxvadRemove");
+    assert!(
+        remove.starts_with("&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;"),
+        "{remove}"
+    );
+    let branches = [
+        format!("{helper} remove --dry-run &amp; "),
+        "if errorlevel 5 (ver&gt;nul) ".to_owned(),
+        format!("else if errorlevel 4 ({helper} forget) "),
+        format!("else if errorlevel 3 ({helper} remove) "),
+        "else if errorlevel 1 (ver&gt;nul) ".to_owned(),
+        format!("else if errorlevel 0 ({helper} remove)&quot;"),
+    ];
+    assert_eq!(
+        remove,
+        format!(
+            "&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;{}",
+            branches.concat()
+        )
+    );
+    // No APO action in 1.1.0 (D25).
+    assert!(!wxs.contains("APORUN") && !wxs.contains("Id=\"Apo"));
+    // The upgrade (section 3.5 item 6): every later version replaces every earlier one and the
+    // same one itself, early (WiX's default schedule), the features' states carried over.
+    let upgrade = tags(&wxs, "MajorUpgrade");
+    let [upgrade] = upgrade.as_slice() else {
+        panic!("crossfx.wxs has {} MajorUpgrade", upgrade.len());
+    };
+    assert_eq!(attribute(upgrade, "AllowSameVersionUpgrades"), Some("yes"));
+    assert_eq!(attribute(upgrade, "MigrateFeatures"), Some("yes"));
+    assert_eq!(attribute(upgrade, "Schedule"), None);
+    // The exit texts (section 3.5 item 7): with the driver, what holds either way; without it,
+    // 1.0's.
+    let exit_texts: Vec<&str> = tags(&wxs, "Property")
+        .into_iter()
+        .filter(|tag| attribute(tag, "Id") == Some("WIXUI_EXITDIALOGOPTIONALTEXT"))
+        .filter_map(|tag| attribute(tag, "Value"))
+        .collect();
+    assert_eq!(exit_texts.len(), 2);
+    assert!(
+        exit_texts[0].starts_with(
+            "If you chose FxSound LLC's driver, CrossFX plays through it; if it could not be installed, CrossFX says why when it starts."
+        ),
+        "{}",
+        exit_texts[0]
+    );
+    assert!(exit_texts[1].contains("which it does not install"));
+    assert!(common.contains(exit_texts[1]) && !common.contains(exit_texts[0]));
+    for text in &exit_texts {
+        assert!(text.contains("https://vb-audio.com/Cable/"));
+        assert!(!text.contains("APO"));
+    }
+    // The licence page's sentence in a build with the driver (section 3.5 item 4), and the
+    // helper passed to every build.
+    let build = text("build-windows.ps1");
+    assert!(build.contains("function ConvertTo-Rtf([string]$text, [string]$lead = '') {"));
+    let lead = build
+        .lines()
+        .find_map(|line| line.strip_prefix("$MsiDriverLicenceLead = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("build-windows.ps1 has $MsiDriverLicenceLead");
+    for wanted in [
+        "FxSound LLC's FxSound Audio Enhancer driver",
+        "a separate program under its own licences",
+        "drivers\\fxvad\\LICENSE",
+    ] {
+        assert!(lead.contains(wanted), "{lead}");
+    }
+    assert!(build.contains("'-d', \"HelperFile=$helper\","));
+}
+
 #[path = "windows_installers/tree_safety.rs"]
 mod tree_safety;
 

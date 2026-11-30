@@ -726,6 +726,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossfx-msi-actions"
+version = "1.0.0"
+dependencies = [
+ "crossfx-core",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "crossfx-policy"
 version = "1.0.0"
 dependencies = [

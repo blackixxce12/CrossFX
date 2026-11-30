@@ -1,0 +1,29 @@
+[package]
+name = "crossfx-msi-actions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "crossfx_msi_actions.dll: the two immediate custom actions of CrossFX's .msi with FxSound LLC's driver (Windows only)"
+publish = false
+
+# A DLL Windows Installer loads (`cdylib`), and the same code as a library for the tests (`rlib`).
+[lib]
+name = "crossfx_msi_actions"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+# Windows only: on every other target the library is empty, so a Linux build and its tests are what
+# they were before this crate (the Linux packages build `--bin crossfx` only).
+[target.'cfg(windows)'.dependencies]
+# The outcome values' key and names and the restart rule: the one place of them.
+crossfx-core = { workspace = true }
+# Windows Installer's handle, properties, run mode and log (`ApplicationInstallationAndServicing`);
+# the outcome values (`Registry`); the clock (`SystemInformation`). GUIDs come from windows-core.
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+] }
+windows-core = { workspace = true }

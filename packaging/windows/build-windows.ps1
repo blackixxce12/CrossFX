@@ -254,8 +254,16 @@ function Get-ImportedDlls([string]$path) {
 }
 
 # RTF for the .msi's licence page, which shows nothing else: the text verbatim, in a fixed-width
-# face because the licence is laid out with spaces.
-function ConvertTo-Rtf([string]$text) {
+# face because the licence is laid out with spaces. A build with FxSound LLC's driver (crossfx.wxs
+# with -d Fxvad=1; W4 builds it) passes $MsiDriverLicenceLead as $lead: one paragraph before the
+# licence, the .msi's form of the setup program's LicenseLabel3 sentence (driver design rev 3,
+# section 3.5 item 4). No acceptance of the driver's terms is asked (A5).
+$MsiDriverLicenceLead = "This package also contains FxSound LLC's FxSound Audio Enhancer driver, a separate program under its own licences, which it installs as drivers\fxvad\LICENSE, license.rtf and NOTICE.txt in CrossFX's folder. The page after this one lets you leave the driver out."
+
+function ConvertTo-Rtf([string]$text, [string]$lead = '') {
+    if ($lead) {
+        $text = $lead + "`n`n" + $text
+    }
     $body = $text.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}')
     $body = [regex]::Replace($body, '[^\x00-\x7F]', {
         param($m)
@@ -605,6 +613,8 @@ Invoke-Tool $wix.Path @(
     '-d', "StageDir=$stage",
     '-d', "LicenseRtf=$rtf",
     '-d', "IconFile=$icon",
+    # Never staged, as for the setup program; every form of the .msi installs it too.
+    '-d', "HelperFile=$helper",
     '-intermediatefolder', (Join-Path $work 'wix'),
     '-pdb', (Join-Path $work 'crossfx.wixpdb'),
     '-o', $msi,
@@ -622,9 +632,9 @@ Invoke-Tool $wix.Path @(
     $msi
 ) -log (Join-Path $work 'ice.log')
 
-# Every staged file has to be in the package's File table, and nothing else.
+# Every staged file and the driver helper have to be in the package's File table, and nothing else.
 $packed = @(Get-MsiColumn $msi 'SELECT `FileName` FROM `File`' | ForEach-Object { ($_ -split '\|')[-1] } | Sort-Object)
-$expected = @($staged | ForEach-Object { $_.Name } | Sort-Object)
+$expected = @(@($staged | ForEach-Object { $_.Name }) + @(Split-Path -Leaf $helper) | Sort-Object)
 $difference = @(Compare-Object $expected $packed)
 if ($difference.Count -gt 0) {
     throw "the .msi's files are not the staged ones: $($difference | Out-String)"

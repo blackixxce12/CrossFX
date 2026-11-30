@@ -248,6 +248,17 @@ pub fn restart_pending(outcome: Option<u32>, outcome_time: Option<u64>, boot: Op
     }
 }
 
+/// Whether the `.msi`'s run that started at `run_start` (a UTC FILETIME, its immediate
+/// `FxvadRunInit`) ended its driver step with [`OUTCOME_RESTART_PENDING`], so that the package
+/// asks Windows Installer for a restart at its end (driver design rev 3 §3.5 item 5, open point
+/// 6): `FxvadOutcome` is 30 and `FxvadOutcomeTime` is not older than the run's start. An older
+/// value is an earlier run's — this run's helper did not run, or wrote nothing (refused before
+/// its place was checked) —, and a missing one says nothing.
+#[must_use]
+pub fn restart_after_run(outcome: Option<u32>, outcome_time: Option<u64>, run_start: u64) -> bool {
+    outcome == Some(OUTCOME_RESTART_PENDING) && outcome_time.is_some_and(|time| time >= run_start)
+}
+
 /// The record's value names (driver design rev 2 §3.3, plus `DefaultsRestore` and `DefaultsUser`
 /// of rev 3 §3.2 item 9).
 pub mod value {

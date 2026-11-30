@@ -12,6 +12,7 @@ members = [
     "crates/crossfx-hardening",
     "crates/crossfx-policy",
     "crates/crossfx-driver-setup",
+    "crates/crossfx-msi-actions",
 ]
 
 [workspace.package]
