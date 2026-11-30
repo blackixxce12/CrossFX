@@ -1,0 +1,52 @@
+FxSound Audio Enhancer virtual audio driver (fxvad) — notice
+
+This folder belongs to CrossFX's Windows installers, its setup program and its .msi. It holds the
+licences and notices of FxSound LLC's FxSound Audio Enhancer virtual audio driver, and in x64\ the
+driver package itself, if you chose to install the driver. The package is exactly as FxSound LLC
+publishes it: unmodified, and attestation-signed through Microsoft (Microsoft Windows Hardware
+Compatibility Publisher). Attestation signing does not mean that Microsoft tested or endorses the
+driver.
+
+  x64:  fxvad.inf, fxvad.sys, fxvadntamd64.cat — DriverVer 03/17/2021, 14.1.0.0
+        from https://github.com/fxsound2/fxsound-app/tree/37463e50a1ac3cda3baff8445a6070a37bf495e4/Installer/Drivers/Version14/win10/x64
+        (FxSound 1.2.16.0)
+
+Copyright.
+  fxvad: Copyright (C) 2021 FxSound LLC. FxSound LLC's changes are under the GNU Affero General
+  Public License version 3 (LICENSE).
+  Portions Copyright (c) 1997-2000 Microsoft Corporation, all rights reserved, under the Microsoft
+  Limited Public License 1.1 (license.rtf).
+
+Licences. The driver is based on Microsoft's Virtual Audio Device Driver sample. CrossFX adds no
+terms of its own: the driver is a separate program that CrossFX's installers carry beside CrossFX,
+and CrossFX's licence does not cover it. The driver comes as is, without warranty (see both
+licences).
+
+Source code. FxSound LLC publishes the source of this driver at
+  https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0
+  (fxsound-driver v14.1.0.0, commit 2771cd2836a9dd8a3948bba9e0ecf02a8370c52c).
+The binary in this package was built by FxSound LLC in 2021 and predates that tag; it is not a
+build of the tag, and the tag is the source as FxSound LLC published it. A copy of the tag, as is,
+is kept at <fork URL> and attached to every CrossFX release that includes the driver, as
+fxsound-driver-v14.1.0.0-source.zip.
+
+Redistribution. FxSound LLC stated its conditions for redistributing this unmodified driver in
+https://github.com/fxsound2/fxsound-app/issues/668 (now
+https://github.com/fxsound2/fxsound-app/discussions/683). In
+https://github.com/fxsound2/fxsound-driver/issues/10 FxSound LLC said that it is fine with
+CrossFX redistributing the driver on the same licensing terms and acknowledgement requirements.
+CrossFX follows these conditions. CrossFX is not affiliated with FxSound LLC.
+
+Credit. FxSound and this driver are FxSound LLC's (https://www.fxsound.com). CrossFX is not made,
+endorsed or supported by FxSound LLC. In this folder and in CrossFX's installers, FxSound's name
+only identifies the driver and its maker. Windows shows the device under FxSound's own names;
+CrossFX never renames it. Please report problems with the driver as CrossFX installed it to
+CrossFX (https://github.com/blackixxce12/CrossFX/issues), not to FxSound LLC.
+
+What CrossFX does with it. CrossFX's setup program and its .msi install the driver when you choose
+it. It is chosen by default in their wizards; a silent install installs it only when asked
+(setup program: /MERGETASKS="fxvad"; .msi: ADDLOCAL=ALL). Neither installs anything when an
+FxSound driver is installed already, and neither replaces a newer one. CrossFX removes the
+driver only if CrossFX installed it, and never while the original FxSound is installed. The
+files are FxSound LLC's signed files, unmodified; fxvad.inf has the Windows (CRLF) line endings
+that its signature covers, which the fxsound-app repository stores as LF.

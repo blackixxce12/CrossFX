@@ -1,0 +1,115 @@
+# FxSound LLC's FxSound Audio Enhancer driver (fxvad), bundled UNMODIFIED in CrossFX's Windows
+# installers, the setup program and the .msi (driver design rev 3, §2; rev 2 §2.3). The one source
+# of truth for the driver's bytes: packaging/windows/fetch-fxvad.ps1, the helper's compiled-in
+# hashes, the release checks and NOTICE.txt all read it, and crossfx-core's manifest test (T-U1)
+# ties it to crossfx_core::fxvad. Bump only after review (design §2.10); the fetch refuses any
+# byte that differs.
+#
+# Kept to the part of TOML that fetch-fxvad.ps1 reads without a TOML library (T-U1 holds the file
+# to it): one `key = value` per line, the value a "basic string" without escapes, a 'literal
+# string', a whole number, true or false; [table] and [[file]] headers; comments on lines of their
+# own or after a value.
+schema = 1
+
+# false until the release gate has passed (release-gate.toml beside this file, design §7.4); a
+# reviewed commit sets it to true. false = installers without the driver package that still carry
+# the driver helper and the uninstall step, the setup program and the .msi alike (design §2.3.1).
+# Push and pull-request builds never pack the driver either way.
+bundle = false
+
+# Where the package comes from: FxSound 1.2.16.0, the stable release, pinned by commit (the tags
+# are lightweight, and `latest` and `beta` move). The same three x64 blobs are at v1.2.17.0 and at
+# the beta 1.2.18.0 (design §2.1).
+[package]
+repository = "https://github.com/fxsound2/fxsound-app"
+tag = "v1.2.16.0"
+commit = "37463e50a1ac3cda3baff8445a6070a37bf495e4"
+
+# The source FxSound LLC publishes for the driver. The shipped binary was built by FxSound LLC in
+# 2021 and predates this tag (design §12): nothing may call the tag the binary's exact source. The
+# archive is the tag as is (make-fxvad-source-zip.ps1); there is no mirror, and the package is
+# never offered anywhere but inside CrossFX's two installers (design D10).
+[source]
+repository = "https://github.com/fxsound2/fxsound-driver"
+tag = "v14.1.0.0"
+commit = "2771cd2836a9dd8a3948bba9e0ecf02a8370c52c"
+# The owner's fork of the repository (OA1); a release with the driver refuses an empty value.
+fork = ""
+archive = "fxsound-driver-v14.1.0.0-source.zip"
+
+# Step 3 and step 4 of the fetch (design §2.4). The signer is the subject the catalog and the .sys
+# must be signed by. The signtool policy is the switch under which a file the catalog does not
+# hold fails `signtool verify /c` [A: "pa" or "kp"; the first-pin job runs fetch-fxvad.ps1
+# -ProveLfRejected -ProbePolicies, which fails unless this policy accepts the placed INF and the
+# .sys and rejects the INF's LF form, D27].
+[verify]
+signer = "Microsoft Windows Hardware Compatibility Publisher"
+signtool_policy = "pa"
+
+# The package, x64 only in 1.1 (design §2.9). `size`, `git_blob` and `sha256` are the bytes as the
+# repository stores them, which is what the fetch receives (by blob, never by checkout). The INF is
+# stored with LF line ends while the catalog covers its CRLF bytes, so it also pins what is placed:
+# `placed_eol`, `placed_size`, `placed_sha256` (design §2.1a, D27). Every consumer of "the INF's
+# hash" — the helper, B6, the stage and .msi checks — uses `placed_sha256`.
+[[file]]
+role = "inf"
+arch = "x64"
+from = "package"
+path = "Installer/Drivers/Version14/win10/x64/fxvad.inf"
+install_as = "drivers/fxvad/x64/fxvad.inf"
+size = 5170
+git_blob = "717b23b17d86d15533bf08bfe69f6b4943df357c"
+sha256 = "b7049bfce3bd60ede027518785d3087c48f546e0ff082af634eb9d819c81d273"
+placed_eol = "crlf"
+placed_size = 5334
+placed_sha256 = "ba175cfddd91b87bdda3f1df2a70249e1742e846b843381eb0438b70f91a110a"
+# The INF's facts, checked in step 5 of the fetch and tied to crossfx_core::fxvad by T-U1.
+driver_ver = "03/17/2021,14.1.0.0"
+catalog = "fxvadntamd64.cat"
+provider = "FxSound"
+models = "NTamd64"
+hardware_id = 'Root\FXVAD'
+compatible_id = '*FXVAD'
+
+# The SHA-256 of the two binaries is filled in by a reviewed commit after the first-pin job has
+# printed it (OA2); until then only that job may fetch them (-FirstPin). The design's offline spike
+# read 425629b6…9d2a for the .sys and 25c8dae1…cd7d for the .cat, which the job confirms.
+[[file]]
+role = "sys"
+arch = "x64"
+from = "package"
+path = "Installer/Drivers/Version14/win10/x64/fxvad.sys"
+install_as = "drivers/fxvad/x64/fxvad.sys"
+size = 326656
+git_blob = "8c44e42bd6d69c2368cb1b0393ac573847346592"
+sha256 = ""
+
+[[file]]
+role = "cat"
+arch = "x64"
+from = "package"
+path = "Installer/Drivers/Version14/win10/x64/fxvadntamd64.cat"
+install_as = "drivers/fxvad/x64/fxvadntamd64.cat"
+size = 10590
+git_blob = "79e9e519394b89d05fd58c3399ec8c41e344e003"
+sha256 = ""
+
+# The driver's licences, from the source repository at the pinned commit; installed beside the
+# package by every installer that carries it (design §2.7, F2).
+[[file]]
+role = "licence"
+from = "source"
+path = "LICENSE"
+install_as = "drivers/fxvad/LICENSE"
+size = 34523
+git_blob = "0ad25db4bd1d86c452db3f9602ccdbe172438f52"
+sha256 = "8486a10c4393cee1c25392769ddd3b2d6c242d6ec7928e1414efff7dfb2f07ef"
+
+[[file]]
+role = "licence"
+from = "source"
+path = "license.rtf"
+install_as = "drivers/fxvad/license.rtf"
+size = 4664
+git_blob = "690a7ad07109d70270a60210032b6ffe8a681509"
+sha256 = "0c6da8bfb327a607258afe81a24a84814187ceb4ad164e1a07cd5c07969bfd66"
