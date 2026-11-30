@@ -281,7 +281,12 @@ fn the_inf_pins_its_stored_form_and_its_placed_crlf_form() {
         let path = string(f, "path", "a [[file]]");
         let role = string(f, "role", path);
         if role != "inf" {
-            for key in ["placed_eol", "placed_size", "placed_sha256"] {
+            for key in [
+                "placed_eol",
+                "placed_size",
+                "placed_sha256",
+                "placed_git_blob",
+            ] {
                 assert!(
                     !f.contains_key(key),
                     "{path}: only the INF is placed differently ({key})"
@@ -307,6 +312,14 @@ fn the_inf_pins_its_stored_form_and_its_placed_crlf_form() {
             string(f, "sha256", path),
             "{path}: the two forms differ"
         );
+        // T-R1 refuses the placed form in the tree by its blob id too (pa3).
+        let placed_blob = string(f, "placed_git_blob", path);
+        assert!(is_hex(placed_blob, 40), "{path}: placed_git_blob is pinned");
+        assert_ne!(
+            placed_blob,
+            string(f, "git_blob", path),
+            "{path}: the two forms differ"
+        );
     }
     // The values the design measured offline on 2026-11-30 (§2.1a): 164 lines.
     let inf = files(&m)
@@ -323,6 +336,91 @@ fn the_inf_pins_its_stored_form_and_its_placed_crlf_form() {
         string(inf, "placed_sha256", "the INF"),
         "ba175cfddd91b87bdda3f1df2a70249e1742e846b843381eb0438b70f91a110a"
     );
+    // `git hash-object --no-filters` of those CRLF bytes (computed on 2026-11-30 from the design's
+    // local clone, its SHA-256 and size checked against the two lines above; design §2.1a
+    // abbreviates it as 11819699…).
+    assert_eq!(
+        string(inf, "placed_git_blob", "the INF"),
+        "1181969998c1fe1375e930d494b88c13e4f2fd8b"
+    );
+}
+
+/// 1.1.0's pin: the placed INF of FxSound LLC's 14.1.0.0 package (§2.1a).
+const FIRST_BUNDLED_INF: &str = "ba175cfddd91b87bdda3f1df2a70249e1742e846b843381eb0438b70f91a110a";
+
+/// `pin-history.toml` (fix round 1 of wave 2, pc8): R3 recognises a package an earlier CrossFX
+/// added only if that release's pin is the current one or listed there. So a pin bump must move
+/// the pin it replaces into the history, both hashes complete, and never drop an entry: from
+/// 1.1.0 on, 14.1.0.0's placed INF is the manifest's or the history's.
+#[test]
+fn a_pin_bump_keeps_every_earlier_pin_in_the_history() {
+    let history: Table =
+        toml::from_str(&text("pin-history.toml")).expect("pin-history.toml is TOML");
+    assert_eq!(integer(&history, "schema", "pin-history.toml"), 1);
+    for key in history.keys() {
+        assert!(
+            key == "schema" || key == "pin",
+            "pin-history.toml: unknown key {key}"
+        );
+    }
+    let pins: Vec<&Table> = history
+        .get("pin")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|v| v.as_table().expect("a [[pin]] table"))
+                .collect()
+        })
+        .unwrap_or_default();
+    let m = manifest();
+    let current_inf = files(&m)
+        .into_iter()
+        .find(|f| f.get("role").and_then(Value::as_str) == Some("inf"))
+        .map(|f| string(f, "placed_sha256", "the INF").to_owned())
+        .expect("the INF");
+    let mut seen = BTreeSet::new();
+    for p in &pins {
+        let what = "a [[pin]] of pin-history.toml";
+        assert!(
+            ["x64", "arm64"].contains(&string(p, "arch", what)),
+            "{what}: arch"
+        );
+        assert!(
+            fxvad::DriverVersion::parse(string(p, "version", what)).is_some(),
+            "{what}: version"
+        );
+        let inf = string(p, "inf_sha256", what);
+        assert!(is_hex(inf, 64), "{what}: inf_sha256 is complete");
+        assert!(
+            is_hex(string(p, "cat_sha256", what), 64),
+            "{what}: cat_sha256 is complete"
+        );
+        assert_ne!(
+            inf, current_inf,
+            "{what}: the current pin is the manifest's, not history"
+        );
+        assert!(seen.insert(inf.to_owned()), "{what}: {inf} twice");
+    }
+    assert!(
+        current_inf == FIRST_BUNDLED_INF || seen.contains(FIRST_BUNDLED_INF),
+        "the manifest's INF is no longer 1.1.0's pin: move that pin (with its catalog's SHA-256) \
+         into pin-history.toml in the same commit, so that R3 still removes the packages 1.1.0 \
+         added"
+    );
+    // The text keeps to fetch-fxvad.ps1's subset too, as the manifest does.
+    for (n, line) in text("pin-history.toml").lines().enumerate() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t == "[[pin]]" {
+            continue;
+        }
+        let ok = t.split_once('=').is_some_and(|(key, value)| {
+            key.trim()
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && in_subset(value.trim())
+        });
+        assert!(ok, "pin-history.toml:{}: outside the subset: {line}", n + 1);
+    }
 }
 
 /// `bundle = true` only beside a `release-gate.toml` that passes §7.4's rule for these very pins,

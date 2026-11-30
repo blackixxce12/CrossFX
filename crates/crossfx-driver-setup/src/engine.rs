@@ -312,19 +312,23 @@ impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
     /// went.
     fn remove_package(&mut self, entry: &PackageEntry) -> bool {
         let name = entry.published_name.clone();
-        let inf = self.options.pins.inf_sha256(HELPER_ARCH);
-        let cat = self.options.pins.cat_sha256(HELPER_ARCH);
         let published = self.os.published_inf_sha256(&name);
         let catalog = self.os.store_catalog_sha256(&name);
-        let inf_ok = matches!((&published, inf), (Ok(Some(h)), Some(pin)) if h.eq_ignore_ascii_case(pin))
-            && entry.inf_sha256.eq_ignore_ascii_case(inf.unwrap_or(""));
-        let cat_ok =
-            matches!((&catalog, cat), (Ok(Some(h)), Some(pin)) if h.eq_ignore_ascii_case(pin));
         if matches!(published, Ok(None)) {
             self.say(format!("package {name}: already gone"));
             return true;
         }
-        if !inf_ok || !cat_ok {
+        // This build's pin or an earlier release's (pin-history.toml), the entry's recorded hash
+        // naming the same pair (R3, pc8).
+        let accepted = match (&published, &catalog) {
+            (Ok(Some(inf)), Ok(Some(cat))) => {
+                self.options
+                    .pins
+                    .accepts_added(HELPER_ARCH, &entry.inf_sha256, inf, cat)
+            }
+            _ => false,
+        };
+        if !accepted {
             self.say(format!(
                 "package {name} kept: its bytes are not the bundled package's (the name may now \
                  belong to another package)"

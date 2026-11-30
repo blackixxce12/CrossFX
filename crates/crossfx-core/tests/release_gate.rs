@@ -76,17 +76,23 @@ id = "T-M4"
 installer = ["setup", "msi"]
 result = "passed"
 date = "2026-12-08"
+machine = "owner's PC: Windows 11 Home x64, build 26300"
+crossfx_build = "CI run 51234567890, 1.1.0-rc.1"
 
 [[check]]
 id = "T-M5"
 result = "passed"
 date = "2026-12-08"
+machine = "owner's PC: Windows 11 Home x64, build 26300"
+crossfx_build = "CI run 51234567890, 1.1.0-rc.1"
 
 [[check]]
 id = "T-M6"
 installer = ["msi", "setup"]
 result = "passed"
 date = "2026-12-08"
+machine = "owner's PC: Windows 11 Home x64, build 26300"
+crossfx_build = "CI run 51234567890, 1.1.0-rc.1"
 
 [[check]]
 id = "T-M7"
@@ -137,6 +143,13 @@ fn check_mut<'a>(gate: &'a mut Table, id: &str) -> &'a mut Table {
         .map(|v| v.as_table_mut().unwrap())
         .find(|c| c.get("id").and_then(Value::as_str) == Some(id))
         .unwrap_or_else(|| panic!("no {id} in the fixture"))
+}
+
+/// Row `id` back to pending: its result's fields go too (a pending row carries none).
+fn make_pending(gate: &mut Table, id: &str) {
+    let row = check_mut(gate, id);
+    row.retain(|key, _| ["id", "gate", "release_required", "notes"].contains(&key));
+    row.insert("result".into(), "pending".into());
 }
 
 fn remove_row(gate: &mut Table, id: &str) {
@@ -193,6 +206,12 @@ fn the_gate_rule_accepts_the_owners_passed_record() {
     for key in ["decided_by", "decision_date", "reason"] {
         c.remove(key);
     }
+    c.insert("date".into(), "2026-12-08".into());
+    c.insert("machine".into(), "a Windows 10 22H2 x64 PC".into());
+    c.insert(
+        "crossfx_build".into(),
+        "CI run 51234567890, 1.1.0-rc.1".into(),
+    );
     let found = gate(&table);
     assert!(found.is_empty(), "{found:#?}");
     // The owner's T-M14 record without its date stands (§7.4 names only decided_by and reason).
@@ -439,7 +458,7 @@ fn the_gate_rule_ignores_the_planned_rows_and_refuses_unknown_rows() {
     // T-M7 failed and T-M11 not performed: the record still passes (gate = false), and so does
     // a pending T-M8a, which is T-R8's alone.
     let mut table = passed_gate(&pins());
-    check_mut(&mut table, RELEASE_ROW).insert("result".into(), "pending".into());
+    make_pending(&mut table, RELEASE_ROW);
     let found = gate(&table);
     assert!(found.is_empty(), "{found:#?}");
     gate_refused_with(
@@ -494,6 +513,50 @@ fn the_gate_rule_ignores_the_planned_rows_and_refuses_unknown_rows() {
         },
         "T-M11: not_performed without a reason",
     );
+}
+
+#[test]
+fn a_pending_row_carries_no_results_fields() {
+    // pa4: W9 half-filling T-M1 and leaving it pending is refused, whatever the field.
+    for (key, value) in [
+        (
+            "installer",
+            Value::Array(vec!["setup".into(), "msi".into()]),
+        ),
+        ("crossfx_build", Value::from("CI run 1, 1.1.0-rc.1")),
+        ("machine", Value::from("owner's PC")),
+        ("defaults_moved_setup", Value::Array(vec!["console".into()])),
+    ] {
+        gate_refused_with(
+            |g| {
+                let row = check_mut(g, "T-M1");
+                row.insert("result".into(), "pending".into());
+                for drop in ["date", "defaults_restored_setup", "defaults_restored_msi"] {
+                    row.remove(drop);
+                }
+                row.insert(key.into(), value);
+            },
+            &format!("T-M1: {key} is a result's field; a pending row carries none"),
+        );
+    }
+    // T-M8a's fields on a pending T-M8a too.
+    let mut table = passed_gate(&pins());
+    check_mut(&mut table, "T-M8a").insert("result".into(), "pending".into());
+    let found = gate(&table);
+    assert_refused(&found, "T-M8a: date is a result's field");
+    assert_refused(&found, "T-M8a: restored_build is a result's field");
+}
+
+#[test]
+fn a_passed_gate_row_records_its_date_machine_and_build() {
+    for key in ["date", "machine", "crossfx_build"] {
+        gate_refused_with(
+            |g| {
+                check_mut(g, "T-M5").remove(key);
+            },
+            &format!("T-M5: a passed gate row records its {key}"),
+        );
+    }
 }
 
 #[test]
@@ -756,7 +819,7 @@ fn a_release_reads_t_m8a_with_bundle_false_and_the_whole_gate_with_bundle_true()
     );
     // T-M8a pending: every Windows release refused, bundle = false included; none without one.
     let mut table = passed_gate(&p);
-    check_mut(&mut table, RELEASE_ROW).insert("result".into(), "pending".into());
+    make_pending(&mut table, RELEASE_ROW);
     let record = from_table(&table).unwrap();
     facts.bundle = false;
     assert_refused(

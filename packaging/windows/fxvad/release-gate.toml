@@ -15,7 +15,8 @@
 # The parser is strict: an unknown key, a value of the wrong type, a placeholder date or a row not
 # of section 7.4 is refused, never defaulted. result is passed | failed | not_performed | pending;
 # pending (not run yet) is what every row holds until the owner's sitting, and every rule refuses
-# it. A pending row carries no result's fields.
+# it. A pending row carries no result's fields (the parser refuses any), and a passed gate row
+# records its date, machine and crossfx_build.
 #
 # The fields W9 writes when a row has run (section 7.4's template; dates YYYY-MM-DD, Baku time):
 #   gate rows:  installer = ["setup", "msi"]   (T-M1 and T-M6: both; T-M4 too, A1 and A2)

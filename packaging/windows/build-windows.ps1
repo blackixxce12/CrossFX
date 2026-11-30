@@ -406,6 +406,11 @@ if ($Binary) {
         # hashes from packaging\windows\fxvad\manifest.toml and links it with the DLL search
         # restricted to System32 (/DEPENDENTLOADFLAG:0x800, the non-KnownDLLs delay-loaded).
         # Staging it into the installers is the installers' packages' (W3, W3m, W4).
+        # NOT DONE YET (W4; fix round 1 of wave 2, pa6): no build here fetches the driver's licence
+        # texts. Design section 10 W1 and section 3.5 step 8 want every installer build to carry
+        # drivers\fxvad\LICENSE and license.rtf: CI runs fetch-fxvad.ps1 -Only licences into a
+        # folder of its own and copies its drivers\ into the stage; a local build without
+        # -AllowDownload (OD17) cannot, and T-B3 must refuse a release .msi without them.
         Write-Step 'cargo build --release --locked -p crossfx-driver-setup'
         Invoke-Tool $cargo.Source @('build', '--release', '--locked', '-p', 'crossfx-driver-setup', '--bin', 'crossfx-driver-setup')
     } finally {

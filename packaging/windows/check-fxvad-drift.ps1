@@ -242,7 +242,7 @@ foreach ($folder in $folders) {
             if ([System.Array]::IndexOf($bytes, [byte]13) -ge 0) {
                 Add-Finding "$path at $branch holds CR bytes: fetch-fxvad.ps1's step 2a refuses an INF that is not stored with LF only, so the CRLF placement of D27 has to be reviewed before any bump (section 2.10)"
             } else {
-                [void]$notes.Add("$path at $branch is stored with LF only ($($bytes.Length) bytes): a bump re-derives placed_size and placed_sha256 in the first-pin job (D27)")
+                [void]$notes.Add("$path at $branch is stored with LF only ($($bytes.Length) bytes): a bump re-derives placed_size and placed_sha256 (and placed_git_blob) in the first-pin job (D27)")
             }
         }
     }

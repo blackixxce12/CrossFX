@@ -7,15 +7,19 @@
 #
 # Two checks over `git ls-files`:
 #   - by name: no *.sys, *.cat, fxvad*.inf or license.rtf anywhere in the tree;
-#   - by content: no tracked file, under any name, has the git blob id the manifest pins for a
-#     package file (role inf, sys or cat). The licences are not part of this check: LICENSE is the
-#     AGPL-3.0 text, which CrossFX ships as its own licence too, byte for byte.
+#   - by content: no tracked file, under any name, has a git blob id the manifest pins for a
+#     package file (role inf, sys or cat): its stored form (`git_blob`) and, for the INF, the CRLF
+#     form the catalog signs and the installers place (`placed_git_blob`, design §2.1a) — a placed
+#     INF committed with `-text`, under any name, is caught too. The licences are not part of this
+#     check: LICENSE is the AGPL-3.0 text, which CrossFX ships as its own licence too, byte for byte.
 #
 # Run from anywhere inside the checkout; exit 1 on a hit. ci.yml's check job runs it.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
-manifest=packaging/windows/fxvad/manifest.toml
+# CROSSFX_TR1_MANIFEST names another manifest: the fixture test's (crates/crossfx-app/tests/
+# fxvad_no_driver_bytes.rs) only.
+manifest=${CROSSFX_TR1_MANIFEST:-packaging/windows/fxvad/manifest.toml}
 status=0
 
 named=$(git ls-files | grep -iE '\.(sys|cat)$|(^|/)fxvad[^/]*\.inf$|(^|/)license\.rtf$' || true)
@@ -25,20 +29,20 @@ if [[ -n "$named" ]]; then
     status=1
 fi
 
-# The git_blob of every [[file]] whose role is a package file, read from the manifest's subset
-# of TOML (one key = value per line).
+# The git_blob (and placed_git_blob) of every [[file]] whose role is a package file, read from the
+# manifest's subset of TOML (one key = value per line, in any order within a table).
 pinned=$(awk '
-    /^\[\[file\]\]/ { role = ""; blob = ""; next }
-    /^\[/ { role = ""; blob = ""; next }
-    /^role *= *"/ { split($0, a, "\""); role = a[2] }
-    /^git_blob *= *"/ { split($0, a, "\""); blob = a[2] }
-    role != "" && blob != "" {
-        if (role == "inf" || role == "sys" || role == "cat") print blob
-        role = ""; blob = ""
+    function flush() {
+        if (role == "inf" || role == "sys" || role == "cat") printf "%s", blobs
+        role = ""; blobs = ""
     }
+    /^\[/ { flush(); next }
+    /^role *= *"/ { split($0, a, "\""); role = a[2] }
+    /^(placed_)?git_blob *= *"/ { split($0, a, "\""); blobs = blobs a[2] "\n" }
+    END { flush() }
 ' "$manifest")
-if [[ $(wc -l <<<"$pinned") -lt 3 ]]; then
-    echo "T-R1: found fewer than three package blobs in $manifest" >&2
+if [[ $(wc -l <<<"$pinned") -lt 4 ]]; then
+    echo "T-R1: found fewer than four package blobs (three stored, the placed INF) in $manifest" >&2
     exit 1
 fi
 

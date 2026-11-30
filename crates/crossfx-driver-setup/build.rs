@@ -41,13 +41,18 @@ fn main() {
         .join("fxvad")
         .join("manifest.toml");
     println!("cargo::rerun-if-changed=build.rs");
+    let history = manifest.with_file_name("pin-history.toml");
     println!("cargo::rerun-if-changed={}", manifest.display());
+    println!("cargo::rerun-if-changed={}", history.display());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let text = std::fs::read_to_string(&manifest)
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", manifest.display()));
-    let generated = generate(&text);
+    let history_text = std::fs::read_to_string(&history)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", history.display()));
+    let mut generated = generate(&text);
+    generated.push_str(&generate_history(&history_text));
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     std::fs::write(out.join("package.rs"), generated).expect("write package.rs");
 
@@ -173,6 +178,63 @@ fn generate(manifest: &str) -> String {
             out,
             "    PackageFile {{ role: {:?}, arch: {:?}, install_as: {:?}, sha256: {:?}, size: {size} }},",
             entry.role, entry.arch, entry.install_as, sha256
+        );
+    }
+    out.push_str("];\n");
+    out
+}
+
+/// The Rust source of the earlier pins, from `pin-history.toml` (`[[pin]]` tables of the
+/// manifest's subset grammar): every INF/catalog pair an earlier CrossFX bundled (R3, pc8).
+fn generate_history(history: &str) -> String {
+    #[derive(Default)]
+    struct Pin {
+        arch: String,
+        version: String,
+        inf_sha256: String,
+        cat_sha256: String,
+    }
+    let mut pins: Vec<Pin> = Vec::new();
+    let mut in_pin = false;
+    for line in history.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[pin]]" {
+            pins.push(Pin::default());
+            in_pin = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_pin = false;
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        if !in_pin {
+            continue;
+        }
+        let pin = pins.last_mut().expect("inside a [[pin]] table");
+        let value = value_of(raw);
+        match key.trim() {
+            "arch" => pin.arch = value,
+            "version" => pin.version = value,
+            "inf_sha256" => pin.inf_sha256 = value.to_ascii_lowercase(),
+            "cat_sha256" => pin.cat_sha256 = value.to_ascii_lowercase(),
+            _ => {}
+        }
+    }
+    let mut out = String::from(
+        "/// The pins earlier CrossFX releases bundled (pin-history.toml), for R3's identity check.\n\
+         pub const EARLIER_PINS: &[EarlierPin] = &[\n",
+    );
+    for pin in &pins {
+        let _ = writeln!(
+            out,
+            "    EarlierPin {{ arch: {:?}, version: {:?}, inf_sha256: {:?}, cat_sha256: {:?} }},",
+            pin.arch, pin.version, pin.inf_sha256, pin.cat_sha256
         );
     }
     out.push_str("];\n");

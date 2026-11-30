@@ -1,0 +1,21 @@
+# Every driver package pin an EARLIER CrossFX release bundled, beside manifest.toml's current one
+# (driver design rev 2 section 3.2.5 R3: a package CrossFX added is removed only when its published
+# INF and its store catalog are "the compiled-in INF hash for that entry's version and
+# architecture"; fix round 1 of wave 2, pc8). crossfx-driver-setup compiles this list in (build.rs),
+# so that a later CrossFX's uninstall still recognises, and removes, a package an older CrossFX
+# added before a pin bump (for example FxSound LLC's HVCI-fixed driver, AGENTS.md section 3.4).
+#
+# The rule (T-U1, crates/crossfx-core/tests/fxvad_manifest.rs): a pin bump (rev 2 section 2.10)
+# moves the pin it replaces here, in the same reviewed commit — the INF's placed SHA-256 and the
+# catalog's SHA-256, both complete — and never removes an entry. 1.1.0's pin (14.1.0.0, placed INF
+# ba175cfd...) is the current one, so the list is empty until the first bump.
+#
+# The same TOML subset as manifest.toml: one `key = value` per line, [[pin]] tables, comments on
+# lines of their own.
+#
+# [[pin]]
+# arch = "x64"
+# version = "14.1.0.0"
+# inf_sha256 = "<the placed INF's SHA-256 of that release>"
+# cat_sha256 = "<its catalog's SHA-256>"
+schema = 1

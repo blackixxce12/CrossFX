@@ -463,6 +463,29 @@ pub fn form_refusals(r: &Record, pins: &Pins) -> Vec<String> {
                 }
             }
         }
+        // The header's promise (pa4): a pending row carries no result's fields, so a half-filled
+        // row never reads as a check that ran.
+        if result == "pending" {
+            for key in present.iter().filter(|k| !decision.contains(k)) {
+                no.push(format!(
+                    "{id}: {key} is a result's field; a pending row carries none"
+                ));
+            }
+        }
+        // §7.4's template: a passed gate row records when, where and on which build it ran.
+        if result == "passed" && gate_row {
+            for (key, here) in [
+                ("date", c.date.is_some()),
+                ("machine", c.machine.is_some()),
+                ("crossfx_build", c.crossfx_build.is_some()),
+            ] {
+                if !here {
+                    no.push(format!(
+                        "{id}: a passed gate row records its {key} (§7.4's template)"
+                    ));
+                }
+            }
+        }
         for key in &present {
             let allowed = match *key {
                 "installer" | "date" | "crossfx_build" => true,

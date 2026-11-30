@@ -27,16 +27,31 @@ pub struct PackageFile {
     pub size: u64,
 }
 
+/// A driver package an earlier CrossFX release bundled (`pin-history.toml`): what R3 accepts for a
+/// package entry that release added, after a pin bump (pc8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EarlierPin {
+    /// `x64`.
+    pub arch: &'static str,
+    /// The driver's version, `14.1.0.0`.
+    pub version: &'static str,
+    /// The placed INF's SHA-256.
+    pub inf_sha256: &'static str,
+    /// The catalog's SHA-256.
+    pub cat_sha256: &'static str,
+}
+
 include!(concat!(env!("OUT_DIR"), "/package.rs"));
 
-/// The pins the helper holds the package to: [`PACKAGE_FILES`], compiled in from the manifest;
-/// the tests give their own, so that the transaction is tested with a package of made-up bytes.
+/// The pins the helper holds the package to: [`PACKAGE_FILES`] and [`EARLIER_PINS`], compiled in
+/// from the manifest and `pin-history.toml`; the tests give their own, so that the transaction is
+/// tested with a package of made-up bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Pins(pub &'static [PackageFile]);
+pub struct Pins(pub &'static [PackageFile], pub &'static [EarlierPin]);
 
 impl Default for Pins {
     fn default() -> Self {
-        Self(PACKAGE_FILES)
+        Self(PACKAGE_FILES, EARLIER_PINS)
     }
 }
 
@@ -64,6 +79,34 @@ impl Pins {
         self.file("cat", arch)
             .map(|f| f.sha256)
             .filter(|hash| is_hash(hash))
+    }
+
+    /// R3's identity check of a package CrossFX added (rev 2 §3.2.5): the entry's recorded INF hash,
+    /// the published INF's bytes and the catalog in its store folder are one pinned pair for `arch`
+    /// — this build's, or one an earlier CrossFX bundled ([`EarlierPin`]), so that a package an
+    /// older release added is still recognised after a pin bump.
+    #[must_use]
+    pub fn accepts_added(
+        &self,
+        arch: &str,
+        recorded_inf: &str,
+        published_inf: &str,
+        catalog: &str,
+    ) -> bool {
+        let same = |a: &str, b: &str| is_hash(b) && a.eq_ignore_ascii_case(b);
+        let pair = |inf: &str, cat: &str| {
+            same(recorded_inf, inf) && same(published_inf, inf) && same(catalog, cat)
+        };
+        let current = matches!(
+            (self.inf_sha256(arch), self.cat_sha256(arch)),
+            (Some(inf), Some(cat)) if pair(inf, cat)
+        );
+        current
+            || self
+                .1
+                .iter()
+                .filter(|p| p.arch.eq_ignore_ascii_case(arch))
+                .any(|p| pair(p.inf_sha256, p.cat_sha256))
     }
 }
 

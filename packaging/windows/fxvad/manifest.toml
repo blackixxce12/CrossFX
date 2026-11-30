@@ -49,7 +49,8 @@ signtool_policy = "pa"
 # The package, x64 only in 1.1 (design §2.9). `size`, `git_blob` and `sha256` are the bytes as the
 # repository stores them, which is what the fetch receives (by blob, never by checkout). The INF is
 # stored with LF line ends while the catalog covers its CRLF bytes, so it also pins what is placed:
-# `placed_eol`, `placed_size`, `placed_sha256` (design §2.1a, D27). Every consumer of "the INF's
+# `placed_eol`, `placed_size`, `placed_sha256` and `placed_git_blob` (the CRLF bytes' git blob id,
+# which T-R1 refuses in the tree under any name; design §2.1a, D27). Every consumer of "the INF's
 # hash" — the helper, B6, the stage and .msi checks — uses `placed_sha256`.
 [[file]]
 role = "inf"
@@ -63,6 +64,7 @@ sha256 = "b7049bfce3bd60ede027518785d3087c48f546e0ff082af634eb9d819c81d273"
 placed_eol = "crlf"
 placed_size = 5334
 placed_sha256 = "ba175cfddd91b87bdda3f1df2a70249e1742e846b843381eb0438b70f91a110a"
+placed_git_blob = "1181969998c1fe1375e930d494b88c13e4f2fd8b"
 # The INF's facts, checked in step 5 of the fetch and tied to crossfx_core::fxvad by T-U1.
 driver_ver = "03/17/2021,14.1.0.0"
 catalog = "fxvadntamd64.cat"

@@ -19,7 +19,7 @@ use crate::facts::{
     Arch, BoundDriver, DevnodeInfo, Platform, ProductQuery, StagedPackage, TagState,
 };
 use crate::os::{DriverChoice, Os, OsError, RebootNeeded, RecordStore, SessionUser, Staged};
-use crate::package::{PackageFile, Pins};
+use crate::package::{EarlierPin, PackageFile, Pins};
 
 /// The image the fake's place check gives.
 pub const IMAGE: &str = r"C:\Program Files\CrossFX\crossfx-driver-setup.exe";
@@ -57,8 +57,21 @@ pub static FAKE_FILES: [PackageFile; 3] = [
 /// The fake package's pins.
 #[must_use]
 pub fn pins() -> Pins {
-    Pins(&FAKE_FILES)
+    Pins(&FAKE_FILES, &FAKE_EARLIER)
 }
+
+/// The fake history: one package an earlier CrossFX bundled (pc8).
+pub static FAKE_EARLIER: [EarlierPin; 1] = [EarlierPin {
+    arch: "x64",
+    version: "13.0.0.0",
+    inf_sha256: OLD_INF_SHA,
+    cat_sha256: OLD_CAT_SHA,
+}];
+
+/// The earlier package's placed INF.
+pub const OLD_INF_SHA: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+/// The earlier package's catalog.
+pub const OLD_CAT_SHA: &str = "4444444444444444444444444444444444444444444444444444444444444444";
 
 /// The INF's placed hash.
 pub const INF_SHA: &str = "ba175cfddd91b87bdda3f1df2a70249e1742e846b843381eb0438b70f91a110a";

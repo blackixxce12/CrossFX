@@ -17,20 +17,26 @@
       2   Size, git blob id (computed here) and SHA-256 of the stored bytes, against the
           manifest. An empty sha256 passes only with -FirstPin.
       2a  The INF (placed_eol = "crlf"): any CR already present is refused, every LF becomes
-          CR LF, and the result is checked against placed_size and placed_sha256. The binaries
-          are never converted.
+          CR LF, and the result is checked against placed_size, placed_sha256 and
+          placed_git_blob. The binaries are never converted.
       3   Authenticode: the .cat and the .sys signed, valid, by the manifest's [verify] signer.
       4   Catalog membership, which decides (it is no longer defence in depth): `signtool
           verify /v /<policy> /c <cat> <file>` for the placed INF and for the .sys, the policy
-          the manifest's [verify] signtool_policy names; and, independent of signtool, the
-          catalog's bytes must hold the placed INF's digest and must not hold the LF form's.
+          the manifest's [verify] signtool_policy names; and, independent of signtool, in every
+          run that reaches step 4 (-CheckDir included), the catalog's bytes must hold the placed
+          INF's digest and must not hold the digest of its LF form (the placed bytes with each
+          CR before an LF removed: the form GitHub stores).
       5   The INF's facts, read with a strict parser: DriverVer, CatalogFile.<models>, the
           Provider string, and a model line of <models> with the hardware and compatible ids.
 
     -ProveLfRejected (the first-pin job) also feeds the INF's LF form to step 4 once, which must
     fail: that proves the signtool policy rejects a file the catalog does not hold (D27,
     fxsound-app#701). -ProbePolicies prints how each policy (pa, kp, none) treats the placed
-    INF, the .sys and the LF form, for the review of the first pin (OA2).
+    INF, the .sys and the LF form, for the review of the first pin (OA2). The probe runs BEFORE
+    step 4 decides, and a run with -FirstPin or -ProbePolicies that fails anywhere after step 2
+    still prints every value it got (sizes, blob ids, SHA-256, the probe's table) to the log and
+    the job summary before it fails: so a manifest policy that turns out wrong still tells the
+    first-pin review which policy works and what the pins are (pa1).
 
     -CheckDir runs steps 2/2a (on the placed bytes: placed_sha256 for the INF, sha256 for the
     rest) and 4 on a folder already laid out like -OutDir: the stage and the .msi's
@@ -50,10 +56,16 @@
     manifest, a network fetch needs -AllowDownload, which no local build script passes. The
     build with the driver is CI's only (OD4).
 
-    Output: <OutDir>\drivers\fxvad\... as each file's install_as names it, and
-    <OutDir>\fetch-summary.txt. Locally -OutDir defaults to target\windows-package\fxvad; in CI
-    to $env:RUNNER_TEMP\fxvad, outside every cached path (driver bytes never go into a cache),
-    and CI refuses an -OutDir inside the repository.
+    Output: <OutDir>\drivers\fxvad\... as each file's install_as names it, and, at <OutDir>'s
+    top beside drivers\, fetch-summary.txt and the marker fetch-fxvad.out. Locally -OutDir
+    defaults to target\windows-package\fxvad; in CI to $env:RUNNER_TEMP\fxvad, outside every
+    cached path (driver bytes never go into a cache), and CI refuses an -OutDir inside the
+    repository.
+
+    -OutDir is REPLACED by every run: it must be a folder of this script's own, never a stage. An
+    existing -OutDir that is not empty and holds anything but drivers\, fetch-summary.txt and the
+    marker is refused untouched (pa5). An installer build copies <OutDir>\drivers\ into its
+    stage; the summary and the marker stay out of the installers.
 
     Written for Windows PowerShell 5.1, like build-windows.ps1. ASCII only.
 
@@ -538,6 +550,7 @@ foreach ($e in $entries) {
         if ($eol -ne 'crlf' -or $e.role -ne 'inf') { throw "$($e.path): placed_eol '$eol' (only an INF is placed, as crlf)" }
         [void](Get-Field $e 'placed_size' "file $($e.path)")
         Assert-Hex (Get-Field $e 'placed_sha256' "file $($e.path)") 64 "$($e.path) placed_sha256" -AllowEmpty
+        Assert-Hex (Get-Field $e 'placed_git_blob' "file $($e.path)") 40 "$($e.path) placed_git_blob" -AllowEmpty
     } elseif ($e.role -eq 'inf') {
         throw "$($e.path): the INF entry has no placed_eol"
     }
@@ -551,6 +564,17 @@ if ($Only -eq 'all') {
 function Get-PlacedExpectation($e) {
     if ($e.ContainsKey('placed_eol')) { return @{ Size = [long]$e.placed_size; Sha256 = [string]$e.placed_sha256 } }
     return @{ Size = [long]$e.size; Sha256 = [string]$e.sha256 }
+}
+
+# The LF form of placed CRLF bytes: each CR that comes right before an LF removed (what GitHub
+# stores, and what #701 shipped by mistake).
+function ConvertTo-Lf([byte[]]$bytes) {
+    $out = [System.Collections.Generic.List[byte]]::new($bytes.Length)
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        if ($bytes[$i] -eq 13 -and $i + 1 -lt $bytes.Length -and $bytes[$i + 1] -eq 10) { continue }
+        $out.Add($bytes[$i])
+    }
+    return , $out.ToArray()
 }
 
 function Assert-Catalog([string]$catalogPath, [string]$infPath, [string]$sysPath) {
@@ -567,6 +591,11 @@ function Assert-Catalog([string]$catalogPath, [string]$infPath, [string]$sysPath
         throw "step 4: the catalog's bytes do not hold the digest of the placed INF $infPath"
     }
     Write-Host '    catalog bytes hold the placed INF''s digest'
+    # Every run, without signtool: the LF form must not be what the catalog signs (pa2).
+    if (Test-CatalogHolds $catalog (ConvertTo-Lf $infBytes)) {
+        throw 'step 4: the catalog''s bytes hold the LF form''s digest; the pins are not what the design measured (section 2.1a)'
+    }
+    Write-Host '    catalog bytes do not hold the LF form''s digest'
 }
 
 # ---- -CheckDir: a placed folder ----
@@ -729,6 +758,15 @@ $OutDir = Get-FullPath $OutDir
 if ($isRepoManifest -and $inCi -and (Test-Inside $OutDir $root)) {
     throw "CI places driver bytes outside the repository and every cached path; -OutDir $OutDir is inside $root"
 }
+$marker = 'fetch-fxvad.out'
+# -OutDir is replaced by every run: refuse one that holds anything but this script's own output
+# (a stage passed by mistake would be deleted with crossfx.exe in it; pa5).
+if (Test-Path -LiteralPath $OutDir) {
+    $foreign = @(Get-ChildItem -LiteralPath $OutDir -Force | Where-Object { @('drivers', 'fetch-summary.txt', $marker) -notcontains $_.Name })
+    if ($foreign.Count -gt 0) {
+        throw "-OutDir $OutDir holds $($foreign[0].Name), which fetch-fxvad.ps1 did not make; every run replaces -OutDir, so name a folder of its own (never a stage) and copy its drivers\ into the stage"
+    }
+}
 $partial = "$OutDir.partial"
 $script:work = "$OutDir.work"
 foreach ($d in @($OutDir, $partial, $script:work)) {
@@ -736,6 +774,15 @@ foreach ($d in @($OutDir, $partial, $script:work)) {
 }
 [void](New-Item -ItemType Directory -Path $partial)
 [void](New-Item -ItemType Directory -Path $script:work)
+
+# What a first-pin review needs even when a later step fails (pa1).
+function Write-FetchSummary([string]$heading, $lines) {
+    foreach ($line in $lines) { Write-Host "    $line" }
+    if ($env:GITHUB_STEP_SUMMARY) {
+        $all = @("### $heading", '', '```') + [string[]]$lines + @('```')
+        [System.IO.File]::AppendAllLines($env:GITHUB_STEP_SUMMARY, [string[]]$all)
+    }
+}
 
 $summary = New-Object System.Collections.ArrayList
 $lfInf = $null
@@ -769,18 +816,24 @@ try {
             $lfInf = $bytes
             $placed = ConvertTo-Crlf $bytes $e.path
             $placedSha = Get-Sha256Hex $placed
+            $placedBlob = Get-GitBlobId $placed
             if ($placed.Length -ne $e.placed_size) { throw "step 2a: the placed $($e.path) is $($placed.Length) bytes; the manifest says $($e.placed_size)" }
             if ($e.placed_sha256 -eq '') {
                 if (-not $FirstPin) { throw "step 2a: the manifest pins no placed_sha256 for $($e.path); only the first-pin job fetches it so" }
             } elseif ($placedSha -ne $e.placed_sha256) {
                 throw "step 2a: the placed $($e.path) has SHA-256 $placedSha; the manifest says $($e.placed_sha256)"
             }
+            if ($e.placed_git_blob -eq '') {
+                if (-not $FirstPin) { throw "step 2a: the manifest pins no placed_git_blob for $($e.path); only the first-pin job fetches it so" }
+            } elseif ($placedBlob -ne $e.placed_git_blob) {
+                throw "step 2a: the placed $($e.path) has git blob $placedBlob; the manifest says $($e.placed_git_blob)"
+            }
         }
         $target = Join-Path $partial ($e.install_as -replace '/', '\')
         [void](New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force)
         [System.IO.File]::WriteAllBytes($target, $placed)
         $line = "$($e.install_as)  stored: size $($bytes.Length), git_blob $blob, sha256 $sha"
-        if ($e.ContainsKey('placed_eol')) { $line += "  placed (crlf): placed_size $($placed.Length), placed_sha256 $(Get-Sha256Hex $placed)" }
+        if ($e.ContainsKey('placed_eol')) { $line += "  placed (crlf): placed_size $($placed.Length), placed_sha256 $(Get-Sha256Hex $placed), placed_git_blob $(Get-GitBlobId $placed)" }
         [void]$summary.Add($line)
     }
 
@@ -799,25 +852,15 @@ try {
         }
 
         # Step 4.
-        Write-Step "Step 4: catalog membership (signtool policy $policy)"
         $script:signTool = if ($TestHooks -and -not $SignTool) { 'fixture' } else { Find-SignTool }
-        Assert-Catalog $catPath $infPath $sysPath
-
         $probe = Join-Path $script:work 'lf-probe'
         if ($ProveLfRejected -or $ProbePolicies) {
             [void](New-Item -ItemType Directory -Path $probe -Force)
             [System.IO.File]::WriteAllBytes((Join-Path $probe ([System.IO.Path]::GetFileName($infPath))), $lfInf)
         }
         $lfPath = Join-Path $probe ([System.IO.Path]::GetFileName($infPath))
-        if ($ProveLfRejected) {
-            Write-Step 'Step 4, proved: the INF''s LF form must fail the same check'
-            $r = Test-SignToolMember $policy $catPath $lfPath
-            if ($r.Ok) { throw "step 4: signtool verify /$policy accepts the INF's LF form, which the catalog does not cover; this policy cannot tell a mismatching file (D27)" }
-            Write-Host "    signtool rejects the LF form (exit $($r.ExitCode))"
-            if (Test-CatalogHolds ([System.IO.File]::ReadAllBytes($catPath)) $lfInf) { throw 'step 4: the catalog''s bytes hold the LF form''s digest; the pins are not what the design measured (section 2.1a)' }
-            Write-Host '    the catalog''s bytes do not hold the LF form''s digest'
-            [void]$summary.Add("step 4 proved: policy $policy rejects the INF's LF form (exit $($r.ExitCode))")
-        }
+        # The probe first: it only reports, and its table is what a first-pin review needs when the
+        # manifest's policy then fails step 4 (pa1).
         if ($ProbePolicies) {
             Write-Step 'Every signtool policy against the placed INF, the .sys and the LF form'
             foreach ($candidate in @('pa', 'kp', 'default')) {
@@ -830,6 +873,15 @@ try {
                 [void]$summary.Add($row)
             }
         }
+        Write-Step "Step 4: catalog membership (signtool policy $policy)"
+        Assert-Catalog $catPath $infPath $sysPath
+        if ($ProveLfRejected) {
+            Write-Step 'Step 4, proved: the INF''s LF form must fail the same check'
+            $r = Test-SignToolMember $policy $catPath $lfPath
+            if ($r.Ok) { throw "step 4: signtool verify /$policy accepts the INF's LF form, which the catalog does not cover; this policy cannot tell a mismatching file (D27)" }
+            Write-Host "    signtool rejects the LF form (exit $($r.ExitCode))"
+            [void]$summary.Add("step 4 proved: policy $policy rejects the INF's LF form (exit $($r.ExitCode))")
+        }
 
         # Step 5.
         Write-Step 'Step 5: the INF''s facts'
@@ -838,17 +890,20 @@ try {
     }
 
     [System.IO.File]::WriteAllLines((Join-Path $partial 'fetch-summary.txt'), [string[]]$summary)
+    [System.IO.File]::WriteAllLines((Join-Path $partial $marker), [string[]]@(
+            'Made by packaging/windows/fetch-fxvad.ps1, which replaces this folder on every run.',
+            'An installer build copies drivers\ into its stage; this file and fetch-summary.txt stay here.'))
     Move-Item -LiteralPath $partial -Destination $OutDir
 } catch {
     if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }
+    if (($FirstPin -or $ProbePolicies) -and $summary.Count -gt 0) {
+        Write-Step "The values this run got before it failed ($($_.Exception.Message))"
+        Write-FetchSummary 'fxvad package: the run FAILED; the values it got' $summary
+    }
     throw
 } finally {
     if (Test-Path -LiteralPath $script:work) { Remove-Item -LiteralPath $script:work -Recurse -Force }
 }
 
 Write-Step "Placed in $OutDir"
-foreach ($line in $summary) { Write-Host "    $line" }
-if ($env:GITHUB_STEP_SUMMARY) {
-    $lines = @('### fxvad package', '', '```') + [string[]]$summary + @('```')
-    [System.IO.File]::AppendAllLines($env:GITHUB_STEP_SUMMARY, [string[]]$lines)
-}
+Write-FetchSummary 'fxvad package' $summary

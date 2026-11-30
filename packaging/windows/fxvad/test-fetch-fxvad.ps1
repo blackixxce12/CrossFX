@@ -52,6 +52,13 @@ function Join-Bytes([object[]]$parts) {
     return , $list.ToArray()
 }
 
+# What `git hash-object --no-filters` prints for these bytes.
+function Get-GitBlobIdOf([byte[]]$bytes) {
+    $header = [System.Text.Encoding]::ASCII.GetBytes("blob $($bytes.Length)`0")
+    $h = [System.Security.Cryptography.SHA1]::Create()
+    try { return (-join ($h.ComputeHash((Join-Bytes @($header, $bytes))) | ForEach-Object { $_.ToString('x2') })) } finally { $h.Dispose() }
+}
+
 # ---- git, isolated from the user's configuration for the fixtures it makes ----
 
 $gitExe = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -207,7 +214,8 @@ function New-Manifest([string]$name, [hashtable]$over = @{}) {
     $v = @{
         pkgCommit = $pkgCommit; srcCommit = $srcCommit; policy = 'pa'
         infSize = $infLf.Length; infBlob = (Get-BlobId $pkgDir $pkgCommit "$x64/fxvad.inf"); infSha = (Get-Sha256Hex $infLf)
-        placedSize = $infCrlf.Length; placedSha = (Get-Sha256Hex $infCrlf); driverVer = '03/17/2021,14.1.0.0'
+        placedSize = $infCrlf.Length; placedSha = (Get-Sha256Hex $infCrlf); placedBlob = (Get-GitBlobIdOf $infCrlf)
+        driverVer = '03/17/2021,14.1.0.0'
         hardwareId = 'Root\FXVAD'; compatibleId = '*FXVAD'
         sysSize = $sys.Length; sysBlob = (Get-BlobId $pkgDir $pkgCommit "$x64/fxvad.sys"); sysSha = (Get-Sha256Hex $sys)
         catSize = $cat.Length; catBlob = (Get-BlobId $pkgDir $pkgCommit "$x64/fxvadntamd64.cat"); catSha = (Get-Sha256Hex $cat)
@@ -249,6 +257,7 @@ sha256 = "$($v.infSha)"
 placed_eol = "crlf"
 placed_size = $($v.placedSize)
 placed_sha256 = "$($v.placedSha)"
+placed_git_blob = "$($v.placedBlob)"
 driver_ver = "$($v.driverVer)"
 catalog = "fxvadntamd64.cat"
 provider = "FxSound"
@@ -312,6 +321,7 @@ $wrongSize = New-Manifest 'wrong-size' @{ sysSize = $sys.Length + 1 }
 $wrongSha = New-Manifest 'wrong-sha' @{ licSha = ('0' * 64) }
 $wrongPlaced = New-Manifest 'wrong-placed' @{ placedSha = ('a' * 64) }
 $wrongPlacedSize = New-Manifest 'wrong-placed-size' @{ placedSize = $infLf.Length }
+$wrongPlacedBlob = New-Manifest 'wrong-placed-blob' @{ placedBlob = ('b' * 40) }
 $emptySha = New-Manifest 'empty-sha' @{ sysSha = ''; catSha = '' }
 $emptyPlaced = New-Manifest 'empty-placed' @{ placedSha = '' }
 $wrongVer = New-Manifest 'wrong-driver-ver' @{ driverVer = '03/17/2021,14.1.0.1' }
@@ -335,6 +345,7 @@ function Test-FxvadSignature([string]$path, [string]$signer) {
 function Invoke-FxvadSignTool([string[]]$arguments) {
     if ($env:FIXTURE_SIGNTOOL_LOG) { [System.IO.File]::AppendAllText($env:FIXTURE_SIGNTOOL_LOG, ($arguments -join ' ') + "`n") }
     if ($env:FIXTURE_SIGNTOOL -eq 'accept') { return @{ ExitCode = 0; Output = 'fixture: accepts anything' } }
+    if ($env:FIXTURE_SIGNTOOL -eq 'refuse-pa' -and $arguments -contains '/pa') { return @{ ExitCode = 1; Output = 'SignTool Error: fixture: policy pa refuses' } }
     $catalog = $arguments[$arguments.Count - 2]
     $file = $arguments[$arguments.Count - 1]
     $sha = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
@@ -499,7 +510,8 @@ Test-Case 'the policies probe prints every policy, and kp is passed as /kp' {
     $run = Invoke-Fetch (@('-Manifest', $kpPolicy, '-OutDir', $out, '-ProbePolicies') + $pkgArgs) @{ FIXTURE_SIGNTOOL_LOG = $log }
     Assert-Run $run 0 'policy default'
     $calls = @([System.IO.File]::ReadAllLines($log))
-    if (-not $calls[0].StartsWith('verify /v /kp /c ')) { throw "the manifest's kp was passed as '$($calls[0])'" }
+    # The probe runs before step 4 (pa1): the manifest's kp is step 4's two calls, the last ones.
+    foreach ($c in @($calls[-2], $calls[-1])) { if (-not $c.StartsWith('verify /v /kp /c ')) { throw "the manifest's kp was passed as '$c'" } }
     if (@($calls | Where-Object { $_.StartsWith('verify /v /c ') }).Count -ne 3) { throw "the default policy was not probed thrice: $($calls -join ' | ')" }
 }
 
@@ -604,6 +616,62 @@ Test-Case '-CheckDir passes the placed folder and fails a changed byte' {
     [System.IO.File]::WriteAllBytes($inf, $infLf)
     $run = Invoke-Fetch @('-Manifest', $good, '-CheckDir', $copy, '-TestHooks', $hooks)
     Assert-Run $run 1 "is $($infLf.Length) bytes"
+}
+
+# ---- fix round 1 of wave 2: pa1, pa2, pa3, pa5 ----
+
+$catBoth = Join-Bytes @($cat, (Get-Sha256Raw $infLf))
+$folderBoth = Join-Path $WorkDir 'from-dir-both'
+Copy-Item -LiteralPath $folder -Destination $folderBoth -Recurse
+[System.IO.File]::WriteAllBytes((Join-Path $folderBoth 'fxvadntamd64.cat'), $catBoth)
+$bothCatalog = New-Manifest 'both-catalog' @{ catSize = $catBoth.Length; catSha = (Get-Sha256Hex $catBoth); catBlob = (Get-GitBlobIdOf $catBoth) }
+
+Test-Case 'first pin: the manifest policy refusing still prints the probe and every value, then fails' {
+    $out = Get-Out 'first-pin-policy-refused'
+    $summaryFile = Join-Path $WorkDir 'step-summary-refused.md'
+    $run = Invoke-Fetch (@('-Manifest', $emptySha, '-OutDir', $out, '-FirstPin', '-ProveLfRejected', '-ProbePolicies') + $pkgArgs) @{ FIXTURE_SIGNTOOL = 'refuse-pa'; GITHUB_STEP_SUMMARY = $summaryFile }
+    Assert-Run $run 1 'policy pa refuses'
+    foreach ($want in @('policy kp ', 'policy default', "sha256 $(Get-Sha256Hex $sys)", "placed_sha256 $(Get-Sha256Hex $infCrlf)", "placed_git_blob $(Get-GitBlobIdOf $infCrlf)")) {
+        if ($run.Text.IndexOf($want, [System.StringComparison]::Ordinal) -lt 0) { throw "the log lacks '$want':`n$($run.Text)" }
+    }
+    $job = [System.IO.File]::ReadAllText($summaryFile)
+    if ($job.IndexOf('the run FAILED', [System.StringComparison]::Ordinal) -lt 0 -or $job.IndexOf('policy kp ', [System.StringComparison]::Ordinal) -lt 0) { throw "the job summary lacks the values:`n$job" }
+    Assert-Absent $out
+}
+
+Test-Case 'step 4, every run: a catalog that also signs the LF form fails without -ProveLfRejected' {
+    $out = Get-Out 'both-catalog'
+    $run = Invoke-Fetch @('-Manifest', $bothCatalog, '-OutDir', $out, '-FromDir', $folderBoth, '-TestHooks', $hooks)
+    Assert-Run $run 1 'hold the LF form''s digest'
+    Assert-Absent $out
+    # And -CheckDir on a placed folder with that catalog.
+    $copy = Get-Out 'both-catalog-check'
+    Copy-Item -LiteralPath (Get-Out 'git') -Destination $copy -Recurse
+    [System.IO.File]::WriteAllBytes((Join-Path $copy 'drivers\fxvad\x64\fxvadntamd64.cat'), $catBoth)
+    $run = Invoke-Fetch @('-Manifest', $bothCatalog, '-CheckDir', $copy, '-TestHooks', $hooks)
+    Assert-Run $run 1 'hold the LF form''s digest'
+}
+
+Test-Case 'step 2a: a placed git blob that differs fails' {
+    $out = Get-Out 'placed-blob'
+    $run = Invoke-Fetch (@('-Manifest', $wrongPlacedBlob, '-OutDir', $out) + $pkgArgs)
+    Assert-Run $run 1 'step 2a: the placed Installer/Drivers/Version14/win10/x64/fxvad.inf has git blob'
+    Assert-Absent $out
+}
+
+Test-Case '-OutDir: a folder the script did not make is refused untouched; its own is replaced' {
+    $stage = Get-Out 'a-stage'
+    [void](New-Item -ItemType Directory -Path $stage)
+    [System.IO.File]::WriteAllText((Join-Path $stage 'crossfx.exe'), 'not really an exe')
+    $run = Invoke-Fetch (@('-Manifest', $good, '-OutDir', $stage) + $pkgArgs)
+    Assert-Run $run 1 'which fetch-fxvad.ps1 did not make'
+    if (-not (Test-Path -LiteralPath (Join-Path $stage 'crossfx.exe'))) { throw 'the stage was touched' }
+    $own = Get-Out 'own-twice'
+    foreach ($i in 1..2) {
+        $run = Invoke-Fetch (@('-Manifest', $good, '-OutDir', $own) + $pkgArgs)
+        Assert-Run $run 0 'Step 5'
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $own 'fetch-fxvad.out'))) { throw 'no marker beside drivers\' }
 }
 
 # The repository's own manifest: each refusal must come before anything is read or fetched.

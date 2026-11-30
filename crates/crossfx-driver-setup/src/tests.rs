@@ -167,6 +167,84 @@ fn t_u3_the_compiled_in_hashes_are_the_manifests() {
 }
 
 #[test]
+fn t_u3_the_earlier_pins_are_pin_history_tomls() {
+    // pc8: what R3 accepts besides this build's pin is exactly the history file's [[pin]] tables.
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging/windows/fxvad/pin-history.toml"),
+    )
+    .expect("pin-history.toml");
+    let mut listed: Vec<(String, String, String, String)> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line == "[[pin]]" {
+            listed.push(Default::default());
+            continue;
+        }
+        let (Some(pin), Some((key, value))) = (listed.last_mut(), line.split_once('=')) else {
+            continue;
+        };
+        if line.starts_with('#') {
+            continue;
+        }
+        let value = value.trim().trim_matches('"').to_owned();
+        match key.trim() {
+            "arch" => pin.0 = value,
+            "version" => pin.1 = value,
+            "inf_sha256" => pin.2 = value,
+            "cat_sha256" => pin.3 = value,
+            _ => {}
+        }
+    }
+    let compiled: Vec<(String, String, String, String)> = package::EARLIER_PINS
+        .iter()
+        .map(|p| {
+            (
+                p.arch.to_owned(),
+                p.version.to_owned(),
+                p.inf_sha256.to_owned(),
+                p.cat_sha256.to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(compiled, listed);
+    assert_eq!(Pins::default().1, package::EARLIER_PINS);
+}
+
+#[test]
+fn t_u5_r3_removes_a_package_an_earlier_crossfx_added_after_a_pin_bump() {
+    // pc8: the record's entry names the earlier release's package (its INF and catalog are an
+    // earlier pin, not this build's): R3 recognises it and removes it.
+    for known in [true, false] {
+        let (mut fake, mut record) = installed();
+        fake.store[0].inf_sha = fake::OLD_INF_SHA.into();
+        fake.store[0].cat_sha = if known {
+            fake::OLD_CAT_SHA.into()
+        } else {
+            fake::CAT_SHA.into()
+        };
+        let Some(RegValue::MultiSz(lines)) = record.values.get(fxvad::value::PACKAGES).cloned()
+        else {
+            panic!("the record lists its packages")
+        };
+        let lines = lines
+            .iter()
+            .map(|l| l.replace(fake::INF_SHA, fake::OLD_INF_SHA))
+            .collect();
+        record
+            .values
+            .insert(fxvad::value::PACKAGES.into(), RegValue::MultiSz(lines));
+        let report = remove_with(&mut fake, &mut record, false);
+        assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+        assert_eq!(
+            fake.store.is_empty(),
+            known,
+            "known pair {known}: {:#?}",
+            report.lines
+        );
+    }
+}
+
+#[test]
 fn t_u3_the_link_flags_are_the_hardening_crates() {
     assert_eq!(
         package::LINKED_DELAY_LOADED,
