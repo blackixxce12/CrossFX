@@ -11,6 +11,9 @@
 //! - **E3** is the notice of no mode at all, raised on the engine's "no virtual device" error:
 //!   1.0's text with VB-CABLE's link, or, where the FxSound driver CrossFX's setup installs can be
 //!   offered, the driver variant with CrossFX's releases ([`crossfx_ui::modes`]).
+//! - **N4, N5** (the driver design's, `super::driver`) follow from the same resolutions: the
+//!   driver the effective entry ran on lost, or R11's install that did not start after its
+//!   restart. Where one is raised, N7 for the same change is not.
 //! - **A9** is decided at the first resolution of a run whose settings file came from 1.0 (the
 //!   key `audio_mode_notice` absent, D34): shown once where 1.1 runs another family of mode than
 //!   1.0 would have on the same facts without the driver CrossFX's setup installed, and recorded
@@ -123,11 +126,15 @@ impl App {
         let first = self.audio_mode.is_none();
         let n7_before = self.audio_mode.as_ref().and_then(n7_of);
         let n7_now = n7_of(&resolution);
-        self.audio_mode = Some(resolution);
+        let before = self.audio_mode.replace(resolution);
         if first {
             self.decide_a9();
         }
-        if let Some((unavailable, effective)) = n7_now
+        // The driver lost (N4, N5, N9; the driver design §4.2, §4.9): said instead of N7 where the
+        // same change makes both, since it says what happened to the driver and what to do.
+        let lost = PLATFORM.audio_modes && self.driver_loss(before.as_ref());
+        if !lost
+            && let Some((unavailable, effective)) = n7_now
             && n7_now != n7_before
         {
             self.raise_notice(modes::n7(unavailable, effective));

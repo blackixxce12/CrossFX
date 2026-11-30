@@ -1,0 +1,614 @@
+//! The driver's app surface (W7): the loss rule of N4 and N5 (T-U28's 1.1.0 rows), the notices of
+//! the engine's lane errors (N1–N3, N8, N9) and their persisting state, N6's hint, N10's answer,
+//! N11 and the tray's line.
+
+use crossfx_core::DeviceDirection;
+use crossfx_core::audio_mode::{
+    CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts, Reason, Resolution, resolve,
+};
+use crossfx_core::messages::{AudioToUi, UiToAudio};
+use crossfx_core::{AudioMode, PLATFORM};
+use crossfx_ui::modes::{self, DriverNotice};
+use crossfx_ui::state::{NoticeLink, UiAction};
+
+use super::{Aside, Hold, LaneTrouble, LossDecision, loss_notice};
+use crate::App;
+use crate::audio_link::{AudioLink, FakeEngine};
+use crate::events::AppEvent;
+
+/// The install time of the "restart pending" driver in these tests: 2026-11-30T12:00:00Z.
+const INSTALLED_AT: u64 = 134_405_136_000_000_000;
+
+/// R11's mark for [`INSTALLED_AT`].
+fn mark() -> String {
+    crossfx_core::fxvad::filetime_to_iso(INSTALLED_AT)
+}
+
+/// The driver CrossFX's setup installed, in `devnode`'s state (or absent), beside a cable.
+fn ours(devnode: Option<DriverState>, recorded: bool) -> ModeFacts {
+    ModeFacts {
+        cable: true,
+        crossfx_driver: CrossfxDriverFacts {
+            devnode,
+            edition: Edition::Setup,
+            bundled: true,
+            recorded,
+            ..CrossfxDriverFacts::default()
+        },
+        ..ModeFacts::default()
+    }
+}
+
+/// The same after an install that asked for a restart, Windows booted since (R11's candidate).
+fn after_restart(devnode: Option<DriverState>) -> ModeFacts {
+    let mut facts = ours(devnode, true);
+    facts.crossfx_driver.outcome = Some(crossfx_core::fxvad::OUTCOME_RESTART_PENDING);
+    facts.crossfx_driver.restarted_after = Some(INSTALLED_AT);
+    facts
+}
+
+/// Another program's driver in `state`, beside a cable.
+fn theirs(state: Option<DriverState>) -> ModeFacts {
+    ModeFacts {
+        cable: true,
+        other_driver: state,
+        ..ModeFacts::default()
+    }
+}
+
+fn auto(facts: &ModeFacts) -> Resolution {
+    resolve(&AudioMode::Auto, facts)
+}
+
+fn decide(before: &ModeFacts, now: &ModeFacts, seen: Option<&str>) -> LossDecision {
+    loss_notice(Some(&auto(before)), &auto(now), seen)
+}
+
+// ---- T-U28's 1.1.0 rows: the loss rule --------------------------------------------------------
+
+#[test]
+fn every_driver_loss_goes_to_the_cable_with_n4_and_the_gone_variant_where_crossfx_had_it() {
+    let working = ours(Some(DriverState::Working), true);
+    assert_eq!(auto(&working).effective, Some(Entry::FxsoundCrossfx));
+    // The record had it, and it is gone: "is gone", and `auto` moves to the cable.
+    let gone = ours(None, true);
+    assert_eq!(auto(&gone).effective, Some(Entry::Cable));
+    assert_eq!(
+        decide(&working, &gone, None),
+        LossDecision {
+            notice: Some(DriverNotice::Gone),
+            seen: None
+        }
+    );
+    // No record (an older install): the ordinary text.
+    let working = ours(Some(DriverState::Working), false);
+    assert_eq!(
+        decide(&working, &ours(None, false), None).notice,
+        Some(DriverNotice::NotInstalled)
+    );
+    // Another program's driver gone: the ordinary text too, and no cable means none (E3's).
+    let mut none = theirs(None);
+    none.cable = false;
+    assert_eq!(auto(&none).effective, None);
+    assert_eq!(
+        decide(&theirs(Some(DriverState::Working)), &none, None).notice,
+        Some(DriverNotice::NotInstalled)
+    );
+}
+
+#[test]
+fn a_devnode_that_stays_but_stops_working_is_n5_in_its_state_and_another_programs_variant() {
+    let working = ours(Some(DriverState::Working), true);
+    for (state, reason) in [
+        (DriverState::DisabledDevice, Reason::DisabledDevice),
+        (DriverState::DisabledEndpoint, Reason::DisabledEndpoint),
+        (DriverState::Problem(52), Reason::ProblemCode(52)),
+        (DriverState::NoEndpoint, Reason::NoEndpoint),
+    ] {
+        assert_eq!(
+            decide(&working, &ours(Some(state), true), None).notice,
+            Some(DriverNotice::Broken(reason)),
+            "{state:?}"
+        );
+        assert_eq!(
+            decide(
+                &theirs(Some(DriverState::Working)),
+                &theirs(Some(state)),
+                None
+            )
+            .notice,
+            Some(DriverNotice::OtherBroken),
+            "{state:?}"
+        );
+    }
+    // Another session's CrossFX took the lane: N9, never N4 or N5.
+    assert_eq!(
+        decide(
+            &working,
+            &ours(Some(DriverState::HeldElsewhere), true),
+            None
+        )
+        .notice,
+        Some(DriverNotice::OtherSession)
+    );
+}
+
+#[test]
+fn nothing_is_lost_at_a_runs_first_resolution_or_where_the_driver_still_runs() {
+    // The first resolution of a run has no `before`.
+    assert_eq!(
+        loss_notice(None, &auto(&ours(None, true)), None),
+        LossDecision {
+            notice: None,
+            seen: None
+        }
+    );
+    // The user moved to the cable; the driver still works.
+    let working = ours(Some(DriverState::Working), true);
+    let chosen_cable = resolve(&AudioMode::Cable, &working);
+    assert_eq!(
+        loss_notice(Some(&auto(&working)), &chosen_cable, None).notice,
+        None
+    );
+    // From the cable nothing is lost.
+    assert_eq!(decide(&theirs(None), &ours(None, true), None).notice, None);
+    // The driver CrossFX installed comes back while another's runs: nothing either.
+    assert_eq!(decide(&working, &working, None).notice, None);
+}
+
+#[test]
+fn r11s_loss_is_n4s_exit_30_variant_whatever_the_devnode_and_never_n5() {
+    for devnode in [
+        None,
+        Some(DriverState::Problem(10)),
+        Some(DriverState::Problem(39)),
+        Some(DriverState::Problem(52)),
+        Some(DriverState::DisabledDevice),
+        Some(DriverState::DisabledEndpoint),
+        Some(DriverState::NoEndpoint),
+    ] {
+        let now = after_restart(devnode);
+        // Entry 3's reason tells the devnode's state (§4.1).
+        let reason = auto(&now).status(Entry::FxsoundCrossfx).reason;
+        assert!(reason.is_some(), "{devnode:?}");
+        // At the run's first resolution, and after a resolution that had the driver too: the
+        // exit-30 variant, and the mark that it was said.
+        for before in [None, Some(auto(&ours(Some(DriverState::Working), true)))] {
+            assert_eq!(
+                loss_notice(before.as_ref(), &auto(&now), None),
+                LossDecision {
+                    notice: Some(DriverNotice::NotStartedAfterRestart),
+                    seen: Some(mark()),
+                },
+                "{devnode:?}"
+            );
+        }
+        // Once per loss: with the mark written, not again — and neither N5 nor N4's other texts.
+        assert_eq!(
+            loss_notice(None, &auto(&now), Some(&mark())).notice,
+            None,
+            "{devnode:?}"
+        );
+    }
+}
+
+#[test]
+fn before_the_restart_nothing_is_lost_and_a_driver_that_started_makes_later_losses_ordinary() {
+    // Still pending: `restarted_after` is none, entry 3 reads `restart_pending`, no notice.
+    let mut pending = ours(None, true);
+    pending.crossfx_driver.outcome = Some(crossfx_core::fxvad::OUTCOME_RESTART_PENDING);
+    pending.crossfx_driver.restart_pending = true;
+    assert_eq!(
+        auto(&pending).status(Entry::FxsoundCrossfx).reason,
+        Some(Reason::RestartPending)
+    );
+    assert_eq!(
+        loss_notice(None, &auto(&pending), None),
+        LossDecision {
+            notice: None,
+            seen: None
+        }
+    );
+    // After the boot the driver works: the mark is written, nothing said.
+    let started = after_restart(Some(DriverState::Working));
+    assert_eq!(
+        loss_notice(None, &auto(&started), None),
+        LossDecision {
+            notice: None,
+            seen: Some(mark()),
+        }
+    );
+    // Another program's driver working counts as an FxSound driver working (no R11 loss).
+    let mut theirs_work = after_restart(None);
+    theirs_work.other_driver = Some(DriverState::Working);
+    assert_eq!(loss_notice(None, &auto(&theirs_work), None).notice, None);
+    // It then goes: the ordinary rows, "is gone" where the record had it, N5 for a problem code.
+    assert_eq!(
+        decide(&started, &after_restart(None), Some(&mark())).notice,
+        Some(DriverNotice::Gone)
+    );
+    assert_eq!(
+        decide(
+            &started,
+            &after_restart(Some(DriverState::Problem(52))),
+            Some(&mark())
+        )
+        .notice,
+        Some(DriverNotice::Broken(Reason::ProblemCode(52)))
+    );
+    // A newer install with its own restart is judged again.
+    let mut newer = after_restart(None);
+    newer.crossfx_driver.restarted_after = Some(INSTALLED_AT + 10_000_000);
+    assert_eq!(
+        loss_notice(None, &auto(&newer), Some(&mark())).notice,
+        Some(DriverNotice::NotStartedAfterRestart)
+    );
+}
+
+#[test]
+fn the_texts_say_what_the_design_says_and_n4_offers_the_setup_never_the_apo() {
+    assert!(
+        DriverNotice::NotInstalled
+            .text()
+            .starts_with("The FxSound driver is not installed.")
+    );
+    assert!(
+        DriverNotice::Gone
+            .text()
+            .contains("perhaps removed with the original FxSound")
+    );
+    assert!(DriverNotice::NotStartedAfterRestart.text().starts_with(
+        "The FxSound driver installed by CrossFX's setup did not start after the restart."
+    ));
+    assert_eq!(
+        DriverNotice::Broken(Reason::ProblemCode(52)).text(),
+        "The FxSound driver is installed but not working (code 52)."
+    );
+    for notice in [
+        DriverNotice::NotInstalled,
+        DriverNotice::Gone,
+        DriverNotice::NotStartedAfterRestart,
+    ] {
+        assert!(notice.offers_the_setup());
+        let text = notice.text();
+        assert!(
+            !text.contains("APO") && !text.contains("administrator"),
+            "{text}"
+        );
+    }
+    for notice in [
+        DriverNotice::Broken(Reason::DisabledDevice),
+        DriverNotice::OtherBroken,
+        DriverNotice::OtherSession,
+    ] {
+        assert!(!notice.offers_the_setup());
+    }
+}
+
+// ---- the lane errors: N1–N3, N8, N9 -----------------------------------------------------------
+
+#[test]
+fn the_engines_lane_errors_are_told_apart_by_their_text() {
+    use crossfx_audio::AudioError;
+    let of = |direction, error: AudioError| LaneTrouble::of(direction, &error.to_string());
+    let output = Some(DeviceDirection::Output);
+    let input = Some(DeviceDirection::Input);
+    assert_eq!(
+        of(output, AudioError::VirtualDeviceInExclusiveUse),
+        Some(LaneTrouble::Exclusive {
+            direction: DeviceDirection::Output,
+            hold: Hold::VirtualDevice
+        })
+    );
+    assert_eq!(
+        of(input, AudioError::DeviceInExclusiveUse),
+        Some(LaneTrouble::Exclusive {
+            direction: DeviceDirection::Input,
+            hold: Hold::Device
+        })
+    );
+    // An error naming no lane is the output lane's.
+    assert_eq!(
+        of(None, AudioError::DeviceInExclusiveUse),
+        Some(LaneTrouble::Exclusive {
+            direction: DeviceDirection::Output,
+            hold: Hold::Device
+        })
+    );
+    assert_eq!(
+        of(output, AudioError::SteppedAsideForAnotherProgram),
+        Some(LaneTrouble::Aside(Aside::AnotherProgram))
+    );
+    assert_eq!(
+        of(output, AudioError::SteppedAsideForAnotherSession),
+        Some(LaneTrouble::Aside(Aside::AnotherSession))
+    );
+    assert_eq!(of(output, AudioError::NoVirtualDevice), None);
+    // The notices: N1, N2, N3 (both holds), N8 with "Try again"; N9 without.
+    let notice = |direction, hold| LaneTrouble::Exclusive { direction, hold }.notice();
+    assert_eq!(
+        notice(DeviceDirection::Output, Hold::VirtualDevice),
+        (modes::N1.to_owned(), Some(NoticeLink::TryAgain))
+    );
+    assert_eq!(
+        notice(DeviceDirection::Output, Hold::Device),
+        (modes::N2.to_owned(), Some(NoticeLink::TryAgain))
+    );
+    for hold in [Hold::VirtualDevice, Hold::Device] {
+        assert_eq!(
+            notice(DeviceDirection::Input, hold),
+            (modes::N3.to_owned(), Some(NoticeLink::TryAgain))
+        );
+    }
+    assert_eq!(
+        LaneTrouble::Aside(Aside::AnotherProgram).notice(),
+        (modes::N8.to_owned(), Some(NoticeLink::TryAgain))
+    );
+    assert_eq!(
+        LaneTrouble::Aside(Aside::AnotherSession).notice(),
+        (modes::N9.to_owned(), None)
+    );
+}
+
+fn with_engine() -> (App, FakeEngine) {
+    let mut app = App::headless_for_tests();
+    let engine = FakeEngine::new();
+    app.engine = Some(AudioLink::Fake(engine.clone()));
+    (app, engine)
+}
+
+fn notices(app: &mut App) -> Vec<String> {
+    app.drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            AppEvent::Notice { message } => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+fn processing(app: &mut App, direction: DeviceDirection) {
+    let status = crossfx_core::AudioStatus {
+        processing: true,
+        ..crossfx_core::AudioStatus::default()
+    };
+    app.receive(AudioToUi::Status { direction, status });
+}
+
+#[test]
+fn an_exclusive_hold_persists_in_the_status_and_the_tray_until_the_lane_processes_again() {
+    let (mut app, engine) = with_engine();
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::VirtualDeviceInExclusiveUse.to_string(),
+    });
+    assert_eq!(notices(&mut app), [modes::N1.to_owned()]);
+    assert_eq!(app.state.notice_link, Some(NoticeLink::TryAgain));
+    assert_eq!(app.exclusive_hold(), [Some(Hold::VirtualDevice), None]);
+    assert_eq!(
+        app.tray_trouble().as_deref(),
+        Some(modes::STOPPED_EXCLUSIVE)
+    );
+    assert!(
+        app.tray_state()
+            .tooltip()
+            .contains(&format!("\n{}\n", modes::STOPPED_EXCLUSIVE))
+    );
+    let json = status(&app);
+    if PLATFORM.audio_modes {
+        assert_eq!(
+            json["exclusive_hold"],
+            serde_json::json!({ "output": "virtual_device", "input": null })
+        );
+    } else {
+        assert!(json["exclusive_hold"].is_null());
+    }
+
+    // "Try again": one restart of the engine's lanes.
+    let _ = engine.take_sent();
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::TryAgain)]);
+    assert!(engine.take_sent().contains(&UiToAudio::Restart));
+
+    // The lane processes: the hold is over.
+    processing(&mut app, DeviceDirection::Output);
+    assert_eq!(app.exclusive_hold(), [None, None]);
+    assert_eq!(app.tray_trouble(), None);
+}
+
+#[test]
+fn a_stand_aside_for_another_session_is_n9_and_the_tray_says_so() {
+    let (mut app, _engine) = with_engine();
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::SteppedAsideForAnotherSession.to_string(),
+    });
+    assert_eq!(notices(&mut app), [modes::N9.to_owned()]);
+    assert_eq!(app.state.notice_link, None);
+    assert_eq!(app.stands_aside(), Some(Aside::AnotherSession));
+    assert_eq!(
+        app.tray_trouble().as_deref(),
+        Some(modes::STOPPED_OTHER_SESSION)
+    );
+    processing(&mut app, DeviceDirection::Output);
+    assert_eq!(app.stands_aside(), None);
+}
+
+#[test]
+fn n6_adds_the_hint_and_toasts_once_a_run() {
+    let (mut app, _engine) = with_engine();
+    let warning = crossfx_core::i18n::tr(crossfx_audio::ORIGINAL_FXSOUND_RUNNING);
+    for _ in 0..2 {
+        app.receive(AudioToUi::Warning {
+            direction: Some(DeviceDirection::Output),
+            message: warning.clone(),
+        });
+    }
+    let said = notices(&mut app);
+    assert_eq!(said.len(), 2);
+    assert_eq!(said[0], format!("{warning} {}", modes::N6_HINT));
+    assert!(app.driver.original_toasted);
+    assert!(app.original_fxsound_running());
+    assert_eq!(
+        app.tray_trouble().as_deref(),
+        Some(modes::WAITING_FOR_THE_ORIGINAL)
+    );
+    // Another warning is raised as it came.
+    app.receive(AudioToUi::Warning {
+        direction: None,
+        message: "something else".to_owned(),
+    });
+    assert_eq!(notices(&mut app), ["something else".to_owned()]);
+}
+
+#[test]
+fn n10_waits_for_the_window_and_step_aside_keeps_the_name_and_tells_the_engine() {
+    let (mut app, engine) = with_engine();
+    app.receive(AudioToUi::ProbableProcessor {
+        name: "Sonvect.exe".to_owned(),
+        device: "FxSound Speakers".to_owned(),
+    });
+    // The window is not shown: kept for it.
+    assert!(notices(&mut app).is_empty());
+    app.set_window_shown(true);
+    assert_eq!(
+        notices(&mut app),
+        [modes::n10("Sonvect.exe", "FxSound Speakers")]
+    );
+    assert_eq!(app.state.notice_link, Some(NoticeLink::StepAside));
+    let _ = engine.take_sent();
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside)]);
+    assert!(
+        engine
+            .take_sent()
+            .contains(&UiToAudio::StepAsideFor("Sonvect.exe".to_owned()))
+    );
+    assert_eq!(app.settings.known_processors, ["Sonvect.exe"]);
+    // The next start's engine knows it.
+    let options = crate::app::engine_start_options(&app.settings, "en");
+    assert_eq!(options.known_processors, ["Sonvect.exe"]);
+    // Answered: a second press does nothing, and the same name is never kept twice.
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside)]);
+    assert!(engine.take_sent().is_empty());
+    app.receive(AudioToUi::ProbableProcessor {
+        name: "SONVECT.EXE".to_owned(),
+        device: "FxSound Speakers".to_owned(),
+    });
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside)]);
+    assert_eq!(app.settings.known_processors, ["Sonvect.exe"]);
+}
+
+#[test]
+fn n11_is_kept_for_the_window_and_shown_once_when_it_comes_up() {
+    let mut app = App::headless_for_tests();
+    app.restarted_after_a_crash();
+    assert!(
+        notices(&mut app).is_empty(),
+        "hidden: nothing in the window yet"
+    );
+    app.set_window_shown(true);
+    assert_eq!(notices(&mut app), [modes::N11.to_owned()]);
+    app.set_window_shown(false);
+    app.set_window_shown(true);
+    assert!(notices(&mut app).is_empty(), "once");
+}
+
+#[test]
+fn a_driver_loss_raises_n4_instead_of_n7_with_the_setups_link() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
+    let (mut app, _engine) = with_engine();
+    app.settings.audio_mode_notice = Some(crossfx_core::audio_mode::UpgradeNotice::Checked);
+    let chosen = AudioMode::FxsoundCrossfx;
+    app.receive(AudioToUi::AudioMode(resolve(
+        &chosen,
+        &ours(Some(DriverState::Working), true),
+    )));
+    let _ = notices(&mut app);
+    app.receive(AudioToUi::AudioMode(resolve(&chosen, &ours(None, true))));
+    assert_eq!(notices(&mut app), [DriverNotice::Gone.text()]);
+    assert_eq!(app.state.notice_link, Some(NoticeLink::CrossfxSetup));
+    // R11's loss at a start: the exit-30 variant, the mark kept, then never again.
+    let (mut app, _engine) = with_engine();
+    app.settings.audio_mode_notice = Some(crossfx_core::audio_mode::UpgradeNotice::Checked);
+    app.receive(AudioToUi::AudioMode(auto(&after_restart(Some(
+        DriverState::Problem(52),
+    )))));
+    assert_eq!(
+        notices(&mut app),
+        [DriverNotice::NotStartedAfterRestart.text()]
+    );
+    assert_eq!(app.settings.fxvad_restart_seen, Some(mark()));
+    app.receive(AudioToUi::AudioMode(auto(&after_restart(None))));
+    assert!(notices(&mut app).is_empty());
+}
+
+#[test]
+fn the_status_names_the_driver_its_edition_and_the_originals_detection() {
+    if !PLATFORM.audio_modes {
+        let app = App::headless_for_tests();
+        let json = status(&app);
+        for key in [
+            "fxsound_driver",
+            "edition",
+            "exclusive_hold",
+            "original_fxsound_running",
+        ] {
+            assert!(json[key].is_null(), "{key} on Linux");
+        }
+        return;
+    }
+    let mut app = App::headless_for_tests();
+    let json = status(&app);
+    assert!(json["fxsound_driver"].is_null() && json["edition"].is_null());
+    assert_eq!(json["original_fxsound_running"], false);
+    let mut facts = ours(Some(DriverState::Problem(52)), true);
+    facts.crossfx_driver.outcome = Some(0);
+    app.receive(AudioToUi::AudioMode(auto(&facts)));
+    let json = status(&app);
+    assert_eq!(
+        json["fxsound_driver"],
+        serde_json::json!({
+            "present": true,
+            "kind": "fxvad",
+            "version": "14.1.0.0",
+            "date": "2021-03-17",
+            "installed_by": "crossfx",
+            "problem": "problem_code",
+            "problem_code": 52,
+            "held_by_other_session": false,
+            "last_install_outcome": 0,
+        })
+    );
+    assert_eq!(json["edition"], "setup");
+    let text =
+        crate::commands::run(&mut app, &[crate::cli::Command::Status { json: false }]).stdout;
+    assert!(
+        text.contains("fxsound_driver: crossfx fxvad 14.1.0.0 (2021-03-17), problem_code 52\n"),
+        "{text}"
+    );
+    // Another program's DFX driver, held by another session.
+    let mut facts = theirs(Some(DriverState::HeldElsewhere));
+    facts.other_kind = Some(crossfx_core::fxvad::DriverKind::Dfx);
+    app.receive(AudioToUi::AudioMode(auto(&facts)));
+    let json = status(&app);
+    let driver = &json["fxsound_driver"];
+    assert_eq!(driver["installed_by"], "other");
+    assert_eq!(driver["kind"], "dfx");
+    assert!(driver["version"].is_null());
+    assert_eq!(driver["held_by_other_session"], true);
+    assert_eq!(driver["problem"], "other_session");
+    // None at all.
+    app.receive(AudioToUi::AudioMode(auto(&theirs(None))));
+    let json = status(&app);
+    assert_eq!(json["fxsound_driver"]["present"], false);
+    assert!(json["fxsound_driver"]["installed_by"].is_null());
+    let text =
+        crate::commands::run(&mut app, &[crate::cli::Command::Status { json: false }]).stdout;
+    assert!(text.contains("fxsound_driver: none\n"), "{text}");
+}
+
+/// `--status --json`, parsed.
+fn status(app: &App) -> serde_json::Value {
+    serde_json::from_str(&crate::commands::status_json(app)).expect("JSON")
+}

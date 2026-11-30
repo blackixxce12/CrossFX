@@ -30,8 +30,8 @@
 //!
 //! # The virtual devices
 //!
-//! CrossFX ships no driver. It stands on one that is installed: the original's own
-//! "FxSound Speakers" when the original FxSound is (or was) installed, and otherwise a virtual
+//! CrossFX stands on a virtual device that is installed: FxSound LLC's driver
+//! ("FxSound Speakers"), from CrossFX's setup (item 3.4) or the original FxSound, and otherwise a virtual
 //! cable — VB-Audio's or Virtual Audio Cable ([`endpoints`], which says how each is found). The
 //! input lane needs a cable of its own besides. With none for a lane the lane is not half-run: it
 //! reports [`AudioError::NoVirtualDevice`] (the output lane) or

@@ -1103,6 +1103,122 @@ pub struct StatusDocument {
     /// `{ "shipped": false }`, since the APO is CrossFX 1.2's (§7.0); 1.2.0 adds its fields
     /// beside `shipped`. `null` on Linux.
     pub apo: Option<ApoStatus>,
+    /// The FxSound driver (Windows; the driver design §4.10, K13), additive under schema 1: the one
+    /// CrossFX's setup installed where it is there, else another program's. `null` on Linux and
+    /// until the engine has first read the endpoints.
+    pub fxsound_driver: Option<FxsoundDriverStatus>,
+    /// How this copy was installed: `setup`, `msi` or `zip` (any copy that is not the installed
+    /// one). `null` on Linux and until the engine has first read the endpoints.
+    pub edition: Option<&'static str>,
+    /// Per lane, what another application holds in exclusive mode while the lane waits for "Try
+    /// again" or a change (the driver design §4.6): `virtual_device`, `device`, or `null`. `null`
+    /// as a whole on Linux.
+    pub exclusive_hold: Option<ExclusiveHoldStatus>,
+    /// Whether the original FxSound runs, so that the lanes stand aside (§4.7; the detection
+    /// `audio_mode.waiting` reads too). `null` on Linux.
+    pub original_fxsound_running: Option<bool>,
+}
+
+/// The `fxsound_driver` object of the status (the driver design §4.10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FxsoundDriverStatus {
+    /// Whether an FxSound or DFX devnode is there, working or not.
+    pub present: bool,
+    /// Which driver it runs: `fxvad` or `dfx`; `null` where none is there, and for another
+    /// program's FxSound device known by its name alone.
+    pub kind: Option<&'static str>,
+    /// Its version, where CrossFX knows it: the driver CrossFX's setup installs; `null` for another
+    /// program's.
+    pub version: Option<String>,
+    /// That version's date, as ISO 8601.
+    pub date: Option<&'static str>,
+    /// `crossfx` (CrossFX's setup installed it: its record and tag say so) or `other`; `null`
+    /// where none is there.
+    pub installed_by: Option<&'static str>,
+    /// Why it does not work, as the selector's reason codes say it (`disabled_device`,
+    /// `disabled_endpoint`, `problem_code`, `no_endpoint`, `other_session`), or `null` while it
+    /// works or is not there.
+    pub problem: Option<&'static str>,
+    /// Its problem code, with `problem_code` and `disabled_device` (22).
+    pub problem_code: Option<u32>,
+    /// CrossFX in another user's session holds its lane.
+    pub held_by_other_session: bool,
+    /// `FxvadOutcome`, the helper's last install run's exit code (0 installed, 30 restart
+    /// pending, 12, 13, 20, 21 failed, …), or `null` where no run wrote one.
+    pub last_install_outcome: Option<u32>,
+}
+
+impl FxsoundDriverStatus {
+    /// The driver on the engine's `facts`: entry 3's devnode where there is one, else entry 4's.
+    #[must_use]
+    pub fn of(facts: &crossfx_core::audio_mode::ModeFacts) -> Self {
+        use crossfx_core::audio_mode::DriverState;
+        use crossfx_core::fxvad::DriverKind;
+        let ours = facts.crossfx_driver.devnode;
+        let (state, installed_by, kind) = match (ours, facts.other_driver) {
+            (Some(state), _) => (Some(state), Some("crossfx"), Some(DriverKind::Fxvad)),
+            (None, Some(state)) => (Some(state), Some("other"), facts.other_kind),
+            (None, None) => (None, None, None),
+        };
+        let bundled = crossfx_core::fxvad::bundled_for("x64").filter(|_| ours.is_some());
+        Self {
+            present: state.is_some(),
+            kind: kind.map(|kind| match kind {
+                DriverKind::Fxvad => "fxvad",
+                DriverKind::Dfx => "dfx",
+            }),
+            version: bundled.map(|bundled| bundled.version.to_string()),
+            date: bundled.map(|bundled| bundled.date),
+            installed_by,
+            problem: state
+                .and_then(DriverState::reason)
+                .map(crossfx_core::audio_mode::Reason::code),
+            problem_code: match state {
+                Some(DriverState::Problem(code)) => Some(code),
+                Some(DriverState::DisabledDevice) => Some(22),
+                _ => None,
+            },
+            held_by_other_session: state == Some(DriverState::HeldElsewhere),
+            last_install_outcome: facts.crossfx_driver.outcome,
+        }
+    }
+
+    /// The text `--status`'s line: `crossfx fxvad 14.1.0.0 (2021-03-17), working`, `other dfx,
+    /// problem_code 52`, `none`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let Some(by) = self.installed_by else {
+            return "none".to_owned();
+        };
+        let mut line = by.to_owned();
+        if let Some(kind) = self.kind {
+            line = format!("{line} {kind}");
+        }
+        if let (Some(version), Some(date)) = (&self.version, self.date) {
+            line = format!("{line} {version} ({date})");
+        }
+        match (self.problem, self.problem_code) {
+            (Some(problem), Some(code)) => format!("{line}, {problem} {code}"),
+            (Some(problem), None) => format!("{line}, {problem}"),
+            (None, _) => format!("{line}, working"),
+        }
+    }
+}
+
+/// The `exclusive_hold` object of the status (the driver design §4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ExclusiveHoldStatus {
+    pub output: Option<&'static str>,
+    pub input: Option<&'static str>,
+}
+
+/// The edition's word in the status.
+const fn edition_key(edition: crossfx_core::audio_mode::Edition) -> &'static str {
+    match edition {
+        crossfx_core::audio_mode::Edition::Setup => "setup",
+        crossfx_core::audio_mode::Edition::Msi => "msi",
+        crossfx_core::audio_mode::Edition::Zip => "zip",
+    }
 }
 
 /// The `audio_mode` object of the status and of `--watch`'s `audio_mode` event (the selector
@@ -1792,6 +1908,24 @@ pub fn status_document(app: &App) -> StatusDocument {
         apo: crossfx_core::PLATFORM
             .audio_modes
             .then_some(ApoStatus::THIS_BUILD),
+        fxsound_driver: app
+            .audio_mode()
+            .filter(|_| crossfx_core::PLATFORM.audio_modes)
+            .map(|resolution| FxsoundDriverStatus::of(&resolution.facts)),
+        edition: app
+            .audio_mode()
+            .filter(|_| crossfx_core::PLATFORM.audio_modes)
+            .map(|resolution| edition_key(resolution.facts.crossfx_driver.edition)),
+        exclusive_hold: crossfx_core::PLATFORM.audio_modes.then(|| {
+            let [output, input] = app.exclusive_hold();
+            ExclusiveHoldStatus {
+                output: output.map(crate::app::Hold::key),
+                input: input.map(crate::app::Hold::key),
+            }
+        }),
+        original_fxsound_running: crossfx_core::PLATFORM
+            .audio_modes
+            .then(|| app.original_fxsound_running()),
     }
 }
 
@@ -1966,6 +2100,19 @@ fn status_report(app: &App) -> String {
             "in development"
         };
         let _ = writeln!(out, "apo: {apo}");
+        // The FxSound driver and what stands in the lanes' way (the driver design §4.10).
+        let driver = doc
+            .fxsound_driver
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), FxsoundDriverStatus::line);
+        let _ = writeln!(out, "fxsound_driver: {driver}");
+        if let Some(hold) = doc.exclusive_hold {
+            for (lane, held) in [("output", hold.output), ("input", hold.input)] {
+                if let Some(held) = held {
+                    let _ = writeln!(out, "exclusive_hold: {lane} {held}");
+                }
+            }
+        }
     }
 
     let effects = doc.effects;

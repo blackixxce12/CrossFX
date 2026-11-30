@@ -389,7 +389,14 @@ fn a9_is_shown_once_to_a_1_0_cable_user_whom_the_setups_driver_moved() {
         &mut a,
         resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
     );
-    assert!(notices(&a.drain_events()).is_empty());
+    // No A9 again. The driver's going in between is a loss, which N4 tells on Windows (W7; the
+    // driver design §4.9: `cable()` has no record, so the ordinary text).
+    let expected: Vec<String> = if PLATFORM.audio_modes {
+        vec![crossfx_ui::modes::DriverNotice::NotInstalled.text()]
+    } else {
+        Vec::new()
+    };
+    assert_eq!(notices(&a.drain_events()), expected);
     let mut later = app(Some(UpgradeNotice::Shown));
     tell(
         &mut later,

@@ -398,6 +398,17 @@ pub struct CrossfxDriverFacts {
     /// The driver CrossFX's setup installed waits for its restart: `FxvadOutcome = 30` and no
     /// Windows boot newer than `FxvadOutcomeTime` (R11). Nothing is decided on it then (A9, N4).
     pub restart_pending: bool,
+    /// `FxvadOutcome` as the helper's last install run wrote it, whatever it was: `--status`'s
+    /// `fxsound_driver.last_install_outcome` (the driver design §4.10). Nothing is decided on it
+    /// here; [`CrossfxDriverFacts::install_failed`] and [`CrossfxDriverFacts::restart_pending`]
+    /// are what the resolver reads.
+    pub outcome: Option<u32>,
+    /// The driver CrossFX's setup installed with "restart pending" (`FxvadOutcome = 30`), and
+    /// Windows has booted since: `FxvadOutcomeTime`, the UTC FILETIME of that install. Whether it
+    /// then started is what the app's notice N4 asks of the devnode (R11's loss: no working FxSound
+    /// driver at any time since that boot gets N4's exit-30 variant, the driver design §4.2,
+    /// §4.9); `None` for any other outcome, and while the restart is still pending.
+    pub restarted_after: Option<u64>,
 }
 
 impl CrossfxDriverFacts {
@@ -461,6 +472,10 @@ pub struct ModeFacts {
     /// Entry 4: the best state among the FXVAD and DFX devnodes CrossFX does not own (any working
     /// and free one makes it [`DriverState::Working`]), or `None` when there is none.
     pub other_driver: Option<DriverState>,
+    /// Which driver the devnode behind [`ModeFacts::other_driver`] runs (the one whose state it
+    /// is): `--status`'s `fxsound_driver.kind`. `None` with no such devnode, and for an FxSound
+    /// endpoint whose devnode the scan did not find (known by its name alone, as 1.0 knew it).
+    pub other_kind: Option<crate::fxvad::DriverKind>,
     /// A virtual cable's playback side is present.
     pub cable: bool,
     /// This CrossFX's session is not the active console session (the console rule, the driver

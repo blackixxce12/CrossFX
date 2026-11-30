@@ -215,5 +215,40 @@ impl<'de> Deserialize<'de> for AudioMode {
     }
 }
 
+/// The driver's settings keys, read without ever failing (the driver design §4.7, §4.9): a value
+/// of another kind costs that key only, never the file.
+pub(crate) mod serde_fields {
+    use serde::{Deserialize as _, Deserializer};
+
+    /// `known_processors`: the names in an array of strings, each trimmed, the empty ones and
+    /// every value that is no string left out; anything but an array is no list.
+    pub(crate) fn names<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        Ok(match toml::Value::deserialize(d)? {
+            toml::Value::Array(items) => items
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            other => {
+                log::warn!("settings.toml: known_processors = {other} is not a list of names");
+                Vec::new()
+            }
+        })
+    }
+
+    /// `fxvad_restart_seen`: a string, else none.
+    pub(crate) fn text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        Ok(match toml::Value::deserialize(d)? {
+            toml::Value::String(text) => Some(text),
+            other => {
+                log::warn!("settings.toml: fxvad_restart_seen = {other} is not a time");
+                None
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests;

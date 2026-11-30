@@ -36,6 +36,7 @@ pub mod guard;
 pub mod icon;
 pub mod ipc;
 pub mod notify;
+pub mod panic_file;
 pub mod platform;
 mod priority;
 #[cfg(all(test, target_os = "linux"))]

@@ -581,6 +581,11 @@ pub struct TrayState {
     pub microphone_hidden: bool,
     /// The speed modes ([`TraySpeed`]).
     pub speed: TraySpeed,
+    /// Why the sound is not processed although CrossFX is on, in the selector's status words
+    /// (Windows; the driver design §4.6, §4.7): the device in exclusive use, another user's
+    /// CrossFX, or the original FxSound running (`App::tray_trouble`). Translated; `None` when
+    /// nothing stands in the way.
+    pub trouble: Option<String>,
 }
 
 impl Default for TrayState {
@@ -597,6 +602,7 @@ impl Default for TrayState {
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,
             speed: TraySpeed::default(),
+            trouble: None,
         }
     }
 }
@@ -668,10 +674,15 @@ impl TrayState {
     /// bad translation a memory-safety bug (`:79`); Rust's formatting cannot be induced to do that.
     #[must_use]
     pub fn tooltip(&self) -> String {
+        let mut head = self.status_line();
+        // What stands in the way of the processing, right under it (the driver design §4.6, §4.7).
+        if let Some(trouble) = &self.trouble {
+            head = format!("{head}\n{trouble}");
+        }
         match self.speed.line() {
             // The speed mode under the status line, while it is not Normal (design §3.3).
-            Some(speed) => format!("{}\n{speed}\n\n{}", self.status_line(), self.device_lines()),
-            None => format!("{}\n\n{}", self.status_line(), self.device_lines()),
+            Some(speed) => format!("{head}\n{speed}\n\n{}", self.device_lines()),
+            None => format!("{head}\n\n{}", self.device_lines()),
         }
     }
 

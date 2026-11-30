@@ -319,7 +319,7 @@ pub fn is_browser_binary(binary: &str) -> bool {
 /// Whether `message` is the output lane's "the original FxSound is running" warning, in English
 /// or in any interface language. The current language is asked first; the other tables are read
 /// once, the first time a warning matches neither, and kept (review finding N1).
-fn is_original_fxsound_warning(message: &str) -> bool {
+pub(super) fn is_original_fxsound_warning(message: &str) -> bool {
     static TRANSLATED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let key = crossfx_audio::ORIGINAL_FXSOUND_RUNNING;
     message == key

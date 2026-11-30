@@ -185,6 +185,8 @@ pub(crate) fn facts(
 ) -> DriverFacts {
     let mut crossfx: Option<DriverState> = None;
     let mut other: Option<DriverState> = None;
+    // The driver of the devnode `other`'s state is from (`--status`'s `fxsound_driver.kind`).
+    let mut other_kind: Option<DriverKind> = None;
     let mut owned = Vec::new();
     for devnode in &scan.devnodes {
         let on_it = endpoints_of(endpoints, devnode);
@@ -196,7 +198,13 @@ pub(crate) fn facts(
                     owned.extend(on_it.iter().map(|endpoint| endpoint.id.clone()));
                 }
             }
-            Ownership::Other => other = best(other, state),
+            Ownership::Other => {
+                let was = other;
+                other = best(other, state);
+                if other != was || other_kind.is_none() {
+                    other_kind = Some(devnode.kind);
+                }
+            }
         }
     }
     // An FxSound endpoint on no devnode the scan found: another program's, as 1.0 took every one.
@@ -218,7 +226,12 @@ pub(crate) fn facts(
         } else {
             DriverState::Working
         };
+        let was = other;
         other = best(other, Some(state));
+        if other != was {
+            // Known by its name alone: which driver it runs was not read.
+            other_kind = None;
+        }
     }
     owned.sort();
     owned.dedup();
@@ -237,8 +250,15 @@ pub(crate) fn facts(
                 install.outcome_time,
                 install.boot,
             ),
+            outcome: install.outcome,
+            restarted_after: fxvad::restarted_after(
+                install.outcome,
+                install.outcome_time,
+                install.boot,
+            ),
         },
         other_driver: other,
+        other_kind,
         cable: endpoints.iter().any(|endpoint| {
             endpoint.direction == DeviceDirection::Output
                 && endpoint.virtual_kind().is_some_and(VirtualKind::is_cable)

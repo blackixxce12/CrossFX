@@ -268,6 +268,24 @@ pub fn restart_pending(outcome: Option<u32>, outcome_time: Option<u64>, boot: Op
     }
 }
 
+/// The install whose restart has come (R11): `FxvadOutcomeTime` where `FxvadOutcome` is
+/// [`OUTCOME_RESTART_PENDING`] and Windows has booted since (`boot` newer than it) — the install
+/// whose driver should now run, and whose failure to is R11's loss (the driver design §4.2). `None`
+/// for any other outcome, without the outcome's time, and while [`restart_pending`] holds.
+#[must_use]
+pub fn restarted_after(
+    outcome: Option<u32>,
+    outcome_time: Option<u64>,
+    boot: Option<u64>,
+) -> Option<u64> {
+    match (outcome, outcome_time, boot) {
+        (Some(OUTCOME_RESTART_PENDING), Some(written), Some(boot)) if boot > written => {
+            Some(written)
+        }
+        _ => None,
+    }
+}
+
 /// Whether the `.msi`'s run that started at `run_start` (a UTC FILETIME, its immediate
 /// `FxvadRunInit`) ended its driver step with [`OUTCOME_RESTART_PENDING`], so that the package
 /// asks Windows Installer for a restart at its end (driver design rev 3 §3.5 item 5, open point

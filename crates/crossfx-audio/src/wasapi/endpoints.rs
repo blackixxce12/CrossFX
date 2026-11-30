@@ -10,9 +10,9 @@
 //!
 //! FxSound for Windows ships a kernel driver, "FxSound Audio Enhancer", whose one playback
 //! endpoint, "FxSound Speakers", is what it makes every application play into
-//! (`docs/spec/12-audio-io.md` §1, §6). CrossFX ships no driver. It stands on one that is
-//! installed already: the original FxSound's own, when the original is (or was) installed, and
-//! otherwise a
+//! (`docs/spec/12-audio-io.md` §1, §6). CrossFX stands on that driver too — the copy CrossFX's setup
+//! installed (item 3.4), or the original FxSound's own, when the original is (or was) installed —
+//! and otherwise on a
 //! virtual cable — VB-Audio's, or Eugene Muzychenko's Virtual Audio Cable. FxSound's driver is
 //! found first by the endpoint's parent devnode (`super::com::cfgmgr`): its bound service, else its
 //! hardware or compatible ids (`crossfx_core::fxvad::classify`; the driver design §4.3) — so that a

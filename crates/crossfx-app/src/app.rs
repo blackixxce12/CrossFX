@@ -50,11 +50,13 @@ use crossfx_core::i18n::{self, tr, tr_args};
 use crossfx_core::settings::CalibrationRecord;
 use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
+mod driver;
 mod modes;
 mod per_app;
 mod speed;
 mod wireplumber;
 
+pub use driver::{Aside, Hold, LaneTrouble, LossDecision, loss_notice};
 pub use per_app::{
     AppRuleRefusal, ListedApp, NamedAppRule, apps_named, list_apps, unseen_description, unseen_key,
 };
@@ -703,6 +705,9 @@ pub struct App {
     /// the engine first read the endpoints, without an engine, and always on Linux, which has no
     /// sound modes.
     audio_mode: Option<crossfx_core::audio_mode::Resolution>,
+    /// The FxSound driver's app surface (`driver`): what the lanes' trouble and the notices N1–N11
+    /// keep between the engine's messages.
+    driver: driver::DriverSurface,
 }
 
 impl App {
@@ -844,6 +849,7 @@ impl App {
             browser: speed::BrowserLink::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
+            driver: driver::DriverSurface::default(),
         };
         // A hook an earlier CrossFX installed is this build's from now on.
         app.wireplumber.bring_up_to_date();
@@ -1102,6 +1108,10 @@ impl App {
             AudioToUi::Status { direction, status } => {
                 let processing = status.processing && self.settings.lane_enabled(direction);
                 set_lane_active(&mut self.state, direction, processing);
+                // Whatever held the lane, or made it stand aside, is over (N1–N3, N8, N9).
+                if status.processing {
+                    self.lane_processes(direction);
+                }
                 self.audio_status[lane_index(direction)] = status;
                 self.note_audio(direction);
             }
@@ -1182,6 +1192,11 @@ impl App {
                 // The engine's text is a log line in English; the window says it in a sentence
                 // of the user's language.
                 log::info!("audio engine error shown to the user: {message}");
+                // The driver design's own notices, with their buttons and their persisting state:
+                // exclusive use (N1–N3) and the stand-asides (N8, N9).
+                if self.lane_trouble_heard(direction, &message) {
+                    return;
+                }
                 // No mode at all where the FxSound driver CrossFX's setup installs can be offered:
                 // notice E3's driver variant, with CrossFX's releases (the selector design §7.9).
                 if let Some(link) = self.e3_driver_link(&message) {
@@ -1202,7 +1217,12 @@ impl App {
             // Something that works but that the user should know — one Bluetooth headset on both
             // lanes, which drops its music to call quality (U9). Already translated.
             AudioToUi::Warning { message, .. } => {
-                self.raise_notice(message);
+                // N6: the original FxSound runs; its hint and its one toast (the driver design §4.9).
+                if speed::is_original_fxsound_warning(&message) {
+                    self.original_fxsound_notice(message);
+                } else {
+                    self.raise_notice(message);
+                }
             }
             AudioToUi::EchoCancel { running, detail } => {
                 self.state.echo_cancel_running = running;
@@ -1270,10 +1290,11 @@ impl App {
             // `--watch`, with the notices N7 and A9 that follow from it ([`modes`]).
             AudioToUi::AudioMode(resolution) => self.adopt_audio_mode(resolution),
             // A probable other processor of the FxSound device (Windows; the driver design §4.7):
-            // notice N10 with its "Step aside for <name>" button, which sends
-            // `UiToAudio::StepAsideFor` and keeps the name in the settings, is a later package's
-            // (W7); nothing is done on the hint alone.
-            AudioToUi::ProbableProcessor { .. } => {}
+            // notice N10 with its "Step aside" button, which sends `UiToAudio::StepAsideFor` and
+            // keeps the name in the settings; nothing is done on the hint alone.
+            AudioToUi::ProbableProcessor { name, device } => {
+                self.probable_processor(name, &device);
+            }
         }
     }
 
@@ -1631,6 +1652,9 @@ impl App {
             }
             UiAction::DismissNotice => self.state.dismiss_notification(),
             UiAction::HoldNotice => self.state.hold_notification(Instant::now()),
+            // The driver's notices act rather than open a page (the driver design §4.6, §4.7).
+            UiAction::OpenNoticeLink(NoticeLink::TryAgain) => self.try_the_device_again(),
+            UiAction::OpenNoticeLink(NoticeLink::StepAside) => self.step_aside_for_the_processor(),
             UiAction::OpenNoticeLink(link) => match link.url() {
                 Some(url) => self.open_link(url),
                 // The browser script's page is CrossFX's own, made for this click (design §5.2).
@@ -3272,6 +3296,7 @@ impl App {
             browser: speed::BrowserLink::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
+            driver: driver::DriverSurface::default(),
         };
         app.start_the_stream_here();
         app
@@ -3720,6 +3745,7 @@ impl App {
             windows_parity: self.windows_parity(),
             microphone_hidden: hidden,
             speed: self.tray_speed(),
+            trouble: self.tray_trouble(),
         }
     }
 
@@ -4595,9 +4621,8 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         want_default: settings.power,
         output_enabled: settings.lane_enabled(DeviceDirection::Output),
         audio_mode: settings.audio_mode.clone(),
-        // The known-processors list the notice N10's answers build is kept with the settings by a
-        // later package (W7); until then it starts empty.
-        known_processors: Vec::new(),
+        // The programs notice N10's answers named: stood aside for at once.
+        known_processors: settings.known_processors.clone(),
     }
 }
 
@@ -4707,12 +4732,12 @@ fn engine_error_notice(message: &str) -> String {
     } else if is(AudioError::DeviceNotPresent) {
         "The selected device is not present"
     } else if is(AudioError::DeviceUnavailable)
-        // The Windows engine's exclusive-mode back-off (the driver design §4.6): the sentence
-        // 1.0 showed for the same hold, until the notices N1–N3 of their own (W7) replace it.
+        // The Windows engine's exclusive-mode back-off (the driver design §4.6): the notices N1–N3
+        // of their own are raised before this (`driver::LaneTrouble`); 1.0's sentence is the fallback.
         || is(AudioError::VirtualDeviceInExclusiveUse)
         || is(AudioError::DeviceInExclusiveUse)
         // Its coexistence rules (§4.7): another session's CrossFX, or another program processing
-        // the FxSound device, has the device — the same sentence until N8 and N9 of their own (W7).
+        // the FxSound device, has the device — N8 and N9, raised before this; the same fallback.
         || is(AudioError::SteppedAsideForAnotherSession)
         || is(AudioError::SteppedAsideForAnotherProgram)
     {
@@ -4725,8 +4750,8 @@ fn engine_error_notice(message: &str) -> String {
         "The audio format could not be agreed with PipeWire"
     } else if is(AudioError::NoVirtualDevice) {
         // The Windows engine's: what is missing, and the one remedy — VB-CABLE, whose page the
-        // notice links to ([`needs_a_virtual_cable`]). FxSound's driver serves as well, but comes
-        // only with the original FxSound. Short, so that the cause, the remedy and the link fit
+        // notice links to ([`needs_a_virtual_cable`]). The FxSound driver serves as well: where
+        // CrossFX's setup can add it, E3's driver variant says so instead (above). Short, so that the cause, the remedy and the link fit
         // the Lite window's one-line strip in every language.
         "No virtual playback device: install VB-CABLE"
     } else if is(AudioError::NoVirtualInputDevice) {
@@ -6034,6 +6059,10 @@ impl App {
         // Each window comes up out of the minimised state, and one gone is not minimised.
         self.window_minimised = false;
         self.hold_microphone_as_needed();
+        if shown {
+            // A notice raised in the tray alone (N11, N10) comes up with the window.
+            self.show_the_kept_notice();
+        }
     }
 
     /// The window went into the minimised state (`true`) — the minimise button with no tray

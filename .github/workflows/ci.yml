@@ -553,11 +553,13 @@ jobs:
           Write-Host "crash-test build: $said"
           if ($said -notmatch 'crash-test build, not for release') { throw "the T-C15 binary says '$said'" }
 
-      # N11's line and last-panic.txt come with W7: until then the leg says it does not assert them.
+      # With W7's rows: N11's line, which the restarted instance appends to the guard's log, and
+      # last-panic.txt, which the panic hook writes before the abort.
       - name: T-C15
         run: |
           $exe = Join-Path (@(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'crash-test') -Directory)[0].FullName) 'crossfx.exe'
-          packaging\windows\driver-legs.ps1 -Leg T-C15 -CrashTestExe $exe -LogDir (Join-Path $env:RUNNER_TEMP 'driver-legs')
+          $n11Log = Join-Path $env:LOCALAPPDATA 'CrossFX\guard.log'
+          packaging\windows\driver-legs.ps1 -Leg T-C15 -CrashTestExe $exe -LogDir (Join-Path $env:RUNNER_TEMP 'driver-legs') -N11Line 'notice N11: CrossFX was restarted after an unexpected stop.' -N11Log $n11Log
 
       # Wave 2's live tests: the real helper's plan (read only) and the hardening crate's lock and
       # protected key (elevated: the runner's token is). Ignored in every other run.

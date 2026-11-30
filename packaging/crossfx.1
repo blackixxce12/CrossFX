@@ -1251,6 +1251,74 @@ A later version adds keys beside it.
 .B null
 on Linux.
 .TP
+.B fxsound_driver
+Windows (1.1): FxSound LLC's FxSound driver, the one CrossFX's setup installed
+where it is there, else another program's:
+.B present
+(a device of it is there, working or not),
+.B kind
+.RB ( fxvad ", " dfx ,
+or
+.B null
+where it is known by its name alone),
+.B version
+and
+.B date
+(of the driver CrossFX's setup installs; else
+.BR null ),
+.B installed_by
+.RB ( crossfx ", " other ", or " null ),
+.B problem
+(why it does not work, in
+.BR audio_mode 's
+words:
+.BR disabled_device ", " disabled_endpoint ", " problem_code ", " no_endpoint ,
+.BR other_session ;
+or
+.BR null ),
+.B problem_code
+(Device Manager's code, with
+.B problem_code
+and
+.BR disabled_device ),
+.B held_by_other_session
+and
+.B last_install_outcome
+(the exit code of the last install of the driver by CrossFX's setup, or
+.BR null ).
+.B null
+on Linux, and until the audio engine has read the devices.
+.TP
+.B edition
+Windows (1.1): how this copy was installed:
+.BR setup ", " msi ,
+or
+.B zip
+(any copy that is not the installed one).
+.B null
+on Linux, and until the audio engine has read the devices.
+.TP
+.B exclusive_hold
+Windows (1.1):
+.B output
+and
+.BR input ,
+each
+.B virtual_device
+or
+.B device
+while another application holds that lane's device in exclusive mode and the
+lane waits, else
+.BR null .
+.B null
+on Linux.
+.TP
+.B original_fxsound_running
+Windows (1.1): whether the original FxSound runs, so that the lanes stand
+aside.
+.B null
+on Linux.
+.TP
 .B speed_mode
 The speed modes (1.1):
 .B mode
@@ -1956,10 +2024,13 @@ with the same options and the same window; the differences follow.
 .PP
 Windows has no PipeWire. CrossFX processes the sound that reaches a
 .I virtual playback device
-that is already installed: VB-Audio's VB-CABLE or another virtual cable, or the
-\(lqFxSound Speakers\(rq device of the original FxSound's driver. CrossFX ships
-no driver and does not install, download or bundle VB-CABLE, which is
-VB-Audio's donationware. It makes that device the default of the playback roles
+that is installed: VB-Audio's VB-CABLE or another virtual cable, or the device of FxSound LLC's
+FxSound driver (fxvad, \(lqFxSound Speakers\(rq), which CrossFX's setup program
+and its .msi can install, unmodified, where the original FxSound is not
+installed (the .zip has no driver), or which another program such as the
+original FxSound installed. CrossFX is not affiliated with FxSound LLC. It does
+not install, download or bundle VB-CABLE, which is VB-Audio's donationware.
+It makes that device the default of the playback roles
 while the output lane runs, captures it, and plays the result on the device
 chosen with
 .BR \-\-output ;
@@ -2006,8 +2077,45 @@ file whose lane is switched on brings it up at the first start of 1.1, whatever
 its Microphone processing said.
 .PP
 While the original FxSound (FxSound.exe) runs, the output lane stands aside: it
-takes no default and processes nothing, and says why. CrossFX never reads or
+takes no default and processes nothing, and says why, with the hint to turn off
+the original's own start with Windows in its settings. CrossFX never reads or
 changes the original's files, settings, driver or start-up entry.
+.PP
+A lane whose device another application holds in exclusive mode stops, gives
+the default back and waits, without retrying on a timer, until something
+changes or \(lqTry again\(rq is clicked in its notice
+.RB ( exclusive_hold
+in the status). The output lane also stands aside, and says so, while CrossFX
+in another user's session uses the FxSound device or this session is not the
+console's, and while another program processes the FxSound device's sound; a
+program that plays both to that device and to the real device is named, with
+\(lqStep aside\(rq, which CrossFX remembers
+.RB ( known_processors
+in the settings file). When the FxSound driver the mode ran on goes away, is
+disabled or stops working, CrossFX moves to another mode and says what happened
+once; so it does, once, when the driver CrossFX's setup installed with
+\(lqrestart pending\(rq has not started after that restart
+.RB ( fxvad_restart_seen
+in the settings file). The tray's tooltip says what stops the processing.
+.PP
+Every CrossFX instance on Windows starts a hidden guard,
+.BI "crossfx \-\-guard " pid\fR,
+which gives the default devices back if the instance ends without doing so.
+After a crash (an exception, not
+.B taskkill /F
+or \(lqEnd task\(rq) of an instance that ran for at least a minute, and no more
+than once in ten minutes, the guard starts CrossFX again hidden, as
+.BR "crossfx \-\-hide \-\-after\-crash" ,
+which says so in a notification and in its window
+.RI ( guard.log
+and
+.I guard\-restart.toml
+in
+.IR %LOCALAPPDATA%\eCrossFX ).
+A panic writes its message, place, thread, CrossFX's version and the time to
+.I %LOCALAPPDATA%\eCrossFX\elast\-panic.txt
+before the program ends, replacing the previous one; nothing is sent anywhere.
+Include it when reporting a crash.
 .PP
 A running instance is reached over the named pipe
 .IR \e\e.\epipe\ecrossfx\-<user\ SID> ,
@@ -2024,7 +2132,15 @@ mode they allow
 .BR audio_mode ,
 the mode and the choice as
 .B \-\-status
-says them, a failure when no mode can run; read only). There is no D-Bus
+says them, a failure when no mode can run;
+.BR fxsound_driver ,
+a failure only when CrossFX's setup installed the driver and it is gone or
+broken;
+.BR original_fxsound ;
+and
+.BR third_party_notices ,
+the licences and notices an installed copy carries, the FxSound driver's too
+where its installer carried it; read only). There is no D-Bus
 interface, no per-application preset
 .RB ( \-\-app\-preset
 and the other application options are accepted, but nothing is routed), no

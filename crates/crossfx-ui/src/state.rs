@@ -48,7 +48,25 @@ pub enum NoticeLink {
     /// `setup.exe` does not run over the `.msi` and the remedy is the `.msi`'s own (the driver
     /// design §4.1, "Buttons").
     CrossfxReleases,
+    /// "Try again", with the notices N1–N3 and N8 (the driver design §4.6, §4.7): a lane stopped
+    /// for another application's exclusive use, or stood aside in a fight over the FxSound device,
+    /// makes one attempt again (`UiToAudio::Restart`).
+    TryAgain,
+    /// "Step aside", with notice N10 (the driver design §4.7): CrossFX stands aside for the
+    /// program the notice names, now and at later starts. The name is the application's to keep;
+    /// the button carries none.
+    StepAside,
 }
+
+/// The button of the notices N1–N3 and N8.
+pub const TRY_AGAIN_LINK: &str = "Try again";
+/// What [`TRY_AGAIN_LINK`] does, on hover.
+pub const TRY_AGAIN_NOTE: &str = "CrossFX tries the device again.";
+/// The button of notice N10.
+pub const STEP_ASIDE_LINK: &str = "Step aside";
+/// What [`STEP_ASIDE_LINK`] does, on hover.
+pub const STEP_ASIDE_NOTE: &str = "CrossFX stops processing the FxSound device while that program \
+                                   plays to it, now and at later starts.";
 
 /// The link button of the notice that a speed mode was chosen while no browser script has ever
 /// connected (design §5.2, §5.5): shorter than the Browser tab's «Установить скрипт для
@@ -91,6 +109,8 @@ impl NoticeLink {
             Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_LINK),
             Self::CrossfxSetup => tr(DOWNLOAD_SETUP_LINK),
             Self::CrossfxReleases => tr(CROSSFX_RELEASES_LINK),
+            Self::TryAgain => tr(TRY_AGAIN_LINK),
+            Self::StepAside => tr(STEP_ASIDE_LINK),
         }
     }
 
@@ -102,18 +122,22 @@ impl NoticeLink {
             Self::BrowserScript => tr(INSTALL_SCRIPT_NOTE),
             Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_NOTE),
             Self::CrossfxSetup | Self::CrossfxReleases => tr(CROSSFX_RELEASES_NOTE),
+            Self::TryAgain => tr(TRY_AGAIN_NOTE),
+            Self::StepAside => tr(STEP_ASIDE_NOTE),
         }
     }
 
     /// The page the button opens, where it is a fixed one: VB-Audio's, or CrossFX's releases. The
-    /// browser script's page is CrossFX's own, made fresh for each click (`None`): the
-    /// application opens it.
+    /// browser script's page is CrossFX's own, made fresh for each click, and "Try again" and "Step
+    /// aside" open no page (`None`): the application acts on them.
     #[must_use]
     pub const fn url(self) -> Option<&'static str> {
         match self {
             Self::VbCable => Some(VB_CABLE_PAGE),
             Self::CrossfxSetup | Self::CrossfxReleases => Some(CROSSFX_RELEASES_PAGE),
-            Self::BrowserScript | Self::BrowserScriptUpdate => None,
+            Self::BrowserScript | Self::BrowserScriptUpdate | Self::TryAgain | Self::StepAside => {
+                None
+            }
         }
     }
 }

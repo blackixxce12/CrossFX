@@ -435,6 +435,14 @@ pub fn run(env: &Environment) -> Report {
         let mode = ModeCheck::of(probe, &chosen_audio_mode(&env.settings_path));
         checks.push(check_virtual_device(env.probe_audio, &mode));
         checks.push(check_audio_mode(env.probe_audio, &mode));
+        // The driver's checks, in the one order (K14): the FxSound driver, the original FxSound,
+        // the third-party notices the installed tree must carry (the driver design §4.10).
+        checks.push(check_fxsound_driver(env.probe_audio, &mode));
+        let original = env
+            .probe_audio
+            .then(crossfx_audio::wasapi_guard::original_fxsound_running);
+        checks.push(check_original_fxsound(original));
+        checks.push(check_third_party_notices(&env.exe, &mode));
         checks.push(check_control_pipe(env.control_pipe.as_deref()));
     }
     checks.push(check_browser_server(&env.browser));
@@ -584,6 +592,152 @@ fn check_audio_mode(probed: bool, mode: &ModeCheck) -> Check {
                 )
             }
         }
+    }
+}
+
+/// The FxSound driver (the driver design §4.10): the one CrossFX's setup installed where it is
+/// there, else another program's, as `--status`'s `fxsound_driver` says it. Fails only where
+/// CrossFX's record says its setup installed the driver and it is gone or broken; a driver nobody
+/// asked for, or another program's in trouble, is a skip with its state.
+#[cfg(windows)]
+fn check_fxsound_driver(probed: bool, mode: &ModeCheck) -> Check {
+    use crossfx_core::audio_mode::Reason;
+    const NAME: &str = "fxsound_driver";
+    let resolution = match mode {
+        ModeCheck::NotRead if probed => {
+            return Check::skip(NAME, "without the audio service there is nothing to list");
+        }
+        ModeCheck::NotRead => return Check::skip(NAME, "not probed"),
+        ModeCheck::Unreadable(_) => {
+            return Check::skip(NAME, "the playback devices cannot be listed");
+        }
+        ModeCheck::Read { resolution, .. } => resolution,
+    };
+    let facts = &resolution.facts;
+    let driver = crate::commands::FxsoundDriverStatus::of(facts);
+    let line = driver.line();
+    let ours = &facts.crossfx_driver;
+    match ours.reason() {
+        // CrossFX's own works, or waits for the restart its install asked for.
+        None => Check::ok(NAME, line),
+        Some(Reason::RestartPending) => Check::skip(
+            NAME,
+            format!("{line}: starts after the Windows restart its install asked for"),
+        ),
+        // CrossFX's record has it, and it is gone or does not work.
+        Some(reason) if ours.recorded => Check::fail(
+            NAME,
+            format!(
+                "{line}: CrossFX's setup installed the FxSound driver and it is {}; run CrossFX's \
+                 setup again ({})",
+                reason.code(),
+                crossfx_ui::state::CROSSFX_RELEASES_PAGE
+            ),
+        ),
+        // Another program's, or none: nothing CrossFX installed is missing.
+        Some(_) if driver.present && driver.problem.is_none() => Check::ok(NAME, line),
+        Some(_) if driver.present => Check::skip(
+            NAME,
+            format!("{line}: another program's FxSound driver; CrossFX does not change it"),
+        ),
+        Some(reason) => Check::skip(NAME, format!("none ({})", reason.code())),
+    }
+}
+
+/// The original FxSound (the driver design §4.10): whether it runs, by its process's name (the
+/// engine's own detection), read only. CrossFX's lanes stand aside while it does.
+#[cfg(windows)]
+fn check_original_fxsound(running: Option<bool>) -> Check {
+    const NAME: &str = "original_fxsound";
+    match running {
+        None => Check::skip(NAME, "not probed"),
+        Some(false) => Check::ok(NAME, "not running"),
+        Some(true) => Check::ok(NAME, "running: CrossFX stands aside"),
+    }
+}
+
+/// The marks each of the driver's notices must carry (T-S5): the file, beside `crossfx.exe`, and
+/// the words any one of which must be in it (compared without regard to case).
+#[cfg(windows)]
+const DRIVER_NOTICES: [(&str, &[&str]); 4] = [
+    (
+        r"drivers\fxvad\LICENSE",
+        &["GNU AFFERO GENERAL PUBLIC LICENSE"],
+    ),
+    (
+        r"drivers\fxvad\license.rtf",
+        &["Limited Public License", "Ms-LPL"],
+    ),
+    (
+        r"drivers\fxvad\NOTICE.txt",
+        &["Copyright (C) 2021 FxSound LLC"],
+    ),
+    (
+        r"drivers\fxvad\NOTICE.txt",
+        &["Copyright (c) 1997-2000 Microsoft Corporation"],
+    ),
+];
+
+/// The third-party notices an installed copy carries beside `crossfx.exe` (the driver design
+/// §4.10, T-S5): CrossFX's own `LICENSE` and `THIRD-PARTY-NOTICES.txt`, and in an installer that
+/// carried the FxSound driver (`FxvadBundled = 1`) its `drivers\fxvad\LICENSE` (the GNU AGPL),
+/// `license.rtf` (an RTF naming the Microsoft Limited Public License) and `NOTICE.txt` (both
+/// copyright lines). Skipped for the `.zip` and any copy that is not the installed one — a source
+/// tree's `target` among them —, which carry no driver.
+#[cfg(windows)]
+fn check_third_party_notices(exe: &Path, mode: &ModeCheck) -> Check {
+    use crossfx_core::audio_mode::Edition;
+    const NAME: &str = "third_party_notices";
+    let ModeCheck::Read { resolution, .. } = mode else {
+        return Check::skip(NAME, "the installation was not read");
+    };
+    let facts = &resolution.facts.crossfx_driver;
+    if facts.edition == Edition::Zip {
+        return Check::skip(
+            NAME,
+            "not an installed copy of setup.exe or the .msi: no driver, no driver notices",
+        );
+    }
+    let Some(dir) = exe.parent() else {
+        return Check::fail(NAME, "the program's folder cannot be named");
+    };
+    let mut missing = Vec::new();
+    for name in ["LICENSE", "THIRD-PARTY-NOTICES.txt"] {
+        if !dir.join(name).is_file() {
+            missing.push(name.to_owned());
+        }
+    }
+    if facts.bundled {
+        for (name, marks) in DRIVER_NOTICES {
+            let text = std::fs::read(dir.join(name))
+                .map(|bytes| String::from_utf8_lossy(&bytes).to_lowercase())
+                .ok();
+            let carries = text.as_deref().is_some_and(|text| {
+                marks.iter().any(|mark| text.contains(&mark.to_lowercase()))
+                    && (!name.ends_with(".rtf") || text.starts_with(r"{\rtf"))
+            });
+            if !carries && !missing.iter().any(|m| m.starts_with(name)) {
+                missing.push(match text {
+                    None => name.to_owned(),
+                    Some(_) => format!("{name} (without {})", marks.join(" or ")),
+                });
+            }
+        }
+    }
+    if missing.is_empty() {
+        Check::ok(
+            NAME,
+            if facts.bundled {
+                "CrossFX's and the FxSound driver's licences and notices"
+            } else {
+                "CrossFX's licences and notices; this installer carried no driver"
+            },
+        )
+    } else {
+        Check::fail(
+            NAME,
+            format!("missing from {}: {}", dir.display(), missing.join(", ")),
+        )
     }
 }
 
@@ -1636,9 +1790,210 @@ pub(crate) mod tests {
                 "windows_audio",
                 "virtual_device",
                 "audio_mode",
+                "fxsound_driver",
+                "original_fxsound",
+                "third_party_notices",
                 "control_pipe",
                 "browser_server",
             ]
+        );
+    }
+
+    /// T-I3: a machine without audio — nothing probed, or no Windows audio service — gives skips
+    /// only for the driver's checks.
+    #[cfg(windows)]
+    #[test]
+    fn without_audio_the_drivers_checks_skip() {
+        let (_tmp, env) = installed();
+        let report = run(&env);
+        for name in ["fxsound_driver", "original_fxsound", "third_party_notices"] {
+            let check = report
+                .checks
+                .iter()
+                .find(|check| check.name == name)
+                .expect(name);
+            assert_eq!(check.status, Status::Skip, "{name}: {}", check.detail);
+        }
+        for mode in [ModeCheck::NotRead, ModeCheck::Unreadable("no".to_owned())] {
+            assert_eq!(check_fxsound_driver(true, &mode).status, Status::Skip);
+            assert_eq!(
+                check_third_party_notices(Path::new(r"C:\x\crossfx.exe"), &mode).status,
+                Status::Skip
+            );
+        }
+        assert_eq!(check_original_fxsound(None).status, Status::Skip);
+        assert_eq!(check_original_fxsound(Some(false)).detail, "not running");
+        assert_eq!(
+            check_original_fxsound(Some(true)).detail,
+            "running: CrossFX stands aside"
+        );
+    }
+
+    #[cfg(windows)]
+    fn read(facts: crossfx_core::audio_mode::ModeFacts) -> ModeCheck {
+        ModeCheck::of(
+            Some(Ok(crossfx_audio::ModeProbe {
+                facts,
+                devices: Vec::new(),
+                playback: Vec::new(),
+            })),
+            &crossfx_core::AudioMode::Auto,
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_fxsound_driver_check_fails_only_for_a_driver_crossfx_installed_and_lost() {
+        use crossfx_core::audio_mode::{CrossfxDriverFacts, DriverState, Edition, ModeFacts};
+        let ours = |devnode, recorded| ModeFacts {
+            crossfx_driver: CrossfxDriverFacts {
+                devnode,
+                edition: Edition::Setup,
+                bundled: true,
+                recorded,
+                ..CrossfxDriverFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+        let working = check_fxsound_driver(true, &read(ours(Some(DriverState::Working), true)));
+        assert_eq!(working.status, Status::Ok);
+        assert_eq!(
+            working.detail,
+            "crossfx fxvad 14.1.0.0 (2021-03-17), working"
+        );
+        for devnode in [
+            None,
+            Some(DriverState::Problem(52)),
+            Some(DriverState::DisabledDevice),
+        ] {
+            let lost = check_fxsound_driver(true, &read(ours(devnode, true)));
+            assert_eq!(lost.status, Status::Fail, "{devnode:?}");
+            assert!(
+                lost.detail.contains("run CrossFX's setup again"),
+                "{}",
+                lost.detail
+            );
+        }
+        // Not asked for: a skip that says why.
+        let none = check_fxsound_driver(true, &read(ours(None, false)));
+        assert_eq!(none.status, Status::Skip);
+        assert_eq!(none.detail, "none (not_installed)");
+        // Waiting for its restart.
+        let mut pending = ours(None, true);
+        pending.crossfx_driver.restart_pending = true;
+        assert_eq!(
+            check_fxsound_driver(true, &read(pending)).status,
+            Status::Skip
+        );
+        // Another program's: ok while it works, a skip while it does not.
+        let theirs = |state| ModeFacts {
+            other_driver: Some(state),
+            ..ModeFacts::default()
+        };
+        assert_eq!(
+            check_fxsound_driver(true, &read(theirs(DriverState::Working))).status,
+            Status::Ok
+        );
+        let broken = check_fxsound_driver(true, &read(theirs(DriverState::Problem(10))));
+        assert_eq!(broken.status, Status::Skip);
+        assert!(
+            broken.detail.contains("another program's"),
+            "{}",
+            broken.detail
+        );
+    }
+
+    /// T-S5: the notices an installed copy carries, in both installers' trees.
+    #[cfg(windows)]
+    #[test]
+    fn the_third_party_notices_check_reads_both_installers_trees() {
+        use crossfx_core::audio_mode::{CrossfxDriverFacts, Edition, ModeFacts};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        let exe = dir.join("crossfx.exe");
+        let edition = |edition, bundled| {
+            read(ModeFacts {
+                crossfx_driver: CrossfxDriverFacts {
+                    edition,
+                    bundled,
+                    ..CrossfxDriverFacts::default()
+                },
+                ..ModeFacts::default()
+            })
+        };
+        // The .zip, and a source tree's build: skipped.
+        assert_eq!(
+            check_third_party_notices(&exe, &edition(Edition::Zip, true)).status,
+            Status::Skip
+        );
+        // CrossFX's own notices missing: a failure that names them.
+        let missing = check_third_party_notices(&exe, &edition(Edition::Setup, false));
+        assert_eq!(missing.status, Status::Fail);
+        assert!(
+            missing.detail.contains("LICENSE, THIRD-PARTY-NOTICES.txt"),
+            "{}",
+            missing.detail
+        );
+        std::fs::write(dir.join("LICENSE"), "GNU GENERAL PUBLIC LICENSE").expect("write");
+        std::fs::write(dir.join("THIRD-PARTY-NOTICES.txt"), "notices").expect("write");
+        for edition_ in [Edition::Setup, Edition::Msi] {
+            assert_eq!(
+                check_third_party_notices(&exe, &edition(edition_, false)).status,
+                Status::Ok,
+                "{edition_:?} without the driver"
+            );
+            // With the driver: its three files are needed.
+            let none = check_third_party_notices(&exe, &edition(edition_, true));
+            assert_eq!(none.status, Status::Fail);
+            assert!(
+                none.detail.contains(r"drivers\fxvad\license.rtf"),
+                "{}",
+                none.detail
+            );
+        }
+        let fxvad = dir.join("drivers").join("fxvad");
+        std::fs::create_dir_all(&fxvad).expect("mkdir");
+        std::fs::write(
+            fxvad.join("LICENSE"),
+            "                    GNU AFFERO GENERAL PUBLIC LICENSE\n",
+        )
+        .expect("write");
+        std::fs::write(
+            fxvad.join("license.rtf"),
+            r"{\rtf1\ansi Microsoft Limited Public License\par}",
+        )
+        .expect("write");
+        std::fs::write(
+            fxvad.join("NOTICE.txt"),
+            std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../packaging/windows/fxvad/NOTICE.txt"),
+            )
+            .expect("the repository's NOTICE.txt"),
+        )
+        .expect("write");
+        for edition_ in [Edition::Setup, Edition::Msi] {
+            let ok = check_third_party_notices(&exe, &edition(edition_, true));
+            assert_eq!(ok.status, Status::Ok, "{}", ok.detail);
+        }
+        // An RTF that is no RTF, and a LICENSE that is not the AGPL: named.
+        std::fs::write(
+            fxvad.join("license.rtf"),
+            "Microsoft Limited Public License",
+        )
+        .expect("write");
+        std::fs::write(fxvad.join("LICENSE"), "MIT License").expect("write");
+        let wrong = check_third_party_notices(&exe, &edition(Edition::Setup, true));
+        assert_eq!(wrong.status, Status::Fail);
+        assert!(
+            wrong.detail.contains(r"drivers\fxvad\license.rtf (without"),
+            "{}",
+            wrong.detail
+        );
+        assert!(
+            wrong.detail.contains(r"drivers\fxvad\LICENSE (without"),
+            "{}",
+            wrong.detail
         );
     }
 

@@ -186,6 +186,11 @@ fn main() -> eframe::Result<()> {
     // in the main instance below, ends the process this long after `main` started.
     #[cfg(all(windows, feature = "crash-test"))]
     let started = Instant::now();
+    // The panic file (the driver design §4.8, D30): every panic of this process, the crash guard's
+    // included, writes its message and place to `last-panic.txt` in CrossFX's local folder before
+    // the abort; nothing is sent anywhere. Windows only: Linux keeps the default hook alone.
+    #[cfg(windows)]
+    crossfx_app::panic_file::install(crossfx_core::Settings::local_dir());
     // The crash guard of a running instance (the driver design §4.8): before anything else, and
     // never an instance, a window or a console of its own. It never arms the crash-test timer
     // (R4-1): it has to outlive its parent's crash to repair and restart it.
@@ -359,6 +364,12 @@ fn main() -> eframe::Result<()> {
     crossfx_app::win::guard::spawn_for_this_instance();
 
     let mut app = App::new(engine, &waker);
+    // The instance the crash guard started again after a crash (`--after-crash`, D30): notice N11,
+    // as a toast now and in the window when it is first shown, and a line in the guard's log.
+    #[cfg(windows)]
+    if cli.after_crash {
+        app.restarted_after_a_crash();
+    }
 
     // Step 4: the options a cold start honours — every one that sets something, the band lists,
     // the effects and the preset management included (`Command::honoured_at_cold_start`) — before

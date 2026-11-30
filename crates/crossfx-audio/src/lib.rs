@@ -16,7 +16,7 @@
 //!
 //! On Windows CrossFX does what FxSound for Windows does, with this crate's `wasapi` backend in
 //! PipeWire's place: a virtual playback device the user has installed — FxSound's own driver
-//! ("FxSound Speakers") or a virtual cable; CrossFX ships no driver — is made the default,
+//! ("FxSound Speakers"), which CrossFX's setup can install unmodified, or a virtual cable — is made the default,
 //! captured with WASAPI loopback, run through the same lane DSP and played to the real device; and
 //! behind the microphone, the microphone is processed and played into a cable of its own, whose
 //! recording side becomes the default — opened, as the Linux lane's is, only while something
@@ -544,8 +544,8 @@ pub enum AudioError {
     FormatNegotiation,
     /// Windows only: no virtual playback device to stand in front of the speakers. The original
     /// FxSound for Windows installs its own kernel driver for that ("FxSound Audio Enhancer");
-    /// CrossFX ships no driver, and uses the FxSound driver or a virtual cable the user installed
-    /// (`docs/1.0.0-windows-port.md`). ≡ the original's "audio device is missing" state.
+    /// CrossFX uses that driver — installed by CrossFX's setup (item 3.4) or by another program — or a
+    /// virtual cable the user installed (`docs/1.0.0-windows-port.md`). ≡ the original's "audio device is missing" state.
     #[error("no virtual playback device is installed")]
     NoVirtualDevice,
     /// Windows only: no virtual cable left for the input lane — none is installed, or the only one

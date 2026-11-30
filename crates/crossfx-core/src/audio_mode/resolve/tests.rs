@@ -16,6 +16,7 @@ fn everything() -> ModeFacts {
             ..CrossfxDriverFacts::default()
         },
         other_driver: Some(DriverState::Working),
+        other_kind: Some(crate::fxvad::DriverKind::Fxvad),
         cable: true,
         outside_console: false,
     }

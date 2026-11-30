@@ -567,6 +567,31 @@ pub struct Settings {
     /// ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_mode_notice: Option<crate::audio_mode::UpgradeNotice>,
+    /// The programs the user told CrossFX to step aside for (Windows; the driver design §4.7,
+    /// notice N10's "Step aside"): executables that play both to the FxSound device CrossFX's
+    /// output lane captures and to the real device, and so may process that device's sound
+    /// themselves. The engine's known-processors list starts with them
+    /// (`crossfx_audio::StartOptions::known_processors`), so the stand-aside is immediate. Read
+    /// without ever failing, written only when there are any. Linux keeps and ignores it.
+    #[serde(
+        default,
+        deserialize_with = "crate::audio_mode::serde_fields::names",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub known_processors: Vec<String>,
+    /// The FxSound driver CrossFX's setup installed with "restart pending" (`FxvadOutcome = 30`)
+    /// whose restart this account has judged (Windows; the driver design §4.2, §4.9, R11): its
+    /// `FxvadOutcomeTime`, as CrossFX's record writes times. Written the first time CrossFX sees
+    /// that install after the restart: with an FxSound driver working (then any later loss is an
+    /// ordinary one), or with none, when notice N4 says once that the driver did not start after
+    /// the restart. Absent in a 1.0 file and until then. Read without ever failing. Linux never
+    /// writes it.
+    #[serde(
+        default,
+        deserialize_with = "crate::audio_mode::serde_fields::text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fxvad_restart_seen: Option<String>,
 
     // ---- speed modes -------------------------------------------------------------------------
     // Item 3.10 (`crate::speed`). Every key reads leniently: a value this version cannot read
@@ -679,6 +704,8 @@ impl Default for Settings {
             windows_microphone: false,
             audio_mode: crate::AudioMode::Auto,
             audio_mode_notice: None,
+            known_processors: Vec::new(),
+            fxvad_restart_seen: None,
 
             speed_modes_off: false,
             speed_mode_remember: false,

@@ -232,3 +232,43 @@ fn notice_a9s_record_is_absent_in_a_1_0_file_and_decided_in_a_file_1_1_creates()
         );
     }
 }
+
+#[test]
+fn the_drivers_keys_read_leniently_and_are_written_only_when_set() {
+    // W7: `known_processors` (notice N10's answers) and `fxvad_restart_seen` (R11's mark). A 1.0
+    // file has neither; a value of another kind costs that key only, never the file.
+    let (loaded, moved) = load_text("power = true\n");
+    assert!(!moved);
+    assert!(loaded.known_processors.is_empty());
+    assert_eq!(loaded.fxvad_restart_seen, None);
+    let text = written(&loaded);
+    assert!(
+        !text.contains("known_processors") && !text.contains("fxvad_restart_seen"),
+        "{text}"
+    );
+
+    let (loaded, moved) = load_text(
+        "known_processors = [\"Sonvect.exe\", 7, \"  \", \" Other.exe \"]\n\
+         fxvad_restart_seen = \"2026-11-30T12:00:00.0000000Z\"\n",
+    );
+    assert!(!moved);
+    assert_eq!(loaded.known_processors, ["Sonvect.exe", "Other.exe"]);
+    assert_eq!(
+        loaded.fxvad_restart_seen.as_deref(),
+        Some("2026-11-30T12:00:00.0000000Z")
+    );
+    let text = written(&loaded);
+    assert!(text.contains("known_processors = ["), "{text}");
+    assert!(
+        text.contains("fxvad_restart_seen = \"2026-11-30T12:00:00.0000000Z\""),
+        "{text}"
+    );
+
+    let (loaded, moved) = load_text(
+        "output_preset = \"Jazz\"\nknown_processors = \"Sonvect.exe\"\nfxvad_restart_seen = 5\n",
+    );
+    assert!(!moved, "a wrong kind of value never moves the file aside");
+    assert_eq!(loaded.output_preset, "Jazz");
+    assert!(loaded.known_processors.is_empty());
+    assert_eq!(loaded.fxvad_restart_seen, None);
+}
