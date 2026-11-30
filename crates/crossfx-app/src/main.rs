@@ -186,10 +186,7 @@ fn main() -> eframe::Result<()> {
     // never an instance, a window or a console of its own.
     #[cfg(windows)]
     if let Some(pid) = crossfx_app::guard::guard_pid(&std::env::args_os().collect::<Vec<_>>()) {
-        env_logger::Builder::from_env(
-            env_logger::Env::default().default_filter_or(crossfx_app::DEFAULT_LOG_FILTER),
-        )
-        .init();
+        crossfx_app::win::guard::init_log();
         std::process::exit(crossfx_app::win::guard::run(pid));
     }
     // Before anything reads it: Windows says the desktop's language where Linux's session does.
@@ -233,6 +230,12 @@ fn main() -> eframe::Result<()> {
             // all the `--hide` a plain `crossfx --hide` would send to a window just opened.
             if cli.activated {
                 log::info!("CrossFX is running already; nothing to activate");
+                std::process::exit(0);
+            }
+            // The crash guard's restart that lost a race with the user's own start (review pc6):
+            // the instance running is the one wanted, and its window — just opened — is not hidden.
+            if cli.after_crash {
+                log::info!("CrossFX is running already; no restart after the crash is needed");
                 std::process::exit(0);
             }
             // A stream, not one answer: print events until the running instance quits. Decided by

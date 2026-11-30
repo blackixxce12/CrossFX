@@ -149,19 +149,51 @@ fn the_mark_is_written_before_the_start_and_the_repair_comes_first() {
         &mark,
         || order.borrow_mut().push("repair"),
         || {
+            order.borrow_mut().push("leaving?");
+            false
+        },
+        || {
             assert_eq!(mark.read(), Some(now()), "written before the start");
             order.borrow_mut().push("start");
             Ok(())
         },
     );
     assert_eq!(plan, REPAIR_AND_RESTART);
-    assert_eq!(*order.borrow(), ["repair", "start"]);
+    assert_eq!(*order.borrow(), ["repair", "leaving?", "start"]);
     // The restarted instance crashing at once: no second start.
     let mut again = crashed(FAST_FAIL);
     again.now = now() + Duration::from_secs(70);
     again.last_restart = mark.read();
-    let plan = conclude(&again, &mark, || {}, || panic!("no second start"));
+    let plan = conclude(&again, &mark, || {}, || false, || panic!("no second start"));
     assert_eq!(plan, NOTHING);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A session end that arrives while the repair runs (review pc3): the repair stands, but no restart
+/// is made into the ending session and no mark is written.
+#[test]
+fn a_session_end_during_the_repair_holds_the_restart_and_its_mark_back() {
+    let dir = scratch("leaving");
+    let mark = Mark::at(dir.join(MARK_FILE));
+    let mut facts = crashed(FAST_FAIL);
+    facts.record_holds_claims = true;
+    let repaired = RefCell::new(false);
+    let plan = conclude(
+        &facts,
+        &mark,
+        || *repaired.borrow_mut() = true,
+        || true,
+        || panic!("no start into an ending session"),
+    );
+    assert!(*repaired.borrow());
+    assert_eq!(
+        plan,
+        Plan {
+            repair: true,
+            restart: false,
+        }
+    );
+    assert_eq!(mark.read(), None, "no mark");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -176,6 +208,7 @@ fn a_mark_that_cannot_be_written_is_no_restart() {
         &crashed(FAST_FAIL),
         &Mark::at(path),
         || {},
+        || false,
         || panic!("no start without its mark"),
     );
     assert_eq!(plan, NOTHING);
@@ -252,4 +285,55 @@ fn the_user_s_mark_is_crossfx_s_own_and_local_to_the_machine() {
             .any(|part| part.as_os_str().eq_ignore_ascii_case("fxsound")),
         "never the original's own folder: {path:?}"
     );
+}
+
+/// The guard's command lines (review pc5): the image quoted as Windows reads its first token, the
+/// flags as they are.
+#[test]
+fn the_command_line_quotes_the_image_and_keeps_the_flags() {
+    let image = PathBuf::from(r"C:\Program Files\CrossFX\crossfx.exe");
+    assert_eq!(
+        command_line(&image, &[GUARD_FLAG, "4242"]),
+        r#""C:\Program Files\CrossFX\crossfx.exe" --guard 4242"#
+    );
+    assert_eq!(
+        command_line(&image, &restart_args()),
+        r#""C:\Program Files\CrossFX\crossfx.exe" --hide --after-crash"#
+    );
+    assert_eq!(
+        command_line(&image, &["a b", ""]),
+        r#""C:\Program Files\CrossFX\crossfx.exe" "a b" """#
+    );
+}
+
+/// The guard's log (review pc4): appended to across guards, started afresh past its cap with the
+/// old one kept once.
+#[test]
+fn the_guard_s_log_is_appended_to_and_capped() {
+    use std::io::Write as _;
+    let dir = scratch("log");
+    let mut log = open_log(&dir).expect("opened");
+    writeln!(log, "first guard").expect("written");
+    drop(log);
+    let mut log = open_log(&dir).expect("opened again");
+    writeln!(log, "second guard").expect("written");
+    drop(log);
+    let text = std::fs::read_to_string(dir.join(GUARD_LOG)).expect("read");
+    assert_eq!(text, "first guard\nsecond guard\n");
+    let big = vec![b'x'; usize::try_from(GUARD_LOG_CAP).unwrap() + 1];
+    std::fs::write(dir.join(GUARD_LOG), &big).expect("a full log");
+    let mut log = open_log(&dir).expect("opened past the cap");
+    writeln!(log, "fresh").expect("written");
+    drop(log);
+    assert_eq!(
+        std::fs::read_to_string(dir.join(GUARD_LOG)).expect("read"),
+        "fresh\n"
+    );
+    assert_eq!(
+        std::fs::metadata(dir.join(GUARD_LOG_OLD))
+            .expect("kept")
+            .len(),
+        GUARD_LOG_CAP + 1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

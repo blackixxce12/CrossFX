@@ -18,30 +18,42 @@
 //!
 //! Its start never depends on anything of the engine's — not the mode, not the console rule — and
 //! starts nothing of the crash-test build's (the driver design §4.8, T-M8a: that build's timer runs
-//! only in the main application instance, never under `--guard`).
+//! only in the main application instance, never under `--guard`). It inherits no handle of
+//! CrossFX's, nor does the instance it restarts ([`spawn_detached`]), and it logs to `guard.log`
+//! in CrossFX's local folder ([`init_log`]).
+//!
+//! **A kill by name ends it too.** The guard runs the same image as CrossFX, as CrossFX's child:
+//! `taskkill /F /IM crossfx.exe` ends both, and Task Manager's "End task" on CrossFX's group very
+//! probably does as well (not yet checked live: T-M8 gains an "End task" variant, W9). Then nothing
+//! gives the defaults back until CrossFX's next start, whose start-up repair does (the
+//! claimed-defaults record names them). A kill of the main instance by its pid — what T-M8's
+//! `C2-kill.cmd` must do (W9) — leaves the guard to repair. If "End task" turns out to end the
+//! group, the design's §4.8 needs a note for starting the guard outside CrossFX's process tree
+//! (review pc2).
 
 use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use windows::Win32::Foundation::{
-    FILETIME, HANDLE, HWND, LPARAM, LRESULT, WAIT_EVENT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, FILETIME, HANDLE, HWND, LPARAM, LRESULT, WAIT_EVENT, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    DETACHED_PROCESS, GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    CreateProcessW, DETACHED_PROCESS, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    STARTUPINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
     RegisterClassW, WINDOW_EX_STYLE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{PWSTR, w};
+use windows::core::{PCWSTR, PWSTR, w};
 
 use crate::guard::{self, Facts, GUARD_FLAG, Mark, restart_args};
 
@@ -62,18 +74,79 @@ pub fn spawn_for_this_instance() {
             return;
         }
     };
-    let started = Command::new(&image)
-        .arg(GUARD_FLAG)
-        .arg(std::process::id().to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS.0 | CREATE_NO_WINDOW)
-        .spawn();
-    match started {
-        Ok(child) => log::info!("crash guard started (process {})", child.id()),
+    let pid = std::process::id().to_string();
+    match spawn_detached(&image, &[GUARD_FLAG, &pid]) {
+        Ok(child) => log::info!("crash guard started (process {child})"),
         Err(error) => log::warn!("no crash guard: {error}"),
     }
+}
+
+/// Start `image` with `args`, detached and with no console, **inheriting no handle at all**
+/// (`bInheritHandles = FALSE`; review pc5): `std::process::Command` always lets a child inherit
+/// every inheritable handle, so the standard streams a script or CI leg redirected for CrossFX
+/// would stay open in the guard for CrossFX's whole life, and in the instance it restarts after a
+/// crash — a reader waiting for their end would wait for ever. The child's pid.
+///
+/// # Errors
+/// When the process cannot be created.
+fn spawn_detached(image: &std::path::Path, args: &[&str]) -> std::io::Result<u32> {
+    let mut line: Vec<u16> = guard::command_line(image, args)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let application: Vec<u16> = image
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: u32::try_from(std::mem::size_of::<STARTUPINFOW>()).unwrap_or(u32::MAX),
+        ..STARTUPINFOW::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: both strings are NUL-terminated locals that outlive the call, the command line
+    // writable as `CreateProcessW` requires; `startup` and `info` are locals.
+    unsafe {
+        CreateProcessW(
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            DETACHED_PROCESS | PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW),
+            None,
+            PCWSTR::null(),
+            &raw const startup,
+            &raw mut info,
+        )
+    }
+    .map_err(|error| std::io::Error::from_raw_os_error(error.code().0 & 0xFFFF))?;
+    // SAFETY: the two handles are this call's, closed once; the process runs on without them.
+    unsafe {
+        let _ = CloseHandle(info.hThread);
+        let _ = CloseHandle(info.hProcess);
+    }
+    Ok(info.dwProcessId)
+}
+
+/// The guard's logger (module docs): its lines go to `guard.log` in CrossFX's local folder
+/// ([`guard::open_log`]), as the guard has no console and no stream anyone reads; with no folder or
+/// no file, nowhere.
+pub fn init_log() {
+    let mut builder = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or(crate::DEFAULT_LOG_FILTER),
+    );
+    if let Some(file) =
+        crossfx_core::Settings::local_dir().and_then(|dir| guard::open_log(&dir).ok())
+    {
+        builder.target(env_logger::Target::Pipe(Box::new(file)));
+    }
+    builder.init();
+    log::info!(
+        "guard {} of CrossFX {}",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 /// The parent, as the guard holds it: a handle to wait on and to read the exit code, the times and
@@ -285,19 +358,23 @@ pub fn run(pid: u32) -> i32 {
         last_restart: mark.read(),
         now: SystemTime::now(),
     };
-    guard::conclude(&facts, &mark, repair, || {
-        let image = image
-            .clone()
-            .ok_or_else(|| std::io::Error::other("the parent's image cannot be read"))?;
-        Command::new(image)
-            .args(restart_args())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(DETACHED_PROCESS.0 | CREATE_NO_WINDOW)
-            .spawn()
-            .map(drop)
-    });
+    guard::conclude(
+        &facts,
+        &mark,
+        repair,
+        // A session end that came while the repair ran (with no message pumped) is answered, and
+        // holds the restart back.
+        || {
+            super::dispatch_pending_messages();
+            LEAVING.load(Ordering::SeqCst)
+        },
+        || {
+            let image = image
+                .clone()
+                .ok_or_else(|| std::io::Error::other("the parent's image cannot be read"))?;
+            spawn_detached(&image, &restart_args()).map(drop)
+        },
+    );
     0
 }
 

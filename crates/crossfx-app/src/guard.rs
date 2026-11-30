@@ -52,6 +52,55 @@ pub const RESTART_GAP: Duration = Duration::from_secs(10 * 60);
 /// The mark's file name, in CrossFX's local folder.
 pub const MARK_FILE: &str = "guard-restart.toml";
 
+/// The guard's log, in CrossFX's local folder: its decision, its repair and its warnings, which no
+/// console or captured stream ever sees (the guard has none). Appended to by every guard, so that a
+/// restarted instance's guard keeps the crashed one's lines, and started afresh — the old one kept
+/// once as [`GUARD_LOG_OLD`] — once it has grown past [`GUARD_LOG_CAP`].
+pub const GUARD_LOG: &str = "guard.log";
+
+/// Where [`GUARD_LOG`] goes once it has grown past [`GUARD_LOG_CAP`].
+pub const GUARD_LOG_OLD: &str = "guard.old.log";
+
+/// How large [`GUARD_LOG`] may grow before the next guard starts it afresh: a guard writes a few
+/// lines a run.
+pub const GUARD_LOG_CAP: u64 = 64 * 1024;
+
+/// Open the guard's log in `dir` for appending (module docs, [`GUARD_LOG`]): a log past the cap is
+/// moved to [`GUARD_LOG_OLD`] first, replacing the one there.
+///
+/// # Errors
+/// When the folder cannot be made or the file cannot be opened.
+pub fn open_log(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(GUARD_LOG);
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > GUARD_LOG_CAP) {
+        let _ = std::fs::rename(&path, dir.join(GUARD_LOG_OLD));
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
+/// The command line `CreateProcessW` is given to start `image` with `args`: the image quoted, as
+/// Windows parses its first token, and each argument quoted where it holds a space or a tab (the
+/// guard's own arguments never do: flags and a pid). A path cannot hold `"`.
+#[must_use]
+pub fn command_line(image: &std::path::Path, args: &[&str]) -> String {
+    let mut line = format!("\"{}\"", image.display());
+    for arg in args {
+        line.push(' ');
+        if arg.is_empty() || arg.contains([' ', '\t']) {
+            line.push('"');
+            line.push_str(arg);
+            line.push('"');
+        } else {
+            line.push_str(arg);
+        }
+    }
+    line
+}
+
 /// The parent's pid when `args` (the whole command line, the program first) is exactly a guard's:
 /// `crossfx.exe --guard <pid>`. Anything else is an ordinary start, which the command line's own
 /// parser reads (and refuses an unknown `--guard` on).
@@ -128,10 +177,16 @@ pub fn recent(last: Option<SystemTime>, now: SystemTime) -> bool {
 /// Carry `facts`' plan out: the repair first, then — the mark written before — the restart. What
 /// was done: a restart whose mark could not be written is not made, and one that `start` could not
 /// make is logged.
+///
+/// `leaving` is asked after the repair and before the mark: whether the session began to end, or
+/// the guard was asked to close, while the repair ran (the guard pumps its window's messages
+/// there). Then there is no restart and no mark — a restart into an ending session would only be
+/// ended with it, and its mark would hold back a real crash's restart after the next sign-in.
 pub fn conclude(
     facts: &Facts,
     mark: &Mark,
     repair: impl FnOnce(),
+    leaving: impl FnOnce() -> bool,
     start: impl FnOnce() -> std::io::Result<()>,
 ) -> Plan {
     let mut plan = decide(facts);
@@ -144,6 +199,10 @@ pub fn conclude(
     );
     if plan.repair {
         repair();
+    }
+    if plan.restart && leaving() {
+        log::info!("guard: the session ends (or the guard is closed): no restart");
+        plan.restart = false;
     }
     if plan.restart {
         if let Err(error) = mark.write(facts.now) {
