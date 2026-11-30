@@ -432,6 +432,19 @@
       <Custom Action="FxvadRestartCheck" After="InstallFinalize"
               Condition="FXVADRUNSTART AND NOT REMOVE~=&quot;ALL&quot;" />
     </InstallExecuteSequence>
+  <?ifdef CiServerDriverTest?>
+    <!-- T-C4r, in CI's server build only (never uploaded): with CROSSFXCIFAILAFTERDRIVER=1 on the
+         command line, a deferred action right after FxvadInstall fails, so that Windows Installer
+         rolls the installation back and FxvadInstallRollback undoes what this run created. -->
+    <SetProperty Id="CiFailAfterFxvadInstall" Sequence="execute" Before="CiFailAfterFxvadInstall"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /c exit 1" />
+    <CustomAction Id="CiFailAfterFxvadInstall" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="CiFailAfterFxvadInstall" After="FxvadInstall"
+              Condition="CROSSFXCIFAILAFTERDRIVER = 1 AND &amp;FxvadDriver=3" />
+    </InstallExecuteSequence>
+  <?endif?>
 <?endif?>
 
     <!-- The removal, in every form (a build without the driver removes what an earlier build
@@ -450,6 +463,16 @@
                  Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; remove --dry-run &amp; if errorlevel 5 (ver&gt;nul) else if errorlevel 4 (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; forget) else if errorlevel 3 (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; remove) else if errorlevel 1 (ver&gt;nul) else if errorlevel 0 (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; remove)&quot;" />
     <CustomAction Id="FxvadRemove" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- The helper's last outcome (FxvadOutcome, FxvadOutcomeTime under HKLM\SOFTWARE\CrossFX,
+         crossfx_core::fxvad), which the helper writes and Windows Installer does not know of, goes
+         with the edition values on a real uninstall (section 3.2 item 8), as the setup program's
+         uninstaller deletes it. Those two values only: the key also holds the edition values,
+         which Windows Installer removes, and, under it, CrossFX's record, which only the helper
+         deletes. reg.exe exits 1 for a value that is not there, hence Return="ignore". -->
+    <SetProperty Id="FxvadForgetOutcome" Sequence="execute" Before="FxvadForgetOutcome"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;&quot;[System64Folder]reg.exe&quot; delete &quot;HKLM\SOFTWARE\CrossFX&quot; /v FxvadOutcome /f /reg:64 &amp; &quot;[System64Folder]reg.exe&quot; delete &quot;HKLM\SOFTWARE\CrossFX&quot; /v FxvadOutcomeTime /f /reg:64&quot;" />
+    <CustomAction Id="FxvadForgetOutcome" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
 <?ifdef Fxvad?>
       <Custom Action="FxvadRemove" Before="RemoveFiles"
@@ -458,6 +481,8 @@
       <Custom Action="FxvadRemove" Before="RemoveFiles"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
 <?endif?>
+      <Custom Action="FxvadForgetOutcome" After="FxvadRemove"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
     <!-- The last page: the sentences about the device CrossFX plays through, and a box, ticked,

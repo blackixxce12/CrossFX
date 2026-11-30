@@ -683,6 +683,34 @@ fn the_packages_driver_steps_are_1_1_0s() {
             branches.concat()
         )
     );
+    // The helper's outcome values go on a real uninstall, in every form; nothing else of CrossFX's
+    // key, and never the record (section 3.2 item 8).
+    {
+        use crossfx_core::fxvad;
+        let forget = tag_with(&common, "CustomAction", "Id", "FxvadForgetOutcome");
+        assert_eq!(attribute(forget, "Execute"), Some("deferred"));
+        assert_eq!(attribute(forget, "Impersonate"), Some("no"));
+        assert_eq!(attribute(forget, "Return"), Some("ignore"));
+        place("FxvadForgetOutcome", "After", "FxvadRemove");
+        assert_eq!(
+            condition(custom("FxvadForgetOutcome")[0]),
+            "REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE"
+        );
+        let value = set("SetFxvadForgetOutcome");
+        let key = format!("&quot;HKLM\\{}&quot;", fxvad::INSTALL_KEY);
+        let deletes: Vec<&str> = value.split("reg.exe&quot; delete ").skip(1).collect();
+        assert_eq!(deletes.len(), 2, "{value}");
+        for (delete, name) in deletes
+            .iter()
+            .zip([fxvad::FXVAD_OUTCOME, fxvad::FXVAD_OUTCOME_TIME])
+        {
+            assert!(
+                delete.starts_with(&format!("{key} /v {name} /f /reg:64")),
+                "{delete}"
+            );
+        }
+        assert!(!value.contains(fxvad::RECORD_KEY));
+    }
     // No APO action in 1.1.0 (D25).
     assert!(!wxs.contains("APORUN") && !wxs.contains("Id=\"Apo"));
     // The upgrade (section 3.5 item 6): every later version replaces every earlier one and the
@@ -912,4 +940,33 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
     assert!(legs.contains("/MERGETASKS=`\"fxvad`\""));
     // The silent install of the CI-only build without the switch, which proves the opt-in.
     assert!(legs.contains("Test-SilentWithoutSwitch $CiServerSetup 'T-C3-ci-server'"));
+    // The .msi's legs (W3m): T-C2 without ADDLOCAL, T-C4m and T-C10m with ADDLOCAL=ALL, T-C4r
+    // with the CI-only build's failing action, whose property the package names.
+    assert!(legs.contains("[ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m')]"));
+    assert!(legs.contains("$code = Install-Msi $PublishedMsi '' $log"));
+    assert!(legs.contains("Install-Msi $CiServerMsi 'ADDLOCAL=ALL' $log"));
+    assert!(legs.contains("'ADDLOCAL=ALL CROSSFXCIFAILAFTERDRIVER=1'"));
+    let wxs = text("crossfx.wxs");
+    let fail = tags(&wxs, "Custom")
+        .into_iter()
+        .find(|tag| attribute(tag, "Action") == Some("CiFailAfterFxvadInstall"))
+        .expect("the CI-only failing action");
+    assert_eq!(attribute(fail, "After"), Some("FxvadInstall"));
+    assert_eq!(
+        attribute(fail, "Condition"),
+        Some("CROSSFXCIFAILAFTERDRIVER = 1 AND &amp;FxvadDriver=3")
+    );
+    assert!(
+        !outside_wix_fxvad(&wxs).contains("CiFailAfterFxvadInstall"),
+        "the failing action outside the driver-bearing form"
+    );
+    let ci_only = wxs
+        .split("<?ifdef CiServerDriverTest?>")
+        .skip(1)
+        .any(|rest| {
+            rest.split("<?endif?>")
+                .next()
+                .is_some_and(|block| block.contains("<CustomAction Id=\"CiFailAfterFxvadInstall\""))
+        });
+    assert!(ci_only, "the failing action is only in CI's server build");
 }

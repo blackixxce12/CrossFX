@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
-    The driver's CI legs for the setup program, T-C3 and T-C4 (driver design rev 3, section 7.2;
-    rev 2, section 6.3). They install and uninstall CrossFX for real, on a throw-away GitHub-hosted
+    The driver's CI legs for the setup program, T-C3 and T-C4, and for the .msi, T-C2, T-C4m,
+    T-C4r and T-C10m (driver design rev 3, section 7.2; rev 2, section 6.3). They install and uninstall CrossFX for real, on a throw-away GitHub-hosted
     runner only, and refuse everywhere else.
 
 .DESCRIPTION
@@ -28,12 +28,40 @@
     Every leg logs, read-only, "pnputil /enum-devices /deviceid ROOT\FXVAD /drivers" and
     "pnputil /enum-drivers /class MEDIA" before and after.
 
-    Wired into the windows-driver-legs job by W4 (section 3.9); the .msi legs (T-C2, T-C4m,
-    T-C4r, T-C10m) are W3m's and go beside these. Never run on a developer's or the owner's
-    computer: no driver, no setup program and no uninstaller runs there (section 7.5).
+    The .msi's legs (section 3.5; W3m):
+
+    T-C2: the published .msi, msiexec /qn without ADDLOCAL. CrossFX, the driver helper, the
+    edition values (Edition = msi) and, when the package carries the driver, its licences and
+    notice; no driver: no package files, no devnode, no package, no record; the helper's install
+    never ran (FxvadInstall skipped). The uninstall runs FxvadRemove (the helper's
+    "remove --dry-run") and leaves no edition or outcome value behind.
+
+    T-C4m: the CI-only .msi (built with -d CiServerDriverTest=1), msiexec /qn ADDLOCAL=ALL.
+    FxvadRunInit makes the run's id and FxvadInstall runs "install --record-id <that id>"; branch
+    none: the helper's FxvadOutcome a failure, msiexec 0 all the same (Return="ignore"), nothing
+    of the driver on the system; A or B: a record committed whose RecordId is the run's id, then a
+    same-version upgrade (-CiServerMsiRebuild, a second build of the same version, whose product
+    code differs) that keeps the RecordId, then the uninstall's silent default (remove on the
+    dry run's 0) removes the devnode, the package and the record.
+
+    T-C4r: the CI-only .msi, msiexec /qn ADDLOCAL=ALL CROSSFXCIFAILAFTERDRIVER=1: a deferred
+    action of that build fails right after FxvadInstall, so the installation is rolled back
+    (msiexec 1603) and FxvadInstallRollback runs "rollback --record-id <the run's id>": nothing
+    of CrossFX and nothing of the driver is left.
+
+    T-C10m: the CI-only .msi with ADDLOCAL=ALL, upgraded to a .msi without the driver
+    (-NoDriverMsi, bundle = false, built with -d DriverLicenceDir), then uninstalled. The
+    upgrade's removal of the old version runs no driver step; the record (A or B) and with it the
+    licences stay (section 3.5 item 8), the package files go; the uninstall of the version
+    without the driver removes the devnode, the package and the record.
+
+    Wired into the windows-driver-legs job by W4 (section 3.9). Never run on a developer's or the
+    owner's computer: no driver, no setup program, no .msi and no uninstaller runs there
+    (section 7.5).
 
 .PARAMETER Leg
-    The legs to run: T-C3, T-C4 or both (the default).
+    The legs to run: any of T-C2, T-C3, T-C4, T-C4m, T-C4r, T-C10m (the default: the setup
+    program's T-C3 and T-C4).
 
 .PARAMETER PublishedSetup
     The published crossfx-<v>-windows-x64-setup.exe (T-C3's first half).
@@ -41,6 +69,21 @@
 .PARAMETER CiServerSetup
     The CI-only setup program built with /DCiServerDriverTest=1 over the driver tree; never
     uploaded (T-B4).
+
+.PARAMETER PublishedMsi
+    The published crossfx-<v>-windows-x64.msi (T-C2).
+
+.PARAMETER CiServerMsi
+    The CI-only .msi built with -d Fxvad=1 -d CiServerDriverTest=1 over the driver tree; never
+    uploaded (T-B4m). T-C4m, T-C4r, T-C10m.
+
+.PARAMETER CiServerMsiRebuild
+    A second build of CiServerMsi from the same tree (the same version, another product code):
+    T-C4m's same-version upgrade (A or B).
+
+.PARAMETER NoDriverMsi
+    A .msi without the driver (bundle = false) with the driver's licences (-d DriverLicenceDir),
+    of CiServerMsi's version or a later one: T-C10m.
 
 .PARAMETER Branch
     T-C0's branch: none, A or B.
@@ -50,10 +93,14 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('T-C3', 'T-C4')]
+    [ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m')]
     [string[]]$Leg = @('T-C3', 'T-C4'),
     [string]$PublishedSetup,
     [string]$CiServerSetup,
+    [string]$PublishedMsi,
+    [string]$CiServerMsi,
+    [string]$CiServerMsiRebuild,
+    [string]$NoDriverMsi,
     [ValidateSet('none', 'A', 'B')]
     [string]$Branch = 'none',
     [string]$LogDir
@@ -205,10 +252,10 @@ function Assert-CleanRunner([string]$name) {
 
 # Installed, with the edition values; the licences and the notice when the setup carries the
 # driver (F2); returns FxvadBundled.
-function Assert-SetupInstalled([string]$what) {
+function Assert-SetupInstalled([string]$what, [string]$edition = 'setup') {
     Assert (Test-Path -LiteralPath (Join-Path $installDir 'crossfx.exe') -PathType Leaf) "$what installed no crossfx.exe"
     Assert (Test-Path -LiteralPath (Join-Path $installDir 'crossfx-driver-setup.exe') -PathType Leaf) "$what installed no driver helper"
-    Assert ((Get-HklmValue $crossFxKey 'Edition') -eq 'setup') "$what recorded no Edition = setup"
+    Assert ((Get-HklmValue $crossFxKey 'Edition') -eq $edition) "$what recorded no Edition = $edition"
     $bundled = Get-HklmValue $crossFxKey 'FxvadBundled'
     Assert ($bundled -eq 0 -or $bundled -eq 1) "$what recorded FxvadBundled = '$bundled'"
     foreach ($relative in $driverLicences) {
@@ -321,6 +368,230 @@ if ($Leg -contains 'T-C4') {
     Assert-Uninstalled $name
     Write-PnpListing "$name-uninstalled"
     Write-Host "  $name`: branch $Branch, setup exit code $code, uninstalled clean"
+}
+
+# ------------------------------------------------------------------------------ the .msi's legs
+
+function Invoke-Msi([string]$arguments) {
+    $process = Start-Process -FilePath 'msiexec.exe' -ArgumentList $arguments -Wait -PassThru
+    return $process.ExitCode
+}
+
+function Install-Msi([string]$msi, [string]$properties, [string]$log) {
+    return Invoke-Msi "/i `"$msi`" /qn /norestart $properties /l*v `"$log`""
+}
+
+# The product's own uninstall, by the package it was installed from; 0, or 3010 when the helper's
+# remove asked for a restart (which the .msi does not pass on: section 3.5 item 5).
+function Uninstall-Msi([string]$msi, [string]$log) {
+    $code = Invoke-Msi "/x `"$msi`" /qn /norestart /l*v `"$log`""
+    Assert ($code -eq 0 -or $code -eq 3010) "the .msi's uninstall exited with $code"
+    Assert (@(Get-UninstallEntries).Count -eq 0) 'the .msi''s uninstall left its Apps and Features entry behind'
+    Assert (-not (Test-Path -LiteralPath $installDir)) "the .msi's uninstall left $installDir behind"
+}
+
+# The current UTC time as a FILETIME, the helper's clock for FxvadOutcomeTime.
+function Get-FileTimeNow {
+    return [DateTime]::UtcNow.ToFileTimeUtc()
+}
+
+# The helper's outcome of an install started after $since: its code, or $null when no install ran.
+function Get-OutcomeSince([long]$since) {
+    $time = Get-HklmValue $crossFxKey 'FxvadOutcomeTime'
+    if ($null -eq $time -or [long]$time -lt $since) {
+        return $null
+    }
+    return [int](Get-HklmValue $crossFxKey 'FxvadOutcome')
+}
+
+# The run's id FxvadRunInit logged ("FxvadRunInit: FXVADRUNID = {...}").
+function Get-RunId([string]$text, [string]$what) {
+    $found = [regex]::Match($text, 'FxvadRunInit: FXVADRUNID = (\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\})')
+    Assert $found.Success "$what's log has no run id from FxvadRunInit"
+    return $found.Groups[1].Value
+}
+
+# A deferred action of the package ran (Windows Installer logs the op as the script runs it).
+function Test-ActionRan([string]$text, [string]$action) {
+    return $text.Contains("Executing op: CustomActionSchedule(Action=$action,")
+}
+
+# After a committed install (branch A or B): the record names a present devnode of the hardware id
+# above and the run's id.
+function Assert-Committed([string]$what, [string]$runId) {
+    Assert (Test-Record) "$what committed no record"
+    Assert ((Get-HklmValue $recordKey 'State') -eq 'installed') "$what's record is not in the state installed"
+    $instance = Get-HklmValue $recordKey 'DeviceInstanceId'
+    Assert ($instance -and (@(Get-FxvadDevnodes) -contains $instance)) "$what's record names '$instance', which is not a present $hardwareId devnode"
+    Assert ((Get-HklmValue $recordKey 'RecordId') -eq $runId) "$what's RecordId is not the run's id $runId"
+    Assert (@(Get-FxvadPackages).Count -gt 0) "$what left no fxvad.inf package in the driver store"
+}
+
+if ($Leg -contains 'T-C2') {
+    Write-Step 'T-C2: the published .msi, /qn, no ADDLOCAL'
+    Assert ($PublishedMsi -and (Test-Path -LiteralPath $PublishedMsi -PathType Leaf)) 'T-C2 needs -PublishedMsi'
+    $name = 'T-C2'
+    Assert-CleanRunner $name
+    $since = Get-FileTimeNow
+    $log = Join-Path $LogDir "$name-install.log"
+    $code = Install-Msi $PublishedMsi '' $log
+    Assert ($code -eq 0) "$name's install exited with $code"
+    $bundled = Assert-SetupInstalled $name 'msi'
+    Assert-NoDriver $name
+    $text = Get-LogText $log
+    Assert (-not (Test-ActionRan $text 'FxvadInstall')) "$name ran the helper's install"
+    Assert ($null -eq (Get-OutcomeSince $since)) "$name's helper ran an install (FxvadOutcome written)"
+    Write-PnpListing "$name-installed"
+    $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
+    Uninstall-Msi $PublishedMsi $uninstallLog
+    $uninstallText = Get-LogText $uninstallLog
+    Assert (Test-ActionRan $uninstallText 'FxvadRemove') "$name's uninstall did not run its driver step"
+    Assert ($uninstallText.Contains('remove --dry-run')) "$name's uninstall log does not show the helper's dry run"
+    Assert-Uninstalled $name
+    Write-PnpListing "$name-uninstalled"
+    Write-Host "  $name`: installed without the driver (FxvadBundled = $bundled), uninstalled clean"
+}
+
+if ($Leg -contains 'T-C4m') {
+    Write-Step "T-C4m: the CI-only .msi, /qn ADDLOCAL=ALL (branch $Branch)"
+    Assert ($CiServerMsi -and (Test-Path -LiteralPath $CiServerMsi -PathType Leaf)) 'T-C4m needs -CiServerMsi'
+    $name = 'T-C4m'
+    Assert-CleanRunner $name
+    $since = Get-FileTimeNow
+    $log = Join-Path $LogDir "$name-install.log"
+    $code = Install-Msi $CiServerMsi 'ADDLOCAL=ALL' $log
+    $bundled = Assert-SetupInstalled $name 'msi'
+    Assert ($bundled -eq 1) 'the CI-only .msi carries no driver'
+    foreach ($relative in $packageFiles) {
+        Assert (Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf) "$name installed no $relative"
+    }
+    $text = Get-LogText $log
+    $runId = Get-RunId $text $name
+    Assert (Test-ActionRan $text 'FxvadInstall') "$name did not run FxvadInstall"
+    Assert ($text.Contains("install --record-id $runId")) "$name's FxvadInstall was not given the run's id"
+    $outcome = Get-OutcomeSince $since
+    Assert ($null -ne $outcome) "$name's helper wrote no FxvadOutcome"
+    Write-Host "  msiexec exit code $code, run id $runId, the helper's FxvadOutcome $outcome"
+    Write-PnpListing "$name-installed"
+    if ($Branch -eq 'none') {
+        # Server refuses the driver: the helper rolled itself back; the installation goes on.
+        Assert ($code -eq 0) "$name's install exited with $code, not 0 (the driver step never fails it)"
+        Assert (@(12, 20) -contains $outcome) "$name's FxvadOutcome is '$outcome', not 20 (or 12 before the first pin)"
+        Assert-NoDriverOnSystem $name
+    } else {
+        Assert ($code -eq 0) "$name's install exited with $code, not 0"
+        Assert ($outcome -eq 0) "$name's FxvadOutcome is '$outcome', not 0"
+        Assert-Committed $name $runId
+        $instance = Get-HklmValue $recordKey 'DeviceInstanceId'
+        # A same-version upgrade (another build, another product code): the feature's state carried
+        # over, FxvadInstall with a new run id, which finds CrossFX's device current (row 6) and
+        # keeps the RecordId and the devnode.
+        Assert ($CiServerMsiRebuild -and (Test-Path -LiteralPath $CiServerMsiRebuild -PathType Leaf)) 'T-C4m (A or B) needs -CiServerMsiRebuild'
+        $upgradeLog = Join-Path $LogDir "$name-upgrade.log"
+        $code = Install-Msi $CiServerMsiRebuild '' $upgradeLog
+        Assert ($code -eq 0) "$name's same-version upgrade exited with $code"
+        $upgradeText = Get-LogText $upgradeLog
+        Assert ($upgradeText.Contains('Skipping action: FxvadRemove (condition is false)')) "$name's upgrade ran the old version's FxvadRemove"
+        Assert ((Get-RunId $upgradeText "$name's upgrade") -ne $runId) "$name's upgrade reused the run id"
+        Assert-Committed "$name's upgrade" $runId
+        Assert ((Get-HklmValue $recordKey 'DeviceInstanceId') -eq $instance) "$name's upgrade changed the devnode"
+        $CiServerMsi = $CiServerMsiRebuild
+    }
+    $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
+    Uninstall-Msi $CiServerMsi $uninstallLog
+    Assert (Test-ActionRan (Get-LogText $uninstallLog) 'FxvadRemove') "$name's uninstall did not run its driver step"
+    Assert-Uninstalled $name
+    Write-PnpListing "$name-uninstalled"
+    Write-Host "  $name`: branch $Branch, uninstalled clean"
+}
+
+if ($Leg -contains 'T-C4r') {
+    Write-Step "T-C4r: the CI-only .msi, /qn ADDLOCAL=ALL, failing after FxvadInstall (branch $Branch)"
+    Assert ($CiServerMsi -and (Test-Path -LiteralPath $CiServerMsi -PathType Leaf)) 'T-C4r needs -CiServerMsi'
+    $name = 'T-C4r'
+    Assert-CleanRunner $name
+    $since = Get-FileTimeNow
+    $log = Join-Path $LogDir "$name-install.log"
+    $code = Install-Msi $CiServerMsi 'ADDLOCAL=ALL CROSSFXCIFAILAFTERDRIVER=1' $log
+    Assert ($code -eq 1603) "$name's install exited with $code, not 1603 (rolled back)"
+    $text = Get-LogText $log
+    $runId = Get-RunId $text $name
+    Assert (Test-ActionRan $text 'FxvadInstall') "$name did not run FxvadInstall"
+    Assert ($text.Contains("rollback --record-id $runId")) "$name's rollback did not name the run's id"
+    Assert ($text.Contains('CiFailAfterFxvadInstall')) "$name's failing action did not run"
+    $outcome = Get-OutcomeSince $since
+    Write-Host "  msiexec exit code $code, run id $runId, the helper's FxvadOutcome $outcome"
+    # Nothing of CrossFX, nothing of the driver.
+    Assert (@(Get-UninstallEntries).Count -eq 0) "$name's rollback left an Apps and Features entry"
+    Assert (-not (Test-Path -LiteralPath $installDir)) "$name's rollback left $installDir"
+    Assert-NoDriverOnSystem $name
+    foreach ($value in @('Edition', 'FxvadBundled')) {
+        Assert ($null -eq (Get-HklmValue $crossFxKey $value)) "$name's rollback left HKLM\$crossFxKey $value"
+    }
+    # The helper's outcome values are written outside the installation's script, so a rollback
+    # leaves them (they say what the last run of the helper did); taken away here so that the next
+    # leg starts clean.
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey($crossFxKey, $true)
+        if ($null -ne $key) {
+            try {
+                foreach ($value in @('FxvadOutcome', 'FxvadOutcomeTime')) {
+                    $key.DeleteValue($value, $false)
+                }
+            } finally {
+                $key.Dispose()
+            }
+        }
+    } finally {
+        $base.Dispose()
+    }
+    Write-PnpListing "$name-rolled-back"
+    Write-Host "  $name`: branch $Branch, rolled back clean"
+}
+
+if ($Leg -contains 'T-C10m') {
+    Write-Step "T-C10m: the CI-only .msi with the driver, upgraded to one without it, uninstalled (branch $Branch)"
+    Assert ($CiServerMsi -and (Test-Path -LiteralPath $CiServerMsi -PathType Leaf)) 'T-C10m needs -CiServerMsi'
+    Assert ($NoDriverMsi -and (Test-Path -LiteralPath $NoDriverMsi -PathType Leaf)) 'T-C10m needs -NoDriverMsi'
+    $name = 'T-C10m'
+    Assert-CleanRunner $name
+    $log = Join-Path $LogDir "$name-install.log"
+    $code = Install-Msi $CiServerMsi 'ADDLOCAL=ALL' $log
+    Assert ($code -eq 0) "$name's install exited with $code"
+    $runId = Get-RunId (Get-LogText $log) $name
+    $recorded = $Branch -ne 'none'
+    if ($recorded) {
+        Assert-Committed $name $runId
+    }
+    Write-PnpListing "$name-installed"
+    $upgradeLog = Join-Path $LogDir "$name-upgrade.log"
+    $code = Install-Msi $NoDriverMsi '' $upgradeLog
+    Assert ($code -eq 0) "$name's upgrade to the .msi without the driver exited with $code"
+    $upgradeText = Get-LogText $upgradeLog
+    Assert ($upgradeText.Contains('Skipping action: FxvadRemove (condition is false)')) "$name's upgrade ran the old version's FxvadRemove"
+    Assert ((Get-HklmValue $crossFxKey 'Edition') -eq 'msi') "$name's upgrade recorded no Edition = msi"
+    Assert ((Get-HklmValue $crossFxKey 'FxvadBundled') -eq 0) "$name's upgrade did not record FxvadBundled = 0"
+    foreach ($relative in $packageFiles) {
+        Assert (-not (Test-Path -LiteralPath (Join-Path $installDir $relative))) "$name's upgrade kept $relative"
+    }
+    # The licences while the record exists (section 3.5 item 8), and only then.
+    foreach ($relative in $driverLicences) {
+        $present = Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf
+        Assert ($present -eq $recorded) "$name's upgrade: $relative present = $present with the record present = $recorded"
+    }
+    if ($recorded) {
+        Assert-Committed "$name's upgrade" $runId
+    } else {
+        Assert-NoDriverOnSystem $name
+    }
+    Write-PnpListing "$name-upgraded"
+    $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
+    Uninstall-Msi $NoDriverMsi $uninstallLog
+    Assert (Test-ActionRan (Get-LogText $uninstallLog) 'FxvadRemove') "$name's uninstall did not run its driver step"
+    Assert-Uninstalled $name
+    Write-PnpListing "$name-uninstalled"
+    Write-Host "  $name`: branch $Branch, the device and the record removed by the version without the driver"
 }
 
 Write-Host ''

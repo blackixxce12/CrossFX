@@ -362,8 +362,17 @@ Assert (@(Get-UninstallEntries).Count -eq 0) "an installer refused $elsewhere an
 Write-Host "  both refuse $elsewhere"
 
 Write-Step "The .msi: $msi"
+# The driver helper, in every form of the .msi too (driver design rev 3, C3); the driver's
+# licences and notice in a build that carries the driver, chosen or not (F2). /qn without ADDLOCAL
+# leaves the driver out (section 3.5 item 2): no package files (T-C2 checks the system too).
 Invoke-Installer 'msiexec.exe' "/i `"$msi`" /qn /norestart /l*v `"$logs\msi-install.log`""
-Assert-Installed 'the .msi' @() $numeric
+$msiFiles = @('crossfx-driver-setup.exe')
+$msiBundled = Assert-EditionValues 'the .msi' 'msi'
+if ($msiBundled -eq 1) {
+    $msiFiles += $driverLicences
+}
+Assert-Installed 'the .msi' $msiFiles $numeric
+Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64'))) 'a silent .msi install without ADDLOCAL installed the driver package'
 # Each installer refuses to go over the other's installation (two entries, one folder).
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-over-msi.log`"" -Refused
 Assert (@(Get-UninstallEntries).Count -eq 1) 'the setup program installed over the .msi'
@@ -371,6 +380,7 @@ Write-Host '  the setup program refuses to install over it'
 Set-UserData
 Invoke-Installer 'msiexec.exe' "/x `"$msi`" /qn /norestart /l*v `"$logs\msi-uninstall.log`""
 Assert-Uninstalled 'the .msi'
+Assert-NoEditionValues 'the .msi'
 
 Write-Step "The setup program: $setup"
 # The uninstaller, and the driver helper every setup program installs, with the driver or without

@@ -101,6 +101,9 @@ mod tests {
                 "{name}"
             );
         }
+        // The CI legs read the run's id from the line FxvadRunInit logs.
+        let legs = include_str!("../../../packaging/windows/driver-legs.ps1");
+        assert!(legs.contains(&format!("FxvadRunInit: {RUN_ID_PROPERTY} = (")));
         for entry in ["FxvadRunInit", "FxvadRestartCheck"] {
             assert!(
                 wxs.contains(&format!("DllEntry=\"{entry}\"")),
