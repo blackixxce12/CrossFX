@@ -2,11 +2,13 @@
 //! `--watch`'s `audio_mode` event and `--audio-mode` (T-A11's 1.1.0 rows), and the notices N7,
 //! E3 and A9 (T-A6's A9 rows at the controller, D34).
 
+#[cfg(windows)]
+use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{
     CrossfxDriverFacts, DriverState, Edition, ModeFacts, Resolution, UpgradeNotice, resolve,
 };
 use crossfx_core::messages::{AudioToUi, UiToAudio};
-use crossfx_core::{AudioMode, DeviceDirection, PLATFORM};
+use crossfx_core::{AudioMode, PLATFORM};
 use serde_json::Value;
 
 use super::NO_AUDIO_MODES;
@@ -14,6 +16,7 @@ use crate::App;
 use crate::audio_link::{AudioLink, FakeEngine};
 use crate::cli::Command;
 use crate::commands::run;
+#[cfg(windows)]
 use crate::events::AppEvent;
 
 /// A headless controller whose settings file is a 1.0 one (no A9 record yet) unless `record`.
@@ -64,6 +67,7 @@ fn status_text(app: &mut App) -> String {
     run(app, &[Command::Status { json: false }]).stdout
 }
 
+#[cfg(windows)]
 fn notices(events: &[AppEvent]) -> Vec<String> {
     events
         .iter()
@@ -525,4 +529,51 @@ fn e3_offers_the_driver_where_crossfxs_setup_can_install_it_and_vb_cable_elsewhe
         );
         assert_eq!(a.state.notice_link, Some(NoticeLink::VbCable));
     }
+}
+
+#[test]
+fn e3s_driver_variant_and_its_links_fit_the_lite_strip_in_every_language() {
+    // The selector design §7.9: both of E3's variants fit the Lite window's one-line strip, the
+    // cause, the remedy and the button, at no less than the smallest size the strip sets its line
+    // in (1.0's variant is `the_cable_notices_and_their_link_fit_the_lite_strip_in_every_language`).
+    use crossfx_core::i18n::{Catalogue, LANGUAGES};
+    use crossfx_ui::modes::E3_DRIVER;
+    use crossfx_ui::state::{CROSSFX_RELEASES_LINK, DOWNLOAD_SETUP_LINK};
+    use crossfx_ui::views::lite::{NOTICE_LINK_GAP, notice_strip_font};
+    let room = crossfx_ui::layout::lite::notification().width() - 1.0;
+    let smallest = crossfx_ui::views::pro::caption_font(crossfx_ui::views::lite::NOTICE_FONT_PX)
+        .size
+        * crossfx_ui::dialogs::MIN_FIT_SCALE;
+    let ctx = eframe::egui::Context::default();
+    ctx.set_fonts(crossfx_ui::theme::font_definitions());
+    let mut problems = Vec::new();
+    ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        for language in &LANGUAGES {
+            let table = Catalogue::for_language(language);
+            let line = table.get(E3_DRIVER).unwrap_or(E3_DRIVER).to_owned();
+            for key in [DOWNLOAD_SETUP_LINK, CROSSFX_RELEASES_LINK] {
+                let label = table.get(key).unwrap_or(key).to_owned();
+                let font = notice_strip_font(ui.ctx(), &line, Some(label.as_str()), room);
+                let width = |text: &str| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            text.to_owned(),
+                            font.clone(),
+                            eframe::egui::Color32::PLACEHOLDER,
+                        )
+                        .size()
+                        .x
+                };
+                let total = width(&line) + NOTICE_LINK_GAP + width(&label);
+                if total > room || font.size < smallest - 0.01 {
+                    problems.push(format!(
+                        "{}: {line:?} and {label:?} are {total:.0} of {room} at {}",
+                        language.code, font.size
+                    ));
+                }
+            }
+        }
+    })
+    .drop_without_applying_deltas();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

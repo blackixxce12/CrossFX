@@ -538,10 +538,9 @@ mod tests {
 
             let holder = hold(&path, share);
             let mut loaded = Settings::load_from(&path);
-            assert_eq!(
-                loaded,
-                Settings::load_from(&tmp.path().join("missing.toml"))
-            );
+            // The defaults of a file that could not be read: not one 1.1 created, so notice A9's
+            // record is left to the facts (D34).
+            assert_eq!(loaded, Settings::sanitised_default());
             assert!(is_left_unread(&path));
             assert!(
                 !Settings::bad_path(&path).exists(),

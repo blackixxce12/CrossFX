@@ -875,7 +875,7 @@ impl Settings {
 
     /// The defaults as the loader hands them out: sanitised as a file that loaded is, so a first
     /// run and a run that found no file agree with a run that found one.
-    fn sanitised_default() -> Self {
+    pub(crate) fn sanitised_default() -> Self {
         let mut settings = Self::default();
         settings.sanitise();
         settings
@@ -2227,10 +2227,18 @@ num_bands = 4000000
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.toml");
         let loaded = Settings::load_from(&path);
+        // A file 1.1 creates has notice A9 decided where there are sound modes (D34).
         assert_eq!(
             loaded,
-            Settings::sanitised_default(),
+            Settings::created(crate::PLATFORM),
             "the loader's defaults, sanitised"
+        );
+        assert_eq!(
+            Settings {
+                audio_mode_notice: None,
+                ..loaded.clone()
+            },
+            Settings::sanitised_default()
         );
         assert!(!loaded.input_enabled);
         assert_eq!(loaded.output_preset, "General");
