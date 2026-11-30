@@ -623,16 +623,96 @@ fn no_text_calls_the_tag_the_binarys_source() {
     }
 }
 
-/// The HTML tags a README may use; any other angle-bracketed word outside code is a placeholder.
-const HTML_TAGS: [&str; 26] = [
-    "a", "b", "br", "code", "details", "div", "em", "hr", "i", "img", "kbd", "li", "ol", "p",
-    "picture", "pre", "small", "span", "strong", "sub", "summary", "sup", "table", "td", "tr",
+/// The HTML elements a README may use, as GitHub renders them (its sanitizer's list, with `picture`
+/// and `video`, and the old `center`, `u` and `tt` that READMEs still use); any other
+/// angle-bracketed word outside code is a placeholder. Sorted, lower case. Deliberately absent:
+/// the elements a placeholder may be named after (`time`, `var`, `data`, `source`, `title`,
+/// `label`, `link`, `input`, `option`), which a README never needs bare: `<source media=...>`
+/// carries an attribute and is no word at all to `placeholders`, and a bare `<time>` is a
+/// placeholder here. Wave 3b fix round 2 (v1-2): the first list had 26 names, and `<th>`,
+/// `<h3>`, `<tbody>`, `<blockquote>`, `<details open>` all counted as placeholders.
+const HTML_TAGS: &[&str] = &[
+    "a",
+    "abbr",
+    "b",
+    "bdo",
+    "blockquote",
+    "br",
+    "caption",
+    "center",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "figcaption",
+    "figure",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "h7",
+    "h8",
+    "hr",
+    "i",
+    "img",
+    "ins",
+    "kbd",
+    "li",
+    "mark",
+    "ol",
+    "p",
+    "picture",
+    "pre",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "s",
+    "samp",
+    "small",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+    "tt",
+    "u",
     "ul",
+    "video",
+    "wbr",
 ];
 
+/// `<details open>`, `<td nowrap>`, `<video controls>`: an HTML element's name, then only
+/// lower-case boolean attributes (a tag with `name=value` is no word to `placeholders` at all).
+/// `<details URL>` is a placeholder.
+fn is_html_tag(inner: &str) -> bool {
+    let mut words = inner.split_whitespace();
+    let name = words.next().unwrap_or("").to_ascii_lowercase();
+    HTML_TAGS.contains(&name.as_str())
+        && words.all(|w| w.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+}
+
 /// The placeholders a text still holds (`<fork URL>`, `<date>`, `<TODO>`): angle-bracketed words
-/// outside fenced blocks and code spans that are no HTML tag. A Markdown autolink or an e-mail
-/// address (`/`, `:`, `@` inside) is no placeholder.
+/// outside fenced blocks and code spans that are no HTML tag (`is_html_tag`). A Markdown autolink
+/// or an e-mail address (`/`, `:`, `@` inside) is no placeholder.
 fn placeholders(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut fenced = false;
@@ -665,7 +745,7 @@ fn placeholders(text: &str) -> Vec<String> {
                 && inner
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || " _.-".contains(c));
-            if word && !HTML_TAGS.contains(&inner.to_ascii_lowercase().as_str()) {
+            if word && !is_html_tag(inner) {
                 found.push(format!("<{inner}>"));
             }
             rest = &after[end + 1..];
@@ -681,6 +761,155 @@ fn placeholders_are_found_outside_code_and_html() {
     assert_eq!(placeholders(text), ["<fork URL>", "<TODO>", "<date>"]);
 }
 
+/// v1-2: the bare tags a README is written with are no placeholders (a table with a header,
+/// headings, a block quote, a definition list, a folded section), and the words a template leaves
+/// behind still are, whatever they are named after.
+#[test]
+fn common_html_tags_are_no_placeholders() {
+    let tags = "<table><thead><tr><th>a</th></tr></thead><tbody><tr><td nowrap>b</td></tr></tbody></table>\n\
+                <h1>x</h1> <h2>x</h2> <h3>x</h3> <h4>x</h4> <h5>x</h5> <h6>x</h6>\n\
+                <blockquote>q</blockquote> <center>c</center> <DIV> <Br/> <hr>\n\
+                <dl><dt>t</dt><dd>d</dd></dl> <details open><summary>s</summary></details>\n\
+                <kbd>Ctrl</kbd> <sup>1</sup> <picture><source media=\"x\"></picture>";
+    assert_eq!(placeholders(tags), Vec::<String>::new());
+    let left = "<name> <url> <version> <fork url> <details URL> <time> <var> <title> <h9> <thead2>";
+    assert_eq!(
+        placeholders(left),
+        [
+            "<name>",
+            "<url>",
+            "<version>",
+            "<fork url>",
+            "<details URL>",
+            "<time>",
+            "<var>",
+            "<title>",
+            "<h9>",
+            "<thead2>"
+        ]
+    );
+}
+
+/// The tag list is lower case, sorted and without repeats (a lookup by `contains` over it).
+#[test]
+fn the_html_tag_list_is_lower_case_sorted_and_unique() {
+    for pair in HTML_TAGS.windows(2) {
+        assert!(pair[0] < pair[1], "{:?} before {:?}", pair[0], pair[1]);
+    }
+    for tag in HTML_TAGS {
+        assert!(
+            tag.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()),
+            "{tag:?}"
+        );
+    }
+}
+
+/// The placeholder half of T-R4 on every push (v1-2), over the texts that exist today: the
+/// release half below runs only at a driver-bearing tag, so a README written with a stray
+/// `<name>` or `<fork URL>` outside code would first fail there. Wherever a text needs angle
+/// brackets that are no HTML tag - usage text in `README.txt`, which has no code spans - write the
+/// word without them (`NAME`) or, in the README, inside a code span; or add the element to
+/// `HTML_TAGS` if it is one GitHub renders. `NOTICE.txt` is not among them: it keeps its
+/// `<fork URL>` placeholder until the fork exists, by its own rule
+/// (`notice_txt_agrees_with_the_manifest`).
+#[test]
+fn the_texts_that_exist_keep_no_placeholders() {
+    for name in ["README.md", "NOTICE", "packaging/windows/README.txt"] {
+        let Some(text) = repo_text(name) else {
+            continue;
+        };
+        let left = placeholders(&text);
+        assert!(
+            left.is_empty(),
+            "{name} keeps placeholders: {left:?} (T-R4). Put them in a code span, write them \
+             without angle brackets, or add the HTML element to HTML_TAGS"
+        );
+    }
+}
+
+/// What a text that names the driver's source lacks (§2.6, §12.3, §12.4; T-R4's release half): the
+/// tag's URL, the commit, the predates clause, the attached archive and the fork, both copyright
+/// lines, the redistribution consent, the no-affiliation sentence, and no placeholder. One entry
+/// per missing needle, and one for the placeholders. A function of its own, so that a unit test
+/// holds it to made-up texts on every push, while the texts themselves are W8's.
+fn driver_text_problems(
+    text: &str,
+    tag: &str,
+    commit: &str,
+    archive: &str,
+    fork: &str,
+) -> Vec<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut problems = Vec::new();
+    for needle in [
+        format!("https://github.com/fxsound2/fxsound-driver/tree/{tag}"),
+        commit[..8].to_owned(),
+        "predates that tag".to_owned(),
+        archive.to_owned(),
+        fork.to_owned(),
+        // Both copyright lines (rev 2 §2.6, §6.4 T-R4).
+        "Copyright (C) 2021 FxSound LLC".to_owned(),
+        "Portions Copyright (c) 1997-2000 Microsoft Corporation".to_owned(),
+        // The redistribution consent (rev 3 §2.6, OD1; AGENTS.md §3.4).
+        "https://github.com/fxsound2/fxsound-driver/issues/10".to_owned(),
+        "https://github.com/fxsound2/fxsound-app/discussions/683".to_owned(),
+        // F5, F6: the credit with no suggestion of affiliation.
+        "not affiliated with FxSound LLC".to_owned(),
+    ] {
+        if !flat.contains(&needle) {
+            problems.push(format!("lacks {needle:?}"));
+        }
+    }
+    let left = placeholders(text);
+    if !left.is_empty() {
+        problems.push(format!("keeps placeholders: {left:?}"));
+    }
+    problems
+}
+
+#[test]
+fn the_needles_of_a_driver_text_are_each_asked_for() {
+    let (tag, commit, archive, fork) = (
+        "v14.1.0.0",
+        "2771cd28aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "fxsound-driver-v14.1.0.0-source.zip",
+        "https://github.com/example/fxsound-driver",
+    );
+    let needles = [
+        "https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0",
+        "2771cd28",
+        "predates that tag",
+        archive,
+        fork,
+        "Copyright (C) 2021 FxSound LLC",
+        "Portions Copyright (c) 1997-2000 Microsoft Corporation",
+        "https://github.com/fxsound2/fxsound-driver/issues/10",
+        "https://github.com/fxsound2/fxsound-app/discussions/683",
+        "not affiliated with FxSound LLC",
+    ];
+    // Line ends and runs of spaces do not matter to the needles.
+    let good = needles.join("\n  ");
+    assert_eq!(
+        driver_text_problems(&good, tag, commit, archive, fork),
+        Vec::<String>::new()
+    );
+    for (i, needle) in needles.iter().enumerate() {
+        let without: Vec<&str> = needles
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, n)| *n)
+            .collect();
+        let problems = driver_text_problems(&without.join(" "), tag, commit, archive, fork);
+        assert_eq!(problems.len(), 1, "{needle}: {problems:?}");
+        assert!(problems[0].contains(needle), "{needle}: {problems:?}");
+    }
+    let marked = format!("{good} <details open>fine</details> <fork URL>");
+    let problems = driver_text_problems(&marked, tag, commit, archive, fork);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("<fork URL>"), "{problems:?}");
+}
 /// T-R4's release half: a release whose installers carry the driver (`bundle = true`) names its
 /// source in the README, `NOTICE` and `README.txt` as §12 writes it — the tag's URL, the commit,
 /// the predates clause, the attached archive and the fork — and carries what FxSound LLC's
@@ -711,31 +940,11 @@ fn a_driver_release_names_the_drivers_source_honestly() {
     assert!(!fork.is_empty(), "a driver release without the fork (OA1)");
     for name in ["README.md", "NOTICE", "packaging/windows/README.txt"] {
         let text = repo_text(name).unwrap_or_else(|| panic!("{name} is missing"));
-        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        for needle in [
-            format!("https://github.com/fxsound2/fxsound-driver/tree/{tag}"),
-            commit[..8].to_owned(),
-            "predates that tag".to_owned(),
-            archive.to_owned(),
-            fork.to_owned(),
-            // Both copyright lines (rev 2 §2.6, §6.4 T-R4).
-            "Copyright (C) 2021 FxSound LLC".to_owned(),
-            "Portions Copyright (c) 1997-2000 Microsoft Corporation".to_owned(),
-            // The redistribution consent (rev 3 §2.6, OD1; AGENTS.md §3.4).
-            "https://github.com/fxsound2/fxsound-driver/issues/10".to_owned(),
-            "https://github.com/fxsound2/fxsound-app/discussions/683".to_owned(),
-            // F5, F6: the credit with no suggestion of affiliation.
-            "not affiliated with FxSound LLC".to_owned(),
-        ] {
-            assert!(
-                flat.contains(&needle),
-                "{name} lacks {needle:?} (design §2.6, §12.3, §12.4, T-R4)"
-            );
-        }
-        let left = placeholders(&text);
+        let problems = driver_text_problems(&text, tag, commit, archive, fork);
         assert!(
-            left.is_empty(),
-            "{name} keeps placeholders: {left:?} (T-R4)"
+            problems.is_empty(),
+            "{name}: {} (design §2.6, §12.3, §12.4, T-R4)",
+            problems.join("; ")
         );
     }
     eprintln!(
