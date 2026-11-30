@@ -991,5 +991,14 @@ const fn civil_from_days(days: u64) -> (u64, u64, u64) {
     (year, month, day)
 }
 
+// The helper's side of the formats: the (date, version) order, the whole record, the tag.
+mod helper;
+pub use helper::{
+    DevnodeStep, DriverDate, DriverVer, RECORD_VALUE_NAMES, RecordData, TagData, TagValue,
+    found_devnode_line, found_package_line, kept_at_uninstall, kind_key, previous_line,
+};
+
+#[cfg(test)]
+mod helper_tests;
 #[cfg(test)]
 mod tests;
