@@ -1,5 +1,5 @@
 //! The crash guard's decisions (the driver design §4.8, D14 and D30; K10): pure, beside the mark
-//! file they read and write. The Windows process that acts on them is [`crate::win::guard`].
+//! file they read and write. The Windows process that acts on them is `crate::win::guard`.
 //!
 //! Every CrossFX instance on Windows starts one guard, `crossfx.exe --guard <pid>`, as its engine
 //! starts, whatever the sound mode — `none` included — and the guard lives as long as its parent.
