@@ -414,6 +414,13 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
         "a doc comment: the original's preset folder, never read",
     ),
     (
+        "packaging/check-release-assets.sh",
+        Rule::HardwareId,
+        1,
+        "the release's own check refuses an asset whose name says fxsound or fxvad (T-R8): a file \
+         name, matched in a release folder, never a device or a driver",
+    ),
+    (
         "packaging/windows/driver-legs.ps1",
         Rule::HardwareId,
         5,
