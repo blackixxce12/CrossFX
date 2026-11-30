@@ -225,6 +225,30 @@ fn every_field_is_present_and_well_formed() {
     );
 }
 
+/// The setup program's driver page names the source by the manifest's tag and the first eight
+/// digits of its commit (design §12.4; `crossfx.iss`'s `FxvadSourceTag`, `FxvadSourceCommit`), so a
+/// pin bump that misses the setup fails here.
+#[test]
+fn the_setup_programs_driver_page_names_the_manifests_source() {
+    let m = manifest();
+    let source = table(&m, "source");
+    let path = fxvad_dir().join("../crossfx.iss");
+    let iss = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n");
+    let tag = string(source, "tag", "[source]");
+    let commit = string(source, "commit", "[source]");
+    for line in [
+        format!("#define FxvadSourceTag \"{tag}\""),
+        format!("#define FxvadSourceCommit \"{}\"", &commit[..8]),
+    ] {
+        assert!(
+            iss.lines().any(|l| l.trim() == line),
+            "crossfx.iss lacks {line:?}"
+        );
+    }
+}
+
 #[test]
 fn the_bundled_driver_and_its_source_are_crossfx_cores() {
     let m = manifest();

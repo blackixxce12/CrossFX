@@ -369,6 +369,12 @@ Write-Host "WiX:        $($wix.Path) $($wix.Version)"
 
 if ($Binary) {
     $exe = (Resolve-Path -LiteralPath $Binary).Path
+    # The driver helper every setup program carries (crossfx.iss's HelperFile, driver design rev 3
+    # D2): the one built beside the given binary. Which editions are built, and from where, is W4's.
+    $helper = Join-Path (Split-Path -Parent $exe) 'crossfx-driver-setup.exe'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw "$helper does not exist: -Binary needs crossfx-driver-setup.exe beside it"
+    }
     Write-Step "Packing $exe"
 } else {
     Write-Step 'cargo build --release --locked -p crossfx-app'
@@ -567,6 +573,8 @@ Invoke-Tool $iscc @(
     "/DAppVersion=$treeVersion",
     "/DAppVersionNumeric=$numeric.0",
     "/DStageDir=$stage",
+    # Never staged: the .zip packs the stage and carries no helper (crossfx.iss, HelperFile).
+    "/DHelperFile=$helper",
     "/DIconFile=$icon",
     "/DOutputDir=$dist",
     "/DOutputBaseFilename=$base-setup",
