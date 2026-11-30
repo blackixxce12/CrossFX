@@ -457,10 +457,13 @@
          record; 3, the original FxSound is installed - "remove", which then changes nothing but
          CrossFX's record (R1); 2, nothing of CrossFX's, and 9, a program named FxSound.exe runs,
          and every other code - nothing. cmd.exe tells the codes apart with "if errorlevel N"
-         (N or more), from the highest down, so that one branch runs; a code below 0 (an abnormal
-         end) matches none. -->
+         (N or more): below 5, then 4, else 3, else from 0 up to 1, so that one branch at most
+         runs and a code below 0 (an abnormal end) or of 5 and more matches none; %h is the
+         helper's quoted path, which keeps the line within the 255 characters of the
+         CustomAction table's Target column (ICE03). Checked against a stand-in program for the
+         codes -1, 0 to 5, 9, 30 and 0xC0000409 (engineer-4.md). -->
     <SetProperty Id="FxvadRemove" Sequence="execute" Before="FxvadRemove"
-                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; remove --dry-run &amp; if errorlevel 5 (ver&gt;nul) else if errorlevel 4 (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; forget) else if errorlevel 3 (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; remove) else if errorlevel 1 (ver&gt;nul) else if errorlevel 0 (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; remove)&quot;" />
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;for %h in (&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot;) do @(%h remove --dry-run &amp; if not errorlevel 5 if errorlevel 4 (%h forget) else if errorlevel 3 (%h remove) else if not errorlevel 1 if errorlevel 0 (%h remove))&quot;" />
     <CustomAction Id="FxvadRemove" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
     <!-- The helper's last outcome (FxvadOutcome, FxvadOutcomeTime under HKLM\SOFTWARE\CrossFX,

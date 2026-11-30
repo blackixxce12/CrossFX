@@ -669,12 +669,11 @@ fn the_packages_driver_steps_are_1_1_0s() {
         "{remove}"
     );
     let branches = [
-        format!("{helper} remove --dry-run &amp; "),
-        "if errorlevel 5 (ver&gt;nul) ".to_owned(),
-        format!("else if errorlevel 4 ({helper} forget) "),
-        format!("else if errorlevel 3 ({helper} remove) "),
-        "else if errorlevel 1 (ver&gt;nul) ".to_owned(),
-        format!("else if errorlevel 0 ({helper} remove)&quot;"),
+        format!("for %h in ({helper}) do @("),
+        "%h remove --dry-run &amp; ".to_owned(),
+        "if not errorlevel 5 if errorlevel 4 (%h forget) ".to_owned(),
+        "else if errorlevel 3 (%h remove) ".to_owned(),
+        "else if not errorlevel 1 if errorlevel 0 (%h remove))&quot;".to_owned(),
     ];
     assert_eq!(
         remove,
@@ -683,6 +682,18 @@ fn the_packages_driver_steps_are_1_1_0s() {
             branches.concat()
         )
     );
+    // Within the CustomAction table's Target column (ICE03), as Windows Installer stores it.
+    for action in [
+        "SetFxvadRemove",
+        "SetFxvadForgetOutcome",
+        "SetFxvadInstallNew",
+    ] {
+        let stored = set(action)
+            .replace("&quot;", "\"")
+            .replace("&amp;", "&")
+            .replace("&gt;", ">");
+        assert!(stored.len() <= 255, "{action} is {} long", stored.len());
+    }
     // The helper's outcome values go on a real uninstall, in every form; nothing else of CrossFX's
     // key, and never the record (section 3.2 item 8).
     {

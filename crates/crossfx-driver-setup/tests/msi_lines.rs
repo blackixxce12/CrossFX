@@ -11,7 +11,12 @@ const HELPER: &str = "[INSTALLFOLDER]crossfx-driver-setup.exe&quot;";
 
 /// Every argument list the package gives the helper, as written, in order.
 fn msi_lines() -> Vec<String> {
-    let wxs = include_str!("../../../packaging/windows/crossfx.wxs").replace("\r\n", "\n");
+    // FxvadRemove's cmd.exe line names the helper once, as the loop variable %h.
+    let helper = "&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot;";
+    let wxs = include_str!("../../../packaging/windows/crossfx.wxs")
+        .replace("\r\n", "\n")
+        .replace(&format!("for %h in ({helper}) do @("), "@(")
+        .replace("(%h ", &format!("({helper} "));
     wxs.match_indices(HELPER)
         .map(|(at, _)| {
             let rest = &wxs[at + HELPER.len()..];
