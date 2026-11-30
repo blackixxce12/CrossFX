@@ -20,6 +20,12 @@ path = "src/main.rs"
 # can be tried (design of the speed modes, §8.3 L7). packaging/windows/build-windows.ps1 turns it
 # on only for an `-rc` version; the release workflows never do (tests/rc_test_knobs.rs).
 rc-test-knobs = []
+# The crash-test build of the driver design §4.8 (T-C15 on a CI runner, T-M8a in the driver
+# gate's kit; the owner's answer to DR-6), never in a release: on Windows the main instance panics 61 s
+# after its start, so that the crash guard's restart after a crash can be checked (src/crash_test.rs).
+# Only packaging/windows/build-windows.ps1 -CrashTest and the CI leg turn it on; under
+# CROSSFX_RELEASE_BUILD=1 build.rs refuses it (tests/crash_test_build.rs). Nothing on Linux.
+crash-test = []
 
 [dependencies]
 crossfx-core = { workspace = true }

@@ -30,8 +30,12 @@
       - the second build is the same commit's: the files compiled into its setup program are the
         gate's, byte for byte (their Inno manifests), its .msi installs the same files; and its
         version is higher, in the .msi's ProductVersion and the setup program's FileVersion;
-      - the crash-test setup program is named crossfx-<v>-crashtest-windows-x64-setup.exe, and it
-        is the only kit file whose name says crashtest;
+      - the crash-test setup program is named crossfx-<v>-crashtest-windows-x64-setup.exe for the
+        gate's own <v>, and it is the only kit file whose name says crashtest; its version
+        information says "crash-test build, never published" (T-B4); the files compiled into it
+        are the gate's, byte for byte, but crossfx.exe, the crash-test binary (its Inno manifest,
+        -CrashTestManifest): the same commit's build, so that a repeat of T-M8a after a fix runs
+        on that fixed commit's own kit (section 4.8, R4-2);
       - the source archive is the manifest's [source] archive;
       - no kit file is an APO's or an FxSound LLC installer tool (T-B7, the gate's kit included);
         the step files carry no program, package or driver file;
@@ -48,6 +52,10 @@
     The crash-test setup program (build-windows.ps1 -CrashTest). Required in CI; a local test may
     leave it out, and the kit then says it has none.
 
+.PARAMETER CrashTestManifest
+    The crash-test setup program's Inno manifest; target\windows-package-crashtest\setup-manifest.txt
+    when omitted.
+
 .PARAMETER SourceZip
     fetch-fxvad.ps1 -SourceZip's archive.
 #>
@@ -60,6 +68,7 @@ param(
     [string]$UpgradeDir,
     [string]$UpgradeManifest,
     [string]$CrashTestSetup,
+    [string]$CrashTestManifest,
     [Parameter(Mandatory = $true)]
     [string]$SourceZip,
     [string]$StepsDir
@@ -83,6 +92,7 @@ if (-not $GateManifest) { $GateManifest = Join-Path $root 'target\windows-packag
 if (-not $UpgradeDir) { $UpgradeDir = Join-Path $root 'target\windows-package-upgradetest\out' }
 if (-not $UpgradeManifest) { $UpgradeManifest = Join-Path $root 'target\windows-package-upgradetest\setup-manifest.txt' }
 if (-not $StepsDir) { $StepsDir = Join-Path $here 'gate-kit' }
+if (-not $CrashTestManifest) { $CrashTestManifest = Join-Path $root 'target\windows-package-crashtest\setup-manifest.txt' }
 $OutDir = [System.IO.Path]::GetFullPath($OutDir)
 
 $refusal = Get-KitRefusal -InCi:$inCi -ReleaseBuild:($env:CROSSFX_RELEASE_BUILD -eq '1') -CrashTestSetup $CrashTestSetup `
@@ -126,6 +136,7 @@ if ($CrashTestSetup) {
         throw "$crash is not named crossfx-<version>-crashtest-windows-x64-setup.exe"
     }
     Assert-SidecarSha256 $crash
+    Assert-CrashTestFacts (Read-SetupFacts $gate.Setup (Read-InnoManifest $GateManifest)) (Read-SetupFacts $crash (Read-InnoManifest $CrashTestManifest))
 }
 
 Write-Step 'The driver''s source archive'
@@ -182,6 +193,7 @@ $info = @(
     "    $(Split-Path -Leaf $upgrade.Msi)",
     'the crash-test setup program for T-M8a:',
     "    $(if ($crash) { Split-Path -Leaf $crash } else { 'none in this kit' })",
+    '    (this commit''s; a repeat of T-M8a after a fix takes the fixed commit''s own kit)',
     "the driver's source:",
     "    $(Split-Path -Leaf $SourceZip)",
     'the checklist and the step files:'

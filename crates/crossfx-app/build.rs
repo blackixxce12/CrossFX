@@ -20,10 +20,26 @@
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    refuse_the_crash_test_build_in_a_release();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     resources::embed();
+}
+
+/// The release workflow sets `CROSSFX_RELEASE_BUILD=1` on every job; a build with the cargo
+/// feature `crash-test` (the driver design §4.8: a build that crashes on purpose, for T-C15 and
+/// T-M8a, never released) fails there, whatever started it (T-B10, the second of its two
+/// refusals; `packaging/windows/build-windows.ps1` refuses `-CrashTest` first).
+fn refuse_the_crash_test_build_in_a_release() {
+    println!("cargo::rerun-if-env-changed=CROSSFX_RELEASE_BUILD");
+    let crash_test = std::env::var_os("CARGO_FEATURE_CRASH_TEST").is_some();
+    let release = std::env::var("CROSSFX_RELEASE_BUILD").is_ok_and(|value| value.trim() == "1");
+    assert!(
+        !(crash_test && release),
+        "the cargo feature crash-test makes the crash-test build (the driver design section 4.8), \
+         which is never released: refused under CROSSFX_RELEASE_BUILD=1"
+    );
 }
 
 #[cfg(windows)]

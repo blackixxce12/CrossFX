@@ -25,6 +25,7 @@
              size and SHA-256 against the manifest's placed values (placed_sha256 for the INF),
              and, with the package, `signtool verify /c fxvadntamd64.cat` for the INF and the .sys
              under the manifest's [verify] signtool_policy, plus the catalog byte search.
+      T-B10  no file of the image holds the crash-test build's marker (design section 4.8).
 
     build-windows.ps1 -AdminImage runs this for the published .msi of a CI build. Written for
     Windows PowerShell 5.1. ASCII only.
@@ -188,4 +189,9 @@ $checkPlaced = {
 
 Invoke-MsiImageCheck $ImageDir $msiLeaf (Read-MsiTables $Msi) $expected -Driver $driver `
     -noticeSource (Join-Path $here 'fxvad\NOTICE.txt') -CheckPlaced $checkPlaced
+
+# T-B10: nothing in the image is the crash-test build's (section 4.8): every file of it, CrossFX's
+# folder and the administrative copy of the package alike, is scanned for the crash-test marker.
+Write-Step "T-B10: $msiLeaf's administrative image holds nothing of the crash-test build"
+Assert-NoCrashTestMarker "$msiLeaf's administrative image" @($ImageDir)
 Write-Host "The administrative image of $msiLeaf checks."

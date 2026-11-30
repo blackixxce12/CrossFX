@@ -683,11 +683,13 @@ function Assert-LiteZip([string]$zip, [string]$base, [string[]]$stagedRelative) 
 
 # T-B4 over a built setup program's version information: CI's server build says so, the
 # published one never does (crossfx.iss, VersionInfoDescription); nor does it say what the driver
-# gate's second build for T-M10 says (-UpgradeTest).
+# gate's second build for T-M10 says (-UpgradeTest), nor what the crash-test build for T-M8a says
+# (-CrashTest).
 $CiSetupDescription = 'CrossFX Setup (CI-only server test build, never published)'
 # Inno keeps at most 60 characters of VersionInfoDescription (it cut a longer text short).
 $UpgradeTestSetupDescription = 'CrossFX Setup (gate upgrade test, never published)'
-function Assert-SetupDescription([string]$setup, [switch]$CiServer, [switch]$UpgradeTest) {
+$CrashTestSetupDescription = 'CrossFX Setup (crash-test build, never published)'
+function Assert-SetupDescription([string]$setup, [switch]$CiServer, [switch]$UpgradeTest, [switch]$CrashTest) {
     $name = Split-Path -Leaf $setup
     $description = Get-FileDescription $setup
     if ($CiServer) {
@@ -697,6 +699,10 @@ function Assert-SetupDescription([string]$setup, [switch]$CiServer, [switch]$Upg
     } elseif ($UpgradeTest) {
         if ($description -cne $UpgradeTestSetupDescription) {
             throw "T-B4: $name is the driver gate's upgrade test build but says '$description'"
+        }
+    } elseif ($CrashTest) {
+        if ($description -cne $CrashTestSetupDescription) {
+            throw "T-B4: $name is the crash-test build but says '$description'"
         }
     } elseif ($description -cne 'CrossFX Setup') {
         throw "T-B4: $name says '$description'; the published setup program is built without CiServerDriverTest"
@@ -735,10 +741,30 @@ function Get-ManifestBundle([string]$manifest) {
 #     (CROSSFX_RELEASE_BUILD=1) and in CI only a workflow_dispatch run's (the gate's kit);
 #   - -AdminImage (T-B3, T-B9: msiexec /a) runs on a GitHub-hosted runner only, for installers
 #     built with fetch-fxvad.ps1's output (the .msi carries the driver's licences at least).
+#   - -CrashTest (the crash-test setup program for T-M8a, section 4.8; the owner's DR-6 (b)) is
+#     never a release build's (CROSSFX_RELEASE_BUILD=1: T-B10's first refusal, crossfx-app's
+#     build script the second), is the installers' with the driver (it installs over the gate's
+#     driver-bearing build, keeping its tasks), builds its own binary (no -Binary) under its own
+#     stamp (no -Version) and only a setup program (no -CiVariants, no -AdminImage), is not also
+#     -UpgradeStamp, and in CI is only a workflow_dispatch run's (the gate's kit).
 function Get-BuildRefusal([string]$Edition, [switch]$Driver, [switch]$CiVariants, [string]$FxvadDir,
     [string]$FxvadManifest, [string]$FxvadTestHooks, [switch]$InCi, [switch]$Bundle, [string]$RefType,
     [string]$EventName, [switch]$UpgradeStamp, [string]$AdminImage, [string]$Version, [switch]$ReleaseBuild,
-    [string]$RunnerEnvironment) {
+    [string]$RunnerEnvironment, [switch]$CrashTest, [string]$Binary) {
+    if ($CrashTest) {
+        if ($ReleaseBuild) {
+            return '-CrashTest makes the crash-test setup program for T-M8a, which is never released: refused under CROSSFX_RELEASE_BUILD=1 (T-B10)'
+        }
+        if ($Edition -ne 'installers' -or -not $Driver) {
+            return '-CrashTest is the gate''s kit''s crash-test setup program, which installs over the gate''s build with the driver: -Edition installers -Driver'
+        }
+        if ($Binary -or $Version -or $CiVariants -or $AdminImage -or $UpgradeStamp) {
+            return '-CrashTest builds its own binary with the cargo feature crash-test, stamps the version itself and makes one setup program only: no -Binary, -Version, -CiVariants, -AdminImage or -UpgradeStamp'
+        }
+        if ($InCi -and $EventName -ne 'workflow_dispatch') {
+            return "-CrashTest is the gate's kit's, built in a workflow_dispatch run only; not in a '$EventName' build"
+        }
+    }
     if ($Edition -eq 'lite' -and ($Driver -or $FxvadDir -or $CiVariants -or $FxvadManifest -or $FxvadTestHooks -or $UpgradeStamp -or $AdminImage)) {
         return 'the lite edition carries no driver, no driver licence and no helper: -Driver, -FxvadDir, -CiVariants, -FxvadManifest, -FxvadTestHooks, -UpgradeStamp and -AdminImage are for the installers'
     }
@@ -1198,4 +1224,162 @@ function Assert-UpgradeFacts([hashtable]$gate, [hashtable]$second) {
         throw "the second build's setup program is version $($second.FileVersion), not above the gate's $($gate.FileVersion)"
     }
     Write-Host "T-M10's second build: $($second.Version) over $($gate.Version), the same $($gate.InnoFiles.Count) files"
+}
+
+# ---------------------------------------------------------------- T-B10: the crash-test build
+
+# The crash-test build's marker (driver design rev 3, section 4.8; D30, the owner's DR-6 (b)):
+# crossfx-app's cargo feature crash-test compiles it in (crates/crossfx-app/src/crash_test.rs),
+# and no other build may hold it. T-B10 scans every Windows payload a release can carry for it -
+# the stage the setup program is built from (with the helper and the custom-action DLL), the .msi's
+# administrative image and the .zip's entries - and fails the job on a hit; T-R10 repeats the scan
+# on what the release publishes. Looked for as ASCII and as UTF-16LE bytes.
+$CrashTestMarker = 'CROSSFX_CRASH_TEST_BUILD'
+
+# The marker's byte forms, each as a Latin-1 string (one char per byte), for an ordinal search.
+function Get-CrashTestMarkerNeedles {
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $ascii = [System.Text.Encoding]::ASCII.GetBytes($CrashTestMarker)
+    $utf16 = [System.Text.Encoding]::Unicode.GetBytes($CrashTestMarker)
+    return @($latin1.GetString($ascii), $latin1.GetString($utf16))
+}
+
+# Whether $bytes hold the marker in either form.
+function Test-CrashTestMarker([byte[]]$bytes) {
+    if ($null -eq $bytes -or $bytes.Length -eq 0) {
+        return $false
+    }
+    $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+    foreach ($needle in (Get-CrashTestMarkerNeedles)) {
+        if ($text.IndexOf($needle, [System.StringComparison]::Ordinal) -ge 0) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# Every file of $paths (files, or folders walked whole) that holds the marker, by full path.
+function Get-CrashTestMarkerHits([string[]]$paths) {
+    $hits = New-Object System.Collections.Generic.List[string]
+    foreach ($path in $paths) {
+        if (-not $path) {
+            continue
+        }
+        if (Test-Path -LiteralPath $path -PathType Container) {
+            $files = @((Get-FolderFiles $path).Values | ForEach-Object { $_.Path } | Sort-Object)
+        } elseif (Test-Path -LiteralPath $path -PathType Leaf) {
+            $files = @($path)
+        } else {
+            throw "T-B10: $path does not exist"
+        }
+        foreach ($file in $files) {
+            if (Test-CrashTestMarker ([System.IO.File]::ReadAllBytes($file))) {
+                $hits.Add($file)
+            }
+        }
+    }
+    return $hits.ToArray()
+}
+
+# T-B10 over files and folders a release can carry: none holds the marker. $what names them in the
+# message; the count of files scanned is printed.
+function Assert-NoCrashTestMarker([string]$what, [string[]]$paths) {
+    $hits = @(Get-CrashTestMarkerHits $paths)
+    if ($hits.Count -gt 0) {
+        throw "T-B10: $what holds the crash-test build's marker $CrashTestMarker in $($hits -join ', '); the crash-test build is never shipped"
+    }
+    $count = 0
+    foreach ($path in $paths | Where-Object { $_ }) {
+        $count += if (Test-Path -LiteralPath $path -PathType Container) { (Get-FolderFiles $path).Count } else { 1 }
+    }
+    Write-Host "T-B10 ${what}: $count files, none the crash-test build's"
+}
+
+# T-B10 over a .zip's entries, read from the archive.
+function Assert-NoCrashTestMarkerInZip([string]$zip) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $name = Split-Path -Leaf $zip
+    $hits = New-Object System.Collections.Generic.List[string]
+    $count = 0
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($entry in @($archive.Entries | Where-Object { $_.Name })) {
+            $count++
+            $stream = $entry.Open()
+            try {
+                $buffer = New-Object System.IO.MemoryStream
+                $stream.CopyTo($buffer)
+                if (Test-CrashTestMarker $buffer.ToArray()) {
+                    $hits.Add($entry.FullName)
+                }
+            } finally {
+                $stream.Dispose()
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    if ($hits.Count -gt 0) {
+        throw "T-B10: $name holds the crash-test build's marker $CrashTestMarker in $($hits -join ', '); the crash-test build is never shipped"
+    }
+    Write-Host "T-B10 ${name}: $count entries, none the crash-test build's"
+}
+
+# The other side of T-B10, for the crash-test build itself (build-windows.ps1 -CrashTest): its
+# crossfx.exe must hold the marker - so the scan is known to find it - and nothing else of its
+# stage may.
+function Assert-CrashTestBinary([string]$exe, [string[]]$others) {
+    if (-not (Test-CrashTestMarker ([System.IO.File]::ReadAllBytes($exe)))) {
+        throw "T-B10: $exe was built with the cargo feature crash-test but holds no $CrashTestMarker; the scan would not see it"
+    }
+    $hits = @(Get-CrashTestMarkerHits $others)
+    if ($hits.Count -gt 0) {
+        throw "T-B10: only crossfx.exe of the crash-test build holds $CrashTestMarker, not $($hits -join ', ')"
+    }
+    Write-Host "T-B10 the crash-test build: $(Split-Path -Leaf $exe) holds its marker, and nothing else does"
+}
+
+# What Assert-CrashTestFacts compares, read from a setup program and its Inno manifest: the version
+# its name says (crossfx-<version>-windows-x64-setup.exe), its version information, and the files
+# compiled in as '<name>|<SHA-256>'.
+function Read-SetupFacts([string]$setup, [hashtable]$innoManifest) {
+    return @{
+        Version = (Split-Path -Leaf $setup) -replace '^crossfx-(.+)-windows-x64-setup\.exe$', '$1'
+        Description = Get-FileDescription $setup
+        InnoFiles = @($innoManifest.Keys | ForEach-Object { "$(Split-Path -Leaf $_)|$($innoManifest[$_])".ToLowerInvariant() } | Sort-Object)
+    }
+}
+
+# The crash-test setup program for T-M8a against the gate's setup program (gate-kit.ps1; section
+# 4.8, R4-2: a repeat runs on the fixed commit's own kit, so the three files are always one
+# commit's): named for the gate's version with -crashtest; its version information the crash-test
+# build's (T-B4); the driver in both; every file compiled in the gate's byte for byte but
+# crossfx.exe, which must differ (the crash-test binary). Facts from Read-SetupFacts.
+function Assert-CrashTestFacts([hashtable]$gate, [hashtable]$crash) {
+    if ($crash.Version -cne "$($gate.Version)-crashtest") {
+        throw "the crash-test setup program is named for $($crash.Version), not the gate's $($gate.Version)-crashtest; the kit's three builds are one commit's"
+    }
+    if ($crash.Description -cne $CrashTestSetupDescription) {
+        throw "T-B4: the crash-test setup program says '$($crash.Description)'"
+    }
+    foreach ($facts in @($gate, $crash)) {
+        if (-not @($facts.InnoFiles | Where-Object { $_.StartsWith('fxvad.sys|') })) {
+            throw "the $($facts.Version) setup program carries no driver; T-M8a installs the crash-test build over the gate's driver-bearing install"
+        }
+    }
+    $gateExe = @($gate.InnoFiles | Where-Object { $_.StartsWith('crossfx.exe|') })
+    $crashExe = @($crash.InnoFiles | Where-Object { $_.StartsWith('crossfx.exe|') })
+    if ($gateExe.Count -ne 1 -or $crashExe.Count -ne 1) {
+        throw "the gate's and the crash-test setup programs must carry one crossfx.exe each"
+    }
+    if ($gateExe[0] -eq $crashExe[0]) {
+        throw "the crash-test setup program carries the gate's crossfx.exe; it must carry the crash-test build"
+    }
+    $gateRest = @($gate.InnoFiles | Where-Object { -not $_.StartsWith('crossfx.exe|') })
+    $crashRest = @($crash.InnoFiles | Where-Object { -not $_.StartsWith('crossfx.exe|') })
+    if (@(Compare-Object $gateRest $crashRest).Count -gt 0) {
+        throw "the crash-test setup program's files other than crossfx.exe are not the gate's byte for byte; it is not the same commit's build"
+    }
+    Write-Host "T-M8a's crash-test build: $($crash.Version), the gate's $($gateRest.Count) other files and its own crossfx.exe"
 }

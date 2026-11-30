@@ -4913,7 +4913,7 @@ impl App {
     #[must_use]
     pub fn settings_state(&self) -> SettingsState {
         let mut state = SettingsState::new(self.settings.clone());
-        state.version = env!("CARGO_PKG_VERSION").to_owned();
+        state.version = crate::crash_test::display_version();
         state.launch_on_startup = crate::platform::autostart_enabled();
         state.wireplumber_hook = self.wireplumber.state();
         state.devices = self.device_rows(DeviceDirection::Output);

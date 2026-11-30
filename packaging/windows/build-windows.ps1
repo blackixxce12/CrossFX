@@ -82,6 +82,10 @@
              manifest's placed SHA-256 and the package against fxvadntamd64.cat (signtool verify
              /c under the manifest's policy). The stage itself is checked the same way before
              either installer is built from it (fetch-fxvad.ps1 -CheckDir, above).
+      T-B10  no file of the stage, the driver's staged tree, the helper, the custom-action DLL,
+             the .zip's entries or (with -AdminImage) the .msi's administrative image holds the
+             crash-test build's marker (section 4.8); the crash-test build (-CrashTest) is held
+             the other way round, its crossfx.exe the only file with it.
 
     Needs cargo (unless -Binary is given), and for the installers Inno Setup 6.3 or later
     (ISCC.exe on PATH, in its default folder, or named by the ISCC environment variable) and WiX
@@ -156,6 +160,21 @@
     into which each build makes its own subfolder. msiexec /a installs nothing, but runs only on a
     GitHub-hosted runner: refused anywhere else, and without -FxvadDir.
 
+.PARAMETER CrashTest
+    The crash-test setup program for the driver gate's step T-M8a (design section 4.8; the owner's
+    DR-6 (b)): -Edition installers -Driver only. crossfx.exe is built with the cargo feature
+    crash-test (its main instance panics 61 s after its start, so that the crash guard's restart
+    can be checked; its --version adds "crash-test build, not for release"), the setup program
+    reports <version>-crashtest and its version information says "crash-test build, never
+    published", and the one file it makes, crossfx-<version>-crashtest-windows-x64-setup.exe, goes
+    to target\windows-package-crashtest\out, never dist\: no .msi and no .zip. T-B10 holds the
+    other way round here: crossfx.exe must carry the marker, and nothing else of the stage may.
+    Refused under CROSSFX_RELEASE_BUILD=1 (and crossfx-app's build script refuses the feature
+    there as well), with -Binary, -Version, -CiVariants, -AdminImage or -UpgradeStamp, and in CI
+    outside a workflow_dispatch run. It goes only into the gate's kit (gate-kit.ps1
+    -CrashTestSetup), never into a release (T-R10). Its cargo build replaces
+    target\release\crossfx.exe: build it after any build that packs that file with -Binary.
+
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1
 
@@ -174,7 +193,8 @@ param(
     [string]$FxvadTestHooks,
     [switch]$CiVariants,
     [switch]$UpgradeStamp,
-    [string]$AdminImage
+    [string]$AdminImage,
+    [switch]$CrashTest
 )
 
 Set-StrictMode -Version Latest
@@ -406,7 +426,8 @@ $bundle = Get-ManifestBundle $repoManifest
 $refusal = Get-BuildRefusal -Edition $Edition -Driver:$Driver -CiVariants:$CiVariants -FxvadDir $FxvadDir `
     -FxvadManifest $FxvadManifest -FxvadTestHooks $FxvadTestHooks -InCi:$inCi -Bundle:$bundle `
     -RefType $env:GITHUB_REF_TYPE -EventName $env:GITHUB_EVENT_NAME -UpgradeStamp:$UpgradeStamp -AdminImage $AdminImage `
-    -Version $Version -ReleaseBuild:($env:CROSSFX_RELEASE_BUILD -eq '1') -RunnerEnvironment $env:RUNNER_ENVIRONMENT
+    -Version $Version -ReleaseBuild:($env:CROSSFX_RELEASE_BUILD -eq '1') -RunnerEnvironment $env:RUNNER_ENVIRONMENT `
+    -CrashTest:$CrashTest -Binary $Binary
 if ($refusal) {
     throw $refusal
 }
@@ -448,6 +469,14 @@ if ($UpgradeStamp) {
     $appVersion = "$major.$minor.$patch-upgradetest"
     $Version = $appVersion
 }
+# The crash-test setup program for T-M8a (-CrashTest; section 4.8, the owner's DR-6 (b)): the
+# tree's version with the suffix -crashtest, the same numbers (it installs over the gate's build and
+# the gate's build back over it, as the same version would); crossfx.exe adds "crash-test build,
+# not for release" to its --version.
+if ($CrashTest) {
+    $appVersion = "$treeVersion-crashtest"
+    $Version = $appVersion
+}
 if ($major -gt 255 -or $minor -gt 255 -or $patch -gt 65535) {
     throw "$appVersion does not fit an MSI version (at most 255.255.65535)"
 }
@@ -457,6 +486,10 @@ $base = "crossfx-$Version-windows-x64"
 if ($UpgradeStamp) {
     $work = Join-Path $root 'target\windows-package-upgradetest'
     $dist = Join-Path $work 'out'
+} elseif ($CrashTest) {
+    # Never dist\, which CI uploads as the installers' package artefact: the kit takes it from here.
+    $work = Join-Path $root 'target\windows-package-crashtest'
+    $dist = Join-Path $work 'out'
 } else {
     $dist = Join-Path $root 'dist'
     $work = Join-Path $root 'target\windows-package'
@@ -465,6 +498,9 @@ $stage = Join-Path $work 'stage'
 $icon = Join-Path $root 'assets\windows\crossfx.ico'
 
 $what = if ($installers -and $Driver) { "$Edition, with FxSound LLC's driver" } elseif ($installers) { "$Edition, without the driver" } else { $Edition }
+if ($CrashTest) {
+    $what += '; the crash-test setup program for T-M8a, never published'
+}
 Write-Step "CrossFX $treeVersion (installers report $appVersion; files named $base; edition $what)"
 
 # Before the build, which is the long part: a missing tool should not wait for it.
@@ -522,6 +558,13 @@ if ($Binary) {
             $cargoArgs += @('--features', 'rc-test-knobs')
             Write-Host 'Release candidate: built with the cargo feature rc-test-knobs'
         }
+        # The crash-test build for T-M8a (section 4.8): the cargo feature crash-test, which
+        # crossfx-app's build script refuses under CROSSFX_RELEASE_BUILD=1 as Get-BuildRefusal
+        # refuses -CrashTest (crates/crossfx-app/tests/crash_test_build.rs holds this one place).
+        if ($CrashTest) {
+            $cargoArgs += @('--features', 'crash-test')
+            Write-Host 'Crash-test build: built with the cargo feature crash-test, never published'
+        }
         Invoke-Tool $cargo.Source $cargoArgs
         if ($installers) {
             # The driver helper (driver design rev 3 section 3.2 item 4): its own binary of the
@@ -550,10 +593,13 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "$exe does not exist"
 }
 
-# The binary has to be this tree's: `crossfx --version` prints "crossfx <version>".
+# The binary has to be this tree's: `crossfx --version` prints "crossfx <version>", and the
+# crash-test build's "crossfx <version> (crash-test build, not for release)" (section 4.8); each
+# form takes only its own, so -Binary never packs a crash-test crossfx.exe into another build.
 $said = Get-VersionOutput $exe
-if ($said -cne "crossfx $treeVersion") {
-    throw "build-windows.ps1: $exe says '$said', but Cargo.toml is at $treeVersion; refusing to pack it"
+$wantSaid = if ($CrashTest) { "crossfx $treeVersion (crash-test build, not for release)" } else { "crossfx $treeVersion" }
+if ($said -cne $wantSaid) {
+    throw "build-windows.ps1: $exe says '$said', not '$wantSaid' (Cargo.toml is at $treeVersion); refusing to pack it"
 }
 Write-Host "$exe --version: $said"
 $imports = Get-ImportedDlls $exe
@@ -758,6 +804,26 @@ if ($null -eq $tree -or $null -eq $ids) {
     }
 }
 
+# T-B10: no shipped build is the crash-test build (section 4.8; the owner's DR-6 (b)). Every file
+# the installers and the .zip are built from - the stage, the driver's staged tree, the helper and
+# the custom-action DLL - is scanned for the crash-test feature's marker, and a hit fails the
+# build; the .zip is scanned again from its entries below, the .msi's administrative image by
+# check-msi-image.ps1. The crash-test build itself is held the other way round: its crossfx.exe
+# must carry the marker (so the scan is known to see it), and nothing else may.
+Write-Step 'T-B10: no file is the crash-test build''s, unless this is that build'
+$scanned = @($stage, $driverStage, $licenceStage) | Where-Object { $_ }
+if ($installers) {
+    $scanned += @($helper, $msiActions)
+}
+if ($CrashTest) {
+    $others = @(@($scanned) + @((Get-FolderFiles $stage).Values | ForEach-Object { $_.Path }) | Where-Object {
+            $_ -ne $stage -and $_ -ne (Join-Path $stage 'crossfx.exe')
+        })
+    Assert-CrashTestBinary (Join-Path $stage 'crossfx.exe') $others
+} else {
+    Assert-NoCrashTestMarker 'the stage, the driver''s staged tree, the helper and the custom-action DLL' $scanned
+}
+
 # T-B5: no image of the tree's, the stage's or the installers' is FxSound LLC's artwork. The images
 # the binaries embed and the icon both installers show come from assets\.
 Write-Step 'T-B5: no image is FxSound LLC''s'
@@ -872,13 +938,13 @@ function Assert-BuiltMsi([string]$msi, [switch]$WithDriver, [string]$LicenceDir,
 }
 
 # T-B2, T-B4 and T-B7 over one built setup program.
-function Assert-SetupForm([string]$setup, [string]$manifest, [switch]$WithDriver, [switch]$CiServer, [switch]$UpgradeTest) {
+function Assert-SetupForm([string]$setup, [string]$manifest, [switch]$WithDriver, [switch]$CiServer, [switch]$UpgradeTest, [switch]$CrashTest) {
     $expected = @($staged | ForEach-Object { $_.FullName }) + @($helper)
     if ($WithDriver) {
         $expected += @($driverFiles | ForEach-Object { $_.FullName })
     }
     Assert-InnoPayload $setup $manifest $expected
-    Assert-SetupDescription $setup -CiServer:$CiServer -UpgradeTest:$UpgradeTest
+    Assert-SetupDescription $setup -CiServer:$CiServer -UpgradeTest:$UpgradeTest -CrashTest:$CrashTest
 }
 
 if ($installers) {
@@ -889,6 +955,9 @@ if ($installers) {
     if ($UpgradeStamp) {
         $driverDefines += '/DUpgradeTestBuild=1'
     }
+    if ($CrashTest) {
+        $driverDefines += '/DCrashTestBuild=1'
+    }
 
     # ---------------------------------------------------------------------- the setup program
 
@@ -896,34 +965,38 @@ if ($installers) {
     $setupManifest = Join-Path $work 'setup-manifest.txt'
     Write-Step "Inno Setup: $setup"
     Invoke-Iscc $dist "$base-setup" $setupManifest $driverDefines (Join-Path $work 'iscc.log')
-    Assert-SetupForm $setup $setupManifest -WithDriver:$Driver -UpgradeTest:$UpgradeStamp
+    Assert-SetupForm $setup $setupManifest -WithDriver:$Driver -UpgradeTest:$UpgradeStamp -CrashTest:$CrashTest
     $artefacts.Add($setup)
 
     # ------------------------------------------------------------ the Windows Installer package
 
-    $msi = Join-Path $dist "$base.msi"
-    Write-Step "WiX: $msi"
-    $msiLicences = if ($Driver) { $null } else { $licenceStage }
-    Invoke-WixBuild $msi 'msi' -WithDriver:$Driver -LicenceDir $msiLicences
-    Assert-BuiltMsi $msi -WithDriver:$Driver -LicenceDir $msiLicences
+    # The crash-test build makes the setup program only (T-M8a installs it over the gate's
+    # setup.exe install, and the gate's setup.exe puts the ordinary build back): no .msi.
+    if (-not $CrashTest) {
+        $msi = Join-Path $dist "$base.msi"
+        Write-Step "WiX: $msi"
+        $msiLicences = if ($Driver) { $null } else { $licenceStage }
+        Invoke-WixBuild $msi 'msi' -WithDriver:$Driver -LicenceDir $msiLicences
+        Assert-BuiltMsi $msi -WithDriver:$Driver -LicenceDir $msiLicences
 
-    # T-B3 and T-B9's second half (CI only, a GitHub-hosted runner): the .msi's administrative
-    # image, every file against the stage, the driver's files against the manifest and the package
-    # against its catalog (check-msi-image.ps1). It fails the build, and so the job before any
-    # upload; the setup program is tied to the same checked stage by T-B2.
-    if ($AdminImage) {
-        $image = Join-Path ([System.IO.Path]::GetFullPath($AdminImage)) (Split-Path -Leaf $work)
-        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here 'check-msi-image.ps1'),
-            '-Msi', $msi, '-ImageDir', $image, '-StageDir', $stage, '-HelperFile', $helper)
-        if ($Driver) {
-            $arguments += @('-DriverStageDir', $driverStage)
-        } else {
-            $arguments += @('-LicenceDir', $licenceStage)
+        # T-B3 and T-B9's second half (CI only, a GitHub-hosted runner): the .msi's administrative
+        # image, every file against the stage, the driver's files against the manifest and the package
+        # against its catalog (check-msi-image.ps1). It fails the build, and so the job before any
+        # upload; the setup program is tied to the same checked stage by T-B2.
+        if ($AdminImage) {
+            $image = Join-Path ([System.IO.Path]::GetFullPath($AdminImage)) (Split-Path -Leaf $work)
+            $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here 'check-msi-image.ps1'),
+                '-Msi', $msi, '-ImageDir', $image, '-StageDir', $stage, '-HelperFile', $helper)
+            if ($Driver) {
+                $arguments += @('-DriverStageDir', $driverStage)
+            } else {
+                $arguments += @('-LicenceDir', $licenceStage)
+            }
+            Write-Step "T-B3, T-B9: the administrative image of $(Split-Path -Leaf $msi)"
+            Invoke-Tool (Join-Path $PSHOME 'powershell.exe') $arguments (Join-Path $work 'check-msi-image.log')
         }
-        Write-Step "T-B3, T-B9: the administrative image of $(Split-Path -Leaf $msi)"
-        Invoke-Tool (Join-Path $PSHOME 'powershell.exe') $arguments (Join-Path $work 'check-msi-image.log')
+        $artefacts.Add($msi)
     }
-    $artefacts.Add($msi)
 
     # ------------------------------------------------- the CI-only installers (never uploaded)
 
@@ -982,6 +1055,7 @@ if ($lite) {
     }
 
     Assert-LiteZip $zip $base $stagedRelative
+    Assert-NoCrashTestMarkerInZip $zip
     $artefacts.Add($zip)
 }
 

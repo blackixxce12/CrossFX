@@ -182,8 +182,13 @@ const ZOOM_TOLERANCE: f32 = 0.01;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 fn main() -> eframe::Result<()> {
+    // The crash-test build's clock (the driver design §4.8, T-M8a, T-C15): its timer, armed only
+    // in the main instance below, ends the process this long after `main` started.
+    #[cfg(all(windows, feature = "crash-test"))]
+    let started = Instant::now();
     // The crash guard of a running instance (the driver design §4.8): before anything else, and
-    // never an instance, a window or a console of its own.
+    // never an instance, a window or a console of its own. It never arms the crash-test timer
+    // (R4-1): it has to outlive its parent's crash to repair and restart it.
     #[cfg(windows)]
     if let Some(pid) = crossfx_app::guard::guard_pid(&std::env::args_os().collect::<Vec<_>>()) {
         crossfx_app::win::guard::init_log();
@@ -299,6 +304,17 @@ fn main() -> eframe::Result<()> {
             eprintln!("{}", answer.stderr);
         }
         std::process::exit(i32::from(answer.failed));
+    }
+
+    // This process is the main application instance: the command line is parsed, every report and
+    // every call that only addresses a running instance has left above, and the single-instance
+    // check has kept it. Here, and nowhere else, the crash-test build arms its timer (the driver
+    // design §4.8, R4-1), except in the instance the guard restarted after a crash (V1-4).
+    #[cfg(all(windows, feature = "crash-test"))]
+    if crossfx_app::crash_test::arms(crossfx_app::crash_test::Start::Main {
+        after_crash: cli.after_crash,
+    }) {
+        crossfx_app::crash_test::arm(started);
     }
 
     // A `--forget-device` beside options that start CrossFX: done to the settings file before

@@ -118,7 +118,7 @@ pub const MAX_EFFECT_PAIRS: usize = Effect::COUNT;
 #[derive(Debug, Clone, Default, Parser)]
 #[command(
     name = "crossfx",
-    version,
+    version = crate::crash_test::CLI_VERSION,
     about = "System-wide audio enhancement: EQ, ambience, surround, bass and dynamic boost",
     long_about = "Run with no options to start CrossFX, or to raise the window of an instance \
                   that is already running. Any option given while an instance is running is \

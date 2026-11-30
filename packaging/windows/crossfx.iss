@@ -30,6 +30,11 @@
 ;                             published: AppVersion is the gate build's with the patch number one
 ;                             higher and the suffix -upgradetest (build-windows.ps1 -UpgradeStamp),
 ;                             and the version information says so (T-B4); nothing else differs
+;   /DCrashTestBuild=1       the crash-test setup program for the driver gate's step T-M8a (driver
+;                             design section 4.8), never published: AppVersion has the suffix
+;                             -crashtest and crossfx.exe was built with the cargo feature crash-test
+;                             (build-windows.ps1 -CrashTest), and the version information says so
+;                             (T-B4); nothing else differs
 ;   /DIconFile=<file>         assets\windows\crossfx.ico
 ;   /DOutputDir=<dir> /DOutputBaseFilename=<name>
 ;   /DOutputManifestFile=<file>  where ISCC lists the files it compiled in, which the build
@@ -163,6 +168,8 @@ VersionInfoProductName={#AppName}
 VersionInfoDescription={#AppName} Setup (CI-only server test build, never published)
 #elif defined(UpgradeTestBuild)
 VersionInfoDescription={#AppName} Setup (gate upgrade test, never published)
+#elif defined(CrashTestBuild)
+VersionInfoDescription={#AppName} Setup (crash-test build, never published)
 #else
 VersionInfoDescription={#AppName} Setup
 #endif

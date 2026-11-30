@@ -27,6 +27,7 @@ pub mod browser;
 pub mod calibration;
 pub mod cli;
 pub mod commands;
+pub mod crash_test;
 #[cfg(target_os = "linux")]
 pub mod dbus;
 pub mod events;

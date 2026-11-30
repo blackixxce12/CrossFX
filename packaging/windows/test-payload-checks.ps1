@@ -819,6 +819,139 @@ Test-Case 'T-M10''s second build: the same files, a higher version, both with th
     $bad.MsiFiles = @('crossfx.exe')
     Assert-Throws { Assert-UpgradeFacts $gate $bad } '' 'install the gate'
 }
+
+# ---- T-B10 and the crash-test build (section 4.8; the owner's DR-6 (b)) ----
+
+$crashWork = Join-Path $WorkDir 'crash'
+[void](New-Item -ItemType Directory -Path $crashWork)
+# Made-up files with the marker's bytes in them (payload-checks.ps1's $CrashTestMarker).
+$markerAscii = [System.Text.Encoding]::ASCII.GetBytes($CrashTestMarker)
+$markerUtf16 = [System.Text.Encoding]::Unicode.GetBytes($CrashTestMarker)
+function New-Bytes([byte[]]$inner) {
+    return [byte[]](@([byte]0x4D, [byte]0x5A, [byte]0x00, [byte]0xFF) + @($inner) + @([byte]0x00, [byte]0x01))
+}
+Test-Case 'T-B10: the marker is found as ASCII and as UTF-16LE, and nothing else is' {
+    if ($CrashTestMarker -cne ('CROSSFX_' + 'CRASH_TEST_BUILD')) { throw "the marker is $CrashTestMarker" }
+    if (-not (Test-CrashTestMarker (New-Bytes $markerAscii))) { throw 'ASCII missed' }
+    if (-not (Test-CrashTestMarker (New-Bytes $markerUtf16))) { throw 'UTF-16LE missed' }
+    foreach ($near in @('CROSSFX_CRASH_TEST_BUIL', 'crossfx_crash_test_build', 'CROSSFX CRASH TEST BUILD', 'crash-test build, not for release')) {
+        if (Test-CrashTestMarker (New-Bytes ([System.Text.Encoding]::ASCII.GetBytes($near)))) { throw "false hit on $near" }
+    }
+    if (Test-CrashTestMarker ([byte[]]@())) { throw 'an empty file hits' }
+    # High bytes stay bytes (Latin-1), so a marker after them is still found.
+    $high = [byte[]](@(0..255 | ForEach-Object { [byte]$_ }) + @($markerAscii))
+    if (-not (Test-CrashTestMarker $high)) { throw 'missed after high bytes' }
+}
+Test-Case 'T-B10: a folder, a file and a .zip with the marker fail; clean ones pass' {
+    $clean = Join-Path $crashWork 'clean'
+    [void](New-Item -ItemType Directory -Path (Join-Path $clean 'presets\Factsoft') -Force)
+    [System.IO.File]::WriteAllBytes((Join-Path $clean 'crossfx.exe'), (New-Bytes ([System.Text.Encoding]::ASCII.GetBytes('crossfx 0.0.0'))))
+    [System.IO.File]::WriteAllText((Join-Path $clean 'presets\Factsoft\1.fac'), 'made-up')
+    $helperFile = Join-Path $crashWork 'helper.exe'
+    [System.IO.File]::WriteAllBytes($helperFile, (New-Bytes @()))
+    Assert-NoCrashTestMarker 'made-up' @($clean, $helperFile)
+    $dirty = Join-Path $crashWork 'dirty'
+    Copy-Item -LiteralPath $clean -Destination $dirty -Recurse
+    [System.IO.File]::WriteAllBytes((Join-Path $dirty 'presets\Factsoft\1.fac'), (New-Bytes $markerUtf16))
+    Assert-Throws { Assert-NoCrashTestMarker 'made-up' @($dirty) } 'T-B10:' '1.fac'
+    [System.IO.File]::WriteAllBytes($helperFile, (New-Bytes $markerAscii))
+    Assert-Throws { Assert-NoCrashTestMarker 'made-up' @($clean, $helperFile) } 'T-B10:' 'helper.exe'
+    Assert-Throws { Assert-NoCrashTestMarker 'made-up' @((Join-Path $crashWork 'none')) } 'T-B10:' 'does not exist'
+    # The same folders by their 8.3 paths (CI's runners: C:\Users\RUNNER~1\...).
+    $fso = New-Object -ComObject Scripting.FileSystemObject
+    Assert-Throws { Assert-NoCrashTestMarker 'made-up' @($fso.GetFolder($dirty).ShortPath) } 'T-B10:' '1.fac'
+    Assert-NoCrashTestMarker 'made-up' @($fso.GetFolder($clean).ShortPath)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $cleanZip = Join-Path $crashWork 'clean.zip'
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($clean, $cleanZip)
+    Assert-NoCrashTestMarkerInZip $cleanZip
+    $dirtyZip = Join-Path $crashWork 'dirty.zip'
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($dirty, $dirtyZip)
+    Assert-Throws { Assert-NoCrashTestMarkerInZip $dirtyZip } 'T-B10:' '1.fac'
+}
+Test-Case 'T-B10: the crash-test build''s crossfx.exe must carry the marker, and nothing else of it' {
+    $stageDir = Join-Path $crashWork 'crash-stage'
+    [void](New-Item -ItemType Directory -Path $stageDir)
+    $exe = Join-Path $stageDir 'crossfx.exe'
+    $readme = Join-Path $stageDir 'README.txt'
+    [System.IO.File]::WriteAllText($readme, 'made-up')
+    [System.IO.File]::WriteAllBytes($exe, (New-Bytes $markerAscii))
+    Assert-CrashTestBinary $exe @($readme)
+    [System.IO.File]::WriteAllBytes($exe, (New-Bytes @()))
+    Assert-Throws { Assert-CrashTestBinary $exe @($readme) } 'T-B10:' 'holds no'
+    [System.IO.File]::WriteAllBytes($exe, (New-Bytes $markerAscii))
+    [System.IO.File]::WriteAllBytes($readme, (New-Bytes $markerUtf16))
+    Assert-Throws { Assert-CrashTestBinary $exe @($readme) } 'T-B10:' 'only crossfx.exe'
+}
+Test-Case 'refusals: -CrashTest is the gate''s kit''s, never a release''s' {
+    $base = @{ Edition = 'installers'; Driver = $true; FxvadDir = 'x'; CrashTest = $true }
+    $try = {
+        param($extra, [bool]$refused, [string]$part = '')
+        $a = $base.Clone(); foreach ($k in $extra.Keys) { $a[$k] = $extra[$k] }
+        $r = Get-BuildRefusal @a
+        if ([bool]$r -ne $refused) { throw "$(if ($refused) { 'not refused' } else { "refused ($r)" }): $($extra | Out-String)" }
+        if ($part -and $r.IndexOf($part, [System.StringComparison]::Ordinal) -lt 0) { throw "expected '$part' in: $r" }
+    }
+    & $try @{} $false
+    & $try @{ InCi = $true; EventName = 'workflow_dispatch'; RefType = 'branch' } $false
+    & $try @{ ReleaseBuild = $true } $true 'CROSSFX_RELEASE_BUILD=1'
+    # The release refusal comes first, whatever else is wrong.
+    & $try @{ ReleaseBuild = $true; Edition = 'lite'; Driver = $false; FxvadDir = '' } $true 'CROSSFX_RELEASE_BUILD=1'
+    & $try @{ ReleaseBuild = $true; InCi = $true; EventName = 'push'; RefType = 'tag'; Bundle = $true } $true 'CROSSFX_RELEASE_BUILD=1'
+    & $try @{ InCi = $true; EventName = 'push'; RefType = 'tag'; Bundle = $true } $true 'workflow_dispatch'
+    & $try @{ InCi = $true; EventName = 'push'; RefType = 'branch' } $true
+    & $try @{ InCi = $true; EventName = 'pull_request'; RefType = 'branch' } $true
+    & $try @{ Driver = $false } $true
+    & $try @{ Edition = 'all' } $true
+    & $try @{ Edition = 'lite' } $true
+    & $try @{ Binary = 'target\release\crossfx.exe' } $true
+    & $try @{ Version = '1.1.0-rc.1' } $true
+    & $try @{ CiVariants = $true } $true
+    & $try @{ AdminImage = 'i' } $true
+    & $try @{ UpgradeStamp = $true } $true
+}
+Test-Case 'refusals: build-windows.ps1 -CrashTest stops before building under CROSSFX_RELEASE_BUILD=1' {
+    $build = Join-Path $here 'build-windows.ps1'
+    $ErrorActionPreference = 'Continue'
+    $saved = $env:CROSSFX_RELEASE_BUILD
+    try {
+        $env:CROSSFX_RELEASE_BUILD = '1'
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $build -Edition installers -Driver -FxvadDir $WorkDir -CrashTest 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0) { throw 'build-windows.ps1 -CrashTest did not fail in a release build' }
+        if ($out -notmatch 'CROSSFX_RELEASE_BUILD=1') { throw "not the release refusal: $out" }
+        if ($out -match '==> cargo build|Staging') { throw "build-windows.ps1 -CrashTest started building: $out" }
+    } finally {
+        $env:CROSSFX_RELEASE_BUILD = $saved
+    }
+}
+Test-Case 'T-B4: the crash-test setup program says what it is, within Inno''s 60 characters' {
+    if ($CrashTestSetupDescription -cne 'CrossFX Setup (crash-test build, never published)') { throw $CrashTestSetupDescription }
+    if ($CrashTestSetupDescription.Length -gt 60) { throw "$($CrashTestSetupDescription.Length) characters" }
+    $iss = [System.IO.File]::ReadAllText((Join-Path $here 'crossfx.iss')).Replace("`r`n", "`n")
+    if (-not $iss.Contains("#elif defined(CrashTestBuild)`nVersionInfoDescription={#AppName} Setup (crash-test build, never published)")) { throw 'crossfx.iss does not say it' }
+}
+function New-SetupFacts([string]$version, [string]$exeSha, [switch]$Crash) {
+    return @{
+        Version = $version
+        Description = $(if ($Crash) { $CrashTestSetupDescription } else { 'CrossFX Setup' })
+        InnoFiles = @("crossfx-driver-setup.exe|$('d' * 64)", "crossfx.exe|$exeSha", "fxvad.sys|$('b' * 64)", "readme.txt|$('e' * 64)")
+    }
+}
+Test-Case 'T-M8a''s crash-test build: the gate''s commit, its own crossfx.exe, the driver' {
+    $gate = New-SetupFacts '1.1.0' ('a' * 64)
+    Assert-CrashTestFacts $gate (New-SetupFacts '1.1.0-crashtest' ('c' * 64) -Crash)
+    Assert-Throws { Assert-CrashTestFacts $gate (New-SetupFacts '1.1.1-crashtest' ('c' * 64) -Crash) } '' 'one commit'
+    Assert-Throws { Assert-CrashTestFacts $gate (New-SetupFacts '1.1.0' ('c' * 64) -Crash) } '' 'one commit'
+    Assert-Throws { Assert-CrashTestFacts $gate (New-SetupFacts '1.1.0-crashtest' ('c' * 64)) } 'T-B4:' 'crash-test'
+    Assert-Throws { Assert-CrashTestFacts $gate (New-SetupFacts '1.1.0-crashtest' ('a' * 64) -Crash) } '' 'gate''s crossfx.exe'
+    $bad = New-SetupFacts '1.1.0-crashtest' ('c' * 64) -Crash
+    $bad.InnoFiles = @($bad.InnoFiles | ForEach-Object { $_ -replace '^readme\.txt\|e+$', "readme.txt|$('f' * 64)" })
+    Assert-Throws { Assert-CrashTestFacts $gate $bad } '' 'same commit'
+    $bad = New-SetupFacts '1.1.0-crashtest' ('c' * 64) -Crash
+    $bad.InnoFiles = @($bad.InnoFiles | Where-Object { -not $_.StartsWith('fxvad.sys|') })
+    Assert-Throws { Assert-CrashTestFacts $gate $bad } '' 'no driver'
+}
 Write-Output ''
 Write-Output "$($script:passed) passed, $($script:failures.Count) failed"
 if ($script:failures.Count -gt 0) { exit 1 }
