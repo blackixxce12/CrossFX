@@ -49,6 +49,9 @@ pub struct Options {
     pub crossfx: String,
     /// The pins the package is held to: the compiled-in ones, or a test's.
     pub pins: package::Pins,
+    /// Which installer started the helper, for the first defaults (D28): Inno, or the `.msi` with
+    /// its `UserSID` (`install --msi-user <SID>`).
+    pub defaults: defaults::Context,
 }
 
 /// A verb's result: its exit code and the lines it printed.
@@ -673,7 +676,10 @@ fn full_install<O: Os, S: RecordStore, C: Clock>(
         .clone()
         .unwrap_or_else(|| run.os.new_record_id());
     let now = run.os.now();
-    let defaults = defaults::at_e0(&mut *run.os);
+    let defaults = defaults::at_e0(&mut *run.os, &run.options.defaults);
+    for line in &defaults.lines {
+        run.say(line.clone());
+    }
     let mut record = RecordData::new(&record_id, HELPER_ARCH);
     record.state = Some(RecordState::Installing);
     record.found_before = found_before(facts);
@@ -683,7 +689,7 @@ fn full_install<O: Os, S: RecordStore, C: Clock>(
     record.defaults_user.clone_from(&defaults.user);
     record.defaults_restore = Some(defaults.restore);
     let mut undo = Undo::default();
-    let result = full_install_steps(run, &mut record, &mut undo, inf, stage_it, now);
+    let result = full_install_steps(run, &mut record, &mut undo, &defaults, inf, stage_it, now);
     match result {
         Ok(exit) => exit,
         Err(Stop::TimedOut(at)) => stopped(run, Stop::TimedOut(at)),
@@ -705,6 +711,7 @@ fn full_install_steps<O: Os, S: RecordStore, C: Clock>(
     run: &mut Run<'_, O, S, C>,
     record: &mut RecordData,
     undo: &mut Undo,
+    e0: &defaults::AtE0,
     inf: &Path,
     stage_it: bool,
     now: u64,
@@ -788,8 +795,15 @@ fn full_install_steps<O: Os, S: RecordStore, C: Clock>(
         RecordState::Installed
     });
     commit_facts(record, &devnode);
-    let restore = defaults::after_install(&mut *run.os, record, reboot);
-    record.defaults_restore = Some(restore);
+    // D28: the settle window and the put-back of every role Windows moved to the new endpoint.
+    let remaining = run.deadline.remaining();
+    let after = defaults::after_install(&mut *run.os, e0, &instance, reboot, remaining);
+    for line in after.lines {
+        run.say(line);
+    }
+    record.defaults_restore = Some(after.restore);
+    record.defaults_moved = after.moved;
+    record.defaults_restored = after.restored;
     run.write_record(record).map_err(Stop::Failed)?;
     // The tag's pid 9 (the same FILETIME as the record's DeviceFirstInstallDate) and pid 5.
     let mut properties = vec![(

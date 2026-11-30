@@ -698,6 +698,7 @@ version = "1.0.0"
 dependencies = [
  "crossfx-core",
  "crossfx-hardening",
+ "crossfx-policy",
  "serde",
  "serde_json",
  "windows",

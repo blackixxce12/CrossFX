@@ -219,6 +219,13 @@ pub mod value {
     pub const DEFAULTS_RESTORE: &str = "DefaultsRestore";
     /// SZ: the SID of the user the setup was run for; absent where no user account can be named.
     pub const DEFAULTS_USER: &str = "DefaultsUser";
+    /// MULTI_SZ: the roles ([`super::Role::key`]) the first installation's run found on the new
+    /// endpoint after its settle window — the helper's last-run report for `plan --json` and the
+    /// owner's T-M1 (driver design §3.2 item 9). Written by the helper only; the engine never reads
+    /// it.
+    pub const DEFAULTS_MOVED: &str = "DefaultsMoved";
+    /// MULTI_SZ: of those, the roles the helper put back and read back on their old device.
+    pub const DEFAULTS_RESTORED: &str = "DefaultsRestored";
     /// SZ: `CrossFX <version>`.
     pub const INSTALLED_BY: &str = "InstalledBy";
     /// SZ: ISO 8601 UTC.
@@ -696,6 +703,14 @@ impl Role {
             Self::Multimedia => "multimedia",
             Self::Communications => "communications",
         }
+    }
+
+    /// The role a written [`Role::key`] names, any case; `None` for anything else.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|role| role.key().eq_ignore_ascii_case(text.trim()))
     }
 }
 

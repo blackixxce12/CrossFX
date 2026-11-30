@@ -24,6 +24,9 @@ path = "src/main.rs"
 crossfx-core = { workspace = true }
 # The place check, the DLL search, the single-run lock, the journal, the deadline (K15).
 crossfx-hardening = { workspace = true }
+# `IPolicyConfig` and the default render endpoints: E0's read of the three roles and E6's put-back
+# (driver design rev 3 §3.2 items 5 and 9, D28).
+crossfx-policy = { workspace = true }
 # `plan --json`.
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -34,18 +37,23 @@ serde_json = { workspace = true }
 # (`Threading`, `SystemInformation`, `Security`); the audio services (`Services`); the read-only
 # registry reads (`Registry`); the render endpoints and their state (`Media_Audio`, `Com`); the
 # clock and GUIDs (`Com` for `CoCreateGuid`, `SystemInformation` for the system time); the driver
-# store location of an INF (`SetupGetInfDriverStoreLocationW`, gated on `Diagnostics_Debug`).
+# store location of an INF (`SetupGetInfDriverStoreLocationW`, gated on `Diagnostics_Debug`); the
+# first defaults (D28): the signed-in user of the session (`RemoteDesktop`), its SID and the token's
+# in string form (`Security_Authorization`), the settle window's default-change listener
+# (`Media_Audio`, with `windows-core`'s `#[implement]`).
 windows = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

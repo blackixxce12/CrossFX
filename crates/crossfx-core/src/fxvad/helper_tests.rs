@@ -139,6 +139,8 @@ fn full_record() -> RecordData {
     record.defaults_before = Some(defaults);
     record.defaults_restore = Some(DefaultsRestore::Pending);
     record.defaults_user = Some("S-1-5-21-1-2-3-1001".into());
+    record.defaults_moved = Some(vec![Role::Console, Role::Communications]);
+    record.defaults_restored = Some(vec![Role::Console]);
     record.installed_by = Some("CrossFX 1.1.0".into());
     record.installed_at = Some(filetime_to_iso(133_900_000_000_000_002));
     record
@@ -170,6 +172,17 @@ fn t_u18_the_whole_record_is_written_and_read_back() {
             "multimedia=".into(),
             "communications=".into()
         ]))
+    );
+    assert_eq!(
+        map.get(value::DEFAULTS_MOVED),
+        Some(&RegValue::MultiSz(vec![
+            "console".into(),
+            "communications".into()
+        ]))
+    );
+    assert_eq!(
+        map.get(value::DEFAULTS_RESTORED),
+        Some(&RegValue::MultiSz(vec!["console".into()]))
     );
     // Every value written is one the helper knows and deletes with the record.
     for name in map.keys() {
@@ -362,4 +375,40 @@ fn the_found_before_lines_keep_unknown_parts_empty() {
         "oem12.inf;14.1.0.0;2021-03-17"
     );
     assert_eq!(kind_key(DriverKind::Dfx), "dfx");
+}
+
+#[test]
+fn the_defaults_moved_and_restored_lists_are_read_leniently() {
+    let mut map = store(&RecordData::new("{id}", "x64"), None);
+    assert!(
+        !map.contains_key(value::DEFAULTS_MOVED),
+        "absent unless set"
+    );
+    map.insert(
+        value::DEFAULTS_MOVED.to_owned(),
+        RegValue::MultiSz(vec![
+            "Communications".into(),
+            "junk".into(),
+            "console".into(),
+            "console".into(),
+        ]),
+    );
+    map.insert(
+        value::DEFAULTS_RESTORED.to_owned(),
+        RegValue::Sz("console".into()),
+    );
+    let read = RecordData::from_values(|n| map.get(n).cloned()).expect("a record");
+    assert_eq!(
+        read.defaults_moved,
+        Some(vec![Role::Console, Role::Communications])
+    );
+    assert_eq!(read.defaults_restored, None, "the wrong type is left out");
+    // An empty list is a run that found no role moved.
+    map.insert(value::DEFAULTS_MOVED.to_owned(), RegValue::MultiSz(vec![]));
+    let read = RecordData::from_values(|n| map.get(n).cloned()).expect("a record");
+    assert_eq!(read.defaults_moved, Some(vec![]));
+    // The app's reader does not know them and reads the record as before.
+    assert!(Record::from_values(|n| map.get(n).cloned()).is_some());
+    assert_eq!(Role::parse(" MULTIMEDIA "), Some(Role::Multimedia));
+    assert_eq!(Role::parse("speakers"), None);
 }

@@ -14,12 +14,15 @@ pub enum Command {
         /// Evaluate as `install --owned-only` would.
         owned_only: bool,
     },
-    /// `install [--owned-only] [--record-id <GUID>]`.
+    /// `install [--owned-only] [--record-id <GUID>] [--msi-user <SID>]`.
     Install {
         /// Rows 1–10 only.
         owned_only: bool,
         /// The `RecordId` for a new devnode.
         record_id: Option<String>,
+        /// `--msi-user`: the `.msi` started the helper; its `UserSID` (`Some(None)`: passed empty
+        /// or without a value). Only what the record's `DefaultsUser` says depends on it (D28).
+        msi_user: Option<Option<String>>,
     },
     /// `remove [--dry-run]`.
     Remove {
@@ -40,7 +43,7 @@ pub enum Command {
 /// The usage text.
 pub const USAGE: &str = "usage: crossfx-driver-setup plan [--json] [--summary] [--owned-only]
        crossfx-driver-setup status [--json]
-       crossfx-driver-setup install [--owned-only] [--record-id <GUID>]
+       crossfx-driver-setup install [--owned-only] [--record-id <GUID>] [--msi-user <SID>]
        crossfx-driver-setup remove [--dry-run]
        crossfx-driver-setup forget
        crossfx-driver-setup rollback --record-id <GUID>";
@@ -53,9 +56,20 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let (verb, rest) = args.split_first().ok_or("no verb")?;
     let mut flags: Vec<&str> = Vec::new();
     let mut record_id = None;
-    let mut iter = rest.iter();
+    let mut msi_user: Option<Option<String>> = None;
+    let mut iter = rest.iter().peekable();
     while let Some(arg) = iter.next() {
-        if arg == "--record-id" {
+        if arg == "--msi-user" {
+            // The .msi's `UserSID`, which may be empty (nobody signed in): an empty value, or none
+            // before the next switch, is "no user". Its form is judged where it is used.
+            let value = iter
+                .next_if(|v| !v.starts_with("--"))
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            if msi_user.replace(value).is_some() {
+                return Err("--msi-user given twice".into());
+            }
+        } else if arg == "--record-id" {
             let id = iter.next().ok_or("--record-id needs a GUID")?;
             if !crate::engine::is_guid(id) {
                 return Err(format!("{id:?} is not a GUID"));
@@ -75,6 +89,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
         if !id && record_id.is_some() {
             return Err(format!("{verb} does not take --record-id"));
+        }
+        if verb != "install" && msi_user.is_some() {
+            return Err(format!("{verb} does not take --msi-user"));
         }
         Ok(())
     };
@@ -103,6 +120,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             Ok(Command::Install {
                 owned_only: has("--owned-only"),
                 record_id,
+                msi_user,
             })
         }
         "remove" => {
@@ -158,7 +176,8 @@ mod tests {
             line(&format!("install --owned-only --record-id {ID}")),
             Ok(Command::Install {
                 owned_only: true,
-                record_id: Some(ID.into())
+                record_id: Some(ID.into()),
+                msi_user: None,
             })
         );
         assert_eq!(
@@ -180,6 +199,49 @@ mod tests {
                 record_id: ID.into()
             })
         );
+    }
+
+    /// T-U32's helper rows (D28): the `.msi` passes Windows Installer's `UserSID`, which may be
+    /// empty; only `install` takes it.
+    #[test]
+    fn the_msi_passes_its_user_sid_to_install_only() {
+        let install = |msi_user: Option<Option<&str>>, record_id: Option<&str>| {
+            Ok(Command::Install {
+                owned_only: false,
+                record_id: record_id.map(str::to_owned),
+                msi_user: msi_user.map(|u| u.map(str::to_owned)),
+            })
+        };
+        assert_eq!(
+            line(&format!(
+                "install --record-id {ID} --msi-user S-1-5-21-1-2-3-1001"
+            )),
+            install(Some(Some("S-1-5-21-1-2-3-1001")), Some(ID))
+        );
+        assert_eq!(
+            parse(&["install".into(), "--msi-user".into(), String::new()]),
+            install(Some(None), None)
+        );
+        assert_eq!(line("install --msi-user"), install(Some(None), None));
+        // A switch after it is not taken for its value.
+        assert_eq!(
+            line(&format!("install --msi-user --record-id {ID}")),
+            install(Some(None), Some(ID))
+        );
+        // Its form is judged where it is used (`defaults`), never a refusal of the install.
+        assert_eq!(
+            line("install --msi-user S-1-5-18"),
+            install(Some(Some("S-1-5-18")), None)
+        );
+        assert_eq!(line("install"), install(None, None));
+        for bad in [
+            "install --msi-user S-1-5-18 --msi-user S-1-5-18",
+            "plan --msi-user S-1-5-21-1-2-3-1001",
+            "remove --msi-user S-1-5-21-1-2-3-1001",
+            "status --msi-user",
+        ] {
+            assert!(line(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

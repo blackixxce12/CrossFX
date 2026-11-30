@@ -12,7 +12,7 @@ use std::fmt;
 
 use super::{
     DefaultsBefore, DefaultsRestore, DriverKind, DriverVersion, PackageEntry, RECORD_VERSION,
-    RecordKeys, RecordState, RegValue, Tag, civil_from_days, days_from_civil, days_in_month,
+    RecordKeys, RecordState, RegValue, Role, Tag, civil_from_days, days_from_civil, days_in_month,
     filetime_to_iso, iso_to_filetime, value,
 };
 
@@ -253,6 +253,11 @@ pub struct RecordData {
     pub defaults_restore: Option<DefaultsRestore>,
     /// `DefaultsUser`: a SID; `None` where no user account can be named.
     pub defaults_user: Option<String>,
+    /// `DefaultsMoved`: the roles the first installation found on the new endpoint after its
+    /// settle window; `None` when not written (no first installation, or it has not got there).
+    pub defaults_moved: Option<Vec<Role>>,
+    /// `DefaultsRestored`: of those, the roles put back and read back on their old device.
+    pub defaults_restored: Option<Vec<Role>>,
     /// `InstalledBy`: `CrossFX <version>`.
     pub installed_by: Option<String>,
     /// `InstalledAt`: ISO 8601 UTC, as [`filetime_to_iso`] writes it.
@@ -261,7 +266,7 @@ pub struct RecordData {
 
 /// Every value name the helper writes, in the order it lists them: what it deletes with the
 /// record.
-pub const RECORD_VALUE_NAMES: [&str; 24] = [
+pub const RECORD_VALUE_NAMES: [&str; 26] = [
     value::RECORD_VERSION,
     value::RECORD_ID,
     value::STATE,
@@ -284,6 +289,8 @@ pub const RECORD_VALUE_NAMES: [&str; 24] = [
     value::DEFAULTS_BEFORE,
     value::DEFAULTS_RESTORE,
     value::DEFAULTS_USER,
+    value::DEFAULTS_MOVED,
+    value::DEFAULTS_RESTORED,
     value::INSTALLED_BY,
     value::INSTALLED_AT,
 ];
@@ -377,6 +384,14 @@ impl RecordData {
                 RegValue::MultiSz(defaults.to_lines()),
             ));
         }
+        let roles =
+            |roles: &[Role]| RegValue::MultiSz(roles.iter().map(|r| r.key().to_owned()).collect());
+        if let Some(moved) = &self.defaults_moved {
+            values.push((value::DEFAULTS_MOVED, roles(moved)));
+        }
+        if let Some(restored) = &self.defaults_restored {
+            values.push((value::DEFAULTS_RESTORED, roles(restored)));
+        }
         values
     }
 
@@ -431,10 +446,21 @@ impl RecordData {
             defaults_restore: text(value::DEFAULTS_RESTORE)
                 .and_then(|t| DefaultsRestore::parse(&t)),
             defaults_user: text(value::DEFAULTS_USER),
+            defaults_moved: list(value::DEFAULTS_MOVED).map(|lines| roles_from_lines(&lines)),
+            defaults_restored: list(value::DEFAULTS_RESTORED).map(|lines| roles_from_lines(&lines)),
             installed_by: text(value::INSTALLED_BY),
             installed_at: text(value::INSTALLED_AT),
         })
     }
+}
+
+/// The roles a `DefaultsMoved` or `DefaultsRestored` list names, in [`Role::ALL`]'s order, each
+/// once; an unknown line is ignored.
+fn roles_from_lines(lines: &[String]) -> Vec<Role> {
+    Role::ALL
+        .into_iter()
+        .filter(|role| lines.iter().any(|line| Role::parse(line) == Some(*role)))
+        .collect()
 }
 
 /// A `FoundBefore` line for a devnode `plan` saw: `instance;service;version;date`, an unknown

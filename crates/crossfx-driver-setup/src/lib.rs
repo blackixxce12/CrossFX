@@ -39,6 +39,7 @@ pub mod os;
 pub mod package;
 pub mod sha256;
 pub mod win;
+mod win_defaults;
 
 #[cfg(test)]
 mod fake;
@@ -135,11 +136,15 @@ pub fn main_entry() -> ExitCode {
         Command::Install {
             owned_only,
             record_id,
+            msi_user,
         } => {
             let options = Options {
                 owned_only,
                 record_id,
                 crossfx,
+                defaults: msi_user.map_or(defaults::Context::Inno, |user| defaults::Context::Msi {
+                    user,
+                }),
                 ..Options::default()
             };
             let deadline = Deadline::starting_now(engine::INSTALL_LIMIT);

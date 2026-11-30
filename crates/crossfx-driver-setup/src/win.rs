@@ -10,12 +10,15 @@
 //!   devnodes' properties, the in-memory element of `ROOT\FXVAD` whose compatible-driver list names
 //!   the staged packages (never registered), the MMDevice API's render endpoints, the service
 //!   manager's status of the two audio services, three registry values of the platform, CrossFX's
-//!   own record;
+//!   own record; for the first defaults (D28, `crate::win_defaults`) the default render endpoint of
+//!   each role, the session's signed-in user and the token's user;
 //! - **changes** (`install`, `remove`, `forget`, `rollback`, after E0's preconditions):
 //!   `SetupCopyOEMInfW` (`SP_COPY_NOOVERWRITE`), `SetupDiCreateDeviceInfoW` (`DICD_GENERATE_ID`),
 //!   `SPDRP_HARDWAREID` and `DIF_REGISTERDEVICE`, `SetupDiSetDevicePropertyW` (CrossFX's tag only),
 //!   `DiInstallDevice` (flags 0), `DiRollbackDriver`, `DiUninstallDevice` (flags 0),
-//!   `SetupUninstallOEMInfW` (flags 0), CrossFX's record and `FxvadOutcome`.
+//!   `SetupUninstallOEMInfW` (flags 0), CrossFX's record and `FxvadOutcome`; and, after E5 of a
+//!   first installation only, `IPolicyConfig::SetDefaultEndpoint` for each role Windows moved to
+//!   the new endpoint (D28).
 
 #![allow(unsafe_code)]
 
@@ -85,7 +88,7 @@ use windows_core::{BOOL, GUID, PCWSTR, PWSTR};
 use crate::facts::{
     Arch, BoundDriver, DevnodeInfo, Platform, ProductQuery, StagedPackage, TagState,
 };
-use crate::os::{DriverChoice, Os, OsError, RebootNeeded, RecordStore, Staged};
+use crate::os::{DriverChoice, Os, OsError, RebootNeeded, RecordStore, SessionUser, Staged};
 
 /// The file name the place check holds the image to.
 pub const IMAGE_NAME: &str = "crossfx-driver-setup.exe";
@@ -538,6 +541,7 @@ fn store_location(published: &str) -> Option<PathBuf> {
 /// A render endpoint and its parent devnode.
 #[derive(Debug, Clone)]
 struct RenderEndpoint {
+    id: Option<String>,
     parent: Option<String>,
     state: u32,
 }
@@ -579,6 +583,7 @@ fn render_endpoints() -> Vec<RenderEndpoint> {
         let state = unsafe { device.GetState() }.map_or(0, |s| s.0);
         out.push(RenderEndpoint {
             parent: id.as_deref().and_then(endpoint_parent),
+            id,
             state,
         });
     }
@@ -996,6 +1001,42 @@ impl Os for WindowsOs {
         format!("{{{guid:?}}}")
     }
 
+    fn default_render(&mut self, role: fxvad::Role) -> Result<Option<String>, OsError> {
+        crate::win_defaults::default_render(role)
+    }
+
+    fn endpoint_active(&mut self, id: &str) -> bool {
+        render_endpoints().iter().any(|e| {
+            e.state == DEVICE_STATE_ACTIVE.0
+                && e.id.as_deref().is_some_and(|i| i.eq_ignore_ascii_case(id))
+        })
+    }
+
+    fn endpoint_of(&mut self, instance: &str) -> Option<String> {
+        let mut endpoints: Vec<RenderEndpoint> = render_endpoints()
+            .into_iter()
+            .filter(|e| {
+                e.parent
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(instance))
+            })
+            .collect();
+        endpoints.sort_by_key(|e| e.state != DEVICE_STATE_ACTIVE.0);
+        endpoints.into_iter().find_map(|e| e.id)
+    }
+
+    fn settle_defaults(&mut self, quiet: Duration, bound: Duration) -> bool {
+        crate::win_defaults::settle(quiet, bound)
+    }
+
+    fn session_user(&mut self) -> SessionUser {
+        crate::win_defaults::session_user()
+    }
+
+    fn token_user(&mut self) -> Option<String> {
+        crate::win_defaults::token_user()
+    }
+
     fn begin_change(&mut self, remaining: Duration) -> Result<PathBuf, Refusal> {
         crossfx_hardening::elevation::require_elevated()?;
         let image = crossfx_hardening::place::check_place(IMAGE_NAME)?;
@@ -1300,6 +1341,10 @@ impl Os for WindowsOs {
             let error = windows_core::Error::from_thread();
             Err(os_error("SetupUninstallOEMInfW", &error))
         }
+    }
+
+    fn set_default_render(&mut self, id: &str, role: fxvad::Role) -> Result<(), OsError> {
+        crate::win_defaults::set_default_render(id, role)
     }
 
     fn write_outcome(&mut self, code: u32, time: u64) -> Result<(), OsError> {

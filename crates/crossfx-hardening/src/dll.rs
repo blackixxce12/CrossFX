@@ -28,13 +28,15 @@ pub const DEPENDENT_LOAD_FLAG: u32 = 0x800;
 
 /// The DLLs a helper delay-loads because they are not KnownDLLs (rev 2 §3.2.1; the KnownDLLs list
 /// read on the owner's PC has `setupapi`, `advapi32`, `ole32`, `combase` and `shell32`, and none of
-/// these).
-pub const DELAY_LOADED: [&str; 5] = [
+/// these). `wtsapi32.dll` is the driver helper's session-user read for the first defaults (driver
+/// design rev 3 §3.2 item 9, D28).
+pub const DELAY_LOADED: [&str; 6] = [
     "newdev.dll",
     "msi.dll",
     "cfgmgr32.dll",
     "wintrust.dll",
     "crypt32.dll",
+    "wtsapi32.dll",
 ];
 
 /// `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`: from here on this process loads DLLs

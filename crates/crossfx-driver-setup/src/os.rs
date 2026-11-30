@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crossfx_core::fxvad::TagValue;
+use crossfx_core::fxvad::{Role, TagValue};
 use crossfx_hardening::Refusal;
 use crossfx_hardening::journal::{JournalError, JournalStore};
 
@@ -62,6 +62,19 @@ pub enum DriverChoice {
 /// Whether a step asked for a restart.
 pub type RebootNeeded = bool;
 
+/// The signed-in user of the helper's own session (driver design rev 3 §3.2 item 9,
+/// `DefaultsUser`): `WTSQuerySessionInformationW(WTS_CURRENT_SESSION)`'s user and domain, then
+/// `LookupAccountNameW`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionUser {
+    /// The account's SID, `S-1-5-21-…`.
+    Sid(String),
+    /// Nobody is signed in to the session (session 0, a deployment tool).
+    Empty,
+    /// A user name `LookupAccountNameW` could not resolve.
+    Unresolved(String),
+}
+
 /// The helper's view of the system.
 pub trait Os {
     // ---- read-only facts ----
@@ -111,6 +124,28 @@ pub trait Os {
     fn now(&mut self) -> u64;
     /// A fresh GUID, `{…}`, for a new `RecordId`.
     fn new_record_id(&mut self) -> String;
+
+    // ---- the default devices (D28), read only ----
+
+    /// The id of the default render endpoint of `role` in this process's view
+    /// (`GetDefaultAudioEndpoint(eRender, role)`); `None` when the role has none.
+    ///
+    /// # Errors
+    /// The read failed.
+    fn default_render(&mut self, role: Role) -> Result<Option<String>, OsError>;
+    /// Whether the render endpoint `id` exists and is active (`DEVICE_STATE_ACTIVE`).
+    fn endpoint_active(&mut self, id: &str) -> bool;
+    /// The id of the render endpoint whose parent devnode is `instance`, an active one first;
+    /// `None` when it has none.
+    fn endpoint_of(&mut self, instance: &str) -> Option<String>;
+    /// Rev 2 §3.7's settle window: wait until no default-change notification has come for
+    /// `quiet`, at most `bound`. Whether it settled (`false`: the bound ended it).
+    fn settle_defaults(&mut self, quiet: Duration, bound: Duration) -> bool;
+    /// The signed-in user of this process's session.
+    fn session_user(&mut self) -> SessionUser;
+    /// The user SID of this process's own token (`GetTokenInformation(TokenUser)`); `None` when
+    /// it cannot be read.
+    fn token_user(&mut self) -> Option<String>;
 
     // ---- the preconditions of a change ----
 
@@ -176,6 +211,12 @@ pub trait Os {
     /// # Errors
     /// The package was not removed.
     fn uninstall_package(&mut self, published: &str) -> Result<(), OsError>;
+    /// Make the render endpoint `id` the default of `role` (`IPolicyConfig::SetDefaultEndpoint`,
+    /// through `crossfx-policy`): E6's put-back of a role Windows moved to the new endpoint.
+    ///
+    /// # Errors
+    /// The policy refused.
+    fn set_default_render(&mut self, id: &str, role: Role) -> Result<(), OsError>;
     /// `HKLM\SOFTWARE\CrossFX` `FxvadOutcome` and `FxvadOutcomeTime`, outside the record.
     ///
     /// # Errors

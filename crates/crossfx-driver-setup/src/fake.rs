@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use crossfx_core::fxvad::{DriverKind, DriverVer, RegValue, TagData, TagValue};
+use crossfx_core::fxvad::{DriverKind, DriverVer, RegValue, Role, TagData, TagValue};
 use crossfx_hardening::Refusal;
 use crossfx_hardening::deadline::Clock;
 use crossfx_hardening::journal::{JournalError, JournalStore};
@@ -17,7 +17,7 @@ use crossfx_hardening::journal::{JournalError, JournalStore};
 use crate::facts::{
     Arch, BoundDriver, DevnodeInfo, Platform, ProductQuery, StagedPackage, TagState,
 };
-use crate::os::{DriverChoice, Os, OsError, RebootNeeded, RecordStore, Staged};
+use crate::os::{DriverChoice, Os, OsError, RebootNeeded, RecordStore, SessionUser, Staged};
 use crate::package::{PackageFile, Pins};
 
 /// The image the fake's place check gives.
@@ -61,6 +61,28 @@ pub fn pins() -> Pins {
 
 /// The INF's placed hash.
 pub const INF_SHA: &str = "ba175cfddd91b87bdda3f1df2a70249e1742e846b843381eb0438b70f91a110a";
+
+/// The signed-in user of the fake machine (and, by default, the helper's own token user).
+pub const OWNER_SID: &str = "S-1-5-21-1-2-3-1001";
+/// The fake machine's speakers: console and multimedia before the install.
+pub const SPEAKERS: &str = "{0.0.0.00000000}.{5eaf0001-0000-4000-8000-000000000001}";
+/// The fake machine's headset: communications before the install.
+pub const HEADSET: &str = "{0.0.0.00000000}.{5eaf0002-0000-4000-8000-000000000002}";
+
+/// The render endpoint the fake gives the devnode `instance` once its driver works.
+#[must_use]
+pub fn endpoint_of_devnode(instance: &str) -> String {
+    let digits: String = instance.chars().filter(char::is_ascii_digit).collect();
+    format!("{{0.0.0.00000000}}.{{fxfxfxfx-0000-4000-8000-{digits:0>12}}}")
+}
+
+fn slot(role: Role) -> usize {
+    match role {
+        Role::Console => 0,
+        Role::Multimedia => 1,
+        Role::Communications => 2,
+    }
+}
 
 /// The bundle's (date, version).
 #[must_use]
@@ -121,6 +143,22 @@ pub struct Fake {
     /// A call (its log name) that takes 200 s of the clock.
     pub slow: Option<&'static str>,
     pub next_guid: u32,
+    /// The default render endpoint of each role, in `Role::ALL`'s order.
+    pub defaults: [Option<String>; 3],
+    /// Every render endpoint the defaults may name: id → active.
+    pub endpoints: BTreeMap<String, bool>,
+    /// The roles Windows gives a new endpoint when its driver starts (#701: all three).
+    pub move_on_arrival: Vec<Role>,
+    /// The roles Windows gives the newest endpoint only during the settle window.
+    pub move_in_settle: Vec<Role>,
+    /// The roles whose put-back the policy accepts but Windows does not keep.
+    pub restore_ignored: Vec<Role>,
+    /// Whether the settle window settles (`false`: the bound ends it).
+    pub settles: bool,
+    /// The newest endpoint a driver brought.
+    pub new_endpoint: Option<String>,
+    pub session_user: SessionUser,
+    pub token_user: Option<String>,
 }
 
 /// The clock the fake advances.
@@ -179,6 +217,21 @@ impl Fake {
             clock: Rc::new(Cell::new(Duration::ZERO)),
             slow: None,
             next_guid: 1,
+            defaults: [
+                Some(SPEAKERS.into()),
+                Some(SPEAKERS.into()),
+                Some(HEADSET.into()),
+            ],
+            endpoints: [(SPEAKERS.to_owned(), true), (HEADSET.to_owned(), true)]
+                .into_iter()
+                .collect(),
+            move_on_arrival: Role::ALL.to_vec(),
+            move_in_settle: Vec::new(),
+            restore_ignored: Vec::new(),
+            settles: true,
+            new_endpoint: None,
+            session_user: SessionUser::Sid(OWNER_SID.into()),
+            token_user: Some(OWNER_SID.into()),
         }
     }
 
@@ -262,6 +315,17 @@ impl Fake {
             .find(|d| d.instance_id.eq_ignore_ascii_case(instance))
     }
 
+    /// The default of `role`.
+    #[must_use]
+    pub fn default_of(&self, role: Role) -> Option<&str> {
+        self.defaults[slot(role)].as_deref()
+    }
+
+    /// Set the default of `role`, as the user or Windows would.
+    pub fn set_default_of(&mut self, role: Role, id: Option<&str>) {
+        self.defaults[slot(role)] = id.map(str::to_owned);
+    }
+
     fn best_staged(&self) -> Option<&StoreEntry> {
         self.store
             .iter()
@@ -339,6 +403,46 @@ impl Os for Fake {
         let id = format!("{{00000000-0000-4000-8000-{:012x}}}", self.next_guid);
         self.next_guid += 1;
         id
+    }
+
+    fn default_render(&mut self, role: Role) -> Result<Option<String>, OsError> {
+        self.call("default", role.key())?;
+        Ok(self.defaults[slot(role)].clone())
+    }
+
+    fn endpoint_active(&mut self, id: &str) -> bool {
+        self.calls.push(format!("active {id}"));
+        self.endpoints
+            .iter()
+            .any(|(e, active)| *active && e.eq_ignore_ascii_case(id))
+    }
+
+    fn endpoint_of(&mut self, instance: &str) -> Option<String> {
+        self.calls.push(format!("endpoint-of {instance}"));
+        self.devnodes
+            .iter()
+            .any(|d| d.instance_id.eq_ignore_ascii_case(instance) && d.render_endpoint)
+            .then(|| endpoint_of_devnode(instance))
+    }
+
+    fn settle_defaults(&mut self, quiet: Duration, bound: Duration) -> bool {
+        self.calls.push(format!("settle {quiet:?} {bound:?}"));
+        if let Some(endpoint) = self.new_endpoint.clone() {
+            for role in self.move_in_settle.clone() {
+                self.defaults[slot(role)] = Some(endpoint.clone());
+            }
+        }
+        self.settles
+    }
+
+    fn session_user(&mut self) -> SessionUser {
+        self.calls.push("session-user".into());
+        self.session_user.clone()
+    }
+
+    fn token_user(&mut self) -> Option<String> {
+        self.calls.push("token-user".into());
+        self.token_user.clone()
     }
 
     fn begin_change(&mut self, _remaining: Duration) -> Result<PathBuf, Refusal> {
@@ -472,6 +576,13 @@ impl Os for Fake {
                 devnode.started = true;
                 devnode.problem = None;
                 devnode.render_endpoint = true;
+                // The endpoint arrives, and Windows makes it the default (#701).
+                let endpoint = endpoint_of_devnode(instance);
+                self.endpoints.insert(endpoint.clone(), true);
+                for role in self.move_on_arrival.clone() {
+                    self.defaults[slot(role)] = Some(endpoint.clone());
+                }
+                self.new_endpoint = Some(endpoint);
             }
             InstallEnds::Reboot => {
                 devnode.started = false;
@@ -533,6 +644,22 @@ impl Os for Fake {
         self.store
             .retain(|e| !e.package.published_name.eq_ignore_ascii_case(published));
         self.after("!uninstall-package");
+        Ok(())
+    }
+
+    fn set_default_render(&mut self, id: &str, role: Role) -> Result<(), OsError> {
+        self.call("!set-default", &format!("{} {id}", role.key()))?;
+        if !self
+            .endpoints
+            .iter()
+            .any(|(e, active)| *active && e.eq_ignore_ascii_case(id))
+        {
+            return Err(OsError::new("!set-default", 0x8007_0490));
+        }
+        if !self.restore_ignored.contains(&role) {
+            self.defaults[slot(role)] = Some(id.to_owned());
+        }
+        self.after("!set-default");
         Ok(())
     }
 

@@ -83,13 +83,22 @@ fn record(r: &RecordData) -> Value {
     })
 }
 
-/// The last run's defaults (D28): what E0 recorded and whether E6 restored them. Stage 5 of wave 2
-/// adds the per-role `defaults_moved` and `defaults_restored`.
+/// The last first-installation run's defaults (D28, §3.2 item 9; T-M1 reads them): what E0
+/// recorded, the roles E6 found on the new endpoint after the settle window (`defaults_moved`) and
+/// those it put back (`defaults_restored`), per role, `null` where the run did not look (exit 30,
+/// no endpoint yet, C4's divergence path), and the `DefaultsRestore` it wrote.
 fn last_run(r: &RecordData) -> Value {
+    let roles = |roles: &Option<Vec<fxvad::Role>>| {
+        roles
+            .as_ref()
+            .map(|roles| roles.iter().map(|r| r.key()).collect::<Vec<_>>())
+    };
     json!({
         "defaults_before": r.defaults_before.as_ref().map(fxvad::DefaultsBefore::to_lines),
-        "defaults_restore": r.defaults_restore.map(fxvad::DefaultsRestore::key),
         "defaults_user": r.defaults_user,
+        "defaults_moved": roles(&r.defaults_moved),
+        "defaults_restored": roles(&r.defaults_restored),
+        "defaults_restore": r.defaults_restore.map(fxvad::DefaultsRestore::key),
     })
 }
 

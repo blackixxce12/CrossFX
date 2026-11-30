@@ -2,7 +2,8 @@
 //! compiled-in hashes, exit 12), T-U4 (the decision table, each crash point and its recovery, the
 //! per-row undo), T-U5 (the remove table with the FxSound check split, exit 9), T-U18 (the record
 //! through the engine), T-U25 (`rollback --record-id`), T-U27 and T-U29 (`FxvadOutcome` and its
-//! time on every exit), and T-I1's fake half (`plan` changes nothing).
+//! time on every exit), T-I1's fake half (`plan` changes nothing) and T-U32's helper rows (the first
+//! defaults, D28: `tests/first_defaults.rs`).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::time::Duration;
 
 use crossfx_core::fxvad::{
     self, DefaultsRestore, DevnodeStep, DriverKind, DriverVer, PackageEntry, RecordData,
-    RecordState, RegValue, TagData, filetime_to_iso, tag_pid,
+    RecordState, RegValue, Role, TagData, filetime_to_iso, tag_pid,
 };
 use crossfx_hardening::deadline::Deadline;
 
@@ -485,6 +486,9 @@ fn t_u4_a_full_install_runs_e0_to_e6_in_order_and_commits_the_record() {
             "!register",
             "!tag",
             "!install",
+            "!set-default",
+            "!set-default",
+            "!set-default",
             "!tag",
             "!outcome"
         ]
@@ -508,10 +512,11 @@ fn t_u4_a_full_install_runs_e0_to_e6_in_order_and_commits_the_record() {
             version: "14.1.0.0".into(),
         }]
     );
-    // The defaults: the interim of stage 4 (none, none, pending; stage 5 fills them).
-    assert_eq!(committed.defaults_restore, Some(DefaultsRestore::Pending));
-    assert!(committed.defaults_before.as_ref().unwrap().is_none());
-    assert_eq!(committed.defaults_user, None);
+    // The defaults (D28): all three roles Windows moved are back after the settle window.
+    assert_eq!(committed.defaults_restore, Some(DefaultsRestore::Done));
+    assert_eq!(committed.defaults_user.as_deref(), Some(fake::OWNER_SID));
+    assert_eq!(committed.defaults_moved, Some(Role::ALL.to_vec()));
+    assert_eq!(committed.defaults_restored, Some(Role::ALL.to_vec()));
     // DeviceFirstInstallDate in wave 1's form, and the tag's pid 9 the same FILETIME.
     let devnode = crossfx_devnodes(&fake)[0].clone();
     let first = devnode.first_install_date.unwrap();
@@ -1344,7 +1349,23 @@ fn the_plan_json_names_crossfxs_device_and_its_record() {
     assert_eq!(json["devnodes"][0]["hardware_id"], fxvad::HARDWARE_ID);
     assert_eq!(json["record"]["state"], "Installed");
     assert_eq!(json["decision"]["row"], 6);
-    assert_eq!(json["last_run"]["defaults_restore"], "pending");
+    // D28: the first install put every role Windows moved back (T-M1 reads this block).
+    assert_eq!(json["last_run"]["defaults_restore"], "done");
+    assert_eq!(json["last_run"]["defaults_user"], fake::OWNER_SID);
+    let all = ["console", "multimedia", "communications"];
+    assert_eq!(json["last_run"]["defaults_moved"], serde_json::json!(all));
+    assert_eq!(
+        json["last_run"]["defaults_restored"],
+        serde_json::json!(all)
+    );
+    assert_eq!(
+        json["last_run"]["defaults_before"],
+        serde_json::json!([
+            format!("console={}", fake::SPEAKERS),
+            format!("multimedia={}", fake::SPEAKERS),
+            format!("communications={}", fake::HEADSET),
+        ])
+    );
 }
 
 // ---- the record's and the tag's formats are crossfx-core's -----------------------------------------------------
@@ -1370,3 +1391,7 @@ fn the_engine_constants_are_rev_2s() {
     assert!(engine::is_guid(RUN_ID));
     assert!(!engine::is_guid("AAAAAAAA-0000-4000-8000-000000000001"));
 }
+
+// ---- T-U32: the first defaults (D28) ----
+
+mod first_defaults;
