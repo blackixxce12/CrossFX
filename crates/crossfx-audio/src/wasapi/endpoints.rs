@@ -110,9 +110,6 @@ impl VirtualKind {
     }
 }
 
-/// The substrings that name FxSound's driver, in either of its names.
-const FXSOUND_DRIVERS: [&str; 2] = ["fxsound audio enhancer", "dfx audio enhancer"];
-
 /// The buses a physical device is on (`PKEY_Device_EnumeratorName`): USB, the HD Audio bus, PCI,
 /// Intel's audio DSP bus, ACPI and FireWire — and Bluetooth's, which [`Endpoint::is_bluetooth`]
 /// knows. No virtual device is enumerated on any of them (module docs, "The virtual devices").
@@ -135,14 +132,13 @@ impl Endpoint {
         if self.on_hardware_bus() {
             return None;
         }
-        let friendly = self.friendly_name.to_lowercase();
-        let adapter = self.interface_name.to_lowercase();
-        if FXSOUND_DRIVERS
-            .iter()
-            .any(|driver| friendly.contains(driver) || adapter.contains(driver))
-        {
+        // FxSound's driver by either of its names: the name rule of the driver's classifier, kept
+        // in one place (`crossfx_core::fxvad::DRIVER_NAMES`, its last fallback).
+        if crossfx_core::fxvad::name_kind(&self.friendly_name, &self.interface_name).is_some() {
             return Some(VirtualKind::FxSound);
         }
+        let friendly = self.friendly_name.to_lowercase();
+        let adapter = self.interface_name.to_lowercase();
         let adapter = if adapter.is_empty() {
             // An endpoint whose adapter says nothing is named after it in brackets:
             // "CABLE Input (VB-Audio Virtual Cable)".
