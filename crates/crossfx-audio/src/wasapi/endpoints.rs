@@ -13,8 +13,8 @@
 //! (`docs/spec/12-audio-io.md` §1, §6). CrossFX ships no driver. It stands on one that is
 //! installed already: the original FxSound's own, when the original is (or was) installed, and
 //! otherwise a
-//! virtual cable — VB-Audio's, or Eugene Muzychenko's Virtual Audio Cable. FxSound's driver is found
-//! first by the endpoint's parent devnode (`super::com::cfgmgr`): its bound service, else its
+//! virtual cable — VB-Audio's, or Eugene Muzychenko's Virtual Audio Cable. FxSound's driver is
+//! found first by the endpoint's parent devnode (`super::com::cfgmgr`): its bound service, else its
 //! hardware or compatible ids (`crossfx_core::fxvad::classify`; the driver design §4.3) — so that a
 //! devnode bound to another service is no FxSound driver whatever its endpoint is called, and the
 //! driver's endpoint renamed is still found. Where the parent cannot be read or says nothing, and
@@ -477,12 +477,13 @@ impl<'a> OutputKinds<'a> {
     }
 }
 
-/// The sound-mode facts the endpoint list gives (the resolver's inputs, `crossfx_core::audio_mode`):
-/// entry 3's devnode working when one of its playback endpoints (`owned`) is listed, entry 4's when
-/// another FxSound playback endpoint is, and whether a cable's playback side is. Only what an active
-/// endpoint shows: a devnode that is disabled, broken or held by another session, the edition and
-/// the install's facts are not in it. For the read-only probe ([`plan_auto`]) and the tests only;
-/// the engine resolves on `driver::facts`, and so must anything that reports the mode.
+/// The sound-mode facts the endpoint list gives (the resolver's inputs,
+/// `crossfx_core::audio_mode`): entry 3's devnode working when one of its playback endpoints
+/// (`owned`) is listed, entry 4's when another FxSound playback endpoint is, and whether a cable's
+/// playback side is. Only what an active endpoint shows: a devnode that is disabled, broken or held
+/// by another session, the edition and the install's facts are not in it. For the read-only probe
+/// ([`plan_auto`]) and the tests only; the engine resolves on `driver::facts`, and so must anything
+/// that reports the mode.
 pub(crate) fn lane_facts(endpoints: &[Endpoint], owned: &[String]) -> ModeFacts {
     let renders = || {
         endpoints

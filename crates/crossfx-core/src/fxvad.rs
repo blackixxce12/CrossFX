@@ -20,13 +20,13 @@
 //!
 //! # Whose devnode it is ([`ownership`])
 //!
-//! CrossFX's when its record and its tag say so — or, where the tag cannot be read, when the record's
-//! instance id, the exact spelling CrossFX writes (`ROOT\FXVAD`, which FxSound never writes) and the
-//! devnode's first-install time all agree. Every other FxSound or DFX devnode is another program's:
-//! the original FxSound's, or one of the other programs that ship the same driver. The wording never
-//! says "by the original FxSound" for that reason. The helper and the app call the same function, so
-//! they never disagree about a device, and the helper never removes one this function does not call
-//! CrossFX's.
+//! CrossFX's when its record and its tag say so — or, where the tag cannot be read, when the
+//! record's instance id, the exact spelling CrossFX writes (`ROOT\FXVAD`, which FxSound never
+//! writes) and the devnode's first-install time all agree. Every other FxSound or DFX devnode is
+//! another program's: the original FxSound's, or one of the other programs that ship the same
+//! driver. The wording never says "by the original FxSound" for that reason. The helper and the app
+//! call the same function, so they never disagree about a device, and the helper never removes one
+//! this function does not call CrossFX's.
 //!
 //! No FxSound endpoint GUID is pinned anywhere (AGENTS.md §6): FxSound re-creates its endpoint with
 //! a new id when it reinstalls its device, so whatever CrossFX keeps about an FxSound endpoint is

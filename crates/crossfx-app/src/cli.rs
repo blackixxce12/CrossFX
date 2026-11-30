@@ -615,8 +615,8 @@ pub struct Cli {
     /// How the crash guard starts CrossFX again after an unexpected stop (the driver design §4.8,
     /// D30): always with `--hide`, once. Hidden from help, as the guard's own `--guard` is; the
     /// restarted instance's one notice (N11) is the application's. Not on the manual page, which
-    /// covers what `--help` shows (`packaging/check-manpage.sh` holds it to the named long options): the
-    /// long name is the field's own, `--after-crash`.
+    /// covers what `--help` shows (`packaging/check-manpage.sh` holds it to the named long
+    /// options): the long name is the field's own, `--after-crash`.
     #[arg(long, hide = true)]
     pub after_crash: bool,
 

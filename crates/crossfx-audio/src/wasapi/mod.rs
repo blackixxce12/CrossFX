@@ -134,18 +134,19 @@
 //! The release profile aborts on a panic, and a process can be killed, so no `Drop` can be counted
 //! on: a run that dies holding the default leaves it on the virtual device, which swallows every
 //! sound. The crash guard, `crossfx.exe --guard <pid>`, repairs it the moment the run ends
-//! ([`guard`], [`Engine::repair_once`]); and the next start repairs it, as the Linux engine does with
-//! the default a killed run left naming its node: once the app has had its moment to attach the lanes ([`REPAIR_PATIENCE`]), a
-//! default left on a virtual endpoint that no lane stands behind is given back — to the device the
-//! rules remember, the default the settings remembered ([`UiToAudio::SeedRememberedDefaults`])
-//! among them, by the `sndDevicesRestoreDefaultDevice` order — and one a lane does stand behind is
-//! adopted. "Left" is what CrossFX's own record says ([`record`]): every claim is written down
-//! before its first write and struck out after its hand-back, so that a default on a cable CrossFX
-//! never held — the user's, or Windows' — is never taken for one a killed run left. So it is on an
-//! FxSound endpoint too: other programs run on FxSound LLC's driver, and the original's device and
-//! defaults are its own (the driver design §4.8, K8), so a default found there is given back only
-//! where the record names it (or the same device under a new id, §4.3), or where this run saw
-//! Windows' fallback put it there (`Engine::left_behind`).
+//! ([`guard`], [`Engine::repair_once`]); and the next start repairs it, as the Linux engine does
+//! with the default a killed run left naming its node: once the app has had its moment to attach
+//! the lanes ([`REPAIR_PATIENCE`]), a default left on a virtual endpoint that no lane stands behind
+//! is given back — to the device the rules remember, the default the settings remembered
+//! ([`UiToAudio::SeedRememberedDefaults`]) among them, by the `sndDevicesRestoreDefaultDevice`
+//! order — and one a lane does stand behind is adopted. "Left" is what CrossFX's own record says
+//! ([`record`]): every claim is written down before its first write and struck out after its
+//! hand-back, so that a default on a cable CrossFX never held — the user's, or Windows' — is never
+//! taken for one a killed run left. So it is on an FxSound endpoint too: other programs run on
+//! FxSound LLC's driver, and the original's device and defaults are its own (the driver design
+//! §4.8, K8), so a default found there is given back only where the record names it (or the same
+//! device under a new id, §4.3), or where this run saw Windows' fallback put it there
+//! (`Engine::left_behind`).
 //!
 //! The desktop picking another default while a lane holds it is the user picking a device, as the
 //! original takes it (`sndDevicesDeviceCallbacks.cpp:95-156`): a lane that follows the system's
@@ -752,7 +753,8 @@ pub(crate) trait System {
     /// The SID of the account this process runs as: what the record's `DefaultsUser` is compared
     /// with ([`first_defaults`]).
     fn user_sid(&mut self) -> Option<String>;
-    /// The `RecordId` the done-mark of the start-time one-shot names ([`first_defaults::DoneMark`]).
+    /// The `RecordId` the done-mark of the start-time one-shot names
+    /// ([`first_defaults::DoneMark`]).
     fn defaults_done(&mut self) -> Option<String>;
     /// Have the done-mark name `record_id`.
     fn mark_defaults_done(&mut self, record_id: &str);
@@ -1364,7 +1366,8 @@ struct Lane {
     /// The generation of the lane's last stream started: an [`Event::ExclusiveOverride`] of an
     /// older one is stale.
     generation: u64,
-    /// What the lane holds of its virtual endpoint's hand-over mutex while it renders ([`coexist`]).
+    /// What the lane holds of its virtual endpoint's hand-over mutex while it renders
+    /// ([`coexist`]).
     hold: Option<coexist::Hold>,
     /// Until when the lane waits for that mutex, another process holding it.
     hand_over_until: Option<Instant>,
@@ -1569,8 +1572,8 @@ pub(crate) struct Engine<S: System> {
     echo_cancel: bool,
     /// Where the canceller's far end comes from, its retries and its report ([`echo`]).
     far: echo::FarEnd,
-    /// The sound mode the user chose ([`UiToAudio::SetAudioMode`], `StartOptions::audio_mode`): kept
-    /// as chosen, whatever runs.
+    /// The sound mode the user chose ([`UiToAudio::SetAudioMode`], `StartOptions::audio_mode`):
+    /// kept as chosen, whatever runs.
     audio_mode: AudioMode,
     /// How it resolves on the facts as last read ([`Self::resolve_mode`]); `None` before the first
     /// read of the endpoints.
@@ -1580,7 +1583,8 @@ pub(crate) struct Engine<S: System> {
     /// id.
     crossfx_owned: Vec<String>,
     /// Every playback endpoint of a devnode CrossFX owns, whatever its state: entry 4's lane never
-    /// stands on one ([`driver::DriverFacts::ours`]); the rest of the FxSound endpoints are entry 4's.
+    /// stands on one ([`driver::DriverFacts::ours`]); the rest of the FxSound endpoints are
+    /// entry 4's.
     crossfx_ours: Vec<String>,
     /// An FxSound playback endpoint this run saw a default left on by no program: Windows' fallback
     /// onto it after the device the role was on went ([`Self::decide_default`]), or an original
@@ -1592,10 +1596,11 @@ pub(crate) struct Engine<S: System> {
     /// mark from before it ran (review N2).
     seen_left: Option<String>,
     /// Every FxSound endpoint id this run has listed, gone or not: whether a role Windows moved
-    /// came off the original FxSound's own device ([`Self::decide_default`]), whose defaults are its
-    /// own (K8).
+    /// came off the original FxSound's own device ([`Self::decide_default`]), whose defaults are
+    /// its own (K8).
     fxsound_listed: HashSet<String>,
-    /// The FxSound driver's devnodes and the install's facts as last read ([`System::driver_scan`]).
+    /// The FxSound driver's devnodes and the install's facts as last read
+    /// ([`System::driver_scan`]).
     scan: driver::Scan,
     /// This session is the active console session (the console rule, [`coexist`]).
     console: bool,
@@ -2441,8 +2446,8 @@ impl<S: System> Engine<S> {
     /// Resolve the sound mode on the facts as they are now, tell the GUI when the resolution
     /// changed, and when the **effective** entry changed have the output lane's rules move it: lane
     /// to lane through `endpoints::plan`'s allowed kinds, the virtual device it leaves handed back
-    /// first (`Self::apply_rules`). The microphone lane is moved only when the output lane takes its
-    /// cable, which the output lane's rules see to. Never on a timer: after every read of the
+    /// first (`Self::apply_rules`). The microphone lane is moved only when the output lane takes
+    /// its cable, which the output lane's rules see to. Never on a timer: after every read of the
     /// endpoints, and on a new choice.
     fn resolve_mode(&mut self) {
         let facts = self.driver_facts();
@@ -3355,9 +3360,9 @@ impl<S: System> Engine<S> {
         }
         if direction == DeviceDirection::Output {
             // A stream that ended by itself — the real device gone, an exclusive back-off, a format
-            // change, the service restarting — is a stop of the lane as 18.3 counts them (the driver
-            // design §4.13 step 6): the FxSound endpoint's level now is CrossFX's own, the user's
-            // volume keys' included, and the next start's mirror test is made against it.
+            // change, the service restarting — is a stop of the lane as 18.3 counts them (the
+            // driver design §4.13 step 6): the FxSound endpoint's level now is CrossFX's own, the
+            // user's volume keys' included, and the next start's mirror test is made against it.
             self.level_at_stop();
         }
         let Some(stream) = self.lanes.get_mut(direction).stream.take() else {
@@ -3474,7 +3479,8 @@ impl<S: System> Engine<S> {
                 }
                 // Against the endpoints as they are now, never as they were before a burst.
                 self.decide_defaults(now);
-                // The FxSound driver's defaults its setup left (§4.5 rule 1), before any lane claims.
+                // The FxSound driver's defaults its setup left (§4.5 rule 1), before any lane
+                // claims.
                 self.first_defaults(now);
             }
             self.mark_enabled_lanes();
@@ -5059,8 +5065,8 @@ impl<S: System> Engine<S> {
     }
 
     /// The virtual endpoint a run that did not hand back left a default of `direction` on, as
-    /// `current` stands: the one CrossFX's claimed-defaults record names ([`record`]) while it holds
-    /// a role. A cable the record does not name had its default put there by the
+    /// `current` stands: the one CrossFX's claimed-defaults record names ([`record`]) while it
+    /// holds a role. A cable the record does not name had its default put there by the
     /// user, or by Windows, and never by CrossFX: it is left alone — and so, since other programs
     /// run on FxSound LLC's driver too (the SONVECT case, fxsound-app#668 and #701), is an FxSound
     /// endpoint the record does not name (the record's premise, the driver design §4.8 as rev 2

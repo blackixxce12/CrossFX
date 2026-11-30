@@ -5,14 +5,15 @@
 //!   session (`ProcessIdToSessionId` of this process against `WTSGetActiveConsoleSessionId`).
 //!   [`ConsoleWatch`] hears it change: a message-only window on a thread of its own,
 //!   `crossfx-console`, registered with `WTSRegisterSessionNotification` — the one session handler
-//!   of the engine — sends [`Event::Console`] for every `WM_WTSSESSION_CHANGE`; the engine reads the
-//!   rule again then.
-//! - **The hand-over mutex** `Global\CrossFX.Lane.<hash>` ([`super::super::coexist::lane_mutex_name`]):
-//!   created with an explicit DACL — SYSTEM and the creating user full access, interactive users
-//!   `SYNCHRONIZE` only — so that another session's CrossFX can wait on it and release it, but not
-//!   change who may. Taken without waiting ([`take_lane_mutex`]); the engine waits for it on its
-//!   beat, at most 2 s, and only ever as an aid: the console session's lane renders anyway once
-//!   that is up, or at once when the mutex cannot be opened at all.
+//!   of the engine — sends [`Event::Console`] for every `WM_WTSSESSION_CHANGE`; the engine reads
+//!   the rule again then.
+//! - **The hand-over mutex** `Global\CrossFX.Lane.<hash>`
+//!   ([`super::super::coexist::lane_mutex_name`]): created with an explicit DACL — SYSTEM and the
+//!   creating user full access, interactive users `SYNCHRONIZE` only — so that another session's
+//!   CrossFX can wait on it and release it, but not change who may. Taken without waiting
+//!   ([`take_lane_mutex`]); the engine waits for it on its beat, at most 2 s, and only ever as an
+//!   aid: the console session's lane renders anyway once that is up, or at once when the mutex
+//!   cannot be opened at all.
 //! - **The process's own user** ([`own_user_sid`]): what the record's `DefaultsUser` is compared
 //!   with (§4.5 rule 1).
 //!

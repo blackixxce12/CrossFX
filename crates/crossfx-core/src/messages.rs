@@ -1047,9 +1047,9 @@ pub enum UiToAudio {
     /// entries, or a later version's value, which runs as `auto`. The engine resolves it on its
     /// facts ([`crate::audio_mode::resolve`]) and, when the **effective** entry changes, moves the
     /// output lane: lane to lane through its device rules, the virtual device it leaves handed back
-    /// first. The microphone lane is untouched unless the output lane takes its cable. Answered with
-    /// [`AudioToUi::AudioMode`] when the resolution changes. Linux has no sound modes and takes it
-    /// and ignores it.
+    /// first. The microphone lane is untouched unless the output lane takes its cable. Answered
+    /// with [`AudioToUi::AudioMode`] when the resolution changes. Linux has no sound modes and
+    /// takes it and ignores it.
     ///
     /// Not how the choice first reaches the engine: the output lane builds its first pair before a
     /// message is sure to have arrived, so it comes with the engine

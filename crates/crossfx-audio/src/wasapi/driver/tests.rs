@@ -372,8 +372,8 @@ fn the_bound_service_decides_before_the_names() {
     assert_eq!(speakers().virtual_kind(), None);
 }
 
-/// "Same device, new GUID" (the driver design §4.3, AGENTS.md §6): the endpoint of CrossFX's devnode
-/// re-created under a new id is still entry 3's, found by its parent at the next read.
+/// "Same device, new GUID" (the driver design §4.3, AGENTS.md §6): the endpoint of CrossFX's
+/// devnode re-created under a new id is still entry 3's, found by its parent at the next read.
 #[test]
 fn the_same_devnode_under_a_new_endpoint_id_is_still_crossfx_s() {
     let scan = scan(vec![our_devnode()], setup_install());

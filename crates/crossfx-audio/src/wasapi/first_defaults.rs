@@ -13,16 +13,16 @@
 //!
 //! 1. **The start-time one-shot** ([`Engine::first_defaults`]). An endpoint that appears only after
 //!    the restart is there before CrossFX starts, so no arrival ever reaches the engine. So, once,
-//!    when the record says `pending`, the engine runs as the record's `DefaultsUser` (or, with none,
-//!    in the active console session, after the previous console session's lane has let go of the
-//!    record's endpoint — the hand-over mutex, at most `coexist::HAND_OVER_WAIT`), the record's
+//!    when the record says `pending`, the engine runs as the record's `DefaultsUser` (or, with
+//!    none, in the active console session, after the previous console session's lane has let go of
+//!    the record's endpoint — the hand-over mutex, at most `coexist::HAND_OVER_WAIT`), the record's
 //!    devnode has an active render endpoint, and the done-mark `fxvad-defaults-done.toml` in
 //!    CrossFX's local folder ([`DoneMark`]) does not name the record's `RecordId`: every role whose
 //!    default **is that endpoint now** goes back to `DefaultsBefore`'s device for it when that is
 //!    there, and otherwise to the **fallback target** — the one-shot's own `choose_device` call on
-//!    the real devices only (every FxSound endpoint and both sides of every cable left out), with no
-//!    current default and no previous names, so that it can never pick the FxSound endpoint that is
-//!    the default just then; with nothing found the role is left and logged
+//!    the real devices only (every FxSound endpoint and both sides of every cable left out), with
+//!    no current default and no previous names, so that it can never pick the FxSound endpoint that
+//!    is the default just then; with nothing found the role is left and logged
 //!    (`role_kept_on_fxvad`). Communications always; console and multimedia only where no lane of
 //!    this run stands on that endpoint (the power on and a driver mode whose target it is: that
 //!    lane claims them and hands them back on stop). Then the done-mark names the `RecordId`, so a
@@ -177,8 +177,8 @@ impl<S: System> Engine<S> {
     }
 
     /// The start-time one-shot (module docs, rule 1): evaluated after every read of the endpoints,
-    /// on the beat while it waits for the hand-over, and on a session change, until it is done or is
-    /// not this engine's.
+    /// on the beat while it waits for the hand-over, and on a session change, until it is done or
+    /// is not this engine's.
     pub(super) fn first_defaults(&mut self, now: Instant) {
         // A wait for the hand-over lasts only while every condition holds: one that no longer does
         // (the endpoint gone, the original started) ends it, and the lane's rules run again.

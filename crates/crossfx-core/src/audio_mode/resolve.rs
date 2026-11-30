@@ -136,8 +136,8 @@ pub enum Reason {
     OriginalInstalled,
     /// Entry 3: ARM64, for which no driver is bundled.
     Arm64,
-    /// Entry 3: the helper's last install failed (`FxvadOutcome` 12, 13, 20 or 21) and no devnode of
-    /// CrossFX's works; the code is the helper's.
+    /// Entry 3: the helper's last install failed (`FxvadOutcome` 12, 13, 20 or 21) and no devnode
+    /// of CrossFX's works; the code is the helper's.
     InstallFailed(u32),
     /// Entry 3: `setup.exe` carried the driver and the task was not chosen, or not offered.
     NotInstalled,
@@ -518,9 +518,9 @@ pub fn resolve(chosen: &AudioMode, facts: &ModeFacts) -> Resolution {
 /// Notice A9's decision at a start with a 1.0 settings file (D34), made by [`a9`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum A9 {
-    /// Nothing is decided at this start, and no key is written: the driver CrossFX's setup installed
-    /// still waits for its restart (`FxvadOutcome = 30`, no boot since), or this CrossFX is outside
-    /// the console session.
+    /// Nothing is decided at this start, and no key is written: the driver CrossFX's setup
+    /// installed still waits for its restart (`FxvadOutcome = 30`, no boot since), or this CrossFX
+    /// is outside the console session.
     Undecided,
     /// Decided: CrossFX runs what 1.0 would have run (the key becomes `checked`).
     Checked,

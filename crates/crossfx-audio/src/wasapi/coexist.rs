@@ -12,8 +12,8 @@
 //! FxSound devnode as held by another session meanwhile (`driver::facts`), so the selector's
 //! entries 3 and 4 read `other_session`.
 //!
-//! The mutex `Global\CrossFX.Lane.<hash>` ([`lane_mutex_name`]), one per virtual endpoint, is only a
-//! **hand-over aid**: the console session's lane takes it before it renders, and waits for it at
+//! The mutex `Global\CrossFX.Lane.<hash>` ([`lane_mutex_name`]), one per virtual endpoint, is only
+//! a **hand-over aid**: the console session's lane takes it before it renders, and waits for it at
 //! most [`HAND_OVER_WAIT`] — for the previous console session's lane to stand aside — and then, on
 //! that timeout or when the mutex cannot be opened at all (a DACL that denies this user), logs
 //! `lane_mutex_untrusted` and renders anyway. Any local account can create a `Global\` mutex first
@@ -26,8 +26,8 @@
 //! - **The fight guard** (rev 2 Q7, OD21): in a driver mode, while the output lane runs, a desktop
 //!   pick of the very device the lane already plays to — which changes nothing for the user and
 //!   only undoes the lane's claim, so it is another program setting the default back each time
-//!   CrossFX takes it — counted once per settle; [`FIGHT_MOVES`] of them within [`FIGHT_WINDOW`] and
-//!   the lane stands aside, the default left where the other program put it (`Stop::Abandon`),
+//!   CrossFX takes it — counted once per settle; [`FIGHT_MOVES`] of them within [`FIGHT_WINDOW`]
+//!   and the lane stands aside, the default left where the other program put it (`Stop::Abandon`),
 //!   with notice N8 ([`AudioError::SteppedAsideForAnotherProgram`]). The user's power, device pick,
 //!   ranking, mode change or "Try again", or a wake, ends it (`Engine::clear_latch`).
 //! - **The probable-processor hint** (N10): a process other than CrossFX that plays to the FxSound

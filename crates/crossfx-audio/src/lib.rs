@@ -659,10 +659,10 @@ pub struct StartOptions {
     /// [`UiToAudio::DetachLane`]: crossfx_core::messages::UiToAudio::DetachLane
     pub output_enabled: bool,
     /// The sound mode the user chose (Windows only; the settings' `audio_mode`), as
-    /// [`UiToAudio::SetAudioMode`] would send it. Here so that the output lane's first pair is built
-    /// on the entry the choice resolves to: built without it, on `auto`, an explicit «Виртуальный
-    /// кабель» would first claim the FxSound device and move every stream there, and only then to
-    /// the cable. Linux has no sound modes and ignores it.
+    /// [`UiToAudio::SetAudioMode`] would send it. Here so that the output lane's first pair is
+    /// built on the entry the choice resolves to: built without it, on `auto`, an explicit
+    /// «Виртуальный кабель» would first claim the FxSound device and move every stream there, and
+    /// only then to the cable. Linux has no sound modes and ignores it.
     ///
     /// [`UiToAudio::SetAudioMode`]: crossfx_core::messages::UiToAudio::SetAudioMode
     pub audio_mode: crossfx_core::AudioMode,

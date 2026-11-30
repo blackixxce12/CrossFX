@@ -363,9 +363,9 @@ impl Enumerator {
         Ok(endpoints)
     }
 
-    /// The IDs of the endpoints of `direction` disabled in Sound settings (`DEVICE_STATE_DISABLED`):
-    /// what tells a devnode whose endpoint the user disabled (the driver design §4.1,
-    /// `disabled_endpoint`). Empty when they cannot be listed.
+    /// The IDs of the endpoints of `direction` disabled in Sound settings
+    /// (`DEVICE_STATE_DISABLED`): what tells a devnode whose endpoint the user disabled (the driver
+    /// design §4.1, `disabled_endpoint`). Empty when they cannot be listed.
     #[allow(unsafe_code)]
     pub(crate) fn disabled_ids(&self, direction: DeviceDirection) -> Vec<String> {
         use windows::Win32::Media::Audio::DEVICE_STATE_DISABLED;
