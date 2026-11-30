@@ -142,9 +142,29 @@ pub fn non_interactive() {
     let _ = unsafe { SetupSetNonInteractiveMode(true) };
 }
 
-/// `FxvadOutcome` and `FxvadOutcomeTime` written now: the watchdog's last act.
+/// This process's place verdict (r2): recorded by the main thread — by [`decide_place`] before a
+/// watchdog is armed and again where a change begins — and only read by the watchdog.
+static PLACE: crossfx_hardening::place::Verdict = crossfx_hardening::place::Verdict::new();
+
+/// The place check, run once on the main thread and kept: before the watchdog is armed (so the
+/// watchdog never has to run it), and where the outcome is written. Returns whether it passed.
+pub fn decide_place() -> bool {
+    if let Some(passed) = PLACE.known() {
+        return passed;
+    }
+    let passed = crossfx_hardening::place::check_place(IMAGE_NAME).is_ok();
+    PLACE.record(passed);
+    passed
+}
+
+/// `FxvadOutcome` and `FxvadOutcomeTime` written now: the watchdog's last act. It only reads the
+/// kept place verdict — it never runs the place check, which loads shell code and opens files and
+/// could block on a lock the stuck main thread holds (r2) — and writes nothing unless the verdict
+/// is a pass.
 pub fn write_outcome_now(code: u32) {
-    let _ = write_outcome(code, now());
+    if PLACE.passed() {
+        let _ = write_outcome_values(code, now());
+    }
 }
 
 /// One line on standard output without the standard library's stdout lock: the watchdog's
@@ -174,9 +194,14 @@ pub fn terminate_now(code: u32) -> ! {
 
 fn write_outcome(code: u32, time: u64) -> Result<(), OsError> {
     // Only the installed image writes the outcome: a copy elsewhere changes nothing (pb3).
-    if crossfx_hardening::place::check_place(IMAGE_NAME).is_err() {
+    if !decide_place() {
         return Err(OsError::new("the place check", 0));
     }
+    write_outcome_values(code, time)
+}
+
+/// The two values themselves, once the place is known to be right.
+fn write_outcome_values(code: u32, time: u64) -> Result<(), OsError> {
     let map = |e: JournalError| match e {
         JournalError::Os { call, code } => OsError::new(call, code),
         _ => OsError::new("FxvadOutcome", 0),
@@ -803,8 +828,6 @@ impl Os for WindowsOs {
         // user's per-user ones), each then asked in the machine context: only a per-machine
         // registration — what FxSound's own installer makes — counts (pb4).
         const MAX_PRODUCTS: u32 = 64;
-        const ERROR_UNKNOWN_PRODUCT: u32 = 1605;
-        const ERROR_MORE_DATA: u32 = 234;
         let code = wide(fxvad::FXSOUND_UPGRADE_CODE);
         let mut related = Vec::new();
         let mut enumeration_error = None;
@@ -840,15 +863,9 @@ impl Os for WindowsOs {
                     Some(&raw mut length),
                 )
             };
-            related.push(match answer {
-                a if a == ERROR_SUCCESS.0 || a == ERROR_MORE_DATA => {
-                    MachineRegistration::Registered
-                }
-                // Reported as `PerUserOnly` in the facts (plan and its JSON), never printed here:
-                // `plan --json`'s output is JSON alone.
-                ERROR_UNKNOWN_PRODUCT => MachineRegistration::NotPerMachine,
-                a => MachineRegistration::Failed(a),
-            });
+            // A per-user registration is reported as `PerUserOnly` in the facts (plan and its JSON),
+            // never printed here: `plan --json`'s output is JSON alone.
+            related.push(MachineRegistration::from_answer(answer));
         }
         crate::facts::product_query(enumeration_error, &related)
     }
@@ -1111,7 +1128,9 @@ impl Os for WindowsOs {
 
     fn begin_change(&mut self, remaining: Duration) -> Result<PathBuf, Refusal> {
         crossfx_hardening::elevation::require_elevated()?;
-        let image = crossfx_hardening::place::check_place(IMAGE_NAME)?;
+        let image = crossfx_hardening::place::check_place(IMAGE_NAME);
+        PLACE.record(image.is_ok());
+        let image = image?;
         if self.lock.is_none() {
             let held = lock::acquire_for_run(LockName::FxvadTransaction, remaining)?;
             if held.was_abandoned() {

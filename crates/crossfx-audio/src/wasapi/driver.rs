@@ -65,7 +65,8 @@ pub(crate) struct InstallFacts {
     pub(crate) outcome_time: Option<u64>,
     /// When the running Windows booted, a UTC FILETIME.
     pub(crate) boot: Option<u64>,
-    /// The original FxSound is installed: its UpgradeCode is registered with Windows Installer.
+    /// The original FxSound is installed: its UpgradeCode is registered per machine with Windows
+    /// Installer, or the query failed — `crossfx_core::fxvad::product_query`, the helper's rule.
     pub(crate) original_installed: bool,
     /// The machine is ARM64.
     pub(crate) arm64: bool,

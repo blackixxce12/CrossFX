@@ -153,6 +153,10 @@ pub fn main_entry() -> ExitCode {
                 }),
                 ..Options::default()
             };
+            // The place is decided here, on the main thread and before the watchdog is armed: the
+            // watchdog then only reads the kept verdict (r2), even when a first step hangs before
+            // the run's own place check.
+            let _ = win::decide_place();
             let deadline = Deadline::starting_now(engine::INSTALL_LIMIT);
             let watchdog = Watchdog::arm(engine::INSTALL_LIMIT + WATCHDOG_MARGIN, || {
                 win::emergency_line(WATCHDOG_LINE);

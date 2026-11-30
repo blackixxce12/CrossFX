@@ -741,3 +741,53 @@ fn the_outcome_reads_as_a_failure_or_a_restart_still_due() {
     assert!(!restart_pending(Some(0), Some(written), Some(written - 1)));
     assert!(!restart_pending(None, Some(written), Some(written - 1)));
 }
+
+/// The product rule the helper and the engine share (wave 2 fix round 2, r3): only a per-machine
+/// registration of FxSound's UpgradeCode counts; a failed query counts as installed (fail closed).
+#[test]
+fn only_a_per_machine_registration_counts_as_fxsound_installed() {
+    use MachineRegistration as M;
+    assert_eq!(M::from_answer(0), M::Registered);
+    assert_eq!(M::from_answer(234), M::Registered, "ERROR_MORE_DATA");
+    assert_eq!(
+        M::from_answer(1605),
+        M::NotPerMachine,
+        "ERROR_UNKNOWN_PRODUCT"
+    );
+    assert_eq!(M::from_answer(5), M::Failed(5));
+
+    let cases = [
+        (None, vec![], ProductQuery::NotInstalled, false),
+        (Some(1610), vec![], ProductQuery::Failed(1610), true),
+        (None, vec![M::Registered], ProductQuery::Installed, true),
+        (
+            None,
+            vec![M::NotPerMachine, M::Registered],
+            ProductQuery::Installed,
+            true,
+        ),
+        (
+            None,
+            vec![M::NotPerMachine],
+            ProductQuery::PerUserOnly,
+            false,
+        ),
+        (
+            None,
+            vec![M::NotPerMachine, M::NotPerMachine],
+            ProductQuery::PerUserOnly,
+            false,
+        ),
+        (
+            None,
+            vec![M::NotPerMachine, M::Failed(5)],
+            ProductQuery::Failed(5),
+            true,
+        ),
+    ];
+    for (error, related, answer, installed) in cases {
+        let got = product_query(error, &related);
+        assert_eq!(got, answer, "{error:?} {related:?}");
+        assert_eq!(got.installed(), installed, "{got:?}");
+    }
+}

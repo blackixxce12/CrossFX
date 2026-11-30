@@ -497,3 +497,25 @@ fn of_two_devnodes_of_one_entry_the_working_one_counts() {
     );
     assert_eq!(facts.mode.other_driver, Some(DriverState::Problem(52)));
 }
+
+/// r3 (wave 2 fix round 2): the engine's "the original is installed" fact is the helper's rule —
+/// `crossfx_core::fxvad::product_query` over the machine-context answers — never a second one (a
+/// per-user registration alone would otherwise count here and not in the helper).
+#[test]
+fn the_original_installed_fact_uses_the_helper_s_product_rule() {
+    // A Windows checkout may have CRLF line ends (core.autocrlf).
+    let source = include_str!("../com/install.rs").replace("\r\n", "\n");
+    let start = source
+        .find("fn original_installed() -> bool {")
+        .expect("original_installed");
+    let body = &source[start..start + source[start..].find("\n}\n").expect("its end")];
+    assert!(body.contains("MSIINSTALLCONTEXT_MACHINE"), "{body}");
+    assert!(
+        body.contains("fxvad::MachineRegistration::from_answer(answer)"),
+        "{body}"
+    );
+    assert!(
+        body.contains("fxvad::product_query(enumeration_error, &related).installed()"),
+        "{body}"
+    );
+}

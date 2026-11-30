@@ -76,6 +76,85 @@ pub const HARDWARE_ID: &str = r"ROOT\FXVAD";
 /// (driver design §3.2 item 1).
 pub const FXSOUND_UPGRADE_CODE: &str = "{1CA2081B-0D5A-41DF-86E8-2788204CE340}";
 
+/// One product of [`FXSOUND_UPGRADE_CODE`] (from `MsiEnumRelatedProducts`), asked in the machine
+/// context (`MsiGetProductInfoExW(…, MSIINSTALLCONTEXT_MACHINE, "State")`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineRegistration {
+    /// Registered per machine.
+    Registered,
+    /// Not in the machine context (`ERROR_UNKNOWN_PRODUCT`): a per-user registration.
+    NotPerMachine,
+    /// The query failed with this Windows error.
+    Failed(u32),
+}
+
+impl MachineRegistration {
+    /// The machine-context query's return code: `ERROR_SUCCESS` (0) or `ERROR_MORE_DATA` (234)
+    /// mean registered per machine, `ERROR_UNKNOWN_PRODUCT` (1605) means not per machine, anything
+    /// else is a failure.
+    #[must_use]
+    pub const fn from_answer(answer: u32) -> Self {
+        match answer {
+            0 | 234 => Self::Registered,
+            1605 => Self::NotPerMachine,
+            code => Self::Failed(code),
+        }
+    }
+}
+
+/// Windows Installer's answer for [`FXSOUND_UPGRADE_CODE`] (existence only), the one rule the
+/// elevated helper (its "FxSound is installed" product half, driver design §3.2 item 1) and the
+/// engine (its "the original is installed" fact) share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProductQuery {
+    /// A product of the UpgradeCode is registered per machine.
+    Installed,
+    /// None is.
+    NotInstalled,
+    /// The query failed, with its Windows error: counts as installed (fail closed).
+    Failed(u32),
+    /// A product of the UpgradeCode is registered only per user — which an unprivileged program
+    /// can do, while FxSound's own installer is per-machine: counted as not installed, and
+    /// reported as a fact.
+    PerUserOnly,
+}
+
+impl ProductQuery {
+    /// Whether this answer counts as FxSound installed: registered per machine, or the query
+    /// failed (fail closed). Per-user registrations alone do not count.
+    #[must_use]
+    pub const fn installed(self) -> bool {
+        !matches!(self, Self::NotInstalled | Self::PerUserOnly)
+    }
+}
+
+/// The answer from the related products' machine-context registrations: only a per-machine
+/// registration counts as FxSound installed; an enumeration or a query that failed counts as
+/// installed (fail closed); per-user registrations alone do not count.
+#[must_use]
+pub fn product_query(
+    enumeration_error: Option<u32>,
+    related: &[MachineRegistration],
+) -> ProductQuery {
+    if let Some(code) = enumeration_error {
+        return ProductQuery::Failed(code);
+    }
+    if related.is_empty() {
+        return ProductQuery::NotInstalled;
+    }
+    if related.contains(&MachineRegistration::Registered) {
+        return ProductQuery::Installed;
+    }
+    if let Some(MachineRegistration::Failed(code)) = related
+        .iter()
+        .find(|r| matches!(r, MachineRegistration::Failed(_)))
+    {
+        return ProductQuery::Failed(*code);
+    }
+    ProductQuery::PerUserOnly
+}
+
 // ---- what CrossFX bundles -------------------------------------------------------------------
 
 /// The source FxSound LLC published for the driver: fxsound2/fxsound-driver at this tag. The

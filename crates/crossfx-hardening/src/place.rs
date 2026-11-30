@@ -307,6 +307,58 @@ pub fn check_place(file_name: &str) -> Result<PathBuf, PlaceRefusal> {
     check_place_in(&known, &started, file_name)
 }
 
+/// This process's place verdict, kept once the check has run, for a thread that must not run the
+/// check itself: a watchdog that acts while the main thread may be stuck in SetupAPI or a
+/// co-installer holding the loader lock. [`check_place`] loads shell code and opens files, so it
+/// could block there; [`Verdict::passed`] is one atomic load and never blocks (wave 2 fix round 2,
+/// r2). The main thread records each check's result ([`Verdict::record`]) — before the watchdog is
+/// armed and again where a change begins; until then the verdict is unknown and counts as not
+/// passed.
+#[derive(Debug)]
+pub struct Verdict(std::sync::atomic::AtomicU8);
+
+const UNKNOWN: u8 = 0;
+const PASSED: u8 = 1;
+const FAILED: u8 = 2;
+
+impl Verdict {
+    /// Unknown: no check has run yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(UNKNOWN))
+    }
+
+    /// Record a check's result.
+    pub fn record(&self, passed: bool) {
+        self.0.store(
+            if passed { PASSED } else { FAILED },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// The recorded result, if a check has run.
+    #[must_use]
+    pub fn known(&self) -> Option<bool> {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            PASSED => Some(true),
+            FAILED => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Whether a check has run and passed: unknown counts as not passed. One atomic load.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.known() == Some(true)
+    }
+}
+
+impl Default for Verdict {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +374,24 @@ mod tests {
             started_long: started.into(),
             image_final: image.into(),
         }
+    }
+
+    // ---- the kept verdict a watchdog reads (r2) ----------------------------------------------
+
+    #[test]
+    fn the_kept_verdict_is_not_passed_until_a_check_passed() {
+        static KEPT: Verdict = Verdict::new();
+        assert_eq!(KEPT.known(), None);
+        assert!(!KEPT.passed(), "unknown counts as not passed");
+        KEPT.record(false);
+        assert_eq!(KEPT.known(), Some(false));
+        assert!(!KEPT.passed());
+        KEPT.record(true);
+        assert_eq!(KEPT.known(), Some(true));
+        assert!(KEPT.passed());
+        // Read from another thread, as the watchdog does.
+        assert!(std::thread::spawn(|| KEPT.passed()).join().expect("joins"));
+        assert_eq!(Verdict::default().known(), None);
     }
 
     // ---- T-U26, the rule on resolved facts ----------------------------------------------------

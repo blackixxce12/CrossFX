@@ -16,8 +16,11 @@ use std::path::{Path, PathBuf};
 
 use crossfx_core::audio_mode::Edition;
 use crossfx_core::fxvad::{self, RegValue};
-use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::ApplicationInstallationAndServicing::MsiEnumRelatedProductsW;
+use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows::Win32::System::ApplicationInstallationAndServicing::{
+    INSTALLPROPERTY_PRODUCTSTATE, MSIINSTALLCONTEXT_MACHINE, MsiEnumRelatedProductsW,
+    MsiGetProductInfoExW,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, REG_DWORD, REG_MULTI_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY,
@@ -155,18 +158,55 @@ fn program_files() -> Option<PathBuf> {
     text.map(PathBuf::from)
 }
 
-/// Whether Windows Installer has a product of the original FxSound's UpgradeCode installed.
+/// Whether Windows Installer has the original FxSound installed, by the helper's rule
+/// ([`fxvad::product_query`]): every product of its UpgradeCode this process can see, each asked
+/// in the machine context; only a per-machine registration — what FxSound's own installer makes —
+/// counts, a per-user one alone does not, and a query that failed counts as installed (fail
+/// closed). So the engine and `crossfx-driver-setup` never disagree about one machine (wave 2 fix
+/// round 2, r3).
 #[allow(unsafe_code)]
 fn original_installed() -> bool {
+    const MAX_PRODUCTS: u32 = 64;
     let code = wide(fxvad::FXSOUND_UPGRADE_CODE);
-    // A product code: 38 characters and the terminator.
-    let mut product = [0_u16; 39];
-    // SAFETY: `code` is a NUL-terminated wide string; `product` holds the 39 characters the call
-    // writes at most.
-    let result = unsafe {
-        MsiEnumRelatedProductsW(PCWSTR(code.as_ptr()), None, 0, PWSTR(product.as_mut_ptr()))
-    };
-    result == ERROR_SUCCESS.0
+    let mut related = Vec::new();
+    let mut enumeration_error = None;
+    for index in 0..MAX_PRODUCTS {
+        // A product code: 38 characters and the terminator.
+        let mut product = [0_u16; 39];
+        // SAFETY: `code` is a NUL-terminated wide string; `product` holds the 39 characters the
+        // call writes at most.
+        let result = unsafe {
+            MsiEnumRelatedProductsW(
+                PCWSTR(code.as_ptr()),
+                None,
+                index,
+                PWSTR(product.as_mut_ptr()),
+            )
+        };
+        if result == ERROR_NO_MORE_ITEMS.0 {
+            break;
+        }
+        if result != ERROR_SUCCESS.0 {
+            enumeration_error = Some(result);
+            break;
+        }
+        let mut state = [0_u16; 8];
+        let mut length = u32::try_from(state.len()).unwrap_or(0);
+        // SAFETY: `product` is the NUL-terminated code the call above wrote; no user SID in the
+        // machine context; `state` holds `length` characters.
+        let answer = unsafe {
+            MsiGetProductInfoExW(
+                PCWSTR(product.as_ptr()),
+                PCWSTR::null(),
+                MSIINSTALLCONTEXT_MACHINE,
+                INSTALLPROPERTY_PRODUCTSTATE,
+                Some(PWSTR(state.as_mut_ptr())),
+                Some(&raw mut length),
+            )
+        };
+        related.push(fxvad::MachineRegistration::from_answer(answer));
+    }
+    fxvad::product_query(enumeration_error, &related).installed()
 }
 
 /// Whether the machine is ARM64, whatever this process is emulated as.

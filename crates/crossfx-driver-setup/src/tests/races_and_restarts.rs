@@ -435,3 +435,50 @@ fn a_per_user_registration_neither_blocks_the_install_nor_keeps_the_device_at_un
     );
     assert!(crossfx_devnodes(&fake).is_empty());
 }
+
+// ---- r2 (fix round 2): the watchdog never runs the place check ------------------------------------
+
+/// The text of a function in `source`, from its signature to the first `end` after it (its closing
+/// brace at its own indentation).
+fn body_of<'a>(source: &'a str, signature: &str, end: &str) -> &'a str {
+    let start = source
+        .find(signature)
+        .unwrap_or_else(|| panic!("{signature} is in the source"));
+    let rest = &source[start..];
+    let stop = rest.find(end).expect("the function ends");
+    &rest[..stop]
+}
+
+#[test]
+fn the_watchdog_reads_only_the_kept_place_verdict() {
+    // A Windows checkout may have CRLF line ends (core.autocrlf).
+    let win = &include_str!("../win.rs").replace("\r\n", "\n");
+    let watchdog_write = body_of(win, "pub fn write_outcome_now(code: u32)", "\n}\n");
+    for call in ["check_place", "decide_place", "write_outcome("] {
+        assert!(
+            !watchdog_write.contains(call),
+            "write_outcome_now calls {call}:\n{watchdog_write}"
+        );
+    }
+    assert!(
+        watchdog_write.contains("PLACE.passed()"),
+        "{watchdog_write}"
+    );
+    // begin_change records its own check's verdict.
+    let begin = body_of(
+        win,
+        "fn begin_change(&mut self, remaining: Duration)",
+        "\n    }\n",
+    );
+    assert!(begin.contains("PLACE.record(image.is_ok())"), "{begin}");
+
+    // The install verb decides the place before it arms the watchdog.
+    let lib = include_str!("../lib.rs").replace("\r\n", "\n");
+    let install = &lib[lib.find("Command::Install {").expect("the install arm")..];
+    let decided = install.find("win::decide_place()").expect("decided");
+    let armed = install.find("Watchdog::arm(").expect("armed");
+    assert!(
+        decided < armed,
+        "the place is decided before the watchdog is armed"
+    );
+}
