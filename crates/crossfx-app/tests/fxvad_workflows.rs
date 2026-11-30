@@ -209,3 +209,318 @@ fn no_other_workflow_takes_the_first_pins_switch() {
         }
     }
 }
+
+// ---- W4 (design rev 3 §3.9, §7.2–§7.4, §8): the Windows jobs, the legs, the kit, the release ----
+
+/// The text of the job `id` (from `  <id>:` to the next job at the same indent), comments
+/// included.
+fn job<'a>(text: &'a str, id: &str) -> &'a str {
+    let head = format!("\n  {id}:\n");
+    let start = text.find(&head).unwrap_or_else(|| panic!("no job {id}")) + 1;
+    let body = start + head.len() - 1;
+    let mut end = text.len();
+    let mut offset = body;
+    for line in text[body..].split_inclusive('\n') {
+        let is_job = line.starts_with("  ")
+            && !line.starts_with("   ")
+            && !line[2..].starts_with('#')
+            && line.trim_end().ends_with(':');
+        if is_job {
+            end = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    &text[start..end]
+}
+
+/// The position of the first code line of `block` that contains `needle`.
+fn at(block: &str, needle: &str) -> usize {
+    let mut offset = 0;
+    for line in block.split_inclusive('\n') {
+        if !line.trim_start().starts_with('#') && line.contains(needle) {
+            return offset;
+        }
+        offset += line.len();
+    }
+    panic!("no code line with {needle:?}")
+}
+
+#[test]
+fn the_windows_packages_are_the_lite_and_the_installers_jobs() {
+    let name = "packages.yml";
+    let text = workflow(name);
+    assert_eq!(
+        children(&text, "jobs"),
+        ["package", "windows-lite", "windows-installers"],
+        "{name}: the Linux matrix and the two Windows jobs of §3.9"
+    );
+    // The driver input (no apo input in 1.1.0, D25) and the release input release.yml sets.
+    assert_eq!(
+        text.matches("      driver:\n").count(),
+        2,
+        "{name}: driver as workflow_call's and workflow_dispatch's input"
+    );
+    assert_eq!(text.matches("        type: boolean\n").count(), 3);
+    assert!(text.contains("      release:\n"));
+    assert!(text.contains("  CROSSFX_RELEASE_BUILD: ${{ inputs.release && '1' || '0' }}\n"));
+    // Never the gate's builds, the CI-only installers or the legs (ci.yml's and
+    // fxvad-gate-kit.yml's; release.yml runs this file).
+    for line in code(&text) {
+        for banned in [
+            "-CrashTest",
+            "-UpgradeStamp",
+            "-CiVariants",
+            "crash-test",
+            "driver-legs.ps1",
+            "gate-kit.ps1",
+            "-ApoStep",
+        ] {
+            assert!(!line.contains(banned), "{name}: {banned}: {line}");
+        }
+    }
+
+    let lite = job(&text, "windows-lite");
+    for banned in [
+        "fetch-fxvad.ps1",
+        "-Driver",
+        "-FxvadDir",
+        "driver-setup",
+        ".msi",
+    ] {
+        assert!(
+            !code(lite).iter().any(|l| l.contains(banned)),
+            "windows-lite never fetches or packs the driver: {banned}"
+        );
+    }
+    assert!(lite.contains("run: packaging\\windows\\build-windows.ps1 -Edition lite\n"));
+    assert!(lite.contains("run: packaging\\windows\\smoke-test.ps1 -Edition lite\n"));
+    for upload in [
+        "name: package-windows-lite\n          path: dist/*.zip\n",
+        "name: windows-binaries\n          path: target/release/crossfx.exe\n",
+        "name: windows-build-record-lite\n          path: target/windows-package/build-record.txt\n",
+    ] {
+        assert!(lite.contains(upload), "windows-lite uploads {upload}");
+    }
+    assert!(at(lite, "smoke-test.ps1") < at(lite, "name: package-windows-lite"));
+
+    let installers = job(&text, "windows-installers");
+    assert!(installers.contains("if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {"));
+    assert!(at(installers, "RUNNER_ENVIRONMENT") < at(installers, "actions/checkout"));
+    assert!(installers.contains("DRIVER_INPUT: ${{ inputs.driver && 'true' || 'false' }}"));
+    // The driver: a tag's build by the manifest's bundle, a dispatch by its input, else none.
+    assert!(installers.contains("if ($env:TAG_BUILD -eq 'true') {\n            $driver = $bundle"));
+    assert!(installers.contains(
+        "} elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:DRIVER_INPUT -eq 'true') {"
+    ));
+    let builds: Vec<&str> = code(installers)
+        .into_iter()
+        .filter(|l| l.contains("build-windows.ps1"))
+        .collect();
+    assert_eq!(builds.len(), 2, "with the driver and without it");
+    for line in &builds {
+        for flag in [
+            "-Edition installers",
+            "-FxvadDir $fxvad",
+            "-AdminImage $image",
+        ] {
+            assert!(line.contains(flag), "windows-installers: {flag}: {line}");
+        }
+    }
+    assert_eq!(builds.iter().filter(|l| l.contains(" -Driver ")).count(), 1);
+    assert!(installers.contains("packaging\\windows\\fetch-fxvad.ps1 -OutDir $out -Only licences"));
+    // Order: fetch, build (T-B9 inside), source archive, smoke test, gather, upload, record.
+    let order = [
+        "fetch-fxvad.ps1 -OutDir $out",
+        "build-windows.ps1 -Edition installers",
+        "fetch-fxvad.ps1 -SourceZip",
+        "smoke-test.ps1 -InstallOnThisMachine -Edition installers",
+        "name: Gather the artefact",
+        "name: package-windows-installers",
+        "name: windows-build-record-installers",
+    ];
+    for pair in order.windows(2) {
+        assert!(
+            at(installers, pair[0]) < at(installers, pair[1]),
+            "windows-installers: {} before {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    // A driver-bearing upload carries the source archive in the same artefact (§2.8).
+    assert!(installers.contains(
+        "if ($zips.Count -ne 1) { throw \"the driver's installers without exactly one source archive ($($zips.Count))\" }"
+    ));
+    assert!(installers.contains("path: ${{ runner.temp }}/package-windows-installers/*"));
+    // The driver's staged files never reach the cache.
+    let cleanup = installers
+        .split("- name: Remove the driver's staged files")
+        .nth(1)
+        .expect("the clean-up step");
+    assert!(cleanup.contains("if: always()"));
+    assert!(cleanup.contains("'target\\windows-package'"));
+}
+
+#[test]
+fn ci_runs_the_driver_legs_on_a_hosted_runner_only() {
+    let name = "ci.yml";
+    let text = workflow(name);
+    assert!(text.contains("  workflow_dispatch:\n    inputs:\n"));
+    assert!(text.contains("    with:\n      driver: ${{ inputs.driver == true }}\n"));
+    let legs = job(&text, "windows-driver-legs");
+    assert!(legs.contains("    needs: packages\n    runs-on: windows-2025\n"));
+    assert!(at(legs, "RUNNER_ENVIRONMENT") < at(legs, "actions/checkout"));
+    for banned in ["actions/cache", "Swatinem/rust-cache"] {
+        assert!(
+            !code(legs)
+                .iter()
+                .any(|l| l.contains(banned) && !l.contains("download")),
+            "{name}: the legs cache and publish nothing: {banned}"
+        );
+    }
+    assert_eq!(
+        code(legs)
+            .iter()
+            .filter(|l| l.contains("actions/upload-artifact"))
+            .count(),
+        1,
+        "{name}: the legs upload their logs only"
+    );
+    // The published files of this run, the CI-only builds of this job.
+    assert!(legs.contains(
+        "name: package-windows-installers\n          path: ${{ runner.temp }}/published\n"
+    ));
+    assert!(legs.contains(
+        "packaging\\windows\\build-windows.ps1 -Edition installers -CiVariants -FxvadDir"
+    ));
+    for leg in [
+        "driver-legs.ps1 -Leg T-C2 -PublishedMsi",
+        "driver-legs.ps1 -Leg T-C3, T-C4, T-C4m, T-C4r, T-C10m -Branch none",
+        "driver-legs.ps1 -Leg T-C15 -CrashTestExe",
+    ] {
+        assert!(legs.contains(leg), "{name}: {leg}");
+    }
+    // T-C15's binary: the feature, its own target folder, never target\release.
+    let feature: Vec<&str> = code(legs)
+        .into_iter()
+        .filter(|l| l.contains("--features"))
+        .collect();
+    assert_eq!(feature.len(), 1);
+    assert!(feature[0].contains("--features crash-test --target-dir target-ci"));
+    // The live tests of wave 2: exactly these, with --ignored, nowhere else in the workflow.
+    let ignored: Vec<String> = code(&text)
+        .iter()
+        .filter(|l| l.contains("--ignored"))
+        .map(|l| l.trim().to_owned())
+        .collect();
+    assert_eq!(
+        ignored,
+        [
+            "cargo test --locked -p crossfx-driver-setup --test live -- --ignored",
+            "cargo test --locked -p crossfx-hardening --test live -- --ignored",
+        ]
+    );
+    assert!(legs.contains("cargo test --locked -p crossfx-hardening --test live -- --ignored"));
+    // The logs hold no byte of the driver.
+    assert!(
+        at(legs, "name: The logs hold no driver bytes")
+            < at(legs, "name: windows-driver-legs-logs")
+    );
+}
+
+#[test]
+fn the_gate_kit_is_built_by_hand_in_one_job_and_never_published() {
+    let name = "fxvad-gate-kit.yml";
+    let text = workflow(name);
+    assert_eq!(children(&text, "on"), ["workflow_dispatch"]);
+    assert_eq!(children(&text, "jobs"), ["gate-kit"]);
+    assert_eq!(children(&text, "permissions"), ["contents"]);
+    for banned in [
+        "actions/cache",
+        "Swatinem/rust-cache",
+        "CROSSFX_RELEASE_BUILD: \"1\"",
+        "name: package-",
+        ": write",
+    ] {
+        assert!(
+            !code(&text).iter().any(|l| l.contains(banned)),
+            "{name}: {banned}"
+        );
+    }
+    assert!(at(&text, "RUNNER_ENVIRONMENT") < at(&text, "actions/checkout"));
+    let order = [
+        "fetch-fxvad.ps1 -OutDir",
+        "build-windows.ps1 -Edition installers -Driver -FxvadDir (Join-Path $env:RUNNER_TEMP 'fxvad') -AdminImage",
+        "smoke-test.ps1 -InstallOnThisMachine -Edition installers",
+        "-UpgradeStamp -Binary target\\release\\crossfx.exe -AdminImage",
+        "-Driver -FxvadDir (Join-Path $env:RUNNER_TEMP 'fxvad') -CrashTest",
+        "fetch-fxvad.ps1 -SourceZip",
+        "gate-kit.ps1 -OutDir",
+        "name: fxvad-gate-kit\n",
+        "name: fxvad-gate-sha256sums",
+    ];
+    for pair in order.windows(2) {
+        assert!(
+            at(&text, pair[0]) < at(&text, pair[1]),
+            "{name}: {} before {}",
+            pair[0],
+            pair[1]
+        );
+    }
+}
+
+#[test]
+fn the_release_checks_what_it_publishes_before_it_publishes() {
+    let name = "release.yml";
+    let text = workflow(name);
+    assert!(text.contains("\nenv:\n  CROSSFX_RELEASE_BUILD: \"1\"\n"));
+    assert!(text.contains("      ref: ${{ needs.verify.outputs.tag }}\n      release: true\n"));
+    let verify = job(&text, "verify");
+    assert!(verify.contains("*crashtest* | *upgradetest*)"));
+    assert!(verify.contains("CROSSFX_RELEASE_GATE: windows"));
+    assert!(verify.contains(
+        "cargo test --locked -p crossfx-core --test release_gate -- --exact the_release_gate_admits_this_release"
+    ));
+    assert!(verify.contains("cargo test --locked -p crossfx-core --test fxvad_manifest"));
+    let publish = job(&text, "publish");
+    let order = [
+        "pattern: package-*",
+        "pattern: windows-build-record-*",
+        "bash packaging/check-release-assets.sh dist windows-build-records",
+        "name: One SHA256SUMS for everything",
+        "name: Release notes from CHANGELOG.md",
+        "T-R3: the release notes lack",
+        "uses: softprops/action-gh-release",
+    ];
+    for pair in order.windows(2) {
+        assert!(
+            at(publish, pair[0]) < at(publish, pair[1]),
+            "{name}: {} before {}",
+            pair[0],
+            pair[1]
+        );
+    }
+    // The build records are never merged into what is published.
+    assert!(
+        publish
+            .contains("pattern: windows-build-record-*\n          path: windows-build-records\n")
+    );
+}
+
+#[test]
+fn no_workflow_has_an_apo_input_in_1_1_0() {
+    let dir = repo().join(".github/workflows");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if !file.ends_with(".yml") {
+            continue;
+        }
+        let text = workflow(&file);
+        for line in code(&text) {
+            assert!(
+                line.trim() != "apo:" && !line.contains("-ApoStep") && !line.contains("ApoStep="),
+                "{file}: no apo input or APO step in 1.1.0 (D25): {line}"
+            );
+        }
+    }
+}

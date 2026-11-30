@@ -7,6 +7,15 @@ on:
     branches: [main, 'release/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      # Driver design rev 3, section 3.9: the Windows installers of this run (packages.yml's
+      # windows-installers) carry FxSound LLC's driver, and the driver legs test those. No apo
+      # input in 1.1.0 (D25).
+      driver:
+        description: Both Windows installers carry FxSound LLC's driver
+        required: false
+        type: boolean
+        default: false
 
 # Read-only by default; the one job that needs more says so itself.
 permissions:
@@ -364,8 +373,190 @@ jobs:
   packages:
     name: Packages
     uses: ./.github/workflows/packages.yml
+    with:
+      driver: ${{ inputs.driver == true }}
     permissions:
       contents: read
+
+  # The driver's CI legs (driver design rev 3, sections 3.9 and 7.2; rev 2, section 6.3), on a
+  # GitHub-hosted Windows Server 2025 runner, which is thrown away after the job: they install
+  # and uninstall CrossFX and, in the CI-only builds, the driver. Never on anyone's computer
+  # (section 7.5); packaging/windows/driver-legs.ps1 refuses anywhere but here.
+  #
+  #   T-C2   the published .msi of this run (packages.yml's windows-installers), /qn, no ADDLOCAL
+  #   T-C3   the published setup program, then the CI-only one, both silent without a task switch
+  #   T-C4   the CI-only setup program with /MERGETASKS="fxvad"
+  #   T-C4m  the CI-only .msi with ADDLOCAL=ALL; T-C4r its rollback; T-C10m bundle = true to false
+  #   T-C15  the crash guard's restart, with the crash-test build of crossfx.exe (cargo feature
+  #          crash-test; never shipped, never uploaded: T-B10, T-R10)
+  #   and the live tests of the helper and the hardening crate (wave 2), which write HKLM and
+  #   create kernel objects: #[ignore]d everywhere else, run here only.
+  #
+  # The CI-only installers (build-windows.ps1 -CiVariants: CiServerDriverTest, a second build of
+  # its .msi, the .msi without the driver with its licences) are built here, into
+  # target\windows-package\ci-only, and never uploaded. They carry the driver package, which only
+  # the manifest's pins let fetch-fxvad.ps1 fetch: until the first-pin review commit fills in the
+  # .sys and .cat SHA-256 (OA2), the legs that need the package (T-C3, T-C4, T-C4m, T-C4r,
+  # T-C10m) are skipped with a warning, and T-C2, T-C15 and the live tests still run. Windows
+  # Server never loads the attestation-signed driver: until branch A or B of T-C0 exists, the
+  # legs run as branch none (the install fails and is rolled back, rev 2 section 6.3).
+  windows-driver-legs:
+    name: Driver legs on Windows
+    needs: packages
+    runs-on: windows-2025
+    timeout-minutes: 180
+    env:
+      WIX_VERSION: '7.0.1'
+      INNO_SETUP_VERSION: '6.7.3'
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: GitHub-hosted runner only
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            Write-Host "::error::the driver legs run only on a throw-away GitHub-hosted runner, not '$($env:RUNNER_ENVIRONMENT)'"
+            exit 1
+          }
+
+      - name: Check out without line-end conversion
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml's toolchain. No cache: this job stages the driver package under
+      # target\, and nothing of it may reach a cache.
+      - name: Install the toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Install Inno Setup and WiX
+        run: |
+          choco upgrade innosetup --version $env:INNO_SETUP_VERSION --allow-downgrade --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
+          & $wix extension add -g -acceptEula wix7 "WixToolset.UI.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $wix extension add -g -acceptEula wix7 "WixToolset.Util.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $wix)
+
+      # The very files this run's packages job published, not a rebuild.
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: package-windows-installers
+          path: ${{ runner.temp }}/published
+      - uses: actions/download-artifact@v8.0.1
+        with:
+          name: package-windows-lite
+          path: ${{ runner.temp }}/published-lite
+
+      - name: The manifest's pins
+        id: pins
+        run: |
+          $sums = @(Get-Content -LiteralPath packaging\windows\fxvad\manifest.toml | Where-Object { $_ -match '^sha256\s*=\s*"([0-9a-f]*)"' } | ForEach-Object { $Matches[1] })
+          $pinned = ($sums.Count -ge 4 -and @($sums | Where-Object { $_ -eq '' }).Count -eq 0)
+          if (-not $pinned) {
+            Write-Host "::warning title=Driver legs::the manifest does not pin the .sys and .cat SHA-256 yet (OA2): T-C3, T-C4, T-C4m, T-C4r and T-C10m wait for the first-pin review commit"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "pinned=$($pinned.ToString().ToLowerInvariant())"
+
+      - name: Fetch the driver package
+        if: steps.pins.outputs.pinned == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging\windows\fetch-fxvad.ps1 -OutDir (Join-Path $env:RUNNER_TEMP 'fxvad')
+
+      # The CI-only installers, from the same checked stage as the published ones (T-B9 holds
+      # here too). In a push run without the driver: Get-BuildRefusal allows -CiVariants alone.
+      - name: Build the CI-only installers
+        if: steps.pins.outputs.pinned == 'true'
+        run: packaging\windows\build-windows.ps1 -Edition installers -CiVariants -FxvadDir (Join-Path $env:RUNNER_TEMP 'fxvad')
+
+      - name: T-C2
+        run: |
+          $msi = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'published') -Filter '*-windows-x64.msi')
+          if ($msi.Count -ne 1) { throw "the published artefact holds $($msi.Count) .msi files" }
+          packaging\windows\driver-legs.ps1 -Leg T-C2 -PublishedMsi $msi[0].FullName -LogDir (Join-Path $env:RUNNER_TEMP 'driver-legs')
+
+      - name: T-C3, T-C4, T-C4m, T-C4r, T-C10m
+        if: steps.pins.outputs.pinned == 'true'
+        run: |
+          $published = Join-Path $env:RUNNER_TEMP 'published'
+          $setup = @(Get-ChildItem -LiteralPath $published -Filter '*-windows-x64-setup.exe')
+          if ($setup.Count -ne 1) { throw "the published artefact holds $($setup.Count) setup programs" }
+          $ci = 'target\windows-package\ci-only'
+          packaging\windows\driver-legs.ps1 -Leg T-C3, T-C4, T-C4m, T-C4r, T-C10m -Branch none `
+            -PublishedSetup $setup[0].FullName `
+            -CiServerSetup (Join-Path $ci 'crossfx-ci-server-test-setup.exe') `
+            -CiServerMsi (Join-Path $ci 'crossfx-ci-server-test.msi') `
+            -CiServerMsiRebuild (Join-Path $ci 'crossfx-ci-server-test-rebuild.msi') `
+            -NoDriverMsi (Join-Path $ci 'crossfx-ci-nodriver.msi') `
+            -LogDir (Join-Path $env:RUNNER_TEMP 'driver-legs')
+
+      # T-C15's test-only binary: crossfx.exe with the cargo feature crash-test, in a target folder
+      # of its own (never target\release, which the packages' builds use), put into the tree of
+      # this run's .zip in place of its crossfx.exe, outside the checkout. Never uploaded.
+      - name: The crash-test build for T-C15
+        run: |
+          cargo build --release --locked -p crossfx-app --bin crossfx --features crash-test --target-dir target-ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'published-lite') -Filter '*-windows-x64.zip')
+          if ($zip.Count -ne 1) { throw "the lite artefact holds $($zip.Count) .zip files" }
+          $tree = Join-Path $env:RUNNER_TEMP 'crash-test'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zip[0].FullName, $tree)
+          $folder = @(Get-ChildItem -LiteralPath $tree -Directory)[0].FullName
+          Copy-Item -LiteralPath target-ci\release\crossfx.exe -Destination (Join-Path $folder 'crossfx.exe') -Force
+          $said = (& (Join-Path $folder 'crossfx.exe') --version | Out-String).Trim()
+          Write-Host "crash-test build: $said"
+          if ($said -notmatch 'crash-test build, not for release') { throw "the T-C15 binary says '$said'" }
+
+      # N11's line and last-panic.txt come with W7: until then the leg says it does not assert them.
+      - name: T-C15
+        run: |
+          $exe = Join-Path (@(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'crash-test') -Directory)[0].FullName) 'crossfx.exe'
+          packaging\windows\driver-legs.ps1 -Leg T-C15 -CrashTestExe $exe -LogDir (Join-Path $env:RUNNER_TEMP 'driver-legs')
+
+      # Wave 2's live tests: the real helper's plan (read only) and the hardening crate's lock and
+      # protected key (elevated: the runner's token is). Ignored in every other run.
+      - name: Live tests of the helper and the hardening crate
+        run: |
+          cargo test --locked -p crossfx-driver-setup --test live -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p crossfx-hardening --test live -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # The logs only, never a byte of the driver (rev 2 section 3.9): every file of the log folder
+      # is checked against the manifest's SHA-256 of the package files, and no file may be a
+      # program, a package or an installer.
+      - name: The logs hold no driver bytes
+        if: always()
+        run: |
+          $logs = Join-Path $env:RUNNER_TEMP 'driver-legs'
+          if (-not (Test-Path -LiteralPath $logs)) { return }
+          $pins = @(Get-Content -LiteralPath packaging\windows\fxvad\manifest.toml | Where-Object { $_ -match '^(placed_)?sha256\s*=\s*"([0-9a-f]{64})"' } | ForEach-Object { $Matches[2] })
+          $bad = @(Get-ChildItem -LiteralPath $logs -Recurse -File | Where-Object {
+              $_.Extension -in @('.sys', '.cat', '.inf', '.exe', '.dll', '.msi', '.zip') -or
+              $pins -contains (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            })
+          if ($bad.Count -gt 0) {
+            $bad | Remove-Item -Force
+            throw "the log folder held driver or program files, now removed: $(@($bad | ForEach-Object { $_.Name }) -join ', ')"
+          }
+
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: windows-driver-legs-logs
+          path: ${{ runner.temp }}/driver-legs/
+          if-no-files-found: ignore
+          retention-days: 14
 
   # packaging/crossfx.1 is synced with cli.rs and dbus.rs by hand. This refuses the drift on
   # the push that causes it rather than at the tag, where release.yml runs the same script. No

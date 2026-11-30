@@ -564,3 +564,105 @@ fn notice_txt_agrees_with_the_manifest() {
         );
     }
 }
+
+// ---- T-R4's release half and T-R6 (design §7.3, §12; package W4) ----
+
+/// A file of the repository, LF line ends, or `None` where it does not exist (yet: the README's
+/// driver section and `NOTICE` are W8's).
+fn repo_text(relative: &str) -> Option<String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(relative);
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|t| t.replace("\r\n", "\n"))
+}
+
+/// The texts that name the driver's source to users (§12.3, §12.4, §6.2): `NOTICE.txt` is held by
+/// `notice_txt_agrees_with_the_manifest` above.
+const SOURCE_TEXTS: [&str; 4] = [
+    "README.md",
+    "NOTICE",
+    "packaging/windows/README.txt",
+    "CHANGELOG.md",
+];
+
+/// T-R6: no paragraph that names the driver's source tag or commit calls it what the 2021 binary
+/// was built or compiled from, or its exact source (§12.1: it predates the tag).
+#[test]
+fn no_text_calls_the_tag_the_binarys_source() {
+    let m = manifest();
+    let source = table(&m, "source");
+    let tag = string(source, "tag", "[source]");
+    let commit = string(source, "commit", "[source]");
+    let mut texts: Vec<(String, String)> = SOURCE_TEXTS
+        .iter()
+        .filter_map(|name| repo_text(name).map(|t| ((*name).to_owned(), t)))
+        .collect();
+    texts.push(("NOTICE.txt".to_owned(), text("NOTICE.txt")));
+    for (name, text) in &texts {
+        for paragraph in text.split("\n\n") {
+            let names_it = paragraph.contains(tag)
+                || paragraph.contains(&commit[..8])
+                || paragraph.contains("fxsound-driver");
+            if !names_it {
+                continue;
+            }
+            let flat = paragraph
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            for banned in ["built from", "compiled from", "the exact source"] {
+                assert!(
+                    !flat.contains(banned),
+                    "{name}: a paragraph naming {tag} says {banned:?} (design §12, T-R6): {paragraph}"
+                );
+            }
+        }
+    }
+}
+
+/// T-R4's release half: a release whose installers carry the driver (`bundle = true`) names its
+/// source in the README, `NOTICE` and `README.txt` as §12 writes it — the tag's URL, the commit,
+/// the predates clause, the attached archive and the fork. `release.yml`'s verify job runs it with
+/// `CROSSFX_RELEASE_GATE` set (as it runs `release_gate.rs`'s entry); without the variable, or with
+/// `bundle = false`, there is nothing to check and it says so.
+#[test]
+fn a_driver_release_names_the_drivers_source_honestly() {
+    let m = manifest();
+    if std::env::var_os("CROSSFX_RELEASE_GATE").is_none() {
+        eprintln!("CROSSFX_RELEASE_GATE is not set: not a release run, nothing checked");
+        return;
+    }
+    if !bundle(&m) {
+        eprintln!("bundle = false: the release carries no driver, nothing to check");
+        return;
+    }
+    let source = table(&m, "source");
+    let tag = string(source, "tag", "[source]");
+    let commit = string(source, "commit", "[source]");
+    let fork = string(source, "fork", "[source]");
+    let archive = string(source, "archive", "[source]");
+    assert!(!fork.is_empty(), "a driver release without the fork (OA1)");
+    for name in ["README.md", "NOTICE", "packaging/windows/README.txt"] {
+        let text = repo_text(name).unwrap_or_else(|| panic!("{name} is missing"));
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            format!("https://github.com/fxsound2/fxsound-driver/tree/{tag}"),
+            commit[..8].to_owned(),
+            "predates that tag".to_owned(),
+            archive.to_owned(),
+            fork.to_owned(),
+        ] {
+            assert!(
+                flat.contains(&needle),
+                "{name} lacks {needle:?} (design §12.3, §12.4, T-R4)"
+            );
+        }
+        assert!(
+            !flat.contains("<fork URL>"),
+            "{name} keeps the <fork URL> placeholder"
+        );
+    }
+}

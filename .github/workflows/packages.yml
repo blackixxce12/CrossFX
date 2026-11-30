@@ -5,15 +5,21 @@ name: Packages
 # that installs is not one whose binary starts: the three failures are different and each leg
 # here fails on the first one it meets.
 #
-# Windows is a job of its own beside the matrix (`windows`, at the end): the legs above build in
-# a Linux container, which a Windows runner cannot run. It builds the setup program, the .msi and
-# the portable .zip with packaging/windows/build-windows.ps1, then installs, checks and uninstalls
-# each installer on the runner, which is thrown away afterwards.
+# Windows is two jobs beside the matrix (windows-lite and windows-installers, at the end): the
+# legs above build in a Linux container, which a Windows runner cannot run. They build the
+# portable .zip, and the setup program and the .msi, with packaging/windows/build-windows.ps1,
+# then check, install and uninstall them on the runner, which is thrown away afterwards.
 #
 # Reusable on purpose. ci.yml calls it on every push and pull request, so a packaging change is
 # checked where it lands rather than at the next release; release.yml calls it for the tag and
 # publishes what it uploads. The artefact names ("package-<leg>") are the contract between the
 # two — the publish job downloads "package-*".
+#
+# Never here: the crash-test build (cargo feature crash-test, build-windows.ps1 -CrashTest), the
+# second build for T-M10 (-UpgradeStamp), the CI-only installers (-CiVariants) and the driver's
+# legs. They are the driver gate's and ci.yml's (fxvad-gate-kit.yml, windows-driver-legs), and
+# release.yml runs this file: crates/crossfx-app/tests/crash_test_build.rs, rc_test_knobs.rs and
+# fxvad_workflows.rs hold it.
 #
 # Not here: RUSTFLAGS=-D warnings. A new rustc lint must not break packaging; the check job in
 # ci.yml is where warnings are errors.
@@ -26,6 +32,19 @@ on:
         required: false
         type: string
         default: ''
+      # ci.yml passes its own workflow_dispatch input on; release.yml never sets it (a tag's
+      # build follows the manifest's bundle, windows-installers below).
+      driver:
+        description: Both Windows installers carry FxSound LLC's driver (a workflow_dispatch run only)
+        required: false
+        type: boolean
+        default: false
+      # release.yml only: every job builds as a release (CROSSFX_RELEASE_BUILD=1 below).
+      release:
+        description: A release's build (release.yml)
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       ref:
@@ -33,6 +52,13 @@ on:
         required: false
         type: string
         default: ''
+      # Driver design rev 3, section 3.9 (D19): the setup program and the .msi with the driver,
+      # for the owner's checks. No apo input in 1.1.0 (D25).
+      driver:
+        description: Both Windows installers carry FxSound LLC's driver
+        required: false
+        type: boolean
+        default: false
 
 # Nothing here writes to the repository or to a release; the artefacts go through
 # upload-artifact, which needs no token scope.
@@ -61,13 +87,19 @@ env:
   CARGO_HOME: ${{ github.workspace }}/.cargo-home
   # 'true' for a tag's run: a release, which release.yml starts with the tag as `ref` (v1.0.0), or
   # a tag pushed or picked in the Run workflow dialog (refs/tags/v1.0.0) — the test the
-  # concurrency block above makes. Such a run restores no cache (the two actions/cache steps): an
+  # concurrency block above makes. Such a run restores no cache (the actions/cache steps): an
   # entry a tag's run can see was saved by some other run in the default branch's scope, found by
   # its key's prefix or even under the exact key, which whoever saves first owns, and that run
   # may have built a ref nobody reviewed (a dispatch with `ref`). Cargo trusts the registry
   # sources and the build output it finds there without checking them again, so what a release
   # publishes would be built partly from it. Slower, and only for a tag.
   TAG_BUILD: ${{ startsWith(inputs.ref || github.ref, 'refs/tags/') || startsWith(inputs.ref || github.ref, 'v') }}
+  # '1' in a release's run (release.yml passes release: true; a workflow's env does not reach the
+  # workflows it calls, so it is set here). build-windows.ps1 and crossfx-app's build script then
+  # refuse the crash-test build (T-B10), and build-windows.ps1, gate-kit.ps1 and fetch-fxvad.ps1
+  # refuse everything that belongs to the driver gate and never to a release; the Windows jobs'
+  # build records say it, and release.yml's publish job refuses a record without it (T-R10).
+  CROSSFX_RELEASE_BUILD: ${{ inputs.release && '1' || '0' }}
 
 jobs:
   package:
@@ -484,25 +516,36 @@ jobs:
           retention-days: 14
 
   # ------------------------------------------------------------------------------------ Windows
-  # The setup program (Inno Setup), the .msi (WiX) and the portable .zip, made by the script a
-  # developer runs on Windows, packaging/windows/build-windows.ps1. The binary is built by it, from
-  # this checkout, with the C runtime linked in; a binary whose --version is not Cargo.toml's
-  # version is refused. Then packaging/windows/smoke-test.ps1 unpacks the .zip and installs, checks
-  # and uninstalls the .msi and then the setup program — the runner is thrown away after the job,
-  # so this is the one place they are installed for real. The artefact keeps the
-  # "package-<leg>" name, which is what release.yml publishes.
-  windows:
-    name: windows
+  # Two jobs (driver design rev 3, section 3.9), each on Windows Server 2025 with
+  # packaging/windows/build-windows.ps1, which builds the binaries from this checkout with the C
+  # runtime linked in and refuses a binary whose --version is not Cargo.toml's version:
+  #
+  #   windows-lite        the binaries and the portable .zip (-Edition lite); never runs
+  #                       fetch-fxvad.ps1 and carries no driver, no driver licence and no helper.
+  #                       Uploads package-windows-lite (the .zip) and windows-binaries.
+  #   windows-installers  the setup program and the .msi from one stage (-Edition installers):
+  #                       the driver for both or neither. With it only in a tag's build whose
+  #                       manifest says bundle = true, or in a workflow_dispatch run with the input
+  #                       driver: true; a push or pull request never packs it. The catalog check
+  #                       gates it (T-B9): fetch-fxvad.ps1 fails closed on any byte that differs,
+  #                       build-windows.ps1 checks the stage against fxvadntamd64.cat before it
+  #                       builds either installer, and -AdminImage checks the .msi's
+  #                       administrative image again (T-B3); any mismatch fails the job before
+  #                       its upload step. A driver-bearing upload always carries the driver's
+  #                       source archive in the same artefact (section 2.8).
+  #
+  # Each then installs, checks and uninstalls what it built on the runner (smoke-test.ps1; the
+  # runner is thrown away after the job), and only then uploads. The artefacts keep the
+  # "package-<leg>" names release.yml publishes (pattern package-*); windows-binaries and the
+  # windows-build-record-* files beside them are not packages and are never published: the
+  # records are what release.yml's publish job reads for T-R8 and T-R10. The driver's legs
+  # (windows-driver-legs) are ci.yml's: they need the CI-only builds, which never come near a
+  # release, and the crash-test build, which this file never names.
+  windows-lite:
+    name: windows-lite
     # Pinned for the same reason as the host above.
     runs-on: windows-2025
-    timeout-minutes: 90
-    env:
-      # WiX 7.0.1, the release packaging/windows/build-windows.ps1 is tested with. WiX 7 builds only
-      # with the Open Source Maintenance Fee (OSMF) EULA accepted, which the owner has done for this
-      # free project: every wix command passes `-acceptEula wix7`. Inno Setup 6, the release
-      # packaging/windows/crossfx.iss was compiled with.
-      WIX_VERSION: '7.0.1'
-      INNO_SETUP_VERSION: '6.7.3'
+    timeout-minutes: 60
     # Windows PowerShell 5.1, which the scripts are written and tested against. The runner's
     # wrapper stops on a failing cmdlet but not on a failing program, hence the exit-code checks.
     defaults:
@@ -519,6 +562,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
 
       # Not for a tag (TAG_BUILD above).
       - uses: actions/cache@v6.1.0
@@ -528,12 +572,110 @@ jobs:
             .cargo-home/registry
             .cargo-home/git
             target
-          key: packages-windows-${{ hashFiles('Cargo.lock') }}-1.100.0
+          key: packages-windows-lite-${{ hashFiles('Cargo.lock') }}-1.100.0
           restore-keys: |
-            packages-windows-
+            packages-windows-lite-
 
       # The image's rustup, asked for exactly RUSTUP_TOOLCHAIN; packaging needs nothing but rustc
       # and cargo.
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
+
+      - name: Build the portable .zip
+        run: packaging\windows\build-windows.ps1 -Edition lite
+
+      # The .zip unpacked, its tree, crossfx.exe --version and --self-test --json.
+      - name: Check it
+        run: packaging\windows\smoke-test.ps1 -Edition lite
+
+      # The .zip only: release.yml writes one SHA256SUMS for everything it publishes, so the
+      # .sha256 beside it stays here.
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: package-windows-lite
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      # The unsigned lite binary, for signing later (section 3.10; SignPath is deferred). Never
+      # published: its name is not package-*.
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: windows-binaries
+          path: target/release/crossfx.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: windows-build-record-lite
+          path: target/windows-package/build-record.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@v7.0.1
+        if: failure()
+        with:
+          name: windows-lite-logs
+          path: |
+            target/windows-package/*.log
+            target/windows-package/*.err
+          if-no-files-found: ignore
+          retention-days: 14
+
+  windows-installers:
+    name: windows-installers
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      # WiX 7.0.1, the release packaging/windows/build-windows.ps1 is tested with. WiX 7 builds only
+      # with the Open Source Maintenance Fee (OSMF) EULA accepted, which the owner has done for this
+      # free project: every wix command passes `-acceptEula wix7`. Inno Setup 6, the release
+      # packaging/windows/crossfx.iss was compiled with.
+      WIX_VERSION: '7.0.1'
+      INNO_SETUP_VERSION: '6.7.3'
+      # workflow_dispatch's input (and ci.yml's, passed on): false when called without it.
+      DRIVER_INPUT: ${{ inputs.driver && 'true' || 'false' }}
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      # A job that may carry the driver runs on a GitHub-hosted runner, thrown away afterwards:
+      # check-msi-image.ps1's msiexec /a and smoke-test.ps1's installs need one, and the driver's
+      # bytes never stay on a machine of anyone's.
+      - name: GitHub-hosted runner only
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            Write-Host "::error::windows-installers runs only on a GitHub-hosted runner, not '$($env:RUNNER_ENVIRONMENT)'"
+            exit 1
+          }
+
+      - name: Check out without line-end conversion
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # Not for a tag (TAG_BUILD above). The driver's bytes never go into the cache: fetch-fxvad.ps1
+      # writes them under RUNNER_TEMP, and the last step removes the driver-bearing work folders
+      # under target\ before the cache's own post step saves target.
+      - uses: actions/cache@v6.1.0
+        if: env.TAG_BUILD != 'true'
+        with:
+          path: |
+            .cargo-home/registry
+            .cargo-home/git
+            target
+          key: packages-windows-installers-${{ hashFiles('Cargo.lock') }}-1.100.0
+          restore-keys: |
+            packages-windows-installers-
+
       - name: Install the pinned toolchain
         run: |
           rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
@@ -558,32 +700,128 @@ jobs:
           & $wix --version
           Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $wix)
 
-      - name: Build the setup program, the .msi and the .zip
-        run: packaging\windows\build-windows.ps1
+      # The driver for both installers or neither (section 3.9): a tag's build follows the
+      # manifest's bundle; a workflow_dispatch run its input driver; anything else none.
+      # build-windows.ps1 refuses any other combination itself (Get-BuildRefusal).
+      - name: Driver or not
+        id: driver
+        run: |
+          $line = @(Get-Content -LiteralPath packaging\windows\fxvad\manifest.toml | Where-Object { $_ -match '^bundle\s*=\s*(true|false)\s*$' })
+          if ($line.Count -ne 1) { throw 'the manifest has no single bundle = true|false line' }
+          $bundle = ($line[0] -match 'true')
+          if ($env:TAG_BUILD -eq 'true') {
+            $driver = $bundle
+            $why = "a tag's build: the manifest says bundle = $($bundle.ToString().ToLowerInvariant())"
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:DRIVER_INPUT -eq 'true') {
+            $driver = $true
+            $why = 'a workflow_dispatch run with driver: true'
+          } else {
+            $driver = $false
+            $why = "a '$($env:GITHUB_EVENT_NAME)' run (driver input: $($env:DRIVER_INPUT))"
+          }
+          $value = $driver.ToString().ToLowerInvariant()
+          Write-Host "Both installers carry the driver: $value ($why)"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "driver=$value"
 
+      # fetch-fxvad.ps1 (wave 2): by the blobs the manifest pins, every byte checked, the INF placed
+      # with CRLF and checked against the catalog with signtool under the manifest's policy (T-B1);
+      # into RUNNER_TEMP, outside every cached path. Without the driver, the licences only, which
+      # the .msi still installs while a record of a driver an earlier version installed exists.
+      - name: Fetch the driver package and its licences
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'fxvad'
+          if ('${{ steps.driver.outputs.driver }}' -eq 'true') {
+            packaging\windows\fetch-fxvad.ps1 -OutDir $out
+          } else {
+            packaging\windows\fetch-fxvad.ps1 -OutDir $out -Only licences
+          }
+
+      # One stage, both installers; T-B2 to T-B10 inside: the stage against the catalog before
+      # ISCC and wix run (T-B9), the .msi's tables (T-B2, T-B4m, T-B7), the helper's and the custom
+      # actions' imports (T-B6), no FxSound artwork (T-B5), the crash-test marker nowhere (T-B10),
+      # and the .msi's administrative image (T-B3, T-B9's second half, T-B10 again).
+      - name: Build the setup program and the .msi
+        run: |
+          $fxvad = Join-Path $env:RUNNER_TEMP 'fxvad'
+          $image = Join-Path $env:RUNNER_TEMP 'msi-image'
+          if ('${{ steps.driver.outputs.driver }}' -eq 'true') {
+            packaging\windows\build-windows.ps1 -Edition installers -Driver -FxvadDir $fxvad -AdminImage $image
+          } else {
+            packaging\windows\build-windows.ps1 -Edition installers -FxvadDir $fxvad -AdminImage $image
+          }
+
+      # The source the driver is published with (section 2.8; AGPL-3.0's Corresponding Source):
+      # the pinned tag of FxSound LLC's repository, as is, from a bare clone (git stores the bytes;
+      # fetch-fxvad.ps1 -SourceZip checks that the tag is the pinned commit and that the licences
+      # are the pinned blobs).
+      - name: The driver's source archive
+        if: steps.driver.outputs.driver == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $clone = Join-Path $env:RUNNER_TEMP 'fxsound-driver.git'
+          git clone --bare --quiet https://github.com/fxsound2/fxsound-driver.git $clone
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          packaging\windows\fetch-fxvad.ps1 -SourceZip -SourceGitDir $clone -OutDir (Join-Path $env:RUNNER_TEMP 'fxvad-source')
+
+      # Installs, checks and uninstalls both installers (the driver is never chosen here: a silent
+      # install without /MERGETASKS="fxvad" or ADDLOCAL), with crossfx.exe --self-test --json on
+      # every installed tree.
       - name: Install, check and uninstall them
-        run: packaging\windows\smoke-test.ps1 -InstallOnThisMachine
+        run: packaging\windows\smoke-test.ps1 -InstallOnThisMachine -Edition installers
 
-      # The three packages only: release.yml writes one SHA256SUMS for everything it publishes,
-      # so the .sha256 files beside them stay here.
+      # One folder, flat, so that release.yml's merge puts every file at the release's top: the
+      # setup program, the .msi and, when they carry the driver, its source archive. Nothing else.
+      - name: Gather the artefact
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'package-windows-installers'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $files = @(Get-ChildItem -LiteralPath dist -File | Where-Object { $_.Name -like '*-windows-x64-setup.exe' -or $_.Name -like '*-windows-x64.msi' })
+          if ($files.Count -ne 2) { throw "dist holds $($files.Count) installers, not a setup program and a .msi" }
+          $files | Copy-Item -Destination $out
+          if ('${{ steps.driver.outputs.driver }}' -eq 'true') {
+            $zips = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'fxvad-source') -File -Filter 'fxsound-driver-*-source.zip')
+            if ($zips.Count -ne 1) { throw "the driver's installers without exactly one source archive ($($zips.Count))" }
+            $zips | Copy-Item -Destination $out
+          }
+          Get-ChildItem -LiteralPath $out | ForEach-Object { Write-Host ("{0,12:N0}  {1}" -f $_.Length, $_.Name) }
+
       - uses: actions/upload-artifact@v7.0.1
         with:
-          name: package-windows
-          path: |
-            dist/*.exe
-            dist/*.msi
-            dist/*.zip
+          name: package-windows-installers
+          path: ${{ runner.temp }}/package-windows-installers/*
           if-no-files-found: error
           retention-days: 14
 
-      # The compilers' output and the installers' logs, when something went wrong.
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: windows-build-record-installers
+          path: target/windows-package/build-record.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      # The compilers' output, the installers' logs and the administrative image's msiexec log,
+      # when something went wrong.
       - uses: actions/upload-artifact@v7.0.1
         if: failure()
         with:
-          name: windows-packaging-logs
+          name: windows-installers-logs
           path: |
             target/windows-package/*.log
             target/windows-package/*.err
             target/windows-package/smoke-test/*.log
+            ${{ runner.temp }}/msi-image/*.log
           if-no-files-found: ignore
           retention-days: 14
+
+      # The driver's bytes stay out of the cache, whatever happened: the staged trees (and the
+      # Inno manifests that list them) under target\windows-package are removed before the cache's
+      # post step saves target.
+      - name: Remove the driver's staged files
+        if: always()
+        run: |
+          foreach ($folder in @('target\windows-package', 'target\windows-package-upgradetest', 'target\windows-package-crashtest')) {
+            if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+          }

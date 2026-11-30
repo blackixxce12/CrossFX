@@ -1,0 +1,174 @@
+name: Driver gate kit
+
+# The kit for the driver gate's checks on the owner's PC (driver design rev 3, section 8; T-B8),
+# by hand only, after the owner's «да» on the push and on this dispatch (AGENTS.md §2.5). One job,
+# because every file of the kit has to be the same commit's build and the kit's checks compare
+# the builds' own Inno manifests, which exist only in the job that built them:
+#
+#   1. the gate's setup program and .msi, both with the driver (the dispatch is the driver
+#      dispatch of section 3.9: driver: true), built from one checked stage with every payload
+#      check (T-B2 to T-B10, T-B9's catalog gate on the stage and on the .msi's administrative
+#      image), then installed, checked and uninstalled on the runner;
+#   2. the second build of the same commit for T-M10, one patch number higher (-UpgradeStamp, the
+#      owner's DR-5 (a)), from the very binaries of 1.;
+#   3. the crash-test setup program for T-M8a (-CrashTest, the owner's DR-6 (b)), last, because its
+#      cargo build replaces target\release\crossfx.exe;
+#   4. the driver's source archive (section 2.8), the same as a driver-bearing release carries;
+#   5. gate-kit.ps1: the kit, flat, with kit-sha256.txt (T-B8), whose own SHA-256 it prints and
+#      adds to the job summary for the agent to give the owner in the chat.
+#
+# A repeat of T-M8a after a fix (section 4.8, R4-2) is this same dispatch on the fixed commit:
+# its kit is that commit's, crash-test build included.
+#
+# Uploads, never named package-* (release.yml publishes package-*, and nothing here is ever
+# published): fxvad-gate-kit (the kit) and fxvad-gate-sha256sums (SHA256SUMS of the gate's two
+# installers, which the delivery step checks the kit's copies against, beside kit-sha256.txt).
+# No cache is restored or saved: the kit goes to the owner's PC, and a cache entry is no build
+# anyone reviewed (packages.yml's TAG_BUILD says why); and the driver's bytes never go into one.
+# Never in a release build: no CROSSFX_RELEASE_BUILD here, which would make build-windows.ps1 and
+# gate-kit.ps1 refuse.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to build; empty means the branch picked in the Run workflow dialog
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# One kit per ref at a time; a kit half made is no kit, so a run is never cancelled for another.
+concurrency:
+  group: fxvad-gate-kit-${{ inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: 3
+  RUSTUP_TOOLCHAIN: '1.100.0'
+  WIX_VERSION: '7.0.1'
+  INNO_SETUP_VERSION: '6.7.3'
+
+jobs:
+  gate-kit:
+    name: Build the driver gate's kit
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: GitHub-hosted runner only, never a release build
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            Write-Host "::error::the gate's kit is built only on a GitHub-hosted runner, not '$($env:RUNNER_ENVIRONMENT)'"
+            exit 1
+          }
+          if ($env:CROSSFX_RELEASE_BUILD -eq '1') {
+            Write-Host '::error::the gate''s kit is never built in a release build'
+            exit 1
+          }
+
+      - name: Check out without line-end conversion
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+          cargo --version
+
+      - name: Install Inno Setup and WiX
+        run: |
+          choco upgrade innosetup --version $env:INNO_SETUP_VERSION --allow-downgrade --no-progress -y
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $wix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
+          & $wix extension add -g -acceptEula wix7 "WixToolset.UI.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $wix extension add -g -acceptEula wix7 "WixToolset.Util.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $wix --version
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $wix)
+
+      - name: Fetch the driver package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging\windows\fetch-fxvad.ps1 -OutDir (Join-Path $env:RUNNER_TEMP 'fxvad')
+
+      - name: The gate's setup program and .msi, with the driver
+        run: packaging\windows\build-windows.ps1 -Edition installers -Driver -FxvadDir (Join-Path $env:RUNNER_TEMP 'fxvad') -AdminImage (Join-Path $env:RUNNER_TEMP 'msi-image')
+
+      - name: Install, check and uninstall them
+        run: packaging\windows\smoke-test.ps1 -InstallOnThisMachine -Edition installers
+
+      - name: The second build for T-M10
+        run: packaging\windows\build-windows.ps1 -Edition installers -Driver -FxvadDir (Join-Path $env:RUNNER_TEMP 'fxvad') -UpgradeStamp -Binary target\release\crossfx.exe -AdminImage (Join-Path $env:RUNNER_TEMP 'msi-image')
+
+      - name: The crash-test setup program for T-M8a
+        run: packaging\windows\build-windows.ps1 -Edition installers -Driver -FxvadDir (Join-Path $env:RUNNER_TEMP 'fxvad') -CrashTest
+
+      - name: The driver's source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $clone = Join-Path $env:RUNNER_TEMP 'fxsound-driver.git'
+          git clone --bare --quiet https://github.com/fxsound2/fxsound-driver.git $clone
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          packaging\windows\fetch-fxvad.ps1 -SourceZip -SourceGitDir $clone -OutDir (Join-Path $env:RUNNER_TEMP 'fxvad-source')
+
+      - name: The kit
+        run: |
+          $crash = @(Get-ChildItem -LiteralPath target\windows-package-crashtest\out -File -Filter 'crossfx-*-crashtest-windows-x64-setup.exe')
+          if ($crash.Count -ne 1) { throw "$($crash.Count) crash-test setup programs" }
+          $zip = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'fxvad-source') -File -Filter 'fxsound-driver-*-source.zip')
+          if ($zip.Count -ne 1) { throw "$($zip.Count) source archives" }
+          packaging\windows\gate-kit.ps1 -OutDir (Join-Path $env:RUNNER_TEMP 'fxvad-gate-kit') -SourceZip $zip[0].FullName -CrashTestSetup $crash[0].FullName
+
+      # The gate's two installers' SHA-256, from build-windows.ps1's .sha256 files, in one
+      # sha256sum list: the delivery checks the kit's copies against it as well as against
+      # kit-sha256.txt (section 8).
+      - name: SHA256SUMS of the gate's installers
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'fxvad-gate-sha256sums'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $lines = @(Get-ChildItem -LiteralPath dist -File -Filter '*.sha256' | Sort-Object Name | ForEach-Object { [System.IO.File]::ReadAllText($_.FullName).TrimEnd("`n") })
+          if ($lines.Count -ne 2) { throw "dist holds $($lines.Count) .sha256 files, not the setup program's and the .msi's" }
+          [System.IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+          Get-Content -LiteralPath (Join-Path $out 'SHA256SUMS')
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: fxvad-gate-kit
+          path: ${{ runner.temp }}/fxvad-gate-kit/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: fxvad-gate-sha256sums
+          path: ${{ runner.temp }}/fxvad-gate-sha256sums/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v7.0.1
+        if: failure()
+        with:
+          name: fxvad-gate-kit-logs
+          path: |
+            target/windows-package*/*.log
+            target/windows-package*/*.err
+            target/windows-package/smoke-test/*.log
+            ${{ runner.temp }}/msi-image/*.log
+          if-no-files-found: ignore
+          retention-days: 14
