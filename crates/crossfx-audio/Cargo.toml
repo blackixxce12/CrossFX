@@ -85,6 +85,9 @@ windows-core = { workspace = true }
 # through the pure-Rust `sonora`. Windows only; on Linux PipeWire's echo-cancel module does it
 # (`src/aec.rs`).
 crossfx-aec = { workspace = true }
+# `IPolicyConfig`, the default-device policy (`src/wasapi/com.rs`), declared in a crate of its own
+# that the driver helper links without this engine (the driver design §3.2 item 5).
+crossfx-policy = { workspace = true }
 
 # The tests read JSON on Linux: `graph_churn`'s, to read the format one of our nodes holds out of
 # `pw-dump`'s JSON rather than out of a status the engine is right not to send, and `routes`', to

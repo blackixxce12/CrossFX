@@ -1,0 +1,208 @@
+//! `crossfx-driver-setup.exe`, the elevated helper CrossFX's Windows installers run to install and
+//! remove FxSound LLC's unmodified driver, "FxSound Audio Enhancer" (`fxvad`) (driver design rev 3
+//! §3.2, §3.3; rev 2 §3.2, §3.3).
+//!
+//! - [`facts`]: what it reads — the FxSound-installed check (product half and process half), the
+//!   native machine, every FxSound or DFX devnode, the staged packages, CrossFX's record;
+//! - [`decide`]: the decision tables of `install` (rows 1–11) and `remove` (R1–R4), pure;
+//! - [`engine`]: the verbs — `plan`, `install` (one transaction E0–E6, its undo and the recovery of
+//!   an interrupted run), `remove`, `forget`, `rollback --record-id` — against the [`os::Os`] trait;
+//! - [`package`]: the compiled-in hashes from `manifest.toml` and the check of the files beside it;
+//! - [`win`]: the real system calls; the tests use a fake instead, so nothing in a test suite
+//!   touches the devices, the driver store or `HKLM`.
+//!
+//! The actionable set is compiled in: the hardware id, the package's names and hashes, the record's
+//! key, the tag's keys and FxSound's UpgradeCode are `crossfx_core::fxvad`'s and `package`'s
+//! constants; no argument names an INF, a device or a key. It never touches the original FxSound's
+//! places, never writes `MMDevices`, the FxSound endpoint's `FxProperties`, `HKLM\Software\DFX` or a
+//! power override, and never uses `INSTALLFLAG_FORCE`, `UpdateDriverForPlugAndPlayDevices`,
+//! `DiUninstallDriver`, `SUOI_FORCEDELETE`, `DIURFLAG_*` or `SetupDiRemoveDevice` (rev 2 §3.2.1;
+//! T-R7 greps for them).
+//!
+//! Written from Microsoft's API documentation only: no code or comment is taken from devcon or from
+//! FxSound's `DfxInstall.cpp` (rev 2 §3.2.1).
+//!
+//! Windows only: on every other target this library is empty.
+
+#![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
+#![cfg(windows)]
+#![deny(unsafe_code)]
+
+pub mod cli;
+pub mod decide;
+pub mod defaults;
+pub mod engine;
+pub mod exit;
+pub mod facts;
+pub mod json;
+pub mod os;
+pub mod package;
+pub mod sha256;
+pub mod win;
+
+#[cfg(test)]
+mod fake;
+#[cfg(test)]
+mod tests;
+
+use std::io::Write as _;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use crossfx_hardening::deadline::{Deadline, Watchdog};
+
+use crate::cli::Command;
+use crate::engine::Options;
+use crate::exit::Exit;
+
+/// `CrossFX <version>`: what the record's `InstalledBy` and the tag's pid 3 say.
+#[must_use]
+pub fn crossfx_version() -> String {
+    format!("CrossFX {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The margin the watchdog leaves the step checks: a call that hangs past it is cut off.
+const WATCHDOG_MARGIN: Duration = Duration::from_secs(10);
+
+fn print(lines: &[String]) {
+    let mut out = std::io::stdout().lock();
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+    let _ = out.flush();
+}
+
+fn exit(code: Exit) -> ExitCode {
+    ExitCode::from(code.code())
+}
+
+/// The program: the DLL search restricted first, then the verb.
+pub fn main_entry() -> ExitCode {
+    if let Err(refusal) = crossfx_hardening::dll::restrict_dll_search() {
+        eprintln!("crossfx-driver-setup: {refusal}");
+        return exit(Exit::Refused);
+    }
+    win::non_interactive();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = match cli::parse(&args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("crossfx-driver-setup: {error}\n{}", cli::USAGE);
+            return exit(Exit::Refused);
+        }
+    };
+    let _apartment = win::Apartment::enter();
+    let mut os = win::WindowsOs::new();
+    let mut store = win::RecordKey::new();
+    let crossfx = crossfx_version();
+    match command {
+        Command::Version => {
+            print(&[crossfx]);
+            ExitCode::SUCCESS
+        }
+        Command::Plan {
+            json,
+            summary,
+            owned_only,
+        } => match engine::plan(&mut os, &store, owned_only) {
+            Ok((facts, decision)) => {
+                if json {
+                    print(&[json::plan(&facts, &decision, &crossfx).to_string()]);
+                } else {
+                    print(&[
+                        format!("{crossfx}, driver helper ({})", facts::HELPER_ARCH),
+                        format!("decision: {:?}", decision.action),
+                        format!("steps before it: {:?}", decision.steps),
+                        format!(
+                            "the version that binds: {}",
+                            facts
+                                .version_that_binds()
+                                .map_or_else(|| "unknown".into(), |v| v.to_string())
+                        ),
+                    ]);
+                }
+                if summary {
+                    exit(decision.summary_exit())
+                } else {
+                    ExitCode::SUCCESS
+                }
+            }
+            Err(error) => {
+                eprintln!("crossfx-driver-setup: {error}");
+                exit(Exit::Failed)
+            }
+        },
+        Command::Install {
+            owned_only,
+            record_id,
+        } => {
+            let options = Options {
+                owned_only,
+                record_id,
+                crossfx,
+                ..Options::default()
+            };
+            let deadline = Deadline::starting_now(engine::INSTALL_LIMIT);
+            let watchdog = Watchdog::arm(engine::INSTALL_LIMIT + WATCHDOG_MARGIN, || {
+                println!(
+                    "the time limit was reached inside a system call; the next run finishes or undoes it"
+                );
+                win::write_outcome_now(u32::from(Exit::TimeLimit.code()));
+                std::process::exit(i32::from(Exit::TimeLimit.code()));
+            });
+            let report = engine::install(&mut os, &mut store, &deadline, &options);
+            watchdog.disarm();
+            print(&report.lines);
+            exit(report.exit)
+        }
+        Command::Remove { dry_run } => {
+            let options = Options {
+                dry_run,
+                crossfx,
+                ..Options::default()
+            };
+            removal(&mut os, &mut store, &options, engine::remove)
+        }
+        Command::Forget => {
+            let options = Options {
+                crossfx,
+                ..Options::default()
+            };
+            removal(&mut os, &mut store, &options, engine::forget)
+        }
+        Command::Rollback { record_id } => {
+            let options = Options {
+                record_id: Some(record_id),
+                crossfx,
+                ..Options::default()
+            };
+            removal(&mut os, &mut store, &options, engine::rollback)
+        }
+    }
+}
+
+type Verb = fn(
+    &mut win::WindowsOs,
+    &mut win::RecordKey,
+    &Deadline<crossfx_hardening::deadline::SystemClock>,
+    &Options,
+) -> engine::Report;
+
+fn removal(
+    os: &mut win::WindowsOs,
+    store: &mut win::RecordKey,
+    options: &Options,
+    verb: Verb,
+) -> ExitCode {
+    let deadline = Deadline::starting_now(engine::REMOVE_LIMIT);
+    let watchdog = Watchdog::arm(engine::REMOVE_LIMIT + WATCHDOG_MARGIN, || {
+        println!(
+            "the time limit was reached inside a system call; the next run finishes or undoes it"
+        );
+        std::process::exit(i32::from(Exit::TimeLimit.code()));
+    });
+    let report = verb(os, store, &deadline, options);
+    watchdog.disarm();
+    print(&report.lines);
+    exit(report.exit)
+}

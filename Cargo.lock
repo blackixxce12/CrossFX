@@ -664,6 +664,7 @@ dependencies = [
  "crossfx-aec",
  "crossfx-core",
  "crossfx-dsp",
+ "crossfx-policy",
  "crossfx-preset",
  "libspa",
  "log",
@@ -692,6 +693,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossfx-driver-setup"
+version = "1.0.0"
+dependencies = [
+ "crossfx-core",
+ "crossfx-hardening",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-core",
+ "winresource",
+]
+
+[[package]]
 name = "crossfx-dsp"
 version = "1.0.0"
 dependencies = [
@@ -706,6 +720,14 @@ name = "crossfx-hardening"
 version = "1.0.0"
 dependencies = [
  "crossfx-core",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
+name = "crossfx-policy"
+version = "1.0.0"
+dependencies = [
  "windows",
  "windows-core",
 ]

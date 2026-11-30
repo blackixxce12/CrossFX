@@ -401,6 +401,13 @@ if ($Binary) {
             Write-Host 'Release candidate: built with the cargo feature rc-test-knobs'
         }
         Invoke-Tool $cargo.Source $cargoArgs
+        # The driver helper (driver design rev 3 section 3.2 item 4): its own binary of the
+        # workspace, with the same static C runtime. Its build script compiles in the package's
+        # hashes from packaging\windows\fxvad\manifest.toml and links it with the DLL search
+        # restricted to System32 (/DEPENDENTLOADFLAG:0x800, the non-KnownDLLs delay-loaded).
+        # Staging it into the installers is the installers' packages' (W3, W3m, W4).
+        Write-Step 'cargo build --release --locked -p crossfx-driver-setup'
+        Invoke-Tool $cargo.Source @('build', '--release', '--locked', '-p', 'crossfx-driver-setup', '--bin', 'crossfx-driver-setup')
     } finally {
         foreach ($name in $saved.Keys) {
             # $null removes a variable that was not set before.
@@ -408,6 +415,20 @@ if ($Binary) {
         }
     }
     $exe = Join-Path $root 'target\release\crossfx.exe'
+    $helper = Join-Path $root 'target\release\crossfx-driver-setup.exe'
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        throw "$helper does not exist"
+    }
+    # The helper says "CrossFX <version>", never FxSound LLC's product name.
+    $helperSaid = Get-VersionOutput $helper
+    if ($helperSaid -cne "CrossFX $treeVersion") {
+        throw "build-windows.ps1: $helper says '$helperSaid', but Cargo.toml is at $treeVersion"
+    }
+    $helperRuntime = @(Get-ImportedDlls $helper | Where-Object { $_ -match '^(vcruntime|msvcp|concrt)\d' })
+    if ($helperRuntime.Count -gt 0) {
+        throw "$helper needs $($helperRuntime -join ', '); it must link the C runtime statically"
+    }
+    Write-Host "$helper --version: $helperSaid"
 }
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "$exe does not exist"

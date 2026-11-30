@@ -1,0 +1,230 @@
+//! The build of `crossfx-driver-setup.exe` (driver design rev 2 §3.2.1, rev 3 §3.2 items 4 and 7):
+//!
+//! * the package's compiled-in hashes, generated from `packaging/windows/fxvad/manifest.toml`, the
+//!   one source of truth for the driver's bytes: the INF by its **placed** CRLF bytes
+//!   (`placed_sha256`, `placed_size`; D27), the `.sys` and the catalog by `sha256` and `size` (empty
+//!   until the first pin is reviewed, OA2 — and an empty hash refuses the file, exit 12);
+//! * the version information (product "CrossFX", never FxSound LLC's name) and the `asInvoker`
+//!   manifest (`assets/windows/crossfx-driver-setup.exe.manifest`);
+//! * the DLL search as a build invariant: `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`
+//!   for the static imports), and `/DELAYLOAD` for the DLLs that are not KnownDLLs, with
+//!   `delayimp.lib`, so that nothing of theirs loads before `main`'s first call,
+//!   `SetDefaultDllDirectories` (the hardening crate's `dll`; T-B6 checks the PE in W4).
+//!
+//! What decides is the target (`CARGO_CFG_TARGET_OS`), as in crossfx-app's build script: a Linux
+//! build gets nothing of this.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+/// The DLLs delay-loaded, as `crossfx_hardening::dll::DELAY_LOADED` lists them (a test holds the
+/// two equal: a build script cannot link the hardening crate).
+const DELAY_LOADED: [&str; 5] = [
+    "newdev.dll",
+    "msi.dll",
+    "cfgmgr32.dll",
+    "wintrust.dll",
+    "crypt32.dll",
+];
+
+/// `crossfx_hardening::dll::DEPENDENT_LOAD_FLAG`.
+const DEPENDENT_LOAD_FLAG: u32 = 0x800;
+
+const BINARY: &str = "crossfx-driver-setup";
+
+fn main() {
+    let root = repo_root();
+    let manifest = root
+        .join("packaging")
+        .join("windows")
+        .join("fxvad")
+        .join("manifest.toml");
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed={}", manifest.display());
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    let text = std::fs::read_to_string(&manifest)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", manifest.display()));
+    let generated = generate(&text);
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    std::fs::write(out.join("package.rs"), generated).expect("write package.rs");
+
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:{DEPENDENT_LOAD_FLAG:#x}");
+        for dll in DELAY_LOADED {
+            println!("cargo::rustc-link-arg-bins=/DELAYLOAD:{dll}");
+        }
+        println!("cargo::rustc-link-arg-bins=delayimp.lib");
+    }
+    resources::embed(&root);
+}
+
+/// The repository root: `crates/crossfx-driver-setup` is two levels below it.
+fn repo_root() -> PathBuf {
+    let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    dir.ancestors()
+        .nth(2)
+        .expect("crates/crossfx-driver-setup is two levels below the root")
+        .to_path_buf()
+}
+
+/// One `[[file]]` table of the manifest, as far as the helper needs it.
+#[derive(Default)]
+struct Entry {
+    role: String,
+    arch: String,
+    from: String,
+    install_as: String,
+    size: String,
+    sha256: String,
+    placed_size: String,
+    placed_sha256: String,
+}
+
+/// A value of the manifest's subset grammar (its header): a basic string without escapes, a
+/// literal string, a number or a boolean, with an optional comment after it.
+fn value_of(raw: &str) -> String {
+    let raw = raw.trim();
+    for quote in ['"', '\''] {
+        if let Some(rest) = raw.strip_prefix(quote) {
+            return rest.split(quote).next().unwrap_or("").to_owned();
+        }
+    }
+    raw.split('#').next().unwrap_or("").trim().to_owned()
+}
+
+/// The Rust source of the compiled-in package.
+fn generate(manifest: &str) -> String {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut bundle = String::new();
+    let mut driver_ver = String::new();
+    let mut in_file = false;
+    for line in manifest.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[file]]" {
+            entries.push(Entry::default());
+            in_file = true;
+            continue;
+        }
+        if line.starts_with('[') {
+            in_file = false;
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value_of(raw));
+        if !in_file {
+            if key == "bundle" {
+                bundle = value;
+            }
+            continue;
+        }
+        let entry = entries.last_mut().expect("inside a [[file]] table");
+        match key {
+            "role" => entry.role = value,
+            "arch" => entry.arch = value,
+            "from" => entry.from = value,
+            "install_as" => entry.install_as = value,
+            "size" => entry.size = value,
+            "sha256" => entry.sha256 = value.to_ascii_lowercase(),
+            "placed_size" => entry.placed_size = value,
+            "placed_sha256" => entry.placed_sha256 = value.to_ascii_lowercase(),
+            "driver_ver" => driver_ver = value,
+            _ => {}
+        }
+    }
+    let mut out = String::from(
+        "// Generated by build.rs from packaging/windows/fxvad/manifest.toml. Do not edit.\n\n",
+    );
+    let _ = writeln!(
+        out,
+        "/// The manifest's `bundle`.\npub const MANIFEST_BUNDLE: bool = {};",
+        bundle == "true"
+    );
+    let _ = writeln!(
+        out,
+        "/// The INF's `DriverVer`, as the manifest pins it.\npub const MANIFEST_DRIVER_VER: &str = {driver_ver:?};"
+    );
+    let _ = writeln!(
+        out,
+        "/// The DLLs the build delay-loads.\npub const LINKED_DELAY_LOADED: [&str; {}] = {DELAY_LOADED:?};",
+        DELAY_LOADED.len()
+    );
+    let _ = writeln!(
+        out,
+        "/// The `/DEPENDENTLOADFLAG` the build links with.\npub const LINKED_DEPENDENT_LOAD_FLAG: u32 = {DEPENDENT_LOAD_FLAG:#x};"
+    );
+    out.push_str("/// The package's files: the placed INF, the `.sys` and the catalog.\n");
+    out.push_str("pub const PACKAGE_FILES: &[PackageFile] = &[\n");
+    for entry in entries.iter().filter(|e| e.from == "package") {
+        let (sha256, size) = if entry.role == "inf" {
+            (&entry.placed_sha256, &entry.placed_size)
+        } else {
+            (&entry.sha256, &entry.size)
+        };
+        let size: u64 = size.parse().unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "    PackageFile {{ role: {:?}, arch: {:?}, install_as: {:?}, sha256: {:?}, size: {size} }},",
+            entry.role, entry.arch, entry.install_as, sha256
+        );
+    }
+    out.push_str("];\n");
+    out
+}
+
+#[cfg(windows)]
+mod resources {
+    use std::path::Path;
+
+    const COMPANY: &str = "CrossFX contributors";
+    /// The product: never "FxSound", FxSound LLC's product.
+    const PRODUCT: &str = "CrossFX";
+    const DESCRIPTION: &str = "CrossFX driver setup";
+    const COPYRIGHT: &str = "Copyright \u{a9} CrossFX contributors. Free software under the GNU \
+        Affero General Public License, version 3 or later; it comes with ABSOLUTELY NO WARRANTY.";
+    const LANGUAGE: u16 = 0x0409;
+
+    pub fn embed(root: &Path) {
+        let manifest = root
+            .join("assets")
+            .join("windows")
+            .join("crossfx-driver-setup.exe.manifest");
+        println!("cargo::rerun-if-changed={}", manifest.display());
+        let manifest = manifest
+            .to_str()
+            .unwrap_or_else(|| panic!("{} is not valid Unicode", manifest.display()))
+            .to_owned();
+        let mut resource = winresource::WindowsResource::new();
+        resource
+            .set_language(LANGUAGE)
+            .set("CompanyName", COMPANY)
+            .set("ProductName", PRODUCT)
+            .set("FileDescription", DESCRIPTION)
+            .set("InternalName", super::BINARY)
+            .set("OriginalFilename", &format!("{}.exe", super::BINARY))
+            .set("LegalCopyright", COPYRIGHT)
+            .set_manifest_file(&manifest);
+        if let Err(err) = resource.compile_for(super::BINARY) {
+            panic!(
+                "could not compile the Windows resources of {}.exe: {err}",
+                super::BINARY
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod resources {
+    pub fn embed(_root: &std::path::Path) {
+        println!(
+            "cargo::warning=crossfx-driver-setup.exe is built without its version information \
+             and manifest: they are compiled by winresource, which is only built on a Windows host"
+        );
+    }
+}

@@ -10,6 +10,8 @@ members = [
     "crates/crossfx-ui",
     "crates/crossfx-app",
     "crates/crossfx-hardening",
+    "crates/crossfx-policy",
+    "crates/crossfx-driver-setup",
 ]
 
 [workspace.package]
@@ -38,6 +40,10 @@ crossfx-aec = { path = "crates/crossfx-aec" }
 crossfx-preset = { path = "crates/crossfx-preset" }
 crossfx-audio = { path = "crates/crossfx-audio" }
 crossfx-ui = { path = "crates/crossfx-ui" }
+# Windows only: the elevated helpers' shared hardening, the default-device policy the engine and
+# the driver helper share (driver design rev 3 §3.2 items 5 and 7).
+crossfx-hardening = { path = "crates/crossfx-hardening" }
+crossfx-policy = { path = "crates/crossfx-policy" }
 
 egui = "=0.37.0"
 # `wayland` and `x11` are winit's Linux backends and do nothing on Windows, where winit always

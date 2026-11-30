@@ -11,34 +11,13 @@
 //!
 //! # IPolicyConfig
 //!
-//! The one undocumented interface. Making an endpoint the system's default has no public API:
-//! the sound settings do it through `IPolicyConfig`, implemented by the `PolicyConfigClient` class
-//! in `AudioSes.dll`, and so does every tool that switches the default device — the original's
-//! `sndDevicesSetDeviceType` (`docs/spec/12-audio-io.md` §6), EarTrumpet, SoundSwitch. The original
-//! asked for its Vista-era twin (`IPolicyConfigVista`, `568b9108-…`); this asks for the interface
-//! Windows 7 and every Windows since implement. Checked against three public declarations, which
-//! agree on all of it:
-//!
-//! * EarTrumpet, `EarTrumpet/Interop/MMDeviceAPI/IPolicyConfig.cs` (`IPolicyConfigWin7`, marked
-//!   "Win7-Win8, W10_RS1-Present") and `PolicyConfigClient.cs`;
-//! * the `PolicyConfig.h` LizardByte's Sunshine ships — EreTIk's widely copied declaration, whose
-//!   Windows 7 GUIDs are the ones the original's own `PolicyConfig.h:23-26` carries;
-//! * the `com-policy-config` crate (sidit77, MIT), a Rust port of the same header.
-//!
-//! So: class `870AF99C-171D-4F9E-AF0D-E63DF40C2BC9`, interface
-//! `F8679F50-850A-41CF-9C72-430F290290C8`, and twelve methods after `IUnknown`'s in this order —
-//! `GetMixFormat`, `GetDeviceFormat`, `ResetDeviceFormat`, `SetDeviceFormat`,
-//! `GetProcessingPeriod`, `SetProcessingPeriod`, `GetShareMode`, `SetShareMode`,
-//! `GetPropertyValue`, `SetPropertyValue`, `SetDefaultEndpoint(PCWSTR, ERole)`,
-//! `SetEndpointVisibility` — which puts `SetDefaultEndpoint` in slot 13 of the vtable (EarTrumpet
-//! declares the first eight as `Unused1`…`Unused8`).
-//!
-//! Only two methods are ever called: `SetDefaultEndpoint`, and `GetMixFormat` in the live check
-//! that the class and the layout are right (`live`), which reads an endpoint's mix format through
-//! the interface and holds it to what `IAudioClient::GetMixFormat` says; the size of the vtable is
-//! asserted where the interface is declared. The property methods are declared with the
-//! parameters EarTrumpet and the header give them; the crate gives both a `bFxStore` flag besides.
-//! Neither is called, and a slot's signature does not move the slots after it.
+//! The one undocumented interface, the system's default-device policy, is declared in the crate
+//! `crossfx-policy` since the driver helper links it too without this engine (driver design rev 3
+//! §3.2 item 5); that crate's docs give the class, the interface and the vtable, checked against
+//! three public declarations. This module wraps it under its own roles ([`PolicyConfig`]) and is
+//! still where the engine calls it from: `SetDefaultEndpoint`, and `GetMixFormat` in the live
+//! check that the class and the layout are right (`live`), which reads an endpoint's mix format
+//! through the interface and holds it to what `IAudioClient::GetMixFormat` says.
 
 // The configuration manager's and the registry's reads for the FxSound driver's identification
 // and provenance (the driver design §4.2, §4.3): `unsafe` for the same reason as the COM calls
@@ -1932,114 +1911,23 @@ impl RenderStream {
 // The default endpoints
 // ---------------------------------------------------------------------------------------------
 
-/// `IPolicyConfig` itself (module docs), declared in a module of its own: the macro defines the
-/// interface's vtable, its wrapper and the trait an implementation would implement, and only two
-/// of its methods are ever called.
-#[allow(
-    dead_code,
-    non_snake_case,
-    non_camel_case_types,
-    clippy::upper_case_acronyms
-)]
-mod policy {
-    use std::ffi::c_void;
-
-    use windows::Win32::Foundation::PROPERTYKEY;
-    use windows::Win32::Media::Audio::{ERole, WAVEFORMATEX};
-    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    use windows_core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, PCWSTR};
-
-    /// `CLSID_PolicyConfigClient` (EarTrumpet's `PolicyConfigClient`).
-    pub(super) const CLSID_POLICY_CONFIG_CLIENT: GUID =
-        GUID::from_u128(0x870a_f99c_171d_4f9e_af0d_e63d_f40c_2bc9);
-
-    #[windows_core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
-    pub(super) unsafe trait IPolicyConfig: IUnknown {
-        pub(super) fn GetMixFormat(
-            &self,
-            device: PCWSTR,
-            format: *mut *mut WAVEFORMATEX,
-        ) -> HRESULT;
-        fn GetDeviceFormat(
-            &self,
-            device: PCWSTR,
-            default: i32,
-            format: *mut *mut WAVEFORMATEX,
-        ) -> HRESULT;
-        fn ResetDeviceFormat(&self, device: PCWSTR) -> HRESULT;
-        fn SetDeviceFormat(
-            &self,
-            device: PCWSTR,
-            endpoint: *mut WAVEFORMATEX,
-            mix: *mut WAVEFORMATEX,
-        ) -> HRESULT;
-        fn GetProcessingPeriod(
-            &self,
-            device: PCWSTR,
-            default: i32,
-            default_period: *mut i64,
-            minimum_period: *mut i64,
-        ) -> HRESULT;
-        fn SetProcessingPeriod(&self, device: PCWSTR, period: *mut i64) -> HRESULT;
-        fn GetShareMode(&self, device: PCWSTR, mode: *mut c_void) -> HRESULT;
-        fn SetShareMode(&self, device: PCWSTR, mode: *mut c_void) -> HRESULT;
-        fn GetPropertyValue(
-            &self,
-            device: PCWSTR,
-            key: *const PROPERTYKEY,
-            value: *mut PROPVARIANT,
-        ) -> HRESULT;
-        fn SetPropertyValue(
-            &self,
-            device: PCWSTR,
-            key: *const PROPERTYKEY,
-            value: *mut PROPVARIANT,
-        ) -> HRESULT;
-        pub(super) fn SetDefaultEndpoint(&self, device: PCWSTR, role: ERole) -> HRESULT;
-        fn SetEndpointVisibility(&self, device: PCWSTR, visible: i32) -> HRESULT;
-    }
-
-    // The vtable the macro lays out is the interface's: three `IUnknown` slots and twelve more.
-    const _: () = assert!(
-        size_of::<IPolicyConfig_Vtbl>() == size_of::<IUnknown_Vtbl>() + 12 * size_of::<usize>()
-    );
-}
-
-/// The system's default-device policy (module docs, "IPolicyConfig").
-pub(crate) struct PolicyConfig(policy::IPolicyConfig);
+/// The system's default-device policy: `crossfx_policy`'s `IPolicyConfig` wrapper (that crate's
+/// docs), shared with the driver helper, under this module's roles and mix formats.
+pub(crate) struct PolicyConfig(crossfx_policy::PolicyConfig);
 
 impl PolicyConfig {
     /// # Errors
     /// When the class is not there, or does not have the interface — a Windows that changed it.
-    #[allow(unsafe_code)]
     pub(crate) fn new() -> windows_core::Result<Self> {
-        // SAFETY: no aggregation; the calling thread is in the MTA. `CoCreateInstance` asks the
-        // object for exactly this IID, so the pointer it returns has this vtable or the call
-        // fails with `E_NOINTERFACE`.
-        unsafe {
-            CoCreateInstance::<_, policy::IPolicyConfig>(
-                &policy::CLSID_POLICY_CONFIG_CLIENT,
-                None,
-                CLSCTX_ALL,
-            )
-        }
-        .map(Self)
+        crossfx_policy::PolicyConfig::new().map(Self)
     }
 
     /// Make the endpoint `id` the default of its direction for `role`.
     ///
     /// # Errors
     /// The `HRESULT` the policy refused with.
-    #[allow(unsafe_code)]
     pub(crate) fn set_default(&self, id: &str, role: Role) -> windows_core::Result<()> {
-        let id = wide(id);
-        // SAFETY: the object is alive; `id` is NUL-terminated and outlives the call; `ERole` is
-        // the `i32` the slot takes.
-        unsafe {
-            self.0
-                .SetDefaultEndpoint(PCWSTR(id.as_ptr()), self::role(role))
-        }
-        .ok()
+        self.0.set_default(id, self::role(role))
     }
 
     /// The mix format of the endpoint `id`, read through the policy: what the live check holds
@@ -2048,17 +1936,9 @@ impl PolicyConfig {
     ///
     /// # Errors
     /// The `HRESULT` the policy answered with.
-    #[allow(unsafe_code)]
     pub(crate) fn mix_format(&self, id: &str) -> windows_core::Result<MixFormat> {
-        let id = wide(id);
-        let mut format: *mut WAVEFORMATEX = std::ptr::null_mut();
-        // SAFETY: the object is alive; `id` outlives the call and `format` is a local the callee
-        // fills with a `CoTaskMemAlloc`ed format, freed by `MixFormatPtr`.
-        unsafe { self.0.GetMixFormat(PCWSTR(id.as_ptr()), &raw mut format) }.ok()?;
-        if format.is_null() {
-            return Err(windows::Win32::Foundation::E_POINTER.into());
-        }
-        Ok(MixFormatPtr(format).read())
+        let format = self.0.mix_format(id)?;
+        Ok(MixFormatPtr(format.into_raw()).read())
     }
 }
 

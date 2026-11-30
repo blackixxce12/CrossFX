@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  The application manifest crates/crossfx-driver-setup/build.rs embeds in
+  crossfx-driver-setup.exe (RT_MANIFEST 1), the driver helper (driver design rev 2 3.2.1).
+
+  asInvoker: the read-only `plan` never raises a UAC prompt; every verb that changes something
+  checks for elevation itself and refuses without it (exit 10). The setup and the uninstaller run
+  it already elevated. A console program: no window, so no DPI or Common Controls entries.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <!-- Windows 10 and Windows 11, which share this id: the systems CrossFX supports. -->
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>

@@ -1,0 +1,62 @@
+[package]
+name = "crossfx-driver-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "crossfx-driver-setup.exe: installs and removes FxSound LLC's unmodified driver for CrossFX's Windows installers (Windows only)"
+publish = false
+
+[lib]
+name = "crossfx_driver_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crossfx-driver-setup"
+path = "src/main.rs"
+
+# Windows only: on every other target the library is empty and the binary says so and exits, so a
+# Linux build and its tests are what they were before this crate (the Linux packages build
+# `--bin crossfx` only).
+[target.'cfg(windows)'.dependencies]
+# The driver's constants, the classifier, ownership and the record's and the tag's formats: the one
+# place of them (`crossfx_core::fxvad`), never a copy.
+crossfx-core = { workspace = true }
+# The place check, the DLL search, the single-run lock, the journal, the deadline (K15).
+crossfx-hardening = { workspace = true }
+# `plan --json`.
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The API families the real `Os` (`src/win.rs`) calls, and no others: SetupAPI, newdev and the
+# configuration manager (`Devices_DeviceAndDriverInstallation`, the DEVPKEYs in
+# `Devices_Properties`); Windows Installer's UpgradeCode query (`ApplicationInstallationAndServicing`);
+# the process list (`Diagnostics_ToolHelp`); the native machine and the process token
+# (`Threading`, `SystemInformation`, `Security`); the audio services (`Services`); the read-only
+# registry reads (`Registry`); the render endpoints and their state (`Media_Audio`, `Com`); the
+# clock and GUIDs (`Com` for `CoCreateGuid`, `SystemInformation` for the system time); the driver
+# store location of an INF (`SetupGetInfDriverStoreLocationW`, gated on `Diagnostics_Debug`).
+windows = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+windows-core = { workspace = true }
+
+# build.rs embeds the version information and the asInvoker manifest. Matched against the host, as
+# crossfx-app's: build.rs does nothing with it unless the target is Windows too.
+[target.'cfg(windows)'.build-dependencies]
+winresource = { workspace = true }
+
+# T-I1's live half reads the helper's `plan --json` (`tests/live.rs`, ignored outside CI).
+[target.'cfg(windows)'.dev-dependencies]
+serde_json = { workspace = true }

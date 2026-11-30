@@ -1,0 +1,29 @@
+[package]
+name = "crossfx-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Windows' default-device policy (IPolicyConfig) and the default render endpoints, for the audio engine and the driver helper (Windows only)"
+publish = false
+
+[lib]
+name = "crossfx_policy"
+path = "src/lib.rs"
+
+# Windows only: on every other target the library is empty (`src/lib.rs`). A crate of its own so
+# that `crossfx-driver-setup.exe` links the default-device policy without the audio engine and its
+# DSP crates (driver design rev 3 §3.2 item 5, rev 2 §3.7).
+[target.'cfg(windows)'.dependencies]
+# `IPolicyConfig` itself (declared with `windows-core`'s `#[interface]`, whose expansion names
+# `::windows_core`), the MMDevice API's enumerator for the default endpoints and the device
+# property of the mix-format read (`Media_Audio`, `System_Com`, `Com_StructuredStorage` for the
+# `PROPVARIANT` in two declared slots), and the property key type (`Foundation`).
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+] }
+windows-core = { workspace = true }
