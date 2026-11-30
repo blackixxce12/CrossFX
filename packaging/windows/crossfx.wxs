@@ -519,11 +519,12 @@
     <CustomAction Id="FxvadRemove" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
     <!-- The helper's last outcome (FxvadOutcome, FxvadOutcomeTime under HKLM\SOFTWARE\CrossFX,
-         crossfx_core::fxvad), which the helper writes and Windows Installer does not know of, goes
-         with the edition values on a real uninstall (section 3.2 item 8), as the setup program's
-         uninstaller deletes it. Those two values only: the key also holds the edition values,
-         which Windows Installer removes, and, under it, CrossFX's record, which only the helper
-         deletes. reg.exe exits 1 for a value that is not there, hence Return="ignore". -->
+         crossfx_core::fxvad), which the helper (or this package's FxvadOutcomeEnsure, with 20)
+         writes and Windows Installer does not know of, goes with the edition values on a real
+         uninstall (section 3.2 item 8), as the setup program's uninstaller deletes it. Those two
+         values only: the key also holds the edition values, which Windows Installer removes,
+         and, under it, CrossFX's record, which only the helper deletes. reg.exe exits 1 for a
+         value that is not there, hence Return="ignore". -->
     <SetProperty Id="FxvadForgetOutcome" Sequence="execute" Before="FxvadForgetOutcome"
                  Value="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;&quot;[System64Folder]reg.exe&quot; delete &quot;HKLM\SOFTWARE\CrossFX&quot; /v FxvadOutcome /f /reg:64 &amp; &quot;[System64Folder]reg.exe&quot; delete &quot;HKLM\SOFTWARE\CrossFX&quot; /v FxvadOutcomeTime /f /reg:64&quot;" />
     <CustomAction Id="FxvadForgetOutcome" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
