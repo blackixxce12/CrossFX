@@ -57,6 +57,12 @@ pub struct Platform {
     /// Global shortcuts belong to the compositor, which binds CrossFX's commands to keys: the
     /// Wayland note over the shortcut table and the link to the example configuration under it.
     pub compositor_shortcuts: bool,
+    /// The sound mode is the user's to choose: Settings ▸ Experimental ▸ «Режим звука» / "Audio
+    /// mode", with its four entries (APO, virtual cable, the FxSound driver installed by CrossFX or
+    /// separately) and "Choose automatically" ([`crate::Settings::audio_mode`], item 3.5).
+    /// Windows, where CrossFX can reach what applications play in more than one way; on Linux
+    /// PipeWire gives every stream to CrossFX directly and the key is kept and ignored.
+    pub audio_modes: bool,
 }
 
 impl Platform {
@@ -71,6 +77,7 @@ impl Platform {
         wireplumber: true,
         app_presets: true,
         compositor_shortcuts: true,
+        audio_modes: false,
     };
 
     /// CrossFX on Windows: none of the Linux plumbing, and an echo canceller of its own in the
@@ -85,6 +92,7 @@ impl Platform {
         wireplumber: false,
         app_presets: false,
         compositor_shortcuts: false,
+        audio_modes: true,
     };
 }
 
@@ -120,8 +128,13 @@ mod tests {
             wireplumber,
             app_presets,
             compositor_shortcuts,
+            audio_modes,
         } = Platform::LINUX;
         assert!(dbus && echo_cancel && wireplumber && app_presets && compositor_shortcuts);
+        assert!(
+            !audio_modes,
+            "PipeWire gives CrossFX every stream: no sound modes"
+        );
         // Linux as it was: the microphone shown, echo cancellation the user's to tick, the far end
         // the output lane's.
         assert!(microphone_by_default);
@@ -137,8 +150,10 @@ mod tests {
             wireplumber,
             app_presets,
             compositor_shortcuts,
+            audio_modes,
         } = Platform::WINDOWS;
         assert!(!(dbus || wireplumber || app_presets || compositor_shortcuts));
+        assert!(audio_modes, "the sound-mode selector (item 3.5)");
         // Windows' own echo canceller (1.1.0), and with it the microphone as an ordinary feature,
         // whose lane input_enabled alone brings up; 1.0 kept it behind a switch, whose key 1.1 still
         // records for a downgrade.

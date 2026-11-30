@@ -552,6 +552,14 @@ pub struct Settings {
     /// Linux. Written only when set.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub windows_microphone: bool,
+    /// Settings ▸ Experimental ▸ «Режим звука» / "Audio mode" on Windows (item 3.5,
+    /// [`crate::AudioMode`]): the user's choice of entry, or "choose automatically". Written only
+    /// when it is not `auto`, and read without ever failing: a value this version does not know is
+    /// kept as it was read and written back unchanged, so a later version's mode survives this
+    /// one's saves; `apo` is known from 1.1.0 on, so 1.2.0's APO needs no migration. A 1.0 file
+    /// has none and chooses automatically. Linux keeps and ignores it.
+    #[serde(skip_serializing_if = "crate::AudioMode::is_auto")]
+    pub audio_mode: crate::AudioMode,
 
     // ---- speed modes -------------------------------------------------------------------------
     // Item 3.10 (`crate::speed`). Every key reads leniently: a value this version cannot read
@@ -662,6 +670,7 @@ impl Default for Settings {
             windows_parity: WindowsParity::Off,
             export_unshifted: false,
             windows_microphone: false,
+            audio_mode: crate::AudioMode::Auto,
 
             speed_modes_off: false,
             speed_mode_remember: false,

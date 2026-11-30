@@ -1,0 +1,174 @@
+//! The `audio_mode` key: its values, the lenient read that keeps what it cannot understand, the
+//! write rule and 1.0's files (the selector design §7.7, K2; T-A6's settings rows).
+
+use super::AudioMode;
+use crate::Settings;
+
+/// What a save writes for `settings`: the sanitised file text, as [`Settings::save_to`] writes it.
+fn written(settings: &Settings) -> String {
+    let mut checked = settings.clone();
+    checked.sanitise();
+    toml::to_string_pretty(&checked).expect("serialise")
+}
+
+/// `text` loaded as a file on disk, and whether the file was moved aside.
+fn load_text(text: &str) -> (Settings, bool) {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, text).expect("write");
+    let loaded = Settings::load_from(&path);
+    (loaded, Settings::bad_path(&path).exists())
+}
+
+/// The `audio_mode` lines of `text`.
+fn mode_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.split(" = ").next() == Some("audio_mode"))
+        .collect()
+}
+
+#[test]
+fn the_five_values_are_spelled_as_the_design_writes_them() {
+    let keys: Vec<&str> = AudioMode::KNOWN.iter().map(AudioMode::key).collect();
+    assert_eq!(
+        keys,
+        ["auto", "apo", "cable", "fxsound-crossfx", "fxsound-other"]
+    );
+    for mode in AudioMode::KNOWN {
+        assert_eq!(AudioMode::parse(mode.key()), Some(mode.clone()));
+        assert_eq!(
+            AudioMode::parse(&mode.key().to_uppercase()),
+            Some(mode.clone())
+        );
+        assert_eq!(mode.to_string(), mode.key());
+        assert_eq!(mode.chosen(), mode, "a known mode is its own choice");
+    }
+    assert_eq!(AudioMode::parse("  Cable "), Some(AudioMode::Cable));
+    for unknown in [
+        "",
+        "fxsound",
+        "driver",
+        "apo2",
+        "fxsound_crossfx",
+        "automatic",
+    ] {
+        assert_eq!(AudioMode::parse(unknown), None, "{unknown:?}");
+    }
+    assert_eq!(AudioMode::default(), AudioMode::Auto);
+    assert!(AudioMode::Auto.is_auto() && !AudioMode::Other("auto2".into()).is_auto());
+}
+
+#[test]
+fn a_1_0_file_chooses_automatically_and_writes_no_key() {
+    let (loaded, moved) = load_text(
+        "power = true\noutput_preset = \"Rock\"\nwindows_microphone = true\ninput_enabled = true\n",
+    );
+    assert!(!moved);
+    assert_eq!(loaded.audio_mode, AudioMode::Auto);
+    assert!(loaded.extra.is_empty());
+    assert!(mode_lines(&written(&loaded)).is_empty());
+    // No pinning of the cable for a 1.0 file (АПО-8): nothing in it says "cable".
+    assert_eq!(loaded.audio_mode.chosen(), AudioMode::Auto);
+    assert_eq!(Settings::default().audio_mode, AudioMode::Auto);
+    assert!(mode_lines(&written(&Settings::default())).is_empty());
+}
+
+#[test]
+fn every_known_value_but_auto_is_written_and_read_back() {
+    for mode in AudioMode::KNOWN {
+        let settings = Settings {
+            audio_mode: mode.clone(),
+            ..Settings::default()
+        };
+        let text = written(&settings);
+        let lines = mode_lines(&text);
+        if mode.is_auto() {
+            assert!(lines.is_empty(), "{text}");
+        } else {
+            assert_eq!(
+                lines,
+                [format!("audio_mode = \"{}\"", mode.key())],
+                "{text}"
+            );
+        }
+        let (loaded, moved) = load_text(&text);
+        assert!(!moved);
+        assert_eq!(loaded.audio_mode, mode);
+    }
+}
+
+#[test]
+fn apo_is_known_and_kept_so_1_2_0_needs_no_migration() {
+    let (loaded, moved) = load_text("audio_mode = \"apo\"\n");
+    assert!(!moved);
+    assert_eq!(
+        loaded.audio_mode,
+        AudioMode::Apo,
+        "a known value, not Other"
+    );
+    assert!(loaded.extra.is_empty(), "the field, not an unknown key");
+    // The choice stays the APO: that it cannot run in 1.1.0 is the resolver's to say.
+    assert_eq!(loaded.audio_mode.chosen(), AudioMode::Apo);
+    assert_eq!(mode_lines(&written(&loaded)), ["audio_mode = \"apo\""]);
+}
+
+#[test]
+fn an_unknown_string_runs_as_auto_and_is_written_back_verbatim() {
+    for raw in ["apo-v2", "Something New", "", "fxsound-crossfx-arm64"] {
+        let text = format!("output_preset = \"Rock\"\naudio_mode = {raw:?}\n");
+        let (loaded, moved) = load_text(&text);
+        assert!(!moved, "never .bad: {raw:?}");
+        assert_eq!(loaded.output_preset, "Rock", "the rest of the file is read");
+        assert_eq!(loaded.audio_mode, AudioMode::Other(raw.to_owned()));
+        assert_eq!(loaded.audio_mode.chosen(), AudioMode::Auto);
+        assert!(loaded.extra.is_empty());
+        assert_eq!(
+            mode_lines(&written(&loaded)),
+            [format!("audio_mode = {raw:?}")],
+            "kept verbatim for the later version that wrote it"
+        );
+    }
+}
+
+#[test]
+fn a_known_value_in_another_case_is_read_as_that_value() {
+    let (loaded, moved) = load_text("audio_mode = \" FxSound-Other \"\n");
+    assert!(!moved);
+    assert_eq!(loaded.audio_mode, AudioMode::FxsoundOther);
+    assert_eq!(
+        mode_lines(&written(&loaded)),
+        ["audio_mode = \"fxsound-other\""]
+    );
+}
+
+#[test]
+fn a_value_that_is_not_a_string_is_auto_and_dropped_never_bad() {
+    for raw in ["3", "true", "[\"cable\"]", "{ mode = \"cable\" }", "2.5"] {
+        let text = format!("output_preset = \"Rock\"\naudio_mode = {raw}\n");
+        let (loaded, moved) = load_text(&text);
+        assert!(!moved, "never .bad: {raw}");
+        assert_eq!(loaded.output_preset, "Rock");
+        assert_eq!(loaded.audio_mode, AudioMode::Auto, "{raw}");
+        assert!(loaded.extra.is_empty());
+        assert!(mode_lines(&written(&loaded)).is_empty(), "{raw}");
+    }
+}
+
+#[test]
+fn the_key_survives_beside_unknown_keys_and_on_any_platform() {
+    // A later version's file: its own keys and a mode this one does not know survive a save.
+    let (loaded, moved) =
+        load_text("audio_mode = \"apo-composite\"\nsome_future_key = 7\npower = false\n");
+    assert!(!moved);
+    assert_eq!(
+        loaded.audio_mode,
+        AudioMode::Other("apo-composite".to_owned())
+    );
+    assert_eq!(
+        loaded.extra.get("some_future_key"),
+        Some(&toml::Value::Integer(7))
+    );
+    let text = written(&loaded);
+    assert_eq!(mode_lines(&text), ["audio_mode = \"apo-composite\""]);
+    assert!(text.contains("some_future_key = 7"), "{text}");
+}
