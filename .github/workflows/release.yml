@@ -275,6 +275,8 @@ jobs:
           }
           tag=$(src tag); commit=$(src commit); fork=$(src fork); archive=$(src archive)
           bundle='${{ needs.verify.outputs.bundle }}'
+          # The footer is written in short source lines; each paragraph becomes one line below, since a
+          # GitHub release body shows every line break (AGENTS.md section 3.8, R4).
           {
             echo
             echo '## Packages'
@@ -316,19 +318,47 @@ jobs:
             echo 'with it switched off.'
             echo
             echo 'Check a download against `SHA256SUMS` before installing it.'
-          } >> release-notes.md
+          } > release-footer.md
+          # The section's trailing blank lines go ($(...) drops them); one blank line before the footer.
+          printf '%s\n\n' "$(cat release-notes.md)" > release-notes.tmp
+          mv release-notes.tmp release-notes.md
+          awk 'BEGIN { RS = "" } { gsub(/\n/, " "); printf "%s%s\n", (NR > 1 ? "\n" : ""), $0 }' \
+            release-footer.md >> release-notes.md
+          rm -f release-footer.md
           cat release-notes.md
           # T-R3: the notes' Windows paragraph names the driver's tag, commit, fork and archive exactly
           # when the installers carry it, and claims no driver otherwise.
+          # Section 6.4's parts: both installers, unmodified and attestation-signed, default in the
+          # wizards and opt-in when silent, both licences and both copyright lines, the source with
+          # the predates clause, the .zip without the driver, no affiliation.
           if [ "$bundle" = true ]; then
-            for needle in "fxsound-driver/tree/$tag" "commit $commit" "$archive" "predates that tag" "attestation-signed through Microsoft"; do
+            for needle in "fxsound-driver/tree/$tag" "commit $commit" "$archive" "predates that tag" \
+                "attestation-signed through Microsoft" "unmodified" "The setup program and the \`.msi\` carry" \
+                "chosen by default in its wizard" '/MERGETASKS="fxvad"' "ADDLOCAL=ALL" \
+                "GNU Affero General Public License" "Copyright (C) 2021 FxSound LLC" \
+                "Microsoft Limited Public License 1.1" "Portions Copyright (c) 1997-2000 Microsoft Corporation" \
+                "The portable \`.zip\` carries no driver" "not affiliated with FxSound LLC" \
+                "Smart App Control"; do
               grep -qF -- "$needle" release-notes.md || { echo "::error::T-R3: the release notes lack '$needle'"; exit 1; }
             done
             if [ -z "$fork" ]; then echo '::error::T-R3: bundle = true without the fork (OA1)'; exit 1; fi
             grep -qF -- "$fork" release-notes.md || { echo "::error::T-R3: the release notes lack the fork $fork"; exit 1; }
           else
             if grep -qF 'carry FxSound LLC' release-notes.md; then echo '::error::T-R3: bundle = false, and the notes say the installers carry the driver'; exit 1; fi
+            grep -qF 'Smart App Control' release-notes.md || { echo '::error::T-R3: the release notes lack Smart App Control'; exit 1; }
           fi
+          # T-R6 on the notes as well (section 12), as fxvad_manifest.rs holds it for the other texts:
+          # no paragraph that names the tag, the commit or fxsound-driver calls the tag what the 2021
+          # binary was built or compiled from, or its exact source. And never "Official Driver" (O6).
+          bad=$(awk -v tag="$tag" -v commit="${commit:0:8}" '
+            BEGIN { RS = "" }
+            index($0, tag) || index($0, commit) || index($0, "fxsound-driver") {
+              p = tolower($0); gsub(/[[:space:]]+/, " ", p)
+              if (index(p, "built from") || index(p, "compiled from") || index(p, "the exact source")) print
+            }
+          ' release-notes.md)
+          if [ -n "$bad" ]; then echo "::error::T-R6: a paragraph naming $tag calls it the binary's source: $bad"; exit 1; fi
+          if grep -qi 'official driver' release-notes.md; then echo '::error::the release notes say "Official Driver" (O6)'; exit 1; fi
 
       - name: Publish
         uses: softprops/action-gh-release@v3.0.3

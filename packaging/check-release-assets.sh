@@ -233,6 +233,25 @@ for f in "${files[@]}"; do
     done
 done
 ok "no other asset is the driver's or named after it (${#package_sums[@]} pinned package hashes)"
+# O9: publicly the package exists only inside the two installers. A .zip other than the source
+# archive (the portable .zip) holds no file of the driver package (by name or by pinned SHA-256),
+# no license.rtf and neither the helper nor the .msi's custom action DLL (T-B4 at the build). The
+# AGPL licence is not matched by its SHA-256: a plain GNU licence text may well be CrossFX's own.
+zip_driver_entry='(^|/)(fxvad[^/]*|[^/]*\.sys|[^/]*\.cat|license\.rtf|crossfx-driver-setup\.exe|crossfx_msi_actions\.dll)$'
+for f in "${files[@]}"; do
+    name=${f##*/}
+    [[ "$f" == *.zip && "$name" != "$archive" ]] || continue
+    hits=$(zipinfo -1 -- "$f" | grep -iE "$zip_driver_entry" || true)
+    [[ -z "$hits" ]] || fail "$name holds driver or driver-setup files: $(tr '\n' ' ' <<<"$hits")"
+    while IFS= read -r entry; do
+        [[ "$entry" == */ ]] && continue
+        sum=$(unzip -p -- "$f" "$entry" | sha256sum | cut -d' ' -f1)
+        for pin in "${package_sums[@]}"; do
+            [[ "$sum" == "$pin" ]] && fail "$name: $entry is a file of the driver package ($pin)"
+        done
+    done < <(zipinfo -1 -- "$f")
+    ok "$name: no driver file, licence, helper or custom action DLL among its entries"
+done
 
 # ------------------------------------------------------------------------------------- T-R2
 
