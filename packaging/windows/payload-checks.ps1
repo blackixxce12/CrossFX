@@ -741,18 +741,27 @@ function Get-BuildCommit([string]$root) {
 # --------------------------------------------------------------- what a build may be given
 
 # The manifest's top-level bundle = true | false (packaging\windows\fxvad\manifest.toml; the keys
-# before its first table).
+# before its first table), a comment after the value allowed. The one rule every reader holds to:
+# packages.yml's "Driver or not" step calls this function, and release.yml's "The driver or not"
+# runs packaging/manifest-bundle.sh, which reads the same way (fix round 1 of wave 3b, pa3).
 function Get-ManifestBundle([string]$manifest) {
+    $values = @()
     foreach ($line in [System.IO.File]::ReadAllLines($manifest)) {
         $t = $line.Trim()
         if ($t.StartsWith('[')) {
             break
         }
-        if ($t -match '^bundle\s*=\s*(true|false)\s*(#.*)?$') {
-            return ($Matches[1] -eq 'true')
+        if ($t -match '^bundle\s*=') {
+            if ($t -notmatch '^bundle\s*=\s*(true|false)\s*(#.*)?$') {
+                throw "$manifest has a top-level bundle line that is not bundle = true or false: $t"
+            }
+            $values += ($Matches[1] -eq 'true')
         }
     }
-    throw "$manifest has no top-level bundle = true or false"
+    if ($values.Count -ne 1) {
+        throw "$manifest has no single top-level bundle = true or false ($($values.Count) lines)"
+    }
+    return $values[0]
 }
 
 # Why build-windows.ps1 must not build what it was given, or $null (driver design rev 3, sections

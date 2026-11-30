@@ -12,11 +12,16 @@
 #
 # T-R10 (D30, OD30): no asset whose name says crashtest or upgradetest; no version stamp with
 #   their suffix (the release's, an asset's, a build record's); no build record of a Windows
-#   build given -CrashTest or -UpgradeStamp, or made without CROSSFX_RELEASE_BUILD=1; and T-B10's
-#   marker scan again, on the bytes of every asset (ASCII and UTF-16LE) and on every entry of
-#   every .zip. The setup program and the .msi are compressed: what they hold was scanned by the
-#   windows-installers job (T-B10 on the checked stage and on the .msi's administrative image,
-#   T-B9), whose build record says so.
+#   build given -CrashTest, -UpgradeStamp, -CiVariants or -Binary, or made without
+#   CROSSFX_RELEASE_BUILD=1; every record says T-B10's scan of its stage passed (t-b10-stage=passed),
+#   and every record that lists a .msi that check-msi-image.ps1 passed on its administrative image
+#   (admin-image-checks=passed: T-B3, T-B9, T-B10). Then T-B10's marker scan again (ASCII and
+#   UTF-16LE): on the bytes of every asset, on every file of every .zip (unpacked once, every
+#   entry accounted for) and on every stream and every cabinet file of every .msi (7z). The setup
+#   program alone stays compressed here (Inno's LZMA): T-B2 ties it to the checked stage the
+#   windows-installers job scanned, whose record says so (section 7.3's [A]).
+#   Any tool's failure (grep's status 2, unzip, zipinfo, 7z) fails the check: nothing counts as
+#   clean because it could not be read.
 # T-R8 (section 2.8, the asset half; the record half is crates/crossfx-core/tests/release_gate.rs,
 #   which the verify job runs): the Windows installers carry the driver exactly when bundle is
 #   true (the setup program's and the .msi's build record: driver=true), and the driver's
@@ -27,10 +32,11 @@
 # T-R2 (rev 2 section 6.4): no Linux package holds a file of the driver: no entry named fxvad*,
 #   *.sys, *.cat or license.rtf.
 #
-# Needs sha256sum, unzip, tar (with xz and zstd), dpkg-deb for a .deb and bsdtar
-# (libarchive-tools) for a .rpm; a package whose tool is missing fails the check.
+# Needs sha256sum, unzip and zipinfo, 7z or 7zz (p7zip-full or 7zip) for a .msi, tar (with xz and
+# zstd), dpkg-deb for a .deb and bsdtar (libarchive-tools) for a .rpm; a package whose tool is
+# missing fails the check. Unpacks into a folder of its own under TMPDIR, removed at the end.
 # CROSSFX_RELEASE_MANIFEST and CROSSFX_RELEASE_MARKER_FILE name a fixture's manifest and marker
-# source (the local test of this script only).
+# source (packaging/test-check-release-assets.sh only).
 set -euo pipefail
 
 if [[ $# -ne 4 ]]; then
@@ -52,6 +58,13 @@ fail() {
 ok() {
     echo "  ok     $*"
 }
+# Stops the whole check, from the script or from a $(...) of it: an asset a tool could not read is
+# never taken for a clean one.
+die() {
+    echo "  WRONG  $*" >&2
+    echo "::error::the release's assets could not all be checked ($*); nothing was published" >&2
+    exit 1
+}
 
 case "$bundle" in
     true | false) ;;
@@ -59,6 +72,8 @@ case "$bundle" in
 esac
 [[ -d "$assets" ]] || { echo "no folder $assets" >&2; exit 2; }
 [[ -d "$records" ]] || { echo "no folder $records" >&2; exit 2; }
+work=$(mktemp -d "${TMPDIR:-/tmp}/check-release-assets.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
 
 # The crash-test build's marker, read from where T-B10 keeps it (payload-checks.ps1), never
 # written here: this file is no place for it.
@@ -72,6 +87,62 @@ marker16=''
 for ((i = 0; i < ${#marker}; i++)); do
     marker16+="${marker:i:1}\\x00"
 done
+
+# 0 when the file holds the marker in either form, 1 when not; grep's error (status 2: a file it
+# cannot read, a PCRE limit) stops the check.
+has_marker() {
+    local rc=0
+    LC_ALL=C grep -qaP -- "$marker|$marker16" "$1" || rc=$?
+    case $rc in
+        0 | 1) return "$rc" ;;
+        *) die "grep could not scan ${1##*/} (status $rc)" ;;
+    esac
+}
+# The files below a folder that hold the marker, one per line; grep's error stops the check.
+marked_files() {
+    local rc=0 out
+    out=$(LC_ALL=C grep -rlaP -- "$marker|$marker16" "$1") || rc=$?
+    case $rc in
+        0) printf '%s\n' "$out" ;;
+        1) ;;
+        *) die "grep could not scan the files below $1 (status $rc)" ;;
+    esac
+}
+# Unpacks a .zip once into a folder of its own and prints the folder. Every entry that is not a
+# folder has to come out as one file: a zipinfo or unzip failure, or a count that differs (a name
+# unzip skipped or merged), stops the check. Unpacking it whole never takes an entry's name for a
+# pattern, as `unzip -p <zip> <name>` would ([, ?, *).
+unpack_zip() {
+    local zip=$1 dir listing entries files
+    dir=$(mktemp -d "$work/zip.XXXXXX")
+    listing=$(zipinfo -1 -- "$zip") || die "${zip##*/}: zipinfo cannot list it"
+    entries=$(grep -vc '/$' <<<"$listing") || die "${zip##*/}: no file among its entries"
+    unzip -qq -o "$zip" -d "$dir" || die "${zip##*/}: unzip cannot unpack it"
+    files=$(find "$dir" -type f | wc -l)
+    [[ "$files" -eq "$entries" ]] || die "${zip##*/}: $entries file entries, $files files unpacked"
+    printf '%s\n' "$dir"
+}
+# Unpacks a .msi into a folder of its own and prints the folder: every stream of the package (its
+# tables, the Binary table's custom action DLLs, the cabinet) under streams/, and the files of every
+# embedded cabinet under cab<n>/. No cabinet, or one with no file, stops the check: CrossFX's .msi
+# embeds its files (crossfx.wxs, MediaTemplate EmbedCab="yes").
+unpack_msi() {
+    local msi=$1 dir cab cabs=0 files sevenzip
+    sevenzip=$(command -v 7z || command -v 7zz) || die "${msi##*/}: 7z or 7zz (p7zip-full or 7zip) is needed to read a .msi"
+    dir=$(mktemp -d "$work/msi.XXXXXX")
+    "$sevenzip" x -y -bd -bso0 -bsp0 -tCompound -o"$dir/streams" -- "$msi" > /dev/null \
+        || die "${msi##*/}: 7z cannot read its streams"
+    while IFS= read -r -d '' cab; do
+        [[ "$(LC_ALL=C head -c 4 -- "$cab" | tr -d '\0')" == MSCF ]] || continue
+        cabs=$((cabs + 1))
+        "$sevenzip" x -y -bd -bso0 -bsp0 -tCab -o"$dir/cab$cabs" -- "$cab" > /dev/null \
+            || die "${msi##*/}: 7z cannot unpack its cabinet ${cab##*/}"
+    done < <(find "$dir/streams" -type f -print0)
+    [[ $cabs -gt 0 ]] || die "${msi##*/}: no cabinet among its streams"
+    files=$(find "$dir"/cab* -type f | wc -l)
+    [[ $files -gt 0 ]] || die "${msi##*/}: its cabinets hold no file"
+    printf '%s\n' "$dir"
+}
 
 # The manifest's [source] table and the SHA-256 of every [[file]], read from its TOML subset.
 source_value() {
@@ -141,17 +212,25 @@ for record in "${record_files[@]}"; do
     [[ "$(get crash-test)" == false ]] || fail "$where: a build given -CrashTest"
     [[ "$(get upgrade-stamp)" == false ]] || fail "$where: a build given -UpgradeStamp"
     [[ "$(get ci-variants)" == false ]] || fail "$where: a build given -CiVariants"
+    [[ "$(get binary-given)" == false ]] || fail "$where: a build given -Binary (a binary it did not build)"
     [[ "$(get release-build)" == true ]] || fail "$where: a build made without CROSSFX_RELEASE_BUILD=1"
+    [[ "$(get t-b10-stage)" == passed ]] || fail "$where: T-B10's scan of the stage is '$(get t-b10-stage)', not passed"
     for key in tree-version app-version file-version; do
         [[ "$(get "$key")" == "$version" ]] || fail "$where: $key is '$(get "$key")', not $version"
     done
     if [[ "$(get edition)" == installers ]]; then
         recorded_driver=$(get driver)
     fi
+    record_msi=false
     while IFS= read -r artefact; do
         recorded_artefacts+=("$artefact")
+        [[ "$artefact" == *.msi ]] && record_msi=true
     done < <(sed -n 's/^artefact=//p' "$record")
-    ok "$where: $(get edition), driver=$(get driver), no -CrashTest, no -UpgradeStamp, $version"
+    if $record_msi; then
+        [[ "$(get admin-image-checks)" == passed ]] \
+            || fail "$where: a .msi whose administrative image was not checked (admin-image-checks is '$(get admin-image-checks)'; T-B3, T-B9, T-B10)"
+    fi
+    ok "$where: $(get edition), driver=$(get driver), commit $(get sha), no -CrashTest, no -UpgradeStamp, $version"
 done
 for name in "${windows_assets[@]}"; do
     found=false
@@ -161,31 +240,31 @@ for name in "${windows_assets[@]}"; do
     $found || fail "$name is in no build record"
 done
 
-scan_bytes() {
-    # 0 when the file holds the marker in either form.
-    LC_ALL=C grep -qaP -- "$marker|$marker16" "$1"
-}
 for f in "${files[@]}"; do
-    if scan_bytes "$f"; then
+    if has_marker "$f"; then
         fail "${f##*/} holds the crash-test build's marker"
     fi
 done
-for f in "${files[@]}"; do
-    [[ "$f" == *.zip ]] || continue
-    entries=0
-    while IFS= read -r entry; do
-        [[ "$entry" == */ ]] && continue
-        entries=$((entries + 1))
-        # grep -c reads the whole entry: an early exit (grep -q) would end unzip with SIGPIPE, which
-        # pipefail would take for no hit.
-        hits=$(unzip -p -- "$f" "$entry" | LC_ALL=C grep -caP -- "$marker|$marker16" || true)
-        if [[ "${hits:-0}" -gt 0 ]]; then
-            fail "${f##*/}: $entry holds the crash-test build's marker"
-        fi
-    done < <(zipinfo -1 -- "$f")
-    ok "${f##*/}: $entries entries, none the crash-test build's"
-done
 ok "the bytes of ${#files[@]} assets: none holds the marker"
+# Every .zip and every .msi unpacked once; the folders serve T-R8 and O9 below as well.
+declare -A unpacked=()
+for f in "${files[@]}"; do
+    case "$f" in
+        *.zip) dir=$(unpack_zip "$f") ;;
+        *.msi) dir=$(unpack_msi "$f") ;;
+        *) continue ;;
+    esac
+    unpacked[$f]=$dir
+    count=$(find "$dir" -type f | wc -l)
+    hits=$(marked_files "$dir")
+    if [[ -n "$hits" ]]; then
+        while IFS= read -r hit; do
+            fail "${f##*/}: ${hit#"$dir"/} holds the crash-test build's marker"
+        done <<<"$hits"
+    else
+        ok "${f##*/}: $count files unpacked, none the crash-test build's"
+    fi
+done
 
 # ------------------------------------------------------------------------------------- T-R8
 
@@ -204,13 +283,18 @@ have_archive=false
 [[ -f "$assets/$archive" ]] && have_archive=true
 if [[ "$bundle" == true ]]; then
     if $have_archive; then
-        top=$(zipinfo -1 -- "$assets/$archive" | cut -d/ -f1 | sort -u)
+        dir=${unpacked[$assets/$archive]}
+        top=$(find "$dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
         [[ "$top" == "fxsound-driver-$tag" ]] || fail "$archive's top folders are: $(tr '\n' ' ' <<<"$top")"
         while IFS=$'\t' read -r role install_as sha; do
             [[ "$role" == licence ]] || continue
             leaf=${install_as##*/}
-            got=$(unzip -p -- "$assets/$archive" "fxsound-driver-$tag/$leaf" | sha256sum | cut -d' ' -f1)
-            [[ "$got" == "$sha" ]] || fail "$archive: $leaf is $got, not the pinned $sha"
+            if [[ -f "$dir/fxsound-driver-$tag/$leaf" ]]; then
+                got=$(sha256sum < "$dir/fxsound-driver-$tag/$leaf" | cut -d' ' -f1)
+                [[ "$got" == "$sha" ]] || fail "$archive: $leaf is $got, not the pinned $sha"
+            else
+                fail "$archive: no fxsound-driver-$tag/$leaf"
+            fi
         done <<<"$pinned"
         ok "$archive: one top folder fxsound-driver-$tag/, the licences the manifest pins"
     else
@@ -241,16 +325,18 @@ zip_driver_entry='(^|/)(fxvad[^/]*|[^/]*\.sys|[^/]*\.cat|license\.rtf|crossfx-dr
 for f in "${files[@]}"; do
     name=${f##*/}
     [[ "$f" == *.zip && "$name" != "$archive" ]] || continue
-    hits=$(zipinfo -1 -- "$f" | grep -iE "$zip_driver_entry" || true)
+    dir=${unpacked[$f]}
+    entries=$(cd "$dir" && find . -type f | sed 's|^\./||' | sort)
+    hits=$(grep -iE "$zip_driver_entry" <<<"$entries" || true)
     [[ -z "$hits" ]] || fail "$name holds driver or driver-setup files: $(tr '\n' ' ' <<<"$hits")"
-    while IFS= read -r entry; do
-        [[ "$entry" == */ ]] && continue
-        sum=$(unzip -p -- "$f" "$entry" | sha256sum | cut -d' ' -f1)
+    sums=$(cd "$dir" && find . -type f -print0 | xargs -0 -r sha256sum --) \
+        || die "$name: sha256sum cannot read its unpacked files"
+    while read -r sum entry; do
         for pin in "${package_sums[@]}"; do
-            [[ "$sum" == "$pin" ]] && fail "$name: $entry is a file of the driver package ($pin)"
+            [[ "$sum" == "$pin" ]] && fail "$name: ${entry#./} is a file of the driver package ($pin)"
         done
-    done < <(zipinfo -1 -- "$f")
-    ok "$name: no driver file, licence, helper or custom action DLL among its entries"
+    done <<<"$sums"
+    ok "$name: no driver file, licence, helper or custom action DLL among its $(wc -l <<<"$entries") files"
 done
 
 # ------------------------------------------------------------------------------------- T-R2

@@ -507,6 +507,73 @@ fn the_release_checks_what_it_publishes_before_it_publishes() {
     );
 }
 
+/// One rule for the manifest's `bundle` line (fix round 1 of wave 3b, pa3): packages.yml reads it
+/// with payload-checks.ps1's `Get-ManifestBundle`, release.yml with `packaging/manifest-bundle.sh`
+/// (both: top level only, a comment after the value, exactly one line; held to the same cases by
+/// `test-payload-checks.ps1` and `packaging/test-check-release-assets.sh`), and no workflow reads
+/// it with a pattern of its own.
+#[test]
+fn every_workflow_reads_the_bundle_line_by_the_one_rule() {
+    let packages = workflow("packages.yml");
+    let installers = job(&packages, "windows-installers");
+    assert!(installers.contains(
+        "          . .\\packaging\\windows\\payload-checks.ps1\n          $bundle = Get-ManifestBundle (Join-Path $PWD 'packaging\\windows\\fxvad\\manifest.toml')\n"
+    ));
+    let release = workflow("release.yml");
+    assert!(job(&release, "verify").contains(
+        "if ! bundle=$(bash packaging/manifest-bundle.sh packaging/windows/fxvad/manifest.toml); then"
+    ));
+    let dir = repo().join(".github/workflows");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if !file.ends_with(".yml") {
+            continue;
+        }
+        for line in code(&workflow(&file)) {
+            assert!(
+                !line.contains("^bundle") && !line.contains("bundle *="),
+                "{file}: the bundle line read by a pattern of its own: {line}"
+            );
+        }
+    }
+    let script = std::fs::read_to_string(repo().join("packaging/manifest-bundle.sh")).unwrap();
+    assert!(script.contains("line ~ /^[ \\t]*\\[/ { exit }"), "top level only");
+    assert!(
+        script.contains("sub(/[ \\t]*(#.*)?$/, \"\", v)"),
+        "a comment after the value"
+    );
+    let checks =
+        std::fs::read_to_string(repo().join("packaging/windows/payload-checks.ps1")).unwrap();
+    assert!(checks.contains("'^bundle\\s*=\\s*(true|false)\\s*(#.*)?$'"));
+}
+
+/// The release's last gate and the bundle reader run on fixtures on every push (pb6, pc7), beside
+/// the workflows lint, not first at a tag.
+#[test]
+fn ci_runs_the_release_checks_fixture_test() {
+    let text = workflow("ci.yml");
+    let lint = job(&text, "workflows");
+    assert!(lint.contains("    runs-on: ubuntu-24.04\n"));
+    assert!(lint.contains(
+        "CROSSFX_TEST_DIR=\"$RUNNER_TEMP/release-assets-fixture\" bash packaging/test-check-release-assets.sh\n"
+    ));
+    let test =
+        std::fs::read_to_string(repo().join("packaging/test-check-release-assets.sh")).unwrap();
+    for case in [
+        "bash \"$script\" \"$d/assets\" \"$d/records\"",
+        "bash \"$bundle_script\"",
+        "a record of a .msi whose administrative image was not checked",
+        "grep failing with status 2 on the scan",
+        "the marker in a .zip entry named a[1].fac",
+        "a .msi 7z cannot read",
+    ] {
+        assert!(
+            test.contains(case),
+            "test-check-release-assets.sh: {case}"
+        );
+    }
+}
+
 #[test]
 fn no_workflow_has_an_apo_input_in_1_1_0() {
     let dir = repo().join(".github/workflows");

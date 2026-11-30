@@ -367,6 +367,18 @@ jobs:
           "$RUNNER_TEMP/actionlint" -version
           "$RUNNER_TEMP/actionlint" -color
 
+      # release.yml's last gate before it publishes (T-R2, T-R8's asset half, T-R10, O9) and the
+      # bundle reader its verify job uses, on made-up assets and manifests: on every push, so that
+      # an edit that breaks them shows here and not first in a tag's publish job.
+      - name: The release's asset checks on fixtures
+        run: |
+          set -euo pipefail
+          if ! command -v zip > /dev/null || ! command -v unzip > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zip unzip
+          fi
+          CROSSFX_TEST_DIR="$RUNNER_TEMP/release-assets-fixture" bash packaging/test-check-release-assets.sh
+
   # Every package the tree can produce, built inside the distribution it targets, installed
   # there and smoke-tested — see packages.yml. Independent of `check`: a packaging failure and a
   # test failure are different news, and waiting for the tests would only delay the first.

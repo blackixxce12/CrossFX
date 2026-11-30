@@ -459,7 +459,17 @@ Test-Case 'refusals: the manifest''s bundle is read from its top level' {
     [System.IO.File]::WriteAllText($m, "schema = 1`nbundle = true # reviewed`n[package]`nbundle = false`n")
     if (-not (Get-ManifestBundle $m)) { throw 'bundle = true read as false' }
     [System.IO.File]::WriteAllText($m, "schema = 1`n[package]`nbundle = true`n")
-    Assert-Throws { Get-ManifestBundle $m } '' 'no top-level bundle'
+    Assert-Throws { Get-ManifestBundle $m } '' 'top-level bundle'
+    # The cases packaging/test-check-release-assets.sh holds manifest-bundle.sh to as well (pa3):
+    # a comment after the value, no spaces, two lines, a value other than true or false.
+    foreach ($case in @(@("bundle = true  # gate passed 2026-12-08", $true), @("  bundle=false", $false), @("bundle = true#x", $true))) {
+        [System.IO.File]::WriteAllText($m, "schema = 1`n$($case[0])`n[source]`ntag = 1`n")
+        if ((Get-ManifestBundle $m) -ne $case[1]) { throw "$($case[0]) read wrong" }
+    }
+    foreach ($bad in @("bundle = true`nbundle = false", "bundle = yes", "bundle = 'true'", "bundle = true x")) {
+        [System.IO.File]::WriteAllText($m, "schema = 1`n$bad`n[source]`n")
+        Assert-Throws { Get-ManifestBundle $m } '' 'bundle'
+    }
     # The repository's manifest is readable (its value is the release gate's business, T-U1).
     [void](Get-ManifestBundle (Join-Path $here 'fxvad\manifest.toml'))
 }

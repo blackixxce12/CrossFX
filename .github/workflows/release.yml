@@ -150,11 +150,12 @@ jobs:
         id: driver
         run: |
           set -euo pipefail
-          bundle=$(sed -n 's/^bundle *= *\(true\|false\) *$/\1/p' packaging/windows/fxvad/manifest.toml)
-          case "$bundle" in
-            true | false) ;;
-            *) echo "::error::packaging/windows/fxvad/manifest.toml has no single 'bundle = true|false' line"; exit 1 ;;
-          esac
+          # The rule packages.yml's Get-ManifestBundle holds to: top level only, a comment after
+          # the value allowed, exactly one line.
+          if ! bundle=$(bash packaging/manifest-bundle.sh packaging/windows/fxvad/manifest.toml); then
+            echo "::error::packaging/windows/fxvad/manifest.toml has no single top-level 'bundle = true|false' line"
+            exit 1
+          fi
           echo "Both Windows installers carry the driver: $bundle"
           echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
 
@@ -223,16 +224,17 @@ jobs:
       # T-R2, T-R8's asset half and T-R10, before anything is published or summed: no Linux package
       # holds a driver file; the source archive exactly with the driver-bearing installers, with
       # its pinned licences; no asset, version stamp or build record of the crash-test or the
-      # upgrade-test build, and T-B10's marker nowhere in the assets' bytes or the .zip's entries.
-      # The setup program and the .msi are compressed: their contents were scanned by
-      # windows-installers (T-B10 on the checked stage and on the .msi's administrative image, with
-      # T-B9 and T-B3), which its build record vouches for; this job does not unpack them again.
+      # upgrade-test build, and T-B10's marker nowhere in the assets' bytes, in the files of every
+      # .zip or in the streams and cabinet files of the .msi (7z). The setup program stays
+      # compressed (Inno's LZMA): T-B2 ties it to the stage windows-installers scanned (T-B10),
+      # whose build record says so, as it says check-msi-image.ps1 passed on the .msi's
+      # administrative image (T-B3, T-B9, T-B10); the script requires both of the record.
       - name: Check the assets (T-R2, T-R8, T-R10)
         run: |
           set -euo pipefail
-          if ! command -v bsdtar > /dev/null; then
+          if ! command -v bsdtar > /dev/null || ! { command -v 7z || command -v 7zz; } > /dev/null; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libarchive-tools
+            sudo apt-get install -y --no-install-recommends libarchive-tools p7zip-full
           fi
           bash packaging/check-release-assets.sh dist windows-build-records \
             '${{ needs.verify.outputs.version }}' '${{ needs.verify.outputs.bundle }}'

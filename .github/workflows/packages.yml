@@ -702,13 +702,14 @@ jobs:
 
       # The driver for both installers or neither (section 3.9): a tag's build follows the
       # manifest's bundle; a workflow_dispatch run its input driver; anything else none.
-      # build-windows.ps1 refuses any other combination itself (Get-BuildRefusal).
+      # build-windows.ps1 refuses any other combination itself (Get-BuildRefusal). The manifest's
+      # bundle is read by Get-ManifestBundle, the rule build-windows.ps1 and release.yml's
+      # packaging/manifest-bundle.sh hold to as well (top level only, a comment after the value).
       - name: Driver or not
         id: driver
         run: |
-          $line = @(Get-Content -LiteralPath packaging\windows\fxvad\manifest.toml | Where-Object { $_ -match '^bundle\s*=\s*(true|false)\s*$' })
-          if ($line.Count -ne 1) { throw 'the manifest has no single bundle = true|false line' }
-          $bundle = ($line[0] -match 'true')
+          . .\packaging\windows\payload-checks.ps1
+          $bundle = Get-ManifestBundle (Join-Path $PWD 'packaging\windows\fxvad\manifest.toml')
           if ($env:TAG_BUILD -eq 'true') {
             $driver = $bundle
             $why = "a tag's build: the manifest says bundle = $($bundle.ToString().ToLowerInvariant())"
