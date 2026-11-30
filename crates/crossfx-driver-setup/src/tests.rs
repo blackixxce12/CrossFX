@@ -486,10 +486,11 @@ fn t_u4_a_full_install_runs_e0_to_e6_in_order_and_commits_the_record() {
             "!register",
             "!tag",
             "!install",
-            "!set-default",
-            "!set-default",
-            "!set-default",
+            // E6 commits (the record, then the tag's pid 9 and pid 5) before the settle window.
             "!tag",
+            "!set-default",
+            "!set-default",
+            "!set-default",
             "!outcome"
         ]
     );
@@ -787,27 +788,105 @@ fn t_u4_row_7_updates_crossfxs_device_and_keeps_its_record_id() {
     );
 }
 
-#[test]
-fn t_u4_a_failed_update_rolls_the_driver_back_and_keeps_the_record() {
-    let (mut fake, mut record) = installed();
+/// CrossFX's device on an older driver `oem5.inf` (13.0.0.0), the bundle no longer staged: row 7.
+fn on_an_older_driver() -> (Fake, FakeRecord, String) {
+    let (mut fake, record) = installed();
     let instance = read(&record).unwrap().device_instance_id.unwrap();
-    fake.devnode_mut(&instance)
-        .unwrap()
-        .driver
-        .as_mut()
-        .unwrap()
-        .ver = DriverVer::parse_inf("01/01/2020,13.0.0.0");
-    fake.fail = Some("!install");
+    fake.store.clear();
+    let old = DriverVer::parse_inf("01/01/2020,13.0.0.0").unwrap();
+    fake.stage_fxsound(
+        "oem5.inf",
+        old,
+        "5555555555555555555555555555555555555555555555555555555555555555",
+    );
+    fake.devnode_mut(&instance).unwrap().driver = Some(BoundDriver {
+        inf_path: "oem5.inf".into(),
+        original_name: Some("fxvad.inf".into()),
+        provider: Some("FxSound".into()),
+        ver: Some(old),
+    });
+    (fake, record, instance)
+}
+
+#[test]
+fn t_u4_a_failed_update_that_changed_no_driver_rolls_nothing_back() {
+    // pc3: E1 or E4 refused — the device still runs the driver it had, so `DiRollbackDriver`
+    // (which installs the device's backup driver, not this run's undo) is never called.
+    for point in ["!stage", "!install"] {
+        let (mut fake, mut record, instance) = on_an_older_driver();
+        fake.fail = Some(point);
+        let report = install(&mut fake, &mut record);
+        assert_eq!(report.exit, Exit::Failed, "{point}: {:#?}", report.lines);
+        assert!(
+            !fake
+                .changes()
+                .iter()
+                .any(|c| c.starts_with("!rollback-driver")),
+            "{point}: {:?}",
+            fake.changes()
+        );
+        let kept = read(&record).unwrap();
+        assert_eq!(kept.state, Some(RecordState::Installed));
+        assert_eq!(kept.device_driver_inf_path.as_deref(), Some("oem5.inf"));
+        assert_eq!(
+            fake.devnode_mut(&instance)
+                .unwrap()
+                .driver
+                .as_ref()
+                .unwrap()
+                .inf_path,
+            "oem5.inf"
+        );
+    }
+}
+
+#[test]
+fn t_u4_a_failed_update_that_bound_the_wrong_driver_rolls_it_back() {
+    // E4 bound a package whose version is below the bundle's: E5 fails after the driver changed,
+    // so the previous driver is put back.
+    let (mut fake, mut record, instance) = on_an_older_driver();
+    fake.stage_fxsound(
+        "oem9.inf",
+        DriverVer::parse_inf("01/01/2019,12.0.0.0").unwrap(),
+        fake::INF_SHA,
+    );
     let report = install(&mut fake, &mut record);
     assert_eq!(report.exit, Exit::Failed, "{:#?}", report.lines);
     assert!(
         fake.changes()
             .iter()
-            .any(|c| c.starts_with("!rollback-driver"))
+            .any(|c| c.starts_with(&format!("!rollback-driver {instance}"))),
+        "{:?}",
+        fake.changes()
+    );
+    assert_eq!(read(&record).unwrap().state, Some(RecordState::Installed));
+}
+
+#[test]
+fn t_u18_a_cleared_value_is_deleted_from_the_record() {
+    // pb7: a row-8 repair of a driverless devnode clears `Previous` and the device's driver path;
+    // the journal must not keep the values an earlier row 7 wrote.
+    let (mut fake, mut record) = installed();
+    let instance = read(&record).unwrap().device_instance_id.unwrap();
+    record.values.insert(
+        fxvad::value::PREVIOUS.into(),
+        RegValue::Sz("oem5.inf;13.0.0.0;2020-01-01".into()),
+    );
+    let d = fake.devnode_mut(&instance).unwrap();
+    d.problem = Some(28);
+    d.started = false;
+    d.driver = None;
+    fake.fail = Some("!install");
+    let report = install(&mut fake, &mut record);
+    assert_eq!(report.exit, Exit::Failed, "{:#?}", report.lines);
+    assert_eq!(record.values.get(fxvad::value::PREVIOUS), None);
+    assert_eq!(
+        record.values.get(fxvad::value::DEVICE_DRIVER_INF_PATH),
+        None
     );
     let kept = read(&record).unwrap();
-    assert_eq!(kept.state, Some(RecordState::Installed));
-    assert!(fake.devnode_mut(&instance).is_some());
+    assert_eq!(kept.previous, None);
+    assert_eq!(kept.device_driver_inf_path, None);
 }
 
 #[test]
@@ -872,9 +951,38 @@ fn t_u4_e0s_refusals_come_before_any_change() {
         }
         let mut record = FakeRecord::default();
         assert_eq!(install(&mut fake, &mut record).exit, exit);
-        assert_eq!(fake.changes(), vec![format!("!outcome {}", exit.code())]);
+        // T-U27 (pb3): a run refused for its token or its place writes nothing at all, not even
+        // the outcome; a busy lock is a real time-out of an installed helper, and is recorded.
+        let expected: Vec<String> = if case == 2 {
+            vec![format!("!outcome {}", exit.code())]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(fake.changes(), expected, "case {case}");
+        assert!(fake.outcome.is_empty() || case == 2);
         assert!(record.values.is_empty());
     }
+}
+
+#[test]
+fn t_u27_a_copy_refused_for_its_place_keeps_the_last_outcome() {
+    // An exit-30 install, then an elevated copy of the helper run from elsewhere before the
+    // restart: the 30 that R11's loss check needs survives.
+    let mut fake = Fake::new();
+    fake.install_ends = InstallEnds::Reboot;
+    let mut record = FakeRecord::default();
+    assert_eq!(install(&mut fake, &mut record).exit, Exit::RestartNeeded);
+    let before = fake.outcome.clone();
+    fake.in_place = false;
+    // A copy elsewhere, against a machine where a change would be decided (a fresh record).
+    let mut other = FakeRecord::default();
+    fake.devnodes.clear();
+    let report = install(&mut fake, &mut other);
+    assert_eq!(report.exit, Exit::Refused, "{:#?}", report.lines);
+    assert_eq!(
+        fake.outcome, before,
+        "FxvadOutcome and its time are left as they were"
+    );
 }
 
 #[test]
@@ -1224,7 +1332,6 @@ fn t_u27_t_u29_the_outcome_is_written_on_every_install_exit_at_the_runs_end() {
             Exit::OtherNotWorking,
             Box::new(|f, _| f.add_other(r"ROOT\MEDIA\0000", false)),
         ),
-        (Exit::Refused, Box::new(|f, _| f.elevated = false)),
         (Exit::PackageDamaged, Box::new(|f, _| f.files.clear())),
         (Exit::TimeLimit, Box::new(|f, _| f.slow = Some("!create"))),
         (
@@ -1395,3 +1502,7 @@ fn the_engine_constants_are_rev_2s() {
 // ---- T-U32: the first defaults (D28) ----
 
 mod first_defaults;
+
+// ---- fix round 1 of wave 2: two runs at once, interrupted installs met by remove, restarts ----
+
+mod races_and_restarts;

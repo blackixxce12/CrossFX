@@ -3,8 +3,9 @@
 //! test catches, which leaves the fake as the system would be after the release build aborted
 //! there.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -159,6 +160,21 @@ pub struct Fake {
     pub new_endpoint: Option<String>,
     pub session_user: SessionUser,
     pub token_user: Option<String>,
+    /// What happens while this run waits for the single-run lock: another run finishing its
+    /// change (pb1, pc1). Runs once, inside `begin_change`, after the token and place checks.
+    pub on_begin: Option<Hook>,
+    /// E4 on a restart leaves the devnode without a bound driver (`DriverInfPath` empty until
+    /// the restart).
+    pub reboot_binds_nothing: bool,
+}
+
+/// A change another run makes while this one waits for the lock.
+pub struct Hook(pub Box<dyn FnOnce(&mut Fake)>);
+
+impl fmt::Debug for Hook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 /// The clock the fake advances.
@@ -232,6 +248,8 @@ impl Fake {
             new_endpoint: None,
             session_user: SessionUser::Sid(OWNER_SID.into()),
             token_user: Some(OWNER_SID.into()),
+            on_begin: None,
+            reboot_binds_nothing: false,
         }
     }
 
@@ -457,6 +475,10 @@ impl Os for Fake {
                 },
             ));
         }
+        // The wait for the lock: another run finishes meanwhile.
+        if let Some(hook) = self.on_begin.take() {
+            (hook.0)(self);
+        }
         if self.lock_busy {
             return Err(Refusal::Lock(crossfx_hardening::lock::LockError::Busy));
         }
@@ -559,6 +581,7 @@ impl Os for Fake {
         };
         let now = self.now;
         let ends = self.install_ends;
+        let binds_nothing = self.reboot_binds_nothing;
         let devnode = self
             .devnode_mut(instance)
             .ok_or(OsError::new("!install", 13))?;
@@ -587,6 +610,9 @@ impl Os for Fake {
             InstallEnds::Reboot => {
                 devnode.started = false;
                 devnode.problem = Some(14);
+                if binds_nothing {
+                    devnode.driver = None;
+                }
             }
             InstallEnds::Code10 => {
                 devnode.started = false;
@@ -670,6 +696,9 @@ impl Os for Fake {
     }
 }
 
+/// The values another run leaves in the key while this one waits for the lock ([`Hook`]).
+pub type SwapIn = Rc<RefCell<Option<BTreeMap<String, RegValue>>>>;
+
 /// The fake record: values in memory.
 #[derive(Debug, Default, Clone)]
 pub struct FakeRecord {
@@ -678,14 +707,34 @@ pub struct FakeRecord {
     pub fail_write: Option<&'static str>,
     pub key_removed: u32,
     pub writes: u32,
+    /// Set by a [`Hook`]: the key as another run left it, read from then on.
+    pub swap_in: Option<SwapIn>,
+}
+
+impl FakeRecord {
+    /// The key as another run left it, once it has.
+    fn swapped(&self) -> Option<BTreeMap<String, RegValue>> {
+        self.swap_in.as_ref().and_then(|s| s.borrow().clone())
+    }
+
+    /// Take over what another run left, before a change.
+    fn absorb(&mut self) {
+        if let Some(values) = self.swap_in.as_ref().and_then(|s| s.borrow_mut().take()) {
+            self.values = values;
+        }
+    }
 }
 
 impl JournalStore for FakeRecord {
     fn read(&self, name: &str) -> Result<Option<RegValue>, JournalError> {
+        if let Some(values) = self.swapped() {
+            return Ok(values.get(name).cloned());
+        }
         Ok(self.values.get(name).cloned())
     }
 
     fn write(&mut self, name: &str, value: &RegValue) -> Result<(), JournalError> {
+        self.absorb();
         if self.fail_write == Some(name) {
             return Err(JournalError::Os {
                 call: "RegSetValueExW",
@@ -698,6 +747,7 @@ impl JournalStore for FakeRecord {
     }
 
     fn delete(&mut self, name: &str) -> Result<(), JournalError> {
+        self.absorb();
         self.values.remove(name);
         Ok(())
     }
@@ -709,6 +759,7 @@ impl JournalStore for FakeRecord {
 
 impl RecordStore for FakeRecord {
     fn remove_key(&mut self) -> Result<(), JournalError> {
+        self.absorb();
         self.values.clear();
         self.key_removed += 1;
         Ok(())

@@ -108,6 +108,7 @@ fn decision(d: &Decision) -> Value {
         .iter()
         .map(|s| match s {
             Step::Recover => "recover",
+            Step::CommitRestart => "commit_after_restart",
             Step::Rebuild { .. } => "rebuild_record",
             Step::DeleteStale => "delete_stale_record",
         })

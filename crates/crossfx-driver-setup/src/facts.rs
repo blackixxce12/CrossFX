@@ -228,6 +228,9 @@ impl DevnodeInfo {
 /// `CM_PROB_DISABLED`.
 pub const PROBLEM_DISABLED: u32 = 22;
 
+/// `CM_PROB_NEED_RESTART`: the device's install finishes at the next restart (an exit-30 install).
+pub const PROBLEM_NEED_RESTART: u32 = 14;
+
 /// A package in the driver store that matches `ROOT\FXVAD`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StagedPackage {

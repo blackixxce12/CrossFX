@@ -354,6 +354,35 @@ impl<S: JournalStore> WriteAhead<S> {
         Ok(())
     }
 
+    /// The whole journal as `values` says it, for the names in `known`: every name of `known` that
+    /// `values` does not list is deleted, then `values` are written, flushed and read back, and
+    /// each deleted name must read back absent. A value the caller cleared (an absent field) so
+    /// never lingers from an earlier write; names outside `known` (a later version's) are left
+    /// alone.
+    pub fn record_exactly(
+        &mut self,
+        values: &[(&str, RegValue)],
+        known: &[&str],
+    ) -> Result<(), JournalError> {
+        let cleared: Vec<&str> = known
+            .iter()
+            .copied()
+            .filter(|name| !values.iter().any(|(n, _)| n == name))
+            .collect();
+        for name in &cleared {
+            self.store.delete(name)?;
+        }
+        self.record(values)?;
+        for name in cleared {
+            if self.store.read(name)?.is_some() {
+                return Err(JournalError::ReadBack {
+                    name: name.to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the journal already says `name = value`: a step that recorded it as done is not
     /// run again by a recovery (rule 2).
     pub fn done(&self, name: &str, value: &RegValue) -> Result<bool, JournalError> {
@@ -1029,6 +1058,45 @@ mod tests {
         journal.forget(&[value::PREVIOUS]).expect("forgotten");
         journal.forget(&[value::PREVIOUS]).expect("again");
         assert!(journal.store().durable.borrow().is_empty());
+    }
+
+    #[test]
+    fn recording_exactly_deletes_a_cleared_value_and_keeps_unknown_ones() {
+        let mut journal = WriteAhead::new(Fake::default());
+        journal
+            .record(&[
+                (value::STATE, sz("Updating")),
+                (value::PREVIOUS, sz("oem5.inf;14.1.0.0;2021-03-17")),
+                ("LaterVersionsValue", sz("kept")),
+            ])
+            .expect("recorded");
+        journal
+            .record_exactly(
+                &[(value::STATE, sz("Installed"))],
+                &[value::STATE, value::PREVIOUS],
+            )
+            .expect("recorded exactly");
+        let durable = journal.store().durable.borrow().clone();
+        assert_eq!(durable.get(value::STATE), Some(&sz("Installed")));
+        assert_eq!(durable.get(value::PREVIOUS), None, "the cleared value went");
+        assert_eq!(durable.get("LaterVersionsValue"), Some(&sz("kept")));
+    }
+
+    #[test]
+    fn recording_exactly_fails_when_a_cleared_value_does_not_go() {
+        let mut journal = WriteAhead::new(Fake {
+            lie_on: Some(value::PREVIOUS.into()),
+            ..Fake::default()
+        });
+        assert_eq!(
+            journal.record_exactly(
+                &[(value::STATE, sz("Installed"))],
+                &[value::STATE, value::PREVIOUS]
+            ),
+            Err(JournalError::ReadBack {
+                name: value::PREVIOUS.into()
+            })
+        );
     }
 
     // ---- the value encoding ---------------------------------------------------------------------

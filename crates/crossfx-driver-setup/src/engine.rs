@@ -16,13 +16,14 @@ use crossfx_core::fxvad::{
     filetime_to_iso, found_devnode_line, found_package_line, kept_at_uninstall, previous_line,
     tag_pid,
 };
+use crossfx_hardening::Refusal;
 use crossfx_hardening::deadline::{Clock, Deadline};
 use crossfx_hardening::journal::{JournalError, JournalStore, WriteAhead};
 
 use crate::decide::{self, Action, RemovePlan, Step};
 use crate::defaults;
 use crate::exit::Exit;
-use crate::facts::{DevnodeInfo, Facts, HELPER_ARCH, RemoveFxsound};
+use crate::facts::{BoundDriver, DevnodeInfo, Facts, HELPER_ARCH, RemoveFxsound};
 use crate::os::{DriverChoice, Os, RecordStore};
 use crate::package;
 
@@ -178,6 +179,9 @@ struct Run<'a, O, S, C> {
     lines: Vec<String>,
     /// The image's folder, once E0's preconditions held.
     app_dir: Option<PathBuf>,
+    /// E0's preconditions refused the run for its token or its place (not elevated, not the
+    /// installed image): such a run writes nothing, not even `FxvadOutcome`.
+    refused_before_place: bool,
 }
 
 impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
@@ -194,6 +198,7 @@ impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
             options,
             lines: Vec::new(),
             app_dir: None,
+            refused_before_place: false,
         }
     }
 
@@ -214,7 +219,10 @@ impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
             .map_err(|t| Stop::TimedOut(t.to_string()))
     }
 
-    /// E0's preconditions, once: elevated, in place, the lock.
+    /// E0's preconditions, once: elevated, in place, the lock. Every verb takes them before it
+    /// reads the facts a change is decided on, and decides again on the facts read under the
+    /// lock: two runs (setup and uninstaller, two setups, the `.msi` and Inno) never act on what
+    /// the other was changing.
     fn begin(&mut self) -> Result<PathBuf, Exit> {
         if let Some(dir) = &self.app_dir {
             return Ok(dir.clone());
@@ -229,9 +237,17 @@ impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
             }
             Err(refusal) => {
                 self.say(format!("refused: {refusal}"));
+                if matches!(refusal, Refusal::NotElevated | Refusal::Place(_)) {
+                    self.refused_before_place = true;
+                }
                 Err(Exit::of_refusal(&refusal))
             }
         }
+    }
+
+    /// Whether E0's preconditions hold already (the lock is held).
+    const fn begun(&self) -> bool {
+        self.app_dir.is_some()
     }
 
     fn facts(&mut self) -> Result<Facts, String> {
@@ -246,11 +262,14 @@ impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
         }
     }
 
-    /// Write `record`'s values, flushed and read back (the write-ahead rule).
+    /// Write `record`'s values, flushed and read back (the write-ahead rule). A value `record`
+    /// lacks is deleted, so that the journal says exactly `record` (a cleared `Previous` or device
+    /// fact never lingers from an earlier write); values of names the helper does not know (a
+    /// later CrossFX's) stay.
     fn write_record(&mut self, record: &RecordData) -> Result<(), String> {
         let values = record.to_values(self.existing_version());
         WriteAhead::new(Borrowed(&mut *self.store))
-            .record(&values)
+            .record_exactly(&values, &fxvad::RECORD_VALUE_NAMES)
             .map_err(|e| format!("the record could not be written: {e}"))
     }
 
@@ -408,7 +427,8 @@ pub fn plan(
 
 /// `install` (and `install --owned-only`): the decision table, then one transaction. Writes
 /// `FxvadOutcome` and `FxvadOutcomeTime` at the end of every run, whatever the exit (rev 3 §3.2 item
-/// 8; T-U27, T-U29): the time is the run's end, never older than its start.
+/// 8; T-U27, T-U29): the time is the run's end, never older than its start. A run refused for its
+/// token or its place writes nothing at all (the place check's rule: no change from elsewhere).
 pub fn install(
     os: &mut impl Os,
     store: &mut impl RecordStore,
@@ -418,9 +438,13 @@ pub fn install(
     let start = os.now();
     let mut run = Run::new(os, store, deadline, options);
     let exit = install_run(&mut run);
-    let end = run.os.now().max(start);
-    if let Err(error) = run.os.write_outcome(u32::from(exit.code()), end) {
-        run.say(format!("FxvadOutcome could not be written: {error}"));
+    if run.refused_before_place {
+        run.say("FxvadOutcome is not written: the run was refused before its place was checked");
+    } else {
+        let end = run.os.now().max(start);
+        if let Err(error) = run.os.write_outcome(u32::from(exit.code()), end) {
+            run.say(format!("FxvadOutcome could not be written: {error}"));
+        }
     }
     run.report(exit)
 }
@@ -433,7 +457,7 @@ fn install_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> E
         return Exit::Refused;
     }
     let mut done: Vec<Step> = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..8 {
         let facts = match run.facts() {
             Ok(facts) => facts,
             Err(error) => {
@@ -441,7 +465,16 @@ fn install_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> E
                 return Exit::Failed;
             }
         };
-        let step = match decide::first(&facts, run.options.owned_only, &done) {
+        let first = decide::first(&facts, run.options.owned_only, &done);
+        // A decision that changes something is made again under the single-run lock: the facts
+        // read before it may be another run's half-done work (pb1/pc1).
+        if !matches!(first, Err(Action::Nothing { .. })) && !run.begun() {
+            if let Err(exit) = run.begin() {
+                return exit;
+            }
+            continue;
+        }
+        let step = match first {
             Ok(step) => step,
             Err(Action::Nothing { row, exit, reason }) => {
                 run.say(format!("row {row}: {reason}"));
@@ -449,14 +482,12 @@ fn install_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> E
             }
             Err(action) => return transaction(run, &facts, &action),
         };
-        if let Err(exit) = run.begin() {
-            return exit;
-        }
         if let Err(error) = run.check(&format!("{step:?}")) {
             return stopped(run, error);
         }
         let ok = match &step {
             Step::Recover => recover(run, &facts),
+            Step::CommitRestart => commit_restart(run, &facts),
             Step::Rebuild { instance } => rebuild(run, &facts, instance),
             Step::DeleteStale => {
                 run.say("row 10: the record names no devnode CrossFX owns");
@@ -514,7 +545,7 @@ fn recover<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>, facts: &
                     run.say(format!(
                         "row 3: the interrupted update of {instance} is committed"
                     ));
-                    commit_facts(&mut record, &devnode);
+                    decide::commit_facts(&mut record, &devnode);
                 }
                 _ => run.say(format!(
                     "row 3: the interrupted update of {instance} did not finish; the device is \
@@ -567,15 +598,51 @@ fn rebuild<O: Os, S: RecordStore, C: Clock>(
     }
 }
 
-/// E6's live facts of the devnode into the record.
-fn commit_facts(record: &mut RecordData, devnode: &DevnodeInfo) {
-    if let Some(ver) = devnode.bound_ver() {
-        record.installed_version = Some(ver.version.to_string());
-        record.installed_date = Some(ver.date.to_string());
+/// Row 3 after a restart: E6's commit of an install that ended with exit 30, now that its
+/// devnode works — `State = Installed`, the live device facts, then the tag's pid 9 (the same
+/// FILETIME as `DeviceFirstInstallDate`) and pid 5.
+fn commit_restart<O: Os, S: RecordStore, C: Clock>(
+    run: &mut Run<'_, O, S, C>,
+    facts: &Facts,
+) -> bool {
+    let (Some(record), Some(devnode)) = (
+        facts.record.as_ref(),
+        decide::restart_commit_target(facts).cloned(),
+    ) else {
+        return true;
+    };
+    let record = decide::committed(record, &devnode);
+    let instance = devnode.instance_id.clone();
+    run.say(format!(
+        "row 3: {instance} works after the restart; its install is committed"
+    ));
+    if let Err(error) = run.write_record(&record) {
+        run.say(error);
+        return false;
     }
-    record.device_install_date = devnode.install_date;
-    record.device_driver_inf_path = devnode.driver.as_ref().map(|d| d.inf_path.clone());
-    record.device_first_install_date = devnode.first_install_date;
+    write_commit_tag(run, &instance, &record);
+    true
+}
+
+/// The tag's half of E6's commit: pid 5 (the packages) and pid 9 (the same FILETIME as the
+/// record's `DeviceFirstInstallDate`). A failure is logged: the record is the commit.
+fn write_commit_tag<O: Os, S: RecordStore, C: Clock>(
+    run: &mut Run<'_, O, S, C>,
+    instance: &str,
+    record: &RecordData,
+) {
+    let mut properties = vec![(
+        tag_pid::PACKAGES,
+        TagValue::List(record.packages.iter().map(ToString::to_string).collect()),
+    )];
+    if let Some(first) = record.device_first_install_date {
+        properties.push((tag_pid::FIRST_INSTALL_DATE, TagValue::FileTime(first)));
+    }
+    if let Err(error) = run.os.write_tag(instance, &properties) {
+        run.say(format!(
+            "E6: the tag's packages and install date could not be written: {error}"
+        ));
+    }
 }
 
 /// The `FoundBefore` lines of `facts`.
@@ -778,24 +845,34 @@ fn full_install_steps<O: Os, S: RecordStore, C: Clock>(
         .devnode(&instance)
         .ok_or_else(|| Stop::Failed(format!("E5: {instance} is not there after E4")))?;
     if reboot {
+        // Which package the pending install binds is known only after the restart: nothing is
+        // dropped now (the restart's commit, or the uninstall's R3, decides later).
         run.say("E5: Windows asks for a restart; the device starts after it");
     } else {
         verify_new(run, &devnode)?;
+        let bound = devnode.driver.as_ref().map(|d| d.inf_path.clone());
+        let gone = run.drop_unused(&undo.added, bound.as_deref());
+        record
+            .packages
+            .retain(|p| !gone.contains(&p.published_name));
     }
-    let bound = devnode.driver.as_ref().map(|d| d.inf_path.clone());
-    let gone = run.drop_unused(&undo.added, bound.as_deref());
-    record
-        .packages
-        .retain(|p| !gone.contains(&p.published_name));
-    // E6.
+    // E6: the commit first — State and the live device facts, then the tag's pid 9 and pid 5 —
+    // so that an abort in the settle window below leaves a committed install, never one row 3
+    // would undo. `DefaultsRestore` keeps E0b's value until the second write.
     run.check("E6")?;
     record.state = Some(if reboot {
         RecordState::RebootPending
     } else {
         RecordState::Installed
     });
-    commit_facts(record, &devnode);
-    // D28: the settle window and the put-back of every role Windows moved to the new endpoint.
+    decide::commit_facts(record, &devnode);
+    run.write_record(record).map_err(Stop::Failed)?;
+    write_commit_tag(run, &instance, record);
+    run.say(format!("E6: {instance} installed"));
+    // D28: the settle window and the put-back of every role Windows moved to the new endpoint,
+    // recorded in a second write-ahead write. Its failure is logged, not undone: the install is
+    // committed, and `DefaultsRestore` still says what E0b wrote, so the engine's one-shot puts
+    // the roles back.
     let remaining = run.deadline.remaining();
     let after = defaults::after_install(&mut *run.os, e0, &instance, reboot, remaining);
     for line in after.lines {
@@ -804,21 +881,9 @@ fn full_install_steps<O: Os, S: RecordStore, C: Clock>(
     record.defaults_restore = Some(after.restore);
     record.defaults_moved = after.moved;
     record.defaults_restored = after.restored;
-    run.write_record(record).map_err(Stop::Failed)?;
-    // The tag's pid 9 (the same FILETIME as the record's DeviceFirstInstallDate) and pid 5.
-    let mut properties = vec![(
-        tag_pid::PACKAGES,
-        TagValue::List(record.packages.iter().map(ToString::to_string).collect()),
-    )];
-    if let Some(first) = record.device_first_install_date {
-        properties.push((tag_pid::FIRST_INSTALL_DATE, TagValue::FileTime(first)));
+    if let Err(error) = run.write_record(record) {
+        run.say(format!("E6, the defaults: {error}"));
     }
-    if let Err(error) = run.os.write_tag(&instance, &properties) {
-        run.say(format!(
-            "E6: the tag's install date could not be written: {error}"
-        ));
-    }
-    run.say(format!("E6: {instance} installed"));
     Ok(if reboot {
         Exit::RestartNeeded
     } else {
@@ -905,7 +970,15 @@ fn update<O: Os, S: RecordStore, C: Clock>(
         Err(Stop::Failed(why)) => {
             run.say(why);
             let mut complete = true;
-            if targeted && before.driver.is_some() {
+            // `DiRollbackDriver` installs the device's saved backup driver, not "this run's
+            // undo": it is called only when the bound driver changed since the run began (E4 ran
+            // and bound something else), never for a failure at E0b, E1 or a refused E4, where
+            // the device still runs the driver it had (pc3).
+            let mut live = run.devnode(instance);
+            let changed = live
+                .as_ref()
+                .is_some_and(|d| !same_driver(d.driver.as_ref(), before.driver.as_ref()));
+            if targeted && before.driver.is_some() && changed {
                 match run.os.rollback_driver(instance) {
                     Ok(_) => run.say(format!("{instance}: the previous driver is back")),
                     Err(error) => {
@@ -915,8 +988,12 @@ fn update<O: Os, S: RecordStore, C: Clock>(
                         complete = false;
                     }
                 }
+                live = run.devnode(instance);
+            } else if targeted {
+                run.say(format!(
+                    "{instance}: the driver bound before the run is still bound; nothing to roll back"
+                ));
             }
-            let live = run.devnode(instance);
             let bound = live
                 .as_ref()
                 .and_then(|d| d.driver.as_ref().map(|b| b.inf_path.clone()));
@@ -929,7 +1006,7 @@ fn update<O: Os, S: RecordStore, C: Clock>(
             }
             record.state = Some(RecordState::Installed);
             if let Some(live) = &live {
-                commit_facts(&mut record, live);
+                decide::commit_facts(&mut record, live);
             }
             if let Err(error) = run.write_record(&record) {
                 run.say(error);
@@ -941,6 +1018,16 @@ fn update<O: Os, S: RecordStore, C: Clock>(
                 Exit::RollbackIncomplete
             }
         }
+    }
+}
+
+/// The same bound driver: the published INF (any case) and its (date, version); no driver on
+/// either side is the same only as no driver on the other.
+fn same_driver(a: Option<&BoundDriver>, b: Option<&BoundDriver>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.inf_path.eq_ignore_ascii_case(&b.inf_path) && a.ver == b.ver,
+        _ => false,
     }
 }
 
@@ -1007,12 +1094,13 @@ fn update_steps<O: Os, S: RecordStore, C: Clock>(
                 "E5: no playback endpoint of {instance} is listed (not fatal)"
             ));
         }
+        // Only once the binding is known: with a restart pending it is not (pc6).
+        let bound = after.driver.as_ref().map(|d| d.inf_path.clone());
+        let gone = run.drop_unused(&undo.added, bound.as_deref());
+        record
+            .packages
+            .retain(|p| !gone.contains(&p.published_name));
     }
-    let bound = after.driver.as_ref().map(|d| d.inf_path.clone());
-    let gone = run.drop_unused(&undo.added, bound.as_deref());
-    record
-        .packages
-        .retain(|p| !gone.contains(&p.published_name));
     // E6.
     run.check("E6")?;
     record.state = Some(if reboot {
@@ -1020,17 +1108,9 @@ fn update_steps<O: Os, S: RecordStore, C: Clock>(
     } else {
         RecordState::Installed
     });
-    commit_facts(record, &after);
+    decide::commit_facts(record, &after);
     run.write_record(record).map_err(Stop::Failed)?;
-    let properties = [(
-        tag_pid::PACKAGES,
-        TagValue::List(record.packages.iter().map(ToString::to_string).collect()),
-    )];
-    if let Err(error) = run.os.write_tag(&instance, &properties) {
-        run.say(format!(
-            "E6: the tag's packages could not be written: {error}"
-        ));
-    }
+    write_commit_tag(run, &instance, record);
     run.say(format!(
         "E6: {instance} {}",
         if targeted { "updated" } else { "repaired" }
@@ -1057,77 +1137,122 @@ pub fn remove(
     run.report(exit)
 }
 
+/// What a verb read: the facts, or the run's end.
+fn read_facts<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> Result<Facts, Exit> {
+    run.facts().map_err(|error| {
+        run.say(format!("the facts could not be read: {error}"));
+        Exit::Failed
+    })
+}
+
 fn remove_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> Exit {
-    let facts = match run.facts() {
-        Ok(facts) => facts,
-        Err(error) => {
-            run.say(format!("the facts could not be read: {error}"));
-            return Exit::Failed;
-        }
-    };
-    let plan = decide::decide_remove(&facts);
     let dry = run.options.dry_run;
-    match &plan {
-        RemovePlan::FxsoundInstalled { owned } => {
-            if let Some(instance) = owned {
-                run.say(format!(
-                    "R1: the original FxSound is installed; CrossFX's device {instance} stays, with \
-                     its tag, for a later CrossFX to remove once FxSound is gone"
-                ));
-            } else {
-                run.say("R1: the original FxSound is installed; nothing is changed on the system");
+    let mut recovered = false;
+    for _ in 0..6 {
+        let facts = match read_facts(run) {
+            Ok(facts) => facts,
+            Err(exit) => return exit,
+        };
+        let plan = decide::decide_remove(&facts);
+        // A change is decided again on the facts read under the single-run lock (pb1/pc1).
+        if !dry && !run.begun() && plan.changes(facts.record.is_some()) {
+            if let Err(exit) = run.begin() {
+                if matches!(plan, RemovePlan::FxsoundInstalled { .. }) {
+                    run.say("R1: the original FxSound is installed; nothing is changed");
+                    return Exit::FxsoundInstalled;
+                }
+                return exit;
             }
-            if !dry && facts.record.is_some() && run.begin().is_ok() {
-                run.drop_record("R1");
+            continue;
+        }
+        match plan {
+            RemovePlan::FxsoundInstalled { owned, keep_record } => {
+                if let Some(instance) = owned {
+                    run.say(format!(
+                        "R1: the original FxSound is installed; CrossFX's device {instance} \
+                         stays, with its tag, for a later CrossFX to remove once FxSound is gone"
+                    ));
+                } else {
+                    run.say(
+                        "R1: the original FxSound is installed; nothing is changed on the system",
+                    );
+                }
+                if !dry && facts.record.is_some() {
+                    if keep_record {
+                        run.say(
+                            "R1: the record stays: it describes an install that was interrupted or \
+                             waits for a restart, and is the only evidence of that device",
+                        );
+                    } else if run.begun() {
+                        run.drop_record("R1");
+                    }
+                }
+                return Exit::FxsoundInstalled;
             }
-            return Exit::FxsoundInstalled;
+            RemovePlan::FxsoundRunning => {
+                run.say(
+                    "a program named FxSound.exe is running, but no FxSound product is \
+                     registered: close it and retry; nothing changed, the record and the device \
+                     stay",
+                );
+                return Exit::FxsoundRunning;
+            }
+            RemovePlan::WrongArch => return Exit::WrongArch,
+            RemovePlan::NothingOfCrossfx => {
+                if recovered {
+                    return Exit::Changed;
+                }
+                run.say("R2: nothing of CrossFX's is installed");
+                return Exit::Nothing;
+            }
+            RemovePlan::Remove { shared, .. } if dry => {
+                if shared {
+                    run.say(
+                        "R2b: another installer has installed a driver on CrossFX's device since",
+                    );
+                }
+                return plan_exit(shared);
+            }
+            RemovePlan::Remove { recover: true, .. } => {
+                if let Err(stop) = run.check("row 3") {
+                    return stopped(run, stop);
+                }
+                if !recover(run, &facts) {
+                    return Exit::Failed;
+                }
+                recovered = true;
+            }
+            RemovePlan::Remove { commit: true, .. } => {
+                if !commit_restart(run, &facts) {
+                    return Exit::Failed;
+                }
+            }
+            RemovePlan::Remove {
+                rebuild: Some(instance),
+                ..
+            } => {
+                if !rebuild(run, &facts, &instance) {
+                    return Exit::Failed;
+                }
+            }
+            RemovePlan::Remove { owned, .. } => return remove_owned(run, &facts, owned.as_deref()),
         }
-        RemovePlan::FxsoundRunning => {
-            run.say(
-                "a program named FxSound.exe is running, but no FxSound product is registered: \
-                 close it and retry; nothing changed, the record and the device stay",
-            );
-            return Exit::FxsoundRunning;
-        }
-        RemovePlan::WrongArch => return Exit::WrongArch,
-        RemovePlan::NothingOfCrossfx => {
-            run.say("R2: nothing of CrossFX's is installed");
-            return Exit::Nothing;
-        }
-        RemovePlan::Remove { .. } => {}
     }
-    let RemovePlan::Remove {
-        rebuild,
-        owned,
-        shared,
-    } = plan
-    else {
+    run.say("the remove table did not settle");
+    Exit::Failed
+}
+
+/// R2a–R4 on facts read under the lock, the record as they hold it.
+fn remove_owned<O: Os, S: RecordStore, C: Clock>(
+    run: &mut Run<'_, O, S, C>,
+    facts: &Facts,
+    owned: Option<&str>,
+) -> Exit {
+    let Some(record) = facts.record.clone() else {
         return Exit::Nothing;
     };
-    if dry {
-        if shared {
-            run.say("R2b: another installer has installed a driver on CrossFX's device since");
-        }
-        return plan_exit(shared);
-    }
-    if let Err(exit) = run.begin() {
-        return exit;
-    }
-    if let Some(instance) = &rebuild
-        && !rebuild_step(run, &facts, instance)
-    {
-        return Exit::Failed;
-    }
-    let record = match read_record(&*run.store) {
-        Ok(Some(record)) => record,
-        Ok(None) => return Exit::Nothing,
-        Err(error) => {
-            run.say(format!("the record: {error}"));
-            return Exit::Failed;
-        }
-    };
     let mut reboot = false;
-    if let Some(instance) = &owned {
+    if let Some(instance) = owned {
         if let Err(stop) = run.check("R2c") {
             return stopped(run, stop);
         }
@@ -1171,16 +1296,10 @@ const fn plan_exit(shared: bool) -> Exit {
     }
 }
 
-fn rebuild_step<O: Os, S: RecordStore, C: Clock>(
-    run: &mut Run<'_, O, S, C>,
-    facts: &Facts,
-    instance: &str,
-) -> bool {
-    rebuild(run, facts, instance)
-}
-
 /// `forget` (the uninstall's "No", or a silent uninstall after exit 4): the record deleted and
-/// pid 10 written on the tag; nothing else changes.
+/// pid 10 written on the tag; nothing else changes. An interrupted run the record describes is
+/// finished or undone first (row 3), and an install that waited for a restart is committed, so
+/// that no devnode is left that only the deleted record could have identified.
 pub fn forget(
     os: &mut impl Os,
     store: &mut impl RecordStore,
@@ -1193,53 +1312,95 @@ pub fn forget(
 }
 
 fn forget_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> Exit {
-    let facts = match run.facts() {
-        Ok(facts) => facts,
-        Err(error) => {
-            run.say(format!("the facts could not be read: {error}"));
+    let mut recovered = false;
+    for _ in 0..6 {
+        let facts = match read_facts(run) {
+            Ok(facts) => facts,
+            Err(exit) => return exit,
+        };
+        match facts.fxsound.for_remove() {
+            RemoveFxsound::Installed => {
+                let drop = facts
+                    .record
+                    .as_ref()
+                    .is_some_and(|r| !decide::record_kept_at_r1(r));
+                if drop && !run.begun() {
+                    if run.begin().is_ok() {
+                        continue;
+                    }
+                    run.say("R1: the original FxSound is installed; nothing is changed");
+                    return Exit::FxsoundInstalled;
+                }
+                run.say("R1: the original FxSound is installed; nothing is changed on the system");
+                if drop {
+                    run.drop_record("R1");
+                } else if facts.record.is_some() {
+                    run.say(
+                        "R1: the record stays: it describes an install that was interrupted or \
+                         waits for a restart, and is the only evidence of that device",
+                    );
+                }
+                return Exit::FxsoundInstalled;
+            }
+            RemoveFxsound::ProcessOnly => {
+                run.say(
+                    "a program named FxSound.exe is running: close it and retry; nothing changed",
+                );
+                return Exit::FxsoundRunning;
+            }
+            RemoveFxsound::Absent => {}
+        }
+        if facts.native.key() != HELPER_ARCH {
+            return Exit::WrongArch;
+        }
+        let owned = facts.owned().map(|d| d.instance_id.clone());
+        if facts.record.is_none() && owned.is_none() {
+            if recovered {
+                return Exit::Changed;
+            }
+            run.say("nothing of CrossFX's is recorded");
+            return Exit::Nothing;
+        }
+        if !run.begun() {
+            if let Err(exit) = run.begin() {
+                return exit;
+            }
+            continue;
+        }
+        if facts.record.as_ref().is_some_and(decide::in_flight) {
+            if let Err(stop) = run.check("row 3") {
+                return stopped(run, stop);
+            }
+            if !recover(run, &facts) {
+                return Exit::Failed;
+            }
+            recovered = true;
+            continue;
+        }
+        if decide::restart_commit_target(&facts).is_some() {
+            if !commit_restart(run, &facts) {
+                return Exit::Failed;
+            }
+            continue;
+        }
+        if let Some(instance) = &owned {
+            let now = run.os.now();
+            let properties = [(
+                tag_pid::KEPT_AT_UNINSTALL,
+                TagValue::Text(kept_at_uninstall(now)),
+            )];
+            match run.os.write_tag(instance, &properties) {
+                Ok(()) => run.say(format!("{instance}: kept at uninstall")),
+                Err(error) => run.say(format!("{instance}: the tag could not be updated: {error}")),
+            }
+        }
+        if facts.record.is_some() && !run.drop_record("forget") {
             return Exit::Failed;
         }
-    };
-    match facts.fxsound.for_remove() {
-        RemoveFxsound::Installed => {
-            run.say("R1: the original FxSound is installed; nothing is changed on the system");
-            if facts.record.is_some() && run.begin().is_ok() {
-                run.drop_record("R1");
-            }
-            return Exit::FxsoundInstalled;
-        }
-        RemoveFxsound::ProcessOnly => {
-            run.say("a program named FxSound.exe is running: close it and retry; nothing changed");
-            return Exit::FxsoundRunning;
-        }
-        RemoveFxsound::Absent => {}
+        return Exit::Changed;
     }
-    if facts.native.key() != HELPER_ARCH {
-        return Exit::WrongArch;
-    }
-    let owned = facts.owned().map(|d| d.instance_id.clone());
-    if facts.record.is_none() && owned.is_none() {
-        run.say("nothing of CrossFX's is recorded");
-        return Exit::Nothing;
-    }
-    if let Err(exit) = run.begin() {
-        return exit;
-    }
-    if let Some(instance) = &owned {
-        let now = run.os.now();
-        let properties = [(
-            tag_pid::KEPT_AT_UNINSTALL,
-            TagValue::Text(kept_at_uninstall(now)),
-        )];
-        match run.os.write_tag(instance, &properties) {
-            Ok(()) => run.say(format!("{instance}: kept at uninstall")),
-            Err(error) => run.say(format!("{instance}: the tag could not be updated: {error}")),
-        }
-    }
-    if facts.record.is_some() && !run.drop_record("forget") {
-        return Exit::Failed;
-    }
-    Exit::Changed
+    run.say("forget did not settle");
+    Exit::Failed
 }
 
 // ---- rollback --------------------------------------------------------------------------------------
@@ -1262,40 +1423,45 @@ fn rollback_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> 
         run.say("rollback needs --record-id <GUID>; nothing changed");
         return Exit::Nothing;
     };
-    let facts = match run.facts() {
-        Ok(facts) => facts,
-        Err(error) => {
-            run.say(format!("the facts could not be read: {error}"));
-            return Exit::Failed;
+    for _ in 0..2 {
+        let facts = match read_facts(run) {
+            Ok(facts) => facts,
+            Err(exit) => return exit,
+        };
+        // Never remove the driver while FxSound is installed; that run created nothing then (row 1).
+        match facts.fxsound.for_remove() {
+            RemoveFxsound::Installed => return Exit::FxsoundInstalled,
+            RemoveFxsound::ProcessOnly => return Exit::FxsoundRunning,
+            RemoveFxsound::Absent => {}
         }
-    };
-    // Never remove the driver while FxSound is installed; that run created nothing then (row 1).
-    match facts.fxsound.for_remove() {
-        RemoveFxsound::Installed => return Exit::FxsoundInstalled,
-        RemoveFxsound::ProcessOnly => return Exit::FxsoundRunning,
-        RemoveFxsound::Absent => {}
+        if facts.native.key() != HELPER_ARCH {
+            return Exit::WrongArch;
+        }
+        let Some(record) = facts.record.clone() else {
+            run.say("no record: nothing of that run to undo");
+            return Exit::Nothing;
+        };
+        if !same_guid(&record.record_id, &id) {
+            run.say(format!(
+                "the record is of another run ({}); nothing changed",
+                record.record_id
+            ));
+            return Exit::Nothing;
+        }
+        // The undo acts on the record as read under the lock.
+        if !run.begun() {
+            if let Err(exit) = run.begin() {
+                return exit;
+            }
+            continue;
+        }
+        run.say(format!("rollback of the run {id}"));
+        return if run.undo_install(&record, false) {
+            Exit::Changed
+        } else {
+            Exit::RollbackIncomplete
+        };
     }
-    if facts.native.key() != HELPER_ARCH {
-        return Exit::WrongArch;
-    }
-    let Some(record) = facts.record.clone() else {
-        run.say("no record: nothing of that run to undo");
-        return Exit::Nothing;
-    };
-    if !same_guid(&record.record_id, &id) {
-        run.say(format!(
-            "the record is of another run ({}); nothing changed",
-            record.record_id
-        ));
-        return Exit::Nothing;
-    }
-    if let Err(exit) = run.begin() {
-        return exit;
-    }
-    run.say(format!("rollback of the run {id}"));
-    if run.undo_install(&record, false) {
-        Exit::Changed
-    } else {
-        Exit::RollbackIncomplete
-    }
+    run.say("rollback did not settle");
+    Exit::Failed
 }
