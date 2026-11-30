@@ -13,8 +13,22 @@ const HELPER: &str = "[INSTALLFOLDER]crossfx-driver-setup.exe&quot;";
 fn msi_lines() -> Vec<String> {
     // FxvadRemove's cmd.exe line names the helper once, as the loop variable %h.
     let helper = "&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot;";
-    let wxs = include_str!("../../../packaging/windows/crossfx.wxs")
-        .replace("\r\n", "\n")
+    let source = include_str!("../../../packaging/windows/crossfx.wxs").replace("\r\n", "\n");
+    // Without CI's server build's own blocks (`<?ifdef CiServerDriverTest?>` … `<?endif?>`): its
+    // actions run `cmd.exe`, not the helper (CiHideFxvadHelper renames the helper's file), and are
+    // in no published package.
+    let mut shipped = String::new();
+    let mut rest = source.as_str();
+    while let Some(start) = rest.find("<?ifdef CiServerDriverTest?>") {
+        shipped.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
+            .find("<?endif?>")
+            .map_or(after.len(), |at| at + "<?endif?>".len());
+        rest = &after[end..];
+    }
+    shipped.push_str(rest);
+    let wxs = shipped
         .replace(&format!("for %h in ({helper}) do @("), "@(")
         .replace("(%h ", &format!("({helper} "));
     wxs.match_indices(HELPER)

@@ -212,7 +212,9 @@ pub const EDITION: &str = "Edition";
 /// `FxvadBundled` (DWORD) under [`INSTALL_KEY`]: 1 when the installer carried the driver, else 0.
 pub const FXVAD_BUNDLED: &str = "FxvadBundled";
 /// `FxvadOutcome` (DWORD) under [`INSTALL_KEY`]: the helper's exit code at the end of its last
-/// `install` run, success or not (driver design §3.2 item 8).
+/// `install` run, success or not (driver design §3.2 item 8). Where the helper left none for the
+/// run (it never started, or was refused before its place check), the installers record
+/// [`OUTCOME_INSTALLER_FAILED`] themselves.
 pub const FXVAD_OUTCOME: &str = "FxvadOutcome";
 /// `FxvadOutcomeTime` (QWORD) under [`INSTALL_KEY`]: the UTC FILETIME at the end of that run.
 pub const FXVAD_OUTCOME_TIME: &str = "FxvadOutcomeTime";
