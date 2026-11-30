@@ -14,6 +14,13 @@
 //!   (`GetLongPathNameW`); the file it names is opened and its final path read
 //!   (`GetFinalPathNameByHandleW`, through [`std::fs::canonicalize`]), which resolves junctions,
 //!   symbolic links and `\\?\` forms.
+//! - **What is judged is the file at the started path when the check runs**, opened anew by that
+//!   path — not a handle on the mapped, running image (the driver design's §3.2 item 7 words it
+//!   so; this is the narrower check, noted for the design's next revision). A file swapped in at
+//!   that path after the start would be judged instead of the running image; only an
+//!   administrator can do that inside `<Program Files>\CrossFX` (it is the place's premise that a
+//!   standard user cannot), and a started path anywhere else fails the comparison below whatever
+//!   file it names.
 //! - **Both must be the place.** The started path, long-named, must be exactly
 //!   `<known folder>\CrossFX\<name>`, and the final path must be exactly `<the known folder's final
 //!   path>\CrossFX\<name>`, each compared as a whole path without regard to case. So a copy in a

@@ -62,7 +62,10 @@ use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, DEVICE_STATE_DISABLED, DEVICE_STATEMASK_ALL, IMMDeviceEnumerator,
     MMDeviceEnumerator, eRender,
 };
-use windows::Win32::System::ApplicationInstallationAndServicing::MsiEnumRelatedProductsW;
+use windows::Win32::System::ApplicationInstallationAndServicing::{
+    INSTALLPROPERTY_PRODUCTSTATE, MSIINSTALLCONTEXT_MACHINE, MsiEnumRelatedProductsW,
+    MsiGetProductInfoExW,
+};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateGuid, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
@@ -82,11 +85,12 @@ use windows::Win32::System::SystemInformation::{
     GetSystemTimeAsFileTime, GetWindowsDirectoryW, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64,
     IMAGE_FILE_MACHINE_ARM64,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2, TerminateProcess};
 use windows_core::{BOOL, GUID, PCWSTR, PWSTR};
 
 use crate::facts::{
-    Arch, BoundDriver, DevnodeInfo, Platform, ProductQuery, StagedPackage, TagState,
+    Arch, BoundDriver, DevnodeInfo, MachineRegistration, Platform, ProductQuery, StagedPackage,
+    TagState,
 };
 use crate::os::{DriverChoice, Os, OsError, RebootNeeded, RecordStore, SessionUser, Staged};
 
@@ -143,7 +147,36 @@ pub fn write_outcome_now(code: u32) {
     let _ = write_outcome(code, now());
 }
 
+/// One line on standard output without the standard library's stdout lock: the watchdog's
+/// message, written while the main thread may be stuck anywhere. Lost if it cannot be written.
+pub fn emergency_line(text: &str) {
+    use std::io::Write as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    let handle = std::io::stdout().as_raw_handle();
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: the process's own standard output handle, only borrowed: `ManuallyDrop` never
+    // closes it.
+    let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+    let _ = file.write_all(format!("{text}\r\n").as_bytes());
+}
+
+/// End this process at once with `code`: `TerminateProcess` on itself, which runs no DLL's
+/// `DLL_PROCESS_DETACH` and takes no loader lock — unlike `ExitProcess` (`std::process::exit`),
+/// which could block for ever on the very call the watchdog guards (a co-installer stuck holding
+/// the loader lock or a SetupAPI critical section).
+pub fn terminate_now(code: u32) -> ! {
+    // SAFETY: the pseudo-handle of this process; the call does not return when it succeeds.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    std::process::abort()
+}
+
 fn write_outcome(code: u32, time: u64) -> Result<(), OsError> {
+    // Only the installed image writes the outcome: a copy elsewhere changes nothing (pb3).
+    if crossfx_hardening::place::check_place(IMAGE_NAME).is_err() {
+        return Err(OsError::new("the place check", 0));
+    }
     let map = |e: JournalError| match e {
         JournalError::Os { call, code } => OsError::new(call, code),
         _ => OsError::new("FxvadOutcome", 0),
@@ -766,19 +799,58 @@ impl Default for WindowsOs {
 
 impl Os for WindowsOs {
     fn fxsound_product(&mut self) -> ProductQuery {
+        // Every product of the UpgradeCode this process can see (per machine, and the calling
+        // user's per-user ones), each then asked in the machine context: only a per-machine
+        // registration — what FxSound's own installer makes — counts (pb4).
+        const MAX_PRODUCTS: u32 = 64;
+        const ERROR_UNKNOWN_PRODUCT: u32 = 1605;
+        const ERROR_MORE_DATA: u32 = 234;
         let code = wide(fxvad::FXSOUND_UPGRADE_CODE);
-        let mut product = [0_u16; 39];
-        // SAFETY: `code` is NUL-terminated; `product` holds the 39 characters the call writes.
-        let result = unsafe {
-            MsiEnumRelatedProductsW(PCWSTR(code.as_ptr()), None, 0, PWSTR(product.as_mut_ptr()))
-        };
-        if result == ERROR_SUCCESS.0 {
-            ProductQuery::Installed
-        } else if result == ERROR_NO_MORE_ITEMS.0 {
-            ProductQuery::NotInstalled
-        } else {
-            ProductQuery::Failed(result)
+        let mut related = Vec::new();
+        let mut enumeration_error = None;
+        for index in 0..MAX_PRODUCTS {
+            let mut product = [0_u16; 39];
+            // SAFETY: `code` is NUL-terminated; `product` holds the 39 characters the call writes.
+            let result = unsafe {
+                MsiEnumRelatedProductsW(
+                    PCWSTR(code.as_ptr()),
+                    None,
+                    index,
+                    PWSTR(product.as_mut_ptr()),
+                )
+            };
+            if result == ERROR_NO_MORE_ITEMS.0 {
+                break;
+            }
+            if result != ERROR_SUCCESS.0 {
+                enumeration_error = Some(result);
+                break;
+            }
+            let mut state = [0_u16; 8];
+            let mut length = u32::try_from(state.len()).unwrap_or(0);
+            // SAFETY: `product` is the NUL-terminated code the call above wrote; no user SID in
+            // the machine context; `state` holds `length` characters.
+            let answer = unsafe {
+                MsiGetProductInfoExW(
+                    PCWSTR(product.as_ptr()),
+                    PCWSTR::null(),
+                    MSIINSTALLCONTEXT_MACHINE,
+                    INSTALLPROPERTY_PRODUCTSTATE,
+                    Some(PWSTR(state.as_mut_ptr())),
+                    Some(&raw mut length),
+                )
+            };
+            related.push(match answer {
+                a if a == ERROR_SUCCESS.0 || a == ERROR_MORE_DATA => {
+                    MachineRegistration::Registered
+                }
+                // Reported as `PerUserOnly` in the facts (plan and its JSON), never printed here:
+                // `plan --json`'s output is JSON alone.
+                ERROR_UNKNOWN_PRODUCT => MachineRegistration::NotPerMachine,
+                a => MachineRegistration::Failed(a),
+            });
         }
+        crate::facts::product_query(enumeration_error, &related)
     }
 
     fn fxsound_process(&mut self) -> bool {

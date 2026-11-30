@@ -394,3 +394,44 @@ fn an_abort_in_the_settle_window_leaves_a_committed_install() {
     );
     assert_eq!(crossfx_devnodes(&fake).len(), 1);
 }
+
+// ---- pb4: only a per-machine registration of FxSound's UpgradeCode counts ------------------------
+
+#[test]
+fn the_product_check_counts_only_per_machine_registrations() {
+    use crate::facts::{MachineRegistration as M, product_query};
+    assert_eq!(product_query(None, &[]), ProductQuery::NotInstalled);
+    assert_eq!(product_query(Some(1610), &[]), ProductQuery::Failed(1610));
+    assert_eq!(
+        product_query(None, &[M::Registered]),
+        ProductQuery::Installed
+    );
+    assert_eq!(
+        product_query(None, &[M::NotPerMachine, M::Registered]),
+        ProductQuery::Installed
+    );
+    assert_eq!(
+        product_query(None, &[M::NotPerMachine]),
+        ProductQuery::PerUserOnly
+    );
+    // A query that failed counts as installed (fail closed), unless a registration was found.
+    assert_eq!(
+        product_query(None, &[M::NotPerMachine, M::Failed(5)]),
+        ProductQuery::Failed(5)
+    );
+}
+
+#[test]
+fn a_per_user_registration_neither_blocks_the_install_nor_keeps_the_device_at_uninstall() {
+    let mut fake = Fake::new();
+    fake.product = ProductQuery::PerUserOnly;
+    let mut record = FakeRecord::default();
+    assert_eq!(install(&mut fake, &mut record).exit, Exit::Changed);
+    let f = facts(&mut fake, &record);
+    assert!(!f.fxsound.installed_for_install());
+    assert_eq!(
+        remove_with(&mut fake, &mut record, false).exit,
+        Exit::Changed
+    );
+    assert!(crossfx_devnodes(&fake).is_empty());
+}

@@ -133,8 +133,10 @@ pub struct Watchdog {
 
 impl Watchdog {
     /// Arm it: `on_expiry` runs on the watchdog's thread once `limit` passes, if the watchdog is
-    /// still armed then. The helper's action prints where it stood and calls
-    /// `std::process::exit(13)`.
+    /// still armed then. The helper's action prints where it stood and ends the process with
+    /// `TerminateProcess(GetCurrentProcess(), 13)` — never `std::process::exit`, whose
+    /// `ExitProcess` runs every DLL's detach under the loader lock and could hang on the very call
+    /// the watchdog guards.
     pub fn arm(limit: Duration, on_expiry: impl FnOnce() + Send + 'static) -> Self {
         let (disarm, armed) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()

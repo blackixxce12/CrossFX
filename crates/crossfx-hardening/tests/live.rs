@@ -73,3 +73,143 @@ fn the_protected_key_is_created_read_back_and_written_ahead() {
     drop(again);
     ProtectedKey::delete_key(LIVE_KEY).expect("removed");
 }
+
+/// A token like an unelevated administrator's (the filtered token: Administrators deny-only, no
+/// privileges, Medium integrity), as an impersonation token for one thread.
+#[allow(unsafe_code)]
+fn filtered_impersonation_token() -> windows::Win32::Foundation::HANDLE {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{
+        CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, PSID,
+        SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityImpersonation, SetTokenInformation,
+        TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenImpersonation, TokenIntegrityLevel, WinBuiltinAdministratorsSid,
+        WinMediumLabelSid,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// `SE_GROUP_INTEGRITY`.
+    const GROUP_INTEGRITY: u32 = 0x20;
+    let mut admins = [0_u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut medium = [0_u8; SECURITY_MAX_SID_SIZE as usize];
+    for (kind, buffer) in [
+        (WinBuiltinAdministratorsSid, &mut admins),
+        (WinMediumLabelSid, &mut medium),
+    ] {
+        let mut size = u32::try_from(buffer.len()).unwrap_or(0);
+        // SAFETY: a writable buffer of `size` bytes, the largest SID there is.
+        unsafe {
+            CreateWellKnownSid(
+                kind,
+                None,
+                Some(PSID(buffer.as_mut_ptr().cast())),
+                &raw mut size,
+            )
+        }
+        .expect("a well-known SID");
+    }
+    let mut process = HANDLE::default();
+    // SAFETY: this process's pseudo-handle; the token handle is ours (left to the process's end).
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &raw mut process,
+        )
+    }
+    .expect("the process token");
+    let disable = [SID_AND_ATTRIBUTES {
+        Sid: PSID(admins.as_mut_ptr().cast()),
+        Attributes: 0,
+    }];
+    let mut restricted = HANDLE::default();
+    // SAFETY: the token and the SID outlive the call.
+    unsafe {
+        CreateRestrictedToken(
+            process,
+            DISABLE_MAX_PRIVILEGE,
+            Some(&disable),
+            None,
+            None,
+            &raw mut restricted,
+        )
+    }
+    .expect("a filtered token");
+    let mut impersonation = HANDLE::default();
+    // SAFETY: as above.
+    unsafe {
+        DuplicateTokenEx(
+            restricted,
+            TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+            None,
+            SecurityImpersonation,
+            TokenImpersonation,
+            &raw mut impersonation,
+        )
+    }
+    .expect("an impersonation token");
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES {
+            Sid: PSID(medium.as_mut_ptr().cast()),
+            Attributes: GROUP_INTEGRITY,
+        },
+    };
+    // SAFETY: the label and its SID outlive the call, which copies them.
+    unsafe {
+        SetTokenInformation(
+            impersonation,
+            TokenIntegrityLevel,
+            (&raw const label).cast(),
+            u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>()).unwrap_or(0),
+        )
+    }
+    .expect("Medium integrity");
+    impersonation
+}
+
+#[test]
+#[ignore = "creates a private namespace and a named mutex and impersonates a filtered token; needs an elevated token: CI's Windows runner only (W4)"]
+#[allow(unsafe_code)]
+fn an_unelevated_token_cannot_squat_the_namespace_or_its_mutex() {
+    use crossfx_hardening::lock::{Created, LockOs, WindowsLocks};
+    use windows::Win32::Security::RevertToSelf;
+    use windows::Win32::System::Threading::SetThreadToken;
+
+    let token = filtered_impersonation_token();
+    // SAFETY: the raw handle value crosses to the squatter's thread, which only impersonates it.
+    let raw = token.0 as usize;
+    let squatter = std::thread::spawn(move || {
+        let token = windows::Win32::Foundation::HANDLE(raw as *mut core::ffi::c_void);
+        // SAFETY: this thread impersonates the filtered token until RevertToSelf below.
+        unsafe { SetThreadToken(None, Some(token)) }.expect("impersonating");
+        let mut locks = WindowsLocks;
+        let created = locks.create_namespace();
+        let opened = locks.open_namespace();
+        // Whatever namespace it got, try to pre-create the mutex in it and keep it.
+        let mutex = match (&created, &opened) {
+            (Ok(Created::New(namespace)), _) | (_, Ok(namespace)) => locks
+                .create_mutex(namespace, LockName::FxvadTransaction)
+                .ok()
+                .map(|_| "mutex"),
+            _ => None,
+        };
+        let report = (
+            created.as_ref().map(|c| matches!(c, Created::New(_))).ok(),
+            opened.is_ok(),
+            mutex,
+        );
+        // SAFETY: ends this thread's impersonation.
+        unsafe { RevertToSelf() }.expect("reverted");
+        report
+    })
+    .join()
+    .expect("the squatter's thread");
+    assert_eq!(
+        squatter,
+        (None, false, None),
+        "a filtered (unelevated) token created or opened the Administrators-bounded namespace"
+    );
+    // And whatever it tried, an elevated run still takes the lock.
+    let held = acquire_for_run(LockName::FxvadTransaction, Duration::from_secs(5)).expect("taken");
+    drop(held);
+}

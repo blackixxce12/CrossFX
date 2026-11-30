@@ -65,6 +65,12 @@ pub fn crossfx_version() -> String {
 /// The margin the watchdog leaves the step checks: a call that hangs past it is cut off.
 const WATCHDOG_MARGIN: Duration = Duration::from_secs(10);
 
+/// The watchdog's line. It is written without the stdout lock, and the process then ends with
+/// `TerminateProcess`, never `std::process::exit` (whose `ExitProcess` runs every DLL's detach
+/// under the loader lock and could hang on the stuck call itself).
+const WATCHDOG_LINE: &str =
+    "the time limit was reached inside a system call; the next run finishes or undoes it";
+
 fn print(lines: &[String]) {
     let mut out = std::io::stdout().lock();
     for line in lines {
@@ -149,11 +155,9 @@ pub fn main_entry() -> ExitCode {
             };
             let deadline = Deadline::starting_now(engine::INSTALL_LIMIT);
             let watchdog = Watchdog::arm(engine::INSTALL_LIMIT + WATCHDOG_MARGIN, || {
-                println!(
-                    "the time limit was reached inside a system call; the next run finishes or undoes it"
-                );
+                win::emergency_line(WATCHDOG_LINE);
                 win::write_outcome_now(u32::from(Exit::TimeLimit.code()));
-                std::process::exit(i32::from(Exit::TimeLimit.code()));
+                win::terminate_now(u32::from(Exit::TimeLimit.code()));
             });
             let report = engine::install(&mut os, &mut store, &deadline, &options);
             watchdog.disarm();
@@ -201,10 +205,8 @@ fn removal(
 ) -> ExitCode {
     let deadline = Deadline::starting_now(engine::REMOVE_LIMIT);
     let watchdog = Watchdog::arm(engine::REMOVE_LIMIT + WATCHDOG_MARGIN, || {
-        println!(
-            "the time limit was reached inside a system call; the next run finishes or undoes it"
-        );
-        std::process::exit(i32::from(Exit::TimeLimit.code()));
+        win::emergency_line(WATCHDOG_LINE);
+        win::terminate_now(u32::from(Exit::TimeLimit.code()));
     });
     let report = verb(os, store, &deadline, options);
     watchdog.disarm();

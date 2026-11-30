@@ -49,22 +49,68 @@ pub enum ProductQuery {
     NotInstalled,
     /// The query failed, with its Windows error: counts as installed (fail closed).
     Failed(u32),
+    /// A product of the UpgradeCode is registered only per user — which an unprivileged program
+    /// can do, while FxSound's own installer is per-machine: counted as not installed, and
+    /// reported as a fact (pb4).
+    PerUserOnly,
+}
+
+/// One product of FxSound's UpgradeCode, asked in the machine context
+/// (`MsiGetProductInfoExW(…, MSIINSTALLCONTEXT_MACHINE, "State")`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineRegistration {
+    /// Registered per machine.
+    Registered,
+    /// Not in the machine context (`ERROR_UNKNOWN_PRODUCT`): a per-user registration.
+    NotPerMachine,
+    /// The query failed with this Windows error.
+    Failed(u32),
+}
+
+/// The product half of the FxSound check from the related products' machine-context answers:
+/// only a per-machine registration counts as FxSound installed; an enumeration or query that
+/// failed counts as installed (fail closed); per-user registrations alone do not count.
+#[must_use]
+pub fn product_query(
+    enumeration_error: Option<u32>,
+    related: &[MachineRegistration],
+) -> ProductQuery {
+    if let Some(code) = enumeration_error {
+        return ProductQuery::Failed(code);
+    }
+    if related.is_empty() {
+        return ProductQuery::NotInstalled;
+    }
+    if related.contains(&MachineRegistration::Registered) {
+        return ProductQuery::Installed;
+    }
+    if let Some(MachineRegistration::Failed(code)) = related
+        .iter()
+        .find(|r| matches!(r, MachineRegistration::Failed(_)))
+    {
+        return ProductQuery::Failed(*code);
+    }
+    ProductQuery::PerUserOnly
 }
 
 /// The FxSound-installed check (rev 3 §3.2 item 1, D5): its product half and its process half.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct FxsoundCheck {
-    /// `MsiEnumRelatedProducts` on [`fxvad::FXSOUND_UPGRADE_CODE`].
+    /// `MsiEnumRelatedProducts` on [`fxvad::FXSOUND_UPGRADE_CODE`], each product asked in the
+    /// machine context ([`product_query`]).
     pub product: ProductQuery,
     /// A process whose image name is `FxSound.exe`, in any case, from any folder.
     pub process: bool,
 }
 
 impl FxsoundCheck {
-    /// The product half: registered, or the query failed.
+    /// The product half: registered per machine, or the query failed.
     #[must_use]
     pub const fn product_installed(&self) -> bool {
-        !matches!(self.product, ProductQuery::NotInstalled)
+        !matches!(
+            self.product,
+            ProductQuery::NotInstalled | ProductQuery::PerUserOnly
+        )
     }
 
     /// `plan` and `install` (row 1): either half means installed.
