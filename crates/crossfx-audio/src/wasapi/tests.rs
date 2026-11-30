@@ -7,11 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::Receiver;
 
-use super::endpoints::tests::{IN, OUT, cable, cable_a, endpoint, fxsound, microphone, speakers};
+use super::endpoints::tests::{
+    IN, OUT, cable, cable_16ch, cable_a, endpoint, fxsound, microphone, speakers,
+};
 use super::format::StreamFormat;
 use super::ring::Targets;
 use super::*;
 use crate::lane_dsp::tests::lanes_for_tests;
+use crossfx_core::audio_mode::{Entry, Reason, Resolution, Unavailable};
 
 /// Everything the engine asked of the fake system, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5343,4 +5346,312 @@ fn no_message_breaks_its_line_by_mistake() {
         Vec::<String>::new(),
         "a message split by an escaped line break"
     );
+}
+
+// ---- the sound mode (the selector design §7.5, §7.6; S1) ------------------------------------
+
+/// FxSound's driver, VB-Cable and the Realtek devices, every default on the speakers and the
+/// microphone, started with the sound mode `mode`.
+fn driver_and_cable(mode: AudioMode) -> Harness {
+    let [cable_in, cable_out] = cable();
+    harness_with(
+        vec![speakers(), fxsound(), microphone(), cable_in, cable_out],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            audio_mode: mode,
+            ..StartOptions::default()
+        },
+    )
+}
+
+/// The resolutions the GUI was told of, in order.
+fn resolutions(messages: &[AudioToUi]) -> Vec<Resolution> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            AudioToUi::AudioMode(resolution) => Some(resolution.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn auto_stands_on_fxsound_s_driver_before_the_cable_as_1_0_did_and_says_so() {
+    let mut h = driver_and_cable(AudioMode::Auto);
+    h.start();
+    assert_eq!(
+        h.did().first(),
+        Some(&Did::Started(OUT, fxsound().id, speakers().id))
+    );
+    let told = resolutions(&h.messages());
+    assert_eq!(told.len(), 1, "told once: {told:?}");
+    let resolution = &told[0];
+    assert_eq!(resolution.effective, Some(Entry::FxsoundOther));
+    assert_eq!(resolution.unavailable, None);
+    assert!(resolution.status(Entry::Cable).available());
+    assert_eq!(
+        resolution.status(Entry::Apo).reason,
+        Some(Reason::InDevelopment)
+    );
+    assert!(!resolution.apo_offer);
+    // Nothing changed: not told again.
+    h.send(UiToAudio::RescanDevices);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(resolutions(&h.messages()), []);
+}
+
+#[test]
+fn an_explicit_cable_starts_the_output_lane_on_the_cable_beside_fxsound_s_driver() {
+    let [cable_in, cable_out] = cable();
+    let mut h = driver_and_cable(AudioMode::Cable);
+    h.start();
+    let did = h.did();
+    assert_eq!(
+        did.first(),
+        Some(&Did::Started(OUT, cable_in.id.clone(), speakers().id)),
+        "never first on the FxSound device: {did:?}"
+    );
+    assert!(
+        !did.iter()
+            .any(|did| matches!(did, Did::SetDefault(OUT, id, _) if *id == fxsound().id)),
+        "{did:?}"
+    );
+    assert_eq!(h.defaults(OUT), playback_on(&cable_in.id, &speakers().id));
+    let told = resolutions(&h.messages());
+    assert_eq!(told.last().and_then(|r| r.effective), Some(Entry::Cable));
+    // The cable is CrossFX's now, never a device to pick; FxSound's driver never is either.
+    let devices = h.engine.devices();
+    assert!(devices.iter().all(|device| {
+        device.name != cable_in.id && device.name != cable_out.id && device.name != fxsound().id
+    }));
+}
+
+#[test]
+fn switching_the_sound_mode_moves_the_output_lane_and_hands_the_old_device_s_default_back() {
+    let [cable_in, cable_out] = cable();
+    let mut h = driver_and_cable(AudioMode::Auto);
+    h.start();
+    assert_eq!(h.defaults(OUT), playback_on(&fxsound().id, &speakers().id));
+    h.forget();
+
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    let did = h.did();
+    let handed_back = did
+        .iter()
+        .position(|did| *did == Did::SetDefault(OUT, speakers().id, Role::Console))
+        .unwrap_or_else(|| panic!("the FxSound device's default goes back first: {did:?}"));
+    let started = did
+        .iter()
+        .position(|did| *did == Did::Started(OUT, cable_in.id.clone(), speakers().id))
+        .unwrap_or_else(|| panic!("then the lane starts on the cable: {did:?}"));
+    assert!(handed_back < started, "{did:?}");
+    assert_eq!(h.defaults(OUT), playback_on(&cable_in.id, &speakers().id));
+    let told = resolutions(&h.messages());
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].chosen, AudioMode::Cable);
+    assert_eq!(told[0].effective, Some(Entry::Cable));
+    assert!(
+        h.engine
+            .devices()
+            .iter()
+            .all(|device| device.name != cable_in.id && device.name != cable_out.id),
+        "the lane's cable is no device"
+    );
+
+    // The same choice again does nothing.
+    h.forget();
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    assert_eq!(h.did(), []);
+    assert_eq!(resolutions(&h.messages()), []);
+
+    // Back to automatic: FxSound's driver again, and the cable a device once more.
+    h.send(UiToAudio::SetAudioMode(AudioMode::Auto));
+    assert_eq!(h.defaults(OUT), playback_on(&fxsound().id, &speakers().id));
+    assert!(
+        h.did()
+            .contains(&Did::Started(OUT, fxsound().id, speakers().id))
+    );
+    assert!(
+        h.engine
+            .devices()
+            .iter()
+            .any(|device| device.name == cable_in.id),
+        "a cable no lane stands on is offered, as in 1.0"
+    );
+}
+
+#[test]
+fn an_explicit_apo_runs_as_auto_and_says_it_is_in_development() {
+    let mut h = driver_and_cable(AudioMode::Apo);
+    h.start();
+    assert_eq!(
+        h.did().first(),
+        Some(&Did::Started(OUT, fxsound().id, speakers().id))
+    );
+    let told = resolutions(&h.messages());
+    let resolution = told.last().expect("told");
+    assert_eq!(resolution.chosen, AudioMode::Apo, "the choice stays");
+    assert_eq!(resolution.effective, Some(Entry::FxsoundOther));
+    assert_eq!(
+        resolution.unavailable,
+        Some(Unavailable {
+            entry: Entry::Apo,
+            reason: Reason::InDevelopment,
+        })
+    );
+}
+
+#[test]
+fn an_unavailable_explicit_entry_falls_back_and_comes_back_when_it_does() {
+    // The cable chosen, none installed: FxSound's driver, with the reason.
+    let mut h = harness_with(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            audio_mode: AudioMode::Cable,
+            ..StartOptions::default()
+        },
+    );
+    h.start();
+    let told = resolutions(&h.messages());
+    assert_eq!(
+        told.last().and_then(|r| r.effective),
+        Some(Entry::FxsoundOther)
+    );
+    assert_eq!(
+        told.last().and_then(|r| r.unavailable),
+        Some(Unavailable {
+            entry: Entry::Cable,
+            reason: Reason::NoCable,
+        })
+    );
+    // VB-Cable installed: the chosen cable, without a restart or a new choice.
+    let [cable_in, cable_out] = cable();
+    h.fake().endpoints.extend([cable_in.clone(), cable_out]);
+    h.forget();
+    h.event(Event::Devices);
+    assert!(
+        h.did()
+            .contains(&Did::Started(OUT, cable_in.id.clone(), speakers().id))
+    );
+    let told = resolutions(&h.messages());
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].effective, Some(Entry::Cable));
+    assert_eq!(told[0].unavailable, None);
+}
+
+#[test]
+fn the_original_fxsound_running_changes_no_sound_mode() {
+    let mut h = driver_and_cable(AudioMode::Auto);
+    h.fake().original = Some(r"C:\Program Files\FxSound LLC\FxSound\FxSound.exe".to_owned());
+    h.start();
+    assert_eq!(h.did(), [], "the lane stands aside");
+    let told = resolutions(&h.messages());
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].effective, Some(Entry::FxsoundOther));
+    // It quits: the same mode, nothing told, and the lane takes over.
+    h.fake().original = None;
+    h.tick(ORIGINAL_EVERY);
+    assert_eq!(resolutions(&h.messages()), []);
+    assert_eq!(
+        h.did().first(),
+        Some(&Did::Started(OUT, fxsound().id, speakers().id))
+    );
+}
+
+#[test]
+fn the_mode_moving_the_speakers_onto_the_microphone_s_cable_stops_the_microphone_first() {
+    // FxSound's driver for the speakers, VB-Cable with its two ways in for the microphone, which
+    // stands on "CABLE In 16ch" (it sorts first) with a call recording from "CABLE Output". Then
+    // the user chooses the cable for the speakers: they take "CABLE In 16ch" too, and the
+    // microphone may not stay on "CABLE Input", which plays into the same "CABLE Output".
+    let [cable_in, cable_out] = cable();
+    let in_16ch = cable_16ch();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            fxsound(),
+            microphone(),
+            cable_in.clone(),
+            in_16ch.clone(),
+            cable_out.clone(),
+        ],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id,
+        direction: IN,
+    });
+    h.record_from(&cable_out.id);
+    assert_eq!(
+        h.engine
+            .lanes
+            .input
+            .virtual_device
+            .as_ref()
+            .map(|device| device.render.clone()),
+        Some(in_16ch.id.clone())
+    );
+    h.forget();
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    let did = h.did();
+    let (stopped, started) = microphone_stopped_and_speakers_started(&did, &in_16ch.id);
+    assert!(stopped < started, "{did:?}");
+    assert!(
+        !did.iter()
+            .any(|did| matches!(did, Did::Started(IN, _, render) if *render == cable_in.id)),
+        "never onto the other way into the same cable: {did:?}"
+    );
+    assert!(h.messages().contains(&AudioToUi::Error {
+        direction: Some(IN),
+        message: AudioError::NoVirtualInputDevice.to_string(),
+    }));
+}
+
+#[test]
+fn the_speakers_on_one_way_into_the_cable_leave_the_microphone_none_of_the_other() {
+    // The cable chosen for the speakers; VB-Cable alone, with its two ways in. A microphone picked
+    // then has no cable of its own: never "CABLE Input" while the speakers play into "CABLE In
+    // 16ch", both heard from "CABLE Output".
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            microphone(),
+            cable_in.clone(),
+            cable_16ch(),
+            cable_out.clone(),
+        ],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            audio_mode: AudioMode::Cable,
+            ..StartOptions::default()
+        },
+    );
+    h.start();
+    assert_eq!(
+        h.did().first(),
+        Some(&Did::Started(OUT, cable_16ch().id, speakers().id))
+    );
+    h.forget();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id,
+        direction: IN,
+    });
+    assert_eq!(
+        h.did(),
+        [],
+        "no recording default moved onto the speakers' cable"
+    );
+    assert!(h.messages().contains(&AudioToUi::Error {
+        direction: Some(IN),
+        message: AudioError::NoVirtualInputDevice.to_string(),
+    }));
+    assert_ne!(h.defaults(IN), all_roles(&cable_out.id));
 }

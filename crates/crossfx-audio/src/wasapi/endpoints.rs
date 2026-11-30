@@ -57,6 +57,7 @@
 //! default of theirs on either side, or the device the output lane plays to — while another will do
 //! ([`plan`]): the microphone mixed into what they route through it would be theirs to hear.
 
+use crossfx_core::audio_mode::{DriverState, Entry, ModeFacts};
 use crossfx_core::{AudioDevice, DeviceDirection};
 
 use crate::devices::{BluezFacts, ChannelMap, DeviceInfo, FormFactor};
@@ -381,20 +382,119 @@ impl VirtualPlan {
     }
 }
 
+/// Which virtual endpoints the output lane may stand on: the effective sound mode's (the selector
+/// design §7.6, the driver design §4.4). An FxSound endpoint belongs to entry 3 when it is on the
+/// devnode CrossFX owns — the ids listed — and to entry 4 otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputKinds<'a> {
+    /// Entry 3: the FxSound endpoints of the devnode CrossFX owns, these ids.
+    CrossfxDriver(&'a [String]),
+    /// Entry 4: every FxSound endpoint but these ids — the devnodes CrossFX does not own.
+    OtherDriver(&'a [String]),
+    /// Entry 2: the virtual cables.
+    Cables,
+    /// No mode (notice E3) — and the APO's, which has no output lane (D9) and never runs in 1.1.0.
+    Nothing,
+}
+
+impl<'a> OutputKinds<'a> {
+    /// What the effective entry lets the output lane stand on; `owned` lists the FxSound endpoints
+    /// of the devnode CrossFX owns.
+    pub(crate) const fn of(effective: Option<Entry>, owned: &'a [String]) -> Self {
+        match effective {
+            Some(Entry::FxsoundCrossfx) => Self::CrossfxDriver(owned),
+            Some(Entry::FxsoundOther) => Self::OtherDriver(owned),
+            Some(Entry::Cable) => Self::Cables,
+            Some(Entry::Apo) | None => Self::Nothing,
+        }
+    }
+
+    /// Whether the output lane may stand on `endpoint`, a playback endpoint of a virtual device of
+    /// `kind`.
+    fn allows(self, endpoint: &Endpoint, kind: VirtualKind) -> bool {
+        let owned = |ids: &[String]| ids.contains(&endpoint.id);
+        match self {
+            Self::CrossfxDriver(ids) => kind == VirtualKind::FxSound && owned(ids),
+            Self::OtherDriver(ids) => kind == VirtualKind::FxSound && !owned(ids),
+            Self::Cables => kind.is_cable(),
+            Self::Nothing => false,
+        }
+    }
+}
+
+/// The sound-mode facts the endpoint list gives (the resolver's inputs, `crossfx_core::audio_mode`):
+/// entry 3's devnode working when one of its playback endpoints (`owned`) is listed, entry 4's when
+/// another FxSound playback endpoint is, and whether a cable's playback side is. Only what an active
+/// endpoint shows: a devnode that is disabled, broken or held by another session, the edition and
+/// the install's facts are the caller's to add.
+pub(crate) fn lane_facts(endpoints: &[Endpoint], owned: &[String]) -> ModeFacts {
+    let renders = || {
+        endpoints
+            .iter()
+            .filter(|endpoint| endpoint.direction == DeviceDirection::Output)
+            .filter_map(|endpoint| endpoint.virtual_kind().map(|kind| (kind, endpoint)))
+    };
+    let fxsound = |crossfx: bool| {
+        renders().any(|(kind, endpoint)| {
+            kind == VirtualKind::FxSound && owned.contains(&endpoint.id) == crossfx
+        })
+    };
+    let working = |present: bool| present.then_some(DriverState::Working);
+    let mut facts = ModeFacts {
+        other_driver: working(fxsound(false)),
+        cable: renders().any(|(kind, _)| kind.is_cable()),
+        ..ModeFacts::default()
+    };
+    facts.crossfx_driver.devnode = working(fxsound(true));
+    facts
+}
+
+/// [`plan`] as the engine runs it while the user chose nothing (`auto`) and no FxSound device is
+/// CrossFX's own: what 1.0 did — FxSound's driver first, then a cable. For the read-only probe,
+/// which shows what the lanes would take as though both were on, and for the tests that look at
+/// what the lanes take, not at the sound modes.
+pub(crate) fn plan_auto(
+    endpoints: &[Endpoint],
+    output_enabled: bool,
+    input_on: Option<&str>,
+    in_use: impl Fn(&str) -> bool,
+) -> VirtualPlan {
+    let resolution = crossfx_core::audio_mode::resolve(
+        &crossfx_core::AudioMode::Auto,
+        &lane_facts(endpoints, &[]),
+    );
+    plan(
+        endpoints,
+        OutputKinds::of(resolution.effective, &[]),
+        output_enabled,
+        input_on,
+        in_use,
+    )
+}
+
 /// Choose each lane's virtual device among `endpoints`.
 ///
-/// The output lane takes the best playback endpoint of a virtual device ([`VirtualKind`]'s order,
-/// then the name, so that the choice does not change with the order the endpoints are listed in).
-/// The input lane takes the best cable with a recording side that is not the output lane's — while
-/// the output lane is on: with the speakers' lane off, a machine with one cable can process its
-/// microphone through it. The output lane's choice is made whether or not it is on, because it is
-/// also the device a default left behind by a killed run is looked for on.
+/// The output lane takes the best playback endpoint of a virtual device the effective sound mode
+/// allows (`kinds`): [`VirtualKind`]'s order, then the name, so that the choice does not change
+/// with the order the endpoints are listed in. The input lane takes the best cable with a recording
+/// side that is not the output lane's — while the output lane is on: with the speakers' lane off, a
+/// machine with one cable can process its microphone through it. The output lane's choice is made
+/// whether or not it is on, because it is also the device a default left behind by a killed run is
+/// looked for on. The input lane takes cables only, whatever the mode (the driver design §4.12).
+///
+/// "Not the output lane's" is the cable, not only its playback endpoint: VB-CABLE has two playback
+/// endpoints, "CABLE Input" and "CABLE In 16ch", which play into one recording endpoint, "CABLE
+/// Output" (the shared-twin guard, the selector design §7.3). With the output lane on one of them
+/// the other is no cable of the microphone's own: applications recording from "CABLE Output" would
+/// hear the microphone mixed with everything played into the cable. Two playback endpoints whose
+/// recording side ([`capture_twin`]) is one endpoint are one cable here.
 ///
 /// The input lane keeps the cable it stands on (`input_on`, its playback endpoint) for as long as
 /// that is still one it may have: a cable that sorts first, or that the speakers' lane has just
 /// freed, is no reason to move the recording default — and every application recording from it —
 /// to another. The output lane keeps no such claim: FxSound's own driver, installed while the
-/// lane runs on a cable, is the device the original would stand on, and the lane moves there.
+/// lane runs on a cable, is the device the original would stand on, and the lane moves there —
+/// when the mode lets it (`auto`, or a driver entry chosen).
 ///
 /// Nor does the input lane take a cable the user has in use (`in_use`, for either side's endpoint:
 /// a default of theirs, the device the output lane plays to): it would mix the microphone into
@@ -404,6 +504,7 @@ impl VirtualPlan {
 /// out, and the cable is the lane's to take.
 pub(crate) fn plan(
     endpoints: &[Endpoint],
+    kinds: OutputKinds<'_>,
     output_enabled: bool,
     input_on: Option<&str>,
     in_use: impl Fn(&str) -> bool,
@@ -419,16 +520,29 @@ pub(crate) fn plan(
             .then_with(|| a.label().cmp(b.label()))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let output = renders.first().map(|&(kind, endpoint)| VirtualDevice {
-        kind,
-        render: endpoint.id.clone(),
-        name: endpoint.label().to_owned(),
-        capture: None,
-    });
+    let output = renders
+        .iter()
+        .find(|&&(kind, endpoint)| kinds.allows(endpoint, kind))
+        .map(|&(kind, endpoint)| VirtualDevice {
+            kind,
+            render: endpoint.id.clone(),
+            name: endpoint.label().to_owned(),
+            capture: None,
+        });
     let taken = output
         .as_ref()
         .filter(|_| output_enabled)
         .map(|device| device.render.clone());
+    // The recording side of the cable the output lane is on: another playback endpoint into it is
+    // the same cable.
+    let taken_twin = taken.as_deref().and_then(|render| {
+        endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == render)
+            .and_then(|render| capture_twin(render, endpoints))
+            .map(|twin| twin.id.clone())
+    });
+    let other_cable = |twin: &Endpoint| taken_twin.as_deref() != Some(twin.id.as_str());
     let free = |&&(kind, endpoint): &&(VirtualKind, &Endpoint)| {
         kind.is_cable() && taken.as_deref() != Some(endpoint.id.as_str()) && !in_use(&endpoint.id)
     };
@@ -441,7 +555,7 @@ pub(crate) fn plan(
         .chain(renders.iter().filter(free))
         .find_map(|&(kind, endpoint)| {
             capture_twin(endpoint, endpoints)
-                .filter(|twin| !in_use(&twin.id))
+                .filter(|twin| other_cable(twin) && !in_use(&twin.id))
                 .map(|twin| VirtualDevice {
                     kind,
                     render: endpoint.id.clone(),
@@ -455,7 +569,7 @@ pub(crate) fn plan(
         && renders.iter().any(|&(kind, endpoint)| {
             kind.is_cable()
                 && taken.as_deref() != Some(endpoint.id.as_str())
-                && capture_twin(endpoint, endpoints).is_some()
+                && capture_twin(endpoint, endpoints).is_some_and(other_cable)
         });
     VirtualPlan {
         output,
@@ -771,6 +885,18 @@ pub(crate) mod tests {
         ]
     }
 
+    /// VB-CABLE's second playback endpoint, "CABLE In 16ch", which plays into the same recording
+    /// endpoint as "CABLE Input" ([`cable`]'s "CABLE Output"): one cable with two ways in.
+    pub(crate) fn cable_16ch() -> Endpoint {
+        virtual_endpoint(
+            "{0.0.0.00000000}.{cable-in-16ch}",
+            OUT,
+            "CABLE In 16ch (VB-Audio Virtual Cable)",
+            "CABLE In 16ch",
+            "VB-Audio Virtual Cable",
+        )
+    }
+
     pub(crate) fn cable_a() -> [Endpoint; 2] {
         [
             virtual_endpoint(
@@ -889,7 +1015,7 @@ pub(crate) mod tests {
             );
             assert_eq!(numbered.virtual_kind(), Some(kind), "{adapter}");
             // A device for the speakers' lane, and then CrossFX's.
-            let device = plan(std::slice::from_ref(&numbered), true, None, |_| false)
+            let device = plan_auto(std::slice::from_ref(&numbered), true, None, |_| false)
                 .output
                 .unwrap_or_else(|| panic!("{adapter}: a device for the speakers"));
             let ours = crossfx_endpoints(std::slice::from_ref(&numbered), &[&device]);
@@ -930,7 +1056,7 @@ pub(crate) mod tests {
         assert_eq!(capture_twin(&c_in, &all).map(|e| &e.id), Some(&c_out.id));
         assert_eq!(capture_twin(&c2_in, &all).map(|e| &e.id), Some(&c2_out.id));
         // One for each lane.
-        let plan = plan(&all, true, None, |_| false);
+        let plan = plan_auto(&all, true, None, |_| false);
         let output = plan.output.expect("a cable for the speakers");
         let input = plan.input.expect("another for the microphone");
         assert_ne!(output.render, input.render);
@@ -983,7 +1109,7 @@ pub(crate) mod tests {
             assert!(offered_alone(&spoof), "{bus} {friendly}");
             // Nothing for a lane to stand on.
             assert_eq!(
-                plan(&[speakers(), spoof.clone()], true, None, |_| false),
+                plan_auto(&[speakers(), spoof.clone()], true, None, |_| false),
                 VirtualPlan::default(),
                 "{bus} {friendly}"
             );
@@ -1009,7 +1135,7 @@ pub(crate) mod tests {
             cable_in.clone(),
             cable_out.clone(),
         ];
-        let plan = plan(&all, true, None, |_| false);
+        let plan = plan_auto(&all, true, None, |_| false);
         let output = plan.output.expect("FxSound's driver");
         assert_eq!(output.kind, VirtualKind::FxSound);
         assert_eq!(output.render, fxsound().id);
@@ -1025,14 +1151,14 @@ pub(crate) mod tests {
     fn one_cable_serves_the_output_lane_and_leaves_the_microphone_without_one() {
         let [cable_in, cable_out] = cable();
         let all = [speakers(), microphone(), cable_in.clone(), cable_out];
-        let plan_on = plan(&all, true, None, |_| false);
+        let plan_on = plan_auto(&all, true, None, |_| false);
         assert_eq!(
             plan_on.output.as_ref().map(|d| d.render.as_str()),
             Some(cable_in.id.as_str())
         );
         assert_eq!(plan_on.input, None, "the only cable is the speakers'");
         // With the speakers' lane off, the microphone may have it.
-        let plan_off = plan(&all, false, None, |_| false);
+        let plan_off = plan_auto(&all, false, None, |_| false);
         assert_eq!(
             plan_off.input.as_ref().map(|d| d.render.as_str()),
             Some(cable_in.id.as_str())
@@ -1046,7 +1172,7 @@ pub(crate) mod tests {
             a_in.clone(),
             a_out,
         ];
-        let plan = plan(&more, true, None, |_| false);
+        let plan = plan_auto(&more, true, None, |_| false);
         assert_eq!(plan.output.map(|d| d.kind), Some(VirtualKind::VbCable));
         assert_eq!(plan.input.map(|d| d.render), Some(a_in.id));
     }
@@ -1057,7 +1183,7 @@ pub(crate) mod tests {
         let [a_in, a_out] = cable_a();
         let all = [speakers(), c_in.clone(), c_out, a_in.clone(), a_out];
         // The speakers take VB-Cable, the microphone Cable A.
-        let on = plan(&all, true, None, |_| false);
+        let on = plan_auto(&all, true, None, |_| false);
         assert_eq!(
             on.output.as_ref().map(|d| d.render.as_str()),
             Some(c_in.id.as_str())
@@ -1068,19 +1194,22 @@ pub(crate) mod tests {
         );
         // The speakers' lane is switched off and VB-Cable is free, and sorts first: the
         // microphone stays where it is.
-        let off = plan(&all, false, Some(&a_in.id), |_| false);
+        let off = plan_auto(&all, false, Some(&a_in.id), |_| false);
         assert_eq!(off.input.map(|d| d.render), Some(a_in.id.clone()));
         // Nothing kept, it would have taken VB-Cable.
-        let fresh = plan(&all, false, None, |_| false);
+        let fresh = plan_auto(&all, false, None, |_| false);
         assert_eq!(fresh.input.map(|d| d.render), Some(c_in.id.clone()));
         // A cable the speakers' lane takes back is not kept for the microphone.
-        let taken = plan(&all, true, Some(&c_in.id), |_| false);
+        let taken = plan_auto(&all, true, Some(&c_in.id), |_| false);
         assert_eq!(taken.input.map(|d| d.render), Some(a_in.id.clone()));
         // Nor is one that has gone, or that is no cable at all.
-        let gone = plan(&all[..3], false, Some(&a_in.id), |_| false);
+        let gone = plan_auto(&all[..3], false, Some(&a_in.id), |_| false);
         assert_eq!(gone.input.map(|d| d.render), Some(c_in.id.clone()));
         let fx = [fxsound(), speakers()];
-        assert_eq!(plan(&fx, false, Some(&fxsound().id), |_| false).input, None);
+        assert_eq!(
+            plan_auto(&fx, false, Some(&fxsound().id), |_| false).input,
+            None
+        );
     }
 
     #[test]
@@ -1096,7 +1225,7 @@ pub(crate) mod tests {
         ];
         // The speakers' lane on FxSound's driver, the microphone's on nothing: the cable is a
         // device the user may pick, as the original would have it.
-        let plan = plan(&all, true, None, |_| false);
+        let plan = plan_auto(&all, true, None, |_| false);
         let output = plan.output.clone().expect("FxSound's driver");
         let ours = crossfx_endpoints(&all, &[&output]);
         assert_eq!(ours, [fxsound().id]);
@@ -1131,7 +1260,7 @@ pub(crate) mod tests {
 
     /// The plan with the speakers' lane on, nothing kept and nothing in the user's use.
     fn plan_of(endpoints: &[Endpoint]) -> VirtualPlan {
-        plan(endpoints, true, None, |_| false)
+        plan_auto(endpoints, true, None, |_| false)
     }
 
     #[test]
@@ -1155,7 +1284,7 @@ pub(crate) mod tests {
         // "CABLE Input" the user's playback default, or what the speakers' lane plays to; "CABLE
         // Output" their recording default: Cable A is the microphone's.
         for used in [&c_in.id, &c_out.id] {
-            let plan = plan(&all, true, None, |id| id == used.as_str());
+            let plan = plan_auto(&all, true, None, |id| id == used.as_str());
             assert_eq!(
                 plan.input.map(|d| d.render),
                 Some(a_in.id.clone()),
@@ -1171,28 +1300,30 @@ pub(crate) mod tests {
             c_in.clone(),
             c_out.clone(),
         ];
-        let used = plan(&one, true, None, |id| id == c_in.id);
+        let used = plan_auto(&one, true, None, |id| id == c_in.id);
         assert_eq!(used.input, None);
         assert!(used.input_in_use);
-        let used = plan(&one, true, Some(&c_in.id), |id| id == c_out.id);
+        let used = plan_auto(&one, true, Some(&c_in.id), |id| id == c_out.id);
         assert_eq!(used.input, None);
         assert!(used.input_in_use);
         assert!(!plan_of(&one).input_in_use, "free, and the microphone's");
         // A machine with no cable, or whose only cable is the speakers' lane's, has none for the
         // microphone whatever the user uses.
-        assert!(!plan(&one[..3], true, None, |_| true).input_in_use);
-        let only_the_speakers = plan(&one[2..], true, None, |_| true);
+        assert!(!plan_auto(&one[..3], true, None, |_| true).input_in_use);
+        let only_the_speakers = plan_auto(&one[2..], true, None, |_| true);
         assert_eq!(only_the_speakers.input, None);
         assert!(!only_the_speakers.input_in_use);
         // The speakers' lane is held to nothing of the sort: FxSound's driver first, and with none,
         // the cable — a role the user put there is theirs, and stays; one Windows put there by
         // itself the lane adopts, and gives back to a real device (`super::defaults`).
         assert_eq!(
-            plan(&one, true, None, |_| true).output.map(|d| d.kind),
+            plan_auto(&one, true, None, |_| true).output.map(|d| d.kind),
             Some(VirtualKind::FxSound)
         );
         assert_eq!(
-            plan(&one[2..], true, None, |_| true).output.map(|d| d.kind),
+            plan_auto(&one[2..], true, None, |_| true)
+                .output
+                .map(|d| d.kind),
             Some(VirtualKind::VbCable)
         );
     }
@@ -1201,11 +1332,11 @@ pub(crate) mod tests {
     fn no_virtual_device_is_no_plan_and_a_cable_without_its_recording_side_is_no_microphone_cable()
     {
         assert_eq!(
-            plan(&[speakers(), microphone()], true, None, |_| false),
+            plan_auto(&[speakers(), microphone()], true, None, |_| false),
             VirtualPlan::default()
         );
         let [cable_in, _] = cable();
-        let plan = plan(&[fxsound(), cable_in], true, None, |_| false);
+        let plan = plan_auto(&[fxsound(), cable_in], true, None, |_| false);
         assert!(plan.output.is_some());
         assert_eq!(plan.input, None, "CABLE Output is disabled");
     }
@@ -1241,11 +1372,13 @@ pub(crate) mod tests {
         let forward = [a_in.clone(), a_out.clone(), c_in.clone(), c_out.clone()];
         let backward = [c_out, c_in, a_out, a_in];
         assert_eq!(
-            plan(&forward, true, None, |_| false),
-            plan(&backward, true, None, |_| false)
+            plan_auto(&forward, true, None, |_| false),
+            plan_auto(&backward, true, None, |_| false)
         );
         assert_eq!(
-            plan(&forward, true, None, |_| false).output.map(|d| d.kind),
+            plan_auto(&forward, true, None, |_| false)
+                .output
+                .map(|d| d.kind),
             Some(VirtualKind::VbCable),
             "VB-Cable before Cable A"
         );
@@ -1655,5 +1788,158 @@ pub(crate) mod tests {
             ..neither
         };
         assert_eq!(far_end(&all, &picked), chose(&speakers(), FarRule::Pick));
+    }
+
+    // ---- the sound modes' allowed kinds and the shared-twin guard (S1) --------------------------
+
+    #[test]
+    fn the_output_lane_stands_only_on_what_the_effective_entry_allows() {
+        let [cable_in, cable_out] = cable();
+        let all = [speakers(), fxsound(), cable_in.clone(), cable_out.clone()];
+        let owned = [fxsound().id];
+        let output = |kinds| {
+            plan(&all, kinds, true, None, |_| false)
+                .output
+                .map(|d| d.render)
+        };
+        assert_eq!(output(OutputKinds::OtherDriver(&[])), Some(fxsound().id));
+        assert_eq!(output(OutputKinds::OtherDriver(&owned)), None, "entry 3's");
+        assert_eq!(
+            output(OutputKinds::CrossfxDriver(&owned)),
+            Some(fxsound().id)
+        );
+        assert_eq!(output(OutputKinds::CrossfxDriver(&[])), None, "entry 4's");
+        assert_eq!(output(OutputKinds::Cables), Some(cable_in.id.clone()));
+        assert_eq!(output(OutputKinds::Nothing), None);
+        // The input lane takes cables only, whatever the mode; on the speakers' cable it has none.
+        let input = |kinds| {
+            plan(&all, kinds, true, None, |_| false)
+                .input
+                .map(|d| d.render)
+        };
+        assert_eq!(
+            input(OutputKinds::OtherDriver(&[])),
+            Some(cable_in.id.clone())
+        );
+        assert_eq!(input(OutputKinds::Nothing), Some(cable_in.id.clone()));
+        assert_eq!(input(OutputKinds::Cables), None);
+    }
+
+    #[test]
+    fn the_effective_entry_gives_the_kinds() {
+        let owned = [fxsound().id];
+        assert_eq!(
+            OutputKinds::of(Some(Entry::FxsoundCrossfx), &owned),
+            OutputKinds::CrossfxDriver(&owned)
+        );
+        assert_eq!(
+            OutputKinds::of(Some(Entry::FxsoundOther), &owned),
+            OutputKinds::OtherDriver(&owned)
+        );
+        assert_eq!(
+            OutputKinds::of(Some(Entry::Cable), &owned),
+            OutputKinds::Cables
+        );
+        assert_eq!(
+            OutputKinds::of(Some(Entry::Apo), &owned),
+            OutputKinds::Nothing
+        );
+        assert_eq!(OutputKinds::of(None, &owned), OutputKinds::Nothing);
+    }
+
+    #[test]
+    fn the_endpoints_give_the_lane_facts_and_auto_keeps_1_0_s_order() {
+        let [cable_in, cable_out] = cable();
+        let all = [speakers(), fxsound(), cable_in, cable_out];
+        let facts = lane_facts(&all, &[]);
+        assert_eq!(facts.other_driver, Some(DriverState::Working));
+        assert_eq!(facts.crossfx_driver.devnode, None);
+        assert!(facts.cable);
+        let facts = lane_facts(&all, &[fxsound().id]);
+        assert_eq!(facts.other_driver, None);
+        assert_eq!(facts.crossfx_driver.devnode, Some(DriverState::Working));
+        let facts = lane_facts(&[speakers(), microphone()], &[]);
+        assert_eq!(facts, ModeFacts::default());
+        // A recording endpoint of a cable alone is no cable to play into.
+        let facts = lane_facts(&[speakers(), cable()[1].clone()], &[]);
+        assert!(!facts.cable);
+        // `auto` on these facts is 1.0's: FxSound's driver first, then the cable.
+        assert_eq!(
+            plan_auto(&all, true, None, |_| false)
+                .output
+                .map(|d| d.kind),
+            Some(VirtualKind::FxSound)
+        );
+        assert_eq!(
+            plan_auto(&all[2..], true, None, |_| false)
+                .output
+                .map(|d| d.kind),
+            Some(VirtualKind::VbCable)
+        );
+    }
+
+    #[test]
+    fn two_playback_endpoints_into_one_recording_side_are_one_cable() {
+        let [cable_in, cable_out] = cable();
+        let in_16ch = cable_16ch();
+        let all = [
+            speakers(),
+            microphone(),
+            cable_in.clone(),
+            in_16ch.clone(),
+            cable_out.clone(),
+        ];
+        assert_eq!(
+            capture_twin(&in_16ch, &all).map(|twin| &twin.id),
+            Some(&cable_out.id)
+        );
+        // The speakers on the cable: the microphone has none of its own, and is not told the cable
+        // is in the user's use — it is the speakers'.
+        let on = plan(&all, OutputKinds::Cables, true, None, |_| false);
+        let output = on.output.expect("the speakers on the cable");
+        assert_eq!(
+            output.render, in_16ch.id,
+            "sorted by name: \"CABLE In \" first"
+        );
+        assert_eq!(
+            on.input, None,
+            "never \"CABLE Input\" beside \"CABLE In 16ch\""
+        );
+        assert!(!on.input_in_use);
+        // Nor does it keep standing on the other way in.
+        let kept = plan(&all, OutputKinds::Cables, true, Some(&cable_in.id), |_| {
+            false
+        });
+        assert_eq!(kept.input, None);
+        // The speakers' lane off: the microphone takes the cable.
+        let off = plan(&all, OutputKinds::Cables, false, None, |_| false);
+        assert_eq!(
+            off.input.map(|device| device.capture),
+            Some(Some(cable_out.id.clone()))
+        );
+        // The speakers on FxSound's driver: the microphone takes the cable, as in 1.0.
+        let mut with_driver = all.to_vec();
+        with_driver.push(fxsound());
+        let driver = plan(
+            &with_driver,
+            OutputKinds::OtherDriver(&[]),
+            true,
+            None,
+            |_| false,
+        );
+        assert_eq!(
+            driver.input.map(|device| device.capture),
+            Some(Some(cable_out.id.clone()))
+        );
+        // A second cable is the microphone's.
+        let [second_in, second_out] = cable_2();
+        let mut two = all.to_vec();
+        two.extend([second_in.clone(), second_out.clone()]);
+        let both = plan(&two, OutputKinds::Cables, true, None, |_| false);
+        assert_eq!(both.output.map(|device| device.render), Some(in_16ch.id));
+        assert_eq!(
+            both.input.map(|device| (device.render, device.capture)),
+            Some((second_in.id, Some(second_out.id)))
+        );
     }
 }

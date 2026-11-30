@@ -1042,6 +1042,19 @@ pub enum UiToAudio {
     /// never because a stream came or went, so a route outlives its application's streams by the
     /// engine's idle time, and a new stream finds its rule at once.
     SetAppRoutes(Vec<AppRoute>),
+    /// The sound mode the user chose under Settings > Experimental > «Режим звука», or with
+    /// `--audio-mode` (Windows only; the selector design §7.5, §7.6): `auto`, or one of the four
+    /// entries, or a later version's value, which runs as `auto`. The engine resolves it on its
+    /// facts ([`crate::audio_mode::resolve`]) and, when the **effective** entry changes, moves the
+    /// output lane: lane to lane through its device rules, the virtual device it leaves handed back
+    /// first. The microphone lane is untouched unless the output lane takes its cable. Answered with
+    /// [`AudioToUi::AudioMode`] when the resolution changes. Linux has no sound modes and takes it
+    /// and ignores it.
+    ///
+    /// Not how the choice first reaches the engine: the output lane builds its first pair before a
+    /// message is sure to have arrived, so it comes with the engine
+    /// (`crossfx_audio::StartOptions::audio_mode`).
+    SetAudioMode(crate::AudioMode),
 }
 
 /// Control-thread notifications for the GUI.
@@ -1115,6 +1128,12 @@ pub enum AudioToUi {
     /// list each time, so the Applications list is always what the graph holds and never an
     /// accumulation of changes.
     AppStreams(Vec<AppStream>),
+    /// How the sound mode resolves now (Windows only): the user's choice, the entry that runs, the
+    /// choice's reason when it cannot run (notice N7), and each entry's availability and reason —
+    /// what the selector, `--status` and `--self-test` show. Sent at the start and whenever it
+    /// changes: the choice ([`UiToAudio::SetAudioMode`]) or the facts (a driver or a cable come or
+    /// gone). Never sent on Linux.
+    AudioMode(crate::audio_mode::Resolution),
 }
 
 /// What the Windows microphone lane's echo canceller found ([`AudioToUi::EchoCancelStats`]).

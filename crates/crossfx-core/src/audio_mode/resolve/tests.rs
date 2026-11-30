@@ -263,9 +263,12 @@ fn the_entries_are_listed_in_the_owner_s_order_and_the_cable_says_when_there_is_
     assert_eq!(AudioMode::Other("x".to_owned()).entry(), None);
 }
 
+/// A change made to entry 3's facts, for a row of the reasons' table.
+type Change = fn(&mut CrossfxDriverFacts);
+
 #[test]
 fn crossfx_s_driver_gives_the_most_specific_reason_first() {
-    let absent = |change: fn(&mut CrossfxDriverFacts)| {
+    let absent = |change: Change| {
         let mut facts = CrossfxDriverFacts {
             edition: Edition::Setup,
             bundled: true,
@@ -274,7 +277,7 @@ fn crossfx_s_driver_gives_the_most_specific_reason_first() {
         change(&mut facts);
         facts.reason()
     };
-    let rows: [(fn(&mut CrossfxDriverFacts), Reason); 11] = [
+    let rows: [(Change, Reason); 11] = [
         (|_| {}, Reason::NotInstalled),
         (
             |f| {

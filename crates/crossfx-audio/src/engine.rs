@@ -2872,6 +2872,8 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         UiToAudio::SystemSleeping(false) => wake_up(shared, Instant::now()),
         UiToAudio::KeepInputAwake(awake) => keep_input_awake(shared, awake),
         UiToAudio::SetAppRoutes(routes) => route_pairs::set_rules(shared, routes),
+        // Linux has no sound modes: the key is kept in the settings and ignored here.
+        UiToAudio::SetAudioMode(_) => {}
         UiToAudio::Shutdown => unreachable!("handled by handle_control"),
     }
     // A detached microphone lane, another microphone or other speakers: whatever the message

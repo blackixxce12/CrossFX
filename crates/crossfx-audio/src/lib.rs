@@ -624,6 +624,14 @@ pub struct StartOptions {
     ///
     /// [`UiToAudio::DetachLane`]: crossfx_core::messages::UiToAudio::DetachLane
     pub output_enabled: bool,
+    /// The sound mode the user chose (Windows only; the settings' `audio_mode`), as
+    /// [`UiToAudio::SetAudioMode`] would send it. Here so that the output lane's first pair is built
+    /// on the entry the choice resolves to: built without it, on `auto`, an explicit «Виртуальный
+    /// кабель» would first claim the FxSound device and move every stream there, and only then to
+    /// the cable. Linux has no sound modes and ignores it.
+    ///
+    /// [`UiToAudio::SetAudioMode`]: crossfx_core::messages::UiToAudio::SetAudioMode
+    pub audio_mode: crossfx_core::AudioMode,
 }
 
 impl Default for StartOptions {
@@ -635,6 +643,7 @@ impl Default for StartOptions {
             input_priority: DevicePriority::default(),
             want_default: true,
             output_enabled: true,
+            audio_mode: crossfx_core::AudioMode::Auto,
         }
     }
 }
@@ -847,6 +856,8 @@ impl AudioEngine {
             input_priority,
             want_default,
             output_enabled,
+            // Linux has no sound modes.
+            audio_mode: _,
         } = options;
         let (mut handle, mut config, ready) = EngineHandle::wire(remote, language.as_deref());
         config.aec_library = aec_library;

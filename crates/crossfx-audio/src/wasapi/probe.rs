@@ -97,7 +97,7 @@ fn report() -> Result<String, AudioError> {
     let _ = writeln!(out, "CrossFX WASAPI probe (read only: nothing is changed)");
     // As though both lanes were on: what each would stand on is CrossFX's, every other endpoint a
     // device — a cable no lane would use among them.
-    let plan = endpoints::plan(&all, true, None, |_| false);
+    let plan = endpoints::plan_auto(&all, true, None, |_| false);
     let lanes: Vec<_> = [plan.output.as_ref(), plan.input.as_ref()]
         .into_iter()
         .flatten()

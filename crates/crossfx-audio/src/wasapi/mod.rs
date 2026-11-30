@@ -49,6 +49,20 @@
 //! lane finds on its cable already, put there by the user rather than by a run of CrossFX's or by
 //! Windows, stays theirs.
 //!
+//! # The sound mode
+//!
+//! Which of the two the output lane stands on is the sound mode's (item 3.5; the selector design
+//! §7.5, §7.6): the user's choice — `auto` or one of the four entries, from the settings
+//! (`StartOptions::audio_mode`) and [`UiToAudio::SetAudioMode`] — resolved by
+//! `crossfx_core::audio_mode::resolve` on the facts the endpoints give (`endpoints::lane_facts`).
+//! `auto` takes FxSound's driver before a cable, as 1.0 did; an explicit entry that cannot run
+//! falls back to `auto` without it, and the choice stays. The APO is CrossFX 1.2's: its facts are
+//! `NotShipped`, so it never runs. Only a change of the effective entry moves the output lane, to
+//! the endpoints `endpoints::plan` allows it ([`endpoints::OutputKinds`]), the virtual device it
+//! leaves handed back first; the GUI is told every new resolution ([`AudioToUi::AudioMode`]). The
+//! microphone lane takes cables in every mode, and only moves when the output lane takes its
+//! cable — either of VB-CABLE's two playback endpoints into its one recording side.
+//!
 //! # Whose default it is
 //!
 //! Windows moves defaults by itself. A device just installed is given the first chance at every
@@ -234,8 +248,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use crossfx_core::DeviceDirection;
+use crossfx_core::audio_mode::{self, Resolution};
 use crossfx_core::messages::{AudioToUi, DspEvent, DspParams, InputDspParams, Meters, UiToAudio};
-use crossfx_core::{AudioDevice, AudioStatus};
+use crossfx_core::{AudioDevice, AudioMode, AudioStatus};
 use crossfx_dsp::{ChainSpec, InputEngine};
 use triple_buffer::TripleBuffer;
 
@@ -1319,6 +1334,15 @@ pub(crate) struct Engine<S: System> {
     echo_cancel: bool,
     /// Where the canceller's far end comes from, its retries and its report ([`echo`]).
     far: echo::FarEnd,
+    /// The sound mode the user chose ([`UiToAudio::SetAudioMode`], `StartOptions::audio_mode`): kept
+    /// as chosen, whatever runs.
+    audio_mode: AudioMode,
+    /// How it resolves on the facts as last read ([`Self::resolve_mode`]); `None` before the first
+    /// read of the endpoints.
+    mode: Option<Resolution>,
+    /// The playback endpoints of the FxSound devnode CrossFX owns (entry 3): the rest of the FxSound
+    /// endpoints are entry 4's. Filled by the driver's provenance (W5); empty until then.
+    crossfx_owned: Vec<String>,
 }
 
 impl<S: System> Engine<S> {
@@ -1395,6 +1419,9 @@ impl<S: System> Engine<S> {
             generation: 0,
             echo_cancel: false,
             far: echo::FarEnd::default(),
+            audio_mode: options.audio_mode.clone(),
+            mode: None,
+            crossfx_owned: Vec::new(),
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -1752,7 +1779,8 @@ impl<S: System> Engine<S> {
     /// plan whether or not it is on, because a cable it would capture is never a device to play to,
     /// and the one it stands on now besides; the input lane's while it is on.
     fn crossfx_endpoints(&self) -> Vec<String> {
-        let planned = endpoints::plan(&self.endpoints, false, None, |_| false).output;
+        let planned =
+            endpoints::plan(&self.endpoints, self.output_kinds(), false, None, |_| false).output;
         let lanes: Vec<&VirtualDevice> = [
             planned.as_ref(),
             self.lanes
@@ -2014,6 +2042,7 @@ impl<S: System> Engine<S> {
             // PipeWire lets a client do and Windows does not: an application's endpoint is its
             // own, or the default.
             UiToAudio::SetAppRoutes(_) => {}
+            UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
         }
         self.apply_idle_events();
     }
@@ -2022,6 +2051,69 @@ impl<S: System> Engine<S> {
         for (_, lane) in self.lanes.iter_mut() {
             lane.needs_rules = lane.enabled;
         }
+    }
+
+    // ---- the sound mode (the selector design §7.5, §7.6) -------------------------------------
+
+    /// The user chose another sound mode: kept, and resolved again. Only a change of the effective
+    /// entry moves anything ([`Self::resolve_mode`]).
+    fn set_audio_mode(&mut self, mode: AudioMode) {
+        if mode == self.audio_mode {
+            return;
+        }
+        log::info!("sound mode: {mode} chosen");
+        self.audio_mode = mode;
+        if self.mode.is_some() {
+            // Resolved on the endpoints as last read; before the first read the read resolves it.
+            self.resolve_mode();
+        }
+    }
+
+    /// The facts the sound mode is resolved on: what the endpoint list shows (`endpoints::
+    /// lane_facts`). The APO's are `NotShipped`: 1.1.0 has no APO (D33).
+    fn mode_facts(&self) -> audio_mode::ModeFacts {
+        endpoints::lane_facts(&self.endpoints, &self.crossfx_owned)
+    }
+
+    /// Resolve the sound mode on the facts as they are now, tell the GUI when the resolution
+    /// changed, and when the **effective** entry changed have the output lane's rules move it: lane
+    /// to lane through `endpoints::plan`'s allowed kinds, the virtual device it leaves handed back
+    /// first (`Self::apply_rules`). The microphone lane is moved only when the output lane takes its
+    /// cable, which the output lane's rules see to. Never on a timer: after every read of the
+    /// endpoints, and on a new choice.
+    fn resolve_mode(&mut self) {
+        let resolution = audio_mode::resolve(&self.audio_mode, &self.mode_facts());
+        if self.mode.as_ref() == Some(&resolution) {
+            return;
+        }
+        let before = self.mode.as_ref().map(|mode| mode.effective);
+        if before != Some(resolution.effective) {
+            match (resolution.effective, resolution.unavailable) {
+                (Some(entry), None) => log::info!("sound mode: {entry} ({})", self.audio_mode),
+                (None, None) => log::info!("sound mode: none: no FxSound driver and no cable"),
+                (effective, Some(unavailable)) => log::info!(
+                    "sound mode: {} is unavailable ({}), so {}",
+                    unavailable.entry,
+                    unavailable.reason,
+                    effective.map_or("none", audio_mode::Entry::key)
+                ),
+            }
+            // What the output lane stands on, and so what is CrossFX's and what a device.
+            self.list_dirty = true;
+            let output = &mut self.lanes.output;
+            output.needs_rules |= output.enabled;
+        }
+        self.notify(AudioToUi::AudioMode(resolution.clone()));
+        self.mode = Some(resolution);
+    }
+
+    /// What the output lane may stand on: the effective entry's endpoints. Before the endpoints
+    /// were first read there are none to stand on anyway.
+    fn output_kinds(&self) -> endpoints::OutputKinds<'_> {
+        endpoints::OutputKinds::of(
+            self.mode.as_ref().and_then(|mode| mode.effective),
+            &self.crossfx_owned,
+        )
     }
 
     /// The settings file's word on what a lane's default was before CrossFX last took it.
@@ -2875,6 +2967,9 @@ impl<S: System> Engine<S> {
         if self.devices_dirty {
             self.devices_dirty = false;
             if self.refresh_endpoints(now) {
+                // The sound mode first: what the output lane may stand on, and so what is
+                // CrossFX's, follows from it.
+                self.resolve_mode();
                 self.watch_sessions();
                 self.watch_recorders(true);
                 let driver = self.endpoints.iter().any(|endpoint| {
@@ -3174,9 +3269,13 @@ impl<S: System> Engine<S> {
             .virtual_device
             .as_ref()
             .map(|device| device.render.as_str());
-        let plan = endpoints::plan(&self.endpoints, self.lanes.output.enabled, input_on, |id| {
-            self.in_users_use(id)
-        });
+        let plan = endpoints::plan(
+            &self.endpoints,
+            self.output_kinds(),
+            self.lanes.output.enabled,
+            input_on,
+            |id| self.in_users_use(id),
+        );
         let Some(virtual_device) = plan.get(direction).cloned() else {
             self.stop_lane(direction, Stop::HandBack);
             let lane = self.lanes.get_mut(direction);
@@ -3692,13 +3791,19 @@ impl<S: System> Engine<S> {
     }
 
     /// Whether the input lane plays into, or holds the default of, the cable whose playback side
-    /// is `render`.
+    /// is `render` — that playback endpoint, or another into the same recording side, as VB-CABLE's
+    /// "CABLE In 16ch" is beside "CABLE Input" (`endpoints::plan`, the shared-twin guard).
     fn input_stands_on(&self, render: &str) -> bool {
+        let twin = self
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == render)
+            .and_then(|endpoint| endpoints::capture_twin(endpoint, &self.endpoints))
+            .map(|twin| twin.id.as_str());
         let lane = &self.lanes.input;
-        lane.virtual_device
-            .as_ref()
-            .is_some_and(|device| device.render == render)
-            && (lane.stream.is_some() || lane.claim.is_some())
+        lane.virtual_device.as_ref().is_some_and(|device| {
+            device.render == render || (twin.is_some() && device.capture.as_deref() == twin)
+        }) && (lane.stream.is_some() || lane.claim.is_some())
     }
 
     /// Start a lane's stream on `plan`'s devices.

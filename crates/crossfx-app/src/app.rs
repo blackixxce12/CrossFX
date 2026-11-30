@@ -1249,6 +1249,9 @@ impl App {
             // Every application playing or recording, in full: remembered in the store, matched
             // against the rules, and the routes that follow sent on (see [`per_app`]).
             AudioToUi::AppStreams(streams) => self.adopt_app_streams(streams),
+            // The sound mode's resolution (Windows): shown by the selector, `--status` and the
+            // notices N7 and A9, which are later packages' (S2, S3); nothing to keep yet.
+            AudioToUi::AudioMode(_) => {}
         }
     }
 
@@ -4568,6 +4571,7 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         input_priority: ranking(DeviceDirection::Input),
         want_default: settings.power,
         output_enabled: settings.lane_enabled(DeviceDirection::Output),
+        audio_mode: settings.audio_mode.clone(),
     }
 }
 
@@ -14337,6 +14341,26 @@ mod tests {
             startup_messages(&settings).contains(&UiToAudio::DetachLane(OUT)),
             "and the message that follows says the same"
         );
+    }
+
+    #[test]
+    fn the_engine_is_started_with_the_sound_mode_the_settings_hold() {
+        // Built on `auto`, an explicit cable would first claim the FxSound device and move every
+        // stream there (the selector design §7.5, "When it runs": at start).
+        let settings = saved_settings(OUT);
+        assert_eq!(
+            engine_start_options(&settings, "en").audio_mode,
+            crossfx_core::AudioMode::Auto
+        );
+        for mode in [
+            crossfx_core::AudioMode::Cable,
+            crossfx_core::AudioMode::Apo,
+            crossfx_core::AudioMode::Other("later".to_owned()),
+        ] {
+            let mut settings = saved_settings(OUT);
+            settings.audio_mode = mode.clone();
+            assert_eq!(engine_start_options(&settings, "en").audio_mode, mode);
+        }
     }
 
     #[test]
