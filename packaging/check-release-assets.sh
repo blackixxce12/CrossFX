@@ -215,6 +215,10 @@ for record in "${record_files[@]}"; do
     [[ "$(get binary-given)" == false ]] || fail "$where: a build given -Binary (a binary it did not build)"
     [[ "$(get release-build)" == true ]] || fail "$where: a build made without CROSSFX_RELEASE_BUILD=1"
     [[ "$(get t-b10-stage)" == passed ]] || fail "$where: T-B10's scan of the stage is '$(get t-b10-stage)', not passed"
+    # A build outside a git checkout records sha=unknown (build-windows.ps1 outside CI); only a
+    # build of a named commit is published.
+    [[ "$(get sha)" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] \
+        || fail "$where: the build is of no named commit (sha is '$(get sha)')"
     for key in tree-version app-version file-version; do
         [[ "$(get "$key")" == "$version" ]] || fail "$where: $key is '$(get "$key")', not $version"
     done

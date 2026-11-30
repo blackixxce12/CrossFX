@@ -1009,7 +1009,22 @@ Test-Case 'the build''s commit: the checked-out tree''s, and GITHUB_SHA apart' {
     [void](New-Item -ItemType Directory -Path $plain)
     $env:GIT_CEILING_DIRECTORIES = $WorkDir
     try {
-        Assert-Throws { Get-BuildCommit $plain } 'git cannot name the checked-out commit'
+        # In CI a tree whose commit git cannot name stops the build (the record would be worth
+        # nothing); elsewhere - a release's "Source code (zip)", a git archive tarball - the commit
+        # is the word 'unknown' with a warning and the build goes on (v1-1).
+        Assert-Throws { Get-BuildCommit $plain -InCi } 'git cannot name the checked-out commit'
+        $saved2 = $env:GITHUB_SHA
+        try {
+            $env:GITHUB_SHA = ''
+            $all = @(Get-BuildCommit $plain 3>&1)
+        } finally {
+            $env:GITHUB_SHA = $saved2
+        }
+        $warnings = @($all | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
+        $result = @($all | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })
+        if ($result.Count -ne 1 -or $result[0].Commit -cne 'unknown' -or $result[0].DispatchedAt) { throw "outside CI and outside git the commit is '$($result[0].Commit)'" }
+        if ($warnings.Count -ne 1 -or $warnings[0].Message -notmatch "says 'unknown'") { throw 'no warning for the unnamed commit' }
+        if ($UnknownCommit -cne 'unknown') { throw 'the word for an unnamed commit' }
     } finally {
         Remove-Item Env:\GIT_CEILING_DIRECTORIES
     }
@@ -1018,10 +1033,13 @@ Test-Case 'the build record and the kit take the commit from Get-BuildCommit, ne
     $build = [System.IO.File]::ReadAllText((Join-Path $here 'build-windows.ps1'))
     $kit = [System.IO.File]::ReadAllText((Join-Path $here 'gate-kit.ps1'))
     foreach ($text in @($build, $kit)) {
-        if ($text -notmatch 'Get-BuildCommit \$root') { throw 'no Get-BuildCommit call' }
+        if ($text -notmatch 'Get-BuildCommit \$root -InCi:\$inCi') { throw 'no Get-BuildCommit call that takes the CI rule (-InCi:$inCi)' }
         if ($text -match '\$env:GITHUB_SHA') { throw 'GITHUB_SHA read directly' }
     }
     if (-not $build.Contains('"sha=$($builtCommit.Commit)"') -or -not $build.Contains('"dispatched-at=$($builtCommit.DispatchedAt)"')) { throw 'the build record''s sha= and dispatched-at= lines' }
+    # The run's own ref is the dispatched one, beside dispatched-at=: a bare ref= beside sha= would
+    # describe another commit than sha= does (v1-4).
+    if (-not $build.Contains('"dispatched-ref=$($env:GITHUB_REF)"') -or $build.Contains('"ref=$')) { throw 'the build record''s dispatched-ref= line (never a bare ref=)' }
     if (-not $kit.Contains('"commit:  $commit"') -or -not $kit.Contains('$commit = $built.Commit')) { throw 'kit-info.txt''s commit line' }
 }
 

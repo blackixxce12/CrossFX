@@ -112,7 +112,7 @@ record() { # file edition driver artefacts...
         echo "file-version=$v"
         echo release-build=true
         echo event=push
-        echo ref=refs/tags/v$v
+        echo dispatched-ref=refs/tags/v$v
         echo "sha=$(printf '1%.0s' {1..40})"
         echo "dispatched-at=$(printf '2%.0s' {1..40})"
         echo t-b10-stage=passed
@@ -203,6 +203,9 @@ d="$base/rec-tb10"; make_good "$d"; sed -i '/^t-b10-stage=/d' "$d/$lite_record";
 d="$base/rec-image"; make_good "$d"; set_key "$d" "$inst_record" admin-image-checks not-run; expect 'a record of a .msi whose administrative image was not checked' 1 "$d" false
 d="$base/rec-image-lite"; make_good "$d"; SHOW='' expect 'admin-image-checks=not-run where no .msi is listed' 0 "$d" false
 d="$base/rec-version"; make_good "$d"; set_key "$d" "$lite_record" app-version 1.0.1; expect 'a record of another version' 1 "$d" false
+d="$base/rec-sha-unknown"; make_good "$d"; set_key "$d" "$lite_record" sha unknown; expect 'a record of a build outside a git checkout (sha=unknown)' 1 "$d" false
+d="$base/rec-sha-short"; make_good "$d"; set_key "$d" "$inst_record" sha 241e7be; expect 'a record whose sha= is not a full commit' 1 "$d" false
+d="$base/rec-sha-gone"; make_good "$d"; sed -i '/^sha=/d' "$d/$lite_record"; expect 'a record without sha=' 1 "$d" false
 
 # ---- T-R10's marker scan
 

@@ -173,7 +173,7 @@ foreach ($source in $sources) {
 # The commit the kit's builds are of: the checkout's (a T-M8a repeat dispatches this workflow with
 # ref = the fixed commit, R4-2), and the run's GITHUB_SHA apart, which names the head of the branch
 # the run was started from (Get-BuildCommit).
-$built = Get-BuildCommit $root
+$built = Get-BuildCommit $root -InCi:$inCi
 $commit = $built.Commit
 $dispatchedAt = if ($built.DispatchedAt) { $built.DispatchedAt } else { 'none (not a GitHub Actions run)' }
 $run = if ($env:GITHUB_RUN_ID) {

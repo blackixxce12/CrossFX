@@ -715,22 +715,39 @@ function Assert-SetupDescription([string]$setup, [switch]$CiServer, [switch]$Upg
 # (Commit), and GITHUB_SHA apart (DispatchedAt). A workflow_dispatch run with a ref - the gate's kit
 # for a T-M8a repeat on a fixed commit (R4-2), packages.yml called by release.yml with ref: <tag> -
 # builds the commit it checked out, while GITHUB_SHA names the head of the branch the run was
-# started from: never the same thing. Throws when git cannot name the tree's commit.
-function Get-BuildCommit([string]$root) {
+# started from: never the same thing. When git cannot name the tree's commit it throws in CI
+# (-InCi: a build there is always of a checkout, and a record without its commit is worth nothing);
+# elsewhere - GitHub's "Source code (zip)" of a release, a `git archive` tarball, which README.md
+# documents as a way to build on Windows - the commit is the word 'unknown' (UnknownCommit) with a
+# warning, as the staged-files check of build-windows.ps1 goes on without a commit outside CI
+# (fix round 2 of wave 3b, v1-1). check-release-assets.sh refuses a release record whose sha= is not
+# a full commit, so such a build can never be published.
+$UnknownCommit = 'unknown'
+function Get-BuildCommit([string]$root, [switch]$InCi) {
+    $reason = $null
+    $head = ''
     $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $git) {
-        throw "git is not on PATH: the commit of $root cannot be named"
+        $reason = "git is not on PATH: the commit of $root cannot be named"
+    } else {
+        $previous = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $head = (& $git.Source -C $root rev-parse --verify --quiet 'HEAD^{commit}' 2>$null | Out-String).Trim()
+            $code = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previous
+        }
+        if ($code -ne 0 -or $head -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') {
+            $reason = "git cannot name the checked-out commit of $root (exit code $code, '$head')"
+        }
     }
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $head = (& $git.Source -C $root rev-parse --verify --quiet 'HEAD^{commit}' 2>$null | Out-String).Trim()
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $previous
-    }
-    if ($code -ne 0 -or $head -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') {
-        throw "git cannot name the checked-out commit of $root (exit code $code, '$head')"
+    if ($reason) {
+        if ($InCi) {
+            throw $reason
+        }
+        Write-Warning "$reason; the build record says '$UnknownCommit' (not a git checkout, or no git)."
+        $head = $UnknownCommit
     }
     return [pscustomobject]@{
         Commit = $head

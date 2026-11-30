@@ -441,7 +441,7 @@ if ($FxvadDir) {
 }
 # The commit this build is of, for its build record: the checkout's, never GITHUB_SHA (which names
 # the branch head a run with a ref was started from; Get-BuildCommit).
-$builtCommit = Get-BuildCommit $root
+$builtCommit = Get-BuildCommit $root -InCi:$inCi
 # Set once check-msi-image.ps1 has passed on the .msi's administrative image (T-B3, T-B9, T-B10).
 $msiImageChecked = $false
 
@@ -1096,10 +1096,13 @@ foreach ($artifact in $artefacts) {
 # uploads it beside the packages as an artefact of its own (never one named package-*), and
 # release.yml's publish job reads it (T-R10: no release from a run whose Windows build had
 # -CrashTest or -UpgradeStamp, or whose version stamp carries their suffix; T-R8: the driver both
-# installers carry or neither). sha= is the checked-out commit the build is of, dispatched-at= the
-# run's GITHUB_SHA (another commit in a run given a ref). t-b10-stage=passed says T-B10's scan of
-# the stage, the driver's tree, the helper and the DLL passed (inverted: the crash-test build's
-# own check); admin-image-checks=passed that check-msi-image.ps1 passed on the published .msi's
+# installers carry or neither). sha= is the checked-out commit the build is of (the word 'unknown'
+# outside a git checkout and outside CI; a release record must name a commit). event=,
+# dispatched-ref= and dispatched-at= are the run's own GITHUB_EVENT_NAME, GITHUB_REF and GITHUB_SHA:
+# in a run given a ref (the gate kit's T-M8a repeat, a release.yml dispatch) they name the branch
+# the run was started from and its head, another commit than sha=. t-b10-stage=passed says T-B10's
+# scan of the stage, the driver's tree, the helper and the DLL passed (inverted: the crash-test
+# build's own check); admin-image-checks=passed that check-msi-image.ps1 passed on the published .msi's
 # administrative image (T-B3, T-B9, T-B10), which the publish job requires of every record that
 # lists a .msi. One key=value per line, ASCII, LF.
 $record = @(
@@ -1115,7 +1118,7 @@ $record = @(
     "file-version=$Version",
     "release-build=$(($env:CROSSFX_RELEASE_BUILD -eq '1').ToString().ToLowerInvariant())",
     "event=$($env:GITHUB_EVENT_NAME)",
-    "ref=$($env:GITHUB_REF)",
+    "dispatched-ref=$($env:GITHUB_REF)",
     "sha=$($builtCommit.Commit)",
     "dispatched-at=$($builtCommit.DispatchedAt)",
     "t-b10-stage=$(if ($CrashTest) { 'inverted' } else { 'passed' })",
