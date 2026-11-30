@@ -702,6 +702,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossfx-hardening"
+version = "1.0.0"
+dependencies = [
+ "crossfx-core",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "crossfx-preset"
 version = "1.0.0"
 dependencies = [

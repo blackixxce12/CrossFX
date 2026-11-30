@@ -9,6 +9,7 @@ members = [
     "crates/crossfx-audio",
     "crates/crossfx-ui",
     "crates/crossfx-app",
+    "crates/crossfx-hardening",
 ]
 
 [workspace.package]

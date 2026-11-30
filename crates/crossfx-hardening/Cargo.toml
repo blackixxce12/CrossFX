@@ -1,0 +1,43 @@
+[package]
+name = "crossfx-hardening"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The hardening CrossFX's elevated helpers share: the place check, the DLL search, the single-run lock and the journal rules (Windows only)"
+publish = false
+
+[lib]
+name = "crossfx_hardening"
+path = "src/lib.rs"
+
+# Windows only: on every other target the library is empty (`src/lib.rs`), so a Linux build and
+# its tests are what they were before this crate.
+[target.'cfg(windows)'.dependencies]
+# The record's value type (`fxvad::RegValue`) and its version: the journal writes the formats
+# crossfx-core defines and never a copy of them.
+crossfx-core = { workspace = true }
+windows = { workspace = true, features = [
+    # Handles, errors, `BOOL`: everything below needs them.
+    "Win32_Foundation",
+    # The known folder of Program Files (`SHGetKnownFolderPath`) and the COM allocator it hands
+    # its string out with.
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+    # 8.3 names resolved to long ones (`GetLongPathNameW`).
+    "Win32_Storage_FileSystem",
+    # `SetDefaultDllDirectories`.
+    "Win32_System_LibraryLoader",
+    # The boundary descriptor, the private namespace, its mutex, the process token.
+    "Win32_System_Threading",
+    "Win32_Security",
+    # A security descriptor from SDDL and back.
+    "Win32_Security_Authorization",
+    # The journal's protected key.
+    "Win32_System_Registry",
+] }
+windows-core = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The tests' scratch directories (`crossfx_core::test_support`).
+crossfx-core = { workspace = true, features = ["test-support"] }
