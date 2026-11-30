@@ -170,10 +170,12 @@ foreach ($source in $sources) {
     Copy-Item -LiteralPath $source -Destination (Join-Path $partial $leaf)
 }
 
-$commit = $env:GITHUB_SHA
-if (-not $commit) {
-    $commit = (& git -C $root rev-parse HEAD 2>$null | Out-String).Trim()
-}
+# The commit the kit's builds are of: the checkout's (a T-M8a repeat dispatches this workflow with
+# ref = the fixed commit, R4-2), and the run's GITHUB_SHA apart, which names the head of the branch
+# the run was started from (Get-BuildCommit).
+$built = Get-BuildCommit $root
+$commit = $built.Commit
+$dispatchedAt = if ($built.DispatchedAt) { $built.DispatchedAt } else { 'none (not a GitHub Actions run)' }
 $run = if ($env:GITHUB_RUN_ID) {
     "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID) (attempt $($env:GITHUB_RUN_ATTEMPT))"
 } else {
@@ -183,6 +185,9 @@ $info = @(
     'CrossFX: the driver gate''s kit (driver design rev 3, section 8). Never published.',
     "commit:  $commit",
     "run:     $run",
+    "started: $dispatchedAt",
+    '         (GITHUB_SHA: the head of the branch the run was started from; every build of this',
+    '         kit is of the commit above, the checked-out tree, which a run given a ref differs from)',
     "made:    $([DateTime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss')) UTC",
     '',
     "the gate's build ($($gate.Version)):",

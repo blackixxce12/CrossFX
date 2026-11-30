@@ -952,6 +952,69 @@ Test-Case 'T-M8a''s crash-test build: the gate''s commit, its own crossfx.exe, t
     $bad.InnoFiles = @($bad.InnoFiles | Where-Object { -not $_.StartsWith('fxvad.sys|') })
     Assert-Throws { Assert-CrashTestFacts $gate $bad } '' 'no driver'
 }
+# ---- the commit a build and a kit are of (fix round 1 of wave 3b, pa1/pb3) ----
+
+# A made-up repository of two commits, checked out at the first, with GITHUB_SHA naming the second:
+# a workflow_dispatch run given a ref (the T-M8a repeat's kit, R4-2) builds the checked-out commit,
+# and GITHUB_SHA is only where the run was started from.
+function Invoke-FixtureGit([string]$dir, [string[]]$arguments) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = (& git -C $dir -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false -c core.autocrlf=false @arguments 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw "git $($arguments -join ' '): $out" }
+        return $out
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+}
+Test-Case 'the build''s commit: the checked-out tree''s, and GITHUB_SHA apart' {
+    $repo = Join-Path $WorkDir 'commit-fixture'
+    [void](New-Item -ItemType Directory -Path $repo)
+    [void](Invoke-FixtureGit $repo @('init', '-q'))
+    [System.IO.File]::WriteAllText((Join-Path $repo 'a.txt'), 'one')
+    [void](Invoke-FixtureGit $repo @('add', 'a.txt'))
+    [void](Invoke-FixtureGit $repo @('commit', '-q', '-m', 'one'))
+    $first = Invoke-FixtureGit $repo @('rev-parse', 'HEAD')
+    [System.IO.File]::WriteAllText((Join-Path $repo 'a.txt'), 'two')
+    [void](Invoke-FixtureGit $repo @('commit', '-q', '-a', '-m', 'two'))
+    $second = Invoke-FixtureGit $repo @('rev-parse', 'HEAD')
+    [void](Invoke-FixtureGit $repo @('checkout', '-q', '--detach', $first))
+    $saved = $env:GITHUB_SHA
+    try {
+        $env:GITHUB_SHA = $second
+        $got = Get-BuildCommit $repo
+        if ($got.Commit -ne $first) { throw "the commit is $($got.Commit), not the checked-out $first" }
+        if ($got.DispatchedAt -ne $second) { throw "dispatched-at is $($got.DispatchedAt), not GITHUB_SHA $second" }
+        if ($first -eq $second) { throw 'the fixture''s two commits are one' }
+        $env:GITHUB_SHA = ''
+        $got = Get-BuildCommit $repo
+        if ($got.Commit -ne $first -or $got.DispatchedAt) { throw "outside Actions: $($got.Commit) / '$($got.DispatchedAt)'" }
+        # The repository itself names a commit too.
+        if ((Get-BuildCommit $root).Commit -notmatch '^[0-9a-f]{40}$') { throw 'the repository''s own commit' }
+    } finally {
+        $env:GITHUB_SHA = $saved
+    }
+    $plain = Join-Path $WorkDir 'commit-fixture-not-git'
+    [void](New-Item -ItemType Directory -Path $plain)
+    $env:GIT_CEILING_DIRECTORIES = $WorkDir
+    try {
+        Assert-Throws { Get-BuildCommit $plain } 'git cannot name the checked-out commit'
+    } finally {
+        Remove-Item Env:\GIT_CEILING_DIRECTORIES
+    }
+}
+Test-Case 'the build record and the kit take the commit from Get-BuildCommit, never GITHUB_SHA alone' {
+    $build = [System.IO.File]::ReadAllText((Join-Path $here 'build-windows.ps1'))
+    $kit = [System.IO.File]::ReadAllText((Join-Path $here 'gate-kit.ps1'))
+    foreach ($text in @($build, $kit)) {
+        if ($text -notmatch 'Get-BuildCommit \$root') { throw 'no Get-BuildCommit call' }
+        if ($text -match '\$env:GITHUB_SHA') { throw 'GITHUB_SHA read directly' }
+    }
+    if (-not $build.Contains('"sha=$($builtCommit.Commit)"') -or -not $build.Contains('"dispatched-at=$($builtCommit.DispatchedAt)"')) { throw 'the build record''s sha= and dispatched-at= lines' }
+    if (-not $kit.Contains('"commit:  $commit"') -or -not $kit.Contains('$commit = $built.Commit')) { throw 'kit-info.txt''s commit line' }
+}
+
 Write-Output ''
 Write-Output "$($script:passed) passed, $($script:failures.Count) failed"
 if ($script:failures.Count -gt 0) { exit 1 }

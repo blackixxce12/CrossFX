@@ -709,6 +709,35 @@ function Assert-SetupDescription([string]$setup, [switch]$CiServer, [switch]$Upg
     }
 }
 
+# --------------------------------------------------------------- the commit a build is of
+
+# The commit a build, its build record and the gate's kit are of: the checked-out tree's HEAD
+# (Commit), and GITHUB_SHA apart (DispatchedAt). A workflow_dispatch run with a ref - the gate's kit
+# for a T-M8a repeat on a fixed commit (R4-2), packages.yml called by release.yml with ref: <tag> -
+# builds the commit it checked out, while GITHUB_SHA names the head of the branch the run was
+# started from: never the same thing. Throws when git cannot name the tree's commit.
+function Get-BuildCommit([string]$root) {
+    $git = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $git) {
+        throw "git is not on PATH: the commit of $root cannot be named"
+    }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $head = (& $git.Source -C $root rev-parse --verify --quiet 'HEAD^{commit}' 2>$null | Out-String).Trim()
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+    }
+    if ($code -ne 0 -or $head -notmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') {
+        throw "git cannot name the checked-out commit of $root (exit code $code, '$head')"
+    }
+    return [pscustomobject]@{
+        Commit = $head
+        DispatchedAt = [string]$env:GITHUB_SHA
+    }
+}
+
 # --------------------------------------------------------------- what a build may be given
 
 # The manifest's top-level bundle = true | false (packaging\windows\fxvad\manifest.toml; the keys

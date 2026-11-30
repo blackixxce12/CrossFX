@@ -439,6 +439,11 @@ if ($FxvadDir) {
         throw $refusal
     }
 }
+# The commit this build is of, for its build record: the checkout's, never GITHUB_SHA (which names
+# the branch head a run with a ref was started from; Get-BuildCommit).
+$builtCommit = Get-BuildCommit $root
+# Set once check-msi-image.ps1 has passed on the .msi's administrative image (T-B3, T-B9, T-B10).
+$msiImageChecked = $false
 
 # --------------------------------------------------------------------------------- the version
 
@@ -1011,6 +1016,7 @@ if ($installers) {
             }
             Write-Step "T-B3, T-B9: the administrative image of $(Split-Path -Leaf $msi)"
             Invoke-Tool (Join-Path $PSHOME 'powershell.exe') $arguments (Join-Path $work 'check-msi-image.log')
+            $msiImageChecked = $true
         }
         $artefacts.Add($msi)
     }
@@ -1090,7 +1096,12 @@ foreach ($artifact in $artefacts) {
 # uploads it beside the packages as an artefact of its own (never one named package-*), and
 # release.yml's publish job reads it (T-R10: no release from a run whose Windows build had
 # -CrashTest or -UpgradeStamp, or whose version stamp carries their suffix; T-R8: the driver both
-# installers carry or neither). One key=value per line, ASCII, LF.
+# installers carry or neither). sha= is the checked-out commit the build is of, dispatched-at= the
+# run's GITHUB_SHA (another commit in a run given a ref). t-b10-stage=passed says T-B10's scan of
+# the stage, the driver's tree, the helper and the DLL passed (inverted: the crash-test build's
+# own check); admin-image-checks=passed that check-msi-image.ps1 passed on the published .msi's
+# administrative image (T-B3, T-B9, T-B10), which the publish job requires of every record that
+# lists a .msi. One key=value per line, ASCII, LF.
 $record = @(
     'schema=1',
     "edition=$Edition",
@@ -1105,7 +1116,10 @@ $record = @(
     "release-build=$(($env:CROSSFX_RELEASE_BUILD -eq '1').ToString().ToLowerInvariant())",
     "event=$($env:GITHUB_EVENT_NAME)",
     "ref=$($env:GITHUB_REF)",
-    "sha=$($env:GITHUB_SHA)"
+    "sha=$($builtCommit.Commit)",
+    "dispatched-at=$($builtCommit.DispatchedAt)",
+    "t-b10-stage=$(if ($CrashTest) { 'inverted' } else { 'passed' })",
+    "admin-image-checks=$(if ($msiImageChecked) { 'passed' } else { 'not-run' })"
 ) + @($artefacts | ForEach-Object { "artefact=$(Split-Path -Leaf $_)" })
 [System.IO.File]::WriteAllText((Join-Path $work 'build-record.txt'), (($record -join "`n") + "`n"), (New-Object System.Text.ASCIIEncoding))
 Write-Host "Build record: $(Join-Path $work 'build-record.txt')"
