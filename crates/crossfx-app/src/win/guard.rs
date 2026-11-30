@@ -19,7 +19,7 @@
 //! Its start never depends on anything of the engine's — not the mode, not the console rule — and
 //! starts nothing of the crash-test build's (the driver design §4.8, T-M8a: that build's timer runs
 //! only in the main application instance, never under `--guard`). It inherits no handle of
-//! CrossFX's, nor does the instance it restarts ([`spawn_detached`]), and it logs to `guard.log`
+//! CrossFX's, nor does the instance it restarts (`spawn_detached`), and it logs to `guard.log`
 //! in CrossFX's local folder ([`init_log`]).
 //!
 //! **A kill by name ends it too.** The guard runs the same image as CrossFX, as CrossFX's child:
