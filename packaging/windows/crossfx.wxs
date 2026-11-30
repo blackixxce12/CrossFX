@@ -19,8 +19,10 @@
   driver design rev 3, section 3.5):
 
     Fxvad=1             the driver-bearing form: the feature FxvadDriver and the driver's licences
-    MsiActionsFile      target\release\crossfx_msi_actions.dll, the two immediate custom actions
-                        this form needs beside WiX's own: the run's id and the restart
+    MsiActionsFile      target\release\crossfx_msi_actions.dll, the three custom actions this form
+                        needs beside WiX's own: two immediate (the run's id and the restart) and
+                        one deferred (FxvadOutcomeEnsure, which records a driver step whose
+                        helper left no outcome as failed)
     DriverStageDir      the driver tree, staged apart from StageDir (which never holds drivers\):
                         <dir>\drivers\fxvad\{LICENSE,license.rtf,NOTICE.txt} and
                         <dir>\drivers\fxvad\x64\{fxvad.inf,fxvad.sys,fxvadntamd64.cat}, the INF
@@ -244,8 +246,9 @@
     <!-- The edition, recorded and never inferred (driver design rev 3, D18): CrossFX trusts these
          only when it runs from the installed crossfx.exe. Removed with the package; the key
          itself (crossfx_core::fxvad::INSTALL_KEY) also holds the helper's FxvadOutcome and
-         FxvadOutcomeTime and, under it, CrossFX's record, which only the helper writes and
-         deletes, so this package deletes no key there. -->
+         FxvadOutcomeTime (written by the helper, or by this package's FxvadOutcomeEnsure with 20
+         where the helper left none) and, under it, CrossFX's record, which only the helper
+         writes and deletes, so this package deletes no key there. -->
     <Component Id="EditionValues" Directory="INSTALLFOLDER">
       <RegistryValue Root="HKLM" Key="SOFTWARE\CrossFX" Name="Edition" Type="string" Value="msi"
                      KeyPath="yes" />

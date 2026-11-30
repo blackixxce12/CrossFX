@@ -416,8 +416,9 @@ Source: "{#FxvadDir}\x64\fxvadntamd64.cat"; DestDir: "{app}\drivers\fxvad\x64"; 
 
 [Registry]
 ; The edition, recorded and never inferred (D18): the app trusts these only when it runs from the
-; installed crossfx.exe. HKLM\SOFTWARE\CrossFX also holds the helper's FxvadOutcome and its record
-; (Fxvad), which only the helper writes; the key goes only once it is empty.
+; installed crossfx.exe. HKLM\SOFTWARE\CrossFX also holds the helper's FxvadOutcome (or the setup
+; program's own, 20, where the helper left none) and the helper's record (Fxvad), which only the
+; helper writes; the key goes only once it is empty.
 Root: HKLM64; Subkey: "SOFTWARE\CrossFX"; ValueType: string; ValueName: "Edition"; ValueData: "setup"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKLM64; Subkey: "SOFTWARE\CrossFX"; ValueType: dword; ValueName: "FxvadBundled"; ValueData: "{#FxvadBundled}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 
@@ -440,9 +441,10 @@ const
   // The preprocessor's list above (Shipped), apostrophes doubled for Pascal: "70's.fac".
   ShippedFiles = '{#StringChange(Shipped, "'", "''")}';
   // CrossFX's key (crossfx_core::fxvad::INSTALL_KEY), which holds the edition values ([Registry])
-  // and the helper's FxvadOutcome and FxvadOutcomeTime (crossfx_core::fxvad::FXVAD_OUTCOME*), and
-  // under it CrossFX's record of the device its helper installed (crossfx_core::fxvad::RECORD_KEY):
-  // the record exists only while CrossFX owns something, and only the helper writes or deletes it.
+  // and the helper's FxvadOutcome and FxvadOutcomeTime (crossfx_core::fxvad::FXVAD_OUTCOME*; the
+  // setup program itself writes FxvadOutcome = 20 where the helper left none), and under it
+  // CrossFX's record of the device its helper installed (crossfx_core::fxvad::RECORD_KEY): the
+  // record exists only while CrossFX owns something, and only the helper writes or deletes it.
   CrossFxKey = 'SOFTWARE\CrossFX';
   FxvadRecordKey = 'SOFTWARE\CrossFX\Fxvad';
   // The original FxSound's Windows Installer upgrade code (crossfx_core::fxvad::
