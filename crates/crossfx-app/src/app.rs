@@ -4680,7 +4680,12 @@ fn engine_error_notice(message: &str) -> String {
         "No microphones are present"
     } else if is(AudioError::DeviceNotPresent) {
         "The selected device is not present"
-    } else if is(AudioError::DeviceUnavailable) {
+    } else if is(AudioError::DeviceUnavailable)
+        // The Windows engine's exclusive-mode back-off (the driver design §4.6): the sentence
+        // 1.0 showed for the same hold, until the notices N1–N3 of their own (W7) replace it.
+        || is(AudioError::VirtualDeviceInExclusiveUse)
+        || is(AudioError::DeviceInExclusiveUse)
+    {
         "The audio device is unavailable"
     } else if message.starts_with(unavailable.trim_end()) {
         "PipeWire is not available"
@@ -8582,6 +8587,14 @@ mod tests {
             (
                 AudioError::VirtualInputDeviceInUse,
                 "The virtual cable is in use: choose another device or add a cable",
+            ),
+            (
+                AudioError::VirtualDeviceInExclusiveUse,
+                "The audio device is unavailable",
+            ),
+            (
+                AudioError::DeviceInExclusiveUse,
+                "The audio device is unavailable",
             ),
             (
                 AudioError::WindowsAudioUnavailable("IMMDeviceEnumerator: 0x80070422".to_owned()),

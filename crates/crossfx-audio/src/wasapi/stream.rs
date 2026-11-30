@@ -838,7 +838,7 @@ fn run(
     let Ok(mut dsp) = dsp.recv() else {
         return Ended::with(None, Outcome::Stopped);
     };
-    let outcome = stream(plan, &mut dsp, shared, ready);
+    let outcome = stream(plan, &mut dsp, shared, ready, events);
     match &outcome {
         Outcome::Stopped => {}
         other => log::info!("{} lane's stream ended: {other:?}", plan.direction.key()),
@@ -856,6 +856,7 @@ fn stream(
     dsp: &mut LaneDsp,
     shared: &StreamShared,
     ready: &Sender<Result<Opened, AudioError>>,
+    events: &Sender<Event>,
 ) -> Outcome {
     // Declared first, so dropped last: every COM object below is released before the thread
     // leaves the apartment.
@@ -874,6 +875,13 @@ fn stream(
             return Outcome::Failed(error);
         }
     };
+    // The lane's own sessions, watched for an exclusive-mode client taking either endpoint over
+    // while the stream runs (the driver design §4.6, item 5): dropped with the streams, on this
+    // thread. Declared after them, so unregistered first.
+    let _sessions = [
+        capture.watch_session(events, plan.direction, plan.generation, &plan.capture),
+        render.watch_session(events, plan.direction, plan.generation, &plan.render),
+    ];
     let format = capture.format();
     let channels = usize::from(format.channels);
     let targets = Targets::new(
@@ -1022,19 +1030,66 @@ fn open(plan: &StreamPlan) -> Result<(CaptureStream, RenderStream), AudioError> 
     let render_device = enumerator
         .device(&plan.render)
         .map_err(|error| open_error(&error))?;
-    let refused = |id: &str, what: &str, error: &windows_core::Error| {
+    let refused = |id: &str, side: Side, error: &windows_core::Error| {
+        let what = match side {
+            Side::Capture => "capture",
+            Side::Render => "render",
+        };
         if com::is_device_in_use(error) {
             log::warn!("{id}: no {what} stream: another application holds it in exclusive mode");
+            exclusive_error(plan.direction, side)
         } else {
             log::warn!("{id}: no {what} stream: {error}");
+            open_error(error)
         }
-        open_error(error)
     };
     let capture = CaptureStream::open(&capture_device, plan.source())
-        .map_err(|error| refused(&plan.capture, "capture", &error))?;
+        .map_err(|error| refused(&plan.capture, Side::Capture, &error))?;
     let render = RenderStream::open(&render_device, &capture.format())
-        .map_err(|error| refused(&plan.render, "render", &error))?;
+        .map_err(|error| refused(&plan.render, Side::Render, &error))?;
     Ok((capture, render))
+}
+
+/// Which of a lane's two streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// The stream captured: the virtual device looped back (output lane), the microphone (input).
+    Capture,
+    /// The stream rendered to: the real device (output lane), the cable (input).
+    Render,
+}
+
+/// The error a lane's stream held in exclusive mode by another application is reported as (the
+/// driver design §4.6, item 1): the virtual endpoint's hold or the real device's. The output lane
+/// captures its virtual device and renders to the real one; the input lane captures the real
+/// microphone and renders into its cable.
+pub(crate) const fn exclusive_error(direction: DeviceDirection, side: Side) -> AudioError {
+    match (direction, side) {
+        (DeviceDirection::Output, Side::Capture) | (DeviceDirection::Input, Side::Render) => {
+            AudioError::VirtualDeviceInExclusiveUse
+        }
+        (DeviceDirection::Output, Side::Render) | (DeviceDirection::Input, Side::Capture) => {
+            AudioError::DeviceInExclusiveUse
+        }
+    }
+}
+
+/// The endpoint of `plan` an exclusive-use `error` names ([`exclusive_error`]): the lane's virtual
+/// endpoint or its real device; `None` for any other error.
+pub(crate) fn exclusive_endpoint<'a>(plan: &'a StreamPlan, error: &AudioError) -> Option<&'a str> {
+    let virtual_side = match plan.direction {
+        DeviceDirection::Output => plan.capture.as_str(),
+        DeviceDirection::Input => plan.render.as_str(),
+    };
+    let real_side = match plan.direction {
+        DeviceDirection::Output => plan.render.as_str(),
+        DeviceDirection::Input => plan.capture.as_str(),
+    };
+    match error {
+        AudioError::VirtualDeviceInExclusiveUse => Some(virtual_side),
+        AudioError::DeviceInExclusiveUse => Some(real_side),
+        _ => None,
+    }
 }
 
 /// How much later than the loopback has a far frame the render device plays it, when its period

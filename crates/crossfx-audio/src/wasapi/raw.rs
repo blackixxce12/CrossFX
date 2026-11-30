@@ -117,6 +117,10 @@ pub(crate) enum RawRefusal<E> {
 /// Open the microphone of endpoint `id` RAW where `support` says it can be, with `raw`, and
 /// otherwise — or when `raw` fails — as in 1.0, with `processed`. The log says which, once.
 ///
+/// A RAW stream refused because another application holds the microphone in exclusive mode
+/// (`held`) is not tried again as in 1.0: that open would only be refused again, and the lane backs
+/// off on the first refusal (the driver design §4.6, item 2).
+///
 /// # Errors
 /// `processed`'s error, when the microphone cannot be opened either way.
 pub(crate) fn open_microphone<T, E: Display>(
@@ -124,6 +128,7 @@ pub(crate) fn open_microphone<T, E: Display>(
     support: RawSupport,
     raw: impl FnOnce() -> Result<T, RawRefusal<E>>,
     processed: impl FnOnce() -> Result<T, E>,
+    held: impl Fn(&E) -> bool,
 ) -> Result<(T, MicCapture), E> {
     let why = match support {
         RawSupport::Supported => match raw() {
@@ -135,6 +140,7 @@ pub(crate) fn open_microphone<T, E: Display>(
                 log::info!("{id}: RAW properties refused ({error})");
                 NotRaw::PropertiesRefused
             }
+            Err(RawRefusal::Open(error)) if held(&error) => return Err(error),
             Err(RawRefusal::Open(error)) => {
                 log::info!("{id}: no RAW stream ({error})");
                 NotRaw::OpenRefused
@@ -158,6 +164,9 @@ mod tests {
 
     use super::*;
 
+    /// The refusal the tests call an exclusive hold.
+    const HELD: &str = "held";
+
     /// Run [`open_microphone`] with `support`, a RAW attempt answering `raw` and a 1.0 open
     /// answering `processed`; count the calls of each.
     fn decide(
@@ -177,6 +186,7 @@ mod tests {
                 processeds.set(processeds.get() + 1);
                 processed
             },
+            |error: &&str| *error == HELD,
         );
         (outcome, raws.get(), processeds.get())
     }
@@ -252,6 +262,27 @@ mod tests {
             outcome,
             Ok(("processed", MicCapture::Processed(NotRaw::OpenRefused)))
         );
+        assert_eq!((raws, processeds), (1, 1));
+    }
+
+    /// T-U13's RAW row (the driver design §4.6, item 2): a microphone held in exclusive mode is
+    /// opened once, never again as in 1.0, and its hold is the error.
+    #[test]
+    fn a_raw_open_refused_by_an_exclusive_hold_is_not_tried_again_as_in_1_0() {
+        let (outcome, raws, processeds) = decide(
+            RawSupport::Supported,
+            Err(RawRefusal::Open(HELD)),
+            Ok("processed"),
+        );
+        assert_eq!(outcome, Err(HELD));
+        assert_eq!((raws, processeds), (1, 0));
+        // Refused properties are no hold: the 1.0 open is still tried (and meets the hold itself).
+        let (outcome, raws, processeds) = decide(
+            RawSupport::Supported,
+            Err(RawRefusal::Properties("E_NOINTERFACE")),
+            Err(HELD),
+        );
+        assert_eq!(outcome, Err(HELD));
         assert_eq!((raws, processeds), (1, 1));
     }
 

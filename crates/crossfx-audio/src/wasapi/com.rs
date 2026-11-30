@@ -1092,6 +1092,131 @@ fn follow(
     Ok(client)
 }
 
+/// Whether a session ended for the reason the exclusive-mode back-off acts on: another application
+/// took the endpoint in exclusive mode (`DisconnectReasonExclusiveModeOverride`; the driver design
+/// §4.6, item 5).
+fn ends_for_exclusive_use(reason: AudioSessionDisconnectReason) -> bool {
+    use windows::Win32::Media::Audio::DisconnectReasonExclusiveModeOverride;
+    reason == DisconnectReasonExclusiveModeOverride
+}
+
+/// A lane's own session's callback ([`LaneSession`]): it sends [`Event::ExclusiveOverride`] when
+/// the session is disconnected because another application took the endpoint exclusively, and
+/// nothing else.
+#[windows_core::implement(IAudioSessionEvents)]
+struct OverrideNotifier {
+    events: Sender<Event>,
+    direction: DeviceDirection,
+    generation: u64,
+    endpoint: String,
+}
+
+impl IAudioSessionEvents_Impl for OverrideNotifier_Impl {
+    fn OnDisplayNameChanged(&self, _: &PCWSTR, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnIconPathChanged(&self, _: &PCWSTR, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnSimpleVolumeChanged(&self, _: f32, _: BOOL, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnChannelVolumeChanged(
+        &self,
+        _: u32,
+        _: *const f32,
+        _: u32,
+        _: *const GUID,
+    ) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnStateChanged(&self, _: AudioSessionState) -> windows_core::Result<()> {
+        Ok(())
+    }
+
+    fn OnSessionDisconnected(
+        &self,
+        reason: AudioSessionDisconnectReason,
+    ) -> windows_core::Result<()> {
+        if ends_for_exclusive_use(reason) {
+            let _ = self.events.send(Event::ExclusiveOverride {
+                direction: self.direction,
+                generation: self.generation,
+                endpoint: self.endpoint.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The session of one of a lane's own streams, watched for being taken over by an exclusive-mode
+/// client (the driver design §4.6, item 5). Unregistered when dropped, on the stream's thread that
+/// made it, never from inside the callback.
+pub(crate) struct LaneSession {
+    session: IAudioSessionControl,
+    client: IAudioSessionEvents,
+}
+
+impl LaneSession {
+    /// Watch the session of `client`, an initialised stream of the lane of `direction` on
+    /// `endpoint`, stream `generation`; `None`, logged, when the session will not tell.
+    #[allow(unsafe_code)]
+    fn of(
+        client: &IAudioClient,
+        events: &Sender<Event>,
+        direction: DeviceDirection,
+        generation: u64,
+        endpoint: &str,
+    ) -> Option<Self> {
+        let watch = || -> windows_core::Result<Self> {
+            // SAFETY: the client is initialised (by its owner's `open`) and alive.
+            let session = unsafe { client.GetService::<IAudioSessionControl>() }?;
+            let notifier: IAudioSessionEvents = OverrideNotifier {
+                events: events.clone(),
+                direction,
+                generation,
+                endpoint: endpoint.to_owned(),
+            }
+            .into();
+            // SAFETY: both are alive; the session keeps a reference to the notifier until it is
+            // unregistered, which `Drop` does.
+            unsafe { session.RegisterAudioSessionNotification(&notifier) }?;
+            Ok(Self {
+                session,
+                client: notifier,
+            })
+        };
+        watch()
+            .map_err(|error| {
+                log::debug!(
+                    "{endpoint}: the lane's session is not watched for exclusive use: {error}"
+                );
+            })
+            .ok()
+    }
+}
+
+impl Drop for LaneSession {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: both are alive (owned by `self`), and this is the client registered in `of`.
+        if let Err(error) = unsafe {
+            self.session
+                .UnregisterAudioSessionNotification(&self.client)
+        } {
+            log::debug!("unregistering a lane's session notifications: {error}");
+        }
+    }
+}
+
 /// Have every session another process opens on `manager`'s endpoint sent to `events` as an
 /// [`Event::Session`] of `endpoint`; the client registered, to unregister ([`SessionWatch`]).
 #[allow(unsafe_code)]
@@ -1264,6 +1389,18 @@ pub(crate) enum Packet<'a> {
 }
 
 impl CaptureStream {
+    /// Watch this stream's session for an exclusive-mode client taking the endpoint over
+    /// ([`LaneSession`]).
+    pub(crate) fn watch_session(
+        &self,
+        events: &Sender<Event>,
+        direction: DeviceDirection,
+        generation: u64,
+        endpoint: &str,
+    ) -> Option<LaneSession> {
+        LaneSession::of(&self.client, events, direction, generation, endpoint)
+    }
+
     /// Open a capture stream of `source` on `device`.
     ///
     /// The stream is event-driven when the endpoint allows it — a loopback stream signals its
@@ -1298,6 +1435,7 @@ impl CaptureStream {
                             None,
                         )
                     },
+                    is_device_in_use,
                 )
                 .map(|(mut stream, capture)| {
                     stream.raw = Some(capture.is_raw());
@@ -1396,6 +1534,9 @@ impl CaptureStream {
         // `event` bound before `client`, so dropped after it on the early returns below: tidiness.
         let (event, client) = match started {
             Ok(()) => (Some(event), evented),
+            // Held in exclusive mode by another application: a second client would only be refused
+            // again, and the lane backs off on the first refusal (the driver design §4.6, item 2).
+            Err(error) if !polls_after(&error) => return Err(error),
             Err(error) => {
                 log::debug!("capture without an event ({error}); polling instead");
                 let polled = fresh()?;
@@ -1595,6 +1736,18 @@ pub(crate) struct RenderStream {
 }
 
 impl RenderStream {
+    /// Watch this stream's session for an exclusive-mode client taking the endpoint over
+    /// ([`LaneSession`]).
+    pub(crate) fn watch_session(
+        &self,
+        events: &Sender<Event>,
+        direction: DeviceDirection,
+        generation: u64,
+        endpoint: &str,
+    ) -> Option<LaneSession> {
+        LaneSession::of(&self.client, events, direction, generation, endpoint)
+    }
+
     /// Open a render stream on `device` at `format` — the lane's own, whatever the device mixes
     /// at: `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM` with the default-quality resampler has the engine
     /// convert the rate and the channels, so the ring and the chain never do. That is what lets
@@ -1984,8 +2137,20 @@ pub(crate) fn is_format_refused(error: &windows_core::Error) -> bool {
 
 /// Whether `error` is the device being held by another application in exclusive mode.
 pub(crate) fn is_device_in_use(error: &windows_core::Error) -> bool {
+    in_use_code(error.code())
+}
+
+/// Whether `code` is `AUDCLNT_E_DEVICE_IN_USE`.
+fn in_use_code(code: windows_core::HRESULT) -> bool {
     use windows::Win32::Media::Audio::AUDCLNT_E_DEVICE_IN_USE;
-    error.code() == AUDCLNT_E_DEVICE_IN_USE
+    code == AUDCLNT_E_DEVICE_IN_USE
+}
+
+/// Whether a capture stream whose event-driven `Initialize` failed with `error` is tried again
+/// polled, on a second client: for any reason but the device being held exclusively (the driver
+/// design §4.6, item 2), which a second client would only meet again.
+fn polls_after(error: &windows_core::Error) -> bool {
+    !in_use_code(error.code())
 }
 
 #[cfg(test)]
@@ -2001,6 +2166,27 @@ mod tests {
         assert_eq!(gain_of(false, f32::NAN, 0.0), 0.0);
         assert_eq!(gain_of(false, 1.0, f32::NEG_INFINITY), 0.0);
         assert_eq!(gain_of(false, 1.0, 6.0), 1.0, "never above unity");
+    }
+
+    /// T-U13, the polled-fallback rule on its own (the driver design §4.6, item 2): a second,
+    /// polled client only after an event-mode refusal for another reason than the exclusive hold.
+    #[test]
+    fn a_capture_stream_is_polled_after_any_refusal_but_an_exclusive_hold() {
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED,
+            AUDCLNT_E_UNSUPPORTED_FORMAT,
+        };
+        let held = windows_core::Error::from(AUDCLNT_E_DEVICE_IN_USE);
+        assert!(is_device_in_use(&held));
+        assert!(!polls_after(&held), "held: no second client");
+        for other in [
+            windows_core::Error::from(AUDCLNT_E_UNSUPPORTED_FORMAT),
+            windows_core::Error::from(AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED),
+            windows_core::Error::from(windows::Win32::Foundation::E_INVALIDARG),
+        ] {
+            assert!(!is_device_in_use(&other));
+            assert!(polls_after(&other), "{other}: polled on a second client");
+        }
     }
 
     #[test]

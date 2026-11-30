@@ -457,6 +457,14 @@ pub(crate) enum Event {
         direction: DeviceDirection,
         generation: u64,
     },
+    /// One of a lane's own sessions — stream `generation`'s, on `endpoint` — was disconnected
+    /// because another application took the endpoint in exclusive mode
+    /// (`DisconnectReasonExclusiveModeOverride`; the driver design §4.6, item 5).
+    ExclusiveOverride {
+        direction: DeviceDirection,
+        generation: u64,
+        endpoint: String,
+    },
 }
 
 /// Start the WASAPI engine with `options` and hand back the GUI's handle to it.
@@ -1166,6 +1174,36 @@ struct Lane {
     wake_mute_until: Option<Instant>,
     /// The engine holds the lane silent (the sleep).
     system_mute: bool,
+    /// The exclusive-mode latch (the driver design §4.6): another application holds one of the
+    /// lane's endpoints exclusively, and the lane waits, stopped and with its default given back,
+    /// until something changes ([`Latch`]).
+    exclusive: Option<Latch>,
+    /// The generation of the lane's last stream started: an [`Event::ExclusiveOverride`] of an
+    /// older one is stale.
+    generation: u64,
+}
+
+/// What a lane's exclusive-mode latch holds: the endpoint another application holds in exclusive
+/// mode, and the plan the lane was refused on — its virtual endpoint and its real device.
+///
+/// While the lane's rules give a plan with the held endpoint in it, they make no attempt: no
+/// timer, no poll and no unrelated device event clears the latch — the rules moving the lane by
+/// themselves, onto a device plugged in, included. Whatever clears it allows one attempt: the
+/// user's power, device pick, mode change or "Try again" (`UiToAudio::Restart`), the held endpoint
+/// or the real device changing in the endpoint list, a wake from sleep, a default change (neither
+/// CrossFX's own nor the original FxSound's) that moves the lane's plan, and a plan without the
+/// held endpoint. A hold met again latches again at once, with no backoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Latch {
+    /// The endpoint held: the lane's virtual endpoint or its real device.
+    held: String,
+    /// The lane's virtual endpoint when it was refused (the playback side it stands on).
+    virtual_endpoint: String,
+    /// Its real device then.
+    target: String,
+    /// A default of the lane's direction moved since, neither by CrossFX nor by the original
+    /// FxSound: a plan that differs from this one is then worth its attempt.
+    default_moved: bool,
 }
 
 impl Lane {
@@ -1199,6 +1237,8 @@ impl Lane {
             wake_wait: None,
             wake_mute_until: None,
             system_mute: false,
+            exclusive: None,
+            generation: 0,
         }
     }
 
@@ -1509,7 +1549,8 @@ impl<S: System> Engine<S> {
     fn refresh_endpoints(&mut self, now: Instant) -> bool {
         match self.system.endpoints() {
             Ok(endpoints) => {
-                self.endpoints = endpoints;
+                let before = std::mem::replace(&mut self.endpoints, endpoints);
+                self.clear_latches_on_change(&before);
                 self.connection_error = None;
                 self.endpoint_retry = None;
             }
@@ -1943,6 +1984,15 @@ impl<S: System> Engine<S> {
                 self.mark_enabled_lanes();
             }
             UiToAudio::SetAsDefault { direction, want } => {
+                if self.lanes.get(direction).want_default != want {
+                    // The power, off or on: a latch allows one attempt.
+                    let why = if want {
+                        "the power is on"
+                    } else {
+                        "the power is off"
+                    };
+                    self.clear_latch(direction, why);
+                }
                 let lane = self.lanes.get_mut(direction);
                 if lane.want_default != want {
                     log::info!(
@@ -1963,6 +2013,8 @@ impl<S: System> Engine<S> {
             }
             UiToAudio::Restart => {
                 for direction in DeviceDirection::ALL {
+                    // "Try again" (the notices N1–N3): each latch allows one attempt.
+                    self.clear_latch(direction, "asked to try again");
                     self.stop_lane(direction, Stop::Keep);
                 }
                 self.devices_dirty = true;
@@ -2063,6 +2115,9 @@ impl<S: System> Engine<S> {
         }
         log::info!("sound mode: {mode} chosen");
         self.audio_mode = mode;
+        for direction in DeviceDirection::ALL {
+            self.clear_latch(direction, "another sound mode was chosen");
+        }
         if self.mode.is_some() {
             // Resolved on the endpoints as last read; before the first read the read resolves it.
             self.resolve_mode();
@@ -2199,6 +2254,7 @@ impl<S: System> Engine<S> {
         lane.next_attempt = now;
         lane.last_error = None;
         lane.wake_wait = None;
+        self.clear_latch(direction, "the user picked a device");
         self.apply_rules(direction, now);
         self.publish_attachment(direction);
     }
@@ -2232,6 +2288,7 @@ impl<S: System> Engine<S> {
         } else if coming_into_force && !picked {
             preference.start_over = true;
         }
+        self.clear_latch(direction, "the user ranked the devices");
         let lane = self.lanes.get_mut(direction);
         lane.needs_rules = lane.enabled;
     }
@@ -2245,6 +2302,7 @@ impl<S: System> Engine<S> {
         let lane = self.lanes.get_mut(direction);
         lane.enabled = false;
         lane.needs_rules = false;
+        lane.exclusive = None;
         lane.previous_names.clear();
         lane.attempts = 0;
         lane.last_error = None;
@@ -2358,6 +2416,7 @@ impl<S: System> Engine<S> {
         }
         log::info!("the system woke: both lanes look for their devices again");
         for direction in DeviceDirection::ALL {
+            self.clear_latch(direction, "the system woke");
             if self
                 .lane_events
                 .get(direction)
@@ -2475,6 +2534,11 @@ impl<S: System> Engine<S> {
                     self.collect_left_behind(direction);
                 }
             }
+            Event::ExclusiveOverride {
+                direction,
+                generation,
+                endpoint,
+            } => self.exclusive_override(direction, generation, &endpoint, now),
         }
     }
 
@@ -2521,6 +2585,11 @@ impl<S: System> Engine<S> {
         // runs as much as at any other time, though: a cable just installed is given every role,
         // and where Windows put one is decided on all the same (`decide_default`).
         let original = direction == DeviceDirection::Output && self.original.is_some();
+        if !original && let Some(latch) = self.lanes.get_mut(direction).exclusive.as_mut() {
+            // Not CrossFX's own (the echoes are out) nor the original's: a plan of the lane's it
+            // changes is worth its one attempt (`Self::stays_latched`).
+            latch.default_moved = true;
+        }
         let pending = self.pending.get_mut(direction);
         // A role moved twice before the decision was moved from where it was before the first.
         let (before, original) = match pending.iter().position(|(pending, _)| *pending == role) {
@@ -2888,6 +2957,7 @@ impl<S: System> Engine<S> {
             return;
         };
         self.lanes.get_mut(direction).volume = None;
+        let plan = stream.plan().clone();
         let ended = stream.collect();
         let outcome = ended.outcome.clone();
         self.take_back(direction, ended);
@@ -2907,8 +2977,22 @@ impl<S: System> Engine<S> {
                 self.lanes.get_mut(direction).retry_later(now);
             }
             Outcome::Failed(error) => {
-                self.report_error(direction, error);
-                self.lanes.get_mut(direction).retry_later(now);
+                if let Some(held) = stream::exclusive_endpoint(&plan, &error) {
+                    let (virtual_endpoint, target) = match direction {
+                        DeviceDirection::Output => (plan.capture.clone(), plan.render.clone()),
+                        DeviceDirection::Input => (plan.render.clone(), plan.capture.clone()),
+                    };
+                    let latch = Latch {
+                        held: held.to_owned(),
+                        virtual_endpoint,
+                        target,
+                        default_moved: false,
+                    };
+                    self.latch(direction, latch, error, now);
+                } else {
+                    self.report_error(direction, error);
+                    self.lanes.get_mut(direction).retry_later(now);
+                }
             }
         }
     }
@@ -3399,6 +3483,12 @@ impl<S: System> Engine<S> {
             return;
         }
         self.lanes.get_mut(direction).held = false;
+        if self.stays_latched(direction, &virtual_device.render, &selection.target) {
+            // Another application holds one of the plan's endpoints exclusively: no attempt, and
+            // nothing claimed, until something changes (`Latch`).
+            self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
+            return;
+        }
         if direction == DeviceDirection::Input {
             // Who records from this cable, asked now: whether the microphone opens is decided on
             // it, and an answer from another cable, or from before the change that runs these
@@ -3488,11 +3578,147 @@ impl<S: System> Engine<S> {
                 self.disconnected = false;
             }
             Err(error) => {
-                self.report_error(direction, error);
-                self.lanes.get_mut(direction).retry_later(now);
+                let held = match error {
+                    AudioError::VirtualDeviceInExclusiveUse => Some(&virtual_device.render),
+                    AudioError::DeviceInExclusiveUse => Some(&selection.target),
+                    _ => None,
+                };
+                if let Some(held) = held {
+                    let latch = Latch {
+                        held: held.clone(),
+                        virtual_endpoint: virtual_device.render.clone(),
+                        target: selection.target.clone(),
+                        default_moved: false,
+                    };
+                    self.latch(direction, latch, error, now);
+                } else {
+                    self.report_error(direction, error);
+                    self.lanes.get_mut(direction).retry_later(now);
+                }
                 self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
             }
         }
+    }
+
+    // ---- the exclusive-mode back-off (the driver design §4.6) ---------------------------------
+
+    /// Latch `direction`'s lane on `latch`: another application holds one of its endpoints in
+    /// exclusive mode. The lane stops, gives its default back to the real device — so that other
+    /// programs keep their sound, unprocessed — reports `error` once and is not retried on a
+    /// timer: it waits until something clears the latch ([`Latch`]).
+    fn latch(&mut self, direction: DeviceDirection, latch: Latch, error: AudioError, now: Instant) {
+        log::warn!(
+            "{} lane: {} is held in exclusive mode by another application: the lane stops, gives \
+             the default back and waits for a change",
+            direction.key(),
+            latch.held
+        );
+        self.stop_lane(direction, Stop::HandBack);
+        let lane = self.lanes.get_mut(direction);
+        lane.exclusive = Some(latch);
+        // No backoff: the attempt a clear allows is made at once.
+        lane.attempts = 0;
+        lane.next_attempt = now;
+        self.report_error(direction, error);
+    }
+
+    /// Clear `direction`'s latch, if it has one, for `why`: the lane's rules make one attempt.
+    fn clear_latch(&mut self, direction: DeviceDirection, why: &str) {
+        let lane = self.lanes.get_mut(direction);
+        if let Some(latch) = lane.exclusive.take() {
+            log::info!(
+                "{} lane: {why}: one attempt on {}, held exclusively before",
+                direction.key(),
+                latch.held
+            );
+            lane.needs_rules = lane.enabled;
+        }
+    }
+
+    /// Whether `direction`'s lane stays latched on the plan its rules give now — `virtual_endpoint`
+    /// to `target` — or, when that plan differs from the one it was refused on, its one attempt
+    /// may be made (the latch cleared).
+    fn stays_latched(
+        &mut self,
+        direction: DeviceDirection,
+        virtual_endpoint: &str,
+        target: &str,
+    ) -> bool {
+        let Some(latch) = self.lanes.get_mut(direction).exclusive.as_mut() else {
+            return false;
+        };
+        let holds_it = latch.held == virtual_endpoint || latch.held == target;
+        let same = latch.virtual_endpoint == virtual_endpoint && latch.target == target;
+        if same || (holds_it && !latch.default_moved) {
+            // The plan it was refused on; or the rules moved the lane by themselves — a device
+            // plugged in, say — onto a plan that still has the held endpoint: no attempt for that
+            // (the driver design §4.6, item 4). The latch keeps the plan it was refused on, so
+            // that the device the lane was going to play to, unplugged again, clears nothing.
+            latch.default_moved = false;
+            return true;
+        }
+        let why = if holds_it {
+            "a default change moved the lane's plan"
+        } else {
+            "the lane's plan no longer has the held endpoint"
+        };
+        self.clear_latch(direction, why);
+        false
+    }
+
+    /// Clear each latch whose held endpoint or real device changed between the endpoint list
+    /// `before` and the one just read — removed, arriving again, or changing what its store says.
+    /// Any other device event clears nothing: a Bluetooth headset connecting, a monitor going to
+    /// sleep, a USB microphone plugged in.
+    fn clear_latches_on_change(&mut self, before: &[Endpoint]) {
+        for direction in DeviceDirection::ALL {
+            let Some(latch) = self.lanes.get(direction).exclusive.as_ref() else {
+                continue;
+            };
+            let changed = |id: &str| {
+                before.iter().find(|endpoint| endpoint.id == id)
+                    != self.endpoints.iter().find(|endpoint| endpoint.id == id)
+            };
+            if changed(&latch.held) || changed(&latch.target) {
+                self.clear_latch(direction, "its held endpoint or its device changed");
+            }
+        }
+    }
+
+    /// One of `direction`'s own sessions — stream `generation`'s, on `endpoint` — was taken over by
+    /// an exclusive-mode client while it ran: latched as a refused open is, unless the event is
+    /// stale (an older stream's) or the lane is latched already.
+    fn exclusive_override(
+        &mut self,
+        direction: DeviceDirection,
+        generation: u64,
+        endpoint: &str,
+        now: Instant,
+    ) {
+        let lane = self.lanes.get(direction);
+        if lane.exclusive.is_some() || lane.generation != generation {
+            return;
+        }
+        let (Some(device), Some(target)) = (lane.virtual_device.as_ref(), lane.target.as_ref())
+        else {
+            return;
+        };
+        let virtual_endpoint = device.render.clone();
+        let target = target.clone();
+        let error = if endpoint == virtual_endpoint || device.capture.as_deref() == Some(endpoint) {
+            AudioError::VirtualDeviceInExclusiveUse
+        } else if endpoint == target {
+            AudioError::DeviceInExclusiveUse
+        } else {
+            return;
+        };
+        let latch = Latch {
+            held: endpoint.to_owned(),
+            virtual_endpoint,
+            target,
+            default_moved: false,
+        };
+        self.latch(direction, latch, error, now);
     }
 
     /// The echo canceller the microphone's next stream runs, and where its far end comes from:
@@ -3866,8 +4092,10 @@ impl<S: System> Engine<S> {
                     opened.format.rate,
                     gain * 100.0
                 );
+                let generation = self.generation;
                 let lane = self.lanes.get_mut(direction);
                 lane.stream = Some(stream);
+                lane.generation = generation;
                 lane.volume = volume;
                 lane.last_cycles = 0;
                 lane.last_format = Some((opened.format.rate, opened.format.channels));

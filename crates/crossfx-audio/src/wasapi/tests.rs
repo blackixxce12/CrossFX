@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crossbeam_channel::Receiver;
 
 use super::endpoints::tests::{
-    IN, OUT, cable, cable_16ch, cable_a, endpoint, fxsound, microphone, speakers,
+    IN, OUT, bluetooth_headphones, cable, cable_16ch, cable_a, endpoint, fxsound, microphone,
+    speakers,
 };
 use super::format::StreamFormat;
 use super::ring::Targets;
@@ -22,6 +23,8 @@ enum Did {
     SetDefault(DeviceDirection, String, Role),
     Started(DeviceDirection, String, String),
     Stopped(DeviceDirection, Duration),
+    /// A stream refused: another application holds one of its endpoints in exclusive mode.
+    Refused(DeviceDirection, String, String),
     /// The record of the defaults CrossFX holds, as kept: the output lane's, the input lane's.
     Recorded(Option<String>, Option<String>),
 }
@@ -78,6 +81,9 @@ struct Fake {
     far_state: stream::EchoState,
     /// How a microphone stream opened says it captures (`Opened::raw`).
     mic_raw: Option<bool>,
+    /// The endpoints another application holds in exclusive mode: a stream on one is refused
+    /// as `stream::open` refuses it.
+    exclusive: Vec<String>,
 }
 
 impl Fake {
@@ -220,6 +226,24 @@ impl System for Fake {
                     Outcome::Failed(AudioError::DeviceUnavailable),
                 )),
                 AudioError::DeviceUnavailable,
+            ));
+        }
+        let held = [
+            (stream::Side::Capture, &plan.capture),
+            (stream::Side::Render, &plan.render),
+        ]
+        .into_iter()
+        .find(|(_, id)| self.exclusive.contains(id));
+        if let Some((side, _)) = held {
+            self.did(Did::Refused(
+                plan.direction,
+                plan.capture.clone(),
+                plan.render.clone(),
+            ));
+            let error = stream::exclusive_error(plan.direction, side);
+            return Err((
+                Box::new(Ended::with(Some(dsp), Outcome::Failed(error.clone()))),
+                error,
             ));
         }
         self.did(Did::Started(
@@ -412,6 +436,7 @@ fn harness_kept(
         probed: Vec::new(),
         far_state: stream::EchoState::Running,
         mic_raw: Some(true),
+        exclusive: Vec::new(),
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();
@@ -5654,4 +5679,331 @@ fn the_speakers_on_one_way_into_the_cable_leave_the_microphone_none_of_the_other
         message: AudioError::NoVirtualInputDevice.to_string(),
     }));
     assert_ne!(h.defaults(IN), all_roles(&cable_out.id));
+}
+
+// ---- the exclusive-mode back-off (the driver design §4.6, T-U10 to T-U13) ---------------------
+
+/// How many times the lane of `direction` tried to start a stream: started or refused.
+fn attempts(did: &[Did], direction: DeviceDirection) -> usize {
+    did.iter()
+        .filter(|did| matches!(did, Did::Started(d, ..) | Did::Refused(d, ..) if *d == direction))
+        .count()
+}
+
+/// The errors the GUI was told of for `direction`, by their text.
+fn errors(messages: &[AudioToUi], direction: DeviceDirection) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            AudioToUi::Error {
+                direction: Some(d),
+                message,
+            } if *d == direction => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Many supervisor beats, a minute and a half of them: what a retry on a timer would use.
+fn many_ticks(h: &mut Harness) {
+    for _ in 0..450 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+}
+
+/// The machine of [`harness`] with another application holding `held` in exclusive mode.
+fn harness_holding(held: &str) -> Harness {
+    let mut h = harness();
+    h.fake().exclusive.push(held.to_owned());
+    h
+}
+
+/// End the output lane's running stream as though by itself, with `outcome`.
+fn end_output_stream(h: &mut Harness, outcome: Outcome) {
+    if let Some((ended, slot)) = h.fake().ended.output.as_ref() {
+        *slot.lock().expect("the outcome") = outcome;
+        ended.store(true, Ordering::Relaxed);
+    }
+    let generation = h.engine.generation;
+    h.event(Event::StreamEnded {
+        direction: OUT,
+        generation,
+    });
+}
+
+/// T-U10: a virtual endpoint held at the start — exactly one attempt, nothing claimed (the
+/// defaults stay on the speakers), one error, and no attempt through many supervisor beats.
+#[test]
+fn a_virtual_device_held_exclusively_is_tried_once_reported_once_and_never_retried_on_a_timer() {
+    let mut h = harness_holding(&fxsound().id);
+    h.start();
+    many_ticks(&mut h);
+    let did = h.did();
+    assert_eq!(
+        did,
+        [Did::Refused(OUT, fxsound().id, speakers().id)],
+        "one attempt, no default written"
+    );
+    assert_eq!(h.defaults(OUT), all_roles(&speakers().id));
+    assert_eq!(
+        errors(&h.messages(), OUT),
+        [AudioError::VirtualDeviceInExclusiveUse.to_string()]
+    );
+    assert!(h.engine.lanes.output.exclusive.is_some());
+}
+
+/// T-U10: a hold met while the lane runs — its stream ends (`DEVICE_INVALIDATED`), the reopen at
+/// once is the one attempt, and its refusal latches with no backoff: the defaults go back to the
+/// speakers, one error, and nothing more through many beats.
+#[test]
+fn a_hold_taken_while_the_lane_runs_latches_on_the_reopen_and_hands_the_default_back() {
+    let mut h = harness();
+    h.start();
+    assert_eq!(h.defaults(OUT), playback_on(&fxsound().id, &speakers().id));
+    h.forget();
+    h.fake().exclusive.push(fxsound().id);
+    end_output_stream(&mut h, Outcome::DeviceGone);
+    many_ticks(&mut h);
+    let did = h.did();
+    assert_eq!(attempts(&did, OUT), 1, "{did:?}");
+    assert!(did.contains(&Did::Refused(OUT, fxsound().id, speakers().id)));
+    assert_eq!(
+        h.defaults(OUT),
+        all_roles(&speakers().id),
+        "the defaults back on the real device: other programs keep their sound"
+    );
+    assert_eq!(
+        errors(&h.messages(), OUT),
+        [AudioError::VirtualDeviceInExclusiveUse.to_string()]
+    );
+}
+
+/// T-U11: unrelated device events — a burst of them, a USB headset and Bluetooth headphones coming
+/// and going — and the echoes of CrossFX's own hand-back clear nothing and start no stream.
+#[test]
+fn unrelated_device_events_and_the_hand_back_s_own_echoes_never_clear_the_latch() {
+    let mut h = harness();
+    h.start();
+    h.fake().exclusive.push(fxsound().id);
+    end_output_stream(&mut h, Outcome::DeviceGone);
+    h.forget();
+    // The hand-back's writes, coming back as Windows' reports.
+    let echoes: Vec<Event> = Role::claimed_by(OUT)
+        .iter()
+        .map(|&role| Event::DefaultChanged {
+            direction: OUT,
+            role,
+            id: Some(speakers().id),
+        })
+        .collect();
+    h.burst(echoes);
+    for _ in 0..5 {
+        h.fake().endpoints.push(usb_headset());
+        h.fake().endpoints.push(bluetooth_headphones());
+        h.burst(std::iter::repeat_n(Event::Devices, 10));
+        h.fake()
+            .endpoints
+            .retain(|endpoint| endpoint.id != usb_headset().id);
+        h.burst([Event::Devices, Event::Volume(OUT), Event::Devices]);
+        h.fake()
+            .endpoints
+            .retain(|endpoint| endpoint.id != bluetooth_headphones().id);
+        h.event(Event::Devices);
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    many_ticks(&mut h);
+    assert_eq!(attempts(&h.did(), OUT), 0, "{:?}", h.did());
+    assert!(h.engine.lanes.output.exclusive.is_some());
+}
+
+/// T-U12: each event that clears the latch allows exactly one attempt; a hold met again latches
+/// again at once, with no backoff.
+#[test]
+fn each_clearing_event_allows_exactly_one_attempt() {
+    fn once(h: &mut Harness, what: &str) {
+        many_ticks(h);
+        let did = h.did();
+        assert_eq!(attempts(&did, OUT), 1, "{what}: {did:?}");
+        assert!(h.engine.lanes.output.exclusive.is_some(), "{what}");
+        h.forget();
+    }
+    let mut h = harness_holding(&fxsound().id);
+    h.start();
+    h.forget();
+    // "Try again".
+    h.send(UiToAudio::Restart);
+    once(&mut h, "try again");
+    // The power off and on.
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    once(&mut h, "the power");
+    // A device pick.
+    h.send(UiToAudio::SelectDevice {
+        node_name: speakers().id,
+        direction: OUT,
+    });
+    once(&mut h, "a device pick");
+    // A mode change.
+    h.send(UiToAudio::SetAudioMode(AudioMode::FxsoundOther));
+    once(&mut h, "a mode change");
+    // The held endpoint going and coming back: one attempt, on its return.
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != fxsound().id);
+    h.event(Event::Devices);
+    h.fake().endpoints.push(fxsound());
+    h.event(Event::Devices);
+    once(&mut h, "the held endpoint changed");
+    // The lane's real device changing (another name in its store).
+    for endpoint in &mut h.fake().endpoints {
+        if endpoint.id == speakers().id {
+            endpoint.friendly_name = "Колонки (Realtek(R) Audio)".to_owned();
+        }
+    }
+    h.event(Event::Devices);
+    once(&mut h, "the real device changed");
+    // A wake from sleep.
+    h.send(UiToAudio::SystemSleeping(true));
+    h.send(UiToAudio::SystemSleeping(false));
+    h.tick(RETURN_WAIT);
+    once(&mut h, "the wake");
+    // The hold released: the next clear starts the lane, which claims the default again.
+    h.fake().exclusive.clear();
+    h.send(UiToAudio::Restart);
+    assert_eq!(
+        h.did().first(),
+        Some(&Did::Started(OUT, fxsound().id, speakers().id))
+    );
+    assert!(h.engine.lanes.output.exclusive.is_none());
+    assert_eq!(h.defaults(OUT), playback_on(&fxsound().id, &speakers().id));
+}
+
+/// T-U12: a default change by the user that moves the lane's plan — the speakers' lane follows the
+/// system's default onto the headphones — is the one attempt; one that leaves the plan as it was
+/// is not.
+#[test]
+fn a_default_change_clears_the_latch_only_when_it_changes_the_lane_s_plan() {
+    let mut h = harness_with(
+        vec![speakers(), headphones(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.fake().exclusive.push(fxsound().id);
+    h.start();
+    h.forget();
+    // Calls moved to the headphones: the lane plays music, its plan stays.
+    h.fake()
+        .defaults
+        .output
+        .set(Role::Communications, Some(headphones().id));
+    h.event(Event::DefaultChanged {
+        direction: OUT,
+        role: Role::Communications,
+        id: Some(headphones().id),
+    });
+    many_ticks(&mut h);
+    assert_eq!(attempts(&h.did(), OUT), 0, "{:?}", h.did());
+    // Everything moved to the headphones: the lane's device changes, one attempt.
+    for role in [Role::Console, Role::Multimedia] {
+        h.fake().defaults.output.set(role, Some(headphones().id));
+        h.event(Event::DefaultChanged {
+            direction: OUT,
+            role,
+            id: Some(headphones().id),
+        });
+    }
+    many_ticks(&mut h);
+    let did = h.did();
+    assert_eq!(attempts(&did, OUT), 1, "{did:?}");
+    assert!(did.contains(&Did::Refused(OUT, fxsound().id, headphones().id)));
+}
+
+/// T-U10: the real device held — the speakers taken by an exclusive-mode player — is the other
+/// error, latched the same way.
+#[test]
+fn the_real_device_held_exclusively_latches_with_its_own_error() {
+    let mut h = harness_holding(&speakers().id);
+    h.start();
+    many_ticks(&mut h);
+    assert_eq!(h.did(), [Did::Refused(OUT, fxsound().id, speakers().id)]);
+    assert_eq!(
+        errors(&h.messages(), OUT),
+        [AudioError::DeviceInExclusiveUse.to_string()]
+    );
+    assert_eq!(
+        h.engine
+            .lanes
+            .output
+            .exclusive
+            .as_ref()
+            .map(|latch| latch.held.clone()),
+        Some(speakers().id)
+    );
+}
+
+/// T-U13: the `ExclusiveOverride` path — a running stream's own session taken over: the lane
+/// stops, hands the default back and reports once; an older stream's event is stale.
+#[test]
+fn a_lane_s_session_taken_over_exclusively_latches_and_a_stale_event_does_nothing() {
+    let mut h = harness();
+    h.start();
+    h.forget();
+    let generation = h.engine.generation;
+    h.event(Event::ExclusiveOverride {
+        direction: OUT,
+        generation: generation - 1,
+        endpoint: fxsound().id,
+    });
+    assert_eq!(h.did(), [], "an older stream's");
+    assert!(h.engine.lanes.output.exclusive.is_none());
+    h.fake().exclusive.push(fxsound().id);
+    h.event(Event::ExclusiveOverride {
+        direction: OUT,
+        generation,
+        endpoint: fxsound().id,
+    });
+    many_ticks(&mut h);
+    let did = h.did();
+    let mut expected = claimed(OUT, &speakers().id);
+    expected.push(Did::Stopped(OUT, HAND_BACK_TAIL));
+    assert_eq!(did, expected, "handed back, stopped, no attempt after");
+    assert_eq!(
+        errors(&h.messages(), OUT),
+        [AudioError::VirtualDeviceInExclusiveUse.to_string()]
+    );
+    // The stream's own end, arriving after: nothing more.
+    h.forget();
+    h.event(Event::StreamEnded {
+        direction: OUT,
+        generation,
+    });
+    many_ticks(&mut h);
+    assert_eq!(attempts(&h.did(), OUT), 0);
+}
+
+/// T-U10, the microphone: the microphone held — the input lane's own error, no recording default
+/// on its cable.
+#[test]
+fn the_microphone_lane_backs_off_the_same_way() {
+    let [_, cable_out] = cable();
+    let mut h = microphone_on_its_cable();
+    h.fake().exclusive.push(microphone().id);
+    h.forget();
+    h.record_from(&cable_out.id);
+    many_ticks(&mut h);
+    let did = h.did();
+    assert_eq!(attempts(&did, IN), 1, "{did:?}");
+    assert_eq!(
+        errors(&h.messages(), IN),
+        [AudioError::DeviceInExclusiveUse.to_string()]
+    );
+    assert!(h.engine.lanes.input.exclusive.is_some());
+    assert!(!microphone_open(&h));
 }

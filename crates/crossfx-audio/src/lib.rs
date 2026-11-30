@@ -556,6 +556,20 @@ pub enum AudioError {
     /// the cable by itself, as it was installed, is no use of theirs: the lane takes the cable then.
     #[error("the virtual cable for the microphone is in use")]
     VirtualInputDeviceInUse,
+    /// Windows only: another application holds the lane's virtual endpoint — the FxSound device
+    /// the output lane captures, or the cable the input lane plays into — in exclusive mode
+    /// (`AUDCLNT_E_DEVICE_IN_USE`). The lane stops, gives the default back to the real device and
+    /// waits, without retrying on a timer, until something changes: the user's "Try again", the
+    /// power, a device pick or a mode change, the held endpoint or the lane's real device changing,
+    /// a default change that changes the lane's plan, or a wake from sleep (the driver design
+    /// §4.6). A unit variant: the app recognises errors by their text.
+    #[error("the virtual device is held by another application in exclusive mode")]
+    VirtualDeviceInExclusiveUse,
+    /// Windows only: another application holds the lane's real device — the speakers the output
+    /// lane plays to, or the microphone the input lane records — in exclusive mode. The lane
+    /// backs off as for [`AudioError::VirtualDeviceInExclusiveUse`].
+    #[error("the audio device is held by another application in exclusive mode")]
+    DeviceInExclusiveUse,
     /// Windows only: the Windows audio service could not be reached — COM, the MMDevice
     /// enumerator or an `IAudioClient` failed outright. The Windows twin of
     /// [`AudioError::PipewireUnavailable`].
