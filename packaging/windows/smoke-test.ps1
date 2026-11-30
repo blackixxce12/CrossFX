@@ -16,7 +16,10 @@
     program, each in turn:
 
       * installed silently, per machine;
-      * the installed tree checked as the .zip's is (the setup program adds its uninstaller), and
+      * the setup program only: its edition values under HKLM\SOFTWARE\CrossFX, written at
+        install and gone after the uninstall, and no driver package without /MERGETASKS="fxvad";
+      * the installed tree checked as the .zip's is (the setup program adds its uninstaller and
+        the driver helper, and with the driver its licences), and
         the Start menu shortcut and the entry in the list of installed apps with it;
       * the other installer run over it, which has to refuse;
       * the setup program only: run again over itself, as an upgrade is, with files an earlier
@@ -291,6 +294,46 @@ function Assert-Uninstalled([string]$what) {
     Write-Host '  folder, shortcut, entry, Run value and notifications'' registration gone; the neighbours kept'
 }
 
+# The edition values each installer records under HKLM\SOFTWARE\CrossFX (driver design rev 3,
+# section 3.1, D18): Edition ('setup' or 'msi') and FxvadBundled (1 or 0), whose value it returns.
+# Read through the 64-bit view, as the installers write them.
+$crossFxKey = 'SOFTWARE\CrossFX'
+$driverLicences = @('drivers\fxvad\LICENSE', 'drivers\fxvad\license.rtf', 'drivers\fxvad\NOTICE.txt')
+function Get-CrossFxValue([string]$name) {
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey($crossFxKey)
+        if ($null -eq $key) {
+            return $null
+        }
+        try {
+            return $key.GetValue($name, $null)
+        } finally {
+            $key.Dispose()
+        }
+    } finally {
+        $base.Dispose()
+    }
+}
+
+function Assert-EditionValues([string]$what, [string]$edition) {
+    $have = Get-CrossFxValue 'Edition'
+    Assert ($have -eq $edition) "$what recorded Edition = '$have', not '$edition'"
+    $bundled = Get-CrossFxValue 'FxvadBundled'
+    Assert ($bundled -eq 0 -or $bundled -eq 1) "$what recorded FxvadBundled = '$bundled', not 0 or 1"
+    Write-Host "  Edition = $have, FxvadBundled = $bundled"
+    return $bundled
+}
+
+# Removed at uninstall, with the helper's outcome values; the record (Fxvad) is the helper's, and
+# none exists here, where no driver was installed.
+function Assert-NoEditionValues([string]$what) {
+    foreach ($name in @('Edition', 'FxvadBundled', 'FxvadOutcome', 'FxvadOutcomeTime')) {
+        Assert ($null -eq (Get-CrossFxValue $name)) "$what left HKLM\$crossFxKey $name behind"
+    }
+    Write-Host '  the edition values are gone'
+}
+
 # The uninstaller hands over to a copy of itself in %TEMP% and exits at once, so its exit says
 # nothing about the uninstall; its entry in Apps and Features going away does.
 function Wait-ForSetupUninstall {
@@ -330,9 +373,18 @@ Invoke-Installer 'msiexec.exe' "/x `"$msi`" /qn /norestart /l*v `"$logs\msi-unin
 Assert-Uninstalled 'the .msi'
 
 Write-Step "The setup program: $setup"
-$setupFiles = @('unins000.exe', 'unins000.dat', 'unins000.msg')
+# The uninstaller, and the driver helper every setup program installs, with the driver or without
+# it (driver design rev 3, D2); a setup that carries the driver also installs its licences and its
+# notice whether or not the driver is chosen (F2). A silent install without /MERGETASKS="fxvad"
+# installs no driver (T-C3 checks that on the CI-only build).
+$setupFiles = @('unins000.exe', 'unins000.dat', 'unins000.msg', 'crossfx-driver-setup.exe')
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-install.log`""
+$bundled = Assert-EditionValues 'the setup program' 'setup'
+if ($bundled -eq 1) {
+    $setupFiles += $driverLicences
+}
 Assert-Installed 'the setup program' $setupFiles $treeVersion
+Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64'))) 'a silent install without /MERGETASKS="fxvad" installed the driver package'
 Invoke-Installer 'msiexec.exe' "/i `"$msi`" /qn /norestart /l*v `"$logs\msi-over-setup.log`"" -Refused
 Assert (@(Get-UninstallEntries).Count -eq 1) 'the .msi installed over the setup program'
 Write-Host '  the .msi refuses to install over it'
@@ -419,6 +471,7 @@ Invoke-Installer (Join-Path $installDir 'unins000.exe') "/VERYSILENT /SUPPRESSMS
 Wait-ForSetupUninstall
 Assert ($running.WaitForExit(30000)) "the uninstaller left CrossFX (process $($running.Id)) running"
 Assert-Uninstalled 'the setup program'
+Assert-NoEditionValues 'the setup program'
 
 Write-Host ''
 Write-Host 'The .zip, the .msi and the setup program all check out.'
