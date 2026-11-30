@@ -1,0 +1,513 @@
+//! T-R7 (driver design rev 2 §6.4, rev 3 §1 rows F1 and O2, §7.3): the whole tree, every text file
+//! but `target/`, `.git/`, `dist/`, `docs/spec/` (the original's own description) and the test
+//! fixtures, held against four lists, case-insensitively and through the spellings code joins a
+//! path with (Rust's `\\` and raw strings, `/`, Inno's `{localappdata}` and the like, WiX's
+//! `[AppDataFolder]`, PowerShell's `$env:`):
+//!
+//! - **(a) the original FxSound's places** (O2): its folders in the application data and under
+//!   Program Files and `%ProgramData%`, its keys under `Software` (HKCU and HKLM), its
+//!   AppUserModelID, its Run value, its scheduled task `FxSound\Update`, `schtasks`, its
+//!   power-request override (`REQUESTSOVERRIDE`), a path joined to `"fxsound"`, and a registry or
+//!   file verb on a line that names FxSound;
+//! - **(b) what the driver's code never does** (rev 2 §3.2.1): `INSTALLFLAG_FORCE`,
+//!   `UpdateDriverForPlugAndPlayDevices`, `DiUninstallDriver`, `SUOI_FORCEDELETE`, `DIURFLAG_`,
+//!   `SetupDiRemoveDevice`, FxSound's own installer tools (`fxdevcon`, `DfxSetupDrv`), its keys
+//!   `Software\DFX`, and `MMDevices`;
+//! - **(c) the hardware id `ROOT\FXVAD`**, which only `crossfx-core::fxvad` defines;
+//! - **(d) the helper's link flags** (T-B6 checks the built PE in CI).
+//!
+//! Every hit of (a)–(c) is a comment, a document, a test asserting that a path is **not** such a
+//! place, or a fixture, and is listed below with its reason: a file, the list it hits and how many
+//! lines. A Markdown document is one by its kind. A new hit — or one more line in a listed file —
+//! fails this test until it is read and listed; no code path, script or installer may read, write
+//! or delete such a place.
+
+use std::fs;
+use std::path::Path;
+
+/// The directories never read, as paths from the repository's root with `/`.
+const SKIPPED_DIRS: [&str; 6] = [
+    ".git",
+    "target",
+    "dist",
+    "docs/spec",
+    "crates/crossfx-audio/tests/fixtures",
+    "node_modules",
+];
+
+/// Which list a line hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rule {
+    /// (a) a place of the original FxSound's.
+    Place,
+    /// (b) a call or a tool the driver's code never uses.
+    Forbidden,
+    /// (c) the hardware id outside `crossfx-core::fxvad`.
+    HardwareId,
+}
+
+/// One line of the tree that hits a list.
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub path: String,
+    pub rule: Rule,
+    pub line: usize,
+    pub text: String,
+}
+
+/// A line as the lists read it: lower case, Rust's and C's doubled backslash single, `/` as `\`.
+fn normalised(line: &str) -> String {
+    line.to_lowercase().replace("\\\\", "\\").replace('/', "\\")
+}
+
+/// Whether `line` holds `base`, then at most `gap` characters, then `name`.
+fn joined(line: &str, base: &str, gap: usize, name: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = line[from..].find(base) {
+        let end = from + at + base.len();
+        let rest = &line[end..];
+        let window: String = rest.chars().take(gap + name.chars().count()).collect();
+        if window.contains(name) {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// (a): the original's places.
+fn hits_place(line: &str) -> bool {
+    const BASES: [&str; 17] = [
+        "appdata",
+        "localappdata",
+        "userappdata",
+        "commonappdata",
+        "appdatafolder",
+        "localappdatafolder",
+        "programdata",
+        "program files",
+        "programfiles",
+        "programfiles64folder",
+        "{pf}",
+        "{autopf}",
+        "{commonpf}",
+        "software",
+        "appusermodelid",
+        "currentversion\\run",
+        "join(",
+    ];
+    if BASES.iter().any(|base| joined(line, base, 3, "fxsound")) {
+        return true;
+    }
+    if [
+        "fxsound\\update",
+        "schtasks",
+        "requestsoverride",
+        "\\v fxsound",
+        "-name fxsound",
+        "-name 'fxsound",
+        "-name \"fxsound",
+        "runvalue 'fxsound'",
+        "runvalue \"fxsound\"",
+    ]
+    .iter()
+    .any(|needle| line.contains(needle))
+    {
+        return true;
+    }
+    const VERBS: [&str; 14] = [
+        "regsetvalue",
+        "regdeletevalue",
+        "regdeletekey",
+        "regcreatekey",
+        "regopenkey",
+        "new-itemproperty",
+        "set-itemproperty",
+        "remove-itemproperty",
+        "remove-item",
+        "new-item",
+        "reg add",
+        "reg delete",
+        "reg.exe add",
+        "reg.exe delete",
+    ];
+    VERBS.iter().any(|verb| {
+        line.find(verb)
+            .is_some_and(|at| line[at + verb.len()..].contains("fxsound"))
+    })
+}
+
+/// (b): what the driver's code never uses.
+fn hits_forbidden(line: &str) -> bool {
+    [
+        "installflag_force",
+        "updatedriverforplugandplaydevices",
+        "diuninstalldriver",
+        "suoi_forcedelete",
+        "diurflag_",
+        "setupdiremovedevice",
+        "fxdevcon",
+        "dfxsetupdrv",
+        "software\\dfx",
+        "mmdevices",
+    ]
+    .iter()
+    .any(|needle| line.contains(needle))
+}
+
+/// (c): the hardware id.
+fn hits_hardware_id(line: &str) -> bool {
+    line.contains("root\\fxvad")
+}
+
+/// Every text file of the tree, as (path from the root with `/`, text).
+fn tree(root: &Path) -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("{} could not be listed: {error}", dir.display()));
+        for entry in entries {
+            let entry = entry.expect("a directory entry");
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .expect("under the root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let kind = entry.file_type().expect("a file type");
+            if kind.is_dir() {
+                if !SKIPPED_DIRS.contains(&relative.as_str()) {
+                    stack.push(path);
+                }
+            } else if kind.is_file() {
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                if bytes.contains(&0) {
+                    continue;
+                }
+                if let Ok(text) = String::from_utf8(bytes) {
+                    files.push((relative, text));
+                }
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Every hit of (a)–(c) in the tree under `root`. (c) leaves out the one file that defines the
+/// hardware id.
+pub fn hits(root: &Path) -> Vec<Hit> {
+    let mut found = Vec::new();
+    for (path, text) in tree(root) {
+        for (index, line) in text.lines().enumerate() {
+            let line_n = normalised(line);
+            let mut push = |rule| {
+                found.push(Hit {
+                    path: path.clone(),
+                    rule,
+                    line: index + 1,
+                    text: line.trim().chars().take(160).collect(),
+                });
+            };
+            if hits_place(&line_n) {
+                push(Rule::Place);
+            }
+            if hits_forbidden(&line_n) {
+                push(Rule::Forbidden);
+            }
+            if hits_hardware_id(&line_n) && path != "crates/crossfx-core/src/fxvad.rs" {
+                push(Rule::HardwareId);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_lists_find_what_they_are_for() {
+    for place in [
+        r#"%APPDATA%\FxSound\FxSound.settings"#,
+        r#"ExpandConstant('{localappdata}\FxSound')"#,
+        r#"Path::new(&local).join("fxsound")"#,
+        r#"HKCU\\Software\\FxSound\\Settings"#,
+        r#"[LocalAppDataFolder]FxSound"#,
+        r#"$env:LOCALAPPDATA\FxSound"#,
+        r#"C:\Program Files\FxSound LLC\FxSound\FxSound.exe"#,
+        r#"%ProgramData%\FxSound LLC"#,
+        r#"schtasks /delete /tn "FxSound\Update""#,
+        r#"Remove-ItemProperty -Path $runKey -Name FxSound"#,
+        r#"RegDeleteValue(HKEY_CURRENT_USER, 'Software\...\Run', 'FxSound')"#,
+    ] {
+        assert!(hits_place(&normalised(place)), "{place}");
+    }
+    for clean in [
+        "FxSound LLC's FxSound Audio Enhancer driver",
+        r#"%LOCALAPPDATA%\CrossFX"#,
+        "the original FxSound is installed",
+        r#"HKLM\SOFTWARE\CrossFX\Fxvad"#,
+    ] {
+        assert!(!hits_place(&normalised(clean)), "{clean}");
+    }
+    assert!(hits_forbidden(&normalised(
+        "SetupDiCallClassInstaller with DIURFLAG_NO_REMOVE_INF"
+    )));
+    assert!(hits_forbidden(&normalised(r#"HKLM\\Software\\DFX\\23"#)));
+    assert!(hits_hardware_id(&normalised(r#"r"ROOT\FXVAD""#)));
+    assert!(hits_hardware_id(&normalised("\"Root\\\\FXVAD\"")));
+}
+
+/// This file: it holds the lists themselves.
+const SELF: &str = "crates/crossfx-app/tests/windows_installers/tree_safety.rs";
+
+/// The reviewed hits: (file, list, how many lines, why each is allowed). A Markdown document is
+/// allowed by its kind and is not listed.
+const ALLOWED: &[(&str, Rule, usize, &str)] = &[
+    (
+        "crates/crossfx-app/tests/windows_installers.rs",
+        Rule::Place,
+        1,
+        "a test that the installers name none of the original's keys",
+    ),
+    (
+        "crates/crossfx-audio/src/devices.rs",
+        Rule::Forbidden,
+        1,
+        "a doc comment on parsing the original's exported settings, never its key",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/com/cfgmgr.rs",
+        Rule::HardwareId,
+        2,
+        "a test of the hardware-id parser (cfg(test))",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/driver/tests.rs",
+        Rule::HardwareId,
+        4,
+        "test devnodes in FxSound's and CrossFX's spellings",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/level.rs",
+        Rule::Place,
+        1,
+        "a test of CrossFX's own state file fxsound-level.toml in local_dir(), not the original's",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/original.rs",
+        Rule::Place,
+        2,
+        "a doc comment and a test path: the original is found by its process image only",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/tests.rs",
+        Rule::Place,
+        2,
+        "fake process images of the original in the engine's tests",
+    ),
+    (
+        "crates/crossfx-core/src/fxvad.rs",
+        Rule::Forbidden,
+        1,
+        "a doc comment on how FxSound's own installer spells the hardware id",
+    ),
+    (
+        "crates/crossfx-core/src/fxvad/tests.rs",
+        Rule::HardwareId,
+        9,
+        "the classifier's tests in FxSound's and CrossFX's spellings",
+    ),
+    (
+        "crates/crossfx-core/src/identity.rs",
+        Rule::Place,
+        2,
+        "a doc comment: the original's folders, which CrossFX never touches",
+    ),
+    (
+        "crates/crossfx-core/src/settings.rs",
+        Rule::Place,
+        5,
+        "doc comments: the original's folders, which CrossFX never reads",
+    ),
+    (
+        "crates/crossfx-core/tests/fxvad_manifest.rs",
+        Rule::Forbidden,
+        1,
+        "a test message: the manifest names no fxdevcon and no DFX file",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/cli.rs",
+        Rule::HardwareId,
+        1,
+        "a test that the helper refuses a hardware id on its command line",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/decide.rs",
+        Rule::HardwareId,
+        1,
+        "a doc comment",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/engine.rs",
+        Rule::HardwareId,
+        1,
+        "a doc comment",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/facts.rs",
+        Rule::HardwareId,
+        2,
+        "doc comments",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/fake.rs",
+        Rule::HardwareId,
+        2,
+        "the fake system's FxSound devnode (tests only)",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/lib.rs",
+        Rule::Forbidden,
+        3,
+        "the doc comment listing what the helper never does",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/os.rs",
+        Rule::HardwareId,
+        2,
+        "doc comments",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/tests.rs",
+        Rule::HardwareId,
+        1,
+        "a test devnode in FxSound's spelling",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/tests/races_and_restarts.rs",
+        Rule::HardwareId,
+        1,
+        "a test message",
+    ),
+    (
+        "crates/crossfx-driver-setup/src/win.rs",
+        Rule::HardwareId,
+        1,
+        "a doc comment",
+    ),
+    (
+        "crates/crossfx-hardening/src/eligible.rs",
+        Rule::HardwareId,
+        1,
+        "a test that a hardware id selects no endpoint",
+    ),
+    (
+        "crates/crossfx-preset/src/store.rs",
+        Rule::Place,
+        1,
+        "a doc comment: the original's preset folder, never read",
+    ),
+    (
+        "packaging/windows/driver-legs.ps1",
+        Rule::HardwareId,
+        5,
+        "the CI-only legs look for the devnodes by this id (held to crossfx-core by a test) and \
+         say so in comments",
+    ),
+    (
+        "packaging/windows/driver-legs.ps1",
+        Rule::Place,
+        1,
+        "the CI-only legs refuse a runner where a process named FxSound runs: a process name, \
+         read-only (D5)",
+    ),
+    (
+        "packaging/windows/fxvad/drift.toml",
+        Rule::Forbidden,
+        1,
+        "the drift job watches FxSound's installer tool in fxsound-app, never ships it",
+    ),
+    (
+        "packaging/windows/fxvad/manifest.toml",
+        Rule::HardwareId,
+        1,
+        "the INF's own hardware id, which the fetch checks",
+    ),
+    (
+        "packaging/windows/fxvad/test-check-fxvad-drift.ps1",
+        Rule::Forbidden,
+        2,
+        "the drift check's test fixture",
+    ),
+    (
+        "packaging/windows/fxvad/test-fetch-fxvad.ps1",
+        Rule::HardwareId,
+        2,
+        "the fetch check's test fixtures",
+    ),
+];
+
+#[test]
+fn t_r7_every_hit_in_the_tree_is_a_reviewed_one() {
+    use std::collections::BTreeMap;
+    let root = super::repo();
+    let mut found: BTreeMap<(String, Rule), Vec<Hit>> = BTreeMap::new();
+    for hit in hits(&root) {
+        if hit.path == SELF || hit.path.ends_with(".md") {
+            continue;
+        }
+        found
+            .entry((hit.path.clone(), hit.rule))
+            .or_default()
+            .push(hit);
+    }
+    let mut wrong = Vec::new();
+    for ((path, rule), lines) in &found {
+        let allowed = ALLOWED
+            .iter()
+            .find(|(p, r, _, _)| p == path && r == rule)
+            .map(|(_, _, n, _)| *n);
+        if allowed != Some(lines.len()) {
+            wrong.push(format!(
+                "{path} hits {rule:?} on {} lines ({} allowed):\n{}",
+                lines.len(),
+                allowed.map_or_else(|| "none".to_owned(), |n| n.to_string()),
+                lines
+                    .iter()
+                    .map(|h| format!("    {}: {}", h.line, h.text))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+    }
+    for (path, rule, n, _) in ALLOWED {
+        if !found.contains_key(&((*path).to_owned(), *rule)) {
+            wrong.push(format!(
+                "{path} is listed for {rule:?} ({n}) but hits nothing now"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "T-R7: read each line, then list it in ALLOWED with its reason, or remove it:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// (d) The helper's link flags: the DLL search restricted to System32 for its static imports and
+/// the non-KnownDLLs delay-loaded (T-B6 reads the built PE in CI).
+#[test]
+fn t_r7_the_helper_links_with_its_dll_search_flags() {
+    let build = fs::read_to_string(super::repo().join("crates/crossfx-driver-setup/build.rs"))
+        .expect("the helper's build script");
+    for wanted in [
+        "const DEPENDENT_LOAD_FLAG: u32 = 0x800;",
+        "cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:{DEPENDENT_LOAD_FLAG:#x}",
+        "cargo::rustc-link-arg-bins=/DELAYLOAD:{dll}",
+        "cargo::rustc-link-arg-bins=delayimp.lib",
+    ] {
+        assert!(build.contains(wanted), "build.rs lost {wanted}");
+    }
+}

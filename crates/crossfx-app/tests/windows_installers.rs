@@ -366,3 +366,183 @@ fn the_msi_is_built_with_wix_7_and_every_wix_command_accepts_its_eula() {
         "a wix command of build-windows.ps1 does not pass -acceptEula wix7"
     );
 }
+
+#[path = "windows_installers/tree_safety.rs"]
+mod tree_safety;
+
+/// The value of the Pascal constant `<name> = '<value>';` in `crossfx.iss`'s `[Code]`.
+fn pascal_const<'a>(iss: &'a str, name: &str) -> &'a str {
+    iss.lines()
+        .find_map(|line| {
+            let rest = line
+                .trim()
+                .strip_prefix(name)?
+                .trim_start()
+                .strip_prefix('=')?;
+            rest.trim().strip_prefix('\'')?.strip_suffix("';")
+        })
+        .unwrap_or_else(|| panic!("crossfx.iss has no {name} = '…';"))
+}
+
+/// The lines of `crossfx.iss` outside every `#ifdef Fxvad … #endif` (with its `#else` half): what
+/// a setup program without the driver compiles too.
+fn outside_fxvad(iss: &str) -> String {
+    let mut depth: Vec<bool> = Vec::new();
+    let mut kept = String::new();
+    for line in iss.lines() {
+        let directive = line.trim();
+        if let Some(rest) = directive.strip_prefix("#if") {
+            depth.push(rest.trim() == "def Fxvad" || rest.starts_with("def Fxvad"));
+            continue;
+        }
+        if directive == "#else" {
+            if let Some(top) = depth.last_mut() {
+                *top = false;
+            }
+            continue;
+        }
+        if directive == "#endif" {
+            depth.pop();
+            continue;
+        }
+        if !depth.iter().any(|&fxvad| fxvad) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+/// The setup program's driver step on its uninstall side (driver design rev 3, section 3.4; rev 2,
+/// section 3.4.3), in every setup program, the one without the driver too (D18): it closes CrossFX,
+/// then asks the helper, before any file goes; no `[UninstallRun]` row; the helper's outcome values
+/// are deleted and its record never; the names are crossfx-core's.
+#[test]
+fn every_setup_program_runs_the_drivers_uninstall_step() {
+    use crossfx_core::fxvad;
+    let iss = text("crossfx.iss");
+    assert_eq!(pascal_const(&iss, "CrossFxKey"), fxvad::INSTALL_KEY);
+    assert_eq!(pascal_const(&iss, "FxvadRecordKey"), fxvad::RECORD_KEY);
+    assert_eq!(
+        pascal_const(&iss, "FxsoundUpgradeCode"),
+        fxvad::FXSOUND_UPGRADE_CODE
+    );
+    let common = outside_fxvad(&iss);
+    for wanted in [
+        "procedure DriverUninstallStep;",
+        "function UninstallNeedRestart: Boolean;",
+        "RunHelper('remove --dry-run', Code, Lines)",
+        &format!(
+            "RegDeleteValue(HKLM64, CrossFxKey, '{}');",
+            fxvad::FXVAD_OUTCOME
+        ),
+        &format!(
+            "RegDeleteValue(HKLM64, CrossFxKey, '{}');",
+            fxvad::FXVAD_OUTCOME_TIME
+        ),
+        "UninstallLogging=yes",
+        "english.FxvadRemoveQuestion=",
+        "russian.FxvadRemoveQuestion=",
+    ] {
+        assert!(
+            common.contains(wanted),
+            "crossfx.iss lacks {wanted} outside #ifdef Fxvad"
+        );
+    }
+    // CloseRunningProgram first, then the driver step, in usUninstall.
+    let step = &iss[iss.find("    usUninstall:").expect("usUninstall")..];
+    let close = step
+        .find("CloseRunningProgram;")
+        .expect("CloseRunningProgram");
+    let driver = step
+        .find("DriverUninstallStep;")
+        .expect("DriverUninstallStep");
+    assert!(
+        close < driver,
+        "the driver step runs before CrossFX is closed"
+    );
+    assert!(
+        !iss.lines().any(|line| line.trim() == "[UninstallRun]"),
+        "crossfx.iss has an [UninstallRun] section"
+    );
+    // The record is the helper's alone (rev 3 section 3.2 item 1).
+    assert!(
+        !iss.contains("RegDeleteKeyIncludingSubkeys(HKLM64"),
+        "crossfx.iss deletes a key under HKLM"
+    );
+    // The edition values (D18).
+    for value in [fxvad::EDITION, fxvad::FXVAD_BUNDLED] {
+        assert!(
+            iss.contains(&format!(
+                "Root: HKLM64; Subkey: \"{}\"; ValueType: ",
+                fxvad::INSTALL_KEY
+            )) && iss.contains(&format!("ValueName: \"{value}\"")),
+            "crossfx.iss does not record {value}"
+        );
+    }
+}
+
+/// The setup program's install side ends with the driver step and nothing after it: no `[Run]` row
+/// runs the helper, and no 1.1.0 text speaks of an APO (D25); the "not chosen" sentence is the
+/// cable's (OD29); Smart App Control is named as a limitation of the unsigned 1.x (section 3.4.6).
+#[test]
+fn the_setup_programs_driver_texts_are_1_1_0s() {
+    let iss = text("crossfx.iss");
+    let texts: Vec<&str> = iss
+        .lines()
+        .filter(|line| line.starts_with("english.") || line.starts_with("russian."))
+        .collect();
+    for line in &texts {
+        assert!(
+            !line.contains("APO") && !line.to_lowercase().contains("own effect"),
+            "a 1.1.0 text speaks of the APO: {line}"
+        );
+    }
+    let run = &iss[iss.find("\n[Run]").expect("[Run]")..];
+    let run = &run[..run.find("\n[Code]").expect("[Code] after [Run]")];
+    assert!(
+        !run.contains("crossfx-driver-setup"),
+        "a [Run] row runs the driver helper"
+    );
+    assert!(texts.contains(
+        &"english.FxvadCable=CrossFX then uses a virtual cable: Settings > Experimental > Audio mode."
+    ));
+    assert!(
+        texts
+            .iter()
+            .any(|line| line.starts_with("english.FxvadSmartAppControl=")
+                && line.ends_with("a known limitation of the unsigned CrossFX 1.x.")),
+        "the Smart App Control sentence is not 1.x's"
+    );
+    // Both languages say every driver text.
+    let names = |lang: &str| -> Vec<String> {
+        texts
+            .iter()
+            .filter_map(|line| line.strip_prefix(lang))
+            .filter_map(|rest| rest.split_once('=').map(|(name, _)| name.to_owned()))
+            .collect()
+    };
+    assert_eq!(names("english."), names("russian."));
+}
+
+/// The CI-only legs (T-C3, T-C4) look for what crossfx-core names and run only on a throw-away
+/// GitHub-hosted runner.
+#[test]
+fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner() {
+    use crossfx_core::fxvad;
+    let legs = text("driver-legs.ps1");
+    assert_eq!(assigned(&legs, "hardwareId"), fxvad::HARDWARE_ID);
+    assert_eq!(
+        assigned(&legs, "fxsoundUpgradeCode"),
+        fxvad::FXSOUND_UPGRADE_CODE
+    );
+    assert_eq!(assigned(&legs, "recordKey"), fxvad::RECORD_KEY);
+    assert_eq!(assigned(&legs, "crossFxKey"), fxvad::INSTALL_KEY);
+    assert_eq!(assigned(&legs, "product"), PRODUCT);
+    assert!(legs.contains(
+        "if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {"
+    ));
+    assert!(legs.contains("/MERGETASKS=`\"fxvad`\""));
+    // The silent install of the CI-only build without the switch, which proves the opt-in.
+    assert!(legs.contains("Test-SilentWithoutSwitch $CiServerSetup 'T-C3-ci-server'"));
+}
