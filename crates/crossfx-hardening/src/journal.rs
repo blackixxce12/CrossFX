@@ -45,10 +45,11 @@ use windows::Win32::Security::{
     SECURITY_ATTRIBUTES,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_CREATE_KEY_DISPOSITION,
-    REG_CREATED_NEW_KEY, REG_DWORD, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegFlushKey,
-    RegGetKeySecurity, RegQueryValueExW, RegSetKeySecurity, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_SET_VALUE, KEY_WOW64_64KEY,
+    REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY, REG_DWORD, REG_MULTI_SZ,
+    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+    RegDeleteKeyExW, RegDeleteValueW, RegFlushKey, RegGetKeySecurity, RegQueryValueExW,
+    RegSetKeySecurity, RegSetValueExW,
 };
 use windows_core::{PCWSTR, PWSTR};
 
@@ -567,6 +568,50 @@ impl ProtectedKey {
             Err(os("RegDeleteKeyExW", result))
         }
     }
+}
+
+/// Write `HKLM\<path>` `name` = `value` (64-bit view) outside any journal, the key created where
+/// it is missing with the DACL it inherits and **never changed** where it exists: for the values
+/// beside the record that outlive it — the installers' key `HKLM\SOFTWARE\CrossFX` with
+/// `FxvadOutcome` and `FxvadOutcomeTime` (driver design rev 3 §3.2 item 8). Flushed before it
+/// returns. Needs an elevated token.
+#[allow(unsafe_code)]
+pub fn set_machine_value(path: &str, name: &str, value: &RegValue) -> Result<(), JournalError> {
+    let subkey = wide(path);
+    let mut key = HKEY::default();
+    // SAFETY: every pointer is to a local or a buffer that outlives the call; no security
+    // attributes, so an existing key's DACL is left as it is.
+    let result = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            None,
+            &raw mut key,
+            None,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(os("RegCreateKeyExW", result));
+    }
+    let name = wide(name);
+    let (kind, bytes) = encode(value);
+    // SAFETY: our open key; `name` and `bytes` outlive the call.
+    let written = unsafe { RegSetValueExW(key, PCWSTR(name.as_ptr()), None, kind, Some(&bytes)) };
+    // SAFETY: our open key.
+    let flushed = unsafe { RegFlushKey(key) };
+    // SAFETY: our open key, closed once.
+    let _ = unsafe { RegCloseKey(key) };
+    if written != ERROR_SUCCESS {
+        return Err(os("RegSetValueExW", written));
+    }
+    if flushed != ERROR_SUCCESS {
+        return Err(os("RegFlushKey", flushed));
+    }
+    Ok(())
 }
 
 impl Drop for ProtectedKey {

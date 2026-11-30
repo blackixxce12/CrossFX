@@ -29,6 +29,8 @@
 //! own resolution of a junction in a scratch folder) or run in a child process of their own (the
 //! DLL search).
 
+// Elsewhere the modules the docs above link to do not exist: the links stay, unresolved there.
+#![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
