@@ -75,13 +75,27 @@
     licences stay (section 3.5 item 8), the package files go; the uninstall of the version
     without the driver removes the devnode, the package and the record.
 
+    T-C15 (section 7.2, D30; the owner's DR-6 (b)): the crash guard's restart, with the test-only
+    build of crossfx.exe that has the cargo feature crash-test (never shipped: T-B10, T-R10), on
+    the runner, no sound (effective mode none, an empty claimed-defaults record). A hidden start
+    with its guard; 61 s later the main instance panics (0xC0000409). The guard outlives it and
+    starts exactly one crossfx.exe --hide --after-crash of the same image, after writing
+    guard-restart.toml, then ends; the restarted instance never panics (the feature arms only the
+    main instance started without --after-crash), and its own guard still runs 61 s after its
+    start; a --status --watch call of the test build, kept open past 61 s, does not panic either.
+    The restarted instance ended with taskkill /F (exit 1) is not restarted; the test build
+    started once more without --after-crash panics within 10 minutes of the restart and is not
+    restarted (two panics in all). The guard's log has to say each decision. N11's line and
+    last-panic.txt are W7's (the panic hook and the notice): asserted when -N11Line is given,
+    reported as not yet asserted otherwise. No repair of the defaults is asserted here.
+
     Wired into the windows-driver-legs job by W4 (section 3.9). Never run on a developer's or the
     owner's computer: no driver, no setup program, no .msi and no uninstaller runs there
     (section 7.5).
 
 .PARAMETER Leg
-    The legs to run: any of T-C2, T-C3, T-C4, T-C4m, T-C4r, T-C10m (the default: the setup
-    program's T-C3 and T-C4).
+    The legs to run: any of T-C2, T-C3, T-C4, T-C4m, T-C4r, T-C10m, T-C15 (the default: the
+    setup program's T-C3 and T-C4).
 
 .PARAMETER PublishedSetup
     The published crossfx-<v>-windows-x64-setup.exe (T-C3's first half).
@@ -108,12 +122,23 @@
 .PARAMETER Branch
     T-C0's branch: none, A or B.
 
+.PARAMETER CrashTestExe
+    T-C15: the test-only crossfx.exe built with the cargo feature crash-test, in a folder laid out
+    like the .zip's (presets beside it); never uploaded, never shipped (T-B10).
+
+.PARAMETER N11Line
+    T-C15: the line the restarted instance logs for its notice N11, and with it last-panic.txt
+    (both W7's). Empty: those two rows are reported as not yet asserted.
+
+.PARAMETER N11Log
+    T-C15: the log file N11's line is looked for in (W7's).
+
 .PARAMETER LogDir
     Where the setup and uninstall logs and the pnputil listings go (kept as the job's artefact).
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m')]
+    [ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m', 'T-C15')]
     [string[]]$Leg = @('T-C3', 'T-C4'),
     [string]$PublishedSetup,
     [string]$CiServerSetup,
@@ -748,6 +773,174 @@ if ($Leg -contains 'T-C10m') {
     Assert-Uninstalled $name
     Write-PnpListing "$name-uninstalled"
     Write-Host "  $name`: branch $Branch, the device and the record removed by the version without the driver"
+}
+
+# ------------------------------------------------------------------ T-C15: the guard's restart
+
+if ($Leg -contains 'T-C15') {
+    Write-Step 'T-C15: the crash guard restarts a crashed CrossFX once, and only as section 4.8 says'
+    Assert ($CrashTestExe -and (Test-Path -LiteralPath $CrashTestExe -PathType Leaf)) 'T-C15 needs -CrashTestExe'
+    $name = 'T-C15'
+    $exe = (Resolve-Path -LiteralPath $CrashTestExe).Path
+    $localDir = Join-Path $env:LOCALAPPDATA $product
+    $mark = Join-Path $localDir 'guard-restart.toml'
+    $guardLog = Join-Path $localDir 'guard.log'
+    # 0xC0000409 (STATUS_STACK_BUFFER_OVERRUN: Rust's abort through __fastfail) as Windows
+    # PowerShell reads an exit code, a signed Int32.
+    $panicCode = -1073740791
+    Assert (@(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'").Count -eq 0) "$name needs a runner where no crossfx.exe runs"
+    Assert (-not (Test-Path -LiteralPath $mark)) "$name needs a runner without $mark"
+
+    # Every crossfx.exe seen while the leg runs, by process id: its command line, its parent, its
+    # image and when it started. Polled twice a second; the processes that matter live far longer.
+    $seen = @{}
+    function Update-Seen {
+        foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'")) {
+            if (-not $seen.ContainsKey([int]$p.ProcessId)) {
+                $seen[[int]$p.ProcessId] = [pscustomobject]@{
+                    Id = [int]$p.ProcessId; Parent = [int]$p.ParentProcessId; Line = [string]$p.CommandLine
+                    Image = [string]$p.ExecutablePath; Started = $p.CreationDate
+                }
+                Write-Host ("    seen {0,6} (parent {1,6}) {2}" -f $p.ProcessId, $p.ParentProcessId, $p.CommandLine)
+            }
+        }
+    }
+    function Test-Alive([int]$id) {
+        return $null -ne (Get-Process -Id $id -ErrorAction SilentlyContinue)
+    }
+    function Wait-For([scriptblock]$condition, [int]$seconds, [string]$what) {
+        $deadline = (Get-Date).AddSeconds($seconds)
+        while ((Get-Date) -lt $deadline) {
+            Update-Seen
+            $value = & $condition
+            if ($value) { return $value }
+            Start-Sleep -Milliseconds 500
+        }
+        Update-Seen
+        $value = & $condition
+        Assert ([bool]$value) "${name}: $what (waited $seconds s)"
+        return $value
+    }
+    # Keeps polling for $seconds whatever happens: the quiet stretches in which nothing may start.
+    function Watch-For([int]$seconds) {
+        $deadline = (Get-Date).AddSeconds($seconds)
+        while ((Get-Date) -lt $deadline) {
+            Update-Seen
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    function Get-GuardOf([int]$parent) {
+        return @($seen.Values | Where-Object { $_.Line -match "\s--guard\s+$parent(\s|$)" }) | Select-Object -First 1
+    }
+    function Get-AfterCrashStarts {
+        return @($seen.Values | Where-Object { $_.Line -match '\s--after-crash(\s|$)' })
+    }
+    function Get-GuardLogText {
+        if (Test-Path -LiteralPath $guardLog) { return [System.IO.File]::ReadAllText($guardLog) }
+        return ''
+    }
+
+    try {
+        # 1. The main instance, hidden, with its guard.
+        $first = Start-Process -FilePath $exe -ArgumentList '--hide' -PassThru
+        $null = $first.Handle
+        $firstStart = Get-Date
+        $firstGuard = Wait-For { Get-GuardOf $first.Id } 30 "the first instance ($($first.Id)) started no guard"
+        Write-Host "  the first instance $($first.Id), its guard $($firstGuard.Id)"
+
+        # 2. Its panic after 61 s: the exit code an exception, the run at least a minute.
+        [void](Wait-For { $first.HasExited } 120 'the first instance did not end within 120 s of its start')
+        $ran = ((Get-Date) - $firstStart).TotalSeconds
+        Assert ($first.ExitCode -eq $panicCode) ("${name}: the first instance ended with 0x{0:X8}, not 0xC0000409" -f $first.ExitCode)
+        Assert ($ran -ge 60) "${name}: the first instance ended after $([int]$ran) s, before the minute the restart needs"
+        Write-Host "  the first instance panicked after about $([int]$ran) s (0xC0000409)"
+
+        # 3. Exactly one restart: --hide --after-crash, the same image, started by that guard,
+        #    which then ends; the mark written before it.
+        $restart = Wait-For { @(Get-AfterCrashStarts) | Select-Object -First 1 } 30 'the guard started no crossfx.exe --after-crash'
+        Assert ($restart.Line -match '\s--hide\s+--after-crash(\s|$)') "${name}: the restart's command line is '$($restart.Line)'"
+        Assert ($restart.Image -ieq $exe) "${name}: the restart is $($restart.Image), not $exe"
+        Assert ($restart.Parent -eq $firstGuard.Id) "${name}: the restart's parent is $($restart.Parent), not the first guard $($firstGuard.Id): the guard did not outlive the panic"
+        [void](Wait-For { -not (Test-Alive $firstGuard.Id) } 30 "the first guard $($firstGuard.Id) did not end after the restart")
+        Assert (Test-Path -LiteralPath $mark -PathType Leaf) "${name}: no $mark after the restart"
+        Assert ((Get-Item -LiteralPath $mark).LastWriteTime -le $restart.Started.AddSeconds(1)) "${name}: $mark was written after the restart started"
+        $text = Get-GuardLogText
+        Assert ($text -match 'guard: the parent ended with 0xc0000409 after \d+ s; repair \w+, restart true') "${name}: the guard's log does not give the restart's decision"
+        Assert ($text.Contains('guard: CrossFX started again after an unexpected stop')) "${name}: the guard's log does not say it started CrossFX again"
+        $restarted = Get-Process -Id $restart.Id
+        $null = $restarted.Handle
+        $restartGuard = Wait-For { Get-GuardOf $restart.Id } 30 "the restarted instance ($($restart.Id)) started no guard"
+        Write-Host "  restarted once: $($restart.Id) by the guard $($firstGuard.Id), which ended; the new guard $($restartGuard.Id)"
+
+        # 4. A --watch call of the test build, kept open past 61 s, beside the restarted instance.
+        $watch = Start-Process -FilePath $exe -ArgumentList '--status', '--watch' -PassThru `
+            -RedirectStandardOutput (Join-Path $LogDir "$name-watch.out") -RedirectStandardError (Join-Path $LogDir "$name-watch.err")
+        $null = $watch.Handle
+        $watchStart = Get-Date
+
+        # 5. The restarted instance and its guard still run 61 s after its start; so does --watch.
+        $restartedAt = $restart.Started
+        while (((Get-Date) - $restartedAt).TotalSeconds -lt 66 -or ((Get-Date) - $watchStart).TotalSeconds -lt 66) {
+            Update-Seen
+            Assert (-not $restarted.HasExited) ("${name}: the restarted instance ended (0x{0:X8}): the feature armed it under --after-crash" -f $restarted.ExitCode)
+            Assert (Test-Alive $restartGuard.Id) "${name}: the restarted instance's guard $($restartGuard.Id) ended"
+            Assert (-not $watch.HasExited) ("${name}: the --watch call ended (0x{0:X8}): a CLI call armed the timer" -f $watch.ExitCode)
+            Start-Sleep -Milliseconds 500
+        }
+        Stop-Process -Id $watch.Id -Force
+        Write-Host '  past 61 s: the restarted instance, its guard and a --watch call all still run'
+
+        # 6. W7's rows: N11's line in the restarted instance's log and last-panic.txt.
+        if ($N11Line) {
+            Assert ($N11Log -and (Test-Path -LiteralPath $N11Log -PathType Leaf)) "${name}: no log $N11Log for N11's line"
+            Assert ([System.IO.File]::ReadAllText($N11Log).Contains($N11Line)) "${name}: the restarted instance did not log N11 ('$N11Line')"
+            $lastPanic = Join-Path $localDir 'last-panic.txt'
+            Assert (Test-Path -LiteralPath $lastPanic -PathType Leaf) "${name}: no $lastPanic"
+            Assert ([System.IO.File]::ReadAllText($lastPanic).Contains('crash-test build: deliberate panic')) "${name}: $lastPanic does not hold the crash-test panic's message"
+            Write-Host '  N11 logged; last-panic.txt holds the panic'
+        } else {
+            $note = "${name}: N11's line and last-panic.txt are not asserted yet: both come with W7 (the panic hook and the notice)"
+            Write-Warning $note
+            Write-Host "::warning title=T-C15::$note"
+        }
+
+        # 7. taskkill /F (exit 1, the user's choice): no restart.
+        $starts = @(Get-AfterCrashStarts).Count
+        & taskkill.exe /F /PID $restart.Id | Out-Host
+        [void](Wait-For { $restarted.HasExited } 30 'the restarted instance did not end on taskkill /F')
+        Assert ($restarted.ExitCode -eq 1) "${name}: taskkill /F ended the restarted instance with $($restarted.ExitCode), not 1"
+        [void](Wait-For { -not (Test-Alive $restartGuard.Id) } 30 "the restarted instance's guard did not end after taskkill /F")
+        Watch-For 15
+        Assert (@(Get-AfterCrashStarts).Count -eq $starts) "${name}: a crossfx.exe was started again after taskkill /F"
+        Assert ((Get-GuardLogText) -match 'guard: the parent ended with 0x00000001 after \d+ s; repair \w+, restart false') "${name}: the guard's log does not give taskkill's decision"
+        Write-Host '  taskkill /F: no restart'
+
+        # 8. Another start without --after-crash, its panic within 10 minutes of the restart: none.
+        $second = Start-Process -FilePath $exe -ArgumentList '--hide' -PassThru
+        $null = $second.Handle
+        $secondGuard = Wait-For { Get-GuardOf $second.Id } 30 "the second instance ($($second.Id)) started no guard"
+        [void](Wait-For { $second.HasExited } 120 'the second instance did not end within 120 s of its start')
+        Assert ($second.ExitCode -eq $panicCode) ("${name}: the second instance ended with 0x{0:X8}, not 0xC0000409" -f $second.ExitCode)
+        [void](Wait-For { -not (Test-Alive $secondGuard.Id) } 30 "the second instance's guard did not end")
+        Watch-For 20
+        Assert (@(Get-AfterCrashStarts).Count -eq $starts) "${name}: a crossfx.exe was started again within 10 minutes of the restart"
+        $decisions = [regex]::Matches((Get-GuardLogText), 'guard: the parent ended with 0xc0000409 after \d+ s; repair \w+, restart (true|false)')
+        Assert ($decisions.Count -eq 2) "${name}: the guard's log gives $($decisions.Count) decisions on a panic, not 2"
+        Assert ($decisions[1].Groups[1].Value -eq 'false') "${name}: the second panic was to be restarted"
+        $running = @(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'")
+        Assert ($running.Count -eq 0) "${name}: crossfx.exe still runs: $(@($running | ForEach-Object { $_.CommandLine }) -join '; ')"
+        Write-Host '  a second panic within 10 minutes of the restart: no restart (two panics in all)'
+    } finally {
+        foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'")) {
+            Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($file in @($guardLog, $mark)) {
+            if (Test-Path -LiteralPath $file) {
+                Copy-Item -LiteralPath $file -Destination (Join-Path $LogDir "$name-$(Split-Path -Leaf $file)")
+            }
+        }
+    }
+    Write-Host "  ${name}: the guard's restart holds"
 }
 
 Write-Host ''

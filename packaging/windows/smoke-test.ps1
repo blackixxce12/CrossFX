@@ -58,11 +58,26 @@
 .PARAMETER Version
     The version in the packages' file names, as build-windows.ps1's -Version; the tree's when
     omitted.
+
+.PARAMETER Edition
+    Which packages dist\ holds, as build-windows.ps1's -Edition made them (driver design rev 3,
+    section 3.9): lite (the .zip only; the windows-lite job), installers (the setup program and the
+    .msi only; the windows-installers job) or all (the three, the default). The .zip is checked for
+    lite and all, the installers for installers and all.
+
+.NOTES
+    Every crossfx.exe this looks at, unpacked or installed, also answers `--self-test --json`
+    (driver design rev 3, section 4.10): every check ok or skip, except that on a machine without
+    sound (a CI runner: no audio service running, no virtual playback device) the two checks that
+    need it, windows_audio and virtual_device, may fail for exactly that reason, which is shown as
+    a warning. Any other failure, an unreadable report or a hang fails the smoke test.
 #>
 [CmdletBinding()]
 param(
     [switch]$InstallOnThisMachine,
-    [string]$Version
+    [string]$Version,
+    [ValidateSet('all', 'lite', 'installers')]
+    [string]$Edition = 'all'
 )
 
 Set-StrictMode -Version Latest
@@ -186,19 +201,96 @@ function Assert-Tree([string]$dir, [string[]]$extras = @()) {
     $said = Get-VersionOutput (Join-Path $dir 'crossfx.exe')
     Assert ($said -ceq "crossfx $treeVersion") "$dir\crossfx.exe --version says '$said', not 'crossfx $treeVersion'"
     Write-Host "  $($expected.Count) files as expected; crossfx.exe --version: $said"
+    Assert-SelfTest (Join-Path $dir 'crossfx.exe')
 }
 
-Write-Step "The .zip: $zip"
-Assert (Test-Path -LiteralPath $zip -PathType Leaf) "$zip does not exist; run build-windows.ps1 first"
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$unpacked = Join-Path ([System.IO.Path]::GetTempPath()) ("crossfx-smoke-" + [guid]::NewGuid().ToString('N'))
-try {
-    [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
-    $top = @(Get-ChildItem -LiteralPath $unpacked)
-    Assert ($top.Count -eq 1 -and $top[0].Name -eq $base) "the .zip does not hold exactly one folder named $base"
-    Assert-Tree $top[0].FullName
-} finally {
-    Remove-Item -LiteralPath $unpacked -Recurse -Force -ErrorAction SilentlyContinue
+# The checks a machine without sound fails for that reason alone, and the detail each then gives
+# (crates/crossfx-app/src/selftest.rs: check_windows_audio, check_virtual_device).
+$soundlessChecks = @{
+    'windows_audio' = '^Audiosrv is '
+    'virtual_device' = '^(no virtual playback device among |the playback devices cannot be listed: )'
+}
+
+# `<exe> --self-test --json` (driver design rev 3, section 4.10): one line of JSON, every check ok
+# or skip, but for the two checks a machine without sound fails (above), shown as warnings. The
+# self-test opens no stream, changes no device and writes nothing.
+function Assert-SelfTest([string]$exe) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $exe
+    $info.Arguments = '--self-test --json'
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.CreateNoWindow = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit(120000)) {
+            $process.Kill()
+            throw "$exe --self-test --json was still running after 120 s"
+        }
+        $process.WaitForExit()
+        $code = $process.ExitCode
+        $text = $stdout.Result.Trim()
+        $errors = $stderr.Result.Trim()
+    } finally {
+        $process.Dispose()
+    }
+    $line = @($text -split "`r?`n" | Where-Object { $_.TrimStart().StartsWith('{') }) | Select-Object -Last 1
+    Assert ([bool]$line) "$exe --self-test --json printed no JSON (exit $code): $text $errors"
+    $report = $line | ConvertFrom-Json
+    Assert ($null -ne $report.checks -and @($report.checks).Count -gt 0) "$exe --self-test --json lists no checks: $line"
+    $failed = @()
+    $soundless = @()
+    foreach ($check in @($report.checks)) {
+        Write-Host ("    {0,-22} {1,-4} {2}" -f $check.name, $check.status, $check.detail)
+        if ($check.status -eq 'fail') {
+            $pattern = $soundlessChecks[[string]$check.name]
+            if ($pattern -and [string]$check.detail -match $pattern) {
+                $soundless += "$($check.name): $($check.detail)"
+            } else {
+                $failed += "$($check.name): $($check.detail)"
+            }
+        } else {
+            Assert (@('ok', 'skip') -contains $check.status) "$exe --self-test: $($check.name) is '$($check.status)'"
+        }
+    }
+    Assert ($failed.Count -eq 0) "$exe --self-test failed: $($failed -join '; ')"
+    # The exit status is 1 exactly when a check failed (selftest.rs, Report::exit_code).
+    Assert ($code -eq $(if ($soundless.Count -gt 0) { 1 } else { 0 })) "$exe --self-test --json exited with $code"
+    if ($soundless.Count -gt 0) {
+        $note = "$exe --self-test: this machine has no sound for CrossFX ($($soundless -join '; ')); every other check passed"
+        Write-Warning $note
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            Write-Host "::warning title=Smoke test::$note"
+        }
+    }
+    Write-Host "  crossfx.exe --self-test --json: $(@($report.checks).Count) checks, none failed$(if ($soundless.Count -gt 0) { ' but for the sound this machine lacks' })"
+}
+
+if ($Edition -ne 'installers') {
+    Write-Step "The .zip: $zip"
+    Assert (Test-Path -LiteralPath $zip -PathType Leaf) "$zip does not exist; run build-windows.ps1 first"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $unpacked = Join-Path ([System.IO.Path]::GetTempPath()) ("crossfx-smoke-" + [guid]::NewGuid().ToString('N'))
+    try {
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
+        $top = @(Get-ChildItem -LiteralPath $unpacked)
+        Assert ($top.Count -eq 1 -and $top[0].Name -eq $base) "the .zip does not hold exactly one folder named $base"
+        Assert-Tree $top[0].FullName
+    } finally {
+        Remove-Item -LiteralPath $unpacked -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($Edition -eq 'lite') {
+    Write-Host ''
+    Write-Host 'The lite edition is the .zip alone; it checks out.'
+    return
+}
+foreach ($installer in @($msi, $setup)) {
+    Assert (Test-Path -LiteralPath $installer -PathType Leaf) "$installer does not exist; run build-windows.ps1 -Edition $Edition first"
 }
 
 if (-not $InstallOnThisMachine) {
@@ -484,4 +576,4 @@ Assert-Uninstalled 'the setup program'
 Assert-NoEditionValues 'the setup program'
 
 Write-Host ''
-Write-Host 'The .zip, the .msi and the setup program all check out.'
+Write-Host $(if ($Edition -eq 'all') { 'The .zip, the .msi and the setup program all check out.' } else { 'The .msi and the setup program both check out.' })

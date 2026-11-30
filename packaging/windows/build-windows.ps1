@@ -1085,6 +1085,31 @@ foreach ($artifact in $artefacts) {
     [System.IO.File]::WriteAllText("$artifact.sha256", "$hash  $name`n", (New-Object System.Text.UTF8Encoding $false))
     Write-Host ("{0}  {1}  ({2:N0} bytes)" -f $hash, $name, (Get-Item -LiteralPath $artifact).Length)
 }
+
+# What this run built, written by the run itself and only once everything above passed: CI
+# uploads it beside the packages as an artefact of its own (never one named package-*), and
+# release.yml's publish job reads it (T-R10: no release from a run whose Windows build had
+# -CrashTest or -UpgradeStamp, or whose version stamp carries their suffix; T-R8: the driver both
+# installers carry or neither). One key=value per line, ASCII, LF.
+$record = @(
+    'schema=1',
+    "edition=$Edition",
+    "driver=$(([bool]$Driver).ToString().ToLowerInvariant())",
+    "ci-variants=$(([bool]$CiVariants).ToString().ToLowerInvariant())",
+    "upgrade-stamp=$(([bool]$UpgradeStamp).ToString().ToLowerInvariant())",
+    "crash-test=$(([bool]$CrashTest).ToString().ToLowerInvariant())",
+    "binary-given=$(([bool]$Binary).ToString().ToLowerInvariant())",
+    "tree-version=$treeVersion",
+    "app-version=$appVersion",
+    "file-version=$Version",
+    "release-build=$(($env:CROSSFX_RELEASE_BUILD -eq '1').ToString().ToLowerInvariant())",
+    "event=$($env:GITHUB_EVENT_NAME)",
+    "ref=$($env:GITHUB_REF)",
+    "sha=$($env:GITHUB_SHA)"
+) + @($artefacts | ForEach-Object { "artefact=$(Split-Path -Leaf $_)" })
+[System.IO.File]::WriteAllText((Join-Path $work 'build-record.txt'), (($record -join "`n") + "`n"), (New-Object System.Text.ASCIIEncoding))
+Write-Host "Build record: $(Join-Path $work 'build-record.txt')"
+
 foreach ($artifact in $artefacts) {
     Write-Output $artifact
 }
