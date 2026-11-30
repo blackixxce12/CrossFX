@@ -476,6 +476,35 @@ tunes them in. Followed from
 on, where the window offers the tick box; below it every export moves them and
 the choice waits.
 .TP
+.BI \-\-audio\-mode= auto|apo|cable|fxsound\-crossfx|fxsound\-other
+Windows: how CrossFX reaches the sound applications play, the choice of
+Settings \(-> Experimental \(-> Audio mode; saved
+.RB ( audio_mode
+in
+.IR settings.toml ).
+.B auto
+(the default) chooses: the FxSound driver CrossFX's setup installed, else an
+FxSound driver another program installed, else a virtual cable.
+.B cable
+is a virtual cable,
+.B fxsound\-crossfx
+the FxSound driver installed by CrossFX and
+.B fxsound\-other
+one installed separately (by the original FxSound).
+.B apo
+is CrossFX's own effect in Windows' audio engine, in development for CrossFX
+1.2: it is accepted and saved, CrossFX runs as
+.B auto
+without it, and standard error says which mode it uses instead. A chosen mode
+that cannot run stays chosen and comes back when it can; meanwhile CrossFX runs
+.B auto
+without it and the window says why. The mode in use is
+.B audio_mode
+in
+.BR \-\-status .
+On Linux, which has no sound modes, the choice is saved with a note on standard
+error and changes nothing. The exit status is 0 in every case.
+.TP
 .B \-\-force
 With
 .BR \-\-windows\-parity=full ,
@@ -680,6 +709,19 @@ lane and preset, then
 .BR output ", " input ", " output_preset ", " input_preset " and " direction
 (the edit direction), the view and the theme,
 .BR windows_parity ,
+on Windows
+.B audio_mode
+(the mode in use and the choice, for example
+.IR "audio_mode: fxsound\-crossfx (auto)" ,
+with
+.RI ", unavailable: " reason
+when the choice cannot run,
+.I ", waiting: original_fxsound"
+while the original FxSound holds the device, and
+.I unknown
+for the mode before the audio engine has read the devices) and
+.BR apo
+.RI ( "in development" ),
 the effects, the gain stage, the equalizer, the format and the ring, each
 lane's ring as
 .BR output_ring " and " input_ring ,
@@ -742,11 +784,20 @@ until it succeeds keeps it running. The first event is
 document); after that
 .BR power ", " preset_changed ", " device_changed ", " devices_changed ", "
 .BR audio_state ", " direction ", " notice ", " echo_cancel ", " calibrated ", "
-.BR app_routed ", " windows_parity ", " speed_mode ", " browser ", " window " and " quit
+.BR app_routed ", " windows_parity ", " speed_mode ", " browser ", " audio_mode ,
+.BR window " and " quit
 as they happen;
 .B windows_parity
 carries the new
 .BR level ;
+.B audio_mode
+(Windows) carries the
+.B audio_mode
+object of the status
+.RB ( chosen ", " effective ", " reason ", " waiting ", " entries )
+whenever one of them changes
+.RB ( apo
+is a reserved event name, not sent in this version);
 .B speed_mode
 carries
 .BR mode ", " effective ", " rate ", " strength ", " hidden " and " remember
@@ -1145,6 +1196,60 @@ and whether it hides the applications' presets, so that a status bar can grey
 its microphone and application parts instead of failing; always
 .B false
 in this version.
+.TP
+.B audio_mode
+Windows (1.1): the sound mode, as under
+.BR \-\-audio\-mode .
+.B chosen
+(the choice:
+.BR auto ", " apo ", " cable ", " fxsound\-crossfx ", " fxsound\-other ,
+or a later version's value, which runs as
+.BR auto ),
+.B effective
+(the mode in use, or
+.B null
+when none can run),
+.B reason
+(why the chosen mode cannot run, or
+.BR null ),
+.B waiting
+.RB ( original_fxsound
+while the mode's lane stands aside for the original FxSound, else
+.BR null )
+and
+.BR entries ,
+the four modes in the window's order, each an object of
+.BR id ,
+.B available
+and
+.B reason
+(or
+.BR null ).
+The reasons:
+.B in_development
+(APO, in this version always),
+.B no_cable
+(cable);
+.BR original_installed ", " arm64 ", " install_failed ", " not_installed ,
+.BR msi_feature_off ", " no_driver_in_setup ", " zip_edition ", " removed ,
+.B restart_pending
+(the FxSound driver installed by CrossFX);
+.BR no_endpoint ", " disabled_device ", " disabled_endpoint ", " problem_code ,
+.B other_session
+(either FxSound driver); and
+.B no_driver
+(the one installed separately).
+.B null
+on Linux, and until the audio engine has read the devices.
+.TP
+.B apo
+Windows (1.1): CrossFX's own effect in Windows' audio engine, in development
+for CrossFX 1.2: only
+.B shipped
+.RB ( false ).
+A later version adds keys beside it.
+.B null
+on Linux.
 .TP
 .B speed_mode
 The speed modes (1.1):
@@ -1867,6 +1972,16 @@ the lane processes nothing and the window says so, and offers
 VB-Audio's page
 .UE .
 .PP
+Which of them CrossFX uses is the sound mode, Settings \(-> Experimental \(->
+Audio mode, or
+.BR \-\-audio\-mode :
+four entries, \(lqAPO\(rq (in development for CrossFX 1.2, shown but not
+selectable), \(lqVirtual cable\(rq, \(lqFxSound driver (installed by CrossFX)\(rq
+and \(lqFxSound driver (installed separately)\(rq, and \(lqChoose automatically\(rq,
+the default, which takes the FxSound driver before a cable. An entry that cannot
+run says why. A 1.0 user whose cable CrossFX 1.1 no longer uses after the
+upgrade is told so once.
+.PP
 The microphone lane has an echo canceller of its own on Windows, WebRTC's AEC3
 in front of the voice chain, and is no longer experimental (1.1): Settings \(->
 Experimental \(-> Microphone processing is gone. Echo cancellation (Settings
@@ -1902,7 +2017,14 @@ carries every option, including
 .B \-\-watch
 and
 .BR \-\-self\-test ,
-whose probes are the audio service and the playback endpoints. There is no D-Bus
+whose probes are the audio service and the playback endpoints, with the sound
+mode they allow
+.RB ( windows_audio ", " virtual_device
+\(en the virtual device the mode in use stands on \(en and
+.BR audio_mode ,
+the mode and the choice as
+.B \-\-status
+says them, a failure when no mode can run; read only). There is no D-Bus
 interface, no per-application preset
 .RB ( \-\-app\-preset
 and the other application options are accepted, but nothing is routed), no
