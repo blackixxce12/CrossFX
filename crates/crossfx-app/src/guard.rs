@@ -36,7 +36,12 @@ pub const GUARD_FLAG: &str = "--guard";
 
 /// What the guard starts CrossFX again with: hidden, as "Run at startup" starts it, and marked as
 /// the restart after a crash (the restarted instance's notice N11 is the application's, W7).
-pub const RESTART_ARGS: [&str; 2] = ["--hide", "--after-crash"];
+/// (A function, not a table of constants: the translations test reads every table of strings as
+/// keys.)
+#[must_use]
+pub const fn restart_args() -> [&'static str; 2] {
+    ["--hide", "--after-crash"]
+}
 
 /// The least the parent must have run for a crash to restart it (rule 2).
 pub const MIN_RUN: Duration = Duration::from_secs(60);

@@ -43,7 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PWSTR, w};
 
-use crate::guard::{self, Facts, GUARD_FLAG, Mark, RESTART_ARGS};
+use crate::guard::{self, Facts, GUARD_FLAG, Mark, restart_args};
 
 /// The session is ending, or the guard was asked to close: set by its window, read by its wait.
 static LEAVING: AtomicBool = AtomicBool::new(false);
@@ -290,7 +290,7 @@ pub fn run(pid: u32) -> i32 {
             .clone()
             .ok_or_else(|| std::io::Error::other("the parent's image cannot be read"))?;
         Command::new(image)
-            .args(RESTART_ARGS)
+            .args(restart_args())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

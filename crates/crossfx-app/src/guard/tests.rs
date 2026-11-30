@@ -229,7 +229,7 @@ fn only_the_exact_guard_line_is_a_guard() {
         None
     );
     assert_eq!(guard_pid(&line(&["crossfx.exe", "--hide"])), None);
-    assert_eq!(RESTART_ARGS, ["--hide", "--after-crash"]);
+    assert_eq!(restart_args(), ["--hide", "--after-crash"]);
 }
 
 #[test]
