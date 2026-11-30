@@ -1,0 +1,16 @@
+The driver gate's step files (driver design rev 3, section 8; package W9).
+
+packaging/windows/gate-kit.ps1 copies every file of this folder but this one into the driver
+gate's kit, beside the gate's installers, the second build for T-M10, the crash-test setup
+program for T-M8a and the driver's source archive, and lists them all in kit-sha256.txt (T-B8).
+
+W9 puts here the owner's Russian checklist (checklist-ru.md), the double-click step files
+(01-protect-kit.cmd, B6-delete-leftover.cmd, C2-*.cmd, 99-remove-kit.cmd and the rest) and the
+extended diagnostics. Each step file reads the values it needs from the previous step's output,
+never from the owner's typing, and checks its own hash and its inputs' against the protected copy
+of kit-sha256.txt before it does anything (section 8, "Step 01").
+
+Rules gate-kit.ps1 enforces: one level, no subfolder; no program, package, driver or archive file
+here (.exe, .msi, .dll, .sys, .cat, .inf, .zip and the like: the kit's installers come from CI's
+builds only); no name with "crashtest" or "upgradetest"; no name that a build's file or
+kit-info.txt or kit-sha256.txt already has.

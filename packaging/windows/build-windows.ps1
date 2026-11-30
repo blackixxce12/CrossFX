@@ -76,6 +76,12 @@
              are delay-loaded.
       T-B7   no APO in any build (D25): no APO DLL or setup in the stage or either installer, no
              APO action or binary in the .msi.
+      T-B3, T-B9  with -AdminImage (CI, a GitHub-hosted runner only): the published .msi's
+             administrative image (msiexec /a, check-msi-image.ps1) holds exactly the staged
+             files, byte for byte; the driver's licences and package in it check against the
+             manifest's placed SHA-256 and the package against fxvadntamd64.cat (signtool verify
+             /c under the manifest's policy). The stage itself is checked the same way before
+             either installer is built from it (fetch-fxvad.ps1 -CheckDir, above).
 
     Needs cargo (unless -Binary is given), and for the installers Inno Setup 6.3 or later
     (ISCC.exe on PATH, in its default folder, or named by the ISCC environment variable) and WiX
@@ -133,6 +139,22 @@
     product code), and crossfx-ci-nodriver.msi (no driver, with its licences: T-C10m). All of them
     carry the driver package, so -FxvadDir has to hold it, with -Driver or without it.
 
+.PARAMETER UpgradeStamp
+    The driver gate's second build of the same commit for T-M10 (the owner's DR-5 (a); design
+    section 8): -Edition installers -Driver only, usually with -Binary pointing at the gate build's
+    crossfx.exe so that the very same binaries are packed. The installers report a version one
+    patch number higher (<major>.<minor>.<patch+1>-upgradetest; the .msi's ProductVersion
+    <major>.<minor>.<patch+1>), the setup program's version information says "driver gate upgrade
+    test build, never published", and the files, named crossfx-<that>-windows-x64-setup.exe and
+    .msi, go to target\windows-package-upgradetest\out, never dist\. Refused with -Version or
+    -CiVariants, under CROSSFX_RELEASE_BUILD=1, and in CI outside a workflow_dispatch run. It goes
+    only into the gate's kit (gate-kit.ps1), never into a release.
+
+.PARAMETER AdminImage
+    A folder for the published .msi's administrative image (T-B3, T-B9; check-msi-image.ps1),
+    into which each build makes its own subfolder. msiexec /a installs nothing, but runs only on a
+    GitHub-hosted runner: refused anywhere else, and without -FxvadDir.
+
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build-windows.ps1
 
@@ -149,7 +171,9 @@ param(
     [string]$FxvadDir,
     [string]$FxvadManifest,
     [string]$FxvadTestHooks,
-    [switch]$CiVariants
+    [switch]$CiVariants,
+    [switch]$UpgradeStamp,
+    [string]$AdminImage
 )
 
 Set-StrictMode -Version Latest
@@ -380,7 +404,8 @@ $repoManifest = Join-Path $here 'fxvad\manifest.toml'
 $bundle = Get-ManifestBundle $repoManifest
 $refusal = Get-BuildRefusal -Edition $Edition -Driver:$Driver -CiVariants:$CiVariants -FxvadDir $FxvadDir `
     -FxvadManifest $FxvadManifest -FxvadTestHooks $FxvadTestHooks -InCi:$inCi -Bundle:$bundle `
-    -RefType $env:GITHUB_REF_TYPE -EventName $env:GITHUB_EVENT_NAME
+    -RefType $env:GITHUB_REF_TYPE -EventName $env:GITHUB_EVENT_NAME -UpgradeStamp:$UpgradeStamp -AdminImage $AdminImage `
+    -Version $Version -ReleaseBuild:($env:CROSSFX_RELEASE_BUILD -eq '1') -RunnerEnvironment $env:RUNNER_ENVIRONMENT
 if ($refusal) {
     throw $refusal
 }
@@ -409,19 +434,37 @@ if ($treeVersion -notmatch '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$') {
     throw "Cargo.toml's version '$treeVersion' is not major.minor.patch"
 }
 $major, $minor, $patch = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3]
+# What the installers report: the tree's version, the binary's. The driver gate's second build for
+# T-M10 (-UpgradeStamp, the owner's DR-5 (a); design section 8, C2) packs the same binaries and
+# stage under a version stamp one patch number higher, so that it installs as an upgrade over the
+# gate's build and the gate's build back over it as a downgrade: AppVersion <major>.<minor>.<patch+1>
+# -upgradetest, the .msi's ProductVersion <major>.<minor>.<patch+1> (Windows Installer compares the
+# first three fields only). Its files are named so and go to target\windows-package-upgradetest\out,
+# never dist\; crossfx.exe still says the tree's version (the same commit's binary).
+$appVersion = $treeVersion
+if ($UpgradeStamp) {
+    $patch++
+    $appVersion = "$major.$minor.$patch-upgradetest"
+    $Version = $appVersion
+}
 if ($major -gt 255 -or $minor -gt 255 -or $patch -gt 65535) {
-    throw "$treeVersion does not fit an MSI version (at most 255.255.65535)"
+    throw "$appVersion does not fit an MSI version (at most 255.255.65535)"
 }
 $numeric = "$major.$minor.$patch"
 $base = "crossfx-$Version-windows-x64"
 
-$dist = Join-Path $root 'dist'
-$work = Join-Path $root 'target\windows-package'
+if ($UpgradeStamp) {
+    $work = Join-Path $root 'target\windows-package-upgradetest'
+    $dist = Join-Path $work 'out'
+} else {
+    $dist = Join-Path $root 'dist'
+    $work = Join-Path $root 'target\windows-package'
+}
 $stage = Join-Path $work 'stage'
 $icon = Join-Path $root 'assets\windows\crossfx.ico'
 
 $what = if ($installers -and $Driver) { "$Edition, with FxSound LLC's driver" } elseif ($installers) { "$Edition, without the driver" } else { $Edition }
-Write-Step "CrossFX $treeVersion (files named $base; edition $what)"
+Write-Step "CrossFX $treeVersion (installers report $appVersion; files named $base; edition $what)"
 
 # Before the build, which is the long part: a missing tool should not wait for it.
 if ($installers) {
@@ -742,7 +785,7 @@ function Get-StageMsiExpectation {
 
 function Invoke-Iscc([string]$outputDir, [string]$outputBase, [string]$manifest, [string[]]$defines, [string]$log) {
     Invoke-Tool $iscc @(
-        "/DAppVersion=$treeVersion",
+        "/DAppVersion=$appVersion",
         "/DAppVersionNumeric=$numeric.0",
         "/DStageDir=$stage",
         # Never staged: the .zip packs the stage and carries no helper (crossfx.iss, HelperFile).
@@ -828,19 +871,22 @@ function Assert-BuiltMsi([string]$msi, [switch]$WithDriver, [string]$LicenceDir,
 }
 
 # T-B2, T-B4 and T-B7 over one built setup program.
-function Assert-SetupForm([string]$setup, [string]$manifest, [switch]$WithDriver, [switch]$CiServer) {
+function Assert-SetupForm([string]$setup, [string]$manifest, [switch]$WithDriver, [switch]$CiServer, [switch]$UpgradeTest) {
     $expected = @($staged | ForEach-Object { $_.FullName }) + @($helper)
     if ($WithDriver) {
         $expected += @($driverFiles | ForEach-Object { $_.FullName })
     }
     Assert-InnoPayload $setup $manifest $expected
-    Assert-SetupDescription $setup -CiServer:$CiServer
+    Assert-SetupDescription $setup -CiServer:$CiServer -UpgradeTest:$UpgradeTest
 }
 
 if ($installers) {
     $driverDefines = @()
     if ($Driver) {
         $driverDefines = @("/DDriverStageDir=$driverStage")
+    }
+    if ($UpgradeStamp) {
+        $driverDefines += '/DUpgradeTestBuild=1'
     }
 
     # ---------------------------------------------------------------------- the setup program
@@ -849,7 +895,7 @@ if ($installers) {
     $setupManifest = Join-Path $work 'setup-manifest.txt'
     Write-Step "Inno Setup: $setup"
     Invoke-Iscc $dist "$base-setup" $setupManifest $driverDefines (Join-Path $work 'iscc.log')
-    Assert-SetupForm $setup $setupManifest -WithDriver:$Driver
+    Assert-SetupForm $setup $setupManifest -WithDriver:$Driver -UpgradeTest:$UpgradeStamp
     $artefacts.Add($setup)
 
     # ------------------------------------------------------------ the Windows Installer package
@@ -859,6 +905,23 @@ if ($installers) {
     $msiLicences = if ($Driver) { $null } else { $licenceStage }
     Invoke-WixBuild $msi 'msi' -WithDriver:$Driver -LicenceDir $msiLicences
     Assert-BuiltMsi $msi -WithDriver:$Driver -LicenceDir $msiLicences
+
+    # T-B3 and T-B9's second half (CI only, a GitHub-hosted runner): the .msi's administrative
+    # image, every file against the stage, the driver's files against the manifest and the package
+    # against its catalog (check-msi-image.ps1). It fails the build, and so the job before any
+    # upload; the setup program is tied to the same checked stage by T-B2.
+    if ($AdminImage) {
+        $image = Join-Path ([System.IO.Path]::GetFullPath($AdminImage)) (Split-Path -Leaf $work)
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here 'check-msi-image.ps1'),
+            '-Msi', $msi, '-ImageDir', $image, '-StageDir', $stage, '-HelperFile', $helper)
+        if ($Driver) {
+            $arguments += @('-DriverStageDir', $driverStage)
+        } else {
+            $arguments += @('-LicenceDir', $licenceStage)
+        }
+        Write-Step "T-B3, T-B9: the administrative image of $(Split-Path -Leaf $msi)"
+        Invoke-Tool (Join-Path $PSHOME 'powershell.exe') $arguments (Join-Path $work 'check-msi-image.log')
+    }
     $artefacts.Add($msi)
 
     # ------------------------------------------------- the CI-only installers (never uploaded)

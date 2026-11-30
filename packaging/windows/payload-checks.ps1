@@ -682,14 +682,20 @@ function Assert-LiteZip([string]$zip, [string]$base, [string[]]$stagedRelative) 
 }
 
 # T-B4 over a built setup program's version information: CI's server build says so, the
-# published one never does (crossfx.iss, VersionInfoDescription).
+# published one never does (crossfx.iss, VersionInfoDescription); nor does it say what the driver
+# gate's second build for T-M10 says (-UpgradeTest).
 $CiSetupDescription = 'CrossFX Setup (CI-only server test build, never published)'
-function Assert-SetupDescription([string]$setup, [switch]$CiServer) {
+$UpgradeTestSetupDescription = 'CrossFX Setup (driver gate upgrade test build, never published)'
+function Assert-SetupDescription([string]$setup, [switch]$CiServer, [switch]$UpgradeTest) {
     $name = Split-Path -Leaf $setup
     $description = Get-FileDescription $setup
     if ($CiServer) {
         if ($description -cne $CiSetupDescription) {
             throw "T-B4: $name is CI's server build but says '$description'"
+        }
+    } elseif ($UpgradeTest) {
+        if ($description -cne $UpgradeTestSetupDescription) {
+            throw "T-B4: $name is the driver gate's upgrade test build but says '$description'"
         }
     } elseif ($description -cne 'CrossFX Setup') {
         throw "T-B4: $name says '$description'; the published setup program is built without CiServerDriverTest"
@@ -721,12 +727,41 @@ function Get-ManifestBundle([string]$manifest) {
 #   - in CI, no fixture; the driver for both installers or neither, as the run and the manifest
 #     allow: a tag build carries it exactly when the manifest says bundle = true (which only the
 #     release gate permits, T-U1), a workflow_dispatch run may opt in (its input driver: true), and
-#     every other build (push, pull request, schedule) never carries it.
+#     every other build (push, pull request, schedule) never carries it;
+#   - -UpgradeStamp (T-M10's second build of the same commit, the owner's DR-5 (a)) is the
+#     installers' with the driver only, takes no -Version and no -CiVariants, is never a release
+#     build's
+#     (CROSSFX_RELEASE_BUILD=1) and in CI only a workflow_dispatch run's (the gate's kit);
+#   - -AdminImage (T-B3, T-B9: msiexec /a) runs on a GitHub-hosted runner only, for installers
+#     built with fetch-fxvad.ps1's output (the .msi carries the driver's licences at least).
 function Get-BuildRefusal([string]$Edition, [switch]$Driver, [switch]$CiVariants, [string]$FxvadDir,
     [string]$FxvadManifest, [string]$FxvadTestHooks, [switch]$InCi, [switch]$Bundle, [string]$RefType,
-    [string]$EventName) {
-    if ($Edition -eq 'lite' -and ($Driver -or $FxvadDir -or $CiVariants -or $FxvadManifest -or $FxvadTestHooks)) {
-        return 'the lite edition carries no driver, no driver licence and no helper: -Driver, -FxvadDir, -CiVariants, -FxvadManifest and -FxvadTestHooks are for the installers'
+    [string]$EventName, [switch]$UpgradeStamp, [string]$AdminImage, [string]$Version, [switch]$ReleaseBuild,
+    [string]$RunnerEnvironment) {
+    if ($Edition -eq 'lite' -and ($Driver -or $FxvadDir -or $CiVariants -or $FxvadManifest -or $FxvadTestHooks -or $UpgradeStamp -or $AdminImage)) {
+        return 'the lite edition carries no driver, no driver licence and no helper: -Driver, -FxvadDir, -CiVariants, -FxvadManifest, -FxvadTestHooks, -UpgradeStamp and -AdminImage are for the installers'
+    }
+    if ($UpgradeStamp) {
+        if ($ReleaseBuild) {
+            return '-UpgradeStamp makes the driver gate''s second build for T-M10, never a release build''s (CROSSFX_RELEASE_BUILD=1)'
+        }
+        if ($Edition -ne 'installers' -or -not $Driver) {
+            return '-UpgradeStamp is the driver gate''s second build: -Edition installers -Driver'
+        }
+        if ($CiVariants -or $Version) {
+            return '-UpgradeStamp sets the version stamp and the names itself, and builds no CI-only installer: no -Version, no -CiVariants'
+        }
+        if ($InCi -and $EventName -ne 'workflow_dispatch') {
+            return "-UpgradeStamp is the gate's kit's, built in a workflow_dispatch run only; not in a '$EventName' build"
+        }
+    }
+    if ($AdminImage) {
+        if (-not $InCi -or $RunnerEnvironment -ne 'github-hosted') {
+            return '-AdminImage runs msiexec /a, which only a GitHub-hosted runner does; check an image made elsewhere with check-msi-image.ps1 -FromImage'
+        }
+        if (-not $FxvadDir) {
+            return '-AdminImage checks a .msi that carries the driver''s licences at least: pass -FxvadDir'
+        }
     }
     if (($Driver -or $CiVariants) -and -not $FxvadDir) {
         return '-Driver and -CiVariants need -FxvadDir, fetch-fxvad.ps1''s checked output; nothing is fetched here'
@@ -777,4 +812,389 @@ function Get-FxvadDirRefusal([string]$FxvadDir, [switch]$NeedPackage) {
         }
     }
     return $null
+}
+
+# ------------------------------------------- the .msi's administrative image (T-B3, T-B9's half)
+
+# The source half of a Directory table's DefaultDir ("target:source", or one name for both), its
+# long name ("short|long"). An administrative image (msiexec /a) lays the files out by these.
+function Get-MsiSourceName([string]$value) {
+    $source = ($value -split ':')[-1]
+    return ($source -split '\|')[-1]
+}
+
+# Where the .msi's directory $directory (INSTALLFOLDER: CrossFX's folder) is in an administrative
+# image, relative to the image's top (TARGETDIR): the source names followed up the Directory
+# table ("." adds no folder), so PFiles64\CrossFX for INSTALLFOLDER under ProgramFiles64Folder.
+# Below that folder the image keeps the install layout only while no directory there has a source
+# name of its own ("target:source"): such a table fails here rather than being guessed at.
+function Get-MsiImageFolder([object[]]$directoryRows, [string]$directory = 'INSTALLFOLDER') {
+    $rows = @{}
+    foreach ($row in $directoryRows) {
+        $rows[$row[0]] = @{ Parent = $row[1]; DefaultDir = $row[2] }
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    $d = $directory
+    while ($d -and $d -ne 'TARGETDIR') {
+        if (-not $rows.ContainsKey($d)) {
+            throw "T-B3: the .msi's Directory table has no $d"
+        }
+        if ($seen.ContainsKey($d)) {
+            throw "T-B3: the .msi's Directory table loops at $d"
+        }
+        $seen[$d] = $true
+        $name = Get-MsiSourceName $rows[$d].DefaultDir
+        if ($name -and $name -ne '.') {
+            $parts.Insert(0, $name)
+        }
+        $d = $rows[$d].Parent
+    }
+    if ($d -ne 'TARGETDIR') {
+        throw "T-B3: $directory is not under TARGETDIR in the .msi's Directory table"
+    }
+    foreach ($id in @($rows.Keys)) {
+        if ($id -eq $directory) {
+            continue
+        }
+        # Is $directory an ancestor of $id?
+        $p = $rows[$id].Parent
+        $hops = 0
+        while ($p -and $p -ne $directory -and $rows.ContainsKey($p) -and $hops -lt 64) {
+            $p = $rows[$p].Parent
+            $hops++
+        }
+        if ($p -eq $directory -and $rows[$id].DefaultDir.Contains(':')) {
+            throw "T-B3: the .msi's directory $id under $directory has a source name of its own ($($rows[$id].DefaultDir)); the image would not keep the install layout"
+        }
+    }
+    return ($parts -join '\')
+}
+
+# Every file under $folder: @{ '<relative path, lower case>' = @{ Name = '<relative path as the
+# file system spells it>'; Path = '<full path>' } }. The relative paths are built from the names
+# the file system gives, never by cutting a prefix off a full path, so an 8.3 spelling of $folder
+# (C:\Users\RUNNER~1\...) changes nothing.
+function Get-FolderFiles([string]$folder) {
+    $files = @{}
+    $pending = New-Object System.Collections.Generic.Queue[object]
+    $pending.Enqueue(@($folder, ''))
+    while ($pending.Count -gt 0) {
+        $item = $pending.Dequeue()
+        foreach ($file in [System.IO.Directory]::GetFiles($item[0])) {
+            $relative = $item[1] + [System.IO.Path]::GetFileName($file)
+            $files[$relative.ToLowerInvariant()] = @{ Name = $relative; Path = $file }
+        }
+        foreach ($sub in [System.IO.Directory]::GetDirectories($item[0])) {
+            $pending.Enqueue(@($sub, ($item[1] + [System.IO.Path]::GetFileName($sub) + '\')))
+        }
+    }
+    return $files
+}
+
+# T-B3 over a .msi's administrative image: CrossFX's folder in it ($installRelative,
+# Get-MsiImageFolder) holds exactly $expected's files (@{ '<relative path, lower case>' = '<the
+# staged file it must equal>' }), each with the staged file's SHA-256; outside that folder the
+# image holds nothing but the administrative copy of the package itself ($msiLeaf, at its top);
+# no file is an FxSound LLC installer tool or an APO's (T-B2, T-B7).
+function Assert-MsiImage([string]$imageDir, [string]$installRelative, [string]$msiLeaf, [hashtable]$expected) {
+    $all = Get-FolderFiles $imageDir
+    $prefix = if ($installRelative) { $installRelative.ToLowerInvariant() + '\' } else { '' }
+    $problems = New-Object System.Collections.Generic.List[string]
+    $inside = @{}
+    foreach ($relative in $all.Keys) {
+        if (-not $prefix) {
+            $inside[$relative] = $all[$relative].Path
+        } elseif ($relative.StartsWith($prefix, [System.StringComparison]::Ordinal)) {
+            $inside[$relative.Substring($prefix.Length)] = $all[$relative].Path
+        } elseif ($relative -ne $msiLeaf.ToLowerInvariant()) {
+            $problems.Add("$relative outside CrossFX's folder")
+        }
+    }
+    foreach ($key in $expected.Keys) {
+        if (-not $inside.ContainsKey($key)) {
+            $problems.Add("missing $key")
+        } elseif ((Get-FileSha256 $inside[$key]) -ne (Get-FileSha256 $expected[$key])) {
+            $problems.Add("$key is not the staged file's bytes")
+        }
+    }
+    foreach ($key in $inside.Keys) {
+        if (-not $expected.ContainsKey($key)) {
+            $problems.Add("unexpected $key")
+        }
+    }
+    if ($problems.Count -gt 0) {
+        throw "T-B3: the administrative image of $msiLeaf is not the stage: $($problems -join '; ')"
+    }
+    Assert-NoForeignFiles "the administrative image of $msiLeaf" @($all.Keys)
+    Write-Host "T-B3 ${msiLeaf}: its administrative image holds $($inside.Count) files in $installRelative, each the staged file"
+}
+
+# T-B3 and T-B9 over one administrative image, from the .msi's tables ($tables, Read-MsiTables,
+# or a test's made-up rows): the image's folder from the Directory table; the image's files are
+# the tables' (an administrative install unpacks every file of the File table, whatever its
+# component's condition) and $expected's, byte for byte (Assert-MsiImage); with the driver's
+# files ($Driver 'licences' or 'all'), NOTICE.txt is $noticeSource's bytes, and $CheckPlaced
+# (fetch-fxvad.ps1 -CheckDir over CrossFX's folder in the image: the placed sizes and SHA-256
+# against the manifest and, with 'all', catalog membership under the manifest's signtool policy)
+# runs with that folder and $Driver, and must throw on any mismatch.
+function Invoke-MsiImageCheck([string]$imageDir, [string]$msiLeaf, [hashtable]$tables, [hashtable]$expected,
+    [ValidateSet('none', 'licences', 'all')][string]$Driver, [string]$noticeSource, [scriptblock]$CheckPlaced) {
+    $installRelative = Get-MsiImageFolder $tables.Directory
+    $payload = ConvertTo-MsiPayload $tables
+    $difference = @(Compare-Object @($payload.Keys | Sort-Object) @($expected.Keys | Sort-Object))
+    if ($difference.Count -gt 0) {
+        throw "T-B3: $msiLeaf's File table is not the files expected: $(($difference | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join '; ')"
+    }
+    $driverFiles = @($expected.Keys | Where-Object { $_.StartsWith('drivers\', [System.StringComparison]::Ordinal) })
+    $packageFiles = @($driverFiles | Where-Object { $_.StartsWith('drivers\fxvad\x64\', [System.StringComparison]::Ordinal) })
+    $wantDriver = if ($packageFiles.Count -gt 0) { 'all' } elseif ($driverFiles.Count -gt 0) { 'licences' } else { 'none' }
+    if ($wantDriver -ne $Driver) {
+        throw "T-B3: $msiLeaf carries the driver's files as '$wantDriver', but its check was asked for '$Driver'"
+    }
+    Assert-MsiImage $imageDir $installRelative $msiLeaf $expected
+    if ($Driver -ne 'none') {
+        $folder = Join-Path $imageDir $installRelative
+        $notice = Join-Path $folder 'drivers\fxvad\NOTICE.txt'
+        if ((Get-FileSha256 $notice) -ne (Get-FileSha256 $noticeSource)) {
+            throw "T-B3: the administrative image's drivers\fxvad\NOTICE.txt is not $noticeSource"
+        }
+        & $CheckPlaced $folder $Driver
+        $what = if ($Driver -eq 'all') { 'the licences and the package (catalog membership included)' } else { 'the licences' }
+        Write-Host "T-B9 ${msiLeaf}: $what in its administrative image check against the manifest"
+    }
+}
+
+# Why check-msi-image.ps1 must not run as asked, or $null. msiexec /a installs nothing, but it is
+# Windows Installer all the same: it runs only on GitHub's hosted runners (never on a developer's
+# PC, where a check works on an image already made, -FromImage); CI makes the image itself and
+# takes no fixture; a .msi checked in CI carries the driver's licences at least (every CI build
+# of the installers has fetch-fxvad.ps1's licences: section 3.5 item 8).
+function Get-MsiImageRefusal([switch]$FromImage, [switch]$InCi, [string]$RunnerEnvironment, [switch]$Fixture, [string]$Driver) {
+    if (-not $FromImage -and (-not $InCi -or $RunnerEnvironment -ne 'github-hosted')) {
+        return 'the administrative image (msiexec /a) is made on a GitHub-hosted runner only; elsewhere check an image already made (-FromImage)'
+    }
+    if ($InCi -and $FromImage) {
+        return 'CI makes the administrative image itself: -FromImage is a local test''s'
+    }
+    if ($InCi -and $Fixture) {
+        return 'CI checks against the repository manifest only: -FxvadManifest and -FxvadTestHooks are a local test''s'
+    }
+    if ($InCi -and $Driver -eq 'none') {
+        return 'a .msi checked in CI carries the driver''s licences at least (-DriverStageDir or -LicenceDir)'
+    }
+    return $null
+}
+
+# ------------------------------------------------------------- the gate's kit (T-B8, T-B7)
+
+$KitHashListName = 'kit-sha256.txt'
+
+# The kit's hash list: one line per file, sha256sum's format ("<SHA-256>  <path>", the path
+# relative to the kit with forward slashes, as the file system spells it), sorted by path
+# (ordinal), LF line ends, UTF-8 without a byte-order mark; every file of the kit but the list
+# itself. Returns the list's own SHA-256 (what the owner compares in the chat, design section 8).
+function Write-KitHashList([string]$kitDir) {
+    $files = Get-FolderFiles $kitDir
+    $names = [string[]]@($files.Keys | Where-Object { $_ -ne $KitHashListName.ToLowerInvariant() } |
+            ForEach-Object { $files[$_].Name.Replace('\', '/') })
+    [Array]::Sort($names, [System.StringComparer]::Ordinal)
+    $lines = foreach ($name in $names) {
+        "$(Get-FileSha256 $files[$name.Replace('/', '\').ToLowerInvariant()].Path)  $name"
+    }
+    $list = Join-Path $kitDir $KitHashListName
+    [System.IO.File]::WriteAllText($list, ((@($lines) -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding $false))
+    return (Get-FileSha256 $list)
+}
+
+# T-B8: the kit's hash list is well formed and covers the kit exactly: every line names one file
+# of the kit, once, with its SHA-256, and every file but the list is named. Returns the list's
+# SHA-256.
+function Assert-KitHashList([string]$kitDir) {
+    $list = Join-Path $kitDir $KitHashListName
+    if (-not (Test-Path -LiteralPath $list -PathType Leaf)) {
+        throw "T-B8: the kit has no $KitHashListName"
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($list)
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        throw "T-B8: $KitHashListName starts with a byte-order mark"
+    }
+    if ([Array]::IndexOf($bytes, [byte]13) -ge 0) {
+        throw "T-B8: $KitHashListName has CR bytes; its lines end in LF"
+    }
+    $text = (New-Object System.Text.UTF8Encoding $false, $true).GetString($bytes)
+    if ($text.Length -eq 0 -or -not $text.EndsWith("`n")) {
+        throw "T-B8: $KitHashListName is empty or does not end with a line end"
+    }
+    $files = Get-FolderFiles $kitDir
+    $listed = @{}
+    foreach ($line in $text.Substring(0, $text.Length - 1).Split("`n")) {
+        if ($line -cnotmatch '^([0-9a-f]{64})  ([^\\]+)$') {
+            throw "T-B8: $KitHashListName has a line not in sha256sum's form: '$line'"
+        }
+        $hash = $Matches[1]
+        $name = $Matches[2]
+        if ($name -match '(^|/)\.\.?(/|$)' -or $name.StartsWith('/') -or $name.Contains(':')) {
+            throw "T-B8: $KitHashListName names $name, outside the kit"
+        }
+        $key = $name.Replace('/', '\').ToLowerInvariant()
+        if ($key -eq $KitHashListName.ToLowerInvariant()) {
+            throw "T-B8: $KitHashListName names itself"
+        }
+        if ($listed.ContainsKey($key)) {
+            throw "T-B8: $KitHashListName names $name twice"
+        }
+        $listed[$key] = $true
+        if (-not $files.ContainsKey($key)) {
+            throw "T-B8: $KitHashListName names $name, which the kit does not hold"
+        }
+        if ((Get-FileSha256 $files[$key].Path) -ne $hash) {
+            throw "T-B8: $name is not the file $KitHashListName lists (SHA-256 differs)"
+        }
+    }
+    foreach ($key in $files.Keys) {
+        if ($key -ne $KitHashListName.ToLowerInvariant() -and -not $listed.ContainsKey($key)) {
+            throw "T-B8: the kit holds $($files[$key].Name), which $KitHashListName does not list"
+        }
+    }
+    $sha = Get-FileSha256 $list
+    Write-Host "T-B8: $KitHashListName lists the kit's $($listed.Count) files; its own SHA-256 is $sha"
+    return $sha
+}
+
+# Why gate-kit.ps1 must not assemble a kit, or $null: the kit is never a release build's
+# (CROSSFX_RELEASE_BUILD=1); in CI it carries the crash-test setup program for T-M8a (section 8,
+# the owner's DR-6 (b)) and goes outside the repository; -OutDir is a folder of its own.
+function Get-KitRefusal([switch]$InCi, [switch]$ReleaseBuild, [string]$CrashTestSetup, [string]$OutDir, [string]$Root) {
+    if ($ReleaseBuild) {
+        return 'the driver gate''s kit is never assembled in a release build (CROSSFX_RELEASE_BUILD=1)'
+    }
+    if ($InCi -and -not $CrashTestSetup) {
+        return 'the gate''s kit carries the crash-test setup program for T-M8a: pass -CrashTestSetup'
+    }
+    $full = [System.IO.Path]::GetFullPath($OutDir).TrimEnd('\')
+    $repo = [System.IO.Path]::GetFullPath($Root).TrimEnd('\')
+    if ($InCi -and ($full -eq $repo -or $full.StartsWith("$repo\", [System.StringComparison]::OrdinalIgnoreCase))) {
+        return "CI keeps the kit's driver bytes outside the repository; -OutDir $OutDir is inside $Root"
+    }
+    if ((Test-Path -LiteralPath $full) -and @(Get-ChildItem -LiteralPath $full -Force).Count -gt 0) {
+        return "-OutDir $OutDir is not empty; the kit goes into a folder of its own"
+    }
+    return $null
+}
+
+# The file's SHA-256 is the one its sidecar <file>.sha256 gives, in sha256sum's form for its name
+# (what build-windows.ps1 writes beside each artefact).
+function Assert-SidecarSha256([string]$file) {
+    $sidecar = "$file.sha256"
+    $leaf = Split-Path -Leaf $file
+    if (-not (Test-Path -LiteralPath $sidecar -PathType Leaf)) {
+        throw "$leaf has no $leaf.sha256 beside it"
+    }
+    $line = ([System.IO.File]::ReadAllText($sidecar)).TrimEnd("`r", "`n")
+    if ($line -cne "$(Get-FileSha256 $file)  $leaf") {
+        throw "$leaf is not the file its .sha256 names ('$line')"
+    }
+}
+
+# The manifest's [source] archive (fxsound-driver-<tag>-source.zip).
+function Get-ManifestSourceArchive([string]$manifest) {
+    $section = ''
+    foreach ($line in [System.IO.File]::ReadAllLines($manifest)) {
+        $t = $line.Trim()
+        if ($t -match '^\[\[?([^\]]+)\]\]?\s*(#.*)?$') {
+            $section = $Matches[1]
+        } elseif ($section -eq 'source' -and $t -match '^archive\s*=\s*"([^"\\]+)"\s*(#.*)?$') {
+            return $Matches[1]
+        }
+    }
+    throw "$manifest has no [source] archive"
+}
+
+# The owner's step files for the kit (packaging\windows\gate-kit\, written by W9): every file but
+# FOLDER.txt, which describes the folder; one level, and no program, package, driver or archive
+# file among them (the kit's installers come from the builds only, the driver's files only inside
+# them).
+function Get-KitStepFiles([string]$folder) {
+    if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
+        throw "the step files' folder $folder does not exist"
+    }
+    if (@(Get-ChildItem -LiteralPath $folder -Directory -Force).Count -gt 0) {
+        throw "$folder holds a folder; the kit is flat"
+    }
+    $files = @(Get-ChildItem -LiteralPath $folder -File -Force | Where-Object { $_.Name -ne 'FOLDER.txt' } | Sort-Object Name)
+    foreach ($file in $files) {
+        if ($file.Extension -match '^(?i)\.(exe|msi|dll|sys|cat|inf|zip|cab|msix|appx)$' -or $file.Name -match '(?i)crashtest|upgradetest') {
+            throw "the step file $($file.Name) is a program, package, driver or archive file, or named like a build; the kit's builds come from CI"
+        }
+    }
+    return @($files | ForEach-Object { $_.FullName })
+}
+
+# T-B7 and the kit's names: flat; no FxSound LLC installer tool and no APO; "crashtest" only in
+# the one crash-test setup program's name, "upgradetest" only in the second build's two files.
+function Assert-KitNames([string]$kitDir) {
+    if (@(Get-ChildItem -LiteralPath $kitDir -Directory -Force).Count -gt 0) {
+        throw "the gate's kit holds a folder; it is flat"
+    }
+    $names = @(Get-ChildItem -LiteralPath $kitDir -File -Force | ForEach-Object { $_.Name })
+    Assert-NoForeignFiles 'the gate''s kit' $names
+    $crash = @($names | Where-Object { $_ -match '(?i)crashtest' })
+    if ($crash.Count -gt 1 -or ($crash.Count -eq 1 -and $crash[0] -cnotmatch '^crossfx-.+-crashtest-windows-x64-setup\.exe$')) {
+        throw "the gate's kit names $($crash -join ', ') crash-test; only crossfx-<version>-crashtest-windows-x64-setup.exe may"
+    }
+    foreach ($name in @($names | Where-Object { $_ -match '(?i)upgradetest' })) {
+        if ($name -cnotmatch '^crossfx-.+-upgradetest-windows-x64(-setup\.exe|\.msi)$') {
+            throw "the gate's kit holds $name; only the second build's installers say upgradetest"
+        }
+    }
+}
+
+# What Assert-UpgradeFacts compares, read from one installer pair (Get-InstallerPair in
+# gate-kit.ps1) and its setup program's Inno manifest (Read-InnoManifest).
+function Read-InstallerFacts([hashtable]$pair, [hashtable]$innoManifest) {
+    return @{
+        Version = $pair.Version
+        Description = Get-FileDescription $pair.Setup
+        FileVersion = [string][System.Diagnostics.FileVersionInfo]::GetVersionInfo($pair.Setup).FileVersion
+        ProductVersion = [string]@(Get-MsiColumn $pair.Msi 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductVersion''')[0]
+        Features = @(Get-MsiColumn $pair.Msi 'SELECT `Feature` FROM `Feature`')
+        MsiFiles = @((Get-MsiPayload $pair.Msi).Keys | Sort-Object)
+        InnoFiles = @($innoManifest.Keys | ForEach-Object { "$(Split-Path -Leaf $_)|$($innoManifest[$_])".ToLowerInvariant() } | Sort-Object)
+    }
+}
+
+# The second build for T-M10 against the gate's (facts from Read-InstallerFacts): the same commit's
+# files, byte for byte (the setup programs compiled in the same files, by name and SHA-256; the
+# .msi files install the same paths), both with the driver, the second one's version higher in the
+# .msi's ProductVersion and the setup program's FileVersion, each setup program's version
+# information as its build says (T-B4).
+function Assert-UpgradeFacts([hashtable]$gate, [hashtable]$second) {
+    if ($second.Version -notmatch '-upgradetest$') {
+        throw "the second build is named $($second.Version), not <version>-upgradetest"
+    }
+    if ($gate.Description -cne 'CrossFX Setup') {
+        throw "T-B4: the gate's setup program says '$($gate.Description)'"
+    }
+    if ($second.Description -cne $UpgradeTestSetupDescription) {
+        throw "T-B4: the second build's setup program says '$($second.Description)'"
+    }
+    foreach ($facts in @($gate, $second)) {
+        if (@($facts.Features) -notcontains 'FxvadDriver' -or -not @($facts.InnoFiles | Where-Object { $_.StartsWith('fxvad.sys|') })) {
+            throw "the $($facts.Version) build carries no driver; the gate's kit is built with it"
+        }
+    }
+    if (@(Compare-Object @($gate.InnoFiles) @($second.InnoFiles)).Count -gt 0) {
+        throw "the second build's setup program does not carry the gate's files byte for byte; it is not the same commit's build"
+    }
+    if (@(Compare-Object @($gate.MsiFiles) @($second.MsiFiles)).Count -gt 0) {
+        throw "the second build's .msi does not install the gate's files"
+    }
+    if ([version]$second.ProductVersion -le [version]$gate.ProductVersion) {
+        throw "the second build's .msi is version $($second.ProductVersion), not above the gate's $($gate.ProductVersion)"
+    }
+    if ([version]$second.FileVersion -le [version]$gate.FileVersion) {
+        throw "the second build's setup program is version $($second.FileVersion), not above the gate's $($gate.FileVersion)"
+    }
+    Write-Host "T-M10's second build: $($second.Version) over $($gate.Version), the same $($gate.InnoFiles.Count) files"
 }

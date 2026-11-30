@@ -26,6 +26,10 @@
 ;                             elevated fallback RunPlanElevated runs on the runner, and
 ;                             /CIHELPERNOTSTART=1 names a helper that is not there, so that the
 ;                             step that records a helper's failure runs (R2)
+;   /DUpgradeTestBuild=1      the driver gate's second build of the same commit for T-M10, never
+;                             published: AppVersion is the gate build's with the patch number one
+;                             higher and the suffix -upgradetest (build-windows.ps1 -UpgradeStamp),
+;                             and the version information says so (T-B4); nothing else differs
 ;   /DIconFile=<file>         assets\windows\crossfx.ico
 ;   /DOutputDir=<dir> /DOutputBaseFilename=<name>
 ;   /DOutputManifestFile=<file>  where ISCC lists the files it compiled in, which the build
@@ -157,6 +161,8 @@ VersionInfoProductName={#AppName}
 #ifdef CiServerDriverTest
 ; Read back from the built file by build-windows.ps1 (T-B4): the published setup never says this.
 VersionInfoDescription={#AppName} Setup (CI-only server test build, never published)
+#elif defined(UpgradeTestBuild)
+VersionInfoDescription={#AppName} Setup (driver gate upgrade test build, never published)
 #else
 VersionInfoDescription={#AppName} Setup
 #endif

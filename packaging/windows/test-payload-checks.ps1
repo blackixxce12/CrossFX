@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
     The payload checks of build-windows.ps1 (payload-checks.ps1: T-B2, T-B4, T-B4m, T-B5, T-B6,
-    T-B7, and the refusals of what a build may be given) on made-up inputs: each passes what it
-    must and fails what it must.
+    T-B7, and the refusals of what a build may be given), the administrative image checks of
+    check-msi-image.ps1 (T-B3, T-B9, on made-up image folders) and the gate kit's (T-B8, T-B7),
+    on made-up inputs: each passes what it must and fails what it must.
 
 .DESCRIPTION
     Nothing is built, installed or run here. The .msi checks get made-up table rows (the same
@@ -463,6 +464,361 @@ Test-Case 'refusals: the manifest''s bundle is read from its top level' {
     [void](Get-ManifestBundle (Join-Path $here 'fxvad\manifest.toml'))
 }
 
+
+# ---- T-B3, T-B9: the .msi's administrative image ----
+
+# The Directory table WiX writes for crossfx.wxs (read from a build): ProgramFiles64Folder's
+# source name is PFiles64, so CrossFX's folder is PFiles64\CrossFX in an image.
+$wixDirectories = @(
+    , @('TARGETDIR', '', 'SourceDir')
+    , @('ProgramFiles64Folder', 'TARGETDIR', 'PFiles64')
+    , @('INSTALLFOLDER', 'ProgramFiles64Folder', 'CrossFX')
+    , @('dirPresets', 'INSTALLFOLDER', 'presets')
+    , @('dirFactsoft', 'dirPresets', 'Factsoft')
+    , @('FxvadParentFolder', 'INSTALLFOLDER', 'drivers')
+    , @('FxvadFolder', 'FxvadParentFolder', 'fxvad')
+    , @('FxvadPackageFolder', 'FxvadFolder', 'x64')
+    , @('LocalAppDataFolder', 'TARGETDIR', 'LocalApp')
+    , @('NotificationIconFolder', 'LocalAppDataFolder', 'CrossFX')
+    , @('ProgramMenuFolder', 'TARGETDIR', 'PMenu')
+)
+
+Test-Case 'T-B3: CrossFX''s folder in an image is the source names up to TARGETDIR' {
+    $f = Get-MsiImageFolder $wixDirectories
+    if ($f -ne 'PFiles64\CrossFX') { throw "got '$f'" }
+    # "." adds no folder, a source half wins over the target half, the long name over the short.
+    $rows = @(@('TARGETDIR', '', 'SourceDir'), @('P', 'TARGETDIR', '.'), @('INSTALLFOLDER', 'P', 'crossfx|CrossFX:cfx|CrossSrc'))
+    $f = Get-MsiImageFolder $rows
+    if ($f -ne 'CrossSrc') { throw "got '$f'" }
+    $f = Get-MsiImageFolder $directories
+    if ($f -ne 'CrossFX') { throw "got '$f'" }
+}
+Test-Case 'T-B3: a Directory table the image layout cannot be read from fails' {
+    $rows = $wixDirectories + @(, @('dirOdd', 'INSTALLFOLDER', 'odd:elsewhere'))
+    Assert-Throws { Get-MsiImageFolder $rows } 'T-B3:' 'source name of its own'
+    Assert-Throws { Get-MsiImageFolder @($wixDirectories | Where-Object { $_[0] -ne 'ProgramFiles64Folder' }) } 'T-B3:' 'has no ProgramFiles64Folder'
+    $loop = @(@('A', 'B', 'a'), @('B', 'A', 'b'))
+    Assert-Throws { Get-MsiImageFolder $loop 'A' } 'T-B3:' 'loops'
+}
+
+# A made-up stage, helper and driver tree, and an image of them as msiexec /a lays one out.
+$imgWork = Join-Path $WorkDir 'image'
+$imgStage = Join-Path $imgWork 'stage'
+$imgDriver = Join-Path $imgWork 'stage-driver'
+$imgHelper = Join-Path $imgWork 'crossfx-driver-setup.exe'
+$imgNotice = Join-Path $imgWork 'NOTICE.txt'
+foreach ($p in @("$imgStage\presets\Factsoft", "$imgDriver\drivers\fxvad\x64")) { [void](New-Item -ItemType Directory -Path $p -Force) }
+$imgFiles = @{
+    "$imgStage\crossfx.exe" = 'made-up exe'; "$imgStage\LICENSE" = 'made-up licence'; "$imgStage\presets\Factsoft\1.fac" = 'made-up preset'
+    "$imgDriver\drivers\fxvad\LICENSE" = 'made-up driver licence'; "$imgDriver\drivers\fxvad\license.rtf" = 'made-up rtf'
+    "$imgDriver\drivers\fxvad\NOTICE.txt" = 'made-up notice'; "$imgDriver\drivers\fxvad\x64\fxvad.inf" = "made-up`r`ninf"
+    "$imgDriver\drivers\fxvad\x64\fxvad.sys" = 'made-up sys'; "$imgDriver\drivers\fxvad\x64\fxvadntamd64.cat" = 'made-up cat'
+    $imgHelper = 'made-up helper'; $imgNotice = 'made-up notice'
+}
+foreach ($k in $imgFiles.Keys) { [System.IO.File]::WriteAllText($k, $imgFiles[$k]) }
+function Get-ImageExpectation([switch]$Package, [switch]$NoDriver) {
+    $e = @{}
+    foreach ($entry in (Get-FolderFiles $imgStage).GetEnumerator()) { $e[$entry.Key] = $entry.Value.Path }
+    $e['crossfx-driver-setup.exe'] = $imgHelper
+    if (-not $NoDriver) {
+        foreach ($entry in (Get-FolderFiles $imgDriver).GetEnumerator()) {
+            if ($Package -or -not $entry.Key.StartsWith('drivers\fxvad\x64\')) { $e[$entry.Key] = $entry.Value.Path }
+        }
+    }
+    return $e
+}
+# The image of $expected: <dir>\PFiles64\CrossFX\... and the administrative .msi at the top.
+function New-Image([string]$name, [hashtable]$expected) {
+    $dir = Join-Path $imgWork $name
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    foreach ($key in $expected.Keys) {
+        $to = Join-Path $dir "PFiles64\CrossFX\$key"
+        [void](New-Item -ItemType Directory -Path (Split-Path -Parent $to) -Force)
+        Copy-Item -LiteralPath $expected[$key] -Destination $to
+    }
+    [System.IO.File]::WriteAllText((Join-Path $dir 'crossfx-0.0.0-windows-x64.msi'), 'made-up admin package')
+    return $dir
+}
+# The tables of a .msi that installs $expected's files (CrossFX, or FxvadDriver for the package).
+function New-ImageTables([hashtable]$expected) {
+    $dirFor = @{ '' = 'INSTALLFOLDER'; 'presets\factsoft' = 'dirFactsoft'; 'drivers\fxvad' = 'FxvadFolder'; 'drivers\fxvad\x64' = 'FxvadPackageFolder' }
+    $files = @()
+    $features = @()
+    $i = 0
+    foreach ($key in $expected.Keys) {
+        $folder = if ($key.Contains('\')) { $key.Substring(0, $key.LastIndexOf('\')) } else { '' }
+        $files += , @("f$i", "c$i", ($key -split '\\')[-1], $dirFor[$folder])
+        $features += , @($(if ($folder -eq 'drivers\fxvad\x64') { 'FxvadDriver' } else { 'CrossFX' }), "c$i")
+        $i++
+    }
+    return @{
+        Directory = $wixDirectories
+        Component = @($files | ForEach-Object { , @($_[1], $_[3]) })
+        FeatureComponents = $features
+        File = @($files | ForEach-Object { , @($_[0], $_[1], $_[2]) })
+    }
+}
+$script:placedCalls = New-Object System.Collections.ArrayList
+$recordPlaced = { param($folder, $what) [void]$script:placedCalls.Add("$what|$folder") }
+$msiLeaf = 'crossfx-0.0.0-windows-x64.msi'
+
+Test-Case 'T-B3, T-B9: an image of the stage passes, and the placed check runs on CrossFX''s folder in it' {
+    $e = Get-ImageExpectation -Package
+    $img = New-Image 'good' $e
+    $script:placedCalls.Clear()
+    Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced
+    if ($script:placedCalls.Count -ne 1 -or $script:placedCalls[0] -ne "all|$(Join-Path $img 'PFiles64\CrossFX')") { throw "placed check: $($script:placedCalls -join '; ')" }
+}
+Test-Case 'T-B3, T-B9: the licences alone, and no driver file at all, are checked as such' {
+    $e = Get-ImageExpectation
+    $script:placedCalls.Clear()
+    Invoke-MsiImageCheck (New-Image 'licences' $e) $msiLeaf (New-ImageTables $e) $e -Driver 'licences' -noticeSource $imgNotice -CheckPlaced $recordPlaced
+    if ($script:placedCalls.Count -ne 1 -or -not $script:placedCalls[0].StartsWith('licences|')) { throw "placed check: $($script:placedCalls -join '; ')" }
+    $e = Get-ImageExpectation -NoDriver
+    $script:placedCalls.Clear()
+    Invoke-MsiImageCheck (New-Image 'nodriver' $e) $msiLeaf (New-ImageTables $e) $e -Driver 'none' -noticeSource $imgNotice -CheckPlaced $recordPlaced
+    if ($script:placedCalls.Count -ne 0) { throw 'the placed check ran without driver files' }
+}
+Test-Case 'T-B3: a changed, missing or extra file in the image fails' {
+    $e = Get-ImageExpectation -Package
+    $img = New-Image 'changed' $e
+    [System.IO.File]::WriteAllText((Join-Path $img 'PFiles64\CrossFX\drivers\fxvad\x64\fxvad.inf'), "made-up`ninf")
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B3:' 'drivers\fxvad\x64\fxvad.inf is not the staged file'
+    $img = New-Image 'missing' $e
+    Remove-Item -LiteralPath (Join-Path $img 'PFiles64\CrossFX\presets\Factsoft\1.fac')
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B3:' 'missing presets\factsoft\1.fac'
+    $img = New-Image 'extra' $e
+    [System.IO.File]::WriteAllText((Join-Path $img 'PFiles64\CrossFX\drivers\fxvad\x64\fxdevcon.exe'), 'made-up')
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B3:' 'unexpected drivers\fxvad\x64\fxdevcon.exe'
+    $img = New-Image 'outside' $e
+    [void](New-Item -ItemType Directory -Path (Join-Path $img 'LocalApp\CrossFX'))
+    [System.IO.File]::WriteAllText((Join-Path $img 'LocalApp\CrossFX\x.png'), 'made-up')
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B3:' 'localapp\crossfx\x.png outside'
+}
+Test-Case 'T-B3: the File table must be the expected files, and the form the one asked for' {
+    $e = Get-ImageExpectation -Package
+    $img = New-Image 'tables' $e
+    $fewer = Get-ImageExpectation
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $fewer) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B3:' 'File table'
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'licences' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B3:' "as 'all'"
+}
+Test-Case 'T-B3: NOTICE.txt other than the repository''s fails; T-B9: the placed check''s failure fails' {
+    $e = Get-ImageExpectation -Package
+    $img = New-Image 'notice' $e
+    $other = Join-Path $imgWork 'other-notice.txt'
+    [System.IO.File]::WriteAllText($other, 'another notice')
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $other -CheckPlaced $recordPlaced } 'T-B3:' 'NOTICE.txt'
+    $refuse = { param($folder, $what) throw 'T-B9: fetch-fxvad.ps1 -CheckDir rejects the made-up catalog' }
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $refuse } 'T-B9:'
+}
+Test-Case 'T-B7: an APO''s file in the image fails' {
+    $e = Get-ImageExpectation -Package
+    $apo = Join-Path $imgStage 'crossfx_apo.dll'
+    [System.IO.File]::WriteAllText($apo, 'made-up')
+    try {
+        $e2 = Get-ImageExpectation -Package
+        Assert-Throws { Invoke-MsiImageCheck (New-Image 'apo' $e2) $msiLeaf (New-ImageTables $e2) $e2 -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B7:'
+    } finally {
+        Remove-Item -LiteralPath $apo
+    }
+}
+Test-Case 'T-B3: an image named by its 8.3 path checks the same' {
+    $e = Get-ImageExpectation -Package
+    $img = New-Image 'short' $e
+    $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($img).ShortPath
+    $script:placedCalls.Clear()
+    Invoke-MsiImageCheck $short $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced
+    $files = Get-FolderFiles $short
+    if (-not $files.ContainsKey('pfiles64\crossfx\drivers\fxvad\x64\fxvad.inf') -or $files['pfiles64\crossfx\drivers\fxvad\x64\fxvad.inf'].Name -cne 'PFiles64\CrossFX\drivers\fxvad\x64\fxvad.inf') { throw "relative names: $(@($files.Keys) -join ', ')" }
+}
+Test-Case 'T-B3: msiexec /a runs on a GitHub-hosted runner only; CI takes no fixture and no licence-less .msi' {
+    if (-not (Get-MsiImageRefusal -Driver 'all')) { throw 'a local image is made' }
+    if (-not (Get-MsiImageRefusal -InCi -RunnerEnvironment 'self-hosted' -Driver 'all')) { throw 'a self-hosted runner makes an image' }
+    if (Get-MsiImageRefusal -InCi -RunnerEnvironment 'github-hosted' -Driver 'all') { throw 'a hosted runner is refused' }
+    if (Get-MsiImageRefusal -InCi -RunnerEnvironment 'github-hosted' -Driver 'licences') { throw 'a .msi with the licences is refused' }
+    if (-not (Get-MsiImageRefusal -InCi -RunnerEnvironment 'github-hosted' -Driver 'none')) { throw 'a .msi without the licences passes in CI' }
+    if (-not (Get-MsiImageRefusal -InCi -RunnerEnvironment 'github-hosted' -Fixture -Driver 'all')) { throw 'a fixture passes in CI' }
+    if (-not (Get-MsiImageRefusal -FromImage -InCi -RunnerEnvironment 'github-hosted' -Driver 'all')) { throw '-FromImage passes in CI' }
+    if (Get-MsiImageRefusal -FromImage -Driver 'none') { throw 'a local check of a made image is refused' }
+}
+Test-Case 'T-B3: check-msi-image.ps1 stops before anything outside CI unless -FromImage' {
+    $script = Join-Path $here 'check-msi-image.ps1'
+    $ErrorActionPreference = 'Continue'
+    $saved = $env:GITHUB_ACTIONS
+    try {
+        $env:GITHUB_ACTIONS = $null
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $script -Msi 'none.msi' -ImageDir (Join-Path $imgWork 'never') -StageDir $imgStage -HelperFile $imgHelper 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0 -or $out -notmatch 'GitHub-hosted runner only') { throw "not refused: $out" }
+        if (Test-Path -LiteralPath (Join-Path $imgWork 'never')) { throw 'the refused run made the image folder' }
+        $env:GITHUB_ACTIONS = 'true'
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $script -Msi 'none.msi' -ImageDir $imgWork -FromImage -StageDir $imgStage -HelperFile $imgHelper -DriverStageDir $imgDriver 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 0 -or $out -notmatch 'CI makes the administrative image itself') { throw "not refused in CI: $out" }
+    } finally {
+        $env:GITHUB_ACTIONS = $saved
+    }
+}
+
+# ---- the build's new switches ----
+
+Test-Case 'refusals: -UpgradeStamp is the gate''s second build, never a release''s' {
+    $base = @{ Edition = 'installers'; Driver = $true; FxvadDir = 'x'; UpgradeStamp = $true }
+    $try = {
+        param($extra, [bool]$refused)
+        $a = $base.Clone(); foreach ($k in $extra.Keys) { $a[$k] = $extra[$k] }
+        $r = Get-BuildRefusal @a
+        if ([bool]$r -ne $refused) { throw "$(if ($refused) { 'not refused' } else { "refused ($r)" }): $($extra | Out-String)" }
+    }
+    & $try @{} $false
+    & $try @{ InCi = $true; EventName = 'workflow_dispatch'; RefType = 'branch' } $false
+    & $try @{ ReleaseBuild = $true } $true
+    & $try @{ InCi = $true; EventName = 'push'; RefType = 'tag'; Bundle = $true } $true
+    & $try @{ InCi = $true; EventName = 'push'; RefType = 'branch' } $true
+    & $try @{ Driver = $false } $true
+    & $try @{ Edition = 'all' } $true
+    & $try @{ CiVariants = $true } $true
+    & $try @{ Version = '1.1.0-rc.1' } $true
+    if (-not (Get-BuildRefusal -Edition 'lite' -UpgradeStamp)) { throw 'the lite edition takes -UpgradeStamp' }
+}
+Test-Case 'refusals: -AdminImage runs on a GitHub-hosted runner only, with fetch-fxvad.ps1''s output' {
+    if (-not (Get-BuildRefusal -Edition 'installers' -FxvadDir 'x' -AdminImage 'i')) { throw 'a local build makes an image' }
+    if (-not (Get-BuildRefusal -Edition 'installers' -FxvadDir 'x' -AdminImage 'i' -InCi -RunnerEnvironment 'self-hosted' -EventName 'push')) { throw 'a self-hosted runner makes an image' }
+    if (-not (Get-BuildRefusal -Edition 'installers' -AdminImage 'i' -InCi -RunnerEnvironment 'github-hosted' -EventName 'push')) { throw 'an image without the licences' }
+    if (-not (Get-BuildRefusal -Edition 'lite' -AdminImage 'i' -InCi -RunnerEnvironment 'github-hosted')) { throw 'the lite edition takes -AdminImage' }
+    $r = Get-BuildRefusal -Edition 'installers' -FxvadDir 'x' -AdminImage 'i' -InCi -RunnerEnvironment 'github-hosted' -EventName 'push' -RefType 'branch'
+    if ($r) { throw "refused on a hosted runner: $r" }
+}
+Test-Case 'T-B4: the second build''s setup program says what it is' {
+    if ($UpgradeTestSetupDescription -cne 'CrossFX Setup (driver gate upgrade test build, never published)') { throw $UpgradeTestSetupDescription }
+    $iss = [System.IO.File]::ReadAllText((Join-Path $here 'crossfx.iss'))
+    if (-not $iss.Contains("VersionInfoDescription={#AppName} Setup (driver gate upgrade test build, never published)")) { throw 'crossfx.iss does not say it' }
+}
+
+# ---- T-B8 and the kit ----
+
+$kitWork = Join-Path $WorkDir 'kit'
+function New-Kit([string]$name) {
+    $dir = Join-Path $kitWork $name
+    [void](New-Item -ItemType Directory -Path $dir -Force)
+    foreach ($n in @('crossfx-0.0.0-windows-x64-setup.exe', 'crossfx-0.0.0-windows-x64.msi', 'checklist-ru.md', '01-protect-kit.cmd')) {
+        [System.IO.File]::WriteAllText((Join-Path $dir $n), "made-up $n")
+    }
+    return $dir
+}
+Test-Case 'T-B8: kit-sha256.txt lists every kit file once, read back' {
+    $kit = New-Kit 'good'
+    $sha = Write-KitHashList $kit
+    $text = [System.IO.File]::ReadAllText((Join-Path $kit 'kit-sha256.txt'))
+    $lines = $text.TrimEnd("`n").Split("`n")
+    if ($lines.Count -ne 4 -or $text.Contains("`r") -or -not $lines[0].EndsWith('  01-protect-kit.cmd')) { throw "list: $text" }
+    if ((Assert-KitHashList $kit) -ne $sha) { throw 'the list''s SHA-256 differs between writing and reading' }
+}
+Test-Case 'T-B8: a changed, unlisted, missing or doubled file fails' {
+    $kit = New-Kit 'changed'; [void](Write-KitHashList $kit)
+    [System.IO.File]::AppendAllText((Join-Path $kit 'checklist-ru.md'), 'x')
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'SHA-256 differs'
+    $kit = New-Kit 'unlisted'; [void](Write-KitHashList $kit)
+    [System.IO.File]::WriteAllText((Join-Path $kit 'extra.cmd'), 'made-up')
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'does not list'
+    $kit = New-Kit 'gone'; [void](Write-KitHashList $kit)
+    Remove-Item -LiteralPath (Join-Path $kit '01-protect-kit.cmd')
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'does not hold'
+    $kit = New-Kit 'twice'; [void](Write-KitHashList $kit)
+    $list = Join-Path $kit 'kit-sha256.txt'
+    $first = [System.IO.File]::ReadAllText($list).Split("`n")[0]
+    [System.IO.File]::AppendAllText($list, "$first`n")
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'twice'
+}
+Test-Case 'T-B8: a list not in sha256sum''s LF form fails' {
+    $kit = New-Kit 'form'; [void](Write-KitHashList $kit)
+    $list = Join-Path $kit 'kit-sha256.txt'
+    $text = [System.IO.File]::ReadAllText($list)
+    [System.IO.File]::WriteAllText($list, $text.Replace("`n", "`r`n"))
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'CR'
+    [System.IO.File]::WriteAllText($list, $text, (New-Object System.Text.UTF8Encoding $true))
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'byte-order mark'
+    [System.IO.File]::WriteAllText($list, $text.ToUpperInvariant())
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'form'
+    [System.IO.File]::WriteAllText($list, $text + "$('0' * 64)  ../outside.cmd`n")
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'outside the kit'
+    [System.IO.File]::WriteAllText($list, $text + "$('0' * 64)  kit-sha256.txt`n")
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'itself'
+    Remove-Item -LiteralPath $list
+    Assert-Throws { Assert-KitHashList $kit } 'T-B8:' 'no kit-sha256.txt'
+}
+Test-Case 'T-B7: the kit''s names' {
+    $kit = New-Kit 'names'
+    foreach ($n in @('crossfx-0.0.0-crashtest-windows-x64-setup.exe', 'crossfx-0.0.1-upgradetest-windows-x64-setup.exe', 'crossfx-0.0.1-upgradetest-windows-x64.msi', 'fxsound-driver-v14.1.0.0-source.zip')) {
+        [System.IO.File]::WriteAllText((Join-Path $kit $n), 'made-up')
+    }
+    Assert-KitNames $kit
+    foreach ($bad in @('crossfx_apo.dll', 'crossfx-apo-setup.exe', 'DfxSetupDrv.exe', 'crossfx-0.0.0-crashtest-windows-x64.msi', 'crashtest-notes.txt', 'upgradetest.cmd')) {
+        $p = Join-Path $kit $bad
+        [System.IO.File]::WriteAllText($p, 'made-up')
+        try {
+            Assert-Throws { Assert-KitNames $kit } '' ''
+        } finally {
+            Remove-Item -LiteralPath $p
+        }
+    }
+    [void](New-Item -ItemType Directory -Path (Join-Path $kit 'sub'))
+    Assert-Throws { Assert-KitNames $kit } '' 'flat'
+}
+Test-Case 'the kit: refusals, sidecar sums, the source archive''s name, the step files' {
+    if (-not (Get-KitRefusal -ReleaseBuild -OutDir (Join-Path $kitWork 'r') -Root $root)) { throw 'a release build assembles a kit' }
+    if (-not (Get-KitRefusal -InCi -OutDir (Join-Path $kitWork 'r') -Root $root)) { throw 'CI assembles a kit without the crash-test setup' }
+    if (-not (Get-KitRefusal -InCi -CrashTestSetup 'c' -OutDir (Join-Path $root 'target\kit') -Root $root)) { throw 'CI puts the kit in the repository' }
+    if (-not (Get-KitRefusal -OutDir (Join-Path $kitWork 'good') -Root $root)) { throw 'a non-empty -OutDir is taken' }
+    if (Get-KitRefusal -OutDir (Join-Path $kitWork 'new') -Root $root) { throw 'a local kit is refused' }
+    $f = Join-Path $kitWork 'crossfx-0.0.0-windows-x64.msi'
+    [System.IO.File]::WriteAllText($f, 'made-up')
+    [System.IO.File]::WriteAllText("$f.sha256", "$(Get-FileSha256 $f)  crossfx-0.0.0-windows-x64.msi`n")
+    Assert-SidecarSha256 $f
+    [System.IO.File]::WriteAllText("$f.sha256", "$('0' * 64)  crossfx-0.0.0-windows-x64.msi`n")
+    Assert-Throws { Assert-SidecarSha256 $f } '' 'not the file'
+    if ((Get-ManifestSourceArchive (Join-Path $here 'fxvad\manifest.toml')) -cne 'fxsound-driver-v14.1.0.0-source.zip') { throw 'the repository manifest''s archive' }
+    $steps = Join-Path $kitWork 'steps'
+    [void](New-Item -ItemType Directory -Path $steps)
+    foreach ($n in @('FOLDER.txt', 'checklist-ru.md', '01-protect-kit.cmd')) { [System.IO.File]::WriteAllText((Join-Path $steps $n), 'made-up') }
+    $got = @(Get-KitStepFiles $steps | ForEach-Object { Split-Path -Leaf $_ })
+    if (($got -join ',') -ne '01-protect-kit.cmd,checklist-ru.md') { throw "step files: $($got -join ',')" }
+    foreach ($bad in @('tool.exe', 'driver.inf', 'x.zip', 'crashtest.txt')) {
+        $p = Join-Path $steps $bad
+        [System.IO.File]::WriteAllText($p, 'made-up')
+        try { Assert-Throws { Get-KitStepFiles $steps } '' $bad } finally { Remove-Item -LiteralPath $p }
+    }
+    # The repository's own folder: FOLDER.txt only until W9 adds the steps, all of them allowed.
+    [void](Get-KitStepFiles (Join-Path $here 'gate-kit'))
+}
+function New-UpgradeFacts([string]$version, [string]$numeric, [switch]$Second) {
+    return @{
+        Version = $version
+        Description = $(if ($Second) { $UpgradeTestSetupDescription } else { 'CrossFX Setup' })
+        FileVersion = "$numeric.0"
+        ProductVersion = $numeric
+        Features = @('CrossFX', 'FxvadDriver')
+        MsiFiles = @('crossfx.exe', 'drivers\fxvad\x64\fxvad.sys')
+        InnoFiles = @("crossfx.exe|$('a' * 64)", "fxvad.sys|$('b' * 64)")
+    }
+}
+Test-Case 'T-M10''s second build: the same files, a higher version, both with the driver' {
+    $gate = New-UpgradeFacts '1.1.0' '1.1.0'
+    Assert-UpgradeFacts $gate (New-UpgradeFacts '1.1.1-upgradetest' '1.1.1' -Second)
+    $bad = New-UpgradeFacts '1.1.1-upgradetest' '1.1.1' -Second
+    $bad.InnoFiles = @("crossfx.exe|$('c' * 64)", "fxvad.sys|$('b' * 64)")
+    Assert-Throws { Assert-UpgradeFacts $gate $bad } '' 'same commit'
+    $bad = New-UpgradeFacts '1.1.1-upgradetest' '1.1.0' -Second
+    Assert-Throws { Assert-UpgradeFacts $gate $bad } '' 'not above'
+    $bad = New-UpgradeFacts '1.1.1-upgradetest' '1.1.1'
+    Assert-Throws { Assert-UpgradeFacts $gate $bad } 'T-B4:' 'second build'
+    $bad = New-UpgradeFacts '1.1.1' '1.1.1' -Second
+    Assert-Throws { Assert-UpgradeFacts $gate $bad } '' 'upgradetest'
+    $bad = New-UpgradeFacts '1.1.1-upgradetest' '1.1.1' -Second
+    $bad.Features = @('CrossFX')
+    Assert-Throws { Assert-UpgradeFacts $gate $bad } '' 'no driver'
+    $bad = New-UpgradeFacts '1.1.1-upgradetest' '1.1.1' -Second
+    $bad.MsiFiles = @('crossfx.exe')
+    Assert-Throws { Assert-UpgradeFacts $gate $bad } '' 'install the gate'
+}
 Write-Output ''
 Write-Output "$($script:passed) passed, $($script:failures.Count) failed"
 if ($script:failures.Count -gt 0) { exit 1 }
