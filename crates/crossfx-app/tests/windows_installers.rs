@@ -590,6 +590,14 @@ fn the_packages_driver_steps_are_1_1_0s() {
         assert_eq!(attribute(action, "Execute"), Some("immediate"));
         assert_eq!(attribute(action, "Return"), Some("ignore"));
     }
+    // R2: the failure of a helper that left no outcome is recorded by a deferred DLL action as
+    // LocalSystem, right after the install.
+    let ensure = tag_with(&wxs, "CustomAction", "Id", "FxvadOutcomeEnsure");
+    assert_eq!(attribute(ensure, "BinaryRef"), Some("CrossFxMsiActions"));
+    assert_eq!(attribute(ensure, "DllEntry"), Some("FxvadOutcomeEnsure"));
+    assert_eq!(attribute(ensure, "Execute"), Some("deferred"));
+    assert_eq!(attribute(ensure, "Impersonate"), Some("no"));
+    assert_eq!(attribute(ensure, "Return"), Some("ignore"));
     let binary = tag_with(&wxs, "Binary", "Id", "CrossFxMsiActions");
     assert_eq!(
         attribute(binary, "SourceFile"),
@@ -601,6 +609,7 @@ fn the_packages_driver_steps_are_1_1_0s() {
         "FxvadInstallRollback",
         "FxvadRunInit",
         "FxvadRestartCheck",
+        "FxvadOutcomeEnsure",
     ] {
         assert!(
             !common.contains(&format!("\"{id}\"")),
@@ -629,12 +638,13 @@ fn the_packages_driver_steps_are_1_1_0s() {
     place("FxvadRemove", "Before", "RemoveFiles");
     place("FxvadRestartCheck", "After", "InstallFinalize");
     place("FxvadRunInit", "Before", "InstallInitialize");
+    place("FxvadOutcomeEnsure", "After", "FxvadInstall");
     let condition = |tag: &str| attribute(tag, "Condition").unwrap_or("").to_owned();
     // "install" for the feature chosen in this run, never in a repair, which the record governs
     // with "install --owned-only" (section 3.5 item 6; pb8).
     let new_device = "&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3)";
     let owned = "NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2)))";
-    for action in ["FxvadInstall", "FxvadRunInit"] {
+    for action in ["FxvadInstall", "FxvadRunInit", "FxvadOutcomeEnsure"] {
         assert_eq!(
             condition(custom(action)[0]),
             format!("({new_device}) OR ({owned})"),
@@ -733,6 +743,8 @@ fn the_packages_driver_steps_are_1_1_0s() {
         set("SetFxvadInstallRollback"),
         format!("{helper} rollback --record-id [FXVADRUNID]")
     );
+    // The deferred action's data: this run's start, which it compares the helper's outcome with.
+    assert_eq!(set("SetFxvadOutcomeEnsure"), "[FXVADRUNSTART]");
     let remove = set("SetFxvadRemove");
     assert!(
         remove.starts_with("&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;"),
@@ -1059,6 +1071,37 @@ fn the_setup_programs_driver_step_holds() {
     assert!(files.contains("WizardIsTaskSelected('fxvad') or OwnedOnlyWanted"));
     let step = routine(&iss, "procedure DriverStep;");
     assert!(step.contains("else if OwnedOnlyWanted then"));
+    // R2: a helper that left no outcome for its run (never started, or refused before its place
+    // check) is recorded as the helper's own "failed, nothing left" by the setup program, after
+    // the run, so that entry 3 shows install_failed.
+    {
+        use crossfx_core::fxvad;
+        let record = routine(&iss, "procedure RecordFailureIfUnrecorded;");
+        let exists = record
+            .find(&format!(
+                "if RegValueExists(HKLM64, CrossFxKey, '{}') then\n    Exit;",
+                fxvad::FXVAD_OUTCOME
+            ))
+            .expect("RecordFailureIfUnrecorded looks for the helper's own outcome first");
+        let write = record
+            .find(&format!(
+                "RegWriteDWordValue(HKLM64, CrossFxKey, '{}', {})",
+                fxvad::FXVAD_OUTCOME,
+                fxvad::OUTCOME_INSTALLER_FAILED
+            ))
+            .expect("RecordFailureIfUnrecorded records the helper's failed code");
+        assert!(exists < write);
+        let run = step.find("RunHelper(Params").expect("RunHelper");
+        assert!(
+            run < step
+                .find("RecordFailureIfUnrecorded;")
+                .expect("the record step")
+        );
+        assert!(
+            !record.contains("FxvadOutcomeTime"),
+            "Inno cannot write a QWORD"
+        );
+    }
     let forget = step
         .find("RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcome');")
         .expect("DriverStep forgets the earlier outcome");
@@ -1157,7 +1200,9 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
         .into_iter()
         .find(|tag| attribute(tag, "Action") == Some("CiFailAfterFxvadInstall"))
         .expect("the CI-only failing action");
-    assert_eq!(attribute(fail, "After"), Some("FxvadInstall"));
+    // After the outcome action, which is itself after FxvadInstall: two actions "After" the same
+    // one would leave their order to WiX.
+    assert_eq!(attribute(fail, "After"), Some("FxvadOutcomeEnsure"));
     assert_eq!(
         attribute(fail, "Condition"),
         Some("CROSSFXCIFAILAFTERDRIVER = 1 AND &amp;FxvadDriver=3")
@@ -1175,4 +1220,131 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
                 .is_some_and(|block| block.contains("<CustomAction Id=\"CiFailAfterFxvadInstall\""))
         });
     assert!(ci_only, "the failing action is only in CI's server build");
+}
+
+/// `crossfx.iss` without the lines between `#ifdef CiServerDriverTest` and its `#endif`: what a
+/// published setup program compiles (`#ifndef CiServerDriverTest` blocks are the published
+/// form's, and stay).
+fn outside_ci_only_iss(iss: &str) -> String {
+    let mut inside = false;
+    let mut kept = String::new();
+    for line in iss.lines() {
+        let directive = line.trim();
+        if directive == "#ifdef CiServerDriverTest" {
+            inside = true;
+            continue;
+        }
+        if inside && directive == "#endif" {
+            inside = false;
+            continue;
+        }
+        if !inside {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+/// Fix round 2 of wave 3a, R3 and R2: the legs that run the setup's elevated plan fallback, the
+/// adoption of a device with only its tag, and a helper that does not start, for the setup program
+/// and the `.msi`. Each goes through a switch only the CI-only build has (never uploaded), which no
+/// published build carries; every string a leg looks for is one the installer or the helper logs.
+#[test]
+fn the_legs_run_the_elevated_plan_the_adoption_and_a_helper_that_does_not_start() {
+    use crossfx_core::fxvad;
+    let iss = text("crossfx.iss");
+    let legs = text("driver-legs.ps1");
+    let wxs = text("crossfx.wxs");
+    let engine = fs::read_to_string(repo().join("crates/crossfx-driver-setup/src/engine.rs"))
+        .expect("the helper's engine");
+    // The setup program's two switches, only in CI's server build.
+    let published = outside_ci_only_iss(&iss);
+    for switch in ["CIFORCEELEVATEDPLAN", "CIHELPERNOTSTART"] {
+        let param = format!("{{param:{switch}|0}}");
+        assert_eq!(iss.matches(&param).count(), 1, "{switch}");
+        assert!(!published.contains(&param), "{switch} in a published build");
+        assert!(
+            legs.contains(&format!("/{switch}=1")),
+            "no leg passes /{switch}=1"
+        );
+    }
+    assert!(!published.contains("crossfx-driver-setup-ci-missing.exe"));
+    // R3: the plan forced to its elevated fallback, in both CI-only passes of T-C3; the log lines
+    // the leg asserts are the ones RunPlan and RunPlanElevated write.
+    assert!(legs.contains(
+        "Test-SilentWithoutSwitch $CiServerSetup 'T-C3-ci-server-elevated-plan' '/CIFORCEELEVATEDPLAN=1' -ElevatedPlan"
+    ));
+    for line in [
+        "The driver plan did not start as the original user; running it elevated",
+        "The driver plan ran elevated: exit code ",
+        "is not the one this setup carries",
+    ] {
+        assert!(iss.contains(line), "crossfx.iss does not log {line}");
+    }
+    for line in [
+        "The driver plan did not start as the original user; running it elevated",
+        "The driver plan ran elevated: exit code 0",
+        "is not the one this setup carries",
+        "The driver plan ran as the original user",
+    ] {
+        assert!(legs.contains(line), "no leg looks for {line}");
+    }
+    // R3: the adoption of a tag-only device (pa2): the helper's own "forget", then a silent setup
+    // with no task switch, which has to run owned-only and rebuild the record from the tag.
+    assert!(legs.contains("Invoke-Helper 'forget'"));
+    assert!(legs.contains(
+        "$adoptText.Contains('The driver step: crossfx-driver-setup.exe install --owned-only')"
+    ));
+    assert!(legs.contains("$adoptText.Contains('row 4: the record is rebuilt from')"));
+    assert!(engine.contains("\"row 4: the record is rebuilt from {instance}'s tag\""));
+    assert!(iss.contains("Params := 'install --owned-only';"));
+    // R2: the setup program records the failure itself, and the leg looks for its log line and for
+    // the helper's own code.
+    assert!(legs.contains(
+        "$text.Contains('The helper left no FxvadOutcome for this run: 20 (failed) is recorded')"
+    ));
+    assert!(iss.contains("Log('The helper left no FxvadOutcome for this run: 20 (failed) is recorded for CrossFX''s first start')"));
+    assert!(legs.contains(&format!(
+        "(Get-HklmValue $crossFxKey 'FxvadOutcome') -eq {}",
+        fxvad::OUTCOME_INSTALLER_FAILED
+    )));
+    assert!(iss.contains("Log('The driver helper is not there: ' + Helper);"));
+    assert!(legs.contains("$text.Contains('The driver helper is not there')"));
+    // The .msi: CROSSFXCIHELPERNOTSTART=1 hides the helper right before FxvadInstall, in CI's
+    // server build only; FxvadOutcomeEnsure then records the failure, and the leg looks for its
+    // log line and for the helper's code.
+    let hide = tags(&wxs, "Custom")
+        .into_iter()
+        .find(|tag| attribute(tag, "Action") == Some("CiHideFxvadHelper"))
+        .expect("the CI-only action that hides the helper");
+    assert_eq!(attribute(hide, "Before"), Some("FxvadInstall"));
+    assert_eq!(
+        attribute(hide, "Condition"),
+        Some("CROSSFXCIHELPERNOTSTART = 1 AND FXVADRUNSTART")
+    );
+    let action = tag_with(&wxs, "CustomAction", "Id", "CiHideFxvadHelper");
+    assert_eq!(attribute(action, "Execute"), Some("deferred"));
+    assert_eq!(attribute(action, "Impersonate"), Some("no"));
+    assert!(
+        wxs.split("<?ifdef CiServerDriverTest?>")
+            .skip(1)
+            .any(|rest| rest
+                .split("<?endif?>")
+                .next()
+                .is_some_and(|block| block.contains("<CustomAction Id=\"CiHideFxvadHelper\""))),
+        "the hiding action is only in CI's server build"
+    );
+    assert!(!outside_wix_fxvad(&wxs).contains("CiHideFxvadHelper"));
+    assert!(legs.contains("'ADDLOCAL=ALL CROSSFXCIHELPERNOTSTART=1'"));
+    // The name the package gives the hidden helper is the one the leg renames back.
+    assert!(legs.contains("$hiddenPath = \"$helperPath.ci-hidden\""));
+    assert!(wxs.contains("crossfx-driver-setup.exe.ci-hidden"));
+    assert!(legs.contains(
+        "$text.Contains('FxvadOutcomeEnsure: the helper recorded no outcome for this run')"
+    ));
+    let actions = fs::read_to_string(repo().join("crates/crossfx-msi-actions/src/msi.rs"))
+        .expect("the DLL's source");
+    assert!(actions.contains("FxvadOutcomeEnsure: the helper recorded no outcome for this run"));
+    assert!(actions.contains("fxvad::OUTCOME_INSTALLER_FAILED"));
 }

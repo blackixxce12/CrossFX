@@ -226,10 +226,28 @@ pub const OUTCOME_RESTART_PENDING: u32 = 30;
 /// `install_failed`): 12 (a package file refused), 13, 20 and 21.
 pub const OUTCOME_FAILURES: [u32; 4] = [12, 13, 20, 21];
 
+/// What an installer records as `FxvadOutcome` when the helper left no outcome for its run: the
+/// helper's own exit 20, "failed and rolled back, nothing left" (fix round 2 of wave 3a, R2).
+///
+/// The helper writes the outcome at the end of every run that passes its place check, so a helper
+/// that never started (Smart App Control, security software) or was refused before that check
+/// (exit 10) leaves none, and entry 3 would show nothing of the failed step. The setup program and
+/// the `.msi` (its `FxvadOutcomeEnsure`) write this code then, so that `install_failed` reads it.
+pub const OUTCOME_INSTALLER_FAILED: u32 = 20;
+
 /// `FxvadOutcome` as entry 3's `install_failed` reads it: the code when it is a failure.
 #[must_use]
 pub fn install_failed(outcome: Option<u32>) -> Option<u32> {
     outcome.filter(|code| OUTCOME_FAILURES.contains(code))
+}
+
+/// Whether the helper wrote an outcome for the `.msi`'s run that started at `run_start` (a UTC
+/// FILETIME, its immediate `FxvadRunInit`): there is one, and its time is not older than the run's
+/// start. An older value is an earlier run's, and a missing outcome or time says the helper wrote
+/// nothing, in which case the package records [`OUTCOME_INSTALLER_FAILED`] itself (R2).
+#[must_use]
+pub fn run_wrote_outcome(outcome: Option<u32>, outcome_time: Option<u64>, run_start: u64) -> bool {
+    outcome.is_some() && outcome_time.is_some_and(|time| time >= run_start)
 }
 
 /// Whether the driver CrossFX's setup installed still waits for its restart (R11): `FxvadOutcome`

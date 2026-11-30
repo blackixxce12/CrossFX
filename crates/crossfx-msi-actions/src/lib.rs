@@ -1,7 +1,7 @@
-//! `crossfx_msi_actions.dll`: the two immediate custom actions of CrossFX's `.msi` in its build with
+//! `crossfx_msi_actions.dll`: the three custom actions of CrossFX's `.msi` in its build with
 //! FxSound LLC's driver (driver design rev 3 §3.5 item 5). Everything that changes the system is the
 //! helper's, `crossfx-driver-setup.exe`, which the package's deferred actions run through WiX's
-//! `WixQuietExec`; these two only fill in what Windows Installer itself cannot:
+//! `WixQuietExec`; these only fill in what Windows Installer itself cannot:
 //!
 //! - [`FxvadRunInit`], before the installation script is written: `FXVADRUNID`, a GUID made for
 //!   this run (Windows Installer has no property that differs from run to run), which the deferred
@@ -12,13 +12,21 @@
 //!   helper's exit 30 ("installed, restart needed"), which it records as `FxvadOutcome` and
 //!   `FxvadOutcomeTime` under `HKLM\SOFTWARE\CrossFX`, it asks Windows Installer for a restart at
 //!   the end (`MSIRUNMODE_REBOOTATEND`, so msiexec ends with 3010). `WixQuietExec` cannot: it takes
-//!   every non-zero exit code for a failure and never sets a run mode (open point 6).
+//!   every non-zero exit code for a failure and never sets a run mode (open point 6);
+//! - [`FxvadOutcomeEnsure`], DEFERRED, right after the deferred `FxvadInstall` and as LocalSystem:
+//!   when the helper left no outcome for this run (it never started, or was refused before its
+//!   place check, so that `WixQuietExec` could only say "failed", which `Return="ignore"` drops),
+//!   it records the helper's own "failed, nothing left" (exit 20) as `FxvadOutcome`, so that
+//!   CrossFX's first start shows `install_failed` for entry 3 instead of nothing (fix round 2 of
+//!   wave 3a, R2). The write is `crossfx_hardening::journal::set_machine_value`, the one the helper
+//!   writes its own outcome with.
 //!
-//! Neither one reads or writes anything else, and neither can fail the installation: each logs
-//! what it did and returns success whatever happened (the package also schedules both with
-//! `Return="ignore"`). Without `FXVADRUNID` the helper makes its own `RecordId` and the rollback
-//! action is not scheduled; without the restart the helper's outcome still tells CrossFX's first
-//! start that the driver waits for one.
+//! The first two read and write nothing else than they say; the third writes only those two values
+//! and only in that case. None can fail the installation: each logs what it did and returns
+//! success whatever happened (the package also schedules them with `Return="ignore"`). Without
+//! `FXVADRUNID` the helper makes its own `RecordId` and the rollback action is not scheduled;
+//! without the restart the helper's outcome still tells CrossFX's first start that the driver
+//! waits for one.
 //!
 //! Windows only: on every other target this library is empty.
 
@@ -27,12 +35,15 @@
 
 mod msi;
 
-pub use msi::{FxvadRestartCheck, FxvadRunInit};
+pub use msi::{FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit};
 
 /// The property `FxvadRunInit` sets to this run's GUID.
 pub const RUN_ID_PROPERTY: &str = "FXVADRUNID";
 /// The property `FxvadRunInit` sets to this run's start, a UTC FILETIME in decimal.
 pub const RUN_START_PROPERTY: &str = "FXVADRUNSTART";
+/// The one property a deferred action can read: what the package's `SetProperty` of the same name
+/// as the action gave it (`FxvadOutcomeEnsure` gets `[FXVADRUNSTART]`).
+pub const CUSTOM_ACTION_DATA: &str = "CustomActionData";
 
 /// A GUID in the braced form the helper's `--record-id` takes (`{xxxxxxxx-xxxx-xxxx-xxxx-
 /// xxxxxxxxxxxx}`, upper case), from its four fields.
@@ -104,11 +115,15 @@ mod tests {
         // The CI legs read the run's id from the line FxvadRunInit logs.
         let legs = include_str!("../../../packaging/windows/driver-legs.ps1");
         assert!(legs.contains(&format!("FxvadRunInit: {RUN_ID_PROPERTY} = (")));
-        for entry in ["FxvadRunInit", "FxvadRestartCheck"] {
+        for entry in ["FxvadRunInit", "FxvadRestartCheck", "FxvadOutcomeEnsure"] {
             assert!(
                 wxs.contains(&format!("DllEntry=\"{entry}\"")),
                 "the package calls {entry}"
             );
         }
+        // The deferred action reads the run's start from the data its SetProperty gives it.
+        assert!(wxs.contains("<SetProperty Id=\"FxvadOutcomeEnsure\""));
+        assert!(wxs.contains(&format!("Value=\"[{RUN_START_PROPERTY}]\"")));
+        assert_eq!(CUSTOM_ACTION_DATA, "CustomActionData");
     }
 }

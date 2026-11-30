@@ -27,7 +27,12 @@
                         with the CRLF line ends its catalog signs (D27) - the same tree as the
                         setup program's /DDriverStageDir
     CiServerDriverTest=1  a CI-only build, never uploaded: the feature is offered on Windows
-                        Server too, where the driver cannot load, to test the rollback there
+                        Server too, where the driver cannot load, to test the rollback there; and
+                        two properties on msiexec's command line that no published build has
+                        (driver-legs.ps1): CROSSFXCIFAILAFTERDRIVER=1, which fails the
+                        installation right after the driver step (T-C4r), and
+                        CROSSFXCIHELPERNOTSTART=1, which hides the helper from the driver step
+                        (T-C4m, R2)
 
   or, only in a build without it (bundle = false; optional, so that a local build without the
   driver's licence texts still builds):
@@ -438,6 +443,18 @@
          FXVADRUNSTART) once the installation script has run. -->
     <CustomAction Id="FxvadRestartCheck" BinaryRef="CrossFxMsiActions" DllEntry="FxvadRestartCheck"
                   Execute="immediate" Return="ignore" />
+    <!-- The failure of a helper that left no outcome (fix round 2 of wave 3a, R2). The helper
+         writes FxvadOutcome and FxvadOutcomeTime at the end of every run that passes its place
+         check; one that never starts (Smart App Control, security software) or is refused before
+         that check writes none, and WixQuietExec with Return="ignore" says nothing of it, so
+         CrossFX's first start would show nothing of the failed step (entry 3). Right after
+         FxvadInstall, as LocalSystem, FxvadOutcomeEnsure looks at the two values: not written
+         since this run's start (its CustomActionData, FXVADRUNSTART), it records the helper's own
+         "failed, nothing left" (20), as the setup program does. -->
+    <SetProperty Id="FxvadOutcomeEnsure" Sequence="execute" Before="FxvadOutcomeEnsure"
+                 Value="[FXVADRUNSTART]" />
+    <CustomAction Id="FxvadOutcomeEnsure" BinaryRef="CrossFxMsiActions" DllEntry="FxvadOutcomeEnsure"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="FxvadRunInit" Before="InstallInitialize"
               Condition="(&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3)) OR (NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2))))" />
@@ -445,20 +462,36 @@
               Condition="&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3) AND FXVADRUNID" />
       <Custom Action="FxvadInstall" Before="InstallFinalize"
               Condition="(&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3)) OR (NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2))))" />
+      <Custom Action="FxvadOutcomeEnsure" After="FxvadInstall"
+              Condition="(&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3)) OR (NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2))))" />
       <Custom Action="FxvadRestartCheck" After="InstallFinalize"
               Condition="FXVADRUNSTART AND NOT REMOVE~=&quot;ALL&quot;" />
     </InstallExecuteSequence>
   <?ifdef CiServerDriverTest?>
     <!-- T-C4r, in CI's server build only (never uploaded): with CROSSFXCIFAILAFTERDRIVER=1 on the
-         command line, a deferred action right after FxvadInstall fails, so that Windows Installer
-         rolls the installation back and FxvadInstallRollback undoes what this run created. -->
+         command line, a deferred action right after FxvadOutcomeEnsure (so after FxvadInstall)
+         fails, so that Windows Installer rolls the installation back and FxvadInstallRollback
+         undoes what this run created. -->
     <SetProperty Id="CiFailAfterFxvadInstall" Sequence="execute" Before="CiFailAfterFxvadInstall"
                  Value="&quot;[System64Folder]cmd.exe&quot; /d /c exit 1" />
     <CustomAction Id="CiFailAfterFxvadInstall" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="check" />
     <InstallExecuteSequence>
-      <Custom Action="CiFailAfterFxvadInstall" After="FxvadInstall"
+      <Custom Action="CiFailAfterFxvadInstall" After="FxvadOutcomeEnsure"
               Condition="CROSSFXCIFAILAFTERDRIVER = 1 AND &amp;FxvadDriver=3" />
+    </InstallExecuteSequence>
+    <!-- T-C4m's helper-that-does-not-start pass, in the same build only (R2): with
+         CROSSFXCIHELPERNOTSTART=1 on the command line, a deferred action right before FxvadInstall
+         renames the installed helper, so that FxvadInstall cannot start it and FxvadOutcomeEnsure
+         has to record the failure. The leg renames the file back. Gated on FXVADRUNSTART, which
+         FxvadRunInit sets only where FxvadInstall runs. -->
+    <SetProperty Id="CiHideFxvadHelper" Sequence="execute" Before="CiHideFxvadHelper"
+                 Value="&quot;[System64Folder]cmd.exe&quot; /d /c ren &quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; crossfx-driver-setup.exe.ci-hidden" />
+    <CustomAction Id="CiHideFxvadHelper" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="CiHideFxvadHelper" Before="FxvadInstall"
+              Condition="CROSSFXCIHELPERNOTSTART = 1 AND FXVADRUNSTART" />
     </InstallExecuteSequence>
   <?endif?>
 <?endif?>

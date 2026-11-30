@@ -11,7 +11,11 @@
     licences and notice when it carries the driver, and no driver: no new ROOT\FXVAD devnode, no
     new fxvad.inf package in the driver store, no record under HKLM\SOFTWARE\CrossFX\Fxvad. The
     CI-only build would offer the task on the runner, so its silent install proves the silent
-    opt-in (OD2): no /MERGETASKS="fxvad", no driver.
+    opt-in (OD2): no /MERGETASKS="fxvad", no driver. The CI-only build then installs once more with
+    /CIFORCEELEVATEDPLAN=1 (a switch only that build has): the plan as the original user is taken
+    for one that did not start, so that the elevated fallback RunPlanElevated runs on the runner
+    (it extracts the helper again, holds it, checks its SHA-256 and runs it): its log has to say
+    "The driver plan ran elevated: exit code 0" and never that the copy is not the packed one.
 
     T-C4: the CI-only setup program, silent, /MERGETASKS="fxvad". The helper's "install" has to
     run from the setup (its lines in the setup log). What it ends with depends on T-C0's branch
@@ -20,10 +24,18 @@
         driver, so the install fails and is rolled back: setup exit code 100, the helper's
         FxvadOutcome a failure, and nothing of the driver left;
       * A or B: setup exit code 0, a record committed for a ROOT\FXVAD devnode CrossFX created;
-        the silent uninstall then takes the question's default, Yes, and removes the devnode,
-        the package and the record.
+        then the adoption of a device with only its tag (fix round 1 of wave 3a, pa2): the
+        installed helper's "forget" drops the record and leaves the devnode, and a second silent
+        setup without a task switch has to find it (the plan), run "install --owned-only", rebuild
+        the record from the tag (row 4) with the same RecordId and the same devnode, and create
+        no new device; the silent uninstall then takes the question's default, Yes, and removes
+        the devnode, the package and the record.
     Either way the uninstaller's driver step has to run (its lines in the uninstall log), and the
     uninstall has to leave no edition value, outcome value or record behind.
+    Then, in any branch, a setup with /MERGETASKS="fxvad" /CIHELPERNOTSTART=1 (a switch only the
+    CI-only build has: the helper's name is a file that is not there): the helper does not start,
+    the setup exits with 100 and records the failure itself (FxvadOutcome = 20, R2), which the
+    uninstall then deletes.
 
     Every leg logs, read-only, "pnputil /enum-devices /deviceid ROOT\FXVAD /drivers" and
     "pnputil /enum-drivers /class MEDIA" before and after.
@@ -46,6 +58,10 @@
     REMOVE=FxvadDriver, whose FxvadRemove removes the devnode, the package and the record while
     the licences stay; the uninstall then runs FxvadRemove with nothing left to remove. In branch
     none the uninstall's silent default (remove on the dry run's 0) has nothing to remove either.
+    Last, in any branch (R2), a fresh install with ADDLOCAL=ALL CROSSFXCIHELPERNOTSTART=1: the
+    build's CI-only action renames the helper right before FxvadInstall, which cannot start it;
+    msiexec still exits 0, FxvadOutcomeEnsure records FxvadOutcome = 20, and nothing of the driver
+    is on the system; the leg renames the helper back, and the uninstall is clean.
 
     T-C4r: the CI-only .msi, msiexec /qn ADDLOCAL=ALL CROSSFXCIFAILAFTERDRIVER=1: a deferred
     action of that build fails right after FxvadInstall, so the installation is rolled back
@@ -223,6 +239,15 @@ function Invoke-Setup([string]$file, [string]$arguments) {
     return $process.ExitCode
 }
 
+# The installed helper (crossfx-driver-setup.exe in CrossFX's folder) with one command; its lines
+# into $output. The runner is elevated, which the helper's changing commands need.
+function Invoke-Helper([string]$helperArguments, [string]$output) {
+    $helper = Join-Path $installDir 'crossfx-driver-setup.exe'
+    Assert (Test-Path -LiteralPath $helper -PathType Leaf) "$helper does not exist"
+    $process = Start-Process -FilePath $helper -ArgumentList $helperArguments -Wait -PassThru -NoNewWindow -RedirectStandardOutput $output -RedirectStandardError "$output.err"
+    return $process.ExitCode
+}
+
 # The uninstaller hands over to a copy of itself in %TEMP% and exits at once; the entry in Apps
 # and Features going away says the uninstall has ended.
 function Invoke-Uninstall([string]$log) {
@@ -297,10 +322,10 @@ function Assert-Uninstalled([string]$what) {
 }
 
 # A silent install without a task switch: CrossFX and no driver.
-function Test-SilentWithoutSwitch([string]$setup, [string]$name) {
+function Test-SilentWithoutSwitch([string]$setup, [string]$name, [string]$extraArguments = '', [switch]$ElevatedPlan) {
     Assert-CleanRunner $name
     $log = Join-Path $LogDir "$name-install.log"
-    $code = Invoke-Setup $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$log`""
+    $code = Invoke-Setup $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- $extraArguments /LOG=`"$log`""
     Assert ($code -eq 0) "$name exited with $code"
     $bundled = Assert-SetupInstalled $name
     Assert-NoDriver $name
@@ -309,7 +334,16 @@ function Test-SilentWithoutSwitch([string]$setup, [string]$name) {
         Assert ($text.Contains('A silent install without /MERGETASKS="fxvad": the driver is not offered')) "$name's log does not say the silent install left the driver out"
     }
     Assert (-not $text.Contains('The driver step: crossfx-driver-setup.exe install')) "$name ran the helper's install"
-    Assert (-not $text.Contains('The driver plan ran elevated')) "$name's plan fell back to the elevated run"
+    if ($ElevatedPlan) {
+        # RunPlanElevated (fix round 1 of wave 3a, pa1; R3): forced by the CI-only build's switch,
+        # it extracts the helper again, holds it, finds the packed SHA-256 and runs the plan.
+        Assert ($text.Contains('The driver plan did not start as the original user; running it elevated')) "$name's plan did not take the elevated fallback"
+        Assert ($text.Contains('The driver plan ran elevated: exit code 0')) "$name's elevated plan did not run to exit code 0"
+        Assert (-not $text.Contains('is not the one this setup carries')) "$name's elevated plan found another helper than the packed one"
+        Assert (-not $text.Contains('The driver plan ran as the original user')) "$name's plan ran as the original user although it was skipped"
+    } else {
+        Assert (-not $text.Contains('The driver plan ran elevated')) "$name's plan fell back to the elevated run"
+    }
     Write-PnpListing "$name-installed"
     $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
     Invoke-Uninstall $uninstallLog
@@ -326,6 +360,8 @@ if ($Leg -contains 'T-C3') {
     Write-Step 'T-C3: the CI-only setup program, silent, no task switch'
     Assert ($CiServerSetup -and (Test-Path -LiteralPath $CiServerSetup -PathType Leaf)) 'T-C3 needs -CiServerSetup'
     Test-SilentWithoutSwitch $CiServerSetup 'T-C3-ci-server'
+    Write-Step 'T-C3: the CI-only setup program, silent, no task switch, the plan forced to its elevated fallback'
+    Test-SilentWithoutSwitch $CiServerSetup 'T-C3-ci-server-elevated-plan' '/CIFORCEELEVATEDPLAN=1' -ElevatedPlan
 }
 
 if ($Leg -contains 'T-C4') {
@@ -365,6 +401,29 @@ if ($Leg -contains 'T-C4') {
         foreach ($relative in $packageFiles) {
             Assert (Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf) "$name installed no $relative"
         }
+        # The adoption of CrossFX's device with only its tag, as an uninstall that kept the device
+        # leaves it (fix round 1 of wave 3a, pa2; R3): the installed helper's "forget" drops the
+        # record and writes the tag; a later silent setup, with no task switch, has to find the
+        # device with the plan, run "install --owned-only" and rebuild the record from the tag.
+        $recordId = Get-HklmValue $recordKey 'RecordId'
+        $instance = Get-HklmValue $recordKey 'DeviceInstanceId'
+        $devnodes = @(Get-FxvadDevnodes)
+        $forgetCode = Invoke-Helper 'forget' (Join-Path $LogDir "$name-forget.txt")
+        Assert ($forgetCode -eq 0) "$name's 'forget' exited with $forgetCode, not 0"
+        Assert (-not (Test-Record)) "$name's 'forget' left the record"
+        Assert ((@(Get-FxvadDevnodes) -join ',') -eq ($devnodes -join ',')) "$name's 'forget' changed the devnodes"
+        $adoptLog = Join-Path $LogDir "$name-adopt.log"
+        $adoptCode = Invoke-Setup $CiServerSetup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$adoptLog`""
+        Assert ($adoptCode -eq 0) "$name's setup over the tagged device exited with $adoptCode, not 0"
+        $adoptText = Get-LogText $adoptLog
+        Assert ($adoptText.Contains('The driver step: crossfx-driver-setup.exe install --owned-only')) "$name's setup did not run install --owned-only for the tagged device"
+        Assert ($adoptText.Contains('row 4: the record is rebuilt from')) "$name's helper did not rebuild the record from the tag"
+        Assert (-not $adoptText.Contains('setup.action=none')) "$name's helper found nothing of CrossFX's"
+        Assert (Test-Record) "$name's setup left no record for the tagged device"
+        Assert ((Get-HklmValue $recordKey 'RecordId') -eq $recordId) "$name's rebuilt record has another RecordId"
+        Assert ((Get-HklmValue $recordKey 'DeviceInstanceId') -eq $instance) "$name's rebuilt record names another devnode"
+        Assert ((@(Get-FxvadDevnodes) -join ',') -eq ($devnodes -join ',')) "$name's adoption created or removed a devnode"
+        Write-PnpListing "$name-adopted"
     }
     # The silent uninstall takes the question's default: Yes on exit 0, so the device, the package
     # and the record go (rev 2 section 3.4.3).
@@ -378,6 +437,24 @@ if ($Leg -contains 'T-C4') {
     Assert-Uninstalled $name
     Write-PnpListing "$name-uninstalled"
     Write-Host "  $name`: branch $Branch, setup exit code $code, uninstalled clean"
+
+    # A helper that does not start (R2): the CI-only build's /CIHELPERNOTSTART=1 names a helper
+    # that is not there. Nobody else writes an outcome, so the setup records the failure itself.
+    $name = 'T-C4-nohelper'
+    Assert-CleanRunner $name
+    $log = Join-Path $LogDir "$name-install.log"
+    $code = Invoke-Setup $CiServerSetup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /MERGETASKS=`"fxvad`" /CIHELPERNOTSTART=1 /LOG=`"$log`""
+    Assert ($code -eq 100) "$name's setup exited with $code, not 100 (the driver step failed)"
+    $null = Assert-SetupInstalled $name
+    $text = Get-LogText $log
+    Assert ($text.Contains('The driver helper is not there')) "$name's helper was found"
+    Assert ($text.Contains('The helper left no FxvadOutcome for this run: 20 (failed) is recorded')) "$name's setup did not record the failure"
+    Assert ((Get-HklmValue $crossFxKey 'FxvadOutcome') -eq 20) "$name's FxvadOutcome is not 20"
+    Assert-NoDriverOnSystem $name
+    $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
+    Invoke-Uninstall $uninstallLog
+    Assert-Uninstalled $name
+    Write-Host "  $name`: setup exit code $code, FxvadOutcome 20 recorded by the setup, uninstalled clean"
 }
 
 # ------------------------------------------------------------------------------ the .msi's legs
@@ -544,6 +621,35 @@ if ($Leg -contains 'T-C4m') {
     Assert-Uninstalled $name
     Write-PnpListing "$name-uninstalled"
     Write-Host "  $name`: branch $Branch, uninstalled clean"
+
+    # A helper that does not start (R2): the CI-only build's CROSSFXCIHELPERNOTSTART=1 renames the
+    # installed helper right before FxvadInstall. The install still succeeds, nobody but the
+    # package can write an outcome, and FxvadOutcomeEnsure records the failure.
+    $name = 'T-C4m-nohelper'
+    Assert-CleanRunner $name
+    $since = Get-FileTimeNow
+    $log = Join-Path $LogDir "$name-install.log"
+    $code = Install-Msi $CiServerMsi 'ADDLOCAL=ALL CROSSFXCIHELPERNOTSTART=1' $log
+    # The leg puts the helper back first, whatever happens next, so that the uninstall finds it.
+    $helperPath = Join-Path $installDir 'crossfx-driver-setup.exe'
+    $hiddenPath = "$helperPath.ci-hidden"
+    $hidden = Test-Path -LiteralPath $hiddenPath -PathType Leaf
+    if ($hidden) {
+        Rename-Item -LiteralPath $hiddenPath -NewName 'crossfx-driver-setup.exe'
+    }
+    Assert ($code -eq 0) "$name's install exited with $code, not 0 (the driver step never fails it)"
+    Assert $hidden "$name's CI-only action did not hide the helper"
+    $null = Assert-SetupInstalled $name 'msi'
+    $text = Get-LogText $log
+    Assert (Test-ActionRan $text 'FxvadInstall') "$name did not run FxvadInstall"
+    Assert (Test-ActionRan $text 'FxvadOutcomeEnsure') "$name did not run FxvadOutcomeEnsure"
+    Assert ($text.Contains('FxvadOutcomeEnsure: the helper recorded no outcome for this run')) "$name's FxvadOutcomeEnsure did not record the failure"
+    Assert ((Get-OutcomeSince $since) -eq 20) "$name's FxvadOutcome is not 20, or is not from this run"
+    Assert-NoDriverOnSystem $name
+    $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
+    Uninstall-Msi $CiServerMsi $uninstallLog
+    Assert-Uninstalled $name
+    Write-Host "  $name`: msiexec exit code $code, FxvadOutcome 20 recorded by the package, uninstalled clean"
 }
 
 if ($Leg -contains 'T-C4r') {

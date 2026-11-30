@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "crossfx_msi_actions.dll: the two immediate custom actions of CrossFX's .msi with FxSound LLC's driver (Windows only)"
+description = "crossfx_msi_actions.dll: the three custom actions of CrossFX's .msi with FxSound LLC's driver (Windows only)"
 publish = false
 
 # A DLL Windows Installer loads (`cdylib`), and the same code as a library for the tests (`rlib`).
@@ -18,6 +18,9 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(windows)'.dependencies]
 # The outcome values' key and names and the restart rule: the one place of them.
 crossfx-core = { workspace = true }
+# The write the helper records its own outcome with, so that the package's record of a failed step
+# (FxvadOutcomeEnsure) is the same write: the one place of it.
+crossfx-hardening = { workspace = true }
 # Windows Installer's handle, properties, run mode and log (`ApplicationInstallationAndServicing`);
 # the outcome values (`Registry`); the clock (`SystemInformation`). GUIDs come from windows-core.
 windows = { workspace = true, features = [

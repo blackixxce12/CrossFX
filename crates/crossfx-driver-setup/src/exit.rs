@@ -164,6 +164,11 @@ mod tests {
         .map(|e| u32::from(e.code()))
         .collect();
         assert_eq!(failures, crossfx_core::fxvad::OUTCOME_FAILURES);
+        // What the installers record when the helper left no outcome (R2): its own "failed".
+        assert_eq!(
+            u32::from(Exit::Failed.code()),
+            crossfx_core::fxvad::OUTCOME_INSTALLER_FAILED
+        );
         assert_eq!(
             u32::from(Exit::RestartNeeded.code()),
             crossfx_core::fxvad::OUTCOME_RESTART_PENDING

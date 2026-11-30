@@ -762,6 +762,25 @@ fn the_msi_asks_for_a_restart_only_after_its_own_runs_exit_30() {
     }
 }
 
+/// R2: a run whose helper left no outcome of its own is recorded as the helper's "failed, nothing
+/// left" (20), which entry 3 reads as `install_failed`; a run that has its own outcome keeps it.
+#[test]
+fn a_run_without_an_outcome_of_its_own_is_recorded_as_failed() {
+    assert!(install_failed(Some(OUTCOME_INSTALLER_FAILED)).is_some());
+    assert!(OUTCOME_FAILURES.contains(&OUTCOME_INSTALLER_FAILED));
+    let start = 133_000_000_000_000_000;
+    assert!(run_wrote_outcome(Some(0), Some(start), start));
+    assert!(run_wrote_outcome(Some(2), Some(start + 1), start));
+    assert!(run_wrote_outcome(Some(30), Some(start + 9), start));
+    assert!(
+        !run_wrote_outcome(Some(0), Some(start - 1), start),
+        "an earlier run's value does not stand for this run"
+    );
+    assert!(!run_wrote_outcome(Some(0), None, start), "no time");
+    assert!(!run_wrote_outcome(None, Some(start + 1), start), "no code");
+    assert!(!run_wrote_outcome(None, None, start), "nothing at all");
+}
+
 /// The product rule the helper and the engine share (wave 2 fix round 2, r3): only a per-machine
 /// registration of FxSound's UpgradeCode counts; a failed query counts as installed (fail closed).
 #[test]

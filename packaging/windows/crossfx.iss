@@ -19,7 +19,13 @@
 ;                             the INF with the CRLF line ends its catalog signs (D27). Without it
 ;                             the setup carries no driver byte, no task and no driver page.
 ;   /DCiServerDriverTest=1    a CI-only build, never uploaded: the driver is offered on Windows
-;                             Server too, where it cannot load, to test the rollback there
+;                             Server too, where it cannot load, to test the rollback there; and
+;                             two switches on the setup's own command line, which no published
+;                             build has (driver-legs.ps1): /CIFORCEELEVATEDPLAN=1 takes the plan
+;                             run as the original user for one that did not start, so that the
+;                             elevated fallback RunPlanElevated runs on the runner, and
+;                             /CIHELPERNOTSTART=1 names a helper that is not there, so that the
+;                             step that records a helper's failure runs (R2)
 ;   /DIconFile=<file>         assets\windows\crossfx.ico
 ;   /DOutputDir=<dir> /DOutputBaseFilename=<name>
 ;
@@ -549,6 +555,11 @@ begin
   Code := -1;
   SetArrayLength(Lines, 0);
   Helper := ExpandConstant('{app}\crossfx-driver-setup.exe');
+#ifdef CiServerDriverTest
+  // CI's server build only: a file that is not there, for a helper that does not start (R2).
+  if ExpandConstant('{param:CIHELPERNOTSTART|0}') = '1' then
+    Helper := ExpandConstant('{app}\crossfx-driver-setup-ci-missing.exe');
+#endif
   if not FileExists(Helper) then
   begin
     Log('The driver helper is not there: ' + Helper);
@@ -765,7 +776,7 @@ end;
 function RunPlan(var Code: Integer; var Lines: TArrayOfString): Boolean;
 var
   Helper, OutFile: String;
-  Started: Boolean;
+  Started, SkipOriginalUser: Boolean;
 begin
   Result := False;
   SetArrayLength(Lines, 0);
@@ -778,14 +789,26 @@ begin
     Exit;
   end;
   DeleteFile(OutFile);
-  try
-    // /d: no AutoRun command of the user's runs first.
-    Started := ExecAsOriginalUser(ExpandConstant('{cmd}'), '/d /c ""' + Helper +
-      '" plan --summary > "' + OutFile + '" 2>&1"', ExpandConstant('{tmp}'), SW_HIDE,
-      ewWaitUntilTerminated, Code);
-  except
-    Started := False;
-    Log('The plan did not start as the original user: ' + GetExceptionMessage);
+  SkipOriginalUser := False;
+#ifdef CiServerDriverTest
+  // CI's server build only: the runner's original user is the elevated one, so its run always
+  // starts and RunPlanElevated would never run there (fix round 2 of wave 3a, R3).
+  SkipOriginalUser := ExpandConstant('{param:CIFORCEELEVATEDPLAN|0}') = '1';
+  if SkipOriginalUser then
+    Log('CI: the plan as the original user is skipped (/CIFORCEELEVATEDPLAN=1)');
+#endif
+  Started := False;
+  if not SkipOriginalUser then
+  begin
+    try
+      // /d: no AutoRun command of the user's runs first.
+      Started := ExecAsOriginalUser(ExpandConstant('{cmd}'), '/d /c ""' + Helper +
+        '" plan --summary > "' + OutFile + '" 2>&1"', ExpandConstant('{tmp}'), SW_HIDE,
+        ewWaitUntilTerminated, Code);
+    except
+      Started := False;
+      Log('The plan did not start as the original user: ' + GetExceptionMessage);
+    end;
   end;
   if Started and FileExists(OutFile) then
   begin
@@ -1283,6 +1306,22 @@ begin
   end;
 end;
 
+// The helper writes FxvadOutcome at the end of every run that passes its place check. One that
+// never started (Smart App Control, security software) or was refused before that check (exit 10)
+// writes none, and DriverStep deleted the earlier one. Then this records the helper's own "failed,
+// nothing left" (20, crossfx_core::fxvad::OUTCOME_INSTALLER_FAILED), so that CrossFX's first start
+// shows install_failed for entry 3 instead of nothing (fix round 2 of wave 3a, R2). The code only:
+// Inno's script cannot write a REG_QWORD, and nothing reads FxvadOutcomeTime for a failure.
+procedure RecordFailureIfUnrecorded;
+begin
+  if RegValueExists(HKLM64, CrossFxKey, 'FxvadOutcome') then
+    Exit;
+  if RegWriteDWordValue(HKLM64, CrossFxKey, 'FxvadOutcome', 20) then
+    Log('The helper left no FxvadOutcome for this run: 20 (failed) is recorded for CrossFX''s first start')
+  else
+    Log('The helper left no FxvadOutcome for this run, and 20 (failed) could not be recorded');
+end;
+
 // The driver step, once CrossFX's files are in place (rev 2 sections 3.4.2, 3.4.5): the helper's
 // "install" for a chosen task, "install --owned-only" where CrossFX's record or device is there
 // (OwnedOnlyWanted: an upgrade updates or repairs that device and adopts one with only its tag,
@@ -1316,6 +1355,7 @@ begin
     DriverExit := Code
   else
     DriverExit := DriverHelperNotStarted;
+  RecordFailureIfUnrecorded;
 end;
 
 // Exit 30: the device starts after a restart.

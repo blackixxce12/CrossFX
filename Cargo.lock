@@ -730,6 +730,7 @@ name = "crossfx-msi-actions"
 version = "1.0.0"
 dependencies = [
  "crossfx-core",
+ "crossfx-hardening",
  "windows",
  "windows-core",
 ]

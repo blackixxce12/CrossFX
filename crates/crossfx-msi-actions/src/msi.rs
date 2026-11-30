@@ -1,8 +1,8 @@
-//! The two entry points Windows Installer calls, and the few system calls they make.
+//! The three entry points Windows Installer calls, and the few system calls they make.
 //!
-//! An immediate custom action runs inside Windows Installer's own custom action server with the
+//! A custom action runs inside Windows Installer's own custom action server with the
 //! installation's handle. Nothing here may stop the installation: every failure is logged into the
-//! installation log and both entries return `ERROR_SUCCESS`. Nothing here panics (the release
+//! installation log and every entry returns `ERROR_SUCCESS`. Nothing here panics (the release
 //! profile aborts on a panic, which would end the custom action server): no `unwrap`, no indexing.
 
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -17,9 +17,12 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_core::{GUID, PCWSTR, PWSTR};
 
-use crossfx_core::fxvad;
+use crossfx_core::fxvad::{self, RegValue};
+use crossfx_hardening::journal;
 
-use crate::{RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start};
+use crate::{
+    CUSTOM_ACTION_DATA, RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start,
+};
 
 /// `ERROR_SUCCESS` as a custom action returns it.
 const DONE: u32 = ERROR_SUCCESS.0;
@@ -103,6 +106,67 @@ pub extern "system" fn FxvadRestartCheck(install: MSIHANDLE) -> u32 {
                 "FxvadRestartCheck: no restart for the driver (outcome {outcome:?}, time {time:?}, run start {start})"
             ),
         );
+    }
+    DONE
+}
+
+/// Records the failure of this run's driver step when the helper left no outcome for it (fix round
+/// 2 of wave 3a, R2): [`fxvad::OUTCOME_INSTALLER_FAILED`] as `FxvadOutcome` and the current time
+/// as `FxvadOutcomeTime` under `HKLM\SOFTWARE\CrossFX`.
+///
+/// The helper writes both at the end of every run that passes its place check. One that never
+/// started (Smart App Control, security software) or was refused before that check writes none, and
+/// `WixQuietExec` (`Return="ignore"`) says nothing of it, so CrossFX's first start would show
+/// nothing of the failed step. DEFERRED, after `FxvadInstall`, as LocalSystem (`Impersonate="no"`):
+/// the only way to write `HKLM` from a custom action. Its `CustomActionData` is `FXVADRUNSTART`,
+/// this run's start; an outcome not older than it is the helper's own and is left as it is
+/// ([`fxvad::run_wrote_outcome`]). Returns `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn FxvadOutcomeEnsure(install: MSIHANDLE) -> u32 {
+    let Some(start) = get_property(install, CUSTOM_ACTION_DATA).and_then(|v| parse_run_start(&v))
+    else {
+        log(
+            install,
+            "FxvadOutcomeEnsure: no run start in CustomActionData; nothing to check",
+        );
+        return DONE;
+    };
+    let outcome = read_dword(fxvad::FXVAD_OUTCOME);
+    let time = read_qword(fxvad::FXVAD_OUTCOME_TIME);
+    if fxvad::run_wrote_outcome(outcome, time, start) {
+        log(
+            install,
+            &format!("FxvadOutcomeEnsure: the helper recorded its outcome ({outcome:?})"),
+        );
+        return DONE;
+    }
+    // The helper's order and clock: the code, then the time, never older than the run's start.
+    let end = now().max(start);
+    let written = journal::set_machine_value(
+        fxvad::INSTALL_KEY,
+        fxvad::FXVAD_OUTCOME,
+        &RegValue::Dword(fxvad::OUTCOME_INSTALLER_FAILED),
+    )
+    .and_then(|()| {
+        journal::set_machine_value(
+            fxvad::INSTALL_KEY,
+            fxvad::FXVAD_OUTCOME_TIME,
+            &RegValue::Qword(end),
+        )
+    });
+    match written {
+        Ok(()) => log(
+            install,
+            &format!(
+                "FxvadOutcomeEnsure: the helper recorded no outcome for this run (found {outcome:?}, time {time:?}, run start {start}); {} recorded as the driver step's failure",
+                fxvad::OUTCOME_INSTALLER_FAILED
+            ),
+        ),
+        Err(error) => log(
+            install,
+            &format!("FxvadOutcomeEnsure: the failure could not be recorded: {error}"),
+        ),
     }
     DONE
 }
