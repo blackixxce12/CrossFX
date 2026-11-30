@@ -27,6 +27,13 @@
 
 use serde::{Deserialize, Serialize};
 
+mod resolve;
+
+pub use resolve::{
+    A9, ApoFacts, CrossfxDriverFacts, DriverState, Edition, Entry, EntryStatus, ModeFacts, Reason,
+    Resolution, Unavailable, a9, resolve,
+};
+
 /// The sound mode the user chose, as `settings.toml` and `--audio-mode` spell it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum AudioMode {

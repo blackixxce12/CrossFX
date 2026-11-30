@@ -1,0 +1,517 @@
+//! The resolver: which of the four entries CrossFX runs, and why each one can or cannot run (the
+//! selector design §7.4, §7.5, K3; the driver design §4.1, §4.2). One pure function, shared by the
+//! engine, the GUI, `--status` and `--self-test` (D16): its inputs are plain facts — no Windows
+//! types — gathered by the Windows backend, and its answer is all any of them shows.
+//!
+//! # Precedence in 1.1.0
+//!
+//! ```text
+//! auto:
+//!   a working CrossFX-owned FxSound driver, not held by another session  -> fxsound-crossfx
+//!   else a working other FxSound/DFX driver, not held                    -> fxsound-other
+//!   else Windows 11 and apo == Usable (and the default-on constant)      -> apo   (never in 1.1.0)
+//!   else a virtual cable                                                 -> cable
+//!   else                                                                 -> none (notice E3)
+//! explicit X: X if available, else auto without X, with N7; the choice stays saved.
+//! ```
+//!
+//! The APO's row is in the function and never applies: 1.1.0 has no APO code at all, so the only
+//! APO facts it constructs are [`ApoFacts::NotShipped`] — never Usable, never offered
+//! (`apo_offer`), and entry 1's reason is `in_development` (D33). 1.2.0 adds the APO's facts as
+//! further variants, without touching the settings key or this order.
+//!
+//! Whether the original FxSound runs is no input: it never changes the mode (the lane stands aside
+//! while it runs, and the status says "Waiting…"). A driver that is disabled, has a problem code or
+//! is held by CrossFX in another user's session counts as absent.
+//!
+//! The resolver never writes the user's choice: an unavailable explicit choice stays saved and
+//! comes back when its entry does. It runs at the points the design lists (start, after the
+//! endpoints are read, on `SetAudioMode`, on resume, on a console-session change), never on a
+//! timer, and only a change of the **effective** entry acts.
+
+use super::AudioMode;
+
+/// One of the selector's four entries, in the owner's order (O9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Entry {
+    /// Entry 1, «APO»: CrossFX 1.2's; in 1.1.0 shown, never available.
+    Apo,
+    /// Entry 2, «Виртуальный кабель».
+    Cable,
+    /// Entry 3, «Драйвер FxSound (установлен CrossFX)»: the devnode CrossFX's setup installed.
+    FxsoundCrossfx,
+    /// Entry 4, «Драйвер FxSound (установлен отдельно)»: an FXVAD or DFX devnode CrossFX does not
+    /// own — on the owner's PC the original FxSound's.
+    FxsoundOther,
+}
+
+impl Entry {
+    /// The four entries in the order the selector lists them.
+    pub const ALL: [Self; 4] = [
+        Self::Apo,
+        Self::Cable,
+        Self::FxsoundCrossfx,
+        Self::FxsoundOther,
+    ];
+
+    /// The order `auto` tries them in (§7.5): the drivers first — CrossFX's own before another —,
+    /// then the APO (never available in 1.1.0), then the cable.
+    pub const PRECEDENCE: [Self; 4] = [
+        Self::FxsoundCrossfx,
+        Self::FxsoundOther,
+        Self::Apo,
+        Self::Cable,
+    ];
+
+    /// The entry's id, as `settings.toml`, `--audio-mode` and `--status` spell it.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Apo => "apo",
+            Self::Cable => "cable",
+            Self::FxsoundCrossfx => "fxsound-crossfx",
+            Self::FxsoundOther => "fxsound-other",
+        }
+    }
+
+    /// The settings value that chooses this entry.
+    #[must_use]
+    pub const fn mode(self) -> AudioMode {
+        match self {
+            Self::Apo => AudioMode::Apo,
+            Self::Cable => AudioMode::Cable,
+            Self::FxsoundCrossfx => AudioMode::FxsoundCrossfx,
+            Self::FxsoundOther => AudioMode::FxsoundOther,
+        }
+    }
+
+    /// Whether the entry is one of the two FxSound-driver lanes.
+    #[must_use]
+    pub const fn is_driver(self) -> bool {
+        matches!(self, Self::FxsoundCrossfx | Self::FxsoundOther)
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Apo => 0,
+            Self::Cable => 1,
+            Self::FxsoundCrossfx => 2,
+            Self::FxsoundOther => 3,
+        }
+    }
+}
+
+impl std::fmt::Display for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.key())
+    }
+}
+
+impl AudioMode {
+    /// The entry an explicit choice names; `None` for `auto` and for a value this version does not
+    /// know, which runs as `auto`.
+    #[must_use]
+    pub const fn entry(&self) -> Option<Entry> {
+        match self {
+            Self::Apo => Some(Entry::Apo),
+            Self::Cable => Some(Entry::Cable),
+            Self::FxsoundCrossfx => Some(Entry::FxsoundCrossfx),
+            Self::FxsoundOther => Some(Entry::FxsoundOther),
+            Self::Auto | Self::Other(_) => None,
+        }
+    }
+}
+
+/// Why an entry cannot run: the most specific reason, as the status line shows it and N7 quotes it
+/// (§7.4 for entries 1 and 2, the driver design §4.1 for entries 3 and 4). The codes are stable
+/// snake case, for `--status`; the labels and remedies are the translation tables'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reason {
+    /// Entry 1 in 1.1.0 (§7.4 row 1a): "In development" · «В разработке».
+    InDevelopment,
+    /// Entry 2: "No virtual cable installed".
+    NoCable,
+    /// Entry 3: the original FxSound is installed, so CrossFX's setup does not install the driver.
+    OriginalInstalled,
+    /// Entry 3: ARM64, for which no driver is bundled.
+    Arm64,
+    /// Entry 3: the helper's last install failed (`FxvadOutcome` 12, 13, 20 or 21) and no devnode of
+    /// CrossFX's works; the code is the helper's.
+    InstallFailed(u32),
+    /// Entry 3: `setup.exe` carried the driver and the task was not chosen, or not offered.
+    NotInstalled,
+    /// Entry 3: the `.msi` carried the driver and its feature is not installed.
+    MsiFeatureOff,
+    /// Entry 3: this version's installer carried no driver (`FxvadBundled = 0`).
+    NoDriverInSetup,
+    /// Entry 3: the `.zip` (or any copy that is not the installed one) has no driver.
+    ZipEdition,
+    /// Entry 3: CrossFX's record had the driver, and it is gone.
+    Removed,
+    /// Entries 3 and 4: the devnode is disabled in Device Manager (problem code 22).
+    DisabledDevice,
+    /// Entries 3 and 4: the endpoint is disabled in Sound settings.
+    DisabledEndpoint,
+    /// Entries 3 and 4: another problem code (52, 39, 28…).
+    ProblemCode(u32),
+    /// Entries 3 and 4: CrossFX in another user's session holds the driver's lane.
+    OtherSession,
+    /// Entry 4: no FxSound driver from another program is present.
+    NoDriver,
+}
+
+impl Reason {
+    /// The reason's code, as `--status` writes it.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InDevelopment => "in_development",
+            Self::NoCable => "no_cable",
+            Self::OriginalInstalled => "original_installed",
+            Self::Arm64 => "arm64",
+            Self::InstallFailed(_) => "install_failed",
+            Self::NotInstalled => "not_installed",
+            Self::MsiFeatureOff => "msi_feature_off",
+            Self::NoDriverInSetup => "no_driver_in_setup",
+            Self::ZipEdition => "zip_edition",
+            Self::Removed => "removed",
+            Self::DisabledDevice => "disabled_device",
+            Self::DisabledEndpoint => "disabled_endpoint",
+            Self::ProblemCode(_) => "problem_code",
+            Self::OtherSession => "other_session",
+            Self::NoDriver => "no_driver",
+        }
+    }
+
+    /// The number a label with `<n>` shows: the helper's exit code, or the problem code.
+    #[must_use]
+    pub const fn number(self) -> Option<u32> {
+        match self {
+            Self::InstallFailed(code) | Self::ProblemCode(code) => Some(code),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// What the build knows of the APO. 1.1.0 has no APO code, so this is the only value it
+/// constructs (D33); 1.2.0 adds the shipped facts — registration, the load probe, Smart App
+/// Control, the console session — as further variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ApoFacts {
+    /// This build has no APO: never Usable, never offered, entry 1 reads `in_development`.
+    #[default]
+    NotShipped,
+}
+
+impl ApoFacts {
+    /// Entry 1's reason, or `None` when the APO is Usable (K3's one definition, word for word:
+    /// "shipped (E1b gate passed), x64 native, installed copy, SAC not 1, and, for at least one
+    /// eligible endpoint: registered, loaded (load probe positive), enhancements on, format in
+    /// scope; this CrossFX in the console session"). "Shipped" is false here.
+    #[must_use]
+    pub const fn reason(self) -> Option<Reason> {
+        match self {
+            Self::NotShipped => Some(Reason::InDevelopment),
+        }
+    }
+
+    /// Whether `auto` may take the APO's row: Usable, and the build's default-on constant set
+    /// (E1b, P10, L11). Never in 1.1.0.
+    #[must_use]
+    pub const fn on_by_default(self) -> bool {
+        match self {
+            Self::NotShipped => false,
+        }
+    }
+
+    /// The selector design's one predicate `apo_offer` (§7.5): a lost driver whose place the APO
+    /// could take once set up. It needs a shipped APO, so it never holds in 1.1.0 — no notice A11,
+    /// no tray item, and N4 is shown on every driver loss.
+    #[must_use]
+    pub const fn offer(self) -> bool {
+        match self {
+            Self::NotShipped => false,
+        }
+    }
+}
+
+/// The state of an FxSound-driver devnode that is present (the driver design §4.1, §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DriverState {
+    /// It works, and no other session's CrossFX holds its lane.
+    Working,
+    /// It works, but CrossFX in another user's session holds its lane (the lane mutex, §4.7).
+    HeldElsewhere,
+    /// Disabled in Device Manager (problem code 22).
+    DisabledDevice,
+    /// Its endpoint is disabled in Sound settings.
+    DisabledEndpoint,
+    /// Any other problem code: a driver that does not load, for any reason.
+    Problem(u32),
+}
+
+impl DriverState {
+    /// The reason a present devnode in this state shows; `None` while it works and is free.
+    #[must_use]
+    pub const fn reason(self) -> Option<Reason> {
+        match self {
+            Self::Working => None,
+            Self::HeldElsewhere => Some(Reason::OtherSession),
+            Self::DisabledDevice => Some(Reason::DisabledDevice),
+            Self::DisabledEndpoint => Some(Reason::DisabledEndpoint),
+            Self::Problem(code) => Some(Reason::ProblemCode(code)),
+        }
+    }
+}
+
+/// How this copy of CrossFX was installed (`Edition` under `HKLM\SOFTWARE\CrossFX`, trusted only by
+/// an installed `crossfx.exe`; the driver design §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Edition {
+    /// Installed by `setup.exe`.
+    Setup,
+    /// Installed by the `.msi`.
+    Msi,
+    /// The `.zip`, or any copy that is not the installed `crossfx.exe` (no edition can be trusted).
+    #[default]
+    Zip,
+}
+
+/// Entry 3's facts: the devnode CrossFX's setup installed, and why there may be none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct CrossfxDriverFacts {
+    /// The devnode CrossFX owns (the driver design §3.3's `ownership`), if one is present.
+    pub devnode: Option<DriverState>,
+    /// The original FxSound is installed (its UpgradeCode is registered).
+    pub original_installed: bool,
+    /// The machine is ARM64.
+    pub arm64: bool,
+    /// How this copy was installed.
+    pub edition: Edition,
+    /// `FxvadBundled = 1`: the installer carried the driver.
+    pub bundled: bool,
+    /// `FxvadOutcome`, when it is a failure (12, 13, 20, 21): the helper's code.
+    pub install_failed: Option<u32>,
+    /// CrossFX's record says the driver was installed.
+    pub recorded: bool,
+    /// The driver CrossFX's setup installed waits for its restart: `FxvadOutcome = 30` and no
+    /// Windows boot newer than `FxvadOutcomeTime` (R11). Nothing is decided on it then (A9, N4).
+    pub restart_pending: bool,
+}
+
+impl CrossfxDriverFacts {
+    /// Entry 3's reason, the most specific first (the driver design §4.1's table); `None` while
+    /// it works and is free.
+    ///
+    /// A devnode that is present tells its own state — unless the helper's last install failed,
+    /// whose code says more than the devnode's. With none present, the order is the table's:
+    /// the original installed, ARM64, a failed install, then the edition's reasons (the task not
+    /// chosen, the `.msi` feature off, no driver in this installer, the `.zip`), and last "removed"
+    /// where CrossFX's record had it.
+    #[must_use]
+    pub const fn reason(&self) -> Option<Reason> {
+        match self.devnode {
+            Some(DriverState::Working) => None,
+            Some(DriverState::HeldElsewhere) => Some(Reason::OtherSession),
+            Some(state) => match self.install_failed {
+                Some(code) => Some(Reason::InstallFailed(code)),
+                None => state.reason(),
+            },
+            None => Some(self.absent_reason()),
+        }
+    }
+
+    const fn absent_reason(&self) -> Reason {
+        if self.original_installed {
+            return Reason::OriginalInstalled;
+        }
+        if self.arm64 {
+            return Reason::Arm64;
+        }
+        if let Some(code) = self.install_failed {
+            return Reason::InstallFailed(code);
+        }
+        match self.edition {
+            Edition::Zip => Reason::ZipEdition,
+            Edition::Setup | Edition::Msi if !self.bundled => Reason::NoDriverInSetup,
+            _ if self.recorded => Reason::Removed,
+            Edition::Msi => Reason::MsiFeatureOff,
+            Edition::Setup => Reason::NotInstalled,
+        }
+    }
+}
+
+/// Everything the resolver decides on: plain facts, no Windows types (§7.5). The Windows backend
+/// gathers them on every device change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ModeFacts {
+    /// The APO's facts: [`ApoFacts::NotShipped`] in 1.1.0.
+    pub apo: ApoFacts,
+    /// Entry 3's facts.
+    pub crossfx_driver: CrossfxDriverFacts,
+    /// Entry 4: the best state among the FXVAD and DFX devnodes CrossFX does not own (any working
+    /// and free one makes it [`DriverState::Working`]), or `None` when there is none.
+    pub other_driver: Option<DriverState>,
+    /// A virtual cable's playback side is present.
+    pub cable: bool,
+}
+
+impl ModeFacts {
+    /// `entry`'s reason, or `None` when it can run.
+    #[must_use]
+    pub const fn reason(&self, entry: Entry) -> Option<Reason> {
+        match entry {
+            Entry::Apo => self.apo.reason(),
+            Entry::Cable if self.cable => None,
+            Entry::Cable => Some(Reason::NoCable),
+            Entry::FxsoundCrossfx => self.crossfx_driver.reason(),
+            Entry::FxsoundOther => match self.other_driver {
+                Some(state) => state.reason(),
+                None => Some(Reason::NoDriver),
+            },
+        }
+    }
+
+    /// The entry `auto` takes on these facts, or `None` (notice E3).
+    #[must_use]
+    pub fn auto(&self) -> Option<Entry> {
+        Entry::PRECEDENCE.into_iter().find(|&entry| {
+            self.reason(entry).is_none() && (entry != Entry::Apo || self.apo.on_by_default())
+        })
+    }
+}
+
+/// One entry as the selector shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EntryStatus {
+    /// Which entry.
+    pub entry: Entry,
+    /// Why it cannot run; `None` when it is available.
+    pub reason: Option<Reason>,
+}
+
+impl EntryStatus {
+    /// Whether the entry can run.
+    #[must_use]
+    pub const fn available(&self) -> bool {
+        self.reason.is_none()
+    }
+}
+
+/// An explicit choice that cannot run: notice N7 ("“%1” is unavailable, so CrossFX uses “%2”.
+/// %3."), with the entry and its reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Unavailable {
+    /// The entry chosen.
+    pub entry: Entry,
+    /// Why it cannot run: the label N7 quotes as a sentence of its own.
+    pub reason: Reason,
+}
+
+/// The resolver's answer.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Resolution {
+    /// The user's choice as saved: an unknown value verbatim (it runs as `auto`).
+    pub chosen: AudioMode,
+    /// The entry CrossFX runs, or `None` when there is none (notice E3).
+    pub effective: Option<Entry>,
+    /// The explicit choice that cannot run, and why (N7); `None` for `auto`, and while the choice
+    /// runs.
+    pub unavailable: Option<Unavailable>,
+    /// The four entries, in the selector's order.
+    pub entries: [EntryStatus; 4],
+    /// The selector design's `apo_offer` (§7.5): never in 1.1.0.
+    pub apo_offer: bool,
+}
+
+impl Resolution {
+    /// `entry`'s status.
+    #[must_use]
+    pub const fn status(&self, entry: Entry) -> EntryStatus {
+        self.entries[entry.index()]
+    }
+}
+
+/// Resolve the user's choice `chosen` on `facts` (§7.5): `auto`'s precedence, or the explicit entry
+/// when it can run, else `auto` without it, with N7. Pure; never changes the choice.
+#[must_use]
+pub fn resolve(chosen: &AudioMode, facts: &ModeFacts) -> Resolution {
+    let entries = Entry::ALL.map(|entry| EntryStatus {
+        entry,
+        reason: facts.reason(entry),
+    });
+    let explicit = chosen.chosen().entry();
+    let unavailable = explicit.and_then(|entry| {
+        facts
+            .reason(entry)
+            .map(|reason| Unavailable { entry, reason })
+    });
+    let effective = match explicit {
+        Some(entry) if unavailable.is_none() => Some(entry),
+        // "Auto without X": X cannot run, so `auto` would not take it anyway.
+        _ => facts.auto(),
+    };
+    Resolution {
+        chosen: chosen.clone(),
+        effective,
+        unavailable,
+        entries,
+        apo_offer: facts.apo.offer(),
+    }
+}
+
+/// Notice A9's decision at a start with a 1.0 settings file (D34), made by [`a9`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum A9 {
+    /// Nothing is decided at this start, and no key is written: the driver CrossFX's setup installed
+    /// still waits for its restart (`FxvadOutcome = 30`, no boot since).
+    Undecided,
+    /// Decided: CrossFX runs what 1.0 would have run (the key becomes `checked`).
+    Checked,
+    /// Decided: shown once, "CrossFX 1.1 now uses “%s” instead of “%s”." (the key becomes `shown`).
+    Show {
+        /// The entry CrossFX runs now.
+        now: Entry,
+        /// The entry 1.0 would have run.
+        before: Entry,
+    },
+}
+
+/// What 1.0 ran on these facts without the driver CrossFX's setup installed — 1.0 had no driver to
+/// install: FxSound's driver if one worked (its name rule took any), else a cable, else nothing.
+const fn one_zero_choice(facts: &ModeFacts) -> Option<Entry> {
+    if matches!(facts.other_driver, Some(DriverState::Working)) {
+        Some(Entry::FxsoundOther)
+    } else if facts.cable {
+        Some(Entry::Cable)
+    } else {
+        None
+    }
+}
+
+/// Notice A9 (D34), for a start whose settings file came from 1.0 and has not decided it yet (the
+/// A9 key, S3's, is absent): shown once when the effective entry differs from what 1.0 would have
+/// run on the same facts without the driver CrossFX's setup installed. 1.0 treated both FxSound
+/// lanes as one mode, "the driver", so in 1.1.0 this fires exactly when a 1.0 cable user meets
+/// entry 3 with no other working FxSound/DFX driver: the upgrade's driver task moved them. A start
+/// while that driver waits for its restart decides nothing ([`A9::Undecided`]).
+#[must_use]
+pub fn a9(resolution: &Resolution, facts: &ModeFacts) -> A9 {
+    if facts.crossfx_driver.restart_pending {
+        return A9::Undecided;
+    }
+    let family = |entry: Entry| if entry.is_driver() { None } else { Some(entry) };
+    match (resolution.effective, one_zero_choice(facts)) {
+        (Some(now), Some(before)) if family(now) != family(before) => A9::Show { now, before },
+        _ => A9::Checked,
+    }
+}
+
+#[cfg(test)]
+mod tests;
