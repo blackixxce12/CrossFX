@@ -811,17 +811,34 @@ if ($null -eq $tree -or $null -eq $ids) {
 # check-msi-image.ps1. The crash-test build itself is held the other way round: its crossfx.exe
 # must carry the marker (so the scan is known to see it), and nothing else may.
 Write-Step 'T-B10: no file is the crash-test build''s, unless this is that build'
-$scanned = @($stage, $driverStage, $licenceStage) | Where-Object { $_ }
-if ($installers) {
-    $scanned += @($helper, $msiActions)
+$scanned = New-Object System.Collections.Generic.List[string]
+foreach ($path in @($stage, $driverStage, $licenceStage)) {
+    if ($path) {
+        $scanned.Add($path)
+    }
 }
+if ($installers) {
+    $scanned.Add($helper)
+    $scanned.Add($msiActions)
+}
+$scannedWhat = if ($installers) { 'the stage, the driver''s staged tree, the helper and the custom-action DLL' } else { 'the stage' }
 if ($CrashTest) {
-    $others = @(@($scanned) + @((Get-FolderFiles $stage).Values | ForEach-Object { $_.Path }) | Where-Object {
-            $_ -ne $stage -and $_ -ne (Join-Path $stage 'crossfx.exe')
-        })
-    Assert-CrashTestBinary (Join-Path $stage 'crossfx.exe') $others
+    # The stage's files one by one, crossfx.exe apart; the other folders and files whole.
+    $stagedExe = Join-Path $stage 'crossfx.exe'
+    $others = New-Object System.Collections.Generic.List[string]
+    foreach ($file in (Get-FolderFiles $stage).Values) {
+        if ($file.Path -ne $stagedExe) {
+            $others.Add($file.Path)
+        }
+    }
+    foreach ($path in $scanned) {
+        if ($path -ne $stage) {
+            $others.Add($path)
+        }
+    }
+    Assert-CrashTestBinary $stagedExe $others.ToArray()
 } else {
-    Assert-NoCrashTestMarker 'the stage, the driver''s staged tree, the helper and the custom-action DLL' $scanned
+    Assert-NoCrashTestMarker $scannedWhat $scanned.ToArray()
 }
 
 # T-B5: no image of the tree's, the stage's or the installers' is FxSound LLC's artwork. The images
