@@ -183,19 +183,33 @@ ShowLanguageDialog=auto
 ; A log in %TEMP% (Setup Log <date> #<n>.txt) always, without /LOG: the driver helper's lines go
 ; into it (rev 2 section 3.2.1, "Logs"), and its failure texts point there.
 SetupLogging=yes
+; The same for the uninstaller started from the list of installed apps (rev 2 section 3.4.3, item
+; 5): the helper's "remove" and "forget" lines go into its log.
+UninstallLogging=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 
 [Messages]
+#ifdef Fxvad
+; The last page. With the driver, the standard text only: the code (DriverOutcome) puts the one
+; sentence about the driver step's outcome before "Click Finish" and makes room for it above the
+; "Launch" box (design section 3.4; rev 2 section 3.4.2). NoIcons is the same page after a
+; /NOICONS install.
+english.FinishedLabel=Setup has finished installing [name] on your computer. The application may be launched by selecting the installed shortcut.
+english.FinishedLabelNoIcons=Setup has finished installing [name] on your computer.
+russian.FinishedLabel=Программа [name] установлена на ваш компьютер. Приложение можно запустить с помощью ярлыка в меню «Пуск».
+russian.FinishedLabelNoIcons=Программа [name] установлена на ваш компьютер.
+#else
 ; The last page, with the one sentence about the device CrossFX plays through after the standard
 ; text, so that the layout makes room for it above the "Launch" box. NoIcons is the same page
-; after a /NOICONS install.
+; after a /NOICONS install. A setup without the driver says nothing of it (D18).
 english.FinishedLabel=Setup has finished installing [name] on your computer. The application may be launched by selecting the installed shortcut.%n%nCrossFX needs a virtual playback device, which it does not install: VB-Audio's VB-CABLE (https://vb-audio.com/Cable/) or another virtual cable, or the FxSound Audio Enhancer driver that comes with the original FxSound. While the original FxSound runs, CrossFX leaves the speakers to it.
 english.FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nCrossFX needs a virtual playback device, which it does not install: VB-Audio's VB-CABLE (https://vb-audio.com/Cable/) or another virtual cable, or the FxSound Audio Enhancer driver that comes with the original FxSound. While the original FxSound runs, CrossFX leaves the speakers to it.
 russian.FinishedLabel=Программа [name] установлена на ваш компьютер. Приложение можно запустить с помощью ярлыка в меню «Пуск».%n%nДля работы CrossFX нужно виртуальное устройство воспроизведения, которое программа не устанавливает сама: VB-CABLE от VB-Audio (https://vb-audio.com/Cable/), другой виртуальный кабель или драйвер FxSound Audio Enhancer из оригинального FxSound. Пока работает оригинальный FxSound, CrossFX уступает ему динамики.
 russian.FinishedLabelNoIcons=Программа [name] установлена на ваш компьютер.%n%nДля работы CrossFX нужно виртуальное устройство воспроизведения, которое программа не устанавливает сама: VB-CABLE от VB-Audio (https://vb-audio.com/Cable/), другой виртуальный кабель или драйвер FxSound Audio Enhancer из оригинального FxSound. Пока работает оригинальный FxSound, CrossFX уступает ему динамики.
+#endif
 #ifdef Fxvad
 ; The first licence page stays CrossFX's own, the AGPL (A5); with the driver, its label says that
 ; the setup carries a separate program under its own licences (rev 2 section 3.4.1). The first two
@@ -218,6 +232,39 @@ english.InUseElsewhere=CrossFX's program file is in use where this uninstaller c
 russian.InUseElsewhere=Файл программы CrossFX занят там, где программа удаления не может его освободить, — например, копией CrossFX в сеансе другого пользователя — и может остаться до перезагрузки Windows.
 english.GoOn=Click OK to go on, or Cancel to keep CrossFX installed.
 russian.GoOn=Нажмите «OK», чтобы продолжить, или «Отмена», чтобы не удалять CrossFX.
+; The uninstaller's driver step (rev 2 section 3.4.3, rev 3 sections 3.2 and 3.4), in every setup
+; program, with the driver or without it (D18): an earlier version may have installed it. The
+; question after "remove --dry-run" exit 0 (default Yes) or 4 (default No).
+english.FxvadRemoveQuestion=CrossFX's setup installed the FxSound Audio Enhancer driver. Remove it as well? Choose No if another program uses it.
+russian.FxvadRemoveQuestion=При установке CrossFX был установлен драйвер FxSound Audio Enhancer. Удалить его вместе с CrossFX? Выберите «Нет», если им пользуется другая программа.
+; Exit 9: a program named FxSound.exe runs while the original FxSound is not installed; Retry or
+; Ignore (keep the driver).
+english.FxvadFxsoundRunning=A program named FxSound.exe is running, but the original FxSound is not installed. Close that program and click Retry to remove the FxSound Audio Enhancer driver that CrossFX's setup installed, or click Ignore to keep the driver.
+russian.FxvadFxsoundRunning=Запущена программа FxSound.exe, но оригинальный FxSound не установлен. Закройте эту программу и нажмите «Повторить», чтобы удалить драйвер FxSound Audio Enhancer, установленный программой установки CrossFX, или нажмите «Пропустить», чтобы оставить драйвер.
+english.FxvadRetry=&Retry
+russian.FxvadRetry=&Повторить
+english.FxvadIgnore=&Ignore
+russian.FxvadIgnore=&Пропустить
+; On the uninstaller's progress form while the helper runs.
+english.FxvadRemoving=Removing FxSound LLC's driver...
+russian.FxvadRemoving=Удаление драйвера FxSound LLC…
+; The last message, when the driver stays. KeptElsewhere: CrossFX runs in another user's session
+; (rev 2 section 4.7). KeptForFxsound: exit 3, %1 the device CrossFX created. KeptRunning: exit 9,
+; ignored. NotRemoved: the helper did not run or did not finish; ByHand follows it only when the
+; original FxSound is not installed, %1 the device CrossFX's record names.
+english.FxvadKeptElsewhere=CrossFX is running in another user's session, so the FxSound Audio Enhancer driver that CrossFX's setup installed stays installed. To remove the driver later, install CrossFX again and uninstall it while no one runs CrossFX.
+russian.FxvadKeptElsewhere=CrossFX запущен в сеансе другого пользователя, поэтому драйвер FxSound Audio Enhancer, установленный программой установки CrossFX, остаётся в системе. Чтобы удалить драйвер позже, снова установите CrossFX и удалите программу, когда CrossFX не будет запущен ни у одного пользователя.
+english.FxvadKeptForFxsound=The original FxSound is installed, so CrossFX left the FxSound Audio Enhancer device it created (%1) in place. Once the original FxSound is uninstalled, you can remove that device by installing CrossFX again and uninstalling it.
+russian.FxvadKeptForFxsound=Установлен оригинальный FxSound, поэтому CrossFX оставил созданное им устройство FxSound Audio Enhancer (%1). Когда оригинальный FxSound будет удалён, это устройство можно удалить: снова установите CrossFX, а затем удалите программу.
+english.FxvadKeptRunning=The FxSound Audio Enhancer driver that CrossFX's setup installed stays installed. To remove it later, install CrossFX again and uninstall it with the program named FxSound.exe closed.
+russian.FxvadKeptRunning=Драйвер FxSound Audio Enhancer, установленный программой установки CrossFX, остаётся в системе. Чтобы удалить его позже, снова установите CrossFX и удалите программу, предварительно закрыв FxSound.exe.
+english.FxvadNotRemoved=CrossFX could not remove the FxSound Audio Enhancer driver that its setup installed: the driver helper did not run or did not finish (the uninstall log has the details). To remove the driver, install CrossFX again and uninstall it.
+russian.FxvadNotRemoved=CrossFX не удалось удалить драйвер FxSound Audio Enhancer, установленный программой установки CrossFX: помощник установки драйвера не запустился или не завершил работу (подробности — в журнале удаления). Чтобы удалить драйвер, снова установите CrossFX, а затем удалите программу.
+english.FxvadByHand=You can also remove it by hand: in Device Manager, under "Sound, video and game controllers", uninstall the device %1 ("FxSound Audio Enhancer"). Do not remove any other "FxSound Audio Enhancer" device: it belongs to another program.
+russian.FxvadByHand=Его можно удалить и вручную: в диспетчере устройств, в разделе «Звуковые, игровые и видеоустройства», удалите устройство %1 («FxSound Audio Enhancer»). Не удаляйте другие устройства «FxSound Audio Enhancer»: они принадлежат другим программам.
+; Where the helper could not run (design section 3.4.6, D24).
+english.FxvadSmartAppControl=Smart App Control blocks programs without a code signature, which CrossFX does not have yet: a known limitation of the unsigned CrossFX 1.x.
+russian.FxvadSmartAppControl=Smart App Control блокирует программы без цифровой подписи, а у CrossFX её пока нет: это известное ограничение неподписанных версий CrossFX 1.x.
 #ifdef Fxvad
 ; The driver's pages (rev 2 section 3.4.1, rev 3 section 3.4). The task, and above it its group,
 ; which says what the driver is to CrossFX.
@@ -280,6 +327,45 @@ russian.FxvadPageLead=Исходный код — в том виде, в как�
 ; On the progress page while the helper runs (up to its 180 s limit).
 english.FxvadInstalling=Installing FxSound LLC's driver; this can take a minute...
 russian.FxvadInstalling=Установка драйвера FxSound LLC; это может занять около минуты…
+; The finish page's one sentence for the driver step's outcome (rev 2 section 3.4.2; DriverOutcome).
+; Exits 2, 3, 5 and 7 reuse the plan page's FxvadWhy* sentences; a task that was not offered shows
+; the reason the plan page gave.
+english.FxvadDoneInstalled=FxSound LLC's FxSound Audio Enhancer driver is installed; CrossFX plays through it.
+russian.FxvadDoneInstalled=Драйвер FxSound Audio Enhancer от FxSound LLC установлен; CrossFX работает через него.
+english.FxvadDoneUpdated=CrossFX's FxSound driver is updated.
+russian.FxvadDoneUpdated=Драйвер FxSound, установленный CrossFX, обновлён.
+english.FxvadDoneRepaired=CrossFX's FxSound driver is repaired.
+russian.FxvadDoneRepaired=Драйвер FxSound, установленный CrossFX, восстановлен.
+english.FxvadDoneAudioStopped=Its playback device could not be checked, because the Windows audio services are not running.
+russian.FxvadDoneAudioStopped=Проверить его устройство воспроизведения не удалось: службы звука Windows не запущены.
+english.FxvadDoneRestart=FxSound LLC's driver is installed and starts after Windows restarts.
+russian.FxvadDoneRestart=Драйвер FxSound LLC установлен и заработает после перезагрузки Windows.
+english.FxvadDoneOtherBroken=An FxSound driver installed by another program is not working, so this setup installed none: CrossFX does not change another program's device.
+russian.FxvadDoneOtherBroken=Драйвер FxSound, установленный другой программой, не работает, поэтому программа установки не стала устанавливать свой: CrossFX не меняет устройства других программ.
+; An upgrade on which the task was offered and not chosen: CrossFX's device stays (rev 2 3.4.4).
+english.FxvadStays=It stays installed until CrossFX is uninstalled.
+russian.FxvadStays=Он останется установленным до удаления CrossFX.
+; Not chosen: in 1.1.0 followed by FxvadCable (OD29), never by an APO sentence (D25).
+english.FxvadNotChosen=FxSound LLC's driver was not installed.
+russian.FxvadNotChosen=Драйвер FxSound LLC не установлен.
+; Failed and rolled back (setup exit code 100), %1 the reason below.
+english.FxvadFailed=FxSound LLC's driver could not be installed: %1. Nothing of it was left, and you can run this setup again.
+russian.FxvadFailed=Не удалось установить драйвер FxSound LLC: %1. От него ничего не осталось, и программу установки можно запустить снова.
+english.FxvadReasonDamaged=a file of its package is damaged
+russian.FxvadReasonDamaged=файл его пакета повреждён
+english.FxvadReasonRefused=the driver helper refused to run (it runs only from CrossFX's folder, with administrator rights)
+russian.FxvadReasonRefused=помощник установки драйвера отказался работать (он запускается только из папки CrossFX и с правами администратора)
+english.FxvadReasonArch=this computer's processor is not supported
+russian.FxvadReasonArch=процессор этого компьютера не поддерживается
+english.FxvadReasonFailed=Windows did not install or start it (the setup log has the details)
+russian.FxvadReasonFailed=Windows не установила или не запустила его (подробности — в журнале установки)
+english.FxvadReasonHelper=the driver helper could not run, blocked by security software or Smart App Control
+russian.FxvadReasonHelper=помощник установки драйвера не запустился — его заблокировала программа защиты или Smart App Control
+; Exit 21 (setup exit code 101), and exit 13 or an abnormal end (102).
+english.FxvadRollbackIncomplete=Installing FxSound LLC's driver failed, and undoing it did not finish; run this setup again to complete the undo.
+russian.FxvadRollbackIncomplete=Установить драйвер FxSound LLC не удалось, и отмена установки не завершилась; запустите программу установки ещё раз, чтобы завершить отмену.
+english.FxvadNotFinished=Installing FxSound LLC's driver did not finish; run this setup again to complete or undo it.
+russian.FxvadNotFinished=Установка драйвера FxSound LLC не завершилась; запустите программу установки ещё раз, чтобы завершить или отменить её.
 #endif
 
 #ifdef Fxvad
@@ -344,10 +430,25 @@ const
   ErrorMoreData = 234;
   // The preprocessor's list above (Shipped), apostrophes doubled for Pascal: "70's.fac".
   ShippedFiles = '{#StringChange(Shipped, "'", "''")}';
+  // CrossFX's key (crossfx_core::fxvad::INSTALL_KEY), which holds the edition values ([Registry])
+  // and the helper's FxvadOutcome and FxvadOutcomeTime (crossfx_core::fxvad::FXVAD_OUTCOME*), and
+  // under it CrossFX's record of the device its helper installed (crossfx_core::fxvad::RECORD_KEY):
+  // the record exists only while CrossFX owns something, and only the helper writes or deletes it.
+  CrossFxKey = 'SOFTWARE\CrossFX';
+  FxvadRecordKey = 'SOFTWARE\CrossFX\Fxvad';
+  // The original FxSound's Windows Installer upgrade code (crossfx_core::fxvad::
+  // FXSOUND_UPGRADE_CODE): asked of Windows Installer only, read-only, whether that product is
+  // registered; nothing of the original's own is read (rev 2 section 3.4.3).
+  FxsoundUpgradeCode = '{1CA2081B-0D5A-41DF-86E8-2788204CE340}';
+  ErrorNoMoreItems = 259;
 
 function MsiEnumRelatedProducts(UpgradeCode: String; Reserved: Cardinal; Index: Cardinal;
   ProductCode: String): Cardinal;
   external 'MsiEnumRelatedProductsW@msi.dll stdcall delayload setuponly';
+// The same function for the uninstaller (a function is setuponly or uninstallonly, not both).
+function UninstMsiEnumRelatedProducts(UpgradeCode: String; Reserved: Cardinal; Index: Cardinal;
+  ProductCode: String): Cardinal;
+  external 'MsiEnumRelatedProductsW@msi.dll stdcall delayload uninstallonly';
 
 function InitializeSetup(): Boolean;
 var
@@ -382,6 +483,92 @@ begin
     Result := FmtMessage(CustomMessage('OnlyProgramFiles'), [Only]);
 end;
 
+// ------------------------------------------------------------------ the driver helper, both forms
+//
+// What the setup and the uninstaller both use, with the driver or without it: every setup program
+// carries the helper and the uninstaller's driver step (D2, D18), since an earlier version may
+// have installed the driver.
+
+function CrossFxRecordExists: Boolean;
+begin
+  Result := RegKeyExists(HKLM64, FxvadRecordKey);
+end;
+
+// The value of the helper's line "setup.<Key>=<value>" (the helper's json::setup_lines and
+// json::setup_action), the first one Accept takes; '' when there is none. Accept: 'any', or for
+// "other" lines 'working' (no problem code) or 'broken' (one).
+function PlanValue(const Lines: TArrayOfString; const Key, Accept: String): String;
+var
+  I: Integer;
+  Prefix, Value: String;
+begin
+  Result := '';
+  Prefix := 'setup.' + Key + '=';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if (Result = '') and (Copy(Lines[I], 1, Length(Prefix)) = Prefix) then
+    begin
+      Value := Copy(Lines[I], Length(Prefix) + 1, Length(Lines[I]));
+      if (Accept = 'any') or ((Accept = 'working') and (Copy(Value, 1, 1) = '|')) or
+        ((Accept = 'broken') and (Copy(Value, 1, 1) <> '|')) then
+        Result := Value;
+    end;
+end;
+
+// Whether one of Lines is exactly Line.
+function HasLine(const Lines: TArrayOfString; const Line: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Lines[I] = Line then
+      Result := True;
+end;
+
+procedure LogLines(const Lines: TArrayOfString);
+var
+  I: Integer;
+begin
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    Log('driver helper: ' + Lines[I]);
+end;
+
+// {app}\crossfx-driver-setup.exe Params, elevated (the setup and the uninstaller run elevated, and
+// the helper's changing verbs never run as the original user), from {app}, where its place check
+// lets it act: its exit code into Code, its output into Lines and the log. False when it did not
+// start (absent, or blocked), Code then a Windows error code or -1.
+function RunHelper(const Params: String; var Code: Integer; var Lines: TArrayOfString): Boolean;
+var
+  Helper: String;
+  Output: TExecOutput;
+begin
+  Result := False;
+  Code := -1;
+  SetArrayLength(Lines, 0);
+  Helper := ExpandConstant('{app}\crossfx-driver-setup.exe');
+  if not FileExists(Helper) then
+  begin
+    Log('The driver helper is not there: ' + Helper);
+    Exit;
+  end;
+  Log('The driver step: crossfx-driver-setup.exe ' + Params);
+  try
+    if ExecAndCaptureOutput(Helper, Params, ExpandConstant('{app}'), SW_SHOWNORMAL,
+      ewWaitUntilTerminated, Code, Output) then
+    begin
+      Lines := Output.StdOut;
+      LogLines(Output.StdOut);
+      LogLines(Output.StdErr);
+      Log('crossfx-driver-setup.exe ' + Params + ' ended with exit code ' + IntToStr(Code));
+      Result := True;
+    end
+    else
+      Log('The driver helper did not start: ' + SysErrorMessage(Code));
+  except
+    Log('The driver helper did not start: ' + GetExceptionMessage);
+  end;
+end;
+
 // ---------------------------------------------------------------------------- the driver, install
 //
 // FxSound LLC's FxSound Audio Enhancer driver (driver design rev 3 section 3.4; rev 2 sections
@@ -393,16 +580,13 @@ end;
 // The uninstaller's step is CurUninstallStepChanged's.
 #ifdef Fxvad
 const
-  // CrossFX's record of the device its helper installed (crossfx_core::fxvad::RECORD_KEY): it
-  // exists only while CrossFX owns something, and only the helper writes it.
-  FxvadRecordKey = 'SOFTWARE\CrossFX\Fxvad';
   // DriverExit before the step ran, and when the helper did not start at all.
   DriverNotRun = -1;
   DriverHelperNotStarted = -2;
   NtWorkstation = 1;
 
 var
-  PlanDone, PlanOffered, DriverLabelPlaced, DriverPageFilled: Boolean;
+  PlanDone, PlanOffered, DriverLabelPlaced, DriverPageFilled, TaskDefaultSet: Boolean;
   // While the task is offered, the text below it; otherwise why it is not offered ('' in a silent
   // install, which shows no page).
   PlanText: String;
@@ -413,11 +597,8 @@ var
   // page and GetCustomSetupExitCode read it, and DriverLines are its output lines.
   DriverExit: Integer;
   DriverLines: TArrayOfString;
-
-function CrossFxRecordExists: Boolean;
-begin
-  Result := RegKeyExists(HKLM64, FxvadRecordKey);
-end;
+  // Whether the step ran "install --owned-only" (CrossFX's record, the task not chosen).
+  DriverOwnedOnly: Boolean;
 
 // A silent install installs the driver only when /TASKS= or /MERGETASKS= names "fxvad" (or
 // "*fxvad") and no later "!fxvad" takes it back (OD2; Inno's own syntax for both switches).
@@ -473,26 +654,6 @@ begin
       Result := True;
 end;
 
-// The value of the helper's line "setup.<Key>=<value>" (the helper's json::setup_lines), the
-// first one Accept takes; '' when there is none. Accept: 'any', or for "other" lines 'working'
-// (no problem code) or 'broken' (one).
-function PlanValue(const Lines: TArrayOfString; const Key, Accept: String): String;
-var
-  I: Integer;
-  Prefix, Value: String;
-begin
-  Result := '';
-  Prefix := 'setup.' + Key + '=';
-  for I := 0 to GetArrayLength(Lines) - 1 do
-    if (Result = '') and (Copy(Lines[I], 1, Length(Prefix)) = Prefix) then
-    begin
-      Value := Copy(Lines[I], Length(Prefix) + 1, Length(Lines[I]));
-      if (Accept = 'any') or ((Accept = 'working') and (Copy(Value, 1, 1) = '|')) or
-        ((Accept = 'broken') and (Copy(Value, 1, 1) <> '|')) then
-        Result := Value;
-    end;
-end;
-
 // Field Index (0, 1, 2) of an "other" value, "<problem>|<version, date>|<instance id>"; the last
 // field is the rest of the line, since an instance id may hold anything.
 function OtherField(const Value: String; Index: Integer): String;
@@ -514,14 +675,6 @@ begin
     Result := Copy(Rest, 1, Bar - 1)
   else
     Result := Rest;
-end;
-
-procedure LogLines(const Lines: TArrayOfString);
-var
-  I: Integer;
-begin
-  for I := 0 to GetArrayLength(Lines) - 1 do
-    Log('driver helper: ' + Lines[I]);
 end;
 
 // The helper's read-only "plan --summary" from {tmp} (rev 2 section 3.4.1): its exit code into
@@ -615,7 +768,9 @@ begin
 #endif
   if not RunPlan(Code, Lines) then
   begin
-    PlanText := CustomMessage('FxvadWhyHelper') + Cable;
+    // Named, so that nothing is left half done and the user knows why (section 3.4.6).
+    PlanText := CustomMessage('FxvadWhyHelper') + ' ' + CustomMessage('FxvadSmartAppControl') +
+      Cable;
     Exit;
   end;
   Binds := PlanValue(Lines, 'binds', 'any');
@@ -863,12 +1018,135 @@ begin
     Result := not WizardIsTaskSelected('fxvad');
 end;
 
+// The finish page's one sentence for the driver step's outcome (rev 2 section 3.4.2, design
+// section 3.4): '' when there is nothing to say (a silent install without the driver, which shows
+// no page anyway). In 1.1.0 "not chosen" says the cable, never an APO (OD29, D25).
+function DriverOutcome: String;
+var
+  Cable, Action, Reason: String;
+begin
+  Result := '';
+  Cable := ' ' + CustomMessage('FxvadCable');
+  Reason := '';
+  case DriverExit of
+    DriverNotRun:
+      if PlanOffered then
+        Result := CustomMessage('FxvadNotChosen') + Cable
+      else
+        // Not offered: the reason the plan page gave (it says the cable where that applies).
+        Result := PlanText;
+    0:
+      begin
+        Action := PlanValue(DriverLines, 'action', 'any');
+        if Action = 'update' then
+          Result := CustomMessage('FxvadDoneUpdated')
+        else if Action = 'repair' then
+          Result := CustomMessage('FxvadDoneRepaired')
+        else
+          Result := CustomMessage('FxvadDoneInstalled');
+        if HasLine(DriverLines, 'E5: the audio services do not run; the endpoint check is skipped') then
+          Result := Result + ' ' + CustomMessage('FxvadDoneAudioStopped');
+      end;
+    2: Result := CustomMessage('FxvadWhyCurrent');
+    3: Result := CustomMessage('FxvadWhyFxsound');
+    5: Result := FmtMessage(CustomMessage('FxvadWhyOther'), ['']);
+    6: Result := CustomMessage('FxvadDoneOtherBroken') + Cable;
+    7: Result := CustomMessage('FxvadWhyDisabled');
+    30: Result := CustomMessage('FxvadDoneRestart');
+    12: Reason := CustomMessage('FxvadReasonDamaged');
+    10: Reason := CustomMessage('FxvadReasonRefused');
+    11: Reason := CustomMessage('FxvadReasonArch');
+    4, 8, 9, 20: Reason := CustomMessage('FxvadReasonFailed');
+    DriverHelperNotStarted:
+      Result := FmtMessage(CustomMessage('FxvadFailed'), [CustomMessage('FxvadReasonHelper')]) +
+        ' ' + CustomMessage('FxvadSmartAppControl') + Cable;
+    21: Result := CustomMessage('FxvadRollbackIncomplete');
+  else
+    // 13, the time limit, or an abnormal end: the record lets the next run finish or undo it.
+    Result := CustomMessage('FxvadNotFinished');
+  end;
+  if Reason <> '' then
+    Result := FmtMessage(CustomMessage('FxvadFailed'), [Reason]) + Cable;
+  // An upgrade on which the task was offered and not chosen: CrossFX's device stays (rev 2
+  // section 3.4.4); unticking the task removes nothing.
+  if DriverOwnedOnly and PlanOffered and ((DriverExit = 0) or (DriverExit = 2) or (DriverExit = 30)) then
+    Result := Result + ' ' + CustomMessage('FxvadStays');
+end;
+
+// The outcome sentence on the finish page, before "Click Finish" (after the restart question's
+// page text, before it), and the controls below the text moved down by the height it adds.
+procedure ShowDriverOutcome;
+var
+  Outcome, Caption, Click: String;
+  At, Delta: Integer;
+begin
+  Outcome := DriverOutcome;
+  Log('The finish page''s driver sentence: ' + Outcome);
+  if Outcome = '' then
+    Exit;
+  Caption := WizardForm.FinishedLabel.Caption;
+  Click := SetupMessage(msgClickFinish);
+  At := Pos(Click, Caption);
+  if At > 0 then
+    Caption := Copy(Caption, 1, At - 1) + Outcome + #13#10#13#10 + Copy(Caption, At, Length(Caption))
+  else
+    Caption := Outcome + #13#10#13#10 + Caption;
+  WizardForm.FinishedLabel.Caption := Caption;
+  Delta := WizardForm.FinishedLabel.AdjustHeight;
+  WizardForm.RunList.Top := WizardForm.RunList.Top + Delta;
+  WizardForm.YesRadio.Top := WizardForm.YesRadio.Top + Delta;
+  WizardForm.NoRadio.Top := WizardForm.NoRadio.Top + Delta;
+end;
+
+// The task's default on the tasks page. Inno shows a task the earlier installation did not have at
+// its default, but 1.0's setup had no task at all, so whether Inno keeps the new one ticked on an
+// upgrade from 1.0 is not something to rely on [A]: the choice is kept here, in this setup's own
+// previous data (RegisterPreviousData), and where there is none — a first install, or an upgrade
+// from 1.0 — the task is ticked, its wizard default (design section 3.4, "Upgrades from 1.0":
+// no pinning of the cable, OD22). A choice made on an earlier 1.1 install stands.
+procedure SetTaskDefault;
+begin
+  if TaskDefaultSet then
+    Exit;
+  TaskDefaultSet := True;
+  if WizardSilent or not DriverOffered then
+    Exit;
+  if GetPreviousData('FxvadTask', '') = '' then
+  begin
+    Log('No earlier choice of the driver task: it is ticked');
+    WizardSelectTasks('fxvad');
+  end;
+end;
+
+// The task's choice, kept for the next upgrade: when it was offered, what the user chose; when it
+// was not, the earlier choice, carried over.
+procedure RegisterPreviousData(PreviousDataKey: Integer);
+var
+  Choice: String;
+begin
+  if PlanOffered then
+  begin
+    if WizardIsTaskSelected('fxvad') then
+      Choice := 'yes'
+    else
+      Choice := 'no';
+  end
+  else
+    Choice := GetPreviousData('FxvadTask', '');
+  if Choice <> '' then
+    SetPreviousData(PreviousDataKey, 'FxvadTask', Choice);
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 var
   Height: Integer;
 begin
+  if CurPageID = wpSelectTasks then
+    SetTaskDefault;
   if CurPageID = PlanPage.ID then
     PlanPage.MsgLabel.Caption := PlanText
+  else if CurPageID = wpFinished then
+    ShowDriverOutcome
   else if (CurPageID = wpSelectTasks) and DriverOffered and not DriverLabelPlaced then
   begin
     DriverLabelPlaced := True;
@@ -898,37 +1176,25 @@ end;
 procedure DriverStep;
 var
   Params: String;
-  Output: TExecOutput;
+  Code: Integer;
 begin
   if WizardIsTaskSelected('fxvad') then
     Params := 'install'
   else if CrossFxRecordExists then
-    Params := 'install --owned-only'
+  begin
+    Params := 'install --owned-only';
+    DriverOwnedOnly := True;
+  end
   else
   begin
     Log('The driver step does nothing: the task is not chosen and CrossFX has no record');
     Exit;
   end;
   WizardForm.StatusLabel.Caption := CustomMessage('FxvadInstalling');
-  Log('The driver step: crossfx-driver-setup.exe ' + Params);
-  try
-    if ExecAndCaptureOutput(ExpandConstant('{app}\crossfx-driver-setup.exe'), Params,
-      ExpandConstant('{app}'), SW_SHOWNORMAL, ewWaitUntilTerminated, DriverExit, Output) then
-    begin
-      DriverLines := Output.StdOut;
-      LogLines(Output.StdOut);
-      LogLines(Output.StdErr);
-      Log('The driver step ended with exit code ' + IntToStr(DriverExit));
-    end
-    else
-    begin
-      Log('The driver helper did not start: ' + SysErrorMessage(DriverExit));
-      DriverExit := DriverHelperNotStarted;
-    end;
-  except
-    Log('The driver helper did not start: ' + GetExceptionMessage);
+  if RunHelper(Params, Code, DriverLines) then
+    DriverExit := Code
+  else
     DriverExit := DriverHelperNotStarted;
-  end;
 end;
 
 // Exit 30: the device starts after a restart.
@@ -1099,6 +1365,12 @@ type
   TRmProcessList = array[0..15] of TRmProcessInfo;
   TRmUniqueProcessList = array[0..15] of TRmUniqueProcess;
 
+var
+  // Whether CrossFX may be running in another session, which the uninstaller cannot close: the
+  // driver step then keeps CrossFX's device ("forget", rev 2 sections 3.4.3 and 4.7). Also set
+  // when the Restart Manager could not list everything that has crossfx.exe open.
+  CrossFxElsewhere: Boolean;
+
 // The Restart Manager, and what tells which program a process runs and in which session. FileNames
 // is the API's array of string pointers, which is how Pascal Script passes a TArrayOfString; a
 // list passed by reference is the pointer to its first element, and a pointer passed as 0 is null.
@@ -1193,6 +1465,12 @@ begin
       Result := Result + 1;
       Which := 'CrossFX in this session';
     end
+    else if (InUse[I].TSSessionId <> ThisSession) and
+      RunsProgram(InUse[I].Process.ProcessId, Exe) then
+    begin
+      CrossFxElsewhere := True;
+      Which := 'CrossFX in another session, not closed from here';
+    end
     else
       Which := 'not closed from here';
     Log('crossfx.exe is in use by ' + RmAppName(InUse[I]) + ', process ' +
@@ -1261,6 +1539,7 @@ begin
   begin
     Log('crossfx.exe is in use by ' + IntToStr(Needed) + ' processes; none is closed');
     Elsewhere := True;
+    CrossFxElsewhere := True;
   end
   else
   begin
@@ -1311,13 +1590,201 @@ begin
     ConfirmClosing(False, True);
 end;
 
+// --------------------------------------------------------------------------- the driver, uninstall
+//
+// The uninstaller's driver step (rev 2 section 3.4.3; rev 3 sections 3.2 item 1 and 3.4), in every
+// setup program, with the driver or without it (D18), after CloseRunningProgram and before any
+// file is removed: the helper's "remove --dry-run", then the question, then "remove" or "forget".
+// Never a driver removed while the original FxSound is installed: the helper refuses that itself
+// (exit 3, R1), and the uninstaller removes nothing on its own. Its failure never fails the
+// uninstall: it is logged, and the last message says what stays and how to remove it.
+
+var
+  // Exit 30 from "remove": Windows asks for a restart (UninstallNeedRestart).
+  UninstallRestart: Boolean;
+  // What the last message says about the driver; '' for nothing.
+  UninstallNote: String;
+
+// The helper did not run or did not finish. Only where CrossFX has a record: the note says how to
+// remove the device later, and, only when the original FxSound is not installed (Windows Installer
+// asked, read-only; a failing query counts as installed), by hand, naming the device the record
+// names and warning off every other "FxSound Audio Enhancer" device, which may be the original's
+// or another program's (rev 2 section 3.4.3, "If the helper is missing or fails").
+procedure DriverNotRemoved;
+var
+  ProductCode, Instance: String;
+  Answer: Cardinal;
+begin
+  if not CrossFxRecordExists then
+  begin
+    Log('The driver step did not finish, and CrossFX has no record: nothing to say');
+    Exit;
+  end;
+  UninstallNote := CustomMessage('FxvadNotRemoved');
+  ProductCode := StringOfChar(' ', 39);
+  try
+    Answer := UninstMsiEnumRelatedProducts(FxsoundUpgradeCode, 0, 0, ProductCode);
+  except
+    Answer := ErrorSuccess;
+    Log('Windows Installer could not be asked about the original FxSound: ' + GetExceptionMessage);
+  end;
+  if Answer <> ErrorNoMoreItems then
+  begin
+    Log('The original FxSound is installed, or Windows Installer did not say (' +
+      IntToStr(Answer) + '): no by-hand removal is suggested');
+    Exit;
+  end;
+  if not RegQueryStringValue(HKLM64, FxvadRecordKey, 'DeviceInstanceId', Instance) then
+    Instance := '';
+  if Instance <> '' then
+    UninstallNote := UninstallNote + #13#10#13#10 + FmtMessage(CustomMessage('FxvadByHand'), [Instance]);
+end;
+
+// Exit 9: a program named FxSound.exe runs, but no FxSound product is registered. Retry (True) or
+// Ignore, which keeps the record and the device; a silent uninstall keeps them.
+// The helper answers 9 before it looks for anything of CrossFX's, so without CrossFX's record
+// there is nothing to ask about: logged only. (A device CrossFX's record no longer names, kept by an
+// earlier "forget", is then left for a later uninstall, as after Ignore.)
+function RetryFxsoundRunning: Boolean;
+var
+  Labels: TArrayOfString;
+begin
+  Result := False;
+  if not CrossFxRecordExists then
+  begin
+    Log('A program named FxSound.exe is running, and CrossFX has no record: nothing is asked');
+    Exit;
+  end;
+  if not UninstallSilent then
+  begin
+    SetArrayLength(Labels, 2);
+    Labels[0] := CustomMessage('FxvadRetry');
+    Labels[1] := CustomMessage('FxvadIgnore');
+    Result := SuppressibleTaskDialogMsgBox(CustomMessage('FxvadFxsoundRunning'), '', mbError,
+      MB_RETRYCANCEL, Labels, 0, IDCANCEL) = IDRETRY;
+  end;
+  if not Result then
+  begin
+    Log('A program named FxSound.exe is running: the driver is kept');
+    UninstallNote := CustomMessage('FxvadKeptRunning');
+  end;
+end;
+
+// What "remove" or "forget" ended with: True to start again (exit 9, Retry).
+function DriverVerbDone(const Verb: String; Code: Integer; const Lines: TArrayOfString): Boolean;
+var
+  Kept: String;
+begin
+  Result := False;
+  case Code of
+    0, 2:
+      Log('The driver step: ' + Verb + ' done');
+    3:
+      begin
+        // R1: the record went, CrossFX's tagged device stays for a later CrossFX to remove.
+        Kept := PlanValue(Lines, 'kept', 'any');
+        if Kept <> '' then
+          UninstallNote := FmtMessage(CustomMessage('FxvadKeptForFxsound'), [Kept]);
+      end;
+    9:
+      Result := RetryFxsoundRunning;
+    30:
+      begin
+        Log('The driver step: Windows asks for a restart');
+        UninstallRestart := True;
+      end;
+  else
+    DriverNotRemoved;
+  end;
+end;
+
+procedure DriverUninstallStep;
+var
+  Code, Answer, Default: Integer;
+  Lines: TArrayOfString;
+  Verb: String;
+  Again: Boolean;
+begin
+  UninstallProgressForm.StatusLabel.Caption := CustomMessage('FxvadRemoving');
+  repeat
+    Again := False;
+    if not RunHelper('remove --dry-run', Code, Lines) then
+    begin
+      DriverNotRemoved;
+      Exit;
+    end;
+    Verb := '';
+    case Code of
+      // CrossFX's device; 4: another installer has since put a driver on it.
+      0, 4:
+        if CrossFxElsewhere then
+        begin
+          Log('CrossFX may be running in another session: the device is kept');
+          Verb := 'forget';
+          UninstallNote := CustomMessage('FxvadKeptElsewhere');
+        end
+        else
+        begin
+          if Code = 0 then
+            Default := IDYES
+          else
+            Default := IDNO;
+          if UninstallSilent then
+            Answer := Default
+          else if Default = IDYES then
+            Answer := SuppressibleMsgBox(CustomMessage('FxvadRemoveQuestion'), mbConfirmation,
+              MB_YESNO, Default)
+          else
+            Answer := SuppressibleMsgBox(CustomMessage('FxvadRemoveQuestion'), mbConfirmation,
+              MB_YESNO or MB_DEFBUTTON2, Default);
+          if Answer = IDYES then
+            Verb := 'remove'
+          else
+            Verb := 'forget';
+        end;
+      // Nothing of CrossFX's.
+      2:
+        Log('The driver step: nothing of CrossFX''s is installed');
+      // The original FxSound is installed: "remove" changes nothing on the system and deletes the
+      // record (R1).
+      3:
+        Verb := 'remove';
+      9:
+        Again := RetryFxsoundRunning;
+    else
+      DriverNotRemoved;
+    end;
+    if Verb <> '' then
+    begin
+      if RunHelper(Verb, Code, Lines) then
+        Again := DriverVerbDone(Verb, Code, Lines)
+      else
+        DriverNotRemoved;
+    end;
+  until not Again;
+end;
+
+// Exit 30 from "remove".
+function UninstallNeedRestart: Boolean;
+begin
+  Result := UninstallRestart;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   case CurUninstallStep of
     // After the user has confirmed the uninstall and before anything is removed; Cancel on the
-    // question leaves everything as it was.
+    // question leaves everything as it was. Then the driver step, before any file goes (the
+    // helper runs from {app}), and the helper's outcome values, which the [Registry] rows do not
+    // cover; the record (Fxvad) is the helper's alone and is never deleted here. No
+    // [UninstallRun] row: nothing runs but this code (rev 2 section 3.4.3).
     usUninstall:
-      CloseRunningProgram;
+      begin
+        CloseRunningProgram;
+        DriverUninstallStep;
+        RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcome');
+        RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcomeTime');
+      end;
     // What CrossFX writes for itself, not the setup, so the uninstaller does not know of it:
     // the "Launch on system startup" Run value, which left behind would start a program that is no
     // longer there at every log-in, and the registration and icon of its notifications, which
@@ -1335,6 +1802,14 @@ begin
         // Only when that left it empty: the record of the defaults CrossFX holds,
         // claimed-defaults.toml, may still be there, with the user's own picks in it.
         RemoveDir(ExpandConstant('{localappdata}\{#AppDirName}'));
+        // What stays of the driver and how to remove it, before Windows' "removed" message; in
+        // the log only when the uninstall is silent.
+        if UninstallNote <> '' then
+        begin
+          Log('The driver: ' + UninstallNote);
+          if not UninstallSilent then
+            SuppressibleMsgBox(UninstallNote, mbInformation, MB_OK, IDOK);
+        end;
       end;
   end;
 end;
