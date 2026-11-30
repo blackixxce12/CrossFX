@@ -152,6 +152,20 @@ impl<S: System> Engine<S> {
         if direction != DeviceDirection::Output || self.lanes.output.aside.is_none() {
             return false;
         }
+        // Only another program on the FxSound device is stood aside for: on a cable, the lane runs
+        // whatever was decided on an FxSound endpoint before (a stand-aside that outlived its
+        // device, e.g. `auto` moving from the driver to the cable).
+        let on_fxsound = self
+            .lanes
+            .output
+            .virtual_device
+            .as_ref()
+            .is_some_and(|device| device.kind == VirtualKind::FxSound);
+        if !on_fxsound {
+            log::info!("output lane: not on the FxSound device; the stand-aside ends");
+            self.lanes.output.aside = None;
+            return false;
+        }
         let error = AudioError::SteppedAsideForAnotherProgram;
         self.stop_lane(direction, Stop::Abandon);
         let lane = self.lanes.get_mut(direction);

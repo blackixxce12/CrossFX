@@ -17,6 +17,7 @@ fn everything() -> ModeFacts {
         },
         other_driver: Some(DriverState::Working),
         cable: true,
+        outside_console: false,
     }
 }
 
@@ -68,6 +69,7 @@ fn every_row() -> Vec<ModeFacts> {
         Some(DriverState::DisabledDevice),
         Some(DriverState::DisabledEndpoint),
         Some(DriverState::Problem(52)),
+        Some(DriverState::NoEndpoint),
     ];
     let mut rows = Vec::new();
     for crossfx in states {
@@ -198,6 +200,7 @@ fn a_driver_held_by_another_session_disabled_or_broken_counts_as_absent() {
         DriverState::DisabledDevice,
         DriverState::DisabledEndpoint,
         DriverState::Problem(39),
+        DriverState::NoEndpoint,
     ] {
         let mut facts = everything();
         facts.crossfx_driver.devnode = Some(state);
@@ -364,6 +367,67 @@ fn crossfx_s_driver_gives_the_most_specific_reason_first() {
     assert_eq!(held.reason(), Some(Reason::OtherSession));
 }
 
+/// K3's "no endpoint" state and the exit-30 restart (review pa1): a devnode that is there is never
+/// told as removed or not installed, and while the install's restart is pending neither is a driver
+/// that has no devnode yet.
+#[test]
+fn a_driver_waiting_for_its_restart_or_without_an_endpoint_is_never_removed_or_not_installed() {
+    let installed = CrossfxDriverFacts {
+        edition: Edition::Setup,
+        bundled: true,
+        recorded: true,
+        ..CrossfxDriverFacts::default()
+    };
+    // Exit 30, no boot since: the devnode present without its endpoint, or not there yet.
+    let pending = CrossfxDriverFacts {
+        restart_pending: true,
+        ..installed
+    };
+    for devnode in [Some(DriverState::NoEndpoint), None] {
+        let facts = CrossfxDriverFacts { devnode, ..pending };
+        assert_eq!(facts.reason(), Some(Reason::RestartPending), "{devnode:?}");
+        let without_record = CrossfxDriverFacts {
+            recorded: false,
+            ..facts
+        };
+        assert_eq!(
+            without_record.reason(),
+            Some(Reason::RestartPending),
+            "{devnode:?}"
+        );
+    }
+    // A problem code tells itself, restart or not.
+    let broken = CrossfxDriverFacts {
+        devnode: Some(DriverState::Problem(14)),
+        ..pending
+    };
+    assert_eq!(broken.reason(), Some(Reason::ProblemCode(14)));
+    // After the boot: no endpoint is its own state, not "removed".
+    let after = CrossfxDriverFacts {
+        devnode: Some(DriverState::NoEndpoint),
+        ..installed
+    };
+    assert_eq!(after.reason(), Some(Reason::NoEndpoint));
+    let failed = CrossfxDriverFacts {
+        install_failed: Some(20),
+        ..after
+    };
+    assert_eq!(failed.reason(), Some(Reason::InstallFailed(20)));
+    // It never runs: `auto` takes the cable.
+    let mut facts = without_other_driver(everything());
+    facts.crossfx_driver = pending;
+    facts.crossfx_driver.devnode = Some(DriverState::NoEndpoint);
+    let resolution = resolve(&AudioMode::FxsoundCrossfx, &facts);
+    assert_eq!(resolution.effective, Some(Entry::Cable));
+    assert_eq!(
+        resolution.unavailable.map(|unavailable| unavailable.reason),
+        Some(Reason::RestartPending)
+    );
+    // Entry 4's devnode without an endpoint reads the same state.
+    facts.other_driver = Some(DriverState::NoEndpoint);
+    assert_eq!(facts.reason(Entry::FxsoundOther), Some(Reason::NoEndpoint));
+}
+
 #[test]
 fn the_reason_codes_are_the_designs() {
     let codes = [
@@ -377,6 +441,8 @@ fn the_reason_codes_are_the_designs() {
         (Reason::NoDriverInSetup, "no_driver_in_setup"),
         (Reason::ZipEdition, "zip_edition"),
         (Reason::Removed, "removed"),
+        (Reason::RestartPending, "restart_pending"),
+        (Reason::NoEndpoint, "no_endpoint"),
         (Reason::DisabledDevice, "disabled_device"),
         (Reason::DisabledEndpoint, "disabled_endpoint"),
         (Reason::ProblemCode(52), "problem_code"),
@@ -448,6 +514,27 @@ fn a9_waits_for_the_restart_of_an_exit_30_install_and_then_decides() {
     let after = moved_cable_user();
     assert_eq!(
         a9(&resolve(&AudioMode::Auto, &after), &after),
+        A9::Show {
+            now: Entry::FxsoundCrossfx,
+            before: Entry::Cable,
+        }
+    );
+}
+
+/// Outside the console session every lane stands aside and the drivers read `other_session`
+/// (review pa3): what is effective there is no answer to A9, which waits for the console session.
+#[test]
+fn a9_decides_nothing_outside_the_console_session() {
+    let mut outside = moved_cable_user();
+    outside.outside_console = true;
+    outside.crossfx_driver.devnode = Some(DriverState::HeldElsewhere);
+    let resolution = resolve(&AudioMode::Auto, &outside);
+    assert_eq!(resolution.effective, Some(Entry::Cable));
+    assert_eq!(a9(&resolution, &outside), A9::Undecided);
+    // Back in the console session: decided.
+    let console = moved_cable_user();
+    assert_eq!(
+        a9(&resolve(&AudioMode::Auto, &console), &console),
         A9::Show {
             now: Entry::FxsoundCrossfx,
             before: Entry::Cable,

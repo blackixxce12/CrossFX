@@ -54,9 +54,15 @@
 //! Which of the two the output lane stands on is the sound mode's (item 3.5; the selector design
 //! §7.5, §7.6): the user's choice — `auto` or one of the four entries, from the settings
 //! (`StartOptions::audio_mode`) and [`UiToAudio::SetAudioMode`] — resolved by
-//! `crossfx_core::audio_mode::resolve` on the facts the endpoints give (`endpoints::lane_facts`).
-//! `auto` takes FxSound's driver before a cable, as 1.0 did; an explicit entry that cannot run
-//! falls back to `auto` without it, and the choice stays. The APO is CrossFX 1.2's: its facts are
+//! `crossfx_core::audio_mode::resolve` on the driver's facts (`driver::facts`, through
+//! `Engine::driver_facts`): each FxSound devnode's provenance by CrossFX's record and tag, its
+//! state and problem code, the install's and the edition's facts, and the console rule
+//! (`other_session`). `endpoints::lane_facts` and `endpoints::plan_auto` know none of that — every
+//! FxSound endpoint working and entry 4's unless listed — and serve only the read-only probe and
+//! the tests; whatever else tells the mode (`--status`, `--self-test`: S3) builds on the engine's
+//! resolution ([`AudioToUi::AudioMode`]) or on the same `driver::facts`. `auto` takes FxSound's
+//! driver before a cable, as 1.0 did; an explicit entry that cannot run falls back to `auto`
+//! without it, and the choice stays. The APO is CrossFX 1.2's: its facts are
 //! `NotShipped`, so it never runs. Only a change of the effective entry moves the output lane, to
 //! the endpoints `endpoints::plan` allows it ([`endpoints::OutputKinds`]), the virtual device it
 //! leaves handed back first; the GUI is told every new resolution ([`AudioToUi::AudioMode`]). The
@@ -734,6 +740,10 @@ pub(crate) trait System {
     /// Whether this process's session is the active console session now: the console rule (the
     /// driver design §4.7, K7; [`coexist`]).
     fn console_session(&mut self) -> bool;
+    /// Whether session changes are heard ([`Event::Console`]): the session watch's window and its
+    /// `WTSRegisterSessionNotification` came up. When they did not, the engine reads the console
+    /// rule again on its beat instead.
+    fn console_watched(&self) -> bool;
     /// Try to take the hand-over mutex of the virtual endpoint `endpoint`
     /// (`Global\CrossFX.Lane.<hash>`, [`coexist::lane_mutex_name`]) without waiting.
     fn lane_lock(&mut self, endpoint: &str) -> coexist::LockAttempt;
@@ -1192,6 +1202,10 @@ impl System for Windows {
         com::session::is_console_session()
     }
 
+    fn console_watched(&self) -> bool {
+        self._console.is_some()
+    }
+
     fn lane_lock(&mut self, endpoint: &str) -> coexist::LockAttempt {
         com::session::take_lane_mutex(
             &coexist::lane_mutex_name(endpoint),
@@ -1559,9 +1573,18 @@ pub(crate) struct Engine<S: System> {
     /// How it resolves on the facts as last read ([`Self::resolve_mode`]); `None` before the first
     /// read of the endpoints.
     mode: Option<Resolution>,
-    /// The playback endpoints of the FxSound devnode CrossFX owns (entry 3): the rest of the FxSound
-    /// endpoints are entry 4's. Found again at every read by provenance ([`driver::facts`]), never kept by id.
+    /// The playback endpoints of the FxSound devnode CrossFX owns while it works (entry 3's lane
+    /// stands on them). Found again at every read by provenance ([`driver::facts`]), never kept by
+    /// id.
     crossfx_owned: Vec<String>,
+    /// Every playback endpoint of a devnode CrossFX owns, whatever its state: entry 4's lane never
+    /// stands on one ([`driver::DriverFacts::ours`]); the rest of the FxSound endpoints are entry 4's.
+    crossfx_ours: Vec<String>,
+    /// An FxSound playback endpoint this run saw a default left on by no program: Windows' fallback
+    /// onto it after the device the role was on went, or the original FxSound quitting while it held
+    /// it. Beside the claimed-defaults record, the only FxSound endpoint [`Self::left_behind`] gives
+    /// a default back from (the driver design §4.8, "the record or the lane says").
+    seen_left: Option<String>,
     /// The FxSound driver's devnodes and the install's facts as last read ([`System::driver_scan`]).
     scan: driver::Scan,
     /// This session is the active console session (the console rule, [`coexist`]).
@@ -1581,6 +1604,9 @@ pub(crate) struct Engine<S: System> {
     /// When the probable processors are looked at next while the output lane is on an FxSound
     /// endpoint.
     next_processor_look: Instant,
+    /// When the console rule is read again on the beat, where session changes are not heard
+    /// ([`System::console_watched`]).
+    next_console_look: Instant,
     /// The levels CrossFX last left on the FxSound endpoints, per driver entry (18.3, [`level`]):
     /// read at the start, kept as they change.
     levels: level::Levels,
@@ -1667,6 +1693,8 @@ impl<S: System> Engine<S> {
             audio_mode: options.audio_mode.clone(),
             mode: None,
             crossfx_owned: Vec::new(),
+            crossfx_ours: Vec::new(),
+            seen_left: None,
             scan: driver::Scan::default(),
             // Read at the start ([`Self::start`]).
             console: true,
@@ -1676,6 +1704,7 @@ impl<S: System> Engine<S> {
             known_processors: options.known_processors.clone(),
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
+            next_console_look: Instant::now(),
             levels,
             level_lane: None,
         };
@@ -2183,7 +2212,17 @@ impl<S: System> Engine<S> {
                 log::info!("the original FxSound has quit");
                 // It gives its default back as it quits; one it was killed holding is left on its
                 // driver, which nothing plays now. Looked at once the output lane has had its
-                // moment to take over, as at the start.
+                // moment to take over, as at the start — and only where it is not installed: an
+                // installed original is started again, and its device and defaults are its own
+                // (K8, §4.5).
+                if !self.scan.install.original_installed {
+                    let current = self.system.defaults(DeviceDirection::Output);
+                    self.seen_left = Role::ALL
+                        .into_iter()
+                        .filter_map(|role| current.get(role))
+                        .find(|id| self.is_driver(id))
+                        .map(str::to_owned);
+                }
                 let due = now + REPAIR_PATIENCE;
                 self.repair_due = Some(self.repair_due.map_or(due, |pending| pending.min(due)));
             }
@@ -2367,7 +2406,10 @@ impl<S: System> Engine<S> {
         // the console user's CrossFX's, and entries 3 and 4 read `other_session`. In the console
         // session none is held: the hand-over mutex never makes it yield.
         let console = self.console;
-        driver::facts(&self.endpoints, &self.scan, |_| !console)
+        let mut facts = driver::facts(&self.endpoints, &self.scan, |_| !console);
+        // What is effective outside the console session decides nothing (A9, `audio_mode::a9`).
+        facts.mode.outside_console = !console;
+        facts
     }
 
     /// Resolve the sound mode on the facts as they are now, tell the GUI when the resolution
@@ -2378,6 +2420,14 @@ impl<S: System> Engine<S> {
     /// endpoints, and on a new choice.
     fn resolve_mode(&mut self) {
         let facts = self.driver_facts();
+        if facts.ours != self.crossfx_ours {
+            // What entry 4's lane must never stand on changed (a devnode of CrossFX's arrived,
+            // went, or its endpoint got a new id).
+            self.crossfx_ours = facts.ours;
+            self.list_dirty = true;
+            let output = &mut self.lanes.output;
+            output.needs_rules |= output.enabled;
+        }
         if facts.owned != self.crossfx_owned {
             // Entry 3's endpoints changed — its devnode arrived, went, or got a new endpoint id:
             // what the output lane may stand on changed with them.
@@ -2425,6 +2475,7 @@ impl<S: System> Engine<S> {
         endpoints::OutputKinds::of(
             self.mode.as_ref().and_then(|mode| mode.effective),
             &self.crossfx_owned,
+            &self.crossfx_ours,
         )
     }
 
@@ -3033,6 +3084,13 @@ impl<S: System> Engine<S> {
                  gone; no pick of the user's",
                 direction.key()
             );
+            if direction == DeviceDirection::Output
+                && self.is_driver(&id)
+                && !self.scan.install.original_installed
+            {
+                // Seen by this run: Windows' fallback, no program's pick (`Self::seen_left`).
+                self.seen_left = Some(id.clone());
+            }
             let current = self.defaults.get(direction).clone();
             if self.lanes.get(direction).claim.is_none()
                 && self.left_behind(direction, &current).is_some()
@@ -3254,6 +3312,16 @@ impl<S: System> Engine<S> {
 
     /// A lane's stream ended without being asked: take its DSP back and decide what comes next.
     fn stream_ended(&mut self, direction: DeviceDirection, now: Instant) {
+        if self.lanes.get(direction).stream.is_none() {
+            return;
+        }
+        if direction == DeviceDirection::Output {
+            // A stream that ended by itself — the real device gone, an exclusive back-off, a format
+            // change, the service restarting — is a stop of the lane as 18.3 counts them (the driver
+            // design §4.13 step 6): the FxSound endpoint's level now is CrossFX's own, the user's
+            // volume keys' included, and the next start's mirror test is made against it.
+            self.level_at_stop();
+        }
         let Some(stream) = self.lanes.get_mut(direction).stream.take() else {
             return;
         };
@@ -3502,6 +3570,13 @@ impl<S: System> Engine<S> {
         if now >= self.next_original_check {
             self.check_original(now);
         }
+        if now >= self.next_console_look && !self.system.console_watched() {
+            // No session change is heard (the watch's window or its registration failed, e.g.
+            // before Terminal Services is ready): the console rule is read on the 2 s beat instead,
+            // so that a fast user switch still has the background session's lanes stand aside.
+            self.next_console_look = now + ORIGINAL_EVERY;
+            self.console_changed(now);
+        }
         if self.endpoint_retry.is_some_and(|(_, due)| now >= due) {
             self.devices_dirty = true;
         }
@@ -3745,6 +3820,16 @@ impl<S: System> Engine<S> {
                 virtual_device.name
             );
             self.stop_lane(direction, Stop::HandBack);
+            // A stand-aside for another program was for the device the lane leaves: the fight and
+            // the processor were on it (§4.7, `coexist`). The new one is looked at afresh.
+            let lane = self.lanes.get_mut(direction);
+            lane.fights.clear();
+            if let Some(aside) = lane.aside.take() {
+                log::info!(
+                    "{} lane: the stand-aside ({aside:?}) ends with the device it was for",
+                    direction.key()
+                );
+            }
         } else if let Some(device) = self.lanes.get(direction).virtual_device.as_ref()
             && device.name != virtual_device.name
         {
@@ -4889,8 +4974,16 @@ impl<S: System> Engine<S> {
                 "{} lane: a run before this one left the default on {endpoint}; giving it back",
                 direction.key()
             );
-            self.give_back(direction, &Claim::new(endpoint));
+            self.give_back(direction, &Claim::new(endpoint.clone()));
+            if self.claimed.get(direction).is_some()
+                && self.claimed.get(direction).as_deref() != Some(endpoint.as_str())
+            {
+                // The record named the same device under an id that is gone.
+                self.keep_claimed(direction, None);
+            }
         }
+        // What this run saw left by no program is looked at once.
+        self.seen_left = None;
     }
 
     /// The crash guard's repair (`guard`, the driver design §4.8): read the endpoints and the
@@ -4915,27 +5008,53 @@ impl<S: System> Engine<S> {
     }
 
     /// The virtual endpoint a run that did not hand back left a default of `direction` on, as
-    /// `current` stands: the one CrossFX's record names ([`record`]), or the playback endpoint of
-    /// the original FxSound's own driver, which nothing plays while neither the original nor
-    /// CrossFX runs. A cable the record does not name had its default put there by the user, or by
-    /// Windows, and never by CrossFX: it is left alone.
+    /// `current` stands: the one CrossFX's claimed-defaults record names ([`record`]) while it holds
+    /// a role. A cable the record does not name had its default put there by the
+    /// user, or by Windows, and never by CrossFX: it is left alone — and so, since other programs
+    /// run on FxSound LLC's driver too (the SONVECT case, fxsound-app#668 and #701), is an FxSound
+    /// endpoint the record does not name (the record's premise, the driver design §4.8 as rev 2
+    /// §4.8: "repaired only when the record or the lane says it was CrossFX's"). 1.0 gave back any
+    /// FxSound endpoint's default, as nothing but the original played that device then.
+    ///
+    /// One exception keeps "same device, new GUID" (§4.3, AGENTS.md §6): when the record names an
+    /// FxSound endpoint that is gone, the endpoint of the devnode CrossFX owns by its provenance
+    /// (the driver CrossFX's setup installed, found again by its parent, record and tag) is that
+    /// device under its new id. Not while the original FxSound is installed: its device and its
+    /// defaults are the original's (K8).
+    ///
+    /// And an FxSound endpoint this run saw a default left on by no program ([`Self::seen_left`]:
+    /// Windows' fallback onto it after the device the role was on went, or an original FxSound that
+    /// is not installed quitting while it held it) is given back as 1.0 gave it back: nothing plays
+    /// it then.
     fn left_behind(&self, direction: DeviceDirection, current: &Defaults) -> Option<String> {
-        let recorded = self
-            .claimed
-            .get(direction)
-            .clone()
-            .filter(|endpoint| current.any_is(endpoint));
-        recorded.or_else(|| {
-            self.endpoints
-                .iter()
-                .find(|endpoint| {
-                    direction == DeviceDirection::Output
-                        && endpoint.direction == direction
-                        && endpoint.virtual_kind() == Some(endpoints::VirtualKind::FxSound)
-                        && current.any_is(&endpoint.id)
-                })
-                .map(|endpoint| endpoint.id.clone())
-        })
+        let seen = || {
+            (direction == DeviceDirection::Output)
+                .then(|| self.seen_left.clone())
+                .flatten()
+                .filter(|endpoint| current.any_is(endpoint) && self.is_driver(endpoint))
+        };
+        let Some(recorded) = self.claimed.get(direction).clone() else {
+            return seen();
+        };
+        if current.any_is(&recorded) {
+            return Some(recorded);
+        }
+        let gone = !self
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.id.eq_ignore_ascii_case(&recorded));
+        if direction != DeviceDirection::Output || !gone || self.scan.install.original_installed {
+            return seen();
+        }
+        self.record_endpoint()
+            .filter(|endpoint| current.any_is(endpoint))
+            .inspect(|endpoint| {
+                log::info!(
+                    "output lane: {recorded}, which the record names, is gone; the FxSound driver \
+                     CrossFX installed is there as {endpoint}"
+                );
+            })
+            .or_else(seen)
     }
 
     /// Shut down: every lane's default back, every stream stopped.

@@ -52,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use super::coexist::{HAND_OVER_WAIT, LockAttempt};
 use super::defaults::Role;
 use super::endpoints::{self, VirtualKind};
-use super::{Engine, System};
+use super::{Engine, System, driver};
 use crate::devices;
 
 /// The done-mark's file name, in CrossFX's local folder.
@@ -86,23 +86,13 @@ impl<S: System> Engine<S> {
     }
 
     /// The active render endpoint of the record's devnode, found by its parent (never by a kept
-    /// id); `None` without a record or before the endpoint is there.
+    /// id) and only while that devnode is CrossFX's by provenance (`fxvad::ownership`: the record's
+    /// instance id **and** its tag or first-install time) — a devnode another program created later
+    /// at a freed instance id is not the record's; `None` without a record or before the endpoint
+    /// is there.
     pub(super) fn record_endpoint(&self) -> Option<String> {
-        let record = self.scan.install.record.as_ref()?;
-        let instance = record.keys.device_instance_id.trim();
-        if instance.is_empty() {
-            return None;
-        }
-        self.endpoints
-            .iter()
-            .find(|endpoint| {
-                endpoint.direction == DeviceDirection::Output
-                    && endpoint.virtual_kind() == Some(VirtualKind::FxSound)
-                    && endpoint
-                        .devnode()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(instance))
-            })
-            .map(|endpoint| endpoint.id.clone())
+        self.scan.install.record.as_ref()?;
+        driver::ours(&self.endpoints, &self.scan).into_iter().next()
     }
 
     /// Whether the output lane stands on the FxSound endpoint `id` now: plays through it or holds

@@ -104,6 +104,8 @@ struct Fake {
     scan: driver::Scan,
     /// This session is the console session ([`System::console_session`]).
     console: bool,
+    /// Session changes are not heard ([`System::console_watched`] false).
+    console_unwatched: bool,
     /// What taking a hand-over mutex finds ([`System::lane_lock`]).
     lock: FakeLock,
     /// The hand-over mutexes taken and let go of, in order.
@@ -408,6 +410,10 @@ impl System for Fake {
         self.console
     }
 
+    fn console_watched(&self) -> bool {
+        !self.console_unwatched
+    }
+
     fn lane_lock(&mut self, endpoint: &str) -> coexist::LockAttempt {
         match self.lock {
             FakeLock::Free => {
@@ -568,6 +574,7 @@ fn harness_kept(
         exclusive: Vec::new(),
         scan: driver::Scan::default(),
         console: true,
+        console_unwatched: false,
         lock: FakeLock::Free,
         locks: Arc::default(),
         user_sid: Some(OWNER_SID.to_owned()),
@@ -3172,14 +3179,33 @@ fn a_blind_start_takes_a_real_device_for_the_first_there_is_not_a_cable_listed_b
     h.engine.shutdown();
     assert_eq!(h.defaults(OUT), all_roles(&speakers().id));
 
-    // The power is off: the repair at the start gives the default to the speakers too.
+    // The power is off: a default on the FxSound device that CrossFX's record does not name is
+    // left where it is — another program may process that device (the driver design §4.8, the
+    // record's premise; 1.0 gave it back) …
+    let power_off = StartOptions {
+        want_default: false,
+        ..StartOptions::default()
+    };
     let mut h = harness_with(
+        machine.clone(),
+        all_roles(&fxsound().id),
+        all_roles(&microphone().id),
+        &power_off,
+    );
+    h.start();
+    for _ in 0..=(REPAIR_PATIENCE.as_millis() / SUPERVISOR_PERIOD.as_millis()) {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert_eq!(h.did(), []);
+    // … and one a killed run of CrossFX left, by its record, goes to the speakers, not a cable.
+    let mut h = harness_recorded(
         machine,
         all_roles(&fxsound().id),
         all_roles(&microphone().id),
-        &StartOptions {
-            want_default: false,
-            ..StartOptions::default()
+        &power_off,
+        PerDirection {
+            output: Some(fxsound().id),
+            input: None,
         },
     );
     h.start();
@@ -3428,14 +3454,19 @@ fn once_the_original_fxsound_is_gone_a_default_it_was_killed_holding_is_given_ba
 
 #[test]
 fn a_default_a_killed_run_left_on_the_virtual_device_is_given_back_once_the_app_has_spoken() {
-    // The power was left off, and a run before this one was killed holding the default.
-    let mut h = harness_with(
+    // The power was left off, and a run before this one was killed holding the default: its
+    // record names the endpoint (the driver design §4.8).
+    let mut h = harness_recorded(
         vec![speakers(), headphones(), fxsound(), microphone()],
         all_roles(&fxsound().id),
         all_roles(&microphone().id),
         &StartOptions {
             want_default: false,
             ..StartOptions::default()
+        },
+        PerDirection {
+            output: Some(fxsound().id),
+            input: None,
         },
     );
     h.start();

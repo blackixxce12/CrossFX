@@ -327,3 +327,30 @@ fn the_driver_crossfx_installed_keeps_its_own_level() {
     );
     assert_eq!(other_left(&mut h), Some(0.25), "entry 4's level untouched");
 }
+
+/// A stream that ends by itself — an endpoint re-initialised, a Bluetooth reconnect, sleep and wake
+/// — is a stop as 18.3 counts them (the driver design §4.13 step 6; review pb3, pc1): the level the
+/// user's volume keys set on the FxSound endpoint while CrossFX processed is kept as CrossFX's
+/// own, and the restart on the same device writes nothing.
+#[test]
+fn a_stream_that_ends_by_itself_keeps_the_user_s_level_and_the_restart_writes_nothing() {
+    let mut h = levels_at(0.4, 0.4, None, &StartOptions::default());
+    h.start();
+    assert_eq!(writes(&mut h), [(fxsound().id, 1.0)], "the hand-over");
+    // The user lowers the FxSound device to the real device's level with the volume keys.
+    h.fake().scalars.insert(fxsound().id, 0.4);
+    h.forget();
+    end_output_stream(&mut h, Outcome::DeviceGone);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(
+        h.did().first(),
+        Some(&Did::Started(OUT, fxsound().id, speakers().id)),
+        "the lane starts again on the same device"
+    );
+    assert_eq!(other_left(&mut h), Some(0.4), "kept as CrossFX's own");
+    assert_eq!(
+        writes(&mut h),
+        [(fxsound().id, 1.0)],
+        "no second write: the user's level is not the original's mirror"
+    );
+}

@@ -436,9 +436,10 @@ impl VirtualPlan {
 /// devnode CrossFX owns — the ids listed — and to entry 4 otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OutputKinds<'a> {
-    /// Entry 3: the FxSound endpoints of the devnode CrossFX owns, these ids.
+    /// Entry 3: the FxSound endpoints of the devnode CrossFX owns while it works, these ids.
     CrossfxDriver(&'a [String]),
-    /// Entry 4: every FxSound endpoint but these ids — the devnodes CrossFX does not own.
+    /// Entry 4: every FxSound endpoint but these ids — every endpoint of a devnode CrossFX owns,
+    /// whatever that devnode's state.
     OtherDriver(&'a [String]),
     /// Entry 2: the virtual cables.
     Cables,
@@ -447,12 +448,17 @@ pub(crate) enum OutputKinds<'a> {
 }
 
 impl<'a> OutputKinds<'a> {
-    /// What the effective entry lets the output lane stand on; `owned` lists the FxSound endpoints
-    /// of the devnode CrossFX owns.
-    pub(crate) const fn of(effective: Option<Entry>, owned: &'a [String]) -> Self {
+    /// What the effective entry lets the output lane stand on: `owned` lists the FxSound endpoints
+    /// of the devnode CrossFX owns while it works, `ours` every endpoint of a devnode CrossFX owns
+    /// whatever its state (`driver::DriverFacts`).
+    pub(crate) const fn of(
+        effective: Option<Entry>,
+        owned: &'a [String],
+        ours: &'a [String],
+    ) -> Self {
         match effective {
             Some(Entry::FxsoundCrossfx) => Self::CrossfxDriver(owned),
-            Some(Entry::FxsoundOther) => Self::OtherDriver(owned),
+            Some(Entry::FxsoundOther) => Self::OtherDriver(ours),
             Some(Entry::Cable) => Self::Cables,
             Some(Entry::Apo) | None => Self::Nothing,
         }
@@ -475,7 +481,8 @@ impl<'a> OutputKinds<'a> {
 /// entry 3's devnode working when one of its playback endpoints (`owned`) is listed, entry 4's when
 /// another FxSound playback endpoint is, and whether a cable's playback side is. Only what an active
 /// endpoint shows: a devnode that is disabled, broken or held by another session, the edition and
-/// the install's facts are the caller's to add.
+/// the install's facts are not in it. For the read-only probe ([`plan_auto`]) and the tests only;
+/// the engine resolves on `driver::facts`, and so must anything that reports the mode.
 pub(crate) fn lane_facts(endpoints: &[Endpoint], owned: &[String]) -> ModeFacts {
     let renders = || {
         endpoints
@@ -514,7 +521,7 @@ pub(crate) fn plan_auto(
     );
     plan(
         endpoints,
-        OutputKinds::of(resolution.effective, &[]),
+        OutputKinds::of(resolution.effective, &[], &[]),
         output_enabled,
         input_on,
         in_use,
@@ -1879,22 +1886,22 @@ pub(crate) mod tests {
     fn the_effective_entry_gives_the_kinds() {
         let owned = [fxsound().id];
         assert_eq!(
-            OutputKinds::of(Some(Entry::FxsoundCrossfx), &owned),
+            OutputKinds::of(Some(Entry::FxsoundCrossfx), &owned, &owned),
             OutputKinds::CrossfxDriver(&owned)
         );
         assert_eq!(
-            OutputKinds::of(Some(Entry::FxsoundOther), &owned),
+            OutputKinds::of(Some(Entry::FxsoundOther), &owned, &owned),
             OutputKinds::OtherDriver(&owned)
         );
         assert_eq!(
-            OutputKinds::of(Some(Entry::Cable), &owned),
+            OutputKinds::of(Some(Entry::Cable), &owned, &owned),
             OutputKinds::Cables
         );
         assert_eq!(
-            OutputKinds::of(Some(Entry::Apo), &owned),
+            OutputKinds::of(Some(Entry::Apo), &owned, &owned),
             OutputKinds::Nothing
         );
-        assert_eq!(OutputKinds::of(None, &owned), OutputKinds::Nothing);
+        assert_eq!(OutputKinds::of(None, &owned, &owned), OutputKinds::Nothing);
     }
 
     #[test]

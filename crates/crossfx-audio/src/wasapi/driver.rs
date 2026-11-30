@@ -19,9 +19,11 @@
 //!
 //! A problem code is the devnode's state (22: disabled in Device Manager; any other: a driver
 //! that does not load, for any reason). Without one, it works when one of its playback endpoints is
-//! active, its endpoint is disabled in Sound settings when only a disabled one is there, and it
-//! counts as absent when it has none at all (still arriving, or broken in another way): an FxSound
-//! driver "present" means working (the driver design §4.2, OD13).
+//! active, its endpoint is disabled in Sound settings when only a disabled one is there, and it has
+//! "no endpoint" (K3) when it has none at all: still arriving, waiting for the restart its install
+//! asked for, or broken in another way. Only a working one counts for `auto` (the driver design
+//! §4.2, OD13), but a devnode that is there is never told as absent: not "removed", not "not
+//! installed" (§3.2 item 8).
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{CrossfxDriverFacts, DriverState, Edition, ModeFacts};
@@ -94,8 +96,28 @@ impl Scan {
 pub(crate) struct DriverFacts {
     /// The resolver's facts: entry 3's and entry 4's, the cable's. The APO's are `NotShipped`.
     pub(crate) mode: ModeFacts,
-    /// The active playback endpoints on the devnode CrossFX owns.
+    /// The active playback endpoints on the devnode CrossFX owns while it works: what entry 3's
+    /// lane may stand on.
     pub(crate) owned: Vec<String>,
+    /// Every active playback endpoint on a devnode CrossFX owns, whatever that devnode's state:
+    /// what entry 4's lane never stands on (§4.4, "`{FxSound}` restricted to the entry's
+    /// provenance") — a CrossFX devnode with a problem code can keep its endpoint listed.
+    pub(crate) ours: Vec<String>,
+}
+
+/// The active FxSound playback endpoints on the devnodes CrossFX owns, whatever their state, found
+/// by their parent and CrossFX's record and tag (never by a kept id), sorted.
+pub(crate) fn ours(endpoints: &[Endpoint], scan: &Scan) -> Vec<String> {
+    let mut ours: Vec<String> = scan
+        .devnodes
+        .iter()
+        .filter(|devnode| scan.ownership(devnode) == Ownership::CrossFx)
+        .flat_map(|devnode| endpoints_of(endpoints, devnode))
+        .map(|endpoint| endpoint.id.clone())
+        .collect();
+    ours.sort();
+    ours.dedup();
+    ours
 }
 
 /// The order a devnode's state is told in when several share an entry: a working, free one first
@@ -107,6 +129,7 @@ const fn rank(state: DriverState) -> u8 {
         DriverState::DisabledEndpoint => 2,
         DriverState::DisabledDevice => 3,
         DriverState::Problem(_) => 4,
+        DriverState::NoEndpoint => 5,
     }
 }
 
@@ -145,7 +168,7 @@ fn state(
         None if active && held(&devnode.devnode.instance_id) => Some(DriverState::HeldElsewhere),
         None if active => Some(DriverState::Working),
         None if devnode.disabled_endpoint => Some(DriverState::DisabledEndpoint),
-        None => None,
+        None => Some(DriverState::NoEndpoint),
     }
 }
 
@@ -221,7 +244,11 @@ pub(crate) fn facts(
         }),
         ..ModeFacts::default()
     };
-    DriverFacts { mode, owned }
+    DriverFacts {
+        mode,
+        owned,
+        ours: ours(endpoints, scan),
+    }
 }
 
 #[cfg(test)]

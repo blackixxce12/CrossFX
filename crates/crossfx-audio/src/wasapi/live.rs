@@ -562,9 +562,13 @@ fn the_probe_reports_and_changes_no_default() {
 /// The whole engine on this machine: started, playing the virtual device to the speakers with the
 /// default on the virtual device, and shut down with every default given back.
 ///
-/// **Not run by default: it changes the system's default device, and plays whatever the system
-/// plays through CrossFX for a few seconds.** To run it, with the consent of whoever owns the
-/// machine:
+/// **Not run by default: it changes the system's default device, plays whatever the system plays
+/// through CrossFX for a few seconds, and in a driver mode may set the FxSound endpoint's volume
+/// to 100 % for good** — 18.3's rule (the driver design §4.13): the original FxSound leaves that
+/// endpoint at the real device's level, so after quitting it the engine sets the FxSound
+/// endpoint (never the real device) to 100 % once and keeps the level in `fxsound-level.toml` in
+/// CrossFX's local folder; nothing restores the earlier level. To run it, with the consent of
+/// whoever owns the machine — to the volume change too:
 ///
 /// 1. Quit the original FxSound (its tray icon, Exit) — while it runs the engine stands aside, and
 ///    the check only proves that.
@@ -576,7 +580,7 @@ fn the_probe_reports_and_changes_no_default() {
 /// The default devices are read before and compared after: the check fails if any role is not
 /// given back.
 #[test]
-#[ignore = "changes the default device and plays the system's sound through CrossFX; see its docs"]
+#[ignore = "changes the default device, plays the system's sound through CrossFX and may set the FxSound endpoint's volume to 100 %; see its docs"]
 fn end_to_end_on_this_machine() {
     use crate::ORIGINAL_FXSOUND_RUNNING;
     use crossfx_core::messages::AudioToUi;

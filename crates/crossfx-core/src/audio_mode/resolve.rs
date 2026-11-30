@@ -21,8 +21,9 @@
 //! further variants, without touching the settings key or this order.
 //!
 //! Whether the original FxSound runs is no input: it never changes the mode (the lane stands aside
-//! while it runs, and the status says "Waiting…"). A driver that is disabled, has a problem code or
-//! is held by CrossFX in another user's session counts as absent.
+//! while it runs, and the status says "Waiting…"). A driver that is disabled, has a problem code,
+//! has no endpoint or is held by CrossFX in another user's session counts as absent for `auto`;
+//! its own reason still tells its state.
 //!
 //! The resolver never writes the user's choice: an unavailable explicit choice stays saved and
 //! comes back when its entry does. It runs at the points the design lists (start, after the
@@ -148,6 +149,15 @@ pub enum Reason {
     ZipEdition,
     /// Entry 3: CrossFX's record had the driver, and it is gone.
     Removed,
+    /// Entry 3: the driver CrossFX's setup installed waits for the Windows restart its install
+    /// asked for (`FxvadOutcome = 30`, no boot since; R11): neither `removed` nor `not_installed`
+    /// while it does (§3.2 item 8). The design's §4.1 has no row for this state yet: the code is
+    /// the APO design's word for the same state of its own, and the label is S2's.
+    RestartPending,
+    /// Entries 3 and 4: the devnode is present with no problem code and no playback endpoint (K3's
+    /// "no endpoint"): still arriving, or broken in a way Windows gives no code for. Like
+    /// `restart_pending`, a code the design's §4.1 has no row for yet; the label is S2's.
+    NoEndpoint,
     /// Entries 3 and 4: the devnode is disabled in Device Manager (problem code 22).
     DisabledDevice,
     /// Entries 3 and 4: the endpoint is disabled in Sound settings.
@@ -175,6 +185,8 @@ impl Reason {
             Self::NoDriverInSetup => "no_driver_in_setup",
             Self::ZipEdition => "zip_edition",
             Self::Removed => "removed",
+            Self::RestartPending => "restart_pending",
+            Self::NoEndpoint => "no_endpoint",
             Self::DisabledDevice => "disabled_device",
             Self::DisabledEndpoint => "disabled_endpoint",
             Self::ProblemCode(_) => "problem_code",
@@ -254,6 +266,11 @@ pub enum DriverState {
     DisabledEndpoint,
     /// Any other problem code: a driver that does not load, for any reason.
     Problem(u32),
+    /// Present, with no problem code and no playback endpoint (K3's "no endpoint"): still
+    /// arriving, waiting for the restart its install asked for, or broken in a way Windows gives
+    /// no code for. Never "absent": a driver that is there is never told as removed or not
+    /// installed.
+    NoEndpoint,
 }
 
 impl DriverState {
@@ -266,6 +283,7 @@ impl DriverState {
             Self::DisabledDevice => Some(Reason::DisabledDevice),
             Self::DisabledEndpoint => Some(Reason::DisabledEndpoint),
             Self::Problem(code) => Some(Reason::ProblemCode(code)),
+            Self::NoEndpoint => Some(Reason::NoEndpoint),
         }
     }
 }
@@ -328,11 +346,16 @@ impl CrossfxDriverFacts {
     /// the original installed, ARM64, a failed install, then the edition's reasons (the task not
     /// chosen, the `.msi` feature off, no driver in this installer, the `.zip`), and last "removed"
     /// where CrossFX's record had it.
+    ///
+    /// While the install's restart is pending (`restart_pending`), a devnode with no endpoint yet,
+    /// or none at all, reads `restart_pending`: never `removed` or `not_installed` for a driver
+    /// that was just installed (§3.2 item 8).
     #[must_use]
     pub const fn reason(&self) -> Option<Reason> {
         match self.devnode {
             Some(DriverState::Working) => None,
             Some(DriverState::HeldElsewhere) => Some(Reason::OtherSession),
+            Some(DriverState::NoEndpoint) if self.restart_pending => Some(Reason::RestartPending),
             Some(state) => match self.install_failed {
                 Some(code) => Some(Reason::InstallFailed(code)),
                 None => state.reason(),
@@ -342,6 +365,9 @@ impl CrossfxDriverFacts {
     }
 
     const fn absent_reason(&self) -> Reason {
+        if self.restart_pending {
+            return Reason::RestartPending;
+        }
         if self.original_installed {
             return Reason::OriginalInstalled;
         }
@@ -374,6 +400,11 @@ pub struct ModeFacts {
     pub other_driver: Option<DriverState>,
     /// A virtual cable's playback side is present.
     pub cable: bool,
+    /// This CrossFX's session is not the active console session (the console rule, the driver
+    /// design §4.7): every lane stands aside, entries 3 and 4 read `other_session`, and what is
+    /// effective here says nothing of what the user meets in the console session, so nothing is
+    /// decided on it ([`a9`]).
+    pub outside_console: bool,
 }
 
 impl ModeFacts {
@@ -488,7 +519,8 @@ pub fn resolve(chosen: &AudioMode, facts: &ModeFacts) -> Resolution {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum A9 {
     /// Nothing is decided at this start, and no key is written: the driver CrossFX's setup installed
-    /// still waits for its restart (`FxvadOutcome = 30`, no boot since).
+    /// still waits for its restart (`FxvadOutcome = 30`, no boot since), or this CrossFX is outside
+    /// the console session.
     Undecided,
     /// Decided: CrossFX runs what 1.0 would have run (the key becomes `checked`).
     Checked,
@@ -518,10 +550,11 @@ const fn one_zero_choice(facts: &ModeFacts) -> Option<Entry> {
 /// run on the same facts without the driver CrossFX's setup installed. 1.0 treated both FxSound
 /// lanes as one mode, "the driver", so in 1.1.0 this fires exactly when a 1.0 cable user meets
 /// entry 3 with no other working FxSound/DFX driver: the upgrade's driver task moved them. A start
-/// while that driver waits for its restart decides nothing ([`A9::Undecided`]).
+/// while that driver waits for its restart, or outside the console session — where the drivers read
+/// `other_session` and every lane stands aside — decides nothing ([`A9::Undecided`]).
 #[must_use]
 pub fn a9(resolution: &Resolution, facts: &ModeFacts) -> A9 {
-    if facts.crossfx_driver.restart_pending {
+    if facts.crossfx_driver.restart_pending || facts.outside_console {
         return A9::Undecided;
     }
     let family = |entry: Entry| if entry.is_driver() { None } else { Some(entry) };

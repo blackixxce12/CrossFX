@@ -874,3 +874,141 @@ fn a_known_processor_has_the_lane_stand_aside_at_once() {
 fn the_fixtures_record_names_crossfx_s_devnode() {
     assert_eq!(our_record().keys.device_instance_id, OURS);
 }
+
+/// A stand-aside for another program is for the FxSound device it was decided on (review pb2): the
+/// user's «Виртуальный кабель» after "Step aside for Sonar.exe", or `auto` leaving the driver for
+/// the cable, has the cable lane process, with no N8.
+#[test]
+fn a_stand_aside_for_another_program_ends_on_the_cable() {
+    let [cable_in, cable_out] = cable();
+    let machine = vec![
+        speakers(),
+        fxsound(),
+        cable_in.clone(),
+        cable_out,
+        microphone(),
+    ];
+    // The processor's stand-aside, then the user's choice of the cable.
+    let mut h = harness_with(
+        machine.clone(),
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.start();
+    h.fake().playing.insert(fxsound().id, vec![42]);
+    h.fake().playing.insert(speakers().id, vec![42]);
+    h.fake().names.insert(42, "Sonar.exe".to_owned());
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    h.send(UiToAudio::SetAudioMode(AudioMode::Cable));
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(
+        output_stream(&h),
+        Some((cable_in.id.clone(), speakers().id)),
+        "{:?}",
+        h.did()
+    );
+    assert_eq!(h.engine.lanes.output.aside, None);
+    h.forget();
+    h.tick(ORIGINAL_EVERY);
+    h.tick(SUPERVISOR_PERIOD);
+    assert!(
+        !errors(&h.messages()).contains(&AudioError::SteppedAsideForAnotherProgram.to_string()),
+        "no N8 on the cable"
+    );
+
+    // The fight guard's stand-aside, then the FxSound device going: `auto` moves to the cable.
+    let mut h = harness_with(
+        machine,
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.start();
+    h.tick(REPAIR_PATIENCE);
+    for _ in 0..3 {
+        h.fake().defaults.output = all_roles(&speakers().id);
+        h.burst(playback_default_changed(&speakers().id));
+        h.tick(Duration::from_secs(1));
+    }
+    assert_eq!(h.engine.lanes.output.aside, Some(coexist::Aside::Fight));
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != fxsound().id);
+    h.event(Event::Devices);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_stream(&h), Some((cable_in.id, speakers().id)));
+    assert_eq!(h.engine.lanes.output.aside, None);
+}
+
+/// Without the session watch (its window or registration failed), the console rule is read on the
+/// 2 s beat instead (review pc7): a fast user switch still has this session's lanes stand aside.
+#[test]
+fn without_the_session_watch_the_console_rule_is_read_on_the_beat() {
+    let mut h = harness();
+    h.fake().console_unwatched = true;
+    h.start();
+    assert!(output_stream(&h).is_some());
+    // The switch, heard by no window.
+    h.fake().console = false;
+    h.tick(ORIGINAL_EVERY);
+    assert_eq!(output_stream(&h), None);
+    assert!(errors(&h.messages()).contains(&AudioError::SteppedAsideForAnotherSession.to_string()));
+    h.fake().console = true;
+    h.tick(ORIGINAL_EVERY);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+
+    // With the watch, the beat reads nothing: only `Event::Console` does.
+    let mut h = harness();
+    h.start();
+    h.fake().console = false;
+    h.tick(ORIGINAL_EVERY);
+    assert!(output_stream(&h).is_some());
+}
+
+/// Outside the console session the resolution carries the fact, so that A9 decides nothing there
+/// (review pa3).
+#[test]
+fn outside_the_console_session_the_resolution_decides_no_a9() {
+    let mut h = harness();
+    h.fake().console = false;
+    h.start();
+    let resolution = h.engine.mode.clone().expect("resolved");
+    assert!(resolution.facts.outside_console);
+    assert_eq!(
+        crossfx_core::audio_mode::a9(&resolution, &resolution.facts),
+        crossfx_core::audio_mode::A9::Undecided
+    );
+    let mut h = harness();
+    h.start();
+    assert!(
+        !h.engine
+            .mode
+            .clone()
+            .expect("resolved")
+            .facts
+            .outside_console
+    );
+}
+
+/// The record's endpoint is found by provenance, not by the instance id alone (review pb4): a
+/// devnode another program created later at the record's freed instance id — no tag of CrossFX's,
+/// another first-install time — is not the record's, and the one-shot leaves its roles alone.
+#[test]
+fn a_devnode_at_the_record_s_freed_instance_id_is_not_the_record_s() {
+    let mut h = after_the_restart(&power_off(), pending(Some(&speakers().id), Some(OWNER_SID)));
+    let mut later = our_devnode();
+    later.devnode.tag = crossfx_core::fxvad::TagRead::Absent;
+    later.devnode.first_install_date = later.devnode.first_install_date.map(|time| time + 1);
+    h.fake().scan.devnodes = vec![later];
+    h.start();
+    assert_eq!(writes(&h), [], "{:?}", h.did());
+    assert_eq!(
+        h.fake().done,
+        None,
+        "not done: no endpoint of the record's is there"
+    );
+    assert_eq!(h.engine.record_endpoint(), None);
+}

@@ -3,7 +3,9 @@
 //! function (T-U16, T-U31); here is what its one repair does to the defaults. Nothing touches the
 //! machine.
 
-use super::super::driver::tests::{our_devnode, our_fxsound, setup_install};
+use super::super::driver::tests::{
+    our_devnode, our_fxsound, setup_install, their_devnode, their_fxsound,
+};
 use super::*;
 
 /// The guard's engine: no lane attached, the power as the settings left it is of no account.
@@ -68,6 +70,93 @@ fn the_driver_crossfx_installed_is_given_back_too_and_with_nothing_remembered_to
     h.engine.repair_once(h.now, remembered("", ""));
     assert_eq!(h.did(), claimed(OUT, &speakers().id));
     assert_eq!(h.defaults(OUT), all_roles(&speakers().id));
+}
+
+/// The record's premise (the driver design §4.8 as rev 2 §4.8, review pb1): a default on an
+/// FxSound endpoint is given back only where CrossFX's record says it was CrossFX's. Another
+/// program on FxSound LLC's driver (the SONVECT case) keeps its defaults.
+#[test]
+fn another_program_s_default_on_an_fxsound_device_is_never_taken_for_a_killed_run_s() {
+    for endpoints in [
+        vec![speakers(), headphones(), fxsound(), microphone()],
+        vec![speakers(), headphones(), their_fxsound(), microphone()],
+    ] {
+        let on = endpoints[2].id.clone();
+        let mut h = harness_with(
+            endpoints,
+            all_roles(&on),
+            all_roles(&microphone().id),
+            &guard_options(),
+        );
+        h.fake().scan = driver::Scan {
+            devnodes: vec![their_devnode()],
+            install: driver::InstallFacts::default(),
+        };
+        h.engine
+            .repair_once(h.now, remembered(&headphones().id, ""));
+        assert_eq!(h.did(), [], "{on}: no record names it");
+        assert_eq!(h.defaults(OUT), all_roles(&on));
+    }
+}
+
+/// "Same device, new GUID" (§4.3, AGENTS.md §6; review pb1): the record names the endpoint of the
+/// driver CrossFX installed under an id that is gone; its devnode, found by its parent, record and
+/// tag, has the endpoint under a new id, and that one's defaults go back. Not while the original
+/// FxSound is installed (K8).
+#[test]
+fn the_driver_crossfx_installed_under_a_new_endpoint_id_is_still_the_record_s() {
+    let gone = "{0.0.0.00000000}.{c0ffee99}".to_owned();
+    for original_installed in [false, true] {
+        let mut h = harness_recorded(
+            vec![speakers(), our_fxsound(), microphone()],
+            all_roles(&our_fxsound().id),
+            all_roles(&microphone().id),
+            &guard_options(),
+            PerDirection {
+                output: Some(gone.clone()),
+                input: None,
+            },
+        );
+        h.fake().scan = driver::Scan {
+            devnodes: vec![our_devnode()],
+            install: driver::InstallFacts {
+                original_installed,
+                ..setup_install()
+            },
+        };
+        h.engine.repair_once(h.now, remembered("", ""));
+        if original_installed {
+            assert_eq!(
+                h.did(),
+                [],
+                "the original's device and defaults are its own"
+            );
+        } else {
+            assert_eq!(h.did(), every_role(OUT, &speakers().id));
+            assert_eq!(h.fake().record.output, None, "struck from the record");
+        }
+    }
+    // A devnode at the record's instance id that is not CrossFX's by its tag (another program's,
+    // created later at a freed id, review pb4) is not the record's device.
+    let mut h = harness_recorded(
+        vec![speakers(), our_fxsound(), microphone()],
+        all_roles(&our_fxsound().id),
+        all_roles(&microphone().id),
+        &guard_options(),
+        PerDirection {
+            output: Some(gone),
+            input: None,
+        },
+    );
+    let mut retagged = our_devnode();
+    retagged.devnode.tag = crossfx_core::fxvad::TagRead::Absent;
+    retagged.devnode.first_install_date = retagged.devnode.first_install_date.map(|time| time + 1);
+    h.fake().scan = driver::Scan {
+        devnodes: vec![retagged],
+        install: setup_install(),
+    };
+    h.engine.repair_once(h.now, remembered("", ""));
+    assert_eq!(h.did(), []);
 }
 
 #[test]

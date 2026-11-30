@@ -203,17 +203,91 @@ fn a_devnode_s_problem_code_and_its_disabled_endpoint_are_its_state() {
         );
         assert!(facts.owned.is_empty());
     }
-    // Present, no problem, no endpoint at all: absent, and entry 3 says it was removed.
+    // Present, no problem, no endpoint at all: K3's "no endpoint", never "removed" (review pa1).
     let facts = super::facts(
         &[speakers()],
         &scan(vec![our_devnode()], setup_install()),
         no_one_holds,
     );
-    assert_eq!(facts.mode.crossfx_driver.devnode, None);
+    assert_eq!(
+        facts.mode.crossfx_driver.devnode,
+        Some(DriverState::NoEndpoint)
+    );
     assert_eq!(
         facts.mode.reason(Entry::FxsoundCrossfx),
-        Some(Reason::Removed)
+        Some(Reason::NoEndpoint)
     );
+    // Exit 30, before the restart (R11): `restart_pending`, with the record or without it.
+    let written = 133_600_000_000_000_000;
+    let pending = InstallFacts {
+        outcome: Some(fxvad::OUTCOME_RESTART_PENDING),
+        outcome_time: Some(written),
+        boot: Some(written - 10),
+        ..setup_install()
+    };
+    for install in [
+        pending.clone(),
+        InstallFacts {
+            record: None,
+            ..pending
+        },
+    ] {
+        let facts = super::facts(
+            &[speakers()],
+            &scan(vec![our_devnode()], install.clone()),
+            no_one_holds,
+        );
+        let reason = facts.mode.reason(Entry::FxsoundCrossfx);
+        // Without the record the devnode is CrossFX's by its tag alone.
+        assert_eq!(reason, Some(Reason::RestartPending), "{install:?}");
+        assert_eq!(
+            audio_mode::resolve(&AudioMode::Auto, &facts.mode).effective,
+            None,
+            "it never runs before its restart"
+        );
+    }
+}
+
+/// Entry 4 never stands on an endpoint of CrossFX's devnode, whatever that devnode's state (review
+/// pa2): a problem code with the endpoint still listed keeps it out of `ours`' complement.
+#[test]
+fn a_broken_crossfx_devnode_s_endpoint_is_never_entry_4_s() {
+    let mut broken = our_devnode();
+    broken.problem = Some(14);
+    let endpoints = [speakers(), our_fxsound(), their_fxsound()];
+    let facts = super::facts(
+        &endpoints,
+        &scan(vec![broken, their_devnode()], setup_install()),
+        no_one_holds,
+    );
+    assert_eq!(
+        facts.mode.crossfx_driver.devnode,
+        Some(DriverState::Problem(14))
+    );
+    assert!(facts.owned.is_empty(), "entry 3 does not run on it");
+    assert_eq!(facts.ours, [our_fxsound().id], "but it stays CrossFX's");
+    let resolution = audio_mode::resolve(&AudioMode::Auto, &facts.mode);
+    assert_eq!(resolution.effective, Some(Entry::FxsoundOther));
+    let kinds =
+        crate::wasapi::endpoints::OutputKinds::of(resolution.effective, &facts.owned, &facts.ours);
+    let plan = crate::wasapi::endpoints::plan(&endpoints, kinds, true, None, |_| false);
+    assert_eq!(
+        plan.output.map(|device| device.render),
+        Some(their_fxsound().id),
+        "entry 4's lane on another program's device, never on CrossFX's"
+    );
+    // With only CrossFX's broken devnode there, entry 4 has nothing to stand on.
+    let endpoints = [speakers(), our_fxsound()];
+    let mut broken = our_devnode();
+    broken.problem = Some(14);
+    let facts = super::facts(
+        &endpoints,
+        &scan(vec![broken], setup_install()),
+        no_one_holds,
+    );
+    let kinds = crate::wasapi::endpoints::OutputKinds::OtherDriver(&facts.ours);
+    let plan = crate::wasapi::endpoints::plan(&endpoints, kinds, true, None, |_| false);
+    assert_eq!(plan.output, None);
 }
 
 #[test]
