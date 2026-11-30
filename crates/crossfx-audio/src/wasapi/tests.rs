@@ -39,6 +39,9 @@ const OTHER_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 // The FxSound driver's first defaults and the coexistence rules (the driver design §4.5, §4.7).
 mod coexistence;
 
+// 18.3's level rule: the FxSound endpoint after the original (the driver design §4.13).
+mod fxsound_level;
+
 /// The system the tests describe.
 struct Fake {
     endpoints: Vec<Endpoint>,
@@ -105,6 +108,13 @@ struct Fake {
     done: Option<String>,
     /// The processes' executable names ([`System::process_name`]).
     names: HashMap<u32, String>,
+    /// The endpoints' master volume scalars ([`System::endpoint_scalar`]): none read by default.
+    scalars: HashMap<String, f32>,
+    /// The volume writes the engine made, in order.
+    scalar_writes: Vec<(String, f32)>,
+    /// The levels file ([`System::fxsound_levels`]), and how often it was kept.
+    levels: level::Levels,
+    levels_kept: usize,
 }
 
 /// What a fake hand-over mutex does when taken.
@@ -423,6 +433,25 @@ impl System for Fake {
     fn process_name(&mut self, pid: u32) -> Option<String> {
         self.names.get(&pid).cloned()
     }
+
+    fn endpoint_scalar(&mut self, id: &str) -> Option<f32> {
+        self.scalars.get(id).copied()
+    }
+
+    fn set_endpoint_scalar(&mut self, id: &str, scalar: f32) -> Result<(), AudioError> {
+        self.scalar_writes.push((id.to_owned(), scalar));
+        self.scalars.insert(id.to_owned(), scalar);
+        Ok(())
+    }
+
+    fn fxsound_levels(&mut self) -> level::Levels {
+        self.levels.clone()
+    }
+
+    fn keep_fxsound_levels(&mut self, levels: &level::Levels) {
+        self.levels = levels.clone();
+        self.levels_kept += 1;
+    }
 }
 
 /// An engine on a [`Fake`], the GUI's end of its notifications, and a clock the test moves.
@@ -538,6 +567,10 @@ fn harness_kept(
         user_sid: Some(OWNER_SID.to_owned()),
         done: None,
         names: HashMap::new(),
+        scalars: HashMap::new(),
+        scalar_writes: Vec::new(),
+        levels: level::Levels::default(),
+        levels_kept: 0,
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();

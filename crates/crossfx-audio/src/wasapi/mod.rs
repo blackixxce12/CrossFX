@@ -232,6 +232,7 @@ mod endpoints;
 mod far_end;
 mod first_defaults;
 mod format;
+mod level;
 mod original;
 pub(crate) mod presence;
 mod probe;
@@ -715,6 +716,20 @@ pub(crate) trait System {
     /// The executable's file name of process `pid`, when it can be read (the probable-processor
     /// hint, [`coexist`]).
     fn process_name(&mut self, pid: u32) -> Option<String>;
+    /// The master volume scalar of the playback endpoint `id` (`IAudioEndpointVolume`), only read:
+    /// `None` when it cannot be (18.3's rule, [`level`]).
+    fn endpoint_scalar(&mut self, id: &str) -> Option<f32>;
+    /// Set the master volume scalar of the FxSound endpoint `id`, with CrossFX's own event context:
+    /// the one volume CrossFX ever writes, and only by 18.3's rule ([`level`]).
+    ///
+    /// # Errors
+    /// When the endpoint refuses.
+    fn set_endpoint_scalar(&mut self, id: &str, scalar: f32) -> Result<(), AudioError>;
+    /// The levels CrossFX last left on the FxSound endpoints, per driver entry
+    /// ([`level::LevelFile`]).
+    fn fxsound_levels(&mut self) -> level::Levels;
+    /// Keep `levels`, replacing what the file held.
+    fn keep_fxsound_levels(&mut self, levels: &level::Levels);
 }
 
 /// Why a far device's loopback could not be opened ([`System::probe_far_end`]).
@@ -806,6 +821,8 @@ struct Windows {
     user_sid: Option<String>,
     /// The start-time one-shot's done-mark ([`first_defaults::DoneMark`]).
     done_mark: first_defaults::DoneMark,
+    /// The levels CrossFX last left on the FxSound endpoints ([`level`]).
+    level_file: level::LevelFile,
 }
 
 impl Windows {
@@ -836,6 +853,7 @@ impl Windows {
             _console: console,
             user_sid: com::session::own_user_sid(),
             done_mark: first_defaults::DoneMark::of_user(),
+            level_file: level::LevelFile::of_user(),
         })
     }
 
@@ -1167,6 +1185,32 @@ impl System for Windows {
         std::path::Path::new(&image)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    fn endpoint_scalar(&mut self, id: &str) -> Option<f32> {
+        let device = self.enumerator.device(id).ok()?;
+        match device.volume_levels() {
+            Ok((scalar, ..)) => Some(scalar),
+            Err(error) => {
+                log::debug!("{id}: its volume cannot be read ({error})");
+                None
+            }
+        }
+    }
+
+    fn set_endpoint_scalar(&mut self, id: &str, scalar: f32) -> Result<(), AudioError> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.set_volume_scalar(scalar))
+            .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))
+    }
+
+    fn fxsound_levels(&mut self) -> level::Levels {
+        self.level_file.read()
+    }
+
+    fn keep_fxsound_levels(&mut self, levels: &level::Levels) {
+        self.level_file.write(levels);
     }
 }
 
@@ -1506,6 +1550,12 @@ pub(crate) struct Engine<S: System> {
     /// When the probable processors are looked at next while the output lane is on an FxSound
     /// endpoint.
     next_processor_look: Instant,
+    /// The levels CrossFX last left on the FxSound endpoints, per driver entry (18.3, [`level`]):
+    /// read at the start, kept as they change.
+    levels: level::Levels,
+    /// The driver entry and the FxSound endpoint the output lane's running stream captures, when
+    /// 18.3's rule looked at it as the stream started: whose level is kept when the stream stops.
+    level_lane: Option<(audio_mode::Entry, String)>,
 }
 
 impl<S: System> Engine<S> {
@@ -1526,6 +1576,7 @@ impl<S: System> Engine<S> {
         }
         // `language` names PipeWire nodes, which Windows has none of, and per-target volumes are
         // CrossFX's own nodes' (U10): the volume a Windows lane plays at is its virtual device's.
+        let levels = system.fxsound_levels();
         let claimed = system.claimed();
         for (direction, endpoint) in claimed.iter() {
             if let Some(endpoint) = endpoint {
@@ -1594,6 +1645,8 @@ impl<S: System> Engine<S> {
             known_processors: options.known_processors.clone(),
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
+            levels,
+            level_lane: None,
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -4330,6 +4383,11 @@ impl<S: System> Engine<S> {
         }
         self.generation += 1;
         plan.generation = self.generation;
+        if direction == DeviceDirection::Output {
+            // Before the volume is first read: the level the stream starts at is the one 18.3's
+            // rule leaves.
+            self.level_at_start(&plan);
+        }
         let volume = match direction {
             DeviceDirection::Output => self.system.watch_volume(&plan.capture, direction),
             DeviceDirection::Input => None,
@@ -4367,16 +4425,126 @@ impl<S: System> Engine<S> {
                 Ok(())
             }
             Err((ended, error)) => {
+                if direction == DeviceDirection::Output {
+                    // No stream ran: nothing of its level to keep when it stops.
+                    self.level_lane = None;
+                }
                 self.take_back(direction, *ended);
                 Err(error)
             }
         }
     }
 
+    // ---- the FxSound endpoint's level (18.3) -------------------------------------------------
+
+    /// 18.3's rule as the output lane starts rendering (the driver design §4.13, D29; [`level`]):
+    /// in a driver mode, while the original FxSound does not run, an FxSound endpoint whose level
+    /// is the original's mirror of the real device's — not the one CrossFX last left there, and
+    /// within a step of the real device's — is set to 100 % once. Nothing else is ever written: not
+    /// the real device's volume or mute, not the FxSound endpoint's mute; in the cable mode,
+    /// nothing at all. The entry and the endpoint are kept for the stop's record
+    /// ([`Self::level_at_stop`]); the endpoint is the one the plan captures, the classifier's for
+    /// the entry now, never one kept by its ID.
+    fn level_at_start(&mut self, plan: &StreamPlan) {
+        self.level_lane = None;
+        let Some(entry) = self.mode.as_ref().and_then(|mode| mode.effective) else {
+            return;
+        };
+        if !level::applies_to(entry) || !self.is_driver(&plan.capture) {
+            return;
+        }
+        self.level_lane = Some((entry, plan.capture.clone()));
+        // Rule 1: never while the original runs (the lane stands aside then anyway).
+        if self.original.is_some() {
+            return;
+        }
+        let (Some(fxsound), Some(real)) = (
+            self.system.endpoint_scalar(&plan.capture),
+            self.system.endpoint_scalar(&plan.render),
+        ) else {
+            return;
+        };
+        let left = self.levels.get(entry).map(|left| left.scalar);
+        if !level::mirrors(fxsound, real, left) {
+            return;
+        }
+        // Re-checked just before the write, by the process list itself rather than the beat's
+        // last look: the original may have started a moment ago and written its mirror since.
+        if let Some(original) = self.system.original_fxsound() {
+            log::info!(
+                "output lane: the original FxSound runs ({original}); the FxSound device's level \
+                 is left alone"
+            );
+            return;
+        }
+        let name = self.friendly_name(&plan.capture);
+        if (fxsound - 1.0).abs() > f32::EPSILON {
+            if let Err(error) = self.system.set_endpoint_scalar(&plan.capture, 1.0) {
+                log::warn!("output lane: could not set {name} to 100 %: {error}");
+                return;
+            }
+            log::info!(
+                "output lane: {name} was at {:.0} %, the real device's level, as the original \
+                 FxSound leaves it: set to 100 %, so that the sound plays at the real device's own \
+                 level",
+                fxsound * 100.0
+            );
+        }
+        self.keep_level(entry, 1.0, name);
+    }
+
+    /// The output lane's stream stops: the FxSound endpoint's level then is CrossFX's own, kept for
+    /// the next start's rule ([`Self::level_at_start`]) — the user's volume keys move that endpoint
+    /// while it is the default. Except where the original may have written it (the driver design
+    /// §4.13 step 6): a stop while it runs, the stand-aside for it included, or one where the
+    /// process list shows it running just before the write. Then the last level CrossFX left stays
+    /// kept, and the next hand-over from the original is set to 100 % again.
+    fn level_at_stop(&mut self) {
+        let Some((entry, endpoint)) = self.level_lane.take() else {
+            return;
+        };
+        if self.original.is_some() {
+            return;
+        }
+        let Some(scalar) = self.system.endpoint_scalar(&endpoint) else {
+            return;
+        };
+        if let Some(original) = self.system.original_fxsound() {
+            log::info!(
+                "output lane: the original FxSound runs ({original}); the FxSound device's level \
+                 is not kept as CrossFX's"
+            );
+            return;
+        }
+        let name = self.friendly_name(&endpoint);
+        self.keep_level(entry, scalar, name);
+    }
+
+    /// Keep `scalar` as the level CrossFX left on `entry`'s FxSound endpoint, named `name`.
+    fn keep_level(&mut self, entry: audio_mode::Entry, scalar: f32, name: String) {
+        let left = level::Left { scalar, name };
+        if self.levels.get(entry) == Some(&left) {
+            return;
+        }
+        self.levels.set(entry, left);
+        self.system.keep_fxsound_levels(&self.levels);
+    }
+
+    /// An endpoint's friendly name, for the log; its ID when it is not listed.
+    fn friendly_name(&self, id: &str) -> String {
+        self.endpoints
+            .iter()
+            .find(|endpoint| endpoint.id == id)
+            .map_or_else(|| id.to_owned(), |endpoint| endpoint.friendly_name.clone())
+    }
+
     /// Stop a lane's stream, handing its default back first, keeping it, or leaving it to the
     /// original FxSound.
     fn stop_lane(&mut self, direction: DeviceDirection, how: Stop) {
         let playing = self.lanes.get(direction).stream.is_some();
+        if direction == DeviceDirection::Output && playing {
+            self.level_at_stop();
+        }
         match how {
             Stop::Keep => {}
             Stop::HandBack => self.release(direction),

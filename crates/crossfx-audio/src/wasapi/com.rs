@@ -667,6 +667,24 @@ impl Device {
         }
     }
 
+    /// Set the endpoint's master volume scalar to `scalar`, with CrossFX's own event context
+    /// ([`VOLUME_CONTEXT`]), so that the change notification it makes is known for CrossFX's. Only
+    /// ever called on the FxSound endpoint by 18.3's rule (`super::level`): the real device's
+    /// volume is never written.
+    ///
+    /// # Errors
+    /// When the endpoint has no volume control, or refuses the level.
+    #[allow(unsafe_code)]
+    pub(crate) fn set_volume_scalar(&self, scalar: f32) -> windows_core::Result<()> {
+        // SAFETY: the device is alive; the control is owned by this frame; the context GUID is a
+        // constant that outlives the call.
+        let context = VOLUME_CONTEXT;
+        unsafe {
+            let volume = self.0.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?;
+            volume.SetMasterVolumeLevelScalar(scalar.clamp(0.0, 1.0), &raw const context)
+        }
+    }
+
     /// The endpoint's own volume, watched: every change sent to `events` as
     /// [`Event::Volume`] for `direction`, until the returned value is dropped.
     ///
@@ -735,6 +753,11 @@ impl Drop for MixFormatPtr {
 // ---------------------------------------------------------------------------------------------
 // The endpoint volume
 // ---------------------------------------------------------------------------------------------
+
+/// The event context CrossFX's one volume write carries (`Device::set_volume_scalar`): what tells
+/// its own change notification from the user's and from the original FxSound's, each of which
+/// arrives with a context of its own.
+pub(crate) const VOLUME_CONTEXT: GUID = GUID::from_u128(0x6b1f_0c3e_5a2d_4c8e_9f17_3d4a_8b2e_7c61);
 
 /// An endpoint's volume control, watched (`Device::volume`).
 pub(crate) struct EndpointVolume {

@@ -1,0 +1,349 @@
+//! The FxSound endpoint's level after the original FxSound (item 3.15's 18.3; the driver design
+//! §4.13, D29).
+//!
+//! In the lane modes the output lane applies the virtual endpoint's own volume after the chain
+//! ([`super::com::gain_of`]), and the real device's own volume applies on top. The original FxSound
+//! since 1.2.16 keeps "FxSound Speakers" at the real device's level, mirrored both ways (its
+//! `sndDevicesVolCallbacks.cpp`: the real device's `GetMasterVolumeLevelScalar` is written onto the
+//! FxSound endpoint with `SetMasterVolumeLevelScalar`, the scalar itself). So a lane that takes the
+//! FxSound endpoint after the original plays at real × real: at 40 % on both, about twice the
+//! attenuation the user heard from the original.
+//!
+//! The rule, at a lane start in a driver mode (`fxsound-crossfx` or `fxsound-other`) while the
+//! original does not run: the FxSound endpoint's scalar `L_f` **is the original's mirror** when it
+//! is not the one CrossFX last left there (`L_c`, kept here) and equals the real device's `L_r`
+//! within [`MIRROR_EPSILON`] ([`mirrors`]). Then the FxSound endpoint — never the real device — is
+//! set to 100 % once, and `L_c = 1.0` is kept: the heard level becomes the real device's own, the
+//! one the original played at. Otherwise nothing is written. When the lane stops, the endpoint's
+//! scalar then is kept as `L_c`, so a level the user set while CrossFX processed is CrossFX's own
+//! the next time — except at a stop made for the original, or while it may have written the
+//! mirror (the engine decides that). The real device's volume and mute, the FxSound endpoint's
+//! mute, a level saved for putting back later (FxSound's #655): never.
+//!
+//! The file is `%LOCALAPPDATA%\CrossFX\fxsound-level.toml`, one table per entry, keyed by the
+//! entry and never by an endpoint ID (the endpoint is the one the classifier finds for the entry
+//! at the time; AGENTS.md §6 — FxSound re-creates its endpoint with a new GUID):
+//!
+//! ```toml
+//! [fxsound-other]
+//! scalar = 1.0
+//! name = "Динамики (FxSound Audio Enhancer)"
+//! ```
+//!
+//! `name` is for the log only. CrossFX 1.0 has no such file: absent, it is read as nothing left
+//! (no 1.0 file changes); an unreadable or malformed one counts as absent, table by table. Written
+//! whole, to a temporary file renamed over it.
+
+use std::path::PathBuf;
+
+use crossfx_core::Settings;
+use crossfx_core::audio_mode::Entry;
+
+/// The file's name, in CrossFX's local folder ([`Settings::local_dir`]).
+const FILE_NAME: &str = "fxsound-level.toml";
+
+/// How far apart two scalars may be and still be one level: one keyboard volume step (2 %). The
+/// original copies the scalar itself, and FxSound's #655 reports its mirror drifting by up to two
+/// steps of its own rounding ("33 → 31"), which this still counts as a mirror.
+pub(crate) const MIRROR_EPSILON: f32 = 0.02;
+
+/// What `f32` arithmetic on two scalars read back from Windows adds to a difference of exactly one
+/// step (0.33 − 0.31 is 0.020000005 in `f32`).
+const READ_SLACK: f32 = 1e-4;
+
+/// The level CrossFX last left on an entry's FxSound endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Left {
+    /// The endpoint's master volume scalar, 0.0–1.0.
+    pub(crate) scalar: f32,
+    /// The endpoint's friendly name when it was written: for the log only.
+    pub(crate) name: String,
+}
+
+/// What the file keeps, per driver entry.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Levels {
+    /// Entry 3, `fxsound-crossfx`.
+    pub(crate) crossfx: Option<Left>,
+    /// Entry 4, `fxsound-other`.
+    pub(crate) other: Option<Left>,
+}
+
+impl Levels {
+    /// What is kept for `entry`; nothing for an entry that is not a driver's.
+    pub(crate) const fn get(&self, entry: Entry) -> Option<&Left> {
+        match entry {
+            Entry::FxsoundCrossfx => self.crossfx.as_ref(),
+            Entry::FxsoundOther => self.other.as_ref(),
+            Entry::Apo | Entry::Cable => None,
+        }
+    }
+
+    /// Keep `left` for `entry`; an entry that is not a driver's keeps nothing.
+    pub(crate) fn set(&mut self, entry: Entry, left: Left) {
+        match entry {
+            Entry::FxsoundCrossfx => self.crossfx = Some(left),
+            Entry::FxsoundOther => self.other = Some(left),
+            Entry::Apo | Entry::Cable => {}
+        }
+    }
+}
+
+/// Whether the entries `entry` names are the ones the rule is for: the two driver modes. The cable
+/// is never touched (nothing mirrors a cable's volume), and the APO has no endpoint of its own.
+pub(crate) const fn applies_to(entry: Entry) -> bool {
+    matches!(entry, Entry::FxsoundCrossfx | Entry::FxsoundOther)
+}
+
+/// Whether `a` and `b` are one level ([`MIRROR_EPSILON`]).
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= MIRROR_EPSILON + READ_SLACK
+}
+
+/// Whether the FxSound endpoint at `fxsound` is the original's mirror of the real device at
+/// `real`, CrossFX having last left `left` there (the driver design §4.13 step 4): `left` absent or
+/// more than a step from `fxsound`, **and** `fxsound` within a step of `real`.
+pub(crate) fn mirrors(fxsound: f32, real: f32, left: Option<f32>) -> bool {
+    left.is_none_or(|left| !near(fxsound, left)) && near(fxsound, real)
+}
+
+/// Whether `scalar` is a level at all: finite, 0.0–1.0.
+fn is_level(scalar: f32) -> bool {
+    scalar.is_finite() && (0.0..=1.0).contains(&scalar)
+}
+
+/// Where the levels are kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LevelFile {
+    /// `None` when Windows names no local application data folder: nothing is kept.
+    path: Option<PathBuf>,
+}
+
+impl LevelFile {
+    /// The user's file, in CrossFX's local folder (`%LOCALAPPDATA%\CrossFX`): the folder the shell
+    /// names, not the environment.
+    pub(crate) fn of_user() -> Self {
+        Self {
+            path: Settings::local_dir().map(|dir| dir.join(FILE_NAME)),
+        }
+    }
+
+    /// A file at `path`: a test's own.
+    #[cfg(test)]
+    pub(crate) const fn at(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// What the file keeps; nothing for a file that is not there or cannot be read.
+    pub(crate) fn read(&self) -> Levels {
+        let Some(path) = self.path.as_ref() else {
+            return Levels::default();
+        };
+        match std::fs::read_to_string(path) {
+            Ok(text) => parse(&text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Levels::default(),
+            Err(error) => {
+                log::warn!("{}: {error}; taken as no level kept", path.display());
+                Levels::default()
+            }
+        }
+    }
+
+    /// Keep `levels`, replacing the file.
+    pub(crate) fn write(&self, levels: &Levels) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let temporary = path.with_extension("toml.tmp");
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&temporary, render(levels)))
+            .and_then(|()| std::fs::rename(&temporary, path));
+        if let Err(error) = written {
+            log::warn!("{}: {error}", path.display());
+        }
+    }
+}
+
+/// The two tables' names.
+const CROSSFX_TABLE: &str = "fxsound-crossfx";
+const OTHER_TABLE: &str = "fxsound-other";
+
+/// The levels a file's `text` keeps. A table that is not there, or has no level in it, is nothing
+/// kept for its entry; a file that is no TOML at all keeps nothing.
+pub(crate) fn parse(text: &str) -> Levels {
+    let table: toml::Table = match text.parse() {
+        Ok(table) => table,
+        Err(error) => {
+            log::warn!("the FxSound endpoint's level file is unreadable ({error}); taken as none");
+            return Levels::default();
+        }
+    };
+    let left = |name: &str| -> Option<Left> {
+        let entry = table.get(name)?.as_table()?;
+        // A whole number is a level too (`scalar = 1`).
+        let scalar = entry.get("scalar").and_then(|value| {
+            value
+                .as_float()
+                .or_else(|| value.as_integer().map(|i| i as f64))
+        })?;
+        #[allow(clippy::cast_possible_truncation)]
+        let scalar = scalar as f32;
+        is_level(scalar).then(|| Left {
+            scalar,
+            name: entry
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        })
+    };
+    Levels {
+        crossfx: left(CROSSFX_TABLE),
+        other: left(OTHER_TABLE),
+    }
+}
+
+/// The file `levels` is kept as.
+pub(crate) fn render(levels: &Levels) -> String {
+    let mut text = String::from(
+        "# The level CrossFX last left on the FxSound endpoint, per sound mode, so that a start \
+         after the original\n# FxSound can tell its mirror of the real device's volume from the \
+         user's own level. Written by CrossFX itself.\n",
+    );
+    for (table, left) in [
+        (CROSSFX_TABLE, levels.crossfx.as_ref()),
+        (OTHER_TABLE, levels.other.as_ref()),
+    ] {
+        let Some(left) = left else { continue };
+        let mut entry = toml::Table::new();
+        entry.insert(
+            "scalar".to_owned(),
+            toml::Value::Float(f64::from(left.scalar)),
+        );
+        entry.insert("name".to_owned(), toml::Value::String(left.name.clone()));
+        let mut outer = toml::Table::new();
+        outer.insert(table.to_owned(), toml::Value::Table(entry));
+        text.push_str(&toml::to_string(&outer).unwrap_or_default());
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn left(scalar: f32) -> Left {
+        Left {
+            scalar,
+            name: "FxSound Speakers".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_mirror_is_the_fxsound_level_on_the_real_one_and_not_crossfx_s_own() {
+        // No level kept (as after 1.0, or the first time): equal levels are the mirror.
+        assert!(mirrors(0.4, 0.4, None));
+        // #655's drift of two steps of the original's own rounding (33 → 31) is still one.
+        assert!(mirrors(0.31, 0.33, None));
+        assert!(mirrors(0.33, 0.31, None));
+        // More than a step apart: the user's own level.
+        assert!(!mirrors(0.30, 0.33, None));
+        assert!(!mirrors(1.0, 0.4, None));
+        // CrossFX left a level that differs: the original wrote the endpoint since.
+        assert!(mirrors(0.4, 0.4, Some(1.0)));
+        // The level is the one CrossFX left: the user's own, even where it equals the real one.
+        assert!(!mirrors(0.4, 0.4, Some(0.4)));
+        assert!(!mirrors(0.41, 0.4, Some(0.4)));
+    }
+
+    #[test]
+    fn levels_read_back_as_they_were_written_entry_by_entry() {
+        let levels = Levels {
+            crossfx: Some(left(1.0)),
+            other: Some(Left {
+                scalar: 0.35,
+                name: "Динамики (FxSound Audio Enhancer)".to_owned(),
+            }),
+        };
+        assert_eq!(parse(&render(&levels)), levels);
+        let one = Levels {
+            other: Some(left(0.5)),
+            ..Levels::default()
+        };
+        let text = render(&one);
+        assert!(text.contains("[fxsound-other]"), "{text}");
+        assert!(!text.contains("fxsound-crossfx"), "{text}");
+        assert_eq!(parse(&text), one);
+        assert_eq!(one.get(Entry::FxsoundOther), Some(&left(0.5)));
+        assert_eq!(one.get(Entry::FxsoundCrossfx), None);
+        assert_eq!(one.get(Entry::Cable), None);
+    }
+
+    #[test]
+    fn a_file_that_is_damaged_keeps_nothing_or_only_what_reads() {
+        assert_eq!(parse(""), Levels::default());
+        assert_eq!(parse("not toml at all ]]"), Levels::default());
+        // A table with no level, or one out of range, is nothing for that entry alone.
+        let text = "[fxsound-crossfx]\nscalar = \"loud\"\n[fxsound-other]\nscalar = 1\n";
+        assert_eq!(
+            parse(text),
+            Levels {
+                crossfx: None,
+                other: Some(Left {
+                    scalar: 1.0,
+                    name: String::new(),
+                }),
+            }
+        );
+        assert_eq!(
+            parse("[fxsound-other]\nscalar = 1.5\n"),
+            Levels::default(),
+            "no level above 100 %"
+        );
+        assert_eq!(parse("[fxsound-other]\nscalar = nan\n"), Levels::default());
+        // Keys nobody wrote are left alone, as a later version's might be.
+        assert_eq!(
+            parse("version = 2\n[fxsound-other]\nscalar = 0.5\nname = \"x\"\nextra = true\n")
+                .other
+                .map(|left| left.scalar),
+            Some(0.5)
+        );
+    }
+
+    #[test]
+    fn the_file_is_kept_whole_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("crossfx-level-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = LevelFile::at(dir.join(FILE_NAME));
+        assert_eq!(file.read(), Levels::default(), "no file: nothing kept");
+        let levels = Levels {
+            other: Some(left(1.0)),
+            ..Levels::default()
+        };
+        file.write(&levels);
+        assert_eq!(file.read(), levels);
+        assert!(!dir.join("fxsound-level.toml.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_user_s_file_is_crossfx_s_own_and_local_to_the_machine() {
+        // T-U21's rule for this file too: only built, nothing read or written there.
+        let Some(path) = LevelFile::of_user().path else {
+            return;
+        };
+        assert!(
+            path.ends_with(std::path::Path::new("CrossFX").join(FILE_NAME)),
+            "{path:?}"
+        );
+        assert_eq!(path.parent(), Settings::local_dir().as_deref());
+        assert!(
+            !path
+                .components()
+                .any(|part| part.as_os_str().eq_ignore_ascii_case("fxsound")),
+            "never the original's own folder: {path:?}"
+        );
+    }
+}
