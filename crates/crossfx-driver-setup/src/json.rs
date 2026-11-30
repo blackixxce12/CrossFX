@@ -76,6 +76,22 @@ pub fn setup_lines(facts: &Facts) -> Vec<String> {
     lines
 }
 
+/// The word `install`'s line `setup.action=<word>` gives the setup program's finish page for a
+/// changing row (rows 11, 7, 8): `install`, `update` or `repair`; `None` for a row that changes
+/// nothing. Printed before the transaction runs, so only its exit code says whether it succeeded
+/// (`packaging/windows/crossfx.iss`, `DriverOutcome`). The uninstall's `remove` says
+/// `setup.kept=<instance id>` where R1 keeps CrossFX's device because the original FxSound is
+/// installed.
+#[must_use]
+pub const fn setup_action(action: &Action) -> Option<&'static str> {
+    match action {
+        Action::Install { .. } => Some("install"),
+        Action::Update { .. } => Some("update"),
+        Action::Repair { .. } => Some("repair"),
+        Action::Nothing { .. } => None,
+    }
+}
+
 fn devnode(d: &DevnodeInfo, ownership: Ownership) -> Value {
     json!({
         "instance_id": d.instance_id,

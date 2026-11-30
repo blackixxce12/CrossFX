@@ -551,6 +551,12 @@ fn t_u4_a_full_install_runs_e0_to_e6_in_order_and_commits_the_record() {
         },
     );
     assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+    // The setup program's finish page reads this line (crossfx.iss).
+    assert!(
+        report.lines.iter().any(|l| l == "setup.action=install"),
+        "{:#?}",
+        report.lines
+    );
     let changes: Vec<String> = fake
         .changes()
         .iter()
@@ -849,6 +855,7 @@ fn t_u4_row_7_updates_crossfxs_device_and_keeps_its_record_id() {
     });
     let report = install(&mut fake, &mut record);
     assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+    assert!(report.lines.iter().any(|l| l == "setup.action=update"));
     let after = read(&record).unwrap();
     assert_eq!(after.record_id, before.record_id);
     assert_eq!(after.state, Some(RecordState::Installed));
@@ -976,6 +983,7 @@ fn t_u4_row_8_repairs_crossfxs_device() {
     d.started = false;
     let report = install(&mut fake, &mut record);
     assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+    assert!(report.lines.iter().any(|l| l == "setup.action=repair"));
     let d = fake.devnode_mut(&instance).unwrap();
     assert!(d.working());
     assert!(
@@ -1115,6 +1123,15 @@ fn t_u5_r1_fxsounds_product_keeps_the_device_and_deletes_the_record() {
         assert_eq!(fake.store.len(), store_before);
         assert!(fake.changes().is_empty(), "{:?}", fake.changes());
         assert!(report.lines.iter().any(|l| l.contains("ROOT\\MEDIA\\0007")));
+        // The uninstaller's text names it from this line (crossfx.iss).
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.as_str() == "setup.kept=ROOT\\MEDIA\\0007"),
+            "{:#?}",
+            report.lines
+        );
         // A later CrossFX finds the device by its tag (row 4) once FxSound is gone.
         fake.product = ProductQuery::NotInstalled;
         assert!(matches!(

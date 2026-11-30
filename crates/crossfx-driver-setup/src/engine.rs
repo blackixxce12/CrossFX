@@ -669,6 +669,10 @@ fn transaction<O: Os, S: RecordStore, C: Clock>(
     action: &Action,
 ) -> Exit {
     run.say(format!("row {}: {action:?}", action.row()));
+    // What the setup program's finish page says on exit 0 (crossfx.iss, PlanValue).
+    if let Some(done) = crate::json::setup_action(action) {
+        run.say(format!("setup.action={done}"));
+    }
     let app_dir = match run.begin() {
         Ok(dir) => dir,
         Err(exit) => return exit,
@@ -1176,6 +1180,8 @@ fn remove_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> Ex
                         "R1: the original FxSound is installed; CrossFX's device {instance} \
                          stays, with its tag, for a later CrossFX to remove once FxSound is gone"
                     ));
+                    // The uninstaller names that device (crossfx.iss, PlanValue).
+                    run.say(format!("setup.kept={instance}"));
                 } else {
                     run.say(
                         "R1: the original FxSound is installed; nothing is changed on the system",
