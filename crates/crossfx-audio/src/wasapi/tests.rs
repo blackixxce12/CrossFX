@@ -32,6 +32,13 @@ enum Did {
 /// A running stream's switch for ending it as though by itself, and the outcome it then reports.
 type EndSwitch = (Arc<AtomicBool>, Arc<std::sync::Mutex<Outcome>>);
 
+/// The account the engine runs as in these tests, and another account of the same PC.
+const OWNER_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-500";
+const OTHER_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+
+// The FxSound driver's first defaults and the coexistence rules (the driver design §4.5, §4.7).
+mod coexistence;
+
 /// The system the tests describe.
 struct Fake {
     endpoints: Vec<Endpoint>,
@@ -86,6 +93,51 @@ struct Fake {
     exclusive: Vec<String>,
     /// What a scan of the driver's devnodes and the install finds ([`System::driver_scan`]).
     scan: driver::Scan,
+    /// This session is the console session ([`System::console_session`]).
+    console: bool,
+    /// What taking a hand-over mutex finds ([`System::lane_lock`]).
+    lock: FakeLock,
+    /// The hand-over mutexes taken and let go of, in order.
+    locks: Arc<std::sync::Mutex<Vec<LockDid>>>,
+    /// The account the engine runs as.
+    user_sid: Option<String>,
+    /// The `RecordId` the done-mark names.
+    done: Option<String>,
+    /// The processes' executable names ([`System::process_name`]).
+    names: HashMap<u32, String>,
+}
+
+/// What a fake hand-over mutex does when taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FakeLock {
+    Free,
+    /// Another session's lane, or a squatter, holds it.
+    Busy,
+    /// Its DACL denies this user.
+    Denied,
+}
+
+/// A hand-over mutex taken, or let go of, for an endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LockDid {
+    Taken(String),
+    Released(String),
+}
+
+/// A fake hand-over mutex: says when it is let go of.
+struct FakeMutex {
+    endpoint: String,
+    log: Arc<std::sync::Mutex<Vec<LockDid>>>,
+}
+
+impl coexist::LaneLock for FakeMutex {}
+
+impl Drop for FakeMutex {
+    fn drop(&mut self) {
+        if let Ok(mut log) = self.log.lock() {
+            log.push(LockDid::Released(self.endpoint.clone()));
+        }
+    }
 }
 
 impl Fake {
@@ -335,6 +387,42 @@ impl System for Fake {
         self.probed.push(id.to_owned());
         self.far_refused.map_or(Ok(()), Err)
     }
+
+    fn console_session(&mut self) -> bool {
+        self.console
+    }
+
+    fn lane_lock(&mut self, endpoint: &str) -> coexist::LockAttempt {
+        match self.lock {
+            FakeLock::Free => {
+                if let Ok(mut log) = self.locks.lock() {
+                    log.push(LockDid::Taken(endpoint.to_owned()));
+                }
+                coexist::LockAttempt::Taken(Box::new(FakeMutex {
+                    endpoint: endpoint.to_owned(),
+                    log: Arc::clone(&self.locks),
+                }))
+            }
+            FakeLock::Busy => coexist::LockAttempt::Busy,
+            FakeLock::Denied => coexist::LockAttempt::Denied,
+        }
+    }
+
+    fn user_sid(&mut self) -> Option<String> {
+        self.user_sid.clone()
+    }
+
+    fn defaults_done(&mut self) -> Option<String> {
+        self.done.clone()
+    }
+
+    fn mark_defaults_done(&mut self, record_id: &str) {
+        self.done = Some(record_id.to_owned());
+    }
+
+    fn process_name(&mut self, pid: u32) -> Option<String> {
+        self.names.get(&pid).cloned()
+    }
 }
 
 /// An engine on a [`Fake`], the GUI's end of its notifications, and a clock the test moves.
@@ -444,6 +532,12 @@ fn harness_kept(
         mic_raw: Some(true),
         exclusive: Vec::new(),
         scan: driver::Scan::default(),
+        console: true,
+        lock: FakeLock::Free,
+        locks: Arc::default(),
+        user_sid: Some(OWNER_SID.to_owned()),
+        done: None,
+        names: HashMap::new(),
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();

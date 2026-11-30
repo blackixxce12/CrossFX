@@ -1252,6 +1252,11 @@ impl App {
             // The sound mode's resolution (Windows): shown by the selector, `--status` and the
             // notices N7 and A9, which are later packages' (S2, S3); nothing to keep yet.
             AudioToUi::AudioMode(_) => {}
+            // A probable other processor of the FxSound device (Windows; the driver design §4.7):
+            // notice N10 with its "Step aside for <name>" button, which sends
+            // `UiToAudio::StepAsideFor` and keeps the name in the settings, is a later package's
+            // (W7); nothing is done on the hint alone.
+            AudioToUi::ProbableProcessor { .. } => {}
         }
     }
 
@@ -4572,6 +4577,9 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         want_default: settings.power,
         output_enabled: settings.lane_enabled(DeviceDirection::Output),
         audio_mode: settings.audio_mode.clone(),
+        // The known-processors list the notice N10's answers build is kept with the settings by a
+        // later package (W7); until then it starts empty.
+        known_processors: Vec::new(),
     }
 }
 
@@ -4685,6 +4693,10 @@ fn engine_error_notice(message: &str) -> String {
         // 1.0 showed for the same hold, until the notices N1–N3 of their own (W7) replace it.
         || is(AudioError::VirtualDeviceInExclusiveUse)
         || is(AudioError::DeviceInExclusiveUse)
+        // Its coexistence rules (§4.7): another session's CrossFX, or another program processing
+        // the FxSound device, has the device — the same sentence until N8 and N9 of their own (W7).
+        || is(AudioError::SteppedAsideForAnotherSession)
+        || is(AudioError::SteppedAsideForAnotherProgram)
     {
         "The audio device is unavailable"
     } else if message.starts_with(unavailable.trim_end()) {
@@ -8594,6 +8606,14 @@ mod tests {
             ),
             (
                 AudioError::DeviceInExclusiveUse,
+                "The audio device is unavailable",
+            ),
+            (
+                AudioError::SteppedAsideForAnotherSession,
+                "The audio device is unavailable",
+            ),
+            (
+                AudioError::SteppedAsideForAnotherProgram,
                 "The audio device is unavailable",
             ),
             (

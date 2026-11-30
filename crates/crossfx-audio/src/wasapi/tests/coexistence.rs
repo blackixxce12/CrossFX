@@ -1,0 +1,876 @@
+//! The FxSound driver's first defaults and the coexistence rules against the fake system (the
+//! driver design §4.5 and §4.7): T-U6's arrival rows, T-U32's one-shot rows, T-U23 (the console
+//! rule and the hand-over mutex, its squatting cases included), the fight guard and T-U24 (the
+//! probable-processor hint). Nothing here touches the machine: no default is written, no mutex
+//! made, no session read.
+
+use crossfx_core::fxvad::{DefaultsBefore, DefaultsRestore, Record};
+
+use super::super::driver::tests::{
+    OURS, RECORD_ID, our_devnode, our_fxsound, our_record, setup_install, their_devnode,
+    their_fxsound,
+};
+use super::*;
+
+// ---- fixtures ---------------------------------------------------------------------------------
+
+/// `DefaultsBefore` with every role on `id`, or none.
+fn before_all(id: Option<&str>) -> DefaultsBefore {
+    let id = id.map(str::to_owned);
+    DefaultsBefore {
+        console: id.clone(),
+        multimedia: id.clone(),
+        communications: id,
+    }
+}
+
+/// CrossFX's record with `DefaultsRestore = pending`, `DefaultsBefore` every role on `before` and
+/// `DefaultsUser` `user`.
+fn pending(before: Option<&str>, user: Option<&str>) -> Record {
+    Record {
+        defaults_before: before_all(before),
+        defaults_restore: Some(DefaultsRestore::Pending),
+        defaults_user: user.map(str::to_owned),
+        ..our_record()
+    }
+}
+
+/// The first start after the restart that installed CrossFX's driver: the speakers, the
+/// headphones, the driver's endpoint — every playback role on it, as #701 measured — and the
+/// microphone, with `record` and the devnode scanned.
+fn after_the_restart(options: &StartOptions, record: Record) -> Harness {
+    let mut h = harness_with(
+        vec![speakers(), headphones(), our_fxsound(), microphone()],
+        all_roles(&our_fxsound().id),
+        all_roles(&microphone().id),
+        options,
+    );
+    h.fake().scan = driver::Scan {
+        devnodes: vec![our_devnode()],
+        install: driver::InstallFacts {
+            record: Some(record),
+            ..setup_install()
+        },
+    };
+    h
+}
+
+fn mode(mode: AudioMode) -> StartOptions {
+    StartOptions {
+        audio_mode: mode,
+        ..StartOptions::default()
+    }
+}
+
+fn power_off() -> StartOptions {
+    StartOptions {
+        want_default: false,
+        ..StartOptions::default()
+    }
+}
+
+/// The playback defaults' writes the engine made, in order.
+fn writes(h: &Harness) -> Vec<(String, Role)> {
+    h.did()
+        .into_iter()
+        .filter_map(|did| match did {
+            Did::SetDefault(OUT, id, role) => Some((id, role)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn output_stream(h: &Harness) -> Option<(String, String)> {
+    h.engine
+        .lanes
+        .output
+        .stream
+        .as_ref()
+        .map(|stream| (stream.plan().capture.clone(), stream.plan().render.clone()))
+}
+
+fn errors(messages: &[AudioToUi]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            AudioToUi::Error { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `id` arrives, and Windows makes it the default in every playback role at once.
+fn arrives_with_every_role(h: &mut Harness, id: &Endpoint) {
+    h.fake().endpoints.push(id.clone());
+    h.fake().defaults.output = all_roles(&id.id);
+    let mut events = vec![Event::Devices];
+    events.extend(Role::ALL.into_iter().map(|role| Event::DefaultChanged {
+        direction: OUT,
+        role,
+        id: Some(id.id.clone()),
+    }));
+    h.burst(events);
+    h.tick(SUPERVISOR_PERIOD);
+}
+
+// ---- the start-time one-shot (§4.5 rule 1; T-U32's engine rows) -------------------------------
+
+/// The first start after the exit-30 boot, the power on and `auto` on CrossFX's own driver: the
+/// lane stands on the record's endpoint and claims console and multimedia, so the one-shot puts
+/// back communications only — to `DefaultsBefore`'s device — and writes the done-mark.
+#[test]
+fn the_one_shot_puts_calls_back_and_leaves_the_playback_roles_to_the_lane_on_the_endpoint() {
+    let mut h = after_the_restart(
+        &StartOptions::default(),
+        pending(Some(&headphones().id), Some(OWNER_SID)),
+    );
+    h.start();
+    assert_eq!(
+        writes(&h).first(),
+        Some(&(headphones().id, Role::Communications)),
+        "communications first, before the lane's claim: {:?}",
+        h.did()
+    );
+    assert_eq!(
+        h.defaults(OUT),
+        playback_on(&our_fxsound().id, &headphones().id)
+    );
+    assert_eq!(
+        output_stream(&h).map(|(capture, _)| capture),
+        Some(our_fxsound().id)
+    );
+    assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+    // The lane hands its two roles back to the real device on stop; communications stays.
+    h.engine.shutdown();
+    let after = h.defaults(OUT);
+    for role in Role::ALL {
+        assert_ne!(after.get(role), Some(our_fxsound().id.as_str()), "{role:?}");
+    }
+}
+
+/// A later start finds the done-mark naming the record: nothing is touched.
+#[test]
+fn a_later_start_with_the_done_mark_touches_nothing() {
+    let mut h = after_the_restart(&power_off(), pending(Some(&speakers().id), Some(OWNER_SID)));
+    h.fake().done = Some(RECORD_ID.to_owned());
+    h.start();
+    assert_eq!(writes(&h), [], "no role moved by the one-shot");
+    assert_eq!(h.engine.one_shot, first_defaults::OneShot::Closed);
+}
+
+/// The power off at the first start, the effective mode a driver mode on the record's endpoint:
+/// all three roles go back (the sound plays straight to the speakers, as the power off promises),
+/// and the power turned on later claims console and multimedia from the speakers as usual.
+#[test]
+fn with_the_power_off_every_role_on_the_endpoint_goes_back_and_the_power_on_claims_two() {
+    let mut h = after_the_restart(&power_off(), pending(Some(&speakers().id), Some(OWNER_SID)));
+    h.start();
+    assert_eq!(
+        writes(&h),
+        every_role(OUT, &speakers().id)
+            .into_iter()
+            .map(|did| match did {
+                Did::SetDefault(_, id, role) => (id, role),
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+    h.forget();
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    assert_eq!(
+        h.defaults(OUT),
+        playback_on(&our_fxsound().id, &speakers().id),
+        "the lane claims console and multimedia; communications stays on the speakers"
+    );
+    h.engine.shutdown();
+    assert_eq!(
+        h.defaults(OUT),
+        all_roles(&speakers().id),
+        "and hands them back"
+    );
+}
+
+/// The cable mode: the lane does not stand on the endpoint, so every role on it goes back — and
+/// the cable's claim then takes the playback roles from the speakers, never from the FxSound
+/// endpoint, so its hand-back returns them to the speakers.
+#[test]
+fn in_the_cable_mode_every_role_goes_back_before_the_cable_claims_two() {
+    let [cable_in, cable_out] = cable();
+    let mut h = after_the_restart(
+        &mode(AudioMode::Cable),
+        pending(Some(&speakers().id), Some(OWNER_SID)),
+    );
+    h.fake()
+        .endpoints
+        .extend([cable_in.clone(), cable_out.clone()]);
+    h.start();
+    let did = writes(&h);
+    assert_eq!(
+        did[..3],
+        [
+            (speakers().id, Role::Console),
+            (speakers().id, Role::Multimedia),
+            (speakers().id, Role::Communications)
+        ]
+    );
+    assert_eq!(h.defaults(OUT), playback_on(&cable_in.id, &speakers().id));
+    h.engine.shutdown();
+    assert_eq!(h.defaults(OUT), all_roles(&speakers().id));
+}
+
+/// A driver mode whose target is another FxSound endpoint: no lane stands on the record's, and
+/// every role on it goes back.
+#[test]
+fn a_driver_mode_on_another_fxsound_endpoint_has_every_role_put_back() {
+    let mut h = after_the_restart(
+        &mode(AudioMode::FxsoundOther),
+        pending(Some(&speakers().id), Some(OWNER_SID)),
+    );
+    h.fake().endpoints.push(their_fxsound());
+    h.fake().scan.devnodes.push(their_devnode());
+    h.start();
+    assert_eq!(
+        writes(&h)[..3],
+        [
+            (speakers().id, Role::Console),
+            (speakers().id, Role::Multimedia),
+            (speakers().id, Role::Communications)
+        ]
+    );
+    assert_eq!(
+        output_stream(&h).map(|(capture, _)| capture),
+        Some(their_fxsound().id)
+    );
+}
+
+/// A start that does not see the endpoint yet writes nothing; its arrival in this run evaluates
+/// the one-shot again.
+#[test]
+fn a_start_before_the_endpoint_writes_nothing_and_its_arrival_acts() {
+    let mut h = after_the_restart(&power_off(), pending(Some(&speakers().id), Some(OWNER_SID)));
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != our_fxsound().id);
+    h.fake().defaults.output = all_roles(&speakers().id);
+    h.start();
+    assert_eq!(writes(&h), []);
+    assert_eq!(
+        h.fake().done,
+        None,
+        "nothing written: the next start looks again"
+    );
+    arrives_with_every_role(&mut h, &our_fxsound());
+    assert_eq!(h.defaults(OUT), all_roles(&speakers().id));
+    assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+}
+
+/// An `.msi` install: the record says `pending` always, though its session-0 restore put every
+/// role back. The one-shot finds no role on the endpoint and only writes the done-mark.
+#[test]
+fn a_pending_record_with_no_role_left_on_the_endpoint_only_writes_the_done_mark() {
+    let mut h = after_the_restart(&power_off(), pending(Some(&speakers().id), Some(OWNER_SID)));
+    h.fake().defaults.output = all_roles(&speakers().id);
+    h.start();
+    assert_eq!(writes(&h), []);
+    assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+}
+
+/// A wait for the hand-over ends when the endpoint goes meanwhile: the lane is not held up.
+#[test]
+fn a_wait_for_the_hand_over_ends_with_the_endpoint() {
+    let mut h = after_the_restart(&StartOptions::default(), pending(None, None));
+    h.fake().lock = FakeLock::Busy;
+    h.start();
+    assert!(matches!(
+        h.engine.one_shot,
+        first_defaults::OneShot::Waiting(_)
+    ));
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != our_fxsound().id);
+    h.event(Event::Devices);
+    assert_eq!(h.engine.one_shot, first_defaults::OneShot::Open);
+    assert_eq!(h.fake().done, None);
+}
+
+/// A role the user moved meanwhile no longer sits on the endpoint, and is left where they put it.
+#[test]
+fn a_role_the_user_moved_meanwhile_is_left_alone() {
+    let mut h = after_the_restart(&power_off(), pending(Some(&speakers().id), Some(OWNER_SID)));
+    h.fake()
+        .defaults
+        .output
+        .set(Role::Communications, Some(headphones().id));
+    h.start();
+    assert_eq!(
+        writes(&h),
+        [
+            (speakers().id, Role::Console),
+            (speakers().id, Role::Multimedia)
+        ]
+    );
+    assert_eq!(
+        h.defaults(OUT).get(Role::Communications),
+        Some(headphones().id.as_str())
+    );
+}
+
+/// `DefaultsBefore` none (a role kept at install) or its device gone: the fallback target — the
+/// one-shot's own `choose_device` call on the real devices only, whatever the lane does — never
+/// the FxSound endpoint, never a cable. With nothing but FxSound endpoints and cables the role is
+/// kept and the done-mark written all the same.
+#[test]
+fn without_the_old_device_the_fallback_target_is_a_real_device_or_the_role_is_kept() {
+    let [cable_in, cable_out] = cable();
+    for before in [None, Some("{0.0.0.00000000}.{gone}")] {
+        let mut h = after_the_restart(&mode(AudioMode::Cable), pending(before, Some(OWNER_SID)));
+        h.fake()
+            .endpoints
+            .extend([cable_in.clone(), cable_out.clone()]);
+        // The memory remembers the FxSound endpoint and a cable: neither is a candidate.
+        h.engine.memory.output.user_selected = our_fxsound().id;
+        h.engine.memory.output.most_recent_default = cable_in.id.clone();
+        h.start();
+        let did = writes(&h);
+        for (id, role) in &did[..3] {
+            assert!(
+                [speakers().id, headphones().id].contains(id),
+                "{before:?} {role:?}: {id}"
+            );
+        }
+        assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+    }
+    let mut h = harness_with(
+        vec![our_fxsound(), cable_in.clone(), cable_out, microphone()],
+        all_roles(&our_fxsound().id),
+        all_roles(&microphone().id),
+        &power_off(),
+    );
+    h.fake().scan = driver::Scan {
+        devnodes: vec![our_devnode()],
+        install: driver::InstallFacts {
+            record: Some(pending(None, Some(OWNER_SID))),
+            ..setup_install()
+        },
+    };
+    h.start();
+    assert_eq!(writes(&h), [], "role_kept_on_fxvad: nowhere to put them");
+    assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+}
+
+/// An engine of another account does nothing and writes nothing; the `DefaultsUser` account's
+/// later start still acts.
+#[test]
+fn another_account_s_engine_does_nothing_and_the_installing_account_s_still_acts() {
+    let mut h = after_the_restart(&power_off(), pending(Some(&speakers().id), Some(OWNER_SID)));
+    h.fake().user_sid = Some(OTHER_SID.to_owned());
+    h.start();
+    assert_eq!(writes(&h), []);
+    assert_eq!(h.fake().done, None);
+    let mut next = harness_after(&mut h, &power_off());
+    next.fake().scan = h.fake().scan.clone();
+    next.start();
+    assert_eq!(next.defaults(OUT), all_roles(&speakers().id));
+    assert_eq!(next.fake().done.as_deref(), Some(RECORD_ID));
+}
+
+/// The original FxSound installed, or running: nothing is put back, nothing written (K8).
+#[test]
+fn with_the_original_installed_or_running_the_one_shot_does_nothing() {
+    for running in [false, true] {
+        let mut h = after_the_restart(
+            &StartOptions::default(),
+            pending(Some(&speakers().id), Some(OWNER_SID)),
+        );
+        if running {
+            h.fake().original = Some("FxSound.exe (process 7)".to_owned());
+        } else {
+            h.fake().scan.install.original_installed = true;
+        }
+        h.start();
+        assert_ne!(
+            h.defaults(OUT).get(Role::Communications),
+            Some(speakers().id.as_str()),
+            "running {running}"
+        );
+        assert_eq!(h.fake().done, None, "running {running}");
+    }
+}
+
+/// A record whose `DefaultsUser` is none (no account could be named at install): only the console
+/// session's engine acts, with the fallback target only; another session's does nothing.
+#[test]
+fn without_a_defaults_user_only_the_console_session_acts_with_the_fallback_only() {
+    let mut h = after_the_restart(&power_off(), pending(Some(&headphones().id), None));
+    h.fake().console = false;
+    h.start();
+    assert_eq!(writes(&h), []);
+    assert_eq!(h.fake().done, None);
+    // The user switches to this session: it is the console's now.
+    h.fake().console = true;
+    h.event(Event::Console);
+    let did = writes(&h);
+    assert_eq!(did.len(), 3, "{did:?}");
+    assert!(
+        did.iter().all(|(id, _)| *id == speakers().id),
+        "the fallback target, never DefaultsBefore's device: {did:?}"
+    );
+    assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+}
+
+/// With no `DefaultsUser`, the one-shot waits for the previous console session's lane to let go of
+/// the record's endpoint — at most 2 s, then it acts anyway (logged); a mutex that cannot be
+/// opened has it act at once. Meanwhile the lane claims nothing.
+#[test]
+fn without_a_defaults_user_the_one_shot_waits_for_the_hand_over_at_most_two_seconds() {
+    let mut h = after_the_restart(&StartOptions::default(), pending(None, None));
+    h.fake().lock = FakeLock::Busy;
+    h.start();
+    assert_eq!(writes(&h), [], "waiting: {:?}", h.did());
+    assert_eq!(output_stream(&h), None, "the lane waits too");
+    h.tick(Duration::from_secs(1));
+    assert_eq!(writes(&h), []);
+    // The previous session's lane has let go.
+    h.fake().lock = FakeLock::Free;
+    h.tick(Duration::from_millis(200));
+    assert_eq!(
+        writes(&h).first(),
+        Some(&(speakers().id, Role::Communications))
+    );
+    assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+
+    for lock in [FakeLock::Busy, FakeLock::Denied] {
+        let mut h = after_the_restart(&power_off(), pending(None, None));
+        h.fake().lock = lock;
+        h.start();
+        if lock == FakeLock::Busy {
+            h.tick(Duration::from_millis(1900));
+            assert_eq!(writes(&h), [], "still within the wait");
+            h.tick(Duration::from_millis(200));
+        }
+        assert_eq!(writes(&h).len(), 3, "{lock:?}: {:?}", h.did());
+        assert_eq!(h.fake().done.as_deref(), Some(RECORD_ID));
+    }
+}
+
+/// `DefaultsBefore` seeds the default from before CrossFX when the settings remember none — in
+/// the `DefaultsUser` account only.
+#[test]
+fn defaults_before_seeds_the_remembered_default_in_the_installing_account_only() {
+    for (user, seeded) in [(OWNER_SID, true), (OTHER_SID, false)] {
+        let record = Record {
+            defaults_before: before_all(Some(&headphones().id)),
+            defaults_restore: Some(DefaultsRestore::Done),
+            defaults_user: Some(user.to_owned()),
+            ..our_record()
+        };
+        let mut h = after_the_restart(&StartOptions::default(), record);
+        h.start();
+        // The app's first word: its settings remember no default.
+        h.send(UiToAudio::RescanDevices);
+        h.tick(SUPERVISOR_PERIOD);
+        let target = h.engine.lanes.output.target.clone();
+        assert_eq!(
+            target.as_deref() == Some(headphones().id.as_str()),
+            seeded,
+            "{user}: {target:?}"
+        );
+    }
+}
+
+// ---- the arrival rule (§4.5 rule 2; T-U6's rows) ----------------------------------------------
+
+/// The cable mode, and an FxSound endpoint installed while CrossFX runs gets every role from
+/// Windows: no pick of the user's — the playback roles back on the cable the lane holds, calls
+/// back on the device they were on.
+#[test]
+fn in_the_cable_mode_an_fxsound_endpoint_s_first_defaults_go_back() {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![speakers(), cable_in.clone(), cable_out, microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &mode(AudioMode::Cable),
+    );
+    h.start();
+    h.tick(REPAIR_PATIENCE);
+    assert_eq!(h.defaults(OUT), playback_on(&cable_in.id, &speakers().id));
+    h.forget();
+    arrives_with_every_role(&mut h, &their_fxsound());
+    assert_eq!(h.defaults(OUT), playback_on(&cable_in.id, &speakers().id));
+    assert!(
+        !h.messages()
+            .iter()
+            .any(|message| matches!(message, AudioToUi::DesktopPick { .. })),
+        "no pick of the user's"
+    );
+    let claim = h
+        .engine
+        .lanes
+        .output
+        .claim
+        .as_ref()
+        .expect("the claim stands");
+    assert!(!claim.has_yielded(Role::Console) && !claim.has_yielded(Role::Multimedia));
+}
+
+/// A driver mode: the record's endpoint arrives (the driver installed while CrossFX runs), and the
+/// lane on it adopts console and multimedia; communications goes back to `DefaultsBefore`'s device.
+#[test]
+fn the_record_s_endpoint_arriving_has_its_playback_roles_adopted_and_calls_put_back() {
+    let mut h = harness_with(
+        vec![speakers(), headphones(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.fake().scan = driver::Scan {
+        devnodes: vec![our_devnode()],
+        install: driver::InstallFacts {
+            record: Some(Record {
+                defaults_before: before_all(Some(&headphones().id)),
+                ..our_record()
+            }),
+            ..setup_install()
+        },
+    };
+    h.start();
+    assert_eq!(output_stream(&h), None, "no virtual device yet");
+    arrives_with_every_role(&mut h, &our_fxsound());
+    assert_eq!(
+        output_stream(&h).map(|(capture, _)| capture),
+        Some(our_fxsound().id)
+    );
+    assert_eq!(
+        h.defaults(OUT),
+        playback_on(&our_fxsound().id, &headphones().id),
+        "communications to DefaultsBefore's device; the lane holds the other two"
+    );
+}
+
+/// The original FxSound installed, or running: an FxSound endpoint's first defaults are left as
+/// Windows set them (K8), as CrossFX 1.0 left them.
+#[test]
+fn with_the_original_installed_or_running_an_fxsound_endpoint_s_defaults_are_untouched() {
+    let [cable_in, cable_out] = cable();
+    for running in [false, true] {
+        let mut h = harness_with(
+            vec![
+                speakers(),
+                cable_in.clone(),
+                cable_out.clone(),
+                microphone(),
+            ],
+            all_roles(&speakers().id),
+            all_roles(&microphone().id),
+            &mode(AudioMode::Cable),
+        );
+        if running {
+            h.fake().original = Some("FxSound.exe (process 7)".to_owned());
+        } else {
+            h.fake().scan.install.original_installed = true;
+        }
+        h.start();
+        h.tick(REPAIR_PATIENCE);
+        h.forget();
+        arrives_with_every_role(&mut h, &their_fxsound());
+        assert_eq!(
+            h.defaults(OUT).get(Role::Communications),
+            Some(their_fxsound().id.as_str()),
+            "running {running}: {:?}",
+            h.did()
+        );
+    }
+}
+
+/// A communications default the user sets on an FxSound endpoint that has been there all along
+/// is theirs, and never moved.
+#[test]
+fn calls_the_user_sends_to_an_fxsound_endpoint_later_stay_there() {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            their_fxsound(),
+            cable_in.clone(),
+            cable_out,
+            microphone(),
+        ],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &mode(AudioMode::Cable),
+    );
+    h.start();
+    h.tick(PICK_WAIT + REPAIR_PATIENCE);
+    h.forget();
+    h.fake()
+        .defaults
+        .output
+        .set(Role::Communications, Some(their_fxsound().id));
+    h.event(Event::DefaultChanged {
+        direction: OUT,
+        role: Role::Communications,
+        id: Some(their_fxsound().id),
+    });
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(writes(&h), []);
+    assert_eq!(
+        h.defaults(OUT).get(Role::Communications),
+        Some(their_fxsound().id.as_str())
+    );
+}
+
+// ---- the console rule and the hand-over mutex (§4.7; T-U23) -----------------------------------
+
+/// Outside the console session the lanes stand aside: nothing claimed, nothing played, notice N9
+/// once, and the FxSound entries read `other_session`.
+#[test]
+fn outside_the_console_session_the_lanes_stand_aside_and_say_why() {
+    let mut h = harness();
+    h.fake().console = false;
+    h.start();
+    assert_eq!(h.did(), [], "nothing claimed, nothing started");
+    let messages = h.messages();
+    assert_eq!(
+        errors(&messages),
+        [AudioError::SteppedAsideForAnotherSession.to_string()]
+    );
+    let resolution = h.engine.mode.clone().expect("resolved");
+    assert_eq!(
+        resolution.status(Entry::FxsoundOther).reason,
+        Some(Reason::OtherSession)
+    );
+    assert!(
+        h.fake().locks.lock().unwrap().is_empty(),
+        "the mutex is not even asked for, though it is free"
+    );
+}
+
+/// The console moving to another session: the lane hands its default back and stops; the console
+/// coming back: it takes the mutex and the device again.
+#[test]
+fn the_lane_hands_over_on_a_console_change_and_takes_over_again() {
+    let mut h = harness();
+    h.start();
+    assert!(output_stream(&h).is_some());
+    assert_eq!(
+        h.fake().locks.lock().unwrap().clone(),
+        [LockDid::Taken(fxsound().id)]
+    );
+    h.forget();
+    h.fake().console = false;
+    h.event(Event::Console);
+    assert_eq!(output_stream(&h), None);
+    assert_eq!(h.defaults(OUT), all_roles(&speakers().id), "handed back");
+    assert_eq!(
+        h.fake().locks.lock().unwrap().last(),
+        Some(&LockDid::Released(fxsound().id))
+    );
+    assert!(errors(&h.messages()).contains(&AudioError::SteppedAsideForAnotherSession.to_string()));
+    h.fake().console = true;
+    h.event(Event::Console);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    assert_eq!(h.defaults(OUT), playback_on(&fxsound().id, &speakers().id));
+}
+
+/// Squatting: the mutex pre-created by another account and held, or with a DACL that denies this
+/// user — the console session's lane renders within 2 s all the same, never "stopped".
+#[test]
+fn a_squatted_mutex_delays_the_console_lane_at_most_two_seconds() {
+    let mut h = harness();
+    h.fake().lock = FakeLock::Busy;
+    h.start();
+    assert_eq!(output_stream(&h), None, "waiting for the hand-over");
+    assert!(
+        errors(&h.messages()).is_empty(),
+        "no stand-aside is reported"
+    );
+    h.tick(Duration::from_secs(1));
+    assert_eq!(output_stream(&h), None);
+    h.tick(Duration::from_millis(1100));
+    assert_eq!(
+        output_stream(&h),
+        Some((fxsound().id, speakers().id)),
+        "lane_mutex_untrusted: rendering anyway"
+    );
+
+    let mut h = harness();
+    h.fake().lock = FakeLock::Denied;
+    h.start();
+    assert_eq!(
+        output_stream(&h),
+        Some((fxsound().id, speakers().id)),
+        "ERROR_ACCESS_DENIED: at once"
+    );
+}
+
+/// The mutex is let go of whenever the lane lets go of its device: the power off.
+#[test]
+fn the_mutex_is_released_with_the_device() {
+    let mut h = harness();
+    h.start();
+    h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    assert_eq!(
+        h.fake().locks.lock().unwrap().clone(),
+        [
+            LockDid::Taken(fxsound().id),
+            LockDid::Released(fxsound().id)
+        ]
+    );
+}
+
+/// The mutex's name: one per virtual endpoint, the same whatever the id's case, in `Global\`.
+#[test]
+fn the_hand_over_mutex_is_named_by_the_endpoint() {
+    let name = coexist::lane_mutex_name(&fxsound().id);
+    assert!(name.starts_with(r"Global\CrossFX.Lane."), "{name}");
+    assert_eq!(name.len(), r"Global\CrossFX.Lane.".len() + 16);
+    assert_eq!(name, coexist::lane_mutex_name(&fxsound().id.to_uppercase()));
+    assert_ne!(name, coexist::lane_mutex_name(&speakers().id));
+}
+
+// ---- the fight guard and the probable-processor hint (§4.7; T-U24) ----------------------------
+
+/// Another program sets the default back to the device the lane plays to each time CrossFX takes
+/// it: the third time within 10 s the lane stands aside, the default left where that program put
+/// it, with notice N8 — until the user's next word.
+#[test]
+fn three_moves_off_the_driver_within_ten_seconds_have_the_lane_stand_aside() {
+    let mut h = harness();
+    h.start();
+    h.tick(REPAIR_PATIENCE);
+    h.forget();
+    for _ in 0..3 {
+        h.fake().defaults.output = all_roles(&speakers().id);
+        h.burst(playback_default_changed(&speakers().id));
+        h.tick(Duration::from_secs(1));
+    }
+    assert_eq!(output_stream(&h), None, "{:?}", h.did());
+    assert_eq!(
+        h.defaults(OUT).get(Role::Console),
+        Some(speakers().id.as_str()),
+        "left where the other program put it"
+    );
+    assert!(errors(&h.messages()).contains(&AudioError::SteppedAsideForAnotherProgram.to_string()));
+    // "Try again".
+    h.send(UiToAudio::Restart);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+}
+
+/// Two such moves, then a pause longer than the window, then one more: no fight. Nor in the cable
+/// mode, where CrossFX follows the user as before.
+#[test]
+fn moves_spread_out_or_in_the_cable_mode_are_no_fight() {
+    let mut h = harness();
+    h.start();
+    h.tick(REPAIR_PATIENCE);
+    for wait in [1, 11, 1] {
+        h.fake().defaults.output = all_roles(&speakers().id);
+        h.burst(playback_default_changed(&speakers().id));
+        h.tick(Duration::from_secs(wait));
+    }
+    assert!(output_stream(&h).is_some());
+    assert_eq!(h.engine.lanes.output.aside, None);
+
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![speakers(), cable_in.clone(), cable_out, microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &mode(AudioMode::Cable),
+    );
+    h.start();
+    h.tick(REPAIR_PATIENCE);
+    for _ in 0..4 {
+        h.fake().defaults.output = all_roles(&speakers().id);
+        h.burst(playback_default_changed(&speakers().id));
+        h.tick(Duration::from_secs(1));
+    }
+    assert_eq!(output_stream(&h), Some((cable_in.id, speakers().id)));
+}
+
+/// A program playing both to the FxSound device and to the real device is a probable processor:
+/// said once per name, and nothing done on it alone. The user's "Step aside" stands the lane aside
+/// for it while it is there, and the lane takes over once it has gone.
+#[test]
+fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
+    let mut h = harness();
+    h.start();
+    h.fake().playing.insert(fxsound().id, vec![42, 7]);
+    h.fake().playing.insert(speakers().id, vec![42]);
+    h.fake().names.insert(42, "Sonar.exe".to_owned());
+    h.fake().names.insert(7, "chrome.exe".to_owned());
+    h.forget();
+    let device = h
+        .engine
+        .lanes
+        .output
+        .virtual_device
+        .as_ref()
+        .map(|device| device.name.clone())
+        .expect("on the FxSound device");
+    h.event(Event::Session(fxsound().id));
+    h.event(Event::Session(fxsound().id));
+    let hints: Vec<AudioToUi> = h
+        .messages()
+        .into_iter()
+        .filter(|message| matches!(message, AudioToUi::ProbableProcessor { .. }))
+        .collect();
+    assert_eq!(
+        hints,
+        [AudioToUi::ProbableProcessor {
+            name: "Sonar.exe".to_owned(),
+            device,
+        }],
+        "once, and only for the one on both devices"
+    );
+    assert!(output_stream(&h).is_some(), "the hint alone moves nothing");
+    h.send(UiToAudio::StepAsideFor("sonar.EXE".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    assert!(errors(&h.messages()).contains(&AudioError::SteppedAsideForAnotherProgram.to_string()));
+    h.fake().playing.clear();
+    h.tick(ORIGINAL_EVERY);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+}
+
+/// A name on the known-processors list has the lane stand aside at once.
+#[test]
+fn a_known_processor_has_the_lane_stand_aside_at_once() {
+    let mut h = harness_with(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            known_processors: vec!["SONAR.exe".to_owned()],
+            ..StartOptions::default()
+        },
+    );
+    h.start();
+    assert!(output_stream(&h).is_some());
+    h.fake().playing.insert(fxsound().id, vec![42]);
+    h.fake().playing.insert(speakers().id, vec![42]);
+    h.fake().names.insert(42, "Sonar.exe".to_owned());
+    h.event(Event::Session(fxsound().id));
+    assert_eq!(output_stream(&h), None);
+    assert!(
+        !h.messages()
+            .iter()
+            .any(|message| matches!(message, AudioToUi::ProbableProcessor { .. })),
+        "a known one is not asked about"
+    );
+}
+
+/// The record's devnode in these fixtures, for the readers of `OURS`.
+#[test]
+fn the_fixtures_record_names_crossfx_s_devnode() {
+    assert_eq!(our_record().keys.device_instance_id, OURS);
+}

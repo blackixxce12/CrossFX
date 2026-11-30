@@ -45,6 +45,8 @@
 // here, and so in this module too.
 pub(crate) mod cfgmgr;
 pub(crate) mod install;
+// The console rule's session reads and the hand-over mutex (the driver design §4.7, K7).
+pub(crate) mod session;
 
 use std::time::Duration;
 

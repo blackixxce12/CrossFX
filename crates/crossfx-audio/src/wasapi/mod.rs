@@ -221,6 +221,7 @@
 //! Per-application routes are PipeWire's, and their messages are taken and ignored:
 //! [`Engine::control`] says why.
 
+mod coexist;
 #[allow(unsafe_code)]
 mod com;
 mod deadline;
@@ -229,6 +230,7 @@ mod driver;
 mod echo;
 mod endpoints;
 mod far_end;
+mod first_defaults;
 mod format;
 mod original;
 pub(crate) mod presence;
@@ -466,6 +468,9 @@ pub(crate) enum Event {
         generation: u64,
         endpoint: String,
     },
+    /// A session change (`WM_WTSSESSION_CHANGE`, the engine's one session handler, K7): which
+    /// session is the console's may have changed ([`coexist`], the console rule).
+    Console,
 }
 
 /// Start the WASAPI engine with `options` and hand back the GUI's handle to it.
@@ -694,6 +699,22 @@ pub(crate) trait System {
     /// # Errors
     /// Why it cannot.
     fn probe_far_end(&mut self, id: &str) -> Result<(), FarRefused>;
+    /// Whether this process's session is the active console session now: the console rule (the
+    /// driver design §4.7, K7; [`coexist`]).
+    fn console_session(&mut self) -> bool;
+    /// Try to take the hand-over mutex of the virtual endpoint `endpoint`
+    /// (`Global\CrossFX.Lane.<hash>`, [`coexist::lane_mutex_name`]) without waiting.
+    fn lane_lock(&mut self, endpoint: &str) -> coexist::LockAttempt;
+    /// The SID of the account this process runs as: what the record's `DefaultsUser` is compared
+    /// with ([`first_defaults`]).
+    fn user_sid(&mut self) -> Option<String>;
+    /// The `RecordId` the done-mark of the start-time one-shot names ([`first_defaults::DoneMark`]).
+    fn defaults_done(&mut self) -> Option<String>;
+    /// Have the done-mark name `record_id`.
+    fn mark_defaults_done(&mut self, record_id: &str);
+    /// The executable's file name of process `pid`, when it can be read (the probable-processor
+    /// hint, [`coexist`]).
+    fn process_name(&mut self, pid: u32) -> Option<String>;
 }
 
 /// Why a far device's loopback could not be opened ([`System::probe_far_end`]).
@@ -779,6 +800,12 @@ struct Windows {
     /// A probe of a far device's loopback that did not come back in time
     /// ([`System::probe_far_end`]): none other is started while it is under way.
     far_probe: Option<deadline::Deadlined<Result<(), FarRefused>>>,
+    /// The engine's one session handler (K7): every session change an [`Event::Console`].
+    _console: Option<com::session::ConsoleWatch>,
+    /// This process's user, read once.
+    user_sid: Option<String>,
+    /// The start-time one-shot's done-mark ([`first_defaults::DoneMark`]).
+    done_mark: first_defaults::DoneMark,
 }
 
 impl Windows {
@@ -794,6 +821,7 @@ impl Windows {
             .ok();
         let record = record::Record::of_user();
         let kept = record.read();
+        let console = com::session::ConsoleWatch::start(events.clone());
         Ok(Self {
             enumerator,
             _watch: watch,
@@ -805,6 +833,9 @@ impl Windows {
             sessions: HashMap::new(),
             recorders: None,
             far_probe: None,
+            _console: console,
+            user_sid: com::session::own_user_sid(),
+            done_mark: first_defaults::DoneMark::of_user(),
         })
     }
 
@@ -1107,6 +1138,36 @@ impl System for Windows {
             }
         }
     }
+
+    fn console_session(&mut self) -> bool {
+        com::session::is_console_session()
+    }
+
+    fn lane_lock(&mut self, endpoint: &str) -> coexist::LockAttempt {
+        com::session::take_lane_mutex(
+            &coexist::lane_mutex_name(endpoint),
+            self.user_sid.as_deref(),
+        )
+    }
+
+    fn user_sid(&mut self) -> Option<String> {
+        self.user_sid.clone()
+    }
+
+    fn defaults_done(&mut self) -> Option<String> {
+        self.done_mark.read()
+    }
+
+    fn mark_defaults_done(&mut self, record_id: &str) {
+        self.done_mark.write(record_id);
+    }
+
+    fn process_name(&mut self, pid: u32) -> Option<String> {
+        let image = com::process_image(pid)?;
+        std::path::Path::new(&image)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
 }
 
 /// How long the control thread waits for a probe of a far device's loopback
@@ -1212,6 +1273,14 @@ struct Lane {
     /// The generation of the lane's last stream started: an [`Event::ExclusiveOverride`] of an
     /// older one is stale.
     generation: u64,
+    /// What the lane holds of its virtual endpoint's hand-over mutex while it renders ([`coexist`]).
+    hold: Option<coexist::Hold>,
+    /// Until when the lane waits for that mutex, another process holding it.
+    hand_over_until: Option<Instant>,
+    /// The output lane stands aside for another program ([`coexist::Aside`]).
+    aside: Option<coexist::Aside>,
+    /// The fight guard's moves within its window ([`Engine::count_fight`]).
+    fights: Vec<Instant>,
 }
 
 /// What a lane's exclusive-mode latch holds: the endpoint another application holds in exclusive
@@ -1270,6 +1339,10 @@ impl Lane {
             system_mute: false,
             exclusive: None,
             generation: 0,
+            hold: None,
+            hand_over_until: None,
+            aside: None,
+            fights: Vec::new(),
         }
     }
 
@@ -1416,6 +1489,23 @@ pub(crate) struct Engine<S: System> {
     crossfx_owned: Vec<String>,
     /// The FxSound driver's devnodes and the install's facts as last read ([`System::driver_scan`]).
     scan: driver::Scan,
+    /// This session is the active console session (the console rule, [`coexist`]).
+    console: bool,
+    /// The account this process runs as ([`System::user_sid`]).
+    user_sid: Option<String>,
+    /// Where the start-time one-shot of the FxSound driver's defaults stands ([`first_defaults`]).
+    one_shot: first_defaults::OneShot,
+    /// The record's `DefaultsBefore` has had its one chance to seed the default from before CrossFX
+    /// ([`Self::seed_from_record`]).
+    record_seeded: bool,
+    /// The known-processors list: the output lane stands aside for these at once
+    /// ([`coexist`], `StartOptions::known_processors`, [`UiToAudio::StepAsideFor`]).
+    known_processors: Vec<String>,
+    /// The probable processors the GUI has been told of in this run, by name.
+    hinted: Vec<String>,
+    /// When the probable processors are looked at next while the output lane is on an FxSound
+    /// endpoint.
+    next_processor_look: Instant,
 }
 
 impl<S: System> Engine<S> {
@@ -1496,6 +1586,14 @@ impl<S: System> Engine<S> {
             mode: None,
             crossfx_owned: Vec::new(),
             scan: driver::Scan::default(),
+            // Read at the start ([`Self::start`]).
+            console: true,
+            user_sid: None,
+            one_shot: first_defaults::OneShot::Open,
+            record_seeded: false,
+            known_processors: options.known_processors.clone(),
+            hinted: Vec::new(),
+            next_processor_look: Instant::now(),
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -1568,6 +1666,12 @@ impl<S: System> Engine<S> {
     /// for as soon as the first read lists its driver, before any lane's rules run ([`Self::settle`])
     /// — the first device list; the output lane's first stream, when it is on.
     fn start(&mut self, now: Instant) {
+        // Who this engine is, and where (the driver design §4.5 rule 1, §4.7).
+        self.user_sid = self.system.user_sid();
+        self.console = self.system.console_session();
+        if !self.console {
+            log::warn!("this session is not the console session: the lanes stand aside");
+        }
         self.repair_due = Some(now + REPAIR_PATIENCE);
         self.waiting_for_app = Some(now + REPAIR_PATIENCE);
         self.settle(now);
@@ -1636,6 +1740,8 @@ impl<S: System> Engine<S> {
                             .iter()
                             .any(|endpoint| endpoint.id == placed.endpoint)
                             && !self.is_cable(&placed.endpoint)
+                            // Or an FxSound endpoint just arrived the arrival rule covers (§4.5).
+                            && !self.fxsound_arrival(&placed.endpoint)
                     })
                 })
                 .collect();
@@ -1745,7 +1851,10 @@ impl<S: System> Engine<S> {
     /// docs, "Whose default it is"): `id` is a side of a virtual cable, and nothing says the user
     /// chose it ([`Self::users_cable`]). A default anywhere else is the user's, or CrossFX's own.
     fn windows_default(&self, direction: DeviceDirection, role: Role, id: &str) -> bool {
-        self.is_cable(id) && !self.users_cable(direction, role, id)
+        (self.is_cable(id) && !self.users_cable(direction, role, id))
+            // Or one Windows gave an FxSound endpoint as it arrived (the driver design §4.5 rule
+            // 2): placed, for as long as it stays there.
+            || (self.is_driver(id) && self.placed.get(direction).is(role, id))
     }
 
     /// Record what the user made `role`'s default of `direction`, as a decided change of it says
@@ -2131,6 +2240,12 @@ impl<S: System> Engine<S> {
             // own, or the default.
             UiToAudio::SetAppRoutes(_) => {}
             UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
+            UiToAudio::StepAsideFor(name) => self.step_aside_for(name),
+        }
+        // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
+        // item 9, [`first_defaults`]).
+        if self.waiting_for_app.is_none() {
+            self.seed_from_record();
         }
         self.apply_idle_events();
     }
@@ -2164,9 +2279,11 @@ impl<S: System> Engine<S> {
     /// driver's scan as last read ([`driver::facts`]: provenance by CrossFX's record and tag, each
     /// devnode's state, the install's facts). The APO's are `NotShipped`: 1.1.0 has no APO (D33).
     fn driver_facts(&self) -> driver::DriverFacts {
-        // No lane of another session is known to hold a devnode yet: the hand-over mutex and the
-        // console rule (§4.7) tell it.
-        driver::facts(&self.endpoints, &self.scan, |_| false)
+        // The console rule (§4.7, [`coexist`]): outside the console session every devnode's lane is
+        // the console user's CrossFX's, and entries 3 and 4 read `other_session`. In the console
+        // session none is held: the hand-over mutex never makes it yield.
+        let console = self.console;
+        driver::facts(&self.endpoints, &self.scan, |_| !console)
     }
 
     /// Resolve the sound mode on the facts as they are now, tell the GUI when the resolution
@@ -2566,6 +2683,17 @@ impl<S: System> Engine<S> {
                         }
                     }
                 }
+                if self
+                    .lanes
+                    .output
+                    .virtual_device
+                    .as_ref()
+                    .is_some_and(|device| device.render == endpoint)
+                {
+                    // A session on the FxSound device the output lane captures: a probable other
+                    // processor of it, perhaps (§4.7).
+                    self.look_for_processors();
+                }
                 if self.recorders_watched.as_deref() == Some(endpoint.as_str()) {
                     // A recorder on the input lane's cable opened a session, or started or stopped
                     // recording: the microphone follows now.
@@ -2595,6 +2723,7 @@ impl<S: System> Engine<S> {
                 generation,
                 endpoint,
             } => self.exclusive_override(direction, generation, &endpoint, now),
+            Event::Console => self.console_changed(now),
         }
     }
 
@@ -2781,7 +2910,15 @@ impl<S: System> Engine<S> {
             .is_some_and(|arrived| change.since < arrived + PICK_WAIT);
         let cable = self.is_cable(&id);
         let ours = cable && self.stands_on(&id);
-        let windows = cable && (fallback || arriving || ours || change.original);
+        // An FxSound endpoint just arrived that no lane stands on — the record's, or any in the
+        // cable mode — given the role by Windows, the original FxSound neither installed nor
+        // running: Windows' placement too, as for a cable (the driver design §4.5 rule 2).
+        let fxsound = direction == DeviceDirection::Output
+            && !cable
+            && arriving
+            && !change.original
+            && self.fxsound_arrival(&id);
+        let windows = (cable && (fallback || arriving || ours || change.original)) || fxsound;
         // Only the user's own move says what their cable for the role is. One of Windows' leaves
         // the record as it was: the cable they had the role on stays theirs while Windows has it
         // elsewhere, and is where it goes back to ([`Self::put_placements_back`]).
@@ -2821,7 +2958,13 @@ impl<S: System> Engine<S> {
             return None;
         }
         if windows {
-            if ours {
+            if fxsound {
+                log::info!(
+                    "{} lane: Windows gave the {role:?} default to {id}, an FxSound device just \
+                     installed; no pick of the user's",
+                    direction.key()
+                );
+            } else if ours {
                 log::info!(
                     "{} lane: the {role:?} default went to {id}, a side of a cable CrossFX stands \
                      on; no pick of the user's",
@@ -2836,7 +2979,14 @@ impl<S: System> Engine<S> {
             }
             return None;
         }
+        // The device the lane plays to already: a pick that changes nothing for the user, and only
+        // undoes the claim — one move of a fight (§4.7, `coexist`).
+        let replayed = direction == DeviceDirection::Output
+            && self.lanes.get(direction).target.as_deref() == Some(id.as_str());
         let followed = role.is_pick() && self.follow_desktop_pick(direction, Some(&id));
+        if followed && replayed && self.lanes.get(direction).claim.is_some() {
+            self.count_fight(now);
+        }
         let lane = self.lanes.get_mut(direction);
         let claim = lane.claim.as_mut()?;
         if id == claim.endpoint {
@@ -2895,9 +3045,17 @@ impl<S: System> Engine<S> {
             }
             let claim = self.lanes.get(direction).claim.as_ref();
             let claim_endpoint = claim.map(|claim| claim.endpoint.clone());
-            if claim_endpoint.as_deref() == Some(on.as_str())
-                || (claim.is_none() && !self.stands_on(&on))
-            {
+            // A role Windows gave an FxSound endpoint as it arrived (§4.5 rule 2): communications
+            // goes back whatever the claims, and console and multimedia unless the lane stands on
+            // that endpoint, which adopts them — the sound is heard nowhere else.
+            let fxsound = self.is_driver(&on);
+            let adopted = claim_endpoint.as_deref() == Some(on.as_str());
+            let skip = if fxsound {
+                adopted && role != Role::Communications
+            } else {
+                adopted || (claim.is_none() && !self.stands_on(&on))
+            };
+            if skip {
                 continue;
             }
             // Taken back by a claim that stands; a claim being given up gives it to the device its
@@ -2936,7 +3094,10 @@ impl<S: System> Engine<S> {
                             && self.original.is_some()
                             && self.is_driver(before)))
             });
+            // The record's endpoint: where the setup found the role before it (`DefaultsBefore`).
+            let recorded = fxsound.then(|| self.recorded_before(role, &on)).flatten();
             let Some(target) = held
+                .or(recorded)
                 .or(before)
                 .or_else(|| self.give_back_device(direction, &leaving))
             else {
@@ -3123,6 +3284,8 @@ impl<S: System> Engine<S> {
                 }
                 // Against the endpoints as they are now, never as they were before a burst.
                 self.decide_defaults(now);
+                // The FxSound driver's defaults its setup left (§4.5 rule 1), before any lane claims.
+                self.first_defaults(now);
             }
             self.mark_enabled_lanes();
         }
@@ -3282,6 +3445,22 @@ impl<S: System> Engine<S> {
             // is Windows', as nothing says otherwise.
             self.waiting_for_app = None;
             self.placements_due = true;
+            self.seed_from_record();
+        }
+        if matches!(self.one_shot, first_defaults::OneShot::Waiting(_)) {
+            // The start-time one-shot waits for the hand-over: asked again on every beat.
+            self.first_defaults(now);
+            if !matches!(self.one_shot, first_defaults::OneShot::Waiting(_)) {
+                self.mark_enabled_lanes();
+            }
+        }
+        let known = !self.known_processors.is_empty()
+            || matches!(self.lanes.output.aside, Some(coexist::Aside::Processor(_)));
+        if known && now >= self.next_processor_look {
+            // Whether a known processor is still there, or has come (§4.7, `coexist`); a new one
+            // shows by its session on the FxSound device (`Event::Session`).
+            self.next_processor_look = now + ORIGINAL_EVERY;
+            self.look_for_processors();
         }
         // Who records from the input lane's cable: asked on every tick where its changes are not
         // heard, and otherwise every `RECORDERS_CHECK` — and a microphone kept open for a recorder
@@ -3395,11 +3574,21 @@ impl<S: System> Engine<S> {
         // among — the audio service gone, and the engine reading them again with the backoff: a
         // list from before it went, or none, would have the lane report a device missing that
         // is not (the service's error is the one the GUI has had).
+        // Or, the output lane, while the start-time one-shot waits for the hand-over (§4.5 rule 1):
+        // what it puts back is decided before the lane claims anything.
+        let one_shot_waits = direction == DeviceDirection::Output
+            && matches!(self.one_shot, first_defaults::OneShot::Waiting(_));
         if self.asleep_since.is_some()
             || self.endpoint_retry.is_some()
+            || one_shot_waits
             || self.waits_after_wake(direction, now)
         {
             self.lanes.get_mut(direction).needs_rules = true;
+            return;
+        }
+        // The console rule decides first (the driver design §4.7, [`coexist`]): outside the console
+        // session nothing is claimed or played, whatever the lane would stand on.
+        if self.stand_aside_for_the_console(direction) {
             return;
         }
 
@@ -3538,7 +3727,17 @@ impl<S: System> Engine<S> {
             self.commit(direction, &selection);
             return;
         }
+        // Another session is the console's, or another program processes the FxSound device: on
+        // the device, playing nothing (the driver design §4.7, [`coexist`]).
+        if self.stand_aside(direction, &selection) {
+            return;
+        }
         self.lanes.get_mut(direction).held = false;
+        // The previous console session's lane lets go of the device first, for 2 s at most.
+        if !self.hand_over(direction, &virtual_device.render, now) {
+            self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
+            return;
+        }
         if self.stays_latched(direction, &virtual_device.render, &selection.target) {
             // Another application holds one of the plan's endpoints exclusively: no attempt, and
             // nothing claimed, until something changes (`Latch`).
@@ -3687,6 +3886,15 @@ impl<S: System> Engine<S> {
                 direction.key(),
                 latch.held
             );
+            lane.needs_rules = lane.enabled;
+        }
+        // The fight guard's stand-aside ends with the same word of the user's (§4.7, `coexist`).
+        if lane.aside == Some(coexist::Aside::Fight) {
+            log::info!(
+                "{} lane: {why}: CrossFX takes the FxSound device again",
+                direction.key()
+            );
+            lane.aside = None;
             lane.needs_rules = lane.enabled;
         }
     }
@@ -4175,8 +4383,13 @@ impl<S: System> Engine<S> {
             Stop::Abandon => {
                 if self.lanes.get_mut(direction).claim.take().is_some() {
                     log::info!(
-                        "{} lane: the default is the original FxSound's now",
-                        direction.key()
+                        "{} lane: the default is {} now",
+                        direction.key(),
+                        if self.original.is_some() {
+                            "the original FxSound's"
+                        } else {
+                            "the other program's"
+                        }
                     );
                     // Its to give back, not a killed run's of CrossFX.
                     self.keep_claimed(direction, None);
@@ -4185,6 +4398,11 @@ impl<S: System> Engine<S> {
         }
         let lane = self.lanes.get_mut(direction);
         lane.volume = None;
+        if how != Stop::Keep {
+            // The lane lets go of its device: another session's lane may take it over (§4.7).
+            lane.hold = None;
+            lane.hand_over_until = None;
+        }
         let Some(stream) = lane.stream.take() else {
             return;
         };

@@ -1055,6 +1055,13 @@ pub enum UiToAudio {
     /// message is sure to have arrived, so it comes with the engine
     /// (`crossfx_audio::StartOptions::audio_mode`).
     SetAudioMode(crate::AudioMode),
+    /// The user's answer to a probable other processor of the FxSound device (Windows only; the
+    /// driver design §4.7, notice N10's "Step aside for `<name>`"): `name`, the executable
+    /// [`AudioToUi::ProbableProcessor`] named, joins the engine's known-processors list, and the
+    /// output lane stands aside for it while it plays both to the FxSound device and to the real
+    /// device. The app keeps the name with its settings, for the next start's list. Linux takes it
+    /// and ignores it.
+    StepAsideFor(String),
 }
 
 /// Control-thread notifications for the GUI.
@@ -1134,6 +1141,12 @@ pub enum AudioToUi {
     /// changes: the choice ([`UiToAudio::SetAudioMode`]) or the facts (a driver or a cable come or
     /// gone). Never sent on Linux.
     AudioMode(crate::audio_mode::Resolution),
+    /// A process other than CrossFX plays both to the FxSound device the output lane captures and
+    /// to the lane's real device, and may be processing that device's sound itself (Windows only;
+    /// the driver design §4.7, notice N10): `name` is its executable, `device` the FxSound device's
+    /// name. Sent once per name in a run; nothing is done on it alone — the answer is
+    /// [`UiToAudio::StepAsideFor`].
+    ProbableProcessor { name: String, device: String },
 }
 
 /// What the Windows microphone lane's echo canceller found ([`AudioToUi::EchoCancelStats`]).

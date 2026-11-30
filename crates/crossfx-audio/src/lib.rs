@@ -571,6 +571,20 @@ pub enum AudioError {
     /// backs off as for [`AudioError::VirtualDeviceInExclusiveUse`].
     #[error("the audio device is held by another application in exclusive mode")]
     DeviceInExclusiveUse,
+    /// Windows only: this session is not the active console session, so its lanes stand aside for
+    /// the console user's CrossFX, their defaults handed back (the driver design §4.7, the console
+    /// rule; notice N9). Taken back once the session is the console's again. A unit variant: the
+    /// app recognises errors by their text.
+    #[error(
+        "CrossFX in another session uses the virtual device: this session is not the console session"
+    )]
+    SteppedAsideForAnotherSession,
+    /// Windows only: another program processes the FxSound device's sound — the fight guard
+    /// tripped, or a program on the known-processors list plays both to the FxSound device and to
+    /// the real device — so the output lane stands aside, the default left where that program put
+    /// it (the driver design §4.7; notice N8).
+    #[error("another program processes the FxSound device's sound")]
+    SteppedAsideForAnotherProgram,
     /// Windows only: the Windows audio service could not be reached — COM, the MMDevice
     /// enumerator or an `IAudioClient` failed outright. The Windows twin of
     /// [`AudioError::PipewireUnavailable`].
@@ -647,6 +661,11 @@ pub struct StartOptions {
     ///
     /// [`UiToAudio::SetAudioMode`]: crossfx_core::messages::UiToAudio::SetAudioMode
     pub audio_mode: crossfx_core::AudioMode,
+    /// The known-processors list (Windows only; the driver design §4.7): programs the user said
+    /// process the FxSound device's sound themselves (the notice N10's "Step aside for `<name>`"),
+    /// by executable name, for which the output lane stands aside at once while one plays both to
+    /// the FxSound device it captures and to its real device. Empty by default. Linux ignores it.
+    pub known_processors: Vec<String>,
 }
 
 impl Default for StartOptions {
@@ -659,6 +678,7 @@ impl Default for StartOptions {
             want_default: true,
             output_enabled: true,
             audio_mode: crossfx_core::AudioMode::Auto,
+            known_processors: Vec::new(),
         }
     }
 }
@@ -871,8 +891,9 @@ impl AudioEngine {
             input_priority,
             want_default,
             output_enabled,
-            // Linux has no sound modes.
+            // Linux has no sound modes, and no FxSound device to share.
             audio_mode: _,
+            known_processors: _,
         } = options;
         let (mut handle, mut config, ready) = EngineHandle::wire(remote, language.as_deref());
         config.aec_library = aec_library;

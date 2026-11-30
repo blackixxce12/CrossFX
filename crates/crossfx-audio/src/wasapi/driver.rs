@@ -183,12 +183,18 @@ pub(crate) fn facts(
                 .any(|devnode| id.eq_ignore_ascii_case(devnode.devnode.instance_id.trim()))
         })
     };
-    if endpoints.iter().any(|endpoint| {
+    for endpoint in endpoints.iter().filter(|endpoint| {
         endpoint.direction == DeviceDirection::Output
             && endpoint.virtual_kind() == Some(VirtualKind::FxSound)
             && !found(endpoint)
     }) {
-        other = best(other, Some(DriverState::Working));
+        // Its lane may be another session's all the same (the console rule, §4.7).
+        let state = if held(endpoint.devnode().unwrap_or_default()) {
+            DriverState::HeldElsewhere
+        } else {
+            DriverState::Working
+        };
+        other = best(other, Some(state));
     }
     owned.sort();
     owned.dedup();
