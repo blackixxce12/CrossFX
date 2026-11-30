@@ -1525,6 +1525,41 @@ fn t_i1_plan_reads_and_changes_nothing() {
     }
 }
 
+/// The lines the setup program's driver page reads from plain `plan --summary` (crossfx.iss,
+/// `PlanValue`; rev 2 §3.4.1): the version that will bind, and another program's device by its
+/// problem code, driver and instance id — never CrossFX's own.
+#[test]
+fn the_plan_gives_the_setup_its_lines() {
+    let mut fake = Fake::new();
+    let record = FakeRecord::default();
+    let lines = crate::json::setup_lines(&facts(&mut fake, &record));
+    assert_eq!(lines, ["setup.binds=14.1.0.0, 2021-03-17"]);
+
+    let mut fake = Fake::new();
+    fake.add_other(r"ROOT\MEDIA\0007", false);
+    let lines = crate::json::setup_lines(&facts(&mut fake, &record));
+    assert_eq!(
+        lines,
+        [
+            "setup.binds=14.1.0.0, 2021-03-17",
+            r"setup.other=10|14.1.0.0, 2021-03-17|ROOT\MEDIA\0007",
+        ]
+    );
+    let d = &mut fake.devnodes[0];
+    d.driver = None;
+    d.problem = None;
+    d.started = true;
+    let lines = crate::json::setup_lines(&facts(&mut fake, &record));
+    assert_eq!(lines[1], r"setup.other=||ROOT\MEDIA\0007");
+
+    let (mut fake, record) = installed();
+    let lines = crate::json::setup_lines(&facts(&mut fake, &record));
+    assert!(
+        lines.iter().all(|l| !l.starts_with("setup.other=")),
+        "{lines:?}"
+    );
+}
+
 #[test]
 fn the_plan_json_names_crossfxs_device_and_its_record() {
     let (mut fake, record) = installed();

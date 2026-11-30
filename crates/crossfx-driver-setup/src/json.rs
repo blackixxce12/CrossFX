@@ -42,6 +42,40 @@ pub fn plan(facts: &Facts, decision: &Decision, crossfx: &str) -> Value {
     })
 }
 
+/// The lines plain `plan` (and `plan --summary`) adds for the setup program, after its lines for
+/// people (driver design rev 2 §3.4.1): the setup's driver page names the version that will bind
+/// and, when another program's FxSound driver is present, that device and its problem code. One
+/// `setup.<key>=<value>` per line, so that the setup's code reads them without parsing anything
+/// else (`packaging/windows/crossfx.iss`, `PlanValue`):
+///
+/// - `setup.binds=<version>, <date>`: the (date, version) a new devnode would bind, when known;
+/// - `setup.other=<problem>|<version>, <date>|<instance id>`: each present fxvad devnode of another
+///   program, its problem code and driver empty when it has none; the instance id comes last,
+///   since nothing in it is excluded.
+#[must_use]
+pub fn setup_lines(facts: &Facts) -> Vec<String> {
+    let ver = |v: Option<fxvad::DriverVer>| {
+        v.map_or_else(String::new, |v| format!("{}, {}", v.version, v.date))
+    };
+    let keys = facts.record_keys();
+    let mut lines = Vec::new();
+    if let Some(binds) = facts.version_that_binds() {
+        lines.push(format!("setup.binds={}", ver(Some(binds))));
+    }
+    for d in facts
+        .present_fxvad()
+        .filter(|d| d.ownership(keys.as_ref()) == Ownership::Other)
+    {
+        lines.push(format!(
+            "setup.other={}|{}|{}",
+            d.problem.map_or_else(String::new, |p| p.to_string()),
+            ver(d.bound_ver()),
+            d.instance_id
+        ));
+    }
+    lines
+}
+
 fn devnode(d: &DevnodeInfo, ownership: Ownership) -> Value {
     json!({
         "instance_id": d.instance_id,

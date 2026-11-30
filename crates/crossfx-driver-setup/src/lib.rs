@@ -116,7 +116,7 @@ pub fn main_entry() -> ExitCode {
                 if json {
                     print(&[json::plan(&facts, &decision, &crossfx).to_string()]);
                 } else {
-                    print(&[
+                    let mut lines = vec![
                         format!("{crossfx}, driver helper ({})", facts::HELPER_ARCH),
                         format!("decision: {:?}", decision.action),
                         format!("steps before it: {:?}", decision.steps),
@@ -126,7 +126,10 @@ pub fn main_entry() -> ExitCode {
                                 .version_that_binds()
                                 .map_or_else(|| "unknown".into(), |v| v.to_string())
                         ),
-                    ]);
+                    ];
+                    // What the setup program's driver page reads (crossfx.iss, PlanValue).
+                    lines.extend(json::setup_lines(&facts));
+                    print(&lines);
                 }
                 if summary {
                     exit(decision.summary_exit())
