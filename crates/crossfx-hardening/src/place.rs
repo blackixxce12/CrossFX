@@ -22,8 +22,13 @@
 //!   standard user cannot), and a started path anywhere else fails the comparison below whatever
 //!   file it names.
 //! - **Both must be the place.** The started path, long-named, must be exactly
-//!   `<known folder>\CrossFX\<name>`, and the final path must be exactly `<the known folder's final
-//!   path>\CrossFX\<name>`, each compared as a whole path without regard to case. So a copy in a
+//!   `<known folder, long-named>\CrossFX\<name>`, and the final path must be exactly `<the known
+//!   folder's final path>\CrossFX\<name>`, each compared as a whole path without regard to case.
+//!   The known folder's 8.3 components are expanded just as the started path's are
+//!   (`GetLongPathNameW`, which resolves no reparse point), so the first comparison sets long text
+//!   against long text whichever spelling either side came in (the gate on wave 2, g1: a known
+//!   folder spelt with an 8.3 component, as a `TEMP` such as `C:\Users\RUNNER~1\…` gives the tests'
+//!   scratch "Program Files", refused a correct place). So a copy in a
 //!   user-writable folder fails both; a junction elsewhere that leads into `<Program
 //!   Files>\CrossFX` fails the first (the APO design: "refusing any reparse point on the way" — the
 //!   folder such a process was started from stays the user's, and could be re-pointed under it);
@@ -104,7 +109,8 @@ impl std::error::Error for PlaceRefusal {}
 /// The resolved facts [`verdict`] judges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceFacts {
-    /// The known folder of Program Files, as the known-folder API names it.
+    /// The known folder of Program Files, as the known-folder API names it, 8.3 components
+    /// expanded (no reparse point resolved).
     pub known_folder: String,
     /// That folder's final path.
     pub known_folder_final: String,
@@ -218,15 +224,20 @@ fn final_path(path: &Path, what: &'static str) -> Result<String, PlaceRefusal> {
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-/// `path` with its 8.3 components expanded (`GetLongPathNameW`); the file must exist.
-#[allow(unsafe_code)]
+/// `path` with its 8.3 components expanded (`GetLongPathNameW`); the file must exist. A refusal
+/// names it "the started path".
 pub fn long_path(path: &Path) -> Result<String, PlaceRefusal> {
+    long_path_of(path, "the started path")
+}
+
+/// [`long_path`], a refusal naming the path `what`. `GetLongPathNameW` only replaces each
+/// component's short name by its long one: it follows no junction or link, so a reparse point on
+/// the way stays in the text.
+#[allow(unsafe_code)]
+fn long_path_of(path: &Path, what: &'static str) -> Result<String, PlaceRefusal> {
     let text = path.to_string_lossy();
     let wide_path = wide(&text);
-    let unresolved = |detail: String| PlaceRefusal::Unresolved {
-        what: "the started path",
-        detail,
-    };
+    let unresolved = |detail: String| PlaceRefusal::Unresolved { what, detail };
     let mut buffer = vec![0_u16; 512];
     loop {
         // SAFETY: `wide_path` is a NUL-terminated wide string that outlives the call; `buffer` is a
@@ -274,11 +285,14 @@ pub fn program_files() -> Result<PathBuf, PlaceRefusal> {
         })
 }
 
-/// The facts for a known folder and a started path, resolved through the file system.
+/// The facts for a known folder and a started path, resolved through the file system: both
+/// long-named alike, so the started path's text is compared with the known folder's in one
+/// spelling, and each final path read.
 pub fn resolve(known_folder: &Path, started: &Path) -> Result<PlaceFacts, PlaceRefusal> {
+    const KNOWN: &str = "the known folder of Program Files";
     Ok(PlaceFacts {
-        known_folder: known_folder.to_string_lossy().into_owned(),
-        known_folder_final: final_path(known_folder, "the known folder of Program Files")?,
+        known_folder: long_path_of(known_folder, KNOWN)?,
+        known_folder_final: final_path(known_folder, KNOWN)?,
         started_long: long_path(started)?,
         image_final: final_path(started, "the image")?,
     })

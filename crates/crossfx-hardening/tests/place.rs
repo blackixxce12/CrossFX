@@ -1,8 +1,13 @@
 //! T-U26 (driver design rev 3 §7.1): the place check on the real file system — a scratch "Program
 //! Files" with the helper's image in its `CrossFX` folder, a copy of it in another folder, a
 //! junction from elsewhere into the place, a place that is itself a junction to elsewhere, an 8.3
-//! spelling — and the known folder in a child process whose `ProgramFiles` variable is forged:
-//! only the real installed image passes.
+//! spelling of the image and of the known folder — and the known folder in a child process whose
+//! `ProgramFiles` variable is forged: only the real installed image passes.
+//!
+//! The scratch tree is rooted at the long spelling of its folder, whatever `TMP` looks like (a
+//! profile with a non-ASCII name gets `TEMP=C:\Users\836D~1\…`, GitHub's runners
+//! `C:\Users\RUNNER~1\…`), so each row tests the spelling it names; the 8.3 spellings are made
+//! on purpose by the rows about them (the gate on wave 2, g1).
 //!
 //! Everything here reads, or writes inside the test's own scratch folder (under the target
 //! directory's `test-tmp` when `TMP` points there): no file of Program Files is touched, and the
@@ -33,8 +38,10 @@ struct Tree {
 impl Tree {
     fn new() -> Self {
         let scratch = ScratchDir::new("hardening-place");
-        let program_files = scratch.path().join("Program Files");
-        let user = scratch.path().join("user");
+        // The long spelling, so a `TMP` with 8.3 components does not change what a row tests.
+        let root = PathBuf::from(place::long_path(scratch.path()).expect("scratch long path"));
+        let program_files = root.join("Program Files");
+        let user = root.join("user");
         std::fs::create_dir_all(program_files.join("CrossFX")).expect("place folder");
         std::fs::create_dir_all(&user).expect("user folder");
         std::fs::write(
@@ -181,6 +188,91 @@ fn an_8_3_spelling_of_the_installed_image_passes() {
     std::fs::copy(tree.image(), &copy).expect("copy");
     assert!(matches!(
         check_place_in(&tree.program_files, &short_path(&copy), NAME),
+        Err(PlaceRefusal::NotInPlace { .. })
+    ));
+}
+
+/// The 8.3 spelling of `path`, or `None` (said on stderr) where its volume keeps no 8.3 names:
+/// there no path has another spelling, so the rows about one have nothing to test.
+fn spelt_short(path: &Path) -> Option<PathBuf> {
+    let short = short_path(path);
+    if short == path {
+        eprintln!("no 8.3 name on this volume: {}", short.display());
+        return None;
+    }
+    assert!(short.to_string_lossy().contains('~'), "{}", short.display());
+    Some(short)
+}
+
+#[test]
+fn a_known_folder_spelt_in_8_3_judges_as_its_long_spelling() {
+    // g1: the known folder's 8.3 components are expanded like the started path's. Without that, a
+    // correct place was refused as a reparse point, and a junction to elsewhere read as a copy.
+    let tree = Tree::new();
+    let Some(known) = spelt_short(&tree.program_files) else {
+        return;
+    };
+    let facts = place::resolve(&known, &tree.image()).expect("resolved");
+    assert!(
+        place::same_path(
+            &place::normalize(&facts.known_folder).unwrap(),
+            &tree.program_files.to_string_lossy()
+        ),
+        "{facts:?}"
+    );
+    // The installed image passes, started by its long spelling or its 8.3 one.
+    check_place_in(&known, &tree.image(), NAME).expect("long started path");
+    check_place_in(&known, &short_path(&tree.image()), NAME).expect("8.3 started path");
+    // A copy is still a copy.
+    let copy = tree.user.join(NAME);
+    std::fs::copy(tree.image(), &copy).expect("copy");
+    assert!(matches!(
+        check_place_in(&known, &copy, NAME),
+        Err(PlaceRefusal::NotInPlace { .. })
+    ));
+    // A junction from elsewhere into the place is still refused as one.
+    let link = tree.user.join("j");
+    junction(&link, &tree.program_files.join("CrossFX"));
+    assert!(matches!(
+        check_place_in(&known, &link.join(NAME), NAME),
+        Err(PlaceRefusal::ThroughReparsePoint { .. })
+    ));
+    // And a place that is a junction to elsewhere, its known folder spelt in 8.3.
+    let elsewhere = tree.user.join("evil");
+    std::fs::create_dir_all(&elsewhere).expect("folder");
+    std::fs::write(elsewhere.join(NAME), b"MZ the user's").expect("image");
+    let other_pf = tree.user.join("other program files");
+    std::fs::create_dir_all(&other_pf).expect("folder");
+    junction(&other_pf.join("CrossFX"), &elsewhere);
+    if let Some(other_known) = spelt_short(&other_pf) {
+        assert!(matches!(
+            check_place_in(&other_known, &other_pf.join("CrossFX").join(NAME), NAME),
+            Err(PlaceRefusal::ThroughReparsePoint { .. })
+        ));
+    }
+}
+
+#[test]
+fn the_real_known_folder_spelt_in_8_3_is_long_named_by_resolve() {
+    // The same on this machine's real Program Files, which the system volume names in 8.3 too
+    // (`PROGRA~1`) wherever it keeps 8.3 names — whatever the scratch folder's volume does. Only
+    // read: the folder's attributes and its final path.
+    let real = program_files().expect("known folder");
+    let Some(known) = spelt_short(&real) else {
+        return;
+    };
+    let exe = std::env::current_exe().expect("test binary");
+    let facts = place::resolve(&known, &exe).expect("resolved");
+    assert!(
+        place::same_path(
+            &place::normalize(&facts.known_folder).unwrap(),
+            &place::normalize(&place::long_path(&real).unwrap()).unwrap()
+        ),
+        "{facts:?}"
+    );
+    // This test binary is a copy, judged so through either spelling.
+    assert!(matches!(
+        check_place_in(&known, &exe, NAME),
         Err(PlaceRefusal::NotInPlace { .. })
     ));
 }
