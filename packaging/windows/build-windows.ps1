@@ -36,8 +36,10 @@
 
     Needs cargo (unless -Binary is given), Inno Setup 6.3 or later (ISCC.exe on PATH, in its
     default folder, or named by the ISCC environment variable) and WiX Toolset 7.0.1 (wix.exe,
-    `dotnet tool install --global wix --version 7.0.1`) with its UI extension
-    (`wix extension add -g -acceptEula wix7 WixToolset.UI.wixext/7.0.1`). WiX 7 needs the Open
+    `dotnet tool install --global wix --version 7.0.1`) with its UI and Util extensions
+    (`wix extension add -g -acceptEula wix7 WixToolset.UI.wixext/7.0.1`, and the same with
+    WixToolset.Util.wixext/7.0.1, for the driver feature's QueryNativeMachine and the driver
+    helper's custom actions). WiX 7 needs the Open
     Source Maintenance Fee (OSMF) EULA accepted, which the owner has done for this free project:
     the script passes `-acceptEula wix7` to every wix command it runs. The zip and the checksums
     are .NET's own.
@@ -327,6 +329,11 @@ function Find-Wix {
     if ($extensions -notmatch 'WixToolset\.UI\.wixext 7\.0\.\d+(\s|$)') {
         throw 'the WiX UI extension is missing: wix extension add -g WixToolset.UI.wixext/7.0.1'
     }
+    # The Util extension: crossfx.wxs's QueryNativeMachine (the driver feature's ARM64 condition)
+    # and, for the driver helper, WixQuietExec (driver design rev 3, section 3.5 item 5).
+    if ($extensions -notmatch 'WixToolset\.Util\.wixext 7\.0\.\d+(\s|$)') {
+        throw 'the WiX Util extension is missing: wix extension add -g WixToolset.Util.wixext/7.0.1'
+    }
     return @{ Path = $wix; Version = $version }
 }
 
@@ -593,6 +600,7 @@ Invoke-Tool $wix.Path @(
     '-acceptEula', 'wix7',
     '-arch', 'x64',
     '-ext', 'WixToolset.UI.wixext',
+    '-ext', 'WixToolset.Util.wixext',
     '-d', "Version=$numeric",
     '-d', "StageDir=$stage",
     '-d', "LicenseRtf=$rtf",

@@ -13,14 +13,63 @@
     LicenseRtf   the licence page, LICENSE converted to RTF
     IconFile     assets\windows\crossfx.ico, for Apps and Features
 
+  and, only in a build with FxSound LLC's driver (manifest.toml's bundle = true, or CI's opt-in;
+  driver design rev 3, section 3.5):
+
+    Fxvad=1             the driver-bearing form: the feature FxvadDriver and the driver's licences
+    DriverStageDir      the driver tree, staged apart from StageDir (which never holds drivers\):
+                        <dir>\drivers\fxvad\{LICENSE,license.rtf,NOTICE.txt} and
+                        <dir>\drivers\fxvad\x64\{fxvad.inf,fxvad.sys,fxvadntamd64.cat}, the INF
+                        with the CRLF line ends its catalog signs (D27) - the same tree as the
+                        setup program's /DDriverStageDir
+    CiServerDriverTest=1  a CI-only build, never uploaded: the feature is offered on Windows
+                        Server too, where the driver cannot load, to test the rollback there
+
+  or, only in a build without it (bundle = false; optional, so that a local build without the
+  driver's licence texts still builds):
+
+    DriverLicenceDir    <dir>\drivers\fxvad\{LICENSE,license.rtf,NOTICE.txt}: installed only while
+                        CrossFX's record of a driver it installed exists (section 3.5 item 8), so
+                        that a major upgrade from a build with the driver, which removes the old
+                        files, does not take the licences away from a device that stays
+
   Its identity is its own, never the original's: FxSound LLC's FxSound may be installed and
-  running beside it. Another product name, publisher, folder, Start menu entry and upgrade code,
-  and no driver: the virtual playback device CrossFX plays through is VB-CABLE, another virtual
-  cable or the original FxSound's driver, and this package says so on its last page instead of
-  shipping one.
+  running beside it. Another product name, publisher, folder, Start menu entry and upgrade code.
+  A build with the driver offers FxSound LLC's FxSound Audio Enhancer driver, unmodified, as the
+  feature FxvadDriver: selected in the wizard, installed by a silent install only when ADDLOCAL
+  names it, never offered while the original FxSound is installed, and installed and removed only
+  by the helper crossfx-driver-setup.exe, never by Windows Installer itself. Without the driver,
+  CrossFX plays through VB-CABLE, another virtual cable or the original FxSound's driver.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <?ifdef CiServerDriverTest?>
+    <?ifndef Fxvad?>
+      <?error CiServerDriverTest needs the driver-bearing form, Fxvad=1 ?>
+    <?endif?>
+  <?endif?>
+  <?ifdef Fxvad?>
+    <?if $(var.Fxvad) != 1 ?>
+      <?error Fxvad is 1 or not defined ?>
+    <?endif?>
+    <?ifndef DriverStageDir?>
+      <?error Fxvad=1 needs DriverStageDir, the driver tree staged apart ?>
+    <?endif?>
+    <?ifdef DriverLicenceDir?>
+      <?error DriverLicenceDir is for a build without the driver; this one takes them from DriverStageDir ?>
+    <?endif?>
+    <?define FxvadBundled = 1 ?>
+    <?define FxvadLicences = $(var.DriverStageDir)\drivers\fxvad ?>
+  <?else?>
+    <?ifdef DriverStageDir?>
+      <?error DriverStageDir without Fxvad=1 ?>
+    <?endif?>
+    <?define FxvadBundled = 0 ?>
+    <?ifdef DriverLicenceDir?>
+      <?define FxvadLicences = $(var.DriverLicenceDir)\drivers\fxvad ?>
+    <?endif?>
+  <?endif?>
   <!-- The UpgradeCode is fixed for good: it is how a later package finds this one to replace it.
        Per-machine, like the setup .exe, so the two put the program in the same place. -->
   <Package Name="CrossFX"
@@ -77,7 +126,7 @@
          PrepareToInstall, which says why at length): every account runs CrossFX from its
          folder, so it has to be one only administrators can change, and a folder elsewhere, such
          as C:\CrossFX under a drive root every account may create and change folders in, is
-         not. So the wizard has no page to choose one (WixUI_Minimal, below), and an INSTALLFOLDER
+         not. So the wizard has no page to choose one (WixUI, below), and an INSTALLFOLDER
          given on the command line is refused: before CostFinalize it is set only by the command
          line, and after it, once the wizard has passed it on to the installation, it is
          DEFAULTFOLDER. A folder that never changes is also what keeps a major upgrade from
@@ -89,7 +138,17 @@
             Message="[ProductName] can only be installed in [DEFAULTFOLDER]. Every account on this computer runs it from its folder, and a folder elsewhere may be one that other accounts can change." />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="CrossFX" />
+      <Directory Id="INSTALLFOLDER" Name="CrossFX">
+<?ifdef FxvadLicences?>
+        <Directory Id="FxvadParentFolder" Name="drivers">
+          <Directory Id="FxvadFolder" Name="fxvad">
+  <?ifdef Fxvad?>
+            <Directory Id="FxvadPackageFolder" Name="x64" />
+  <?endif?>
+          </Directory>
+        </Directory>
+<?endif?>
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
     <StandardDirectory Id="System64Folder" />
@@ -99,10 +158,130 @@
       <Directory Id="NotificationIconFolder" Name="CrossFX" />
     </StandardDirectory>
 
-    <Feature Id="CrossFX" Title="CrossFX" AllowAbsent="no">
+    <!-- CrossFX's record of a driver its helper installed (crossfx_core::fxvad::RECORD_KEY and
+         record::RECORD_ID): it exists only while CrossFX owns a device or a package, and only the
+         helper writes or deletes it. Read here, never written. -->
+    <Property Id="FXVADRECORD" Secure="yes">
+      <RegistrySearch Id="FxvadRecordId" Root="HKLM" Key="SOFTWARE\CrossFX\Fxvad"
+                      Name="RecordId" Type="raw" Bitness="always64" />
+    </Property>
+
+    <Feature Id="CrossFX" Title="CrossFX" AllowAbsent="no" AllowAdvertise="no" Display="expand">
       <ComponentGroupRef Id="Program" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="EditionValues" />
+<?ifdef FxvadLicences?>
+      <ComponentGroupRef Id="FxvadLicences" />
+<?endif?>
+<?ifdef Fxvad?>
+      <!-- FxSound LLC's driver (driver design rev 3, section 3.5): only the package, the three
+           placed and catalog-checked files, whose bytes the helper installs; its licences are
+           the main feature's (above), so they are there whether or not the driver is chosen.
+           No ConfigurableDirectory: the folder is CrossFX's, which never changes (DEFAULTFOLDER).
+
+           Levels (Windows Installer evaluates them at CostFinalize, and not at all when ADDLOCAL,
+           REMOVE or REINSTALL is given, https://learn.microsoft.com/en-us/windows/win32/msi/condition-table):
+           - 1: selected in the wizard;
+           - 101 below the full UI (UILevel 2 = /qn, 3 = basic, 4 = reduced): above any
+             INSTALLLEVEL this package uses (none is authored, so it is Windows Installer's 1),
+             so a silent install leaves it out unless ADDLOCAL names it (ADDLOCAL=ALL, or
+             ADDLOCAL=CrossFX,FxvadDriver) - the silent opt-in, as the setup program's
+             /MERGETASKS="fxvad";
+           - 0, not offered, on a first installation when the original FxSound is installed (its
+             upgrade code, FXSOUNDINSTALLED below), on a Windows that is not a workstation
+             (MsiNTProductType 1) unless this is CI's server build, and on a native ARM64
+             machine (WIX_NATIVE_MACHINE 0xAA64 = 43620, from WiX's QueryNativeMachine; unset
+             before Windows 10 1511, which this package does not install on anyway). Only on a
+             first installation, so that a later maintenance run cannot disable an installed
+             feature (and orphan it). ADDLOCAL=ALL passes over a Level 0 that a condition sets;
+             the helper still refuses there (exits 3 and 11).
+           Memory integrity is no condition (the owner's decision of 2026-11-29). -->
+      <Feature Id="FxvadDriver" Level="1" AllowAdvertise="no"
+               Title="FxSound Audio Enhancer driver (by FxSound LLC)"
+               Description="FxSound LLC's unmodified driver, attestation-signed through Microsoft: a separate program CrossFX plays through, removed only if CrossFX installed it and FxSound is absent. Source as published by FxSound LLC (v14.1.0.0); the 2021 binary predates that tag.">
+        <Level Value="101" Condition="UILevel &lt; 5" />
+  <?ifdef CiServerDriverTest?>
+        <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620)" />
+  <?else?>
+        <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620)" />
+  <?endif?>
+        <ComponentGroupRef Id="FxvadPackage" />
+      </Feature>
+<?endif?>
     </Feature>
+
+    <!-- The edition, recorded and never inferred (driver design rev 3, D18): CrossFX trusts these
+         only when it runs from the installed crossfx.exe. Removed with the package; the key
+         itself (crossfx_core::fxvad::INSTALL_KEY) also holds the helper's FxvadOutcome and
+         FxvadOutcomeTime and, under it, CrossFX's record, which only the helper writes and
+         deletes, so this package deletes no key there. -->
+    <Component Id="EditionValues" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKLM" Key="SOFTWARE\CrossFX" Name="Edition" Type="string" Value="msi"
+                     KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="SOFTWARE\CrossFX" Name="FxvadBundled" Type="integer"
+                     Value="$(var.FxvadBundled)" />
+    </Component>
+
+<?ifdef FxvadLicences?>
+    <!-- FxSound LLC's licences and the notice (drivers\fxvad\{LICENSE,license.rtf,NOTICE.txt},
+         byte-identical to the stage). In a build with the driver: always, chosen or not, since
+         the package contains the driver either way (F2). In a build without it: only while
+         CrossFX's record exists (section 3.5 item 8), which is a device or package an earlier
+         build with the driver installed and the helper did not remove. -->
+    <ComponentGroup Id="FxvadLicences" Directory="FxvadFolder">
+  <?ifdef Fxvad?>
+      <Component Id="FxvadLicence">
+        <File Id="FxvadLicence" Source="$(var.FxvadLicences)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="FxvadLicenceRtf">
+        <File Id="FxvadLicenceRtf" Source="$(var.FxvadLicences)\license.rtf" KeyPath="yes" />
+      </Component>
+      <Component Id="FxvadNotice">
+        <File Id="FxvadNotice" Source="$(var.FxvadLicences)\NOTICE.txt" KeyPath="yes" />
+      </Component>
+  <?else?>
+      <Component Id="FxvadLicence" Condition="FXVADRECORD">
+        <File Id="FxvadLicence" Source="$(var.FxvadLicences)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="FxvadLicenceRtf" Condition="FXVADRECORD">
+        <File Id="FxvadLicenceRtf" Source="$(var.FxvadLicences)\license.rtf" KeyPath="yes" />
+      </Component>
+      <Component Id="FxvadNotice" Condition="FXVADRECORD">
+        <File Id="FxvadNotice" Source="$(var.FxvadLicences)\NOTICE.txt" KeyPath="yes" />
+      </Component>
+  <?endif?>
+    </ComponentGroup>
+<?endif?>
+
+<?ifdef Fxvad?>
+    <!-- The package, by name and nothing else from the driver tree (F1), one file to a
+         component: the helper installs from these three bytes-as-signed files. -->
+    <ComponentGroup Id="FxvadPackage" Directory="FxvadPackageFolder">
+      <Component Id="FxvadInf">
+        <File Id="FxvadInf" Source="$(var.DriverStageDir)\drivers\fxvad\x64\fxvad.inf" KeyPath="yes" />
+      </Component>
+      <Component Id="FxvadSys">
+        <File Id="FxvadSys" Source="$(var.DriverStageDir)\drivers\fxvad\x64\fxvad.sys" KeyPath="yes" />
+      </Component>
+      <Component Id="FxvadCat">
+        <File Id="FxvadCat" Source="$(var.DriverStageDir)\drivers\fxvad\x64\fxvadntamd64.cat" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- The original FxSound, by its Windows Installer upgrade code (crossfx_core::fxvad::
+         FXSOUND_UPGRADE_CODE), detected only: FindRelatedProducts puts the product code of any
+         installed version into FXSOUNDINSTALLED and this package changes nothing of it. It runs
+         on a first installation only, before CostFinalize. Nothing of the original's own is
+         read. -->
+    <Upgrade Id="{1CA2081B-0D5A-41DF-86E8-2788204CE340}">
+      <UpgradeVersion OnlyDetect="yes" Minimum="0.0.0" Property="FXSOUNDINSTALLED" />
+    </Upgrade>
+
+    <!-- WIX_NATIVE_MACHINE: the machine's native architecture, which an x64 package running
+         under emulation on ARM64 cannot read from its own properties. Set after AppSearch, in both
+         sequences, before CostFinalize. -->
+    <util:QueryNativeMachine />
+<?endif?>
 
     <!-- The executable by name, because the shortcut and the launch at the end point at it; the
          rest of the staged tree (presets, licences, README.txt) by wildcard, so that a preset
@@ -171,10 +350,19 @@
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <CustomAction Id="LaunchCrossFX" FileRef="CrossFXExe" ExeCommand="" Return="asyncNoWait" />
 
-    <!-- WixUI_Minimal: the licence on the first page, then the installation, with no page to
-         choose a folder on (see DEFAULTFOLDER above) nor features to choose from. -->
+    <!-- Without the driver, WixUI_Minimal: the licence on the first page, then the installation,
+         with no page to choose a folder on (see DEFAULTFOLDER above) nor features to choose
+         from. With it, WixUI_FeatureTree: the licence, then the features, where the driver can
+         be left out, and nothing else; no feature has a ConfigurableDirectory, so Windows
+         Installer keeps the Browse button disabled (SelectionBrowse, "not configurable"), and a
+         folder given anyway is refused by the launch condition above. Modify in the list of
+         installed apps brings the same page back, to add or remove the driver later. -->
     <UI>
+<?ifdef Fxvad?>
+      <ui:WixUI Id="WixUI_FeatureTree" />
+<?else?>
       <ui:WixUI Id="WixUI_Minimal" />
+<?endif?>
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchCrossFX"
                Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
     </UI>

@@ -365,6 +365,175 @@ fn the_msi_is_built_with_wix_7_and_every_wix_command_accepts_its_eula() {
         build.matches("'-acceptEula', 'wix7',").count(),
         "a wix command of build-windows.ps1 does not pass -acceptEula wix7"
     );
+    // The Util extension (driver design rev 3, section 3.5 item 5): QueryNativeMachine and the
+    // helper's custom actions. Required by Find-Wix, passed to the build, added by CI.
+    assert!(
+        workflow.contains(
+            "extension add -g -acceptEula wix7 \"WixToolset.Util.wixext/$env:WIX_VERSION\""
+        ),
+        "the packages workflow does not add the Util extension with the EULA accepted"
+    );
+    assert!(
+        build.contains(r"'WixToolset\.Util\.wixext 7\.0\.\d+(\s|$)'")
+            && build.contains("'-ext', 'WixToolset.Util.wixext',"),
+        "build-windows.ps1 does not require and pass the WiX Util extension"
+    );
+}
+
+/// The lines of `crossfx.wxs` outside every `<?ifdef Fxvad?> … <?endif?>` (with its `<?else?>`
+/// half): what a package without the driver compiles too.
+fn outside_wix_fxvad(wxs: &str) -> String {
+    let mut depth: Vec<bool> = Vec::new();
+    let mut kept = String::new();
+    for line in wxs.lines() {
+        let directive = line.trim();
+        if let Some(rest) = directive.strip_prefix("<?if") {
+            depth.push(rest.starts_with("def Fxvad?>"));
+            continue;
+        }
+        if directive == "<?else?>" {
+            if let Some(top) = depth.last_mut() {
+                *top = false;
+            }
+            continue;
+        }
+        if directive == "<?endif?>" {
+            depth.pop();
+            continue;
+        }
+        if !depth.iter().any(|&fxvad| fxvad) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+/// The .msi's driver (driver design rev 3, section 3.5): the child feature FxvadDriver with only
+/// the package's three files, only in the driver-bearing form; its levels (the silent opt-in, and
+/// not offered while the original FxSound is installed, on a server, on ARM64 — never for memory
+/// integrity, OD23); its description with section 12.4's two clauses; no ConfigurableDirectory;
+/// the edition values and the record read under crossfx-core's names; the record never deleted.
+#[test]
+fn the_packages_driver_feature_is_1_1_0s() {
+    use crossfx_core::fxvad;
+    let wxs = text("crossfx.wxs");
+    let feature = tag_with(&wxs, "Feature", "Id", "FxvadDriver");
+    assert_eq!(
+        attribute(feature, "Title"),
+        Some("FxSound Audio Enhancer driver (by FxSound LLC)")
+    );
+    assert_eq!(attribute(feature, "Level"), Some("1"));
+    let description = attribute(feature, "Description").expect("the feature's description");
+    // The Feature table's Description column holds 255 characters.
+    assert!(description.chars().count() <= 255, "{description}");
+    for wanted in [
+        "unmodified",
+        "attestation-signed through Microsoft",
+        "separate program",
+        "removed only if CrossFX installed it",
+        "Source as published by FxSound LLC",
+        "predates that tag",
+    ] {
+        assert!(
+            description.contains(wanted),
+            "the description lacks {wanted}"
+        );
+    }
+    let levels = tags(&wxs, "Level");
+    let level = |value: &str| -> Vec<&str> {
+        levels
+            .iter()
+            .filter(|tag| attribute(tag, "Value") == Some(value))
+            .map(|tag| attribute(tag, "Condition").expect("a Level has a Condition"))
+            .collect()
+    };
+    assert_eq!(level("101"), ["UILevel &lt; 5"]);
+    let hidden = level("0");
+    assert_eq!(
+        hidden.len(),
+        2,
+        "the server build's condition and the release one's"
+    );
+    for condition in &hidden {
+        assert!(condition.starts_with("NOT Installed AND ("), "{condition}");
+        assert!(condition.contains("FXSOUNDINSTALLED"), "{condition}");
+        assert!(
+            condition.contains("WIX_NATIVE_MACHINE = 43620"),
+            "{condition}"
+        );
+    }
+    assert_eq!(
+        hidden
+            .iter()
+            .filter(|condition| condition.contains("MsiNTProductType &lt;&gt; 1"))
+            .count(),
+        1,
+        "only CI's server build drops the workstation condition"
+    );
+    assert!(
+        !wxs.contains("ConfigurableDirectory=\""),
+        "a feature of crossfx.wxs has a ConfigurableDirectory"
+    );
+    assert!(
+        !wxs.to_lowercase().contains("hvci"),
+        "crossfx.wxs speaks of HVCI"
+    );
+    for tag in &levels {
+        let condition = attribute(tag, "Condition").unwrap_or("").to_lowercase();
+        assert!(
+            !condition.contains("hvci") && !condition.contains("integrity"),
+            "a Level condition is memory integrity's: {condition}"
+        );
+    }
+    // The original FxSound, detected only, by crossfx-core's upgrade code.
+    let upgrade = tag_with(&wxs, "Upgrade", "Id", fxvad::FXSOUND_UPGRADE_CODE);
+    assert!(!upgrade.is_empty());
+    let detect = tag_with(&wxs, "UpgradeVersion", "Property", "FXSOUNDINSTALLED");
+    assert_eq!(attribute(detect, "OnlyDetect"), Some("yes"));
+    assert_eq!(attribute(detect, "Minimum"), Some("0.0.0"));
+    assert!(wxs.contains("<util:QueryNativeMachine />"));
+    // The record, read and never written or deleted.
+    let search = tag_with(&wxs, "RegistrySearch", "Id", "FxvadRecordId");
+    assert_eq!(attribute(search, "Root"), Some("HKLM"));
+    assert_eq!(attribute(search, "Key"), Some(fxvad::RECORD_KEY));
+    assert_eq!(attribute(search, "Name"), Some(fxvad::value::RECORD_ID));
+    assert_eq!(attribute(search, "Bitness"), Some("always64"));
+    assert!(
+        !tags(&wxs, "RemoveRegistryKey")
+            .iter()
+            .any(|tag| attribute(tag, "Root") == Some("HKLM")),
+        "crossfx.wxs deletes a key under HKLM"
+    );
+    // The edition values (D18), in every form.
+    let common = outside_wix_fxvad(&wxs);
+    for (name, value) in [
+        (fxvad::EDITION, "msi"),
+        (fxvad::FXVAD_BUNDLED, "$(var.FxvadBundled)"),
+    ] {
+        let tag = tag_with(&common, "RegistryValue", "Name", name);
+        assert_eq!(attribute(tag, "Root"), Some("HKLM"));
+        assert_eq!(attribute(tag, "Key"), Some(fxvad::INSTALL_KEY));
+        assert_eq!(attribute(tag, "Value"), Some(value));
+    }
+    // The driver's package only in the driver-bearing form, and only by name (F1).
+    let common_sources: Vec<&str> = tags(&common, "File")
+        .into_iter()
+        .filter_map(|tag| attribute(tag, "Source"))
+        .collect();
+    for file in ["fxvad.inf", "fxvad.sys", "fxvadntamd64.cat"] {
+        assert!(
+            !common_sources.iter().any(|source| source.ends_with(file)),
+            "crossfx.wxs packs {file} outside <?ifdef Fxvad?>"
+        );
+        assert_eq!(
+            wxs.matches(&format!(r"\drivers\fxvad\x64\{file}")).count(),
+            1,
+            "crossfx.wxs names {file} more than once"
+        );
+    }
+    assert!(!common.contains("<Feature Id=\"FxvadDriver\""));
+    assert!(!common.contains("<ui:WixUI Id=\"WixUI_FeatureTree\""));
 }
 
 #[path = "windows_installers/tree_safety.rs"]

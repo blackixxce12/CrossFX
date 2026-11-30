@@ -553,6 +553,8 @@ jobs:
           $wix = Join-Path $env:USERPROFILE '.dotnet\tools\wix.exe'
           & $wix extension add -g -acceptEula wix7 "WixToolset.UI.wixext/$env:WIX_VERSION"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $wix extension add -g -acceptEula wix7 "WixToolset.Util.wixext/$env:WIX_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $wix --version
           Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $wix)
 
