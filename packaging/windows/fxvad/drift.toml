@@ -1,0 +1,56 @@
+# What the drift job (T-R9, .github/workflows/fxvad-drift.yml; driver design rev 3 section 2.10,
+# rev 2 section 2.10) compares besides manifest.toml's pins. Read by
+# packaging/windows/check-fxvad-drift.ps1; kept to manifest.toml's subset of TOML (one
+# `key = value` per line; "basic strings" without escapes, whole numbers; [table] and [[array]]
+# headers; comments).
+#
+# The job is read-only and weekly. It fails, so that a person reviews it, when fxsound-app's
+# branch below holds other files or other blobs in the watched folders, when a pinned tag no longer
+# resolves to its pinned commit, when the source repository's moving tag leaves the pinned commit,
+# or when that repository has a tag of a higher version than the pinned one (for example the
+# NX-fixed driver FxSound LLC announced in fxsound-driver#10, section 2.11). Nothing bumps itself:
+# a bump is a reviewed change of manifest.toml, NOTICE.txt and crossfx_core::fxvad, with the
+# first-pin job and the owner's PC gate run again (section 2.10). The job proves nothing about
+# what ships; T-B1, T-B2, T-B9 and T-R7 do.
+schema = 1
+
+[upstream]
+# fxsound-app's branch the folders are read at.
+package_branch = "main"
+# The source repository's tag that moves with FxSound LLC's releases (2771cd28 when pinned).
+source_moving_tag = "latest"
+
+# The folders compared file by file: every file there is either a [[file]] of manifest.toml (the
+# x64 package CrossFX bundles, compared with its pins) or a [[watch]] entry below (compared with
+# the size and blob it names): another file, a missing one or another blob is drift.
+[[folder]]
+path = "Installer/Drivers/Version14/win10/x64"
+
+[[folder]]
+path = "Installer/Drivers/Version14/win10/arm64"
+
+# FxSound's device tool beside the x64 package. CrossFX never bundles or runs it (rev 2 T-B2, T-R7);
+# it is listed so that the folder's contents are known.
+[[watch]]
+path = "Installer/Drivers/Version14/win10/x64/fxdevcon64.exe"
+size = 259072
+git_blob = "df5dfb52d9b1df2a48980fdd324e0a74ed4102b7"
+
+# The ARM64 package, which CrossFX 1.1 does not bundle (section 2.9), as fxsound-app stores it at
+# v1.2.16.0 (37463e50) and v1.2.17.0 (723ac12a)
+# [repo: crossfx-research fxvad-bundle research-fxsound-side.md section 2.6 and
+# research-crossfx-installers.md, read-only listings of 2026-11; A: the first drift run confirms].
+[[watch]]
+path = "Installer/Drivers/Version14/win10/arm64/fxvad.inf"
+size = 5335
+git_blob = "5013f2ac3b5b3a2d5a1dc372225d98b8212b8809"
+
+[[watch]]
+path = "Installer/Drivers/Version14/win10/arm64/fxvad.sys"
+size = 338592
+git_blob = "3353eaad348823caf8921863348dc68ae21a9a42"
+
+[[watch]]
+path = "Installer/Drivers/Version14/win10/arm64/fxvadntarm64.cat"
+size = 11745
+git_blob = "a421b9395674b294a1c56da688192b0349fea5c5"

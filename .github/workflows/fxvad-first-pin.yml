@@ -1,0 +1,61 @@
+# The first pin of FxSound LLC's driver package (driver design rev 3 §2.4, D27; rev 2 §2.4; the
+# owner's OA2). Started by hand only, and only after the owner's «да» on that dispatch.
+#
+# It fetches the package and the licences by the blobs packaging/windows/fxvad/manifest.toml pins
+# (fetch-fxvad.ps1 -FirstPin: an empty sha256 passes, every other check runs), places the INF with
+# CRLF line ends and checks placed_size and placed_sha256, checks the Authenticode signatures and
+# the catalog membership that decides (step 4), proves once that the manifest's signtool policy
+# rejects the INF's LF form (-ProveLfRejected), and prints how every policy treats the placed INF,
+# the .sys and the LF form (-ProbePolicies). The stored and the placed values go into the job
+# summary; a reviewed commit then fills in the two SHA-256 values and, if the probe says so, the
+# policy (OA2). Nothing is uploaded, cached or published: the fetched bytes live in RUNNER_TEMP and
+# are deleted at the end, whatever happened.
+name: fxvad first pin
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fxvad-first-pin
+  cancel-in-progress: false
+
+jobs:
+  first-pin:
+    name: Fetch the driver package and print its pins
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      # The image's git converts line ends on checkout; the manifest is read as committed.
+      - name: Check out without line-end conversion
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch, verify and print the pins
+        shell: powershell
+        env:
+          # fetch-fxvad.ps1 accepts -FirstPin with the repository's manifest only beside this
+          # variable, and never beside CROSSFX_RELEASE_BUILD=1.
+          CROSSFX_FXVAD_FIRST_PIN: "1"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:CROSSFX_RELEASE_BUILD -eq '1') { throw 'the first pin never runs in a release build' }
+          $out = Join-Path $env:RUNNER_TEMP 'fxvad'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\fetch-fxvad.ps1 -FirstPin -ProveLfRejected -ProbePolicies -OutDir $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content -LiteralPath (Join-Path $out 'fetch-summary.txt')
+
+      - name: Remove the fetched files
+        if: always()
+        shell: powershell
+        run: |
+          foreach ($name in @('fxvad', 'fxvad.partial', 'fxvad.work')) {
+            $path = Join-Path $env:RUNNER_TEMP $name
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+          }

@@ -1,0 +1,46 @@
+# The drift watch of FxSound LLC's driver package (T-R9; driver design rev 3 §2.10, rev 2 §2.10):
+# weekly and read-only. packaging/windows/check-fxvad-drift.ps1 compares, through GitHub's API,
+# fxsound-app's driver folders at its main branch with manifest.toml's and drift.toml's pins, the
+# pinned tags with their commits, the source repository's moving tag `latest` with the pinned
+# commit, and its tags with the pinned version (a newer driver release, §2.11). When anything
+# differs the job fails, so that a person reviews it; nothing bumps itself, and the job proves
+# nothing about what ships (T-B1, T-B2, T-B9 and T-R7 do). It downloads no driver binary: the API
+# lists blob ids and sizes, and only a changed INF's text is read, to see whether it holds CR.
+#
+# Its own workflow rather than a job of ci.yml: a schedule there would rerun every CI job weekly.
+# GitHub runs a schedule only on the default branch.
+name: fxvad drift
+
+on:
+  schedule:
+    # Mondays, 05:17 UTC (09:17 in Baku).
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fxvad-drift
+  cancel-in-progress: false
+
+jobs:
+  drift:
+    name: Compare FxSound LLC's repositories with the pins
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out without line-end conversion
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Drift check
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\check-fxvad-drift.ps1
+          exit $LASTEXITCODE
