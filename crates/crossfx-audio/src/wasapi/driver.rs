@@ -1,0 +1,222 @@
+//! FxSound LLC's driver as the engine sees it: which devnodes run it, whose each one is, and the
+//! sound-mode facts that follow (the driver design §4.2, §4.3; rev 2 §4.3).
+//!
+//! Pure: [`Scan`] is plain data read out of the configuration manager and CrossFX's own registry
+//! keys (`super::cfgmgr`, `super::install`), and [`facts`] is a function of it and of the endpoint
+//! list, so the rules are tested against devnodes written out by hand.
+//!
+//! # Which devnode is whose
+//!
+//! Every FxSound or DFX devnode the scan finds — by its bound service, else its hardware or
+//! compatible ids (`crossfx_core::fxvad::classify`) — is entry 3's when
+//! `crossfx_core::fxvad::ownership` says CrossFX's setup created it, and entry 4's otherwise. An
+//! FxSound endpoint whose devnode the scan did not find (its parent could not be read, or it is
+//! known by its names alone, as CrossFX 1.0 knew every one) is entry 4's: CrossFX never calls a
+//! device its own on less than its record and tag. Nothing is pinned by an endpoint's GUID: the
+//! endpoints of a devnode are found by their parent at every read (AGENTS.md §6).
+//!
+//! # A devnode's state
+//!
+//! A problem code is the devnode's state (22: disabled in Device Manager; any other: a driver
+//! that does not load, for any reason). Without one, it works when one of its playback endpoints is
+//! active, its endpoint is disabled in Sound settings when only a disabled one is there, and it
+//! counts as absent when it has none at all (still arriving, or broken in another way): an FxSound
+//! driver "present" means working (the driver design §4.2, OD13).
+
+use crossfx_core::DeviceDirection;
+use crossfx_core::audio_mode::{CrossfxDriverFacts, DriverState, Edition, ModeFacts};
+use crossfx_core::fxvad::{self, DriverKind, Ownership};
+
+use super::endpoints::{Endpoint, VirtualKind};
+
+/// The problem code of a devnode disabled in Device Manager (`CM_PROB_DISABLED`).
+pub(crate) const PROBLEM_DISABLED: u32 = 22;
+
+/// One devnode of FxSound LLC's drivers, as the scan read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DriverDevnode {
+    /// What `crossfx_core::fxvad::ownership` decides on: the instance id, the hardware ids, the
+    /// first-install time and CrossFX's tag.
+    pub(crate) devnode: fxvad::Devnode,
+    /// Which driver.
+    pub(crate) kind: DriverKind,
+    /// Its problem code, when it has one (`DN_HAS_PROBLEM`).
+    pub(crate) problem: Option<u32>,
+    /// One of its playback endpoints is disabled in Sound settings (`DEVICE_STATE_DISABLED`).
+    pub(crate) disabled_endpoint: bool,
+}
+
+/// What CrossFX's installers and the system say, beside the devnodes (the driver design §3.1,
+/// §3.2 item 8, §4.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InstallFacts {
+    /// CrossFX's record (`HKLM\SOFTWARE\CrossFX\Fxvad`), when there is one.
+    pub(crate) record: Option<fxvad::Record>,
+    /// How this copy was installed: the installers' `Edition`, trusted only for the installed
+    /// `crossfx.exe`.
+    pub(crate) edition: Edition,
+    /// `FxvadBundled = 1`.
+    pub(crate) bundled: bool,
+    /// `FxvadOutcome`.
+    pub(crate) outcome: Option<u32>,
+    /// `FxvadOutcomeTime`, a UTC FILETIME.
+    pub(crate) outcome_time: Option<u64>,
+    /// When the running Windows booted, a UTC FILETIME.
+    pub(crate) boot: Option<u64>,
+    /// The original FxSound is installed: its UpgradeCode is registered with Windows Installer.
+    pub(crate) original_installed: bool,
+    /// The machine is ARM64.
+    pub(crate) arm64: bool,
+}
+
+/// Everything the driver's facts are read from at one device change: the devnodes and the install.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Scan {
+    /// Every present devnode of FxSound LLC's drivers found.
+    pub(crate) devnodes: Vec<DriverDevnode>,
+    /// The install's facts.
+    pub(crate) install: InstallFacts,
+}
+
+impl Scan {
+    /// Whose `devnode` is: entry 3's when CrossFX's record and tag say so.
+    fn ownership(&self, devnode: &DriverDevnode) -> Ownership {
+        fxvad::ownership(
+            self.install.record.as_ref().map(|record| &record.keys),
+            &devnode.devnode,
+        )
+    }
+}
+
+/// The sound-mode facts the engine resolves on, and the playback endpoints of the devnode CrossFX
+/// owns (entry 3's; every other FxSound endpoint is entry 4's).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DriverFacts {
+    /// The resolver's facts: entry 3's and entry 4's, the cable's. The APO's are `NotShipped`.
+    pub(crate) mode: ModeFacts,
+    /// The active playback endpoints on the devnode CrossFX owns.
+    pub(crate) owned: Vec<String>,
+}
+
+/// The order a devnode's state is told in when several share an entry: a working, free one first
+/// (the entry can run), then the states nearest to working.
+const fn rank(state: DriverState) -> u8 {
+    match state {
+        DriverState::Working => 0,
+        DriverState::HeldElsewhere => 1,
+        DriverState::DisabledEndpoint => 2,
+        DriverState::DisabledDevice => 3,
+        DriverState::Problem(_) => 4,
+    }
+}
+
+/// The best of two states (`rank`).
+fn best(a: Option<DriverState>, b: Option<DriverState>) -> Option<DriverState> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if rank(b) < rank(a) { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The active FxSound playback endpoints of `devnode` among `endpoints`: those whose parent is it.
+fn endpoints_of<'a>(endpoints: &'a [Endpoint], devnode: &DriverDevnode) -> Vec<&'a Endpoint> {
+    endpoints
+        .iter()
+        .filter(|endpoint| endpoint.direction == DeviceDirection::Output)
+        .filter(|endpoint| endpoint.virtual_kind() == Some(VirtualKind::FxSound))
+        .filter(|endpoint| {
+            endpoint
+                .devnode()
+                .is_some_and(|id| id.eq_ignore_ascii_case(devnode.devnode.instance_id.trim()))
+        })
+        .collect()
+}
+
+/// `devnode`'s state (module docs, "A devnode's state"); `None` when it counts as absent. `held`
+/// says whether another session's CrossFX holds the lane of its instance id (the lane mutex, §4.7).
+fn state(
+    devnode: &DriverDevnode,
+    active: bool,
+    held: &impl Fn(&str) -> bool,
+) -> Option<DriverState> {
+    match devnode.problem {
+        Some(PROBLEM_DISABLED) => Some(DriverState::DisabledDevice),
+        Some(code) => Some(DriverState::Problem(code)),
+        None if active && held(&devnode.devnode.instance_id) => Some(DriverState::HeldElsewhere),
+        None if active => Some(DriverState::Working),
+        None if devnode.disabled_endpoint => Some(DriverState::DisabledEndpoint),
+        None => None,
+    }
+}
+
+/// The driver's facts from the endpoint list and the scan (module docs): entry 3's devnode state
+/// and install facts, entry 4's best state, whether a cable is there, and entry 3's endpoints.
+///
+/// `held` tells whether another session's CrossFX holds a devnode's lane (its instance id); a held
+/// devnode works but is not free, and its endpoints are not this session's to stand on.
+pub(crate) fn facts(
+    endpoints: &[Endpoint],
+    scan: &Scan,
+    held: impl Fn(&str) -> bool,
+) -> DriverFacts {
+    let mut crossfx: Option<DriverState> = None;
+    let mut other: Option<DriverState> = None;
+    let mut owned = Vec::new();
+    for devnode in &scan.devnodes {
+        let on_it = endpoints_of(endpoints, devnode);
+        let state = state(devnode, !on_it.is_empty(), &held);
+        match scan.ownership(devnode) {
+            Ownership::CrossFx => {
+                crossfx = best(crossfx, state);
+                if state == Some(DriverState::Working) {
+                    owned.extend(on_it.iter().map(|endpoint| endpoint.id.clone()));
+                }
+            }
+            Ownership::Other => other = best(other, state),
+        }
+    }
+    // An FxSound endpoint on no devnode the scan found: another program's, as 1.0 took every one.
+    let found = |endpoint: &Endpoint| {
+        endpoint.devnode().is_some_and(|id| {
+            scan.devnodes
+                .iter()
+                .any(|devnode| id.eq_ignore_ascii_case(devnode.devnode.instance_id.trim()))
+        })
+    };
+    if endpoints.iter().any(|endpoint| {
+        endpoint.direction == DeviceDirection::Output
+            && endpoint.virtual_kind() == Some(VirtualKind::FxSound)
+            && !found(endpoint)
+    }) {
+        other = best(other, Some(DriverState::Working));
+    }
+    owned.sort();
+    owned.dedup();
+    let install = &scan.install;
+    let mode = ModeFacts {
+        crossfx_driver: CrossfxDriverFacts {
+            devnode: crossfx,
+            original_installed: install.original_installed,
+            arm64: install.arm64,
+            edition: install.edition,
+            bundled: install.bundled,
+            install_failed: fxvad::install_failed(install.outcome),
+            recorded: install.record.is_some(),
+            restart_pending: fxvad::restart_pending(
+                install.outcome,
+                install.outcome_time,
+                install.boot,
+            ),
+        },
+        other_driver: other,
+        cable: endpoints.iter().any(|endpoint| {
+            endpoint.direction == DeviceDirection::Output
+                && endpoint.virtual_kind().is_some_and(VirtualKind::is_cable)
+        }),
+        ..ModeFacts::default()
+    };
+    DriverFacts { mode, owned }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -40,6 +40,12 @@
 //! parameters EarTrumpet and the header give them; the crate gives both a `bFxStore` flag besides.
 //! Neither is called, and a slot's signature does not move the slots after it.
 
+// The configuration manager's and the registry's reads for the FxSound driver's identification
+// and provenance (the driver design §4.2, §4.3): `unsafe` for the same reason as the COM calls
+// here, and so in this module too.
+pub(crate) mod cfgmgr;
+pub(crate) mod install;
+
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
@@ -355,6 +361,31 @@ impl Enumerator {
         Ok(endpoints)
     }
 
+    /// The IDs of the endpoints of `direction` disabled in Sound settings (`DEVICE_STATE_DISABLED`):
+    /// what tells a devnode whose endpoint the user disabled (the driver design §4.1,
+    /// `disabled_endpoint`). Empty when they cannot be listed.
+    #[allow(unsafe_code)]
+    pub(crate) fn disabled_ids(&self, direction: DeviceDirection) -> Vec<String> {
+        use windows::Win32::Media::Audio::DEVICE_STATE_DISABLED;
+        // SAFETY: the enumerator is alive (owned by `self`); the collection it returns is owned
+        // by this frame.
+        let Ok(collection) = (unsafe {
+            self.0
+                .EnumAudioEndpoints(flow(direction), DEVICE_STATE_DISABLED)
+        }) else {
+            return Vec::new();
+        };
+        // SAFETY: as above.
+        let count = unsafe { collection.GetCount() }.unwrap_or(0);
+        (0..count)
+            .filter_map(|index| {
+                // SAFETY: `index` is below the count the same collection reported.
+                let device = unsafe { collection.Item(index) }.ok()?;
+                Device(device).id().ok()
+            })
+            .collect()
+    }
+
     /// The default endpoint of `direction` for `role`, by ID; `None` when there is none.
     #[allow(unsafe_code)]
     pub(crate) fn default_id(&self, direction: DeviceDirection, role: Role) -> Option<String> {
@@ -538,6 +569,8 @@ impl Device {
                 .ok()
                 .map(|guid| format!("{guid:?}"))
         });
+        // The driver's devnode behind it, which the classifier decides on, service first.
+        let parent = cfgmgr::parent_of(&id);
         Ok(Endpoint {
             id,
             direction,
@@ -547,6 +580,7 @@ impl Device {
             enumerator: text(&PKEY_Device_EnumeratorName),
             container,
             form_factor,
+            parent,
         })
     }
 

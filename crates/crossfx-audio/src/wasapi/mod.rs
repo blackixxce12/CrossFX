@@ -225,6 +225,7 @@
 mod com;
 mod deadline;
 mod defaults;
+mod driver;
 mod echo;
 mod endpoints;
 mod far_end;
@@ -624,6 +625,9 @@ pub(crate) trait System {
     fn endpoints(&mut self) -> Result<Vec<Endpoint>, AudioError>;
     /// Every role's default endpoint of `direction`.
     fn defaults(&mut self, direction: DeviceDirection) -> Defaults;
+    /// The FxSound driver's devnodes and the install's facts, read at a device change after
+    /// `endpoints` (the driver design §4.2, §4.3; [`driver`]): read only.
+    fn driver_scan(&mut self, endpoints: &[Endpoint]) -> driver::Scan;
     /// Make `id` the default endpoint of `direction` for `role`.
     ///
     /// # Errors
@@ -865,6 +869,33 @@ impl System for Windows {
 
     fn defaults(&mut self, direction: DeviceDirection) -> Defaults {
         self.enumerator.defaults(direction)
+    }
+
+    /// The devnodes: every one the system enumerates and every FxSound endpoint's parent, each
+    /// classified; a devnode with a disabled playback endpoint marked so — and the install's facts.
+    fn driver_scan(&mut self, endpoints: &[Endpoint]) -> driver::Scan {
+        let parents: Vec<String> = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.virtual_kind() == Some(VirtualKind::FxSound))
+            .filter_map(|endpoint| endpoint.devnode().map(str::to_owned))
+            .collect();
+        let disabled: Vec<String> = self
+            .enumerator
+            .disabled_ids(DeviceDirection::Output)
+            .iter()
+            .filter_map(|id| com::cfgmgr::parent_of(id))
+            .map(|parent| parent.instance_id)
+            .collect();
+        let mut devnodes = com::cfgmgr::driver_devnodes(&parents);
+        for devnode in &mut devnodes {
+            devnode.disabled_endpoint = disabled
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&devnode.devnode.instance_id));
+        }
+        driver::Scan {
+            devnodes,
+            install: com::install::read(),
+        }
     }
 
     fn set_default(
@@ -1381,8 +1412,10 @@ pub(crate) struct Engine<S: System> {
     /// read of the endpoints.
     mode: Option<Resolution>,
     /// The playback endpoints of the FxSound devnode CrossFX owns (entry 3): the rest of the FxSound
-    /// endpoints are entry 4's. Filled by the driver's provenance (W5); empty until then.
+    /// endpoints are entry 4's. Found again at every read by provenance ([`driver::facts`]), never kept by id.
     crossfx_owned: Vec<String>,
+    /// The FxSound driver's devnodes and the install's facts as last read ([`System::driver_scan`]).
+    scan: driver::Scan,
 }
 
 impl<S: System> Engine<S> {
@@ -1462,6 +1495,7 @@ impl<S: System> Engine<S> {
             audio_mode: options.audio_mode.clone(),
             mode: None,
             crossfx_owned: Vec::new(),
+            scan: driver::Scan::default(),
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -1551,6 +1585,8 @@ impl<S: System> Engine<S> {
             Ok(endpoints) => {
                 let before = std::mem::replace(&mut self.endpoints, endpoints);
                 self.clear_latches_on_change(&before);
+                // The driver's devnodes and the install, read on every device change (§4.2).
+                self.scan = self.system.driver_scan(&self.endpoints);
                 self.connection_error = None;
                 self.endpoint_retry = None;
             }
@@ -2124,10 +2160,13 @@ impl<S: System> Engine<S> {
         }
     }
 
-    /// The facts the sound mode is resolved on: what the endpoint list shows (`endpoints::
-    /// lane_facts`). The APO's are `NotShipped`: 1.1.0 has no APO (D33).
-    fn mode_facts(&self) -> audio_mode::ModeFacts {
-        endpoints::lane_facts(&self.endpoints, &self.crossfx_owned)
+    /// The facts the sound mode is resolved on, and entry 3's endpoints: the endpoint list and the
+    /// driver's scan as last read ([`driver::facts`]: provenance by CrossFX's record and tag, each
+    /// devnode's state, the install's facts). The APO's are `NotShipped`: 1.1.0 has no APO (D33).
+    fn driver_facts(&self) -> driver::DriverFacts {
+        // No lane of another session is known to hold a devnode yet: the hand-over mutex and the
+        // console rule (§4.7) tell it.
+        driver::facts(&self.endpoints, &self.scan, |_| false)
     }
 
     /// Resolve the sound mode on the facts as they are now, tell the GUI when the resolution
@@ -2137,7 +2176,24 @@ impl<S: System> Engine<S> {
     /// cable, which the output lane's rules see to. Never on a timer: after every read of the
     /// endpoints, and on a new choice.
     fn resolve_mode(&mut self) {
-        let resolution = audio_mode::resolve(&self.audio_mode, &self.mode_facts());
+        let facts = self.driver_facts();
+        if facts.owned != self.crossfx_owned {
+            // Entry 3's endpoints changed — its devnode arrived, went, or got a new endpoint id:
+            // what the output lane may stand on changed with them.
+            log::info!(
+                "the FxSound driver CrossFX installed: {}",
+                if facts.owned.is_empty() {
+                    "no endpoint".to_owned()
+                } else {
+                    facts.owned.join(", ")
+                }
+            );
+            self.crossfx_owned = facts.owned;
+            self.list_dirty = true;
+            let output = &mut self.lanes.output;
+            output.needs_rules |= output.enabled;
+        }
+        let resolution = audio_mode::resolve(&self.audio_mode, &facts.mode);
         if self.mode.as_ref() == Some(&resolution) {
             return;
         }

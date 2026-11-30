@@ -711,3 +711,33 @@ fn filetimes_are_written_exact_to_the_tick_and_read_back() {
         assert_eq!(iso_to_filetime(bad), None, "{bad:?}");
     }
 }
+
+/// T-U27's reading side and R11's restart (driver design §3.2 item 8, §4.2): `FxvadOutcome` 12,
+/// 13, 20 and 21 are the failures entry 3 shows; 30 waits for a boot newer than its time.
+#[test]
+fn the_outcome_reads_as_a_failure_or_a_restart_still_due() {
+    for code in [12, 13, 20, 21] {
+        assert_eq!(install_failed(Some(code)), Some(code));
+    }
+    for code in [0, 1, 3, 5, 9, 11, 14, 22, 30] {
+        assert_eq!(install_failed(Some(code)), None, "{code}");
+    }
+    assert_eq!(install_failed(None), None);
+    let written = 133_000_000_000_000_000;
+    assert!(restart_pending(Some(30), Some(written), Some(written - 1)));
+    assert!(restart_pending(Some(30), Some(written), Some(written)));
+    assert!(
+        !restart_pending(Some(30), Some(written), Some(written + 1)),
+        "booted since"
+    );
+    assert!(
+        restart_pending(Some(30), Some(written), None),
+        "no boot time: still due"
+    );
+    assert!(
+        !restart_pending(Some(30), None, Some(written)),
+        "no time: nothing waits"
+    );
+    assert!(!restart_pending(Some(0), Some(written), Some(written - 1)));
+    assert!(!restart_pending(None, Some(written), Some(written - 1)));
+}

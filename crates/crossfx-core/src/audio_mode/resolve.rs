@@ -283,6 +283,20 @@ pub enum Edition {
     Zip,
 }
 
+impl Edition {
+    /// The edition this copy runs as: the installers' `Edition` value (`setup`, `msi`, any case)
+    /// where it is `trusted` — this is the installed `crossfx.exe` — and [`Edition::Zip`]
+    /// otherwise, for any other value and for none. Never inferred from files (D18).
+    #[must_use]
+    pub fn of(trusted: bool, value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(value) if trusted && value.eq_ignore_ascii_case("setup") => Self::Setup,
+            Some(value) if trusted && value.eq_ignore_ascii_case("msi") => Self::Msi,
+            _ => Self::Zip,
+        }
+    }
+}
+
 /// Entry 3's facts: the devnode CrossFX's setup installed, and why there may be none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CrossfxDriverFacts {

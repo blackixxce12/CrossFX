@@ -143,6 +143,32 @@ pub const FXVAD_OUTCOME_TIME: &str = "FxvadOutcomeTime";
 /// otherwise.
 pub const OUTCOME_RESTART_PENDING: u32 = 30;
 
+/// The helper's exit codes that are a failed install (driver design §3.2 item 8, §4.1's
+/// `install_failed`): 12 (a package file refused), 13, 20 and 21.
+pub const OUTCOME_FAILURES: [u32; 4] = [12, 13, 20, 21];
+
+/// `FxvadOutcome` as entry 3's `install_failed` reads it: the code when it is a failure.
+#[must_use]
+pub fn install_failed(outcome: Option<u32>) -> Option<u32> {
+    outcome.filter(|code| OUTCOME_FAILURES.contains(code))
+}
+
+/// Whether the driver CrossFX's setup installed still waits for its restart (R11): `FxvadOutcome`
+/// is [`OUTCOME_RESTART_PENDING`] and Windows has not booted since `FxvadOutcomeTime` (`boot`, the
+/// FILETIME the running Windows booted at). Without the outcome's time nothing can be said to
+/// wait; without the boot time the restart is taken to be still due.
+#[must_use]
+pub fn restart_pending(outcome: Option<u32>, outcome_time: Option<u64>, boot: Option<u64>) -> bool {
+    if outcome != Some(OUTCOME_RESTART_PENDING) {
+        return false;
+    }
+    match (outcome_time, boot) {
+        (Some(written), Some(boot)) => boot <= written,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 /// The record's value names (driver design rev 2 §3.3, plus `DefaultsRestore` and `DefaultsUser`
 /// of rev 3 §3.2 item 9).
 pub mod value {

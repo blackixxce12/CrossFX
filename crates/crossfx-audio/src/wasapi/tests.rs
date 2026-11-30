@@ -84,6 +84,8 @@ struct Fake {
     /// The endpoints another application holds in exclusive mode: a stream on one is refused
     /// as `stream::open` refuses it.
     exclusive: Vec<String>,
+    /// What a scan of the driver's devnodes and the install finds ([`System::driver_scan`]).
+    scan: driver::Scan,
 }
 
 impl Fake {
@@ -175,6 +177,10 @@ impl System for Fake {
 
     fn defaults(&mut self, direction: DeviceDirection) -> Defaults {
         self.defaults.get(direction).clone()
+    }
+
+    fn driver_scan(&mut self, _: &[Endpoint]) -> driver::Scan {
+        self.scan.clone()
     }
 
     fn set_default(
@@ -437,6 +443,7 @@ fn harness_kept(
         far_state: stream::EchoState::Running,
         mic_raw: Some(true),
         exclusive: Vec::new(),
+        scan: driver::Scan::default(),
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();
@@ -6006,4 +6013,246 @@ fn the_microphone_lane_backs_off_the_same_way() {
     );
     assert!(h.engine.lanes.input.exclusive.is_some());
     assert!(!microphone_open(&h));
+}
+
+// ---- the driver's provenance and the lane modes (the driver design §4.2–§4.4) -----------------
+
+/// A machine with CrossFX's FxSound devnode, another program's, the speakers and a microphone, and
+/// the scan that finds both: entry 3 and entry 4 side by side.
+fn two_drivers(mode: AudioMode) -> Harness {
+    use super::driver::tests::{
+        our_devnode, our_fxsound, setup_install, their_devnode, their_fxsound,
+    };
+    let mut h = harness_with(
+        vec![speakers(), our_fxsound(), their_fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            audio_mode: mode,
+            ..StartOptions::default()
+        },
+    );
+    h.fake().scan = driver::Scan {
+        devnodes: vec![our_devnode(), their_devnode()],
+        install: setup_install(),
+    };
+    h
+}
+
+/// T-U8's driver rows in the engine: `auto` takes the devnode CrossFX owns before another
+/// program's, the lane stands on its endpoint only, and neither FxSound endpoint is a device.
+#[test]
+fn auto_takes_crossfx_s_own_driver_before_another_program_s() {
+    use super::driver::tests::{our_fxsound, their_fxsound};
+    let mut h = two_drivers(AudioMode::Auto);
+    h.start();
+    assert_eq!(
+        h.did().first(),
+        Some(&Did::Started(OUT, our_fxsound().id, speakers().id))
+    );
+    assert_eq!(
+        h.defaults(OUT),
+        playback_on(&our_fxsound().id, &speakers().id)
+    );
+    let told = resolutions(&h.messages());
+    assert_eq!(
+        told.last().and_then(|r| r.effective),
+        Some(Entry::FxsoundCrossfx)
+    );
+    assert_eq!(h.engine.crossfx_owned, [our_fxsound().id]);
+    assert!(
+        h.engine
+            .devices()
+            .iter()
+            .all(|device| { device.name != our_fxsound().id && device.name != their_fxsound().id })
+    );
+}
+
+/// T-U7's 1.1.0 rows (§4.4): a switch between the two driver entries moves the lane from one
+/// devnode's endpoint to the other's, the old one's default handed back first; never both at once.
+#[test]
+fn switching_between_the_driver_entries_hands_back_first_and_never_runs_two_lanes() {
+    use super::driver::tests::{our_fxsound, their_fxsound};
+    let mut h = two_drivers(AudioMode::Auto);
+    h.start();
+    h.forget();
+    h.send(UiToAudio::SetAudioMode(AudioMode::FxsoundOther));
+    let did = h.did();
+    let stopped = did
+        .iter()
+        .position(|did| matches!(did, Did::Stopped(OUT, _)))
+        .unwrap_or_else(|| panic!("the old stream stops: {did:?}"));
+    let handed_back = did
+        .iter()
+        .position(|did| *did == Did::SetDefault(OUT, speakers().id, Role::Console))
+        .unwrap_or_else(|| panic!("the old device's default goes back: {did:?}"));
+    let started = did
+        .iter()
+        .position(|did| *did == Did::Started(OUT, their_fxsound().id, speakers().id))
+        .unwrap_or_else(|| panic!("then the lane starts on the other driver: {did:?}"));
+    assert!(handed_back < started && stopped < started, "{did:?}");
+    assert_eq!(attempts(&did, OUT), 1, "one lane at a time: {did:?}");
+    assert_eq!(
+        h.defaults(OUT),
+        playback_on(&their_fxsound().id, &speakers().id)
+    );
+    // And back.
+    h.forget();
+    h.send(UiToAudio::SetAudioMode(AudioMode::FxsoundCrossfx));
+    assert!(
+        h.did()
+            .contains(&Did::Started(OUT, our_fxsound().id, speakers().id))
+    );
+    assert_eq!(
+        h.defaults(OUT),
+        playback_on(&our_fxsound().id, &speakers().id)
+    );
+}
+
+/// §4.2: CrossFX's devnode losing its driver (a problem code, its endpoint gone) — `auto` moves to
+/// another program's at run time without a prompt; explicit entry 3 runs as `auto` with its reason.
+#[test]
+fn crossfx_s_driver_lost_at_run_time_moves_auto_to_the_next_entry() {
+    use super::driver::tests::{our_devnode, our_fxsound, their_devnode, their_fxsound};
+    for mode in [AudioMode::Auto, AudioMode::FxsoundCrossfx] {
+        let mut h = two_drivers(mode.clone());
+        h.start();
+        h.forget();
+        let mut broken = our_devnode();
+        broken.problem = Some(52);
+        h.fake().scan.devnodes = vec![broken, their_devnode()];
+        h.fake()
+            .endpoints
+            .retain(|endpoint| endpoint.id != our_fxsound().id);
+        h.event(Event::Devices);
+        assert!(
+            h.did()
+                .contains(&Did::Started(OUT, their_fxsound().id, speakers().id)),
+            "{mode:?}: {:?}",
+            h.did()
+        );
+        let told = resolutions(&h.messages());
+        let last = told.last().expect("told");
+        assert_eq!(last.effective, Some(Entry::FxsoundOther), "{mode:?}");
+        assert_eq!(
+            last.status(Entry::FxsoundCrossfx).reason,
+            Some(Reason::ProblemCode(52))
+        );
+        if mode == AudioMode::FxsoundCrossfx {
+            assert_eq!(
+                last.unavailable,
+                Some(Unavailable {
+                    entry: Entry::FxsoundCrossfx,
+                    reason: Reason::ProblemCode(52),
+                })
+            );
+        }
+        assert!(h.engine.crossfx_owned.is_empty());
+    }
+}
+
+/// "Same device, new GUID" (§4.3, AGENTS.md §6): CrossFX's devnode re-creating its endpoint under a
+/// new id — the lane follows it there, still entry 3, nothing pinned.
+#[test]
+fn crossfx_s_endpoint_under_a_new_id_is_found_again_by_its_devnode() {
+    use super::driver::tests::{OURS, fxsound_on, our_fxsound};
+    let mut h = two_drivers(AudioMode::Auto);
+    h.start();
+    h.forget();
+    let recreated = fxsound_on(
+        "{0.0.0.00000000}.{c0ffee0a}",
+        "FxSound Speakers (FxSound Audio Enhancer)",
+        OURS,
+    );
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != our_fxsound().id);
+    h.fake().endpoints.push(recreated.clone());
+    h.event(Event::Devices);
+    assert!(
+        h.did()
+            .contains(&Did::Started(OUT, recreated.id.clone(), speakers().id)),
+        "{:?}",
+        h.did()
+    );
+    assert_eq!(h.engine.crossfx_owned, [recreated.id]);
+    let told = resolutions(&h.messages());
+    assert!(
+        told.iter()
+            .all(|r| r.effective == Some(Entry::FxsoundCrossfx)),
+        "{told:?}"
+    );
+}
+
+/// §4.4's invariants in every lane mode: the output lane stands on the effective entry's kind only,
+/// claims console and multimedia only, and the microphone takes a cable whatever the mode.
+#[test]
+fn every_lane_mode_keeps_its_invariants() {
+    use super::driver::tests::{
+        our_devnode, our_fxsound, setup_install, their_devnode, their_fxsound,
+    };
+    let [cable_in, cable_out] = cable();
+    let [cable_a_in, cable_a_out] = cable_a();
+    for (mode, render) in [
+        (AudioMode::FxsoundCrossfx, our_fxsound().id),
+        (AudioMode::FxsoundOther, their_fxsound().id),
+        (AudioMode::Cable, cable_in.id.clone()),
+    ] {
+        let mut h = harness_with(
+            vec![
+                speakers(),
+                our_fxsound(),
+                their_fxsound(),
+                microphone(),
+                cable_in.clone(),
+                cable_out.clone(),
+                cable_a_in.clone(),
+                cable_a_out.clone(),
+            ],
+            playback_on(&speakers().id, &speakers().id),
+            all_roles(&microphone().id),
+            &StartOptions {
+                audio_mode: mode.clone(),
+                ..StartOptions::default()
+            },
+        );
+        h.fake().scan = driver::Scan {
+            devnodes: vec![our_devnode(), their_devnode()],
+            install: setup_install(),
+        };
+        h.start();
+        h.send(UiToAudio::SelectDevice {
+            node_name: microphone().id,
+            direction: IN,
+        });
+        h.record_from(&cable_out.id);
+        h.record_from(&cable_a_out.id);
+        let output = h
+            .engine
+            .lanes
+            .output
+            .virtual_device
+            .clone()
+            .expect("the output lane stands on a virtual device");
+        assert_eq!(output.render, render, "{mode:?}");
+        let did = h.did();
+        assert!(
+            !did.iter()
+                .any(|did| matches!(did, Did::SetDefault(OUT, _, Role::Communications))),
+            "{mode:?}: calls are never the lane's: {did:?}"
+        );
+        let input = h
+            .engine
+            .lanes
+            .input
+            .virtual_device
+            .clone()
+            .expect("the input lane stands on a cable");
+        assert!(input.kind.is_cable(), "{mode:?}");
+        assert_ne!(input.render, output.render, "{mode:?}");
+        assert!(
+            [&cable_in.id, &cable_a_in.id].contains(&&input.render),
+            "{mode:?}: {input:?}"
+        );
+    }
 }

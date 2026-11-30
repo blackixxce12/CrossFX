@@ -454,3 +454,22 @@ fn a9_waits_for_the_restart_of_an_exit_30_install_and_then_decides() {
         }
     );
 }
+
+/// T-U22's reading side (the driver design §3.1, D18): the edition is the installers' value only
+/// for the installed `crossfx.exe`; any other copy, value or none is the `.zip`'s.
+#[test]
+fn the_edition_is_the_installers_word_only_for_the_installed_copy() {
+    assert_eq!(Edition::of(true, Some("setup")), Edition::Setup);
+    assert_eq!(Edition::of(true, Some("MSI")), Edition::Msi);
+    assert_eq!(Edition::of(true, Some(" msi ")), Edition::Msi);
+    for value in [None, Some(""), Some("zip"), Some("lite"), Some("setup.exe")] {
+        assert_eq!(Edition::of(true, value), Edition::Zip, "{value:?}");
+    }
+    for value in [Some("setup"), Some("msi")] {
+        assert_eq!(
+            Edition::of(false, value),
+            Edition::Zip,
+            "running from elsewhere"
+        );
+    }
+}

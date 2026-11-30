@@ -172,7 +172,8 @@
 // `pw_impl_module` at all. So `aec` calls the C functions through `pipewire-sys`, and those three
 // functions carry an `#[allow(unsafe_code)]`. On Windows, COM: every call into WASAPI, the
 // MMDevice API and the default-device policy is `unsafe`, and all of them are in one module,
-// `wasapi::com`, behind safe wrappers — the one module of the Windows backend allowed it. Each
+// `wasapi::com`, behind safe wrappers — the one module of the Windows backend allowed it, with its
+// two children for the FxSound driver's devnodes and install (`cfgmgr`, `install`). Each
 // `unsafe` block in either says beside it why it is sound. Everything else here, the process
 // callbacks and the stream threads above all, stays as safe as `forbid` made it, and a new
 // `unsafe` anywhere else still fails the build.

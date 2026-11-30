@@ -77,6 +77,57 @@ fn the_machine_s_endpoints_are_read_and_the_virtual_device_is_found_among_them()
     eprintln!("plan: {plan:?}");
 }
 
+/// T-I2 (the driver design §4.3): the enumeration through cfgmgr32 on this machine's endpoints —
+/// read only. Every endpoint whose parent was read has an instance id; every FxSound endpoint known
+/// by its devnode's service or ids is on a devnode the scan finds, classified the same; and the
+/// scan's devnodes are all FxSound LLC's drivers'. A machine without the driver finds none.
+#[test]
+fn the_driver_s_devnodes_are_found_through_the_configuration_manager() {
+    let Some((_apartment, _enumerator, all)) = system() else {
+        return;
+    };
+    let parents: Vec<String> = all
+        .iter()
+        .filter_map(|endpoint| endpoint.devnode().map(str::to_owned))
+        .collect();
+    for endpoint in &all {
+        if let Some(parent) = endpoint.parent.as_ref() {
+            assert!(!parent.instance_id.is_empty(), "{}", endpoint.id);
+        }
+        eprintln!(
+            "{:<50} parent {:?} service {:?} driver {:?}",
+            endpoint.label(),
+            endpoint.devnode(),
+            endpoint
+                .parent
+                .as_ref()
+                .and_then(|parent| parent.service.clone()),
+            endpoint.fxsound_driver()
+        );
+    }
+    let devnodes = com::cfgmgr::driver_devnodes(&parents);
+    for devnode in &devnodes {
+        eprintln!(
+            "FxSound devnode {} ({:?}), problem {:?}, tag {:?}",
+            devnode.devnode.instance_id, devnode.kind, devnode.problem, devnode.devnode.tag
+        );
+    }
+    for endpoint in &all {
+        let Some(driver) = endpoint.fxsound_driver() else {
+            continue;
+        };
+        if driver.basis == crossfx_core::fxvad::Basis::Name {
+            continue;
+        }
+        let instance = endpoint.devnode().expect("classified by its parent");
+        let found = devnodes
+            .iter()
+            .find(|devnode| devnode.devnode.instance_id.eq_ignore_ascii_case(instance))
+            .unwrap_or_else(|| panic!("{instance}: the scan finds the devnode"));
+        assert_eq!(found.kind, driver.kind);
+    }
+}
+
 #[test]
 fn a_loopback_capture_on_the_virtual_device_opens_reads_and_closes() {
     let Some((_apartment, enumerator, all)) = system() else {

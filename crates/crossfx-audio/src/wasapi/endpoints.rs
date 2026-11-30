@@ -13,8 +13,13 @@
 //! (`docs/spec/12-audio-io.md` §1, §6). CrossFX ships no driver. It stands on one that is
 //! installed already: the original FxSound's own, when the original is (or was) installed, and
 //! otherwise a
-//! virtual cable — VB-Audio's, or Eugene Muzychenko's Virtual Audio Cable. Each is found the way the
-//! original finds its own, by name and never by a GUID: the original matches the substring
+//! virtual cable — VB-Audio's, or Eugene Muzychenko's Virtual Audio Cable. FxSound's driver is found
+//! first by the endpoint's parent devnode (`super::com::cfgmgr`): its bound service, else its
+//! hardware or compatible ids (`crossfx_core::fxvad::classify`; the driver design §4.3) — so that a
+//! devnode bound to another service is no FxSound driver whatever its endpoint is called, and the
+//! driver's endpoint renamed is still found. Where the parent cannot be read or says nothing, and
+//! for the cables always, each is found the way the original finds its own, by name and never by a
+//! GUID: the original matches the substring
 //! `"FxSound Audio Enhancer"` in the friendly name (`sndDevices_GetAll.cpp:238-247`), because
 //! Windows may put `"2- "` in front of a second device of the same name, and so does
 //! [`Endpoint::virtual_kind`]. A cable is recognised by its adapter's name
@@ -58,6 +63,7 @@
 //! ([`plan`]): the microphone mixed into what they route through it would be theirs to hear.
 
 use crossfx_core::audio_mode::{DriverState, Entry, ModeFacts};
+use crossfx_core::fxvad::{self, Classification, DeviceFacts};
 use crossfx_core::{AudioDevice, DeviceDirection};
 
 use crate::devices::{BluezFacts, ChannelMap, DeviceInfo, FormFactor};
@@ -84,6 +90,25 @@ pub(crate) struct Endpoint {
     pub(crate) container: Option<String>,
     /// `PKEY_AudioEndpoint_FormFactor`, an `EndpointFormFactor`.
     pub(crate) form_factor: Option<u32>,
+    /// The endpoint's parent devnode — the driver's — as the configuration manager gives it
+    /// (`super::cfgmgr`): what [`Endpoint::fxsound_driver`] classifies it by, service first.
+    /// `None` when it could not be read, and the names alone decide, as in 1.0.
+    pub(crate) parent: Option<Parent>,
+}
+
+/// An endpoint's parent devnode, read without elevation (`CM_Locate_DevNodeW` on
+/// `SWD\MMDEVAPI\<endpoint id>`, then `CM_Get_Parent`): the facts the classifier of the driver
+/// (`crossfx_core::fxvad::classify`) decides on (the driver design §4.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Parent {
+    /// Its device instance id, `ROOT\MEDIA\0000`.
+    pub(crate) instance_id: String,
+    /// `DEVPKEY_Device_Service`, when a service is bound.
+    pub(crate) service: Option<String>,
+    /// `DEVPKEY_Device_HardwareIds`.
+    pub(crate) hardware_ids: Vec<String>,
+    /// `DEVPKEY_Device_CompatibleIds`.
+    pub(crate) compatible_ids: Vec<String>,
 }
 
 /// What kind of virtual device an endpoint belongs to, best first: the order a lane prefers them in.
@@ -130,13 +155,14 @@ fn without_instance_number(name: &str) -> &str {
 impl Endpoint {
     /// Which virtual device this endpoint is part of, if any (module docs, "The virtual devices").
     pub(crate) fn virtual_kind(&self) -> Option<VirtualKind> {
+        // FxSound's driver by the classifier: the parent devnode's bound service first, its ids
+        // second, the names last — CrossFX 1.0's rule, never on a hardware bus (the driver design
+        // §4.3). A devnode bound to another service is no FxSound driver whatever it is called.
+        if self.fxsound_driver().is_some() {
+            return Some(VirtualKind::FxSound);
+        }
         if self.on_hardware_bus() {
             return None;
-        }
-        // FxSound's driver by either of its names: the name rule of the driver's classifier, kept
-        // in one place (`crossfx_core::fxvad::DRIVER_NAMES`, its last fallback).
-        if crossfx_core::fxvad::name_kind(&self.friendly_name, &self.interface_name).is_some() {
-            return Some(VirtualKind::FxSound);
         }
         let friendly = self.friendly_name.to_lowercase();
         let adapter = self.interface_name.to_lowercase();
@@ -164,6 +190,29 @@ impl Endpoint {
         } else {
             None
         }
+    }
+
+    /// Whether this endpoint is one of FxSound LLC's drivers', and on what fact
+    /// (`crossfx_core::fxvad::classify`): its parent devnode's service or ids where they were read,
+    /// else — and where they say nothing — its names.
+    pub(crate) fn fxsound_driver(&self) -> Option<Classification> {
+        let parent = self.parent.as_ref();
+        fxvad::classify(&DeviceFacts {
+            service: parent.and_then(|parent| parent.service.as_deref()),
+            hardware_ids: parent.map_or(&[], |parent| parent.hardware_ids.as_slice()),
+            compatible_ids: parent.map_or(&[], |parent| parent.compatible_ids.as_slice()),
+            friendly_name: &self.friendly_name,
+            adapter_name: &self.interface_name,
+            on_hardware_bus: self.on_hardware_bus(),
+        })
+    }
+
+    /// The instance id of the endpoint's parent devnode, when it was read.
+    pub(crate) fn devnode(&self) -> Option<&str> {
+        self.parent
+            .as_ref()
+            .map(|parent| parent.instance_id.as_str())
+            .filter(|id| !id.is_empty())
     }
 
     /// Whether the endpoint is a Bluetooth device's: on the A2DP or the hands-free enumerator, or
@@ -786,6 +835,7 @@ pub(crate) mod tests {
                 DeviceDirection::Output => 1,
                 DeviceDirection::Input => 4,
             }),
+            parent: None,
         }
     }
 
