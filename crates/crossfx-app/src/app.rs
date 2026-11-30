@@ -3404,6 +3404,27 @@ impl App {
         }
     }
 
+    /// Settings > Help > Third-party notices: show the folder that holds the licences of what
+    /// CrossFX is made of, and of the FxSound driver where the installer carried it. A folder that
+    /// cannot be shown is told, with where it is; a copy that was not installed with them — a
+    /// build in a source tree — says so.
+    fn show_third_party_notices(&mut self) {
+        let Some(dir) = crate::platform::notices_dir() else {
+            log::warn!("no third-party notices are installed beside this copy of CrossFX");
+            self.raise_notice(tr(
+                "No third-party notices are installed with this copy of CrossFX",
+            ));
+            return;
+        };
+        if let Err(err) = crate::platform::open_folder(&dir) {
+            log::warn!("could not open {}: {err}", dir.display());
+            self.raise_notice(tr_args(
+                "The third-party notices are in %s",
+                &[&dir.display().to_string()],
+            ));
+        }
+    }
+
     /// A save of the file at `path` failed with `err`. One refused because the file, held through
     /// the load, is not one CrossFX can write its changes into
     /// ([`crossfx_core::held::merge_if_unread`]) is told to the user, once a run: no save of it
@@ -5598,6 +5619,7 @@ impl App {
 
             A::OpenUrl(url) => self.open_link(url),
             A::GetVbCable => self.open_link(VB_CABLE_PAGE),
+            A::ShowThirdPartyNotices => self.show_third_party_notices(),
             A::Font(action) => {
                 if crate::fonts::act(action, &mut self.settings, state) {
                     self.persist_settings();

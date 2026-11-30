@@ -263,6 +263,111 @@ const CABLE_ORIGINAL_LONG: &str = "CrossFX steps aside while it runs";
 /// 1.2.0's, so none of them has presets in this version (K20).
 const NOT_IN_THIS_VERSION: &str = "Not in this version";
 
+// Entries 3 and 4, the two FxSound-driver lanes (the driver design §4.1): short values, at most 35
+// characters in English and one line in every language, and long forms for the Details dialog.
+// Windows 10, App presets and Plays unprocessed are the cable's strings: the lane modes treat the
+// same streams alike. «FxSound» names FxSound LLC's driver and the original program; never CrossFX.
+const DRIVER_NEEDS: &str = "FxSound LLC's driver, from setup";
+const DRIVER_NEEDS_LONG: &str =
+    "FxSound LLC's signed driver, unmodified, installed by CrossFX's setup.exe or .msi";
+const DRIVER_OTHER_NEEDS: &str = "FxSound driver from another program";
+const DRIVER_OTHER_NEEDS_LONG: &str =
+    "An FxSound LLC driver installed by another program, such as the original FxSound";
+const DRIVER_DEFAULT_DEVICE: &str = "FxSound device, while processing";
+const DRIVER_DEFAULT_DEVICE_LONG: &str =
+    "The FxSound device while CrossFX processes, given back when it stops";
+const DRIVER_MICROPHONE: &str = "Needs a virtual cable";
+const DRIVER_MICROPHONE_LONG: &str = "Needs a virtual cable: the FxSound driver records nothing; \
+                                      echo cancellation as in the other modes";
+const DRIVER_ORIGINAL: &str = "Not installed beside it";
+const DRIVER_ORIGINAL_LONG: &str = "CrossFX's setup does not install the driver while the original \
+                                    FxSound is installed, and never removes a driver while the \
+                                    original FxSound is installed";
+const DRIVER_OTHER_ORIGINAL: &str = "Same device; CrossFX steps aside";
+const DRIVER_OTHER_ORIGINAL_LONG: &str =
+    "Often the original FxSound's own device; CrossFX steps aside while it runs";
+
+/// The title of the Details dialog of entries 3 and 4 (the driver design §4.1): the one thing the
+/// two entries have in common, FxSound LLC's driver.
+pub const DRIVER_DETAILS_TITLE: &str = "FxSound driver";
+/// The dialog's first lines (§4.1, [owner OD1]; AGENTS.md §2.2): whose driver it is and that
+/// CrossFX is not affiliated with FxSound LLC. Entry 3's is the driver CrossFX's setup installs,
+/// unmodified; entry 4's is another program's, which CrossFX cannot vouch for.
+const DRIVER_BY_FXSOUND: &str =
+    "By FxSound LLC, unmodified. CrossFX is not affiliated with FxSound LLC.";
+const DRIVER_BY_ANOTHER: &str =
+    "Installed by another program. CrossFX is not affiliated with FxSound LLC.";
+const CAPTION_SOURCE: &str = "Source";
+/// The source paragraph (§12.3, §12.4): the two clauses the driver design requires wherever the
+/// source is named — "as published by FxSound LLC" and that the shipped binary predates the tag.
+/// The tag is the one CrossFX's source archive holds, as published.
+const DRIVER_SOURCE: &str = "Source as published by FxSound LLC (fxsound-driver v14.1.0.0, commit \
+                             2771cd28), at the address below. The shipped binary was built by \
+                             FxSound LLC in 2021 and predates that tag.";
+/// Where FxSound LLC publishes the driver's source: the address under [`DRIVER_SOURCE`].
+pub const DRIVER_SOURCE_URL: &str = "https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0";
+const CAPTION_LICENCES: &str = "Licences";
+const DRIVER_LICENCES: &str = "The driver comes under two licences: the GNU Affero General Public \
+                               License and the Microsoft Limited Public License.";
+/// Said only where the installation carries the driver's licence texts (the setup or the `.msi`
+/// that carried the driver, `FxvadBundled = 1`); Settings > Help > Third-party notices opens the
+/// folder they are in.
+const DRIVER_LICENCE_FILES: &str = "Both texts are in the drivers\\fxvad folder of CrossFX's \
+                                    installation. Settings > Help > Third-party notices opens that \
+                                    folder.";
+
+// The remedies (the driver design §4.1's table): what to do about the entry's reason, which the
+// Details dialog says under the reason's label. The edition decides how the driver is got: the
+// setup program, or the `.msi`, which the setup program does not run over.
+const REMEDY_ORIGINAL_INSTALLED: &str = "CrossFX does not install the driver while the original \
+                                         FxSound is installed. Use “%s”, which runs on the \
+                                         original's device, or uninstall the original FxSound and \
+                                         run CrossFX's setup again.";
+const REMEDY_ARM64: &str = "CrossFX's setup does not install the FxSound driver on Windows for \
+                            ARM64 in this version. Use a virtual cable.";
+const REMEDY_INSTALL_FAILED: &str = "CrossFX's setup could not install the driver. The setup log, \
+                                     a “Setup Log” text file in your Temp folder, has the \
+                                     details, and CrossFX's README explains the code.";
+const REMEDY_NOT_INSTALLED: &str = "CrossFX's setup was run without the driver. Run it again and \
+                                    tick the option that installs the FxSound Audio Enhancer \
+                                    driver.";
+const REMEDY_MSI_FEATURE_OFF: &str = "Open Windows Settings > Apps, choose CrossFX, click Modify \
+                                      and select the FxSound Audio Enhancer driver.";
+const REMEDY_NO_DRIVER_IN_SETUP: &str = "The installer of this version of CrossFX carries no \
+                                         FxSound driver; a later release may. Until then, use a \
+                                         virtual cable.";
+const REMEDY_ZIP_EDITION: &str = "The .zip carries no driver. Install CrossFX with its setup \
+                                  program or .msi, and choose the FxSound driver.";
+const REMEDY_REMOVED: &str = "Run CrossFX's setup program again and choose the FxSound driver to \
+                              install it again.";
+const REMEDY_REMOVED_MSI: &str = "Download the .msi of CrossFX's latest release and change the \
+                                  installation (Windows Settings > Apps > CrossFX > Modify), then \
+                                  select the FxSound driver. The setup program does not run over \
+                                  an .msi installation.";
+const REMEDY_RESTART_PENDING: &str = "Restart Windows to finish installing the FxSound driver.";
+const REMEDY_NO_ENDPOINT: &str = "Windows has not given the driver a playback device yet. Wait a \
+                                  moment; if it stays so, restart Windows or look at the device \
+                                  in Device Manager.";
+const REMEDY_DISABLED_DEVICE: &str = "Open Device Manager, find the FxSound device under “Sound, \
+                                      video and game controllers”, right-click it and choose \
+                                      Enable device.";
+const REMEDY_DISABLED_ENDPOINT: &str = "Open Sound settings > More sound settings, right-click an \
+                                        empty place on the Playback tab, choose Show Disabled \
+                                        Devices, then right-click the FxSound device and choose \
+                                        Enable.";
+const REMEDY_PROBLEM_CODE: &str = "Windows reports problem code %s for the FxSound device. Open \
+                                   Device Manager, double-click the device and read its status \
+                                   there.";
+const REMEDY_OTHER_SESSION: &str = "CrossFX in another user's session is using the driver. It is \
+                                    free again when that user signs out or switches away.";
+const REMEDY_NO_DRIVER: &str = "No FxSound driver from another program is installed. To get one, \
+                                run CrossFX's setup program and choose the FxSound driver; it \
+                                then appears as “%s”.";
+const REMEDY_NO_DRIVER_MSI: &str = "No FxSound driver from another program is installed. To get \
+                                    one, change the .msi installation (Windows Settings > Apps > \
+                                    CrossFX > Modify) and select the FxSound driver; it then \
+                                    appears as “%s”.";
+
 /// One of the panel's seven captioned lines, in the order the pane draws them (§7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Line {
@@ -310,42 +415,95 @@ impl Line {
 }
 
 /// `entry`'s short value of `line`, translated: one line of the panel, in every language (§7.1).
-///
-/// Entries 3 and 4 have the strings they share with the cable — Windows 10, the App presets line
-/// and what plays unprocessed (the lane modes treat the same streams alike) — and nothing else
-/// yet: the rest of their values are the driver design's §4.1, and arrive with its pane (W6).
+/// Every entry has all seven (the driver design §4.1 for entries 3 and 4).
 #[must_use]
-pub fn value(entry: Entry, line: Line) -> Option<String> {
+pub fn value(entry: Entry, line: Line) -> String {
     match (entry, line) {
-        (Entry::Apo, Line::Needs) => Some(tr(APO_NEEDS)),
-        (Entry::Apo, Line::Windows10) => Some(tr(APO_WINDOWS_10)),
-        (Entry::Apo, Line::AppPresets) => Some(tr("No")),
-        (Entry::Apo, Line::Unprocessed | Line::Microphone) => Some(tr(APO_KNOWN_WHEN_IT_SHIPS)),
-        (Entry::Apo, Line::DefaultDevice) => Some(tr(APO_DEFAULT_DEVICE)),
-        (Entry::Apo, Line::Original) => Some(tr(APO_ORIGINAL)),
-        (Entry::Cable, Line::Needs) => Some(tr(CABLE_NEEDS)),
-        (Entry::Cable, Line::DefaultDevice) => Some(tr(CABLE_DEFAULT_DEVICE)),
-        (Entry::Cable, Line::Microphone) => Some(tr(CABLE_MICROPHONE)),
-        (Entry::Cable, Line::Original) => Some(tr(CABLE_ORIGINAL)),
-        (_, Line::Windows10) => Some(tr("Yes")),
-        (_, Line::AppPresets) => Some(tr(NOT_IN_THIS_VERSION)),
-        (_, Line::Unprocessed) => Some(tr(CABLE_UNPROCESSED)),
-        (Entry::FxsoundCrossfx | Entry::FxsoundOther, _) => None,
+        (Entry::Apo, Line::Needs) => tr(APO_NEEDS),
+        (Entry::Apo, Line::Windows10) => tr(APO_WINDOWS_10),
+        (Entry::Apo, Line::AppPresets) => tr("No"),
+        (Entry::Apo, Line::Unprocessed | Line::Microphone) => tr(APO_KNOWN_WHEN_IT_SHIPS),
+        (Entry::Apo, Line::DefaultDevice) => tr(APO_DEFAULT_DEVICE),
+        (Entry::Apo, Line::Original) => tr(APO_ORIGINAL),
+        (Entry::Cable, Line::Needs) => tr(CABLE_NEEDS),
+        (Entry::Cable, Line::DefaultDevice) => tr(CABLE_DEFAULT_DEVICE),
+        (Entry::Cable, Line::Microphone) => tr(CABLE_MICROPHONE),
+        (Entry::Cable, Line::Original) => tr(CABLE_ORIGINAL),
+        (Entry::FxsoundCrossfx, Line::Needs) => tr(DRIVER_NEEDS),
+        (Entry::FxsoundOther, Line::Needs) => tr(DRIVER_OTHER_NEEDS),
+        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::DefaultDevice) => {
+            tr(DRIVER_DEFAULT_DEVICE)
+        }
+        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) => tr(DRIVER_MICROPHONE),
+        (Entry::FxsoundCrossfx, Line::Original) => tr(DRIVER_ORIGINAL),
+        (Entry::FxsoundOther, Line::Original) => tr(DRIVER_OTHER_ORIGINAL),
+        // What the lane modes treat alike: the cable's.
+        (_, Line::Windows10) => tr("Yes"),
+        (_, Line::AppPresets) => tr(NOT_IN_THIS_VERSION),
+        (_, Line::Unprocessed) => tr(CABLE_UNPROCESSED),
     }
 }
 
 /// `entry`'s long form of `line` for the Details dialog, translated; `None` where the short value
-/// says it all (entry 1 has its one paragraph instead, [`APO_DETAILS`]).
+/// says it all (entry 1 has its one paragraph instead, [`APO_DETAILS`]). Entries 3 and 4 have the
+/// same five lines as the cable; what plays unprocessed is the cable's text, for the lane modes
+/// treat the same streams alike.
 #[must_use]
 pub fn long_form(entry: Entry, line: Line) -> Option<String> {
     match (entry, line) {
         (Entry::Cable, Line::Needs) => Some(tr(CABLE_NEEDS_LONG)),
-        (Entry::Cable, Line::Unprocessed) => Some(tr(CABLE_UNPROCESSED_LONG)),
+        (Entry::Cable | Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Unprocessed) => {
+            Some(tr(CABLE_UNPROCESSED_LONG))
+        }
         (Entry::Cable, Line::DefaultDevice) => Some(tr(CABLE_DEFAULT_DEVICE_LONG)),
         (Entry::Cable, Line::Microphone) => Some(tr(CABLE_MICROPHONE_LONG)),
         (Entry::Cable, Line::Original) => Some(tr(CABLE_ORIGINAL_LONG)),
+        (Entry::FxsoundCrossfx, Line::Needs) => Some(tr(DRIVER_NEEDS_LONG)),
+        (Entry::FxsoundOther, Line::Needs) => Some(tr(DRIVER_OTHER_NEEDS_LONG)),
+        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::DefaultDevice) => {
+            Some(tr(DRIVER_DEFAULT_DEVICE_LONG))
+        }
+        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) => {
+            Some(tr(DRIVER_MICROPHONE_LONG))
+        }
+        (Entry::FxsoundCrossfx, Line::Original) => Some(tr(DRIVER_ORIGINAL_LONG)),
+        (Entry::FxsoundOther, Line::Original) => Some(tr(DRIVER_OTHER_ORIGINAL_LONG)),
         _ => None,
     }
+}
+
+/// What to do about `reason` of entry 3 or 4, translated: the Details dialog's text under the
+/// reason's label (the driver design §4.1's table). The setup edition and the `.zip` get CrossFX's
+/// setup program, the `.msi` edition its own installation to change, which the setup program does
+/// not run over. `None` for the reasons of entries 1 and 2, whose texts are their own.
+#[must_use]
+pub fn remedy(reason: Reason, edition: Edition) -> Option<String> {
+    let msi = edition == Edition::Msi;
+    Some(match reason {
+        Reason::OriginalInstalled => tr_args(
+            REMEDY_ORIGINAL_INSTALLED,
+            &[&entry_label(Entry::FxsoundOther)],
+        ),
+        Reason::Arm64 => tr(REMEDY_ARM64),
+        Reason::InstallFailed(_) => tr(REMEDY_INSTALL_FAILED),
+        Reason::NotInstalled => tr(REMEDY_NOT_INSTALLED),
+        Reason::MsiFeatureOff => tr(REMEDY_MSI_FEATURE_OFF),
+        Reason::NoDriverInSetup => tr(REMEDY_NO_DRIVER_IN_SETUP),
+        Reason::ZipEdition => tr(REMEDY_ZIP_EDITION),
+        Reason::Removed if msi => tr(REMEDY_REMOVED_MSI),
+        Reason::Removed => tr(REMEDY_REMOVED),
+        Reason::RestartPending => tr(REMEDY_RESTART_PENDING),
+        Reason::NoEndpoint => tr(REMEDY_NO_ENDPOINT),
+        Reason::DisabledDevice => tr(REMEDY_DISABLED_DEVICE),
+        Reason::DisabledEndpoint => tr(REMEDY_DISABLED_ENDPOINT),
+        Reason::ProblemCode(code) => tr_args(REMEDY_PROBLEM_CODE, &[&code.to_string()]),
+        Reason::OtherSession => tr(REMEDY_OTHER_SESSION),
+        Reason::NoDriver if msi => {
+            tr_args(REMEDY_NO_DRIVER_MSI, &[&entry_label(Entry::FxsoundCrossfx)])
+        }
+        Reason::NoDriver => tr_args(REMEDY_NO_DRIVER, &[&entry_label(Entry::FxsoundCrossfx)]),
+        Reason::InDevelopment | Reason::NoCable => return None,
+    })
 }
 
 /// What stops the effective entry's lane, in the status line's words (§7.2): the same words the
@@ -461,17 +619,45 @@ impl ModesPane {
         chosen.chosen().entry().is_some()
     }
 
-    /// `entry`'s action button, if its current state has one (§7.3, "Buttons"): "Get VB-CABLE…"
-    /// for the cable while none is installed. `cable_missing` is the application's own read of the
-    /// cable, which stands in until the engine has resolved. The driver entries' are the driver
-    /// design's (W6).
+    /// How this copy of CrossFX was installed, as the engine's facts have it ([`Edition::Zip`]
+    /// until it has spoken): what decides how the driver is got (the driver design §4.1).
+    #[must_use]
+    pub fn edition(&self) -> Edition {
+        self.resolution
+            .as_ref()
+            .map_or_else(Edition::default, |resolution| {
+                resolution.facts.crossfx_driver.edition
+            })
+    }
+
+    /// `entry`'s action button, if its current state has one (§7.3, "Buttons"; the driver design
+    /// §4.1's "Buttons"): "Get VB-CABLE…" for the cable while none is installed. `cable_missing` is
+    /// the application's own read of the cable, which stands in until the engine has resolved.
+    /// Entry 3 has one where the remedy is CrossFX's own installer — the driver was not installed
+    /// by it (`not_installed`), this version's installer carries none (`no_driver_in_setup`), this
+    /// is the `.zip` (`zip_edition`), or it is gone (`removed`): "Download CrossFX setup…" in the
+    /// setup edition and the `.zip`, "CrossFX releases…" in the `.msi` edition, which the setup
+    /// program does not run over ([`e3_driver_link`]). No other reason of any entry has a button:
+    /// the label says what to do, and the dialog says how.
     #[must_use]
     pub fn action(&self, entry: Entry, cable_missing: bool) -> Option<NoticeLink> {
-        let no_cable = match &self.resolution {
-            Some(_) => self.reason(Entry::Cable) == Some(Reason::NoCable),
-            None => cable_missing,
-        };
-        (entry == Entry::Cable && no_cable).then_some(NoticeLink::VbCable)
+        match entry {
+            Entry::Cable => {
+                let no_cable = match &self.resolution {
+                    Some(_) => self.reason(Entry::Cable) == Some(Reason::NoCable),
+                    None => cable_missing,
+                };
+                no_cable.then_some(NoticeLink::VbCable)
+            }
+            Entry::FxsoundCrossfx => match self.reason(entry)? {
+                Reason::NotInstalled
+                | Reason::NoDriverInSetup
+                | Reason::ZipEdition
+                | Reason::Removed => Some(e3_driver_link(self.edition())),
+                _ => None,
+            },
+            Entry::Apo | Entry::FxsoundOther => None,
+        }
     }
 }
 
@@ -485,7 +671,7 @@ pub struct DetailsBlock {
 }
 
 /// What a Details dialog shows (§7.0, §7.3): scrollable and wrapped, with room for every long
-/// form. Entries 3 and 4's is the driver design's «Драйвер FxSound» (W6).
+/// form. Entries 3 and 4's is the driver design's «Драйвер FxSound» (§4.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModeDetails {
     /// The window's title, translated.
@@ -496,22 +682,22 @@ pub struct ModeDetails {
     pub blocks: Vec<DetailsBlock>,
 }
 
-/// `entry`'s Details dialog on `pane`, or `None` where it has none yet. Entry 1's is its one
-/// paragraph (§7.0); entry 2's is its long forms, and while no cable is installed what VB-CABLE
-/// is and that CrossFX does not install it (the reason's remedy).
+/// `entry`'s Details dialog on `pane`. Entry 1's is its one paragraph (§7.0); entry 2's is its
+/// long forms, and while no cable is installed what VB-CABLE is and that CrossFX does not install
+/// it (the reason's remedy); entries 3 and 4's is [`driver_details`].
 #[must_use]
-pub fn details(entry: Entry, pane: &ModesPane) -> Option<ModeDetails> {
+pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
     let title = tr(DETAILS_TITLE);
     let heading = Some(entry_label(entry));
     match entry {
-        Entry::Apo => Some(ModeDetails {
+        Entry::Apo => ModeDetails {
             title,
             heading,
             blocks: vec![DetailsBlock {
                 caption: None,
                 text: tr(APO_DETAILS),
             }],
-        }),
+        },
         Entry::Cable => {
             let mut blocks: Vec<DetailsBlock> = Line::ALL
                 .into_iter()
@@ -531,13 +717,64 @@ pub fn details(entry: Entry, pane: &ModesPane) -> Option<ModeDetails> {
                     },
                 );
             }
-            Some(ModeDetails {
+            ModeDetails {
                 title,
                 heading,
                 blocks,
-            })
+            }
         }
-        Entry::FxsoundCrossfx | Entry::FxsoundOther => None,
+        Entry::FxsoundCrossfx | Entry::FxsoundOther => driver_details(entry, pane),
+    }
+}
+
+/// The dialog «Драйвер FxSound» of entry 3 or 4 (the driver design §4.1, §12.4), top to bottom:
+/// whose driver it is and that CrossFX is not affiliated with FxSound LLC; the source as FxSound
+/// LLC published it and that the shipped binary predates the tag, with the address; the two
+/// licences, and where their texts are installed; the long forms of the panel's lines; and, while
+/// the entry cannot run, its reason's label with what to do about it.
+fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
+    let own = entry == Entry::FxsoundCrossfx;
+    let plain = |text: String| DetailsBlock {
+        caption: None,
+        text,
+    };
+    let captioned = |caption: String, text: String| DetailsBlock {
+        caption: Some(caption),
+        text,
+    };
+    let mut blocks = vec![
+        plain(if own {
+            tr(DRIVER_BY_FXSOUND)
+        } else {
+            tr(DRIVER_BY_ANOTHER)
+        }),
+        captioned(tr(CAPTION_SOURCE), tr(DRIVER_SOURCE)),
+        plain(DRIVER_SOURCE_URL.to_owned()),
+        captioned(tr(CAPTION_LICENCES), tr(DRIVER_LICENCES)),
+    ];
+    // The licence texts are installed where the installer carried the driver (`FxvadBundled = 1`);
+    // the `.zip` carries none.
+    let facts = pane
+        .resolution
+        .as_ref()
+        .map(|resolution| resolution.facts.crossfx_driver);
+    if facts.is_some_and(|facts| facts.bundled && facts.edition != Edition::Zip) {
+        blocks.push(plain(tr(DRIVER_LICENCE_FILES)));
+    }
+    blocks.extend(
+        Line::ALL
+            .into_iter()
+            .filter_map(|line| Some(captioned(line.caption(), long_form(entry, line)?))),
+    );
+    if let Some(reason) = pane.reason(entry)
+        && let Some(remedy) = remedy(reason, pane.edition())
+    {
+        blocks.push(captioned(reason_label(reason), remedy));
+    }
+    ModeDetails {
+        title: tr(DRIVER_DETAILS_TITLE),
+        heading: Some(entry_label(entry)),
+        blocks,
     }
 }
 
@@ -787,7 +1024,7 @@ mod tests {
     }
 
     #[test]
-    fn the_cable_has_get_vb_cable_while_none_is_installed_and_no_other_entry_has_a_button_yet() {
+    fn the_cable_has_get_vb_cable_while_none_is_installed_and_apo_and_entry_four_have_no_button() {
         let auto = AudioMode::Auto;
         let without = pane(&auto, &pc(false, false), None);
         assert_eq!(
@@ -802,31 +1039,43 @@ mod tests {
             Some(NoticeLink::VbCable)
         );
         assert_eq!(ModesPane::default().action(Entry::Cable, false), None);
-        for entry in [Entry::Apo, Entry::FxsoundCrossfx, Entry::FxsoundOther] {
+        // The driver of entry 3 has its own buttons (below); nothing else has one.
+        for entry in [Entry::Apo, Entry::FxsoundOther] {
             assert_eq!(without.action(entry, true), None, "{entry}");
         }
+        assert_eq!(
+            ModesPane::default().action(Entry::FxsoundCrossfx, true),
+            None
+        );
     }
 
     #[test]
-    fn entries_one_and_two_have_all_seven_values_and_entry_two_five_long_forms() {
-        for entry in [Entry::Apo, Entry::Cable] {
+    fn every_entry_has_all_seven_values_and_the_cable_and_the_drivers_five_long_forms() {
+        for entry in Entry::ALL {
             for line in Line::ALL {
-                let value = value(entry, line).unwrap_or_else(|| panic!("{entry} {line:?}"));
+                let value = value(entry, line);
                 assert!(!value.is_empty() && !value.contains("%s"), "{value:?}");
             }
         }
-        assert_eq!(
+        let long_forms = |entry| {
             Line::ALL
                 .into_iter()
-                .filter(|&line| long_form(Entry::Cable, line).is_some())
-                .count(),
-            5
-        );
-        for line in Line::ALL {
-            assert_eq!(long_form(Entry::Apo, line), None);
+                .filter(|&line| long_form(entry, line).is_some())
+                .collect::<Vec<_>>()
+        };
+        let five = [
+            Line::Needs,
+            Line::Unprocessed,
+            Line::DefaultDevice,
+            Line::Microphone,
+            Line::Original,
+        ];
+        for entry in [Entry::Cable, Entry::FxsoundCrossfx, Entry::FxsoundOther] {
+            assert_eq!(long_forms(entry), five, "{entry}");
         }
+        assert!(long_forms(Entry::Apo).is_empty());
         // The values entry 1's owner decisions fix (§7.0), word for word.
-        let apo = |line| value(Entry::Apo, line).unwrap();
+        let apo = |line| value(Entry::Apo, line);
         assert_eq!(apo(Line::Needs), "CrossFX 1.2");
         assert_eq!(apo(Line::Windows10), "No, Windows 11 only");
         assert_eq!(apo(Line::AppPresets), "No");
@@ -835,23 +1084,78 @@ mod tests {
         assert_eq!(apo(Line::Microphone), "Known when it ships");
         assert_eq!(apo(Line::Original), "CrossFX pauses while it runs");
         // Entry 2's: the cable has presets for applications in no version yet (item 3.6 is 1.2.0).
-        let cable = |line| value(Entry::Cable, line).unwrap();
+        let cable = |line| value(Entry::Cable, line);
         assert_eq!(cable(Line::Windows10), "Yes");
         assert_eq!(cable(Line::AppPresets), "Not in this version");
         assert_eq!(cable(Line::Microphone), "Needs a second cable");
-        // Entries 3 and 4 share what the lane modes treat alike, and nothing else yet.
+        assert_eq!(Line::Microphone.caption(), "Microphone");
+    }
+
+    #[test]
+    fn entries_three_and_four_have_the_driver_designs_values_word_for_word() {
+        // The driver design §4.1's table: what each of the two says on its own, and what they share.
+        let three = |line| value(Entry::FxsoundCrossfx, line);
+        let four = |line| value(Entry::FxsoundOther, line);
+        assert_eq!(three(Line::Needs), "FxSound LLC's driver, from setup");
+        assert_eq!(four(Line::Needs), "FxSound driver from another program");
+        assert_eq!(three(Line::Original), "Not installed beside it");
+        assert_eq!(four(Line::Original), "Same device; CrossFX steps aside");
+        for line in [Line::DefaultDevice, Line::Microphone] {
+            assert_eq!(three(line), four(line), "{line:?}");
+        }
+        assert_eq!(
+            three(Line::DefaultDevice),
+            "FxSound device, while processing"
+        );
+        assert_eq!(three(Line::Microphone), "Needs a virtual cable");
+        // What the lane modes treat alike is the cable's: Windows 10, no application presets in
+        // this version (item 3.6 is 1.2.0's), the same streams played unprocessed.
         for entry in [Entry::FxsoundCrossfx, Entry::FxsoundOther] {
-            assert_eq!(value(entry, Line::Windows10).as_deref(), Some("Yes"));
-            assert_eq!(
-                value(entry, Line::AppPresets).as_deref(),
-                Some("Not in this version")
-            );
+            assert_eq!(value(entry, Line::Windows10), "Yes");
+            assert_eq!(value(entry, Line::AppPresets), "Not in this version");
             assert_eq!(
                 value(entry, Line::Unprocessed),
                 value(Entry::Cable, Line::Unprocessed)
             );
+            assert_eq!(
+                long_form(entry, Line::Unprocessed),
+                long_form(Entry::Cable, Line::Unprocessed)
+            );
         }
-        assert_eq!(Line::Microphone.caption(), "Microphone");
+        // At most 35 characters in English (§4.1), and never the two entries' own labels.
+        for entry in [Entry::FxsoundCrossfx, Entry::FxsoundOther] {
+            for line in Line::ALL {
+                let text = value(entry, line);
+                assert!(text.chars().count() <= 35, "{entry} {line:?}: {text}");
+            }
+        }
+        // The long forms, word for word.
+        let long = |entry, line| long_form(entry, line).unwrap();
+        assert_eq!(
+            long(Entry::FxsoundCrossfx, Line::Needs),
+            "FxSound LLC's signed driver, unmodified, installed by CrossFX's setup.exe or .msi"
+        );
+        assert_eq!(
+            long(Entry::FxsoundOther, Line::Needs),
+            "An FxSound LLC driver installed by another program, such as the original FxSound"
+        );
+        assert_eq!(
+            long(Entry::FxsoundCrossfx, Line::DefaultDevice),
+            "The FxSound device while CrossFX processes, given back when it stops"
+        );
+        assert_eq!(
+            long(Entry::FxsoundOther, Line::Microphone),
+            "Needs a virtual cable: the FxSound driver records nothing; echo cancellation as in \
+             the other modes"
+        );
+        assert!(
+            long(Entry::FxsoundCrossfx, Line::Original)
+                .contains("never removes a driver while the original FxSound is installed")
+        );
+        assert_eq!(
+            long(Entry::FxsoundOther, Line::Original),
+            "Often the original FxSound's own device; CrossFX steps aside while it runs"
+        );
     }
 
     #[test]
@@ -859,7 +1163,7 @@ mod tests {
         let auto = AudioMode::Auto;
         // Entry 1: its one paragraph, which names «CrossFX 1.2» (O26).
         let pane_ = pane(&auto, &pc(true, false), None);
-        let apo = details(Entry::Apo, &pane_).expect("entry 1 has a dialog");
+        let apo = details(Entry::Apo, &pane_);
         assert_eq!(apo.title, "Audio mode details");
         assert_eq!(apo.heading.as_deref(), Some("APO"));
         assert_eq!(apo.blocks.len(), 1);
@@ -867,7 +1171,7 @@ mod tests {
         assert!(apo.blocks[0].text.contains("CrossFX 1.2"));
         assert!(apo.blocks[0].text.contains("in development"));
         // Entry 2: the five long forms, each under its caption.
-        let cable = details(Entry::Cable, &pane_).expect("entry 2 has a dialog");
+        let cable = details(Entry::Cable, &pane_);
         let captions: Vec<_> = cable
             .blocks
             .iter()
@@ -885,12 +1189,323 @@ mod tests {
         );
         // With none installed, it opens with what VB-CABLE is and that CrossFX installs none.
         let without = pane(&auto, &pc(false, false), None);
-        let cable = details(Entry::Cable, &without).unwrap();
+        let cable = details(Entry::Cable, &without);
         assert_eq!(cable.blocks.len(), 6);
         assert_eq!(
             cable.blocks[0].caption.as_deref(),
             Some("No virtual cable installed")
         );
         assert_eq!(cable.blocks[0].text, VB_CABLE_EXPLAINED);
+    }
+
+    // ---- entries 3 and 4 (W6; the driver design §4.1) ----------------------------------------
+
+    /// A pane for a PC whose entry 3 has `facts` of the given edition (a cable is there, no other
+    /// program's driver), `auto`.
+    fn driver_pane(edition: Edition, change: impl FnOnce(&mut CrossfxDriverFacts)) -> ModesPane {
+        let mut facts = ModeFacts {
+            crossfx_driver: CrossfxDriverFacts {
+                edition,
+                bundled: true,
+                ..CrossfxDriverFacts::default()
+            },
+            cable: true,
+            ..ModeFacts::default()
+        };
+        change(&mut facts.crossfx_driver);
+        pane(&AudioMode::Auto, &facts, None)
+    }
+
+    #[test]
+    fn the_driver_dialog_opens_with_whose_driver_it_is_then_the_source_the_licences_the_long_forms_and_the_remedy()
+     {
+        // Entry 3, not installed by this setup: its dialog, top to bottom.
+        let missing = driver_pane(Edition::Setup, |_| {});
+        let three = details(Entry::FxsoundCrossfx, &missing);
+        assert_eq!(three.title, "FxSound driver");
+        assert_eq!(
+            three.heading.as_deref(),
+            Some("FxSound driver (installed by CrossFX)")
+        );
+        let blocks: Vec<(Option<&str>, &str)> = three
+            .blocks
+            .iter()
+            .map(|block| (block.caption.as_deref(), block.text.as_str()))
+            .collect();
+        // The first line, uncaptioned: whose driver it is, and that CrossFX is not affiliated.
+        assert_eq!(
+            blocks[0],
+            (
+                None,
+                "By FxSound LLC, unmodified. CrossFX is not affiliated with FxSound LLC."
+            )
+        );
+        // The source: as published by FxSound LLC, that the shipped binary predates the tag, and
+        // the address, on a line of its own.
+        assert_eq!(blocks[1].0, Some("Source"));
+        assert!(blocks[1].1.contains("as published by FxSound LLC"));
+        assert!(blocks[1].1.contains("commit 2771cd28"));
+        assert!(blocks[1].1.contains("predates that tag"));
+        assert_eq!(
+            blocks[2],
+            (
+                None,
+                "https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0"
+            )
+        );
+        // The two licences, and where their texts are (this setup carried the driver).
+        assert_eq!(blocks[3].0, Some("Licences"));
+        assert!(blocks[3].1.contains("GNU Affero General Public License"));
+        assert!(blocks[3].1.contains("Microsoft Limited Public License"));
+        assert_eq!(blocks[4].0, None);
+        assert!(blocks[4].1.contains(r"drivers\fxvad"));
+        assert!(blocks[4].1.contains("Third-party notices"));
+        // The five long forms under their captions, then the reason's label with its remedy.
+        let captions: Vec<_> = blocks[5..]
+            .iter()
+            .map(|(caption, _)| caption.unwrap())
+            .collect();
+        assert_eq!(
+            captions,
+            [
+                "Needs",
+                "Plays unprocessed",
+                "Default device",
+                "Microphone",
+                "The original FxSound",
+                "Not installed: tick it in CrossFX's setup"
+            ]
+        );
+        assert_eq!(
+            blocks.last().unwrap().1,
+            "CrossFX's setup was run without the driver. Run it again and tick the option that \
+             installs the FxSound Audio Enhancer driver."
+        );
+        // Entry 4's first line is another program's: CrossFX cannot vouch for it.
+        let four = details(Entry::FxsoundOther, &missing);
+        assert_eq!(four.title, "FxSound driver");
+        assert_eq!(
+            four.heading.as_deref(),
+            Some("FxSound driver (installed separately)")
+        );
+        assert_eq!(
+            four.blocks[0].text,
+            "Installed by another program. CrossFX is not affiliated with FxSound LLC."
+        );
+        assert_eq!(four.blocks[0].caption, None);
+        // Where the entry can run there is no reason and no remedy: the dialog ends on the long
+        // forms.
+        let runs = driver_pane(Edition::Setup, |facts| {
+            facts.devnode = Some(DriverState::Working);
+        });
+        let working = details(Entry::FxsoundCrossfx, &runs);
+        assert_eq!(
+            working.blocks.last().unwrap().caption.as_deref(),
+            Some("The original FxSound")
+        );
+        // The licence texts are where the installer carried the driver: not in the `.zip`, and not
+        // for an installer that carried none.
+        for (edition, bundled, files) in [
+            (Edition::Setup, true, true),
+            (Edition::Msi, true, true),
+            (Edition::Setup, false, false),
+            (Edition::Msi, false, false),
+            (Edition::Zip, true, false),
+        ] {
+            let shown = driver_pane(edition, |facts| facts.bundled = bundled);
+            let text: Vec<_> = details(Entry::FxsoundCrossfx, &shown)
+                .blocks
+                .into_iter()
+                .map(|block| block.text)
+                .collect();
+            assert_eq!(
+                text.iter().any(|text| text.contains(r"drivers\fxvad")),
+                files,
+                "{edition:?} bundled {bundled}"
+            );
+        }
+        // Before the engine has spoken there is nothing to say of the installation.
+        let unknown = details(Entry::FxsoundCrossfx, &ModesPane::default());
+        assert!(
+            unknown
+                .blocks
+                .iter()
+                .all(|block| !block.text.contains(r"drivers\fxvad"))
+        );
+        assert_eq!(
+            unknown.blocks.last().unwrap().caption.as_deref(),
+            Some("The original FxSound")
+        );
+    }
+
+    #[test]
+    fn the_editions_decide_the_reason_the_remedy_and_the_download_button() {
+        // T-U22: the edition values for both installers, and the button in every edition. The
+        // setup edition and the `.zip` are sent to CrossFX's setup, the `.msi` to its releases.
+        let setup_button = Some(NoticeLink::CrossfxSetup);
+        let releases_button = Some(NoticeLink::CrossfxReleases);
+        let action = |pane: &ModesPane| pane.action(Entry::FxsoundCrossfx, false);
+        let reason = |pane: &ModesPane| pane.reason(Entry::FxsoundCrossfx);
+
+        // The task was not chosen (setup) or the feature is off (`.msi`, which carried the driver).
+        let setup = driver_pane(Edition::Setup, |_| {});
+        assert_eq!(reason(&setup), Some(Reason::NotInstalled));
+        assert_eq!(action(&setup), setup_button);
+        let msi = driver_pane(Edition::Msi, |_| {});
+        assert_eq!(reason(&msi), Some(Reason::MsiFeatureOff));
+        assert_eq!(
+            action(&msi),
+            None,
+            "the label and the remedy say where to add it"
+        );
+        // An installer that carried no driver, either one.
+        let none_setup = driver_pane(Edition::Setup, |facts| facts.bundled = false);
+        let none_msi = driver_pane(Edition::Msi, |facts| facts.bundled = false);
+        assert_eq!(reason(&none_setup), Some(Reason::NoDriverInSetup));
+        assert_eq!(reason(&none_msi), Some(Reason::NoDriverInSetup));
+        assert_eq!(action(&none_setup), setup_button);
+        assert_eq!(action(&none_msi), releases_button);
+        // The `.zip`, which carries no driver whatever its flag says.
+        let zip = driver_pane(Edition::Zip, |_| {});
+        assert_eq!(reason(&zip), Some(Reason::ZipEdition));
+        assert_eq!(action(&zip), setup_button);
+        // CrossFX's record had the driver, and it is gone.
+        let gone_setup = driver_pane(Edition::Setup, |facts| facts.recorded = true);
+        let gone_msi = driver_pane(Edition::Msi, |facts| facts.recorded = true);
+        assert_eq!(reason(&gone_setup), Some(Reason::Removed));
+        assert_eq!(reason(&gone_msi), Some(Reason::Removed));
+        assert_eq!(action(&gone_setup), setup_button);
+        assert_eq!(action(&gone_msi), releases_button);
+        assert_eq!(NoticeLink::CrossfxSetup.label(), "Download CrossFX setup…");
+        assert_eq!(NoticeLink::CrossfxReleases.label(), "CrossFX releases…");
+        assert_eq!(
+            NoticeLink::CrossfxSetup.url(),
+            NoticeLink::CrossfxReleases.url()
+        );
+
+        // Every other reason has no button: the label says what to do, and the dialog says how.
+        let none = |name: &str, pane: &ModesPane| {
+            assert_eq!(action(pane), None, "{name}");
+        };
+        none(
+            "original installed",
+            &driver_pane(Edition::Setup, |f| f.original_installed = true),
+        );
+        none("ARM64", &driver_pane(Edition::Setup, |f| f.arm64 = true));
+        none(
+            "install failed",
+            &driver_pane(Edition::Setup, |f| f.install_failed = Some(13)),
+        );
+        none(
+            "restart pending",
+            &driver_pane(Edition::Setup, |f| f.restart_pending = true),
+        );
+        for (name, state) in [
+            ("disabled device", DriverState::DisabledDevice),
+            ("disabled endpoint", DriverState::DisabledEndpoint),
+            ("problem code", DriverState::Problem(52)),
+            ("held elsewhere", DriverState::HeldElsewhere),
+            ("no endpoint", DriverState::NoEndpoint),
+        ] {
+            none(
+                name,
+                &driver_pane(Edition::Setup, |f| f.devnode = Some(state)),
+            );
+        }
+        none(
+            "working",
+            &driver_pane(Edition::Setup, |f| f.devnode = Some(DriverState::Working)),
+        );
+        // The `.msi` edition's remedy is the `.msi`'s own: the setup program does not run over it.
+        let setup_text = remedy(Reason::Removed, Edition::Setup).unwrap();
+        let msi_text = remedy(Reason::Removed, Edition::Msi).unwrap();
+        assert_ne!(setup_text, msi_text);
+        assert!(
+            msi_text.contains(".msi") && msi_text.contains("Modify"),
+            "{msi_text}"
+        );
+        assert!(!setup_text.contains(".msi"), "{setup_text}");
+        assert_eq!(
+            remedy(Reason::Removed, Edition::Zip),
+            remedy(Reason::Removed, Edition::Setup)
+        );
+        // The dialog carries the remedy of this edition.
+        assert!(
+            details(Entry::FxsoundCrossfx, &gone_msi)
+                .blocks
+                .last()
+                .is_some_and(|block| block.text == msi_text)
+        );
+        assert!(
+            details(Entry::FxsoundCrossfx, &gone_setup)
+                .blocks
+                .last()
+                .is_some_and(|block| block.text == setup_text)
+        );
+    }
+
+    #[test]
+    fn every_reason_of_the_driver_entries_has_a_remedy_in_every_edition_and_the_others_have_none() {
+        for edition in [Edition::Setup, Edition::Msi, Edition::Zip] {
+            for reason in Reason::ALL {
+                let text = remedy(reason, edition);
+                match reason {
+                    Reason::InDevelopment | Reason::NoCable => assert_eq!(text, None, "{reason}"),
+                    _ => {
+                        let text = text.unwrap_or_else(|| panic!("{reason} {edition:?}"));
+                        assert!(!text.is_empty() && !text.contains("%s"), "{reason}: {text}");
+                    }
+                }
+            }
+        }
+        // The numbers and the entry names the remedies carry.
+        assert!(
+            remedy(Reason::ProblemCode(52), Edition::Setup)
+                .unwrap()
+                .contains("problem code 52")
+        );
+        let original = remedy(Reason::OriginalInstalled, Edition::Setup).unwrap();
+        assert!(
+            original.contains("“FxSound driver (installed separately)”"),
+            "{original}"
+        );
+        let no_driver = remedy(Reason::NoDriver, Edition::Setup).unwrap();
+        assert!(
+            no_driver.contains("“FxSound driver (installed by CrossFX)”"),
+            "{no_driver}"
+        );
+        // The `.msi` edition changes the installation instead of running the setup.
+        let no_driver_msi = remedy(Reason::NoDriver, Edition::Msi).unwrap();
+        assert!(no_driver_msi.contains("Modify") && !no_driver_msi.contains("setup program"));
+        assert!(no_driver.contains("setup program") && !no_driver.contains("Modify"));
+        // Where the dialog shows the reason of an unavailable entry 4, it is the same remedy.
+        let four = ModeFacts {
+            other_driver: Some(DriverState::Problem(39)),
+            ..ModeFacts::default()
+        };
+        let shown = pane(&AudioMode::Auto, &four, None);
+        let dialog = details(Entry::FxsoundOther, &shown);
+        assert_eq!(
+            dialog.blocks.last().unwrap().caption.as_deref(),
+            Some("Not working (code 39)")
+        );
+        assert!(
+            dialog
+                .blocks
+                .last()
+                .unwrap()
+                .text
+                .contains("problem code 39")
+        );
+        let none = pane(&AudioMode::Auto, &ModeFacts::default(), None);
+        assert_eq!(
+            details(Entry::FxsoundOther, &none)
+                .blocks
+                .last()
+                .unwrap()
+                .caption
+                .as_deref(),
+            Some("No FxSound driver from another program")
+        );
     }
 }

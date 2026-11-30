@@ -1273,6 +1273,11 @@ pub enum SettingsAction {
     /// Show the bundled changelog — what the original's "Changelog" link opened on the web
     /// (`FxSettingsDialog.cpp:474-475`); CrossFX carries it in the package instead.
     ShowChangelog,
+    /// Show the folder that holds the third-party notices CrossFX is installed with: the licences
+    /// of the crates it is built from, of its fonts, and of the FxSound driver where the installer
+    /// carried it (the driver design §4.1, §12.4). The app knows where its own files were
+    /// installed; this crate must not guess.
+    ShowThirdPartyNotices,
 
     // ---- microphone pane ----------------------------------------------------------------------
     /// The noise-suppression level over every voice preset, or `Preset` to follow each preset.
@@ -1441,9 +1446,8 @@ impl<'a> SettingsDialog<'a> {
             ui.data_mut(|d| d.remove::<ParityDrag>(parity_drag_id(id)));
         }
         // The Details dialog of the sound-mode selector, over everything.
-        if let Some(entry) = details
-            && let Some(view) = crate::modes::details(entry, &self.state.modes)
-        {
+        if let Some(entry) = details {
+            let view = crate::modes::details(entry, &self.state.modes);
             let shown = super::mode_details::ModeDetailsPane::new(&view).show(
                 ui,
                 outer,
@@ -1455,9 +1459,6 @@ impl<'a> SettingsDialog<'a> {
                 shown.contains(&super::mode_details::ModeDetailsAction::Close),
                 SettingsAction::CloseModeDetails,
             );
-        } else if details.is_some() {
-            // The entry has no dialog (any more): nothing is open.
-            response.push(SettingsAction::CloseModeDetails);
         }
         response
     }
@@ -5345,13 +5346,17 @@ pub mod help {
 pub const VERSION_TITLE: &str = "Version";
 /// `"Changelog"` (`FxSettingsDialog.cpp:474`).
 pub const CHANGELOG_LINK: &str = "Changelog";
+/// The link under "Changelog" that shows where the licences and notices of the third-party
+/// software CrossFX is made of are (the driver design §4.1: "Help > Third-party notices").
+pub const THIRD_PARTY_NOTICES_LINK: &str = "Third-party notices";
 
-/// The three rows of the Help pane, top to bottom — what is left of the original's eight
-/// (`docs/spec/06-dialogs.md` §1.9). "Support" and its "Help center" link pointed at the
-/// original's website, "Maintenance" only held the updater's toggle, and neither belongs in
-/// CrossFX, which never contacts the network; the changelog is bundled and shown in-app instead.
+/// The four rows of the Help pane, top to bottom — what is left of the original's eight
+/// (`docs/spec/06-dialogs.md` §1.9), and CrossFX's own link to its third-party notices under the
+/// changelog's. "Support" and its "Help center" link pointed at the original's website,
+/// "Maintenance" only held the updater's toggle, and neither belongs in CrossFX, which never
+/// contacts the network; the changelog is bundled and shown in-app instead.
 #[must_use]
-fn help_rows(pane: Rect) -> [Rect; 3] {
+fn help_rows(pane: Rect) -> [Rect; 4] {
     let left = pane.left() + X_MARGIN;
     let width = pane.width() - X_MARGIN;
     let indent = left + help::INDENT;
@@ -5369,7 +5374,12 @@ fn help_rows(pane: Rect) -> [Rect; 3] {
         pos2(indent, version_text.bottom() + help::GAP),
         vec2(indent_width, help::LINK_HEIGHT),
     );
-    [version_title, version_text, changelog]
+    // Links are one under another, as a list of them is, with no gap.
+    let notices = Rect::from_min_size(
+        pos2(indent, changelog.bottom()),
+        vec2(indent_width, help::LINK_HEIGHT),
+    );
+    [version_title, version_text, changelog, notices]
 }
 
 fn help_pane(
@@ -5380,7 +5390,7 @@ fn help_pane(
     id: Id,
     response: &mut DialogResponse<SettingsAction>,
 ) {
-    let [version_title, version_text, changelog] = help_rows(pane);
+    let [version_title, version_text, changelog, notices] = help_rows(pane);
 
     draw_truncated(
         ui.painter(),
@@ -5410,6 +5420,18 @@ fn help_pane(
     .clicked()
     {
         response.push(SettingsAction::ShowChangelog);
+    }
+    if link(
+        ui,
+        notices,
+        &tr(THIRD_PARTY_NOTICES_LINK),
+        palette,
+        Align2::LEFT_TOP,
+        id.with("third-party-notices"),
+    )
+    .clicked()
+    {
+        response.push(SettingsAction::ShowThirdPartyNotices);
     }
 }
 
@@ -6067,7 +6089,7 @@ mod tests {
     fn the_help_pane_matches_the_specs_table() {
         // docs/spec/06-dialogs.md §1.9.
         let pane = original_pane();
-        let [version_title, version_text, changelog] = help_rows(pane);
+        let [version_title, version_text, changelog, notices] = help_rows(pane);
         let expect = |r: Rect, min: egui::Pos2, size: Vec2| {
             let r = local(pane, r);
             assert!(
@@ -6082,6 +6104,40 @@ mod tests {
         expect(version_title, pos2(20.0, 50.0), vec2(429.0, 24.0));
         expect(version_text, pos2(20.0, 84.0), vec2(429.0, 20.0));
         expect(changelog, pos2(25.0, 114.0), vec2(424.0, 24.0));
+        // CrossFX's own row, under the changelog's.
+        expect(notices, pos2(25.0, 138.0), vec2(424.0, 24.0));
+    }
+
+    #[test]
+    fn the_help_pane_has_two_links_under_the_version_and_each_does_its_own_thing() {
+        // "Changelog" shows the bundled list of changes; "Third-party notices" (the driver design
+        // §4.1) asks the application to show the folder the notices are installed in, on either
+        // platform.
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            let state = SettingsState {
+                tab: SettingsTab::Help,
+                platform,
+                ..SettingsState::default()
+            };
+            let [_, _, changelog, notices] = help_rows(shown_pane());
+            // A link answers where its text is: at the start of its row.
+            let on = |row: Rect| pos2(row.left() + 8.0, row.center().y);
+            let mut window = Window::new(ThemeMode::Dark);
+            assert_eq!(
+                window.click(&state, on(changelog)),
+                [SettingsAction::ShowChangelog],
+                "{platform:?}"
+            );
+            let mut window = Window::new(ThemeMode::Dark);
+            assert_eq!(
+                window.click(&state, on(notices)),
+                [SettingsAction::ShowThirdPartyNotices],
+                "{platform:?}"
+            );
+            // The rows are one under another, so a click is on one link only.
+            assert!(notices.top() >= changelog.bottom());
+        }
+        assert_eq!(THIRD_PARTY_NOTICES_LINK, "Third-party notices");
     }
 
     #[test]

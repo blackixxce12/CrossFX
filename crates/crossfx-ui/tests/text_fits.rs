@@ -951,6 +951,22 @@ fn mode_facts(
     }
 }
 
+/// The facts of a PC where CrossFX's driver is not there, in `edition`: the installer carried the
+/// driver or not (`bundled`), CrossFX's record had it or not (`recorded`), and a cable is there or
+/// not. What the driver design's entry 3 says with an action button beside "Details…".
+fn driver_absent(edition: Edition, bundled: bool, recorded: bool, cable: bool) -> ModeFacts {
+    ModeFacts {
+        crossfx_driver: CrossfxDriverFacts {
+            edition,
+            bundled,
+            recorded,
+            ..CrossfxDriverFacts::default()
+        },
+        cable,
+        ..ModeFacts::default()
+    }
+}
+
 /// Windows' Experimental pane with the selector in the state `chosen`, resolved on `facts`.
 fn mode_state(chosen: AudioMode, facts: Option<ModeFacts>, halt: Option<Halt>) -> SettingsState {
     let mut state = settings_state(
@@ -1018,6 +1034,50 @@ fn mode_states() -> Vec<(&'static str, SettingsState)> {
             "another user's CrossFX",
             mode_state(AudioMode::Auto, waiting, Some(Halt::OtherSession)),
         ),
+        // K24's worst case (the driver design §4.1): entry 3 is the entry shown, with its seven
+        // short values, a reason on the status line and "Details…" beside the longest action
+        // button — "Download CrossFX setup…" in the setup edition and the `.zip`, "CrossFX
+        // releases…" in the `.msi` edition. Looked at by choosing it with nothing to run, and, in
+        // the whole-window audit below, by the pointer on its row.
+        (
+            "entry 3 chosen, not installed, setup",
+            mode_state(
+                AudioMode::FxsoundCrossfx,
+                Some(driver_absent(Edition::Setup, true, false, false)),
+                None,
+            ),
+        ),
+        (
+            "entry 3 removed, msi",
+            mode_state(
+                AudioMode::Auto,
+                Some(driver_absent(Edition::Msi, true, true, true)),
+                None,
+            ),
+        ),
+        (
+            "entry 3 in the zip, nothing runs",
+            mode_state(
+                AudioMode::FxsoundCrossfx,
+                Some(driver_absent(Edition::Zip, false, false, false)),
+                None,
+            ),
+        ),
+        (
+            "entry 3 chosen, the original installed",
+            mode_state(
+                AudioMode::FxsoundCrossfx,
+                Some(ModeFacts {
+                    crossfx_driver: CrossfxDriverFacts {
+                        original_installed: true,
+                        ..driver_absent(Edition::Setup, true, false, true).crossfx_driver
+                    },
+                    other_driver: Some(DriverState::Working),
+                    ..driver_absent(Edition::Setup, true, false, true)
+                }),
+                None,
+            ),
+        ),
     ]
 }
 
@@ -1058,6 +1118,10 @@ fn every_language_fits_the_sound_mode_selector_in_each_of_its_states() {
                 "the driver, automatically",
                 "nothing runs, the APO chosen",
                 "the longest reasons",
+                "entry 3 chosen, not installed, setup",
+                "entry 3 removed, msi",
+                "entry 3 in the zip, nothing runs",
+                "entry 3 chosen, the original installed",
             ]
             .contains(&what)
             {
@@ -1149,14 +1213,12 @@ fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
             // Each entry's seven values beside that column.
             for entry in Entry::ALL {
                 for (line, rect) in Line::ALL.into_iter().zip(rects.details) {
-                    if let Some(value) = modes::value(entry, line) {
-                        check(
-                            "a value",
-                            &value,
-                            &small,
-                            mode_pane::value_rect(rect, column).width(),
-                        );
-                    }
+                    check(
+                        &format!("a value of {entry} {line:?}"),
+                        &modes::value(entry, line),
+                        &small,
+                        mode_pane::value_rect(rect, column).width(),
+                    );
                 }
             }
             // "Details…" beside the longest action button.
@@ -1184,6 +1246,33 @@ fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
     });
 }
 
+/// The Details dialog of `entry` over `state`, painted in the language in force: what Settings
+/// painted under the dialog is covered by its opaque window, so only what follows the dialog's
+/// title is seen. The dialog scrolls: what runs under its bottom edge is a paragraph further down.
+fn details_dialog_problems(
+    code: &str,
+    what: &str,
+    mut state: SettingsState,
+    entry: Entry,
+    title: &str,
+) -> Vec<String> {
+    state.mode_details = Some(entry);
+    let window = format!("{code} windows settings-experimental details {what}");
+    let mut painted = settings_window(&state);
+    let at = painted
+        .iter()
+        .rposition(|p| p.text == title)
+        .expect("the dialog is drawn");
+    let painted = painted.split_off(at);
+    problems(&window, WINDOW_SIZE, &painted, |p| {
+        designed_cut(&window, p)
+            || (!p.elided
+                && p.rect.left() >= p.clip.left() - SLACK
+                && p.rect.right() <= p.clip.right() + SLACK
+                && p.rect.top() < p.clip.bottom())
+    })
+}
+
 #[test]
 fn every_language_fits_the_details_dialogs_of_entries_one_and_two() {
     in_every_language(|code| {
@@ -1193,30 +1282,164 @@ fn every_language_fits_the_details_dialogs_of_entries_one_and_two() {
             ("cable", Entry::Cable, true),
             ("cable, none installed", Entry::Cable, false),
         ] {
-            let mut state = mode_state(
+            let state = mode_state(
                 AudioMode::Auto,
                 Some(mode_facts(None, None, None, cable)),
                 None,
             );
-            state.mode_details = Some(entry);
-            let window = format!("{code} windows settings-experimental details {what}");
-            // What Settings painted under the dialog is covered by its opaque window: only what
-            // follows the dialog's title is seen.
-            let mut painted = settings_window(&state);
-            let title = i18n::tr(modes::DETAILS_TITLE);
-            let at = painted
-                .iter()
-                .rposition(|p| p.text == title)
-                .expect("the dialog is drawn");
-            let painted = painted.split_off(at);
-            // The dialog scrolls: what runs under its bottom edge is a paragraph further down.
-            found.extend(problems(&window, WINDOW_SIZE, &painted, |p| {
-                designed_cut(&window, p)
-                    || (!p.elided
-                        && p.rect.left() >= p.clip.left() - SLACK
-                        && p.rect.right() <= p.clip.right() + SLACK
-                        && p.rect.top() < p.clip.bottom())
-            }));
+            found.extend(details_dialog_problems(
+                code,
+                what,
+                state,
+                entry,
+                &i18n::tr(modes::DETAILS_TITLE),
+            ));
+        }
+        found
+    });
+}
+
+#[test]
+fn every_language_fits_the_driver_dialog_of_entries_three_and_four_in_each_of_its_states() {
+    // «Драйвер FxSound» (the driver design §4.1): the affiliation line, the source and its
+    // address, the licences, five long forms and the reason's remedy — the longest dialog there
+    // is. It wraps and scrolls, so nothing is clipped on the right and nothing is cut with "…".
+    let installed = ModeFacts {
+        other_driver: Some(DriverState::Working),
+        ..driver_absent(Edition::Setup, true, false, true)
+    };
+    let states: Vec<(&str, Entry, ModeFacts)> = vec![
+        (
+            "entry 3, not installed",
+            Entry::FxsoundCrossfx,
+            driver_absent(Edition::Setup, true, false, true),
+        ),
+        (
+            "entry 3, removed, msi",
+            Entry::FxsoundCrossfx,
+            driver_absent(Edition::Msi, true, true, true),
+        ),
+        (
+            "entry 3, the .msi feature off",
+            Entry::FxsoundCrossfx,
+            driver_absent(Edition::Msi, true, false, true),
+        ),
+        (
+            "entry 3, no driver in this installer, the .zip",
+            Entry::FxsoundCrossfx,
+            driver_absent(Edition::Zip, false, false, false),
+        ),
+        (
+            "entry 3, the original installed",
+            Entry::FxsoundCrossfx,
+            ModeFacts {
+                crossfx_driver: CrossfxDriverFacts {
+                    original_installed: true,
+                    ..installed.crossfx_driver
+                },
+                ..installed
+            },
+        ),
+        (
+            "entry 3, install failed",
+            Entry::FxsoundCrossfx,
+            mode_facts(Some(DriverState::DisabledDevice), Some(999), None, true),
+        ),
+        (
+            "entry 3, working",
+            Entry::FxsoundCrossfx,
+            mode_facts(Some(DriverState::Working), None, None, true),
+        ),
+        (
+            "entry 4, a problem code",
+            Entry::FxsoundOther,
+            mode_facts(None, None, Some(DriverState::Problem(999)), true),
+        ),
+        (
+            "entry 4, none present",
+            Entry::FxsoundOther,
+            mode_facts(None, None, None, true),
+        ),
+        (
+            "entry 4, none present, msi",
+            Entry::FxsoundOther,
+            driver_absent(Edition::Msi, true, false, true),
+        ),
+        (
+            "entry 4, working",
+            Entry::FxsoundOther,
+            mode_facts(None, None, Some(DriverState::Working), true),
+        ),
+    ];
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for (what, entry, facts) in &states {
+            let state = mode_state(AudioMode::Auto, Some(*facts), None);
+            found.extend(details_dialog_problems(
+                code,
+                what,
+                state,
+                *entry,
+                &i18n::tr(modes::DRIVER_DETAILS_TITLE),
+            ));
+        }
+        found
+    });
+}
+
+#[test]
+fn the_worst_case_of_k24_paints_entry_threes_seven_values_a_reason_and_both_buttons() {
+    // K24 (the driver design §4.1, the APO design §7.1): entry 3 in every language, its seven
+    // short values, the status line with a reason, and "Details…" beside the action button. The
+    // whole-window audit above holds the boxes; this holds that the pieces are there to be held.
+    let cases = [
+        (
+            "setup",
+            mode_state(
+                AudioMode::FxsoundCrossfx,
+                Some(driver_absent(Edition::Setup, true, false, false)),
+                None,
+            ),
+            Reason::NotInstalled,
+            "Download CrossFX setup…",
+        ),
+        (
+            "msi",
+            mode_state(
+                AudioMode::FxsoundCrossfx,
+                Some(driver_absent(Edition::Msi, true, true, false)),
+                None,
+            ),
+            Reason::Removed,
+            "CrossFX releases…",
+        ),
+        (
+            "zip",
+            mode_state(
+                AudioMode::FxsoundCrossfx,
+                Some(driver_absent(Edition::Zip, false, false, false)),
+                None,
+            ),
+            Reason::ZipEdition,
+            "Download CrossFX setup…",
+        ),
+    ];
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for (what, state, reason, button) in &cases {
+            let painted: Vec<String> = settings_window(state).into_iter().map(|p| p.text).collect();
+            let mut wanted = vec![
+                modes::reason_label(*reason),
+                i18n::tr(modes::DETAILS),
+                i18n::tr(button),
+            ];
+            wanted.extend(Line::ALL.map(|line| modes::value(Entry::FxsoundCrossfx, line)));
+            wanted.extend(Line::ALL.map(Line::caption));
+            for text in wanted {
+                if !painted.contains(&text) {
+                    found.push(format!("{code} {what}: {text:?} is not painted"));
+                }
+            }
         }
         found
     });
@@ -1229,7 +1452,7 @@ fn every_language_keeps_crossfx_1_2_as_written_in_entry_ones_values_and_dialog()
     in_every_language(|code| {
         let mut found = Vec::new();
         let needs = modes::value(Entry::Apo, Line::Needs);
-        if needs.as_deref() != Some("CrossFX 1.2") {
+        if needs != "CrossFX 1.2" {
             found.push(format!("{code}: Needs is {needs:?}"));
         }
         let paragraph = i18n::tr(modes::APO_DETAILS);

@@ -10,13 +10,14 @@
 //! | | Linux | Windows |
 //! |---|---|---|
 //! | [`open_url`], [`open_folder`] | `xdg-open` | `ShellExecuteW` (`win::shell`) |
+//! | [`notices_dir`] | the package's documentation folder | the folder of `crossfx.exe` |
 //! | [`cable_missing`] | `false`: no cable is needed | no virtual cable among the endpoints (`crossfx_audio::InstalledCables`) |
 //! | [`autostart_enabled`], [`set_autostart`] | `~/.config/autostart/io.github.blackixxce12.CrossFX.desktop` ([`AUTOSTART_ENTRY`]) | `HKCU\…\Run`, `CrossFX` (`win::autostart`) |
 //! | [`adopt_desktop_language`] | the session's `LANG`, as it is | the first preferred language, as `LANG` (`win::language`) |
 //! | [`attach_parent_console`], [`release_terminal`], [`on_the_terminal`] | the terminal, as it is | `AttachConsole`, `FreeConsole` (`win::session`) |
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Open `url` in the user's browser.
 ///
@@ -83,6 +84,52 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
         }
         crate::win::shell::open_folder(dir)
     }
+}
+
+/// The file every package installs CrossFX's third-party notices in (`tests/third_party_notices.rs`
+/// writes it): the licences of the crates CrossFX is built from. The Debian package keeps it gzipped.
+const THIRD_PARTY_NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
+
+/// The first of `candidates` that holds the third-party notices, plain or gzipped.
+fn notices_dir_in(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|dir| {
+            dir.join(THIRD_PARTY_NOTICES).is_file()
+                || dir.join(format!("{THIRD_PARTY_NOTICES}.gz")).is_file()
+        })
+        .cloned()
+}
+
+/// The folder that holds the third-party notices this copy of CrossFX was installed with, for
+/// Settings > Help > Third-party notices to show (the driver design §4.1). On Windows it is the
+/// folder of `crossfx.exe`, which holds the licences, and `driversxvad` with the FxSound
+/// driver's where the installer carried it. On Linux it is the documentation folder of the package:
+/// beside the program's own prefix, or where the distributions' packages put it. `None` for a copy
+/// that was not installed with them, such as a build in a source tree.
+#[must_use]
+pub fn notices_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let folder = exe.parent()?;
+    #[cfg(windows)]
+    let candidates = vec![folder.to_path_buf()];
+    #[cfg(not(windows))]
+    let candidates = {
+        let mut candidates = Vec::new();
+        if let Some(prefix) = folder.parent() {
+            candidates.push(prefix.join("share/doc/crossfx"));
+        }
+        candidates.extend(
+            [
+                "/usr/share/doc/crossfx",
+                "/usr/share/licenses/crossfx",
+                "/usr/local/share/doc/crossfx",
+            ]
+            .map(PathBuf::from),
+        );
+        candidates
+    };
+    notices_dir_in(&candidates)
 }
 
 /// `xdg-open <target>`, spawned directly, never through a shell, and reaped on a helper thread so
@@ -432,5 +479,56 @@ mod tests {
         std::fs::write(&file, b"").expect("write");
         assert!(open_folder(&file).is_err(), "a file would be run");
         assert!(open_folder(&dir.path().join("missing")).is_err());
+    }
+
+    /// The folder Settings > Help > Third-party notices shows is the first one that holds the
+    /// notices: the plain file, or the gzipped one the Debian package installs; a folder with
+    /// neither is passed over, and so is a directory that is called the file.
+    #[test]
+    fn the_notices_folder_is_the_first_candidate_that_holds_the_notices() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let empty = root.path().join("empty");
+        let plain = root.path().join("plain");
+        let gzipped = root.path().join("gzipped");
+        let imposter = root.path().join("imposter");
+        for dir in [&empty, &plain, &gzipped, &imposter] {
+            std::fs::create_dir(dir).expect("dir");
+        }
+        std::fs::write(plain.join(THIRD_PARTY_NOTICES), b"notices").expect("write");
+        std::fs::write(
+            gzipped.join(format!("{THIRD_PARTY_NOTICES}.gz")),
+            b"notices",
+        )
+        .expect("write");
+        std::fs::create_dir(imposter.join(THIRD_PARTY_NOTICES)).expect("dir");
+        let missing = root.path().join("missing");
+
+        assert_eq!(notices_dir_in(&[]), None);
+        assert_eq!(
+            notices_dir_in(&[missing.clone(), empty.clone(), imposter.clone()]),
+            None
+        );
+        assert_eq!(
+            notices_dir_in(&[
+                missing.clone(),
+                empty.clone(),
+                plain.clone(),
+                gzipped.clone()
+            ]),
+            Some(plain.clone())
+        );
+        assert_eq!(
+            notices_dir_in(&[imposter, gzipped.clone(), plain]),
+            Some(gzipped)
+        );
+    }
+
+    /// A copy that was not installed — this test binary, in a `target` folder — has no notices
+    /// beside it, so the link says so and shows no folder. (Windows only: on Linux the folders of
+    /// the distributions' packages are looked at, and a machine may have CrossFX installed.)
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_is_not_installed_has_no_notices_folder() {
+        assert_eq!(notices_dir(), None);
     }
 }

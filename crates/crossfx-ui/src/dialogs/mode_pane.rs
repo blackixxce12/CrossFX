@@ -426,16 +426,14 @@ pub fn show(
             caption_rect(rect, column),
             Align2::LEFT_CENTER,
         );
-        if let Some(value) = modes::value(shown, line) {
-            draw_fitted(
-                ui.painter(),
-                &value,
-                small_font(),
-                palette.color(FxColor::DefaultText),
-                value_rect(rect, column),
-                Align2::LEFT_CENTER,
-            );
-        }
+        draw_fitted(
+            ui.painter(),
+            &modes::value(shown, line),
+            small_font(),
+            palette.color(FxColor::DefaultText),
+            value_rect(rect, column),
+            Align2::LEFT_CENTER,
+        );
     }
 
     // The buttons: "Details…" on every entry, and its action button where it has one.
@@ -443,13 +441,7 @@ pub fn show(
     let action_label = action.map(NoticeLink::label);
     let (details_rect, action_rect) =
         button_rects(ui.ctx(), rects.buttons, action_label.as_deref());
-    let has_details = modes::details(shown, modes_pane).is_some();
-    let details = TextButton::new(&tr(DETAILS)).enabled(has_details).show(
-        ui,
-        details_rect,
-        palette,
-        id.with("details"),
-    );
+    let details = TextButton::new(&tr(DETAILS)).show(ui, details_rect, palette, id.with("details"));
     focus_inside |= details.has_focus();
     if details.clicked() {
         response.push(SettingsAction::ShowModeDetails(shown));
@@ -936,6 +928,113 @@ mod tests {
         harness.point(&unknown, rects.rows[1].center());
         let texts = harness.frame(&unknown, vec![]).texts;
         assert!(texts.contains(&label), "{texts:?}");
+    }
+
+    #[test]
+    fn entry_three_shows_its_values_its_reason_and_the_download_button_of_its_edition() {
+        // W6, the driver design §4.1: the pointer on entry 3 shows its seven values, the reason
+        // on the status line, and "Details…" beside the button its edition's remedy needs.
+        use crate::state::CROSSFX_RELEASES_PAGE;
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let (details, _) = button_rects(&harness.ctx, rects.buttons, None);
+
+        // The setup edition, the task not chosen: "Download CrossFX setup…".
+        let setup = state(AudioMode::Auto, Some(facts(true, false)));
+        let label = NoticeLink::CrossfxSetup.label();
+        let (_, action) = button_rects(&harness.ctx, rects.buttons, Some(&label));
+        let action = action.expect("room for the second button");
+        let texts = harness.point(&setup, rects.rows[2].center()).texts;
+        for wanted in [
+            "Not installed: tick it in CrossFX's setup",
+            "FxSound LLC's driver, from setup",
+            "Yes",
+            "Not in this version",
+            "Calls, exclusive sound and more",
+            "FxSound device, while processing",
+            "Needs a virtual cable",
+            "Not installed beside it",
+            "Details…",
+            "Download CrossFX setup…",
+        ] {
+            assert!(texts.iter().any(|t| t == wanted), "{wanted:?} in {texts:?}");
+        }
+        assert_eq!(
+            harness.click(&setup, action.center(), PointerButton::Primary),
+            [SettingsAction::OpenUrl(CROSSFX_RELEASES_PAGE.to_owned())]
+        );
+        // "Details…" opens entry 3's dialog, not the selected cable's.
+        harness.point(&setup, rects.rows[2].center());
+        assert_eq!(
+            harness.click(&setup, details.center(), PointerButton::Primary),
+            [SettingsAction::ShowModeDetails(Entry::FxsoundCrossfx)]
+        );
+
+        // The `.msi` edition that had the driver: "CrossFX releases…", the same page.
+        let msi = state(
+            AudioMode::Auto,
+            Some(ModeFacts {
+                crossfx_driver: CrossfxDriverFacts {
+                    edition: Edition::Msi,
+                    bundled: true,
+                    recorded: true,
+                    ..CrossfxDriverFacts::default()
+                },
+                cable: true,
+                ..ModeFacts::default()
+            }),
+        );
+        let label = NoticeLink::CrossfxReleases.label();
+        let (_, action) = button_rects(&harness.ctx, rects.buttons, Some(&label));
+        let action = action.expect("room for the second button");
+        let texts = harness.point(&msi, rects.rows[2].center()).texts;
+        assert!(texts.contains(&label), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Removed, perhaps with the original FxSound"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "Download CrossFX setup…"));
+        assert_eq!(
+            harness.click(&msi, action.center(), PointerButton::Primary),
+            [SettingsAction::OpenUrl(CROSSFX_RELEASES_PAGE.to_owned())]
+        );
+
+        // Where it runs, or its reason has a remedy and no button, there is "Details…" alone.
+        let mut working = state(AudioMode::Auto, Some(facts(true, true)));
+        let texts = harness.point(&working, rects.rows[2].center()).texts;
+        assert!(texts.iter().any(|t| t == "Details…"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.ends_with("setup…")), "{texts:?}");
+        // Entry 4, with no driver of another program: its panel, a reason, and no button.
+        let texts = harness.point(&working, rects.rows[3].center()).texts;
+        for wanted in [
+            "No FxSound driver from another program",
+            "FxSound driver from another program",
+            "Same device; CrossFX steps aside",
+        ] {
+            assert!(texts.iter().any(|t| t == wanted), "{wanted:?} in {texts:?}");
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.ends_with("setup…") || t.ends_with("releases…"))
+        );
+        // Its dialog opens from its row, and says whose driver it is.
+        let (details, _) = button_rects(&harness.ctx, rects.buttons, None);
+        assert_eq!(
+            harness.click(&working, details.center(), PointerButton::Primary),
+            [SettingsAction::ShowModeDetails(Entry::FxsoundOther)]
+        );
+        working.mode_details = Some(Entry::FxsoundOther);
+        let texts = harness.frame(&working, vec![]).texts;
+        for wanted in [
+            "FxSound driver",
+            "Installed by another program. CrossFX is not affiliated with FxSound LLC.",
+            "https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0",
+        ] {
+            assert!(texts.iter().any(|t| t == wanted), "{wanted:?} in {texts:?}");
+        }
     }
 
     #[test]

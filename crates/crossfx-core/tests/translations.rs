@@ -1111,6 +1111,48 @@ const AWAITING_TRANSLATION: &[&str] = &[
     "CrossFX steps aside",
     "CrossFX steps aside while it runs",
     "Not in this version",
+    // W6: the two FxSound-driver entries' values, long forms and remedies, their Details dialog,
+    // and the Help pane's "Third-party notices" (item 3.4, `crossfx-ui/src/modes.rs`).
+    "FxSound LLC's driver, from setup",
+    "FxSound LLC's signed driver, unmodified, installed by CrossFX's setup.exe or .msi",
+    "FxSound driver from another program",
+    "An FxSound LLC driver installed by another program, such as the original FxSound",
+    "FxSound device, while processing",
+    "The FxSound device while CrossFX processes, given back when it stops",
+    "Needs a virtual cable",
+    "Needs a virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes",
+    "Not installed beside it",
+    "CrossFX's setup does not install the driver while the original FxSound is installed, and never removes a driver while the original FxSound is installed",
+    "Same device; CrossFX steps aside",
+    "Often the original FxSound's own device; CrossFX steps aside while it runs",
+    "FxSound driver",
+    "By FxSound LLC, unmodified. CrossFX is not affiliated with FxSound LLC.",
+    "Installed by another program. CrossFX is not affiliated with FxSound LLC.",
+    "Source",
+    "Source as published by FxSound LLC (fxsound-driver v14.1.0.0, commit 2771cd28), at the address below. The shipped binary was built by FxSound LLC in 2021 and predates that tag.",
+    "Licences",
+    "The driver comes under two licences: the GNU Affero General Public License and the Microsoft Limited Public License.",
+    "Both texts are in the drivers\\fxvad folder of CrossFX's installation. Settings > Help > Third-party notices opens that folder.",
+    "CrossFX does not install the driver while the original FxSound is installed. Use “%s”, which runs on the original's device, or uninstall the original FxSound and run CrossFX's setup again.",
+    "CrossFX's setup does not install the FxSound driver on Windows for ARM64 in this version. Use a virtual cable.",
+    "CrossFX's setup could not install the driver. The setup log, a “Setup Log” text file in your Temp folder, has the details, and CrossFX's README explains the code.",
+    "CrossFX's setup was run without the driver. Run it again and tick the option that installs the FxSound Audio Enhancer driver.",
+    "Open Windows Settings > Apps, choose CrossFX, click Modify and select the FxSound Audio Enhancer driver.",
+    "The installer of this version of CrossFX carries no FxSound driver; a later release may. Until then, use a virtual cable.",
+    "The .zip carries no driver. Install CrossFX with its setup program or .msi, and choose the FxSound driver.",
+    "Run CrossFX's setup program again and choose the FxSound driver to install it again.",
+    "Download the .msi of CrossFX's latest release and change the installation (Windows Settings > Apps > CrossFX > Modify), then select the FxSound driver. The setup program does not run over an .msi installation.",
+    "Restart Windows to finish installing the FxSound driver.",
+    "Windows has not given the driver a playback device yet. Wait a moment; if it stays so, restart Windows or look at the device in Device Manager.",
+    "Open Device Manager, find the FxSound device under “Sound, video and game controllers”, right-click it and choose Enable device.",
+    "Open Sound settings > More sound settings, right-click an empty place on the Playback tab, choose Show Disabled Devices, then right-click the FxSound device and choose Enable.",
+    "Windows reports problem code %s for the FxSound device. Open Device Manager, double-click the device and read its status there.",
+    "CrossFX in another user's session is using the driver. It is free again when that user signs out or switches away.",
+    "No FxSound driver from another program is installed. To get one, run CrossFX's setup program and choose the FxSound driver; it then appears as “%s”.",
+    "No FxSound driver from another program is installed. To get one, change the .msi installation (Windows Settings > Apps > CrossFX > Modify) and select the FxSound driver; it then appears as “%s”.",
+    "Third-party notices",
+    "No third-party notices are installed with this copy of CrossFX",
+    "The third-party notices are in %s",
 ];
 
 #[test]
@@ -1284,7 +1326,7 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 24] = [
+const MEAN_THE_ORIGINAL: [&str; 51] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The speed modes' reverb cannot sound beside it (item 3.10, `crossfx-ui/src/speed.rs`).
@@ -1317,6 +1359,35 @@ const MEAN_THE_ORIGINAL: [&str; 24] = [
     // by FxSound LLC, and the driver of FxSound LLC that CrossFX uses until the APO ships.
     "The original FxSound",
     "CrossFX's own effect in Windows' audio engine (APO) is in development for CrossFX 1.2. It will run on Windows 11 and, for the sound output, need neither a driver nor a virtual cable. Until then CrossFX uses the FxSound driver or a virtual cable.",
+    // The driver entries' values, long forms, remedies and Details dialog (item 3.4, W6,
+    // `crossfx-ui/src/modes.rs`): FxSound LLC's driver, whoever installed it, and the original.
+    "FxSound LLC's driver, from setup",
+    "FxSound LLC's signed driver, unmodified, installed by CrossFX's setup.exe or .msi",
+    "FxSound driver from another program",
+    "An FxSound LLC driver installed by another program, such as the original FxSound",
+    "FxSound device, while processing",
+    "The FxSound device while CrossFX processes, given back when it stops",
+    "Needs a virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes",
+    "CrossFX's setup does not install the driver while the original FxSound is installed, and never removes a driver while the original FxSound is installed",
+    "Often the original FxSound's own device; CrossFX steps aside while it runs",
+    "FxSound driver",
+    "By FxSound LLC, unmodified. CrossFX is not affiliated with FxSound LLC.",
+    "Installed by another program. CrossFX is not affiliated with FxSound LLC.",
+    "Source as published by FxSound LLC (fxsound-driver v14.1.0.0, commit 2771cd28), at the address below. The shipped binary was built by FxSound LLC in 2021 and predates that tag.",
+    "CrossFX does not install the driver while the original FxSound is installed. Use “%s”, which runs on the original's device, or uninstall the original FxSound and run CrossFX's setup again.",
+    "CrossFX's setup does not install the FxSound driver on Windows for ARM64 in this version. Use a virtual cable.",
+    "CrossFX's setup was run without the driver. Run it again and tick the option that installs the FxSound Audio Enhancer driver.",
+    "Open Windows Settings > Apps, choose CrossFX, click Modify and select the FxSound Audio Enhancer driver.",
+    "The installer of this version of CrossFX carries no FxSound driver; a later release may. Until then, use a virtual cable.",
+    "The .zip carries no driver. Install CrossFX with its setup program or .msi, and choose the FxSound driver.",
+    "Run CrossFX's setup program again and choose the FxSound driver to install it again.",
+    "Download the .msi of CrossFX's latest release and change the installation (Windows Settings > Apps > CrossFX > Modify), then select the FxSound driver. The setup program does not run over an .msi installation.",
+    "Restart Windows to finish installing the FxSound driver.",
+    "Open Device Manager, find the FxSound device under “Sound, video and game controllers”, right-click it and choose Enable device.",
+    "Open Sound settings > More sound settings, right-click an empty place on the Playback tab, choose Show Disabled Devices, then right-click the FxSound device and choose Enable.",
+    "Windows reports problem code %s for the FxSound device. Open Device Manager, double-click the device and read its status there.",
+    "No FxSound driver from another program is installed. To get one, run CrossFX's setup program and choose the FxSound driver; it then appears as “%s”.",
+    "No FxSound driver from another program is installed. To get one, change the .msi installation (Windows Settings > Apps > CrossFX > Modify) and select the FxSound driver; it then appears as “%s”.",
 ];
 
 /// The browser script's name in English (`@name`), which a removal note may quote beside the
