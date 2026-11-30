@@ -473,8 +473,8 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "packaging/windows/test-payload-checks.ps1",
         Rule::Forbidden,
-        3,
-        "made-up file names that T-B2's test expects to fail",
+        6,
+        "made-up file names that T-B2's, T-B3's and the gate kit's tests expect to fail",
     ),
 ];
 

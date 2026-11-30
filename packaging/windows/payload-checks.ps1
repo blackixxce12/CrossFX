@@ -685,7 +685,8 @@ function Assert-LiteZip([string]$zip, [string]$base, [string[]]$stagedRelative) 
 # published one never does (crossfx.iss, VersionInfoDescription); nor does it say what the driver
 # gate's second build for T-M10 says (-UpgradeTest).
 $CiSetupDescription = 'CrossFX Setup (CI-only server test build, never published)'
-$UpgradeTestSetupDescription = 'CrossFX Setup (driver gate upgrade test build, never published)'
+# Inno keeps at most 60 characters of VersionInfoDescription (it cut a longer text short).
+$UpgradeTestSetupDescription = 'CrossFX Setup (gate upgrade test, never published)'
 function Assert-SetupDescription([string]$setup, [switch]$CiServer, [switch]$UpgradeTest) {
     $name = Split-Path -Leaf $setup
     $description = Get-FileDescription $setup

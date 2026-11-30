@@ -144,9 +144,10 @@
     section 8): -Edition installers -Driver only, usually with -Binary pointing at the gate build's
     crossfx.exe so that the very same binaries are packed. The installers report a version one
     patch number higher (<major>.<minor>.<patch+1>-upgradetest; the .msi's ProductVersion
-    <major>.<minor>.<patch+1>), the setup program's version information says "driver gate upgrade
-    test build, never published", and the files, named crossfx-<that>-windows-x64-setup.exe and
-    .msi, go to target\windows-package-upgradetest\out, never dist\. Refused with -Version or
+    <major>.<minor>.<patch+1>), the setup program's version information says "gate upgrade test,
+    never published" (Inno keeps at most 60 characters there), and the files, named
+    crossfx-<that>-windows-x64-setup.exe and .msi, go to target\windows-package-upgradetest\out,
+    never dist\. Refused with -Version or
     -CiVariants, under CROSSFX_RELEASE_BUILD=1, and in CI outside a workflow_dispatch run. It goes
     only into the gate's kit (gate-kit.ps1), never into a release.
 

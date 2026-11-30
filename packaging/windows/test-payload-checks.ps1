@@ -688,9 +688,9 @@ Test-Case 'refusals: -AdminImage runs on a GitHub-hosted runner only, with fetch
     if ($r) { throw "refused on a hosted runner: $r" }
 }
 Test-Case 'T-B4: the second build''s setup program says what it is' {
-    if ($UpgradeTestSetupDescription -cne 'CrossFX Setup (driver gate upgrade test build, never published)') { throw $UpgradeTestSetupDescription }
+    if ($UpgradeTestSetupDescription -cne 'CrossFX Setup (gate upgrade test, never published)') { throw $UpgradeTestSetupDescription }
     $iss = [System.IO.File]::ReadAllText((Join-Path $here 'crossfx.iss'))
-    if (-not $iss.Contains("VersionInfoDescription={#AppName} Setup (driver gate upgrade test build, never published)")) { throw 'crossfx.iss does not say it' }
+    if (-not $iss.Contains("VersionInfoDescription={#AppName} Setup (gate upgrade test, never published)")) { throw 'crossfx.iss does not say it' }
 }
 
 # ---- T-B8 and the kit ----

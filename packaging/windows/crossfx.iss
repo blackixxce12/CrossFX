@@ -162,7 +162,7 @@ VersionInfoProductName={#AppName}
 ; Read back from the built file by build-windows.ps1 (T-B4): the published setup never says this.
 VersionInfoDescription={#AppName} Setup (CI-only server test build, never published)
 #elif defined(UpgradeTestBuild)
-VersionInfoDescription={#AppName} Setup (driver gate upgrade test build, never published)
+VersionInfoDescription={#AppName} Setup (gate upgrade test, never published)
 #else
 VersionInfoDescription={#AppName} Setup
 #endif

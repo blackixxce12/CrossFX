@@ -25,7 +25,7 @@
     The checks, each failing the run before anything is written to -OutDir's final place:
       - the gate's pair and the second pair are each one setup program and one .msi of one version,
         each file the SHA-256 its .sha256 says; the gate's says "CrossFX Setup", the second one
-        "driver gate upgrade test build, never published" (T-B4); both carry the driver (the .msi's
+        "gate upgrade test, never published" (T-B4); both carry the driver (the .msi's
         FxvadDriver feature, the package in the setup program's manifest);
       - the second build is the same commit's: the files compiled into its setup program are the
         gate's, byte for byte (their Inno manifests), its .msi installs the same files; and its
