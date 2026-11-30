@@ -13,3 +13,9 @@
 /.claude/
 # The browser end-to-end tests' packages, installed on the CI runner only
 /assets/browser/e2e/node_modules/
+# FxSound LLC's driver package is never part of the tree: fetch-fxvad.ps1 places it under
+# target\ (locally) or the runner's temp folder (CI) only (driver design §2.5, T-R1).
+*.sys
+*.cat
+fxvad*.inf
+license.rtf

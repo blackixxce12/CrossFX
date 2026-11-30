@@ -94,6 +94,12 @@ jobs:
       - name: Formatting
         run: cargo fmt --all --check
 
+      # T-R1 (driver design §2.5): no byte of FxSound LLC's driver package in the tree, by name
+      # or by the blob ids packaging/windows/fxvad/manifest.toml pins. The package is fetched only
+      # by the Windows installer build and lives only inside the two installers.
+      - name: No driver bytes in the tree
+        run: bash scripts/check-no-driver-bytes.sh
+
       - name: Lints
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
