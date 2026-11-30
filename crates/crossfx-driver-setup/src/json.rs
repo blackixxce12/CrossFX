@@ -81,7 +81,9 @@ pub fn setup_lines(facts: &Facts) -> Vec<String> {
 /// nothing. Printed before the transaction runs, so only its exit code says whether it succeeded
 /// (`packaging/windows/crossfx.iss`, `DriverOutcome`). The uninstall's `remove` says
 /// `setup.kept=<instance id>` where R1 keeps CrossFX's device because the original FxSound is
-/// installed.
+/// installed. `install --owned-only` that finds nothing of CrossFX's (row 11, exit 2) says
+/// `setup.action=none` ([`SETUP_ACTION_NONE`]), so that the finish page does not call that exit 2
+/// "up to date".
 #[must_use]
 pub const fn setup_action(action: &Action) -> Option<&'static str> {
     match action {
@@ -91,6 +93,10 @@ pub const fn setup_action(action: &Action) -> Option<&'static str> {
         Action::Nothing { .. } => None,
     }
 }
+
+/// The word of `setup.action=<word>` for `install --owned-only` that found nothing of CrossFX's
+/// (row 11): exit 2, but nothing is installed (`packaging/windows/crossfx.iss`, `DriverOutcome`).
+pub const SETUP_ACTION_NONE: &str = "none";
 
 fn devnode(d: &DevnodeInfo, ownership: Ownership) -> Value {
     json!({

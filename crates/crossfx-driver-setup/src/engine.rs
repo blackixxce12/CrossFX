@@ -482,6 +482,12 @@ fn install_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> E
             Ok(step) => step,
             Err(Action::Nothing { row, exit, reason }) => {
                 run.say(format!("row {row}: {reason}"));
+                // `--owned-only` found nothing of CrossFX's (row 11): the setup program's finish
+                // page tells this exit 2 from "up to date" by this line (crossfx.iss,
+                // DriverOutcome).
+                if row == 11 && exit == Exit::Nothing {
+                    run.say(format!("setup.action={}", crate::json::SETUP_ACTION_NONE));
+                }
                 return exit;
             }
             Err(action) => return transaction(run, &facts, &action),

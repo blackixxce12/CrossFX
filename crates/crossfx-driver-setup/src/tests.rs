@@ -1024,6 +1024,35 @@ fn t_u4_owned_only_never_creates_a_device() {
     );
     assert_eq!(report.exit, Exit::Nothing);
     assert_eq!(fake.changes(), vec!["!outcome 2"]);
+    // The setup program's finish page tells this exit 2 from "up to date" (crossfx.iss, which
+    // compares with 'none').
+    assert_eq!(crate::json::SETUP_ACTION_NONE, "none");
+    assert!(
+        report.lines.iter().any(|l| l == "setup.action=none"),
+        "{:#?}",
+        report.lines
+    );
+}
+
+/// `--owned-only` on CrossFX's working, current device: exit 2 as well, and no
+/// `setup.action=none`, so that the finish page says it is up to date (crossfx.iss).
+#[test]
+fn t_u4_owned_only_on_a_current_device_is_not_none() {
+    let (mut fake, mut record) = installed();
+    let report = install_with(
+        &mut fake,
+        &mut record,
+        &Options {
+            owned_only: true,
+            ..options()
+        },
+    );
+    assert_eq!(report.exit, Exit::Nothing, "{:#?}", report.lines);
+    assert!(
+        !report.lines.iter().any(|l| l.starts_with("setup.action=")),
+        "{:#?}",
+        report.lines
+    );
 }
 
 #[test]

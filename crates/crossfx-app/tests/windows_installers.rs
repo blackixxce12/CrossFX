@@ -931,6 +931,93 @@ fn the_setup_programs_driver_texts_are_1_1_0s() {
     assert_eq!(names("english."), names("russian."));
 }
 
+/// The body of the Pascal routine `<head>` in `crossfx.iss`, up to its `end;` at the margin.
+fn routine<'a>(iss: &'a str, head: &str) -> &'a str {
+    let start = iss
+        .find(head)
+        .unwrap_or_else(|| panic!("crossfx.iss has no {head}"));
+    let body = &iss[start..];
+    &body[..body.find("\nend;").expect("the routine's end")]
+}
+
+/// The setup program's driver step as fix round 1 of wave 3a left it: the plan's elevated
+/// fallback runs only a copy extracted again, held against writes, with the packed helper's
+/// SHA-256, and only where the run as the original user could not start or write its output (pa1);
+/// CrossFX's device found by the plan, a tagged one without a record too, gets "install
+/// --owned-only" and its package files (pa2); "nothing of CrossFX's" is not "up to date" (pa3); a
+/// task switch on the command line stands (pa6); an earlier outcome is not left to stand for a
+/// helper that does not start (pa7); Smart App Control under its Russian name (pa4).
+#[test]
+fn the_setup_programs_driver_step_holds() {
+    let iss = text("crossfx.iss");
+    assert!(iss.contains("#define HelperSha256 GetSHA256OfFile(HelperFile)"));
+    assert!(iss.contains("HelperSha256 = '{#HelperSha256}';"));
+    let elevated = routine(&iss, "function RunPlanElevated(");
+    for wanted in [
+        "DeleteFile(Helper);",
+        "ExtractTemporaryFile('crossfx-driver-setup.exe');",
+        "TFileStream.Create(Helper, fmOpenRead or fmShareDenyWrite);",
+        "Hash := GetSHA256OfStream(Stream);",
+        "if CompareText(Hash, HelperSha256) <> 0 then",
+        "ExecAndCaptureOutput(Helper, 'plan --summary'",
+        "Stream.Free;",
+    ] {
+        assert!(elevated.contains(wanted), "RunPlanElevated lacks {wanted}");
+    }
+    assert_eq!(
+        iss.matches("ExecAndCaptureOutput(Helper, 'plan --summary'")
+            .count(),
+        1,
+        "the plan runs elevated outside RunPlanElevated"
+    );
+    let plan = routine(&iss, "function RunPlan(");
+    assert!(plan.contains("if Started and FileExists(OutFile) then"));
+    assert!(plan.contains("Result := RunPlanElevated(Helper, Code, Lines);"));
+    let owned = routine(&iss, "function OwnedOnlyWanted: Boolean;");
+    assert!(owned.contains(
+        "(PlanRan and ((PlanCode = 2) or (PlanCode = 7) or (PlanCode = 8) or (PlanCode = 30)))"
+    ));
+    assert!(owned.contains("CrossFxRecordExists"));
+    let files = routine(&iss, "function DriverFilesWanted: Boolean;");
+    assert!(files.contains("WizardIsTaskSelected('fxvad') or OwnedOnlyWanted"));
+    let step = routine(&iss, "procedure DriverStep;");
+    assert!(step.contains("else if OwnedOnlyWanted then"));
+    let forget = step
+        .find("RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcome');")
+        .expect("DriverStep forgets the earlier outcome");
+    assert!(step.contains("RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcomeTime');"));
+    assert!(forget < step.find("RunHelper(Params").expect("RunHelper"));
+    // The helper's word for row 11 (crossfx_driver_setup::json::SETUP_ACTION_NONE).
+    let outcome = routine(&iss, "function DriverOutcome: String;");
+    assert!(outcome.contains("(PlanValue(DriverLines, 'action', 'any') = 'none')"));
+    let default = routine(&iss, "procedure SetTaskDefault;");
+    assert!(default.contains("if TaskSwitch <> -1 then"));
+    assert!(
+        default.find("TaskSwitch").expect("TaskSwitch")
+            < default
+                .find("WizardSelectTasks")
+                .expect("WizardSelectTasks")
+    );
+    // The silent install that does not ask for the driver still runs the read-only plan.
+    let decide = routine(&iss, "procedure DecidePlan;");
+    let plan_at = decide.find("RunPlan(Code, Lines)").expect("RunPlan");
+    assert!(
+        decide
+            .find("if not Asked then\n    Exit;")
+            .expect("not asked")
+            > plan_at
+    );
+    for line in iss.lines().filter(|line| line.starts_with("russian.")) {
+        if line.contains("Smart App Control") {
+            assert!(
+                line.contains("Интеллектуальное управление приложениями (Smart App Control)"),
+                "{line}"
+            );
+        }
+        assert!(!line.contains("подписан через Microsoft"), "{line}");
+    }
+}
+
 /// The CI-only legs (T-C3, T-C4) look for what crossfx-core names and run only on a throw-away
 /// GitHub-hosted runner.
 #[test]
@@ -951,6 +1038,18 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
     assert!(legs.contains("/MERGETASKS=`\"fxvad`\""));
     // The silent install of the CI-only build without the switch, which proves the opt-in.
     assert!(legs.contains("Test-SilentWithoutSwitch $CiServerSetup 'T-C3-ci-server'"));
+    // T-C4 proves the plan's unelevated path (pa5): crossfx.iss's own log line.
+    let iss = text("crossfx.iss");
+    assert!(
+        legs.contains("$text.Contains('The driver plan ran as the original user: exit code 0')")
+    );
+    assert!(
+        iss.contains(
+            "Log('The driver plan ran as the original user: exit code ' + IntToStr(Code));"
+        )
+    );
+    assert!(legs.contains("-not $text.Contains('The driver plan ran elevated')"));
+    assert!(iss.contains("Log('The driver plan ran elevated: exit code ' + IntToStr(Code));"));
     // The .msi's legs (W3m): T-C2 without ADDLOCAL, T-C4m and T-C10m with ADDLOCAL=ALL, T-C4r
     // with the CI-only build's failing action, whose property the package names.
     assert!(legs.contains("[ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m')]"));

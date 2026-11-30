@@ -305,6 +305,7 @@ function Test-SilentWithoutSwitch([string]$setup, [string]$name) {
         Assert ($text.Contains('A silent install without /MERGETASKS="fxvad": the driver is not offered')) "$name's log does not say the silent install left the driver out"
     }
     Assert (-not $text.Contains('The driver step: crossfx-driver-setup.exe install')) "$name ran the helper's install"
+    Assert (-not $text.Contains('The driver plan ran elevated')) "$name's plan fell back to the elevated run"
     Write-PnpListing "$name-installed"
     $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
     Invoke-Uninstall $uninstallLog
@@ -334,6 +335,11 @@ if ($Leg -contains 'T-C4') {
     Assert ($bundled -eq 1) 'the CI-only setup program carries no driver'
     $text = Get-LogText $log
     Assert ($text.Contains('The driver is offered')) "$name's setup did not offer the driver on the runner"
+    # The plan ran as the original user, not through the elevated fallback (pa5): the setup runs
+    # elevated on the runner, so the original user is the same token, and its run writes the
+    # output file in {tmp}.
+    Assert ($text.Contains('The driver plan ran as the original user: exit code 0')) "$name's plan did not run as the original user"
+    Assert (-not $text.Contains('The driver plan ran elevated')) "$name's plan fell back to the elevated run"
     Assert ($text.Contains('The driver step: crossfx-driver-setup.exe install')) "$name's setup did not run the helper's install"
     $outcome = Get-HklmValue $crossFxKey 'FxvadOutcome'
     Write-Host "  setup exit code $code, the helper's FxvadOutcome $outcome"

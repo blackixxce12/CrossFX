@@ -59,6 +59,9 @@
 #if !FileExists(HelperFile)
   #error HelperFile does not name a file
 #endif
+; The helper's SHA-256 as it is packed: the wizard runs the copy it extracts into {tmp} elevated
+; only when that copy still has these bytes (RunPlanElevated).
+#define HelperSha256 GetSHA256OfFile(HelperFile)
 ; The stage is packed by one wildcard here, by the .msi and by the .zip, which carries neither the
 ; helper nor the driver (section 3.1): both are named below, from places of their own.
 #if FileExists(StageDir + "\crossfx-driver-setup.exe")
@@ -264,7 +267,7 @@ english.FxvadByHand=You can also remove it by hand: in Device Manager, under "So
 russian.FxvadByHand=Его можно удалить и вручную: в диспетчере устройств, в разделе «Звуковые, игровые и видеоустройства», удалите устройство %1 («FxSound Audio Enhancer»). Не удаляйте другие устройства «FxSound Audio Enhancer»: они принадлежат другим программам.
 ; Where the helper could not run (design section 3.4.6, D24).
 english.FxvadSmartAppControl=Smart App Control blocks programs without a code signature, which CrossFX does not have yet: a known limitation of the unsigned CrossFX 1.x.
-russian.FxvadSmartAppControl=Smart App Control блокирует программы без цифровой подписи, а у CrossFX её пока нет: это известное ограничение неподписанных версий CrossFX 1.x.
+russian.FxvadSmartAppControl=Интеллектуальное управление приложениями (Smart App Control) блокирует программы без цифровой подписи, а у CrossFX её пока нет: это известное ограничение неподписанных версий CrossFX 1.x.
 #ifdef Fxvad
 ; The driver's pages (rev 2 section 3.4.1, rev 3 section 3.4). The task, and above it its group,
 ; which says what the driver is to CrossFX.
@@ -275,7 +278,7 @@ russian.FxvadTask=Установить виртуальный аудиодрай
 ; Below the task while it is offered: FxvadAbout, FxvadVersion when the plan named the version that
 ; will bind, FxvadRemoval, FxvadWithout.
 english.FxvadAbout=FxSound Audio Enhancer is FxSound LLC's kernel-mode virtual audio driver, unmodified and attestation-signed through Microsoft.
-russian.FxvadAbout=FxSound Audio Enhancer — виртуальный аудиодрайвер режима ядра от FxSound LLC; он не изменён и подписан через Microsoft (подпись attestation).
+russian.FxvadAbout=FxSound Audio Enhancer — виртуальный аудиодрайвер режима ядра от FxSound LLC; он не изменён и имеет подпись Microsoft (attestation signing).
 english.FxvadVersion=Windows will use version %1.
 russian.FxvadVersion=Windows будет использовать версию %1.
 english.FxvadRemoval=When CrossFX is uninstalled, the driver is removed only if CrossFX installed it and the original FxSound is not installed.
@@ -310,7 +313,7 @@ russian.FxvadWhyArm=На компьютерах с процессором ARM д
 english.FxvadWhyServer=Windows Server cannot load this driver.
 russian.FxvadWhyServer=Windows Server не может загрузить этот драйвер.
 english.FxvadWhyHelper=The setup's driver helper could not run (blocked by security software or Smart App Control).
-russian.FxvadWhyHelper=Не удалось запустить помощник установки драйвера (его заблокировала программа защиты или Smart App Control).
+russian.FxvadWhyHelper=Не удалось запустить помощник установки драйвера (его заблокировала программа защиты или интеллектуальное управление приложениями).
 english.FxvadWhyUnknown=The setup could not check this computer's FxSound drivers, so it does not offer one (the setup log has the details).
 russian.FxvadWhyUnknown=Программе установки не удалось проверить драйверы FxSound на этом компьютере, поэтому она не предлагает установить драйвер (подробности — в журнале установки).
 english.FxvadCable=CrossFX then uses a virtual cable: Settings > Experimental > Audio mode.
@@ -360,7 +363,7 @@ russian.FxvadReasonArch=процессор этого компьютера не 
 english.FxvadReasonFailed=Windows did not install or start it (the setup log has the details)
 russian.FxvadReasonFailed=Windows не установила или не запустила его (подробности — в журнале установки)
 english.FxvadReasonHelper=the driver helper could not run, blocked by security software or Smart App Control
-russian.FxvadReasonHelper=помощник установки драйвера не запустился — его заблокировала программа защиты или Smart App Control
+russian.FxvadReasonHelper=помощник установки драйвера не запустился — его заблокировала программа защиты или интеллектуальное управление приложениями
 ; Exit 21 (setup exit code 101), and exit 13 or an abnormal end (102).
 english.FxvadRollbackIncomplete=Installing FxSound LLC's driver failed, and undoing it did not finish; run this setup again to complete the undo.
 russian.FxvadRollbackIncomplete=Установить драйвер FxSound LLC не удалось, и отмена установки не завершилась; запустите программу установки ещё раз, чтобы завершить отмену.
@@ -584,9 +587,16 @@ const
   DriverNotRun = -1;
   DriverHelperNotStarted = -2;
   NtWorkstation = 1;
+  // The packed helper's SHA-256 (the preprocessor's, above).
+  HelperSha256 = '{#HelperSha256}';
 
 var
   PlanDone, PlanOffered, DriverLabelPlaced, DriverPageFilled, TaskDefaultSet: Boolean;
+  // Whether the plan ran, and its exit code: 2, 7, 8 and 30 say that CrossFX's own device is
+  // there, with its record or only its tag (rev 2 section 3.4.3 item 4), which DriverStep then
+  // adopts, updates or repairs with "install --owned-only" whether or not the task is chosen.
+  PlanRan: Boolean;
+  PlanCode: Integer;
   // While the task is offered, the text below it; otherwise why it is not offered ('' in a silent
   // install, which shows no page).
   PlanText: String;
@@ -600,19 +610,24 @@ var
   // Whether the step ran "install --owned-only" (CrossFX's record, the task not chosen).
   DriverOwnedOnly: Boolean;
 
-// A silent install installs the driver only when /TASKS= or /MERGETASKS= names "fxvad" (or
-// "*fxvad") and no later "!fxvad" takes it back (OD2; Inno's own syntax for both switches).
-function SilentAsksDriver: Boolean;
+// What the command line says of the task: 1 when /TASKS= or /MERGETASKS= names "fxvad" (or
+// "*fxvad") and no later "!fxvad" takes it back, 0 when the last word on it is "!fxvad" or a
+// /TASKS= list leaves it out (/TASKS= replaces the defaults), -1 when the command line says
+// nothing of it (Inno's own syntax for both switches).
+function TaskSwitch: Integer;
 var
   I, Comma: Integer;
   Arg, Name: String;
 begin
-  Result := False;
+  Result := -1;
   for I := 1 to ParamCount do
   begin
     Arg := ParamStr(I);
     if CompareText(Copy(Arg, 1, 7), '/TASKS=') = 0 then
-      Arg := Copy(Arg, 8, Length(Arg))
+    begin
+      Arg := Copy(Arg, 8, Length(Arg));
+      Result := 0;
+    end
     else if CompareText(Copy(Arg, 1, 12), '/MERGETASKS=') = 0 then
       Arg := Copy(Arg, 13, Length(Arg))
     else
@@ -626,11 +641,17 @@ begin
       Name := Trim(Copy(Arg, 1, Comma - 1));
       Arg := Copy(Arg, Comma + 1, Length(Arg));
       if (CompareText(Name, 'fxvad') = 0) or (CompareText(Name, '*fxvad') = 0) then
-        Result := True
+        Result := 1
       else if CompareText(Name, '!fxvad') = 0 then
-        Result := False;
+        Result := 0;
     end;
   end;
+end;
+
+// A silent install installs the driver only when the command line asks for it (OD2).
+function SilentAsksDriver: Boolean;
+begin
+  Result := TaskSwitch = 1;
 end;
 
 function IsWorkstation: Boolean;
@@ -677,20 +698,77 @@ begin
     Result := Rest;
 end;
 
+// The plan elevated, for RunPlan below: the helper extracted into {tmp} again, held open against
+// writes and deletion while it runs, and run only when its bytes are still the packed helper's
+// (HelperSha256). So no other program can swap the file between the check and the run, and a
+// swapped one never runs with the administrator's token (fix round 1 of wave 3a, pa1).
+function RunPlanElevated(const Helper: String; var Code: Integer; var Lines: TArrayOfString): Boolean;
+var
+  Stream: TFileStream;
+  Output: TExecOutput;
+  Hash: String;
+  Held: Boolean;
+begin
+  Result := False;
+  Held := False;
+  Stream := nil;
+  DeleteFile(Helper);
+  try
+    ExtractTemporaryFile('crossfx-driver-setup.exe');
+    // fmShareDenyWrite: others may read the file (Windows' loader does), and nobody may write,
+    // rename or delete it while it is held.
+    Stream := TFileStream.Create(Helper, fmOpenRead or fmShareDenyWrite);
+    Held := True;
+  except
+    Log('The driver helper could not be extracted again and held: ' + GetExceptionMessage);
+  end;
+  if not Held then
+    Exit;
+  try
+    Hash := GetSHA256OfStream(Stream);
+    if CompareText(Hash, HelperSha256) <> 0 then
+      Log('The driver helper in {tmp} is not the one this setup carries (SHA-256 ' + Hash +
+        '); it is not run elevated')
+    else
+    begin
+      try
+        if ExecAndCaptureOutput(Helper, 'plan --summary', ExpandConstant('{tmp}'), SW_SHOWNORMAL,
+          ewWaitUntilTerminated, Code, Output) then
+        begin
+          Lines := Output.StdOut;
+          Log('The driver plan ran elevated: exit code ' + IntToStr(Code));
+          LogLines(Output.StdOut);
+          LogLines(Output.StdErr);
+          Result := True;
+        end
+        else
+          Log('The driver helper did not start: ' + SysErrorMessage(Code));
+      except
+        Log('The driver helper did not start: ' + GetExceptionMessage);
+      end;
+    end;
+  finally
+    Stream.Free;
+  end;
+end;
+
 // The helper's read-only "plan --summary" from {tmp} (rev 2 section 3.4.1): its exit code into
 // Code and its lines into Lines; False when it did not run at all. As the original user first, so
 // that a DLL planted in {tmp} could at most run unelevated: through cmd.exe, which writes the
 // output into a file, since ExecAsOriginalUser captures none. That works where the original user
-// is the one who elevated, whose {tmp} it is. Elevated otherwise, which is the over-the-shoulder
-// case: {tmp} is then in the administrator's profile, which the original user cannot write. The
-// helper restricts its own DLL search either way (rev 2 section 3.2.1).
+// is the one who elevated, whose {tmp} it is. Elevated only where that run cannot start or cannot
+// write its output into {tmp}, which is the over-the-shoulder case: {tmp} is then in the
+// administrator's profile, which the original user cannot write (RunPlanElevated). A run as the
+// original user that wrote its output without the helper's own line (the helper blocked, or a
+// file another program of that user put in its place) is not run again elevated: the plan has not
+// run. The helper restricts its own DLL search either way (rev 2 section 3.2.1).
 function RunPlan(var Code: Integer; var Lines: TArrayOfString): Boolean;
 var
   Helper, OutFile: String;
   Started: Boolean;
-  Output: TExecOutput;
 begin
   Result := False;
+  SetArrayLength(Lines, 0);
   Helper := ExpandConstant('{tmp}\crossfx-driver-setup.exe');
   OutFile := ExpandConstant('{tmp}\fxvad-plan.txt');
   try
@@ -709,49 +787,52 @@ begin
     Started := False;
     Log('The plan did not start as the original user: ' + GetExceptionMessage);
   end;
-  if Started and LoadStringsFromFile(OutFile, Lines) and FromHelper(Lines) then
+  if Started and FileExists(OutFile) then
   begin
-    Log('The driver plan ran as the original user: exit code ' + IntToStr(Code));
-    LogLines(Lines);
-    Result := True;
-    Exit;
-  end;
-  Log('The driver plan did not run as the original user; running it elevated');
-  try
-    if ExecAndCaptureOutput(Helper, 'plan --summary', ExpandConstant('{tmp}'), SW_SHOWNORMAL,
-      ewWaitUntilTerminated, Code, Output) then
+    if LoadStringsFromFile(OutFile, Lines) and FromHelper(Lines) then
     begin
-      Lines := Output.StdOut;
-      Log('The driver plan ran elevated: exit code ' + IntToStr(Code));
-      LogLines(Output.StdOut);
-      LogLines(Output.StdErr);
+      Log('The driver plan ran as the original user: exit code ' + IntToStr(Code));
+      LogLines(Lines);
       Result := True;
     end
     else
-      Log('The driver helper did not start: ' + SysErrorMessage(Code));
-  except
-    Log('The driver helper did not start: ' + GetExceptionMessage);
+    begin
+      Log('The driver plan ran as the original user, but the helper said nothing (exit code ' +
+        IntToStr(Code) + '): it is not run elevated');
+      LogLines(Lines);
+      SetArrayLength(Lines, 0);
+    end;
+    Exit;
   end;
+  if Started then
+    Log('The driver plan could not write its output as the original user; running it elevated')
+  else
+    Log('The driver plan did not start as the original user; running it elevated');
+  Result := RunPlanElevated(Helper, Code, Lines);
 end;
 
 // Whether the task is offered, and PlanText, decided once (DriverOffered's cache; Inno calls a
 // task's Check more than once). Offered only where the helper would install a new device (plan
 // exit 0), on a client edition of Windows, not on ARM64, and in a silent install only when asked
-// for. Memory integrity decides nothing (OD23, design section 14).
+// for. Memory integrity decides nothing (OD23, design section 14). A silent install that does not
+// ask for it still runs the read-only plan, for PlanRan and PlanCode: CrossFX's own device, with
+// only its tag after an uninstall that kept it, is adopted, updated or repaired by any later setup
+// (rev 2 section 3.4.3 item 4; DriverStep).
 procedure DecidePlan;
 var
   Code: Integer;
   Lines: TArrayOfString;
   Cable, Binds, Other, Problem: String;
+  Asked: Boolean;
 begin
   PlanOffered := False;
+  PlanRan := False;
+  PlanCode := -1;
   PlanText := '';
   Cable := ' ' + CustomMessage('FxvadCable');
-  if WizardSilent and not SilentAsksDriver then
-  begin
+  Asked := not WizardSilent or SilentAsksDriver;
+  if not Asked then
     Log('A silent install without /MERGETASKS="fxvad": the driver is not offered');
-    Exit;
-  end;
   if IsArm64 then
   begin
     PlanText := CustomMessage('FxvadWhyArm') + Cable;
@@ -773,6 +854,10 @@ begin
       Cable;
     Exit;
   end;
+  PlanRan := True;
+  PlanCode := Code;
+  if not Asked then
+    Exit;
   Binds := PlanValue(Lines, 'binds', 'any');
   case Code of
     0:
@@ -835,11 +920,24 @@ begin
   Result := PlanOffered;
 end;
 
-// The package's Check: the task is chosen, or CrossFX's record exists, whose device an upgrade
-// updates or repairs from these files (rev 2 section 3.4.4).
+// Whether CrossFX's own device or record is there, so that DriverStep runs "install --owned-only"
+// when the task is not chosen: CrossFX's record exists, or the plan found CrossFX's device (exits
+// 2, 7, 8 and 30), with its record or with only its tag, which an uninstall that kept the device
+// leaves (rev 2 section 3.4.3 item 4: a later CrossFX setup recognises it, row 4). That run never
+// creates a device; it rebuilds the record from the tag, then updates, repairs or commits.
+function OwnedOnlyWanted: Boolean;
+begin
+  if not PlanDone then
+    DriverOffered;
+  Result := CrossFxRecordExists or
+    (PlanRan and ((PlanCode = 2) or (PlanCode = 7) or (PlanCode = 8) or (PlanCode = 30)));
+end;
+
+// The package's Check: the task is chosen, or CrossFX's device or record is there, which the
+// step updates or repairs from these files (rev 2 section 3.4.4).
 function DriverFilesWanted: Boolean;
 begin
-  Result := WizardIsTaskSelected('fxvad') or CrossFxRecordExists;
+  Result := WizardIsTaskSelected('fxvad') or OwnedOnlyWanted;
 end;
 
 // Text as RTF: the three special characters escaped, everything outside ASCII as \uN? (RTF's
@@ -1028,6 +1126,16 @@ begin
   Result := '';
   Cable := ' ' + CustomMessage('FxvadCable');
   Reason := '';
+  // "install --owned-only" that found nothing of CrossFX's (exit 2 with setup.action=none, the
+  // helper's row 11): a stale record it deleted, say. Not "up to date", and nothing stays.
+  if DriverOwnedOnly and (DriverExit = 2) and (PlanValue(DriverLines, 'action', 'any') = 'none') then
+  begin
+    if PlanOffered then
+      Result := CustomMessage('FxvadNotChosen') + Cable
+    else
+      Result := PlanText;
+    Exit;
+  end;
   case DriverExit of
     DriverNotRun:
       if PlanOffered then
@@ -1067,8 +1175,9 @@ begin
   end;
   if Reason <> '' then
     Result := FmtMessage(CustomMessage('FxvadFailed'), [Reason]) + Cable;
-  // An upgrade on which the task was offered and not chosen: CrossFX's device stays (rev 2
-  // section 3.4.4); unticking the task removes nothing.
+  // An upgrade on which the task was offered and not chosen, and the run found CrossFX's device:
+  // it stays (rev 2 section 3.4.4); unticking the task removes nothing. (Exit 2 here is that
+  // device up to date: "nothing of CrossFX's" returned above.)
   if DriverOwnedOnly and PlanOffered and ((DriverExit = 0) or (DriverExit = 2) or (DriverExit = 30)) then
     Result := Result + ' ' + CustomMessage('FxvadStays');
 end;
@@ -1103,7 +1212,9 @@ end;
 // upgrade from 1.0 is not something to rely on [A]: the choice is kept here, in this setup's own
 // previous data (RegisterPreviousData), and where there is none — a first install, or an upgrade
 // from 1.0 — the task is ticked, its wizard default (design section 3.4, "Upgrades from 1.0":
-// no pinning of the cable, OD22). A choice made on an earlier 1.1 install stands.
+// no pinning of the cable, OD22). A choice made on an earlier 1.1 install stands, and so does a
+// /TASKS= or /MERGETASKS= on the command line that names the task or, for /TASKS=, leaves it out:
+// Inno has applied it already (fix round 1 of wave 3a, pa6).
 procedure SetTaskDefault;
 begin
   if TaskDefaultSet then
@@ -1111,6 +1222,11 @@ begin
   TaskDefaultSet := True;
   if WizardSilent or not DriverOffered then
     Exit;
+  if TaskSwitch <> -1 then
+  begin
+    Log('The command line chooses the driver task: its default is left as it says');
+    Exit;
+  end;
   if GetPreviousData('FxvadTask', '') = '' then
   begin
     Log('No earlier choice of the driver task: it is ticked');
@@ -1168,11 +1284,11 @@ begin
 end;
 
 // The driver step, once CrossFX's files are in place (rev 2 sections 3.4.2, 3.4.5): the helper's
-// "install" for a chosen task, "install --owned-only" where CrossFX's record exists (an upgrade
-// updates or repairs that device, and never creates one), else nothing. Elevated, from {app}:
-// never as the original user. Its output goes into the setup log; it is its own transaction, and
-// its failure leaves CrossFX installed (GetCustomSetupExitCode says so). Nothing runs after it
-// in 1.1.0 (no APO step, D25).
+// "install" for a chosen task, "install --owned-only" where CrossFX's record or device is there
+// (OwnedOnlyWanted: an upgrade updates or repairs that device and adopts one with only its tag,
+// and never creates one), else nothing. Elevated, from {app}: never as the original user. Its
+// output goes into the setup log; it is its own transaction, and its failure leaves CrossFX
+// installed (GetCustomSetupExitCode says so). Nothing runs after it in 1.1.0 (no APO step, D25).
 procedure DriverStep;
 var
   Params: String;
@@ -1180,16 +1296,21 @@ var
 begin
   if WizardIsTaskSelected('fxvad') then
     Params := 'install'
-  else if CrossFxRecordExists then
+  else if OwnedOnlyWanted then
   begin
     Params := 'install --owned-only';
     DriverOwnedOnly := True;
   end
   else
   begin
-    Log('The driver step does nothing: the task is not chosen and CrossFX has no record');
+    Log('The driver step does nothing: the task is not chosen and nothing of CrossFX''s is there');
     Exit;
   end;
+  // The helper writes its outcome at the end of every run that passes its place check. One that
+  // does not start (Smart App Control, security software) writes none, so an earlier run's value
+  // must not stand for this one (fix round 1 of wave 3a, pa7).
+  RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcome');
+  RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcomeTime');
   WizardForm.StatusLabel.Caption := CustomMessage('FxvadInstalling');
   if RunHelper(Params, Code, DriverLines) then
     DriverExit := Code
