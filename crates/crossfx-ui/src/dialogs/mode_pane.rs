@@ -1,0 +1,978 @@
+//! Settings ▸ Experimental ▸ «Режим звука» / "Audio mode": the selector of the sound mode
+//! (item 3.5; the selector design `apo-design.md` §7.0–§7.4, the driver design §4.1).
+//!
+//! Windows only ([`crossfx_core::Platform::audio_modes`]). One column from y 195 of the pane
+//! ([`super::settings::experimental::MODES_Y`]), the budget of §7.1, ending at y 507 of the pane's
+//! 510:
+//!
+//! ```text
+//!  24  heading «Режим звука»
+//!  96  four rows × 24: ( ) APO · ( ) Virtual cable · ( ) FxSound driver (installed by CrossFX) ·
+//!                      ( ) FxSound driver (installed separately)
+//!  18  the status line
+//!  18  "Choose automatically" (its own line: shown after an explicit pick, the line stays)
+//! 126  seven captioned values × 18 (one line each, in every language)
+//!  30  one button row: "Details…" and at most one action button
+//! 312
+//! ```
+//!
+//! **Entry 1, «APO», is shown but not selectable** in 1.1.0 (D33): drawn greyed, it takes keyboard
+//! focus and hover, so that its panel and its reason can be read, and a click, Space or Enter on it
+//! changes nothing. An entry that cannot run says why on the status line while it is hovered or
+//! focused. The panel under the rows is the hovered or focused entry's, else the selected one's.
+//! Every long explanation is in the entry's Details dialog ([`super::mode_details`]), which this
+//! pane opens with [`SettingsAction::ShowModeDetails`].
+
+use super::settings::{SettingsAction, SettingsState, experimental, parity_row};
+use super::{
+    DialogResponse, TextButton, draw_fitted, draw_truncated, link_in, normal_font, small_font,
+};
+use crate::modes::{
+    self, AUDIO_MODE_HEADING, CHOOSE_AUTOMATICALLY, DETAILS, Line, ModesPane, RIGHT_CLICK_TIP,
+};
+use crate::state::NoticeLink;
+use crate::theme::{FxColor, Palette};
+use crossfx_core::AudioMode;
+use crossfx_core::audio_mode::Entry;
+use crossfx_core::i18n::tr;
+use egui::{
+    Align2, Color32, Context, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui,
+    pos2, vec2,
+};
+
+/// The pane's vertical budget, point by point (§7.1).
+pub mod geometry {
+    /// The heading line.
+    pub const HEADING_HEIGHT: f32 = 24.0;
+    /// One of the four rows.
+    pub const ROW_HEIGHT: f32 = 24.0;
+    /// The status line.
+    pub const STATUS_HEIGHT: f32 = 18.0;
+    /// The "Choose automatically" line.
+    pub const AUTO_HEIGHT: f32 = 18.0;
+    /// One of the seven captioned values.
+    pub const DETAIL_HEIGHT: f32 = 18.0;
+    /// The button row.
+    pub const BUTTONS_HEIGHT: f32 = 30.0;
+    /// A button's own height, centred in its row: the VB-CABLE button's.
+    pub const BUTTON_HEIGHT: f32 = 24.0;
+    /// Between the two buttons.
+    pub const BUTTON_GAP: f32 = 10.0;
+    /// A button's room round its label, in all: its height, as the VB-CABLE button has it.
+    pub const BUTTON_PAD: f32 = BUTTON_HEIGHT;
+    /// The radio's diameter, the tick box's side.
+    pub const RADIO_SIDE: f32 = super::super::settings::TICK_BOX_SIDE;
+    /// Between the radio and the row's label.
+    pub const RADIO_GAP: f32 = 10.0;
+    /// The caption column of the seven lines is as wide as the longest caption, but not wider
+    /// than this: a longer caption is set smaller, and the values keep their room (§7.1: a value
+    /// has about 250 points beside a column of 150–160).
+    pub const CAPTION_MAX: f32 = 170.0;
+    /// Between a caption and its value.
+    pub const CAPTION_GAP: f32 = 12.0;
+    /// The number of captioned lines.
+    pub const DETAIL_LINES: usize = 7;
+    /// The pane, top to bottom: 312 points, from y 195 to y 507 of 510.
+    pub const TOTAL: f32 = HEADING_HEIGHT
+        + 4.0 * ROW_HEIGHT
+        + STATUS_HEIGHT
+        + AUTO_HEIGHT
+        + DETAIL_LINES as f32 * DETAIL_HEIGHT
+        + BUTTONS_HEIGHT;
+}
+
+/// Where each part of the selector goes, from the pane's rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModeRects {
+    /// The heading line.
+    pub heading: Rect,
+    /// The four rows, in the owner's order ([`Entry::ALL`]).
+    pub rows: [Rect; 4],
+    /// The status line.
+    pub status: Rect,
+    /// The line of the "Choose automatically" link.
+    pub auto: Rect,
+    /// The seven lines, full width.
+    pub details: [Rect; geometry::DETAIL_LINES],
+    /// The button row.
+    pub buttons: Rect,
+}
+
+/// The selector's rectangles in `pane`.
+#[must_use]
+pub fn rects(pane: Rect) -> ModeRects {
+    use geometry::{
+        AUTO_HEIGHT, BUTTONS_HEIGHT, DETAIL_HEIGHT, DETAIL_LINES, HEADING_HEIGHT, ROW_HEIGHT,
+        STATUS_HEIGHT,
+    };
+    let row = parity_row(pane);
+    let strip = |top: f32, height: f32| {
+        Rect::from_min_size(
+            pos2(row.left(), pane.top() + experimental::MODES_Y + top),
+            vec2(row.width(), height),
+        )
+    };
+    let heading = strip(0.0, HEADING_HEIGHT);
+    let rows = std::array::from_fn(|i| strip(HEADING_HEIGHT + i as f32 * ROW_HEIGHT, ROW_HEIGHT));
+    let status_top = HEADING_HEIGHT + 4.0 * ROW_HEIGHT;
+    let status = strip(status_top, STATUS_HEIGHT);
+    let auto = strip(status_top + STATUS_HEIGHT, AUTO_HEIGHT);
+    let details_top = status_top + STATUS_HEIGHT + AUTO_HEIGHT;
+    let details =
+        std::array::from_fn(|i| strip(details_top + i as f32 * DETAIL_HEIGHT, DETAIL_HEIGHT));
+    let buttons = strip(
+        details_top + DETAIL_LINES as f32 * DETAIL_HEIGHT,
+        BUTTONS_HEIGHT,
+    );
+    ModeRects {
+        heading,
+        rows,
+        status,
+        auto,
+        details,
+        buttons,
+    }
+}
+
+/// The width of one line of `text` in the small font.
+fn small_width(ctx: &Context, text: &str) -> f32 {
+    ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), small_font(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    })
+}
+
+/// The width of the caption column in the language in force: the longest of the seven captions,
+/// at most [`geometry::CAPTION_MAX`]. The values start [`geometry::CAPTION_GAP`] after it.
+#[must_use]
+pub fn caption_column(ctx: &Context) -> f32 {
+    Line::ALL
+        .into_iter()
+        .map(|line| small_width(ctx, &line.caption()))
+        .fold(0.0_f32, f32::max)
+        .ceil()
+        .min(geometry::CAPTION_MAX)
+}
+
+/// The room of a value on a line of `line_rect`, beside a caption column of `column`.
+#[must_use]
+pub fn value_rect(line_rect: Rect, column: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(
+            line_rect.left() + column + geometry::CAPTION_GAP,
+            line_rect.top(),
+        ),
+        line_rect.max,
+    )
+}
+
+/// The room of a caption on a line of `line_rect`.
+#[must_use]
+pub fn caption_rect(line_rect: Rect, column: f32) -> Rect {
+    Rect::from_min_size(line_rect.min, vec2(column, line_rect.height()))
+}
+
+/// The room of a row's label: past the radio and its gap.
+#[must_use]
+pub fn row_label_rect(row: Rect) -> Rect {
+    Rect::from_min_max(
+        pos2(
+            row.left() + geometry::RADIO_SIDE + geometry::RADIO_GAP,
+            row.top(),
+        ),
+        row.max,
+    )
+}
+
+/// The width of a button labelled `label`: the label in the normal font and the pad, at most
+/// `room`.
+#[must_use]
+pub fn button_width(ctx: &Context, label: &str, room: f32) -> f32 {
+    let text = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    });
+    (text + geometry::BUTTON_PAD).min(room.max(0.0))
+}
+
+/// The two buttons' rectangles in the button row: "Details…" first, and the action button — as
+/// wide as its label — after it, if there is one.
+#[must_use]
+pub fn button_rects(ctx: &Context, row: Rect, action: Option<&str>) -> (Rect, Option<Rect>) {
+    let top = row.top() + (row.height() - geometry::BUTTON_HEIGHT) / 2.0;
+    let place = |left: f32, width: f32| {
+        Rect::from_min_size(pos2(left, top), vec2(width, geometry::BUTTON_HEIGHT))
+    };
+    let details = place(row.left(), button_width(ctx, &tr(DETAILS), row.width()));
+    let action = action.map(|label| {
+        let left = details.right() + geometry::BUTTON_GAP;
+        place(left, button_width(ctx, label, row.right() - left))
+    });
+    (details, action)
+}
+
+/// What one frame of the selector found out about the pointer and the keyboard: the entry the
+/// pointer is over, and the one with the keyboard focus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Attention {
+    hovered: Option<Entry>,
+    focused: Option<Entry>,
+}
+
+impl Attention {
+    fn of(self) -> Option<Entry> {
+        self.hovered.or(self.focused)
+    }
+}
+
+/// A radio: a ring, with a dot inside while `selected`.
+fn paint_radio(ui: &Ui, row: Rect, selected: bool, colour: Color32) {
+    let side = geometry::RADIO_SIDE;
+    let circle = Align2::LEFT_CENTER.align_size_within_rect(vec2(side, side), row);
+    ui.painter()
+        .circle_stroke(circle.center(), side / 2.0 - 0.75, Stroke::new(1.5, colour));
+    if selected {
+        ui.painter()
+            .circle_filled(circle.center(), side / 2.0 - 4.5, colour);
+    }
+}
+
+/// One row of the selector. Returns its response.
+#[allow(clippy::too_many_arguments)]
+fn mode_row(
+    ui: &mut Ui,
+    rect: Rect,
+    entry: Entry,
+    selected: bool,
+    selectable: bool,
+    reason_text: Option<&str>,
+    palette: Palette,
+    id: Id,
+) -> egui::Response {
+    // A row that cannot be chosen still takes the pointer and the keyboard focus, so that its
+    // panel and its reason can be read (§7.0), and its right-click, which is the group's; the
+    // caller ignores its primary click.
+    let response = ui.interact(rect, id, Sense::click());
+    let label = modes::entry_label(entry);
+    response.widget_info(|| {
+        let mut info =
+            egui::WidgetInfo::selected(egui::Role::RadioButton, selectable, selected, &label);
+        info.hint_text = reason_text.map(str::to_owned);
+        info
+    });
+
+    let colour = if selectable {
+        palette.color(FxColor::HighlightedText)
+    } else {
+        palette.color(FxColor::HintText)
+    };
+    if response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(4),
+            palette.color_alpha(FxColor::DefaultFill, 0.5),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.5, palette.color(FxColor::SelectedRowOutline)),
+            StrokeKind::Inside,
+        );
+    }
+    paint_radio(ui, rect, selected, colour);
+    draw_fitted(
+        ui.painter(),
+        &label,
+        normal_font(),
+        colour,
+        row_label_rect(rect),
+        Align2::LEFT_CENTER,
+    );
+    if selectable && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    response
+}
+
+/// Draw the selector in `pane`, and push what the user did onto `response`.
+pub fn show(
+    ui: &mut Ui,
+    pane: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let chosen = &state.settings.audio_mode;
+    let modes_pane: &ModesPane = &state.modes;
+    let rects = rects(pane);
+    let id = id.with("audio-modes");
+
+    draw_truncated(
+        ui.painter(),
+        &tr(AUDIO_MODE_HEADING),
+        normal_font(),
+        palette.color(FxColor::HighlightedText),
+        rects.heading,
+        Align2::LEFT_CENTER,
+    );
+
+    // The rows, which decide what the lines under them are about.
+    let selected = modes_pane.selected(chosen);
+    let explicit = ModesPane::offers_auto(chosen);
+    let mut attention = Attention::default();
+    let mut picked = None;
+    let mut reset = false;
+    for (index, entry) in Entry::ALL.into_iter().enumerate() {
+        let reason = modes_pane.reason(entry);
+        let reason_text = reason.map(modes::reason_label);
+        let selectable = modes_pane.selectable(entry);
+        let mut row = mode_row(
+            ui,
+            rects.rows[index],
+            entry,
+            selected == Some(entry),
+            selectable,
+            reason_text.as_deref(),
+            palette,
+            id.with(("row", index)),
+        );
+        if row.hovered() {
+            attention.hovered = Some(entry);
+        }
+        if row.has_focus() {
+            attention.focused = Some(entry);
+        }
+        if selectable && row.clicked() {
+            picked = Some(entry);
+        }
+        // The right-click on the group is the shortcut for "Choose automatically" (§7.2), with
+        // a tip that says so while there is an explicit choice to give back.
+        if row.secondary_clicked() && explicit {
+            reset = true;
+        }
+        if explicit && !state.settings.hide_help_tooltips {
+            row = row.on_hover_text(tr(RIGHT_CLICK_TIP));
+        }
+        let _ = row;
+    }
+    if let Some(entry) = picked {
+        // Choosing what already runs by choice changes nothing; choosing what runs by `auto`
+        // makes it the user's own choice.
+        let mode = entry.mode();
+        if *chosen != mode {
+            response.push(SettingsAction::SetAudioMode(mode));
+        }
+    } else if reset {
+        response.push(SettingsAction::SetAudioMode(AudioMode::Auto));
+    }
+
+    // What the panel and the buttons are about: the row the pointer is on or the keyboard has,
+    // and after it the row last looked at, for as long as the pointer or the focus stays in the
+    // selector — so that the buttons of an entry that is not the selected one, «APO» in 1.1.0,
+    // can be reached from its row. Else the selected entry's.
+    let remembered_id = id.with("looked-at");
+    let remembered: Option<Entry> = ui
+        .data(|data| data.get_temp::<Option<Entry>>(remembered_id))
+        .flatten();
+    let looked_at = attention.of().or(remembered);
+    let shown = modes_pane.panel_entry(chosen, looked_at);
+
+    // The status line, and under it the link that gives the choice back to `auto`.
+    if let Some(status) = modes_pane.status_line(chosen, looked_at) {
+        draw_fitted(
+            ui.painter(),
+            &status,
+            small_font(),
+            palette.color(FxColor::DefaultText),
+            rects.status,
+            Align2::LEFT_CENTER,
+        );
+    }
+    let mut focus_inside = attention.focused.is_some();
+    if explicit {
+        let link = link_in(
+            ui,
+            rects.auto,
+            &tr(CHOOSE_AUTOMATICALLY),
+            small_font(),
+            palette,
+            Align2::LEFT_CENTER,
+            id.with("auto"),
+        );
+        focus_inside |= link.has_focus();
+        if link.clicked() {
+            response.push(SettingsAction::SetAudioMode(AudioMode::Auto));
+        }
+    }
+
+    // The seven lines of the panel.
+    let column = caption_column(ui.ctx());
+    for (line, rect) in Line::ALL.into_iter().zip(rects.details) {
+        draw_fitted(
+            ui.painter(),
+            &line.caption(),
+            small_font(),
+            palette.color(FxColor::HintText),
+            caption_rect(rect, column),
+            Align2::LEFT_CENTER,
+        );
+        if let Some(value) = modes::value(shown, line) {
+            draw_fitted(
+                ui.painter(),
+                &value,
+                small_font(),
+                palette.color(FxColor::DefaultText),
+                value_rect(rect, column),
+                Align2::LEFT_CENTER,
+            );
+        }
+    }
+
+    // The buttons: "Details…" on every entry, and its action button where it has one.
+    let action = modes_pane.action(shown, state.cable_missing);
+    let action_label = action.map(NoticeLink::label);
+    let (details_rect, action_rect) =
+        button_rects(ui.ctx(), rects.buttons, action_label.as_deref());
+    let has_details = modes::details(shown, modes_pane).is_some();
+    let details = TextButton::new(&tr(DETAILS)).enabled(has_details).show(
+        ui,
+        details_rect,
+        palette,
+        id.with("details"),
+    );
+    focus_inside |= details.has_focus();
+    if details.clicked() {
+        response.push(SettingsAction::ShowModeDetails(shown));
+    }
+    if let (Some(link), Some(label), Some(rect)) = (action, action_label.as_deref(), action_rect) {
+        let button = TextButton::new(label).show(ui, rect, palette, id.with("action"));
+        focus_inside |= button.has_focus();
+        if button.clicked()
+            && let Some(action) = link_action(link)
+        {
+            response.push(action);
+        }
+        if !state.settings.hide_help_tooltips {
+            let _ = button.on_hover_text(link.note());
+        }
+    }
+
+    // The row looked at is kept while the pointer or the focus is in the selector, and let go
+    // of when both have left it.
+    let group = Rect::from_min_max(rects.heading.min, rects.buttons.max);
+    let pointer_inside = ui
+        .input(|input| input.pointer.hover_pos())
+        .is_some_and(|pos| group.contains(pos));
+    let next = attention.of().or_else(|| {
+        (pointer_inside || focus_inside)
+            .then_some(remembered)
+            .flatten()
+    });
+    if next != remembered {
+        ui.data_mut(|data| data.insert_temp(remembered_id, next));
+        ui.ctx().request_repaint();
+    }
+}
+
+/// What a click on an action button does: VB-CABLE's page has an action of its own, the other
+/// buttons open the page the link names. `None` for a link with no page, which is a notice's own
+/// ("Try again", "Step aside"): no selector button is one.
+#[must_use]
+pub fn link_action(link: NoticeLink) -> Option<SettingsAction> {
+    match link {
+        NoticeLink::VbCable => Some(SettingsAction::GetVbCable),
+        other => other
+            .url()
+            .map(|url| SettingsAction::OpenUrl(url.to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AssetCache;
+    use crate::dialogs::settings::{NavIcons, SettingsDialog, SettingsTab, WINDOW_SIZE};
+    use crossfx_core::audio_mode::{CrossfxDriverFacts, DriverState, Edition, ModeFacts, resolve};
+    use crossfx_core::{Platform, Settings, ThemeMode};
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape};
+
+    /// Windows' Experimental pane in the state `chosen`, resolved on `facts`.
+    fn state(chosen: AudioMode, facts: Option<ModeFacts>) -> SettingsState {
+        let mut state = SettingsState {
+            tab: SettingsTab::Experimental,
+            platform: Platform::WINDOWS,
+            ..SettingsState::new(Settings::default())
+        };
+        state.modes = ModesPane {
+            resolution: facts.map(|facts| resolve(&chosen, &facts)),
+            halt: None,
+        };
+        state.settings.audio_mode = chosen;
+        state
+    }
+
+    /// The facts of a PC with a cable (or not), CrossFX's driver working (or not installed), and
+    /// no other program's driver.
+    fn facts(cable: bool, driver: bool) -> ModeFacts {
+        ModeFacts {
+            crossfx_driver: CrossfxDriverFacts {
+                devnode: driver.then_some(DriverState::Working),
+                edition: Edition::Setup,
+                bundled: true,
+                ..CrossfxDriverFacts::default()
+            },
+            cable,
+            ..ModeFacts::default()
+        }
+    }
+
+    fn outer() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE)
+    }
+
+    fn pane() -> Rect {
+        crate::dialogs::settings::pane_rect(crate::dialogs::content_rect(outer()))
+    }
+
+    /// The id of row `index`, as `show` makes it.
+    fn row_id(index: usize) -> Id {
+        Id::unique("fx_settings_dialog")
+            .with("audio-modes")
+            .with(("row", index))
+    }
+
+    /// What one frame drew and reported.
+    struct Frame {
+        actions: Vec<SettingsAction>,
+        texts: Vec<String>,
+        /// Whether the Escape key press was still there for the window to see after the dialog.
+        escape_left: bool,
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        assets: AssetCache,
+        icons: NavIcons,
+        palette: Palette,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            // Fonts exist from the first frame on.
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .drop_without_applying_deltas();
+            Self {
+                ctx,
+                assets: AssetCache::new(),
+                icons: NavIcons::new(),
+                palette: Palette::new(ThemeMode::Dark),
+            }
+        }
+
+        fn frame(&mut self, state: &SettingsState, events: Vec<Event>) -> Frame {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE)),
+                events,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut escape_left = false;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                let shown = SettingsDialog::new(state).show(
+                    ui,
+                    outer(),
+                    self.palette,
+                    &mut self.assets,
+                    &mut self.icons,
+                );
+                actions.extend(shown.actions);
+                escape_left = ui.input(|input| input.key_pressed(Key::Escape));
+            });
+            let texts = std::mem::take(&mut output.shapes)
+                .into_iter()
+                .filter_map(|clipped| match clipped.shape {
+                    Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+            Frame {
+                actions,
+                texts,
+                escape_left,
+            }
+        }
+
+        /// Move the pointer to `pos` and settle there.
+        fn point(&mut self, state: &SettingsState, pos: Pos2) -> Frame {
+            self.frame(state, vec![Event::PointerMoved(pos)]);
+            self.frame(state, vec![])
+        }
+
+        /// A click of `button` at `pos`: the pointer arrives, presses, lets go. Everything the
+        /// frames reported, in order.
+        fn click(
+            &mut self,
+            state: &SettingsState,
+            pos: Pos2,
+            button: PointerButton,
+        ) -> Vec<SettingsAction> {
+            let press = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let mut all = Vec::new();
+            for events in [
+                vec![Event::PointerMoved(pos)],
+                vec![Event::PointerMoved(pos), press(true)],
+                vec![press(false)],
+                vec![],
+            ] {
+                all.extend(self.frame(state, events).actions);
+            }
+            all
+        }
+
+        fn key(&mut self, state: &SettingsState, key: Key) -> Vec<SettingsAction> {
+            let event = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let mut all = self.frame(state, vec![event(true)]).actions;
+            all.extend(self.frame(state, vec![event(false)]).actions);
+            all
+        }
+
+        fn focus(&mut self, state: &SettingsState, id: Id) {
+            self.frame(state, vec![]);
+            self.ctx.memory_mut(|memory| memory.request_focus(id));
+            self.frame(state, vec![]);
+        }
+    }
+
+    fn chose(actions: &[SettingsAction]) -> Vec<AudioMode> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                SettingsAction::SetAudioMode(mode) => Some(mode.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_selector_keeps_to_its_budget_of_312_points_from_y_195_to_y_507() {
+        use geometry::*;
+        assert!((TOTAL - 312.0).abs() < 1e-4, "{TOTAL}");
+        let pane = pane();
+        let rects = rects(pane);
+        assert!((rects.heading.top() - (pane.top() + 195.0)).abs() < 1e-4);
+        assert!((rects.buttons.bottom() - (pane.top() + 507.0)).abs() < 1e-4);
+        // Inside the pane's 510, with nothing left over from the lines above it.
+        assert!(rects.buttons.bottom() <= pane.top() + CONTENT_HEIGHT);
+        // The four rows follow the heading, one status line the rows, the link its own line
+        // under it, the seven lines the link and the buttons the lines.
+        assert!((rects.rows[0].top() - rects.heading.bottom()).abs() < 1e-4);
+        for pair in rects.rows.windows(2) {
+            assert!((pair[1].top() - pair[0].bottom()).abs() < 1e-4);
+        }
+        assert!((rects.status.top() - rects.rows[3].bottom()).abs() < 1e-4);
+        assert!((rects.auto.top() - rects.status.bottom()).abs() < 1e-4);
+        assert!((rects.details[0].top() - rects.auto.bottom()).abs() < 1e-4);
+        assert!((rects.buttons.top() - rects.details[6].bottom()).abs() < 1e-4);
+        assert_eq!(rects.details.len(), 7);
+    }
+
+    /// The Windows pane is 510 points of content; the selector's budget ends three points above
+    /// the bottom of it.
+    const CONTENT_HEIGHT: f32 = 510.0;
+
+    #[test]
+    fn the_selector_is_drawn_on_windows_and_not_on_linux() {
+        let mut harness = Harness::new();
+        let windows = state(AudioMode::Auto, Some(facts(true, false)));
+        let texts = harness.frame(&windows, vec![]).texts;
+        for text in ["Audio mode", "APO", "Virtual cable", "Details…"] {
+            assert!(texts.iter().any(|t| t == text), "{text:?} in {texts:?}");
+        }
+        let mut linux = state(AudioMode::Auto, Some(facts(true, false)));
+        linux.platform = Platform::LINUX;
+        let texts = harness.frame(&linux, vec![]).texts;
+        assert!(
+            !texts.iter().any(|t| t == "Audio mode" || t == "Details…"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_row_chooses_its_entry_where_it_can_run_and_the_apo_row_never() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        // A cable and no driver: the cable can be chosen; APO, and both driver rows, cannot.
+        let no_driver = state(AudioMode::Auto, Some(facts(true, false)));
+        let at = |index: usize| rects.rows[index].center();
+        assert_eq!(
+            chose(&harness.click(&no_driver, at(1), PointerButton::Primary)),
+            [AudioMode::Cable]
+        );
+        for (index, what) in [
+            (0, "APO"),
+            (2, "entry 3, not installed"),
+            (3, "entry 4, none"),
+        ] {
+            assert!(
+                chose(&harness.click(&no_driver, at(index), PointerButton::Primary)).is_empty(),
+                "{what} was chosen"
+            );
+        }
+        // With CrossFX's driver working, its row can be chosen too, and APO's still cannot.
+        let driver = state(AudioMode::Auto, Some(facts(true, true)));
+        assert_eq!(
+            chose(&harness.click(&driver, at(2), PointerButton::Primary)),
+            [AudioMode::FxsoundCrossfx]
+        );
+        assert!(chose(&harness.click(&driver, at(0), PointerButton::Primary)).is_empty());
+        // Entry 2 is always there to be chosen: with no cable the choice is kept, and the
+        // status line says why it cannot run.
+        let no_cable = state(AudioMode::Auto, Some(facts(false, false)));
+        assert_eq!(
+            chose(&harness.click(&no_cable, at(1), PointerButton::Primary)),
+            [AudioMode::Cable]
+        );
+    }
+
+    #[test]
+    fn space_and_enter_choose_the_focused_row_and_never_the_apo_one() {
+        let mut harness = Harness::new();
+        let state = state(AudioMode::Auto, Some(facts(true, false)));
+        harness.focus(&state, row_id(1));
+        assert_eq!(
+            chose(&harness.key(&state, Key::Enter)),
+            [AudioMode::Cable],
+            "Enter on the cable"
+        );
+        harness.focus(&state, row_id(0));
+        assert!(
+            chose(&harness.key(&state, Key::Space)).is_empty(),
+            "Space on APO"
+        );
+        assert!(
+            chose(&harness.key(&state, Key::Enter)).is_empty(),
+            "Enter on APO"
+        );
+    }
+
+    #[test]
+    fn choosing_what_is_already_chosen_changes_nothing_and_pinning_what_auto_runs_does() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let cable = rects.rows[1].center();
+        // The cable is the user's choice already.
+        let chosen = state(AudioMode::Cable, Some(facts(true, false)));
+        assert!(chose(&harness.click(&chosen, cable, PointerButton::Primary)).is_empty());
+        // `auto` runs the cable: choosing it makes it the user's own.
+        let auto = state(AudioMode::Auto, Some(facts(true, false)));
+        assert_eq!(
+            chose(&harness.click(&auto, cable, PointerButton::Primary)),
+            [AudioMode::Cable]
+        );
+    }
+
+    #[test]
+    fn a_right_click_and_the_link_give_an_explicit_choice_back_to_auto() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let chosen = state(AudioMode::Cable, Some(facts(true, true)));
+        for (what, pos) in [
+            ("the cable's row", rects.rows[1].center()),
+            ("the APO row", rects.rows[0].center()),
+            ("entry 3's row", rects.rows[2].center()),
+        ] {
+            assert_eq!(
+                chose(&harness.click(&chosen, pos, PointerButton::Secondary)),
+                [AudioMode::Auto],
+                "a right-click on {what}"
+            );
+        }
+        // The link is on its own line, under the status line.
+        let link = Rect::from_min_size(rects.auto.min, vec2(40.0, rects.auto.height())).center();
+        assert_eq!(
+            chose(&harness.click(&chosen, link, PointerButton::Primary)),
+            [AudioMode::Auto]
+        );
+        // With `auto` there is nothing to give back: no link, and the right-click does nothing.
+        let auto = state(AudioMode::Auto, Some(facts(true, true)));
+        assert!(chose(&harness.click(&auto, link, PointerButton::Primary)).is_empty());
+        assert!(
+            chose(&harness.click(&auto, rects.rows[1].center(), PointerButton::Secondary))
+                .is_empty()
+        );
+        let texts = harness.frame(&auto, vec![]).texts;
+        assert!(
+            !texts.iter().any(|t| t == "Choose automatically"),
+            "{texts:?}"
+        );
+        let texts = harness.frame(&chosen, vec![]).texts;
+        assert!(
+            texts.iter().any(|t| t == "Choose automatically"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn the_status_line_and_the_panel_follow_the_pointer_and_stay_for_the_buttons() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let state = state(AudioMode::Auto, Some(facts(true, false)));
+        // At rest: the cable runs by `auto`.
+        let texts = harness.frame(&state, vec![]).texts;
+        assert!(
+            texts.iter().any(|t| t == "Chosen automatically"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "A virtual cable, e.g. VB-CABLE"),
+            "{texts:?}"
+        );
+        // On the APO row: its reason and its panel.
+        let texts = harness.point(&state, rects.rows[0].center()).texts;
+        assert!(texts.iter().any(|t| t == "In development"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "CrossFX 1.2"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "Chosen automatically"),
+            "{texts:?}"
+        );
+        // On the way to its button the pointer leaves the row, and the panel stays.
+        let texts = harness.point(&state, rects.details[3].center()).texts;
+        assert!(texts.iter().any(|t| t == "CrossFX 1.2"), "{texts:?}");
+        // Out of the selector altogether, and it is the selected entry's again.
+        let texts = harness
+            .point(&state, pos2(pane().left() + 40.0, pane().top() + 20.0))
+            .texts;
+        assert!(
+            texts.iter().any(|t| t == "Chosen automatically"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == "CrossFX 1.2"), "{texts:?}");
+    }
+
+    #[test]
+    fn the_apo_row_takes_the_keyboard_focus_and_shows_its_reason_and_panel() {
+        let mut harness = Harness::new();
+        let state = state(AudioMode::Auto, Some(facts(true, false)));
+        harness.focus(&state, row_id(0));
+        let texts = harness.frame(&state, vec![]).texts;
+        assert!(texts.iter().any(|t| t == "In development"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "Known when it ships"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn details_opens_the_dialog_of_the_entry_looked_at_not_of_the_selected_one() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let state = state(AudioMode::Auto, Some(facts(true, false)));
+        let (details, _) = button_rects(&harness.ctx, rects.buttons, None);
+        // The pointer visits the APO row, then goes to the button.
+        harness.point(&state, rects.rows[0].center());
+        assert_eq!(
+            harness.click(&state, details.center(), PointerButton::Primary),
+            [SettingsAction::ShowModeDetails(Entry::Apo)]
+        );
+        // Straight to the button from outside: the selected entry's.
+        harness.point(&state, pos2(pane().left() + 40.0, pane().top() + 20.0));
+        harness.point(&state, pos2(pane().left() + 40.0, pane().top() + 20.0));
+        assert_eq!(
+            harness.click(&state, details.center(), PointerButton::Primary),
+            [SettingsAction::ShowModeDetails(Entry::Cable)]
+        );
+    }
+
+    #[test]
+    fn the_cable_row_offers_get_vb_cable_while_none_is_installed() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let without = state(AudioMode::Cable, Some(facts(false, false)));
+        let label = NoticeLink::VbCable.label();
+        let (_, action) = button_rects(&harness.ctx, rects.buttons, Some(&label));
+        let action = action.expect("room for the second button");
+        let texts = harness.point(&without, rects.rows[1].center()).texts;
+        assert!(
+            texts.iter().any(|t| t == "No virtual cable installed"),
+            "{texts:?}"
+        );
+        assert!(texts.contains(&label), "{texts:?}");
+        assert_eq!(
+            harness.click(&without, action.center(), PointerButton::Primary),
+            [SettingsAction::GetVbCable]
+        );
+        // With a cable there is no such button, and where the pointer was nothing is pressed.
+        let with = state(AudioMode::Cable, Some(facts(true, false)));
+        harness.point(&with, rects.rows[1].center());
+        let texts = harness.frame(&with, vec![]).texts;
+        assert!(!texts.contains(&label), "{texts:?}");
+        // Before the engine has said, the application's own read of the cable stands in.
+        let mut unknown = state(AudioMode::Auto, None);
+        unknown.cable_missing = true;
+        harness.point(&unknown, rects.rows[1].center());
+        let texts = harness.frame(&unknown, vec![]).texts;
+        assert!(texts.contains(&label), "{texts:?}");
+    }
+
+    #[test]
+    fn the_details_dialog_covers_settings_and_takes_escape_and_the_pointer_alone() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        let mut open = state(AudioMode::Auto, Some(facts(true, false)));
+        // Without it, Escape is Settings': it closes.
+        let closed = harness.key(&open, Key::Escape);
+        assert!(closed.contains(&SettingsAction::Close), "{closed:?}");
+
+        open.mode_details = Some(Entry::Apo);
+        let texts = harness.frame(&open, vec![]).texts;
+        for text in ["Audio mode details", "APO", crate::modes::APO_DETAILS] {
+            assert!(texts.iter().any(|t| t == text), "{text:?} in {texts:?}");
+        }
+        // Escape closes the dialog, and not Settings; the window never sees the key.
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let frame = harness.frame(&open, vec![escape]);
+        assert_eq!(frame.actions, [SettingsAction::CloseModeDetails]);
+        assert!(!frame.escape_left, "the dialog took the key");
+        // What is under it takes no pointer: a click on the cable row chooses nothing.
+        assert!(
+            chose(&harness.click(&open, rects.rows[1].center(), PointerButton::Primary)).is_empty()
+        );
+        // Nor the keyboard: Enter on a row that had the focus chooses nothing either.
+        harness.focus(&open, row_id(1));
+        assert!(chose(&harness.key(&open, Key::Enter)).is_empty());
+        // The ✕ of the dialog closes it.
+        let outer = outer();
+        let close = crate::dialogs::close_button_rect(crate::dialogs::title_bar_rect(outer));
+        assert_eq!(
+            harness.click(&open, close.center(), PointerButton::Primary),
+            [SettingsAction::CloseModeDetails]
+        );
+    }
+}

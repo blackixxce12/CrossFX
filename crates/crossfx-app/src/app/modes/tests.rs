@@ -584,3 +584,125 @@ fn e3s_driver_variant_and_its_links_fit_the_lite_strip_in_every_language() {
     .drop_without_applying_deltas();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+// ---- the selector pane in the controller (S2) ----------------------------------------------
+
+use crossfx_core::audio_mode::Entry;
+use crossfx_ui::dialogs::settings::SettingsAction;
+#[cfg(windows)]
+use crossfx_ui::modes::Halt;
+
+#[test]
+fn the_open_settings_pane_follows_the_engines_resolution_and_the_command_line() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let mut state = a.settings_state();
+    assert_eq!(state.modes.resolution, None, "before the engine says");
+    assert_eq!(state.modes.halt, None);
+    assert_eq!(state.settings.audio_mode, AudioMode::Auto);
+
+    tell(
+        &mut a,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    a.refresh_settings_state(&mut state);
+    let resolution = state.modes.resolution.as_ref().expect("the resolution");
+    assert_eq!(resolution.effective, Some(Entry::FxsoundCrossfx));
+    assert_eq!(state.modes, a.modes_pane());
+
+    // `--audio-mode` changes the choice under an open pane.
+    let outcome = run(&mut a, &[Command::AudioMode(AudioMode::Cable)]);
+    assert!(!outcome.failed, "{}", outcome.stderr);
+    a.refresh_settings_state(&mut state);
+    assert_eq!(state.settings.audio_mode, AudioMode::Cable);
+}
+
+#[test]
+fn the_selectors_actions_save_the_choice_tell_the_engine_and_open_the_dialog() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let engine = FakeEngine::new();
+    a.engine = Some(AudioLink::Fake(engine.clone()));
+    let mut state = a.settings_state();
+    a.handle_settings(&SettingsAction::SetAudioMode(AudioMode::Cable), &mut state);
+    assert_eq!(a.settings().audio_mode, AudioMode::Cable, "saved");
+    assert_eq!(
+        state.settings.audio_mode,
+        AudioMode::Cable,
+        "the pane's copy"
+    );
+    assert!(
+        engine
+            .take_sent()
+            .contains(&UiToAudio::SetAudioMode(AudioMode::Cable))
+    );
+    // "Choose automatically" gives the choice back, saved the same way.
+    a.handle_settings(&SettingsAction::SetAudioMode(AudioMode::Auto), &mut state);
+    assert_eq!(a.settings().audio_mode, AudioMode::Auto);
+    assert!(
+        engine
+            .take_sent()
+            .contains(&UiToAudio::SetAudioMode(AudioMode::Auto))
+    );
+    // The Details dialog is a state of the pane alone: nothing is saved or sent.
+    a.handle_settings(&SettingsAction::ShowModeDetails(Entry::Apo), &mut state);
+    assert_eq!(state.mode_details, Some(Entry::Apo));
+    a.handle_settings(&SettingsAction::CloseModeDetails, &mut state);
+    assert_eq!(state.mode_details, None);
+    assert!(engine.take_sent().is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn the_pane_says_what_stops_the_lane_in_the_trays_order() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.engine = Some(AudioLink::Fake(FakeEngine::new()));
+    let other = ModeFacts {
+        other_driver: Some(DriverState::Working),
+        ..ModeFacts::default()
+    };
+    tell(&mut a, resolved(&AudioMode::Auto, other));
+    assert_eq!(a.modes_halt(), None);
+    assert_eq!(a.modes_pane().halt, None);
+
+    // The original FxSound holds the device: the lane waits.
+    a.receive(AudioToUi::Warning {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_core::i18n::tr(crossfx_audio::ORIGINAL_FXSOUND_RUNNING),
+    });
+    assert_eq!(a.modes_halt(), Some(Halt::WaitingForTheOriginal));
+
+    // Another application's exclusive use comes before it, as in the tray's tooltip.
+    a.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::VirtualDeviceInExclusiveUse.to_string(),
+    });
+    assert_eq!(a.modes_halt(), Some(Halt::ExclusiveUse));
+    assert_eq!(a.modes_pane().halt, Some(Halt::ExclusiveUse));
+    assert_eq!(
+        a.tray_trouble().as_deref(),
+        Some(crossfx_ui::modes::STOPPED_EXCLUSIVE),
+        "the tooltip says the same"
+    );
+
+    // The lane processes again: nothing stands in the way.
+    a.receive(AudioToUi::Status {
+        direction: DeviceDirection::Output,
+        status: crossfx_core::AudioStatus {
+            processing: true,
+            ..crossfx_core::AudioStatus::default()
+        },
+    });
+    assert_eq!(a.modes_halt(), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn another_users_crossfx_has_the_lane_in_the_pane_too() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.engine = Some(AudioLink::Fake(FakeEngine::new()));
+    tell(&mut a, resolved(&AudioMode::Auto, cable()));
+    a.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::SteppedAsideForAnotherSession.to_string(),
+    });
+    assert_eq!(a.modes_halt(), Some(Halt::OtherSession));
+}

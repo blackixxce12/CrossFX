@@ -1015,6 +1015,10 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     "Start",
     "Surround Sound",
     "Version",
+    // The sound mode selector (item 3.5, S2): the Windows version the panel names, and the
+    // CrossFX version entry 1 waits for, which is the same text in every language (O26).
+    "Windows 10",
+    "CrossFX 1.2",
 ];
 
 /// Strings added by a stage of a wave whose translations a later stage of the same wave writes:
@@ -1077,6 +1081,36 @@ const AWAITING_TRANSLATION: &[&str] = &[
     "CrossFX tries the device again.",
     "Step aside",
     "CrossFX stops processing the FxSound device while that program plays to it, now and at later starts.",
+    // S2: the selector pane of Settings > Experimental (item 3.5): its heading, status words,
+    // the panel's captions and short values, the cable's long forms and the Details dialog.
+    "Audio mode",
+    "Right-click to choose automatically",
+    "Choose automatically",
+    "In use",
+    "Chosen automatically",
+    "Details…",
+    "Audio mode details",
+    "Needs",
+    "App presets",
+    "Plays unprocessed",
+    "Default device",
+    "The original FxSound",
+    "No, Windows 11 only",
+    "Known when it ships",
+    "Stays your device",
+    "CrossFX pauses while it runs",
+    "CrossFX's own effect in Windows' audio engine (APO) is in development for CrossFX 1.2. It will run on Windows 11 and, for the sound output, need neither a driver nor a virtual cable. Until then CrossFX uses the FxSound driver or a virtual cable.",
+    "A virtual cable, e.g. VB-CABLE",
+    "VB-CABLE or another virtual cable that you install",
+    "Calls, exclusive sound and more",
+    "Apps sent to their own device, calls on the communications device, exclusive-mode sound",
+    "The cable, while processing",
+    "The cable while CrossFX processes, given back when it stops",
+    "Needs a second cable",
+    "Needs a second virtual cable; echo cancellation as in the other modes",
+    "CrossFX steps aside",
+    "CrossFX steps aside while it runs",
+    "Not in this version",
 ];
 
 #[test]
@@ -1250,7 +1284,7 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 22] = [
+const MEAN_THE_ORIGINAL: [&str; 24] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The speed modes' reverb cannot sound beside it (item 3.10, `crossfx-ui/src/speed.rs`).
@@ -1279,6 +1313,10 @@ const MEAN_THE_ORIGINAL: [&str; 22] = [
     "Another program uses the FxSound driver's device and processes its sound, so CrossFX has stepped aside.",
     "Waiting: the original FxSound is running",
     "CrossFX stops processing the FxSound device while that program plays to it, now and at later starts.",
+    // The selector's panel and its entry 1's Details dialog (item 3.5, S2): the original FxSound
+    // by FxSound LLC, and the driver of FxSound LLC that CrossFX uses until the APO ships.
+    "The original FxSound",
+    "CrossFX's own effect in Windows' audio engine (APO) is in development for CrossFX 1.2. It will run on Windows 11 and, for the sound output, need neither a driver nor a virtual cable. Until then CrossFX uses the FxSound driver or a virtual cable.",
 ];
 
 /// The browser script's name in English (`@name`), which a removal note may quote beside the

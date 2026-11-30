@@ -16,7 +16,10 @@
 //! - **Experimental** (`docs/0.5.0-windows-parity.md`): «Как в оригинальном FxSound LLC» /
 //!   "Like the original FxSound LLC", one slider of three positions (four from 0.6.0) with a line
 //!   under it that says what the position does. Always the last tab, and never hidden: it is the
-//!   way back from every level.
+//!   way back from every level. On Windows it also holds «Режим звука» / "Audio mode", the
+//!   sound mode's selector (item 3.5, [`super::mode_pane`]): four rows, the state of the one that
+//!   runs, seven lines about the entry looked at and a button row, with the entry's Details
+//!   dialog ([`super::mode_details`]) opened over the window.
 //!
 //! ## Pure view
 //!
@@ -62,6 +65,7 @@ use super::{
     draw_wrapped, link, normal_font, small_font, title_font,
 };
 use crate::assets::{AssetCache, FxImage, rasterise};
+use crate::modes::ModesPane;
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE, VB_CABLE_EXPLAINED,
@@ -70,10 +74,11 @@ use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
 use crate::widgets::icon_button::{self, IconButton};
 use crate::widgets::slider::{self, FxSlider};
+use crossfx_core::audio_mode::Entry;
 use crossfx_core::{
-    AppKey, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection, InterfaceFont,
-    NoiseSuppressionOverride, ParityClass, Platform, Settings, SpeedMode, WindowsLook,
-    WindowsParity,
+    AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
+    InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, Settings, SpeedMode,
+    WindowsLook, WindowsParity,
 };
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Key, Rect, Sense, Stroke, StrokeKind,
@@ -950,6 +955,15 @@ pub struct SettingsState {
     /// A link «Скопировать ссылку» made, for the window layer to put on the clipboard (it has
     /// the egui context; the app layer does not). Taken by the window as soon as it is set.
     pub browser_clipboard: Option<String>,
+    /// Settings ▸ Experimental ▸ «Режим звука» (item 3.5; Windows, [`Platform::audio_modes`]):
+    /// which entry runs, why the others cannot, what stops it. Live state: the app layer fills it
+    /// in from the engine's resolution while the window is open; the choice itself is
+    /// `settings.audio_mode`.
+    pub modes: ModesPane,
+    /// The entry whose Details dialog is open over the pane, if one is: set and cleared by
+    /// [`SettingsAction::ShowModeDetails`] and [`SettingsAction::CloseModeDetails`], a state of the
+    /// window alone.
+    pub mode_details: Option<Entry>,
 }
 
 /// A playback device "Echo reference" offers.
@@ -1067,6 +1081,8 @@ impl SettingsState {
             browser_message: None,
             browser_message_at: None,
             browser_clipboard: None,
+            modes: ModesPane::default(),
+            mode_details: None,
         }
     }
 
@@ -1309,6 +1325,16 @@ pub enum SettingsAction {
     /// "Restart WirePlumber", so that it reads the hook's files as they are now. The window asks
     /// first: the sound stops for a moment. Only emitted while a restart is due.
     RestartWirePlumber,
+    /// «Режим звука» (item 3.5; Windows): a row of the selector was chosen — a click, Space or
+    /// Enter on an entry that can be chosen — or, with [`AudioMode::Auto`], "Choose automatically"
+    /// or a right-click on the rows was pressed. `Settings::audio_mode`, saved and sent to the
+    /// engine, which resolves it.
+    SetAudioMode(AudioMode),
+    /// «Подробнее…» on the selector: open `entry`'s Details dialog over the pane. Changes nothing
+    /// but the pane ([`SettingsState::mode_details`]).
+    ShowModeDetails(Entry),
+    /// The Details dialog's ✕ or Escape.
+    CloseModeDetails,
 
     // ---- browser pane (item 3.10, `speed-modes/design.md` §5.2) -------------------------------
     /// «Показывать режимы скорости» ticked or unticked: `!Settings::speed_modes_off`.
@@ -1390,11 +1416,64 @@ impl<'a> SettingsDialog<'a> {
             id.with("chrome"),
         );
         response.push_if(close_clicked, SettingsAction::Close);
+        // A Details dialog open over the pane (item 3.5) has the Escape: it takes it when it is
+        // drawn, below, and closes alone.
+        let details = self.state.mode_details;
         response.push_if(
-            ui.input(|i| i.key_pressed(Key::Escape)),
+            details.is_none() && ui.input(|i| i.key_pressed(Key::Escape)),
             SettingsAction::Close,
         );
 
+        // What is under the dialog takes neither the pointer nor the keyboard focus: drawn
+        // disabled, at full strength, since the dialog's own backdrop dims it.
+        if details.is_some() {
+            ui.scope(|ui| {
+                ui.style_mut().visuals.disabled_alpha = 1.0;
+                ui.disable();
+                self.draw_under(ui, content, palette, assets, icons, id, &mut response);
+            });
+        } else {
+            self.draw_under(ui, content, palette, assets, icons, id, &mut response);
+        }
+        // A drag cut short by closing the pane chose nothing: its preview goes with the pane,
+        // so the next time the pane is drawn it is not taken for a drag let go.
+        if response.actions.contains(&SettingsAction::Close) {
+            ui.data_mut(|d| d.remove::<ParityDrag>(parity_drag_id(id)));
+        }
+        // The Details dialog of the sound-mode selector, over everything.
+        if let Some(entry) = details
+            && let Some(view) = crate::modes::details(entry, &self.state.modes)
+        {
+            let shown = super::mode_details::ModeDetailsPane::new(&view).show(
+                ui,
+                outer,
+                palette,
+                assets,
+                id.with("mode-details"),
+            );
+            response.push_if(
+                shown.contains(&super::mode_details::ModeDetailsAction::Close),
+                SettingsAction::CloseModeDetails,
+            );
+        } else if details.is_some() {
+            // The entry has no dialog (any more): nothing is open.
+            response.push(SettingsAction::CloseModeDetails);
+        }
+        response
+    }
+
+    /// The window's tabs and the pane of the tab shown, in the content area `content`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_under(
+        &self,
+        ui: &mut Ui,
+        content: Rect,
+        palette: Palette,
+        assets: &mut AssetCache,
+        icons: &mut NavIcons,
+        id: Id,
+        response: &mut DialogResponse<SettingsAction>,
+    ) {
         // §1.2's rule, drawn once, whole, at the pane's edge; the captions stop short of it.
         ui.painter().vline(
             divider_x(content),
@@ -1446,29 +1525,23 @@ impl<'a> SettingsDialog<'a> {
 
         match shown {
             SettingsTab::Audio => {
-                audio_pane(ui, pane, self.state, palette, assets, id, &mut response);
+                audio_pane(ui, pane, self.state, palette, assets, id, response);
             }
             SettingsTab::General => {
-                general_pane(ui, pane, self.state, palette, assets, id, &mut response);
+                general_pane(ui, pane, self.state, palette, assets, id, response);
             }
-            SettingsTab::Help => help_pane(ui, pane, self.state, palette, id, &mut response),
+            SettingsTab::Help => help_pane(ui, pane, self.state, palette, id, response),
             SettingsTab::Microphone => {
-                microphone_pane(ui, pane, self.state, palette, assets, id, &mut response);
+                microphone_pane(ui, pane, self.state, palette, assets, id, response);
             }
             SettingsTab::Applications => {
-                applications_pane(ui, pane, self.state, palette, assets, id, &mut response);
+                applications_pane(ui, pane, self.state, palette, assets, id, response);
             }
-            SettingsTab::Browser => browser_pane(ui, pane, self.state, palette, id, &mut response),
+            SettingsTab::Browser => browser_pane(ui, pane, self.state, palette, id, response),
             SettingsTab::Experimental => {
-                experimental_pane(ui, pane, self.state, palette, assets, id, &mut response);
+                experimental_pane(ui, pane, self.state, palette, assets, id, response);
             }
         }
-        // A drag cut short by closing the pane chose nothing: its preview goes with the pane,
-        // so the next time the pane is drawn it is not taken for a drag let go.
-        if response.actions.contains(&SettingsAction::Close) {
-            ui.data_mut(|d| d.remove::<ParityDrag>(parity_drag_id(id)));
-        }
-        response
     }
 }
 
@@ -3917,6 +3990,9 @@ pub mod experimental {
     /// y of "Microphone processing": the hook's place, since the only platform that ever offered
     /// it — Windows in 1.0, whose microphone was not shown by default — has no WirePlumber.
     pub const MICROPHONE_Y: f32 = HOOK_Y;
+    /// y of «Режим звука», the sound mode's selector (item 3.5): the hook's place too, since
+    /// Windows is the platform that has it ([`crate::dialogs::mode_pane`]).
+    pub const MODES_Y: f32 = HOOK_Y;
     /// Room for seven lines of the small font: the warning under the checkbox, in every language.
     pub const MICROPHONE_WARNING_HEIGHT: f32 = 126.0;
 }
@@ -4272,6 +4348,10 @@ fn experimental_pane(
     // Where the microphone is not an ordinary feature, it waits to be allowed.
     if !state.platform.microphone_by_default {
         microphone_processing(ui, pane, state, palette, id, response);
+    }
+    // Where CrossFX can reach the sound in more than one way, the way is the user's to choose.
+    if state.platform.audio_modes {
+        super::mode_pane::show(ui, pane, state, palette, id, response);
     }
 }
 
@@ -8843,7 +8923,14 @@ mod tests {
                     drawn,
                     "{platform:?} {allowed}: {texts}"
                 );
-                assert_eq!(texts.contains("VB-CABLE"), drawn, "{platform:?}: {texts}");
+                // The warning under the switch is what names the cable: the sound mode's panel
+                // (item 3.5) names VB-CABLE too, on every platform that has it, so the warning
+                // is looked for whole.
+                assert_eq!(
+                    texts.contains(MICROPHONE_PROCESSING_WARNING),
+                    drawn,
+                    "{platform:?}: {texts}"
+                );
             }
         }
         // And the pane keeps what it has without it: the parity slider, on Windows as on Linux.

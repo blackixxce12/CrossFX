@@ -5701,6 +5701,16 @@ impl App {
                 state.browser.clone_from(&self.state.browser);
             }
 
+            // Settings ▸ Experimental ▸ «Режим звука» (item 3.5): the choice is saved and sent to
+            // the engine, which resolves it and answers; the pane's copy follows at once. The
+            // Details dialog is a state of the pane alone.
+            A::SetAudioMode(mode) => {
+                self.set_audio_mode(mode.clone());
+                state.settings.audio_mode = mode.clone();
+            }
+            A::ShowModeDetails(entry) => state.mode_details = Some(*entry),
+            A::CloseModeDetails => state.mode_details = None,
+
             // The window layer owns these: it has the viewport, the hotkey example is a
             // dialog-local hint, and the changelog and the calibration wizard are panes of their
             // own.
@@ -5849,6 +5859,8 @@ impl App {
         // The line under the Browser tab's buttons goes after a while, or with the connection it
         // spoke of (review ua6); the window wakes for it through `browser_message_at`.
         state.refresh_browser(&self.state.browser, Instant::now());
+        // Settings ▸ Experimental ▸ «Режим звука»: the choice and what the engine made of it.
+        self.copy_audio_mode(state);
         // A calibration applied while the pane is open is the pane's last-calibration line.
         if state.settings.calibration != self.settings.calibration {
             state

@@ -22,15 +22,20 @@
 //! The language is the process's (`crossfx_core::i18n::set_language`), which is why this is a
 //! test binary of its own, its tests taking turns at [`LANGUAGE`].
 
+use crossfx_core::audio_mode::{
+    CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts, Reason, resolve,
+};
 use crossfx_core::i18n::{self, LANGUAGES};
 use crossfx_core::{
-    AppKey, AudioDevice, DeviceDirection, InterfaceFont, Platform, Settings, SpeedMode, ThemeMode,
-    ViewMode, WindowsParity,
+    AppKey, AudioDevice, AudioMode, DeviceDirection, InterfaceFont, Platform, Settings, SpeedMode,
+    ThemeMode, ViewMode, WindowsParity,
 };
+use crossfx_ui::dialogs::mode_pane;
 use crossfx_ui::dialogs::settings::{
     self, AppLane, AppRow, DevicePriority, FontMessage, FontPane, GilroyFound, NavIcons,
     SettingsDialog, SettingsState, SettingsTab, WINDOW_SIZE,
 };
+use crossfx_ui::modes::{self, Halt, Line, ModesPane};
 use crossfx_ui::state::{BrowserSummary, PresetEntry, SpeedReverbTrouble};
 use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, typeface, views};
 use egui::epaint::ClippedShape;
@@ -888,4 +893,351 @@ fn the_audit_sees_a_cut_a_clipped_note_an_overlap_and_text_off_the_window() {
         )
         .is_empty()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sound mode's selector (item 3.5; the selector design §7.1 and §7.0, the driver design
+// §4.1: the shared worst case of K24)
+// ---------------------------------------------------------------------------------------------
+
+/// Run `measure` with a context that has the interface's fonts, inside a frame.
+fn with_fonts<R>(measure: impl FnOnce(&egui::Context) -> R) -> R {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(typeface::definitions(None));
+    let mut measure = Some(measure);
+    let mut result = None;
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(100.0, 100.0))),
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        if let Some(measure) = measure.take() {
+            result = Some(measure(ui.ctx()));
+        }
+    });
+    output.drop_without_applying_deltas();
+    result.expect("the frame ran")
+}
+
+/// The width of `text` on one line in `font`.
+fn line_width(ctx: &egui::Context, text: &str, font: egui::FontId) -> f32 {
+    ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+    })
+}
+
+/// The facts of a sound mode's resolution: the driver CrossFX installed (a devnode and the helper's
+/// failed outcome), another program's driver, and whether a cable is there.
+fn mode_facts(
+    crossfx: Option<DriverState>,
+    install_failed: Option<u32>,
+    other: Option<DriverState>,
+    cable: bool,
+) -> ModeFacts {
+    ModeFacts {
+        crossfx_driver: CrossfxDriverFacts {
+            devnode: crossfx,
+            edition: Edition::Setup,
+            bundled: true,
+            install_failed,
+            ..CrossfxDriverFacts::default()
+        },
+        other_driver: other,
+        cable,
+        ..ModeFacts::default()
+    }
+}
+
+/// Windows' Experimental pane with the selector in the state `chosen`, resolved on `facts`.
+fn mode_state(chosen: AudioMode, facts: Option<ModeFacts>, halt: Option<Halt>) -> SettingsState {
+    let mut state = settings_state(
+        Platform::WINDOWS,
+        SettingsTab::Experimental,
+        WindowsParity::Off,
+    );
+    state.modes = ModesPane {
+        resolution: facts.map(|facts| resolve(&chosen, &facts)),
+        halt,
+    };
+    state.settings.audio_mode = chosen;
+    state
+}
+
+/// What the selector can say: nothing known yet, each of the things the status line can be, the
+/// longest reasons (a three-digit code in two labels) and a choice that cannot run.
+fn mode_states() -> Vec<(&'static str, SettingsState)> {
+    let runs = Some(mode_facts(Some(DriverState::Working), None, None, true));
+    let waiting = Some(mode_facts(None, None, Some(DriverState::Working), true));
+    vec![
+        ("no engine yet", mode_state(AudioMode::Auto, None, None)),
+        (
+            "the driver, automatically",
+            mode_state(AudioMode::Auto, runs, None),
+        ),
+        (
+            "the cable, chosen",
+            mode_state(
+                AudioMode::Cable,
+                Some(mode_facts(None, None, None, true)),
+                None,
+            ),
+        ),
+        (
+            "nothing runs, the APO chosen",
+            mode_state(
+                AudioMode::Apo,
+                Some(mode_facts(None, None, None, false)),
+                None,
+            ),
+        ),
+        (
+            "the longest reasons",
+            mode_state(
+                AudioMode::Auto,
+                Some(mode_facts(
+                    Some(DriverState::DisabledDevice),
+                    Some(999),
+                    Some(DriverState::Problem(999)),
+                    false,
+                )),
+                None,
+            ),
+        ),
+        (
+            "waiting for the original",
+            mode_state(AudioMode::Auto, waiting, Some(Halt::WaitingForTheOriginal)),
+        ),
+        (
+            "exclusive use",
+            mode_state(AudioMode::Auto, waiting, Some(Halt::ExclusiveUse)),
+        ),
+        (
+            "another user's CrossFX",
+            mode_state(AudioMode::Auto, waiting, Some(Halt::OtherSession)),
+        ),
+    ]
+}
+
+/// Every text of the Settings window over `state`, with the pointer resting on `pointer`.
+fn settings_window_pointing(state: &SettingsState, pointer: Pos2) -> Vec<Painted> {
+    let palette = Palette::new(ThemeMode::Dark);
+    let mut icons = NavIcons::new();
+    let mut assets = AssetCache::new();
+    let outer = Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE);
+    paint(WINDOW_SIZE, &[vec![Event::PointerMoved(pointer)]], |ui| {
+        let _ = SettingsDialog::new(state).show(ui, outer, palette, &mut assets, &mut icons);
+    })
+}
+
+/// The Experimental pane of the Settings window, in the window's own coordinates.
+fn experimental_pane_rect() -> Rect {
+    settings::pane_rect(crossfx_ui::dialogs::content_rect(Rect::from_min_size(
+        Pos2::ZERO,
+        WINDOW_SIZE,
+    )))
+}
+
+#[test]
+fn every_language_fits_the_sound_mode_selector_in_each_of_its_states() {
+    let rects = mode_pane::rects(experimental_pane_rect());
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for (what, state) in mode_states() {
+            let window = format!("{code} windows settings-experimental {what}");
+            found.extend(problems(
+                &window,
+                WINDOW_SIZE,
+                &settings_window(&state),
+                |p| designed_cut(&window, p),
+            ));
+            // The pointer on each row: its reason on the status line, its panel under it.
+            if [
+                "the driver, automatically",
+                "nothing runs, the APO chosen",
+                "the longest reasons",
+            ]
+            .contains(&what)
+            {
+                for (index, row) in rects.rows.iter().enumerate() {
+                    let window = format!("{window} pointing at row {}", index + 1);
+                    found.extend(problems(
+                        &window,
+                        WINDOW_SIZE,
+                        &settings_window_pointing(&state, row.center()),
+                        |p| designed_cut(&window, p),
+                    ));
+                }
+            }
+        }
+        found
+    });
+}
+
+#[test]
+fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
+    // The design's rule (§7.1): every value, every reason and status string, every row label and
+    // every button is one line at its own size, in every language — a translation that would need
+    // the squeeze is shortened. The pane squeezes a line that does not fit as a safety net, so the
+    // whole-window audit above cannot see it: this reads the widths themselves.
+    use crossfx_ui::dialogs::{normal_font, small_font};
+    use crossfx_ui::state::NoticeLink;
+    let rects = mode_pane::rects(experimental_pane_rect());
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        with_fonts(|ctx| {
+            let mut check = |what: &str, text: &str, font: &egui::FontId, room: f32| {
+                let width = line_width(ctx, text, font.clone());
+                if width > room + SLACK {
+                    found.push(format!(
+                        "{code}: {what} {text:?} is {width:.1} points, its room {room:.1}"
+                    ));
+                }
+            };
+            let (small, normal) = (small_font(), normal_font());
+            check(
+                "the heading",
+                &i18n::tr(modes::AUDIO_MODE_HEADING),
+                &normal,
+                rects.heading.width(),
+            );
+            check(
+                "the link",
+                &i18n::tr(modes::CHOOSE_AUTOMATICALLY),
+                &small,
+                rects.auto.width(),
+            );
+            // The five status strings, and every reason's label with the longest code.
+            for text in [
+                i18n::tr(modes::IN_USE),
+                i18n::tr(modes::CHOSEN_AUTOMATICALLY),
+                Halt::ExclusiveUse.label(),
+                Halt::OtherSession.label(),
+                Halt::WaitingForTheOriginal.label(),
+            ] {
+                check("the status line", &text, &small, rects.status.width());
+            }
+            for reason in Reason::ALL {
+                let reason = match reason {
+                    Reason::InstallFailed(_) => Reason::InstallFailed(999),
+                    Reason::ProblemCode(_) => Reason::ProblemCode(999),
+                    other => other,
+                };
+                check(
+                    "a reason's label",
+                    &modes::reason_label(reason),
+                    &small,
+                    rects.status.width(),
+                );
+            }
+            for (entry, row) in Entry::ALL.into_iter().zip(rects.rows) {
+                check(
+                    "a row's label",
+                    &modes::entry_label(entry),
+                    &normal,
+                    mode_pane::row_label_rect(row).width(),
+                );
+            }
+            // The captions fit the column, which is as wide as the longest of them — and the
+            // longest is no wider than the column may be.
+            let column = mode_pane::caption_column(ctx);
+            for line in Line::ALL {
+                check("a caption", &line.caption(), &small, column);
+            }
+            // Each entry's seven values beside that column.
+            for entry in Entry::ALL {
+                for (line, rect) in Line::ALL.into_iter().zip(rects.details) {
+                    if let Some(value) = modes::value(entry, line) {
+                        check(
+                            "a value",
+                            &value,
+                            &small,
+                            mode_pane::value_rect(rect, column).width(),
+                        );
+                    }
+                }
+            }
+            // "Details…" beside the longest action button.
+            let details = line_width(ctx, &i18n::tr(modes::DETAILS), normal.clone());
+            for link in [
+                NoticeLink::VbCable,
+                NoticeLink::CrossfxSetup,
+                NoticeLink::CrossfxReleases,
+            ] {
+                let action = line_width(ctx, &link.label(), normal.clone());
+                let needed = details
+                    + action
+                    + 2.0 * mode_pane::geometry::BUTTON_PAD
+                    + mode_pane::geometry::BUTTON_GAP;
+                if needed > rects.buttons.width() + SLACK {
+                    found.push(format!(
+                        "{code}: \"Details…\" and {:?} need {needed:.1} points, the row {:.1}",
+                        link.label(),
+                        rects.buttons.width()
+                    ));
+                }
+            }
+        });
+        found
+    });
+}
+
+#[test]
+fn every_language_fits_the_details_dialogs_of_entries_one_and_two() {
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for (what, entry, cable) in [
+            ("APO", Entry::Apo, true),
+            ("cable", Entry::Cable, true),
+            ("cable, none installed", Entry::Cable, false),
+        ] {
+            let mut state = mode_state(
+                AudioMode::Auto,
+                Some(mode_facts(None, None, None, cable)),
+                None,
+            );
+            state.mode_details = Some(entry);
+            let window = format!("{code} windows settings-experimental details {what}");
+            // What Settings painted under the dialog is covered by its opaque window: only what
+            // follows the dialog's title is seen.
+            let mut painted = settings_window(&state);
+            let title = i18n::tr(modes::DETAILS_TITLE);
+            let at = painted
+                .iter()
+                .rposition(|p| p.text == title)
+                .expect("the dialog is drawn");
+            let painted = painted.split_off(at);
+            // The dialog scrolls: what runs under its bottom edge is a paragraph further down.
+            found.extend(problems(&window, WINDOW_SIZE, &painted, |p| {
+                designed_cut(&window, p)
+                    || (!p.elided
+                        && p.rect.left() >= p.clip.left() - SLACK
+                        && p.rect.right() <= p.clip.right() + SLACK
+                        && p.rect.top() < p.clip.bottom())
+            }));
+        }
+        found
+    });
+}
+
+#[test]
+fn every_language_keeps_crossfx_1_2_as_written_in_entry_ones_values_and_dialog() {
+    // T-A12 and the owner's answer to §18 item 32 (O26, AGENTS.md §3.5): «CrossFX 1.2» is the
+    // "Needs" value of the APO entry and is in its Details paragraph, unchanged in every table.
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        let needs = modes::value(Entry::Apo, Line::Needs);
+        if needs.as_deref() != Some("CrossFX 1.2") {
+            found.push(format!("{code}: Needs is {needs:?}"));
+        }
+        let paragraph = i18n::tr(modes::APO_DETAILS);
+        if !paragraph.contains("CrossFX 1.2") {
+            found.push(format!(
+                "{code}: the paragraph loses CrossFX 1.2: {paragraph:?}"
+            ));
+        }
+        found
+    });
 }

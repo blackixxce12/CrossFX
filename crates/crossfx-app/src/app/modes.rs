@@ -25,10 +25,12 @@
 use crossfx_core::audio_mode::{A9, Entry, Resolution, Unavailable, UpgradeNotice, a9};
 use crossfx_core::messages::UiToAudio;
 use crossfx_core::{AudioMode, PLATFORM};
-use crossfx_ui::modes;
+use crossfx_ui::dialogs::settings::SettingsState;
+use crossfx_ui::modes::{self, Halt, ModesPane};
 use crossfx_ui::state::NoticeLink;
 
 use super::App;
+use super::driver::Aside;
 use crate::commands::AudioModeStatus;
 
 /// The note `--audio-mode` writes on stderr on a platform without sound modes.
@@ -72,6 +74,48 @@ impl App {
                 .audio_mode
                 .as_ref()
                 .is_some_and(|resolution| resolution.effective.is_some())
+    }
+
+    /// What stops the effective entry's lane, in the selector's status words (the selector design
+    /// §7.2): the lane held in exclusive mode, CrossFX in another user's session, or the original
+    /// FxSound running — in that order, as the tray's tooltip has them. `None` while nothing stands
+    /// in the way.
+    #[must_use]
+    pub fn modes_halt(&self) -> Option<Halt> {
+        if self.exclusive_hold().iter().any(Option::is_some) {
+            Some(Halt::ExclusiveUse)
+        } else if self.stands_aside() == Some(Aside::AnotherSession) {
+            Some(Halt::OtherSession)
+        } else if self.waits_for_the_original() {
+            Some(Halt::WaitingForTheOriginal)
+        } else {
+            None
+        }
+    }
+
+    /// What Settings ▸ Experimental's «Режим звука» draws: the engine's resolution and what stops
+    /// the lane.
+    #[must_use]
+    pub fn modes_pane(&self) -> ModesPane {
+        ModesPane {
+            resolution: self.audio_mode.clone(),
+            halt: self.modes_halt(),
+        }
+    }
+
+    /// Bring the open Settings pane's copy of the sound mode up to date: the choice, which
+    /// `--audio-mode` and D-Bus-less commands change under an open pane, and the resolution of it.
+    pub(super) fn copy_audio_mode(&self, state: &mut SettingsState) {
+        if state.settings.audio_mode != self.settings.audio_mode {
+            state
+                .settings
+                .audio_mode
+                .clone_from(&self.settings.audio_mode);
+        }
+        let pane = self.modes_pane();
+        if state.modes != pane {
+            state.modes = pane;
+        }
     }
 
     /// Choose the sound mode (Settings > Experimental > Audio mode, `--audio-mode`): saved, and
