@@ -670,18 +670,28 @@ fn the_packages_driver_steps_are_1_1_0s() {
         set_condition("SetFxvadInstallRollback"),
         format!("{new_device} AND FXVADRUNID")
     );
-    // The stage never brings the driver tree or the helper into the main feature (F1; pb7, pc5).
-    let files = &wxs[wxs
-        .find("<Files Include=\"$(var.StageDir)\\**\">")
-        .expect("<Files>")..];
-    let files = &files[..files.find("</Files>").expect("</Files>")];
+    // The stage never brings the driver tree or the helper into the main feature (F1; pb7, pc5):
+    // its top without crossfx.exe and the helper, and presets\, and nothing else of it.
+    let includes: Vec<&str> = tags(&wxs, "Files")
+        .into_iter()
+        .filter_map(|tag| attribute(tag, "Include"))
+        .collect();
+    assert_eq!(
+        includes,
+        [r"$(var.StageDir)\*", r"$(var.StageDir)\presets\**"]
+    );
+    let presets = tag_with(&wxs, "Files", "Include", r"$(var.StageDir)\presets\**");
+    assert_eq!(attribute(presets, "Subdirectory"), Some("presets"));
+    let top = &wxs[wxs
+        .find("<Files Include=\"$(var.StageDir)\\*\">")
+        .expect("<Files> of the stage's top")..];
+    let top = &top[..top.find("</Files>").expect("</Files>")];
     for excluded in [
         r"$(var.StageDir)\crossfx.exe",
         r"$(var.StageDir)\crossfx-driver-setup.exe",
-        r"$(var.StageDir)\drivers\**",
     ] {
         assert!(
-            files.contains(&format!("<Exclude Files=\"{excluded}\" />")),
+            top.contains(&format!("<Exclude Files=\"{excluded}\" />")),
             "the stage's wildcard does not exclude {excluded}"
         );
     }
