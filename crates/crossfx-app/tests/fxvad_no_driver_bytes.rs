@@ -5,10 +5,54 @@
 //! check; the same tree without it passes. The bytes are made up: nothing of FxSound LLC's is read.
 //!
 //! It needs `git` and a POSIX `bash` (Git for Windows' own `bash.exe` on Windows, found from
-//! `git --exec-path`, never WSL's).
+//! `git --exec-path`, never WSL's), and the script itself. Where one is missing — the clean chroot
+//! of a distribution's package build runs the whole workspace suite and has no `git` (Debian's
+//! `override_dh_auto_test`, the PKGBUILD's `check()`, the spec's `%check`) — the test prints why
+//! and passes without checking, as `browser_script`'s Node half does; `CROSSFX_REQUIRE_GIT=1`
+//! (set in ci.yml's test steps) makes a missing tool a failure instead (wave 2 fix round 2, r1).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+/// The repository's T-R1 script.
+fn script() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check-no-driver-bytes.sh")
+}
+
+/// Whether `program` with `args` starts and succeeds.
+fn runs(program: &Path, args: &[&str]) -> bool {
+    Command::new(program)
+        .args(args)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// The `bash` to run the script with, or why the check cannot run here.
+fn tools() -> Result<PathBuf, String> {
+    if !runs(Path::new("git"), &["--version"]) {
+        return Err("git does not run".to_owned());
+    }
+    let bash = bash()?;
+    if !runs(&bash, &["--version"]) {
+        return Err(format!("{} does not run", bash.display()));
+    }
+    if !script().is_file() {
+        return Err(format!("{} is not in this tree", script().display()));
+    }
+    Ok(bash)
+}
+
+/// What a missing tool means: a printed skip, or — with `CROSSFX_REQUIRE_GIT=1` — a failure.
+fn on_missing(why: &str, require: Option<&str>) -> Result<(), String> {
+    if require == Some("1") {
+        Err(format!(
+            "CROSSFX_REQUIRE_GIT=1 but {why}: T-R1's fixture check would not run"
+        ))
+    } else {
+        eprintln!("{why}: T-R1's fixture check was skipped");
+        Ok(())
+    }
+}
 
 fn git(dir: &Path, args: &[&str]) -> Output {
     let output = Command::new("git")
@@ -27,21 +71,21 @@ fn git(dir: &Path, args: &[&str]) -> Output {
 }
 
 /// Git for Windows' `bash.exe` beside its `git`, or `bash` elsewhere.
-fn bash() -> PathBuf {
+fn bash() -> Result<PathBuf, String> {
     if cfg!(windows) {
         let exec = Command::new("git")
             .arg("--exec-path")
             .output()
-            .expect("git --exec-path");
+            .map_err(|error| format!("git --exec-path: {error}"))?;
         let exec = PathBuf::from(String::from_utf8_lossy(&exec.stdout).trim());
         // <Git>\<mingw64|ucrt64>\libexec\git-core
         let root = exec
             .ancestors()
             .nth(3)
-            .expect("git's exec path is three levels below its root");
-        root.join("bin").join("bash.exe")
+            .ok_or_else(|| format!("git's exec path {} has no root", exec.display()))?;
+        Ok(root.join("bin").join("bash.exe"))
     } else {
-        PathBuf::from("bash")
+        Ok(PathBuf::from("bash"))
     }
 }
 
@@ -55,11 +99,9 @@ fn blob_id(dir: &Path, path: &str) -> String {
         .to_owned()
 }
 
-fn run_check(dir: &Path, manifest: &Path) -> Output {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/check-no-driver-bytes.sh");
-    Command::new(bash())
-        .arg(&script)
+fn run_check(bash: &Path, dir: &Path, manifest: &Path) -> Output {
+    Command::new(bash)
+        .arg(script())
         .current_dir(dir)
         .env("CROSSFX_TR1_MANIFEST", manifest)
         .output()
@@ -67,7 +109,26 @@ fn run_check(dir: &Path, manifest: &Path) -> Output {
 }
 
 #[test]
+fn a_missing_tool_is_a_skip_unless_required() {
+    assert_eq!(on_missing("git does not run", None), Ok(()));
+    assert_eq!(on_missing("git does not run", Some("0")), Ok(()));
+    let required = on_missing("git does not run", Some("1")).expect_err("required");
+    assert!(required.contains("git does not run"), "{required}");
+}
+
+#[test]
 fn t_r1_finds_the_placed_inf_under_any_name() {
+    let bash = match tools() {
+        Ok(bash) => bash,
+        Err(why) => {
+            if let Err(failure) =
+                on_missing(&why, std::env::var("CROSSFX_REQUIRE_GIT").ok().as_deref())
+            {
+                panic!("{failure}");
+            }
+            return;
+        }
+    };
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("t-r1-fixture");
     let _ = std::fs::remove_dir_all(&work);
     let repo = work.join("repo");
@@ -97,7 +158,7 @@ fn t_r1_finds_the_placed_inf_under_any_name() {
     )
     .expect("the fixture manifest");
 
-    let hit = run_check(&repo, &manifest);
+    let hit = run_check(&bash, &repo, &manifest);
     let stderr = String::from_utf8_lossy(&hit.stderr);
     assert!(
         !hit.status.success(),
@@ -109,7 +170,7 @@ fn t_r1_finds_the_placed_inf_under_any_name() {
     );
 
     git(&repo, &["rm", "-q", "--cached", "docs/fxvad-placed.txt"]);
-    let clean = run_check(&repo, &manifest);
+    let clean = run_check(&bash, &repo, &manifest);
     assert!(
         clean.status.success(),
         "{}\n{}",
