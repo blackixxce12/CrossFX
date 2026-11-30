@@ -13,7 +13,8 @@
 //!   `UpdateDriverForPlugAndPlayDevices`, `DiUninstallDriver`, `SUOI_FORCEDELETE`, `DIURFLAG_`,
 //!   `SetupDiRemoveDevice`, FxSound's own installer tools (`fxdevcon`, `DfxSetupDrv`), its keys
 //!   `Software\DFX`, and `MMDevices`;
-//! - **(c) the hardware id `ROOT\FXVAD`**, which only `crossfx-core::fxvad` defines;
+//! - **(c) the driver's ids and service names** (`ROOT\FXVAD`, `*FXVAD`, `DFX12`, `DFX11_1`,
+//!   `DFX11_0`), which only `crossfx-core::fxvad` defines;
 //! - **(d) the helper's link flags** (T-B6 checks the built PE in CI).
 //!
 //! Every hit of (a)–(c) is a comment, a document, a test asserting that a path is **not** such a
@@ -42,7 +43,7 @@ pub enum Rule {
     Place,
     /// (b) a call or a tool the driver's code never uses.
     Forbidden,
-    /// (c) the hardware id outside `crossfx-core::fxvad`.
+    /// (c) the driver's ids or service names outside `crossfx-core::fxvad`.
     HardwareId,
 }
 
@@ -155,9 +156,12 @@ fn hits_forbidden(line: &str) -> bool {
     .any(|needle| line.contains(needle))
 }
 
-/// (c): the hardware id.
+/// (c): the driver's ids and service names (`crossfx_core::fxvad::{HARDWARE_ID, DEVICE_IDS,
+/// SERVICES}`): `ROOT\FXVAD`, `*FXVAD`, and the older DFX drivers' `DFX12`, `DFX11_1`, `DFX11_0`.
 fn hits_hardware_id(line: &str) -> bool {
-    line.contains("root\\fxvad")
+    ["root\\fxvad", "*fxvad", "dfx12", "dfx11_1", "dfx11_0"]
+        .iter()
+        .any(|id| line.contains(id))
 }
 
 /// Every text file of the tree, as (path from the root with `/`, text).
@@ -280,8 +284,8 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-audio/src/wasapi/com/cfgmgr.rs",
         Rule::HardwareId,
-        2,
-        "a test of the hardware-id parser (cfg(test))",
+        4,
+        "tests of the hardware-id parser (cfg(test)), FxSound's and the DFX drivers' ids",
     ),
     (
         "crates/crossfx-audio/src/wasapi/driver/tests.rs",
@@ -316,8 +320,8 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-core/src/fxvad/tests.rs",
         Rule::HardwareId,
-        9,
-        "the classifier's tests in FxSound's and CrossFX's spellings",
+        23,
+        "the classifier's tests in FxSound's, the DFX drivers' and CrossFX's spellings",
     ),
     (
         "crates/crossfx-core/src/identity.rs",
@@ -382,8 +386,8 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-driver-setup/src/tests.rs",
         Rule::HardwareId,
-        1,
-        "a test devnode in FxSound's spelling",
+        2,
+        "test devnodes in FxSound's spelling and with a DFX service",
     ),
     (
         "crates/crossfx-driver-setup/src/tests/races_and_restarts.rs",
@@ -424,6 +428,13 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
          read-only (D5)",
     ),
     (
+        "packaging/windows/crossfx.iss",
+        Rule::HardwareId,
+        2,
+        "Inno's own task syntax: \"*fxvad\" names the task fxvad in /TASKS= and /MERGETASKS=, \
+         and its comment; no device id",
+    ),
+    (
         "packaging/windows/fxvad/drift.toml",
         Rule::Forbidden,
         1,
@@ -432,8 +443,8 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "packaging/windows/fxvad/manifest.toml",
         Rule::HardwareId,
-        1,
-        "the INF's own hardware id, which the fetch checks",
+        2,
+        "the INF's own hardware and compatible ids, which the fetch checks",
     ),
     (
         "packaging/windows/fxvad/test-check-fxvad-drift.ps1",
