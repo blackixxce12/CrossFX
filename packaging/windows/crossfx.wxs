@@ -217,14 +217,18 @@
              first installation, so that a later maintenance run cannot disable an installed
              feature (and orphan it). ADDLOCAL=ALL passes over a Level 0 that a condition sets;
              the helper still refuses there (exits 3 and 11).
-           Memory integrity is no condition (the owner's decision of 2026-11-29). -->
+           Memory integrity is no condition (the owner's decision of 2026-11-29). The two rows
+           exclude each other: the Condition table defines no order between true rows, so the
+           101 row is true only where the 0 row is not (fix round 1 of wave 3a, pb2), and a
+           silent major upgrade cannot migrate the feature where it is not offered. -->
       <Feature Id="FxvadDriver" Level="1" AllowAdvertise="no"
                Title="FxSound Audio Enhancer driver (by FxSound LLC)"
-               Description="FxSound LLC's unmodified driver, attestation-signed through Microsoft: a separate program CrossFX plays through, removed only if CrossFX installed it and FxSound is absent. Source as published by FxSound LLC (v14.1.0.0); the 2021 binary predates that tag.">
-        <Level Value="101" Condition="UILevel &lt; 5" />
+               Description="The unmodified driver, attestation-signed through Microsoft; a separate program, removed only if CrossFX installed it and FxSound is absent. Source as published by FxSound LLC: fxsound-driver v14.1.0.0, commit 2771cd28; the 2021 binary predates that tag.">
   <?ifdef CiServerDriverTest?>
+        <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620))" />
         <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620)" />
   <?else?>
+        <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620))" />
         <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR MsiNTProductType &lt;&gt; 1 OR WIX_NATIVE_MACHINE = 43620)" />
   <?endif?>
         <ComponentGroupRef Id="FxvadPackage" />
@@ -306,8 +310,8 @@
 <?endif?>
 
     <!-- The executable by name, because the shortcut and the launch at the end point at it; the
-         rest of the staged tree (presets, licences, README.txt) by wildcard, so that a preset
-         added to assets\presets is packed without an edit here. -->
+         rest of the staged tree (the licences and README.txt at its top, presets\) by wildcard,
+         so that a preset added to assets\presets is packed without an edit here. -->
     <ComponentGroup Id="Program" Directory="INSTALLFOLDER">
       <Component Id="CrossFXExe">
         <File Id="CrossFXExe" Source="$(var.StageDir)\crossfx.exe" KeyPath="yes" />
@@ -319,9 +323,18 @@
         <File Id="CrossFxDriverSetup" Name="crossfx-driver-setup.exe" Source="$(var.HelperFile)"
               KeyPath="yes" />
       </Component>
-      <Files Include="$(var.StageDir)\**">
+      <!-- The stage's top and its presets\ only, so never a drivers\ tree or the helper from the
+           stage, whatever a build puts there: the package files only by name in FxvadDriver,
+           the licences by name, the helper by name above (F1; fix round 1 of wave 3a, pb7/pc5).
+           A folder or file left out here that the stage holds fails build-windows.ps1's
+           File-table check (every staged file, and only those, in the File table), and the setup
+           program refuses such a stage (crossfx.iss, #error); T-B2/T-B3 check the built tables
+           (W4). -->
+      <Files Include="$(var.StageDir)\*">
         <Exclude Files="$(var.StageDir)\crossfx.exe" />
+        <Exclude Files="$(var.StageDir)\crossfx-driver-setup.exe" />
       </Files>
+      <Files Include="$(var.StageDir)\presets\**" Subdirectory="presets" />
     </ComponentGroup>
 
     <!-- "CrossFX" straight in the Start menu's program list. A shortcut needs a key path of
@@ -387,11 +400,14 @@
     <!-- The install, in a build with the driver only (a build without it has no package to
          install from):
          - the feature chosen in this run (&FxvadDriver=3: a first choice, a migrated one in an
-           upgrade, a repair): "install", which creates CrossFX's device only where nothing of
+           upgrade), not a repair: "install", which creates CrossFX's device only where nothing of
            CrossFX's exists and otherwise updates or repairs it; with this run's id, so that the
            rollback action, scheduled before it, undoes only what this run created;
-         - the feature installed before and left as it is, with CrossFX's record (FXVADRECORD):
-           "install - -owned-only", which never creates a device.
+         - the feature installed before and left as it is, with CrossFX's record (FXVADRECORD),
+           or repaired (REINSTALL with !FxvadDriver=3, where &FxvadDriver is 3 as well): "install
+           - -owned-only", which never creates a device. The record governs repairs (section 3.5
+           item 6): a repair does not bring back a device the user removed (fix round 1 of wave
+           3a, pb8); without a record it still adopts CrossFX's tagged device (row 4).
          And with Windows Installer's UserSID, the account the setup was run for, for the default
          devices the driver's arrival moves (D28; an empty UserSID is "no user"). -->
     <Binary Id="CrossFxMsiActions" SourceFile="$(var.MsiActionsFile)" />
@@ -399,18 +415,18 @@
                   Execute="immediate" Return="ignore" />
     <SetProperty Id="FxvadInstall" Action="SetFxvadInstallNew" Sequence="execute"
                  Before="FxvadInstall"
-                 Condition="&amp;FxvadDriver=3 AND FXVADRUNID"
+                 Condition="&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3) AND FXVADRUNID"
                  Value="&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; install --record-id [FXVADRUNID] --msi-user &quot;[UserSID]&quot;" />
     <SetProperty Id="FxvadInstall" Action="SetFxvadInstallNewNoId" Sequence="execute"
                  Before="FxvadInstall"
-                 Condition="&amp;FxvadDriver=3 AND NOT FXVADRUNID"
+                 Condition="&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3) AND NOT FXVADRUNID"
                  Value="&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; install --msi-user &quot;[UserSID]&quot;" />
     <SetProperty Id="FxvadInstall" Action="SetFxvadInstallOwned" Sequence="execute"
                  Before="FxvadInstall"
-                 Condition="NOT REMOVE AND FXVADRECORD AND !FxvadDriver=3 AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2)"
+                 Condition="NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2)))"
                  Value="&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; install --owned-only --msi-user &quot;[UserSID]&quot;" />
     <SetProperty Id="FxvadInstallRollback" Sequence="execute" Before="FxvadInstallRollback"
-                 Condition="&amp;FxvadDriver=3 AND FXVADRUNID"
+                 Condition="&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3) AND FXVADRUNID"
                  Value="&quot;[INSTALLFOLDER]crossfx-driver-setup.exe&quot; rollback --record-id [FXVADRUNID]" />
     <CustomAction Id="FxvadInstallRollback" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
                   DllEntry="WixQuietExec" Execute="rollback" Impersonate="no" Return="ignore" />
@@ -424,11 +440,11 @@
                   Execute="immediate" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="FxvadRunInit" Before="InstallInitialize"
-              Condition="&amp;FxvadDriver=3 OR (NOT REMOVE AND FXVADRECORD AND !FxvadDriver=3 AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2))" />
+              Condition="(&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3)) OR (NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2))))" />
       <Custom Action="FxvadInstallRollback" Before="FxvadInstall"
-              Condition="&amp;FxvadDriver=3 AND FXVADRUNID" />
+              Condition="&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3) AND FXVADRUNID" />
       <Custom Action="FxvadInstall" Before="InstallFinalize"
-              Condition="&amp;FxvadDriver=3 OR (NOT REMOVE AND FXVADRECORD AND !FxvadDriver=3 AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2))" />
+              Condition="(&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3)) OR (NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2))))" />
       <Custom Action="FxvadRestartCheck" After="InstallFinalize"
               Condition="FXVADRUNSTART AND NOT REMOVE~=&quot;ALL&quot;" />
     </InstallExecuteSequence>
@@ -499,7 +515,7 @@
          text. -->
 <?ifdef Fxvad?>
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
-              Value="If you chose FxSound LLC's driver, CrossFX plays through it; if it could not be installed, CrossFX says why when it starts. Otherwise it plays through a virtual cable such as VB-Audio's VB-CABLE (https://vb-audio.com/Cable/). While the original FxSound runs, CrossFX leaves the speakers to it." />
+              Value="If you chose FxSound LLC's driver, CrossFX plays through it; if it could not be installed, CrossFX says why when it starts. Otherwise it plays through the original FxSound's driver, if the original is installed, or a virtual cable such as VB-Audio's VB-CABLE (https://vb-audio.com/Cable/). While the original FxSound runs, CrossFX leaves the speakers to it." />
 <?else?>
     <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
               Value="CrossFX needs a virtual playback device, which it does not install: VB-Audio's VB-CABLE (https://vb-audio.com/Cable/) or another virtual cable, or the FxSound Audio Enhancer driver that comes with the original FxSound. While the original FxSound runs, CrossFX leaves the speakers to it." />

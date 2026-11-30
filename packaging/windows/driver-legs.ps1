@@ -41,13 +41,17 @@
     none: the helper's FxvadOutcome a failure, msiexec 0 all the same (Return="ignore"), nothing
     of the driver on the system; A or B: a record committed whose RecordId is the run's id, then a
     same-version upgrade (-CiServerMsiRebuild, a second build of the same version, whose product
-    code differs) that keeps the RecordId, then the uninstall's silent default (remove on the
-    dry run's 0) removes the devnode, the package and the record.
+    code differs) that keeps the RecordId, a maintenance run and a repair (REINSTALL=ALL) that
+    both run "install --owned-only" and keep the record and the devnode, then Modify with
+    REMOVE=FxvadDriver, whose FxvadRemove removes the devnode, the package and the record while
+    the licences stay; the uninstall then runs FxvadRemove with nothing left to remove. In branch
+    none the uninstall's silent default (remove on the dry run's 0) has nothing to remove either.
 
     T-C4r: the CI-only .msi, msiexec /qn ADDLOCAL=ALL CROSSFXCIFAILAFTERDRIVER=1: a deferred
     action of that build fails right after FxvadInstall, so the installation is rolled back
-    (msiexec 1603) and FxvadInstallRollback runs "rollback --record-id <the run's id>": nothing
-    of CrossFX and nothing of the driver is left.
+    (msiexec 1603) and FxvadInstallRollback runs "rollback --record-id <the run's id>", shown by
+    the helper's own rollback line in the log: nothing of CrossFX and nothing of the driver is
+    left. Only branch A or B shows the rollback undoing a device.
 
     T-C10m: the CI-only .msi with ADDLOCAL=ALL, upgraded to a .msi without the driver
     (-NoDriverMsi, bundle = false, built with -d DriverLicenceDir), then uninstalled. The
@@ -417,7 +421,9 @@ function Get-RunId([string]$text, [string]$what) {
     return $found.Groups[1].Value
 }
 
-# A deferred action of the package ran (Windows Installer logs the op as the script runs it).
+# A deferred action of the package ran (Windows Installer logs the op as the script runs it). In a
+# major upgrade the old version's removal logs into the same /l*v file, so the old version's
+# FxvadRemove shows here too (pb4); "Skipping action" lines say nothing of which product they are.
 function Test-ActionRan([string]$text, [string]$action) {
     return $text.Contains("Executing op: CustomActionSchedule(Action=$action,")
 }
@@ -497,11 +503,40 @@ if ($Leg -contains 'T-C4m') {
         $code = Install-Msi $CiServerMsiRebuild '' $upgradeLog
         Assert ($code -eq 0) "$name's same-version upgrade exited with $code"
         $upgradeText = Get-LogText $upgradeLog
-        Assert ($upgradeText.Contains('Skipping action: FxvadRemove (condition is false)')) "$name's upgrade ran the old version's FxvadRemove"
+        Assert (-not (Test-ActionRan $upgradeText 'FxvadRemove')) "$name's upgrade ran the old version's FxvadRemove"
         Assert ((Get-RunId $upgradeText "$name's upgrade") -ne $runId) "$name's upgrade reused the run id"
         Assert-Committed "$name's upgrade" $runId
         Assert ((Get-HklmValue $recordKey 'DeviceInstanceId') -eq $instance) "$name's upgrade changed the devnode"
         $CiServerMsi = $CiServerMsiRebuild
+        # The maintenance branches (section 3.5 items 3 and 6; fix round 1 of wave 3a, pb6, pb8).
+        # A maintenance run that leaves the feature as it is, then a repair: both "install
+        # --owned-only", never "install" with a new id, and the record and the devnode stay.
+        foreach ($pass in @(@('maintenance', ''), @('repair', 'REINSTALL=ALL REINSTALLMODE=omus'))) {
+            $passLog = Join-Path $LogDir "$name-$($pass[0]).log"
+            $code = Install-Msi $CiServerMsi $pass[1] $passLog
+            Assert ($code -eq 0) "$name's $($pass[0]) exited with $code"
+            $passText = Get-LogText $passLog
+            Assert (Test-ActionRan $passText 'FxvadInstall') "$name's $($pass[0]) did not run FxvadInstall"
+            Assert ($passText.Contains('install --owned-only')) "$name's $($pass[0]) did not run install --owned-only"
+            Assert (-not $passText.Contains('crossfx-driver-setup.exe" install --record-id')) "$name's $($pass[0]) ran a full install"
+            Assert (-not (Test-ActionRan $passText 'FxvadRemove')) "$name's $($pass[0]) ran FxvadRemove"
+            Assert-Committed "$name's $($pass[0])" $runId
+            Assert ((Get-HklmValue $recordKey 'DeviceInstanceId') -eq $instance) "$name's $($pass[0]) changed the devnode"
+        }
+        # Modify removes the driver feature: FxvadRemove's dry run says 0 and "remove" takes the
+        # devnode, the package and the record; Windows Installer takes the package files; the
+        # licences stay with CrossFX (the main feature's).
+        $modifyLog = Join-Path $LogDir "$name-modify-remove.log"
+        $code = Install-Msi $CiServerMsi 'REMOVE=FxvadDriver' $modifyLog
+        Assert ($code -eq 0 -or $code -eq 3010) "$name's Modify (REMOVE=FxvadDriver) exited with $code"
+        $modifyText = Get-LogText $modifyLog
+        Assert (Test-ActionRan $modifyText 'FxvadRemove') "$name's Modify did not run FxvadRemove"
+        Assert (-not (Test-ActionRan $modifyText 'FxvadInstall')) "$name's Modify ran FxvadInstall"
+        Assert-NoDriver "$name's Modify"
+        foreach ($relative in $driverLicences) {
+            Assert (Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf) "$name's Modify removed $relative"
+        }
+        Assert ((Get-HklmValue $crossFxKey 'Edition') -eq 'msi') "$name's Modify removed the edition"
     }
     $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
     Uninstall-Msi $CiServerMsi $uninstallLog
@@ -525,6 +560,15 @@ if ($Leg -contains 'T-C4r') {
     Assert (Test-ActionRan $text 'FxvadInstall') "$name did not run FxvadInstall"
     Assert ($text.Contains("rollback --record-id $runId")) "$name's rollback did not name the run's id"
     Assert ($text.Contains('CiFailAfterFxvadInstall')) "$name's failing action did not run"
+    # The rollback action ran (pb5), not only its scheduling: its command line above is logged
+    # when the script records the op, so the proof is the helper's own "rollback" line, which
+    # WixQuietExec logs as the helper runs. Branch none: the helper's install rolled itself back
+    # and deleted the record, so rollback finds none; only branch A or B shows it undoing a device.
+    if ($Branch -eq 'none') {
+        Assert ($text.Contains('no record: nothing of that run to undo')) "$name's FxvadInstallRollback did not run"
+    } else {
+        Assert ($text.Contains("rollback of the run $runId")) "$name's FxvadInstallRollback did not undo the run"
+    }
     $outcome = Get-OutcomeSince $since
     Write-Host "  msiexec exit code $code, run id $runId, the helper's FxvadOutcome $outcome"
     # Nothing of CrossFX, nothing of the driver.
@@ -575,7 +619,7 @@ if ($Leg -contains 'T-C10m') {
     $code = Install-Msi $NoDriverMsi '' $upgradeLog
     Assert ($code -eq 0) "$name's upgrade to the .msi without the driver exited with $code"
     $upgradeText = Get-LogText $upgradeLog
-    Assert ($upgradeText.Contains('Skipping action: FxvadRemove (condition is false)')) "$name's upgrade ran the old version's FxvadRemove"
+    Assert (-not (Test-ActionRan $upgradeText 'FxvadRemove')) "$name's upgrade ran the old version's FxvadRemove"
     Assert ((Get-HklmValue $crossFxKey 'Edition') -eq 'msi') "$name's upgrade recorded no Edition = msi"
     Assert ((Get-HklmValue $crossFxKey 'FxvadBundled') -eq 0) "$name's upgrade did not record FxvadBundled = 0"
     foreach ($relative in $packageFiles) {

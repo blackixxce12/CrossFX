@@ -440,6 +440,15 @@ fn the_packages_driver_feature_is_1_1_0s() {
             "the description lacks {wanted}"
         );
     }
+    // The source by repository, tag and commit, as the setup program's driver page has it (section
+    // 12.4; pc4): crossfx.iss's two defines, which fxvad_manifest.rs holds to manifest.toml.
+    let iss = text("crossfx.iss");
+    let source = format!(
+        "fxsound-driver {}, commit {};",
+        define(&iss, "FxvadSourceTag"),
+        define(&iss, "FxvadSourceCommit")
+    );
+    assert!(description.contains(&source), "{description}");
     let levels = tags(&wxs, "Level");
     let level = |value: &str| -> Vec<&str> {
         levels
@@ -448,13 +457,19 @@ fn the_packages_driver_feature_is_1_1_0s() {
             .map(|tag| attribute(tag, "Condition").expect("a Level has a Condition"))
             .collect()
     };
-    assert_eq!(level("101"), ["UILevel &lt; 5"]);
     let hidden = level("0");
     assert_eq!(
         hidden.len(),
         2,
         "the server build's condition and the release one's"
     );
+    // The 101 rows exclude the 0 rows of their own form (pb2): the Condition table orders no two
+    // true rows.
+    let silent: Vec<String> = hidden
+        .iter()
+        .map(|zero| format!("UILevel &lt; 5 AND NOT ({zero})"))
+        .collect();
+    assert_eq!(level("101"), silent);
     for condition in &hidden {
         assert!(condition.starts_with("NOT Installed AND ("), "{condition}");
         assert!(condition.contains("FXSOUNDINSTALLED"), "{condition}");
@@ -615,16 +630,61 @@ fn the_packages_driver_steps_are_1_1_0s() {
     place("FxvadRestartCheck", "After", "InstallFinalize");
     place("FxvadRunInit", "Before", "InstallInitialize");
     let condition = |tag: &str| attribute(tag, "Condition").unwrap_or("").to_owned();
-    let new_device = "&amp;FxvadDriver=3";
-    let owned = "NOT REMOVE AND FXVADRECORD AND !FxvadDriver=3 AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2)";
-    assert_eq!(
-        condition(custom("FxvadInstall")[0]),
-        format!("{new_device} OR ({owned})")
-    );
+    // "install" for the feature chosen in this run, never in a repair, which the record governs
+    // with "install --owned-only" (section 3.5 item 6; pb8).
+    let new_device = "&amp;FxvadDriver=3 AND NOT (REINSTALL AND !FxvadDriver=3)";
+    let owned = "NOT REMOVE AND !FxvadDriver=3 AND (REINSTALL OR (FXVADRECORD AND NOT (&amp;FxvadDriver=3) AND NOT (&amp;FxvadDriver=2)))";
+    for action in ["FxvadInstall", "FxvadRunInit"] {
+        assert_eq!(
+            condition(custom(action)[0]),
+            format!("({new_device}) OR ({owned})"),
+            "{action}"
+        );
+    }
     assert_eq!(
         condition(custom("FxvadInstallRollback")[0]),
         format!("{new_device} AND FXVADRUNID")
     );
+    let set_condition = |action: &str| -> String {
+        let tag = tags(&wxs, "SetProperty")
+            .into_iter()
+            .find(|tag| {
+                attribute(tag, "Action") == Some(action)
+                    || (attribute(tag, "Action").is_none()
+                        && attribute(tag, "Id").map(|id| format!("Set{id}")).as_deref()
+                            == Some(action))
+            })
+            .unwrap_or_else(|| panic!("no SetProperty {action}"));
+        attribute(tag, "Condition").unwrap_or("").to_owned()
+    };
+    assert_eq!(
+        set_condition("SetFxvadInstallNew"),
+        format!("{new_device} AND FXVADRUNID")
+    );
+    assert_eq!(
+        set_condition("SetFxvadInstallNewNoId"),
+        format!("{new_device} AND NOT FXVADRUNID")
+    );
+    assert_eq!(set_condition("SetFxvadInstallOwned"), owned);
+    assert_eq!(
+        set_condition("SetFxvadInstallRollback"),
+        format!("{new_device} AND FXVADRUNID")
+    );
+    // The stage never brings the driver tree or the helper into the main feature (F1; pb7, pc5).
+    let files = &wxs[wxs
+        .find("<Files Include=\"$(var.StageDir)\\**\">")
+        .expect("<Files>")..];
+    let files = &files[..files.find("</Files>").expect("</Files>")];
+    for excluded in [
+        r"$(var.StageDir)\crossfx.exe",
+        r"$(var.StageDir)\crossfx-driver-setup.exe",
+        r"$(var.StageDir)\drivers\**",
+    ] {
+        assert!(
+            files.contains(&format!("<Exclude Files=\"{excluded}\" />")),
+            "the stage's wildcard does not exclude {excluded}"
+        );
+    }
     let removal: Vec<String> = custom("FxvadRemove").into_iter().map(condition).collect();
     assert_eq!(
         removal,
@@ -749,6 +809,11 @@ fn the_packages_driver_steps_are_1_1_0s() {
         exit_texts[0]
     );
     assert!(exit_texts[1].contains("which it does not install"));
+    // The original FxSound's driver, where the feature is not offered because it is installed
+    // (pb1).
+    assert!(exit_texts[0].contains(
+        "Otherwise it plays through the original FxSound's driver, if the original is installed, or a virtual cable"
+    ));
     assert!(common.contains(exit_texts[1]) && !common.contains(exit_texts[0]));
     for text in &exit_texts {
         assert!(text.contains("https://vb-audio.com/Cable/"));
@@ -767,6 +832,8 @@ fn the_packages_driver_steps_are_1_1_0s() {
         "FxSound LLC's FxSound Audio Enhancer driver",
         "a separate program under its own licences",
         "drivers\\fxvad\\LICENSE",
+        // Only where the feature is offered (pb9): Level 0 hides it.
+        "Where this computer can use the driver, the page after this one lets you leave it out.",
     ] {
         assert!(lead.contains(wanted), "{lead}");
     }
@@ -1055,6 +1122,25 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
     assert!(legs.contains("[ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m')]"));
     assert!(legs.contains("$code = Install-Msi $PublishedMsi '' $log"));
     assert!(legs.contains("Install-Msi $CiServerMsi 'ADDLOCAL=ALL' $log"));
+    // The old version's FxvadRemove is looked for as an op that ran (pb4), never as a "Skipping
+    // action" line, which the new version's own sequence logs too.
+    assert!(!legs.contains("Skipping action: FxvadRemove"));
+    assert_eq!(
+        legs.matches("Assert (-not (Test-ActionRan $upgradeText 'FxvadRemove'))")
+            .count(),
+        2
+    );
+    // T-C4r proves the rollback ran by the helper's own rollback lines (pb5).
+    let engine = fs::read_to_string(repo().join("crates/crossfx-driver-setup/src/engine.rs"))
+        .expect("the helper's engine");
+    assert!(legs.contains("$text.Contains('no record: nothing of that run to undo')"));
+    assert!(engine.contains("run.say(\"no record: nothing of that run to undo\");"));
+    assert!(legs.contains("$text.Contains(\"rollback of the run $runId\")"));
+    assert!(engine.contains("run.say(format!(\"rollback of the run {id}\"));"));
+    // T-C4m runs the maintenance branches (pb6, pb8): a maintenance run, a repair, and Modify
+    // removing the driver feature.
+    assert!(legs.contains("@('repair', 'REINSTALL=ALL REINSTALLMODE=omus')"));
+    assert!(legs.contains("Install-Msi $CiServerMsi 'REMOVE=FxvadDriver' $modifyLog"));
     assert!(legs.contains("'ADDLOCAL=ALL CROSSFXCIFAILAFTERDRIVER=1'"));
     let wxs = text("crossfx.wxs");
     let fail = tags(&wxs, "Custom")

@@ -258,7 +258,7 @@ function Get-ImportedDlls([string]$path) {
 # with -d Fxvad=1; W4 builds it) passes $MsiDriverLicenceLead as $lead: one paragraph before the
 # licence, the .msi's form of the setup program's LicenseLabel3 sentence (driver design rev 3,
 # section 3.5 item 4). No acceptance of the driver's terms is asked (A5).
-$MsiDriverLicenceLead = "This package also contains FxSound LLC's FxSound Audio Enhancer driver, a separate program under its own licences, which it installs as drivers\fxvad\LICENSE, license.rtf and NOTICE.txt in CrossFX's folder. The page after this one lets you leave the driver out."
+$MsiDriverLicenceLead = "This package also contains FxSound LLC's FxSound Audio Enhancer driver, a separate program under its own licences, which it installs as drivers\fxvad\LICENSE, license.rtf and NOTICE.txt in CrossFX's folder. Where this computer can use the driver, the page after this one lets you leave it out."
 
 function ConvertTo-Rtf([string]$text, [string]$lead = '') {
     if ($lead) {
@@ -442,23 +442,25 @@ if ($Binary) {
     }
     $exe = Join-Path $root 'target\release\crossfx.exe'
     $helper = Join-Path $root 'target\release\crossfx-driver-setup.exe'
-    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
-        throw "$helper does not exist"
-    }
-    # The helper says "CrossFX <version>", never FxSound LLC's product name.
-    $helperSaid = Get-VersionOutput $helper
-    if ($helperSaid -cne "CrossFX $treeVersion") {
-        throw "build-windows.ps1: $helper says '$helperSaid', but Cargo.toml is at $treeVersion"
-    }
-    $helperRuntime = @(Get-ImportedDlls $helper | Where-Object { $_ -match '^(vcruntime|msvcp|concrt)\d' })
-    if ($helperRuntime.Count -gt 0) {
-        throw "$helper needs $($helperRuntime -join ', '); it must link the C runtime statically"
-    }
-    Write-Host "$helper --version: $helperSaid"
 }
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "$exe does not exist"
 }
+if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+    throw "$helper does not exist"
+}
+# The helper, built here or beside -Binary, is this tree's and needs no C runtime DLL, as the
+# program below: it says "CrossFX <version>", never FxSound LLC's product name (fix round 1 of
+# wave 3a, pc6: -Binary's helper is checked too).
+$helperSaid = Get-VersionOutput $helper
+if ($helperSaid -cne "CrossFX $treeVersion") {
+    throw "build-windows.ps1: $helper says '$helperSaid', but Cargo.toml is at $treeVersion"
+}
+$helperRuntime = @(Get-ImportedDlls $helper | Where-Object { $_ -match '^(vcruntime|msvcp|concrt)\d' })
+if ($helperRuntime.Count -gt 0) {
+    throw "$helper needs $($helperRuntime -join ', '); it must link the C runtime statically"
+}
+Write-Host "$helper --version: $helperSaid"
 
 # The binary has to be this tree's: `crossfx --version` prints "crossfx <version>".
 $said = Get-VersionOutput $exe
