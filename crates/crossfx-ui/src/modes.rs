@@ -304,7 +304,7 @@ const CAPTION_SOURCE: &str = "Source";
 const DRIVER_SOURCE: &str = "Source as published by FxSound LLC (fxsound-driver v14.1.0.0, commit \
                              2771cd28), at the address below. The shipped binary was built by \
                              FxSound LLC in 2021 and predates that tag.";
-/// Where FxSound LLC publishes the driver's source: the address under [`DRIVER_SOURCE`].
+/// Where FxSound LLC publishes the driver's source: the address under the source paragraph.
 pub const DRIVER_SOURCE_URL: &str = "https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0";
 const CAPTION_LICENCES: &str = "Licences";
 const DRIVER_LICENCES: &str = "The driver comes under two licences: the GNU Affero General Public \
@@ -684,7 +684,7 @@ pub struct ModeDetails {
 
 /// `entry`'s Details dialog on `pane`. Entry 1's is its one paragraph (§7.0); entry 2's is its
 /// long forms, and while no cable is installed what VB-CABLE is and that CrossFX does not install
-/// it (the reason's remedy); entries 3 and 4's is [`driver_details`].
+/// it (the reason's remedy); entries 3 and 4's is the driver design's dialog (built by `driver_details`).
 #[must_use]
 pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
     let title = tr(DETAILS_TITLE);
