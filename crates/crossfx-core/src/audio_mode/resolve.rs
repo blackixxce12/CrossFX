@@ -428,6 +428,9 @@ pub struct Resolution {
     pub entries: [EntryStatus; 4],
     /// The selector design's `apo_offer` (§7.5): never in 1.1.0.
     pub apo_offer: bool,
+    /// The facts it was resolved on: what notice A9's decision ([`a9`]) and the status read beside
+    /// it.
+    pub facts: ModeFacts,
 }
 
 impl Resolution {
@@ -463,6 +466,7 @@ pub fn resolve(chosen: &AudioMode, facts: &ModeFacts) -> Resolution {
         unavailable,
         entries,
         apo_offer: facts.apo.offer(),
+        facts: *facts,
     }
 }
 
