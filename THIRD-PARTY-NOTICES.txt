@@ -1,16 +1,20 @@
 THIRD-PARTY NOTICES
 ===================
 
-CrossFX itself is AGPL-3.0-or-later (LICENSE). The crossfx binary is also built from the
-Rust crates listed below, each under a licence of its own, which requires its text and
-copyright notice to accompany copies of the binary: they follow. The notices of the
-RNNoise code and of the faces compiled into the binary are shipped beside this file.
+CrossFX itself is AGPL-3.0-or-later (LICENSE). The crossfx binary, and on Windows the
+driver helper crossfx-driver-setup.exe and the .msi's crossfx_msi_actions.dll, are also
+built from the Rust crates listed below, each under a licence of its own, which
+requires its text and copyright notice to accompany copies of the binaries: they
+follow. The notices of the RNNoise code and of the faces compiled into the crossfx
+binary are shipped beside this file.
 
 The crates are those that cargo tree, given the target and the package selection of
-each build of a shipped binary, lists under crossfx-app through normal dependencies:
-"cargo build --release --bin crossfx", which selects every crate of the workspace, as
-Fedora's %cargo_build does, for x86_64 and aarch64 Linux, and
-"cargo build --release -p crossfx-app" for x86_64 Windows, all from Cargo.lock.
+each build of a shipped binary, lists under crossfx-app, crossfx-driver-setup and
+crossfx-msi-actions through normal dependencies: "cargo build --release --bin
+crossfx", which selects every crate of the workspace, as Fedora's %cargo_build does,
+for x86_64 and aarch64 Linux, and "cargo build --release" with -p crossfx-app, with
+-p crossfx-driver-setup and with -p crossfx-msi-actions, each on its own, for x86_64
+Windows, all from Cargo.lock.
 CrossFX's own crates are left out. The proc-macro crates among them generate part of
 the code while it is built, and are listed with the crates they depend on.
 

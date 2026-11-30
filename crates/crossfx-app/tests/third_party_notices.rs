@@ -16,7 +16,8 @@
 //! either variable the comparison is not made and the test passes with a note: a package build's
 //! check, which has only its own target's crates and no network, runs the workspace's tests too.
 //!
-//! The crates are those `cargo tree -e normal --target <target>` lists under `crossfx-app` for
+//! The crates are those `cargo tree -e normal --target <target>` lists under a shipped package
+//! ([`SHIPPED`]: `crossfx-app`, and on Windows the driver helper and the `.msi`'s DLL) for
 //! each build of a shipped binary ([`BUILDS`]), with the package selection that build uses; the
 //! workspace's own crates are left out, and a proc-macro crate that generates part of the code is
 //! kept, with what it depends on. Each crate's texts are those its sources ship in the cargo
@@ -39,12 +40,21 @@ use serde_json::Value;
 /// the binary of the tarball, `.deb` and RPM; `packaging/build-tarball.sh`; `packaging/PKGBUILD`;
 /// `packaging/debian/rules`, on amd64 and arm64) and Fedora's `%cargo_build` select every member
 /// of the workspace; on Windows `packaging/windows/build-windows.ps1` runs
-/// `cargo build --release --locked -p crossfx-app` for the setup, `.msi` and `.zip`.
-const BUILDS: [(&str, &[&str]); 3] = [
+/// `cargo build --release --locked -p crossfx-app` for the setup, `.msi` and `.zip`, and, each in a
+/// command of its own, `-p crossfx-driver-setup` (the driver helper both installers carry) and
+/// `-p crossfx-msi-actions` (the `.msi`'s custom actions; driver design rev 3 §3.1, W4).
+const BUILDS: [(&str, &[&str]); 5] = [
     ("x86_64-unknown-linux-gnu", &["--workspace"]),
     ("aarch64-unknown-linux-gnu", &["--workspace"]),
     ("x86_64-pc-windows-msvc", &["-p", "crossfx-app"]),
+    ("x86_64-pc-windows-msvc", &["-p", "crossfx-driver-setup"]),
+    ("x86_64-pc-windows-msvc", &["-p", "crossfx-msi-actions"]),
 ];
+
+/// The workspace's packages whose binaries ship: `crossfx`, and on Windows
+/// `crossfx-driver-setup.exe` and `crossfx_msi_actions.dll` (empty libraries on Linux, which a
+/// Linux build lists with no dependency under them).
+const SHIPPED: [&str; 3] = ["crossfx-app", "crossfx-driver-setup", "crossfx-msi-actions"];
 
 /// The prefixes, in lower case, of the names of the files that carry a crate's licence or notice.
 const PREFIXES: [&str; 6] = [
@@ -149,7 +159,7 @@ fn packages() -> HashMap<(String, String), Krate> {
         .collect()
 }
 
-/// The `(name, version)` of every package `cargo tree` lists under `crossfx-app` for `target`
+/// The `(name, version)` of every package `cargo tree` lists under a [`SHIPPED`] package for `target`
 /// with the package `selection` of a build, through normal dependencies, the workspace's own
 /// among them.
 fn compiled_in(target: &str, selection: &[&str]) -> BTreeSet<(String, String)> {
@@ -178,7 +188,7 @@ fn compiled_in(target: &str, selection: &[&str]) -> BTreeSet<(String, String)> {
             continue;
         };
         if &line[..depth_end] == "0" {
-            under_app = name == "crossfx-app";
+            under_app = SHIPPED.contains(&name);
         }
         if under_app {
             let version = version
@@ -189,7 +199,7 @@ fn compiled_in(target: &str, selection: &[&str]) -> BTreeSet<(String, String)> {
     }
     assert!(
         !found.is_empty(),
-        "cargo tree lists nothing under crossfx-app for {target}"
+        "cargo tree lists nothing under {selection:?} for {target}"
     );
     found
 }
@@ -549,16 +559,20 @@ fn generate() -> String {
         "THIRD-PARTY NOTICES\n\
          ===================\n\
          \n\
-         CrossFX itself is AGPL-3.0-or-later (LICENSE). The crossfx binary is also built from the\n\
-         Rust crates listed below, each under a licence of its own, which requires its text and\n\
-         copyright notice to accompany copies of the binary: they follow. The notices of the\n\
-         RNNoise code and of the faces compiled into the binary are shipped beside this file.\n\
+         CrossFX itself is AGPL-3.0-or-later (LICENSE). The crossfx binary, and on Windows the\n\
+         driver helper crossfx-driver-setup.exe and the .msi's crossfx_msi_actions.dll, are also\n\
+         built from the Rust crates listed below, each under a licence of its own, which\n\
+         requires its text and copyright notice to accompany copies of the binaries: they\n\
+         follow. The notices of the RNNoise code and of the faces compiled into the crossfx\n\
+         binary are shipped beside this file.\n\
          \n\
          The crates are those that cargo tree, given the target and the package selection of\n\
-         each build of a shipped binary, lists under crossfx-app through normal dependencies:\n\
-         \"cargo build --release --bin crossfx\", which selects every crate of the workspace, as\n\
-         Fedora's %cargo_build does, for x86_64 and aarch64 Linux, and\n\
-         \"cargo build --release -p crossfx-app\" for x86_64 Windows, all from Cargo.lock.\n\
+         each build of a shipped binary, lists under crossfx-app, crossfx-driver-setup and\n\
+         crossfx-msi-actions through normal dependencies: \"cargo build --release --bin\n\
+         crossfx\", which selects every crate of the workspace, as Fedora's %cargo_build does,\n\
+         for x86_64 and aarch64 Linux, and \"cargo build --release\" with -p crossfx-app, with\n\
+         -p crossfx-driver-setup and with -p crossfx-msi-actions, each on its own, for x86_64\n\
+         Windows, all from Cargo.lock.\n\
          CrossFX's own crates are left out. The proc-macro crates among them generate part of\n\
          the code while it is built, and are listed with the crates they depend on.\n\
          \n\

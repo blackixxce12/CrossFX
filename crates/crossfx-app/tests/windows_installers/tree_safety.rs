@@ -458,6 +458,24 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
         2,
         "the fetch check's test fixtures",
     ),
+    (
+        "packaging/windows/build-windows.ps1",
+        Rule::Forbidden,
+        1,
+        "the help text of T-B2, which refuses FxSound's installer tools in any payload",
+    ),
+    (
+        "packaging/windows/payload-checks.ps1",
+        Rule::Forbidden,
+        1,
+        "T-B2's pattern of FxSound's installer tools, which fails a build that packs one",
+    ),
+    (
+        "packaging/windows/test-payload-checks.ps1",
+        Rule::Forbidden,
+        3,
+        "made-up file names that T-B2's test expects to fail",
+    ),
 ];
 
 #[test]
