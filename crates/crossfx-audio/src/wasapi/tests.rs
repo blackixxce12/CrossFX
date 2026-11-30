@@ -3539,6 +3539,84 @@ fn once_the_original_fxsound_is_gone_a_default_it_was_killed_holding_is_given_ba
     assert_eq!(h.did(), every_role(OUT, &speakers().id));
 }
 
+/// Review N2: on the cable with the power on, the calls' role falls onto FxSound's device while the
+/// lane holds its claim, so nothing looks at it then (`Engine::seen_left` is kept). The power goes
+/// off, the original FxSound — installed — starts and takes every role, and is killed: what it
+/// leaves on its device is its own (K8), never given back on the strength of the mark from before
+/// it ran.
+#[test]
+fn a_fallback_seen_before_an_installed_original_ran_never_gives_back_its_default() {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![
+            speakers(),
+            headphones(),
+            fxsound(),
+            cable_in.clone(),
+            cable_out,
+            microphone(),
+        ],
+        playback_on(&speakers().id, &headphones().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            audio_mode: AudioMode::Cable,
+            ..StartOptions::default()
+        },
+    );
+    h.fake().scan.install.original_installed = true;
+    h.start();
+    h.tick(PICK_WAIT + REPAIR_PATIENCE);
+    assert_eq!(
+        h.defaults(OUT).get(Role::Console),
+        Some(cable_in.id.as_str()),
+        "the lane holds the playback roles on the cable: {:?}",
+        h.did()
+    );
+    // The headphones go: Windows moves the calls onto FxSound's device.
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != headphones().id);
+    h.fake()
+        .defaults
+        .output
+        .set(Role::Communications, Some(fxsound().id));
+    h.burst([
+        Event::Devices,
+        Event::DefaultChanged {
+            direction: OUT,
+            role: Role::Communications,
+            id: Some(fxsound().id),
+        },
+    ]);
+    h.tick(SUPERVISOR_PERIOD);
+    // The power goes off: the lane gives its playback roles back.
+    h.send(UiToAudio::DetachLane(OUT));
+    h.tick(SUPERVISOR_PERIOD);
+    // The original starts and takes every role.
+    h.fake().original = Some("FxSound.exe (process 12364)".to_owned());
+    h.fake().defaults.output = all_roles(&fxsound().id);
+    h.tick(ORIGINAL_FALLBACK);
+    assert!(
+        h.engine.original.is_some(),
+        "a cable lane looks for it every 30 s"
+    );
+    h.forget();
+    // It is killed holding them.
+    h.fake().original = None;
+    h.tick(ORIGINAL_EVERY);
+    for _ in 0..=(REPAIR_PATIENCE.as_millis() / SUPERVISOR_PERIOD.as_millis()) {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert!(
+        !h.did()
+            .iter()
+            .any(|did| matches!(did, Did::SetDefault(OUT, ..))),
+        "the installed original's defaults are its own: {:?}",
+        h.did()
+    );
+    assert_eq!(h.defaults(OUT), all_roles(&fxsound().id));
+}
+
 #[test]
 fn a_default_a_killed_run_left_on_the_virtual_device_is_given_back_once_the_app_has_spoken() {
     // The power was left off, and a run before this one was killed holding the default: its

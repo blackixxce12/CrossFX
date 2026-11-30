@@ -1584,8 +1584,12 @@ pub(crate) struct Engine<S: System> {
     crossfx_ours: Vec<String>,
     /// An FxSound playback endpoint this run saw a default left on by no program: Windows' fallback
     /// onto it after the device the role was on went ([`Self::decide_default`]), or an original
-    /// FxSound that is not installed quitting while it held it. Beside the claimed-defaults record, the only FxSound endpoint [`Self::left_behind`] gives
-    /// a default back from (the driver design §4.8, "the record or the lane says").
+    /// FxSound that is not installed quitting while it held it. Beside the claimed-defaults record,
+    /// the only FxSound endpoint [`Self::left_behind`] gives a default back from (the driver
+    /// design §4.8, "the record or the lane says"). Forgotten once looked at
+    /// ([`Self::repair_defaults`]) and whenever the original FxSound starts or an installed one
+    /// quits ([`Self::check_original`]): what the original holds then is its own (K8), never a
+    /// mark from before it ran (review N2).
     seen_left: Option<String>,
     /// Every FxSound endpoint id this run has listed, gone or not: whether a role Windows moved
     /// came off the original FxSound's own device ([`Self::decide_default`]), whose defaults are its
@@ -2218,6 +2222,9 @@ impl<S: System> Engine<S> {
                     "the original FxSound runs ({original}) and holds the virtual device: the \
                      output lane stands aside until it quits"
                 );
+                // Whatever this run saw left on an FxSound endpoint before is the original's
+                // now: a default it takes there is its own (K8, review N2).
+                self.seen_left = None;
                 self.notify(AudioToUi::Warning {
                     direction: Some(DeviceDirection::Output),
                     message: crossfx_core::i18n::tr(ORIGINAL_FXSOUND_RUNNING),
@@ -2230,14 +2237,18 @@ impl<S: System> Engine<S> {
                 // moment to take over, as at the start — and only where it is not installed: an
                 // installed original is started again, and its device and defaults are its own
                 // (K8, §4.5).
-                if !self.scan.install.original_installed {
+                self.seen_left = if self.scan.install.original_installed {
+                    // An installed original's defaults stay its own, a mark from before it ran
+                    // included (review N2).
+                    None
+                } else {
                     let current = self.system.defaults(DeviceDirection::Output);
-                    self.seen_left = Role::ALL
+                    Role::ALL
                         .into_iter()
                         .filter_map(|role| current.get(role))
                         .find(|id| self.is_driver(id))
-                        .map(str::to_owned);
-                }
+                        .map(str::to_owned)
+                };
                 let due = now + REPAIR_PATIENCE;
                 self.repair_due = Some(self.repair_due.map_or(due, |pending| pending.min(due)));
             }
@@ -4990,7 +5001,7 @@ impl<S: System> Engine<S> {
             }
             let current = self.system.defaults(direction);
             *self.defaults.get_mut(direction) = current.clone();
-            let Some(endpoint) = self.left_behind(direction, &current) else {
+            let Some((endpoint, by_record)) = self.left_behind_by(direction, &current) else {
                 // Nothing there of CrossFX's: a record that says otherwise is out of date.
                 if self.claimed.get(direction).is_some() {
                     self.keep_claimed(direction, None);
@@ -5003,16 +5014,22 @@ impl<S: System> Engine<S> {
             );
             let claim = Claim::new(endpoint.clone());
             self.give_back(direction, &claim);
-            if self.claimed.get(direction).is_some() && claim.holds(self.defaults.get(direction)) {
+            if self.claimed.get(direction).is_none() {
+                continue;
+            }
+            if !by_record {
+                // The endpoint is one this run saw left by no program (`Self::seen_left`), not
+                // the record's: the record, whose own device holds no role or is gone and not
+                // found again, is out of date — and never re-pointed to an endpoint it did not
+                // name, which may be the original FxSound's own device (K8, review N1).
+                self.keep_claimed(direction, None);
+            } else if claim.holds(self.defaults.get(direction)) {
                 // Nothing to give it back to yet: the record goes on naming the endpoint it stays
                 // on, under the id it has now (the same device under a new id, §4.3), so that the
                 // next start gives it back once there is somewhere to.
                 self.keep_claimed(direction, Some(&endpoint));
-            } else if self.claimed.get(direction).is_some()
-                && self.claimed.get(direction).as_deref() != Some(endpoint.as_str())
-            {
-                // Given back: the record named the same device under an id that is gone, or a
-                // device that no longer holds a role.
+            } else if self.claimed.get(direction).as_deref() != Some(endpoint.as_str()) {
+                // Given back: the record named the same device under an id that is gone.
                 self.keep_claimed(direction, None);
             }
         }
@@ -5062,17 +5079,31 @@ impl<S: System> Engine<S> {
     /// not installed quitting while it held it) is given back as 1.0 gave it back: nothing plays
     /// it then.
     fn left_behind(&self, direction: DeviceDirection, current: &Defaults) -> Option<String> {
+        self.left_behind_by(direction, current)
+            .map(|(endpoint, _)| endpoint)
+    }
+
+    /// [`Self::left_behind`], and whether the record named the endpoint: its own id, or the same
+    /// device under the new id [`Self::record_endpoint`] found for a gone one (`true`) — rather
+    /// than one this run saw left ([`Self::seen_left`], `false`). Only the former may stay in the
+    /// record ([`Self::repair_defaults`], review N1).
+    fn left_behind_by(
+        &self,
+        direction: DeviceDirection,
+        current: &Defaults,
+    ) -> Option<(String, bool)> {
         let seen = || {
             (direction == DeviceDirection::Output)
                 .then(|| self.seen_left.clone())
                 .flatten()
                 .filter(|endpoint| current.any_is(endpoint) && self.is_driver(endpoint))
+                .map(|endpoint| (endpoint, false))
         };
         let Some(recorded) = self.claimed.get(direction).clone() else {
             return seen();
         };
         if current.any_is(&recorded) {
-            return Some(recorded);
+            return Some((recorded, true));
         }
         let gone = !self
             .endpoints
@@ -5089,6 +5120,7 @@ impl<S: System> Engine<S> {
                      CrossFX installed is there as {endpoint}"
                 );
             })
+            .map(|endpoint| (endpoint, true))
             .or_else(seen)
     }
 
