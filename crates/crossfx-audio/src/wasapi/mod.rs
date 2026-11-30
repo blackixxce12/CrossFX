@@ -277,7 +277,7 @@ use crate::{
     ONE_HEADSET_ON_BOTH_LANES, ORIGINAL_FXSOUND_RUNNING, START_TIMEOUT, StartOptions,
 };
 
-pub use probe::probe;
+pub use probe::{ModeProbe, probe};
 
 use defaults::{Claim, Defaults, Echoes, Placed, Placements, Role};
 use endpoints::{Endpoint, VirtualDevice, VirtualKind};
@@ -968,28 +968,7 @@ impl System for Windows {
     /// The devnodes: every one the system enumerates and every FxSound endpoint's parent, each
     /// classified; a devnode with a disabled playback endpoint marked so — and the install's facts.
     fn driver_scan(&mut self, endpoints: &[Endpoint]) -> driver::Scan {
-        let parents: Vec<String> = endpoints
-            .iter()
-            .filter(|endpoint| endpoint.virtual_kind() == Some(VirtualKind::FxSound))
-            .filter_map(|endpoint| endpoint.devnode().map(str::to_owned))
-            .collect();
-        let disabled: Vec<String> = self
-            .enumerator
-            .disabled_ids(DeviceDirection::Output)
-            .iter()
-            .filter_map(|id| com::cfgmgr::parent_of(id))
-            .map(|parent| parent.instance_id)
-            .collect();
-        let mut devnodes = com::cfgmgr::driver_devnodes(&parents);
-        for devnode in &mut devnodes {
-            devnode.disabled_endpoint = disabled
-                .iter()
-                .any(|id| id.eq_ignore_ascii_case(&devnode.devnode.instance_id));
-        }
-        driver::Scan {
-            devnodes,
-            install: com::install::read(),
-        }
+        read_driver_scan(&self.enumerator, endpoints)
     }
 
     fn set_default(
@@ -1260,6 +1239,37 @@ impl System for Windows {
 
     fn keep_fxsound_levels(&mut self, levels: &level::Levels) {
         self.level_file.write(levels);
+    }
+}
+
+/// The devnodes: every one the system enumerates and every FxSound endpoint's parent, each
+/// classified; a devnode with a disabled playback endpoint marked so — and the install's facts.
+/// Read only (the configuration manager, the endpoints' parents, CrossFX's registry keys): the
+/// engine's scan and `--self-test`'s ([`probe::ModeProbe`]).
+pub(crate) fn read_driver_scan(
+    enumerator: &com::Enumerator,
+    endpoints: &[Endpoint],
+) -> driver::Scan {
+    let parents: Vec<String> = endpoints
+        .iter()
+        .filter(|endpoint| endpoint.virtual_kind() == Some(VirtualKind::FxSound))
+        .filter_map(|endpoint| endpoint.devnode().map(str::to_owned))
+        .collect();
+    let disabled: Vec<String> = enumerator
+        .disabled_ids(DeviceDirection::Output)
+        .iter()
+        .filter_map(|id| com::cfgmgr::parent_of(id))
+        .map(|parent| parent.instance_id)
+        .collect();
+    let mut devnodes = com::cfgmgr::driver_devnodes(&parents);
+    for devnode in &mut devnodes {
+        devnode.disabled_endpoint = disabled
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(&devnode.devnode.instance_id));
+    }
+    driver::Scan {
+        devnodes,
+        install: com::install::read(),
     }
 }
 

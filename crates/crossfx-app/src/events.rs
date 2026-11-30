@@ -124,6 +124,11 @@ pub enum AppEvent {
         reverb_reason: Option<&'static str>,
         script_seen: u32,
     },
+    /// The sound mode on Windows (item 3.5, the selector design §7.8): the `audio_mode` object of
+    /// the status, said when the choice, the effective entry, a reason or the original FxSound's
+    /// stand-aside changed. Never on Linux. (`apo` is a reserved event name, never said in 1.1.0:
+    /// the APO's facts do not change there.)
+    AudioMode(crate::commands::AudioModeStatus),
     /// The window was opened or hidden to the tray.
     Window { visible: bool },
     /// The instance is quitting; the stream ends right after this.
@@ -174,6 +179,7 @@ impl AppEvent {
             Self::WindowsParity { .. } => "windows_parity",
             Self::SpeedMode { .. } => "speed_mode",
             Self::Browser { .. } => "browser",
+            Self::AudioMode(_) => "audio_mode",
             Self::Window { .. } => "window",
             Self::Quit => "quit",
         }
@@ -380,6 +386,26 @@ impl AppEvent {
                 ("reverb_reason", Value::from(*reverb_reason)),
                 ("script_seen", Value::from(*script_seen)),
             ],
+            Self::AudioMode(status) => {
+                // Destructured in full, so a new field has to be given a place here.
+                let crate::commands::AudioModeStatus {
+                    chosen,
+                    effective,
+                    reason,
+                    waiting,
+                    entries,
+                } = status;
+                vec![
+                    ("chosen", Value::from(chosen.as_str())),
+                    ("effective", Value::from(*effective)),
+                    ("reason", Value::from(*reason)),
+                    ("waiting", Value::from(*waiting)),
+                    (
+                        "entries",
+                        serde_json::to_value(entries).unwrap_or(Value::Null),
+                    ),
+                ]
+            }
             Self::Window { visible } => vec![("visible", Value::from(*visible))],
             Self::Quit => Vec::new(),
         }
@@ -454,6 +480,8 @@ pub struct Published {
     echo_cancel: (bool, bool, String),
     /// The level of «Как в оригинальном FxSound LLC».
     windows_parity: WindowsParity,
+    /// The sound mode (Windows), as the status says it; `None` before the engine said it.
+    audio_mode: Option<crate::commands::AudioModeStatus>,
 }
 
 /// A lane's slot in the per-lane arrays.
@@ -505,6 +533,7 @@ impl Published {
             app.echo_cancel_detail(),
         ));
         said.extend(self.windows_parity(app.windows_parity()));
+        said.extend(self.audio_mode(app.audio_mode_status()));
         said
     }
 
@@ -515,6 +544,20 @@ impl Published {
             self.windows_parity = level;
             AppEvent::WindowsParity { level }
         })
+    }
+
+    /// The sound mode. Nothing is said for its going back to unknown, which only a new engine
+    /// does: the next resolution says it.
+    #[must_use = "the event is what tells the stream"]
+    pub(crate) fn audio_mode(
+        &mut self,
+        status: Option<crate::commands::AudioModeStatus>,
+    ) -> Option<AppEvent> {
+        if self.audio_mode == status {
+            return None;
+        }
+        self.audio_mode.clone_from(&status);
+        status.map(AppEvent::AudioMode)
     }
 
     /// The power button.

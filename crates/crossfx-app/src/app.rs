@@ -32,6 +32,7 @@ use crossfx_ui::{
         CalibrationAction, CalibrationView, ExportState, ImportState, ImportSummary,
         OverwriteChoice, PresetsAction,
     },
+    modes::E3_DRIVER,
     state::{EqSolo, NoticeLink, PresetEntry, VB_CABLE_PAGE},
 };
 use std::path::{Path, PathBuf};
@@ -49,6 +50,7 @@ use crossfx_core::i18n::{self, tr, tr_args};
 use crossfx_core::settings::CalibrationRecord;
 use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
+mod modes;
 mod per_app;
 mod speed;
 mod wireplumber;
@@ -696,6 +698,11 @@ pub struct App {
     browser: speed::BrowserLink,
     /// The speed modes' reverb the speakers' chain was last given ([`App::mode_reverb`]).
     params_sent_reverb: crossfx_core::ModeReverb,
+    /// The sound mode as the Windows engine last resolved it (`AudioToUi::AudioMode`, item 3.5):
+    /// what the selector, `--status`, `--watch` and the notices N7, E3 and A9 say. `None` before
+    /// the engine first read the endpoints, without an engine, and always on Linux, which has no
+    /// sound modes.
+    audio_mode: Option<crossfx_core::audio_mode::Resolution>,
 }
 
 impl App {
@@ -836,6 +843,7 @@ impl App {
             read_cable_missing: crate::platform::cable_missing,
             browser: speed::BrowserLink::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
+            audio_mode: None,
         };
         // A hook an earlier CrossFX installed is this build's from now on.
         app.wireplumber.bring_up_to_date();
@@ -1071,6 +1079,8 @@ impl App {
         }
         self.receive_one(message);
         self.refresh_speed();
+        // The original FxSound's stand-aside is `audio_mode.waiting` too.
+        self.note_audio_mode();
     }
 
     fn receive_one(&mut self, message: AudioToUi) {
@@ -1172,6 +1182,13 @@ impl App {
                 // The engine's text is a log line in English; the window says it in a sentence
                 // of the user's language.
                 log::info!("audio engine error shown to the user: {message}");
+                // No mode at all where the FxSound driver CrossFX's setup installs can be offered:
+                // notice E3's driver variant, with CrossFX's releases (the selector design §7.9).
+                if let Some(link) = self.e3_driver_link(&message) {
+                    self.raise_notice(tr(E3_DRIVER));
+                    self.state.notice_link = Some(link);
+                    return;
+                }
                 self.raise_notice(engine_error_notice(&message));
                 // Nothing to work through, and no cable to stand on: the notice links to VB-CABLE's
                 // page. Looked at now, not at start: the user may have installed one since.
@@ -1249,9 +1266,9 @@ impl App {
             // Every application playing or recording, in full: remembered in the store, matched
             // against the rules, and the routes that follow sent on (see [`per_app`]).
             AudioToUi::AppStreams(streams) => self.adopt_app_streams(streams),
-            // The sound mode's resolution (Windows): shown by the selector, `--status` and the
-            // notices N7 and A9, which are later packages' (S2, S3); nothing to keep yet.
-            AudioToUi::AudioMode(_) => {}
+            // The sound mode's resolution (Windows): kept for the selector, `--status` and
+            // `--watch`, with the notices N7 and A9 that follow from it ([`modes`]).
+            AudioToUi::AudioMode(resolution) => self.adopt_audio_mode(resolution),
             // A probable other processor of the FxSound device (Windows; the driver design §4.7):
             // notice N10 with its "Step aside for <name>" button, which sends
             // `UiToAudio::StepAsideFor` and keeps the name in the settings, is a later package's
@@ -3254,6 +3271,7 @@ impl App {
             read_cable_missing: || false,
             browser: speed::BrowserLink::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
+            audio_mode: None,
         };
         app.start_the_stream_here();
         app

@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crossfx_core::audio_mode::{Entry, Reason};
 use crossfx_core::i18n::{Catalogue, LANGUAGES, RENAMED_ORIGINALS};
 use crossfx_core::{
     DeEsserMode, DenoiseChannelMode, DenoiseChannelsOverride, DenoiseLevel, DereverbLevel,
@@ -109,6 +110,10 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
     ("level.label()", &[]),
     // The speed modes (`SpeedMode::label`, item 3.10).
     ("mode.label()", &[]),
+    // The sound mode's entries and reasons (`Entry::label`, `Reason::label`, item 3.5;
+    // `crossfx-ui/src/modes.rs`).
+    ("entry.label()", &[]),
+    ("reason.label()", &[]),
     // The line under "Smooth moves in WirePlumber" (`WirePlumberHook::line` in
     // `dialogs/settings.rs`).
     (
@@ -605,6 +610,8 @@ fn core_labels() -> BTreeSet<&'static str> {
     keys.extend(WindowsParity::ALL.iter().map(|level| level.label()));
     keys.extend(WindowsParity::ALL.iter().map(|level| level.hint()));
     keys.extend(SpeedMode::ALL.iter().map(|mode| mode.label()));
+    keys.extend(Entry::ALL.iter().map(|entry| entry.label()));
+    keys.extend(Reason::ALL.iter().map(|reason| reason.label()));
     keys
 }
 
@@ -971,6 +978,8 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     // writes them as English does.
     "%s%",
     "%s.%s×",
+    // The sound mode's entry 1 (item 3.5): Windows' own term, written so in every language.
+    "APO",
     "Ambience",
     "Applications",
     "Audio",
@@ -1008,6 +1017,64 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     "Version",
 ];
 
+/// Strings added by a stage of a wave whose translations a later stage of the same wave writes:
+/// English placeholders in every table but Russian until then, so that the branch builds and its
+/// tests pass between the stages. Wave 4 of 1.1.0 (items 3.4 and 3.5): its stages S3, W7, S2 and W6
+/// add the keys with their Russian and list them here and in the wave's
+/// `untranslated-keys.txt`; its stage S4 translates them into every language and **empties this
+/// list**, which must be empty in any build that is released
+/// (`no_string_awaits_its_translation_past_its_wave` keeps it honest meanwhile).
+const AWAITING_TRANSLATION: &[&str] = &[
+    // S3: the sound mode's entries, reasons, N7, E3, A9 and the releases link.
+    "Virtual cable",
+    "FxSound driver (installed by CrossFX)",
+    "FxSound driver (installed separately)",
+    "In development",
+    "No virtual cable installed",
+    "Not installed beside the original FxSound",
+    "Not available on ARM64 in this version",
+    "Could not be installed (code %s)",
+    "Not installed: tick it in CrossFX's setup",
+    "Not installed: change the .msi installation",
+    "Not in this version's installer",
+    "Only with CrossFX's setup or .msi",
+    "Removed, perhaps with the original FxSound",
+    "Starts after Windows restarts",
+    "No playback device yet",
+    "Disabled in Device Manager",
+    "Disabled in Sound settings",
+    "Not working (code %s)",
+    "In use by CrossFX in another user's session",
+    "No FxSound driver from another program",
+    "“%s” is unavailable, so CrossFX uses “%s”. %s.",
+    "No playback device: add the FxSound driver",
+    "CrossFX 1.1 now uses “%s” instead of “%s”. To go back, choose it in Settings > Experimental > \
+     Audio mode.",
+    "Download CrossFX setup…",
+    "CrossFX releases…",
+    "Opens the page of CrossFX's latest release on GitHub.",
+];
+
+#[test]
+fn no_string_awaits_its_translation_past_its_wave() {
+    // Each one is still asked for, still English somewhere (a translated one leaves the list),
+    // and Russian everywhere: the owner reads the Russian at once (AGENTS.md §2.1).
+    let keys = interface_keys();
+    let tables = tables();
+    for key in AWAITING_TRANSLATION {
+        assert!(keys.contains(*key), "{key:?} is no longer asked for");
+        assert!(
+            tables.iter().any(|table| table.get(key) == Some(*key)),
+            "{key:?} is translated everywhere: take it off AWAITING_TRANSLATION"
+        );
+        let russian = tables.iter().find(|table| table.code() == "ru");
+        assert!(
+            russian.is_some_and(|table| table.get(key).is_some_and(|value| value != *key)),
+            "{key:?} has no Russian"
+        );
+    }
+}
+
 #[test]
 fn no_table_leaves_a_string_in_english_unless_the_language_spells_it_so() {
     // `untranslated` cannot see this one: a value that *is* the key is present and not empty.
@@ -1020,6 +1087,7 @@ fn no_table_leaves_a_string_in_english_unless_the_language_spells_it_so() {
         for key in &keys {
             if table.get(key) == Some(key.as_str())
                 && !SPELLED_AS_IN_ENGLISH.contains(&key.as_str())
+                && !AWAITING_TRANSLATION.contains(&key.as_str())
             {
                 english.push(format!("{}: {key:?}", table.code()));
             }
@@ -1158,13 +1226,21 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 4] = [
+const MEAN_THE_ORIGINAL: [&str; 10] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The speed modes' reverb cannot sound beside it (item 3.10, `crossfx-ui/src/speed.rs`).
     "Reverb unavailable: the original FxSound is running",
     "The original FxSound is running and is using the virtual device: quit it so that CrossFX can \
      process the sound",
+    // FxSound LLC's driver, by the sound mode's entries 3 and 4, their reasons and notice E3
+    // (item 3.5, `crossfx-ui/src/modes.rs`): the driver is FxSound's, whoever installed it.
+    "FxSound driver (installed by CrossFX)",
+    "FxSound driver (installed separately)",
+    "Not installed beside the original FxSound",
+    "Removed, perhaps with the original FxSound",
+    "No FxSound driver from another program",
+    "No playback device: add the FxSound driver",
 ];
 
 /// The browser script's name in English (`@name`), which a removal note may quote beside the

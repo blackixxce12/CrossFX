@@ -1,0 +1,184 @@
+//! The sound mode in the controller (item 3.5; the selector design §7.0, §7.7–§7.9): the choice,
+//! the engine's resolution of it, and what follows from that resolution — notices N7, E3 and A9,
+//! and the `audio_mode` of `--status` and `--watch`.
+//!
+//! - **The choice** is [`crossfx_core::Settings::audio_mode`], set from the selector (S2) and by
+//!   `--audio-mode` through [`App::set_audio_mode`], saved, and sent to the engine, which resolves
+//!   it on the facts it reads ([`crossfx_core::audio_mode::resolve`]) and answers with
+//!   `AudioToUi::AudioMode` whenever the resolution changes ([`App::adopt_audio_mode`]).
+//! - **N7** is raised when an explicit choice cannot run and CrossFX runs another entry, once per
+//!   change of that pair: not again for a resolution that only moved another entry's reason.
+//! - **E3** is the notice of no mode at all, raised on the engine's "no virtual device" error:
+//!   1.0's text with VB-CABLE's link, or, where the FxSound driver CrossFX's setup installs can be
+//!   offered, the driver variant with CrossFX's releases ([`crossfx_ui::modes`]).
+//! - **A9** is decided at the first resolution of a run whose settings file came from 1.0 (the
+//!   key `audio_mode_notice` absent, D34): shown once where 1.1 runs another family of mode than
+//!   1.0 would have on the same facts without the driver CrossFX's setup installed, and recorded
+//!   either way — except at a start that decides nothing ([`A9::Undecided`]), which writes no key.
+//!
+//! Linux has no sound modes: the engine never resolves one, so none of this is ever raised there,
+//! and `--audio-mode` only saves the choice.
+
+use crossfx_core::audio_mode::{A9, Entry, Resolution, Unavailable, UpgradeNotice, a9};
+use crossfx_core::messages::UiToAudio;
+use crossfx_core::{AudioMode, PLATFORM};
+use crossfx_ui::modes;
+use crossfx_ui::state::NoticeLink;
+
+use super::App;
+use crate::commands::AudioModeStatus;
+
+/// The note `--audio-mode` writes on stderr on a platform without sound modes.
+pub const NO_AUDIO_MODES: &str = "sound modes exist on Windows only: the choice is saved and \
+                                  changes nothing here";
+
+/// What N7 says for `resolution`: the explicit choice that cannot run and the entry CrossFX runs
+/// instead, or `None` — for `auto`, for a choice that runs, and where nothing runs at all, which is
+/// E3's to say.
+fn n7_of(resolution: &Resolution) -> Option<(Unavailable, Entry)> {
+    Some((resolution.unavailable?, resolution.effective?))
+}
+
+impl App {
+    /// The sound mode as the engine last resolved it; `None` before it first said, without an
+    /// engine, and on Linux.
+    #[must_use]
+    pub const fn audio_mode(&self) -> Option<&Resolution> {
+        self.audio_mode.as_ref()
+    }
+
+    /// The `audio_mode` of `--status` and `--watch`: `None` where [`App::audio_mode`] is.
+    #[must_use]
+    pub fn audio_mode_status(&self) -> Option<AudioModeStatus> {
+        if !PLATFORM.audio_modes {
+            return None;
+        }
+        self.audio_mode
+            .as_ref()
+            .map(|resolution| AudioModeStatus::of(resolution, self.waits_for_the_original()))
+    }
+
+    /// Whether the effective entry's lane stands aside for the original FxSound now: the selector's
+    /// "Waiting: the original FxSound is running" and `audio_mode.waiting`. The detection is the
+    /// output lane's own, which the speed modes read too: its warning that the original holds the
+    /// device, until it processes again. Every entry of 1.1.0 is a lane, so any effective one waits.
+    #[must_use]
+    pub fn waits_for_the_original(&self) -> bool {
+        self.browser.original_running()
+            && self
+                .audio_mode
+                .as_ref()
+                .is_some_and(|resolution| resolution.effective.is_some())
+    }
+
+    /// Choose the sound mode (Settings > Experimental > Audio mode, `--audio-mode`): saved, and
+    /// sent to the engine, which resolves it and answers with the resolution. The choice is kept
+    /// whether or not its entry can run now (the selector design §7.5): it comes back when the
+    /// entry does.
+    pub fn set_audio_mode(&mut self, mode: AudioMode) {
+        if self.settings.audio_mode != mode {
+            self.settings.audio_mode = mode.clone();
+            self.persist_settings();
+        }
+        if let Some(engine) = &self.engine {
+            engine.send(UiToAudio::SetAudioMode(mode));
+        }
+    }
+
+    /// What `--audio-mode=<mode>` adds on stderr, without failing: on Linux that sound modes are
+    /// Windows' only; on Windows for `apo` that the APO is in development and which mode CrossFX
+    /// runs instead — "auto" without it, on the facts the engine last read (the selector design
+    /// §7.0). English, like every command-line text.
+    #[must_use]
+    pub fn audio_mode_note(&self, mode: &AudioMode) -> Option<String> {
+        if !PLATFORM.audio_modes {
+            return Some(NO_AUDIO_MODES.to_owned());
+        }
+        if *mode != AudioMode::Apo {
+            return None;
+        }
+        let instead = self
+            .audio_mode
+            .as_ref()
+            .map(|resolution| crossfx_core::audio_mode::resolve(mode, &resolution.facts).effective);
+        Some(match instead {
+            Some(Some(entry)) => {
+                format!(
+                    "APO mode is in development; CrossFX uses “{}”.",
+                    entry.label()
+                )
+            }
+            Some(None) => "APO mode is in development, and CrossFX has no other mode here: no \
+                           FxSound driver works and no virtual cable is installed."
+                .to_owned(),
+            None => {
+                "APO mode is in development; CrossFX chooses another mode automatically.".to_owned()
+            }
+        })
+    }
+
+    /// Take the engine's resolution of the sound mode: keep it, raise N7 when an explicit choice
+    /// newly cannot run, decide A9 at the run's first resolution, and tell the stream.
+    pub(super) fn adopt_audio_mode(&mut self, resolution: Resolution) {
+        let first = self.audio_mode.is_none();
+        let n7_before = self.audio_mode.as_ref().and_then(n7_of);
+        let n7_now = n7_of(&resolution);
+        self.audio_mode = Some(resolution);
+        if first {
+            self.decide_a9();
+        }
+        if let Some((unavailable, effective)) = n7_now
+            && n7_now != n7_before
+        {
+            self.raise_notice(modes::n7(unavailable, effective));
+        }
+        self.note_audio_mode();
+    }
+
+    /// Notice A9 (D34), at the first resolution of a run while the settings file has no record of
+    /// it (a 1.0 file): shown once, or recorded as not needed; nothing at a start that decides
+    /// nothing.
+    fn decide_a9(&mut self) {
+        if !PLATFORM.audio_modes || self.settings.audio_mode_notice.is_some() {
+            return;
+        }
+        let Some(resolution) = self.audio_mode.as_ref() else {
+            return;
+        };
+        let record = match a9(resolution, &resolution.facts) {
+            A9::Undecided => {
+                log::info!(
+                    "notice A9 waits: the FxSound driver's install waits for its restart, or this \
+                     session is not the console's"
+                );
+                return;
+            }
+            A9::Checked => UpgradeNotice::Checked,
+            A9::Show { now, before } => {
+                log::info!("notice A9: 1.0 ran {before}, 1.1 runs {now}");
+                self.raise_notice(modes::a9(now, before));
+                UpgradeNotice::Shown
+            }
+        };
+        self.settings.audio_mode_notice = Some(record);
+        self.persist_settings();
+    }
+
+    /// Notice E3's driver variant for the engine's error `message`, where it applies: the error is
+    /// "no virtual device to play through", and the FxSound driver CrossFX's setup installs can be
+    /// offered on the facts the engine last read. `None` keeps 1.0's text and VB-CABLE's link.
+    pub(super) fn e3_driver_link(&self, message: &str) -> Option<NoticeLink> {
+        let resolution = self.audio_mode.as_ref()?;
+        (message == crossfx_audio::AudioError::NoVirtualDevice.to_string()
+            && modes::e3_offers_the_driver(&resolution.facts))
+        .then(|| modes::e3_driver_link(resolution.facts.crossfx_driver.edition))
+    }
+
+    /// Tell the stream the sound mode, if it changed since it last did.
+    pub(super) fn note_audio_mode(&mut self) {
+        self.note(|published, app| published.audio_mode(app.audio_mode_status()));
+    }
+}
+
+#[cfg(test)]
+mod tests;

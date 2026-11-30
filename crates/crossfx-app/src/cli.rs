@@ -343,6 +343,21 @@ pub struct Cli {
     )]
     pub export_unshifted: Option<bool>,
 
+    /// The sound mode on Windows (Settings > Experimental > Audio mode): `auto` (choose
+    /// automatically), `apo`, `cable`, `fxsound-crossfx` or `fxsound-other`, in any case; saved.
+    ///
+    /// A CrossFX addition (item 3.5). An entry that cannot run leaves the choice saved and runs as
+    /// "choose automatically" without it, with a notice; `apo` is in development (CrossFX 1.2), and
+    /// stderr says which mode runs instead. Linux has no sound modes: the choice is saved with a
+    /// note on stderr and does nothing there.
+    #[arg(
+        long = "audio-mode",
+        alias = "audio_mode",
+        value_name = "auto|apo|cable|fxsound-crossfx|fxsound-other",
+        value_parser = parse_audio_mode
+    )]
+    pub audio_mode: Option<crossfx_core::AudioMode>,
+
     /// Number of equalizer bands: 5, 10, 15, 20 or 31.
     ///
     /// `--num_bands=<n>` — `docs/COMMAND_LINE_OPTIONS.md:27`, `FxController.cpp:283-293`, `:468-473`.
@@ -857,6 +872,8 @@ pub enum Command {
     /// Whether an export keeps the end bands where they are (`--export-unshifted`), followed
     /// from «Like the original FxSound LLC» = Interface and sound on.
     ExportUnshifted(bool),
+    /// The sound mode on Windows (`--audio-mode`, item 3.5), saved.
+    AudioMode(crossfx_core::AudioMode),
     Window(WindowCommand),
     /// `(band index, Hz)` pairs. The caller refuses the whole list, naming the bands, when one of
     /// them is past the live band count (0.4.0 audit #51) — that count is not knowable here.
@@ -1058,6 +1075,9 @@ impl Cli {
         }
         if let Some(as_they_are) = self.export_unshifted {
             commands.push(Command::ExportUnshifted(as_they_are));
+        }
+        if let Some(mode) = &self.audio_mode {
+            commands.push(Command::AudioMode(mode.clone()));
         }
         commands
     }
@@ -1280,6 +1300,8 @@ impl Command {
             // Saved like `--language`; at a start nothing is in use yet for a move to Everything
             // to take away.
             Self::WindowsParity { .. } | Self::ExportUnshifted(_) => true,
+            // Saved like `--language`; the engine starts on the saved choice.
+            Self::AudioMode(_) => true,
             // Past §4.3: the presets are read by step 4, so the band lists, the effects and every
             // preset command work on the preset the start has selected, as they would a moment
             // later on the running instance — where `initConfig` drops them without a word.
@@ -1382,6 +1404,9 @@ impl Command {
             // A choice of CrossFX's own, followed from Interface and sound on and hidden by no
             // level: the original has no such option to set it back to.
             Self::ExportUnshifted(_) => ParityClass::Never,
+            // CrossFX's own, Windows' way to reach the sound: the original has no such option, and
+            // no level hides it.
+            Self::AudioMode(_) => ParityClass::Never,
         }
     }
 }
@@ -1506,6 +1531,15 @@ fn parse_language(value: &str) -> Result<String, String> {
 pub(crate) fn parse_speed_mode(value: &str) -> Result<crossfx_core::SpeedMode, String> {
     crossfx_core::SpeedMode::parse(value).ok_or_else(|| {
         format!("expected original, normal, slowed, speed or slowed_reverb, got `{value}`")
+    })
+}
+
+/// `--audio-mode`'s value: one of the five settings values, in any case
+/// ([`crossfx_core::AudioMode::parse`]). A later version's value is refused here, where it can
+/// only be a typing mistake; the settings file keeps one it reads.
+pub(crate) fn parse_audio_mode(value: &str) -> Result<crossfx_core::AudioMode, String> {
+    crossfx_core::AudioMode::parse(value).ok_or_else(|| {
+        format!("expected auto, apo, cable, fxsound-crossfx or fxsound-other, got `{value}`")
     })
 }
 
@@ -3192,6 +3226,10 @@ mod tests {
             rest = rest.replace(original, "");
         }
         assert!(!rest.contains("FxSound"), "{rest}");
+        // `--audio-mode`'s two FxSound-driver values (item 3.5) name the driver, not the program.
+        let long = long
+            .replace("fxsound-crossfx", "")
+            .replace("fxsound-other", "");
         for old in [
             "Linux addition",
             "port addition",

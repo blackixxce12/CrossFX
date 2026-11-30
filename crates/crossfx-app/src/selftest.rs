@@ -35,9 +35,14 @@
 //!
 //! 6. `windows_audio`: the Windows audio service (`Audiosrv`) is running — `skip` on a Windows
 //!    without one;
-//! 7. `virtual_device`: a virtual playback device is there for CrossFX to stand in front of the
-//!    speakers with, the FxSound driver's or VB-CABLE's — `skip` without the audio service;
-//! 8. `control_pipe`: the control pipe is in use, or free and a pipe of the same security can be
+//! 7. `virtual_device`: the virtual playback device the sound mode stands on in front of the
+//!    speakers, the FxSound driver's or a cable's, with the mode (`… (fxsound-crossfx)`) — the mode
+//!    resolved on the facts the engine would read, for the choice in the settings file (item 3.5,
+//!    the selector design §7.8); `skip` without the audio service;
+//! 8. `audio_mode`: the mode CrossFX would run and the choice, as the text `--status` says it
+//!    (`cable (auto)`, `cable (apo), unavailable: in_development`), and a failure where none can
+//!    run; `skip` without the audio service. (1.2.0 adds `apo_registration` after it.)
+//! 9. `control_pipe`: the control pipe is in use, or free and a pipe of the same security can be
 //!    created. Nothing connects to a pipe in use — a running CrossFX would have a caller to
 //!    answer — so what holds it is not known here: CrossFX while it runs, or a program that took
 //!    the name first and keeps CrossFX from starting, which `crossfx --status` tells apart.
@@ -423,12 +428,13 @@ pub fn run(env: &Environment) -> Report {
     {
         let service = env.probe_audio.then(crate::win::audio::service);
         checks.push(check_windows_audio(service.as_ref()));
-        let devices = matches!(service, Some(crate::win::audio::Service::Running)).then(|| {
-            crossfx_audio::InstalledCables::read()
-                .map(|cables| cables.playback)
-                .map_err(|err| err.to_string())
-        });
-        checks.push(check_virtual_device(env.probe_audio, devices));
+        // The sound mode, resolved on the facts the engine would read (the selector design §7.8):
+        // the endpoints, the driver's devnodes and CrossFX's registry keys, read only.
+        let probe = matches!(service, Some(crate::win::audio::Service::Running))
+            .then(|| crossfx_audio::ModeProbe::read().map_err(|err| err.to_string()));
+        let mode = ModeCheck::of(probe, &chosen_audio_mode(&env.settings_path));
+        checks.push(check_virtual_device(env.probe_audio, &mode));
+        checks.push(check_audio_mode(env.probe_audio, &mode));
         checks.push(check_control_pipe(env.control_pipe.as_deref()));
     }
     checks.push(check_browser_server(&env.browser));
@@ -452,43 +458,132 @@ fn check_windows_audio(service: Option<&crate::win::audio::Service>) -> Check {
     }
 }
 
-/// A virtual playback device, as the engine tells one (`crossfx_audio::InstalledCables`): the
-/// active playback endpoints' names, each with whether the output lane can stand on it — any
-/// maker's cable, or the original FxSound's driver. `None` when they were not listed — not
-/// probed, or the service is not running.
+/// The sound mode as `--self-test` reads it (the selector design §7.8): resolved on the facts the
+/// engine would read, with the virtual playback devices each entry would stand on.
 #[cfg(windows)]
-fn check_virtual_device(
-    probed: bool,
-    devices: Option<Result<Vec<(String, bool)>, String>>,
-) -> Check {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModeCheck {
+    /// Not read: not probed, or the audio service does not run.
+    NotRead,
+    /// The playback endpoints could not be listed.
+    Unreadable(String),
+    /// Read and resolved.
+    Read {
+        resolution: crossfx_core::audio_mode::Resolution,
+        /// The virtual playback devices, each with the entry it serves.
+        devices: Vec<(String, crossfx_core::audio_mode::Entry)>,
+        /// Every active playback device, by name.
+        playback: Vec<String>,
+    },
+}
+
+#[cfg(windows)]
+impl ModeCheck {
+    /// `probe` (`None` when not read) resolved for the choice `chosen`.
+    fn of(
+        probe: Option<Result<crossfx_audio::ModeProbe, String>>,
+        chosen: &crossfx_core::AudioMode,
+    ) -> Self {
+        match probe {
+            None => Self::NotRead,
+            Some(Err(why)) => Self::Unreadable(why),
+            Some(Ok(probe)) => Self::Read {
+                resolution: crossfx_core::audio_mode::resolve(chosen, &probe.facts),
+                devices: probe.devices,
+                playback: probe.playback,
+            },
+        }
+    }
+}
+
+/// The sound mode the settings file chooses, read only: `auto` for a file that is not there or
+/// does not parse, whose own check says so.
+#[cfg(windows)]
+fn chosen_audio_mode(path: &Path) -> crossfx_core::AudioMode {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<Settings>(&text).ok())
+        .map(|settings| settings.audio_mode)
+        .unwrap_or_default()
+}
+
+/// The virtual playback device the effective sound mode stands on (mode-aware, the selector design
+/// §7.8): the FxSound driver's device or a cable's, by the engine's own classification. With no
+/// mode at all, the failure names the playback devices there are and the remedy: VB-CABLE, and the
+/// FxSound driver where CrossFX's setup can install it.
+#[cfg(windows)]
+fn check_virtual_device(probed: bool, mode: &ModeCheck) -> Check {
     const NAME: &str = "virtual_device";
-    match devices {
-        None if probed => Check::skip(NAME, "without the audio service there is nothing to list"),
-        None => Check::skip(NAME, "not probed"),
-        Some(Err(why)) => Check::fail(
+    match mode {
+        ModeCheck::NotRead if probed => {
+            Check::skip(NAME, "without the audio service there is nothing to list")
+        }
+        ModeCheck::NotRead => Check::skip(NAME, "not probed"),
+        ModeCheck::Unreadable(why) => Check::fail(
             NAME,
             format!("the playback devices cannot be listed: {why}"),
         ),
-        Some(Ok(devices)) => match devices.iter().find(|(_, is_virtual)| *is_virtual) {
-            Some((device, _)) => Check::ok(NAME, device.clone()),
-            None => Check::fail(
-                NAME,
-                format!(
-                    "no virtual playback device among {}: install VB-CABLE ({}) or another \
-                     virtual cable",
-                    if devices.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        devices
-                            .iter()
-                            .map(|(name, _)| name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    },
-                    crossfx_ui::state::VB_CABLE_PAGE,
-                ),
-            ),
+        ModeCheck::Read {
+            resolution,
+            devices,
+            playback,
+        } => match resolution.effective {
+            Some(entry) => match devices.iter().find(|(_, serves)| *serves == entry) {
+                Some((device, _)) => Check::ok(NAME, format!("{device} ({entry})")),
+                None => Check::ok(NAME, entry.key()),
+            },
+            None => {
+                let among = if playback.is_empty() {
+                    "none".to_owned()
+                } else {
+                    playback.join(", ")
+                };
+                let remedy = if crossfx_ui::modes::e3_offers_the_driver(&resolution.facts) {
+                    format!(
+                        "add the FxSound driver with CrossFX's setup ({}), or install VB-CABLE \
+                         ({}) or another virtual cable",
+                        crossfx_ui::state::CROSSFX_RELEASES_PAGE,
+                        crossfx_ui::state::VB_CABLE_PAGE,
+                    )
+                } else {
+                    format!(
+                        "install VB-CABLE ({}) or another virtual cable",
+                        crossfx_ui::state::VB_CABLE_PAGE,
+                    )
+                };
+                Check::fail(
+                    NAME,
+                    format!("no virtual playback device among {among}: {remedy}"),
+                )
+            }
         },
+    }
+}
+
+/// The sound mode (the selector design §7.8): the entry CrossFX runs and the choice, as the text
+/// `--status` writes it (`fxsound-crossfx (auto)`, `cable (apo), unavailable: in_development`).
+/// Fails where no mode can run, which `virtual_device` explains.
+#[cfg(windows)]
+fn check_audio_mode(probed: bool, mode: &ModeCheck) -> Check {
+    const NAME: &str = "audio_mode";
+    match mode {
+        ModeCheck::NotRead if probed => Check::skip(
+            NAME,
+            "without the audio service there is nothing to choose from",
+        ),
+        ModeCheck::NotRead => Check::skip(NAME, "not probed"),
+        ModeCheck::Unreadable(_) => Check::skip(NAME, "the playback devices cannot be listed"),
+        ModeCheck::Read { resolution, .. } => {
+            let line = crate::commands::AudioModeStatus::of(resolution, false).line();
+            if resolution.effective.is_some() {
+                Check::ok(NAME, line)
+            } else {
+                Check::fail(
+                    NAME,
+                    format!("{line}: no FxSound driver works and no virtual cable is installed"),
+                )
+            }
+        }
     }
 }
 
@@ -1540,6 +1635,7 @@ pub(crate) mod tests {
                 "input_chain",
                 "windows_audio",
                 "virtual_device",
+                "audio_mode",
                 "control_pipe",
                 "browser_server",
             ]
@@ -1564,9 +1660,38 @@ pub(crate) mod tests {
         );
         assert_eq!(check_windows_audio(None).status, Status::Skip);
 
-        let speakers = || ("Speakers (Realtek(R) Audio)".to_owned(), false);
-        let missing = check_virtual_device(true, Some(Ok(vec![speakers()])));
+        // The sound mode's checks (mode-aware, the selector design §7.8; T-A11), resolved on
+        // facts written out here as the engine's probe would read them.
+        use crossfx_audio::ModeProbe;
+        use crossfx_core::AudioMode;
+        use crossfx_core::audio_mode::{
+            CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts,
+        };
+        let speakers = || "Speakers (Realtek(R) Audio)".to_owned();
+        let probe = |facts: ModeFacts, devices: Vec<(&str, Entry)>| {
+            let mut playback = vec![speakers()];
+            playback.extend(devices.iter().map(|(name, _)| (*name).to_owned()));
+            Some(Ok(ModeProbe {
+                facts,
+                devices: devices
+                    .into_iter()
+                    .map(|(name, entry)| (name.to_owned(), entry))
+                    .collect(),
+                playback,
+            }))
+        };
+
+        // No mode at all, where the driver cannot be offered (the .zip): VB-CABLE only.
+        let nothing = ModeCheck::of(probe(ModeFacts::default(), vec![]), &AudioMode::Auto);
+        let missing = check_virtual_device(true, &nothing);
         assert_eq!(missing.status, Status::Fail);
+        assert!(
+            missing
+                .detail
+                .starts_with("no virtual playback device among Speakers (Realtek(R) Audio): "),
+            "the smoke test's soundless pattern: {}",
+            missing.detail
+        );
         assert!(missing.detail.contains("VB-CABLE"), "{}", missing.detail);
         assert!(
             missing.detail.contains("another virtual cable"),
@@ -1575,25 +1700,134 @@ pub(crate) mod tests {
         );
         assert!(
             !missing.detail.contains("FxSound"),
-            "the original's driver comes only with the original: {}",
+            "the driver cannot be offered here: {}",
             missing.detail
         );
-        assert!(missing.detail.contains("Realtek"), "{}", missing.detail);
-        // Whichever virtual device the engine stands on, by its own classification: VB-CABLE,
-        // and a cable whose name says nothing of VB-Audio, as Virtual Audio Cable's does not.
+        let none = check_audio_mode(true, &nothing);
+        assert_eq!(none.status, Status::Fail);
+        assert!(none.detail.starts_with("none (auto): "), "{}", none.detail);
+
+        // No mode at all in the setup edition, whose setup carries the driver: it is offered too.
+        let offerable = ModeFacts {
+            crossfx_driver: CrossfxDriverFacts {
+                edition: Edition::Setup,
+                bundled: true,
+                ..CrossfxDriverFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+        let offered = check_virtual_device(
+            true,
+            &ModeCheck::of(probe(offerable, vec![]), &AudioMode::Auto),
+        );
+        assert_eq!(offered.status, Status::Fail);
+        assert!(
+            offered
+                .detail
+                .contains("add the FxSound driver with CrossFX's setup")
+                && offered
+                    .detail
+                    .contains(crossfx_ui::state::CROSSFX_RELEASES_PAGE)
+                && offered.detail.contains("VB-CABLE"),
+            "{}",
+            offered.detail
+        );
+
+        // A cable: whichever the engine classifies as one, a name that says nothing of VB-Audio
+        // included.
         for name in [
             "CABLE Input (VB-Audio Virtual Cable)",
             "Line 1 (Virtual Audio Cable)",
         ] {
-            let found =
-                check_virtual_device(true, Some(Ok(vec![speakers(), (name.to_owned(), true)])));
+            let cable = ModeFacts {
+                cable: true,
+                ..ModeFacts::default()
+            };
+            let mode = ModeCheck::of(probe(cable, vec![(name, Entry::Cable)]), &AudioMode::Auto);
+            let found = check_virtual_device(true, &mode);
             assert_eq!(found.status, Status::Ok, "{name}");
-            assert_eq!(found.detail, name);
+            assert_eq!(found.detail, format!("{name} (cable)"));
+            let check = check_audio_mode(true, &mode);
+            assert_eq!(
+                (check.status, check.detail.as_str()),
+                (Status::Ok, "cable (auto)")
+            );
+            // `apo` runs as auto without it, and says why (1.1.0: in development).
+            let apo = check_audio_mode(
+                true,
+                &ModeCheck::of(probe(cable, vec![(name, Entry::Cable)]), &AudioMode::Apo),
+            );
+            assert_eq!(
+                (apo.status, apo.detail.as_str()),
+                (Status::Ok, "cable (apo), unavailable: in_development")
+            );
         }
-        assert_eq!(check_virtual_device(true, None).status, Status::Skip);
+
+        // Both a driver of another program's and a cable: the effective entry's device is named.
+        let both = ModeFacts {
+            cable: true,
+            other_driver: Some(DriverState::Working),
+            ..ModeFacts::default()
+        };
+        let mode = ModeCheck::of(
+            probe(
+                both,
+                vec![
+                    ("CABLE Input (VB-Audio Virtual Cable)", Entry::Cable),
+                    (
+                        "FxSound Speakers (FxSound Audio Enhancer)",
+                        Entry::FxsoundOther,
+                    ),
+                ],
+            ),
+            &AudioMode::Auto,
+        );
         assert_eq!(
-            check_virtual_device(true, Some(Err("no COM".to_owned()))).status,
-            Status::Fail
+            check_virtual_device(true, &mode).detail,
+            "FxSound Speakers (FxSound Audio Enhancer) (fxsound-other)"
+        );
+        assert_eq!(check_audio_mode(true, &mode).detail, "fxsound-other (auto)");
+
+        assert_eq!(
+            check_virtual_device(true, &ModeCheck::NotRead).status,
+            Status::Skip
+        );
+        assert_eq!(
+            check_audio_mode(true, &ModeCheck::NotRead).status,
+            Status::Skip
+        );
+        assert_eq!(
+            check_audio_mode(false, &ModeCheck::NotRead).detail,
+            "not probed"
+        );
+        let unreadable = ModeCheck::of(Some(Err("no COM".to_owned())), &AudioMode::Auto);
+        assert_eq!(check_virtual_device(true, &unreadable).status, Status::Fail);
+        assert!(
+            check_virtual_device(true, &unreadable)
+                .detail
+                .starts_with("the playback devices cannot be listed: ")
+        );
+        assert_eq!(check_audio_mode(true, &unreadable).status, Status::Skip);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_sound_mode_the_self_test_resolves_is_the_settings_files_read_only() {
+        use crossfx_core::AudioMode;
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let path = tmp.path().join("settings.toml");
+        assert_eq!(chosen_audio_mode(&path), AudioMode::Auto, "no file");
+        std::fs::write(&path, "audio_mode = \"apo\"\n").expect("write");
+        assert_eq!(chosen_audio_mode(&path), AudioMode::Apo);
+        std::fs::write(&path, "power = \"yes\"\naudio_mode = \"cable\"\n").expect("write");
+        assert_eq!(
+            chosen_audio_mode(&path),
+            AudioMode::Auto,
+            "a file that does not parse"
+        );
+        assert!(
+            path.exists() && !Settings::bad_path(&path).exists(),
+            "nothing is moved aside"
         );
     }
 

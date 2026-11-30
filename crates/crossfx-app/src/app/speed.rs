@@ -259,6 +259,14 @@ impl Default for BrowserLink {
     }
 }
 
+impl BrowserLink {
+    /// The output lane stands aside for the original FxSound (Windows): its warning was heard and
+    /// the lane has not processed since. The sound mode's `waiting` reads it too (`super::modes`).
+    pub(super) const fn original_running(&self) -> bool {
+        self.original_running
+    }
+}
+
 impl Drop for BrowserLink {
     fn drop(&mut self) {
         if let Some(stopping) = self.stopping.take() {

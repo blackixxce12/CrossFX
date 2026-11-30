@@ -234,6 +234,10 @@ pub use devices::{
     MIN_CHANNELS, Preference, Selection, SelectionMemory,
 };
 pub use locale::{node_description, sink_description, source_description};
+/// The sound mode's facts as the Windows engine would read them, read only, for `--self-test`
+/// (`wasapi::probe::ModeProbe`).
+#[cfg(windows)]
+pub use wasapi::ModeProbe;
 /// What the crash guard (`crossfx.exe --guard <pid>`) asks of the audio side: whether a run left a
 /// claim in the record, whether the original FxSound runs, and the start-up repair of the defaults
 /// run once (`wasapi::guard`; the driver design §4.8).

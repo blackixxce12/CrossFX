@@ -809,6 +809,7 @@ impl Properties {
             | AppEvent::EchoCancel { .. }
             | AppEvent::Calibrated(_)
             | AppEvent::Browser { .. }
+            | AppEvent::AudioMode(_)
             | AppEvent::Window { .. }
             | AppEvent::Quit => Update::default(),
         }

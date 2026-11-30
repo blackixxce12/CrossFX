@@ -277,6 +277,15 @@ fn run_one(app: &mut App, command: &Command) -> Outcome {
 
         Command::Language(code) => app.set_language(code),
         Command::ExportUnshifted(as_they_are) => app.set_export_unshifted(*as_they_are),
+        // Saved and sent to the engine; a note on stderr, never a failure, for `apo` (in
+        // development: which mode runs instead) and on Linux (no sound modes).
+        Command::AudioMode(mode) => {
+            let note = app.audio_mode_note(mode);
+            app.set_audio_mode(mode.clone());
+            if let Some(note) = note {
+                outcome.stderr = note;
+            }
+        }
 
         Command::WindowsParity { level, force } => {
             if let Err(refusal) = app.set_windows_parity(*level, *force) {
@@ -1086,6 +1095,98 @@ pub struct StatusDocument {
     pub apps_hidden: bool,
     /// The speed modes and the browser script (item 3.10, design §5.4), additive under schema 1.
     pub speed_mode: SpeedModeStatus,
+    /// The sound mode on Windows (item 3.5, the selector design §7.8), additive under schema 1:
+    /// the choice, the entry CrossFX runs and why, and the four entries. `null` on Linux, which has
+    /// no sound modes, and on Windows until the engine has first read the endpoints.
+    pub audio_mode: Option<AudioModeStatus>,
+    /// CrossFX's own effect in Windows' audio engine (APO): in 1.1.0 only
+    /// `{ "shipped": false }`, since the APO is CrossFX 1.2's (§7.0); 1.2.0 adds its fields
+    /// beside `shipped`. `null` on Linux.
+    pub apo: Option<ApoStatus>,
+}
+
+/// The `audio_mode` object of the status and of `--watch`'s `audio_mode` event (the selector
+/// design §7.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioModeStatus {
+    /// The choice as `settings.toml` holds it: `auto`, `apo`, `cable`, `fxsound-crossfx`,
+    /// `fxsound-other`, or a later version's value verbatim (which runs as `auto`).
+    pub chosen: String,
+    /// The entry CrossFX runs; `null` when none can run (notice E3).
+    pub effective: Option<&'static str>,
+    /// Why the chosen entry cannot run, by its reason code; `null` for `auto` and while the
+    /// choice runs.
+    pub reason: Option<&'static str>,
+    /// `original_fxsound` while the effective entry's lane stands aside for the original FxSound;
+    /// else `null`.
+    pub waiting: Option<&'static str>,
+    /// The four entries in the selector's order, each with whether it can run and why not.
+    pub entries: Vec<AudioModeEntryStatus>,
+}
+
+/// One entry of [`AudioModeStatus::entries`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AudioModeEntryStatus {
+    /// `apo`, `cable`, `fxsound-crossfx` or `fxsound-other`.
+    pub id: &'static str,
+    pub available: bool,
+    /// The reason code when it is not available, else `null`.
+    pub reason: Option<&'static str>,
+}
+
+impl AudioModeStatus {
+    /// `resolution` as the status says it, `waiting` the original FxSound's stand-aside.
+    #[must_use]
+    pub fn of(resolution: &crossfx_core::audio_mode::Resolution, waiting: bool) -> Self {
+        Self {
+            chosen: resolution.chosen.key().to_owned(),
+            effective: resolution
+                .effective
+                .map(crossfx_core::audio_mode::Entry::key),
+            reason: resolution
+                .unavailable
+                .map(|unavailable| unavailable.reason.code()),
+            waiting: waiting.then_some("original_fxsound"),
+            entries: resolution
+                .entries
+                .iter()
+                .map(|status| AudioModeEntryStatus {
+                    id: status.entry.key(),
+                    available: status.available(),
+                    reason: status.reason.map(crossfx_core::audio_mode::Reason::code),
+                })
+                .collect(),
+        }
+    }
+
+    /// The text `--status` line's value: `fxsound-crossfx (auto)`, with `, unavailable: <reason>`
+    /// for a choice that cannot run and `, waiting: original_fxsound` while the lane stands aside;
+    /// `none` for the entry when none runs.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let mut line = format!("{} ({})", self.effective.unwrap_or("none"), self.chosen);
+        if let Some(reason) = self.reason {
+            line.push_str(", unavailable: ");
+            line.push_str(reason);
+        }
+        if let Some(waiting) = self.waiting {
+            line.push_str(", waiting: ");
+            line.push_str(waiting);
+        }
+        line
+    }
+}
+
+/// The `apo` object of the status (the selector design §7.0): in 1.1.0 only whether the APO is
+/// shipped, which it is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct ApoStatus {
+    pub shipped: bool,
+}
+
+impl ApoStatus {
+    /// This build's: 1.1.0 has no APO (D33).
+    pub const THIS_BUILD: Self = Self { shipped: false };
 }
 
 /// The rates of the three rate modes.
@@ -1687,6 +1788,10 @@ pub fn status_document(app: &App) -> StatusDocument {
         windows_parity: parity.key(),
         apps_hidden: parity.changes(ParityClass::Full),
         speed_mode: SpeedModeStatus::of(app),
+        audio_mode: app.audio_mode_status(),
+        apo: crossfx_core::PLATFORM
+            .audio_modes
+            .then_some(ApoStatus::THIS_BUILD),
     }
 }
 
@@ -1847,6 +1952,21 @@ fn status_report(app: &App) -> String {
     let _ = writeln!(out, "view: {}", doc.view);
     let _ = writeln!(out, "theme: {}", doc.theme);
     let _ = writeln!(out, "windows_parity: {}", doc.windows_parity);
+    // The sound mode (Windows, item 3.5): the entry CrossFX runs and the choice, and the APO,
+    // which is in development in 1.1.0. Linux has neither.
+    if let Some(apo) = doc.apo {
+        let mode = doc.audio_mode.as_ref().map_or_else(
+            || format!("unknown ({})", app.settings().audio_mode.key()),
+            AudioModeStatus::line,
+        );
+        let _ = writeln!(out, "audio_mode: {mode}");
+        let apo = if apo.shipped {
+            "shipped"
+        } else {
+            "in development"
+        };
+        let _ = writeln!(out, "apo: {apo}");
+    }
 
     let effects = doc.effects;
     for (key, value) in [

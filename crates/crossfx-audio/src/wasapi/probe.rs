@@ -76,6 +76,96 @@ impl crate::InstalledCables {
     }
 }
 
+/// The sound mode's facts as the engine would read them, and the virtual playback devices each
+/// entry would stand on: what `--self-test`'s `audio_mode` and mode-aware `virtual_device` checks
+/// resolve on (the selector design §7.8). Read only, like [`crate::InstalledCables::read`]: the
+/// endpoints' property stores, the configuration manager's devnodes and CrossFX's registry keys;
+/// no client is opened and nothing is changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeProbe {
+    /// The resolver's facts (`crossfx_core::audio_mode::resolve`).
+    pub facts: crossfx_core::audio_mode::ModeFacts,
+    /// The active playback endpoints a lane can stand on, by the name the Sound settings show,
+    /// each with the entry it serves: CrossFX's own FxSound device, another program's, or a cable.
+    pub devices: Vec<(String, crossfx_core::audio_mode::Entry)>,
+    /// Every active playback endpoint, by name.
+    pub playback: Vec<String>,
+}
+
+impl ModeProbe {
+    /// Read the facts, on a thread of its own in the multithreaded apartment, as
+    /// [`crate::InstalledCables::read`] does.
+    ///
+    /// # Errors
+    /// [`AudioError::WindowsAudioUnavailable`] when COM or the MMDevice API cannot be reached.
+    pub fn read() -> Result<Self, AudioError> {
+        std::thread::Builder::new()
+            .name("crossfx-modes".to_owned())
+            .spawn(|| {
+                let _apartment = com::Apartment::join()
+                    .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))?;
+                let enumerator = com::Enumerator::new()
+                    .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))?;
+                let mut all: Vec<Endpoint> = Vec::new();
+                for direction in DeviceDirection::ALL {
+                    all.extend(
+                        enumerator.endpoints(direction).map_err(|error| {
+                            AudioError::WindowsAudioUnavailable(error.message())
+                        })?,
+                    );
+                }
+                let scan = super::read_driver_scan(&enumerator, &all);
+                // The console rule, as the engine reads it: outside the console session every
+                // devnode's lane is the console user's CrossFX's.
+                let console = com::session::is_console_session();
+                let mut facts = super::driver::facts(&all, &scan, |_| !console);
+                facts.mode.outside_console = !console;
+                Ok(Self::among(&all, facts.mode, &facts.owned))
+            })
+            .map_err(|error| AudioError::WindowsAudioUnavailable(error.to_string()))?
+            .join()
+            .unwrap_or_else(|_| {
+                Err(AudioError::WindowsAudioUnavailable(
+                    "the sound mode's thread panicked".to_owned(),
+                ))
+            })
+    }
+
+    /// The probe of `endpoints` on `facts`, `owned` the endpoints of CrossFX's own working driver.
+    fn among(
+        endpoints: &[Endpoint],
+        facts: crossfx_core::audio_mode::ModeFacts,
+        owned: &[String],
+    ) -> Self {
+        use crossfx_core::audio_mode::Entry;
+        let playback: Vec<&Endpoint> = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.direction == DeviceDirection::Output)
+            .collect();
+        let devices = playback
+            .iter()
+            .filter_map(|endpoint| {
+                let entry = match endpoint.virtual_kind()? {
+                    endpoints::VirtualKind::FxSound if owned.contains(&endpoint.id) => {
+                        Entry::FxsoundCrossfx
+                    }
+                    endpoints::VirtualKind::FxSound => Entry::FxsoundOther,
+                    _ => Entry::Cable,
+                };
+                Some((endpoint.label().to_owned(), entry))
+            })
+            .collect();
+        Self {
+            facts,
+            devices,
+            playback: playback
+                .iter()
+                .map(|endpoint| endpoint.label().to_owned())
+                .collect(),
+        }
+    }
+}
+
 fn report() -> Result<String, AudioError> {
     let _apartment = com::Apartment::join()
         .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))?;

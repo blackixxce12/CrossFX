@@ -1,0 +1,528 @@
+//! The sound mode in the controller (S3): `--status`'s `audio_mode` and `apo`, the text lines,
+//! `--watch`'s `audio_mode` event and `--audio-mode` (T-A11's 1.1.0 rows), and the notices N7,
+//! E3 and A9 (T-A6's A9 rows at the controller, D34).
+
+use crossfx_core::audio_mode::{
+    CrossfxDriverFacts, DriverState, Edition, ModeFacts, Resolution, UpgradeNotice, resolve,
+};
+use crossfx_core::messages::{AudioToUi, UiToAudio};
+use crossfx_core::{AudioMode, DeviceDirection, PLATFORM};
+use serde_json::Value;
+
+use super::NO_AUDIO_MODES;
+use crate::App;
+use crate::audio_link::{AudioLink, FakeEngine};
+use crate::cli::Command;
+use crate::commands::run;
+use crate::events::AppEvent;
+
+/// A headless controller whose settings file is a 1.0 one (no A9 record yet) unless `record`.
+fn app(record: Option<UpgradeNotice>) -> App {
+    let mut app = App::headless_for_tests();
+    app.settings.audio_mode_notice = record;
+    app
+}
+
+/// A cable and nothing else.
+fn cable() -> ModeFacts {
+    ModeFacts {
+        cable: true,
+        ..ModeFacts::default()
+    }
+}
+
+/// The driver CrossFX's setup installed, working, beside a cable.
+fn crossfx_driver_and_cable() -> ModeFacts {
+    ModeFacts {
+        cable: true,
+        crossfx_driver: CrossfxDriverFacts {
+            devnode: Some(DriverState::Working),
+            edition: Edition::Setup,
+            bundled: true,
+            recorded: true,
+            ..CrossfxDriverFacts::default()
+        },
+        ..ModeFacts::default()
+    }
+}
+
+fn resolved(mode: &AudioMode, facts: ModeFacts) -> Resolution {
+    resolve(mode, &facts)
+}
+
+fn tell(app: &mut App, resolution: Resolution) {
+    app.receive(AudioToUi::AudioMode(resolution));
+}
+
+fn status(app: &mut App) -> Value {
+    let outcome = run(app, &[Command::Status { json: true }]);
+    assert!(!outcome.failed, "{}", outcome.stderr);
+    serde_json::from_str(&outcome.stdout).expect("--status --json is JSON")
+}
+
+fn status_text(app: &mut App) -> String {
+    run(app, &[Command::Status { json: false }]).stdout
+}
+
+fn notices(events: &[AppEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::Notice { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_status_carries_the_sound_mode_on_windows_and_null_on_linux() {
+    // T-A11: `audio_mode` whole, `apo` = { "shipped": false } and nothing else.
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let json = status(&mut a);
+    assert!(
+        json["audio_mode"].is_null(),
+        "before the engine said: {json}"
+    );
+    if PLATFORM.audio_modes {
+        assert_eq!(json["apo"], serde_json::json!({ "shipped": false }));
+    } else {
+        assert!(json["apo"].is_null());
+    }
+
+    tell(&mut a, resolved(&AudioMode::Auto, cable()));
+    let json = status(&mut a);
+    if !PLATFORM.audio_modes {
+        assert!(json["audio_mode"].is_null() && json["apo"].is_null());
+        return;
+    }
+    let mode = &json["audio_mode"];
+    assert_eq!(mode["chosen"], "auto");
+    assert_eq!(mode["effective"], "cable");
+    assert!(mode["reason"].is_null());
+    assert!(mode["waiting"].is_null());
+    let ids: Vec<&str> = mode["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(ids, ["apo", "cable", "fxsound-crossfx", "fxsound-other"]);
+    assert_eq!(
+        mode["entries"][0],
+        serde_json::json!({ "id": "apo", "available": false, "reason": "in_development" })
+    );
+    assert_eq!(
+        mode["entries"][1],
+        serde_json::json!({ "id": "cable", "available": true, "reason": null })
+    );
+    assert_eq!(mode["entries"][2]["reason"], "zip_edition");
+    assert_eq!(mode["entries"][3]["reason"], "no_driver");
+    assert_eq!(json["apo"], serde_json::json!({ "shipped": false }));
+    assert_eq!(json["schema"], 1, "additive under schema 1");
+}
+
+#[cfg(windows)]
+#[test]
+fn an_explicit_apo_runs_as_auto_without_it_and_says_why() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    tell(&mut a, resolved(&AudioMode::Apo, cable()));
+    let json = status(&mut a);
+    assert_eq!(json["audio_mode"]["chosen"], "apo");
+    assert_eq!(json["audio_mode"]["effective"], "cable");
+    assert_eq!(json["audio_mode"]["reason"], "in_development");
+    let text = status_text(&mut a);
+    assert!(
+        text.contains("\naudio_mode: cable (apo), unavailable: in_development\n"),
+        "{text}"
+    );
+    assert!(text.contains("\napo: in development\n"), "{text}");
+    // N7, the reason as a sentence of its own.
+    assert_eq!(
+        notices(&a.drain_events()),
+        ["“APO” is unavailable, so CrossFX uses “Virtual cable”. In development."]
+    );
+}
+
+#[test]
+fn the_text_status_says_the_mode_and_the_apo_on_windows_only() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let text = status_text(&mut a);
+    if PLATFORM.audio_modes {
+        assert!(text.contains("\naudio_mode: unknown (auto)\n"), "{text}");
+        assert!(text.contains("\napo: in development\n"), "{text}");
+    } else {
+        assert!(
+            !text.contains("audio_mode:") && !text.contains("apo:"),
+            "{text}"
+        );
+    }
+    tell(
+        &mut a,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    let text = status_text(&mut a);
+    if PLATFORM.audio_modes {
+        assert!(
+            text.contains("\naudio_mode: fxsound-crossfx (auto)\n"),
+            "{text}"
+        );
+    }
+    // Every line is still `key: value`, the `windows_parity` line followed by the mode's.
+    for line in text.lines() {
+        assert!(line.contains(": "), "{line:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn the_mode_waits_while_the_original_fxsound_holds_the_device() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    // The stand-aside is remembered only while there is an engine (`refresh_speed`).
+    a.engine = Some(AudioLink::Fake(FakeEngine::new()));
+    let other = ModeFacts {
+        other_driver: Some(DriverState::Working),
+        ..ModeFacts::default()
+    };
+    tell(&mut a, resolved(&AudioMode::Auto, other));
+    a.drain_events();
+    a.receive(AudioToUi::Warning {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_core::i18n::tr(crossfx_audio::ORIGINAL_FXSOUND_RUNNING),
+    });
+    assert_eq!(status(&mut a)["audio_mode"]["waiting"], "original_fxsound");
+    assert!(
+        status_text(&mut a)
+            .contains("\naudio_mode: fxsound-other (auto), waiting: original_fxsound\n")
+    );
+    // Said on the stream when it starts waiting, and again when the lane processes.
+    let events = a.drain_events();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AppEvent::AudioMode(status) if status.waiting == Some("original_fxsound")
+        )),
+        "{events:?}"
+    );
+    a.receive(AudioToUi::Status {
+        direction: DeviceDirection::Output,
+        status: crossfx_core::AudioStatus {
+            processing: true,
+            ..crossfx_core::AudioStatus::default()
+        },
+    });
+    assert!(status(&mut a)["audio_mode"]["waiting"].is_null());
+    assert!(
+        a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::AudioMode(status) if status.waiting.is_none()))
+    );
+    // The engine was put in by hand, so the lanes' states are unsaid here; the mode is not.
+    let unsaid = a.published.unsaid(&a);
+    assert!(
+        !unsaid
+            .iter()
+            .any(|event| matches!(event, AppEvent::AudioMode(_))),
+        "{unsaid:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn watch_says_the_mode_once_per_change() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    tell(&mut a, resolved(&AudioMode::Auto, cable()));
+    let events: Vec<AppEvent> = a
+        .drain_events()
+        .into_iter()
+        .filter(|event| matches!(event, AppEvent::AudioMode(_)))
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    assert_eq!(event.name(), "audio_mode");
+    let plain = event.to_plain();
+    assert!(
+        plain.starts_with("audio_mode chosen=auto effective=cable reason= waiting= entries="),
+        "{plain}"
+    );
+    let json: Value = serde_json::from_str(&event.to_json(7)).expect("JSON");
+    assert_eq!(json["event"], "audio_mode");
+    assert_eq!(json["effective"], "cable");
+    assert_eq!(json["entries"][0]["reason"], "in_development");
+
+    // The same resolution again says nothing; another one says it.
+    tell(&mut a, resolved(&AudioMode::Auto, cable()));
+    assert!(
+        !a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::AudioMode(_)))
+    );
+    tell(
+        &mut a,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    assert!(a.drain_events().iter().any(
+        |event| matches!(event, AppEvent::AudioMode(s) if s.effective == Some("fxsound-crossfx"))
+    ));
+    assert!(a.published.unsaid(&a).is_empty());
+    // The `apo` event name is reserved: nothing says it in 1.1.0.
+}
+
+#[test]
+fn audio_mode_saves_the_choice_and_notes_the_apo_and_linux() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let engine = FakeEngine::new();
+    a.engine = Some(AudioLink::Fake(engine.clone()));
+    tell(&mut a, resolved(&AudioMode::Auto, cable()));
+    let outcome = run(&mut a, &[Command::AudioMode(AudioMode::Apo)]);
+    assert!(
+        !outcome.failed,
+        "a note, never a failure: {}",
+        outcome.stderr
+    );
+    assert_eq!(a.settings().audio_mode, AudioMode::Apo, "saved");
+    if PLATFORM.audio_modes {
+        assert_eq!(
+            outcome.stderr,
+            "APO mode is in development; CrossFX uses “Virtual cable”."
+        );
+        let outcome = run(&mut a, &[Command::AudioMode(AudioMode::FxsoundOther)]);
+        assert!(!outcome.failed && outcome.stderr.is_empty(), "{outcome:?}");
+        assert_eq!(a.settings().audio_mode, AudioMode::FxsoundOther);
+        let outcome = run(&mut a, &[Command::AudioMode(AudioMode::Auto)]);
+        assert!(!outcome.failed && outcome.stderr.is_empty());
+        assert_eq!(a.settings().audio_mode, AudioMode::Auto);
+    } else {
+        assert_eq!(outcome.stderr, NO_AUDIO_MODES);
+    }
+    // Every choice goes to the engine, which resolves it (Linux's ignores it).
+    let sent: Vec<AudioMode> = engine
+        .take_sent()
+        .into_iter()
+        .filter_map(|message| match message {
+            UiToAudio::SetAudioMode(mode) => Some(mode),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent.first(), Some(&AudioMode::Apo), "{sent:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_apo_note_says_when_no_other_mode_can_run_or_none_is_known_yet() {
+    let a = app(Some(UpgradeNotice::Checked));
+    assert_eq!(
+        a.audio_mode_note(&AudioMode::Apo).as_deref(),
+        Some("APO mode is in development; CrossFX chooses another mode automatically.")
+    );
+    let mut a = app(Some(UpgradeNotice::Checked));
+    tell(&mut a, resolved(&AudioMode::Auto, ModeFacts::default()));
+    assert!(
+        a.audio_mode_note(&AudioMode::Apo)
+            .is_some_and(|note| note.contains("no other mode here"))
+    );
+    assert_eq!(a.audio_mode_note(&AudioMode::Cable), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn n7_is_raised_once_per_unavailable_choice() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    let not_ticked = ModeFacts {
+        cable: true,
+        crossfx_driver: CrossfxDriverFacts {
+            edition: Edition::Setup,
+            bundled: true,
+            ..CrossfxDriverFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    tell(&mut a, resolved(&AudioMode::FxsoundCrossfx, not_ticked));
+    assert_eq!(
+        notices(&a.drain_events()),
+        [
+            "“FxSound driver (installed by CrossFX)” is unavailable, so CrossFX uses “Virtual \
+          cable”. Not installed: tick it in CrossFX's setup."
+        ]
+    );
+    // Another entry's reason moving is no news for N7.
+    let mut moved = not_ticked;
+    moved.other_driver = Some(DriverState::DisabledDevice);
+    tell(&mut a, resolved(&AudioMode::FxsoundCrossfx, moved));
+    assert!(notices(&a.drain_events()).is_empty());
+    // A choice that runs says nothing; the same unavailable one again is news.
+    tell(&mut a, resolved(&AudioMode::Cable, moved));
+    tell(&mut a, resolved(&AudioMode::FxsoundCrossfx, moved));
+    assert_eq!(notices(&a.drain_events()).len(), 1);
+    // `auto`, and nothing at all to run, are never N7.
+    tell(&mut a, resolved(&AudioMode::Auto, moved));
+    tell(
+        &mut a,
+        resolved(&AudioMode::FxsoundCrossfx, ModeFacts::default()),
+    );
+    assert!(notices(&a.drain_events()).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn a9_is_shown_once_to_a_1_0_cable_user_whom_the_setups_driver_moved() {
+    // T-A6's A9 rows at the controller (D34).
+    let mut a = app(None);
+    tell(
+        &mut a,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    assert_eq!(
+        notices(&a.drain_events()),
+        [
+            "CrossFX 1.1 now uses “FxSound driver (installed by CrossFX)” instead of “Virtual \
+          cable”. To go back, choose it in Settings > Experimental > Audio mode."
+        ]
+    );
+    assert_eq!(a.settings().audio_mode_notice, Some(UpgradeNotice::Shown));
+    // Once: later resolutions of the run, and a later run with the record, say nothing.
+    tell(&mut a, resolved(&AudioMode::Auto, cable()));
+    tell(
+        &mut a,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    assert!(notices(&a.drain_events()).is_empty());
+    let mut later = app(Some(UpgradeNotice::Shown));
+    tell(
+        &mut later,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    assert!(notices(&later.drain_events()).is_empty());
+    // A file 1.1 created never sees it.
+    let mut new = app(Some(UpgradeNotice::Checked));
+    tell(
+        &mut new,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    assert!(notices(&new.drain_events()).is_empty());
+}
+
+#[cfg(windows)]
+#[test]
+fn a9_is_not_shown_where_1_0_would_have_run_the_same() {
+    // Without a cable (1.0 ran nothing), with another program's driver beside entry 3 (1.0 ran
+    // that), or with entry 4 effective: recorded as checked, no notice.
+    let no_cable = ModeFacts {
+        cable: false,
+        ..crossfx_driver_and_cable()
+    };
+    let beside_another = ModeFacts {
+        other_driver: Some(DriverState::Working),
+        ..crossfx_driver_and_cable()
+    };
+    let entry_four = ModeFacts {
+        cable: true,
+        other_driver: Some(DriverState::Working),
+        ..ModeFacts::default()
+    };
+    for facts in [no_cable, beside_another, entry_four, cable()] {
+        let mut a = app(None);
+        tell(&mut a, resolved(&AudioMode::Auto, facts));
+        assert!(notices(&a.drain_events()).is_empty(), "{facts:?}");
+        assert_eq!(
+            a.settings().audio_mode_notice,
+            Some(UpgradeNotice::Checked),
+            "{facts:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_start_waiting_for_the_drivers_restart_decides_nothing_and_the_next_one_shows_a9() {
+    // The 1.0 cable user's upgrade installed the driver with exit 30; the start before the
+    // restart runs on the cable and writes no key; the first start after it shows A9.
+    let pending = ModeFacts {
+        cable: true,
+        crossfx_driver: CrossfxDriverFacts {
+            devnode: Some(DriverState::NoEndpoint),
+            edition: Edition::Setup,
+            bundled: true,
+            recorded: true,
+            restart_pending: true,
+            ..CrossfxDriverFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    let mut before = app(None);
+    tell(&mut before, resolved(&AudioMode::Auto, pending));
+    assert!(notices(&before.drain_events()).is_empty());
+    assert_eq!(before.settings().audio_mode_notice, None, "no key written");
+    // Outside the console session nothing is decided either.
+    let mut elsewhere = app(None);
+    let outside = ModeFacts {
+        outside_console: true,
+        ..crossfx_driver_and_cable()
+    };
+    tell(&mut elsewhere, resolved(&AudioMode::Auto, outside));
+    assert_eq!(elsewhere.settings().audio_mode_notice, None);
+
+    let mut after = app(None);
+    tell(
+        &mut after,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    assert_eq!(notices(&after.drain_events()).len(), 1);
+    assert_eq!(
+        after.settings().audio_mode_notice,
+        Some(UpgradeNotice::Shown)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn e3_offers_the_driver_where_crossfxs_setup_can_install_it_and_vb_cable_elsewhere() {
+    use crossfx_audio::AudioError;
+    use crossfx_ui::state::NoticeLink;
+    let no_mode = |edition: Edition, bundled: bool| ModeFacts {
+        crossfx_driver: CrossfxDriverFacts {
+            edition,
+            bundled,
+            ..CrossfxDriverFacts::default()
+        },
+        ..ModeFacts::default()
+    };
+    let error = || AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: AudioError::NoVirtualDevice.to_string(),
+    };
+    for (edition, link) in [
+        (Edition::Setup, NoticeLink::CrossfxSetup),
+        (Edition::Msi, NoticeLink::CrossfxReleases),
+    ] {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.read_cable_missing = || true;
+        tell(&mut a, resolved(&AudioMode::Auto, no_mode(edition, true)));
+        a.receive(error());
+        assert_eq!(
+            a.state.notification.as_deref(),
+            Some("No playback device: add the FxSound driver"),
+            "{edition:?}"
+        );
+        assert_eq!(a.state.notice_link, Some(link), "{edition:?}");
+    }
+    // The .zip, an installer without the driver, and before the engine said: 1.0's text and
+    // VB-CABLE's link, unchanged.
+    for facts in [
+        Some(no_mode(Edition::Zip, true)),
+        Some(no_mode(Edition::Setup, false)),
+        None,
+    ] {
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.read_cable_missing = || true;
+        if let Some(facts) = facts {
+            tell(&mut a, resolved(&AudioMode::Auto, facts));
+        }
+        a.receive(error());
+        assert_eq!(
+            a.state.notification.as_deref(),
+            Some("No virtual playback device: install VB-CABLE"),
+            "{facts:?}"
+        );
+        assert_eq!(a.state.notice_link, Some(NoticeLink::VbCable));
+    }
+}

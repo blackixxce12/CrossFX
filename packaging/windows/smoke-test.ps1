@@ -68,9 +68,10 @@
 .NOTES
     Every crossfx.exe this looks at, unpacked or installed, also answers `--self-test --json`
     (driver design rev 3, section 4.10): every check ok or skip, except that on a machine without
-    sound (a CI runner: no audio service running, no virtual playback device) the two checks that
-    need it, windows_audio and virtual_device, may fail for exactly that reason, which is shown as
-    a warning. Any other failure, an unreadable report or a hang fails the smoke test.
+    sound (a CI runner: no audio service running, no virtual playback device) the three checks that
+    need it, windows_audio, virtual_device and audio_mode (no sound mode can run), may fail for
+    exactly that reason, which is shown as a warning. Any other failure, an unreadable report or
+    a hang fails the smoke test.
 #>
 [CmdletBinding()]
 param(
@@ -205,10 +206,11 @@ function Assert-Tree([string]$dir, [string[]]$extras = @()) {
 }
 
 # The checks a machine without sound fails for that reason alone, and the detail each then gives
-# (crates/crossfx-app/src/selftest.rs: check_windows_audio, check_virtual_device).
+# (crates/crossfx-app/src/selftest.rs: check_windows_audio, check_virtual_device, check_audio_mode).
 $soundlessChecks = @{
     'windows_audio' = '^Audiosrv is '
     'virtual_device' = '^(no virtual playback device among |the playback devices cannot be listed: )'
+    'audio_mode' = '^none \([^)]*\)(, unavailable: [a-z_]+)?: no FxSound driver works and no virtual cable is installed$'
 }
 
 # `<exe> --self-test --json` (driver design rev 3, section 4.10): one line of JSON, every check ok

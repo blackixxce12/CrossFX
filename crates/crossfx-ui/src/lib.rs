@@ -8,6 +8,7 @@
 pub mod assets;
 pub mod dialogs;
 pub mod layout;
+pub mod modes;
 pub mod speed;
 pub mod state;
 pub mod theme;

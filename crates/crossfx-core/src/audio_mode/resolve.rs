@@ -86,6 +86,19 @@ impl Entry {
         }
     }
 
+    /// The entry's label, the translation key: its row in the selector, and the name notices N7
+    /// and A9 quote (the selector design §7.2). «APO» reads so in every language; «CrossFX» and
+    /// «FxSound» are never translated.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Apo => "APO",
+            Self::Cable => "Virtual cable",
+            Self::FxsoundCrossfx => "FxSound driver (installed by CrossFX)",
+            Self::FxsoundOther => "FxSound driver (installed separately)",
+        }
+    }
+
     /// Whether the entry is one of the two FxSound-driver lanes.
     #[must_use]
     pub const fn is_driver(self) -> bool {
@@ -171,6 +184,56 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// Every reason, the two that carry a number with 0 in its place: what the translation audit
+    /// reads the labels of.
+    pub const ALL: [Self; 17] = [
+        Self::InDevelopment,
+        Self::NoCable,
+        Self::OriginalInstalled,
+        Self::Arm64,
+        Self::InstallFailed(0),
+        Self::NotInstalled,
+        Self::MsiFeatureOff,
+        Self::NoDriverInSetup,
+        Self::ZipEdition,
+        Self::Removed,
+        Self::RestartPending,
+        Self::NoEndpoint,
+        Self::DisabledDevice,
+        Self::DisabledEndpoint,
+        Self::ProblemCode(0),
+        Self::OtherSession,
+        Self::NoDriver,
+    ];
+
+    /// The reason's label, the translation key: one line of the selector's status line, and the
+    /// sentence notice N7 quotes as it stands (the selector design §7.4 for entries 1 and 2, the
+    /// driver design §4.1 for entries 3 and 4). A label with `%s` takes [`Reason::number`].
+    /// `restart_pending` and `no_endpoint` have no row in the designs' tables: their labels are
+    /// this module's (the first is the APO's label for the same state of its own).
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InDevelopment => "In development",
+            Self::NoCable => "No virtual cable installed",
+            Self::OriginalInstalled => "Not installed beside the original FxSound",
+            Self::Arm64 => "Not available on ARM64 in this version",
+            Self::InstallFailed(_) => "Could not be installed (code %s)",
+            Self::NotInstalled => "Not installed: tick it in CrossFX's setup",
+            Self::MsiFeatureOff => "Not installed: change the .msi installation",
+            Self::NoDriverInSetup => "Not in this version's installer",
+            Self::ZipEdition => "Only with CrossFX's setup or .msi",
+            Self::Removed => "Removed, perhaps with the original FxSound",
+            Self::RestartPending => "Starts after Windows restarts",
+            Self::NoEndpoint => "No playback device yet",
+            Self::DisabledDevice => "Disabled in Device Manager",
+            Self::DisabledEndpoint => "Disabled in Sound settings",
+            Self::ProblemCode(_) => "Not working (code %s)",
+            Self::OtherSession => "In use by CrossFX in another user's session",
+            Self::NoDriver => "No FxSound driver from another program",
+        }
+    }
+
     /// The reason's code, as `--status` writes it.
     #[must_use]
     pub const fn code(self) -> &'static str {

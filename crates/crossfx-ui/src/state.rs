@@ -40,6 +40,14 @@ pub enum NoticeLink {
     /// «Обновить…»: the same page, with the notice that a script older than the one CrossFX
     /// serves is polling.
     BrowserScriptUpdate,
+    /// "Download CrossFX setup…": CrossFX's latest release ([`CROSSFX_RELEASES_PAGE`]), with notice
+    /// E3's driver variant in the setup edition (the selector design §7.9): CrossFX's setup
+    /// installs the FxSound driver.
+    CrossfxSetup,
+    /// "CrossFX releases…": the same page, with E3's driver variant in the `.msi` edition, where
+    /// `setup.exe` does not run over the `.msi` and the remedy is the `.msi`'s own (the driver
+    /// design §4.1, "Buttons").
+    CrossfxReleases,
 }
 
 /// The link button of the notice that a speed mode was chosen while no browser script has ever
@@ -60,6 +68,19 @@ pub const SCRIPT_NEEDED_NOTICE: &str =
 /// The notice that a script older than the one CrossFX serves is polling (design §5.2).
 pub const SCRIPT_UPDATE_NOTICE: &str = "A new version of the browser script is available";
 
+/// CrossFX's latest release on GitHub: where its setup program, its `.msi` and its `.zip` are, and
+/// what the buttons that offer the FxSound driver CrossFX's setup installs open (notice E3's
+/// driver variant; the driver design §4.1's "Buttons").
+pub const CROSSFX_RELEASES_PAGE: &str = "https://github.com/blackixxce12/CrossFX/releases/latest";
+/// The button that opens [`CROSSFX_RELEASES_PAGE`] where CrossFX's setup program is the remedy: the
+/// setup edition and the `.zip`.
+pub const DOWNLOAD_SETUP_LINK: &str = "Download CrossFX setup…";
+/// The button that opens [`CROSSFX_RELEASES_PAGE`] in the `.msi` edition, whose remedy is the
+/// `.msi`'s own: `setup.exe` does not run over it.
+pub const CROSSFX_RELEASES_LINK: &str = "CrossFX releases…";
+/// What either of them does, on hover.
+pub const CROSSFX_RELEASES_NOTE: &str = "Opens the page of CrossFX's latest release on GitHub.";
+
 impl NoticeLink {
     /// The button's label, translated.
     #[must_use]
@@ -68,6 +89,8 @@ impl NoticeLink {
             Self::VbCable => tr(GET_VB_CABLE),
             Self::BrowserScript => tr(INSTALL_SCRIPT_LINK),
             Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_LINK),
+            Self::CrossfxSetup => tr(DOWNLOAD_SETUP_LINK),
+            Self::CrossfxReleases => tr(CROSSFX_RELEASES_LINK),
         }
     }
 
@@ -78,15 +101,18 @@ impl NoticeLink {
             Self::VbCable => tr(VB_CABLE_EXPLAINED),
             Self::BrowserScript => tr(INSTALL_SCRIPT_NOTE),
             Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_NOTE),
+            Self::CrossfxSetup | Self::CrossfxReleases => tr(CROSSFX_RELEASES_NOTE),
         }
     }
 
-    /// The page the button opens, where it is a fixed one: VB-Audio's. The browser script's
-    /// page is CrossFX's own, made fresh for each click (`None`): the application opens it.
+    /// The page the button opens, where it is a fixed one: VB-Audio's, or CrossFX's releases. The
+    /// browser script's page is CrossFX's own, made fresh for each click (`None`): the
+    /// application opens it.
     #[must_use]
     pub const fn url(self) -> Option<&'static str> {
         match self {
             Self::VbCable => Some(VB_CABLE_PAGE),
+            Self::CrossfxSetup | Self::CrossfxReleases => Some(CROSSFX_RELEASES_PAGE),
             Self::BrowserScript | Self::BrowserScriptUpdate => None,
         }
     }
