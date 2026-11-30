@@ -433,6 +433,67 @@ fn ci_runs_the_driver_legs_on_a_hosted_runner_only() {
     );
 }
 
+/// v1-3 (wave 3b fix round 2): T-C5 (faults at each crash point) and T-C6 (a foreign, driverless
+/// FXVAD devnode) need two pieces of wave 2's crate that wave 2 did not build: the helper's CI-only
+/// feature `ci-faults` and `examples/foreign-devnode.rs` (rev 2's W2 row names both, rev 3's takes
+/// it over). While a piece is missing, `ci.yml` and `driver-legs.ps1` say it is wave 2's and the
+/// legs job does not name its leg; the day it exists, the leg must be wired in the same change.
+#[test]
+fn t_c5_and_t_c6_wait_for_wave_2s_ci_only_pieces_and_are_wired_the_day_they_exist() {
+    let helper = repo().join("crates/crossfx-driver-setup");
+    let cargo =
+        std::fs::read_to_string(helper.join("Cargo.toml")).expect("the helper's Cargo.toml");
+    let has_faults = cargo
+        .lines()
+        .any(|l| l.trim_start().starts_with("ci-faults"));
+    let has_tool = helper.join("examples/foreign-devnode.rs").exists();
+    let ci = workflow("ci.yml");
+    let legs = job(&ci, "windows-driver-legs");
+    let names_leg = |id: &str| {
+        code(legs).iter().any(|l| {
+            l.contains("-Leg")
+                && l.split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .any(|w| w == id)
+        })
+    };
+    let script = std::fs::read_to_string(repo().join("packaging/windows/driver-legs.ps1"))
+        .expect("driver-legs.ps1")
+        .replace("\r\n", "\n");
+    for (id, exists, piece) in [
+        ("T-C5", has_faults, "the helper's ci-faults feature"),
+        ("T-C6", has_tool, "examples/foreign-devnode.rs"),
+    ] {
+        if exists {
+            assert!(
+                names_leg(id),
+                "{piece} exists now: wire {id} into driver-legs.ps1 and ci.yml's windows-driver-legs job"
+            );
+        } else {
+            assert!(
+                !names_leg(id),
+                "{id} is wired in ci.yml but {piece} does not exist"
+            );
+        }
+    }
+    if !has_faults || !has_tool {
+        // The records of what is missing name wave 2 (never 'no wave built it'), and the leg
+        // header and the workflow both say so.
+        for (name, text) in [
+            ("ci.yml", ci.as_str()),
+            ("driver-legs.ps1", script.as_str()),
+        ] {
+            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                flat.contains("wave 2's") && flat.contains("W2 follow-up"),
+                "{name} must say that T-C5 and T-C6 are a W2 follow-up (wave 2's pieces)"
+            );
+            assert!(
+                !flat.contains("no wave has built") && !flat.contains("no wave built"),
+                "{name} blames no wave for T-C5 and T-C6: they are wave 2's"
+            );
+        }
+    }
+}
 #[test]
 fn the_gate_kit_is_built_by_hand_in_one_job_and_never_published() {
     let name = "fxvad-gate-kit.yml";

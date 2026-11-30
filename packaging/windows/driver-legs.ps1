@@ -109,11 +109,18 @@
     and no mark. A control copy of the decoy, loaded on purpose, has to leave its mark, and the
     decoy may import none of the four names itself.
 
-    Not here (fix round 1 of wave 3b, pb1): T-C5 (faults injected at each crash point) needs the
-    helper's CI-only cargo feature ci-faults, and T-C6 (a foreign, driverless FXVAD devnode)
-    the CI-only tool examples/foreign-devnode.rs with its guards; no wave has built either. Both
-    wait for a later wave or, as rev 2 section 6.3 allows for the legs that need branch A or B,
-    the manual gate (T-M15). T-C0's probe and T-C7 to T-C12 wait for branch A or B.
+    Not here (fix rounds 1 and 2 of wave 3b, pb1, v1-3): T-C5 (faults injected at each crash
+    point) needs the helper's CI-only cargo feature ci-faults, and T-C6 (a foreign, driverless
+    FXVAD devnode) the CI-only tool examples/foreign-devnode.rs with its guards. Both are pieces of
+    wave 2's crate, not of this wave's: rev 2's W2 row (fxvad-bundle\design.md, section 10, which
+    rev 3's W2 row takes over as 'as rev 2 W2, plus') names 'the CI-only features (ci-faults,
+    ci-server-accept, the probe) and the foreign-devnode tool with its guards', and rev 2's T-B4
+    asks the packaged helper to reject those flags. Wave 2 built none of them
+    (crossfx-driver-setup has no [features] and no examples/), so they are a W2 follow-up to
+    schedule; the day either exists, fxvad_workflows.rs fails until its leg is wired here and in
+    ci.yml. Until then they wait for that follow-up or, as rev 2 section 6.3 allows for the legs
+    that need branch A or B, the manual gate (T-M15). T-C0's probe and T-C7 to T-C12 wait for
+    branch A or B.
 
     Wired into the windows-driver-legs job by W4 (section 3.9). Never run on a developer's or the
     owner's computer: no driver, no setup program, no .msi and no uninstaller runs there

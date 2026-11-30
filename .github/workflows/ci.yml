@@ -406,8 +406,10 @@ jobs:
   #   and the live tests of the helper and the hardening crate (wave 2), which write HKLM and
   #   create kernel objects: #[ignore]d everywhere else, run here only.
   #   Not yet: T-C5 (faults at each crash point) needs the helper's CI-only feature ci-faults and
-  #   T-C6 (a foreign, driverless FXVAD devnode) the CI-only tool examples/foreign-devnode.rs, which no
-  #   wave has built; T-C0, T-C7 to T-C12 need branch A or B (rev 2 section 6.3: T-M15 until then).
+  #   T-C6 (a foreign, driverless FXVAD devnode) the CI-only tool examples/foreign-devnode.rs: both
+  #   are wave 2's (rev 2's W2 row names them, with ci-server-accept and the probe; the crate has
+  #   no [features] and no examples/), a W2 follow-up to schedule, not a gap of this workflow.
+  #   T-C0, T-C7 to T-C12 need branch A or B (rev 2 section 6.3: T-M15 until then).
   #
   # The CI-only installers (build-windows.ps1 -CiVariants: CiServerDriverTest, a second build of
   # its .msi, the .msi without the driver with its licences) are built here, into
