@@ -172,3 +172,63 @@ fn the_key_survives_beside_unknown_keys_and_on_any_platform() {
     assert_eq!(mode_lines(&text), ["audio_mode = \"apo-composite\""]);
     assert!(text.contains("some_future_key = 7"), "{text}");
 }
+
+/// The `audio_mode_notice` lines of `text`.
+fn notice_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| line.split(" = ").next() == Some("audio_mode_notice"))
+        .collect()
+}
+
+#[test]
+fn notice_a9s_record_is_absent_in_a_1_0_file_and_decided_in_a_file_1_1_creates() {
+    use super::UpgradeNotice;
+    // A 1.0 file has no key: A9 is still to be decided (T-A6, D34).
+    let (one_zero, moved) = load_text("power = true\noutput_preset = \"Rock\"\n");
+    assert!(!moved);
+    assert_eq!(one_zero.audio_mode_notice, None);
+    assert!(
+        notice_lines(&written(&one_zero)).is_empty(),
+        "nothing written while undecided"
+    );
+
+    // A file 1.1 creates — none was found — has it decided, on the platform with sound modes.
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let missing = Settings::load_from(&dir.path().join("settings.toml"));
+    assert_eq!(
+        missing.audio_mode_notice.is_some(),
+        crate::PLATFORM.audio_modes,
+        "a new file never sees A9"
+    );
+    let windows = Settings::created(crate::Platform::WINDOWS);
+    assert_eq!(windows.audio_mode_notice, Some(UpgradeNotice::Checked));
+    assert_eq!(
+        notice_lines(&written(&windows)),
+        ["audio_mode_notice = \"checked\""]
+    );
+    assert_eq!(
+        Settings::created(crate::Platform::LINUX).audio_mode_notice,
+        None
+    );
+
+    // Each value read back as written; a later version's word kept verbatim; never `.bad`.
+    for (text, want) in [
+        ("audio_mode_notice = \"checked\"\n", UpgradeNotice::Checked),
+        ("audio_mode_notice = \"shown\"\n", UpgradeNotice::Shown),
+        (
+            "audio_mode_notice = \"asked-later\"\n",
+            UpgradeNotice::Other("asked-later".into()),
+        ),
+        ("audio_mode_notice = 3\n", UpgradeNotice::Checked),
+        ("audio_mode_notice = [\"x\"]\n", UpgradeNotice::Checked),
+    ] {
+        let (loaded, moved) = load_text(text);
+        assert!(!moved, "{text:?} moved the file aside");
+        assert_eq!(loaded.audio_mode_notice.as_ref(), Some(&want), "{text:?}");
+        assert_eq!(
+            notice_lines(&written(&loaded)),
+            [format!("audio_mode_notice = \"{}\"", want.key()).as_str()],
+            "{text:?}"
+        );
+    }
+}

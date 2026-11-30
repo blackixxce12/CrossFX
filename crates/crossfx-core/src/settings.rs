@@ -560,6 +560,13 @@ pub struct Settings {
     /// has none and chooses automatically. Linux keeps and ignores it.
     #[serde(skip_serializing_if = "crate::AudioMode::is_auto")]
     pub audio_mode: crate::AudioMode,
+    /// Notice A9's record ([`crate::audio_mode::UpgradeNotice`], the selector design D34): absent in a
+    /// 1.0 file, which is what A9 is for, and `checked` in a file 1.1 creates ([`Settings::load_from`]
+    /// finding none), so a new installation never sees A9; the first start that decides A9 writes
+    /// `shown` or `checked`. Read without ever failing, written only when present. Linux keeps and
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mode_notice: Option<crate::audio_mode::UpgradeNotice>,
 
     // ---- speed modes -------------------------------------------------------------------------
     // Item 3.10 (`crate::speed`). Every key reads leniently: a value this version cannot read
@@ -671,6 +678,7 @@ impl Default for Settings {
             export_unshifted: false,
             windows_microphone: false,
             audio_mode: crate::AudioMode::Auto,
+            audio_mode_notice: None,
 
             speed_modes_off: false,
             speed_mode_remember: false,
@@ -784,7 +792,7 @@ impl Settings {
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 crate::held::read_after_all(path);
-                return Self::sanitised_default();
+                return Self::created(crate::PLATFORM);
             }
             Err(err) if crate::held::is_held(&err) => {
                 log::warn!(
@@ -870,6 +878,19 @@ impl Settings {
     fn sanitised_default() -> Self {
         let mut settings = Self::default();
         settings.sanitise();
+        settings
+    }
+
+    /// The settings of a file this version creates, because none was found: the defaults, and on
+    /// a platform with sound modes notice A9 decided (`audio_mode_notice = "checked"`), since A9
+    /// is only for a file 1.0 wrote (the selector design D34). Not for a file that could not be
+    /// read: what it was is not known, and A9 decides that on the facts.
+    #[must_use]
+    pub fn created(platform: crate::Platform) -> Self {
+        let mut settings = Self::sanitised_default();
+        if platform.audio_modes {
+            settings.audio_mode_notice = Some(crate::audio_mode::UpgradeNotice::Checked);
+        }
         settings
     }
 

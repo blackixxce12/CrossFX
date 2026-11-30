@@ -143,6 +143,70 @@ impl Serialize for AudioMode {
     }
 }
 
+/// Notice A9's record (the selector design §7.7, D34): `audio_mode_notice` in `settings.toml`.
+///
+/// Absent in a 1.0 file — the one kind of file A9 is for — and written as `checked` into a file
+/// 1.1 creates, so a new installation never sees A9. While it is absent, A9 is evaluated at every
+/// start ([`a9`]); the start that decides writes `shown` (A9 was shown) or `checked` (it was not),
+/// and a start that decides nothing ([`A9::Undecided`]: the driver CrossFX's setup installed still
+/// waits for its restart, or this CrossFX is outside the console session) writes nothing.
+///
+/// Read without ever failing: any value present means "decided". A string this version does not
+/// know is kept verbatim ([`UpgradeNotice::Other`]) and written back unchanged; a value that is
+/// not a string reads as `checked` and is written so.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum UpgradeNotice {
+    /// Decided: CrossFX runs what 1.0 would have run, or the file is 1.1's own.
+    Checked,
+    /// Decided: A9 was shown, once.
+    Shown,
+    /// A later version's word, kept as it was read.
+    Other(String),
+}
+
+impl UpgradeNotice {
+    /// The value as `settings.toml` spells it.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Checked => "checked",
+            Self::Shown => "shown",
+            Self::Other(text) => text,
+        }
+    }
+
+    /// The record a `settings.toml` value stands for: never an error (type docs).
+    #[must_use]
+    pub fn from_toml(value: &toml::Value) -> Self {
+        match value {
+            toml::Value::String(text) if text == "checked" => Self::Checked,
+            toml::Value::String(text) if text == "shown" => Self::Shown,
+            toml::Value::String(text) => Self::Other(text.clone()),
+            other => {
+                log::warn!(
+                    "settings.toml: audio_mode_notice = {other} is not a word this version knows; \
+                     taking the notice as decided"
+                );
+                Self::Checked
+            }
+        }
+    }
+}
+
+impl Serialize for UpgradeNotice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.key())
+    }
+}
+
+/// Never fails: see [`UpgradeNotice::from_toml`].
+impl<'de> Deserialize<'de> for UpgradeNotice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = toml::Value::deserialize(deserializer)?;
+        Ok(Self::from_toml(&value))
+    }
+}
+
 /// Never fails: see [`AudioMode::from_toml`].
 impl<'de> Deserialize<'de> for AudioMode {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
