@@ -4,9 +4,12 @@
 //! feature and over the setup program's manifest of the files compiled in, T-B4 and T-B4m, T-B5
 //! (FxSound LLC's old artwork by bytes and by decoded pixels), T-B6 over this crate's own binary
 //! (its `/DEPENDENTLOADFLAG:0x800` and delay-loaded DLLs, as `build.rs` links them) and a copy
-//! without the flag, T-B7, and the refusals of what a build may be given. Nothing is built,
-//! installed or run but the script and, for two refusals, `build-windows.ps1` stopping before it
-//! builds anything. Windows only, as the scripts are Windows PowerShell 5.1's.
+//! without the flag, T-B7, and the refusals of what a build may be given; T-B3 and T-B9 over
+//! made-up administrative images (`check-msi-image.ps1`'s checks, its refusal to run `msiexec`
+//! outside a GitHub-hosted runner), T-M10's second build and the gate's kit (T-B8). Nothing is
+//! built, installed or run but the scripts and, for the refusals, `build-windows.ps1` and
+//! `check-msi-image.ps1` stopping before they do anything. Windows only, as the scripts are
+//! Windows PowerShell 5.1's.
 #![cfg(windows)]
 
 use std::path::Path;
