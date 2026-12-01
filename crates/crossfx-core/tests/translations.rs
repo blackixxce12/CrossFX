@@ -1019,161 +1019,11 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     // CrossFX version entry 1 waits for, which is the same text in every language (O26).
     "Windows 10",
     "CrossFX 1.2",
-];
-
-/// Strings added by a stage of a wave whose translations a later stage of the same wave writes:
-/// English placeholders in every table but Russian until then, so that the branch builds and its
-/// tests pass between the stages. Wave 4 of 1.1.0 (items 3.4 and 3.5): its stages S3, W7, S2 and W6
-/// add the keys with their Russian and list them here and in the wave's
-/// `untranslated-keys.txt`; its stage S4 translates them into every language and **empties this
-/// list**, which must be empty in any build that is released
-/// (`no_string_awaits_its_translation_past_its_wave` keeps it honest meanwhile).
-const AWAITING_TRANSLATION: &[&str] = &[
-    // S3: the sound mode's entries, reasons, N7, E3, A9 and the releases link.
-    "Virtual cable",
-    "FxSound driver (installed by CrossFX)",
-    "FxSound driver (installed separately)",
-    "In development",
-    "No virtual cable installed",
-    "Not installed beside the original FxSound",
-    "Not available on ARM64 in this version",
-    "Could not be installed (code %s)",
-    "Not installed: tick it in CrossFX's setup",
-    "Not installed: change the .msi installation",
-    "Not in this version's installer",
-    "Only with CrossFX's setup or .msi",
-    "Removed, perhaps with the original FxSound",
-    "Starts after Windows restarts",
-    "No playback device yet",
-    "Disabled in Device Manager",
-    "Disabled in Sound settings",
-    "Not working (code %s)",
-    "In use by CrossFX in another user's session",
-    "No FxSound driver from another program",
-    "“%s” is unavailable, so CrossFX uses “%s”. %s.",
-    "No playback device: add the FxSound driver",
-    "CrossFX 1.1 now uses “%s” instead of “%s”. To go back, choose it in Settings > Experimental > \
-     Audio mode.",
-    "Download CrossFX setup…",
-    "CrossFX releases…",
-    "Opens the page of CrossFX's latest release on GitHub.",
-    // W7: the driver's notices N1–N6, N8–N11, their buttons and the status words they share.
-    "Another app is using the virtual device in exclusive mode, so CrossFX stopped and gave the sound back. Close that app or turn off its exclusive mode, then click Try again.",
-    "The playback device is in exclusive use by another app, so CrossFX is not processing it. Close that app, then click Try again.",
-    "The microphone or its virtual cable is in exclusive use by another app, so CrossFX is not processing the microphone. Close that app, then click Try again.",
-    "The FxSound driver is not installed. Run CrossFX's setup program (or change the .msi installation) and choose the FxSound driver, or choose another audio mode.",
-    "The FxSound driver CrossFX installed is gone, perhaps removed with the original FxSound. Run CrossFX's setup program (or change the .msi installation) and choose the FxSound driver, or choose another audio mode.",
-    "The FxSound driver installed by CrossFX's setup did not start after the restart. Run CrossFX's setup program again (or change the .msi installation) and choose the FxSound driver, or choose another audio mode.",
-    "The FxSound driver's device is disabled in Device Manager.",
-    "The FxSound driver's device is disabled in Sound settings.",
-    "The FxSound driver is installed but not working (code %s).",
-    "The FxSound driver is installed but has no playback device.",
-    "The FxSound driver installed by another program is not working or is disabled. CrossFX does not change another program's device.",
-    "To keep it from starting with Windows, turn that off in the original FxSound's own settings.",
-    "Another program uses the FxSound driver's device and processes its sound, so CrossFX has stepped aside.",
-    "CrossFX in another user's session is using the virtual device, so CrossFX has stepped aside here.",
-    "%s may also be processing the sound of “%s”. If it is, CrossFX can step aside for it so that nothing is processed twice.",
-    "CrossFX was restarted after an unexpected stop.",
-    "Stopped: the device is in exclusive use",
-    "Stopped: another user's CrossFX uses it",
-    "Waiting: the original FxSound is running",
-    "Try again",
-    "CrossFX tries the device again.",
-    "Step aside",
-    "CrossFX stops processing the FxSound device while that program plays to it, now and at later starts.",
-    // S2: the selector pane of Settings > Experimental (item 3.5): its heading, status words,
-    // the panel's captions and short values, the cable's long forms and the Details dialog.
-    "Audio mode",
-    "Right-click to choose automatically",
-    "Choose automatically",
-    "In use",
-    "Chosen automatically",
+    // The selector's Details button and the driver dialog's heading (item 3.5, S4): "Details" is
+    // the German and Dutch word too, and "Licences" is spelled so in French.
     "Details…",
-    "Audio mode details",
-    "Needs",
-    "App presets",
-    "Plays unprocessed",
-    "Default device",
-    "The original FxSound",
-    "No, Windows 11 only",
-    "Known when it ships",
-    "Stays your device",
-    "CrossFX pauses while it runs",
-    "CrossFX's own effect in Windows' audio engine (APO) is in development for CrossFX 1.2. It will run on Windows 11 and, for the sound output, need neither a driver nor a virtual cable. Until then CrossFX uses the FxSound driver or a virtual cable.",
-    "A virtual cable, e.g. VB-CABLE",
-    "VB-CABLE or another virtual cable that you install",
-    "Calls, exclusive sound and more",
-    "Apps sent to their own device, calls on the communications device, exclusive-mode sound",
-    "The cable, while processing",
-    "The cable while CrossFX processes, given back when it stops",
-    "Needs a second cable",
-    "Needs a second virtual cable; echo cancellation as in the other modes",
-    "CrossFX steps aside",
-    "CrossFX steps aside while it runs",
-    "Not in this version",
-    // W6: the two FxSound-driver entries' values, long forms and remedies, their Details dialog,
-    // and the Help pane's "Third-party notices" (item 3.4, `crossfx-ui/src/modes.rs`).
-    "FxSound LLC's driver, from setup",
-    "FxSound LLC's signed driver, unmodified, installed by CrossFX's setup.exe or .msi",
-    "FxSound driver from another program",
-    "An FxSound LLC driver installed by another program, such as the original FxSound",
-    "FxSound device, while processing",
-    "The FxSound device while CrossFX processes, given back when it stops",
-    "Needs a virtual cable",
-    "Needs a virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes",
-    "Not installed beside it",
-    "CrossFX's setup does not install the driver while the original FxSound is installed, and never removes a driver while the original FxSound is installed",
-    "Same device; CrossFX steps aside",
-    "Often the original FxSound's own device; CrossFX steps aside while it runs",
-    "FxSound driver",
-    "By FxSound LLC, unmodified. CrossFX is not affiliated with FxSound LLC.",
-    "Installed by another program. CrossFX is not affiliated with FxSound LLC.",
-    "Source",
-    "Source as published by FxSound LLC (fxsound-driver v14.1.0.0, commit 2771cd28), at the address below. The shipped binary was built by FxSound LLC in 2021 and predates that tag.",
     "Licences",
-    "The driver comes under two licences: the GNU Affero General Public License and the Microsoft Limited Public License.",
-    "Both texts are in the drivers\\fxvad folder of CrossFX's installation. Settings > Help > Third-party notices opens that folder.",
-    "CrossFX does not install the driver while the original FxSound is installed. Use “%s”, which runs on the original's device, or uninstall the original FxSound and run CrossFX's setup again.",
-    "CrossFX's setup does not install the FxSound driver on Windows for ARM64 in this version. Use a virtual cable.",
-    "CrossFX's setup could not install the driver. The setup log, a “Setup Log” text file in your Temp folder, has the details, and CrossFX's README explains the code.",
-    "CrossFX's setup was run without the driver. Run it again and tick the option that installs the FxSound Audio Enhancer driver.",
-    "Open Windows Settings > Apps, choose CrossFX, click Modify and select the FxSound Audio Enhancer driver.",
-    "The installer of this version of CrossFX carries no FxSound driver; a later release may. Until then, use a virtual cable.",
-    "The .zip carries no driver. Install CrossFX with its setup program or .msi, and choose the FxSound driver.",
-    "Run CrossFX's setup program again and choose the FxSound driver to install it again.",
-    "Download the .msi of CrossFX's latest release and change the installation (Windows Settings > Apps > CrossFX > Modify), then select the FxSound driver. The setup program does not run over an .msi installation.",
-    "Restart Windows to finish installing the FxSound driver.",
-    "Windows has not given the driver a playback device yet. Wait a moment; if it stays so, restart Windows or look at the device in Device Manager.",
-    "Open Device Manager, find the FxSound device under “Sound, video and game controllers”, right-click it and choose Enable device.",
-    "Open Sound settings > More sound settings, right-click an empty place on the Playback tab, choose Show Disabled Devices, then right-click the FxSound device and choose Enable.",
-    "Windows reports problem code %s for the FxSound device. Open Device Manager, double-click the device and read its status there.",
-    "CrossFX in another user's session is using the driver. It is free again when that user signs out or switches away.",
-    "No FxSound driver from another program is installed. To get one, run CrossFX's setup program and choose the FxSound driver; it then appears as “%s”.",
-    "No FxSound driver from another program is installed. To get one, change the .msi installation (Windows Settings > Apps > CrossFX > Modify) and select the FxSound driver; it then appears as “%s”.",
-    "Third-party notices",
-    "No third-party notices are installed with this copy of CrossFX",
-    "The third-party notices are in %s",
 ];
-
-#[test]
-fn no_string_awaits_its_translation_past_its_wave() {
-    // Each one is still asked for, still English somewhere (a translated one leaves the list),
-    // and Russian everywhere: the owner reads the Russian at once (AGENTS.md §2.1).
-    let keys = interface_keys();
-    let tables = tables();
-    for key in AWAITING_TRANSLATION {
-        assert!(keys.contains(*key), "{key:?} is no longer asked for");
-        assert!(
-            tables.iter().any(|table| table.get(key) == Some(*key)),
-            "{key:?} is translated everywhere: take it off AWAITING_TRANSLATION"
-        );
-        let russian = tables.iter().find(|table| table.code() == "ru");
-        assert!(
-            russian.is_some_and(|table| table.get(key).is_some_and(|value| value != *key)),
-            "{key:?} has no Russian"
-        );
-    }
-}
 
 #[test]
 fn no_table_leaves_a_string_in_english_unless_the_language_spells_it_so() {
@@ -1187,7 +1037,6 @@ fn no_table_leaves_a_string_in_english_unless_the_language_spells_it_so() {
         for key in &keys {
             if table.get(key) == Some(key.as_str())
                 && !SPELLED_AS_IN_ENGLISH.contains(&key.as_str())
-                && !AWAITING_TRANSLATION.contains(&key.as_str())
             {
                 english.push(format!("{}: {key:?}", table.code()));
             }
