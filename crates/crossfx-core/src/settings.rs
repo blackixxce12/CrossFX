@@ -2076,11 +2076,7 @@ num_bands = 4000000
         std::fs::write(&path, broken).expect("write");
 
         let loaded = Settings::load_from(&path);
-        assert_eq!(loaded, {
-            let mut d = Settings::default();
-            d.sanitise();
-            d
-        });
+        assert_eq!(loaded, loaded_defaults());
 
         let aside = dir.path().join("settings.toml.bad");
         assert_eq!(Settings::bad_path(&path), aside);
@@ -2103,11 +2099,10 @@ num_bands = 4000000
         );
     }
 
-    /// What [`Settings::load_from`] hands out for a file it could not use.
+    /// What [`Settings::load_from`] hands out for a file it could not use: the defaults of a file
+    /// 1.1 creates, so that notice A9 is never decided on it (fix round 1 of wave 4, pa4).
     fn loaded_defaults() -> Settings {
-        let mut defaults = Settings::default();
-        defaults.sanitise();
-        defaults
+        Settings::created(crate::PLATFORM)
     }
 
     #[test]

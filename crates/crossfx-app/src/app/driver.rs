@@ -232,7 +232,7 @@ pub struct LossDecision {
     /// restart of the install that wrote it, which is then never judged again.
     pub seen: Option<String>,
     /// R11's mark of an install whose restart finds no working FxSound driver on this resolution:
-    /// the exit-30 notice once [`R11_GRACE`] has passed with none (pb4), its mark written once
+    /// the exit-30 notice once `R11_GRACE` has passed with none (pb4), its mark written once
     /// the notice has been in sight (pb3).
     pub not_started: Option<String>,
 }
@@ -246,7 +246,7 @@ pub struct LossDecision {
 ///   working the mark is written and nothing is said (a later loss is an ordinary one); with none
 ///   — the devnode with a problem code, disabled, without an endpoint, or absent — the mark is
 ///   handed back as `not_started`, for N4's exit-30 variant once no driver has worked for
-///   [`R11_GRACE`], and never N5.
+///   `R11_GRACE`, and never N5.
 /// - **An ordinary loss** is a driver entry that was effective in `before` and now cannot run: N9
 ///   where another session's CrossFX has it, N5 for a devnode that is there but disabled, broken
 ///   or without a device (entry 4's own variant), else N4 — "is gone" where CrossFX's record had
