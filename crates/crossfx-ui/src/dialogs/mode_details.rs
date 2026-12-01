@@ -32,10 +32,12 @@ pub const SCROLL_BAR_ROOM: f32 = 16.0;
 pub const BACKDROP_ALPHA: u8 = 160;
 
 /// What the dialog asks of its owner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModeDetailsAction {
     /// The ✕ or Escape.
     Close,
+    /// A link block was clicked: open its address in the browser (pa7).
+    OpenUrl(String),
 }
 
 /// The face a block's caption is set in.
@@ -132,10 +134,31 @@ impl<'a> ModeDetailsPane<'a> {
                             .wrap(),
                         );
                     }
-                    ui.add(
-                        egui::Label::new(RichText::new(&block.text).font(body_font()).color(body))
+                    if block.link {
+                        // The project's link look (`super::link`): the body's colour, underlined,
+                        // the pointing hand on hover; wrapped like the paragraphs.
+                        let clicked = ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&block.text)
+                                        .font(body_font())
+                                        .color(body)
+                                        .underline(),
+                                )
+                                .wrap()
+                                .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked();
+                        response.push_if(clicked, ModeDetailsAction::OpenUrl(block.text.clone()));
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&block.text).font(body_font()).color(body),
+                            )
                             .wrap(),
-                    );
+                        );
+                    }
                 }
             });
         response

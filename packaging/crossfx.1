@@ -722,6 +722,16 @@ while the original FxSound holds the device, and
 for the mode before the audio engine has read the devices) and
 .BR apo
 .RI ( "in development" ),
+.B fxsound_driver
+(who installed it, which driver, its version and date where CrossFX's record
+keeps them, and
+.I working
+or the problem, for example
+.IR "fxsound_driver: crossfx fxvad 14.1.0.0 (2021-03-17), working" ),
+and while a lane waits for another application's exclusive use
+.B exclusive_hold
+(the lane and what is held:
+.IR "exclusive_hold: output device" ),
 the effects, the gain stage, the equalizer, the format and the ring, each
 lane's ring as
 .BR output_ring " and " input_ring ,
@@ -2048,10 +2058,11 @@ Audio mode, or
 .BR \-\-audio\-mode :
 four entries, \(lqAPO\(rq (in development for CrossFX 1.2, shown but not
 selectable), \(lqVirtual cable\(rq, \(lqFxSound driver (installed by CrossFX)\(rq
-and \(lqFxSound driver (installed separately)\(rq, and \(lqChoose automatically\(rq,
-the default, which takes the FxSound driver before a cable. An entry that cannot
-run says why. A 1.0 user whose cable CrossFX 1.1 no longer uses after the
-upgrade is told so once.
+and \(lqFxSound driver (installed separately)\(rq. \(lqChoose automatically\(rq, the
+default, which takes the FxSound driver before a cable, is a link under them, not
+an entry. An entry that cannot run says why. A 1.0 user whose cable CrossFX 1.1
+no longer uses after the upgrade is told so once, the first time the window is
+shown.
 .PP
 The microphone lane has an echo canceller of its own on Windows, WebRTC's AEC3
 in front of the voice chain, and is no longer experimental (1.1): Settings \(->
@@ -2078,23 +2089,29 @@ its Microphone processing said.
 .PP
 While the original FxSound (FxSound.exe) runs, the output lane stands aside: it
 takes no default and processes nothing, and says why, with the hint to turn off
-the original's own start with Windows in its settings. CrossFX never reads or
+the original's own start with Windows in its settings; the notification says it
+once
+.RB ( original_fxsound_toasted
+in the settings file), the window whenever it happens. CrossFX never reads or
 changes the original's files, settings, driver or start-up entry.
 .PP
 A lane whose device another application holds in exclusive mode stops, gives
 the default back and waits, without retrying on a timer, until something
-changes or \(lqTry again\(rq is clicked in its notice
+changes or \(lqTry again\(rq is clicked in its notice, which stays in the window
+until then unless it is closed
 .RB ( exclusive_hold
 in the status). The output lane also stands aside, and says so, while CrossFX
 in another user's session uses the FxSound device or this session is not the
 console's, and while another program processes the FxSound device's sound; a
 program that plays both to that device and to the real device is named, with
-\(lqStep aside\(rq, which CrossFX remembers
+\(lqStep aside\(rq, in a notice that stays until it is answered or closed, which
+CrossFX remembers
 .RB ( known_processors
 in the settings file). When the FxSound driver the mode ran on goes away, is
 disabled or stops working, CrossFX moves to another mode and says what happened
 once; so it does, once, when the driver CrossFX's setup installed with
-\(lqrestart pending\(rq has not started after that restart
+\(lqrestart pending\(rq has not started within a minute of the first start after
+that restart, in a notification and the first time the window is shown
 .RB ( fxvad_restart_seen
 in the settings file). The tray's tooltip says what stops the processing.
 .PP
@@ -2115,7 +2132,11 @@ in
 A panic writes its message, place, thread, CrossFX's version and the time to
 .I %LOCALAPPDATA%\eCrossFX\elast\-panic.txt
 before the program ends, replacing the previous one; nothing is sent anywhere.
-Include it when reporting a crash.
+Only the running instance writes it, never a command such as
+.BR \-\-status ;
+the guard writes its own,
+.IR last\-panic\-guard.txt .
+Include them when reporting a crash.
 .PP
 A running instance is reached over the named pipe
 .IR \e\e.\epipe\ecrossfx\-<user\ SID> ,

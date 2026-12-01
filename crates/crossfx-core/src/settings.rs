@@ -592,6 +592,17 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub fxvad_restart_seen: Option<String>,
+    /// Notice N6's toast has been shown once (Windows; the driver design §4.9, fix round 1 of
+    /// wave 4, pb16): the original FxSound running beside CrossFX is a supported setup, so the
+    /// toast says it once, and the window's notice says it whenever the engine does. Absent in a
+    /// 1.0 file and until then; read without ever failing, written only when set. Linux never
+    /// writes it.
+    #[serde(
+        default,
+        deserialize_with = "crate::audio_mode::serde_fields::flag",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub original_fxsound_toasted: bool,
 
     // ---- speed modes -------------------------------------------------------------------------
     // Item 3.10 (`crate::speed`). Every key reads leniently: a value this version cannot read
@@ -706,6 +717,7 @@ impl Default for Settings {
             audio_mode_notice: None,
             known_processors: Vec::new(),
             fxvad_restart_seen: None,
+            original_fxsound_toasted: false,
 
             speed_modes_off: false,
             speed_mode_remember: false,

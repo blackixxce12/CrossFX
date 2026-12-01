@@ -1455,10 +1455,17 @@ impl<'a> SettingsDialog<'a> {
                 assets,
                 id.with("mode-details"),
             );
-            response.push_if(
-                shown.contains(&super::mode_details::ModeDetailsAction::Close),
-                SettingsAction::CloseModeDetails,
-            );
+            for action in shown.actions {
+                response.push(match action {
+                    super::mode_details::ModeDetailsAction::Close => {
+                        SettingsAction::CloseModeDetails
+                    }
+                    // The driver's source address (pa7): opened as every link of Settings is.
+                    super::mode_details::ModeDetailsAction::OpenUrl(url) => {
+                        SettingsAction::OpenUrl(url)
+                    }
+                });
+            }
         }
         response
     }

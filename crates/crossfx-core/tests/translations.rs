@@ -1175,7 +1175,7 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 51] = [
+const MEAN_THE_ORIGINAL: [&str; 55] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The speed modes' reverb cannot sound beside it (item 3.10, `crossfx-ui/src/speed.rs`).
@@ -1200,7 +1200,8 @@ const MEAN_THE_ORIGINAL: [&str; 51] = [
     "The FxSound driver is installed but not working (code %s).",
     "The FxSound driver is installed but has no playback device.",
     "The FxSound driver installed by another program is not working or is disabled. CrossFX does not change another program's device.",
-    "To keep it from starting with Windows, turn that off in the original FxSound's own settings.",
+    // N6 as one text, the hint naming the original (fix round 1 of wave 4, pb1).
+    "%s. To keep the original FxSound from starting with Windows, turn that off in its own settings.",
     "Another program uses the FxSound driver's device and processes its sound, so CrossFX has stepped aside.",
     "Waiting: the original FxSound is running",
     "CrossFX stops processing the FxSound device while that program plays to it, now and at later starts.",
@@ -1230,13 +1231,19 @@ const MEAN_THE_ORIGINAL: [&str; 51] = [
     "The installer of this version of CrossFX carries no FxSound driver; a later release may. Until then, use a virtual cable.",
     "The .zip carries no driver. Install CrossFX with its setup program or .msi, and choose the FxSound driver.",
     "Run CrossFX's setup program again and choose the FxSound driver to install it again.",
-    "Download the .msi of CrossFX's latest release and change the installation (Windows Settings > Apps > CrossFX > Modify), then select the FxSound driver. The setup program does not run over an .msi installation.",
+    "To install the driver again, change CrossFX's installation twice (Windows Settings > Apps > CrossFX > Modify): first clear the FxSound driver, then select it again. Or uninstall CrossFX and install the .msi again.",
     "Restart Windows to finish installing the FxSound driver.",
     "Open Device Manager, find the FxSound device under “Sound, video and game controllers”, right-click it and choose Enable device.",
     "Open Sound settings > More sound settings, right-click an empty place on the Playback tab, choose Show Disabled Devices, then right-click the FxSound device and choose Enable.",
     "Windows reports problem code %s for the FxSound device. Open Device Manager, double-click the device and read its status there.",
     "No FxSound driver from another program is installed. To get one, run CrossFX's setup program and choose the FxSound driver; it then appears as “%s”.",
     "No FxSound driver from another program is installed. To get one, change the .msi installation (Windows Settings > Apps > CrossFX > Modify) and select the FxSound driver; it then appears as “%s”.",
+    // The edition-aware and entry-3-aware remedies and N4's .msi variant (fix round 1 of wave 4,
+    // pb5, pb6, pb10, pc4).
+    "The FxSound driver CrossFX installed is gone, perhaps removed with the original FxSound. To install it again, change CrossFX's installation twice: clear the FxSound driver, then select it again. Or choose another audio mode.",
+    "CrossFX does not install the driver while the original FxSound is installed. Use “%s”, which runs on the original's device, or uninstall the original FxSound, then change CrossFX's installation (Windows Settings > Apps > CrossFX > Modify) and select the FxSound driver.",
+    "No FxSound driver from another program is installed. The FxSound driver CrossFX installed is the entry “%s”.",
+    "No FxSound driver from another program is installed, and CrossFX's setup cannot install one here. Use a virtual cable.",
 ];
 
 /// The browser script's name in English (`@name`), which a removal note may quote beside the

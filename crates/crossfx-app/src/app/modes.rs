@@ -18,6 +18,10 @@
 //!   key `audio_mode_notice` absent, D34): shown once where 1.1 runs another family of mode than
 //!   1.0 would have on the same facts without the driver CrossFX's setup installed, and recorded
 //!   either way — except at a start that decides nothing ([`A9::Undecided`]), which writes no key.
+//!   Shown means seen: at a hidden start it waits for the window, and `shown` is written only
+//!   once it has been in sight (fix round 1 of wave 4, pb3); a run that never shows it writes
+//!   nothing, and the next start decides again. A file that could not be read is never decided
+//!   on (pa4: `Settings::load_from` hands out the defaults of a file 1.1 creates).
 //!
 //! Linux has no sound modes: the engine never resolves one, so none of this is ever raised there,
 //! and `--audio-mode` only saves the choice.
@@ -69,7 +73,7 @@ impl App {
     /// device, until it processes again. Every entry of 1.1.0 is a lane, so any effective one waits.
     #[must_use]
     pub fn waits_for_the_original(&self) -> bool {
-        self.browser.original_running()
+        self.original_fxsound_running()
             && self
                 .audio_mode
                 .as_ref()
@@ -207,8 +211,15 @@ impl App {
             A9::Checked => UpgradeNotice::Checked,
             A9::Show { now, before } => {
                 log::info!("notice A9: 1.0 ran {before}, 1.1 runs {now}");
-                self.raise_notice(modes::a9(now, before));
-                UpgradeNotice::Shown
+                // Recorded as shown once it has been in sight (pb3): at a hidden start the window
+                // shows it the first time it comes up, and a run that never shows it records
+                // nothing, so the next start decides again.
+                self.raise_for_the_window(
+                    modes::a9(now, before),
+                    None,
+                    Some(super::driver::OnShown::UpgradeShown),
+                );
+                return;
             }
         };
         self.settings.audio_mode_notice = Some(record);

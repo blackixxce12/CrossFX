@@ -982,6 +982,7 @@ impl App {
             .chain(self.autosave_due)
             .chain(self.app_rules_due())
             .chain(self.speed_deadline())
+            .chain(self.driver_deadline())
             .min()
     }
 
@@ -1019,6 +1020,8 @@ impl App {
         self.app_rules_tick(now);
         // The browser server's edges and counts, and the stream's held events.
         self.poll_browser(now);
+        // R11's wait, and the driver's notices that stand or wait for the window (pb2-pb4, pb8).
+        self.tend_driver_notices(now);
 
         self.meters_moved = false;
         let Some(engine) = self.engine.as_mut() else {
@@ -1577,6 +1580,10 @@ impl App {
                 self.drop_solo();
                 self.state.power = !self.state.power;
                 self.settings.power = self.state.power;
+                if !self.state.power {
+                    // What held a lane is no longer what stops it (pb7).
+                    self.driver_power_off();
+                }
                 self.settings_dirty = true;
                 self.note_power();
                 self.sync_params_from_state();
@@ -1650,7 +1657,7 @@ impl App {
             UiAction::SetEditDirection(direction) => {
                 self.set_edit_direction(direction);
             }
-            UiAction::DismissNotice => self.state.dismiss_notification(),
+            UiAction::DismissNotice => self.dismiss_notice(),
             UiAction::HoldNotice => self.state.hold_notification(Instant::now()),
             // The driver's notices act rather than open a page (the driver design §4.6, §4.7).
             UiAction::OpenNoticeLink(NoticeLink::TryAgain) => self.try_the_device_again(),
@@ -3393,7 +3400,9 @@ impl App {
     /// stopping on the shown lane — and forget it. An event that touches the tray
     /// ([`AppEvent::touches_tray`]) is the other reason.
     pub fn take_tray_refresh(&mut self) -> bool {
-        std::mem::take(&mut self.tray_stale)
+        // Both, always: the trouble line's own record is brought up to date either way (pb7).
+        let trouble = self.tray_trouble_changed();
+        std::mem::take(&mut self.tray_stale) || trouble
     }
 
     /// Open `url` in the user's browser; a notice says so when there is none to open it in.
@@ -6094,8 +6103,9 @@ impl App {
         self.window_minimised = false;
         self.hold_microphone_as_needed();
         if shown {
-            // A notice raised in the tray alone (N11, N10) comes up with the window.
-            self.show_the_kept_notice();
+            // A notice raised out of sight (N11, R11's N4, A9) comes up with the window, and a
+            // standing one (N1-N3, N8, N10) stands again.
+            self.driver_window_in_sight();
         }
     }
 
@@ -6105,6 +6115,10 @@ impl App {
     /// (`App::notify`).
     pub fn set_window_minimised(&mut self, minimised: bool) {
         self.window_minimised = minimised;
+        if !minimised && self.window_shown {
+            // Back in sight: what was kept for it comes up (pb8).
+            self.driver_window_in_sight();
+        }
     }
 
     /// Whether the microphone meters are in sight: the window is up in the Pro view, editing a

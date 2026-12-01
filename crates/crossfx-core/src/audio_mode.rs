@@ -238,6 +238,19 @@ pub(crate) mod serde_fields {
         })
     }
 
+    /// `original_fxsound_toasted`: `true`, else `false` (pb16).
+    pub(crate) fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        Ok(match toml::Value::deserialize(d)? {
+            toml::Value::Boolean(flag) => flag,
+            other => {
+                log::warn!(
+                    "settings.toml: original_fxsound_toasted = {other} is not true or false"
+                );
+                false
+            }
+        })
+    }
+
     /// `fxvad_restart_seen`: a string, else none.
     pub(crate) fn text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
         Ok(match toml::Value::deserialize(d)? {

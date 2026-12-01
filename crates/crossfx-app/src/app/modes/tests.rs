@@ -23,6 +23,8 @@ use crate::events::AppEvent;
 fn app(record: Option<UpgradeNotice>) -> App {
     let mut app = App::headless_for_tests();
     app.settings.audio_mode_notice = record;
+    // The window is up: A9 is raised at once (a hidden start keeps it for the window, pb3).
+    app.set_window_shown(true);
     app
 }
 
@@ -392,7 +394,7 @@ fn a9_is_shown_once_to_a_1_0_cable_user_whom_the_setups_driver_moved() {
     // No A9 again. The driver's going in between is a loss, which N4 tells on Windows (W7; the
     // driver design §4.9: `cable()` has no record, so the ordinary text).
     let expected: Vec<String> = if PLATFORM.audio_modes {
-        vec![crossfx_ui::modes::DriverNotice::NotInstalled.text()]
+        vec![crossfx_ui::modes::DriverNotice::NotInstalled.text(Edition::Setup)]
     } else {
         Vec::new()
     };
@@ -482,6 +484,35 @@ fn a_start_waiting_for_the_drivers_restart_decides_nothing_and_the_next_one_show
         after.settings().audio_mode_notice,
         Some(UpgradeNotice::Shown)
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn a9_at_a_hidden_start_waits_for_the_window_and_is_recorded_only_once_seen() {
+    // pb3: CrossFX autostarts hidden; A9 lived four seconds unseen and was recorded as shown.
+    let mut hidden = App::headless_for_tests();
+    tell(
+        &mut hidden,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    assert!(
+        notices(&hidden.drain_events()).is_empty(),
+        "kept for the window"
+    );
+    assert_eq!(hidden.settings().audio_mode_notice, None, "not seen yet");
+    hidden.set_window_shown(true);
+    assert_eq!(notices(&hidden.drain_events()).len(), 1);
+    assert_eq!(
+        hidden.settings().audio_mode_notice,
+        Some(UpgradeNotice::Shown)
+    );
+    // A run that never shows it records nothing: the next start decides again.
+    let mut never = App::headless_for_tests();
+    tell(
+        &mut never,
+        resolved(&AudioMode::Auto, crossfx_driver_and_cable()),
+    );
+    assert_eq!(never.settings().audio_mode_notice, None);
 }
 
 #[cfg(windows)]

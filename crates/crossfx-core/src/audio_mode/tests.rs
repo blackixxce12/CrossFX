@@ -289,4 +289,18 @@ fn the_drivers_keys_read_leniently_and_are_written_only_when_set() {
     assert_eq!(loaded.output_preset, "Jazz");
     assert!(loaded.known_processors.is_empty());
     assert_eq!(loaded.fxvad_restart_seen, None);
+
+    // N6's toast, once (pb16): absent and false alike are not written; true is; another kind is
+    // false and costs nothing else.
+    assert!(!load_text("power = true\n").0.original_fxsound_toasted);
+    let (loaded, moved) = load_text("original_fxsound_toasted = true\n");
+    assert!(!moved);
+    assert!(loaded.original_fxsound_toasted);
+    assert!(written(&loaded).contains("original_fxsound_toasted = true"));
+    let (loaded, moved) =
+        load_text("output_preset = \"Jazz\"\noriginal_fxsound_toasted = \"yes\"\n");
+    assert!(!moved);
+    assert_eq!(loaded.output_preset, "Jazz");
+    assert!(!loaded.original_fxsound_toasted);
+    assert!(!written(&loaded).contains("original_fxsound_toasted"));
 }
