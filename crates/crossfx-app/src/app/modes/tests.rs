@@ -585,6 +585,48 @@ fn e3s_driver_variant_and_its_links_fit_the_lite_strip_in_every_language() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
+#[test]
+fn the_driver_notices_buttons_leave_the_lite_strip_most_of_its_room_in_every_language() {
+    // N1–N3 and N8 carry "Try again", N10 carries "Step aside": a button beside a one-line text
+    // that the strip elides to what the button leaves. The button itself is never elided, so in
+    // every language it takes at most a third of the strip at the size the strip sets its line in
+    // (the notice's whole text is the strip's tooltip).
+    use crossfx_core::i18n::{Catalogue, LANGUAGES};
+    use crossfx_ui::state::{STEP_ASIDE_LINK, TRY_AGAIN_LINK};
+    use crossfx_ui::views::lite::{NOTICE_FONT_PX, NOTICE_LINK_GAP};
+    let room = crossfx_ui::layout::lite::notification().width() - 1.0;
+    let font = crossfx_ui::views::pro::caption_font(NOTICE_FONT_PX);
+    let ctx = eframe::egui::Context::default();
+    ctx.set_fonts(crossfx_ui::theme::font_definitions());
+    let mut problems = Vec::new();
+    ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        for language in &LANGUAGES {
+            let table = Catalogue::for_language(language);
+            for key in [TRY_AGAIN_LINK, STEP_ASIDE_LINK] {
+                let label = table.get(key).unwrap_or(key).to_owned();
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(
+                        label.clone(),
+                        font.clone(),
+                        eframe::egui::Color32::PLACEHOLDER,
+                    )
+                    .size()
+                    .x
+                    + NOTICE_LINK_GAP;
+                if width > room / 3.0 {
+                    problems.push(format!(
+                        "{}: {label:?} takes {width:.0} of the strip's {room}",
+                        language.code
+                    ));
+                }
+            }
+        }
+    })
+    .drop_without_applying_deltas();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 // ---- the selector pane in the controller (S2) ----------------------------------------------
 
 use crossfx_core::audio_mode::Entry;
