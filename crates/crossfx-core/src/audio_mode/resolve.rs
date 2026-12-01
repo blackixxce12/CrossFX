@@ -409,6 +409,13 @@ pub struct CrossfxDriverFacts {
     /// driver at any time since that boot gets N4's exit-30 variant, the driver design §4.2,
     /// §4.9); `None` for any other outcome, and while the restart is still pending.
     pub restarted_after: Option<u64>,
+    /// The version of the driver CrossFX's helper bound, as its record keeps it
+    /// (`InstalledVersion`): what `--status` and the self-test report as `fxsound_driver.version`
+    /// (fix round 1 of wave 4, pb17), never this build's pin. `None` without a record, or where it
+    /// holds none. Nothing is decided on it.
+    pub installed_version: Option<crate::fxvad::DriverVersion>,
+    /// That driver's date (`InstalledDate`), likewise.
+    pub installed_date: Option<crate::fxvad::DriverDate>,
 }
 
 impl CrossfxDriverFacts {

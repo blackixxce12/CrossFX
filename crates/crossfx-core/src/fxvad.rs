@@ -976,6 +976,8 @@ pub struct Record {
     pub packages: Vec<PackageEntry>,
     /// `InstalledVersion`.
     pub installed_version: Option<DriverVersion>,
+    /// `InstalledDate`, the bound driver's `DriverVer` date as the helper wrote it (ISO 8601).
+    pub installed_date: Option<DriverDate>,
     /// `DefaultsBefore`.
     pub defaults_before: DefaultsBefore,
     /// `DefaultsRestore`.
@@ -1019,6 +1021,7 @@ impl Record {
             packages,
             installed_version: text(value::INSTALLED_VERSION)
                 .and_then(|t| DriverVersion::parse(&t)),
+            installed_date: text(value::INSTALLED_DATE).and_then(|t| DriverDate::parse_iso(&t)),
             defaults_before,
             defaults_restore: text(value::DEFAULTS_RESTORE)
                 .and_then(|t| DefaultsRestore::parse(&t)),

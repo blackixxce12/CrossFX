@@ -564,6 +564,8 @@ fn the_status_names_the_driver_its_edition_and_the_originals_detection() {
     assert_eq!(json["original_fxsound_running"], false);
     let mut facts = ours(Some(DriverState::Problem(52)), true);
     facts.crossfx_driver.outcome = Some(0);
+    facts.crossfx_driver.installed_version = crossfx_core::fxvad::DriverVersion::parse("14.1.0.0");
+    facts.crossfx_driver.installed_date = crossfx_core::fxvad::DriverDate::parse_iso("2021-03-17");
     app.receive(AudioToUi::AudioMode(auto(&facts)));
     let json = status(&app);
     assert_eq!(
@@ -585,6 +587,26 @@ fn the_status_names_the_driver_its_edition_and_the_originals_detection() {
         crate::commands::run(&mut app, &[crate::cli::Command::Status { json: false }]).stdout;
     assert!(
         text.contains("fxsound_driver: crossfx fxvad 14.1.0.0 (2021-03-17), problem_code 52\n"),
+        "{text}"
+    );
+    // The version is the installed driver's, as CrossFX's record keeps it, never this build's pin
+    // (pb17): an older driver still installed says so, and a record that holds none says nothing.
+    facts.crossfx_driver.installed_version = crossfx_core::fxvad::DriverVersion::parse("14.0.2.0");
+    facts.crossfx_driver.installed_date = crossfx_core::fxvad::DriverDate::parse_iso("2020-05-06");
+    app.receive(AudioToUi::AudioMode(auto(&facts)));
+    let json = status(&app);
+    assert_eq!(json["fxsound_driver"]["version"], "14.0.2.0");
+    assert_eq!(json["fxsound_driver"]["date"], "2020-05-06");
+    facts.crossfx_driver.installed_version = None;
+    facts.crossfx_driver.installed_date = None;
+    app.receive(AudioToUi::AudioMode(auto(&facts)));
+    let json = status(&app);
+    assert!(json["fxsound_driver"]["version"].is_null());
+    assert!(json["fxsound_driver"]["date"].is_null());
+    let text =
+        crate::commands::run(&mut app, &[crate::cli::Command::Status { json: false }]).stdout;
+    assert!(
+        text.contains("fxsound_driver: crossfx fxvad, problem_code 52\n"),
         "{text}"
     );
     // Another program's DFX driver, held by another session.

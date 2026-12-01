@@ -21,8 +21,14 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// The file's name, in CrossFX's local folder.
+/// The file's name, in CrossFX's local folder: the running instance's panics (the primary one,
+/// never a command-line client's or the self-test's, whose panics would replace the record of the
+/// instance's crash: fix round 1 of wave 4, pb14).
 pub const FILE_NAME: &str = "last-panic.txt";
+
+/// The crash guard's own file, beside it: a panic of the guard is its own record and never
+/// replaces the instance's, which the guard's restart and notice N11 are about.
+pub const GUARD_FILE_NAME: &str = "last-panic-guard.txt";
 
 /// The most the file holds: a message longer than this is cut, on a character boundary, and says
 /// so.
@@ -118,20 +124,31 @@ pub fn path_in(dir: &Path) -> PathBuf {
 /// # Errors
 /// When the folder cannot be made or the file cannot be written.
 pub fn write(dir: &Path, panic: &Panic) -> std::io::Result<()> {
+    write_named(dir, FILE_NAME, panic)
+}
+
+/// [`write`] into the file `name` in `dir`.
+fn write_named(dir: &Path, name: &str, panic: &Panic) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(path_in(dir), panic.text())
+    std::fs::write(dir.join(name), panic.text())
 }
 
-/// Install the hook (module docs): every panic of this process writes the file into `dir`, then
-/// the hook that was there before — the default one, which prints the panic — runs as it would
-/// have. A file that cannot be written costs the file only.
+/// Install the hook (module docs) in the running instance, once it is the primary one: every
+/// panic of this process writes [`FILE_NAME`] into `dir`, then the hook that was there before —
+/// the default one, which prints the panic — runs as it would have. A file that cannot be written
+/// costs the file only.
 pub fn install(dir: Option<PathBuf>) {
-    install_for(dir, |_| true);
+    install_for(dir, FILE_NAME, |_| true);
 }
 
-/// [`install`] for the panics `keep` accepts: the tests' own thread only, since the hook is the
-/// whole test binary's while they run.
-fn install_for(dir: Option<PathBuf>, keep: fn(&Panic) -> bool) {
+/// The crash guard's hook: [`install`] into [`GUARD_FILE_NAME`].
+pub fn install_for_the_guard(dir: Option<PathBuf>) {
+    install_for(dir, GUARD_FILE_NAME, |_| true);
+}
+
+/// [`install`] into `name` for the panics `keep` accepts: the tests' own thread only, since the
+/// hook is the whole test binary's while they run.
+fn install_for(dir: Option<PathBuf>, name: &'static str, keep: fn(&Panic) -> bool) {
     let Some(dir) = dir else {
         return;
     };
@@ -139,7 +156,7 @@ fn install_for(dir: Option<PathBuf>, keep: fn(&Panic) -> bool) {
     std::panic::set_hook(Box::new(move |info| {
         let panic = Panic::of(info);
         if keep(&panic) {
-            let _ = write(&dir, &panic);
+            let _ = write_named(&dir, name, &panic);
         }
         previous(info);
     }));
@@ -239,7 +256,7 @@ mod tests {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }));
-        install_for(Some(dir.path().to_path_buf()), |panic| {
+        install_for(Some(dir.path().to_path_buf()), FILE_NAME, |panic| {
             panic.thread.as_deref() == Some("panic-file-test")
         });
         let joined = std::thread::Builder::new()
@@ -261,6 +278,36 @@ mod tests {
             text.starts_with(&format!("CrossFX {}\n", crate::crash_test::CLI_VERSION)),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_guards_panics_go_to_a_file_of_their_own_and_leave_the_instances_alone() {
+        // pb14: the guard's panic never replaces the record of the crash it restarted after.
+        let _serial = HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(dir.path(), &panic("the instance's crash")).expect("the instance's");
+        let saved = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        install_for(Some(dir.path().to_path_buf()), GUARD_FILE_NAME, |panic| {
+            panic.thread.as_deref() == Some("panic-file-guard")
+        });
+        let joined = std::thread::Builder::new()
+            .name("panic-file-guard".to_owned())
+            .spawn(|| panic!("the guard's own"))
+            .expect("thread")
+            .join();
+        std::panic::set_hook(saved);
+        assert!(joined.is_err());
+        let instance = std::fs::read_to_string(path_in(dir.path())).expect("kept");
+        assert!(
+            instance.ends_with("message: the instance's crash\n"),
+            "{instance}"
+        );
+        let guard = std::fs::read_to_string(dir.path().join(GUARD_FILE_NAME)).expect("written");
+        assert!(guard.ends_with("message: the guard's own\n"), "{guard}");
+        assert_ne!(FILE_NAME, GUARD_FILE_NAME);
     }
 
     #[test]

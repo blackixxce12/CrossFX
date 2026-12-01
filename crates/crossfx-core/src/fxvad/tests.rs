@@ -509,6 +509,7 @@ fn a_full_record_reads_back() {
             value::INSTALLED_VERSION,
             RegValue::Sz("14.1.0.0".to_owned()),
         ),
+        (value::INSTALLED_DATE, RegValue::Sz("2021-03-17".to_owned())),
         (value::DEVICE_FIRST_INSTALL_DATE, RegValue::Sz(first)),
         (
             value::DEFAULTS_BEFORE,
@@ -539,6 +540,10 @@ fn a_full_record_reads_back() {
         }]
     );
     assert_eq!(record.installed_version, DriverVersion::parse("14.1.0.0"));
+    assert_eq!(
+        record.installed_date,
+        crate::fxvad::DriverDate::parse_iso("2021-03-17")
+    );
     assert_eq!(
         record.defaults_before.get(Role::Console),
         Some("{0.0.0.00000000}.{aaaa}")
@@ -619,12 +624,17 @@ fn a_record_is_read_leniently_and_only_a_version_and_an_id_make_one() {
         value::INSTALLED_VERSION.to_owned(),
         RegValue::Sz("new".to_owned()),
     );
+    odd.insert(
+        value::INSTALLED_DATE.to_owned(),
+        RegValue::Sz("17.03.2021".to_owned()),
+    );
     let record = read(&odd).expect("still a record");
     assert_eq!(record.keys.device_instance_id, "");
     assert_eq!(record.keys.device_first_install_date, None);
     assert!(record.defaults_before.is_none());
     assert_eq!(record.defaults_restore, None);
     assert_eq!(record.installed_version, None);
+    assert_eq!(record.installed_date, None);
 }
 
 #[test]

@@ -1851,6 +1851,8 @@ pub(crate) mod tests {
                 edition: Edition::Setup,
                 bundled: true,
                 recorded,
+                installed_version: crossfx_core::fxvad::DriverVersion::parse("14.1.0.0"),
+                installed_date: crossfx_core::fxvad::DriverDate::parse_iso("2021-03-17"),
                 ..CrossfxDriverFacts::default()
             },
             ..ModeFacts::default()

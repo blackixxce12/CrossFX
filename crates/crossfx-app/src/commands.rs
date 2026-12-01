@@ -1127,11 +1127,12 @@ pub struct FxsoundDriverStatus {
     /// Which driver it runs: `fxvad` or `dfx`; `null` where none is there, and for another
     /// program's FxSound device known by its name alone.
     pub kind: Option<&'static str>,
-    /// Its version, where CrossFX knows it: the driver CrossFX's setup installs; `null` for another
-    /// program's.
+    /// Its version, where CrossFX knows it: the driver CrossFX's helper bound, as CrossFX's record
+    /// keeps it — never this build's pin, which an older installed driver may not be (pb17);
+    /// `null` where the record holds none, and for another program's.
     pub version: Option<String>,
-    /// That version's date, as ISO 8601.
-    pub date: Option<&'static str>,
+    /// That version's date, as ISO 8601, likewise.
+    pub date: Option<String>,
     /// `crossfx` (CrossFX's setup installed it: its record and tag say so) or `other`; `null`
     /// where none is there.
     pub installed_by: Option<&'static str>,
@@ -1160,15 +1161,19 @@ impl FxsoundDriverStatus {
             (None, Some(state)) => (Some(state), Some("other"), facts.other_kind),
             (None, None) => (None, None, None),
         };
-        let bundled = crossfx_core::fxvad::bundled_for("x64").filter(|_| ours.is_some());
+        let own = ours.map(|_| facts.crossfx_driver);
         Self {
             present: state.is_some(),
             kind: kind.map(|kind| match kind {
                 DriverKind::Fxvad => "fxvad",
                 DriverKind::Dfx => "dfx",
             }),
-            version: bundled.map(|bundled| bundled.version.to_string()),
-            date: bundled.map(|bundled| bundled.date),
+            version: own
+                .and_then(|own| own.installed_version)
+                .map(|version| version.to_string()),
+            date: own
+                .and_then(|own| own.installed_date)
+                .map(|date| date.to_string()),
             installed_by,
             problem: state
                 .and_then(DriverState::reason)
@@ -1194,8 +1199,10 @@ impl FxsoundDriverStatus {
         if let Some(kind) = self.kind {
             line = format!("{line} {kind}");
         }
-        if let (Some(version), Some(date)) = (&self.version, self.date) {
-            line = format!("{line} {version} ({date})");
+        match (&self.version, &self.date) {
+            (Some(version), Some(date)) => line = format!("{line} {version} ({date})"),
+            (Some(version), None) => line = format!("{line} {version}"),
+            _ => {}
         }
         match (self.problem, self.problem_code) {
             (Some(problem), Some(code)) => format!("{line}, {problem} {code}"),

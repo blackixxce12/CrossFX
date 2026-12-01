@@ -827,7 +827,7 @@ impl Settings {
                      can be read",
                     path.display()
                 );
-                let defaults = Self::sanitised_default();
+                let defaults = Self::unread();
                 if let Ok(text) = toml::to_string_pretty(&defaults) {
                     crate::held::left_unread(path, &text);
                 }
@@ -838,11 +838,11 @@ impl Settings {
             // so whether it is a directory is asked of the path itself, on every system.
             Err(err) if err.kind() == std::io::ErrorKind::IsADirectory || path.is_dir() => {
                 log::warn!("{}: {err}; using defaults", path.display());
-                return Self::sanitised_default();
+                return Self::unread();
             }
             Err(err) => {
                 Self::move_aside(path, &err);
-                return Self::sanitised_default();
+                return Self::unread();
             }
         };
         match toml::from_str::<Self>(&text) {
@@ -852,7 +852,7 @@ impl Settings {
             }
             Err(err) => {
                 Self::move_aside(path, &err);
-                Self::sanitised_default()
+                Self::unread()
             }
         }
     }
@@ -910,8 +910,7 @@ impl Settings {
 
     /// The settings of a file this version creates, because none was found: the defaults, and on
     /// a platform with sound modes notice A9 decided (`audio_mode_notice = "checked"`), since A9
-    /// is only for a file 1.0 wrote (the selector design D34). Not for a file that could not be
-    /// read: what it was is not known, and A9 decides that on the facts.
+    /// is only for a file 1.0 wrote (the selector design D34).
     #[must_use]
     pub fn created(platform: crate::Platform) -> Self {
         let mut settings = Self::sanitised_default();
@@ -919,6 +918,17 @@ impl Settings {
             settings.audio_mode_notice = Some(crate::audio_mode::UpgradeNotice::Checked);
         }
         settings
+    }
+
+    /// The defaults the loader uses for a file it could not read — held by another program, a
+    /// directory in its place, or moved aside as `.bad` — which are [`Settings::created`]'s: A9
+    /// is never decided on a file nobody read (fix round 1 of wave 4, pa4). What the file said is
+    /// not known, and a 1.1 file taken for a 1.0 one would show A9 falsely and record it. A held
+    /// file is left as it is ([`crate::held::merge`] writes only what changed since these
+    /// defaults, and the record did not change), so a 1.0 file there is decided at the start
+    /// that reads it; the fresh file written over a `.bad` one is a file 1.1 creates.
+    fn unread() -> Self {
+        Self::created(crate::PLATFORM)
     }
 
     /// Write the settings file, creating the config directory if needed.

@@ -538,9 +538,9 @@ mod tests {
 
             let holder = hold(&path, share);
             let mut loaded = Settings::load_from(&path);
-            // The defaults of a file that could not be read: not one 1.1 created, so notice A9's
-            // record is left to the facts (D34).
-            assert_eq!(loaded, Settings::sanitised_default());
+            // The defaults of a file that could not be read: A9 is not decided on it (pa4), and
+            // its record, the same in the defaults the merge compares with, is not written.
+            assert_eq!(loaded, Settings::created(crate::PLATFORM));
             assert!(is_left_unread(&path));
             assert!(
                 !Settings::bad_path(&path).exists(),

@@ -256,6 +256,14 @@ pub(crate) fn facts(
                 install.outcome_time,
                 install.boot,
             ),
+            installed_version: install
+                .record
+                .as_ref()
+                .and_then(|record| record.installed_version),
+            installed_date: install
+                .record
+                .as_ref()
+                .and_then(|record| record.installed_date),
         },
         other_driver: other,
         other_kind,

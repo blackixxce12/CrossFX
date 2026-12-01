@@ -103,7 +103,7 @@ fn notices_dir_in(candidates: &[PathBuf]) -> Option<PathBuf> {
 
 /// The folder that holds the third-party notices this copy of CrossFX was installed with, for
 /// Settings > Help > Third-party notices to show (the driver design §4.1). On Windows it is the
-/// folder of `crossfx.exe`, which holds the licences, and `driversxvad` with the FxSound
+/// folder of `crossfx.exe`, which holds the licences, and `drivers\fxvad` with the FxSound
 /// driver's where the installer carried it. On Linux it is the documentation folder of the package:
 /// beside the program's own prefix, or where the distributions' packages put it. `None` for a copy
 /// that was not installed with them, such as a build in a source tree.

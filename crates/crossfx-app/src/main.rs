@@ -186,16 +186,13 @@ fn main() -> eframe::Result<()> {
     // in the main instance below, ends the process this long after `main` started.
     #[cfg(all(windows, feature = "crash-test"))]
     let started = Instant::now();
-    // The panic file (the driver design §4.8, D30): every panic of this process, the crash guard's
-    // included, writes its message and place to `last-panic.txt` in CrossFX's local folder before
-    // the abort; nothing is sent anywhere. Windows only: Linux keeps the default hook alone.
-    #[cfg(windows)]
-    crossfx_app::panic_file::install(crossfx_core::Settings::local_dir());
     // The crash guard of a running instance (the driver design §4.8): before anything else, and
     // never an instance, a window or a console of its own. It never arms the crash-test timer
-    // (R4-1): it has to outlive its parent's crash to repair and restart it.
+    // (R4-1): it has to outlive its parent's crash to repair and restart it. Its panics go to a
+    // panic file of its own, never over the record of the instance's crash (pb14).
     #[cfg(windows)]
     if let Some(pid) = crossfx_app::guard::guard_pid(&std::env::args_os().collect::<Vec<_>>()) {
+        crossfx_app::panic_file::install_for_the_guard(crossfx_core::Settings::local_dir());
         crossfx_app::win::guard::init_log();
         std::process::exit(crossfx_app::win::guard::run(pid));
     }
@@ -315,6 +312,14 @@ fn main() -> eframe::Result<()> {
     // every call that only addresses a running instance has left above, and the single-instance
     // check has kept it. Here, and nowhere else, the crash-test build arms its timer (the driver
     // design §4.8, R4-1), except in the instance the guard restarted after a crash (V1-4).
+    //
+    // And here, before that timer, the panic file (the driver design §4.8, D30): every panic of
+    // the running instance writes its message and place to `last-panic.txt` in CrossFX's local
+    // folder before the abort; nothing is sent anywhere. Only here: a client that forwards a
+    // command, `--status` among them, or the self-test would replace the record of the
+    // instance's crash with its own (pb14). Windows only: Linux keeps the default hook alone.
+    #[cfg(windows)]
+    crossfx_app::panic_file::install(crossfx_core::Settings::local_dir());
     #[cfg(all(windows, feature = "crash-test"))]
     if crossfx_app::crash_test::arms(crossfx_app::crash_test::Start::Main {
         after_crash: cli.after_crash,

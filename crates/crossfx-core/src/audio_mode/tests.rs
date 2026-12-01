@@ -211,6 +211,24 @@ fn notice_a9s_record_is_absent_in_a_1_0_file_and_decided_in_a_file_1_1_creates()
         None
     );
 
+    // A file that could not be read (pa4) is never taken for a 1.0 one: what it said is not
+    // known, so A9 is not decided on it. A file that does not parse is moved aside, and the one
+    // written in its place is a file 1.1 creates; a directory in the file's place is no file.
+    let (unreadable, moved) = load_text("power = [unclosed\n");
+    assert!(moved, "a file that does not parse is moved aside");
+    assert_eq!(
+        unreadable.audio_mode_notice,
+        Settings::created(crate::PLATFORM).audio_mode_notice,
+        "no A9 on a file nobody read"
+    );
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let folder = dir.path().join("settings.toml");
+    std::fs::create_dir(&folder).expect("a directory in the file's place");
+    assert_eq!(
+        Settings::load_from(&folder).audio_mode_notice,
+        Settings::created(crate::PLATFORM).audio_mode_notice
+    );
+
     // Each value read back as written; a later version's word kept verbatim; never `.bad`.
     for (text, want) in [
         ("audio_mode_notice = \"checked\"\n", UpgradeNotice::Checked),
