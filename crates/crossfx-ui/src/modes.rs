@@ -48,11 +48,12 @@ pub const N3: &str = "The microphone or its virtual cable is in exclusive use by
 pub const N4: &str = "The FxSound driver is not installed. Run CrossFX's setup program (or change \
                       the .msi installation) and choose the FxSound driver, or choose another \
                       audio mode.";
-/// N4's variant where CrossFX's record had the driver.
+/// N4's variant where CrossFX's record had the driver, for the setup program's and the `.zip`'s
+/// copies: the `.msi` edition has [`N4_GONE_MSI`], so this text no longer sends anyone to the
+/// `.msi` installation (fix round 2 of wave 4, r3).
 pub const N4_GONE: &str = "The FxSound driver CrossFX installed is gone, perhaps removed with the \
-                           original FxSound. Run CrossFX's setup program (or change the .msi \
-                           installation) and choose the FxSound driver, or choose another audio \
-                           mode.";
+                           original FxSound. Run CrossFX's setup program and choose the FxSound \
+                           driver, or choose another audio mode.";
 /// N4's "is gone" in the `.msi` edition (fix round 1 of wave 4, pb5): a change of the `.msi`
 /// installation that leaves the FxSound driver selected only checks what CrossFX's record has
 /// (`install --owned-only`) and never brings back a device that is gone; clearing the driver in
@@ -527,8 +528,10 @@ pub fn long_form(entry: Entry, line: Line) -> Option<String> {
 /// (fix round 1 of wave 4, pb10, pc4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OwnDriver {
-    /// Its devnode is there — working, in use, broken — or its install waits for the restart:
-    /// entry 3 is where to look.
+    /// Its devnode is there — working, in use, broken — or its install waits for the restart, or
+    /// CrossFX's record has it and it was removed (fix round 2 of wave 4, r1): entry 3 is where to
+    /// look, and its dialog has the remedy of the edition (the `.msi`'s needs two changes of the
+    /// installation, which entry 4's own advice, one change, would not say).
     There,
     /// CrossFX's setup cannot install it here: Windows on ARM64, an installer that carries no
     /// driver, or the original FxSound installed.
@@ -677,6 +680,7 @@ impl ModesPane {
             Some(Reason::Arm64 | Reason::NoDriverInSetup | Reason::OriginalInstalled) => {
                 OwnDriver::Unreachable
             }
+            Some(Reason::Removed) => OwnDriver::There,
             Some(_) if facts.devnode.is_some() || facts.restart_pending => OwnDriver::There,
             Some(_) => OwnDriver::Installable,
         }
@@ -1682,6 +1686,10 @@ mod tests {
             driver_pane(Edition::Setup, |f| f.devnode = Some(DriverState::Working)),
             driver_pane(Edition::Msi, |f| f.devnode = Some(DriverState::Problem(52))),
             driver_pane(Edition::Setup, |f| f.restart_pending = true),
+            // r1: a driver CrossFX's record has and that was removed — in the `.msi` edition a
+            // single change of the installation would bring nothing back.
+            driver_pane(Edition::Msi, |f| f.recorded = true),
+            driver_pane(Edition::Setup, |f| f.recorded = true),
         ];
         for shown in &there {
             assert_eq!(shown.own_driver(), OwnDriver::There);
@@ -1711,7 +1719,7 @@ mod tests {
             (Edition::Zip, "setup program"),
             (Edition::Msi, "Modify"),
         ] {
-            let shown = driver_pane(edition, |f| f.recorded = true);
+            let shown = driver_pane(edition, |_| {});
             assert_eq!(shown.own_driver(), OwnDriver::Installable, "{edition:?}");
             assert!(remedy_four(&shown).contains(words), "{edition:?}");
         }
@@ -1756,6 +1764,12 @@ mod tests {
                 .text(Edition::Setup)
                 .contains("Run CrossFX's setup program")
         );
+        // r3: the setup program's and the `.zip`'s "is gone" no longer send anyone to the `.msi`
+        // installation, which has its own text.
+        for edition in [Edition::Setup, Edition::Zip] {
+            let gone = DriverNotice::Gone.text(edition);
+            assert!(!gone.contains(".msi"), "{edition:?}: {gone}");
+        }
     }
 
     #[test]

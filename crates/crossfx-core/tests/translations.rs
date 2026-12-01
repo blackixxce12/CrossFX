@@ -1193,7 +1193,7 @@ const MEAN_THE_ORIGINAL: [&str; 55] = [
     // FxSound LLC's driver and the original FxSound in the driver's notices N4–N6, N8, the status
     // words and "Step aside" (item 3.4, W7, `crossfx-ui/src/modes.rs`, `state.rs`).
     "The FxSound driver is not installed. Run CrossFX's setup program (or change the .msi installation) and choose the FxSound driver, or choose another audio mode.",
-    "The FxSound driver CrossFX installed is gone, perhaps removed with the original FxSound. Run CrossFX's setup program (or change the .msi installation) and choose the FxSound driver, or choose another audio mode.",
+    "The FxSound driver CrossFX installed is gone, perhaps removed with the original FxSound. Run CrossFX's setup program and choose the FxSound driver, or choose another audio mode.",
     "The FxSound driver installed by CrossFX's setup did not start after the restart. Run CrossFX's setup program again (or change the .msi installation) and choose the FxSound driver, or choose another audio mode.",
     "The FxSound driver's device is disabled in Device Manager.",
     "The FxSound driver's device is disabled in Sound settings.",
