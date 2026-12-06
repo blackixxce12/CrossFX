@@ -919,3 +919,64 @@ fn ci_dispatches_the_first_pin_and_the_gate_kit_and_nothing_else_with_them() {
         "  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.run || 'ci' }}\n  cancel-in-progress: ${{ (inputs.run || 'ci') == 'ci' }}\n"
     ));
 }
+
+/// playwright-install (wave 5): the browsers' install is bounded (its own timeout, three attempts
+/// of six minutes, a minute's connection timeout, DEBUG=pw:install) and runs under the image's
+/// Node.js LTS, the tests under the pinned one; and `npm ci` has the committed lockfile, whose
+/// root is package.json's pin and whose every package comes from the npm registry with a sha512.
+#[test]
+fn the_browser_job_installs_bounded_from_the_committed_lockfile() {
+    let text = workflow("ci.yml");
+    let e2e = job(&text, "browser-e2e");
+    for wanted in [
+        "    timeout-minutes: 45\n",
+        "        timeout-minutes: 22\n",
+        "          DEBUG: pw:install\n",
+        "          PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT: '60000'\n",
+        "              18|20|22|24) node=$candidate; break ;;\n",
+        "          for attempt in 1 2 3; do\n",
+        "timeout --kill-after=30s 6m \"$node\" node_modules/playwright/cli.js install --with-deps chromium firefox || status=$?\n",
+        "echo \"::error::Playwright's browsers did not install in three attempts",
+        "npm ci --ignore-scripts --no-audit --no-fund\n",
+        "        run: node assets/browser/e2e/run-e2e.js\n",
+    ] {
+        assert!(e2e.contains(wanted), "browser-e2e: {wanted}");
+    }
+    assert!(
+        !code(e2e)
+            .iter()
+            .any(|l| l.contains("npx --no-install playwright install"))
+    );
+    let dir = repo().join("assets/browser/e2e");
+    let package = std::fs::read_to_string(dir.join("package.json")).unwrap();
+    let lock = std::fs::read_to_string(dir.join("package-lock.json"))
+        .expect("assets/browser/e2e/package-lock.json is committed")
+        .replace("\r\n", "\n");
+    assert!(package.contains("\"playwright\": \"1.55.0\""));
+    assert!(lock.contains(
+        "    \"\": {\n      \"name\": \"crossfx-browser-e2e\",\n      \"version\": \"1.0.0\",\n      \"license\": \"AGPL-3.0-or-later\",\n      \"devDependencies\": {\n        \"playwright\": \"1.55.0\"\n      }\n    },\n"
+    ));
+    let packages: Vec<&str> = lock
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("\"node_modules/"))
+        .collect();
+    assert_eq!(
+        packages,
+        ["fsevents\": {", "playwright\": {", "playwright-core\": {"]
+    );
+    assert_eq!(
+        lock.matches("\"resolved\": \"https://registry.npmjs.org/")
+            .count(),
+        3
+    );
+    assert_eq!(lock.matches("\"integrity\": \"sha512-").count(), 3);
+    for (name, version) in [
+        ("playwright", "1.55.0"),
+        ("playwright-core", "1.55.0"),
+        ("fsevents", "2.3.2"),
+    ] {
+        assert!(lock.contains(&format!(
+            "\"resolved\": \"https://registry.npmjs.org/{name}/-/{name}-{version}.tgz\""
+        )));
+    }
+}

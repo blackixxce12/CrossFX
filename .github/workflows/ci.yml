@@ -678,10 +678,10 @@ jobs:
   # routing (MSE, CORS, a context made without a gesture) and its level and calibration rendered
   # in an OfflineAudioContext. Under the same pinned Node.js as the job above. Playwright is pinned
   # exactly in assets/browser/e2e/package.json, and its browsers are the builds that version pins;
-  # both come onto this runner only, never onto a developer's PC. With a committed
-  # package-lock.json `npm ci` installs exactly that; until one is committed, `npm install`
-  # resolves the exact pins (playwright pins playwright-core exactly), the run warns, and the
-  # lockfile it wrote is kept as an artifact to commit. `--ignore-scripts`: no package runs code at
+  # both come onto this runner only, never onto a developer's PC. `npm ci` installs exactly what the
+  # committed package-lock.json holds (wave 5: the lockfile run 47613490969 wrote, with every
+  # package's sha512); were it ever removed, `npm install` would resolve the exact pins, the run
+  # would warn, and the lockfile it wrote would be kept as an artifact to commit. `--ignore-scripts`: no package runs code at
   # install time; the browsers come from Playwright's own installer, as its documentation does it.
   # A PulseAudio daemon with its null sink gives both engines an output device, as a desktop has:
   # media elements and AudioContexts then run on a real device clock rather than whatever each
@@ -690,7 +690,7 @@ jobs:
     name: Browser script in Chromium and Firefox
     if: (inputs.run || 'ci') == 'ci'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -732,9 +732,53 @@ jobs:
           name: browser-e2e-package-lock
           path: assets/browser/e2e/package-lock.json
           if-no-files-found: error
+      # The browsers' install (wave 5, playwright-install). Runs 47613490969, 47617813751 and
+      # 47620849479 never got past it: Chromium's 173.7 MiB came from the CDN at full speed (0 to
+      # 100 % within a second), and then the installer sat at 100 % until the job's 30 minutes
+      # ran out, every time. A stall after the bytes are in is the installer's own (the end of
+      # the download child, or the unpacking after it), not the CDN's, and it came with the one
+      # thing far outside what Playwright 1.55.0 was released for: Node.js 26.13.1 (1.55.0 is of
+      # August 2025, built and tested on the LTS lines up to 24). So the installer runs under the
+      # runner image's own Node.js when that is such a line (the tests below still run under the
+      # pinned 26.13.1, on the same node_modules and browser builds), with DEBUG=pw:install so
+      # that a stall shows its last step, and as a safety net in at most three attempts of
+      # six minutes each (a stalled one killed), the download connection timing out after a
+      # minute, and the step's own timeout; once every attempt failed, one ::error says so.
       - name: Playwright's browsers
         working-directory: assets/browser/e2e
-        run: npx --no-install playwright install --with-deps chromium firefox
+        timeout-minutes: 22
+        env:
+          DEBUG: pw:install
+          PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT: '60000'
+        run: |
+          set -euo pipefail
+          node=""
+          while IFS= read -r candidate; do
+            case "$candidate" in "$RUNNER_TEMP"/*) continue ;; esac
+            major=$("$candidate" -p 'process.versions.node.split(".")[0]' 2>/dev/null || true)
+            case "$major" in
+              18|20|22|24) node=$candidate; break ;;
+            esac
+          done < <(type -ap node)
+          if [ -z "$node" ]; then
+            node=$(command -v node)
+            echo "::warning::no Node.js of an LTS line Playwright 1.55.0 supports on this image; the browsers are installed under $("$node" --version)"
+          fi
+          echo "The browsers are installed under $node $("$node" --version)"
+          installed=0
+          for attempt in 1 2 3; do
+            status=0
+            timeout --kill-after=30s 6m "$node" node_modules/playwright/cli.js install --with-deps chromium firefox || status=$?
+            if [ "$status" -eq 0 ]; then
+              installed=1
+              break
+            fi
+            echo "::warning::Playwright's browsers: attempt $attempt of 3 ended with status $status (124: stopped after six minutes)"
+          done
+          if [ "$installed" -ne 1 ]; then
+            echo "::error::Playwright's browsers did not install in three attempts of six minutes each; the DEBUG=pw:install lines above show where each one stopped"
+            exit 1
+          fi
       - name: Sound server
         run: |
           set -euo pipefail
