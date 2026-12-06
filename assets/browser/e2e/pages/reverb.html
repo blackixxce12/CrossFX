@@ -26,8 +26,41 @@
     window.e2e.blobReady = true;
   });
 
+  // The page's own watch of the first case (reverb.e2e.js): Playwright runs page.evaluate() with
+  // a user gesture, which would give the page a fresh transient activation at every probe, so
+  // between the click and the script's context running the test evaluates nothing. The page
+  // itself reads, every 50 ms, whether it has a transient activation and how the blob: element
+  // and the script's context stand, and logs each change to the console, which Playwright only
+  // listens to.
+  function watchBlob() {
+    var started = performance.now();
+    var last = '';
+    function report() {
+      var copies = window.__crossfxE2E ? window.__crossfxE2E.copies : [];
+      var audio = copies.length > 0 ? copies[0].debug().audio : null;
+      var el = document.getElementById('blob');
+      var activation = navigator.userActivation;
+      var now = {
+        active: activation ? activation.isActive : null,
+        sticky: activation ? activation.hasBeenActive : null,
+        playing: !el.paused && el.currentTime > 0,
+        context: audio ? audio.context !== null : null,
+        state: audio ? audio.state : null,
+        attempts: audio ? audio.attempts : null,
+      };
+      var line = JSON.stringify(now);
+      if (line === last) return;
+      last = line;
+      now.ms = Math.round(performance.now() - started);
+      console.log('e2e-watch ' + JSON.stringify(now));
+    }
+    report();
+    setInterval(report, 50);
+  }
+
   document.getElementById('play-blob').addEventListener('click', function () {
     document.getElementById('blob').play();
+    watchBlob();
   });
   document.getElementById('play-rest').addEventListener('click', function () {
     document.getElementById('mse').play();

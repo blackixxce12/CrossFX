@@ -9,7 +9,7 @@
 // engine, reporting `running` (an offline context is `suspended` until it renders), whose
 // createMediaElementSource() returns a buffer source playing the test signal. The script then
 // builds its real bus in it: high-pass, pre-delay, its impulse in a ConvolverNode with its band
-// correction c, the wet gain, the sum, the DynamicsCompressorNode limiter and its trim; and
+// correction c, the wet gain, the sum, the DynamicsCompressorNode limiter, its trim and the ceiling; and
 // routes the element through its real direct, dry and send gains. Before the render the
 // element's three gains are pinned to the values of the case (their ramps cancelled), so that a
 // render starts in the steady state:

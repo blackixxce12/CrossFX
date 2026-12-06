@@ -34,7 +34,7 @@ function recordOf(page, id) {
 }
 // The RMS (dBFS, the loudest of twelve 2048-sample reads 50 ms apart) that an AnalyserNode in the
 // script's own context sees: at the element's source node (`source`), or at what the script sends
-// to the destination for it (`output`: the bus after the limiter and trim, plus the element's
+// to the destination for it (`output`: the bus after the limiter, trim and ceiling, plus the element's
 // direct path). The analyser goes to the destination through a gain of 0, so that every engine
 // pulls it, and is taken out afterwards.
 function level(page, id, tap) {
@@ -49,7 +49,7 @@ function level(page, id, tap) {
     sink.gain.value = 0;
     analyser.connect(sink);
     sink.connect(ctx.destination);
-    const inputs = where === 'source' ? [rec.route.source] : [d.audio.bus.trim, rec.route.direct];
+    const inputs = where === 'source' ? [rec.route.source] : [d.audio.bus.ceiling, rec.route.direct];
     for (const node of inputs) node.connect(analyser);
     const data = new Float32Array(analyser.fftSize);
     let best = 0;
@@ -79,24 +79,45 @@ module.exports = [
     timeoutMs: 90000,
     async run(h) {
       const page = await h.page();
+      // The page's own reports (reverb.html, watchBlob): from the click until the script's
+      // context runs, nothing is evaluated in the page. Playwright runs page.evaluate() with a
+      // user gesture (CI's first run read isActive true 5.5 s after the click, through the very
+      // evaluate that read it), and a probe there would give the page the transient activation
+      // whose absence this case is about.
+      const reports = [];
+      page.on('console', (message) => {
+        const text = message.text();
+        if (text.startsWith('e2e-watch ')) reports.push(JSON.parse(text.slice('e2e-watch '.length)));
+      });
+      const latest = () => (reports.length > 0 ? reports[reports.length - 1] : null);
       await page.goto(h.url('player', 'reverb.html'));
       await h.waitFor('the blob: source', () => page.evaluate(() => window.e2e.blobReady));
       await page.click('#play-blob');
-      await h.waitFor('the blob: element playing', async () => ((await recordOf(page, 'blob')).playing ? true : false));
-      h.assert(!(await debugAudio(page)).context, 'no context in Normal');
-      // The click's transient activation lasts 5 s in both engines; after it only the sticky
-      // activation of the audible playback is left, which is what the script counts on (§4.6).
-      await h.sleep(5500);
-      const transient = await page.evaluate(() => (navigator.userActivation ? navigator.userActivation.isActive : null));
-      h.note('transient user activation after 5.5 s: ' + transient);
-      h.assert(transient !== true, 'the click\'s transient activation has expired');
+      // The click's transient activation lasts about 5 s in both engines; after it only the
+      // sticky activation of the audible playback is left, which is what the script counts on
+      // (§4.6). Waited for as the page reports it, not slept.
+      const expired = await h.waitFor('the blob: element playing and the click\'s transient activation expired', () => {
+        const r = latest();
+        return r !== null && r.playing && r.active === false ? r : false;
+      }, 15000);
+      const from = reports.length - 1;
+      h.note('transient user activation gone ' + expired.ms + ' ms after the click: ' + JSON.stringify(expired));
+      h.assert(expired.sticky === true, 'the sticky activation of the click is there');
+      h.assert(expired.context === false, 'no context in Normal');
 
       h.crossfx.serveMode('slowed_reverb', 0.85);
-      const audio = await h.waitFor('the script\'s context running', async () => {
-        const a = await debugAudio(page);
-        return a.state === 'running' ? a : false;
+      const running = await h.waitFor('the script\'s context running', () => {
+        for (let i = from; i < reports.length; i++) if (reports[i].state === 'running') return reports[i];
+        return false;
       }, 5000);
+      const between = reports.slice(from, reports.indexOf(running) + 1);
+      h.note('from the expiry to the context running: ' + between.map((r) => JSON.stringify(r)).join(' '));
+      h.assert(between.every((r) => r.active === false),
+        'no transient activation from the expiry until the context ran: ' + JSON.stringify(between));
+      // Only now may the test evaluate in the page again.
+      const audio = await debugAudio(page);
       h.note('context: ' + JSON.stringify(audio));
+      h.assert(audio.state === 'running', 'the context still runs: ' + JSON.stringify(audio));
       const rec = await routedInReverb(h, page, 'blob');
       h.assert(rec.rate === 0.85 && rec.pitch === false, 'the rate on the routed element: ' + JSON.stringify(rec));
       const source = await level(page, 'blob', 'source');

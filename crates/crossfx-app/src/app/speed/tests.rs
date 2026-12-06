@@ -115,7 +115,8 @@ fn poll(app: &App, key: &str, frame: &str, version: u64, playing: u16) -> u16 {
         addr,
         &format!(
             "/v1/state?c={frame}&v={version}&i={instance}&m={playing}&p={playing}&r=0&q=0&x=0&t=1\
-             &h=tampermonkey&e=chromium&j=0&w=page&o=0&s=1&d=0&k=1"
+             &h=tampermonkey&e=chromium&j=0&w=page&o=0&s={rev}&d=0&k=1",
+            rev = crate::browser::script::SCRIPT_REV
         ),
         key,
     )
@@ -665,7 +666,10 @@ fn the_status_carries_the_speed_mode_block_in_its_documented_order() {
         .find(|line| line.starts_with("speed_mode:"))
         .expect("the line");
     assert!(
-        line.starts_with("speed_mode: slowed_reverb (0.85x, reverb waiting, strength 50%), browser: 0 of 0 frames playing, script 1"),
+        line.starts_with(&format!(
+            "speed_mode: slowed_reverb (0.85x, reverb waiting, strength 50%), browser: 0 of 0 frames playing, script {}",
+            crate::browser::script::SCRIPT_REV
+        )),
         "{line}"
     );
     app.stop_the_browser_server();
@@ -1397,7 +1401,8 @@ fn poll_from(app: &App, key: &str, frame: &str, version: u64, handler: &str) -> 
         addr,
         &format!(
             "/v1/state?c={frame}&v={version}&i={instance}&m=1&p=1&r=0&q=0&x=0&t=1\
-             &h={handler}&e=chromium&j=0&w=page&o=0&s=1&d=0&k=1"
+             &h={handler}&e=chromium&j=0&w=page&o=0&s={rev}&d=0&k=1",
+            rev = crate::browser::script::SCRIPT_REV
         ),
         key,
     )

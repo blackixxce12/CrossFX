@@ -794,6 +794,13 @@ function FakeAudio(options) {
     node.delayTime = new FakeParam(0);
     return node;
   };
+  // The WaveShaperNode keeps its curve as given (the real one copies it) and its oversample.
+  AudioContext.prototype.createWaveShaper = function () {
+    var node = new FakeNode(this, 'waveshaper');
+    node.curve = null;
+    node.oversample = 'none';
+    return node;
+  };
   AudioContext.prototype.createConvolver = function () {
     var node = new FakeNode(this, 'convolver');
     var buffer = null;

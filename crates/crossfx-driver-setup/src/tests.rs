@@ -327,14 +327,7 @@ fn t_u3_this_builds_pins_are_the_manifests_and_install_those_bytes() {
         );
     }
     let mut record = FakeRecord::default();
-    let report = install_with(
-        &mut fake,
-        &mut record,
-        &Options {
-            pins,
-            ..options()
-        },
-    );
+    let report = install_with(&mut fake, &mut record, &Options { pins, ..options() });
     assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
 }
 

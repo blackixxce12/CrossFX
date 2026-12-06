@@ -152,6 +152,9 @@ function createCrossfx(env) {
   const MathPI = Math.PI;
   const MathLN10 = Math.LN10;
   const NativeFloat32Array = Float32Array;
+  const NativeFloat64Array = Float64Array;
+  const MathRound = Math.round;
+  const MathSin = Math.sin;
   const PromiseThen = typeof Promise === 'function' ? Promise.prototype.then : null;
 
   const request = env.request;
@@ -1712,7 +1715,7 @@ function createCrossfx(env) {
   //   per element:  source -> direct -> destination
   //                 source -> dry -> sum;   source -> send -> wet in
   //   per context:  wet in -> high-pass -> pre-delay -> convolver(s) -> wet -> sum
-  //                 sum -> limiter -> trim -> destination
+  //                 sum -> limiter -> trim -> ceiling -> destination
   // The routing is permanent for the element (Web Audio cannot give it back); outside the reverb
   // state it plays on its direct path (direct 1, dry 0, send 0), bypassing the limiter. A paused
   // routed element that left the document is taken out of the graph and put back when it plays
@@ -2018,14 +2021,31 @@ function createCrossfx(env) {
     const fullRangeDb = LIMITER_THRESHOLD_DB + (0 - LIMITER_THRESHOLD_DB) / LIMITER_RATIO;
     return -0.6 * fullRangeDb;
   }
+  // The ceiling after the trim: a WaveShaperNode whose curve is the identity from -1 to 1, which
+  // the specification extends with its end values outside [-1, 1], so it passes every sample
+  // under full scale as it is and holds any above it at exactly 1.0 (or -1.0). The limiter is a
+  // compressor of ratio 20 with a 3 ms attack, not a brick wall: Chromium let a 0 dBFS-peak pink
+  // noise through it at 96 kHz with a sample at 1.0076 (CI run 47648934265). No oversampling, no
+  // added delay; it only ever touches what the limiter let past full scale.
+  function makeCeiling(ctx) {
+    const node = ctx.createWaveShaper();
+    const curve = new NativeFloat32Array(2);
+    curve[0] = -1;
+    curve[1] = 1;
+    node.curve = curve;
+    node.oversample = 'none';
+    return node;
+  }
 
   // The impulse (§4.6): two channels of decorrelated noise under exp(-6.908 t / rt60), through a
-  // one-pole low-pass at damp_hz, each channel scaled to unit energy, 1.2 x rt60 long.
+  // one-pole low-pass at damp_hz, each channel scaled to unit energy, 1.2 x rt60 long. With it,
+  // its own pink-weighted band power (impulseBands), from which c is computed.
   function makeImpulse(ctx, rate, rt60, damp) {
     const length = MathCeil(IMPULSE_TAIL * rt60 * rate);
     const buffer = ctx.createBuffer(2, length > 0 ? length : 1, rate);
     const pole = MathExp(-2 * MathPI * damp / rate);
     const step = MathExp(-LN_1000 / (rt60 * rate));
+    const channels = [];
     for (let ch = 0; ch < 2; ch++) {
       const data = buffer.getChannelData(ch);
       let x = IMPULSE_SEEDS[ch] | 0;
@@ -2044,15 +2064,95 @@ function createCrossfx(env) {
       }
       const scale = energy > 0 ? 1 / MathSqrt(energy) : 0;
       for (let n = 0; n < data.length; n++) data[n] *= scale;
+      channels[ch] = data;
     }
-    return { buffer: buffer, pole: pole };
+    return { buffer: buffer, pole: pole, bands: impulseBands(channels[0], channels[1], rate) };
   }
-  // The band correction c in dB (§4.6, fix V-1, R-1): c = 10 log10(ln(1000) / P), with P the
-  // pink-weighted power gain of the wet path over 20 Hz - 20 kHz, summed over 200 log-spaced
-  // points: |HP|^2 from the high-pass node's own response, A |G|^2 from the one-pole the impulse
-  // used (A = (1 + p) / (1 - p), G normalised to 1 at DC). Points at or above Nyquist are left
-  // out of both P and its reference.
-  function bandCorrectionDb(hp, hpHz, pole, rate) {
+  // An in-place iterative radix-2 FFT (forward) of re + j im, whose length is a power of two.
+  function fftInPlace(re, im) {
+    const n = re.length;
+    for (let i = 1, j = 0; i < n; i++) {
+      let bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) {
+        const tr = re[i];
+        re[i] = re[j];
+        re[j] = tr;
+        const ti = im[i];
+        im[i] = im[j];
+        im[j] = ti;
+      }
+    }
+    for (let len = 2; len <= n; len <<= 1) {
+      const half = len >> 1;
+      const angle = -2 * MathPI / len;
+      for (let k = 0; k < half; k++) {
+        const cr = MathCos(angle * k);
+        const ci = MathSin(angle * k);
+        for (let s = k; s < n; s += len) {
+          const t = s + half;
+          const br = re[t] * cr - im[t] * ci;
+          const bi = re[t] * ci + im[t] * cr;
+          re[t] = re[s] - br;
+          im[t] = im[s] - bi;
+          re[s] += br;
+          im[s] += bi;
+        }
+      }
+    }
+  }
+  // The impulse's own band power, pink-weighted (fix of CI run 47648934265: the closed-form
+  // estimate of the one-pole's passband, A |G|^2, missed a noise impulse's real band power by
+  // +0.13 to +0.21 dB, a different amount at each rate, which put the wet above the -1 dB cap at
+  // 48 and 96 kHz). One FFT of both channels at once (left as the real part, right as the
+  // imaginary) gives each channel's power |X_k|^2 at every bin k, the power gain of the impulse at
+  // f_k = k rate / n (unit energy: its mean over all bins is 1). Every bin over 20 Hz - 20 kHz and
+  // under Nyquist adds 1/f_k (pink: equal power per octave) times the two channels' mean power to
+  // the log band of BAND_POINTS it falls in, and 1/f_k to the reference `weight`; P is then
+  // sum_b |HP(f_b)|^2 energy_b / weight (bandCorrectionDb), the wet path's power gain on pink
+  // noise, with no model of the impulse's spectrum.
+  function impulseBands(left, right, rate) {
+    let n = 1;
+    while (n < left.length) n *= 2;
+    const re = new NativeFloat64Array(n);
+    const im = new NativeFloat64Array(n);
+    for (let i = 0; i < left.length; i++) {
+      re[i] = left[i];
+      im[i] = right[i];
+    }
+    fftInPlace(re, im);
+    const energy = new NativeFloat64Array(BAND_POINTS);
+    const span = MathLog(BAND_HI_HZ / BAND_LO_HZ);
+    let weight = 0;
+    for (let k = 1; k < n / 2; k++) {
+      const f = k * rate / n;
+      if (f < BAND_LO_HZ || f > BAND_HI_HZ) continue;
+      // X_k = L_k + j R_k, and L_{n-k} = conj(L_k) for a real channel: L_k = (X_k + conj(X_{n-k}))
+      // / 2, R_k = (X_k - conj(X_{n-k})) / 2j.
+      const ar = re[k];
+      const ai = im[k];
+      const br = re[n - k];
+      const bi = im[n - k];
+      const lr = (ar + br) / 2;
+      const li = (ai - bi) / 2;
+      const rr = (ai + bi) / 2;
+      const ri = (br - ar) / 2;
+      const power = (lr * lr + li * li + rr * rr + ri * ri) / 2;
+      let band = MathFloor(BAND_POINTS * MathLog(f / BAND_LO_HZ) / span);
+      if (band >= BAND_POINTS) band = BAND_POINTS - 1;
+      if (band < 0) band = 0;
+      energy[band] += power / f;
+      weight += 1 / f;
+    }
+    return { energy: energy, weight: weight };
+  }
+  // The band correction c in dB (§4.6, fix V-1, R-1): c = -10 log10(P), with P the pink-weighted
+  // power gain of the wet path over 20 Hz - 20 kHz: the impulse's own band power (impulseBands)
+  // under |HP|^2, the high-pass node's own response at each band's log centre (the analog
+  // Butterworth if the node cannot say). Bins at or above Nyquist are in neither P nor its
+  // reference.
+  function bandCorrectionDb(hp, hpHz, bands) {
     const freqs = new NativeFloat32Array(BAND_POINTS);
     const mag = new NativeFloat32Array(BAND_POINTS);
     const phase = new NativeFloat32Array(BAND_POINTS);
@@ -2066,27 +2166,28 @@ function createCrossfx(env) {
     } catch (e) {
       measured = false;
     }
-    const passband = (1 + pole) / (1 - pole);
-    const nyquist = rate / 2;
     let sum = 0;
-    let used = 0;
     for (let i = 0; i < BAND_POINTS; i++) {
-      const f = freqs[i];
-      if (f >= nyquist) continue;
-      used++;
+      if (!(bands.energy[i] > 0)) continue;
       let h2;
       if (measured && NumberIsFinite(mag[i])) {
         h2 = mag[i] * mag[i];
       } else {
-        const r = MathPow(f / hpHz, 4);   // the analog Butterworth, if the node cannot say
+        const r = MathPow(freqs[i] / hpHz, 4);   // the analog Butterworth, if the node cannot say
         h2 = r / (1 + r);
       }
-      const w = 2 * MathPI * f / rate;
-      const g2 = (1 - pole) * (1 - pole) / (1 - 2 * pole * MathCos(w) + pole * pole);
-      sum += h2 * passband * g2;
+      sum += h2 * bands.energy[i];
     }
-    if (!(sum > 0) || used === 0) return 0;
-    return 10 * MathLog(used / sum) / MathLN10;
+    if (!(sum > 0) || !(bands.weight > 0)) return 0;
+    return 10 * MathLog(bands.weight / sum) / MathLN10;
+  }
+  // The pre-delay in seconds for `preMs` at `rate`: a whole number of samples. A fractional one
+  // is read by the delay line's linear interpolation, a low-pass down to cos^2(pi f / rate) at
+  // half a sample (25 ms at 44.1 kHz is 1102.5 samples), which took 0.4 dB off the calibrated
+  // wet at 44.1 kHz in both engines (CI run 47648934265). Half a sample of pre-delay is inaudible.
+  function preDelayS(preMs, rate) {
+    if (typeof rate !== 'number' || !NumberIsFinite(rate) || rate <= 0) return preMs / 1000;
+    return MathRound(preMs * rate / 1000) / rate;
   }
 
   // A new convolver. One that replaces another (`fadeIn`) is fed at gain 0 for a warm-up of
@@ -2103,14 +2204,17 @@ function createCrossfx(env) {
     node.normalize = false;              // before the buffer: the impulse applies as given
     node.buffer = impulse.buffer;
     const out = ctx.createGain();
-    const gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, impulse.pole, rate));
+    const gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, impulse.bands));
     const warm = fadeIn ? rt60 * WARM_PER_RT60 : 0;
     out.gain.value = fadeIn ? 0 : gain;
     bus.pre.connect(node);
     node.connect(out);
     out.connect(bus.wet);
     if (fadeIn) fade(out.gain, 0, gain, XFADE_S, warm);
-    const entry = { node: node, out: out, rt60: rt60, damp: damp, pole: impulse.pole, gain: gain, fading: false };
+    const entry = {
+      node: node, out: out, rt60: rt60, damp: damp, pole: impulse.pole, bands: impulse.bands, gain: gain,
+      fading: false,
+    };
     bus.convolvers[bus.convolvers.length] = entry;
     fx.lastBuildAt = now();
     fx.builds++;
@@ -2125,7 +2229,7 @@ function createCrossfx(env) {
       hp.frequency.value = params.hpHz;
       hp.Q.value = HP_Q_DB;
       const pre = ctx.createDelay(PRE_MAX_S);
-      pre.delayTime.value = params.preMs / 1000;
+      pre.delayTime.value = preDelayS(params.preMs, safeRead(ctx, 'sampleRate'));
       const wet = ctx.createGain();
       wet.gain.value = dbToGain(wetLevelDb(params.wetDb));
       const sum = ctx.createGain();
@@ -2133,14 +2237,16 @@ function createCrossfx(env) {
       const limiter = made.node;
       const trim = ctx.createGain();
       trim.gain.value = made.trim;
+      const ceiling = makeCeiling(ctx);
       wetIn.connect(hp);
       hp.connect(pre);
       wet.connect(sum);
       sum.connect(limiter);
       limiter.connect(trim);
-      trim.connect(ctx.destination);
+      trim.connect(ceiling);
+      ceiling.connect(ctx.destination);
       fx.bus = {
-        wetIn: wetIn, hp: hp, pre: pre, wet: wet, sum: sum, limiter: limiter, trim: trim,
+        wetIn: wetIn, hp: hp, pre: pre, wet: wet, sum: sum, limiter: limiter, trim: trim, ceiling: ceiling,
         convolvers: [], hpHz: params.hpHz, preMs: params.preMs, wetDb: params.wetDb,
         wantRt60: params.rt60S, wantDamp: params.dampHz,
       };
@@ -2162,17 +2268,16 @@ function createCrossfx(env) {
       try {
         bus.hp.frequency.value = params.hpHz;
       } catch (e) { /* keeps the old corner */ }
-      const rate = safeRead(fx.ctx, 'sampleRate');
       for (let i = 0; i < bus.convolvers.length; i++) {
         const entry = bus.convolvers[i];
         if (entry.fading) continue;
-        entry.gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, entry.pole, rate));
+        entry.gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, entry.bands));
         glide(entry.out.gain, entry.gain, RAMP_WET_S);
       }
     }
     if (params.preMs !== bus.preMs) {
       bus.preMs = params.preMs;
-      glide(bus.pre.delayTime, params.preMs / 1000, RAMP_WET_S);
+      glide(bus.pre.delayTime, preDelayS(params.preMs, safeRead(fx.ctx, 'sampleRate')), RAMP_WET_S);
     }
     if (params.wetDb !== bus.wetDb) {
       bus.wetDb = params.wetDb;

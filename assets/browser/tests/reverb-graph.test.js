@@ -58,7 +58,9 @@ test('reverb graph: one wet bus, one limiter, one convolver for many elements; p
   sameNodes(bus.wet.outputs, [bus.sum]);
   sameNodes(bus.sum.outputs, [bus.limiter]);
   sameNodes(bus.limiter.outputs, [bus.trim]);
-  sameNodes(bus.trim.outputs, [ctx.destination]);
+  sameNodes(bus.trim.outputs, [bus.ceiling]);
+  sameNodes(bus.ceiling.outputs, [ctx.destination]);
+  assert.equal(t.audio.nodes('waveshaper').length, 1, 'one ceiling');
   var gains = [];
   els.forEach(function (el, i) {
     var r = routeOf(t, el);

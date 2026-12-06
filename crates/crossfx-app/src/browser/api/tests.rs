@@ -774,24 +774,30 @@ fn seen_reports_the_fetch_and_only_this_links_hello() {
     rig.get(13_000, &format!("/install/{NONCE}/crossfx.user.js"), &[]);
     assert_eq!(json(&rig.get(13_000, &seen, &[]))["fetched"], true);
     // A poll from another browser, a hello without `l`, or with another nonce: still unseen.
-    rig.api(14_000, "/v1/state?c=f1&v=0&s=1&h=violentmonkey");
     rig.api(
         14_000,
-        &format!("/v1/hello?c=a&s=1&h=violentmonkey&n={NONCE}"),
+        &format!("/v1/state?c=f1&v=0&s={SCRIPT_REV}&h=violentmonkey"),
     );
     rig.api(
         14_000,
-        &format!("/v1/hello?c=a&s=1&h=violentmonkey&l=1&n={OTHER_NONCE}"),
+        &format!("/v1/hello?c=a&s={SCRIPT_REV}&h=violentmonkey&n={NONCE}"),
     );
-    rig.api(14_000, "/v1/hello?c=a&s=1&h=violentmonkey&l=1");
+    rig.api(
+        14_000,
+        &format!("/v1/hello?c=a&s={SCRIPT_REV}&h=violentmonkey&l=1&n={OTHER_NONCE}"),
+    );
+    rig.api(
+        14_000,
+        &format!("/v1/hello?c=a&s={SCRIPT_REV}&h=violentmonkey&l=1"),
+    );
     assert_eq!(json(&rig.get(14_000, &seen, &[]))["seen"], false);
     rig.api(
         15_000,
-        &format!("/v1/hello?c=a&s=1&h=scriptcat&j=1&l=1&n={NONCE}"),
+        &format!("/v1/hello?c=a&s={SCRIPT_REV}&h=scriptcat&j=1&l=1&n={NONCE}"),
     );
     let body = json(&rig.get(15_000, &seen, &[]));
     assert_eq!(body["seen"], true);
-    assert_eq!(body["script"], 1);
+    assert_eq!(body["script"], SCRIPT_REV);
     assert_eq!(body["handler"], "scriptcat");
     assert_eq!(body["late"], true);
     assert_eq!(body["expires_in_s"], 585);
