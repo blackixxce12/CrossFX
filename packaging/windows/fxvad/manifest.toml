@@ -33,8 +33,9 @@ commit = "37463e50a1ac3cda3baff8445a6070a37bf495e4"
 repository = "https://github.com/fxsound2/fxsound-driver"
 tag = "v14.1.0.0"
 commit = "2771cd2836a9dd8a3948bba9e0ecf02a8370c52c"
-# The owner's fork of the repository (OA1); a release with the driver refuses an empty value.
-fork = ""
+# The owner's fork of the repository (OA1, done 2026-12-01: every branch and tag, its v14.1.0.0 at
+# the commit above); a release with the driver refuses an empty value.
+fork = "https://github.com/blackixxce12/fxsound-driver"
 archive = "fxsound-driver-v14.1.0.0-source.zip"
 
 # Step 3 and step 4 of the fetch (design §2.4). The signer is the subject the catalog and the .sys

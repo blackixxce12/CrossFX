@@ -27,8 +27,8 @@ Source code. FxSound LLC publishes the source of this driver at
   (fxsound-driver v14.1.0.0, commit 2771cd2836a9dd8a3948bba9e0ecf02a8370c52c).
 The binary in this package was built by FxSound LLC in 2021 and predates that tag; it is not a
 build of the tag, and the tag is the source as FxSound LLC published it. A copy of the tag, as is,
-is kept at <fork URL> and attached to every CrossFX release that includes the driver, as
-fxsound-driver-v14.1.0.0-source.zip.
+is kept at https://github.com/blackixxce12/fxsound-driver and attached to every CrossFX release
+that includes the driver, as fxsound-driver-v14.1.0.0-source.zip.
 
 Redistribution. FxSound LLC stated its conditions for redistributing this unmodified driver in
 https://github.com/fxsound2/fxsound-app/issues/668 (now

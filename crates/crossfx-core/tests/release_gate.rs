@@ -10,8 +10,8 @@
 //! - the release entry, which does nothing unless `CROSSFX_RELEASE_GATE` is set. `release.yml`
 //!   sets it (package W4) and runs
 //!   `cargo test -p crossfx-core --test release_gate -- --exact the_release_gate_admits_this_release`:
-//!   `CROSSFX_RELEASE_GATE=windows` for a release with a Windows asset (T-M8a must have passed,
-//!   `bundle = false` included), `=no-windows` for one without.
+//!   `CROSSFX_RELEASE_GATE=windows` for a release with a Windows asset (T-M8a passed or the
+//!   owner's record of 2026-12-01, `bundle = false` included), `=no-windows` for one without.
 //!
 //! Pure: it reads files of the tree and nothing of the machine, on every system.
 
@@ -19,8 +19,9 @@
 mod release_gate;
 
 use release_gate::{
-    Check, GATE_ROWS, PLANNED_ROWS, Pins, RELEASE_ROW, Record, form_refusals, from_table,
-    gate_refusals, release_refusals, repository_manifest, repository_record, t_m8a_refusals,
+    CUT_DECISION_DATE, Check, GATE_ROWS, PERFORMED_ROWS, PLANNED_ROWS, Pins, RELEASE_ROW, Record,
+    form_refusals, from_table, gate_refusals, release_refusals, repository_manifest,
+    repository_record, t_m8a_refusals,
 };
 use toml::{Table, Value};
 
@@ -296,6 +297,110 @@ fn the_gate_rule_needs_t_m1_and_t_m4_to_t_m6_passed_and_both_installers() {
         },
         "T-M4 is not_performed",
     );
+    // Nor T-M1 or T-M6, the short driver check's other two rows (AGENTS.md §2.10, 2026-12-01),
+    // even as an owner's record of that very date.
+    for id in ["T-M1", "T-M6"] {
+        gate_refused_with(
+            |g| {
+                let c = check_mut(g, id);
+                c.retain(|k, _| k == "id");
+                c.insert("result".into(), "not_performed".into());
+                c.insert("decided_by".into(), "owner".into());
+                c.insert("decision_date".into(), CUT_DECISION_DATE.into());
+                c.insert("reason".into(), "cut".into());
+            },
+            &format!("{id} is not_performed"),
+        );
+    }
+}
+
+/// The owner's record of 2026-12-01 for a row: not_performed, decided_by, date and a reason.
+fn owner_cut_record(gate: &mut Table, id: &str, date: &str) {
+    let c = check_mut(gate, id);
+    c.retain(|k, _| ["id", "gate", "release_required"].contains(&k));
+    c.insert("result".into(), "not_performed".into());
+    c.insert("decided_by".into(), "owner".into());
+    c.insert("decision_date".into(), date.into());
+    c.insert(
+        "reason".into(),
+        "The owner cut 1.1.0's manual checks to one short driver check.".into(),
+    );
+}
+
+#[test]
+fn the_gate_rule_takes_t_m5_passed_or_as_the_owners_record_of_2026_12_01() {
+    // AGENTS.md §2.10: T-M5 is not performed in 1.1.0.
+    let mut table = passed_gate(&pins());
+    owner_cut_record(&mut table, "T-M5", CUT_DECISION_DATE);
+    let found = gate(&table);
+    assert!(found.is_empty(), "{found:#?}");
+    // Another date, another decider or no reason is no such record.
+    gate_refused_with(
+        |g| owner_cut_record(g, "T-M5", "2026-12-08"),
+        "T-M5 is not the owner's not_performed record of 2026-12-01",
+    );
+    gate_refused_with(
+        |g| {
+            owner_cut_record(g, "T-M5", CUT_DECISION_DATE);
+            check_mut(g, "T-M5").insert("decided_by".into(), "agent".into());
+        },
+        "T-M5 is not the owner's not_performed record of 2026-12-01",
+    );
+    gate_refused_with(
+        |g| {
+            owner_cut_record(g, "T-M5", CUT_DECISION_DATE);
+            check_mut(g, "T-M5").insert("reason".into(), " ".into());
+        },
+        "T-M5 is not the owner's not_performed record of 2026-12-01",
+    );
+    // The planned rows may be the owner's records of that date (gate = false: not looked at).
+    let mut table = passed_gate(&pins());
+    for id in PLANNED_ROWS {
+        if id != "T-M7" && id != "T-M11" {
+            let checks = table
+                .get_mut("check")
+                .and_then(Value::as_array_mut)
+                .unwrap();
+            let mut row = Table::new();
+            row.insert("id".into(), id.into());
+            row.insert("gate".into(), false.into());
+            row.insert("result".into(), "pending".into());
+            checks.push(Value::Table(row));
+        }
+        owner_cut_record(&mut table, id, CUT_DECISION_DATE);
+    }
+    let found = gate(&table);
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn bundle_true_is_refused_while_the_short_checks_rows_are_pending_or_failed() {
+    // The record as the sitting finds it: every decision of 2026-12-01 recorded, T-M1, T-M4 and
+    // T-M6 still pending.
+    let mut table = passed_gate(&pins());
+    owner_cut_record(&mut table, "T-M5", CUT_DECISION_DATE);
+    owner_cut_record(&mut table, RELEASE_ROW, CUT_DECISION_DATE);
+    for id in PERFORMED_ROWS {
+        make_pending(&mut table, id);
+    }
+    let found = gate(&table);
+    for id in PERFORMED_ROWS {
+        assert_refused(&found, &format!("{id} is not passed (pending)"));
+    }
+    // Each of the three alone keeps bundle = true out, pending or failed.
+    for id in PERFORMED_ROWS {
+        for result in ["pending", "failed"] {
+            let mut table = passed_gate(&pins());
+            owner_cut_record(&mut table, "T-M5", CUT_DECISION_DATE);
+            if result == "pending" {
+                make_pending(&mut table, id);
+            } else {
+                check_mut(&mut table, id).insert("result".into(), "failed".into());
+            }
+            let found = gate(&table);
+            assert_refused(&found, &format!("{id} is not passed ({result})"));
+        }
+    }
 }
 
 #[test]
@@ -643,17 +748,47 @@ fn t_r8_needs_t_m8a_passed_for_every_windows_release() {
             "T-M8a is not passed",
         );
     }
-    // not_performed is never accepted (ДР-6 (б) is final).
+    // not_performed only as the owner's record of 2026-12-01 (AGENTS.md §2.10, which replaces
+    // ДР-6 (б)): another date, another decider or no reason is refused.
+    t_m8a_refused_with(
+        |g| owner_cut_record(g, RELEASE_ROW, "2026-12-08"),
+        "T-M8a is not passed",
+    );
+    t_m8a_refused_with(
+        |g| owner_cut_record(g, RELEASE_ROW, "2026-11-30"),
+        "T-M8a is not the owner's not_performed record of 2026-12-01",
+    );
     t_m8a_refused_with(
         |g| {
-            let c = check_mut(g, RELEASE_ROW);
-            c.insert("result".into(), "not_performed".into());
-            c.insert("decided_by".into(), "owner".into());
-            c.insert("decision_date".into(), "2026-12-08".into());
-            c.insert("reason".into(), "no time".into());
+            owner_cut_record(g, RELEASE_ROW, CUT_DECISION_DATE);
+            check_mut(g, RELEASE_ROW).insert("decided_by".into(), "claude".into());
         },
         "T-M8a is not passed",
     );
+    t_m8a_refused_with(
+        |g| {
+            owner_cut_record(g, RELEASE_ROW, CUT_DECISION_DATE);
+            check_mut(g, RELEASE_ROW).remove("reason");
+        },
+        "T-M8a is not passed",
+    );
+    t_m8a_refused_with(
+        |g| {
+            owner_cut_record(g, RELEASE_ROW, CUT_DECISION_DATE);
+            check_mut(g, RELEASE_ROW).remove("decision_date");
+        },
+        "T-M8a is not passed",
+    );
+    // The owner's record of 2026-12-01 admits the release.
+    let mut table = passed_gate(&pins());
+    owner_cut_record(&mut table, RELEASE_ROW, CUT_DECISION_DATE);
+    let found = refusals(&table, t_m8a_refusals);
+    assert!(found.is_empty(), "{found:#?}");
+    // ... and keeps its own form: release_required stays on the row.
+    let mut table = passed_gate(&pins());
+    owner_cut_record(&mut table, RELEASE_ROW, CUT_DECISION_DATE);
+    check_mut(&mut table, RELEASE_ROW).remove("release_required");
+    assert_refused(&gate(&table), "release_required = true is missing");
     t_m8a_refused_with(|g| remove_row(g, RELEASE_ROW), "T-M8a missing");
     // An exit code of the wrong severity, code 1 (taskkill /F), or no code.
     for code in ["0x00000001", "0x80000003", "0x40000015"] {
@@ -827,6 +962,33 @@ fn a_release_reads_t_m8a_with_bundle_false_and_the_whole_gate_with_bundle_true()
         "T-M8a is not passed",
     );
     assert!(release_refusals(&record, &facts, false).is_empty());
+    // T-M8a failed, or not performed without the owner's record of 2026-12-01: refused; with it:
+    // admitted, bundle = false and bundle = true alike.
+    for edit in [
+        (|g: &mut Table| {
+            check_mut(g, RELEASE_ROW).insert("result".into(), "failed".into());
+        }) as fn(&mut Table),
+        |g| owner_cut_record(g, RELEASE_ROW, "2026-12-02"),
+    ] {
+        let mut table = passed_gate(&p);
+        edit(&mut table);
+        let record = from_table(&table).unwrap();
+        facts.bundle = false;
+        assert_refused(
+            &release_refusals(&record, &facts, true),
+            "T-M8a is not passed",
+        );
+    }
+    let mut table = passed_gate(&p);
+    owner_cut_record(&mut table, RELEASE_ROW, CUT_DECISION_DATE);
+    owner_cut_record(&mut table, "T-M5", CUT_DECISION_DATE);
+    let record = from_table(&table).unwrap();
+    for bundle in [false, true] {
+        facts.bundle = bundle;
+        let found = release_refusals(&record, &facts, true);
+        assert!(found.is_empty(), "bundle = {bundle}: {found:#?}");
+    }
+    facts.bundle = false;
     // bundle = true needs the fork (OA1) and every SHA-256 (OA2) beside a passed record.
     let record = from_table(&passed_gate(&p)).unwrap();
     facts.bundle = true;
@@ -907,6 +1069,48 @@ fn the_committed_record_holds_the_owners_decisions_as_section_7_4_writes_them() 
             "{id}: the reason cites the owner's decision"
         );
     }
+    // The decision of 2026-12-01 (AGENTS.md §2.10): T-M5, T-M7–T-M12 and T-M8a not performed,
+    // each the owner's record of that date with a reason that states the decision.
+    for id in ["T-M5", RELEASE_ROW]
+        .into_iter()
+        .chain(PLANNED_ROWS.iter().copied())
+    {
+        let c = committed_row(&record, id);
+        assert_eq!(c.result, "not_performed", "{id}");
+        assert_eq!(c.decided_by.as_deref(), Some("owner"), "{id}");
+        assert_eq!(c.decision_date.as_deref(), Some(CUT_DECISION_DATE), "{id}");
+        let r = reason(id);
+        for needle in [
+            "one short driver check (T-M4, T-M1 and T-M6)",
+            "AGENTS.md §2.10",
+        ] {
+            assert!(r.contains(needle), "{id}: the reason lacks {needle:?}: {r}");
+        }
+    }
+    // T-M8a's reason also says that 18.4 ships and what checks it.
+    let r = reason(RELEASE_ROW);
+    for needle in ["18.4", "ships", "T-C15", "unit tests"] {
+        assert!(r.contains(needle), "T-M8a's reason lacks {needle:?}: {r}");
+    }
+    assert!(
+        t_m8a_refusals(&record).is_empty(),
+        "{:#?}",
+        t_m8a_refusals(&record)
+    );
+    // The short driver check's rows are the sitting's to fill: pending until it ran.
+    for id in PERFORMED_ROWS {
+        let result = committed_row(&record, id).result.as_str();
+        assert!(
+            result == "pending" || result == "passed" || result == "failed",
+            "{id} is {result}: only the sitting decides it"
+        );
+    }
+    // While they are pending, bundle = true is refused for each of them.
+    for id in PERFORMED_ROWS {
+        if committed_row(&record, id).result == "pending" {
+            assert_refused(&gate, &format!("{id} is not passed (pending)"));
+        }
+    }
 }
 
 #[test]
@@ -976,4 +1180,14 @@ fn the_release_gate_admits_this_release() {
         "T-R8: release-gate.toml admits this release (bundle = {}, Windows asset: {windows_asset})",
         facts.bundle
     );
+}
+
+/// The committed record admits a release with a Windows asset under the manifest as it stands
+/// (T-M8a as the owner's record of 2026-12-01): what `release.yml` will find at the tag, short of
+/// the `bundle = true` commit, which needs the sitting's rows besides.
+#[test]
+fn the_committed_record_admits_a_windows_release() {
+    let facts = repository_manifest();
+    let found = release_refusals(&committed(), &facts, true);
+    assert!(found.is_empty(), "bundle = {}: {found:#?}", facts.bundle);
 }

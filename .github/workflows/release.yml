@@ -188,9 +188,10 @@ jobs:
           fi
           echo "The fork $fork holds $tag at $commit"
 
-      # T-R8's record half: packaging/windows/fxvad/release-gate.toml admits this release (every
-      # gate row of section 7.4 passed for these very pins, T-M8a included, and bundle = true only
-      # with them and the fork); and T-R4's release half and T-R6: the README, NOTICE and
+      # T-R8's record half: packaging/windows/fxvad/release-gate.toml admits this release (its form
+      # for these very pins; T-M8a passed or the owner's record of 2026-12-01; bundle = true only
+      # with T-M1, T-M4 and T-M6 passed, the rest of section 7.4's gate as the owner decided, and
+      # the fork); and T-R4's release half and T-R6: the README, NOTICE and
       # README.txt name the driver's source as section 12 writes it. Both are pure tests of the
       # tree, at the tag; every release has a Windows asset (the .zip at least).
       - name: The release gate and the driver's texts (T-R8, T-R4, T-R6)

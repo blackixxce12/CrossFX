@@ -38,9 +38,17 @@ pub fn text(name: &str) -> String {
         .replace("\r\n", "\n")
 }
 
-/// The rows of §7.4 that make the gate for `bundle = true` (C6, D21): T-M1, T-M4–T-M6 performed
-/// and passed; T-M2, T-M3 and T-M14 the owner's records of not performing them.
+/// The rows of §7.4 that make the gate for `bundle = true` (C6, D21), as the owner's decisions of
+/// 2026-12-01 reduce it: T-M1, T-M4 and T-M6 performed and passed; T-M5 passed or the owner's
+/// record of 2026-12-01; T-M2, T-M3 and T-M14 the owner's earlier records of not performing them.
 pub const GATE_ROWS: [&str; 7] = ["T-M1", "T-M2", "T-M3", "T-M4", "T-M5", "T-M6", "T-M14"];
+/// The gate rows the short driver check performs (AGENTS.md §2.10, 2026-12-01): always passed.
+pub const PERFORMED_ROWS: [&str; 3] = ["T-M1", "T-M4", "T-M6"];
+/// The date of the owner's decision that cut 1.1.0's manual checks to one short driver check
+/// (AGENTS.md §2.10, 2026-12-01 ≈00:50): T-M5, T-M7–T-M12 and T-M8a's live check not performed.
+pub const CUT_DECISION_DATE: &str = "2026-12-01";
+/// The gate rows that may be passed or the owner's record of [`CUT_DECISION_DATE`].
+pub const CUT_GATE_ROWS: [&str; 1] = ["T-M5"];
 /// The rows the owner decided not to perform (OD24, OD23, OD7), with their decision dates.
 pub const OWNER_NOT_PERFORMED: [(&str, Option<&str>); 3] = [
     ("T-M2", Some("2026-11-29")),
@@ -606,7 +614,7 @@ pub fn form_refusals(r: &Record, pins: &Pins) -> Vec<String> {
 }
 
 /// The owner's record of not performing `id` (T-M2, T-M3: 2026-11-29; T-M14: 2026-11-17, the
-/// date optional), or why the row is not it.
+/// date optional; T-M5 and T-M8a: 2026-12-01), or why the row is not it.
 fn owner_record_refusals(c: &Check, date: Option<&str>) -> Vec<String> {
     let mut no = Vec::new();
     let id = c.id.as_str();
@@ -631,10 +639,11 @@ fn row<'a>(r: &'a Record, id: &str) -> Option<&'a Check> {
     r.check.iter().find(|c| c.id == id)
 }
 
-/// §7.4's rule for `bundle = true` (T-U1 at test time, T-R8 at release): the record's form, the
-/// performed gate rows passed (T-M1 and T-M6 for both installers, T-M1's D28 fields), T-M2 and
-/// T-M3 only as the owner's records of 2026-11-29, T-M14 passed or the owner's record, no other
-/// gate row not performed. Rows with `gate = false` are not looked at here (T-M8a is
+/// §7.4's rule for `bundle = true` (T-U1 at test time, T-R8 at release), as the owner's decisions
+/// of 2026-12-01 reduce it: the record's form, the short driver check's rows T-M1, T-M4 and T-M6
+/// passed (T-M1 and T-M6 for both installers, T-M1's D28 fields), T-M5 passed or the owner's
+/// record of 2026-12-01, T-M2 and T-M3 only as the owner's records of 2026-11-29, T-M14 passed or
+/// the owner's record, no other gate row not performed. Rows with `gate = false` are not looked at here (T-M8a is
 /// [`t_m8a_refusals`]'s). Empty when `bundle = true` may stand beside the record.
 pub fn gate_refusals(r: &Record, pins: &Pins) -> Vec<String> {
     let mut no = form_refusals(r, pins);
@@ -644,14 +653,21 @@ pub fn gate_refusals(r: &Record, pins: &Pins) -> Vec<String> {
             .map(|l| l.iter().map(String::as_str).collect::<BTreeSet<_>>())
             == Some(BTreeSet::from(INSTALLERS))
     };
-    for id in ["T-M1", "T-M4", "T-M5", "T-M6"] {
+    for id in PERFORMED_ROWS.iter().chain(CUT_GATE_ROWS.iter()).copied() {
+        let cut = CUT_GATE_ROWS.contains(&id);
         match row(r, id) {
             None => no.push(format!("{id} missing")),
+            // T-M5: the owner's record of 2026-12-01 stands in for a pass.
+            Some(c) if cut && c.result == "not_performed" => {
+                no.extend(owner_record_refusals(c, Some(CUT_DECISION_DATE)));
+            }
             Some(c) if c.result != "passed" => {
                 no.push(format!("{id} is not passed ({})", c.result));
                 if c.result == "not_performed" {
                     no.push(format!(
-                        "{id} is not_performed (only T-M2, T-M3 and T-M14 may be)"
+                        "{id} is not_performed (only T-M2, T-M3 and T-M14 may be, and T-M5 as \
+                         the owner's record of {CUT_DECISION_DATE}; T-M1, T-M4 and T-M6 are the \
+                         short driver check's)"
                     ));
                 }
             }
@@ -702,20 +718,35 @@ pub fn gate_refusals(r: &Record, pins: &Pins) -> Vec<String> {
     no
 }
 
-/// T-R8's half that reads the record (§2.8, §7.4; ДР-6 (б), OD30; scope fix rounds 5 and 6):
-/// every release with a Windows asset, `bundle = false` included, needs T-M8a passed — an
+/// T-R8's half that reads the record (§2.8, §7.4; ДР-6 (б), OD30; scope fix rounds 5 and 6; the
+/// owner's decision of 2026-12-01): every release with a Windows asset, `bundle = false`
+/// included, needs T-M8a either as the owner's not_performed record of 2026-12-01 (the live check
+/// dropped; 18.4 itself ships, checked by CI's T-C15 and the unit tests) or passed — an
 /// error-severity exit code, the guard's one restart with `--hide --after-crash`, N11 shown,
 /// `last-panic.txt` written after the step's start, an effective mode of §7.4, and the gate's
-/// build put back after the crash-test build of the same CI run.
+/// build put back after the crash-test build of the same CI run. Never pending, never failed,
+/// never another not_performed.
 pub fn t_m8a_refusals(r: &Record) -> Vec<String> {
     let mut no = Vec::new();
     let Some(c) = row(r, RELEASE_ROW) else {
         return vec![format!("{RELEASE_ROW} missing")];
     };
+    if c.result == "not_performed" {
+        let found = owner_record_refusals(c, Some(CUT_DECISION_DATE));
+        if found.is_empty() {
+            return no;
+        }
+        no.extend(found);
+        no.push(format!(
+            "{RELEASE_ROW} is not passed (not_performed): only the owner's record of \
+             {CUT_DECISION_DATE} stands in for a pass (AGENTS.md §2.10)"
+        ));
+        return no;
+    }
     if c.result != "passed" {
         no.push(format!(
-            "{RELEASE_ROW} is not passed ({}): a failed one is repeated on the fixed build, \
-             not_performed is never accepted (ДР-6 (б))",
+            "{RELEASE_ROW} is not passed ({}): a failed one is repeated on the fixed build; \
+             not_performed only as the owner's record of {CUT_DECISION_DATE}",
             c.result
         ));
     }
