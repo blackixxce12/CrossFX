@@ -1561,32 +1561,54 @@ function Get-CiHelperProblem([string]$said, [string]$treeVersion) {
 #     a refusal; branch A for exit 0 (the success paths run on their own), none for 30. The leg
 #     removes what such a run committed.
 # Anything else (a refusal before E1, a damaged package, a time limit) is not a probe result: it
-# throws, and the leg fails.
+# throws, and the leg fails. Refused names the crash point the refusal came at ('stage' for E1,
+# 'install' for E4, 'none' otherwise): T-C5 injects faults only before it (Test-FaultFires).
 function Get-ProbeBranch([string[]]$Lines, [int]$ExitCode) {
     $text = ($Lines -join "`n")
     if ($ExitCode -eq 0) {
-        return @{ Branch = 'A'; Point = 'none: the driver installed and started'; Problem = $null; Committed = $true }
+        return @{ Branch = 'A'; Point = 'none: the driver installed and started'; Problem = $null; Committed = $true; Refused = 'none' }
     }
     if ($ExitCode -eq 30) {
-        return @{ Branch = 'none'; Point = 'a restart: Windows asked for one after E4'; Problem = $null; Committed = $true }
+        return @{ Branch = 'none'; Point = 'a restart: Windows asked for one after E4'; Problem = $null; Committed = $true; Refused = 'none' }
     }
     if ($ExitCode -ne 20 -and $ExitCode -ne 21) {
         throw "T-C0: the probe ended with exit code $ExitCode, which is not a refusal by Windows Server: $text"
     }
     if ($text -match '(?m)^E1: the package was not staged: (.*)$') {
-        return @{ Branch = 'none'; Point = "staging (E1): $($Matches[1])"; Problem = $null; Committed = $false }
+        return @{ Branch = 'none'; Point = "staging (E1): $($Matches[1])"; Problem = $null; Committed = $false; Refused = 'stage' }
     }
     if ($text -match '(?m)^E4: the driver could not be installed: (.*)$') {
-        return @{ Branch = 'none'; Point = "the driver install (E4): $($Matches[1])"; Problem = $null; Committed = $false }
+        return @{ Branch = 'none'; Point = "the driver install (E4): $($Matches[1])"; Problem = $null; Committed = $false; Refused = 'install' }
     }
     if ($text -match '(?m)^E5: \S+ did not start \(problem code (\d+)\)') {
         $problem = [int]$Matches[1]
         if ($problem -eq 52 -or $problem -eq 39) {
-            return @{ Branch = 'A'; Point = "the load after E4: problem code $problem"; Problem = $problem; Committed = $false }
+            return @{ Branch = 'A'; Point = "the load after E4: problem code $problem"; Problem = $problem; Committed = $false; Refused = 'none' }
         }
-        return @{ Branch = 'none'; Point = "the load after E4: problem code $problem, not 52 or 39"; Problem = $problem; Committed = $false }
+        return @{ Branch = 'none'; Point = "the load after E4: problem code $problem, not 52 or 39"; Problem = $problem; Committed = $false; Refused = 'none' }
     }
     throw "T-C0: the probe failed (exit code $ExitCode) without a line that says where: $text"
+}
+
+# T-C5 in T-C0's branch none: whether a fault injected after $Point can fire, given the crash
+# point at which Windows Server refused ($Refused: Get-ProbeBranch's Refused, 'stage' for E1,
+# 'install' for E4, 'none' for a refusal after E4 or none). ci::Faulting ends the run only after
+# a call that succeeded, so a point at or after the refused one is never reached: that run is a
+# plain refusal (exit 20, no record, nothing of the driver left).
+function Test-FaultFires([string]$Refused, [string]$Point) {
+    $points = @($CiFaultPoints)
+    $at = [Array]::IndexOf($points, $Point)
+    if ($at -lt 0) {
+        throw "T-C5: '$Point' is not a crash point ($($points -join ', '))"
+    }
+    if ($Refused -eq 'none') {
+        return $true
+    }
+    $refusedAt = [Array]::IndexOf($points, $Refused)
+    if ($refusedAt -lt 0) {
+        throw "T-C5: T-C0's refusal point '$Refused' is not none or a crash point"
+    }
+    return ($at -lt $refusedAt)
 }
 
 # The leftover rev 2 section 3.2.4 accepts after a fault right after staging (E1): "An

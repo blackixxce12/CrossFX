@@ -1107,9 +1107,12 @@ Test-Case 'T-C0: the probe''s line picks the branch' {
         @{ Lines = @("E6: $id installed"); Code = 0; Branch = 'A'; Point = 'installed and started' },
         @{ Lines = @('E5: Windows asks for a restart; the device starts after it'); Code = 30; Branch = 'none'; Point = 'a restart' }
     )
-    foreach ($case in $cases) {
+    $refused = @('stage', 'install', 'none', 'none', 'none', 'none', 'none')
+    for ($i = 0; $i -lt $cases.Count; $i++) {
+        $case = $cases[$i]
         $result = Get-ProbeBranch $case.Lines $case.Code
         if ($result.Branch -cne $case.Branch -or -not $result.Point.Contains($case.Point)) { throw "$($case.Lines -join ' | '): $($result.Branch), $($result.Point)" }
+        if ($result.Refused -cne $refused[$i]) { throw "$($case.Lines -join ' | '): refused at '$($result.Refused)', not '$($refused[$i])'" }
     }
     if (-not (Get-ProbeBranch @("E6: $id installed") 0).Committed) { throw 'exit 0 is a committed install the leg removes' }
     if ((Get-ProbeBranch @("E5: $id did not start (problem code 52)") 20).Problem -ne 52) { throw 'the problem code' }
@@ -1127,6 +1130,14 @@ Test-Case 'T-C5: only the stage fault may leave one unused package, which the le
     Assert-Throws { Get-StageFaultLeftover 'stage' @('oem41.inf', 'oem42.inf') @() } 'T-C5 after the fault at stage:' '2 fxvad.inf packages'
     Assert-Throws { Get-StageFaultLeftover 'stage' @('fxvad.inf') @() } 'T-C5 after the fault at stage:' 'not a published'
     Assert-Throws { Get-StageFaultLeftover 'stage' @('oem41.inf') @('ROOT\MEDIA\0001') } 'T-C5 after the fault at stage:' 'a devnode is left'
+}
+Test-Case 'T-C5 in branch none: faults fire only before T-C0''s refusal point' {
+    $fires = { param($refused) (@($CiFaultPoints | Where-Object { Test-FaultFires $refused $_ })) -join ',' }
+    if ((& $fires 'none') -cne 'stage,create,register,tag,install') { throw "refused nowhere: $(& $fires 'none')" }
+    if ((& $fires 'stage') -cne '') { throw "refused at staging (E1): $(& $fires 'stage')" }
+    if ((& $fires 'install') -cne 'stage,create,register,tag') { throw "refused at the install (E4): $(& $fires 'install')" }
+    Assert-Throws { Test-FaultFires 'none' 'e9' } 'T-C5:' 'not a crash point'
+    Assert-Throws { Test-FaultFires 'load' 'stage' } 'T-C5:' 'refusal point'
 }
 Test-Case 'refusals: -CiHelper only into the CI-only installers, never in a release build' {
     if (-not (Get-BuildRefusal -Edition 'installers' -FxvadDir 'x' -CiHelper 'h.exe')) { throw 'without -CiVariants' }

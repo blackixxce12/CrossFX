@@ -118,7 +118,8 @@
     --ci-probe": its acceptance off, Windows Server refuses the driver somewhere, and the run is
     undone. Get-ProbeBranch (payload-checks.ps1) reads the point from its line: problem code 52 or
     39 after E4 is branch A, staging (E1), the install (E4) or another problem code is branch none.
-    The branch is the step's output 'branch', which the later legs get as -Branch.
+    The branch is the step's output 'branch', which the later legs get as -Branch; the refusal
+    point (stage for E1, install for E4, none otherwise) is its output 'refused', -RefusedAt.
 
     T-C5 (rev 2 section 6.3): install with a fault injected right after each crash point (the
     CI-only helper's --ci-fault-after: stage, create, register, tag, install), then an ordinary
@@ -170,6 +171,13 @@
     [open: feasibility], and no leg here needs it). The T-C0 leg sets it for the legs of the same
     call and gives it to the job as its step's output 'branch'.
 
+.PARAMETER RefusedAt
+    T-C0's refusal point in branch none: 'stage' (staging, E1, refused), 'install' (E4's
+    DiInstallDevice refused) or 'none' (a refusal after E4, or none). T-C5 injects faults only
+    after the crash points before it (Test-FaultFires); a run with a fault at or after it is a
+    plain refusal. The T-C0 leg sets it for the legs of the same call and gives it to the job as
+    its step's output 'refused'.
+
 .PARAMETER CiHelper
     T-C0 and T-C5: the helper's CI-only build (cargo features ci-faults and ci-server-accept,
     target-ci), put at the installed helper's path for the leg and taken away afterwards. Never
@@ -207,6 +215,8 @@ param(
     [string]$NoDriverMsi,
     [ValidateSet('none', 'A', 'B')]
     [string]$Branch = 'none',
+    [ValidateSet('none', 'stage', 'install')]
+    [string]$RefusedAt = 'none',
     [string]$CiHelper,
     [string]$ForeignDevnodeTool,
     [string]$DecoyDll,
@@ -536,12 +546,15 @@ if ($Leg -contains 'T-C0') {
     [System.IO.File]::WriteAllLines((Join-Path $LogDir "$name-branch.txt"), [string[]]@(
             "branch=$($result.Branch)",
             "point=$($result.Point)",
+            "refused=$($result.Refused)",
             "exit=$($probe.Code)"))
     if ($env:GITHUB_OUTPUT) {
         Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "branch=$($result.Branch)"
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "refused=$($result.Refused)"
     }
     $Branch = $result.Branch
-    Write-Host "  ${name}: branch $Branch"
+    $RefusedAt = $result.Refused
+    Write-Host "  ${name}: branch $Branch, refused at $RefusedAt"
 }
 
 if ($Leg -contains 'T-C3') {
@@ -950,13 +963,28 @@ if ($Leg -contains 'T-C10m') {
 # After the fault at stage, the one unused package rev 2 section 3.2.4 accepts ("CrossFX never
 # deletes it, because it cannot prove it added it") is deleted on the runner with pnputil
 # /delete-driver, never /force (Get-StageFaultLeftover); any other leftover fails the leg.
+# In branch none, a fault fires only after a crash point before T-C0's refusal point ($RefusedAt,
+# Test-FaultFires): the fault acts only after a call that succeeded, so with staging (E1) refused
+# no fault fires, and with the install (E4) refused the fault after install does not. Such a run
+# is a plain refusal: exit 20, no record, nothing of the driver left.
 if ($Leg -contains 'T-C5') {
-    Write-Step "T-C5: a fault after each crash point of install, then the next run (branch $Branch)"
+    Write-Step "T-C5: a fault after each crash point of install, then the next run (branch $Branch, refused at $RefusedAt)"
     $name = 'T-C5'
+    Assert ($Branch -eq 'none' -or $RefusedAt -eq 'none') "T-C5: branch $Branch with a refusal at $RefusedAt (branch A follows only a refusal after E4)"
     Install-LegBase $name
     Use-CiHelper $name
     foreach ($point in $CiFaultPoints) {
         $step = "$name-$point"
+        if (-not (Test-FaultFires $RefusedAt $point)) {
+            $refusal = Invoke-HelperLines "install --ci-fault-after $point" (Join-Path $LogDir "$step-refused.txt")
+            Assert ($refusal.Code -eq 20) "${step}: the run with the fault after the refusal point ($RefusedAt) exited with $($refusal.Code), not 20 (refused by Windows Server and undone)"
+            Assert (-not $refusal.Text.Contains('CI fault injected')) "${step}: a fault fired at or after T-C0's refusal point ($RefusedAt)"
+            Assert (-not (Test-Record)) "${step}: the refused run left the record"
+            Write-PnpListing "$step-refused"
+            Assert-NoDriverOnSystem $step
+            Write-Host "  ${step}: refused at $RefusedAt before the fault could fire (exit 20), nothing of the driver left"
+            continue
+        }
         $fault = Invoke-HelperLines "install --ci-fault-after $point" (Join-Path $LogDir "$step-fault.txt")
         Assert ($fault.Code -eq $CiFaultExit) "${step}: the faulted run exited with $($fault.Code), not $CiFaultExit (the injected fault)"
         Assert ($fault.Text.Contains("CI fault injected after $point")) "${step}: the faulted run did not say where it ended"

@@ -447,6 +447,12 @@ fn ci_runs_the_driver_legs_on_a_hosted_runner_only() {
         2
     );
     assert!(!legs.contains("-Branch none"));
+    // T-C5 in branch none needs T-C0's refusal point too (wave 5 fix round 1, pa1): no fault can
+    // fire at or after it.
+    assert!(legs.contains(
+        "PROBE_REFUSED: ${{ steps.probe.outputs.refused }}\n        run: |\n          packaging\\windows\\driver-legs.ps1 -Leg T-C5, T-C6 -Branch $env:PROBE_BRANCH -RefusedAt $env:PROBE_REFUSED `"
+    ));
+    assert!(!legs.contains("-RefusedAt none"));
     // The live tests of wave 2: exactly these, with --ignored, nowhere else in the workflow.
     let ignored: Vec<String> = code(&text)
         .iter()

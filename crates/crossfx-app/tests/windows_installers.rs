@@ -1181,6 +1181,10 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
     assert!(legs.contains("$result = Get-ProbeBranch $probe.Lines $probe.Code"));
     assert!(legs.contains("foreach ($point in $CiFaultPoints) {"));
     assert!(legs.contains("Invoke-HelperLines \"install --ci-fault-after $point\""));
+    // In branch none a fault fires only before T-C0's refusal point (fix round 1 of wave 5, pa1).
+    assert!(legs.contains("if (-not (Test-FaultFires $RefusedAt $point)) {"));
+    assert!(legs.contains("$RefusedAt = $result.Refused"));
+    assert!(legs.contains("-Value \"refused=$($result.Refused)\""));
     assert!(legs.contains("Invoke-ForeignTool \"create `\"$recordFile`\"\""));
     assert!(legs.contains(". (Join-Path $PSScriptRoot 'payload-checks.ps1')"));
     // T-C13 (fix round 1 of wave 3b, pb1): both installers over a running CrossFX, Restart

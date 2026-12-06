@@ -182,11 +182,14 @@ fn t_c5_a_fault_after_each_crash_point_is_recovered() {
     }
 }
 
-/// The same faults on a server, where E5 fails: the next run undoes the interrupted one and its
-/// own, and nothing of the driver is left but E1's one unused package after a fault right after
-/// staging (rev 2 §3.2.4) — T-C5's branch none.
+/// The same faults on a server that refuses the driver at its load (a problem code after E4, E5
+/// fails without the acceptance): every fault fires, the next run undoes the interrupted one and
+/// its own, and nothing of the driver is left but E1's one unused package after a fault right
+/// after staging (rev 2 §3.2.4). This is the problem-code case of T-C5; T-C0 classes code 52 or
+/// 39 as branch A, another code as branch none. The refusals at staging (E1) and at the install
+/// (E4), branch none's other two forms, are the test below.
 #[test]
-fn t_c5_on_a_server_without_the_acceptance_the_next_run_undoes_everything() {
+fn t_c5_a_refusal_at_the_load_the_next_run_undoes_everything() {
     for point in FaultPoint::ALL {
         let mut fake = Fake::new();
         fake.platform.workstation = Some(false);
@@ -218,6 +221,65 @@ fn t_c5_on_a_server_without_the_acceptance_the_next_run_undoes_everything() {
             );
         } else {
             assert!(fake.store.is_empty(), "{point:?}: {:?}", fake.store);
+        }
+    }
+}
+
+/// T-C5's branch none when T-C0's refusal point is staging (E1) or the install (E4): a fault
+/// after a point before the refusal fires (exit 250 in CI, the record left `Installing`) and the
+/// next run, refused the same way, undoes everything; a fault after the refusal point, or after
+/// any point behind it, never fires, because the decorator acts only after a call that succeeded:
+/// that run is a plain refusal, no record and nothing of the driver left. This is what
+/// `driver-legs.ps1` asserts per point with `Test-FaultFires` (payload-checks.ps1).
+#[test]
+fn t_c5_a_refusal_at_staging_or_at_the_install_ends_the_points_after_it_as_plain_refusals() {
+    for (fail, refused) in [("!stage", FaultPoint::Stage), ("!install", FaultPoint::Install)] {
+        for point in FaultPoint::ALL {
+            let mut fake = Fake::new();
+            fake.platform.workstation = Some(false);
+            fake.fail = Some(fail);
+            let mut record = FakeRecord::default();
+            let fires = (point as usize) < (refused as usize);
+            let run = catch_unwind(AssertUnwindSafe(|| {
+                let deadline = deadline(&fake);
+                let mut faulting = ci::Faulting::new(&mut fake, point, abort);
+                engine::install(&mut faulting, &mut record, &deadline, &options())
+            }));
+            match run {
+                Err(_) => {
+                    assert!(fires, "{fail} {point:?}: the fault fired after the refusal");
+                    fake.element = None;
+                    assert_eq!(
+                        read(&record).expect("the write-ahead record").state,
+                        Some(RecordState::Installing),
+                        "{fail} {point:?}"
+                    );
+                    let next = install(&mut fake, &mut record);
+                    assert_eq!(next.exit, Exit::Failed, "{fail} {point:?}: {:#?}", next.lines);
+                    assert!(
+                        next.lines.iter().any(|l| l.contains("row 3")),
+                        "{fail} {point:?}: {:#?}",
+                        next.lines
+                    );
+                    assert!(read(&record).is_none(), "{fail} {point:?}");
+                    assert!(crossfx_devnodes(&fake).is_empty(), "{fail} {point:?}");
+                    // Only the stage fault may leave E1's one unused package (rev 2 §3.2.4).
+                    if point != FaultPoint::Stage {
+                        assert!(fake.store.is_empty(), "{fail} {point:?}: {:?}", fake.store);
+                    }
+                }
+                Ok(report) => {
+                    assert!(!fires, "{fail} {point:?}: the fault did not fire");
+                    assert_eq!(report.exit, Exit::Failed, "{fail} {point:?}");
+                    assert!(
+                        !report.lines.iter().any(|l| l.contains("CI fault injected")),
+                        "{fail} {point:?}"
+                    );
+                    assert!(read(&record).is_none(), "{fail} {point:?}: no record");
+                    assert!(crossfx_devnodes(&fake).is_empty(), "{fail} {point:?}");
+                    assert!(fake.store.is_empty(), "{fail} {point:?}: {:?}", fake.store);
+                }
+            }
         }
     }
 }

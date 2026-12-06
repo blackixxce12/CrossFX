@@ -578,7 +578,9 @@ jobs:
           packaging\windows\driver-legs.ps1 -Leg T-C13, T-C14 -PublishedSetup $setup[0].FullName -PublishedMsi $msi[0].FullName `
             -DecoyDll $decoy -LogDir (Join-Path $env:RUNNER_TEMP 'driver-legs')
 
-      # T-C0's probe picks the branch the legs after it run in: its output 'branch', A or none.
+      # T-C0's probe picks the branch the legs after it run in: its output 'branch', A or none;
+      # its output 'refused' (stage, install or none) is where Windows Server refused, which T-C5 needs
+      # in branch none (no fault fires at or after it).
       - name: T-C0
         id: probe
         if: steps.pins.outputs.pinned == 'true'
@@ -609,8 +611,9 @@ jobs:
         if: steps.pins.outputs.pinned == 'true'
         env:
           PROBE_BRANCH: ${{ steps.probe.outputs.branch }}
+          PROBE_REFUSED: ${{ steps.probe.outputs.refused }}
         run: |
-          packaging\windows\driver-legs.ps1 -Leg T-C5, T-C6 -Branch $env:PROBE_BRANCH `
+          packaging\windows\driver-legs.ps1 -Leg T-C5, T-C6 -Branch $env:PROBE_BRANCH -RefusedAt $env:PROBE_REFUSED `
             -CiServerSetup target\windows-package\ci-only\crossfx-ci-server-test-setup.exe `
             -CiHelper target-ci\release\crossfx-driver-setup.exe `
             -ForeignDevnodeTool target-ci\release\examples\foreign-devnode.exe `
