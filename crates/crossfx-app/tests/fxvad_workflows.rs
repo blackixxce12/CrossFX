@@ -591,6 +591,20 @@ fn the_helpers_ci_only_build_is_the_legs_jobs_alone() {
     }
     assert!(build.contains("refused under CROSSFX_RELEASE_BUILD=1"));
     assert!(build.contains("    refuse_ci_only_in_a_release();\n"));
+    // T-B4 in every Windows build: the packed helper is not the CI-only build and refuses its
+    // flags by name, after its --version line proved it the tree's ordinary build.
+    let script = std::fs::read_to_string(repo().join("packaging/windows/build-windows.ps1"))
+        .expect("build-windows.ps1")
+        .replace("\r\n", "\n");
+    let version = script
+        .find("    if ($helperSaid -cne \"CrossFX $treeVersion\") {")
+        .expect("the helper's --version check");
+    let refused = script
+        .find("    Assert-CiFlagsRefused $helper\n")
+        .expect("T-B4's flag check");
+    assert!(version < refused);
+    assert!(script.contains("    Assert-NoCiOnlyMarker 'the helper' @($helper)\n"));
+    assert!(script.contains("Assert-NoCiOnlyMarker $scannedWhat $scanned.ToArray()\n"));
 }
 #[test]
 fn the_gate_kit_is_built_by_hand_in_one_job_and_never_published() {

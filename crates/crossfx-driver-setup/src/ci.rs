@@ -16,7 +16,7 @@
 //!
 //! The packaged helper is built without any of them: its parser refuses both flags (T-B4,
 //! `build-windows.ps1` runs it so), its `--version` says `CrossFX <version>` only, and it holds no
-//! [`MARKER`]. The build script refuses every one of these features under
+//! `MARKER`. The build script refuses every one of these features under
 //! `CROSSFX_RELEASE_BUILD=1`, as `crossfx-app`'s refuses `crash-test` (T-B10). The CI-only binaries
 //! are built by `ci.yml` alone, into `target-ci`, and never uploaded.
 //!
