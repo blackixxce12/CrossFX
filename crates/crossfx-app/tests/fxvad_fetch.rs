@@ -19,7 +19,12 @@ fn fetch_fxvad_passes_and_fails_what_it_must_on_its_fixtures() {
     let system_root = std::env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
     let powershell =
         Path::new(&system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    // Unset, Windows PowerShell 5.1 builds its own module path. Inherited from a PowerShell 7
+    // parent (GitHub's Windows runners run steps in pwsh), it would find 7's modules first, and
+    // Get-FileHash, a function of 5.1's Microsoft.PowerShell.Utility module, is then "not
+    // recognized" (the second CI run, 2026-12-06).
     let output = Command::new(powershell)
+        .env_remove("PSModulePath")
         .args([
             "-NoProfile",
             "-NonInteractive",

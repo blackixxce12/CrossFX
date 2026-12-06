@@ -145,7 +145,7 @@ jobs:
       # CROSSFX_REQUIRE_GIT=1 does the same for crossfx-app's T-R1 fixture test (git and bash), which a
       # distribution's package build without git skips with a printed note.
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
         env:
           CROSSFX_REQUIRE_PIPEWIRE_TOOLS: "1"
           CROSSFX_CHECK_NOTICES: "1"
@@ -155,7 +155,7 @@ jobs:
       # Release as well: the DSP is full of arithmetic whose rounding differs between opt-levels,
       # and `panic = "abort"` only applies to the release profile.
       - name: Tests, release profile
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --no-fail-fast
         env:
           CROSSFX_REQUIRE_PIPEWIRE_TOOLS: "1"
 
@@ -228,7 +228,7 @@ jobs:
       # starts a private one and takes it down with it. The click measurements run in the next
       # step instead, one at a time.
       - name: Tests
-        run: runuser -u tester -- cargo test --workspace -- --skip graph_churn::clicks::under_a_steady_tone
+        run: runuser -u tester -- cargo test --workspace --no-fail-fast -- --skip graph_churn::clicks::under_a_steady_tone
         env:
           XDG_RUNTIME_DIR: /run/tester
           CROSSFX_REQUIRE_PIPEWIRE_TOOLS: "1"
@@ -323,7 +323,7 @@ jobs:
         run: cargo fetch --locked
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
         env:
           CROSSFX_CHECK_NOTICES: "1"
           CROSSFX_REQUIRE_GIT: "1"
@@ -331,7 +331,7 @@ jobs:
       # Release as well, as the `check` job does: the DSP's arithmetic rounds differently between
       # opt-levels, and the binary build-windows.ps1 packs is built in this profile.
       - name: Tests, release profile
-        run: cargo test --release --workspace
+        run: cargo test --release --workspace --no-fail-fast
 
   # The workflows themselves: actionlint checks their syntax, expressions, runner labels and job
   # dependencies, and hands every `run:` script to shellcheck. Shellcheck's warnings and errors

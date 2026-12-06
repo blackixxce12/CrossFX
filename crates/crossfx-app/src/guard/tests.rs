@@ -271,8 +271,11 @@ fn the_user_s_mark_is_crossfx_s_own_and_local_to_the_machine() {
     let Some(path) = Mark::of_user().path().map(std::path::Path::to_path_buf) else {
         return;
     };
-    assert!(
-        path.ends_with(std::path::Path::new("CrossFX").join(MARK_FILE)),
+    // The folder is the platform's own name for CrossFX's local data: CrossFX on Windows, crossfx
+    // on Linux, where the guard never runs but the path is still built.
+    assert_eq!(
+        path.file_name(),
+        Some(std::ffi::OsStr::new(MARK_FILE)),
         "{path:?}"
     );
     assert_eq!(

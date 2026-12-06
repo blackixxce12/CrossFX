@@ -3776,7 +3776,11 @@ mod tests {
                 | "SetNoiseSuppression"
                 | "SetEditDirection"
                 | "SetAppPreset"
-                | "ListApps" => ParityClass::Full,
+                | "ListApps"
+                // The speed modes are hidden at Everything (speed-modes design §2.4, "Everything
+                // parity": the command line refuses them like the microphone commands).
+                | "SetSpeedMode"
+                | "BrowserInstallUrl" => ParityClass::Full,
                 _ => ParityClass::Never,
             };
             assert_eq!(call.parity_class(), expected, "{}", call.member());
