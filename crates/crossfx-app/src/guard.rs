@@ -82,6 +82,23 @@ pub fn open_log(dir: &std::path::Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Append `line` and its line end to `log` (a file from [`open_log`]) in a single write. The
+/// guard and the application (N11's line) append to one log, as several threads of the tests'
+/// headless applications do, and an append-only handle adds each write whole at the end of the
+/// file: a line written in one call cannot interleave with another's, where `writeln!` on an
+/// unbuffered file writes it in pieces (the line, each argument, the line end) that can. The
+/// guard's own logger writes each record whole too (`env_logger`'s pipe target: one `write_all`
+/// per record).
+///
+/// # Errors
+/// When the write fails.
+pub fn append_line(log: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
+    let mut whole = String::with_capacity(line.len() + 1);
+    whole.push_str(line);
+    whole.push('\n');
+    log.write_all(whole.as_bytes())
+}
+
 /// The command line `CreateProcessW` is given to start `image` with `args`: the image quoted, as
 /// Windows parses its first token, and each argument quoted where it holds a space or a tab (the
 /// guard's own arguments never do: flags and a pid). A path cannot hold `"`.

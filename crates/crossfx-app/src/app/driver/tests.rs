@@ -673,12 +673,53 @@ fn n11s_log_line_goes_to_the_tests_folder_not_the_users() {
         .expect("the tests' folder");
     assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
     assert_ne!(Some(dir.clone()), crossfx_core::Settings::local_dir());
+    // The line goes where the tests' folder says: here a folder of this test's own inside it, so
+    // that the other headless applications' lines (and the log's rotation at its cap, which the
+    // shared folder reaches after enough runs) never stand in the way of the read.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let own = dir.join(format!("n11-{}-{nanos}", std::process::id()));
+    app.driver.local_dir_for_tests = Some(own.clone());
     app.restarted_after_a_crash();
-    let log = std::fs::read_to_string(dir.join(crate::guard::GUARD_LOG)).expect("the log");
-    assert!(log.contains(&format!(
-        "crossfx {} --after-crash: notice N11: ",
-        std::process::id()
-    )));
+    let log = std::fs::read_to_string(own.join(crate::guard::GUARD_LOG)).expect("the log");
+    let _ = std::fs::remove_dir_all(&own);
+    assert_eq!(
+        log,
+        format!(
+            "crossfx {} --after-crash: notice N11: {}\n",
+            std::process::id(),
+            modes::N11
+        )
+    );
+}
+
+/// A writer that keeps every `write` call apart.
+#[derive(Default)]
+struct Writes(Vec<Vec<u8>>);
+
+impl std::io::Write for Writes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.push(buf.to_vec());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// N11's line reaches the guard's log in one write (n11s-flaky): the tests' headless applications
+/// append to one log from parallel threads, and a line in pieces (`writeln!` on an unbuffered
+/// file: the text, each argument, the line end) could interleave with another thread's.
+#[test]
+fn n11s_log_line_is_one_write() {
+    let mut writes = Writes::default();
+    super::log_n11(&mut writes, 4242).expect("written");
+    assert_eq!(
+        writes.0,
+        [format!("crossfx 4242 --after-crash: notice N11: {}\n", modes::N11).into_bytes()],
+        "one write of the whole line"
+    );
 }
 
 #[test]

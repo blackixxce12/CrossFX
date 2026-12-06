@@ -199,6 +199,17 @@ pub(super) struct Kept {
     pub(super) on_shown: Option<OnShown>,
 }
 
+/// N11's line in the guard's log, for the instance `pid`, written whole in one write
+/// ([`crate::guard::append_line`]): the tests' headless applications share one log and append to
+/// it from parallel threads, the guard from its own process.
+#[cfg(any(windows, test))]
+pub(super) fn log_n11(log: &mut impl std::io::Write, pid: u32) -> std::io::Result<()> {
+    crate::guard::append_line(
+        log,
+        &format!("crossfx {pid} --after-crash: notice N11: {N11}"),
+    )
+}
+
 /// R11's judgement in this run (pb4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum R11 {
@@ -720,13 +731,7 @@ impl App {
             .or_else(crossfx_core::Settings::local_dir)
             && let Ok(mut log) = crate::guard::open_log(&dir)
         {
-            use std::io::Write as _;
-            let _ = writeln!(
-                log,
-                "crossfx {} --after-crash: notice N11: {}",
-                std::process::id(),
-                N11
-            );
+            let _ = log_n11(&mut log, std::process::id());
         }
         self.driver.crash_toasted = true;
         self.notify(Message::alert(text.clone()));

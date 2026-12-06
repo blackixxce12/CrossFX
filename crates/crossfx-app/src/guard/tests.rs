@@ -340,3 +340,63 @@ fn the_guard_s_log_is_appended_to_and_capped() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A writer that keeps every `write` call apart.
+#[derive(Default)]
+struct Writes(Vec<Vec<u8>>);
+
+impl std::io::Write for Writes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.push(buf.to_vec());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A line of the guard's log goes in one write, its line end with it (n11s-flaky): an
+/// append-only handle then adds it whole, whoever else appends at the same moment.
+#[test]
+fn a_log_line_is_one_write() {
+    let mut writes = Writes::default();
+    append_line(&mut writes, "crossfx 7 --after-crash: a line").expect("written");
+    assert_eq!(writes.0, [b"crossfx 7 --after-crash: a line\n".to_vec()]);
+}
+
+/// Many threads appending to one log through their own handles, as the tests' headless
+/// applications and the guard do: every line comes out whole.
+#[test]
+fn lines_appended_from_many_threads_stay_whole() {
+    let dir = scratch("threads");
+    std::fs::create_dir_all(&dir).expect("the folder");
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                for i in 0..50 {
+                    let mut log = open_log(&dir).expect("opened");
+                    append_line(
+                        &mut log,
+                        &format!("crossfx {t} line {i} of thread {t} ends here"),
+                    )
+                    .expect("written");
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().expect("the thread");
+    }
+    let text = std::fs::read_to_string(dir.join(GUARD_LOG)).expect("read");
+    let _ = std::fs::remove_dir_all(&dir);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 400, "{text}");
+    for line in lines {
+        let words: Vec<&str> = line.split(' ').collect();
+        assert!(
+            words.len() == 9 && words[1] == words[6] && words[8] == "here",
+            "a torn line: {line:?}"
+        );
+    }
+}
