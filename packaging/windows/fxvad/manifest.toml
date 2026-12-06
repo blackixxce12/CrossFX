@@ -74,9 +74,10 @@ models = "NTamd64"
 hardware_id = 'Root\FXVAD'
 compatible_id = '*FXVAD'
 
-# The SHA-256 of the two binaries is filled in by a reviewed commit after the first-pin job has
-# printed it (OA2); until then only that job may fetch them (-FirstPin). The design's offline spike
-# read 425629b6…9d2a for the .sys and 25c8dae1…cd7d for the .cat, which the job confirms.
+# The SHA-256 of the two binaries, as the first-pin job printed them (OA2; ci.yml's dispatch with
+# run = first-pin, run 47648937171, 2026-12-06): it fetched both by the blobs below, found both
+# Authenticode-valid by the signer in [verify], and confirmed the design's offline spike
+# (425629b6...9d2a and 25c8dae1...cd7d). The job stays for a later pin bump (design section 2.10).
 [[file]]
 role = "sys"
 arch = "x64"
@@ -85,7 +86,7 @@ path = "Installer/Drivers/Version14/win10/x64/fxvad.sys"
 install_as = "drivers/fxvad/x64/fxvad.sys"
 size = 326656
 git_blob = "8c44e42bd6d69c2368cb1b0393ac573847346592"
-sha256 = ""
+sha256 = "425629b6309000013e8cd1a9b827bee365d21c9f743873aadd0c3bc96a999d2a"
 
 [[file]]
 role = "cat"
@@ -95,7 +96,7 @@ path = "Installer/Drivers/Version14/win10/x64/fxvadntamd64.cat"
 install_as = "drivers/fxvad/x64/fxvadntamd64.cat"
 size = 10590
 git_blob = "79e9e519394b89d05fd58c3399ec8c41e344e003"
-sha256 = ""
+sha256 = "25c8dae186155d20f74feedefb4f84161e4215925b8fd0c898f68f3e50ebcd7d"
 
 # The driver's licences, from the source repository at the pinned commit; installed beside the
 # package by every installer that carries it (design §2.7, F2).

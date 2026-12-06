@@ -591,7 +591,7 @@ if ($Leg -contains 'T-C4') {
     if ($Branch -eq 'none') {
         # Server refuses the driver: failed and rolled back, nothing of it left.
         Assert ($code -eq 100) "$name's setup exited with $code, not 100 (the driver step failed and was rolled back)"
-        Assert ($null -ne $outcome -and @(12, 20) -contains [int]$outcome) "$name's FxvadOutcome is '$outcome', not 20 (or 12 before the first pin)"
+        Assert ($null -ne $outcome -and [int]$outcome -eq 20) "$name's FxvadOutcome is '$outcome', not 20"
         Assert-NoDriverOnSystem $name
         Assert ($text.Contains('driver helper: ')) "$name's setup log holds none of the helper's lines"
     } else {
@@ -769,7 +769,7 @@ if ($Leg -contains 'T-C4m') {
     if ($Branch -eq 'none') {
         # Server refuses the driver: the helper rolled itself back; the installation goes on.
         Assert ($code -eq 0) "$name's install exited with $code, not 0 (the driver step never fails it)"
-        Assert (@(12, 20) -contains $outcome) "$name's FxvadOutcome is '$outcome', not 20 (or 12 before the first pin)"
+        Assert ($outcome -eq 20) "$name's FxvadOutcome is '$outcome', not 20"
         Assert-NoDriverOnSystem $name
     } else {
         Assert ($code -eq 0) "$name's install exited with $code, not 0"

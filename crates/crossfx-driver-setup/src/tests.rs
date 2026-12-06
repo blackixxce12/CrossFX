@@ -295,15 +295,70 @@ fn every_delay_loaded_dll_is_called() {
 }
 
 #[test]
-fn t_u3_this_builds_pins_refuse_an_unpinned_binary() {
-    // The manifest pins no `.sys` or catalog hash before OA2, so the real build refuses to install.
+fn t_u3_this_builds_pins_are_the_manifests_and_install_those_bytes() {
+    // The first pin (OA2, run 47648937171): the manifest pins every file of the package, and the
+    // real build holds each to the manifest's hash (the INF by its placed bytes, D27).
+    let pins = Pins::default();
+    let manifest = include_str!("../../../packaging/windows/fxvad/manifest.toml");
+    for role in ["inf", "sys", "cat"] {
+        let file = pins.file(role, "x64").expect(role);
+        assert!(package::is_hash(file.sha256), "{role}: {:?}", file.sha256);
+        let key = if role == "inf" {
+            "placed_sha256"
+        } else {
+            "sha256"
+        };
+        assert!(
+            manifest
+                .lines()
+                .any(|l| l.trim() == format!("{key} = \"{}\"", file.sha256)),
+            "{role}: {} is not the manifest's {key}",
+            file.sha256
+        );
+    }
+    // A package with exactly those bytes installs.
+    let mut fake = Fake::new();
+    let dir = Path::new(fake::IMAGE).parent().unwrap().to_path_buf();
+    fake.files.clear();
+    for file in pins.0 {
+        fake.files.insert(
+            dir.join(file.install_as.replace('/', "\\")),
+            file.sha256.to_owned(),
+        );
+    }
+    let mut record = FakeRecord::default();
+    let report = install_with(
+        &mut fake,
+        &mut record,
+        &Options {
+            pins,
+            ..options()
+        },
+    );
+    assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+}
+
+/// A build whose manifest pins no `.sys` hash (a pin bump in review): the made-up package of the
+/// tests with the `.sys`'s hash left empty.
+static UNPINNED_FILES: [package::PackageFile; 3] = [
+    fake::FAKE_FILES[0],
+    package::PackageFile {
+        sha256: "",
+        ..fake::FAKE_FILES[1]
+    },
+    fake::FAKE_FILES[2],
+];
+
+#[test]
+fn t_u3_a_build_without_a_pin_refuses_the_unpinned_binary() {
+    // An empty hash refuses the file, whatever is beside the helper: nothing unpinned installs.
     let mut fake = Fake::new();
     let mut record = FakeRecord::default();
     let report = install_with(
         &mut fake,
         &mut record,
         &Options {
-            pins: Pins::default(),
+            pins: Pins(&UNPINNED_FILES, &fake::FAKE_EARLIER),
             ..options()
         },
     );

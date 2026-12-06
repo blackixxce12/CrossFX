@@ -2,8 +2,8 @@
 //!
 //! * the package's compiled-in hashes, generated from `packaging/windows/fxvad/manifest.toml`, the
 //!   one source of truth for the driver's bytes: the INF by its **placed** CRLF bytes
-//!   (`placed_sha256`, `placed_size`; D27), the `.sys` and the catalog by `sha256` and `size` (empty
-//!   until the first pin is reviewed, OA2 — and an empty hash refuses the file, exit 12);
+//!   (`placed_sha256`, `placed_size`; D27), the `.sys` and the catalog by `sha256` and `size` (pinned
+//!   since the first pin, OA2; an empty hash — a bump in review — refuses the file, exit 12);
 //! * the version information (product "CrossFX", never FxSound LLC's name) and the `asInvoker`
 //!   manifest (`assets/windows/crossfx-driver-setup.exe.manifest`);
 //! * the DLL search as a build invariant: `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`

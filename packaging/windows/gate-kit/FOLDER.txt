@@ -39,5 +39,6 @@ CI builds the kit in .github/workflows/fxvad-gate-kit.yml. Until 1.1.0 is on mai
 dispatch that file directly (only workflows on the default branch), so it is started through
 ci.yml, which calls it:
   gh workflow run ci.yml -R blackixxce12/CrossFX --ref <branch> -f run=gate-kit
-(-f kit_ref=<ref> builds another ref than the dispatched branch). The driver's first pin (OA2) is
-started the same way with -f run=first-pin.
+(-f kit_ref=<ref> builds another ref than the dispatched branch). The driver's first pin (OA2) was
+started the same way with -f run=first-pin (run 47648937171, 2026-12-06; manifest.toml holds its
+SHA-256 values), and a later pin bump is too.

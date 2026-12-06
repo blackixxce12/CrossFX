@@ -10,7 +10,8 @@
 # rejects the INF's LF form (-ProveLfRejected), and prints how every policy treats the placed INF,
 # the .sys and the LF form (-ProbePolicies). The stored and the placed values go into the job
 # summary; a reviewed commit then fills in the two SHA-256 values and, if the probe says so, the
-# policy (OA2). Nothing is uploaded, cached or published: the fetched bytes live in RUNNER_TEMP and
+# policy (OA2; done for 1.1.0's pin by run 47648937171 on 2026-12-06, and kept for a later pin
+# bump, design section 2.10). Nothing is uploaded, cached or published: the fetched bytes live in RUNNER_TEMP and
 # are deleted at the end, whatever happened.
 name: fxvad first pin
 

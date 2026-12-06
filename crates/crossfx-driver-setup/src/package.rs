@@ -1,8 +1,8 @@
 //! The package's compiled-in hashes and the check of the files beside the helper (driver design
 //! rev 2 §3.2.1, rev 3 §2.3, D27; T-U3). The hashes come from `manifest.toml` at build time
 //! (`build.rs`): the INF by its placed CRLF bytes, the `.sys` and the catalog by their bytes. An
-//! empty hash — the binaries before the first pin is reviewed (OA2) — refuses the file: the helper
-//! never installs a byte the manifest does not pin.
+//! empty hash — as the binaries had before the first pin (OA2), or a bump in review — refuses the
+//! file: the helper never installs a byte the manifest does not pin.
 //!
 //! Only `install` reads the package files (rows 7, 8 and 11, exit 12). `remove`, `forget` and
 //! `rollback` never do: they work from the record, the tag and the published INF name, and they
@@ -125,7 +125,7 @@ pub struct CheckedPackage {
 /// Why a package file was refused (exit 12).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PackageProblem {
-    /// The manifest pins no hash for it yet (the first pin is not reviewed, OA2).
+    /// The manifest pins no hash for it (a pin not yet reviewed, OA2).
     NotPinned(&'static str),
     /// It is not there.
     Missing(PathBuf),

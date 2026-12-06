@@ -451,10 +451,11 @@ jobs:
   # The CI-only installers (build-windows.ps1 -CiVariants: CiServerDriverTest, a second build of
   # its .msi, the .msi without the driver with its licences) are built here, into
   # target\windows-package\ci-only, and never uploaded. They carry the driver package, which only
-  # the manifest's pins let fetch-fxvad.ps1 fetch: until the first-pin review commit fills in the
-  # .sys and .cat SHA-256 (OA2), the legs that need the package (T-C3, T-C4, T-C4m, T-C4r,
-  # T-C10m, and T-C0, T-C5 and T-C6, which stand on the CI-only setup program) are skipped with a
-  # warning, and T-C2, T-C13, T-C14, T-C15 and the live tests still run. Windows Server never
+  # the manifest's pins let fetch-fxvad.ps1 fetch. The manifest pins the .sys and .cat SHA-256
+  # since the first pin (OA2, run 47648937171, 2026-12-06); should a pin bump in review leave one
+  # empty, the legs that need the package (T-C3, T-C4, T-C4m, T-C4r, T-C10m, and T-C0, T-C5 and
+  # T-C6, which stand on the CI-only setup program) are skipped with a warning, and T-C2, T-C13,
+  # T-C14, T-C15 and the live tests still run. Windows Server never
   # loads the attestation-signed driver: T-C0's probe says where it refuses it, and the legs after
   # it run in its branch: A when the refusal is problem code 52 or 39 after the install (the
   # CI-only installers carry the CI-only helper, which takes that as installed), otherwise none
@@ -522,7 +523,7 @@ jobs:
           $sums = @(Get-Content -LiteralPath packaging\windows\fxvad\manifest.toml | Where-Object { $_ -match '^sha256\s*=\s*"([0-9a-f]*)"' } | ForEach-Object { $Matches[1] })
           $pinned = ($sums.Count -ge 4 -and @($sums | Where-Object { $_ -eq '' }).Count -eq 0)
           if (-not $pinned) {
-            Write-Host "::warning title=Driver legs::the manifest does not pin the .sys and .cat SHA-256 yet (OA2): T-C3, T-C4, T-C4m, T-C4r and T-C10m wait for the first-pin review commit"
+            Write-Host "::warning title=Driver legs::the manifest pins no SHA-256 for a file of the package (a pin bump in review, OA2): T-C3, T-C4, T-C4m, T-C4r and T-C10m wait for the reviewed pin"
           }
           Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "pinned=$($pinned.ToString().ToLowerInvariant())"
 
