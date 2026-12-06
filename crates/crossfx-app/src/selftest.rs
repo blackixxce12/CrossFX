@@ -2075,6 +2075,27 @@ pub(crate) mod tests {
         assert_eq!(none.status, Status::Fail);
         assert!(none.detail.starts_with("none (auto): "), "{}", none.detail);
 
+        // A machine with no playback device at all (a GitHub runner): the one virtual_device the
+        // smoke test tolerates (smoke-test.ps1's $soundlessChecks, "among none: "; wave 5).
+        let mut soundless = nothing.clone();
+        if let ModeCheck::Read { playback, .. } = &mut soundless {
+            playback.clear();
+        }
+        let runner = check_virtual_device(true, &soundless);
+        assert_eq!(runner.status, Status::Fail);
+        assert!(
+            runner
+                .detail
+                .starts_with("no virtual playback device among none: "),
+            "the smoke test's soundless pattern: {}",
+            runner.detail
+        );
+        assert!(
+            check_audio_mode(true, &soundless)
+                .detail
+                .ends_with(": no FxSound driver works and no virtual cable is installed")
+        );
+
         // No mode at all in the setup edition, whose setup carries the driver: it is offered too.
         let offerable = ModeFacts {
             crossfx_driver: CrossfxDriverFacts {

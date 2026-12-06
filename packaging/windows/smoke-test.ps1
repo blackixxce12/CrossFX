@@ -68,9 +68,9 @@
 .NOTES
     Every crossfx.exe this looks at, unpacked or installed, also answers `--self-test --json`
     (driver design rev 3, section 4.10): every check ok or skip, except that on a machine without
-    sound (a CI runner: no audio service running, no virtual playback device) the three checks that
-    need it, windows_audio, virtual_device and audio_mode (no sound mode can run), may fail for
-    exactly that reason, which is shown as a warning. Any other failure, an unreadable report or
+    sound (a CI runner: no audio service running, or no playback device at all) the three checks
+    that need it, windows_audio, virtual_device and audio_mode (no sound mode can run), may fail
+    for exactly that reason, which is shown as a warning. Any other failure, an unreadable report or
     a hang fails the smoke test.
 #>
 [CmdletBinding()]
@@ -207,14 +207,19 @@ function Assert-Tree([string]$dir, [string[]]$extras = @()) {
 
 # The checks a machine without sound fails for that reason alone, and the detail each then gives
 # (crates/crossfx-app/src/selftest.rs: check_windows_audio, check_virtual_device, check_audio_mode).
+# Wave 4 made virtual_device and audio_mode mode-aware (the driver's entries count as a mode), and
+# they still fail on a GitHub runner, truthfully: it has no playback device at all ("among none"),
+# so no sound mode can run. The tolerance therefore stays, but only for that: virtual_device only
+# with no playback device at all (a machine WITH playback devices and no mode is a failure), and
+# audio_mode only beside such a virtual_device (wave 5, E1 (e)).
 $soundlessChecks = @{
     'windows_audio' = '^Audiosrv is '
-    'virtual_device' = '^(no virtual playback device among |the playback devices cannot be listed: )'
+    'virtual_device' = '^(no virtual playback device among none: |the playback devices cannot be listed: )'
     'audio_mode' = '^none \([^)]*\)(, unavailable: [a-z_]+)?: no FxSound driver works and no virtual cable is installed$'
 }
 
 # `<exe> --self-test --json` (driver design rev 3, section 4.10): one line of JSON, every check ok
-# or skip, but for the two checks a machine without sound fails (above), shown as warnings. The
+# or skip, but for the three checks a machine without sound fails (above), shown as warnings. The
 # self-test opens no stream, changes no device and writes nothing.
 function Assert-SelfTest([string]$exe) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
@@ -257,6 +262,12 @@ function Assert-SelfTest([string]$exe) {
         } else {
             Assert (@('ok', 'skip') -contains $check.status) "$exe --self-test: $($check.name) is '$($check.status)'"
         }
+    }
+    # audio_mode's "none" is the lack of sound only when virtual_device found no playback device.
+    if (@($soundless | Where-Object { $_ -like 'audio_mode: *' }).Count -gt 0 -and
+        @($soundless | Where-Object { $_ -like 'virtual_device: *' }).Count -eq 0) {
+        $failed += @($soundless | Where-Object { $_ -like 'audio_mode: *' })
+        $soundless = @($soundless | Where-Object { $_ -notlike 'audio_mode: *' })
     }
     Assert ($failed.Count -eq 0) "$exe --self-test failed: $($failed -join '; ')"
     # The exit status is 1 exactly when a check failed (selftest.rs, Report::exit_code).
