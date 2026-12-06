@@ -367,6 +367,12 @@
                          Action="removeOnUninstall" />
       <RemoveFile Id="NotificationIcon" Directory="NotificationIconFolder"
                   Name="notification.png" On="uninstall" />
+      <!-- CrossFX's scratch files in the same folder, its own whatever file they were written
+           for: <name>.toml.tmp and .<name>.<pid>.<n>.tmp, which a write leaves when CrossFX is
+           killed between the write and the rename. Nothing ever reads them back, so a major
+           upgrade removing them as well costs nothing either. -->
+      <RemoveFile Id="LocalScratchFiles" Directory="NotificationIconFolder"
+                  Name="*.tmp" On="uninstall" />
       <!-- Only if that leaves it empty: Windows Installer removes no folder with anything in it,
            and the record of the defaults CrossFX holds, claimed-defaults.toml, may still be
            there, with the user's own picks in it. -->

@@ -1405,6 +1405,37 @@ const LOCAL_KEPT: [(&str, &str); 3] = [
         "crates/crossfx-audio/src/wasapi/first_defaults.rs",
     ),
 ];
+/// CrossFX's scratch files in the same folder (fix round 1 of wave 5, pa2): a write that is killed
+/// between the write and the rename leaves `<name>.toml.tmp` (`with_extension("toml.tmp")`) or
+/// `crossfx_core::atomic`'s `.<name>.<pid>.<n>.tmp`; each with the source that makes it and the text
+/// that makes it there. Both uninstallers remove them all as `*.tmp`; the smoke test writes these.
+const LOCAL_SCRATCH: [(&str, &str, &str); 5] = [
+    (
+        "guard-restart.toml.tmp",
+        "crates/crossfx-app/src/guard.rs",
+        "with_extension(\"toml.tmp\")",
+    ),
+    (
+        "fxsound-level.toml.tmp",
+        "crates/crossfx-audio/src/wasapi/level.rs",
+        "with_extension(\"toml.tmp\")",
+    ),
+    (
+        "claimed-defaults.toml.tmp",
+        "crates/crossfx-audio/src/wasapi/record.rs",
+        "with_extension(\"toml.tmp\")",
+    ),
+    (
+        "fxvad-defaults-done.toml.tmp",
+        "crates/crossfx-audio/src/wasapi/first_defaults.rs",
+        "with_extension(\"toml.tmp\")",
+    ),
+    (
+        ".browser.toml.4242.0.tmp",
+        "crates/crossfx-core/src/atomic.rs",
+        "\".{stem}.{}.{}.tmp\"",
+    ),
+];
 
 /// Both installers remove exactly CrossFX's own local files on a real uninstall, keep the user's,
 /// and remove the folder only when that leaves it empty; the smoke test checks the same lists; and
@@ -1421,6 +1452,12 @@ fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
         assert!(
             source(path).contains(&format!("\"{name}\"")),
             "{path} no longer names {name}: update the uninstall policy"
+        );
+    }
+    for (name, path, needle) in LOCAL_SCRATCH {
+        assert!(
+            source(path).contains(needle) && name.ends_with(".tmp"),
+            "{path} no longer writes {name} through {needle}: update the uninstall policy"
         );
     }
     // Every source file that reaches the local folder is one of the files above (or the place
@@ -1489,6 +1526,12 @@ fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
         .collect();
     assert_eq!(deleted, want, "crossfx.iss's usPostUninstall");
     assert_eq!(define(&iss, "NotificationIcon"), "notification.png");
+    assert!(
+        post.contains(
+            "        DelTree(ExpandConstant('{localappdata}\\{#AppDirName}\\*.tmp'), False, True, False);\n"
+        ),
+        "crossfx.iss's usPostUninstall removes no scratch file (*.tmp)"
+    );
     for (name, _) in LOCAL_KEPT {
         assert!(
             !code_lines(&iss).any(|l| l.contains(name)),
@@ -1501,6 +1544,10 @@ fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
     let wxs = text("crossfx.wxs");
     let icon = tag_with(&wxs, "RemoveFile", "Id", "NotificationIcon");
     assert_eq!(attribute(icon, "Name"), Some("notification.png"));
+    let scratch = tag_with(&wxs, "RemoveFile", "Id", "LocalScratchFiles");
+    assert_eq!(attribute(scratch, "Name"), Some("*.tmp"));
+    assert_eq!(attribute(scratch, "Directory"), Some("NotificationIconFolder"));
+    assert_eq!(attribute(scratch, "On"), Some("uninstall"));
     let forget = tag_with(&wxs, "CustomAction", "Id", "ForgetLocalFiles");
     assert_eq!(attribute(forget, "Execute"), Some("immediate"));
     assert_eq!(attribute(forget, "Return"), Some("ignore"));
@@ -1544,6 +1591,14 @@ fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
     };
     assert!(smoke.contains(&format!("$localRemoved = @({})\n", list(&LOCAL_REMOVED))));
     assert!(smoke.contains(&format!("$localKept = @({})\n", list(&LOCAL_KEPT))));
+    let scratch: Vec<String> = LOCAL_SCRATCH
+        .iter()
+        .map(|(n, _, _)| format!("'{n}'"))
+        .collect();
+    assert!(smoke.contains(&format!(
+        "$localScratch = @({})\n$localRemoved += $localScratch\n",
+        scratch.join(", ")
+    )));
     assert!(smoke.contains("Assert-Uninstalled 'the .msi' -Kept\n"));
     assert!(smoke.contains("Assert-Uninstalled 'the setup program'\n"));
 }

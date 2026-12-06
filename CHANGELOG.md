@@ -119,10 +119,11 @@ whose entries keep the names of their time. The format follows
   meaning, and the new counters are 0 on Linux.
 - **Uninstalling on Windows cleans up what CrossFX kept for itself in `%LOCALAPPDATA%\CrossFX`.**
   Both installers now remove the crash guard's restart mark and logs, the last crash report and
-  the level CrossFX left on the FxSound device, besides the notifications' icon as in 1.0. They
-  keep your settings in `%APPDATA%\CrossFX` and, in `%LOCALAPPDATA%\CrossFX`, the files that hold
-  your own choices: the browser script's key (`browser.toml`) and the record of the default
-  devices (`claimed-defaults.toml`, `fxvad-defaults-done.toml`); the folder goes only when
+  the level CrossFX left on the FxSound device and any temporary file a killed CrossFX left half
+  written, besides the notifications' icon as in 1.0. They keep your settings in
+  `%APPDATA%\CrossFX` and, in `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices: the
+  browser script's key (`browser.toml`) and the record of the default devices
+  (`claimed-defaults.toml`, `fxvad-defaults-done.toml`); the folder goes only when
   nothing is left in it. An upgrade keeps everything.
 
 ### Fixed

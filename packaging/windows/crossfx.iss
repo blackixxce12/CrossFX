@@ -2003,6 +2003,10 @@ begin
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\last-panic.txt'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\last-panic-guard.txt'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\fxsound-level.toml'));
+        // CrossFX's scratch files, its own whatever file they were written for: <name>.toml.tmp
+        // and .<name>.<pid>.<n>.tmp, which a write leaves when CrossFX is killed between the
+        // write and the rename. Nothing ever reads them back.
+        DelTree(ExpandConstant('{localappdata}\{#AppDirName}\*.tmp'), False, True, False);
         // Only when that left it empty: the user's files above may still be there.
         RemoveDir(ExpandConstant('{localappdata}\{#AppDirName}'));
         // What stays of the driver and how to remove it, before Windows' "removed" message; in
