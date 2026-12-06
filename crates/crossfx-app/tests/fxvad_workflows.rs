@@ -397,7 +397,9 @@ fn ci_runs_the_driver_legs_on_a_hosted_runner_only() {
     ));
     for leg in [
         "driver-legs.ps1 -Leg T-C2 -PublishedMsi",
-        "driver-legs.ps1 -Leg T-C3, T-C4, T-C4m, T-C4r, T-C10m -Branch none",
+        "driver-legs.ps1 -Leg T-C3, T-C4, T-C4m, T-C4r, T-C10m -Branch $env:PROBE_BRANCH",
+        "driver-legs.ps1 -Leg T-C0 -CiServerSetup",
+        "driver-legs.ps1 -Leg T-C5, T-C6 -Branch $env:PROBE_BRANCH",
         "driver-legs.ps1 -Leg T-C15 -CrashTestExe",
         // T-C13 and T-C14 need neither the package nor branch A or B (pb1).
         "driver-legs.ps1 -Leg T-C13, T-C14 -PublishedSetup $setup[0].FullName -PublishedMsi $msi[0].FullName `\n            -DecoyDll $decoy",
@@ -407,13 +409,44 @@ fn ci_runs_the_driver_legs_on_a_hosted_runner_only() {
     }
     assert!(at(legs, "-Leg T-C2 ") < at(legs, "-Leg T-C13, T-C14"));
     assert!(at(legs, "-Leg T-C13, T-C14") < at(legs, "name: The logs hold no driver bytes"));
-    // T-C15's binary: the feature, its own target folder, never target\release.
+    // The CI-only binaries: T-C15's crossfx.exe, the helper's CI-only build (T-C0, T-C5, branch A)
+    // and the foreign-devnode tool (T-C6), each with its feature, in its own target folder, never
+    // target\release.
     let feature: Vec<&str> = code(legs)
         .into_iter()
         .filter(|l| l.contains("--features"))
         .collect();
-    assert_eq!(feature.len(), 1);
-    assert!(feature[0].contains("--features crash-test --target-dir target-ci"));
+    assert_eq!(feature.len(), 3, "{feature:#?}");
+    for wanted in [
+        "-p crossfx-driver-setup --bin crossfx-driver-setup --features ci-faults,ci-server-accept --target-dir target-ci",
+        "-p crossfx-driver-setup --example foreign-devnode --features ci-foreign-devnode --target-dir target-ci",
+        "--features crash-test --target-dir target-ci",
+    ] {
+        assert!(
+            feature.iter().any(|l| l.contains(wanted)),
+            "{name}: {wanted}"
+        );
+    }
+    // The branch: T-C0 after the CI-only installers (which carry the CI-only helper), and every
+    // leg that needs a branch after T-C0, fed from its output.
+    assert!(legs.contains("        id: probe\n"));
+    assert!(
+        at(legs, "name: The CI-only helper and tool")
+            < at(legs, "name: Build the CI-only installers")
+    );
+    assert!(legs.contains(
+        "-CiVariants -FxvadDir (Join-Path $env:RUNNER_TEMP 'fxvad') `\n            -CiHelper target-ci\\release\\crossfx-driver-setup.exe\n"
+    ));
+    assert!(at(legs, "name: Build the CI-only installers") < at(legs, "-Leg T-C0 "));
+    assert!(at(legs, "-Leg T-C0 ") < at(legs, "-Leg T-C3, T-C4"));
+    assert!(at(legs, "-Leg T-C0 ") < at(legs, "-Leg T-C5, T-C6"));
+    assert!(at(legs, "-Leg T-C5, T-C6") < at(legs, "name: The logs hold no driver bytes"));
+    assert_eq!(
+        legs.matches("PROBE_BRANCH: ${{ steps.probe.outputs.branch }}")
+            .count(),
+        2
+    );
+    assert!(!legs.contains("-Branch none"));
     // The live tests of wave 2: exactly these, with --ignored, nowhere else in the workflow.
     let ignored: Vec<String> = code(&text)
         .iter()
@@ -435,19 +468,21 @@ fn ci_runs_the_driver_legs_on_a_hosted_runner_only() {
     );
 }
 
-/// v1-3 (wave 3b fix round 2): T-C5 (faults at each crash point) and T-C6 (a foreign, driverless
-/// FXVAD devnode) need two pieces of wave 2's crate that wave 2 did not build: the helper's CI-only
-/// feature `ci-faults` and `examples/foreign-devnode.rs` (rev 2's W2 row names both, rev 3's takes
-/// it over). While a piece is missing, `ci.yml` and `driver-legs.ps1` say it is wave 2's and the
-/// legs job does not name its leg; the day it exists, the leg must be wired in the same change.
+/// v1-3 (wave 3b fix round 2) and v2-1, closed by wave 5 (E2): the helper's CI-only pieces of
+/// rev 2's W2 row — the cargo features `ci-faults` (T-C5) and `ci-server-accept` (T-C0's probe and
+/// branch A), and `examples/foreign-devnode.rs` (T-C6) with its feature `ci-foreign-devnode` —
+/// exist, and their legs are wired in `driver-legs.ps1` and `ci.yml`'s windows-driver-legs job;
+/// no text calls them a missing W2 follow-up any more. The day a piece goes, its leg goes with it.
 #[test]
-fn t_c5_and_t_c6_wait_for_wave_2s_ci_only_pieces_and_are_wired_the_day_they_exist() {
+fn t_c0_t_c5_and_t_c6_are_wired_with_the_helpers_ci_only_pieces() {
     let helper = repo().join("crates/crossfx-driver-setup");
     let cargo =
         std::fs::read_to_string(helper.join("Cargo.toml")).expect("the helper's Cargo.toml");
-    let has_faults = cargo
-        .lines()
-        .any(|l| l.trim_start().starts_with("ci-faults"));
+    let declares = |feature: &str| {
+        cargo
+            .lines()
+            .any(|l| l.trim_start().starts_with(&format!("{feature} = []")))
+    };
     let has_tool = helper.join("examples/foreign-devnode.rs").exists();
     let ci = workflow("ci.yml");
     let legs = job(&ci, "windows-driver-legs");
@@ -462,39 +497,100 @@ fn t_c5_and_t_c6_wait_for_wave_2s_ci_only_pieces_and_are_wired_the_day_they_exis
         .expect("driver-legs.ps1")
         .replace("\r\n", "\n");
     for (id, exists, piece) in [
-        ("T-C5", has_faults, "the helper's ci-faults feature"),
-        ("T-C6", has_tool, "examples/foreign-devnode.rs"),
+        (
+            "T-C0",
+            declares("ci-server-accept"),
+            "the helper's ci-server-accept feature",
+        ),
+        (
+            "T-C5",
+            declares("ci-faults"),
+            "the helper's ci-faults feature",
+        ),
+        (
+            "T-C6",
+            has_tool && declares("ci-foreign-devnode"),
+            "examples/foreign-devnode.rs",
+        ),
     ] {
-        if exists {
+        assert!(exists, "{piece} is gone, but {id} needs it");
+        assert!(
+            names_leg(id),
+            "{piece} exists: {id} is wired into ci.yml's windows-driver-legs job"
+        );
+        assert!(
+            script.contains(&format!("if ($Leg -contains '{id}') {{")),
+            "driver-legs.ps1 runs {id}"
+        );
+    }
+    assert!(cargo.contains(
+        "[[example]]\nname = \"foreign-devnode\"\npath = \"examples/foreign-devnode.rs\"\nrequired-features = [\"ci-foreign-devnode\"]\n"
+    ));
+    for (name, text) in [
+        ("ci.yml", ci.as_str()),
+        ("driver-legs.ps1", script.as_str()),
+    ] {
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !flat.contains("W2 follow-up") && !flat.contains("Not yet: T-C5"),
+            "{name} still calls T-C5 and T-C6 a missing W2 follow-up"
+        );
+    }
+}
+
+/// The helper's CI-only build and the tool exist in `ci.yml`'s legs job alone (rev 2 §6.3: "so
+/// that nothing CI-only can reach a packaged artefact"): no other workflow names their features,
+/// the tool or `-CiHelper`, and the release sets `CROSSFX_RELEASE_BUILD`, under which the helper's
+/// build script refuses them (T-B4, as T-B10 for the crash-test build).
+#[test]
+fn the_helpers_ci_only_build_is_the_legs_jobs_alone() {
+    let ci = workflow("ci.yml");
+    let legs = job(&ci, "windows-driver-legs");
+    let words = [
+        "ci-faults",
+        "ci-server-accept",
+        "ci-foreign-devnode",
+        "foreign-devnode",
+        "-CiHelper",
+        "--ci-fault-after",
+        "--ci-probe",
+    ];
+    let outside_legs = ci.replace(legs, "");
+    for word in words {
+        assert!(
+            !code(&outside_legs).iter().any(|l| l.contains(word)),
+            "ci.yml names {word} outside the legs job"
+        );
+    }
+    let dir = repo().join(".github/workflows");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        if !file.ends_with(".yml") || file == "ci.yml" {
+            continue;
+        }
+        let text = workflow(&file);
+        for word in words {
             assert!(
-                names_leg(id),
-                "{piece} exists now: wire {id} into driver-legs.ps1 and ci.yml's windows-driver-legs job"
-            );
-        } else {
-            assert!(
-                !names_leg(id),
-                "{id} is wired in ci.yml but {piece} does not exist"
+                !code(&text).iter().any(|l| l.contains(word)),
+                "{file} names {word}: the helper's CI-only build belongs to ci.yml's legs job"
             );
         }
     }
-    if !has_faults || !has_tool {
-        // The records of what is missing name wave 2 (never 'no wave built it'), and the leg
-        // header and the workflow both say so.
-        for (name, text) in [
-            ("ci.yml", ci.as_str()),
-            ("driver-legs.ps1", script.as_str()),
-        ] {
-            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            assert!(
-                flat.contains("wave 2's") && flat.contains("W2 follow-up"),
-                "{name} must say that T-C5 and T-C6 are a W2 follow-up (wave 2's pieces)"
-            );
-            assert!(
-                !flat.contains("no wave has built") && !flat.contains("no wave built"),
-                "{name} blames no wave for T-C5 and T-C6: they are wave 2's"
-            );
-        }
+    assert!(workflow("release.yml").contains("CROSSFX_RELEASE_BUILD: \"1\""));
+    let build = std::fs::read_to_string(repo().join("crates/crossfx-driver-setup/build.rs"))
+        .expect("the helper's build.rs");
+    for variable in [
+        "CARGO_FEATURE_CI_FAULTS",
+        "CARGO_FEATURE_CI_SERVER_ACCEPT",
+        "CARGO_FEATURE_CI_FOREIGN_DEVNODE",
+    ] {
+        assert!(
+            build.contains(&format!("\"{variable}\"")),
+            "build.rs: {variable}"
+        );
     }
+    assert!(build.contains("refused under CROSSFX_RELEASE_BUILD=1"));
+    assert!(build.contains("    refuse_ci_only_in_a_release();\n"));
 }
 #[test]
 fn the_gate_kit_is_built_by_hand_in_one_job_and_never_published() {

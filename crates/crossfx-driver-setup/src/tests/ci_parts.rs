@@ -473,3 +473,55 @@ fn t_c6_the_tool_removes_only_the_instance_it_created() {
         );
     }
 }
+
+/// The legs' copy of the CI-only rules (`payload-checks.ps1`, which `driver-legs.ps1` and
+/// `build-windows.ps1` dot-source) is this crate's: the crash points, the fault's exit code, the
+/// marker, the two flags, and the lines the probe's branch is read from, as the engine says them.
+#[test]
+fn the_legs_read_the_helpers_own_constants_and_lines() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/windows/payload-checks.ps1");
+    let text = std::fs::read_to_string(&path).expect("payload-checks.ps1");
+    let points = FaultPoint::ALL
+        .map(|p| format!("'{}'", p.name()))
+        .join(", ");
+    assert!(text.contains(&format!("$CiFaultPoints = @({points})")));
+    assert!(text.contains(&format!("$CiFaultExit = {}", ci::FAULT_EXIT)));
+    assert!(text.contains("$CiOnlyMarker = 'CROSSFX_CI_ONLY_HELPER'"));
+    for flag in [ci::FAULT_FLAG, ci::PROBE_FLAG] {
+        assert!(text.contains(&format!(
+            "@{{ Flag = '{flag}'; Arguments = 'install {flag} "
+        )));
+    }
+    for (fail, line, pattern) in [
+        (
+            "!stage",
+            "E1: the package was not staged: ",
+            "'(?m)^E1: the package was not staged: (.*)$'",
+        ),
+        (
+            "!install",
+            "E4: the driver could not be installed: ",
+            "'(?m)^E4: the driver could not be installed: (.*)$'",
+        ),
+    ] {
+        let mut fake = Fake::new();
+        fake.fail = Some(fail);
+        let mut record = FakeRecord::default();
+        let report = install(&mut fake, &mut record);
+        assert!(
+            report.lines.iter().any(|l| l.starts_with(line)),
+            "{fail}: {:#?}",
+            report.lines
+        );
+        assert!(text.contains(pattern), "payload-checks.ps1: {pattern}");
+    }
+    let (_, _, report) = server_install(InstallEnds::NotLoaded(52), Some(false), false);
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| l.starts_with("E5: ") && l.ends_with(" did not start (problem code 52)"))
+    );
+    assert!(text.contains(r"'(?m)^E5: \S+ did not start \(problem code (\d+)\)'"));
+}

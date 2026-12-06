@@ -148,7 +148,7 @@
 
 .PARAMETER CiHelper
     With -CiVariants: the helper's CI-only build (cargo features ci-faults and ci-server-accept,
-    built by ci.yml into target-ci; cratesossfx-driver-setupsrc	.rs), packed into the
+    built by ci.yml into target-ci; crates\crossfx-driver-setup\src\ci.rs), packed into the
     CI-only installers in place of the published helper, so that T-C0's branch A runs through
     them (rev 2 section 6.3). Its --version line has to name the tree's version, the CI-only
     marker and both features; it is held to T-B6 as the published helper is. The published

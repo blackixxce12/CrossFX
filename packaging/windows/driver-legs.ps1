@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
-    The driver's CI legs for the setup program, T-C3 and T-C4, for the .msi, T-C2, T-C4m, T-C4r and
-    T-C10m, for both while CrossFX runs, T-C13, for the helper's DLL search, T-C14, and for the crash
-    guard, T-C15 (driver design rev 3, section 7.2; rev 2, section 6.3). They install and uninstall
+    The driver's CI legs: T-C0's probe, for the setup program T-C3 and T-C4, for the .msi T-C2,
+    T-C4m, T-C4r and T-C10m, for the helper's crash points T-C5, for a foreign device T-C6, for
+    both installers while CrossFX runs T-C13, for the helper's DLL search T-C14, and for the crash
+    guard T-C15 (driver design rev 3, section 7.2; rev 2, section 6.3). They install and uninstall
     CrossFX for real, on a throw-away GitHub-hosted runner only, and refuse everywhere else.
 
 .DESCRIPTION
@@ -21,10 +22,12 @@
     T-C4: the CI-only setup program, silent, /MERGETASKS="fxvad". The helper's "install" has to
     run from the setup (its lines in the setup log). What it ends with depends on T-C0's branch
     (-Branch):
-      * none (until branch A or B exists): Windows Server never loads the attestation-signed
+      * none (T-C0's probe found no branch A): Windows Server never loads the attestation-signed
         driver, so the install fails and is rolled back: setup exit code 100, the helper's
         FxvadOutcome a failure, and nothing of the driver left;
-      * A or B: setup exit code 0, a record committed for a ROOT\FXVAD devnode CrossFX created;
+      * A (the CI-only installers carry the helper's CI-only build, -CiHelper of
+        build-windows.ps1, whose ci-server-accept takes problem code 52 or 39 on Windows Server as
+        installed): setup exit code 0, a record committed for a ROOT\FXVAD devnode CrossFX created;
         then the adoption of a device with only its tag (fix round 1 of wave 3a, pa2): the
         installed helper's "forget" drops the record and leaves the devnode, and a second silent
         setup without a task switch has to find it (the plan), run "install --owned-only", rebuild
@@ -109,26 +112,36 @@
     and no mark. A control copy of the decoy, loaded on purpose, has to leave its mark, and the
     decoy may import none of the four names itself.
 
-    Not here (fix rounds 1 and 2 of wave 3b, pb1, v1-3): T-C5 (faults injected at each crash
-    point) needs the helper's CI-only cargo feature ci-faults, and T-C6 (a foreign, driverless
-    FXVAD devnode) the CI-only tool examples/foreign-devnode.rs with its guards. Both are pieces of
-    wave 2's crate, not of this wave's: rev 2's W2 row (fxvad-bundle\design.md, section 10, which
-    rev 3's W2 row takes over as 'as rev 2 W2, plus') names 'the CI-only features (ci-faults,
-    ci-server-accept, the probe) and the foreign-devnode tool with its guards', and rev 2's T-B4
-    asks the packaged helper to reject those flags. Wave 2 built none of them
-    (crossfx-driver-setup has no [features] and no examples/), so they are a W2 follow-up to
-    schedule; the day either exists, fxvad_workflows.rs fails until its leg is wired here and in
-    ci.yml. Until then they wait for that follow-up or, as rev 2 section 6.3 allows for the legs
-    that need branch A or B, the manual gate (T-M15). T-C0's probe and T-C7 to T-C12 wait for
-    branch A or B.
+    T-C0 (rev 2 section 6.3; wave 5): the probe. On the base the next three legs share (the CI-only
+    setup program with the task and /CIHELPERNOTSTART=1: CrossFX and the package files, nothing of
+    the driver), the helper's CI-only build is put at the helper's path and runs "install
+    --ci-probe": its acceptance off, Windows Server refuses the driver somewhere, and the run is
+    undone. Get-ProbeBranch (payload-checks.ps1) reads the point from its line: problem code 52 or
+    39 after E4 is branch A, staging (E1), the install (E4) or another problem code is branch none.
+    The branch is the step's output 'branch', which the later legs get as -Branch.
+
+    T-C5 (rev 2 section 6.3): install with a fault injected right after each crash point (the
+    CI-only helper's --ci-fault-after: stage, create, register, tag, install), then an ordinary
+    install: it takes up the interrupted run first (row 3) and finishes (branch A: one device,
+    which remove takes away again) or undoes everything (branch none). The fault at stage may leave
+    the one unused package rev 2 section 3.2.4 accepts, which the leg deletes on the runner.
+
+    T-C6 (rev 2 section 6.3): a foreign device. The CI-only tool examples\foreign-devnode.rs makes
+    a driverless devnode of the driver's hardware id after its guards; plan --summary exits 6,
+    install exits 6 and changes nothing, remove exits 2 and leaves it; a second create is refused
+    by the tool's guard; the tool removes only the instance it recorded.
+
+    Not here: T-C7 to T-C12 of rev 2 section 6.3. T-C4, T-C4m, T-C4r and T-C10m cover their
+    success, idempotency, record and removal paths in branch A; branch B (a test-signed
+    null-driver package, [open: feasibility] in rev 2) is not built.
 
     Wired into the windows-driver-legs job by W4 (section 3.9). Never run on a developer's or the
     owner's computer: no driver, no setup program, no .msi and no uninstaller runs there
     (section 7.5).
 
 .PARAMETER Leg
-    The legs to run: any of T-C2, T-C3, T-C4, T-C4m, T-C4r, T-C10m, T-C13, T-C14, T-C15 (the
-    default: the setup program's T-C3 and T-C4).
+    The legs to run: any of T-C0, T-C2, T-C3, T-C4, T-C4m, T-C4r, T-C5, T-C6, T-C10m, T-C13, T-C14,
+    T-C15 (the default: the setup program's T-C3 and T-C4).
 
 .PARAMETER PublishedSetup
     The published crossfx-<v>-windows-x64-setup.exe (T-C3's first half).
@@ -153,7 +166,17 @@
     of CiServerMsi's version or a later one: T-C10m.
 
 .PARAMETER Branch
-    T-C0's branch: none, A or B.
+    T-C0's branch: none or A (B, a test-signed null-driver package, is not built: rev 2 leaves it
+    [open: feasibility], and no leg here needs it). The T-C0 leg sets it for the legs of the same
+    call and gives it to the job as its step's output 'branch'.
+
+.PARAMETER CiHelper
+    T-C0 and T-C5: the helper's CI-only build (cargo features ci-faults and ci-server-accept,
+    target-ci), put at the installed helper's path for the leg and taken away afterwards. Never
+    uploaded, never in a published installer (T-B4).
+
+.PARAMETER ForeignDevnodeTool
+    T-C6: examples\foreign-devnode.rs built with the cargo feature ci-foreign-devnode (target-ci).
 
 .PARAMETER DecoyDll
     T-C14: the decoy DLL built from packaging\windows\decoy-dll.rs (rustc alone; never shipped).
@@ -174,7 +197,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C10m', 'T-C13', 'T-C14', 'T-C15')]
+    [ValidateSet('T-C0', 'T-C2', 'T-C3', 'T-C4', 'T-C4m', 'T-C4r', 'T-C5', 'T-C6', 'T-C10m', 'T-C13', 'T-C14', 'T-C15')]
     [string[]]$Leg = @('T-C3', 'T-C4'),
     [string]$PublishedSetup,
     [string]$CiServerSetup,
@@ -184,6 +207,8 @@ param(
     [string]$NoDriverMsi,
     [ValidateSet('none', 'A', 'B')]
     [string]$Branch = 'none',
+    [string]$CiHelper,
+    [string]$ForeignDevnodeTool,
     [string]$DecoyDll,
     [string]$CrashTestExe,
     [string]$N11Line,
@@ -199,6 +224,11 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
     [Console]::Error.WriteLine('these legs install a driver and CrossFX; they run only on a throw-away GitHub-hosted runner')
     exit 1
 }
+
+# The CI-only rules the legs share with build-windows.ps1 and its tests: the CI-only helper's
+# marker, T-C5's crash points and exit code, Get-ProbeBranch (T-C0) and Get-StageFaultLeftover
+# (T-C5). Functions and values only.
+. (Join-Path $PSScriptRoot 'payload-checks.ps1')
 
 $product = 'CrossFX'
 $programFiles = [System.Environment]::GetFolderPath('ProgramFiles')
@@ -416,6 +446,102 @@ function Test-SilentWithoutSwitch([string]$setup, [string]$name, [string]$extraA
     Assert-Uninstalled $name
     Write-PnpListing "$name-uninstalled"
     Write-Host "  $name`: installed without the driver (FxvadBundled = $bundled), uninstalled clean"
+}
+
+# ------------------------------------- the CI-only helper's legs: T-C0, T-C5 and T-C6 (rev 2 6.3)
+
+# The base of T-C0, T-C5 and T-C6: the CI-only setup program with the task and a helper that does
+# not start (/CIHELPERNOTSTART=1, as T-C4-nohelper): CrossFX and the package files in its folder,
+# where the helper's place check and its package check want them, and nothing of the driver on
+# the system.
+function Install-LegBase([string]$name) {
+    Assert ($CiServerSetup -and (Test-Path -LiteralPath $CiServerSetup -PathType Leaf)) "$name needs -CiServerSetup"
+    Assert-CleanRunner $name
+    $log = Join-Path $LogDir "$name-base-install.log"
+    $code = Invoke-Setup $CiServerSetup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /MERGETASKS=`"fxvad`" /CIHELPERNOTSTART=1 /LOG=`"$log`""
+    Assert ($code -eq 100) "$name's base install exited with $code, not 100 (its helper was not to start)"
+    $null = Assert-SetupInstalled $name
+    foreach ($relative in $packageFiles) {
+        Assert (Test-Path -LiteralPath (Join-Path $installDir $relative) -PathType Leaf) "$name's base install has no $relative"
+    }
+    Assert-NoDriverOnSystem $name
+}
+
+# The helper's CI-only build at the helper's path, the installed one kept outside the log folder
+# (which may hold no program) and put back by Restore-InstalledHelper (rev 2 section 6.3: "the
+# CI-only helper is put at the helper's path and taken away afterwards"). Its --version line has
+# to be the CI-only build's.
+$keptHelper = Join-Path $env:RUNNER_TEMP 'driver-legs-kept-helper\crossfx-driver-setup.exe'
+function Use-CiHelper([string]$name) {
+    Assert ($CiHelper -and (Test-Path -LiteralPath $CiHelper -PathType Leaf)) "$name needs -CiHelper"
+    $installed = Join-Path $installDir 'crossfx-driver-setup.exe'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $keptHelper) -Force | Out-Null
+    Copy-Item -LiteralPath $installed -Destination $keptHelper -Force
+    Copy-Item -LiteralPath $CiHelper -Destination $installed -Force
+    $out = Join-Path $LogDir "$name-ci-helper-version.txt"
+    $code = Invoke-Helper '--version' $out
+    $said = ([System.IO.File]::ReadAllText($out)).Trim()
+    Assert ($code -eq 0 -and $said.Contains($CiOnlyMarker)) "${name}: the helper at the helper's path says '$said', not the CI-only build's line"
+    Write-Host "  ${name}: the CI-only helper at the helper's path: $said"
+}
+function Restore-InstalledHelper([string]$name) {
+    Copy-Item -LiteralPath $keptHelper -Destination (Join-Path $installDir 'crossfx-driver-setup.exe') -Force
+    Remove-Item -LiteralPath $keptHelper -Force
+    Write-Host "  ${name}: the installed helper is back"
+}
+
+# The installed helper's exit code and its lines (Invoke-Helper's output file).
+function Invoke-HelperLines([string]$helperArguments, [string]$output) {
+    $code = Invoke-Helper $helperArguments $output
+    $lines = @()
+    if (Test-Path -LiteralPath $output -PathType Leaf) {
+        $lines = @(Get-Content -LiteralPath $output)
+    }
+    return @{ Code = $code; Lines = $lines; Text = ($lines -join "`n") }
+}
+
+function Remove-LegBase([string]$name) {
+    $uninstallLog = Join-Path $LogDir "$name-uninstall.log"
+    Invoke-Uninstall $uninstallLog
+    Assert-Uninstalled $name
+    Write-PnpListing "$name-uninstalled"
+}
+
+# T-C0: the probe (rev 2 section 6.3). The CI-only helper, with --ci-probe (its acceptance off),
+# stages the verified package and installs it on a new devnode; Windows Server refuses it at
+# staging (E1), at the install (E4) or at the load (a problem code after E4), and the run is undone.
+# Get-ProbeBranch reads the point from the helper's line: problem code 52 or 39 is branch A (the
+# CI-only acceptance takes exactly that as E5's success), anything else branch none. The branch
+# goes to $Branch for the legs of this call, to <LogDir>\T-C0-branch.txt and to the step's output
+# 'branch' for the later steps.
+if ($Leg -contains 'T-C0') {
+    Write-Step 'T-C0: the probe: where Windows Server refuses the driver'
+    $name = 'T-C0'
+    Install-LegBase $name
+    Use-CiHelper $name
+    $probe = Invoke-HelperLines 'install --ci-probe' (Join-Path $LogDir "$name-probe.txt")
+    Write-PnpListing "$name-probed"
+    $result = Get-ProbeBranch $probe.Lines $probe.Code
+    Write-Host "  the probe's exit code: $($probe.Code)"
+    Write-Host "  the refusal point: $($result.Point)"
+    Write-Host "  the branch: $($result.Branch)"
+    if ($result.Committed) {
+        # The driver bound without a refusal: what the run committed is removed again.
+        $removed = Invoke-HelperLines 'remove' (Join-Path $LogDir "$name-remove.txt")
+        Assert ($removed.Code -eq 0) "${name}: remove after the probe's install exited with $($removed.Code), not 0"
+    }
+    Assert-NoDriverOnSystem $name
+    Restore-InstalledHelper $name
+    Remove-LegBase $name
+    [System.IO.File]::WriteAllLines((Join-Path $LogDir "$name-branch.txt"), [string[]]@(
+            "branch=$($result.Branch)",
+            "point=$($result.Point)",
+            "exit=$($probe.Code)"))
+    if ($env:GITHUB_OUTPUT) {
+        Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "branch=$($result.Branch)"
+    }
+    $Branch = $result.Branch
+    Write-Host "  ${name}: branch $Branch"
 }
 
 if ($Leg -contains 'T-C3') {
@@ -813,6 +939,108 @@ if ($Leg -contains 'T-C10m') {
     Assert-Uninstalled $name
     Write-PnpListing "$name-uninstalled"
     Write-Host "  $name`: branch $Branch, the device and the record removed by the version without the driver"
+}
+
+# T-C5 (rev 2 section 6.3): install with a fault injected right after each of its crash points
+# (the CI-only helper's --ci-fault-after, ci-faults: TerminateProcess, exit $CiFaultExit, no
+# outcome, the write-ahead record left in the state Installing), then an ordinary install of the
+# same CI-only helper: it finishes or undoes the interrupted run first (row 3) and then installs.
+# Branch none: Windows Server refuses the driver, so that run fails (exit 20) and nothing of the
+# driver is left. Branch A: it commits one device (never two), which remove takes away again.
+# After the fault at stage, the one unused package rev 2 section 3.2.4 accepts ("CrossFX never
+# deletes it, because it cannot prove it added it") is deleted on the runner with pnputil
+# /delete-driver, never /force (Get-StageFaultLeftover); any other leftover fails the leg.
+if ($Leg -contains 'T-C5') {
+    Write-Step "T-C5: a fault after each crash point of install, then the next run (branch $Branch)"
+    $name = 'T-C5'
+    Install-LegBase $name
+    Use-CiHelper $name
+    foreach ($point in $CiFaultPoints) {
+        $step = "$name-$point"
+        $fault = Invoke-HelperLines "install --ci-fault-after $point" (Join-Path $LogDir "$step-fault.txt")
+        Assert ($fault.Code -eq $CiFaultExit) "${step}: the faulted run exited with $($fault.Code), not $CiFaultExit (the injected fault)"
+        Assert ($fault.Text.Contains("CI fault injected after $point")) "${step}: the faulted run did not say where it ended"
+        Assert (Test-Record) "${step}: the faulted run left no write-ahead record"
+        Assert ((Get-HklmValue $recordKey 'State') -eq 'Installing') "${step}: the record is not in the state Installing"
+        Write-PnpListing "$step-faulted"
+        $next = Invoke-HelperLines 'install' (Join-Path $LogDir "$step-next.txt")
+        Assert ($next.Text.Contains('row 3')) "${step}: the next run did not take up the interrupted one first (row 3)"
+        if ($Branch -eq 'none') {
+            Assert ($next.Code -eq 20) "${step}: the next run exited with $($next.Code), not 20 (refused by Windows Server and undone)"
+            Assert (-not (Test-Record)) "${step}: the next run left the record"
+        } else {
+            Assert ($next.Code -eq 0) "${step}: the next run exited with $($next.Code), not 0"
+            Assert ((Get-HklmValue $recordKey 'State') -eq 'Installed') "${step}: the next run committed no record"
+            $instance = Get-HklmValue $recordKey 'DeviceInstanceId'
+            $devnodes = @(Get-FxvadDevnodes)
+            Assert ($devnodes.Count -eq 1 -and $devnodes[0] -eq $instance) "${step}: one device, the record's, never two: $($devnodes -join ', ')"
+            $removed = Invoke-HelperLines 'remove' (Join-Path $LogDir "$step-remove.txt")
+            Assert ($removed.Code -eq 0) "${step}: remove exited with $($removed.Code), not 0"
+        }
+        Write-PnpListing "$step-after"
+        $leftover = Get-StageFaultLeftover $point @(Get-FxvadPackages) @(Get-FxvadDevnodes)
+        if ($leftover) {
+            Write-Host "  ${step}: the unused package $leftover rev 2 section 3.2.4 leaves (CrossFX never deletes it) is deleted on the runner"
+            $deleted = @(& pnputil.exe /delete-driver $leftover 2>&1 | ForEach-Object { "$_" })
+            [System.IO.File]::WriteAllLines((Join-Path $LogDir "$step-delete-driver.txt"), [string[]]$deleted)
+            Assert ($LASTEXITCODE -eq 0) "${step}: pnputil /delete-driver $leftover exited with $LASTEXITCODE"
+        }
+        Assert-NoDriverOnSystem $step
+        Write-Host "  ${step}: the fault ended the run, the next run exited with $($next.Code), nothing of the driver left"
+    }
+    Restore-InstalledHelper $name
+    Remove-LegBase $name
+    Write-Host "  ${name}: branch $Branch, every crash point recovered"
+}
+
+# T-C6 (rev 2 section 6.3): a foreign device. The CI-only tool examples\foreign-devnode.rs
+# (-ForeignDevnodeTool, the cargo feature ci-foreign-devnode) creates a driverless devnode of the
+# driver's hardware id, after its guards (a GitHub-hosted runner, FxSound neither registered nor
+# running, no FXVAD or DFX devnode at all), and records its instance id. The installed helper then
+# has to leave it alone: plan --summary exits 6 (another program's device, not working), install
+# exits 6 and changes nothing (no device, no package, no record), remove exits 2 (nothing of
+# CrossFX's) and leaves it. A second create, with the devnode there, is refused by the tool's own
+# guard. Last the tool removes the one instance it recorded, and nothing else.
+function Invoke-ForeignTool([string]$toolArguments, [string]$output) {
+    $process = Start-Process -FilePath $ForeignDevnodeTool -ArgumentList $toolArguments -Wait -PassThru -NoNewWindow `
+        -RedirectStandardOutput $output -RedirectStandardError "$output.err"
+    return $process.ExitCode
+}
+
+if ($Leg -contains 'T-C6') {
+    Write-Step 'T-C6: a foreign, driverless devnode of the driver''s hardware id'
+    Assert ($ForeignDevnodeTool -and (Test-Path -LiteralPath $ForeignDevnodeTool -PathType Leaf)) 'T-C6 needs -ForeignDevnodeTool'
+    $name = 'T-C6'
+    Install-LegBase $name
+    $recordFile = Join-Path $LogDir "$name-foreign-instance.txt"
+    $code = Invoke-ForeignTool "create `"$recordFile`"" (Join-Path $LogDir "$name-create.txt")
+    Assert ($code -eq 0) "${name}: the tool's create exited with $code"
+    $instance = ([System.IO.File]::ReadAllText($recordFile)).Trim()
+    $devnodes = @(Get-FxvadDevnodes)
+    Assert ($devnodes.Count -eq 1 -and $devnodes[0] -eq $instance) "${name}: the tool recorded '$instance', the devnodes are $($devnodes -join ', ')"
+    Write-PnpListing "$name-foreign"
+    $secondFile = Join-Path $LogDir "$name-second-instance.txt"
+    $code = Invoke-ForeignTool "create `"$secondFile`"" (Join-Path $LogDir "$name-create-second.txt")
+    Assert ($code -ne 0) "${name}: the tool created a second devnode beside the first"
+    Assert (-not (Test-Path -LiteralPath $secondFile)) "${name}: the refused create wrote a record file"
+    Assert ((@(Get-FxvadDevnodes) -join ',') -eq $instance) "${name}: the refused create changed the devnodes"
+    $plan = Invoke-HelperLines 'plan --summary' (Join-Path $LogDir "$name-plan.txt")
+    Assert ($plan.Code -eq 6) "${name}: plan --summary exited with $($plan.Code), not 6 (another program's device, not working)"
+    $install = Invoke-HelperLines 'install' (Join-Path $LogDir "$name-install.txt")
+    Assert ($install.Code -eq 6) "${name}: install exited with $($install.Code), not 6"
+    Assert ((@(Get-FxvadDevnodes) -join ',') -eq $instance) "${name}: install changed the devnodes"
+    Assert (@(Get-FxvadPackages).Count -eq 0) "${name}: install staged a package: $(@(Get-FxvadPackages) -join ', ')"
+    Assert (-not (Test-Record)) "${name}: install wrote a record"
+    $remove = Invoke-HelperLines 'remove' (Join-Path $LogDir "$name-remove.txt")
+    Assert ($remove.Code -eq 2) "${name}: remove exited with $($remove.Code), not 2 (nothing of CrossFX's)"
+    Assert ((@(Get-FxvadDevnodes) -join ',') -eq $instance) "${name}: remove did not leave the foreign devnode"
+    Write-PnpListing "$name-after-helper"
+    $code = Invoke-ForeignTool "remove `"$recordFile`"" (Join-Path $LogDir "$name-tool-remove.txt")
+    Assert ($code -eq 0) "${name}: the tool's remove exited with $code"
+    Assert (@(Get-FxvadDevnodes).Count -eq 0) "${name}: the tool left $(@(Get-FxvadDevnodes) -join ', ')"
+    Assert (-not (Test-Path -LiteralPath $recordFile)) "${name}: the tool kept its record file"
+    Remove-LegBase $name
+    Write-Host "  ${name}: plan 6, install 6 with no change, remove 2 leaving it; the tool removed only $instance"
 }
 
 # --------------------------------------- T-C13: an upgrade and an uninstall while CrossFX runs
