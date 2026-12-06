@@ -4609,9 +4609,15 @@ mod tests {
         let outcome = self_test_outcome(&env, false);
         let first = outcome.stdout.lines().next().expect("a line");
         assert!(first.starts_with("version: ok"), "{first}");
+        // The driver's checks (W7) read the sound mode, which nothing probed here reads: they skip
+        // too, and `third_party_notices` with them ("the installation was not read").
         for check in [
             "windows_audio: skip",
             "virtual_device: skip",
+            "audio_mode: skip",
+            "fxsound_driver: skip",
+            "original_fxsound: skip",
+            "third_party_notices: skip",
             "control_pipe: ok",
         ] {
             assert!(
@@ -4622,7 +4628,8 @@ mod tests {
         }
         let report: Value =
             serde_json::from_str(&self_test_outcome(&env, true).stdout).expect("JSON");
-        assert_eq!(report["checks"].as_array().map(Vec::len), Some(11));
+        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 15.
+        assert_eq!(report["checks"].as_array().map(Vec::len), Some(15));
     }
 
     #[cfg(target_os = "linux")]

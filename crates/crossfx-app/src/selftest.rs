@@ -1600,9 +1600,12 @@ pub(crate) mod tests {
     /// ([`Environment::for_prefix`]) probes neither PipeWire and the bus, nor on Windows the
     /// host's audio, nor the browser server's four ports ([`BrowserProbe::Skip`]: the report must
     /// not depend on this host's ports, and a test never binds the real candidates): those report
-    /// "not probed". The browser server's check does run where it must — with its ports probed,
-    /// here one port of this test only that nothing holds, the same installation passes it too
-    /// (design §5.4: with no instance running, which candidates are free).
+    /// "not probed". On Windows the sound mode is then not read either, so the driver's checks —
+    /// `audio_mode`, `fxsound_driver`, `original_fxsound` and `third_party_notices` — skip as
+    /// `without_audio_the_drivers_checks_skip` has them. The browser server's check does run where
+    /// it must — with its ports probed, here one port of this test only that nothing holds, the
+    /// same installation passes it too (design §5.4: with no instance running, which candidates
+    /// are free).
     #[test]
     fn a_complete_installation_passes_every_check_that_runs() {
         let (_tmp, mut env) = installed();
@@ -1612,7 +1615,15 @@ pub(crate) mod tests {
         for (name, status) in statuses(&report) {
             let expected = if matches!(
                 name,
-                "pipewire" | "dbus" | "windows_audio" | "virtual_device" | "browser_server"
+                "pipewire"
+                    | "dbus"
+                    | "windows_audio"
+                    | "virtual_device"
+                    | "audio_mode"
+                    | "fxsound_driver"
+                    | "original_fxsound"
+                    | "third_party_notices"
+                    | "browser_server"
             ) {
                 Status::Skip
             } else {
