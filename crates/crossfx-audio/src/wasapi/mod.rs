@@ -1767,6 +1767,17 @@ impl<S: System> Engine<S> {
     /// Report a lane's error once, as the Linux engine does: not again until a stream has proved
     /// itself, whatever is retried meanwhile.
     fn report_error(&mut self, direction: DeviceDirection, error: AudioError) {
+        self.report_error_about(direction, error, None);
+    }
+
+    /// [`Self::report_error`] for a trouble whose notice names its devices (N1–N3, N9; the
+    /// driver design rev 2 §4.9): the names go just before the error, and only when it does.
+    fn report_error_about(
+        &mut self,
+        direction: DeviceDirection,
+        error: AudioError,
+        names: Option<(Option<String>, Option<String>)>,
+    ) {
         let lane = self.lanes.get_mut(direction);
         if lane
             .last_error
@@ -1778,6 +1789,13 @@ impl<S: System> Engine<S> {
         }
         log::warn!("audio engine, {} lane: {error}", direction.key());
         lane.last_error = Some(error.clone());
+        if let Some((device, given_back_to)) = names {
+            self.notify(AudioToUi::TroubleDevices {
+                direction,
+                device,
+                given_back_to,
+            });
+        }
         self.notify(AudioToUi::Error {
             direction: Some(direction),
             message: error.to_string(),
@@ -4092,12 +4110,19 @@ impl<S: System> Engine<S> {
             latch.held
         );
         self.stop_lane(direction, Stop::HandBack);
+        // The notice names the device held and, for the output lane's virtual device (N1), the
+        // real one the sound went back to (the driver design rev 2 §4.9).
+        let device = self.known_name(&latch.held);
+        let given_back_to = (direction == DeviceDirection::Output
+            && matches!(error, AudioError::VirtualDeviceInExclusiveUse))
+        .then(|| self.known_name(&latch.target))
+        .flatten();
         let lane = self.lanes.get_mut(direction);
         lane.exclusive = Some(latch);
         // No backoff: the attempt a clear allows is made at once.
         lane.attempts = 0;
         lane.next_attempt = now;
-        self.report_error(direction, error);
+        self.report_error_about(direction, error, Some((device, given_back_to)));
     }
 
     /// Clear `direction`'s latch, if it has one, for `why`: the lane's rules make one attempt.
@@ -4702,10 +4727,17 @@ impl<S: System> Engine<S> {
 
     /// An endpoint's friendly name, for the log; its ID when it is not listed.
     fn friendly_name(&self, id: &str) -> String {
+        self.known_name(id).unwrap_or_else(|| id.to_owned())
+    }
+
+    /// An endpoint's friendly name, as the Sound control panel shows it, for a notice: `None` when
+    /// it is not listed (gone meanwhile) or has no name, and the notice says it without one.
+    pub(super) fn known_name(&self, id: &str) -> Option<String> {
         self.endpoints
             .iter()
             .find(|endpoint| endpoint.id == id)
-            .map_or_else(|| id.to_owned(), |endpoint| endpoint.friendly_name.clone())
+            .map(|endpoint| endpoint.friendly_name.clone())
+            .filter(|name| !name.trim().is_empty())
     }
 
     /// Stop a lane's stream, handing its default back first, keeping it, or leaving it to the

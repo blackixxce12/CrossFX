@@ -438,7 +438,7 @@ pub fn show(
 
     // The buttons: "Details…" on every entry, and its action button where it has one.
     let action = modes_pane.action(shown, state.cable_missing);
-    let action_label = action.map(NoticeLink::label);
+    let action_label = action.as_ref().map(NoticeLink::label);
     let (details_rect, action_rect) =
         button_rects(ui.ctx(), rects.buttons, action_label.as_deref());
     let details = TextButton::new(&tr(DETAILS)).show(ui, details_rect, palette, id.with("details"));
@@ -450,7 +450,7 @@ pub fn show(
         let button = TextButton::new(label).show(ui, rect, palette, id.with("action"));
         focus_inside |= button.has_focus();
         if button.clicked()
-            && let Some(action) = link_action(link)
+            && let Some(action) = link_action(link.clone())
         {
             response.push(action);
         }

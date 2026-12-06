@@ -6,12 +6,13 @@ use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{
     CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts, Reason, Resolution, resolve,
 };
+use crossfx_core::i18n::tr_args;
 use crossfx_core::messages::{AudioToUi, UiToAudio};
 use crossfx_core::{AudioMode, PLATFORM};
-use crossfx_ui::modes::{self, DriverNotice};
+use crossfx_ui::modes::{self, DriverNotice, N1_NAMED, N2_NAMED, N3_NAMED, N9_NAMED};
 use crossfx_ui::state::{NoticeLink, UiAction};
 
-use super::{Aside, Hold, LaneTrouble, LossDecision, loss_notice};
+use super::{Aside, Hold, LaneTrouble, LossDecision, TroubleNames, loss_notice};
 use crate::App;
 use crate::audio_link::{AudioLink, FakeEngine};
 use crate::events::AppEvent;
@@ -337,7 +338,7 @@ fn the_engines_lane_errors_are_told_apart_by_their_text() {
     );
     assert_eq!(of(output, AudioError::NoVirtualDevice), None);
     // The notices: N1, N2, N3 (both holds), N8 with "Try again"; N9 without.
-    let notice = |direction, hold| LaneTrouble::Exclusive { direction, hold }.notice();
+    let notice = |direction, hold| LaneTrouble::Exclusive { direction, hold }.notice(None);
     assert_eq!(
         notice(DeviceDirection::Output, Hold::VirtualDevice),
         (modes::N1.to_owned(), Some(NoticeLink::TryAgain))
@@ -353,11 +354,11 @@ fn the_engines_lane_errors_are_told_apart_by_their_text() {
         );
     }
     assert_eq!(
-        LaneTrouble::Aside(Aside::AnotherProgram).notice(),
+        LaneTrouble::Aside(Aside::AnotherProgram).notice(None),
         (modes::N8.to_owned(), Some(NoticeLink::TryAgain))
     );
     assert_eq!(
-        LaneTrouble::Aside(Aside::AnotherSession).notice(),
+        LaneTrouble::Aside(Aside::AnotherSession).notice(None),
         (modes::N9.to_owned(), None)
     );
 }
@@ -503,15 +504,23 @@ fn n10_stands_until_answered_and_step_aside_keeps_the_name_and_tells_the_engine(
     app.set_window_shown(true);
     let text = modes::n10("Sonvect.exe", "FxSound Speakers");
     assert_eq!(notices(&mut app), std::slice::from_ref(&text));
-    assert_eq!(app.state.notice_link, Some(NoticeLink::StepAside));
+    assert_eq!(
+        app.state.notice_link,
+        Some(NoticeLink::StepAside("Sonvect.exe".to_owned()))
+    );
     // It stands past its four seconds, without telling the stream again (pb8).
     let later = std::time::Instant::now() + crossfx_ui::state::NOTICE_LIFETIME;
     app.poll_audio_at(later);
     assert_eq!(app.state.notification.as_deref(), Some(text.as_str()));
-    assert_eq!(app.state.notice_link, Some(NoticeLink::StepAside));
+    assert_eq!(
+        app.state.notice_link,
+        Some(NoticeLink::StepAside("Sonvect.exe".to_owned()))
+    );
     assert!(notices(&mut app).is_empty());
     let _ = engine.take_sent();
-    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside)]);
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside(
+        "Sonvect.exe".to_owned(),
+    ))]);
     assert!(
         engine
             .take_sent()
@@ -525,13 +534,17 @@ fn n10_stands_until_answered_and_step_aside_keeps_the_name_and_tells_the_engine(
     let options = crate::app::engine_start_options(&app.settings, "en");
     assert_eq!(options.known_processors, ["Sonvect.exe"]);
     // Answered: a second press does nothing, and the same name is never kept twice.
-    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside)]);
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside(
+        "Sonvect.exe".to_owned(),
+    ))]);
     assert!(engine.take_sent().is_empty());
     app.receive(AudioToUi::ProbableProcessor {
         name: "SONVECT.EXE".to_owned(),
         device: "FxSound Speakers".to_owned(),
     });
-    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside)]);
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside(
+        "SONVECT.EXE".to_owned(),
+    ))]);
     assert_eq!(app.settings.known_processors, ["Sonvect.exe"]);
 }
 
@@ -851,4 +864,213 @@ fn the_status_names_the_driver_its_edition_and_the_originals_detection() {
 /// `--status --json`, parsed.
 fn status(app: &App) -> serde_json::Value {
     serde_json::from_str(&crate::commands::status_json(app)).expect("JSON")
+}
+
+// ---- the devices' and the program's names (rev 2 §4.9; the owner's decision of 2026-12-06) ----
+
+fn names(device: Option<&str>, given_back_to: Option<&str>) -> TroubleNames {
+    TroubleNames {
+        device: device.map(str::to_owned),
+        given_back_to: given_back_to.map(str::to_owned),
+    }
+}
+
+#[test]
+fn n1_to_n3_and_n9_name_their_devices_where_the_engine_knows_them() {
+    let speakers = "Speakers (Realtek(R) Audio)";
+    let fxsound = "FxSound Speakers (FxSound Audio Enhancer)";
+    let exclusive = |direction, hold, names: &TroubleNames| {
+        LaneTrouble::Exclusive { direction, hold }.notice(Some(names))
+    };
+    // N1: the virtual device held and the real one the sound went back to.
+    assert_eq!(
+        exclusive(
+            DeviceDirection::Output,
+            Hold::VirtualDevice,
+            &names(Some(fxsound), Some(speakers))
+        ),
+        (
+            tr_args(N1_NAMED, &[fxsound, speakers]),
+            Some(NoticeLink::TryAgain)
+        )
+    );
+    // N1 needs both: with one name only, today's wording.
+    for half in [names(Some(fxsound), None), names(None, Some(speakers))] {
+        assert_eq!(
+            exclusive(DeviceDirection::Output, Hold::VirtualDevice, &half).0,
+            modes::N1
+        );
+    }
+    // N2 and N3 name the device held.
+    assert_eq!(
+        exclusive(
+            DeviceDirection::Output,
+            Hold::Device,
+            &names(Some(speakers), None)
+        )
+        .0,
+        tr_args(N2_NAMED, &[speakers])
+    );
+    for hold in [Hold::VirtualDevice, Hold::Device] {
+        assert_eq!(
+            exclusive(
+                DeviceDirection::Input,
+                hold,
+                &names(Some("CABLE In 16ch"), None)
+            )
+            .0,
+            tr_args(N3_NAMED, &["CABLE In 16ch"])
+        );
+        assert_eq!(
+            exclusive(DeviceDirection::Input, hold, &names(None, None)).0,
+            modes::N3
+        );
+    }
+    // N9 names the device; N8 names none.
+    assert_eq!(
+        LaneTrouble::Aside(Aside::AnotherSession)
+            .notice(Some(&names(Some(fxsound), None)))
+            .0,
+        tr_args(N9_NAMED, &[fxsound])
+    );
+    assert_eq!(
+        LaneTrouble::Aside(Aside::AnotherProgram)
+            .notice(Some(&names(Some(fxsound), None)))
+            .0,
+        modes::N8
+    );
+    // Every named text keeps the name whole and in its place.
+    for key in [N2_NAMED, N3_NAMED, N9_NAMED] {
+        assert_eq!(key.matches("%s").count(), 1, "{key}");
+    }
+    assert_eq!(N1_NAMED.matches("%s").count(), 2);
+}
+
+#[test]
+fn the_engines_device_names_reach_the_notices_and_stand_with_them() {
+    let (mut app, _engine) = with_engine();
+    app.set_window_shown(true);
+    let fxsound = "FxSound Speakers (FxSound Audio Enhancer)";
+    let speakers = "Speakers (Realtek(R) Audio)";
+    // The engine's names, then its error: N1 says both.
+    app.receive(AudioToUi::TroubleDevices {
+        direction: DeviceDirection::Output,
+        device: Some(fxsound.to_owned()),
+        given_back_to: Some(speakers.to_owned()),
+    });
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::VirtualDeviceInExclusiveUse.to_string(),
+    });
+    let named = tr_args(N1_NAMED, &[fxsound, speakers]);
+    assert_eq!(notices(&mut app), std::slice::from_ref(&named));
+    // It stands with its names past its four seconds.
+    let later = std::time::Instant::now() + crossfx_ui::state::NOTICE_LIFETIME;
+    app.poll_audio_at(later);
+    assert_eq!(app.state.notification.as_deref(), Some(named.as_str()));
+    // The lane processes: the names go with the hold, and the next hold without names says
+    // today's wording.
+    processing(&mut app, DeviceDirection::Output);
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::DeviceInExclusiveUse.to_string(),
+    });
+    assert_eq!(notices(&mut app), [modes::N2.to_owned()]);
+    processing(&mut app, DeviceDirection::Output);
+
+    // The microphone's names are its own lane's: N3 with the device held.
+    app.receive(AudioToUi::TroubleDevices {
+        direction: DeviceDirection::Input,
+        device: Some("Microphone (fifine)".to_owned()),
+        given_back_to: None,
+    });
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Input),
+        message: crossfx_audio::AudioError::DeviceInExclusiveUse.to_string(),
+    });
+    assert_eq!(
+        notices(&mut app),
+        [tr_args(N3_NAMED, &["Microphone (fifine)"])]
+    );
+
+    // N9 with the device another session's CrossFX uses; no name known: today's N9.
+    let (mut app, _engine) = with_engine();
+    app.receive(AudioToUi::TroubleDevices {
+        direction: DeviceDirection::Output,
+        device: Some(fxsound.to_owned()),
+        given_back_to: None,
+    });
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::SteppedAsideForAnotherSession.to_string(),
+    });
+    assert_eq!(notices(&mut app), [tr_args(N9_NAMED, &[fxsound])]);
+    app.driver_power_off();
+    app.receive(AudioToUi::TroubleDevices {
+        direction: DeviceDirection::Output,
+        device: None,
+        given_back_to: None,
+    });
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::SteppedAsideForAnotherSession.to_string(),
+    });
+    assert_eq!(notices(&mut app), [modes::N9.to_owned()]);
+}
+
+#[test]
+fn n10s_button_names_its_program_and_acts_on_it_alone() {
+    use crossfx_ui::state::{
+        STEP_ASIDE_FOR, STEP_ASIDE_NAME_CHARS, elide_program_name, step_aside_label,
+    };
+    let (mut app, engine) = with_engine();
+    app.set_window_shown(true);
+    app.receive(AudioToUi::ProbableProcessor {
+        name: "SteelSeriesSonar.exe".to_owned(),
+        device: "FxSound Speakers".to_owned(),
+    });
+    let link = app.state.notice_link.clone().expect("N10's button");
+    assert_eq!(
+        link,
+        NoticeLink::StepAside("SteelSeriesSonar.exe".to_owned())
+    );
+    // The button names the program, elided; the notice keeps the whole name.
+    assert_eq!(link.label(), step_aside_label("SteelSeriesSonar.exe"));
+    assert_eq!(
+        link.label(),
+        crossfx_core::i18n::tr_args(
+            STEP_ASIDE_FOR,
+            &[&elide_program_name("SteelSeriesSonar.exe")]
+        )
+    );
+    let elided = elide_program_name("SteelSeriesSonar.exe");
+    assert_eq!(elided.chars().count(), STEP_ASIDE_NAME_CHARS);
+    assert!(
+        elided.ends_with('…') && "SteelSeriesSonar.exe".starts_with(elided.trim_end_matches('…'))
+    );
+    assert_eq!(elide_program_name("Sonar.exe"), "Sonar.exe");
+    assert!(
+        app.state
+            .notification
+            .as_deref()
+            .is_some_and(|text| text.contains("SteelSeriesSonar.exe"))
+    );
+    // A button of another program's notice (answered or replaced) does nothing.
+    let _ = engine.take_sent();
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::StepAside(
+        "Other.exe".to_owned(),
+    ))]);
+    assert!(engine.take_sent().is_empty());
+    assert!(app.settings.known_processors.is_empty());
+    // Its own acts on it.
+    app.receive(AudioToUi::ProbableProcessor {
+        name: "SteelSeriesSonar.exe".to_owned(),
+        device: "FxSound Speakers".to_owned(),
+    });
+    app.handle(&[UiAction::OpenNoticeLink(link)]);
+    assert_eq!(
+        engine.take_sent(),
+        [UiToAudio::StepAsideFor("SteelSeriesSonar.exe".to_owned())]
+    );
+    assert_eq!(app.settings.known_processors, ["SteelSeriesSonar.exe"]);
 }

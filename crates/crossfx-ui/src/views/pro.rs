@@ -274,7 +274,7 @@ pub fn show(
         notice_bubble(
             ui,
             text,
-            state.notice_link,
+            state.notice_link.as_ref(),
             palette,
             at(origin, layout::pro::notification()),
             &mut response,
@@ -348,7 +348,7 @@ pub fn notice_rect(max: Rect, text_width: f32, rows: usize) -> Rect {
 fn notice_bubble(
     ui: &Ui,
     text: &str,
-    link: Option<NoticeLink>,
+    link: Option<&NoticeLink>,
     palette: Palette,
     max: Rect,
     response: &mut UiResponse,
@@ -454,7 +454,7 @@ fn notice_bubble(
             response.push(UiAction::HoldNotice);
         }
         if hit.clicked() {
-            response.push(UiAction::OpenNoticeLink(link));
+            response.push(UiAction::OpenNoticeLink(link.clone()));
         }
         let _ = hit.on_hover_text(link.note());
     }

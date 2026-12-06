@@ -618,12 +618,22 @@ fn e3s_driver_variant_and_its_links_fit_the_lite_strip_in_every_language() {
 
 #[test]
 fn the_driver_notices_buttons_leave_the_lite_strip_most_of_its_room_in_every_language() {
-    // N1–N3 and N8 carry "Try again", N10 carries "Step aside": a button beside a one-line text
-    // that the strip elides to what the button leaves. The button itself is never elided, so in
-    // every language it takes at most a third of the strip at the size the strip sets its line in
-    // (the notice's whole text is the strip's tooltip).
+    // N1–N3 and N8 carry "Try again", N10 carries "Step aside for <name>": a button beside a
+    // one-line text that the strip elides to what the button leaves. The button itself is never
+    // elided as a whole, so in every language "Try again" takes at most a third of the strip at the
+    // size the strip sets its line in (the notice's whole text is the strip's tooltip). N10's names
+    // the program, elided to STEP_ASIDE_NAME_CHARS (rev 2 §4.9; the owner's decision of
+    // 2026-12-06), and takes at most half: the worst case is that many of the widest characters a
+    // name can have, in the widest table.
     use crossfx_core::i18n::{Catalogue, LANGUAGES};
-    use crossfx_ui::state::{STEP_ASIDE_LINK, TRY_AGAIN_LINK};
+    use crossfx_ui::state::{
+        STEP_ASIDE_FOR, STEP_ASIDE_LINK, STEP_ASIDE_NAME_CHARS, TRY_AGAIN_LINK, elide_program_name,
+    };
+    let worst_names: Vec<String> = ["W", "M", "Ш", "Щ", "中", "ש", "م"]
+        .iter()
+        .map(|c| elide_program_name(&c.repeat(STEP_ASIDE_NAME_CHARS + 5)))
+        .collect();
+    let mut widest = (0.0_f32, String::new());
     use crossfx_ui::views::lite::{NOTICE_FONT_PX, NOTICE_LINK_GAP};
     let room = crossfx_ui::layout::lite::notification().width() - 1.0;
     let font = crossfx_ui::views::pro::caption_font(NOTICE_FONT_PX);
@@ -633,8 +643,18 @@ fn the_driver_notices_buttons_leave_the_lite_strip_most_of_its_room_in_every_lan
     ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
         for language in &LANGUAGES {
             let table = Catalogue::for_language(language);
-            for key in [TRY_AGAIN_LINK, STEP_ASIDE_LINK] {
-                let label = table.get(key).unwrap_or(key).to_owned();
+            let step_aside = table.get(STEP_ASIDE_FOR).unwrap_or(STEP_ASIDE_FOR);
+            // A plain button takes at most a third of the strip; N10's with its elided name at most
+            // half, leaving the notice's text the other half.
+            let labels = [TRY_AGAIN_LINK, STEP_ASIDE_LINK]
+                .iter()
+                .map(|key| (table.get(key).unwrap_or(key).to_owned(), 3.0))
+                .chain(
+                    worst_names
+                        .iter()
+                        .map(|name| (step_aside.replacen("%s", name, 1), 2.0)),
+                );
+            for (label, share) in labels {
                 let width = ui
                     .painter()
                     .layout_no_wrap(
@@ -645,7 +665,10 @@ fn the_driver_notices_buttons_leave_the_lite_strip_most_of_its_room_in_every_lan
                     .size()
                     .x
                     + NOTICE_LINK_GAP;
-                if width > room / 3.0 {
+                if width > widest.0 {
+                    widest = (width, format!("{}: {label}", language.code));
+                }
+                if width > room / share {
                     problems.push(format!(
                         "{}: {label:?} takes {width:.0} of the strip's {room}",
                         language.code
@@ -655,6 +678,10 @@ fn the_driver_notices_buttons_leave_the_lite_strip_most_of_its_room_in_every_lan
         }
     })
     .drop_without_applying_deltas();
+    eprintln!(
+        "the widest button: {:.0} of the strip's {room} ({})",
+        widest.0, widest.1
+    );
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 

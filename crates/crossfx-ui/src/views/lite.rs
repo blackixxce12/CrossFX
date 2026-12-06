@@ -134,7 +134,7 @@ pub fn show(
         notice_strip(
             ui,
             text,
-            state.notice_link,
+            state.notice_link.as_ref(),
             palette,
             at(origin, layout::lite::notification()),
             &mut response,
@@ -157,7 +157,7 @@ pub const NOTICE_LINK_GAP: f32 = 12.0;
 fn notice_strip(
     ui: &Ui,
     text: &str,
-    link: Option<NoticeLink>,
+    link: Option<&NoticeLink>,
     palette: Palette,
     strip: Rect,
     response: &mut UiResponse,
@@ -232,7 +232,7 @@ fn notice_strip(
             response.push(UiAction::HoldNotice);
         }
         if hit.clicked() {
-            response.push(UiAction::OpenNoticeLink(link));
+            response.push(UiAction::OpenNoticeLink(link.clone()));
         }
         let _ = hit.on_hover_text(link.note());
     }

@@ -40,11 +40,11 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{DriverState, Entry, Reason, Resolution, UpgradeNotice};
-use crossfx_core::i18n::tr;
+use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::messages::UiToAudio;
 use crossfx_ui::modes::{
-    self, DriverNotice, N1, N2, N3, N8, N9, N11, STOPPED_EXCLUSIVE, STOPPED_OTHER_SESSION,
-    WAITING_FOR_THE_ORIGINAL,
+    self, DriverNotice, N1, N1_NAMED, N2, N2_NAMED, N3, N3_NAMED, N8, N9, N9_NAMED, N11,
+    STOPPED_EXCLUSIVE, STOPPED_OTHER_SESSION, WAITING_FOR_THE_ORIGINAL,
 };
 use crossfx_ui::state::NoticeLink;
 
@@ -127,27 +127,59 @@ impl LaneTrouble {
         }
     }
 
-    /// The notice: its text, translated, and its button.
+    /// The notice: its text, translated, with the devices' names where the engine gave them
+    /// (N1–N3, N9; the driver design rev 2 §4.9, the owner's decision of 2026-12-06), and its
+    /// button. Without a name, the wording without one.
     #[must_use]
-    pub fn notice(self) -> (String, Option<NoticeLink>) {
+    pub fn notice(self, names: Option<&TroubleNames>) -> (String, Option<NoticeLink>) {
+        let device = names.and_then(|names| names.device.as_deref());
+        // Each key spelled out at its call, so that the translations' scan reads it.
         match self {
             Self::Exclusive {
                 direction: DeviceDirection::Output,
                 hold: Hold::VirtualDevice,
-            } => (tr(N1), Some(NoticeLink::TryAgain)),
+            } => {
+                let given_back_to = names.and_then(|names| names.given_back_to.as_deref());
+                let text = match (device, given_back_to) {
+                    (Some(device), Some(real)) => tr_args(N1_NAMED, &[device, real]),
+                    _ => tr(N1),
+                };
+                (text, Some(NoticeLink::TryAgain))
+            }
             Self::Exclusive {
                 direction: DeviceDirection::Output,
                 hold: Hold::Device,
-            } => (tr(N2), Some(NoticeLink::TryAgain)),
+            } => (
+                device.map_or_else(|| tr(N2), |device| tr_args(N2_NAMED, &[device])),
+                Some(NoticeLink::TryAgain),
+            ),
             Self::Exclusive {
                 direction: DeviceDirection::Input,
                 ..
-            } => (tr(N3), Some(NoticeLink::TryAgain)),
+            } => (
+                device.map_or_else(|| tr(N3), |device| tr_args(N3_NAMED, &[device])),
+                Some(NoticeLink::TryAgain),
+            ),
             Self::Aside(Aside::AnotherProgram) => (tr(N8), Some(NoticeLink::TryAgain)),
             // Nothing to try: it frees when that user signs out or switches away.
-            Self::Aside(Aside::AnotherSession) => (tr(N9), None),
+            Self::Aside(Aside::AnotherSession) => (
+                device.map_or_else(|| tr(N9), |device| tr_args(N9_NAMED, &[device])),
+                None,
+            ),
         }
     }
+}
+
+/// The devices a lane trouble's notice names ([`AudioToUi::TroubleDevices`]), kept with the
+/// trouble while it stands.
+///
+/// [`AudioToUi::TroubleDevices`]: crossfx_core::messages::AudioToUi::TroubleDevices
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TroubleNames {
+    /// The device held, or the one another session's CrossFX uses.
+    pub device: Option<String>,
+    /// N1's real device, which the sound went back to.
+    pub given_back_to: Option<String>,
 }
 
 /// What a kept notice records once it has been in sight (pb3).
@@ -185,6 +217,13 @@ pub(super) struct DriverSurface {
     pub(super) exclusive: [Option<Hold>; 2],
     /// Why the output lane stands aside, until it processes again.
     pub(super) aside: Option<Aside>,
+    /// Per lane, the devices the engine named for the next trouble ([`TroubleNames`]), until
+    /// that trouble is heard.
+    pub(super) heard_names: [Option<TroubleNames>; 2],
+    /// Per lane, the devices [`Self::exclusive`]'s notice names.
+    pub(super) exclusive_names: [Option<TroubleNames>; 2],
+    /// The devices [`Self::aside`]'s notice names.
+    pub(super) aside_names: Option<TroubleNames>,
     /// The program notice N10 last named and the notice's text, until it is answered: what
     /// "Step aside" stands aside for.
     pub(super) processor: Option<(String, String)>,
@@ -321,13 +360,19 @@ impl App {
         let Some(trouble) = LaneTrouble::of(direction, message) else {
             return false;
         };
+        let names =
+            self.driver.heard_names[slot(direction.unwrap_or(DeviceDirection::Output))].take();
         match trouble {
             LaneTrouble::Exclusive { direction, hold } => {
                 self.driver.exclusive[slot(direction)] = Some(hold);
+                self.driver.exclusive_names[slot(direction)].clone_from(&names);
             }
-            LaneTrouble::Aside(aside) => self.driver.aside = Some(aside),
+            LaneTrouble::Aside(aside) => {
+                self.driver.aside = Some(aside);
+                self.driver.aside_names.clone_from(&names);
+            }
         }
-        let (text, link) = trouble.notice();
+        let (text, link) = trouble.notice(names.as_ref());
         // A new trouble stands again, whatever was dismissed before.
         self.driver.standing_dismissed = false;
         self.driver.standing_said = Some(text.clone());
@@ -338,10 +383,28 @@ impl App {
         true
     }
 
+    /// The devices the engine names for `direction`'s next trouble ([`TroubleNames`]): kept until
+    /// that error is heard ([`Self::lane_trouble_heard`]).
+    pub(super) fn trouble_devices(
+        &mut self,
+        direction: DeviceDirection,
+        device: Option<String>,
+        given_back_to: Option<String>,
+    ) {
+        self.driver.heard_names[slot(direction)] = Some(TroubleNames {
+            device,
+            given_back_to,
+        });
+    }
+
     /// `direction`'s lane processes again: whatever held it, or made it stand aside, is over.
     pub(super) fn lane_processes(&mut self, direction: DeviceDirection) {
         let held = self.driver.exclusive[slot(direction)].take().is_some();
+        self.driver.exclusive_names[slot(direction)] = None;
         let aside = direction == DeviceDirection::Output && self.driver.aside.take().is_some();
+        if direction == DeviceDirection::Output {
+            self.driver.aside_names = None;
+        }
         if held || aside {
             self.tray_stale = true;
             self.take_down_the_stale_standing_notice();
@@ -357,6 +420,9 @@ impl App {
             self.driver.exclusive.iter().any(Option::is_some) || self.driver.aside.is_some();
         self.driver.exclusive = [None, None];
         self.driver.aside = None;
+        self.driver.exclusive_names = [None, None];
+        self.driver.aside_names = None;
+        self.driver.heard_names = [None, None];
         if latched {
             self.tray_stale = true;
             self.take_down_the_stale_standing_notice();
@@ -426,15 +492,21 @@ impl App {
                 hold,
             }
         });
+        let names = |trouble: &LaneTrouble| match trouble {
+            LaneTrouble::Exclusive { direction, .. } => {
+                self.driver.exclusive_names[slot(*direction)].as_ref()
+            }
+            LaneTrouble::Aside(_) => self.driver.aside_names.as_ref(),
+        };
         output
             .or(aside)
             .or(input)
-            .map(LaneTrouble::notice)
+            .map(|trouble| trouble.notice(names(&trouble)))
             .or_else(|| {
                 self.driver
                     .processor
                     .as_ref()
-                    .map(|(_, text)| (text.clone(), Some(NoticeLink::StepAside)))
+                    .map(|(name, text)| (text.clone(), Some(NoticeLink::StepAside(name.clone()))))
             })
     }
 
@@ -519,22 +591,29 @@ impl App {
     pub(super) fn probable_processor(&mut self, name: String, device: &str) {
         log::info!("{name} may also process the sound of {device}: notice N10");
         let text = modes::n10(&name, device);
-        self.driver.processor = Some((name, text.clone()));
+        self.driver.processor = Some((name.clone(), text.clone()));
         self.driver.standing_dismissed = false;
         if self.in_sight() {
             self.driver.standing_said = Some(text.clone());
             self.raise_notice(text);
-            self.state.notice_link = Some(NoticeLink::StepAside);
+            self.state.notice_link = Some(NoticeLink::StepAside(name));
         }
     }
 
-    /// "Step aside" (N10): the engine stands aside for the program now, and the next starts know
-    /// it from the settings.
-    pub(super) fn step_aside_for_the_processor(&mut self) {
+    /// "Step aside for <name>" (N10): the engine stands aside for `name`, the program of the notice
+    /// the button sat on (its payload), now, and the next starts know it from the settings. Only
+    /// while that notice is unanswered: a button of a notice answered already does nothing.
+    pub(super) fn step_aside_for_the_processor(&mut self, name: String) {
         self.state.dismiss_notification();
-        let Some((name, _)) = self.driver.processor.take() else {
+        let pending = self
+            .driver
+            .processor
+            .as_ref()
+            .is_some_and(|(pending, _)| pending.eq_ignore_ascii_case(&name));
+        if !pending {
             return;
-        };
+        }
+        self.driver.processor = None;
         if !self
             .settings
             .known_processors

@@ -43,6 +43,19 @@ pub const N2: &str = "The playback device is in exclusive use by another app, so
 pub const N3: &str = "The microphone or its virtual cable is in exclusive use by another app, so \
                       CrossFX is not processing the microphone. Close that app, then click Try \
                       again.";
+/// N1 with the devices' names (the driver design rev 2 §4.9; the owner's decision of 2026-12-06):
+/// the virtual device held, then the real device the sound went back to, each as the Sound control
+/// panel names it. [`N1`] where a name is not known.
+pub const N1_NAMED: &str = "Another app is using “%s” in exclusive mode, so CrossFX stopped and \
+                            gave the sound back to “%s”. Close that app or turn off its exclusive \
+                            mode, then click Try again.";
+/// N2 with the real device's name; [`N2`] where it is not known.
+pub const N2_NAMED: &str = "“%s” is in exclusive use by another app, so CrossFX is not processing \
+                            it. Close that app, then click Try again.";
+/// N3 with the name of the device held (the microphone, or the cable the microphone lane plays
+/// into); [`N3`] where it is not known.
+pub const N3_NAMED: &str = "“%s” is in exclusive use by another app, so CrossFX is not processing \
+                            the microphone. Close that app, then click Try again.";
 /// N4: the FxSound driver the effective entry ran on is gone (once per loss; in 1.1.0 on every
 /// loss, D31). It offers no APO and no administrator prompt.
 pub const N4: &str = "The FxSound driver is not installed. Run CrossFX's setup program (or change \
@@ -93,6 +106,9 @@ pub const N8: &str = "Another program uses the FxSound driver's device and proce
 /// N9: CrossFX in another user's session holds the lane, or this session is not the console's.
 pub const N9: &str = "CrossFX in another user's session is using the virtual device, so CrossFX \
                       has stepped aside here.";
+/// N9 with the name of the device the other session's CrossFX uses; [`N9`] where it is not known.
+pub const N9_NAMED: &str = "CrossFX in another user's session is using “%s”, so CrossFX has \
+                            stepped aside here.";
 /// N10: a probable other processor; `%s` the program, then the FxSound device's name.
 pub const N10: &str = "%s may also be processing the sound of “%s”. If it is, CrossFX can step \
                        aside for it so that nothing is processed twice.";

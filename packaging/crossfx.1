@@ -2096,7 +2096,8 @@ in the settings file), the window whenever it happens. CrossFX never reads or
 changes the original's files, settings, driver or start-up entry.
 .PP
 A lane whose device another application holds in exclusive mode stops, gives
-the default back and waits, without retrying on a timer, until something
+the default back and waits (its notice names the device as the Sound control
+panel shows it), without retrying on a timer, until something
 changes or \(lqTry again\(rq is clicked in its notice, which stays in the window
 until then unless it is closed
 .RB ( exclusive_hold
@@ -2104,7 +2105,7 @@ in the status). The output lane also stands aside, and says so, while CrossFX
 in another user's session uses the FxSound device or this session is not the
 console's, and while another program processes the FxSound device's sound; a
 program that plays both to that device and to the real device is named, with
-\(lqStep aside\(rq, in a notice that stays until it is answered or closed, which
+a \(lqStep aside for\(rq button that names it too, in a notice that stays until it is answered or closed, which
 CrossFX remembers
 .RB ( known_processors
 in the settings file). When the FxSound driver the mode ran on goes away, is

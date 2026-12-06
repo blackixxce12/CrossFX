@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use crossfx_core::DeviceDirection;
 use crossfx_core::messages::AudioToUi;
 
-use super::endpoints::VirtualKind;
+use super::endpoints::{self, VirtualKind};
 use super::{Engine, Stop, System};
 use crate::AudioError;
 use crate::devices::Selection;
@@ -137,7 +137,48 @@ impl<S: System> Engine<S> {
         let lane = self.lanes.get_mut(direction);
         lane.held = lane.target.is_some();
         lane.dormant = false;
-        self.report_error(direction, AudioError::SteppedAsideForAnotherSession);
+        // N9 names the device the other session's CrossFX uses (the driver design rev 2 §4.9): the
+        // lane's virtual device, or, before the lane has stood on one, the one its plan would take
+        // (read only; nothing is claimed here).
+        let render = match self.lanes.get(direction).virtual_device.as_ref() {
+            Some(device) => Some(device.render.clone()),
+            None => {
+                let input_on = self
+                    .lanes
+                    .input
+                    .virtual_device
+                    .as_ref()
+                    .map(|device| device.render.as_str());
+                endpoints::plan(
+                    &self.endpoints,
+                    self.output_kinds(),
+                    self.lanes.output.enabled,
+                    input_on,
+                    |id| self.in_users_use(id),
+                )
+                .get(direction)
+                .map(|device| device.render.clone())
+                // Outside the console session the FxSound entries do not run here, so the plan
+                // takes none of them: the output lane's is then the FxSound device itself.
+                .or_else(|| {
+                    (direction == DeviceDirection::Output)
+                        .then(|| {
+                            self.endpoints.iter().find(|endpoint| {
+                                endpoint.direction == DeviceDirection::Output
+                                    && endpoint.virtual_kind() == Some(VirtualKind::FxSound)
+                            })
+                        })
+                        .flatten()
+                        .map(|endpoint| endpoint.id.clone())
+                })
+            }
+        };
+        let device = render.and_then(|render| self.known_name(&render));
+        self.report_error_about(
+            direction,
+            AudioError::SteppedAsideForAnotherSession,
+            Some((device, None)),
+        );
         true
     }
 

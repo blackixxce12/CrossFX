@@ -1012,3 +1012,37 @@ fn a_devnode_at_the_record_s_freed_instance_id_is_not_the_record_s() {
     );
     assert_eq!(h.engine.record_endpoint(), None);
 }
+
+/// N9 names the device the other session's CrossFX uses, where the lane has its virtual device
+/// (rev 2 §4.9; the owner's decision of 2026-12-06), just before its error.
+#[test]
+fn outside_the_console_session_the_stand_aside_names_what_it_has() {
+    let mut h = harness();
+    h.fake().console = false;
+    h.start();
+    let messages = h.messages();
+    let at = messages
+        .iter()
+        .position(|message| {
+            matches!(message, AudioToUi::Error { message, .. }
+                if *message == AudioError::SteppedAsideForAnotherSession.to_string())
+        })
+        .expect("N9's error");
+    assert!(
+        at > 0
+            && matches!(
+                &messages[at - 1],
+                AudioToUi::TroubleDevices {
+                    given_back_to: None,
+                    ..
+                }
+            ),
+        "{messages:?}"
+    );
+    assert!(
+        matches!(&messages[at - 1], AudioToUi::TroubleDevices { device: Some(name), .. }
+            if *name == fxsound().friendly_name),
+        "N9 names the FxSound device the lane would stand on: {:?}",
+        messages[at - 1]
+    );
+}

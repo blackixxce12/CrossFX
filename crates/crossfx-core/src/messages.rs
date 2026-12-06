@@ -1147,6 +1147,18 @@ pub enum AudioToUi {
     /// name. Sent once per name in a run; nothing is done on it alone — the answer is
     /// [`UiToAudio::StepAsideFor`].
     ProbableProcessor { name: String, device: String },
+    /// The devices the lane `direction`'s next [`AudioToUi::Error`] is about, by the friendly
+    /// names the Sound control panel shows (Windows only; the driver design rev 2 §4.9, notices
+    /// N1–N3 and N9; the owner's decision of 2026-12-06): sent just before the error that a lane
+    /// is held in exclusive mode or stands aside for another user's session, and only with it.
+    /// `device` is the device held, or the one the other session uses; `given_back_to` the real
+    /// device the sound went back to (N1). `None` where the engine knows no name (a device gone
+    /// meanwhile): the notice then keeps its wording without one. Nothing of it is kept.
+    TroubleDevices {
+        direction: DeviceDirection,
+        device: Option<String>,
+        given_back_to: Option<String>,
+    },
 }
 
 /// What the Windows microphone lane's echo canceller found ([`AudioToUi::EchoCancelStats`]).

@@ -1298,6 +1298,12 @@ impl App {
             AudioToUi::ProbableProcessor { name, device } => {
                 self.probable_processor(name, &device);
             }
+            // The devices the lane's next error names (N1–N3, N9; the driver design rev 2 §4.9).
+            AudioToUi::TroubleDevices {
+                direction,
+                device,
+                given_back_to,
+            } => self.trouble_devices(direction, device, given_back_to),
         }
     }
 
@@ -1661,7 +1667,9 @@ impl App {
             UiAction::HoldNotice => self.state.hold_notification(Instant::now()),
             // The driver's notices act rather than open a page (the driver design §4.6, §4.7).
             UiAction::OpenNoticeLink(NoticeLink::TryAgain) => self.try_the_device_again(),
-            UiAction::OpenNoticeLink(NoticeLink::StepAside) => self.step_aside_for_the_processor(),
+            UiAction::OpenNoticeLink(NoticeLink::StepAside(name)) => {
+                self.step_aside_for_the_processor(name);
+            }
             UiAction::OpenNoticeLink(link) => match link.url() {
                 Some(url) => self.open_link(url),
                 // The browser script's page is CrossFX's own, made for this click (design §5.2).

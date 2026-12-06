@@ -6,7 +6,7 @@
 //! an action into a real effect — writing a preset, retuning the engine, switching a device — so
 //! the whole UI crate stays free of audio and file-system dependencies and can be tested headless.
 
-use crossfx_core::i18n::tr;
+use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::{
     AudioDevice, DenoiseLevel, DeviceDirection, DspCompat, Effect, EqBand, ReverbStrength,
     SpectrumFrame, SpeedMode, SpeedRates, ThemeMode, ViewMode, WindowsLook, WindowsParity,
@@ -28,7 +28,7 @@ pub const VB_CABLE_EXPLAINED: &str = "VB-CABLE is VB-Audio's donationware, which
 yourself (administrator rights; Windows may ask for a restart). It is not part of CrossFX.";
 
 /// A link a notice offers beside its text, as a button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeLink {
     /// VB-Audio's page for VB-CABLE ([`VB_CABLE_PAGE`]), with a notice that CrossFX has no
     /// virtual device to work through, on a Windows whose active endpoints hold no virtual cable
@@ -52,18 +52,50 @@ pub enum NoticeLink {
     /// for another application's exclusive use, or stood aside in a fight over the FxSound device,
     /// makes one attempt again (`UiToAudio::Restart`).
     TryAgain,
-    /// "Step aside", with notice N10 (the driver design §4.7): CrossFX stands aside for the
-    /// program the notice names, now and at later starts. The name is the application's to keep;
-    /// the button carries none.
-    StepAside,
+    /// "Step aside for <name>", with notice N10 (the driver design §4.7; rev 2 §4.9, the owner's
+    /// decision of 2026-12-06): CrossFX stands aside for the program the notice names, now and at
+    /// later starts. The payload is that program, as the notice names it: the button shows it
+    /// ([`step_aside_label`], elided to [`STEP_ASIDE_NAME_CHARS`]) and acts on it.
+    StepAside(String),
 }
 
 /// The button of the notices N1–N3 and N8.
 pub const TRY_AGAIN_LINK: &str = "Try again";
 /// What [`TRY_AGAIN_LINK`] does, on hover.
 pub const TRY_AGAIN_NOTE: &str = "CrossFX tries the device again.";
-/// The button of notice N10.
+/// The button of notice N10, before it named the program; kept for the hover text's place and as
+/// the label where no name is known.
 pub const STEP_ASIDE_LINK: &str = "Step aside";
+/// The button of notice N10 with the program it stands aside for (rev 2 §4.9; the owner's
+/// decision of 2026-12-06): `%s` is the program's name, elided to [`STEP_ASIDE_NAME_CHARS`].
+pub const STEP_ASIDE_FOR: &str = "Step aside for %s";
+/// The most characters of the program's name the button shows, an ellipsis included: the Lite
+/// window's one-line strip has to keep room for the notice's text beside it (its fit test bounds
+/// the widest table with the widest name this allows, at most half the strip). The notice's text
+/// keeps the whole name.
+pub const STEP_ASIDE_NAME_CHARS: usize = 12;
+
+/// The program's name as the "Step aside for" button shows it: whole up to
+/// [`STEP_ASIDE_NAME_CHARS`] characters, else its first characters and an ellipsis, that many in
+/// all.
+#[must_use]
+pub fn elide_program_name(name: &str) -> String {
+    if name.chars().count() <= STEP_ASIDE_NAME_CHARS {
+        return name.to_owned();
+    }
+    let mut short: String = name.chars().take(STEP_ASIDE_NAME_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
+/// The "Step aside for" button's label for `name`, translated, the name elided.
+#[must_use]
+pub fn step_aside_label(name: &str) -> String {
+    if name.is_empty() {
+        return tr(STEP_ASIDE_LINK);
+    }
+    tr_args(STEP_ASIDE_FOR, &[&elide_program_name(name)])
+}
 /// What [`STEP_ASIDE_LINK`] does, on hover.
 pub const STEP_ASIDE_NOTE: &str = "CrossFX stops processing the FxSound device while that program \
                                    plays to it, now and at later starts.";
@@ -102,7 +134,7 @@ pub const CROSSFX_RELEASES_NOTE: &str = "Opens the page of CrossFX's latest rele
 impl NoticeLink {
     /// The button's label, translated.
     #[must_use]
-    pub fn label(self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::VbCable => tr(GET_VB_CABLE),
             Self::BrowserScript => tr(INSTALL_SCRIPT_LINK),
@@ -110,20 +142,20 @@ impl NoticeLink {
             Self::CrossfxSetup => tr(DOWNLOAD_SETUP_LINK),
             Self::CrossfxReleases => tr(CROSSFX_RELEASES_LINK),
             Self::TryAgain => tr(TRY_AGAIN_LINK),
-            Self::StepAside => tr(STEP_ASIDE_LINK),
+            Self::StepAside(name) => step_aside_label(name),
         }
     }
 
     /// What the button says on hover, translated: the note that goes with the link.
     #[must_use]
-    pub fn note(self) -> String {
+    pub fn note(&self) -> String {
         match self {
             Self::VbCable => tr(VB_CABLE_EXPLAINED),
             Self::BrowserScript => tr(INSTALL_SCRIPT_NOTE),
             Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_NOTE),
             Self::CrossfxSetup | Self::CrossfxReleases => tr(CROSSFX_RELEASES_NOTE),
             Self::TryAgain => tr(TRY_AGAIN_NOTE),
-            Self::StepAside => tr(STEP_ASIDE_NOTE),
+            Self::StepAside(_) => tr(STEP_ASIDE_NOTE),
         }
     }
 
@@ -131,13 +163,14 @@ impl NoticeLink {
     /// browser script's page is CrossFX's own, made fresh for each click, and "Try again" and "Step
     /// aside" open no page (`None`): the application acts on them.
     #[must_use]
-    pub const fn url(self) -> Option<&'static str> {
+    pub const fn url(&self) -> Option<&'static str> {
         match self {
             Self::VbCable => Some(VB_CABLE_PAGE),
             Self::CrossfxSetup | Self::CrossfxReleases => Some(CROSSFX_RELEASES_PAGE),
-            Self::BrowserScript | Self::BrowserScriptUpdate | Self::TryAgain | Self::StepAside => {
-                None
-            }
+            Self::BrowserScript
+            | Self::BrowserScriptUpdate
+            | Self::TryAgain
+            | Self::StepAside(_) => None,
         }
     }
 }

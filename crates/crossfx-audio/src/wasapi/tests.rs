@@ -6585,3 +6585,48 @@ fn every_lane_mode_keeps_its_invariants() {
         );
     }
 }
+
+/// The names the notices N1 and N2 show (rev 2 §4.9; the owner's decision of 2026-12-06): just
+/// before the error, and only with it, the friendly names of the device held and, for N1, of the
+/// real device the sound went back to.
+#[test]
+fn an_exclusive_hold_names_its_devices_just_before_its_error() {
+    let names = |messages: &[AudioToUi]| -> Vec<(Option<String>, Option<String>)> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                AudioToUi::TroubleDevices {
+                    direction,
+                    device,
+                    given_back_to,
+                } if *direction == OUT => Some((device.clone(), given_back_to.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let just_before_the_error = |messages: &[AudioToUi]| {
+        messages.windows(2).any(|pair| {
+            matches!(pair[0], AudioToUi::TroubleDevices { .. })
+                && matches!(pair[1], AudioToUi::Error { .. })
+        })
+    };
+    let mut h = harness_holding(&fxsound().id);
+    h.start();
+    many_ticks(&mut h);
+    let messages = h.messages();
+    assert_eq!(
+        names(&messages),
+        [(
+            Some(fxsound().friendly_name),
+            Some(speakers().friendly_name)
+        )]
+    );
+    assert!(just_before_the_error(&messages), "{messages:?}");
+
+    let mut h = harness_holding(&speakers().id);
+    h.start();
+    many_ticks(&mut h);
+    let messages = h.messages();
+    assert_eq!(names(&messages), [(Some(speakers().friendly_name), None)]);
+    assert!(just_before_the_error(&messages), "{messages:?}");
+}
