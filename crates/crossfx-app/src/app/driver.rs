@@ -240,6 +240,11 @@ pub(super) struct DriverSurface {
     pub(super) crash_toasted: bool,
     /// The tray's trouble line as the tray last drew it (pb7).
     pub(super) tray_trouble_drawn: Option<String>,
+    /// Where N11's line in the guard's log goes instead of `Settings::local_dir()`: the tests'
+    /// own folder ([`App::headless_for_tests`]), so that a test never writes the user's profile;
+    /// `None` in a real run.
+    #[cfg(windows)]
+    pub(super) local_dir_for_tests: Option<std::path::PathBuf>,
 }
 
 /// The index of `direction` in [`DriverSurface::exclusive`].
@@ -708,7 +713,11 @@ impl App {
         let text = tr(N11);
         log::info!("notice N11: {}", N11);
         #[cfg(windows)]
-        if let Some(dir) = crossfx_core::Settings::local_dir()
+        if let Some(dir) = self
+            .driver
+            .local_dir_for_tests
+            .clone()
+            .or_else(crossfx_core::Settings::local_dir)
             && let Ok(mut log) = crate::guard::open_log(&dir)
         {
             use std::io::Write as _;

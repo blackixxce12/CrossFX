@@ -659,6 +659,28 @@ fn the_tray_redraws_when_its_trouble_line_changes_and_says_nothing_of_it_while_o
     assert_eq!(app.tray_trouble(), None);
 }
 
+/// N11's line goes into the guard's log in the tests' own folder, never into the user's
+/// `%LOCALAPPDATA%\CrossFX` (wave 5 fix round 1, pb13): a test run on the sitting's PC must not
+/// make CrossFX's local folder before any install.
+#[cfg(windows)]
+#[test]
+fn n11s_log_line_goes_to_the_tests_folder_not_the_users() {
+    let mut app = App::headless_for_tests();
+    let dir = app
+        .driver
+        .local_dir_for_tests
+        .clone()
+        .expect("the tests' folder");
+    assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+    assert_ne!(Some(dir.clone()), crossfx_core::Settings::local_dir());
+    app.restarted_after_a_crash();
+    let log = std::fs::read_to_string(dir.join(crate::guard::GUARD_LOG)).expect("the log");
+    assert!(log.contains(&format!(
+        "crossfx {} --after-crash: notice N11: ",
+        std::process::id()
+    )));
+}
+
 #[test]
 fn n11_is_kept_for_the_window_and_shown_once_when_it_comes_up() {
     let mut app = App::headless_for_tests();

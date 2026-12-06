@@ -3313,6 +3313,13 @@ impl App {
             audio_mode: None,
             driver: driver::DriverSurface::default(),
         };
+        // The guard's log of N11 (restarted_after_a_crash) in a folder of the tests, never the
+        // user's %LOCALAPPDATA%\CrossFX (wave 5 fix round 1, pb13).
+        #[cfg(windows)]
+        {
+            app.driver.local_dir_for_tests =
+                Some(std::env::temp_dir().join("crossfx-test-local"));
+        }
         app.start_the_stream_here();
         app
     }
