@@ -1612,3 +1612,58 @@ fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
 fn code_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter(|l| !l.trim_start().starts_with("//"))
 }
+
+/// The smoke test's last leg, the setup program's uninstall while CrossFX runs (fix round 1
+/// after wave 5, smoke-guardlog-running): CI's run 47648934265 stopped on it, as the running
+/// CrossFX's crash guard holds guard.log open for appending and .NET's WriteAllText (read-only
+/// sharing) cannot write a file another process writes. The files the uninstall removes are
+/// written before CrossFX starts and only the registry after; whatever CrossFX took away at its
+/// start is written again; the guard is seen running, and after the uninstall no process runs
+/// the installation's crossfx.exe, the guard and any restart included; every assertion of the leg
+/// stays.
+#[test]
+fn the_running_leg_seeds_before_crossfx_starts_and_sees_its_guard_end() {
+    let smoke = text("smoke-test.ps1");
+    let leg = &smoke[smoke
+        .find("# Uninstalled while CrossFX runs, as it usually is")
+        .expect("the leg")..];
+    let seed = leg
+        .find("Write-LocalFiles $localRemoved\n")
+        .expect("the removed files written");
+    let start = leg
+        .find("$running = Start-Process -FilePath (Join-Path $installDir 'crossfx.exe') -ArgumentList '--hide' -PassThru")
+        .expect("CrossFX started");
+    assert!(seed < start, "the files are written before CrossFX starts");
+    let after = &leg[start..];
+    assert!(after.contains("Set-UserData -NoLocalFiles\n"));
+    assert!(
+        !after.contains("Set-UserData\n") && !after.contains("Set-UserData -Kept"),
+        "no local file written while CrossFX runs but the ones it took away"
+    );
+    assert!(after.contains(
+        "$taken = @($localRemoved | Where-Object { -not (Test-Path -LiteralPath (Join-Path $notificationDir $_)) })"
+    ));
+    assert!(after.contains("    Write-LocalFiles $taken\n"));
+    assert!(after.contains("$_.CommandLine -like '*--guard*'"));
+    assert!(after.contains("runs without its crash guard"));
+    let uninstall = after.find("unins000.exe").expect("the uninstall");
+    let checks = &after[uninstall..];
+    for line in [
+        "Assert ($running.WaitForExit(30000)) \"the uninstaller left CrossFX (process $($running.Id)) running\"",
+        "Assert ($left.Count -eq 0) \"the uninstaller left CrossFX running:",
+        "Assert-Uninstalled 'the setup program'\n",
+        "Assert-NoEditionValues 'the setup program'",
+    ] {
+        assert!(checks.contains(line), "{line}");
+    }
+    // The helper the leg counts with: this installation's crossfx.exe, by its path.
+    assert!(smoke.contains("function Get-CrossFxProcesses {"));
+    assert!(
+        smoke.contains("Get-CimInstance -ClassName Win32_Process -Filter \"Name = 'crossfx.exe'\"")
+    );
+    // Set-UserData writes the local files unless told not to.
+    assert!(smoke.contains("function Set-UserData([switch]$Kept, [switch]$NoLocalFiles) {"));
+    assert!(
+        smoke.contains("    if (-not $NoLocalFiles) {\n        Write-LocalFiles ($localRemoved")
+    );
+}

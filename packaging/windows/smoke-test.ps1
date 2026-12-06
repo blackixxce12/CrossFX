@@ -37,7 +37,7 @@
         remove its own and only those;
       * uninstalled silently, after which the folder, the shortcut, the entry, the "CrossFX"
         value, the notifications' registration and their icon have to be gone, the neighbours
-        still there as they were written, and CrossFX not running.
+        still there as they were written, and neither CrossFX nor its crash guard running.
 
     It writes and deletes no value, key or folder but CrossFX's own and the neighbours, which it
     writes itself and deletes again, and it reads Run values one at a time, by name, never the
@@ -408,7 +408,7 @@ function Get-LocalFiles {
     return @(Get-ChildItem -LiteralPath $notificationDir -Recurse -Force | ForEach-Object { $_.FullName.Substring($prefix.Length) } | Sort-Object)
 }
 
-function Set-UserData([switch]$Kept) {
+function Set-UserData([switch]$Kept, [switch]$NoLocalFiles) {
     New-ItemProperty -LiteralPath $runKey -Name $product -Value "`"$installDir\crossfx.exe`" --hide" -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $runKey -Name $neighbourValue -Value $neighbourData -PropertyType String -Force | Out-Null
     foreach ($id in @($appUserModelId, $neighbourAppId)) {
@@ -418,8 +418,20 @@ function Set-UserData([switch]$Kept) {
     }
     New-ItemProperty -LiteralPath (Join-Path $appIdKey $appUserModelId) -Name 'IconUri' -Value (Join-Path $notificationDir 'notification.png') -PropertyType String -Force | Out-Null
     # The files the uninstall removes always; the user's files only with -Kept, as a running
-    # CrossFX may write or rewrite them itself (a seeded record of defaults would be read).
-    Write-LocalFiles ($localRemoved + $(if ($Kept) { $localKept } else { @() }))
+    # CrossFX may write or rewrite them itself (a seeded record of defaults would be read). With
+    # -NoLocalFiles none: the leg with CrossFX running seeds them before it starts (below).
+    if (-not $NoLocalFiles) {
+        Write-LocalFiles ($localRemoved + $(if ($Kept) { $localKept } else { @() }))
+    }
+}
+
+# The processes that run this installation's crossfx.exe: CrossFX and its crash guard
+# (crossfx.exe --guard <pid>, which every CrossFX instance starts; driver design section 4.8).
+function Get-CrossFxProcesses {
+    $exe = Join-Path $installDir 'crossfx.exe'
+    return @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'crossfx.exe'" | Where-Object {
+        $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $exe, [System.StringComparison]::OrdinalIgnoreCase)
+    })
 }
 
 # The local folder after a real uninstall: none of the files CrossFX keeps for itself; nothing the
@@ -635,7 +647,15 @@ Assert-Installed 'an upgrade that failed' $setupFiles $treeVersion
 Write-Host "  an upgrade that fails on $held is rolled back with nothing of the installation lost"
 
 # Uninstalled while CrossFX runs, as it usually is: it sits in the notification area once
-# started. The uninstaller has to close it, or crossfx.exe and its folder stay behind.
+# started. The uninstaller has to close it and its crash guard, or crossfx.exe and its folder
+# stay behind, or the guard's files in the local folder.
+#
+# The files the uninstall removes are written before CrossFX starts: a running CrossFX holds some
+# of them (its crash guard keeps guard.log open for appending for as long as it runs, and .NET's
+# WriteAllText, which shares a file it writes for reading only, cannot open a file another
+# process writes). Whatever CrossFX took away at its start is written again afterwards, so that
+# the uninstall finds every one of them.
+Write-LocalFiles $localRemoved
 $running = Start-Process -FilePath (Join-Path $installDir 'crossfx.exe') -ArgumentList '--hide' -PassThru
 # Held from the start: Windows PowerShell's Process otherwise has no exit code to give once the
 # process has ended.
@@ -649,11 +669,27 @@ if ($running.HasExited) {
     }
 } else {
     Write-Host "  CrossFX is running (process $($running.Id))"
+    $guards = @(Get-CrossFxProcesses | Where-Object { $_.CommandLine -like '*--guard*' })
+    Assert ($guards.Count -ge 1) "CrossFX (process $($running.Id)) runs without its crash guard"
+    Write-Host "  its crash guard is running (process $(@($guards | ForEach-Object { $_.ProcessId }) -join ', '))"
 }
-Set-UserData
+Set-UserData -NoLocalFiles
+$taken = @($localRemoved | Where-Object { -not (Test-Path -LiteralPath (Join-Path $notificationDir $_)) })
+if ($taken.Count -gt 0) {
+    Write-LocalFiles $taken
+    Write-Host "  written again after CrossFX started: $($taken -join ', ')"
+}
 Invoke-Installer (Join-Path $installDir 'unins000.exe') "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$logs\setup-uninstall.log`""
 Wait-ForSetupUninstall
 Assert ($running.WaitForExit(30000)) "the uninstaller left CrossFX (process $($running.Id)) running"
+# Nothing of CrossFX runs on: not its crash guard, and no CrossFX the guard started again (an
+# uninstall is no crash, item 18.4).
+$deadline = (Get-Date).AddSeconds(30)
+while (@(Get-CrossFxProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 250
+}
+$left = @(Get-CrossFxProcesses)
+Assert ($left.Count -eq 0) "the uninstaller left CrossFX running: $(@($left | ForEach-Object { "process $($_.ProcessId), $($_.CommandLine)" }) -join '; ')"
 Assert-Uninstalled 'the setup program'
 Assert-NoEditionValues 'the setup program'
 
