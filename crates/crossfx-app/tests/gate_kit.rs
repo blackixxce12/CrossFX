@@ -276,16 +276,14 @@ fn steps_that_start_with_the_phase_c_check() -> Vec<String> {
     let mut current: Option<String> = None;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("function ") {
-            let name = rest
-                .split(|c: char| c == ' ' || c == '{' || c == '(')
-                .next();
+            let name = rest.split([' ', '{', '(']).next();
             current = name.map(str::to_owned);
-        } else if line.contains("Assert-PhaseCStart") {
-            if let Some(name) = &current {
-                if name != "Assert-PhaseCStart" && !callers.contains(name) {
-                    callers.push(name.clone());
-                }
-            }
+        } else if line.contains("Assert-PhaseCStart")
+            && let Some(name) = &current
+            && name != "Assert-PhaseCStart"
+            && !callers.contains(name)
+        {
+            callers.push(name.clone());
         }
     }
     let mut steps = Vec::new();
