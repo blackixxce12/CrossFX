@@ -267,7 +267,7 @@ fn the_russian_checklist_holds_the_owners_decisions() {
     );
 }
 
-/// The steps whose start refuses over a leftover `ROOT\FXVAD` devnode: those that run
+/// The steps whose start refuses over a leftover driver devnode: those that run
 /// `Assert-PhaseCStart` (C1's and the three C4 installs), by way of the dispatch table.
 fn steps_that_start_with_the_phase_c_check() -> Vec<String> {
     let text = read(&kit_dir().join("kit-step.ps1")).replace("\r\n", "\n");
@@ -305,7 +305,7 @@ fn steps_that_start_with_the_phase_c_check() -> Vec<String> {
 
 #[test]
 fn section_14_sends_claude_to_no_step_that_refuses_over_a_leftover_devnode() {
-    // pc8-r: a row for "D1 refuses over a ROOT\FXVAD device left after T-M6" once told Claude to
+    // pc8-r: the row for "D1 refuses over the driver's device left after T-M6" once told Claude to
     // run C1 and C3 again, but C1's start refuses in exactly that state (and a re-run would put a
     // STOPPED result in place of the output T-M1's row stands on).
     let refusing = steps_that_start_with_the_phase_c_check();
@@ -328,7 +328,7 @@ fn section_14_sends_claude_to_no_step_that_refuses_over_a_leftover_devnode() {
     let mut rows_about_the_devnode = 0;
     for row in checklist[start..end]
         .lines()
-        .filter(|l| l.starts_with('|') && l.contains("ROOT\\FXVAD"))
+        .filter(|l| l.starts_with("| D1 ") && l.contains("остаётся устройство"))
     {
         rows_about_the_devnode += 1;
         for step in &refusing {
@@ -336,7 +336,7 @@ fn section_14_sends_claude_to_no_step_that_refuses_over_a_leftover_devnode() {
             if row.contains(&named) {
                 assert!(
                     row.contains(&format!("{named} заново не запускать")),
-                    "section 14 row names {named}, which refuses over a ROOT\\FXVAD devnode, \
+                    "section 14 row names {named}, which refuses over a leftover devnode, \
                      other than to say it is not run again: {row}"
                 );
             }
@@ -344,7 +344,7 @@ fn section_14_sends_claude_to_no_step_that_refuses_over_a_leftover_devnode() {
     }
     assert!(
         rows_about_the_devnode >= 1,
-        "section 14 has the D1 row for a leftover ROOT\\FXVAD device"
+        "section 14 has the D1 row for a leftover driver device"
     );
 }
 
