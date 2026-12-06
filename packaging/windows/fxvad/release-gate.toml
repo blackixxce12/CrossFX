@@ -28,7 +28,8 @@
 # time; the kit's record-rows step composes them from its outputs):
 #   gate rows:  installer = ["setup", "msi"]   (T-M1 and T-M6: both; T-M4 too, A1 and A2)
 #               date, machine (names no person, AGENTS.md section 2.9), crossfx_build =
-#               "CI run <id>, <version>" (the gate kit's build), apo_step = false (D25),
+#               "CI run <id>, <version>" (the gate kit's build: gh workflow run ci.yml
+#               -R blackixxce12/CrossFX --ref <branch> -f run=gate-kit), apo_step = false (D25),
 #               memory_integrity and secure_boot "on" | "off" as A0 read them (never switched,
 #               OD23, OD24), leftover_fxsound_package (DR-3: false when B6 deleted it before
 #               T-M1), notes

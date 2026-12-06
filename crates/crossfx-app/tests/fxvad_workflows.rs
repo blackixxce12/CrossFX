@@ -88,9 +88,11 @@ fn assert_read_only(name: &str, text: &str) {
 fn the_first_pin_job_runs_by_hand_only_and_keeps_nothing() {
     let name = "fxvad-first-pin.yml";
     let text = workflow(name);
+    // By hand only: directly, or through ci.yml's dispatch (run = first-pin) while main lacks this
+    // file (wave 5, ci-dispatch); never on a push, a pull request or a schedule.
     assert_eq!(
         children(&text, "on"),
-        ["workflow_dispatch"],
+        ["workflow_dispatch", "workflow_call"],
         "{name}: by hand only"
     );
     assert_read_only(name, &text);
@@ -498,7 +500,19 @@ fn t_c5_and_t_c6_wait_for_wave_2s_ci_only_pieces_and_are_wired_the_day_they_exis
 fn the_gate_kit_is_built_by_hand_in_one_job_and_never_published() {
     let name = "fxvad-gate-kit.yml";
     let text = workflow(name);
-    assert_eq!(children(&text, "on"), ["workflow_dispatch"]);
+    assert_eq!(
+        children(&text, "on"),
+        ["workflow_dispatch", "workflow_call"]
+    );
+    // The call (ci.yml's run = gate-kit) takes the same ref input as the dispatch.
+    assert_eq!(
+        text.matches(
+            "      ref:
+        description: Git ref to build; empty means "
+        )
+        .count(),
+        2
+    );
     assert_eq!(children(&text, "jobs"), ["gate-kit"]);
     assert_eq!(children(&text, "permissions"), ["contents"]);
     for banned in [
@@ -808,4 +822,100 @@ fn no_workflow_has_an_apo_input_in_1_1_0() {
             );
         }
     }
+}
+
+/// ci-dispatch (wave 5): GitHub dispatches only workflows on the default branch, and main holds
+/// 1.0.0's files until 1.1.0 is released, so ci.yml (which main has) calls the first pin and the
+/// gate's kit on a dispatch with `run`. Such a dispatch runs nothing else; a push, a pull request
+/// or a dispatch with `run = ci` runs every ordinary job as before; the two called files are
+/// called by ci.yml alone, read-only, and neither shares ci.yml's concurrency group.
+#[test]
+fn ci_dispatches_the_first_pin_and_the_gate_kit_and_nothing_else_with_them() {
+    let text = workflow("ci.yml");
+    for input in [
+        "      run:\n        description: What to run - ci (the ordinary CI), first-pin (the driver's first pin, OA2) or gate-kit (the driver gate's kit)\n        required: false\n        type: choice\n        options: [ci, first-pin, gate-kit]\n        default: ci\n",
+        "      kit_ref:\n",
+    ] {
+        assert!(text.contains(input), "ci.yml: {input}");
+    }
+    // The ordinary jobs: each runs only for ci (an empty run is a push, a pull request or a tag).
+    let ordinary = [
+        "check",
+        "test-arch",
+        "windows",
+        "workflows",
+        "packages",
+        "windows-driver-legs",
+        "manpage",
+        "userscript",
+        "browser-e2e",
+        "bitexact",
+        "audit",
+    ];
+    assert_eq!(
+        children(&text, "jobs"),
+        ordinary
+            .iter()
+            .copied()
+            .chain(["first-pin", "gate-kit"])
+            .collect::<Vec<_>>()
+    );
+    for id in ordinary {
+        let body = job(&text, id);
+        let ifs: Vec<&str> = code(body)
+            .into_iter()
+            .filter(|l| l.starts_with("    if:"))
+            .collect();
+        assert_eq!(
+            ifs,
+            ["    if: (inputs.run || 'ci') == 'ci'"],
+            "ci.yml: {id} runs on every push and for run = ci only"
+        );
+    }
+    for (id, file, run) in [
+        ("first-pin", "fxvad-first-pin.yml", "first-pin"),
+        ("gate-kit", "fxvad-gate-kit.yml", "gate-kit"),
+    ] {
+        let body = job(&text, id);
+        assert!(
+            body.contains(&format!(
+                "    if: inputs.run == '{run}'\n    uses: ./.github/workflows/{file}\n"
+            )),
+            "ci.yml: {id}"
+        );
+        assert!(
+            body.contains("    permissions:\n      contents: read\n"),
+            "ci.yml: {id} is read-only"
+        );
+        assert!(!code(body).iter().any(|l| l.contains("secrets:")), "{id}");
+        // Called by ci.yml alone.
+        for other in [
+            "packages.yml",
+            "release.yml",
+            "fxvad-drift.yml",
+            "fxvad-first-pin.yml",
+            "fxvad-gate-kit.yml",
+        ] {
+            assert!(
+                !code(&workflow(other))
+                    .iter()
+                    .any(|l| l.contains(&format!("uses: ./.github/workflows/{file}"))),
+                "{other} calls {file}"
+            );
+        }
+        // Its own concurrency group, never ci.yml's (a called workflow in its caller's group waits
+        // on itself), and never cancelled.
+        let called = workflow(file);
+        let group = code(&called)
+            .into_iter()
+            .find(|l| l.trim_start().starts_with("group:"))
+            .unwrap_or_else(|| panic!("{file}: no concurrency group"));
+        assert!(!group.contains("ci-"), "{file}: {group}");
+        assert!(called.contains("  cancel-in-progress: false\n"), "{file}");
+    }
+    assert!(job(&text, "gate-kit").contains("    with:\n      ref: ${{ inputs.kit_ref }}\n"));
+    // ci.yml's own group names the run, and only an ordinary run is cancelled by a newer one.
+    assert!(text.contains(
+        "  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.run || 'ci' }}\n  cancel-in-progress: ${{ (inputs.run || 'ci') == 'ci' }}\n"
+    ));
 }

@@ -14,3 +14,10 @@ Rules gate-kit.ps1 enforces: one level, no subfolder; no program, package, drive
 here (.exe, .msi, .dll, .sys, .cat, .inf, .zip and the like: the kit's installers come from CI's
 builds only); no name with "crashtest" or "upgradetest"; no name that a build's file or
 kit-info.txt or kit-sha256.txt already has.
+
+CI builds the kit in .github/workflows/fxvad-gate-kit.yml. Until 1.1.0 is on main, GitHub cannot
+dispatch that file directly (only workflows on the default branch), so it is started through
+ci.yml, which calls it:
+  gh workflow run ci.yml -R blackixxce12/CrossFX --ref <branch> -f run=gate-kit
+(-f kit_ref=<ref> builds another ref than the dispatched branch). The driver's first pin (OA2) is
+started the same way with -f run=first-pin.

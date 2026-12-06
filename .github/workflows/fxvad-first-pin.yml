@@ -1,5 +1,7 @@
 # The first pin of FxSound LLC's driver package (driver design rev 3 §2.4, D27; rev 2 §2.4; the
-# owner's OA2). Started by hand only, and only after the owner's «да» on that dispatch.
+# owner's OA2). Started by hand only (the owner's advance consent of 2026-12-01, AGENTS.md section
+# 2.5): before 1.1.0 is on main through ci.yml's dispatch (run = first-pin, which calls this file:
+# GitHub dispatches only workflows on the default branch), afterwards also directly.
 #
 # It fetches the package and the licences by the blobs packaging/windows/fxvad/manifest.toml pins
 # (fetch-fxvad.ps1 -FirstPin: an empty sha256 passes, every other check runs), places the INF with
@@ -14,6 +16,8 @@ name: fxvad first pin
 
 on:
   workflow_dispatch:
+  # Called only by ci.yml's dispatch with run = first-pin (wave 5, ci-dispatch).
+  workflow_call:
 
 permissions:
   contents: read

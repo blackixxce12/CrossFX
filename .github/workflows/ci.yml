@@ -8,6 +8,31 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      # What a dispatch runs (wave 5, ci-dispatch). GitHub dispatches only a workflow whose file is
+      # on the default branch, and main holds 1.0.0's ci.yml, packages.yml and release.yml until
+      # 1.1.0 is released; the driver's first pin (OA2) and the gate's kit must run before that, from
+      # the feature or release branch, and nothing may reach main early (its last push stays a
+      # fast-forward, AGENTS.md section 5). So this file, which main has, calls them: a dispatch of
+      # ci.yml with --ref <branch> runs the branch's ci.yml, and its `run` input picks one of
+      #   ci         the ordinary CI of a push (the default; every job below but the two last);
+      #   first-pin  fxvad-first-pin.yml only (OA2), e.g.
+      #                gh workflow run ci.yml -R blackixxce12/CrossFX --ref <branch> -f run=first-pin
+      #   gate-kit   fxvad-gate-kit.yml only, of `kit_ref` (empty: the dispatched branch), e.g.
+      #                gh workflow run ci.yml -R blackixxce12/CrossFX --ref <branch> -f run=gate-kit
+      # A first-pin or gate-kit dispatch runs nothing of the ordinary CI (each job's if:). Both
+      # called files keep workflow_dispatch of their own for the day they are on main. A push, a
+      # pull request or a tag runs exactly what it ran before: `run` is then empty, read as ci.
+      run:
+        description: What to run - ci (the ordinary CI), first-pin (the driver's first pin, OA2) or gate-kit (the driver gate's kit)
+        required: false
+        type: choice
+        options: [ci, first-pin, gate-kit]
+        default: ci
+      kit_ref:
+        description: With run = gate-kit, the git ref the kit builds; empty means the dispatched branch
+        required: false
+        type: string
+        default: ''
       # Driver design rev 3, section 3.9: the Windows installers of this run (packages.yml's
       # windows-installers) carry FxSound LLC's driver, and the driver legs test those. No apo
       # input in 1.1.0 (D25).
@@ -23,10 +48,13 @@ permissions:
 
 # A push on top of a push cancels the older run: the older result would be stale before it
 # arrived. The group name is distinct from packages.yml's on purpose — a called workflow that
-# shares its caller's group waits on itself for ever.
+# shares its caller's group waits on itself for ever (and from fxvad-first-pin.yml's and
+# fxvad-gate-kit.yml's, which this file calls on a dispatch). A first-pin or gate-kit dispatch has
+# a group of its own and is never cancelled: a push to the same branch must not kill a kit half
+# made, nor the kit an ordinary run.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.run || 'ci' }}
+  cancel-in-progress: ${{ (inputs.run || 'ci') == 'ci' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -37,6 +65,7 @@ env:
 jobs:
   check:
     name: Format, lint and test
+    if: (inputs.run || 'ci') == 'ci'
     # Pinned rather than ubuntu-latest: 24.04's PipeWire 1.0.5 is the oldest the tests run against,
     # and it is where a real bug showed (a new pair took 1.0's startup volume for the user's).
     # ubuntu-latest moves to a newer release, and with it to a newer PipeWire, in October 2026.
@@ -170,6 +199,7 @@ jobs:
   # above; this one is about the runtime the tests talk to, so it only tests.
   test-arch:
     name: Test on Arch Linux (newest PipeWire, WirePlumber 0.5)
+    if: (inputs.run || 'ci') == 'ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
@@ -287,6 +317,7 @@ jobs:
   # packaged binary.
   windows:
     name: Lint and test on Windows
+    if: (inputs.run || 'ci') == 'ci'
     runs-on: windows-2025
     steps:
       # The image's git converts line ends on checkout (core.autocrlf true, Git for Windows'
@@ -341,6 +372,7 @@ jobs:
   # this file does not pin.
   workflows:
     name: Workflows lint
+    if: (inputs.run || 'ci') == 'ci'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -384,6 +416,7 @@ jobs:
   # test failure are different news, and waiting for the tests would only delay the first.
   packages:
     name: Packages
+    if: (inputs.run || 'ci') == 'ci'
     uses: ./.github/workflows/packages.yml
     with:
       driver: ${{ inputs.driver == true }}
@@ -421,6 +454,7 @@ jobs:
   # legs run as branch none (the install fails and is rolled back, rev 2 section 6.3).
   windows-driver-legs:
     name: Driver legs on Windows
+    if: (inputs.run || 'ci') == 'ci'
     needs: packages
     runs-on: windows-2025
     timeout-minutes: 180
@@ -601,6 +635,7 @@ jobs:
   # toolchain: the script only reads the sources.
   manpage:
     name: Manual page agrees with the code
+    if: (inputs.run || 'ci') == 'ci'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
@@ -615,6 +650,7 @@ jobs:
   # no package, no browser and no network.
   userscript:
     name: Browser script tests
+    if: (inputs.run || 'ci') == 'ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -652,6 +688,7 @@ jobs:
   # engine does without one.
   browser-e2e:
     name: Browser script in Chromium and Firefox
+    if: (inputs.run || 'ci') == 'ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -722,6 +759,7 @@ jobs:
   # are on the runner already, and the tag comes with the full history.
   bitexact:
     name: Output DSP bit for bit against 0.4.0
+    if: (inputs.run || 'ci') == 'ci'
     runs-on: ubuntu-24.04
     # Three release builds and the comparisons; the harness gives a reference build five minutes
     # to connect, and this bounds everything else.
@@ -761,6 +799,7 @@ jobs:
 
   audit:
     name: Dependency audit
+    if: (inputs.run || 'ci') == 'ci'
     runs-on: ubuntu-24.04
     # Advisories appear without anything in this repository changing, so a red run here means
     # "look at this", not "your commit is broken".
@@ -779,3 +818,26 @@ jobs:
       - uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432 # v2.0.0 + Node 24
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  # A dispatch with run = first-pin: the driver's first pin (OA2) before 1.1.0 is on main (the
+  # inputs above say why). The called file's permissions are capped by this job's, which are its
+  # own: contents: read.
+  first-pin:
+    name: fxvad first pin
+    if: inputs.run == 'first-pin'
+    uses: ./.github/workflows/fxvad-first-pin.yml
+    permissions:
+      contents: read
+
+  # A dispatch with run = gate-kit: the driver gate's kit (section 8; T-B8) of kit_ref, or of the
+  # dispatched branch when kit_ref is empty. Inside the called file github.event_name stays
+  # workflow_dispatch (the caller's event), which build-windows.ps1's -CrashTest and -UpgradeStamp
+  # require, and its concurrency group (fxvad-gate-kit-<ref>) is not this file's.
+  gate-kit:
+    name: Driver gate kit
+    if: inputs.run == 'gate-kit'
+    uses: ./.github/workflows/fxvad-gate-kit.yml
+    with:
+      ref: ${{ inputs.kit_ref }}
+    permissions:
+      contents: read

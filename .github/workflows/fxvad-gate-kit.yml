@@ -1,7 +1,9 @@
 name: Driver gate kit
 
 # The kit for the driver gate's checks on the owner's PC (driver design rev 3, section 8; T-B8),
-# by hand only, after the owner's «да» on the push and on this dispatch (AGENTS.md §2.5). One job,
+# by hand only (the owner's advance consent of 2026-12-01, AGENTS.md section 2.5): before 1.1.0 is on
+# main through ci.yml's dispatch (run = gate-kit, kit_ref = this file's ref input; GitHub
+# dispatches only workflows on the default branch), afterwards also directly. One job,
 # because every file of the kit has to be the same commit's build and the kit's checks compare
 # the builds' own Inno manifests, which exist only in the job that built them:
 #
@@ -33,6 +35,14 @@ on:
     inputs:
       ref:
         description: Git ref to build; empty means the branch picked in the Run workflow dialog
+        required: false
+        type: string
+        default: ''
+  # Called only by ci.yml's dispatch with run = gate-kit (wave 5, ci-dispatch), with the same input.
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build; empty means the dispatched branch
         required: false
         type: string
         default: ''
