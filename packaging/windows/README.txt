@@ -61,6 +61,11 @@ What is in this folder
 
 The setup program and the .msi install CrossFX into Program Files, and only there, for every
 account on the computer; it can be uninstalled from the list of installed apps in Windows Settings.
+Uninstalling removes what CrossFX keeps for itself in %LOCALAPPDATA%\CrossFX (the notifications'
+icon, the crash guard's logs, the last crash report). It keeps your settings in %APPDATA%\CrossFX
+and, in %LOCALAPPDATA%\CrossFX, the files that hold your own choices: the browser script's key
+(browser.toml) and the record of the default devices (claimed-defaults.toml,
+fxvad-defaults-done.toml). An upgrade keeps everything.
 The .zip needs no installation: unpack it into a folder of your own, such as one in your user
 folder (%LOCALAPPDATA%\Programs), and run crossfx.exe, keeping the presets folder beside it. Not
 into a folder other accounts can change, as they can any new folder directly on C:\: whoever
@@ -140,7 +145,12 @@ browser.toml в %LOCALAPPDATA%\CrossFX, намеренно остаётся, к�
 
 Программа установки и пакет .msi устанавливают CrossFX в Program Files, и только туда, для
 всех учётных записей компьютера; удалить его можно из списка установленных приложений в
-параметрах Windows. Архив .zip устанавливать не нужно: распакуйте его в свою папку, например в
+параметрах Windows. При удалении убирается то, что CrossFX хранит для себя в
+%LOCALAPPDATA%\CrossFX (значок уведомлений, журналы защиты от сбоев, отчёт о последнем сбое).
+Остаются ваши настройки в %APPDATA%\CrossFX, а в %LOCALAPPDATA%\CrossFX — файлы с вашим
+собственным выбором: ключ скрипта для браузера (browser.toml) и запись об устройствах по
+умолчанию (claimed-defaults.toml, fxvad-defaults-done.toml). При обновлении сохраняется всё.
+Архив .zip устанавливать не нужно: распакуйте его в свою папку, например в
 папку внутри вашего профиля (%LOCALAPPDATA%\Programs), и запустите crossfx.exe, не отделяя от
 него папку presets. Только не в папку, которую могут изменять другие учётные записи, как любую
 новую папку прямо на диске C:\: кто заменит там crossfx.exe, тот и решает, что запустится у вас.

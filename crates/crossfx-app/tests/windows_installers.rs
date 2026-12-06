@@ -1363,3 +1363,180 @@ fn the_legs_run_the_elevated_plan_the_adoption_and_a_helper_that_does_not_start(
     assert!(actions.contains("FxvadOutcomeEnsure: the helper recorded no outcome for this run"));
     assert!(actions.contains("fxvad::OUTCOME_INSTALLER_FAILED"));
 }
+
+/// The files CrossFX writes into `%LOCALAPPDATA%\CrossFX` (`Settings::local_dir()`), each with the
+/// constant that names it in the code, and what a real uninstall does with it (wave 5,
+/// uninstall-local-files): CrossFX's own files go, the files that record the user's choices stay.
+const LOCAL_REMOVED: [(&str, &str); 7] = [
+    ("notification.png", "crates/crossfx-app/src/win/toast.rs"),
+    ("guard-restart.toml", "crates/crossfx-app/src/guard.rs"),
+    ("guard.log", "crates/crossfx-app/src/guard.rs"),
+    ("guard.old.log", "crates/crossfx-app/src/guard.rs"),
+    ("last-panic.txt", "crates/crossfx-app/src/panic_file.rs"),
+    (
+        "last-panic-guard.txt",
+        "crates/crossfx-app/src/panic_file.rs",
+    ),
+    (
+        "fxsound-level.toml",
+        "crates/crossfx-audio/src/wasapi/level.rs",
+    ),
+];
+const LOCAL_KEPT: [(&str, &str); 3] = [
+    ("browser.toml", "crates/crossfx-app/src/browser/secrets.rs"),
+    (
+        "claimed-defaults.toml",
+        "crates/crossfx-audio/src/wasapi/record.rs",
+    ),
+    (
+        "fxvad-defaults-done.toml",
+        "crates/crossfx-audio/src/wasapi/first_defaults.rs",
+    ),
+];
+
+/// Both installers remove exactly CrossFX's own local files on a real uninstall, keep the user's,
+/// and remove the folder only when that leaves it empty; the smoke test checks the same lists; and
+/// every place of the code that writes into the local folder is one of the files above, so that a
+/// new file cannot slip past the policy.
+#[test]
+fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
+    let source = |path: &str| {
+        fs::read_to_string(repo().join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .replace("\r\n", "\n")
+    };
+    for (name, path) in LOCAL_REMOVED.iter().chain(LOCAL_KEPT.iter()) {
+        assert!(
+            source(path).contains(&format!("\"{name}\"")),
+            "{path} no longer names {name}: update the uninstall policy"
+        );
+    }
+    // Every source file that reaches the local folder is one of the files above (or the place
+    // that defines it, or its tests).
+    let mut writers = std::collections::BTreeSet::new();
+    for krate in ["crossfx-app", "crossfx-audio", "crossfx-core", "crossfx-ui"] {
+        let mut stack = vec![repo().join("crates").join(krate).join("src")];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs")
+                    && fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("Settings::local_dir()")
+                {
+                    let relative = path.strip_prefix(repo()).unwrap();
+                    writers.insert(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let mut known: std::collections::BTreeSet<String> = LOCAL_REMOVED
+        .iter()
+        .chain(LOCAL_KEPT.iter())
+        .map(|(_, path)| (*path).to_owned())
+        .collect();
+    for other in [
+        // Where local_dir() is defined, and its callers that pass it on to the files above.
+        "crates/crossfx-core/src/settings.rs",
+        "crates/crossfx-app/src/main.rs",
+        "crates/crossfx-app/src/win/guard.rs",
+        "crates/crossfx-app/src/app/driver.rs",
+        "crates/crossfx-app/src/guard/tests.rs",
+    ] {
+        known.insert(other.to_owned());
+    }
+    let unknown: Vec<&String> = writers.difference(&known).collect();
+    assert!(
+        unknown.is_empty(),
+        "these reach Settings::local_dir() and are in no uninstall policy: {unknown:?}"
+    );
+
+    // The setup program: one DeleteFile per own file, none for the user's, then RemoveDir.
+    let iss = text("crossfx.iss");
+    let post = &iss[iss.find("    usPostUninstall:").expect("usPostUninstall")..];
+    let post = &post[..post.find("        RemoveDir(").expect("RemoveDir")];
+    let deleted: Vec<&str> = post
+        .lines()
+        .filter_map(|l| {
+            l.trim()
+                .strip_prefix("DeleteFile(ExpandConstant('{localappdata}\\{#AppDirName}\\")?
+                .strip_suffix("'));")
+        })
+        .collect();
+    let mut want: Vec<&str> = LOCAL_REMOVED
+        .iter()
+        .map(|(name, _)| {
+            if *name == "notification.png" {
+                "{#NotificationIcon}"
+            } else {
+                name
+            }
+        })
+        .collect();
+    assert_eq!(deleted, want, "crossfx.iss's usPostUninstall");
+    assert_eq!(define(&iss, "NotificationIcon"), "notification.png");
+    for (name, _) in LOCAL_KEPT {
+        assert!(
+            !code_lines(&iss).any(|l| l.contains(name)),
+            "crossfx.iss deletes {name}, the user's own"
+        );
+    }
+
+    // The .msi: the icon with StartMenuShortcut, the rest by ForgetLocalFiles on a real uninstall
+    // only, as the user, after ForgetAutostart; the folder by rd without /s.
+    let wxs = text("crossfx.wxs");
+    let icon = tag_with(&wxs, "RemoveFile", "Id", "NotificationIcon");
+    assert_eq!(attribute(icon, "Name"), Some("notification.png"));
+    let forget = tag_with(&wxs, "CustomAction", "Id", "ForgetLocalFiles");
+    assert_eq!(attribute(forget, "Execute"), Some("immediate"));
+    assert_eq!(attribute(forget, "Return"), Some("ignore"));
+    assert_eq!(attribute(forget, "Impersonate"), None);
+    let command = attribute(forget, "ExeCommand").unwrap();
+    want.retain(|n| *n != "{#NotificationIcon}");
+    assert_eq!(
+        command,
+        format!(
+            "&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;(for %f in ({}) do @del /f /q \
+             &quot;[LocalAppDataFolder]CrossFX\\%f&quot;) &amp; rd \
+             &quot;[LocalAppDataFolder]CrossFX&quot;&quot;",
+            want.join(" ")
+        )
+    );
+    let stored = command.replace("&quot;", "\"").replace("&amp;", "&");
+    assert!(
+        stored.len() <= 255,
+        "ForgetLocalFiles is {} long",
+        stored.len()
+    );
+    assert!(!command.contains("/s \"") && !command.contains("rd /s"));
+    let sequenced = tag_with(&wxs, "Custom", "Action", "ForgetLocalFiles");
+    assert_eq!(attribute(sequenced, "After"), Some("ForgetAutostart"));
+    assert_eq!(
+        attribute(sequenced, "Condition"),
+        Some("REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE")
+    );
+    for (name, _) in LOCAL_KEPT {
+        assert!(!command.contains(name), "crossfx.wxs deletes {name}");
+    }
+
+    // The smoke test holds both installers to the same lists.
+    let smoke = text("smoke-test.ps1");
+    let list = |names: &[(&str, &str)]| {
+        names
+            .iter()
+            .map(|(n, _)| format!("'{n}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    assert!(smoke.contains(&format!("$localRemoved = @({})\n", list(&LOCAL_REMOVED))));
+    assert!(smoke.contains(&format!("$localKept = @({})\n", list(&LOCAL_KEPT))));
+    assert!(smoke.contains("Assert-Uninstalled 'the .msi' -Kept\n"));
+    assert!(smoke.contains("Assert-Uninstalled 'the setup program'\n"));
+}
+
+/// The lines of `text` outside Pascal `//` comments.
+fn code_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter(|l| !l.trim_start().starts_with("//"))
+}

@@ -370,7 +370,40 @@ function Assert-Installed([string]$what, [string[]]$extras, [string]$displayVers
 # remove all the same: the Run value of "Launch on system startup", and the registration of the
 # AppUserModelID its notifications are shown under with their icon. Each with a neighbour of this
 # script's own whose name begins like it, which has to be left as it is.
-function Set-UserData {
+# What CrossFX writes into %LOCALAPPDATA%\CrossFX (Settings::local_dir()), by what a real uninstall
+# does with it (wave 5; crossfx.iss's usPostUninstall, crossfx.wxs's StartMenuShortcut and
+# ForgetLocalFiles): the files CrossFX keeps for itself go - the notifications' icon, the crash
+# guard's restart mark and logs, the last panic's files, the level it left on the FxSound device
+# (18.3); the files that record the user's own choices stay - the browser script's key, the
+# defaults CrossFX holds and the first defaults' done-mark - and with them the folder, which goes
+# only when nothing is left in it. An upgrade keeps them all.
+$localRemoved = @('notification.png', 'guard-restart.toml', 'guard.log', 'guard.old.log', 'last-panic.txt', 'last-panic-guard.txt', 'fxsound-level.toml')
+$localKept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.toml')
+$localMarker = "written by the smoke test`n"
+
+# Every file of both lists in the local folder, CrossFX not running (-Kept adds the kept ones).
+function Write-LocalFiles([string[]]$names) {
+    New-Item -ItemType Directory -Path $notificationDir -Force | Out-Null
+    foreach ($name in $names) {
+        $path = Join-Path $notificationDir $name
+        if ($name -eq 'notification.png') {
+            [System.IO.File]::WriteAllBytes($path, [byte[]](0x89, 0x50, 0x4E, 0x47))
+        } else {
+            [System.IO.File]::WriteAllText($path, $localMarker)
+        }
+    }
+}
+
+# The local folder's files, relative, sorted; none when there is no folder.
+function Get-LocalFiles {
+    if (-not (Test-Path -LiteralPath $notificationDir)) {
+        return @()
+    }
+    $prefix = $notificationDir.TrimEnd('\') + '\'
+    return @(Get-ChildItem -LiteralPath $notificationDir -Recurse -Force | ForEach-Object { $_.FullName.Substring($prefix.Length) } | Sort-Object)
+}
+
+function Set-UserData([switch]$Kept) {
     New-ItemProperty -LiteralPath $runKey -Name $product -Value "`"$installDir\crossfx.exe`" --hide" -PropertyType String -Force | Out-Null
     New-ItemProperty -LiteralPath $runKey -Name $neighbourValue -Value $neighbourData -PropertyType String -Force | Out-Null
     foreach ($id in @($appUserModelId, $neighbourAppId)) {
@@ -379,11 +412,34 @@ function Set-UserData {
         New-ItemProperty -LiteralPath $key -Name 'DisplayName' -Value $id -PropertyType String -Force | Out-Null
     }
     New-ItemProperty -LiteralPath (Join-Path $appIdKey $appUserModelId) -Name 'IconUri' -Value (Join-Path $notificationDir 'notification.png') -PropertyType String -Force | Out-Null
-    New-Item -ItemType Directory -Path $notificationDir -Force | Out-Null
-    [System.IO.File]::WriteAllBytes((Join-Path $notificationDir 'notification.png'), [byte[]](0x89, 0x50, 0x4E, 0x47))
+    # The files the uninstall removes always; the user's files only with -Kept, as a running
+    # CrossFX may write or rewrite them itself (a seeded record of defaults would be read).
+    Write-LocalFiles ($localRemoved + $(if ($Kept) { $localKept } else { @() }))
 }
 
-function Assert-Uninstalled([string]$what) {
+# The local folder after a real uninstall: none of the files CrossFX keeps for itself; nothing the
+# policy does not name; with -Kept every user's file still there as written; the folder gone when
+# nothing is left in it. Then the user's files are taken away for the next leg.
+function Assert-LocalFilesAfterUninstall([string]$what, [switch]$Kept) {
+    $left = @(Get-LocalFiles)
+    $removedLeft = @($left | Where-Object { $localRemoved -contains $_ })
+    Assert ($removedLeft.Count -eq 0) "$what left CrossFX's own files in ${notificationDir}: $($removedLeft -join ', ') (all it left: $($left -join ', '))"
+    $unknown = @($left | Where-Object { $localKept -notcontains $_ })
+    Assert ($unknown.Count -eq 0) "$what left files in $notificationDir that no uninstall policy names: $($unknown -join ', ') (all it left: $($left -join ', '))"
+    if ($Kept) {
+        foreach ($name in $localKept) {
+            $path = Join-Path $notificationDir $name
+            Assert ((Test-Path -LiteralPath $path) -and [System.IO.File]::ReadAllText($path) -ceq $localMarker) "$what removed or changed $name in $notificationDir, the user's own (all it left: $($left -join ', '))"
+        }
+    }
+    Assert (-not ((Test-Path -LiteralPath $notificationDir) -and $left.Count -eq 0)) "$what left $notificationDir behind, empty"
+    Write-Host "  $notificationDir after the uninstall: $(if ($left.Count -gt 0) { "the user's $($left -join ', ') kept" } else { 'gone' })"
+    if (Test-Path -LiteralPath $notificationDir) {
+        Remove-Item -LiteralPath $notificationDir -Recurse -Force
+    }
+}
+
+function Assert-Uninstalled([string]$what, [switch]$Kept) {
     Assert (-not (Test-Path -LiteralPath $installDir)) "$what left $installDir behind"
     Assert (-not (Test-Path -LiteralPath $shortcut)) "$what left $shortcut behind"
     Assert (@(Get-UninstallEntries).Count -eq 0) "$what left its Apps and Features entry behind"
@@ -395,7 +451,7 @@ function Assert-Uninstalled([string]$what) {
     $neighbour = Get-ItemProperty -LiteralPath $neighbourKey -ErrorAction SilentlyContinue
     Assert ($neighbour -and $neighbour.PSObject.Properties['DisplayName'] -and $neighbour.DisplayName -eq $neighbourAppId) "$what changed the registration of $neighbourAppId, which is not its own"
     Remove-Item -LiteralPath $neighbourKey -Recurse
-    Assert (-not (Test-Path -LiteralPath $notificationDir)) "$what left $notificationDir behind"
+    Assert-LocalFilesAfterUninstall $what -Kept:$Kept
     Write-Host '  folder, shortcut, entry, Run value and notifications'' registration gone; the neighbours kept'
 }
 
@@ -449,6 +505,7 @@ function Wait-ForSetupUninstall {
 }
 
 Assert (-not (Test-Path -LiteralPath $installDir)) "$installDir exists already; this test needs a machine without $product"
+Assert (-not (Test-Path -LiteralPath $notificationDir)) "$notificationDir exists already; this test needs a machine without $product"
 Assert ($null -eq (Get-RunValue $neighbourValue) -and -not (Test-Path -LiteralPath (Join-Path $appIdKey $neighbourAppId))) "the neighbours '$neighbourValue' and $neighbourAppId exist already; they are this test's own"
 $numeric = ($treeVersion -replace '[-+].*$', '')
 
@@ -482,9 +539,9 @@ Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64')
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-over-msi.log`"" -Refused
 Assert (@(Get-UninstallEntries).Count -eq 1) 'the setup program installed over the .msi'
 Write-Host '  the setup program refuses to install over it'
-Set-UserData
+Set-UserData -Kept
 Invoke-Installer 'msiexec.exe' "/x `"$msi`" /qn /norestart /l*v `"$logs\msi-uninstall.log`""
-Assert-Uninstalled 'the .msi'
+Assert-Uninstalled 'the .msi' -Kept
 Assert-NoEditionValues 'the .msi'
 
 Write-Step "The setup program: $setup"
@@ -538,7 +595,14 @@ if ($short -notlike '*.fac') {
         Write-Host "::warning title=Smoke test::$note"
     }
 }
+# The local folder's files, CrossFX's own and the user's: an upgrade keeps every one (wave 5).
+Write-LocalFiles ($localRemoved + $localKept)
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-upgrade.log`""
+$localAfter = @(Get-LocalFiles)
+$localWant = @($localRemoved + $localKept | Sort-Object)
+Assert (@(Compare-Object $localWant $localAfter).Count -eq 0) "the upgrade changed $notificationDir`: $($localAfter -join ', '), not $($localWant -join ', ')"
+Remove-Item -LiteralPath $notificationDir -Recurse -Force
+Write-Host "  an upgrade keeps the $($localWant.Count) files of $notificationDir"
 Assert-Installed 'the upgrade' ($setupFiles + $kept) $treeVersion
 foreach ($relative in $kept) {
     $exact = '\\?\' + (Join-Path $installDir $relative)

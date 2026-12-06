@@ -117,6 +117,13 @@ whose entries keep the names of their time. The format follows
   `input.processed_secs` say how much audio each lane has processed. The text `--status` has
   `output_ring:` and `input_ring:` lines after `ring:`. Every key of 1.0 keeps its place and its
   meaning, and the new counters are 0 on Linux.
+- **Uninstalling on Windows cleans up what CrossFX kept for itself in `%LOCALAPPDATA%\CrossFX`.**
+  Both installers now remove the crash guard's restart mark and logs, the last crash report and
+  the level CrossFX left on the FxSound device, besides the notifications' icon as in 1.0. They
+  keep your settings in `%APPDATA%\CrossFX` and, in `%LOCALAPPDATA%\CrossFX`, the files that hold
+  your own choices: the browser script's key (`browser.toml`) and the record of the default
+  devices (`claimed-defaults.toml`, `fxvad-defaults-done.toml`); the folder goes only when
+  nothing is left in it. An upgrade keeps everything.
 
 ### Fixed
 - **A stalled Windows lane comes back at its latency, not a third of a second behind it.** When

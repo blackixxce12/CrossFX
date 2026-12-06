@@ -144,7 +144,7 @@ function New-Facts([switch]$Driver, [switch]$Ci) {
     $files = @($goodFiles | Where-Object { $Driver -or $_[0] -ne 'FxvadInf' })
     $features = @($goodFeatures | Where-Object { $Driver -or $_[1] -ne 'cInf' })
     $binaries = @('Wix4UtilCA_X64', 'WixUI_Bmp_Banner')
-    $actions = @('ForgetAutostart', 'FxvadRemove', 'FxvadForgetOutcome')
+    $actions = @('ForgetAutostart', 'ForgetLocalFiles', 'FxvadRemove', 'FxvadForgetOutcome')
     if ($Driver) {
         $binaries += 'CrossFxMsiActions'
         $actions += @('FxvadRunInit', 'FxvadInstall', 'FxvadInstallRollback', 'FxvadRestartCheck', 'FxvadOutcomeEnsure')

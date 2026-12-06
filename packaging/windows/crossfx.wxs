@@ -386,8 +386,25 @@
                   ExeCommand="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v &quot;CrossFX&quot; /f"
                   Execute="immediate"
                   Return="ignore" />
+    <!-- In the same user's %LOCALAPPDATA%\CrossFX (Settings::local_dir()), the files CrossFX keeps
+         for itself go on a real uninstall: the crash guard's restart mark and logs, the last
+         panic's files and the level CrossFX left on the FxSound device (18.3); the notifications'
+         icon goes with StartMenuShortcut above. What records the user's own choices stays, as
+         %APPDATA%\CrossFX does: browser.toml (the browser script's key), claimed-defaults.toml
+         (the defaults CrossFX holds, with the user's picks) and fxvad-defaults-done.toml (the
+         first defaults done). Then the folder, only if that left it empty (rd without /s). As the
+         setup program's usPostUninstall does (wave 5); not on a major upgrade, which keeps them
+         all, and after InstallFinalize as ForgetAutostart, as the user. del and rd say nothing
+         that matters when a file or the folder is not there: Return="ignore". -->
+    <CustomAction Id="ForgetLocalFiles"
+                  Directory="System64Folder"
+                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;(for %f in (guard-restart.toml guard.log guard.old.log last-panic.txt last-panic-guard.txt fxsound-level.toml) do @del /f /q &quot;[LocalAppDataFolder]CrossFX\%f&quot;) &amp; rd &quot;[LocalAppDataFolder]CrossFX&quot;&quot;"
+                  Execute="immediate"
+                  Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="ForgetAutostart" After="InstallFinalize"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="ForgetLocalFiles" After="ForgetAutostart"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
