@@ -126,6 +126,250 @@ fn the_kit_has_no_step_for_the_checks_the_owner_dropped() {
     }
 }
 
+/// The sitting's order as `checklist-ru.md` walks it: the table of section 6 and the sections after
+/// it. It is `$KitSteps` with `C4-first-start` placed after the interactive install it follows and
+/// `tone` after `C1-start-crossfx`, which is what the sitting does.
+const SITTING: [&str; 26] = [
+    "01-protect-kit",
+    "00-precheck",
+    "A1-setup-install",
+    "A1-stands-aside",
+    "A1-setup-uninstall",
+    "A2-msi-interactive",
+    "A2-msi-silent",
+    "A2-msi-uninstall",
+    "B3-backup-fxsound",
+    "B4-uninstall-fxsound",
+    "B6-delete-leftover",
+    "C1-setup-install",
+    "C1-start-crossfx",
+    "tone",
+    "C3-setup-uninstall",
+    "C4-msi-interactive",
+    "C4-first-start",
+    "C4-msi-uninstall",
+    "C4-msi-silent-addlocal",
+    "C4-msi-silent-plain",
+    "D1-reinstall-fxsound",
+    "D2-restore-fxsound-data",
+    "D7-start-fxsound",
+    "D8-check",
+    "90-record-rows",
+    "99-remove-kit",
+];
+
+fn russian_text(name: &str) -> String {
+    read(&kit_dir().join(name)).replace("\r\n", "\n")
+}
+
+/// The step names a Markdown text names as `` `<step>.cmd` ``, in the order of their first mention.
+fn steps_in_order_of_mention(text: &str) -> Vec<String> {
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for step in steps() {
+        if let Some(at) = text.find(&format!("`{step}.cmd`")) {
+            found.push((at, step));
+        }
+    }
+    found.sort();
+    found.into_iter().map(|(_, step)| step).collect()
+}
+
+#[test]
+fn the_russian_checklist_walks_every_step_of_the_sitting_in_its_order() {
+    let known = steps();
+    let mut sitting: Vec<&str> = SITTING.to_vec();
+    sitting.sort_unstable();
+    let mut all: Vec<&str> = known.iter().map(String::as_str).collect();
+    all.sort_unstable();
+    assert_eq!(
+        sitting, all,
+        "SITTING is the kit's steps, no more and no fewer"
+    );
+
+    let checklist = russian_text("checklist-ru.md");
+    let table_start = checklist
+        .find("\n## 6. ")
+        .expect("section 6, the order of the steps");
+    let phases_start = checklist.find("\n## 7. ").expect("section 7, phase A");
+    // The table of section 6: one step per row, in the sitting's order.
+    assert_eq!(
+        steps_in_order_of_mention(&checklist[table_start..phases_start]),
+        SITTING,
+        "the table in section 6 does not list the steps in the sitting's order"
+    );
+    // The sections that describe the steps: each step is first named where it is done.
+    assert_eq!(
+        steps_in_order_of_mention(&checklist[phases_start..]),
+        SITTING,
+        "the sections after the table name the steps in another order than the sitting's"
+    );
+}
+
+#[test]
+fn the_russian_checklist_holds_the_owners_decisions() {
+    let checklist = russian_text("checklist-ru.md");
+    // The three checks, the record and the separate `bundle = true` commit.
+    for needle in [
+        "T-M4",
+        "T-M1",
+        "T-M6",
+        "release-gate.toml",
+        "`bundle = true` ставится отдельным проверенным коммитом",
+        "Фаза D выполняется всегда",
+        "C:\\ProgramData\\CrossFX-Checks\\fxvad\\",
+        "Admin Approval Mode",
+        "CrossFX-E1b",
+        "msiexec /x",
+        "`/force`",
+        "Осмотр интерфейса",
+        "Драйвер FxSound (установлен CrossFX)",
+        "Уступить программе",
+        "backup-copied.txt",
+    ] {
+        assert!(
+            checklist.contains(needle),
+            "checklist-ru.md lacks {needle:?}"
+        );
+    }
+    // No section is about a check the owner dropped (2026-12-01): they are named only in the
+    // sentence that says there is no step file for them and in the closing section.
+    let headings: Vec<&str> = checklist.lines().filter(|l| l.starts_with('#')).collect();
+    for dropped in [
+        "T-M5", "T-M7", "T-M8", "T-M9", "T-M10", "T-M11", "T-M12", "T-M13", "T-M15",
+    ] {
+        assert!(
+            !headings.iter().any(|h| h.contains(dropped)),
+            "a section of checklist-ru.md is about {dropped}, which is not performed"
+        );
+        assert!(
+            checklist.contains(dropped),
+            "the closing section names {dropped} as not performed"
+        );
+    }
+    let closing = &checklist[checklist
+        .find("\n## 15. ")
+        .expect("section 15, what is not performed")..];
+    for dropped in ["T-M2", "T-M3", "T-M14", "T-M5", "T-M8a", "T-M13", "T-M15"] {
+        assert!(closing.contains(dropped), "section 15 lacks {dropped}");
+    }
+    assert!(
+        checklist.lines().filter(|l| l.starts_with("## ")).count() >= 15,
+        "the checklist's sections"
+    );
+}
+
+#[test]
+fn the_checklists_installer_pins_are_the_kits_and_agents_mds() {
+    // The table of section 5 (size and SHA-256 of each version's installer) is `$FxsoundReleases`.
+    let common = read(&kit_dir().join("kit-common.ps1"));
+    let checklist = russian_text("checklist-ru.md");
+    let mut seen = 0;
+    for line in common.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix('\'') else {
+            continue;
+        };
+        let Some((version, rest)) = rest.split_once('\'') else {
+            continue;
+        };
+        if !rest.contains("ProductCode = ") {
+            continue;
+        }
+        let field = |key: &str| -> String {
+            let at = rest
+                .find(&format!("{key} = "))
+                .unwrap_or_else(|| panic!("{version}: no {key}"))
+                + key.len()
+                + 3;
+            rest[at..]
+                .split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .trim_end_matches('}')
+                .trim()
+                .trim_matches('\'')
+                .to_owned()
+        };
+        let size: u64 = field("Size").parse().expect("a size");
+        let digits = size.to_string();
+        let mut grouped = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i) % 3 == 0 {
+                grouped.push(' ');
+            }
+            grouped.push(c);
+        }
+        let row = format!(
+            "| {version} | `{}` | {grouped} | `{}` |",
+            field("Release"),
+            field("Sha256")
+        );
+        assert!(
+            checklist.contains(&row),
+            "checklist-ru.md section 5 lacks the row {row:?} ($FxsoundReleases)"
+        );
+        seen += 1;
+    }
+    assert_eq!(seen, 3, "1.2.16.0, 1.2.17.0 and 1.2.18.0");
+}
+
+#[test]
+fn the_russian_report_template_has_the_owners_sections() {
+    let report = russian_text("report-ru.md");
+    let headings: Vec<&str> = report.lines().filter(|l| l.starts_with("## ")).collect();
+    // What was checked, the result of each check, what was found, the state FxSound was left in.
+    for section in [
+        "Итог одной строкой",
+        "Что проверялось",
+        "Результат по проверкам",
+        "Что нашли",
+        "Состояние FxSound",
+        "Запись и что дальше",
+    ] {
+        assert!(
+            headings.iter().any(|h| h.contains(section)),
+            "report-ru.md has no section {section:?}"
+        );
+    }
+    for check in ["T-M4", "T-M1", "T-M6"] {
+        assert!(report.contains(check), "report-ru.md lacks {check}");
+    }
+}
+
+#[test]
+fn the_russian_texts_name_nobody_and_hint_at_no_affiliation() {
+    for name in ["checklist-ru.md", "report-ru.md"] {
+        let text = russian_text(name);
+        let lower = text.to_lowercase();
+        // AGENTS.md §2.2: never "Official Driver"; the driver is FxSound LLC's, named so.
+        assert!(
+            !lower.contains("official driver"),
+            "{name}: \"Official Driver\""
+        );
+        // AGENTS.md §2.9 and the record's rule: no person, no e-mail, no path of a user profile.
+        assert!(!text.contains('@'), "{name}: an `@` (an e-mail address?)");
+        assert!(
+            !text.contains("C:\\Users\\"),
+            "{name}: a path under a user profile"
+        );
+        assert!(
+            !text.contains("Администратор"),
+            "{name}: a user profile's name"
+        );
+        // The one place that speaks of FxSound LLC and CrossFX together says they are not related.
+        for line in text.lines().filter(|l| l.contains("FxSound LLC")) {
+            for banned in ["партнёр", "официальн", "совместн", "в сотрудничестве"]
+            {
+                assert!(
+                    !line.to_lowercase().contains(banned),
+                    "{name}: {line:?} hints at a relation to FxSound LLC ({banned})"
+                );
+            }
+        }
+    }
+}
+
 /// The value of `key = "..."` in the manifest's `[[file]]` whose `role` is `role`.
 fn manifest_file_value(manifest: &str, role: &str, key: &str) -> String {
     let start = manifest
