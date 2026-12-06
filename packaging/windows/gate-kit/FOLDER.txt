@@ -1,19 +1,38 @@
-The driver gate's step files (driver design rev 3, section 8; package W9).
+The driver gate's step files (driver design rev 3, section 8, as the owner's decisions of
+2026-12-01 reduce it; package W9): the short driver check that Claude runs itself on the owner's
+PC (AGENTS.md section 2.10): T-M4 (A1, A2: the original FxSound installed), Phase B (the original
+uninstalled by AGENTS.md section 2.4, B6 the package it leaves), T-M1 and T-M6 (C1, C3 with the
+setup program; C4 with the .msi), Phase D (the original restored, the same version, with its
+data). Not in it (the owner's decision of 2026-12-01): C2 (T-M7 to T-M12, T-M8a's live check),
+C7 (T-M5), C8, T-M13, T-M15.
 
 packaging/windows/gate-kit.ps1 copies every file of this folder but this one into the driver
-gate's kit, beside the gate's installers, the second build for T-M10, the crash-test setup
-program for T-M8a and the driver's source archive, and lists them all in kit-sha256.txt (T-B8).
+gate's kit, beside the gate's installers, the second build for T-M10 and the crash-test setup
+program for T-M8a (CI's kit job still builds both; the sitting does not use them), and the
+driver's source archive, and lists them all in kit-sha256.txt (T-B8).
 
-W9 puts here the owner's Russian checklist (checklist-ru.md), the double-click step files
-(01-protect-kit.cmd, B6-delete-leftover.cmd, C2-*.cmd, 99-remove-kit.cmd and the rest) and the
-extended diagnostics. Each step file reads the values it needs from the previous step's output,
-never from the owner's typing, and checks its own hash and its inputs' against the protected copy
-of kit-sha256.txt before it does anything (section 8, "Step 01").
+The files:
+  kit-common.ps1   the values and functions the steps share (pure ones, tested by
+                   packaging/windows/test-gate-kit.ps1, and read-only reads of the system)
+  kit-step.ps1     one step, by name: its checks, its action, its output
+  <step>.cmd       one thin file per step (kit-common.ps1's $KitSteps), the same three lines
+                   naming its step: Claude runs it from its elevated shell (cmd /c) or by a
+                   double-click
+  checklist-ru.md  the sitting, step by step, in Russian (package W9's texts)
+  report-ru.md     the template of Claude's report to the owner
+
+What every step does: it never waits for a key or for input; it takes every value from fixed paths
+and the earlier steps' output files; every step but 01-protect-kit runs only from the protected
+folder C:\ProgramData\CrossFX-Checks\fxvad\ at High integrity and first checks the folder's DACL,
+its own files and its inputs against the protected kit-sha256.txt; it writes <label>.txt and
+<label>.json under that folder's out\; it ends with "<step>: done" (exit code 0) or
+"<step>: STOPPED - <reason>" (exit code 1).
 
 Rules gate-kit.ps1 enforces: one level, no subfolder; no program, package, driver or archive file
 here (.exe, .msi, .dll, .sys, .cat, .inf, .zip and the like: the kit's installers come from CI's
-builds only); no name with "crashtest" or "upgradetest"; no name that a build's file or
-kit-info.txt or kit-sha256.txt already has.
+builds only); every .ps1 and .cmd ASCII; no name with "crashtest" or "upgradetest"; no name that a
+build's file or kit-info.txt or kit-sha256.txt already has. The .cmd files are stored with CRLF
+(.gitattributes).
 
 CI builds the kit in .github/workflows/fxvad-gate-kit.yml. Until 1.1.0 is on main, GitHub cannot
 dispatch that file directly (only workflows on the default branch), so it is started through

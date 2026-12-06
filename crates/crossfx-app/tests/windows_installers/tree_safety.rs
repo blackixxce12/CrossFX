@@ -483,6 +483,53 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
         6,
         "made-up file names that T-B2's, T-B3's and the gate kit's tests expect to fail",
     ),
+    // The driver gate kit (W9): the short driver check Claude runs on the owner's PC. Its Phase B
+    // and Phase D are AGENTS.md §2.4's backup, uninstall and restore of the original FxSound —
+    // the one place the owner allows them (2026-11-17, 2026-12-01) — and B5/B6 read the package
+    // the original leaves; nothing else of the original's is touched (its HKLM\Software\DFX\23
+    // and power-request override only read). The kit is never part of an installer or a release.
+    (
+        "packaging/windows/gate-kit/kit-common.ps1",
+        Rule::Place,
+        3,
+        "the original's program, started in Phase D as the Start menu does, and the registry roots Phase D may restore",
+    ),
+    (
+        "packaging/windows/gate-kit/kit-common.ps1",
+        Rule::Forbidden,
+        3,
+        "the DFX roots Phase D may restore (AGENTS.md §2.4's backup)",
+    ),
+    (
+        "packaging/windows/gate-kit/kit-common.ps1",
+        Rule::HardwareId,
+        2,
+        "the hardware id the kit's read-only checks look for, and a comment",
+    ),
+    (
+        "packaging/windows/gate-kit/kit-step.ps1",
+        Rule::Place,
+        17,
+        "Phase B's backup of %APPDATA%\\FxSound and %LOCALAPPDATA%\\FxSound, Phase D's copy-back and read-only comparison, B5's read of the power-request override (AGENTS.md §2.4)",
+    ),
+    (
+        "packaging/windows/gate-kit/kit-step.ps1",
+        Rule::Forbidden,
+        8,
+        "Phase B's exports of the DFX keys, B5's read of HKLM\\Software\\DFX\\23, the pre-check's read-only FxProperties scan, comments",
+    ),
+    (
+        "packaging/windows/test-gate-kit.ps1",
+        Rule::Place,
+        6,
+        "made-up .reg keys and backup files of the kit's dry runs",
+    ),
+    (
+        "packaging/windows/test-gate-kit.ps1",
+        Rule::Forbidden,
+        2,
+        "made-up .reg keys the kit's dry runs take or refuse",
+    ),
 ];
 
 #[test]

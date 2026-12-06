@@ -1,0 +1,487 @@
+<#
+.SYNOPSIS
+    The driver gate kit's step files (packaging\windows\gate-kit\, package W9) on made-up inputs:
+    their form, and dry runs of their read-only and composing parts.
+
+.DESCRIPTION
+    Nothing is installed, uninstalled, deleted, played or changed on this computer, and no step of
+    the kit is run against the real system. What runs:
+      - the form of the folder: one thin .cmd per step of kit-common.ps1's $KitSteps, each the
+        same three lines naming its step, CRLF, ASCII; no step waits for a key or for input (no
+        pause, set /p, choice, Read-Host, ReadKey, "press any key"); every .ps1 parses in Windows
+        PowerShell 5.1 and is ASCII; gate-kit.ps1's rules take the folder (Get-KitStepFiles) and
+        a kit holding it (Assert-KitNames, T-B8's list written and read back);
+      - kit-common.ps1's pure functions on made-up facts: the hash list, the gate's installers
+        among the kit's names, kit-info.txt's CI build, the machine line, the pre-check's stops,
+        B6's four checks, the defaults' comparisons, the record's DefaultsBefore, the .reg roots
+        Phase D may restore, the backup's hash list, the test tone's bytes (written, never
+        played), and the record's rows T-M4, T-M1 and T-M6 composed from made-up step outputs;
+      - kit-step.ps1 itself, copied into -WorkDir, for the one thing it does anywhere: refusing,
+        with its last line and exit code 1, to run outside the protected folder.
+    It writes -WorkDir\record-rows.toml (the rows of a sitting where every step was ok), which
+    crates/crossfx-app/tests/gate_kit.rs holds against the release gate's rule.
+
+    crates/crossfx-app/tests/gate_kit.rs runs this script in the Windows test suite. Exit code 0
+    when every case passed, 1 otherwise. ASCII only (Windows PowerShell 5.1).
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$WorkDir
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$here = $PSScriptRoot
+$kitDir = Join-Path $here 'gate-kit'
+. (Join-Path $here 'payload-checks.ps1')
+. (Join-Path $kitDir 'kit-common.ps1')
+
+$WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
+if (Test-Path -LiteralPath $WorkDir) { Remove-Item -LiteralPath $WorkDir -Recurse -Force }
+[void](New-Item -ItemType Directory -Path $WorkDir)
+$script:failures = New-Object System.Collections.ArrayList
+$script:passed = 0
+
+function Test-Case([string]$name, [scriptblock]$body) {
+    try {
+        & $body *> $null
+        $script:passed++
+        Write-Output "ok   $name"
+    } catch {
+        [void]$script:failures.Add($name)
+        Write-Output "FAIL $name"
+        Write-Output "     $($_.Exception.Message)"
+    }
+}
+
+function Assert-Throws([scriptblock]$block, [string]$part) {
+    $message = $null
+    try {
+        & $block *> $null
+    } catch {
+        $message = $_.Exception.Message
+    }
+    if ($null -eq $message) { throw "expected a failure naming '$part', but it passed" }
+    if ($part -and $message.IndexOf($part, [System.StringComparison]::Ordinal) -lt 0) { throw "expected '$part' in: $message" }
+}
+
+function Assert-Equal($expected, $actual, [string]$what) {
+    if ("$expected" -cne "$actual") { throw "$what`: expected '$expected', got '$actual'" }
+}
+
+# ---- the folder's form ----
+
+$cmdPrefix = '"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0kit-step.ps1" -Step '
+
+Test-Case 'one thin .cmd per step, and a step for every .cmd' {
+    $cmds = @(Get-ChildItem -LiteralPath $kitDir -File -Filter '*.cmd' | ForEach-Object { $_.BaseName } | Sort-Object)
+    $steps = @($KitSteps.Keys | Sort-Object)
+    Assert-Equal ($steps -join ',') ($cmds -join ',') 'the .cmd files'
+    foreach ($step in $KitSteps.Keys) {
+        $text = [System.IO.File]::ReadAllText((Join-Path $kitDir "$step.cmd"))
+        $expected = "@echo off`r`nrem The CrossFX driver gate kit: the step $step (kit-step.ps1). It never waits for a key.`r`nsetlocal EnableDelayedExpansion`r`n$cmdPrefix$step & exit /b !ERRORLEVEL!`r`n"
+        if ($text -cne $expected) { throw "$step.cmd is not the step template" }
+    }
+}
+
+Test-Case 'every step file is ASCII and no step waits for a key or for input' {
+    foreach ($file in @(Get-ChildItem -LiteralPath $kitDir -File | Where-Object { $_.Extension -in @('.cmd', '.ps1') })) {
+        $bytes = [System.IO.File]::ReadAllBytes($file.FullName)
+        if (@($bytes | Where-Object { $_ -gt 127 }).Count -gt 0) { throw "$($file.Name) is not ASCII" }
+        $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+        foreach ($wait in @('Read-Host', 'ReadKey', 'ReadLine()', '$Host.UI', 'PromptForChoice', 'Get-Credential', 'Out-GridView', 'press any key', 'pause', 'set /p', 'choice ')) {
+            foreach ($line in ($text -split "`r?`n")) {
+                $code = ($line -replace '#.*$', '').Trim()
+                if ($code -and $code.IndexOf($wait, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $code -notmatch '^(rem |<#|\.)') {
+                    throw "$($file.Name) waits: '$line'"
+                }
+            }
+        }
+    }
+}
+
+Test-Case 'every .ps1 of the kit parses in Windows PowerShell 5.1' {
+    foreach ($file in @(Get-ChildItem -LiteralPath $kitDir -File -Filter '*.ps1')) {
+        $tokens = $null
+        $errors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+        if ($errors.Count -gt 0) { throw "$($file.Name): $($errors[0].Message) (line $($errors[0].Extent.StartLineNumber))" }
+    }
+}
+
+Test-Case 'kit-step.ps1 dispatches exactly the steps' {
+    $text = [System.IO.File]::ReadAllText((Join-Path $kitDir 'kit-step.ps1'))
+    $table = $text.Substring($text.IndexOf('$table = @{'))
+    $table = $table.Substring(0, $table.IndexOf("`n}") + 2)
+    $named = @([regex]::Matches($table, "(?m)^\s+'([^']+)'\s+=") | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+    Assert-Equal (@($KitSteps.Keys | Sort-Object) -join ',') ($named -join ',') 'the dispatch table'
+    foreach ($line in ($table -split "`n" | Where-Object { $_ -match "^\s+'" })) {
+        if ($line -match "'(01-protect-kit|00-precheck)'") { continue }
+        if ($line -notmatch '\{ Assert-KitProtected') { throw "a step does not check the protected kit first: $line" }
+    }
+}
+
+Test-Case 'gate-kit.ps1 takes the folder, and a kit holding it passes T-B7 and T-B8' {
+    $files = @(Get-KitStepFiles $kitDir | ForEach-Object { Split-Path -Leaf $_ })
+    foreach ($step in $KitSteps.Keys) {
+        if ($files -notcontains "$step.cmd") { throw "Get-KitStepFiles leaves out $step.cmd" }
+    }
+    foreach ($name in @('kit-common.ps1', 'kit-step.ps1')) {
+        if ($files -notcontains $name) { throw "Get-KitStepFiles leaves out $name" }
+    }
+    if ($files -contains 'FOLDER.txt') { throw 'FOLDER.txt goes into the kit' }
+    $kit = Join-Path $WorkDir 'kit'
+    [void](New-Item -ItemType Directory -Path $kit)
+    foreach ($file in @(Get-KitStepFiles $kitDir)) { Copy-Item -LiteralPath $file -Destination $kit }
+    foreach ($n in @('crossfx-1.1.0-windows-x64-setup.exe', 'crossfx-1.1.0-windows-x64.msi', 'crossfx-1.1.1-upgradetest-windows-x64-setup.exe', 'crossfx-1.1.1-upgradetest-windows-x64.msi', 'crossfx-1.1.0-crashtest-windows-x64-setup.exe', 'fxsound-driver-v14.1.0.0-source.zip', 'kit-info.txt')) {
+        [System.IO.File]::WriteAllText((Join-Path $kit $n), "made-up $n")
+    }
+    Assert-KitNames $kit
+    [void](Write-KitHashList $kit)
+    [void](Assert-KitHashList $kit)
+    $list = ConvertFrom-KitHashList ([System.IO.File]::ReadAllText((Join-Path $kit $KitHashListName)))
+    if (-not $list.Contains('00-precheck.cmd') -or -not $list.Contains('kit-step.ps1')) { throw 'the kit list leaves a step file out' }
+    $pair = Get-KitInstallerNames ([string[]]@($list.Keys))
+    Assert-Equal 'crossfx-1.1.0-windows-x64-setup.exe' $pair.Setup 'the gate''s setup program'
+    Assert-Equal 'crossfx-1.1.0-windows-x64.msi' $pair.Msi 'the gate''s .msi'
+}
+
+# ---- kit-common.ps1's facts against the repository's ----
+
+Test-Case 'the driver''s facts are manifest.toml''s and crossfx-core''s' {
+    $manifest = [System.IO.File]::ReadAllText((Join-Path $here 'fxvad\manifest.toml'))
+    $inf = $manifest.Substring($manifest.IndexOf('role = "inf"'))
+    $inf = $inf.Substring(0, $inf.IndexOf('[[file]]'))
+    Assert-Equal ([regex]::Match($inf, '(?m)^placed_sha256 = "([0-9a-f]{64})"').Groups[1].Value) $FxvadPlacedInfSha256 'placed_sha256'
+    Assert-Equal ([regex]::Match($inf, '(?m)^provider = "([^"]+)"').Groups[1].Value) $FxvadProvider 'provider'
+    $ver = [regex]::Match($inf, '(?m)^driver_ver = "(\d\d)/(\d\d)/(\d{4}),([0-9.]+)"')
+    Assert-Equal "$($ver.Groups[3].Value)-$($ver.Groups[1].Value)-$($ver.Groups[2].Value)" $FxvadDate 'the date'
+    Assert-Equal $ver.Groups[4].Value $FxvadVersion 'the version'
+    if ([regex]::Match($inf, "(?m)^hardware_id = '([^']+)'").Groups[1].Value -ine $FxvadHardwareId) { throw 'the hardware id' }
+    $core = [System.IO.File]::ReadAllText((Join-Path $here '..\..\crates\crossfx-core\src\fxvad.rs'))
+    Assert-Equal ([regex]::Match($core, 'FXSOUND_UPGRADE_CODE: &str = "(\{[0-9A-F-]+\})"').Groups[1].Value) $FxsoundUpgradeCode 'the upgrade code'
+    foreach ($name in $FxvadEndpointNames) {
+        if (-not $core.Contains("(`"$name`",")) { throw "crossfx-core's DRIVER_NAMES has no '$name'" }
+    }
+    foreach ($version in $FxsoundReleases.Keys) {
+        $pin = $FxsoundReleases[$version]
+        if ($pin.ProductCode -cnotmatch '^\{[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}\}$' -or $pin.Sha256 -cnotmatch '^[0-9a-f]{64}$' -or $pin.Size -lt 1000000) { throw "the pin of $version" }
+    }
+    Assert-Equal '1.2.16.0,1.2.17.0,1.2.18.0' (@($FxsoundReleases.Keys) -join ',') 'the versions AGENTS.md section 2.4 pins'
+}
+
+Test-Case 'gate-kit.ps1 writes kit-info.txt in the form the record''s crossfx_build is read from' {
+    $gateKit = [System.IO.File]::ReadAllText((Join-Path $here 'gate-kit.ps1'))
+    foreach ($part in @('"run:     $run"', '/actions/runs/$($env:GITHUB_RUN_ID) (attempt', '"the gate''s build ($($gate.Version)):"')) {
+        if (-not $gateKit.Contains($part)) { throw "gate-kit.ps1 no longer writes $part" }
+    }
+    $info = "CrossFX: the driver gate's kit (driver design rev 3, section 8). Never published.`r`ncommit:  0123`r`nrun:     https://github.com/blackixxce12/CrossFX/actions/runs/47620849479 (attempt 2)`r`n`r`nthe gate's build (1.1.0):`r`n    crossfx-1.1.0-windows-x64-setup.exe`r`n"
+    Assert-Equal 'CI run 47620849479, 1.1.0' (Get-KitCiBuild $info) 'crossfx_build'
+    Assert-Throws { Get-KitCiBuild "run:     a local build (never for the owner's PC)`r`nthe gate's build (1.1.0):" } 'not built by CI'
+    Assert-Throws { Get-KitCiBuild 'run:     https://github.com/a/b/actions/runs/1 (attempt 1)' } 'version'
+}
+
+# ---- pure functions ----
+
+Test-Case 'the hash list: sha256sum''s form, one level, once each' {
+    $a = 'a' * 64
+    $b = 'b' * 64
+    $map = ConvertFrom-KitHashList "$a  00-precheck.cmd`n$b  kit-step.ps1`n"
+    Assert-Equal $b $map['kit-step.ps1'] 'a listed hash'
+    Assert-Throws { ConvertFrom-KitHashList "$a  00-precheck.cmd`r`n" } 'CR'
+    Assert-Throws { ConvertFrom-KitHashList "$([char]0xFEFF)$a  x.cmd`n" } 'byte-order mark'
+    Assert-Throws { ConvertFrom-KitHashList "$a  sub/x.cmd`n" } 'one level'
+    Assert-Throws { ConvertFrom-KitHashList "$a  ..`n" } 'one level'
+    Assert-Throws { ConvertFrom-KitHashList "$a  x.cmd`n$b  X.CMD`n" } 'twice'
+    Assert-Throws { ConvertFrom-KitHashList "$a  kit-sha256.txt`n" } 'itself'
+    Assert-Throws { ConvertFrom-KitHashList '' } 'empty'
+}
+
+Test-Case 'the gate''s installers among the kit''s names' {
+    Assert-Throws { Get-KitInstallerNames @('crossfx-1.1.0-windows-x64-setup.exe', 'crossfx-1.1.1-windows-x64.msi') } 'one version'
+    Assert-Throws { Get-KitInstallerNames @('crossfx-1.1.0-crashtest-windows-x64-setup.exe', 'crossfx-1.1.0-windows-x64.msi') } 'not one of each'
+}
+
+Test-Case 'the machine line names Windows, never a person' {
+    Assert-Equal "owner's PC: Windows 11 Home x64, build 26300.7000" (Get-KitMachineLine @{ build = 26300; ubr = 7000; edition_id = 'Core'; arch = 'x64' }) 'the machine'
+    Assert-Equal "owner's PC: Windows 10 Pro x64, build 19045" (Get-KitMachineLine @{ build = 19045; edition_id = 'Professional'; arch = 'x64' }) 'the machine'
+}
+
+function New-GoodPrecheck {
+    return [ordered]@{
+        build = 26300; ubr = 7000; edition_id = 'Core'; arch = 'x64'
+        secure_boot = 'off'; memory_integrity = 'off'
+        integrity_self = 0x3000; integrity_explorer = @(0x3000)
+        filter_administrator_token = 0
+        e1b_kit_present = $false; fxproperties_hits = @(); fxproperties_unreadable = $false
+        fxsound_version = '1.2.18.0'; fxsound_product_code = '{EC23DEC8-F336-47F7-8B65-24F9F530744E}'
+        fxsound_products = @([ordered]@{ version = '1.2.18.0'; product_code = '{EC23DEC8-F336-47F7-8B65-24F9F530744E}' })
+        crossfx_installed = $false
+    }
+}
+
+Test-Case 'the pre-check stops below High, with the E1b kit, a CLSID left, an unpinned FxSound or CrossFX installed' {
+    $stops = @(Get-PrecheckStops (New-GoodPrecheck))
+    if ($stops.Count -ne 0) { throw "a good PC stops: $($stops -join '; ')" }
+    $cases = @(
+        @{ Key = 'integrity_self'; Value = 0x2000; Part = 'this step runs below High' },
+        @{ Key = 'integrity_explorer'; Value = @(0x3000, 0x2000); Part = 'Admin Approval Mode is on' },
+        @{ Key = 'integrity_explorer'; Value = @(); Part = 'no explorer.exe' },
+        @{ Key = 'e1b_kit_present'; Value = $true; Part = 'E1b kit' },
+        @{ Key = 'fxproperties_hits'; Value = @('Render x {6F9A2C14-8E37-4B5D-9A21-C7E05F3B1D88}'); Part = 'CLSID is listed' },
+        @{ Key = 'fxproperties_unreadable'; Value = $true; Part = 'could not be read' },
+        @{ Key = 'fxsound_version'; Value = ''; Part = 'not registered' },
+        @{ Key = 'fxsound_version'; Value = '1.2.19.0'; Part = 'pins no installer' },
+        @{ Key = 'fxsound_product_code'; Value = '{5E5C926D-4257-4A4E-9324-30E5A5720C43}'; Part = 'not {EC23DEC8' },
+        @{ Key = 'crossfx_installed'; Value = $true; Part = 'CrossFX is installed' }
+    )
+    foreach ($case in $cases) {
+        $facts = New-GoodPrecheck
+        $facts[$case.Key] = $case.Value
+        $found = @(Get-PrecheckStops $facts)
+        if (@($found | Where-Object { $_.Contains($case.Part) }).Count -eq 0) { throw "$($case.Key) = $($case.Value): no stop naming '$($case.Part)' ($($found -join '; '))" }
+    }
+    # Read back from a step's JSON, a list that came out empty or null is still no stop.
+    $json = (New-GoodPrecheck | ConvertTo-Json -Depth 6 | ConvertFrom-Json)
+    $json.fxproperties_hits = $null
+    if (@(Get-PrecheckStops $json).Count -ne 0) { throw 'a JSON null list stops' }
+}
+
+function New-Package([string]$name, [string]$provider = 'FxSound', [string]$version = '14.1.0.0', [string]$date = '2021-03-17') {
+    return New-KitPackage $name "C:\Windows\System32\DriverStore\FileRepository\fxvad.inf_amd64_0123\fxvad.inf" $provider $version $date
+}
+
+Test-Case 'B6: the four checks, and nothing deleted on any mismatch' {
+    $good = @{ 'oem12.inf' = $FxvadPlacedInfSha256 }
+    $v = Get-LeftoverVerdict @() @{} @()
+    Assert-Equal 'none' $v.action 'no package left'
+    $v = Get-LeftoverVerdict @((New-KitPackage 'oem3.inf' 'C:\x\other.inf' 'Realtek' '1.0' '2020-01-01')) @{} @()
+    Assert-Equal 'none' $v.action 'another package only'
+    $v = Get-LeftoverVerdict @((New-Package 'oem12.inf')) $good @()
+    Assert-Equal 'delete' $v.action 'all four hold'
+    Assert-Equal 'oem12.inf' $v.published 'the published name'
+    Assert-Equal 4 @($v.checks).Count 'the checks'
+    foreach ($case in @(
+            @{ P = (New-Package 'oem12.inf' 'FxSound LLC'); H = $good; D = @(); Part = 'provider' },
+            @{ P = (New-Package 'oem12.inf' 'FxSound' '14.0.2.0'); H = $good; D = @(); Part = '14.0.2.0' },
+            @{ P = (New-Package 'oem12.inf' 'FxSound' '14.1.0.0' '2021-03-18'); H = $good; D = @(); Part = '2021-03-18' },
+            @{ P = (New-Package 'oem12.inf'); H = @{ 'oem12.inf' = ('0' * 64) }; D = @(); Part = 'SHA-256' },
+            @{ P = (New-Package 'oem12.inf'); H = @{}; D = @(); Part = 'SHA-256' },
+            @{ P = (New-Package 'fxvad.inf'); H = @{ 'fxvad.inf' = $FxvadPlacedInfSha256 }; D = @(); Part = 'not oem' },
+            @{ P = (New-Package 'oem12.inf'); H = $good; D = @([ordered]@{ instance = 'ROOT\MEDIA\0000' }); Part = 'in use' })) {
+        $v = Get-LeftoverVerdict @($case.P) $case.H $case.D
+        Assert-Equal 'keep' $v.action "the case '$($case.Part)'"
+        if (@($v.reasons | Where-Object { $_.Contains($case.Part) }).Count -eq 0) { throw "no reason naming '$($case.Part)': $($v.reasons -join '; ')" }
+    }
+    $v = Get-LeftoverVerdict @((New-Package 'oem12.inf'), (New-Package 'oem13.inf')) @{ 'oem12.inf' = $FxvadPlacedInfSha256; 'oem13.inf' = $FxvadPlacedInfSha256 } @()
+    Assert-Equal 'keep' $v.action 'two packages'
+}
+
+Test-Case 'B5''s dates as DISM and pnputil give them' {
+    Assert-Equal '2021-03-17' (ConvertTo-KitIsoDate ([DateTime]::new(2021, 3, 17))) 'a DateTime'
+    Assert-Equal '2021-03-17' (ConvertTo-KitIsoDate '2021-03-17T00:00:00') 'ISO'
+    Assert-Equal '2021-03-17' (ConvertTo-KitIsoDate '03/17/2021') 'the invariant form'
+    Assert-Equal '' (ConvertTo-KitIsoDate 'not a date') 'not a date'
+}
+
+Test-Case 'the defaults: roles on the FxSound endpoint, differences, the record''s DefaultsBefore' {
+    $fx = '{0.0.0.00000000}.{aaaaaaaa-0000-0000-0000-000000000001}'
+    $real = '{0.0.0.00000000}.{bbbbbbbb-0000-0000-0000-000000000002}'
+    $usb = '{0.0.0.00000000}.{cccccccc-0000-0000-0000-000000000003}'
+    $d = [ordered]@{ console = $fx; multimedia = $fx.ToUpperInvariant(); communications = $usb }
+    Assert-Equal 'console,multimedia' (@(Get-RolesOn $d @($fx)) -join ',') 'the roles on the endpoint'
+    Assert-Equal '' (@(Get-RolesOn $d @()) -join ',') 'no endpoint'
+    $before = [ordered]@{ console = $real; multimedia = $real; communications = $usb }
+    Assert-Equal 'console,multimedia' (@(Compare-KitDefaults $before $d) -join ',') 'the differences'
+    Assert-Equal 0 @(Compare-KitDefaults $before $before).Count 'none'
+    $lines = @("console=$real", "multimedia=$real", "communications=$usb")
+    $map = ConvertFrom-DefaultsBeforeLines $lines
+    Assert-Equal $usb $map.communications 'communications='
+    Assert-Equal 0 @(Get-Session0Divergence $lines $before).Count 'session 0 read what the user reads'
+    Assert-Equal 'communications' (@(Get-Session0Divergence @("console=$real", "multimedia=$real", 'communications=') $before) -join ',') 'a role recorded as none'
+    $json = ($before | ConvertTo-Json | ConvertFrom-Json)
+    Assert-Equal 0 @(Compare-KitDefaults $json $before).Count 'a read from a step''s JSON'
+}
+
+Test-Case 'Phase D imports a .reg only under the original''s own roots' {
+    $text = "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_CURRENT_USER\Software\FxSound]`r`n`"a`"=`"b`"`r`n`r`n[HKEY_CURRENT_USER\Software\FxSound\Presets]`r`n"
+    $keys = @(Get-RegFileKeys $text)
+    Assert-Equal 2 $keys.Count 'the keys'
+    foreach ($key in @('HKEY_CURRENT_USER\Software\FxSound', 'HKEY_CURRENT_USER\Software\FxSoundLLC\X', 'HKEY_CURRENT_USER\Software\DFX', 'HKEY_LOCAL_MACHINE\SOFTWARE\DFX\23', 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\DFX')) {
+        if (-not (Test-RegKeyRestorable $key)) { throw "$key is refused" }
+    }
+    foreach ($key in @('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run', 'HKEY_LOCAL_MACHINE\SOFTWARE\CrossFX', 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\fxvad', 'HKEY_CURRENT_USER\Software\DFXother', 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\DFX')) {
+        if (Test-RegKeyRestorable $key) { throw "$key is taken" }
+    }
+}
+
+Test-Case 'the backup''s hash list: written, read back, nothing outside its folder' {
+    $folder = Join-Path $WorkDir 'backup\20261208-101500'
+    [void](New-Item -ItemType Directory -Path (Join-Path $folder 'appdata\FxSound\Presets'))
+    [System.IO.File]::WriteAllText((Join-Path $folder 'appdata\FxSound\FxSound.settings'), 'made-up')
+    [System.IO.File]::WriteAllText((Join-Path $folder 'appdata\FxSound\Presets\Music.fac'), 'made-up preset')
+    $hashes = Get-KitFolderHashes $folder
+    $text = Format-KitHashLines $hashes
+    if ($text.Contains("`r")) { throw 'CR in the list' }
+    $back = ConvertFrom-KitFolderHashList $text
+    Assert-Equal 2 $back.Count 'the files'
+    Assert-Equal (Get-KitSha256 (Join-Path $folder 'appdata\FxSound\Presets\Music.fac')) $back['appdata/FxSound/Presets/Music.fac'] 'a file''s hash'
+    Assert-Throws { ConvertFrom-KitFolderHashList "$('0' * 64)  ../x`n" } 'outside'
+    Assert-Throws { ConvertFrom-KitFolderHashList "$('0' * 64)  C:/x`n" } 'outside'
+}
+
+Test-Case 'the test tone: 10 s at 48 kHz, 16-bit stereo, -20 dBFS (written, never played)' {
+    $bytes = New-KitToneBytes 10 500 -20
+    Assert-Equal (44 + 48000 * 10 * 4) $bytes.Length 'the size'
+    Assert-Equal 'RIFF' ([System.Text.Encoding]::ASCII.GetString($bytes, 0, 4)) 'RIFF'
+    Assert-Equal 'WAVEfmt ' ([System.Text.Encoding]::ASCII.GetString($bytes, 8, 8)) 'WAVE'
+    Assert-Equal 1 ([BitConverter]::ToInt16($bytes, 20)) 'PCM'
+    Assert-Equal 2 ([BitConverter]::ToInt16($bytes, 22)) 'channels'
+    Assert-Equal 48000 ([BitConverter]::ToInt32($bytes, 24)) 'the rate'
+    Assert-Equal 16 ([BitConverter]::ToInt16($bytes, 34)) 'the bits'
+    $peak = 0
+    for ($i = 44; $i -lt $bytes.Length; $i += 400) {
+        $s = [Math]::Abs([int][BitConverter]::ToInt16($bytes, $i))
+        if ($s -gt $peak) { $peak = $s }
+    }
+    if ($peak -lt 3000 -or $peak -gt 3300) { throw "the peak is $peak, not about 3277 (-20 dBFS)" }
+    Assert-Equal 0 ([BitConverter]::ToInt16($bytes, 44)) 'the fade in'
+    $wav = Join-Path $WorkDir 'tone.wav'
+    [System.IO.File]::WriteAllBytes($wav, $bytes)
+}
+
+# ---- the record's rows ----
+
+$recordId1 = '{11111111-2222-3333-4444-555555555555}'
+function New-Output([string]$label, [string]$result, $facts, [string]$time = '2026-12-08T08:00:00Z') {
+    $o = [ordered]@{ step = ($label -replace '-(interactive|addlocal|plain)$', ''); label = $label; time_utc = $time; result = $result; reason = ''; checks = @(); facts = $facts }
+    return ($o | ConvertTo-Json -Depth 8 | ConvertFrom-Json)
+}
+
+function New-SittingOutputs {
+    $outputs = [ordered]@{}
+    $outputs['00-precheck'] = New-Output '00-precheck' 'ok' (New-GoodPrecheck) '2026-12-08T06:00:00Z'
+    foreach ($label in @('A1-setup-install', 'A1-stands-aside', 'A1-setup-uninstall', 'A2-msi-interactive', 'A2-msi-silent', 'A2-msi-uninstall')) {
+        $outputs[$label] = New-Output $label 'ok' ([ordered]@{}) '2026-12-08T06:30:00Z'
+    }
+    $outputs['B6-delete-leftover'] = New-Output 'B6-delete-leftover' 'ok' ([ordered]@{ action = 'delete'; published = 'oem12.inf'; deleted = $true; reason = 'deleted oem12.inf'; leftover_fxsound_package = $false })
+    $outputs['C1-setup-install'] = New-Output 'C1-setup-install' 'ok' ([ordered]@{ defaults_moved = @('console', 'multimedia', 'communications'); defaults_restored = $true; e1 = 'driver helper: E1: oem13.inf staged'; record_id = $recordId1 })
+    $outputs['C1-start-crossfx'] = New-Output 'C1-start-crossfx' 'ok' ([ordered]@{})
+    foreach ($kind in @('interactive', 'addlocal')) {
+        $install = if ($kind -eq 'interactive') { 'C4-msi-interactive' } else { 'C4-msi-silent-addlocal' }
+        $outputs[$install] = New-Output $install 'ok' ([ordered]@{ kind = $kind; defaults_moved = @('console', 'multimedia', 'communications'); defaults_restore_pending = $true; session0_matches_user = $true; session0_diverged_roles = @() })
+        $outputs["C4-first-start-$kind"] = New-Output "C4-first-start-$kind" 'ok' ([ordered]@{ kind = $kind; one_shot_ok = $true })
+    }
+    foreach ($label in @('C4-msi-silent-plain', 'C3-setup-uninstall', 'C4-msi-uninstall-interactive', 'C4-msi-uninstall-addlocal', 'C4-msi-uninstall-plain')) {
+        $outputs[$label] = New-Output $label 'ok' ([ordered]@{}) '2026-12-08T20:30:00Z'
+    }
+    return $outputs
+}
+
+$kitInfo = "run:     https://github.com/blackixxce12/CrossFX/actions/runs/47700000001 (attempt 1)`r`n`r`nthe gate's build (1.1.0):`r`n"
+
+function Get-RowBlock([string]$text, [string]$id) {
+    $at = $text.IndexOf("id = `"$id`"")
+    if ($at -lt 0) { throw "no row $id" }
+    $end = $text.IndexOf('[[check]]', $at)
+    if ($end -lt 0) { $end = $text.Length }
+    return $text.Substring($at, $end - $at)
+}
+
+Test-Case 'the rows of a sitting where every step was ok: T-M4, T-M1 and T-M6 passed' {
+    $rows = New-KitRecordRows (New-SittingOutputs) $kitInfo
+    foreach ($id in @('T-M4', 'T-M1', 'T-M6')) { Assert-Equal 'passed' $rows.Rows[$id] $id }
+    $t1 = Get-RowBlock $rows.Text 'T-M1'
+    foreach ($line in @('installer = ["setup", "msi"]', 'crossfx_build = "CI run 47700000001, 1.1.0"', "machine = `"owner's PC: Windows 11 Home x64, build 26300.7000`"", 'apo_step = false', 'memory_integrity = "off"', 'secure_boot = "off"', 'leftover_fxsound_package = false', 'defaults_moved_setup = ["console", "multimedia", "communications"]', 'defaults_restored_setup = true', 'defaults_restored_msi = true', 'msi_session0_matches_user = true', 'msi_session0_diverged_in = []')) {
+        if (-not $t1.Contains($line)) { throw "T-M1 has no '$line':`n$t1" }
+    }
+    # Baku is UTC+4: a step at 20:30 UTC is the next day there.
+    if (-not (Get-RowBlock $rows.Text 'T-M6').Contains('date = "2026-12-09"')) { throw "T-M6's date is not Baku's" }
+    if (-not (Get-RowBlock $rows.Text 'T-M4').Contains('date = "2026-12-08"')) { throw "T-M4's date" }
+    if ((Get-RowBlock $rows.Text 'T-M4').Contains('leftover_fxsound_package')) { throw 'T-M4 says what B6 did, which ran after it' }
+    if ($rows.Text.Contains("`r") -or @([System.Text.Encoding]::UTF8.GetBytes($rows.Text) | Where-Object { $_ -gt 127 }).Count -gt 0) { throw 'the rows are not plain ASCII with LF' }
+    [System.IO.File]::WriteAllText((Join-Path $WorkDir 'record-rows.toml'), $rows.Text, (New-Object System.Text.UTF8Encoding $false))
+}
+
+Test-Case 'a step not run leaves its row pending; a step not ok fails it' {
+    $outputs = New-SittingOutputs
+    $outputs.Remove('C4-msi-uninstall-plain')
+    $outputs['A2-msi-silent'] = New-Output 'A2-msi-silent' 'failed' ([ordered]@{})
+    $rows = New-KitRecordRows $outputs $kitInfo
+    Assert-Equal 'failed' $rows.Rows['T-M4'] 'T-M4'
+    Assert-Equal 'passed' $rows.Rows['T-M1'] 'T-M1'
+    Assert-Equal 'pending' $rows.Rows['T-M6'] 'T-M6'
+    $t6 = Get-RowBlock $rows.Text 'T-M6'
+    if ($t6.Contains('installer') -or $t6.Contains('date') -or -not $t6.Contains('C4-msi-uninstall-plain')) { throw "a pending row carries a result's field or does not say what is missing:`n$t6" }
+    if (-not (Get-RowBlock $rows.Text 'T-M4').Contains('Not ok: A2-msi-silent.')) { throw 'the failed row does not say why' }
+    $outputs = New-SittingOutputs
+    $outputs.Remove('B6-delete-leftover')
+    $rows = New-KitRecordRows $outputs $kitInfo
+    Assert-Equal 'pending' $rows.Rows['T-M1'] 'T-M1 without B6'
+    Assert-Equal 'passed' $rows.Rows['T-M4'] 'T-M4 without B6'
+}
+
+Test-Case 'T-M1 fails on a session-0 divergence, a one-shot left undone or the setup''s restore' {
+    $outputs = New-SittingOutputs
+    $outputs['C4-msi-silent-addlocal'] = New-Output 'C4-msi-silent-addlocal' 'ok' ([ordered]@{ kind = 'addlocal'; defaults_moved = @('console', 'multimedia', 'communications'); defaults_restore_pending = $true; session0_matches_user = $false; session0_diverged_roles = @('communications') })
+    $rows = New-KitRecordRows $outputs $kitInfo
+    Assert-Equal 'failed' $rows.Rows['T-M1'] 'T-M1'
+    $t1 = Get-RowBlock $rows.Text 'T-M1'
+    if (-not $t1.Contains('msi_session0_matches_user = false') -or -not $t1.Contains('msi_session0_diverged_in = ["addlocal"]')) { throw "the divergence:`n$t1" }
+    $outputs = New-SittingOutputs
+    $outputs['C4-first-start-interactive'] = New-Output 'C4-first-start-interactive' 'ok' ([ordered]@{ kind = 'interactive'; one_shot_ok = $false })
+    $rows = New-KitRecordRows $outputs $kitInfo
+    if (-not (Get-RowBlock $rows.Text 'T-M1').Contains('defaults_restored_msi = false')) { throw 'the one-shot' }
+    $outputs = New-SittingOutputs
+    $outputs['C1-setup-install'] = New-Output 'C1-setup-install' 'ok' ([ordered]@{ defaults_moved = @(); defaults_restored = $false })
+    $rows = New-KitRecordRows $outputs $kitInfo
+    $t1 = Get-RowBlock $rows.Text 'T-M1'
+    if (-not $t1.Contains('defaults_restored_setup = false') -or -not $t1.Contains('defaults_moved_setup = []')) { throw "the setup's restore:`n$t1" }
+}
+
+Test-Case 'the rows say what B6 did; a local kit and an unread A0 are refused' {
+    $outputs = New-SittingOutputs
+    $outputs['B6-delete-leftover'] = New-Output 'B6-delete-leftover' 'stopped' ([ordered]@{ action = 'keep'; published = 'oem12.inf'; deleted = $false; reason = 'not deleted: its provider is ''x'''; leftover_fxsound_package = $true })
+    $rows = New-KitRecordRows $outputs $kitInfo
+    $t1 = Get-RowBlock $rows.Text 'T-M1'
+    if (-not $t1.Contains('leftover_fxsound_package = true') -or -not $t1.Contains('B6 deleted nothing')) { throw "the leftover:`n$t1" }
+    Assert-Throws { New-KitRecordRows (New-SittingOutputs) "run:     a local build (never for the owner's PC)`r`nthe gate's build (1.1.0):`r`n" } 'not built by CI'
+    $outputs = New-SittingOutputs
+    $outputs.Remove('00-precheck')
+    Assert-Throws { New-KitRecordRows $outputs $kitInfo } '00-precheck'
+    $outputs = New-SittingOutputs
+    $outputs['00-precheck'] = New-Output '00-precheck' 'ok' ([ordered]@{ build = 26300; edition_id = 'Core'; secure_boot = 'unsupported'; memory_integrity = 'on' })
+    $t4 = Get-RowBlock (New-KitRecordRows $outputs $kitInfo).Text 'T-M4'
+    if (-not $t4.Contains('secure_boot = "off"') -or -not $t4.Contains('not supported by the firmware') -or -not $t4.Contains('memory_integrity = "on"')) { throw "Secure Boot unsupported:`n$t4" }
+}
+
+# ---- kit-step.ps1 outside the protected folder ----
+
+Test-Case 'a step refuses to run outside the protected folder, with its last line and exit code 1' {
+    if (Test-Path -LiteralPath $KitChecksRoot) { throw "$KitChecksRoot exists on this computer; this case does not run here" }
+    $copy = Join-Path $WorkDir 'not-protected'
+    [void](New-Item -ItemType Directory -Path $copy)
+    foreach ($name in @('kit-common.ps1', 'kit-step.ps1', '00-precheck.cmd')) { Copy-Item -LiteralPath (Join-Path $kitDir $name) -Destination $copy }
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    foreach ($step in @('00-precheck', 'B6-delete-leftover', 'not-a-step')) {
+        $output = & $powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $copy 'kit-step.ps1') -Step $step 2>&1 | ForEach-Object { "$_" }
+        $code = $LASTEXITCODE
+        Assert-Equal 1 $code "$step's exit code"
+        $last = @($output)[-1]
+        if (-not $last.StartsWith("${step}: STOPPED - ")) { throw "$step's last line: $last" }
+        $part = if ($step -eq 'not-a-step') { 'no step is named' } else { 'runs only from' }
+        if (-not $last.Contains($part)) { throw "$step's reason: $last" }
+        if ($step -ne 'not-a-step') {
+            $json = [System.IO.File]::ReadAllText((Join-Path $copy "$step.json")) | ConvertFrom-Json
+            Assert-Equal 'stopped' $json.result "$step's result"
+        }
+    }
+    if (Test-Path -LiteralPath $KitChecksRoot) { throw "a refused step made $KitChecksRoot" }
+}
+
+Write-Output ''
+Write-Output "$($script:passed) passed, $($script:failures.Count) failed"
+if ($script:failures.Count -gt 0) { exit 1 }
+exit 0

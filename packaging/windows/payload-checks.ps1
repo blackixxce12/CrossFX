@@ -1203,10 +1203,10 @@ function Get-ManifestSourceArchive([string]$manifest) {
     throw "$manifest has no [source] archive"
 }
 
-# The owner's step files for the kit (packaging\windows\gate-kit\, written by W9): every file but
-# FOLDER.txt, which describes the folder; one level, and no program, package, driver or archive
-# file among them (the kit's installers come from the builds only, the driver's files only inside
-# them).
+# The step files for the kit (packaging\windows\gate-kit\, written by W9; Claude runs them): every
+# file but FOLDER.txt, which describes the folder; one level, and no program, package, driver or
+# archive file among them (the kit's installers come from the builds only, the driver's files only
+# inside them), and every .ps1 and .cmd ASCII.
 function Get-KitStepFiles([string]$folder) {
     if (-not (Test-Path -LiteralPath $folder -PathType Container)) {
         throw "the step files' folder $folder does not exist"
@@ -1218,6 +1218,11 @@ function Get-KitStepFiles([string]$folder) {
     foreach ($file in $files) {
         if ($file.Extension -match '^(?i)\.(exe|msi|dll|sys|cat|inf|zip|cab|msix|appx)$' -or $file.Name -match '(?i)crashtest|upgradetest') {
             throw "the step file $($file.Name) is a program, package, driver or archive file, or named like a build; the kit's builds come from CI"
+        }
+        # Windows PowerShell 5.1 reads a .ps1 without a byte-order mark in the ANSI code page, and
+        # cmd.exe a .cmd in the OEM one: the step files are ASCII (W9).
+        if ($file.Extension -match '^(?i)\.(ps1|cmd|bat)$' -and @([System.IO.File]::ReadAllBytes($file.FullName) | Where-Object { $_ -gt 127 }).Count -gt 0) {
+            throw "the step file $($file.Name) is not ASCII"
         }
     }
     return @($files | ForEach-Object { $_.FullName })

@@ -796,8 +796,18 @@ Test-Case 'the kit: refusals, sidecar sums, the source archive''s name, the step
         [System.IO.File]::WriteAllText($p, 'made-up')
         try { Assert-Throws { Get-KitStepFiles $steps } '' $bad } finally { Remove-Item -LiteralPath $p }
     }
-    # The repository's own folder: FOLDER.txt only until W9 adds the steps, all of them allowed.
-    [void](Get-KitStepFiles (Join-Path $here 'gate-kit'))
+    # A .ps1 or .cmd that is not ASCII (W9: PowerShell 5.1 and cmd.exe read them in code pages).
+    foreach ($bad in @('step.ps1', 'step.cmd')) {
+        $p = Join-Path $steps $bad
+        [System.IO.File]::WriteAllText($p, "rem $([char]0x0448)", (New-Object System.Text.UTF8Encoding $false))
+        try { Assert-Throws { Get-KitStepFiles $steps } '' 'not ASCII' } finally { Remove-Item -LiteralPath $p }
+    }
+    # The repository's own folder: W9's step files, all of them allowed (test-gate-kit.ps1 holds
+    # their form).
+    $own = @(Get-KitStepFiles (Join-Path $here 'gate-kit') | ForEach-Object { Split-Path -Leaf $_ })
+    foreach ($name in @('01-protect-kit.cmd', '00-precheck.cmd', 'B6-delete-leftover.cmd', '99-remove-kit.cmd', 'kit-step.ps1', 'kit-common.ps1')) {
+        if ($own -notcontains $name) { throw "the kit's own folder has no $name" }
+    }
 }
 function New-UpgradeFacts([string]$version, [string]$numeric, [switch]$Second) {
     return @{

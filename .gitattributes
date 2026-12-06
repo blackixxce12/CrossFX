@@ -12,3 +12,6 @@
 /assets/fonts/*.txt -text
 /assets/presets/** -text
 /assets/translations/** -text
+# The driver gate kit's step files are batch files, run by cmd.exe on the owner's PC: CRLF, as
+# stored, on every checkout (the kit job checks out with core.autocrlf false).
+/packaging/windows/gate-kit/*.cmd -text
