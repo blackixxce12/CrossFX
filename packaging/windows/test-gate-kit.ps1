@@ -219,10 +219,11 @@ function New-GoodPrecheck {
         fxsound_version = '1.2.18.0'; fxsound_product_code = '{EC23DEC8-F336-47F7-8B65-24F9F530744E}'
         fxsound_products = @([ordered]@{ version = '1.2.18.0'; product_code = '{EC23DEC8-F336-47F7-8B65-24F9F530744E}' })
         crossfx_installed = $false
+        smart_app_control = 2
     }
 }
 
-Test-Case 'the pre-check stops below High, with the E1b kit, a CLSID left, an unpinned FxSound or CrossFX installed' {
+Test-Case 'the pre-check stops below High, with the E1b kit, a CLSID left, an unpinned FxSound, CrossFX installed or Smart App Control on' {
     $stops = @(Get-PrecheckStops (New-GoodPrecheck))
     if ($stops.Count -ne 0) { throw "a good PC stops: $($stops -join '; ')" }
     $cases = @(
@@ -235,7 +236,8 @@ Test-Case 'the pre-check stops below High, with the E1b kit, a CLSID left, an un
         @{ Key = 'fxsound_version'; Value = ''; Part = 'not registered' },
         @{ Key = 'fxsound_version'; Value = '1.2.19.0'; Part = 'pins no installer' },
         @{ Key = 'fxsound_product_code'; Value = '{5E5C926D-4257-4A4E-9324-30E5A5720C43}'; Part = 'not {EC23DEC8' },
-        @{ Key = 'crossfx_installed'; Value = $true; Part = 'CrossFX is installed' }
+        @{ Key = 'crossfx_installed'; Value = $true; Part = 'CrossFX is installed' },
+        @{ Key = 'smart_app_control'; Value = 1; Part = 'Smart App Control is on' }
     )
     foreach ($case in $cases) {
         $facts = New-GoodPrecheck
@@ -262,7 +264,8 @@ Test-Case 'B6: the four checks, and nothing deleted on any mismatch' {
     $v = Get-LeftoverVerdict @((New-Package 'oem12.inf')) $good @()
     Assert-Equal 'delete' $v.action 'all four hold'
     Assert-Equal 'oem12.inf' $v.published 'the published name'
-    Assert-Equal 4 @($v.checks).Count 'the checks'
+    Assert-Equal 5 @($v.checks).Count 'the four checks and the device line'
+    if (@($v.checks | Where-Object { -not $_.ok }).Count -ne 0) { throw 'a check of a package to delete is not ok' }
     foreach ($case in @(
             @{ P = (New-Package 'oem12.inf' 'FxSound LLC'); H = $good; D = @(); Part = 'provider' },
             @{ P = (New-Package 'oem12.inf' 'FxSound' '14.0.2.0'); H = $good; D = @(); Part = '14.0.2.0' },
@@ -274,6 +277,8 @@ Test-Case 'B6: the four checks, and nothing deleted on any mismatch' {
         $v = Get-LeftoverVerdict @($case.P) $case.H $case.D
         Assert-Equal 'keep' $v.action "the case '$($case.Part)'"
         if (@($v.reasons | Where-Object { $_.Contains($case.Part) }).Count -eq 0) { throw "no reason naming '$($case.Part)': $($v.reasons -join '; ')" }
+        # The printed list shows the failing check too (wave 5 fix round 1, pb11).
+        if (@($v.checks | Where-Object { -not $_.ok }).Count -eq 0) { throw "the case '$($case.Part)' prints every check ok" }
     }
     $v = Get-LeftoverVerdict @((New-Package 'oem12.inf'), (New-Package 'oem13.inf')) @{ 'oem12.inf' = $FxvadPlacedInfSha256; 'oem13.inf' = $FxvadPlacedInfSha256 } @()
     Assert-Equal 'keep' $v.action 'two packages'
@@ -305,14 +310,14 @@ Test-Case 'the defaults: roles on the FxSound endpoint, differences, the record'
     Assert-Equal 0 @(Compare-KitDefaults $json $before).Count 'a read from a step''s JSON'
 }
 
-Test-Case 'Phase D imports a .reg only under the original''s own roots' {
+Test-Case 'Phase D imports a .reg only under the original''s own HKCU roots; HKLM DFX is compared only' {
     $text = "Windows Registry Editor Version 5.00`r`n`r`n[HKEY_CURRENT_USER\Software\FxSound]`r`n`"a`"=`"b`"`r`n`r`n[HKEY_CURRENT_USER\Software\FxSound\Presets]`r`n"
     $keys = @(Get-RegFileKeys $text)
     Assert-Equal 2 $keys.Count 'the keys'
-    foreach ($key in @('HKEY_CURRENT_USER\Software\FxSound', 'HKEY_CURRENT_USER\Software\FxSoundLLC\X', 'HKEY_CURRENT_USER\Software\DFX', 'HKEY_LOCAL_MACHINE\SOFTWARE\DFX\23', 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\DFX')) {
+    foreach ($key in @('HKEY_CURRENT_USER\Software\FxSound', 'HKEY_CURRENT_USER\Software\FxSoundLLC\X', 'HKEY_CURRENT_USER\Software\DFX')) {
         if (-not (Test-RegKeyRestorable $key)) { throw "$key is refused" }
     }
-    foreach ($key in @('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run', 'HKEY_LOCAL_MACHINE\SOFTWARE\CrossFX', 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\fxvad', 'HKEY_CURRENT_USER\Software\DFXother', 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\DFX')) {
+    foreach ($key in @('HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run', 'HKEY_LOCAL_MACHINE\SOFTWARE\CrossFX', 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\fxvad', 'HKEY_CURRENT_USER\Software\DFXother', 'HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\DFX', 'HKEY_LOCAL_MACHINE\SOFTWARE\DFX', 'HKEY_LOCAL_MACHINE\SOFTWARE\DFX\23\devices', 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\DFX')) {
         if (Test-RegKeyRestorable $key) { throw "$key is taken" }
     }
 }
@@ -363,9 +368,10 @@ function New-Output([string]$label, [string]$result, $facts, [string]$time = '20
 function New-SittingOutputs {
     $outputs = [ordered]@{}
     $outputs['00-precheck'] = New-Output '00-precheck' 'ok' (New-GoodPrecheck) '2026-12-08T06:00:00Z'
-    foreach ($label in @('A1-setup-install', 'A1-stands-aside', 'A1-setup-uninstall', 'A2-msi-interactive', 'A2-msi-silent', 'A2-msi-uninstall')) {
+    foreach ($label in @('A1-setup-install', 'A1-stands-aside', 'A1-setup-uninstall', 'A2-msi-interactive', 'A2-msi-uninstall-interactive', 'A2-msi-silent', 'A2-msi-uninstall-silent')) {
         $outputs[$label] = New-Output $label 'ok' ([ordered]@{}) '2026-12-08T06:30:00Z'
     }
+    $outputs['tone'] = New-Output 'tone' 'ok' ([ordered]@{ device = '{0.0.0.00000000}.{fx}'; device_name = 'Speakers (FxSound Audio Enhancer)' })
     $outputs['B6-delete-leftover'] = New-Output 'B6-delete-leftover' 'ok' ([ordered]@{ action = 'delete'; published = 'oem12.inf'; deleted = $true; reason = 'deleted oem12.inf'; leftover_fxsound_package = $false })
     $outputs['C1-setup-install'] = New-Output 'C1-setup-install' 'ok' ([ordered]@{ defaults_moved = @('console', 'multimedia', 'communications'); defaults_restored = $true; e1 = 'driver helper: E1: oem13.inf staged'; record_id = $recordId1 })
     $outputs['C1-start-crossfx'] = New-Output 'C1-start-crossfx' 'ok' ([ordered]@{})
@@ -381,6 +387,8 @@ function New-SittingOutputs {
 }
 
 $kitInfo = "run:     https://github.com/blackixxce12/CrossFX/actions/runs/47700000001 (attempt 1)`r`n`r`nthe gate's build (1.1.0):`r`n"
+# Claude's verdict on the tone (out\tone-verdict.txt), as it writes it.
+$toneMoved = "crossfx_meter_moved = true`r`nscreens = 05-tone-1.png, 05-tone-2.png`r`n"
 
 function Get-RowBlock([string]$text, [string]$id) {
     $at = $text.IndexOf("id = `"$id`"")
@@ -391,7 +399,7 @@ function Get-RowBlock([string]$text, [string]$id) {
 }
 
 Test-Case 'the rows of a sitting where every step was ok: T-M4, T-M1 and T-M6 passed' {
-    $rows = New-KitRecordRows (New-SittingOutputs) $kitInfo
+    $rows = New-KitRecordRows (New-SittingOutputs) $kitInfo $null $toneMoved
     foreach ($id in @('T-M4', 'T-M1', 'T-M6')) { Assert-Equal 'passed' $rows.Rows[$id] $id }
     $t1 = Get-RowBlock $rows.Text 'T-M1'
     foreach ($line in @('installer = ["setup", "msi"]', 'crossfx_build = "CI run 47700000001, 1.1.0"', "machine = `"owner's PC: Windows 11 Home x64, build 26300.7000`"", 'apo_step = false', 'memory_integrity = "off"', 'secure_boot = "off"', 'leftover_fxsound_package = false', 'defaults_moved_setup = ["console", "multimedia", "communications"]', 'defaults_restored_setup = true', 'defaults_restored_msi = true', 'msi_session0_matches_user = true', 'msi_session0_diverged_in = []')) {
@@ -409,7 +417,7 @@ Test-Case 'a step not run leaves its row pending; a step not ok fails it' {
     $outputs = New-SittingOutputs
     $outputs.Remove('C4-msi-uninstall-plain')
     $outputs['A2-msi-silent'] = New-Output 'A2-msi-silent' 'failed' ([ordered]@{})
-    $rows = New-KitRecordRows $outputs $kitInfo
+    $rows = New-KitRecordRows $outputs $kitInfo $null $toneMoved
     Assert-Equal 'failed' $rows.Rows['T-M4'] 'T-M4'
     Assert-Equal 'passed' $rows.Rows['T-M1'] 'T-M1'
     Assert-Equal 'pending' $rows.Rows['T-M6'] 'T-M6'
@@ -418,7 +426,7 @@ Test-Case 'a step not run leaves its row pending; a step not ok fails it' {
     if (-not (Get-RowBlock $rows.Text 'T-M4').Contains('Not ok: A2-msi-silent.')) { throw 'the failed row does not say why' }
     $outputs = New-SittingOutputs
     $outputs.Remove('B6-delete-leftover')
-    $rows = New-KitRecordRows $outputs $kitInfo
+    $rows = New-KitRecordRows $outputs $kitInfo $null $toneMoved
     Assert-Equal 'pending' $rows.Rows['T-M1'] 'T-M1 without B6'
     Assert-Equal 'passed' $rows.Rows['T-M4'] 'T-M4 without B6'
 }
@@ -426,17 +434,17 @@ Test-Case 'a step not run leaves its row pending; a step not ok fails it' {
 Test-Case 'T-M1 fails on a session-0 divergence, a one-shot left undone or the setup''s restore' {
     $outputs = New-SittingOutputs
     $outputs['C4-msi-silent-addlocal'] = New-Output 'C4-msi-silent-addlocal' 'ok' ([ordered]@{ kind = 'addlocal'; defaults_moved = @('console', 'multimedia', 'communications'); defaults_restore_pending = $true; session0_matches_user = $false; session0_diverged_roles = @('communications') })
-    $rows = New-KitRecordRows $outputs $kitInfo
+    $rows = New-KitRecordRows $outputs $kitInfo $null $toneMoved
     Assert-Equal 'failed' $rows.Rows['T-M1'] 'T-M1'
     $t1 = Get-RowBlock $rows.Text 'T-M1'
     if (-not $t1.Contains('msi_session0_matches_user = false') -or -not $t1.Contains('msi_session0_diverged_in = ["addlocal"]')) { throw "the divergence:`n$t1" }
     $outputs = New-SittingOutputs
     $outputs['C4-first-start-interactive'] = New-Output 'C4-first-start-interactive' 'ok' ([ordered]@{ kind = 'interactive'; one_shot_ok = $false })
-    $rows = New-KitRecordRows $outputs $kitInfo
+    $rows = New-KitRecordRows $outputs $kitInfo $null $toneMoved
     if (-not (Get-RowBlock $rows.Text 'T-M1').Contains('defaults_restored_msi = false')) { throw 'the one-shot' }
     $outputs = New-SittingOutputs
     $outputs['C1-setup-install'] = New-Output 'C1-setup-install' 'ok' ([ordered]@{ defaults_moved = @(); defaults_restored = $false })
-    $rows = New-KitRecordRows $outputs $kitInfo
+    $rows = New-KitRecordRows $outputs $kitInfo $null $toneMoved
     $t1 = Get-RowBlock $rows.Text 'T-M1'
     if (-not $t1.Contains('defaults_restored_setup = false') -or -not $t1.Contains('defaults_moved_setup = []')) { throw "the setup's restore:`n$t1" }
 }
@@ -444,17 +452,55 @@ Test-Case 'T-M1 fails on a session-0 divergence, a one-shot left undone or the s
 Test-Case 'the rows say what B6 did; a local kit and an unread A0 are refused' {
     $outputs = New-SittingOutputs
     $outputs['B6-delete-leftover'] = New-Output 'B6-delete-leftover' 'stopped' ([ordered]@{ action = 'keep'; published = 'oem12.inf'; deleted = $false; reason = 'not deleted: its provider is ''x'''; leftover_fxsound_package = $true })
-    $rows = New-KitRecordRows $outputs $kitInfo
+    $rows = New-KitRecordRows $outputs $kitInfo $null $toneMoved
     $t1 = Get-RowBlock $rows.Text 'T-M1'
     if (-not $t1.Contains('leftover_fxsound_package = true') -or -not $t1.Contains('B6 deleted nothing')) { throw "the leftover:`n$t1" }
     Assert-Throws { New-KitRecordRows (New-SittingOutputs) "run:     a local build (never for the owner's PC)`r`nthe gate's build (1.1.0):`r`n" } 'not built by CI'
     $outputs = New-SittingOutputs
     $outputs.Remove('00-precheck')
-    Assert-Throws { New-KitRecordRows $outputs $kitInfo } '00-precheck'
+    Assert-Throws { New-KitRecordRows $outputs $kitInfo $null $toneMoved } '00-precheck'
     $outputs = New-SittingOutputs
     $outputs['00-precheck'] = New-Output '00-precheck' 'ok' ([ordered]@{ build = 26300; edition_id = 'Core'; secure_boot = 'unsupported'; memory_integrity = 'on' })
-    $t4 = Get-RowBlock (New-KitRecordRows $outputs $kitInfo).Text 'T-M4'
+    $t4 = Get-RowBlock (New-KitRecordRows $outputs $kitInfo $null $toneMoved).Text 'T-M4'
     if (-not $t4.Contains('secure_boot = "off"') -or -not $t4.Contains('not supported by the firmware') -or -not $t4.Contains('memory_integrity = "on"')) { throw "Secure Boot unsupported:`n$t4" }
+}
+
+Test-Case 'T-M1 needs Claude''s tone verdict: missing leaves it pending, a still meter fails it' {
+    Assert-Equal 'moved' (ConvertFrom-KitToneVerdict $toneMoved) 'moved'
+    Assert-Equal 'still' (ConvertFrom-KitToneVerdict "crossfx_meter_moved = false`n") 'still'
+    Assert-Equal 'missing' (ConvertFrom-KitToneVerdict '') 'no file'
+    Assert-Equal 'missing' (ConvertFrom-KitToneVerdict "crossfx_meter_moved = yes`n") 'not true or false'
+    $rows = New-KitRecordRows (New-SittingOutputs) $kitInfo $null ''
+    Assert-Equal 'pending' $rows.Rows['T-M1'] 'no verdict'
+    if (-not (Get-RowBlock $rows.Text 'T-M1').Contains('tone-verdict.txt')) { throw 'the pending row does not name the verdict' }
+    Assert-Equal 'passed' $rows.Rows['T-M4'] 'T-M4 without a verdict'
+    Assert-Equal 'passed' $rows.Rows['T-M6'] 'T-M6 without a verdict'
+    $rows = New-KitRecordRows (New-SittingOutputs) $kitInfo $null "crossfx_meter_moved = false`r`n"
+    Assert-Equal 'failed' $rows.Rows['T-M1'] 'a still meter'
+    if (-not (Get-RowBlock $rows.Text 'T-M1').Contains('did not go through the driver')) { throw 'the failed row does not say why' }
+    $outputs = New-SittingOutputs
+    $outputs.Remove('tone')
+    Assert-Equal 'pending' (New-KitRecordRows $outputs $kitInfo $null $toneMoved).Rows['T-M1'] 'no tone step'
+}
+
+Test-Case 'a step''s earlier run that was not ok is named in its row''s notes' {
+    $earlier = @{ 'C1-setup-install' = @('failed at 2026-12-08T07:00:00Z: 1 check(s) failed: the defaults after the settle window are the ones before the install') }
+    $rows = New-KitRecordRows (New-SittingOutputs) $kitInfo $earlier $toneMoved
+    Assert-Equal 'passed' $rows.Rows['T-M1'] 'T-M1'
+    $t1 = Get-RowBlock $rows.Text 'T-M1'
+    if (-not $t1.Contains('Earlier runs not ok, repeated since: C1-setup-install (failed at 2026-12-08T07:00:00Z: 1 check(s) failed:')) { throw "the earlier run:`n$t1" }
+    if ((Get-RowBlock $rows.Text 'T-M4').Contains('Earlier runs')) { throw 'another row names it' }
+}
+
+Test-Case 'a native program''s stderr is text, not a terminating error, and its exit code decides' {
+    # reg.exe import writes its success message to stderr; under Stop that threw in 5.1 (pb1).
+    $ErrorActionPreference = 'Stop'
+    $run = Invoke-KitNative (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d', '/c', 'echo to-stdout & echo to-stderr 1>&2 & exit /b 0')
+    Assert-Equal 0 $run.Code 'the exit code'
+    if (@($run.Lines | Where-Object { $_.Trim() -eq 'to-stderr' }).Count -ne 1 -or @($run.Lines | Where-Object { $_.Trim() -eq 'to-stdout' }).Count -ne 1) { throw "the lines: $($run.Lines -join ' | ')" }
+    $run = Invoke-KitNative (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d', '/c', 'echo refused 1>&2 & exit /b 3')
+    Assert-Equal 3 $run.Code 'a failing exit code'
+    if (-not $run.Text.Contains('refused')) { throw "the text: $($run.Text)" }
 }
 
 # ---- kit-step.ps1 outside the protected folder ----

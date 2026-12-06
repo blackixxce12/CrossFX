@@ -136,8 +136,8 @@ const SITTING: [&str; 26] = [
     "A1-stands-aside",
     "A1-setup-uninstall",
     "A2-msi-interactive",
-    "A2-msi-silent",
     "A2-msi-uninstall",
+    "A2-msi-silent",
     "B3-backup-fxsound",
     "B4-uninstall-fxsound",
     "B6-delete-leftover",
@@ -225,6 +225,15 @@ fn the_russian_checklist_holds_the_owners_decisions() {
         "Драйвер FxSound (установлен CrossFX)",
         "Уступить программе",
         "backup-copied.txt",
+        // Fix round 1 of wave 5: the tone's verdict T-M1 needs (pb4), the guard for Git Bash
+        // (pb3), the English shots for the README (pc3), the SAC stop and page (pc10, pc2).
+        "out\\tone-verdict.txt",
+        "crossfx_meter_moved = true",
+        "MSYS_NO_PATHCONV=1 cmd.exe /c",
+        "time_utc",
+        "--language=en",
+        "--language=system",
+        "Smart App Control включён",
     ] {
         assert!(
             checklist.contains(needle),

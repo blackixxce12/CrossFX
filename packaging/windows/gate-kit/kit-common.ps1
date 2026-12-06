@@ -31,8 +31,8 @@ $KitSteps = [ordered]@{
     'A1-stands-aside'         = 'A1, T-M4: CrossFX runs beside the original FxSound and stands aside'
     'A1-setup-uninstall'      = 'A1, T-M4: the setup program''s uninstall'
     'A2-msi-interactive'      = 'A2, T-M4: the .msi, interactive, with the original FxSound installed'
-    'A2-msi-silent'           = 'A2, T-M4: the .msi, /qn ADDLOCAL=ALL'
-    'A2-msi-uninstall'        = 'A2, T-M4: the .msi''s uninstall'
+    'A2-msi-uninstall'        = 'A2, T-M4: the .msi''s uninstall (after each A2 install)'
+    'A2-msi-silent'           = 'A2, T-M4: the .msi, a fresh /qn ADDLOCAL=ALL install'
     'B3-backup-fxsound'       = 'Phase B steps 2 and 3: the original FxSound''s version, product code and data'
     'B4-uninstall-fxsound'    = 'Phase B steps 4 and 5: the original FxSound uninstalled; its leftovers'
     'B6-delete-leftover'      = 'Phase B step 6: the leftover package, after its four checks'
@@ -303,7 +303,24 @@ function Get-PrecheckStops($facts) {
     if (Get-KitValue $facts 'crossfx_installed' $false) {
         $stops.Add('CrossFX is installed already; Phase A starts without it')
     }
+    # Smart App Control in enforcement (VerifiedAndReputablePolicyState 1) blocks the unsigned
+    # installers with no "run anyway"; only the owner may turn it off (a security setting).
+    if ("$(Get-KitValue $facts 'smart_app_control' '')" -eq '1') {
+        $stops.Add('Smart App Control is on (enforcement): it would block the unsigned installers with no way to run them anyway; only the owner may turn it off, so the sitting stops before Phase A')
+    }
     return [string[]]$stops.ToArray()
+}
+
+# A native program's exit code and its output lines (stdout and stderr together), $arguments
+# passed one by one. Windows PowerShell 5.1 turns any stderr line of a native command redirected
+# with 2>&1 into a terminating error under ErrorActionPreference Stop, even when the program
+# exits 0 (reg.exe import writes its success message there, reg.exe export a missing key's, and
+# taskkill a process already gone): here the error stream stays text, and the exit code decides.
+function Invoke-KitNative([string]$file, [string[]]$arguments = @()) {
+    $ErrorActionPreference = 'Continue'
+    $lines = @(& $file @arguments 2>&1 | ForEach-Object { "$_" })
+    $code = $LASTEXITCODE
+    return @{ Code = $code; Lines = [string[]]$lines; Text = ($lines -join "`r`n") }
 }
 
 # A driver store package as the steps compare it: the published name, the original file's name,
@@ -365,7 +382,7 @@ function Get-LeftoverVerdict($packages, [hashtable]$infSha256, $devnodes) {
     if (-not $nameOk) {
         $reasons.Add("its published name '$name' is not oem<N>.inf")
     }
-    $checks.Add([ordered]@{ name = 'original name'; ok = $true; detail = "$FxvadInfName (published as $name)" })
+    $checks.Add([ordered]@{ name = 'original name'; ok = $nameOk; detail = "$FxvadInfName, published as '$name' (oem<N>.inf expected)" })
     $provider = [string](Get-KitValue $p 'provider' '')
     $providerOk = $provider -ceq $FxvadProvider
     $checks.Add([ordered]@{ name = 'provider'; ok = $providerOk; detail = "'$provider', expected '$FxvadProvider'" })
@@ -383,8 +400,12 @@ function Get-LeftoverVerdict($packages, [hashtable]$infSha256, $devnodes) {
     $checks.Add([ordered]@{ name = 'INF SHA-256'; ok = $hashOk; detail = "%windir%\INF\$name is '$hash', expected the placed INF's $FxvadPlacedInfSha256" })
     if (-not $hashOk) { $reasons.Add("%windir%\INF\$name's SHA-256 is '$hash', not the placed INF's") }
     $present = @($devnodes | Where-Object { $_ })
+    $presentNames = (@($present | ForEach-Object { Get-KitValue $_ 'instance' $_ })) -join ', '
+    # Beyond the four checks: no device of the hardware id may use the package (pnputil without
+    # /force would refuse it anyway). Printed as a check of its own, so that the list says why.
+    $checks.Add([ordered]@{ name = "no $FxvadHardwareId device"; ok = ($present.Count -eq 0); detail = $(if ($present.Count -gt 0) { "present: $presentNames" } else { 'none present' }) })
     if ($present.Count -gt 0) {
-        $reasons.Add("a $FxvadHardwareId device is still present ($((@($present | ForEach-Object { Get-KitValue $_ 'instance' $_ })) -join ', ')), so the package is in use")
+        $reasons.Add("a $FxvadHardwareId device is still present ($presentNames), so the package is in use")
     }
     $result.checks = [object[]]$checks.ToArray()
     $result.reasons = [string[]]$reasons.ToArray()
@@ -441,7 +462,10 @@ function Get-Session0Divergence($recordLines, $kitBefore) {
 }
 
 # The keys a .reg export names ("[HKEY_...]" lines), and whether every one lies under the roots
-# Phase D may restore: HKCU\Software\FxSound*, HKCU\Software\DFX, HKLM\SOFTWARE\DFX (either view).
+# Phase D imports back: HKCU\Software\FxSound* and HKCU\Software\DFX. The HKLM DFX keys are only
+# compared: the original's installer writes HKLM\SOFTWARE\DFX\23\devices (dfx_guid, the buffer
+# size) from the endpoint it has just made, whose id may be new, and design section 8's Phase D
+# leaves HKLM\Software\DFX\23 alone (wave 5 fix round 1, pb2).
 function Get-RegFileKeys([string]$text) {
     return [string[]]@([regex]::Matches($text, '(?m)^\[-?([^\]\r\n]+)\]\s*$') | ForEach-Object { $_.Groups[1].Value })
 }
@@ -450,9 +474,7 @@ function Test-RegKeyRestorable([string]$key) {
     $k = $key.Trim()
     $patterns = @(
         '^(?i)HKEY_CURRENT_USER\\Software\\FxSound[^\\]*(\\.*)?$',
-        '^(?i)HKEY_CURRENT_USER\\Software\\DFX(\\.*)?$',
-        '^(?i)HKEY_LOCAL_MACHINE\\SOFTWARE\\DFX(\\.*)?$',
-        '^(?i)HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\DFX(\\.*)?$'
+        '^(?i)HKEY_CURRENT_USER\\Software\\DFX(\\.*)?$'
     )
     foreach ($pattern in $patterns) {
         if ($k -match $pattern) {
@@ -599,11 +621,33 @@ function Get-FactOf($outputs, [string]$label, [string]$name, $default = $null) {
     return Get-KitValue (Get-KitValue (Get-KitOutput $outputs $label) 'facts' $null) $name $default
 }
 
+# Claude's verdict on the tone (out\tone-verdict.txt, written by Claude after the tone step with
+# the volume mixer on screen): 'moved' when its line says crossfx_meter_moved = true (CrossFX's
+# stream showed a level on the real device: the sound went through the driver), 'still' when
+# false, 'missing' when there is no such file or line. T-M1 needs 'moved' (wave 5 fix round 1, pb4).
+function ConvertFrom-KitToneVerdict([string]$text) {
+    if (-not $text) {
+        return 'missing'
+    }
+    $found = [regex]::Match($text, '(?m)^\s*crossfx_meter_moved\s*=\s*(true|false)\s*$')
+    if (-not $found.Success) {
+        return 'missing'
+    }
+    if ($found.Groups[1].Value -ceq 'true') {
+        return 'moved'
+    }
+    return 'still'
+}
+
 # The rows T-M4, T-M1 and T-M6 of release-gate.toml (design section 7.4) from the steps' outputs
-# ($outputs: label -> the parsed .json each step wrote) and kit-info.txt's text. A row whose steps
-# did not all run stays pending; one with a step not ok, or T-M1 with a defaults field false, is
-# failed. Returns @{ Text = the rows as TOML; Rows = label -> result }.
-function New-KitRecordRows($outputs, [string]$kitInfo) {
+# ($outputs: label -> the parsed .json each step wrote, its latest run), kit-info.txt's text,
+# $earlier (label -> the earlier runs of that step that were not ok, each "<result>: <reason>";
+# named in the row's notes, so that a repeated step does not hide its first failure) and the
+# text of Claude's tone verdict (ConvertFrom-KitToneVerdict). A row whose steps did not all run,
+# or T-M1 without a verdict, stays pending; one with a step not ok, T-M1 with a defaults field
+# false or with CrossFX's meter still, is failed. Returns @{ Text = the rows as TOML; Rows =
+# label -> result }.
+function New-KitRecordRows($outputs, [string]$kitInfo, $earlier = $null, [string]$toneVerdict = '') {
     $pre = Get-KitOutput $outputs '00-precheck'
     if ($null -eq $pre) {
         throw 'no 00-precheck output: the rows take the machine, memory integrity and Secure Boot from A0'
@@ -628,19 +672,21 @@ function New-KitRecordRows($outputs, [string]$kitInfo) {
     }
 
     $plans = [ordered]@{
-        'T-M4' = @('A1-setup-install', 'A1-stands-aside', 'A1-setup-uninstall', 'A2-msi-interactive', 'A2-msi-silent', 'A2-msi-uninstall')
-        'T-M1' = @('C1-setup-install', 'C1-start-crossfx', 'C4-msi-interactive', 'C4-first-start-interactive', 'C4-msi-silent-addlocal', 'C4-first-start-addlocal', 'C4-msi-silent-plain')
+        'T-M4' = @('A1-setup-install', 'A1-stands-aside', 'A1-setup-uninstall', 'A2-msi-interactive', 'A2-msi-uninstall-interactive', 'A2-msi-silent', 'A2-msi-uninstall-silent')
+        'T-M1' = @('C1-setup-install', 'C1-start-crossfx', 'tone', 'C4-msi-interactive', 'C4-first-start-interactive', 'C4-msi-silent-addlocal', 'C4-first-start-addlocal', 'C4-msi-silent-plain')
         'T-M6' = @('C3-setup-uninstall', 'C4-msi-uninstall-interactive', 'C4-msi-uninstall-addlocal', 'C4-msi-uninstall-plain')
     }
+    $tone = ConvertFrom-KitToneVerdict $toneVerdict
     $lines = New-Object System.Collections.Generic.List[string]
     $results = [ordered]@{}
     foreach ($id in $plans.Keys) {
         $steps = Get-RowSteps $outputs $plans[$id]
         [void]$lines.Add('[[check]]')
         [void]$lines.Add("id = `"$id`"")
-        if ($steps.Missing.Count -gt 0 -or ($id -ne 'T-M4' -and $null -eq $leftover)) {
+        if ($steps.Missing.Count -gt 0 -or ($id -ne 'T-M4' -and $null -eq $leftover) -or ($id -eq 'T-M1' -and $tone -eq 'missing')) {
             $why = @($steps.Missing)
             if ($id -ne 'T-M4' -and $null -eq $leftover) { $why += 'B6-delete-leftover' }
+            if ($id -eq 'T-M1' -and $tone -eq 'missing') { $why += 'tone-verdict.txt' }
             [void]$lines.Add('result = "pending"')
             [void]$lines.Add("# not run yet: $($why -join ', ')")
             [void]$lines.Add('')
@@ -687,6 +733,12 @@ function New-KitRecordRows($outputs, [string]$kitInfo) {
             [void]$extra.Add("msi_session0_diverged_in = $(ConvertTo-KitTomlList ([string[]]$diverged))")
             $e1 = [string](Get-FactOf $outputs 'C1-setup-install' 'e1' '')
             if ($e1) { $notes.Add("C1's E1: $e1.") }
+            if ($tone -eq 'moved') {
+                $notes.Add("Tone: CrossFX's stream showed a level on the real device in the volume mixer, so the sound went through the driver.")
+            } else {
+                $result = 'failed'
+                $notes.Add('Tone: CrossFX''s meter on the real device stayed still, so the sound did not go through the driver.')
+            }
         }
         if ($id -ne 'T-M4') {
             $published = [string](Get-FactOf $outputs 'B6-delete-leftover' 'published' '')
@@ -698,8 +750,17 @@ function New-KitRecordRows($outputs, [string]$kitInfo) {
                 $notes.Add('The original FxSound''s uninstall left no fxvad.inf package.')
             }
         }
+        $repeated = @()
+        foreach ($label in $plans[$id]) {
+            foreach ($run in @(Get-KitList (Get-KitValue $earlier $label $null))) {
+                $repeated += "$label ($run)"
+            }
+        }
+        if ($repeated.Count -gt 0) {
+            $notes.Add("Earlier runs not ok, repeated since: $($repeated -join '; ').")
+        }
         if ($result -eq 'passed') {
-            $notes.Insert(0, 'Every step as planned (the short driver check, AGENTS.md section 2.10, run by Claude).')
+            $notes.Insert(0,'Every step as planned (the short driver check, AGENTS.md section 2.10, run by Claude).')
         }
         $notesText = (($notes -join ' ') + $sbNote).Trim()
         $date = if ($steps.Latest -gt [DateTime]::MinValue) { Get-BakuDate $steps.Latest } else { Get-BakuDate ([DateTime]::UtcNow) }

@@ -49,6 +49,8 @@ $script:Checks = New-Object System.Collections.Generic.List[object]
 $script:Facts = [ordered]@{}
 $script:StartUtc = [DateTime]::UtcNow
 $script:List = $null
+# Set by a step that refuses without writing its output (00-precheck after B3).
+$script:KeepOutputs = $false
 
 # ------------------------------------------------------------------------------- the framework
 
@@ -79,7 +81,7 @@ function Test-SamePath([string]$a, [string]$b) {
 # The step's output files: <label>.txt (the log) and <label>.json (step, label, time, result,
 # reason, checks, facts). An earlier run's pair is kept with its time stamp.
 function Save-KitOutput([string]$result, [string]$reason, [string]$last) {
-    if ($Step -eq '99-remove-kit') {
+    if ($Step -eq '99-remove-kit' -or $script:KeepOutputs) {
         return
     }
     $dir = $script:OutDir
@@ -280,9 +282,9 @@ function Save-KitText([string]$name, [string]$text) {
 # pnputil's own view, for the record (localized text; the checks use DISM's and CIM's views).
 function Save-KitPnpListing([string]$name) {
     $lines = @()
-    $lines += & pnputil.exe /enum-devices /deviceid $FxvadHardwareId /drivers 2>&1 | ForEach-Object { "$_" }
+    $lines += (Invoke-KitNative 'pnputil.exe' @('/enum-devices', '/deviceid', $FxvadHardwareId, '/drivers')).Lines
     $lines += ''
-    $lines += & pnputil.exe /enum-drivers /class MEDIA 2>&1 | ForEach-Object { "$_" }
+    $lines += (Invoke-KitNative 'pnputil.exe' @('/enum-drivers', '/class', 'MEDIA')).Lines
     return Save-KitText "$name-pnputil.txt" (($lines -join "`r`n") + "`r`n")
 }
 
@@ -625,6 +627,13 @@ function Read-PrecheckFacts {
 
 function Invoke-Precheck {
     Assert-KitProtected -AnyIntegrity
+    # After B3 the record and Phase D rest on the A0 run B3 checked against; a new run (FxSound
+    # uninstalled by then) would only replace it, so it refuses and writes nothing (wave 5 fix
+    # round 1, pb5).
+    if (Test-Path -LiteralPath (Join-Path $script:OutDir 'B3-backup-fxsound.json')) {
+        $script:KeepOutputs = $true
+        Stop-KitStep 'B3 has run: the sitting is past Phase A, and a new A0 would replace the read the record and Phase D take; nothing is written (read the state from the latest outputs instead)'
+    }
     $facts = Read-PrecheckFacts
     foreach ($key in @($facts.Keys)) {
         Set-KitFact $key $facts[$key]
@@ -698,7 +707,9 @@ function Invoke-A1SetupInstall {
     Set-KitFact 'driver_log' @(Get-DriverLogLines $text)
     Add-KitCheck 'the setup program exited with 0' ($code -eq 0) "$code"
     Add-KitCheck 'CrossFX is installed by the setup program' (@($after.crossfx_entries).Count -eq 1 -and [string]$after.edition -eq 'setup')
-    Add-KitCheck 'the driver is not offered (the original FxSound is installed)' ($text.Contains('The driver is not offered')) 'log: "The driver is not offered"'
+    # Exit code 3 of the plan is "the original FxSound is installed"; the setup program logs the
+    # same words for every other code that keeps the driver out (wave 5 fix round 1, pb8).
+    Add-KitCheck 'the driver is not offered because the original FxSound is installed (plan exit code 3)' ($text.Contains('The driver is not offered: plan exit code 3')) 'log: "The driver is not offered: plan exit code 3"'
     Add-KitCheck 'the helper''s install never ran' (-not $text.Contains('The driver step: crossfx-driver-setup.exe install'))
     Add-KitCheck 'no driver package files in CrossFX''s folder' (-not (Test-Path -LiteralPath (Join-Path $CrossFxDir 'drivers\fxvad\x64\fxvad.sys')))
     Test-PhaseAUntouched $a0 $before $after
@@ -721,6 +732,10 @@ function Invoke-A1StandsAside {
     Add-KitCheck 'entry 3 is unavailable: original_installed' ([string](Get-KitValue $entry3 'reason' '') -eq 'original_installed') "reason '$(Get-KitValue $entry3 'reason' '')'"
     Add-KitCheck 'CrossFX installed no driver of its own' ([string](Get-KitValue $driver 'installed_by' '') -ne 'crossfx') "installed_by '$(Get-KitValue $driver 'installed_by' '')'"
     Add-KitCheck 'the effective mode is not CrossFX''s driver' ([string](Get-KitValue $mode 'effective' '') -ne 'fxsound-crossfx') "effective '$(Get-KitValue $mode 'effective' '')'"
+    # The stand-aside itself (wave 5 fix round 1, pb9): the lane is on the original's driver
+    # (entry 4) and waits for the original FxSound, rendering nowhere else.
+    Add-KitCheck 'the lane stands aside: effective fxsound-other, waiting original_fxsound' ([string](Get-KitValue $mode 'effective' '') -eq 'fxsound-other' -and [string](Get-KitValue $mode 'waiting' '') -eq 'original_fxsound') "effective '$(Get-KitValue $mode 'effective' '')', waiting '$(Get-KitValue $mode 'waiting' '')'"
+    Set-KitFact 'waiting' ([string](Get-KitValue $mode 'waiting' ''))
     $differ = @(Compare-KitDefaults (Get-KitValue $a0 'defaults' $null) $after.defaults)
     Add-KitCheck 'CrossFX moved no default device (A0''s)' ($differ.Count -eq 0) "differ: $($differ -join ', ')"
     Add-KitCheck 'no CrossFX record' ($null -eq $after.record)
@@ -744,9 +759,16 @@ function Invoke-A1SetupUninstall {
     Test-PhaseAUntouched $a0 $before $after
 }
 
+# A2's two installs are both fresh, each followed by A2-msi-uninstall (labelled by the install's
+# kind from A2-last-install.state): the silent ADDLOCAL=ALL one is the deployment path a user
+# runs beside the original FxSound, not a maintenance run over the wizard's install (wave 5 fix
+# round 1, pc5).
 function Invoke-A2Msi([string]$kind) {
     $kit = Get-KitInstallers
-    $a0 = if ($kind -eq 'interactive') { Assert-PhaseAStart } else { Assert-PhaseAStart -CrossFxInstalled -Edition 'msi' }
+    $a0 = Assert-PhaseAStart
+    if ($kind -eq 'silent' -and $null -eq (Read-KitStepOutput 'A2-msi-uninstall-interactive')) {
+        Stop-KitStep 'A2-msi-silent follows the interactive install and its uninstall (A2-msi-uninstall)'
+    }
     $before = Read-KitSnapshot 'before'
     $log = Join-Path $script:OutDir "$($script:Label).log"
     if ($kind -eq 'interactive') {
@@ -754,6 +776,7 @@ function Invoke-A2Msi([string]$kind) {
     } else {
         $code = Invoke-KitProcess 'msiexec.exe' "/i `"$($kit.Msi)`" /qn /norestart ADDLOCAL=ALL /l*v `"$log`"" 30 'the gate''s .msi, /qn ADDLOCAL=ALL'
     }
+    [void](Save-KitText 'A2-last-install.state' $kind)
     $after = Read-KitSnapshot 'after'
     $text = Read-KitLog $log
     Set-KitFact 'exit_code' $code
@@ -768,9 +791,15 @@ function Invoke-A2Msi([string]$kind) {
 
 function Invoke-A2MsiUninstall {
     $kit = Get-KitInstallers
+    $statePath = Join-Path $script:OutDir 'A2-last-install.state'
+    $kind = if (Test-Path -LiteralPath $statePath -PathType Leaf) { ([System.IO.File]::ReadAllText($statePath)).Trim() } else { '' }
+    if (@('interactive', 'silent') -notcontains $kind) {
+        Stop-KitStep 'no A2 install has run yet'
+    }
+    $script:Label = "A2-msi-uninstall-$kind"
     $a0 = Assert-PhaseAStart -CrossFxInstalled -Edition 'msi'
     $before = Read-KitSnapshot 'before'
-    $log = Join-Path $script:OutDir 'A2-msi-uninstall.log'
+    $log = Join-Path $script:OutDir "$($script:Label).log"
     $code = Invoke-KitProcess 'msiexec.exe' "/x `"$($kit.Msi)`" /qn /norestart /l*v `"$log`"" 30 'the .msi''s uninstall, /qn'
     $after = Read-KitSnapshot 'after'
     $text = Read-KitLog $log
@@ -856,18 +885,19 @@ function Get-FxsoundRegistryExports {
 function Export-KitRegistry($export, [string]$file) {
     $arguments = @('export', $export.key, $file, '/y')
     if ($export.view) { $arguments += "/reg:$($export.view)" }
-    $output = & reg.exe @arguments 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Stop-KitStep "reg.exe export $($export.key) failed ($LASTEXITCODE): $output"
+    $run = Invoke-KitNative 'reg.exe' $arguments
+    if ($run.Code -ne 0) {
+        Stop-KitStep "reg.exe export $($export.key) failed ($($run.Code)): $($run.Lines -join ' ')"
     }
 }
 
-# A fresh export of a key Phase B exported, for Phase D's read-only comparison; reg.exe's exit code.
+# A fresh export of a key Phase B exported, for Phase D's comparison; reg.exe's exit code (1 for a
+# key that is not there now, whose file is then not written and compares as empty).
 function Export-KitRegistryNow($export, [string]$file) {
     $arguments = @('export', [string]$export.key, $file, '/y')
     if ($export.view) { $arguments += "/reg:$($export.view)" }
-    & reg.exe @arguments 2>&1 | Out-Null
-    return $LASTEXITCODE
+    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+    return (Invoke-KitNative 'reg.exe' $arguments).Code
 }
 
 function Get-BackupFolder($b3) {
@@ -904,6 +934,20 @@ function Assert-BackupIntact([string]$folder) {
 }
 
 function Invoke-B3Backup {
+    # Once per sitting: a complete backup (one with its list) or B4's run means the backup Phase D
+    # restores from exists already, and a new one would replace it with whatever is there now (the
+    # reinstall's defaults after D1, for one; wave 5 fix round 1, pb6). A backup B3 left without
+    # its list (it stopped part-way) does not count.
+    $backupRoot = Join-Path $KitProtectedRoot 'backup'
+    if (Test-Path -LiteralPath $backupRoot) {
+        $complete = @(Get-ChildItem -LiteralPath $backupRoot -Directory | Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'backup-sha256.txt') -PathType Leaf })
+        if ($complete.Count -gt 0) {
+            Stop-KitStep "a backup exists already ($(@($complete | ForEach-Object { "backup\$($_.Name)" }) -join ', ')): B3 runs once per sitting, and Phase D restores from that backup"
+        }
+    }
+    if (Test-Path -LiteralPath (Join-Path $script:OutDir 'B4-uninstall-fxsound.json')) {
+        Stop-KitStep 'B4 has run already: B3 runs once per sitting, before B4'
+    }
     $a0 = Get-KitStepFacts '00-precheck' -Required -MustBeOk
     $version = [string](Get-KitValue $a0 'fxsound_version' '')
     $code = [string](Get-KitValue $a0 'fxsound_product_code' '')
@@ -966,6 +1010,14 @@ function Invoke-B3Backup {
     Set-KitFact 'fxsound_product_code' $code
     Set-KitFact 'registry_exports' @($exports)
     Set-KitFact 'run_values' $runs
+    # What Phase D compares with, taken from the A0 run B3 checked against: kept here, so that
+    # Phase D never depends on a later run of 00-precheck (wave 5 fix round 1, pb5).
+    Set-KitFact 'a0' ([ordered]@{
+            fxsound_version      = $version
+            fxsound_product_code = $code
+            defaults             = (Get-KitValue $a0 'defaults' $null)
+            default_names        = (Get-KitValue $a0 'default_names' $null)
+        })
 }
 
 function Invoke-B4Uninstall {
@@ -982,6 +1034,18 @@ function Invoke-B4Uninstall {
         Stop-KitStep "B3 read product code $code for $version; AGENTS.md section 2.4 pins $($FxsoundReleases[$version].ProductCode)"
     }
     [void](Get-FxsoundInstaller $version)
+    # The original closed first (taskkill /F, which AGENTS.md section 2.4 allows for checks): with
+    # it running, Windows Installer may leave FxSound.exe and its device until a restart (3010;
+    # wave 5 fix round 1, pb7).
+    foreach ($processId in @(Read-FxsoundProcesses)) {
+        Write-KitLine "the original FxSound runs (PID $processId): closed with taskkill /F before its uninstall"
+        foreach ($line in (Invoke-KitNative 'taskkill.exe' @('/F', '/PID', "$processId")).Lines) { Write-KitLine "  $line" }
+    }
+    $deadline = (Get-Date).AddSeconds(15)
+    while (@(Read-FxsoundProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (@(Read-FxsoundProcesses).Count -gt 0) {
+        Stop-KitStep 'the original FxSound still runs after taskkill /F; nothing is uninstalled'
+    }
     $log = Join-Path $script:OutDir 'B4-fxsound-uninstall.log'
     $exit = Invoke-KitProcess 'msiexec.exe' "/x $code /qn /norestart /l*v `"$log`"" 30 "the original FxSound's own uninstall ($version)"
     Set-KitFact 'exit_code' $exit
@@ -996,7 +1060,7 @@ function Invoke-B4Uninstall {
     $packages = @(Read-FxvadPackages)
     $devnodes = @(Read-FxvadDevnodes)
     $dfx23 = Test-KitHklmKey 'SOFTWARE\DFX\23'
-    $overrides = (& powercfg.exe /requestsoverride 2>&1 | ForEach-Object { "$_" }) -join "`r`n"
+    $overrides = (Invoke-KitNative 'powercfg.exe' @('/requestsoverride')).Text
     $listing = Save-KitPnpListing 'B5-leftovers'
     $lines = @('B5: the original FxSound''s leftovers, read right after its uninstall.', '')
     $lines += "fxvad.inf packages (DISM): $(@($packages | ForEach-Object { "$($_.published) original $($_.original) provider '$($_.provider)' $($_.version) $($_.date)" }) -join '; ')"
@@ -1010,6 +1074,10 @@ function Invoke-B4Uninstall {
     foreach ($line in $lines) { Write-KitLine "  $line" }
     Set-KitFact 'leftover_packages' @($packages)
     Set-KitFact 'leftover_devnodes' @($devnodes)
+    Set-KitFact 'restart_needed' ($exit -eq 3010)
+    if ($exit -eq 3010) {
+        Stop-KitStep 'Windows Installer asks for a restart (3010): restart the PC, then go on with B6 (Phase C and D need the restart first)'
+    }
 }
 
 function Invoke-B6DeleteLeftover {
@@ -1046,8 +1114,9 @@ function Invoke-B6DeleteLeftover {
         }
         'delete' {
             Write-KitLine "  all four checks hold: pnputil /delete-driver $($verdict.published) (without /force)"
-            $output = (& pnputil.exe /delete-driver $verdict.published 2>&1 | ForEach-Object { "$_" }) -join "`r`n"
-            $code = $LASTEXITCODE
+            $run = Invoke-KitNative 'pnputil.exe' @('/delete-driver', $verdict.published)
+            $output = $run.Text
+            $code = $run.Code
             Write-KitLine "  pnputil exit code $code"
             foreach ($line in ($output -split "`r`n")) { Write-KitLine "    $line" }
             $left = @(Read-FxvadPackages | Where-Object { $_.published -ieq $verdict.published })
@@ -1199,6 +1268,7 @@ function Invoke-Tone {
         $player.Dispose()
     }
     Write-KitLine 'the tone has ended'
+    Write-KitLine "T-M1 needs Claude's verdict from the volume mixer: out\tone-verdict.txt with the line 'crossfx_meter_moved = true' (CrossFX's stream showed a level on the real device) or '= false' (it stayed still)"
 }
 
 function Get-B6After {
@@ -1382,13 +1452,15 @@ function Invoke-C4MsiUninstall {
 
 # ----------------------------------------------------------------------- Phase D (AGENTS.md 2.4)
 
+# Phase D's facts from B3's output alone: the version and product code it backed up, and its
+# copy of the A0 run it checked against (a later run of 00-precheck changes nothing here).
 function Get-PhaseDFacts {
-    $a0 = Get-KitStepFacts '00-precheck' -Required
     $b3 = Get-KitStepFacts 'B3-backup-fxsound' -Required -MustBeOk
     $version = [string](Get-KitValue $b3 'fxsound_version' '')
     $code = [string](Get-KitValue $b3 'fxsound_product_code' '')
-    if ($version -ne [string](Get-KitValue $a0 'fxsound_version' '') -or $code -ine [string](Get-KitValue $a0 'fxsound_product_code' '')) {
-        Stop-KitStep "B3 read $version $code, A0 $(Get-KitValue $a0 'fxsound_version' '') $(Get-KitValue $a0 'fxsound_product_code' '')"
+    $a0 = Get-KitValue $b3 'a0' $null
+    if ($null -eq $a0 -or -not $version -or -not $code -or $version -ne [string](Get-KitValue $a0 'fxsound_version' '') -or $code -ine [string](Get-KitValue $a0 'fxsound_product_code' '')) {
+        Stop-KitStep "B3's output does not hold the version, the product code and A0's read it checked against ($version $code)"
     }
     return @{ A0 = $a0; B3 = $b3; Version = $version; Code = $code }
 }
@@ -1441,7 +1513,7 @@ function Invoke-D2Restore {
     $listed = Assert-BackupIntact $folder
     foreach ($processId in @(Read-FxsoundProcesses)) {
         Write-KitLine "the original FxSound runs (PID $processId): closed with taskkill /F before its data is copied back (AGENTS.md section 2.4)"
-        & taskkill.exe /F /PID $processId 2>&1 | ForEach-Object { Write-KitLine "  $_" }
+        foreach ($line in (Invoke-KitNative 'taskkill.exe' @('/F', '/PID', "$processId")).Lines) { Write-KitLine "  $line" }
     }
     $deadline = (Get-Date).AddSeconds(15)
     while (@(Read-FxsoundProcesses).Count -gt 0 -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
@@ -1483,35 +1555,49 @@ function Invoke-D2Restore {
     }
     foreach ($line in $localDiff) { Write-KitLine "  compared only: $line" }
     Set-KitFact 'localappdata_differences' ([string[]]$localDiff)
-    # The registry: a fresh export compared with the backup's; a differing one imported back only
-    # when every key it names lies under the original's own roots.
+    # The registry: a fresh export compared with the backup's. HKCU\Software\FxSound* and
+    # HKCU\Software\DFX: a differing one is imported back. The HKLM DFX keys: compared only, a
+    # difference reported, never imported (the reinstall wrote DFX\23\devices for the endpoint it
+    # made, whose id may be new; design section 8, Phase D step 9; wave 5 fix round 1, pb2).
     $exports = @([System.IO.File]::ReadAllText((Join-Path $folder 'exports.json')) | ConvertFrom-Json)
     $regLeft = @()
+    $hklmDiffer = @()
     foreach ($export in $exports) {
         $savedFile = Join-Path $folder "reg\$($export.file)"
         $nowFile = Join-Path $script:OutDir "D2-now-$($export.file)"
+        $shown = "$($export.key)$(if ($export.view) { " (/reg:$($export.view))" })"
         [void](Export-KitRegistryNow $export $nowFile)
         if ((ConvertTo-KitRegText $savedFile) -ceq (ConvertTo-KitRegText $nowFile)) {
-            Write-KitLine "  $($export.key)$(if ($export.view) { " (/reg:$($export.view))" }): as saved"
+            Write-KitLine "  ${shown}: as saved"
             continue
         }
         $keys = @(Get-RegFileKeys ([System.IO.File]::ReadAllText($savedFile)))
         $outside = @($keys | Where-Object { -not (Test-RegKeyRestorable $_) })
         if ($keys.Count -eq 0 -or $outside.Count -gt 0) {
-            $regLeft += "$($export.file): not imported, it names $($outside -join ', ')"
+            if ([string]$export.key -like 'HKLM\*') {
+                $hklmDiffer += "${shown}: differs from the saved export (compared only, never imported; see D2-now-$($export.file))"
+            } else {
+                $regLeft += "$($export.file): not imported, it names $($outside -join ', ')"
+            }
             continue
         }
         $importArgs = @('import', $savedFile)
         if ($export.view) { $importArgs += "/reg:$($export.view)" }
-        $output = & reg.exe @importArgs 2>&1
-        $actions += "imported $($export.file) back (reg.exe exit code $LASTEXITCODE)"
+        $import = Invoke-KitNative 'reg.exe' $importArgs
+        $actions += "imported $($export.file) back (reg.exe exit code $($import.Code))"
+        if ($import.Code -ne 0) {
+            $regLeft += "$($export.file): reg.exe import exited with $($import.Code): $($import.Lines -join ' ')"
+            continue
+        }
         [void](Export-KitRegistryNow $export $nowFile)
         if ((ConvertTo-KitRegText $savedFile) -cne (ConvertTo-KitRegText $nowFile)) {
-            $regLeft += "$($export.file): still differs after the import (values the reinstall added stay; see D2-now-$($export.file)) $output"
+            $regLeft += "$($export.file): still differs after the import (values the reinstall added stay; see D2-now-$($export.file))"
         }
     }
     foreach ($line in $regLeft) { Write-KitLine "  registry: $line" }
+    foreach ($line in $hklmDiffer) { Write-KitLine "  compared only: $line" }
     Set-KitFact 'registry_left' ([string[]]$regLeft)
+    Set-KitFact 'hklm_dfx_differences' ([string[]]$hklmDiffer)
     # The Run value, set back to its recorded data.
     $runs = [System.IO.File]::ReadAllText((Join-Path $folder 'run-values.json')) | ConvertFrom-Json
     foreach ($hiveName in @('hkcu', 'hklm')) {
@@ -1607,13 +1693,37 @@ function Invoke-D8Check {
 
 function Invoke-RecordRows {
     $outputs = [ordered]@{}
-    foreach ($file in @(Get-ChildItem -LiteralPath $script:OutDir -File -Filter '*.json' | Where-Object { $_.Name -match '^[A-Za-z0-9-]+\.json$' })) {
+    # The earlier runs of a step (<label>.<stamp>.json) that were not ok: named in the rows' notes
+    # (wave 5 fix round 1, pb10).
+    $earlier = @{}
+    foreach ($file in @(Get-ChildItem -LiteralPath $script:OutDir -File -Filter '*.json' | Sort-Object Name)) {
+        $form = [regex]::Match($file.Name, '^[A-Za-z0-9-]+(\.\d{8}T\d{6}Z)?\.json$')
+        if (-not $form.Success) {
+            continue
+        }
         $o = [System.IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json
         $label = [string](Get-KitValue $o 'label' '')
-        if ($label) { $outputs[$label] = $o }
+        if (-not $label) {
+            continue
+        }
+        if ($form.Groups[1].Success) {
+            $result = [string](Get-KitValue $o 'result' '')
+            if ($result -ne 'ok') {
+                if (-not $earlier.ContainsKey($label)) { $earlier[$label] = @() }
+                $earlier[$label] += "$result at $(Get-KitValue $o 'time_utc' ''): $(Get-KitValue $o 'reason' '')"
+            }
+        } else {
+            $outputs[$label] = $o
+        }
     }
+    foreach ($label in $earlier.Keys) {
+        foreach ($run in $earlier[$label]) { Write-KitLine "  an earlier run of $label was not ok: $run" }
+    }
+    $verdictPath = Join-Path $script:OutDir 'tone-verdict.txt'
+    $verdict = if (Test-Path -LiteralPath $verdictPath -PathType Leaf) { [System.IO.File]::ReadAllText($verdictPath) } else { '' }
+    Write-KitLine "the tone's verdict (out\tone-verdict.txt): $(ConvertFrom-KitToneVerdict $verdict)"
     $info = [System.IO.File]::ReadAllText((Get-KitFile $KitInfoName))
-    $rows = New-KitRecordRows $outputs $info
+    $rows = New-KitRecordRows $outputs $info $earlier $verdict
     $path = Save-KitText 'record-rows.toml' $rows.Text
     foreach ($id in $rows.Rows.Keys) {
         Write-KitLine "  $id`: $($rows.Rows[$id])"
