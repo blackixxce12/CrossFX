@@ -1703,3 +1703,7 @@ mod first_defaults;
 // ---- fix round 1 of wave 2: two runs at once, interrupted installs met by remove, restarts ----
 
 mod races_and_restarts;
+
+// ---- the CI-only parts (rev 2 section 6.3): T-C5's faults, T-C0's acceptance, T-C6's guards ----
+
+mod ci_parts;

@@ -53,6 +53,10 @@ pub struct Options {
     /// Which installer started the helper, for the first defaults (D28): Inno, or the `.msi` with
     /// its `UserSID` (`install --msi-user <SID>`).
     pub defaults: defaults::Context,
+    /// The CI-only acceptance of the cargo feature `ci-server-accept` ([`crate::ci`]): E5 takes a
+    /// driver bound with problem code 52 or 39 on a server as installed. Only `main` of a build
+    /// with that feature sets it; the packaged helper never does (T-B4).
+    pub server_accept: bool,
 }
 
 /// A verb's result: its exit code and the lines it printed.
@@ -912,7 +916,8 @@ fn verify_new<O: Os, S: RecordStore, C: Clock>(
     devnode: &DevnodeInfo,
 ) -> Result<(), Stop> {
     let instance = &devnode.instance_id;
-    if !devnode.working() {
+    let accepted = server_accepted(run, devnode);
+    if accepted.is_none() && !devnode.working() {
         return Err(Stop::Failed(format!(
             "E5: {instance} did not start (problem code {})",
             devnode
@@ -932,6 +937,11 @@ fn verify_new<O: Os, S: RecordStore, C: Clock>(
             "E5: the driver bound to {instance} is older than the bundle"
         )));
     }
+    if accepted.is_some() {
+        // A driver Windows did not load makes no playback endpoint.
+        run.say("E5: the endpoint check is skipped: Windows Server did not load the driver");
+        return Ok(());
+    }
     let services = run.os.platform().audio_services;
     if services == Some(true) {
         if !run.os.wait_render_endpoint(instance, ENDPOINT_WAIT) {
@@ -943,6 +953,26 @@ fn verify_new<O: Os, S: RecordStore, C: Clock>(
         run.say("E5: the audio services do not run; the endpoint check is skipped");
     }
     Ok(())
+}
+
+/// The CI-only acceptance (`ci-server-accept`, T-C0's branch A; [`crate::ci::server_accepts`]):
+/// asked only when the run has it and the devnode did not start, and logged when it holds. The
+/// packaged helper never sets [`Options::server_accept`], so this is always `None` there.
+fn server_accepted<O: Os, S: RecordStore, C: Clock>(
+    run: &mut Run<'_, O, S, C>,
+    devnode: &DevnodeInfo,
+) -> Option<u32> {
+    if !run.options.server_accept || devnode.working() {
+        return None;
+    }
+    let platform = run.os.platform();
+    let problem = crate::ci::server_accepts(true, &platform, devnode)?;
+    run.say(format!(
+        "E5: {} is bound with problem code {problem}; on Windows Server the CI-only build takes \
+         that as installed (ci-server-accept)",
+        devnode.instance_id
+    ));
+    Some(problem)
 }
 
 /// Rows 7 (`update`) and 8 (repair) on CrossFX's devnode.
@@ -1097,7 +1127,7 @@ fn update_steps<O: Os, S: RecordStore, C: Clock>(
                     "E5: {instance} is not on the bundle after the update"
                 )));
             }
-        } else if after.problem.is_some() {
+        } else if after.problem.is_some() && server_accepted(run, &after).is_none() {
             return Err(Stop::Failed(format!(
                 "E5: {instance} still has problem code {}",
                 after.problem.unwrap_or_default()

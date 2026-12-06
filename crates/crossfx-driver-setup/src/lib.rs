@@ -28,6 +28,7 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod ci;
 pub mod cli;
 pub mod decide;
 pub mod defaults;
@@ -90,7 +91,16 @@ pub fn main_entry() -> ExitCode {
         return exit(Exit::Refused);
     }
     win::non_interactive();
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // The CI-only flags of this build's features (`ci`); a packaged helper has none, so they stay
+    // in `args` and the parser refuses them (T-B4).
+    let ci_flags = match ci::take_flags(&mut args, ci::Build::this()) {
+        Ok(flags) => flags,
+        Err(error) => {
+            eprintln!("crossfx-driver-setup: {error}\n{}", cli::USAGE);
+            return exit(Exit::Refused);
+        }
+    };
     let command = match cli::parse(&args) {
         Ok(command) => command,
         Err(error) => {
@@ -104,7 +114,7 @@ pub fn main_entry() -> ExitCode {
     let crossfx = crossfx_version();
     match command {
         Command::Version => {
-            print(&[crossfx]);
+            print(&[version_line(&crossfx)]);
             ExitCode::SUCCESS
         }
         Command::Plan {
@@ -154,6 +164,8 @@ pub fn main_entry() -> ExitCode {
                 defaults: msi_user.map_or(defaults::Context::Inno, |user| defaults::Context::Msi {
                     user,
                 }),
+                // Only a build with `ci-server-accept`, and not under its `--ci-probe` (T-C0).
+                server_accept: ci::Build::this().server_accept && !ci_flags.probe,
                 ..Options::default()
             };
             // The place is decided here, on the main thread and before the watchdog is armed: the
@@ -166,7 +178,7 @@ pub fn main_entry() -> ExitCode {
                 win::write_outcome_now(u32::from(Exit::TimeLimit.code()));
                 win::terminate_now(u32::from(Exit::TimeLimit.code()));
             });
-            let report = engine::install(&mut os, &mut store, &deadline, &options);
+            let report = install(&mut os, &mut store, &deadline, &options, ci_flags);
             watchdog.disarm();
             print(&report.lines);
             exit(report.exit)
@@ -195,6 +207,70 @@ pub fn main_entry() -> ExitCode {
             removal(&mut os, &mut store, &options, engine::rollback)
         }
     }
+}
+
+/// `--version`'s line: `CrossFX <version>`, and in a CI-only build ([`ci`]) its marker and
+/// features after it, so that `build-windows.ps1` never packs such a build (T-B4) and the legs
+/// know they run one.
+#[cfg(not(any(
+    feature = "ci-faults",
+    feature = "ci-server-accept",
+    feature = "ci-foreign-devnode"
+)))]
+fn version_line(crossfx: &str) -> String {
+    crossfx.to_owned()
+}
+
+/// `--version`'s line (above), in a CI-only build.
+#[cfg(any(
+    feature = "ci-faults",
+    feature = "ci-server-accept",
+    feature = "ci-foreign-devnode"
+))]
+fn version_line(crossfx: &str) -> String {
+    let features: Vec<&str> = [
+        (cfg!(feature = "ci-faults"), "ci-faults"),
+        (cfg!(feature = "ci-server-accept"), "ci-server-accept"),
+        (cfg!(feature = "ci-foreign-devnode"), "ci-foreign-devnode"),
+    ]
+    .into_iter()
+    .filter_map(|(on, name)| on.then_some(name))
+    .collect();
+    format!(
+        "{crossfx} (CI-only build, never shipped: {} {})",
+        ci::MARKER,
+        features.join(" ")
+    )
+}
+
+/// `install` on the real system; with `--ci-fault-after <point>` (the cargo feature `ci-faults`,
+/// T-C5), through [`ci::Faulting`], which ends the process right after that point.
+fn install(
+    os: &mut win::WindowsOs,
+    store: &mut win::RecordKey,
+    deadline: &Deadline<crossfx_hardening::deadline::SystemClock>,
+    options: &Options,
+    ci_flags: ci::Flags,
+) -> engine::Report {
+    #[cfg(feature = "ci-faults")]
+    if let Some(point) = ci_flags.fault_after {
+        let mut faulting = ci::Faulting::new(os, point, fault_now);
+        return engine::install(&mut faulting, store, deadline, options);
+    }
+    let _ = ci_flags;
+    engine::install(os, store, deadline, options)
+}
+
+/// T-C5's crash: one line, then `TerminateProcess` with [`ci::FAULT_EXIT`] — no unwinding, no
+/// outcome, no record write: what a crash at that point leaves.
+#[cfg(feature = "ci-faults")]
+fn fault_now(point: ci::FaultPoint) -> ! {
+    win::emergency_line(&format!(
+        "CI fault injected after {}: the process ends here (exit {})",
+        point.name(),
+        ci::FAULT_EXIT
+    ));
+    win::terminate_now(ci::FAULT_EXIT)
 }
 
 type Verb = fn(

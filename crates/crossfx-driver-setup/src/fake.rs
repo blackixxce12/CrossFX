@@ -123,6 +123,9 @@ pub enum InstallEnds {
     Code10,
     /// Started, but no endpoint appears.
     NoEndpoint,
+    /// Bound, but Windows does not load it: Windows Server's problem code for an
+    /// attestation-signed driver (52 or 39; the CI-only acceptance, `crate::ci`).
+    NotLoaded(u32),
 }
 
 /// The fake system.
@@ -630,6 +633,10 @@ impl Os for Fake {
             InstallEnds::Code10 => {
                 devnode.started = false;
                 devnode.problem = Some(10);
+            }
+            InstallEnds::NotLoaded(code) => {
+                devnode.started = false;
+                devnode.problem = Some(code);
             }
             InstallEnds::NoEndpoint => {
                 devnode.started = true;

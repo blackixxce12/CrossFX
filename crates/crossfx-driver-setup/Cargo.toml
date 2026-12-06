@@ -19,6 +19,24 @@ test = false
 # /DELAYLOAD flags (cargo::rustc-link-arg-bins reaches it too), calls nothing of newdev.dll, so the
 # linker warned LNK4199 (wave 5). The library's and the integration tests are where the tests are.
 
+# The CI-only parts (driver design rev 2 section 6.3 and its W2 row; `src/ci.rs`), off by default and
+# never in a packaged build: build.rs refuses each of them under CROSSFX_RELEASE_BUILD=1, the
+# packaged helper's parser refuses their flags (T-B4, checked by build-windows.ps1), and only
+# ci.yml's windows-driver-legs job builds them, into target-ci.
+[features]
+# T-C5: `install --ci-fault-after <point>` ends the process right after that crash point.
+ci-faults = []
+# T-C0's branch A: E5 takes a driver bound with problem code 52 or 39 on Windows Server as
+# installed; `install --ci-probe` (T-C0's probe) turns that off for one run.
+ci-server-accept = []
+# T-C6: builds examples/foreign-devnode.rs, the foreign, driverless devnode with its guards.
+ci-foreign-devnode = []
+
+[[example]]
+name = "foreign-devnode"
+path = "examples/foreign-devnode.rs"
+required-features = ["ci-foreign-devnode"]
+
 # Windows only: on every other target the library is empty and the binary says so and exits, so a
 # Linux build and its tests are what they were before this crate (the Linux packages build
 # `--bin crossfx` only).

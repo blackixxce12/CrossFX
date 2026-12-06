@@ -65,7 +65,10 @@
              each file's SHA-256 the staged one's; no fxdevcon*, DfxInstall* or DfxSetupDrv*.
       T-B4   the .zip: the stage and nothing else, no driver file, no licence of the driver, no
              helper, no custom-action DLL; the published setup program built without
-             CiServerDriverTest (its version information says so).
+             CiServerDriverTest (its version information says so); the packed helper is not the
+             CI-only build (no CROSSFX_CI_ONLY_HELPER in it or in anything packed with it) and
+             refuses the CI-only flags --ci-fault-after and --ci-probe by name (run with --dry-run
+             behind each, so that no build of the helper can act on the line).
       T-B4m  the published .msi built without CiServerDriverTest (no CI-only action); without the
              driver no package file and no driver feature, but the helper.
       T-B5   no image this tree ships, nor the installers' icon, equals FxSound LLC's artwork,
@@ -143,6 +146,15 @@
     product code), and crossfx-ci-nodriver.msi (no driver, with its licences: T-C10m). All of them
     carry the driver package, so -FxvadDir has to hold it, with -Driver or without it.
 
+.PARAMETER CiHelper
+    With -CiVariants: the helper's CI-only build (cargo features ci-faults and ci-server-accept,
+    built by ci.yml into target-ci; cratesossfx-driver-setupsrc	.rs), packed into the
+    CI-only installers in place of the published helper, so that T-C0's branch A runs through
+    them (rev 2 section 6.3). Its --version line has to name the tree's version, the CI-only
+    marker and both features; it is held to T-B6 as the published helper is. The published
+    installers never get it (T-B4 scans them for its marker). Refused under
+    CROSSFX_RELEASE_BUILD=1 and without -CiVariants.
+
 .PARAMETER UpgradeStamp
     The driver gate's second build of the same commit for T-M10 (the owner's DR-5 (a); design
     section 8): -Edition installers -Driver only, usually with -Binary pointing at the gate build's
@@ -192,6 +204,7 @@ param(
     [string]$FxvadManifest,
     [string]$FxvadTestHooks,
     [switch]$CiVariants,
+    [string]$CiHelper,
     [switch]$UpgradeStamp,
     [string]$AdminImage,
     [switch]$CrashTest
@@ -275,6 +288,39 @@ function Invoke-Tool([string]$file, [string[]]$arguments, [string]$log, [string]
     if ($process.ExitCode -ne 0) {
         throw "$(Split-Path -Leaf $file) failed with exit code $($process.ExitCode)"
     }
+}
+
+# T-B4: the packed helper refuses the CI-only flags by name ($CiFlagLines, Get-CiFlagProblem in
+# payload-checks.ps1). Each line ends in --dry-run, which install does not take, so the parser of
+# any build refuses it before anything runs; only after Get-VersionOutput has found the helper to
+# be this tree's ordinary build. A refusal by name says the flag's feature is not compiled in.
+function Assert-CiFlagsRefused([string]$exe) {
+    foreach ($line in $CiFlagLines) {
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $exe
+        $info.Arguments = $line.Arguments
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $info.CreateNoWindow = $true
+        $process = [System.Diagnostics.Process]::Start($info)
+        try {
+            $stdout = $process.StandardOutput.ReadToEndAsync()
+            $stderr = $process.StandardError.ReadToEndAsync()
+            if (-not $process.WaitForExit(30000)) {
+                $process.Kill()
+                throw "T-B4: $exe $($line.Arguments) was still running after 30 s"
+            }
+            $problem = Get-CiFlagProblem $process.ExitCode $stderr.Result $line.Flag
+            if ($problem) {
+                throw "T-B4: $exe $($line.Arguments): $problem; the packed helper must not have the CI-only features"
+            }
+            $null = $stdout.Result
+        } finally {
+            $process.Dispose()
+        }
+    }
+    Write-Host "T-B4 $(Split-Path -Leaf $exe): refuses $(@($CiFlagLines | ForEach-Object { $_.Flag }) -join ' and ') by name"
 }
 
 # What `<exe> --version` prints. Through a pipe, which reaches a GUI-subsystem program's stdout
@@ -427,7 +473,7 @@ $refusal = Get-BuildRefusal -Edition $Edition -Driver:$Driver -CiVariants:$CiVar
     -FxvadManifest $FxvadManifest -FxvadTestHooks $FxvadTestHooks -InCi:$inCi -Bundle:$bundle `
     -RefType $env:GITHUB_REF_TYPE -EventName $env:GITHUB_EVENT_NAME -UpgradeStamp:$UpgradeStamp -AdminImage $AdminImage `
     -Version $Version -ReleaseBuild:($env:CROSSFX_RELEASE_BUILD -eq '1') -RunnerEnvironment $env:RUNNER_ENVIRONMENT `
-    -CrashTest:$CrashTest -Binary $Binary
+    -CrashTest:$CrashTest -Binary $Binary -CiHelper $CiHelper
 if ($refusal) {
     throw $refusal
 }
@@ -633,6 +679,18 @@ if ($installers) {
     # what is not a KnownDLL, before which its first call restricts the search for the rest. The
     # DLL's one import that is not a KnownDLL, msi.dll, is loaded in msiexec's process before it.
     Assert-HardenedImage $helper -DelayLoaded (Get-HardeningDelayLoaded $root)
+    # T-B4: the packed helper is not the CI-only build, and refuses that build's flags by name.
+    Assert-NoCiOnlyMarker 'the helper' @($helper)
+    Assert-CiFlagsRefused $helper
+    if ($CiHelper) {
+        $CiHelper = (Resolve-Path -LiteralPath $CiHelper).Path
+        $problem = Get-CiHelperProblem (Get-VersionOutput $CiHelper) $treeVersion
+        if ($problem) {
+            throw "build-windows.ps1: -CiHelper $CiHelper is not the CI-only helper the legs need: $problem"
+        }
+        Write-Host "$CiHelper --version: $(Get-VersionOutput $CiHelper)"
+        Assert-HardenedImage $CiHelper -DelayLoaded (Get-HardeningDelayLoaded $root)
+    }
     Assert-HardenedImage $msiActions -AlsoAllowed @('msi.dll')
 }
 
@@ -845,6 +903,9 @@ if ($CrashTest) {
 } else {
     Assert-NoCrashTestMarker $scannedWhat $scanned.ToArray()
 }
+# T-B4's other half: nothing the installers and the .zip are built from is the helper's CI-only
+# build (rev 2 section 6.3): its marker in none of them.
+Assert-NoCiOnlyMarker $scannedWhat $scanned.ToArray()
 
 # T-B5: no image of the tree's, the stage's or the installers' is FxSound LLC's artwork. The images
 # the binaries embed and the icon both installers show come from assets\.
@@ -1029,6 +1090,13 @@ if ($installers) {
         $ciOnly = Join-Path $work 'ci-only'
         New-Item -ItemType Directory -Path $ciOnly | Out-Null
         Write-Step "CI-only installers in $ciOnly"
+        # With -CiHelper the helper's CI-only build goes into these four in place of the published
+        # one (T-C0's branch A runs through them); $helper is put back below.
+        $publishedHelper = $helper
+        if ($CiHelper) {
+            $helper = $CiHelper
+            Write-Host "the CI-only installers carry the CI-only helper $CiHelper"
+        }
         $ciSetup = Join-Path $ciOnly 'crossfx-ci-server-test-setup.exe'
         $ciSetupManifest = Join-Path $work 'ci-server-setup-manifest.txt'
         Invoke-Iscc $ciOnly 'crossfx-ci-server-test-setup' $ciSetupManifest @("/DDriverStageDir=$driverStage", '/DCiServerDriverTest=1') (Join-Path $work 'iscc-ci-server.log')
@@ -1047,6 +1115,7 @@ if ($installers) {
         $ciNoDriver = Join-Path $ciOnly 'crossfx-ci-nodriver.msi'
         Invoke-WixBuild $ciNoDriver 'ci-nodriver' -LicenceDir $licenceStage
         Assert-BuiltMsi $ciNoDriver -LicenceDir $licenceStage
+        $helper = $publishedHelper
         foreach ($file in @(Get-ChildItem -LiteralPath $ciOnly -File)) {
             Write-Host ("  {0,12:N0}  {1}" -f $file.Length, $file.Name)
         }

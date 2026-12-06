@@ -802,10 +802,20 @@ function Get-ManifestBundle([string]$manifest) {
 #     driver-bearing build, keeping its tasks), builds its own binary (no -Binary) under its own
 #     stamp (no -Version) and only a setup program (no -CiVariants, no -AdminImage), is not also
 #     -UpgradeStamp, and in CI is only a workflow_dispatch run's (the gate's kit).
+#   - -CiHelper (the helper's CI-only build for the legs T-C0, T-C5, T-C6 and branch A) goes only
+#     into the CI-only installers (-CiVariants) and is never a release build's.
 function Get-BuildRefusal([string]$Edition, [switch]$Driver, [switch]$CiVariants, [string]$FxvadDir,
     [string]$FxvadManifest, [string]$FxvadTestHooks, [switch]$InCi, [switch]$Bundle, [string]$RefType,
     [string]$EventName, [switch]$UpgradeStamp, [string]$AdminImage, [string]$Version, [switch]$ReleaseBuild,
-    [string]$RunnerEnvironment, [switch]$CrashTest, [string]$Binary) {
+    [string]$RunnerEnvironment, [switch]$CrashTest, [string]$Binary, [string]$CiHelper) {
+    if ($CiHelper) {
+        if ($ReleaseBuild) {
+            return '-CiHelper packs the helper''s CI-only build (rev 2 section 6.3), which is never released: refused under CROSSFX_RELEASE_BUILD=1 (T-B4)'
+        }
+        if (-not $CiVariants) {
+            return '-CiHelper goes into the CI-only installers only: pass -CiVariants'
+        }
+    }
     if ($CrashTest) {
         if ($ReleaseBuild) {
             return '-CrashTest makes the crash-test setup program for T-M8a, which is never released: refused under CROSSFX_RELEASE_BUILD=1 (T-B10)'
@@ -1437,4 +1447,165 @@ function Assert-CrashTestFacts([hashtable]$gate, [hashtable]$crash) {
         throw "the crash-test setup program's files other than crossfx.exe are not the gate's byte for byte; it is not the same commit's build"
     }
     Write-Host "T-M8a's crash-test build: $($crash.Version), the gate's $($gateRest.Count) other files and its own crossfx.exe"
+}
+
+# -------------------------------------- the helper's CI-only build (T-B4; T-C0, T-C5, T-C6)
+
+# The CI-only build of crossfx-driver-setup.exe (driver design rev 2 section 6.3 and its W2 row;
+# crates\crossfx-driver-setup\src\ci.rs): the cargo features ci-faults (T-C5) and
+# ci-server-accept (T-C0's probe and branch A), and the foreign-devnode tool's ci-foreign-devnode
+# (T-C6). Built by ci.yml's windows-driver-legs job alone, into target-ci, never packed into a
+# published installer and never uploaded. Its --version line carries this marker; the packaged
+# helper and every file the installers pack must not (T-B4, scanned like T-B10's marker).
+$CiOnlyMarker = 'CROSSFX_CI_ONLY_HELPER'
+
+# T-C5's crash points, in install's order (crossfx_driver_setup::ci::FaultPoint::ALL; a test holds
+# the two equal).
+$CiFaultPoints = @('stage', 'create', 'register', 'tag', 'install')
+
+# The exit code of a run ended by an injected fault (ci::FAULT_EXIT).
+$CiFaultExit = 250
+
+# T-B4's lines: each CI-only flag with --dry-run behind it. The packaged helper refuses the flag by
+# name ("install does not take <flag>", exit 10); a CI-only build takes the flag and refuses the
+# --dry-run instead. Either way the line is refused by the parser before anything runs, so the
+# check can never install anything, whichever build it meets.
+$CiFlagLines = @(
+    @{ Flag = '--ci-fault-after'; Arguments = 'install --ci-fault-after stage --dry-run' },
+    @{ Flag = '--ci-probe'; Arguments = 'install --ci-probe --dry-run' }
+)
+
+# Why a helper's answer to one of $CiFlagLines is not the packaged helper's refusal of $flag, or
+# $null: exit code 10 and its message naming the flag.
+function Get-CiFlagProblem([int]$ExitCode, [string]$StdErr, [string]$Flag) {
+    if ($ExitCode -ne 10) {
+        return "exit code $ExitCode, not 10 (the parser's refusal)"
+    }
+    if (-not $StdErr.Contains("install does not take $Flag")) {
+        return "it did not refuse $Flag by name: '$($StdErr.Trim())'"
+    }
+    return $null
+}
+
+# Whether $bytes hold the CI-only marker, as ASCII or UTF-16LE.
+function Test-CiOnlyMarker([byte[]]$bytes) {
+    if ($null -eq $bytes -or $bytes.Length -eq 0) {
+        return $false
+    }
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $text = $latin1.GetString($bytes)
+    foreach ($needle in @($latin1.GetString([System.Text.Encoding]::ASCII.GetBytes($CiOnlyMarker)),
+            $latin1.GetString([System.Text.Encoding]::Unicode.GetBytes($CiOnlyMarker)))) {
+        if ($text.IndexOf($needle, [System.StringComparison]::Ordinal) -ge 0) {
+            return $true
+        }
+    }
+    return $false
+}
+
+# T-B4 over files and folders a published installer packs: none is the CI-only build.
+function Assert-NoCiOnlyMarker([string]$what, [string[]]$paths) {
+    $hits = New-Object System.Collections.Generic.List[string]
+    $count = 0
+    foreach ($path in @($paths | Where-Object { $_ })) {
+        if (Test-Path -LiteralPath $path -PathType Container) {
+            $files = @((Get-FolderFiles $path).Values | ForEach-Object { $_.Path } | Sort-Object)
+        } elseif (Test-Path -LiteralPath $path -PathType Leaf) {
+            $files = @($path)
+        } else {
+            throw "T-B4: $path does not exist"
+        }
+        foreach ($file in $files) {
+            $count++
+            if (Test-CiOnlyMarker ([System.IO.File]::ReadAllBytes($file))) {
+                $hits.Add($file)
+            }
+        }
+    }
+    if ($hits.Count -gt 0) {
+        throw "T-B4: $what holds the CI-only helper's marker $CiOnlyMarker in $($hits -join ', '); the CI-only build is never packed into a published installer"
+    }
+    Write-Host "T-B4 ${what}: $count files, none the CI-only helper's"
+}
+
+# Why $said (a helper's --version line) is not the CI-only helper the legs need, or $null: the
+# tree's version, the marker and both of the helper's CI-only features (T-C5, T-C0).
+function Get-CiHelperProblem([string]$said, [string]$treeVersion) {
+    $prefix = "CrossFX $treeVersion (CI-only build, never shipped: $CiOnlyMarker "
+    if (-not $said.StartsWith($prefix, [System.StringComparison]::Ordinal) -or -not $said.EndsWith(')')) {
+        return "it says '$said', not '$prefix...)'"
+    }
+    $features = @($said.Substring($prefix.Length).TrimEnd(')').Split(' '))
+    foreach ($feature in @('ci-faults', 'ci-server-accept')) {
+        if ($features -notcontains $feature) {
+            return "it was built without the cargo feature $feature ('$said')"
+        }
+    }
+    return $null
+}
+
+# T-C0's probe (rev 2 section 6.3): what the CI-only helper's "install --ci-probe" printed and
+# its exit code, read as the point where Windows Server refused and the branch that follows:
+#   - staging refused (E1): branch none (B, a test-signed null-driver package, is not built:
+#     rev 2 leaves it [open: feasibility], and T-C5 and T-C6 need neither branch);
+#   - E4's DiInstallDevice failed: branch none;
+#   - bound but not loaded, problem code 52 or 39 after E4: branch A (ci-server-accept takes
+#     exactly that as E5's success);
+#   - another problem code: branch none;
+#   - installed and working (exit 0) or waiting for a restart (exit 30): the driver bound without
+#     a refusal; branch A for exit 0 (the success paths run on their own), none for 30. The leg
+#     removes what such a run committed.
+# Anything else (a refusal before E1, a damaged package, a time limit) is not a probe result: it
+# throws, and the leg fails.
+function Get-ProbeBranch([string[]]$Lines, [int]$ExitCode) {
+    $text = ($Lines -join "`n")
+    if ($ExitCode -eq 0) {
+        return @{ Branch = 'A'; Point = 'none: the driver installed and started'; Problem = $null; Committed = $true }
+    }
+    if ($ExitCode -eq 30) {
+        return @{ Branch = 'none'; Point = 'a restart: Windows asked for one after E4'; Problem = $null; Committed = $true }
+    }
+    if ($ExitCode -ne 20 -and $ExitCode -ne 21) {
+        throw "T-C0: the probe ended with exit code $ExitCode, which is not a refusal by Windows Server: $text"
+    }
+    if ($text -match '(?m)^E1: the package was not staged: (.*)$') {
+        return @{ Branch = 'none'; Point = "staging (E1): $($Matches[1])"; Problem = $null; Committed = $false }
+    }
+    if ($text -match '(?m)^E4: the driver could not be installed: (.*)$') {
+        return @{ Branch = 'none'; Point = "the driver install (E4): $($Matches[1])"; Problem = $null; Committed = $false }
+    }
+    if ($text -match '(?m)^E5: \S+ did not start \(problem code (\d+)\)') {
+        $problem = [int]$Matches[1]
+        if ($problem -eq 52 -or $problem -eq 39) {
+            return @{ Branch = 'A'; Point = "the load after E4: problem code $problem"; Problem = $problem; Committed = $false }
+        }
+        return @{ Branch = 'none'; Point = "the load after E4: problem code $problem, not 52 or 39"; Problem = $problem; Committed = $false }
+    }
+    throw "T-C0: the probe failed (exit code $ExitCode) without a line that says where: $text"
+}
+
+# The leftover rev 2 section 3.2.4 accepts after a fault right after staging (E1): "An
+# interruption between the staging and that write leaves one unused staged package. CrossFX
+# never deletes it". T-C5's leg deletes it on the runner (pnputil /delete-driver, never /force)
+# only when it is exactly one fxvad.inf package and no FXVAD devnode is left; anything more is a
+# failure of the leg. Returns the published name to delete, or $null when nothing is left.
+function Get-StageFaultLeftover([string]$Point, [string[]]$Packages, [string[]]$Devnodes) {
+    $packages = @($Packages | Where-Object { $_ })
+    $devnodes = @($Devnodes | Where-Object { $_ })
+    if ($devnodes.Count -gt 0) {
+        throw "T-C5 after the fault at ${Point}: a devnode is left: $($devnodes -join ', ')"
+    }
+    if ($packages.Count -eq 0) {
+        return $null
+    }
+    if ($Point -ne 'stage') {
+        throw "T-C5 after the fault at ${Point}: an fxvad.inf package is left: $($packages -join ', ')"
+    }
+    if ($packages.Count -gt 1) {
+        throw "T-C5 after the fault at stage: $($packages.Count) fxvad.inf packages are left, not at most one: $($packages -join ', ')"
+    }
+    if ($packages[0] -notmatch '^(?i)oem\d+\.inf$') {
+        throw "T-C5 after the fault at stage: '$($packages[0])' is not a published oemNN.inf name"
+    }
+    return $packages[0]
 }

@@ -1043,6 +1043,90 @@ Test-Case 'the build record and the kit take the commit from Get-BuildCommit, ne
     if (-not $kit.Contains('"commit:  $commit"') -or -not $kit.Contains('$commit = $built.Commit')) { throw 'kit-info.txt''s commit line' }
 }
 
+# ---- the helper's CI-only build (T-B4; T-C0, T-C5, T-C6; rev 2 section 6.3) ----
+
+Test-Case 'T-B4: the packaged helper''s refusal of each CI-only flag, by name' {
+    if (@($CiFlagLines).Count -ne 2) { throw 'two lines' }
+    foreach ($line in $CiFlagLines) {
+        if (-not $line.Arguments.StartsWith("install $($line.Flag)") -or -not $line.Arguments.EndsWith(' --dry-run')) { throw "the line '$($line.Arguments)'" }
+        $usage = "`nusage: crossfx-driver-setup plan [--json]"
+        if (Get-CiFlagProblem 10 "crossfx-driver-setup: install does not take $($line.Flag)$usage" $line.Flag) { throw 'the refusal by name is not taken' }
+        # A CI-only build refuses the --dry-run instead: the flag was taken, the check fails.
+        if (-not (Get-CiFlagProblem 10 "crossfx-driver-setup: install does not take --dry-run$usage" $line.Flag)) { throw 'a CI-only build passes' }
+        if (-not (Get-CiFlagProblem 0 '' $line.Flag)) { throw 'exit 0 passes' }
+        if (-not (Get-CiFlagProblem 20 "install does not take $($line.Flag)" $line.Flag)) { throw 'another exit code passes' }
+    }
+}
+Test-Case 'T-B4: the CI-only marker is found in ASCII and UTF-16, and nowhere else' {
+    $d = Join-Path $WorkDir 'ci-marker'
+    [void](New-Item -ItemType Directory -Path (Join-Path $d 'tree\sub') -Force)
+    [System.IO.File]::WriteAllBytes((Join-Path $d 'tree\clean.bin'), [byte[]](0, 1, 2) + [System.Text.Encoding]::ASCII.GetBytes('CROSSFX_CI_ONLY'))
+    [System.IO.File]::WriteAllBytes((Join-Path $d 'tree\sub\also.bin'), [System.Text.Encoding]::ASCII.GetBytes('crossfx_ci_only_helper'))
+    Assert-NoCiOnlyMarker 'a clean tree' @((Join-Path $d 'tree'))
+    $ascii = Join-Path $d 'ascii.bin'
+    [System.IO.File]::WriteAllBytes($ascii, [byte[]](9, 9) + [System.Text.Encoding]::ASCII.GetBytes("x $CiOnlyMarker y"))
+    $utf16 = Join-Path $d 'utf16.bin'
+    [System.IO.File]::WriteAllBytes($utf16, [System.Text.Encoding]::Unicode.GetBytes("($CiOnlyMarker)"))
+    foreach ($file in @($ascii, $utf16)) {
+        if (-not (Test-CiOnlyMarker ([System.IO.File]::ReadAllBytes($file)))) { throw "$file is not seen" }
+        Assert-Throws { Assert-NoCiOnlyMarker 'a file' @((Join-Path $d 'tree'), $file) } 'T-B4:' (Split-Path -Leaf $file)
+    }
+    Assert-Throws { Assert-NoCiOnlyMarker 'a missing file' @((Join-Path $d 'absent.bin')) } 'T-B4:' 'does not exist'
+}
+Test-Case 'the CI-only helper for the legs names the version, the marker and both features' {
+    $good = "CrossFX 1.1.0 (CI-only build, never shipped: $CiOnlyMarker ci-faults ci-server-accept)"
+    if (Get-CiHelperProblem $good '1.1.0') { throw 'the CI-only helper is refused' }
+    foreach ($bad in @(
+            'CrossFX 1.1.0',
+            "CrossFX 1.0.0 (CI-only build, never shipped: $CiOnlyMarker ci-faults ci-server-accept)",
+            "CrossFX 1.1.0 (CI-only build, never shipped: $CiOnlyMarker ci-faults)",
+            "CrossFX 1.1.0 (CI-only build, never shipped: $CiOnlyMarker ci-server-accept)",
+            "CrossFX 1.1.0 (CI-only build, never shipped: $CiOnlyMarker ci-foreign-devnode)"
+        )) {
+        if (-not (Get-CiHelperProblem $bad '1.1.0')) { throw "taken: $bad" }
+    }
+}
+Test-Case 'T-C0: the probe''s line picks the branch' {
+    $id = 'ROOT\MEDIA\0000'
+    $cases = @(
+        @{ Lines = @('row 11: Install { stage: true }', 'E1: the package was not staged: SetupCopyOEMInfW failed (Windows error 0xe0000247)', 'exit 20 (failed and rolled back)'); Code = 20; Branch = 'none'; Point = 'staging (E1)' },
+        @{ Lines = @('E1: oem40.inf staged', 'E4: the driver could not be installed: DiInstallDevice failed (Windows error 0xe0000242)'); Code = 20; Branch = 'none'; Point = 'the driver install (E4)' },
+        @{ Lines = @("E2: $id created", "E5: $id did not start (problem code 52)"); Code = 20; Branch = 'A'; Point = 'problem code 52' },
+        @{ Lines = @("E5: $id did not start (problem code 39)", "device $id removed"); Code = 21; Branch = 'A'; Point = 'problem code 39' },
+        @{ Lines = @("E5: $id did not start (problem code 10)"); Code = 20; Branch = 'none'; Point = 'problem code 10, not 52 or 39' },
+        @{ Lines = @("E6: $id installed"); Code = 0; Branch = 'A'; Point = 'installed and started' },
+        @{ Lines = @('E5: Windows asks for a restart; the device starts after it'); Code = 30; Branch = 'none'; Point = 'a restart' }
+    )
+    foreach ($case in $cases) {
+        $result = Get-ProbeBranch $case.Lines $case.Code
+        if ($result.Branch -cne $case.Branch -or -not $result.Point.Contains($case.Point)) { throw "$($case.Lines -join ' | '): $($result.Branch), $($result.Point)" }
+    }
+    if (-not (Get-ProbeBranch @("E6: $id installed") 0).Committed) { throw 'exit 0 is a committed install the leg removes' }
+    if ((Get-ProbeBranch @("E5: $id did not start (problem code 52)") 20).Problem -ne 52) { throw 'the problem code' }
+    Assert-Throws { Get-ProbeBranch @('the package file x64\fxvad.sys is absent') 12 } 'T-C0:' 'exit code 12'
+    Assert-Throws { Get-ProbeBranch @('not elevated') 10 } 'T-C0:' 'exit code 10'
+    Assert-Throws { Get-ProbeBranch @('something else') 20 } 'T-C0:' 'without a line'
+}
+Test-Case 'T-C5: only the stage fault may leave one unused package, which the leg deletes' {
+    if ((@($CiFaultPoints) -join ',') -cne 'stage,create,register,tag,install') { throw 'the points' }
+    if ($CiFaultExit -ne 250) { throw 'the fault''s exit code' }
+    if ($null -ne (Get-StageFaultLeftover 'tag' @() @())) { throw 'nothing left is nothing' }
+    if ((Get-StageFaultLeftover 'stage' @('oem41.inf') @()) -cne 'oem41.inf') { throw 'the stage leftover' }
+    if ($null -ne (Get-StageFaultLeftover 'stage' @() @())) { throw 'nothing left after stage' }
+    Assert-Throws { Get-StageFaultLeftover 'tag' @('oem41.inf') @() } 'T-C5 after the fault at tag:' 'package is left'
+    Assert-Throws { Get-StageFaultLeftover 'stage' @('oem41.inf', 'oem42.inf') @() } 'T-C5 after the fault at stage:' '2 fxvad.inf packages'
+    Assert-Throws { Get-StageFaultLeftover 'stage' @('fxvad.inf') @() } 'T-C5 after the fault at stage:' 'not a published'
+    Assert-Throws { Get-StageFaultLeftover 'stage' @('oem41.inf') @('ROOT\MEDIA\0001') } 'T-C5 after the fault at stage:' 'a devnode is left'
+}
+Test-Case 'refusals: -CiHelper only into the CI-only installers, never in a release build' {
+    if (-not (Get-BuildRefusal -Edition 'installers' -FxvadDir 'x' -CiHelper 'h.exe')) { throw 'without -CiVariants' }
+    if (-not (Get-BuildRefusal -Edition 'installers' -CiVariants -FxvadDir 'x' -CiHelper 'h.exe' -ReleaseBuild)) { throw 'in a release build' }
+    $r = Get-BuildRefusal -Edition 'installers' -CiVariants -FxvadDir 'x' -CiHelper 'h.exe'
+    if ($r) { throw "refused: $r" }
+    $r = Get-BuildRefusal -Edition 'installers' -CiVariants -FxvadDir 'x' -CiHelper 'h.exe' -InCi -RefType 'branch' -EventName 'push'
+    if ($r) { throw "refused in CI: $r" }
+}
+
 Write-Output ''
 Write-Output "$($script:passed) passed, $($script:failures.Count) failed"
 if ($script:failures.Count -gt 0) { exit 1 }

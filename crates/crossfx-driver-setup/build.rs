@@ -24,7 +24,35 @@ const DELAY_LOADED: [&str; 4] = ["newdev.dll", "msi.dll", "cfgmgr32.dll", "wtsap
 /// `crossfx_hardening::dll::DEPENDENT_LOAD_FLAG`.
 const DEPENDENT_LOAD_FLAG: u32 = 0x800;
 
+/// The CI-only features (`src/ci.rs`; driver design rev 2 §6.3), as cargo names them to a build
+/// script.
+const CI_ONLY_FEATURES: [(&str, &str); 3] = [
+    ("CARGO_FEATURE_CI_FAULTS", "ci-faults"),
+    ("CARGO_FEATURE_CI_SERVER_ACCEPT", "ci-server-accept"),
+    ("CARGO_FEATURE_CI_FOREIGN_DEVNODE", "ci-foreign-devnode"),
+];
+
+/// The release workflow sets `CROSSFX_RELEASE_BUILD=1` on every job: no CI-only feature (and so
+/// no foreign-devnode tool, which needs one) may be built there, as `crossfx-app`'s build script
+/// refuses its `crash-test` feature (T-B10).
+fn refuse_ci_only_in_a_release() {
+    println!("cargo::rerun-if-env-changed=CROSSFX_RELEASE_BUILD");
+    let release = std::env::var("CROSSFX_RELEASE_BUILD").is_ok_and(|value| value.trim() == "1");
+    let on: Vec<&str> = CI_ONLY_FEATURES
+        .iter()
+        .filter(|(variable, _)| std::env::var_os(variable).is_some())
+        .map(|(_, name)| *name)
+        .collect();
+    assert!(
+        !(release && !on.is_empty()),
+        "the cargo features {} make the driver helper's CI-only build (the driver design rev 2 \
+         section 6.3), which is never released: refused under CROSSFX_RELEASE_BUILD=1",
+        on.join(", ")
+    );
+}
+
 fn main() {
+    refuse_ci_only_in_a_release();
     let root = repo_root();
     let manifest = root
         .join("packaging")
