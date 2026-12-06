@@ -267,6 +267,89 @@ fn the_russian_checklist_holds_the_owners_decisions() {
     );
 }
 
+/// The steps whose start refuses over a leftover `ROOT\FXVAD` devnode: those that run
+/// `Assert-PhaseCStart` (C1's and the three C4 installs), by way of the dispatch table.
+fn steps_that_start_with_the_phase_c_check() -> Vec<String> {
+    let text = read(&kit_dir().join("kit-step.ps1")).replace("\r\n", "\n");
+    // The functions whose body calls Assert-PhaseCStart (not its own definition).
+    let mut callers: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("function ") {
+            let name = rest
+                .split(|c: char| c == ' ' || c == '{' || c == '(')
+                .next();
+            current = name.map(str::to_owned);
+        } else if line.contains("Assert-PhaseCStart") {
+            if let Some(name) = &current {
+                if name != "Assert-PhaseCStart" && !callers.contains(name) {
+                    callers.push(name.clone());
+                }
+            }
+        }
+    }
+    let mut steps = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix('\'') else {
+            continue;
+        };
+        let Some((step, rest)) = rest.split_once('\'') else {
+            continue;
+        };
+        // `= { Assert-KitProtected; Invoke-C1SetupInstall }`: the caller's name, then a space.
+        if rest.contains("= {") && callers.iter().any(|c| rest.contains(&format!("{c} "))) {
+            steps.push(step.to_owned());
+        }
+    }
+    steps
+}
+
+#[test]
+fn section_14_sends_claude_to_no_step_that_refuses_over_a_leftover_devnode() {
+    // pc8-r: a row for "D1 refuses over a ROOT\FXVAD device left after T-M6" once told Claude to
+    // run C1 and C3 again, but C1's start refuses in exactly that state (and a re-run would put a
+    // STOPPED result in place of the output T-M1's row stands on).
+    let refusing = steps_that_start_with_the_phase_c_check();
+    for expected in [
+        "C1-setup-install",
+        "C4-msi-interactive",
+        "C4-msi-silent-addlocal",
+        "C4-msi-silent-plain",
+    ] {
+        assert!(
+            refusing.iter().any(|s| s == expected),
+            "{expected} runs the Phase C start check ({refusing:?})"
+        );
+    }
+    let checklist = russian_text("checklist-ru.md");
+    let start = checklist
+        .find("\n## 14. ")
+        .expect("section 14, if something goes wrong");
+    let end = checklist.find("\n## 15. ").expect("section 15");
+    let mut rows_about_the_devnode = 0;
+    for row in checklist[start..end]
+        .lines()
+        .filter(|l| l.starts_with('|') && l.contains("ROOT\\FXVAD"))
+    {
+        rows_about_the_devnode += 1;
+        for step in &refusing {
+            let named = format!("`{step}.cmd`");
+            if row.contains(&named) {
+                assert!(
+                    row.contains(&format!("{named} заново не запускать")),
+                    "section 14 row names {named}, which refuses over a ROOT\\FXVAD devnode, \
+                     other than to say it is not run again: {row}"
+                );
+            }
+        }
+    }
+    assert!(
+        rows_about_the_devnode >= 1,
+        "section 14 has the D1 row for a leftover ROOT\\FXVAD device"
+    );
+}
+
 #[test]
 fn the_checklists_installer_pins_are_the_kits_and_agents_mds() {
     // The table of section 5 (size and SHA-256 of each version's installer) is `$FxsoundReleases`.
