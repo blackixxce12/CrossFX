@@ -14,6 +14,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "crossfx-driver-setup"
 path = "src/main.rs"
+test = false
+# No test harness for the bin: main.rs has no tests, and its harness, linked with the bin's
+# /DELAYLOAD flags (cargo::rustc-link-arg-bins reaches it too), calls nothing of newdev.dll, so the
+# linker warned LNK4199 (wave 5). The library's and the integration tests are where the tests are.
 
 # Windows only: on every other target the library is empty and the binary says so and exits, so a
 # Linux build and its tests are what they were before this crate (the Linux packages build

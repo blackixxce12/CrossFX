@@ -256,6 +256,44 @@ fn t_u3_the_link_flags_are_the_hardening_crates() {
     );
 }
 
+/// No `/DELAYLOAD` without an import (LNK4199, wave 5): every DLL the build delay-loads has a
+/// function the real `Os` calls, named here per DLL. A DLL dropped from the code, or one added to
+/// the list without code, fails here before the linker warns (T-B6 then holds the built PE to the
+/// same list exactly). The bin's own test harness is not built (`test = false` in Cargo.toml):
+/// `main.rs` has no tests and calls nothing of newdev.dll, so the harness would warn too.
+#[test]
+fn every_delay_loaded_dll_is_called() {
+    let code = [include_str!("win.rs"), include_str!("win_defaults.rs")].concat();
+    let calls = |dll: &str| -> &[&str] {
+        match dll {
+            "newdev.dll" => &[
+                "DiInstallDevice(",
+                "DiUninstallDevice(",
+                "DiRollbackDriver(",
+            ],
+            "msi.dll" => &["MsiEnumRelatedProductsW(", "MsiGetProductInfoExW("],
+            "cfgmgr32.dll" => &["CM_Locate_DevNodeW(", "CM_Get_DevNode_Status("],
+            "wtsapi32.dll" => &["WTSQuerySessionInformationW("],
+            other => panic!("{other} is delay-loaded, but this test names no call of it"),
+        }
+    };
+    for dll in package::LINKED_DELAY_LOADED {
+        for call in calls(dll) {
+            assert!(
+                code.contains(call),
+                "{dll}: the real Os no longer calls {call}"
+            );
+        }
+    }
+    let manifest = include_str!("../Cargo.toml").replace("\r\n", "\n");
+    assert!(
+        manifest.contains(
+            "[[bin]]\nname = \"crossfx-driver-setup\"\npath = \"src/main.rs\"\ntest = false\n"
+        ),
+        "the bin's test harness is built again: it would link /DELAYLOAD:newdev.dll without an import"
+    );
+}
+
 #[test]
 fn t_u3_this_builds_pins_refuse_an_unpinned_binary() {
     // The manifest pins no `.sys` or catalog hash before OA2, so the real build refuses to install.

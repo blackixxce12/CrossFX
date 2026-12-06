@@ -19,14 +19,7 @@ use std::path::PathBuf;
 
 /// The DLLs delay-loaded, as `crossfx_hardening::dll::DELAY_LOADED` lists them (a test holds the
 /// two equal: a build script cannot link the hardening crate).
-const DELAY_LOADED: [&str; 6] = [
-    "newdev.dll",
-    "msi.dll",
-    "cfgmgr32.dll",
-    "wintrust.dll",
-    "crypt32.dll",
-    "wtsapi32.dll",
-];
+const DELAY_LOADED: [&str; 4] = ["newdev.dll", "msi.dll", "cfgmgr32.dll", "wtsapi32.dll"];
 
 /// `crossfx_hardening::dll::DEPENDENT_LOAD_FLAG`.
 const DEPENDENT_LOAD_FLAG: u32 = 0x800;

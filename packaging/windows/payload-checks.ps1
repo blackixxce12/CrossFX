@@ -202,10 +202,10 @@ function Assert-HardenedImage([string]$path, [string[]]$DelayLoaded = @(), [stri
     if ($stray.Count -gt 0) {
         throw "T-B6: $name imports $($stray -join ', ') statically: neither a KnownDLL, an API set nor on the allowed list"
     }
-    # Each listed DLL is delay-loaded or not imported at all (the linker drops a /DELAYLOAD whose
-    # DLL the image calls nothing of, LNK4199), never statically: nothing of theirs may load before
-    # the helper's first call restricts the search. At least one is delay-loaded, or the link flags
-    # were lost.
+    # Each listed DLL is delay-loaded, never imported statically: nothing of theirs may load before
+    # the helper's first call restricts the search. A listed DLL the image does not import at all is
+    # refused too: the linker dropped its /DELAYLOAD with LNK4199, so the list no longer says what
+    # the image does (wave 5 dropped wintrust.dll and crypt32.dll for that reason).
     foreach ($dll in $DelayLoaded) {
         if ($static -contains $dll) {
             throw "T-B6: $name imports $dll statically; crossfx_hardening::dll::DELAY_LOADED has it delay-loaded"
@@ -216,7 +216,7 @@ function Assert-HardenedImage([string]$path, [string[]]$DelayLoaded = @(), [stri
     }
     $unused = @($DelayLoaded | Where-Object { $delayed -notcontains $_ })
     if ($unused.Count -gt 0) {
-        Write-Host "T-B6 ${name}: not imported at all: $($unused -join ', ')"
+        throw "T-B6: $name does not import $($unused -join ', '): drop it from crossfx_hardening::dll::DELAY_LOADED and the helper's build script (LNK4199)"
     }
     Write-Host ("T-B6 {0}: DependentLoadFlags 0x{1:x}; static: {2}; delay-loaded: {3}" -f $name, $flags, ($static -join ', '), ($delayed -join ', '))
 }
