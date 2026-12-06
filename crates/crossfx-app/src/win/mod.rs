@@ -51,9 +51,11 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetSystemMetrics, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
@@ -85,6 +87,30 @@ pub(crate) fn io_error(error: &windows::core::Error) -> io::Error {
     } else {
         io::Error::other(error.clone())
     }
+}
+
+/// Keep the process's multithreaded apartment (MTA) for as long as the process runs: called
+/// before anything here uses a Windows Runtime class from a thread that has no apartment of its
+/// own, as the notifier's worker ([`toast`]).
+///
+/// Such a thread uses the MTA as its implicit apartment when another thread of the process is in
+/// it — an audio thread joins it for its stream and leaves it at the stream's end — and the
+/// `windows` crate keeps the agile activation factory it then gets for the whole process. When
+/// the last thread in the MTA left it, COM tore the apartment down and released what it held: the
+/// kept factory, and objects still in use on the thread without an apartment, were freed memory,
+/// and the next toast died of an access violation (review finding
+/// `lib-test-binary-access-violation`: the crate's test binary died so about once in thirty
+/// runs). `CoIncrementMTAUsage` keeps the MTA, and so all of it, alive; its cookie is never given
+/// back. The `windows` crate makes the same call itself, but only on a thread that found no MTA at
+/// all.
+pub(crate) fn hold_the_multithreaded_apartment() {
+    static HELD: OnceLock<()> = OnceLock::new();
+    HELD.get_or_init(|| {
+        // SAFETY: a plain call from any thread; the cookie is kept by never being returned.
+        if let Err(err) = unsafe { CoIncrementMTAUsage() } {
+            log::warn!("the Windows Runtime may be torn down under the notifications: {err}");
+        }
+    });
 }
 
 /// A Win32 status as an `io::Error`.
