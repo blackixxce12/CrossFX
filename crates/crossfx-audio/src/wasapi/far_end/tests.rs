@@ -9,6 +9,14 @@
 
 use super::*;
 
+// `crossfx-aec`'s measurement bench, for `with_the_canceller` below (its `use super::*` brings it
+// in). Declared here, not inside that inline module: a `#[path]` there is resolved from
+// `far_end/tests/with_the_canceller/`, a directory that does not exist. Windows walks `..` out of
+// it by name; Linux does not, and rustfmt there could not find the file (the first CI run).
+#[allow(dead_code, clippy::all, clippy::pedantic, clippy::nursery)]
+#[path = "../../../../crossfx-aec/tests/common/mod.rs"]
+mod common;
+
 const RATE: u32 = 48_000;
 const RAMP: usize = 16_384;
 
@@ -834,10 +842,6 @@ mod with_the_canceller {
     //! clock 300 ppm fast, its echo in the microphone on the microphone's clock, the far end
     //! through the FIFO onto the microphone's clock. The echo must be cancelled as with no drift
     //! (`tests/measurements.rs`, `STEADY_DB`), and the FIFO neither jump nor reset.
-
-    #[allow(dead_code, clippy::all, clippy::pedantic, clippy::nursery)]
-    #[path = "../../../../../../crossfx-aec/tests/common/mod.rs"]
-    mod common;
 
     use crossfx_aec::{AecConfig, EchoCanceller};
 

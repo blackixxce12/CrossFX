@@ -31,8 +31,6 @@ const DELAY_LOADED: [&str; 6] = [
 /// `crossfx_hardening::dll::DEPENDENT_LOAD_FLAG`.
 const DEPENDENT_LOAD_FLAG: u32 = 0x800;
 
-const BINARY: &str = "crossfx-driver-setup";
-
 fn main() {
     let root = repo_root();
     let manifest = root
@@ -245,6 +243,9 @@ fn generate_history(history: &str) -> String {
 mod resources {
     use std::path::Path;
 
+    /// The binary these resources are for; here, not at the top: only a Windows host compiles them,
+    /// and on any other host a constant up there would be dead code (`-D warnings` in CI).
+    const BINARY: &str = "crossfx-driver-setup";
     const COMPANY: &str = "CrossFX contributors";
     /// The product: never "FxSound", FxSound LLC's product.
     const PRODUCT: &str = "CrossFX";
@@ -269,14 +270,14 @@ mod resources {
             .set("CompanyName", COMPANY)
             .set("ProductName", PRODUCT)
             .set("FileDescription", DESCRIPTION)
-            .set("InternalName", super::BINARY)
-            .set("OriginalFilename", &format!("{}.exe", super::BINARY))
+            .set("InternalName", BINARY)
+            .set("OriginalFilename", &format!("{}.exe", BINARY))
             .set("LegalCopyright", COPYRIGHT)
             .set_manifest_file(&manifest);
-        if let Err(err) = resource.compile_for(super::BINARY) {
+        if let Err(err) = resource.compile_for(BINARY) {
             panic!(
                 "could not compile the Windows resources of {}.exe: {err}",
-                super::BINARY
+                BINARY
             );
         }
     }
