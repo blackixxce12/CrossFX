@@ -52,7 +52,7 @@ pub enum NoticeLink {
     /// for another application's exclusive use, or stood aside in a fight over the FxSound device,
     /// makes one attempt again (`UiToAudio::Restart`).
     TryAgain,
-    /// "Step aside for <name>", with notice N10 (the driver design §4.7; rev 2 §4.9, the owner's
+    /// "Step aside for `<name>`", with notice N10 (the driver design §4.7; rev 2 §4.9, the owner's
     /// decision of 2026-12-06): CrossFX stands aside for the program the notice names, now and at
     /// later starts. The payload is that program, as the notice names it: the button shows it
     /// ([`step_aside_label`], elided to [`STEP_ASIDE_NAME_CHARS`]) and acts on it.

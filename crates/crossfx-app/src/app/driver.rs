@@ -600,7 +600,7 @@ impl App {
         }
     }
 
-    /// "Step aside for <name>" (N10): the engine stands aside for `name`, the program of the notice
+    /// "Step aside for `<name>`" (N10): the engine stands aside for `name`, the program of the notice
     /// the button sat on (its payload), now, and the next starts know it from the settings. Only
     /// while that notice is unanswered: a button of a notice answered already does nothing.
     pub(super) fn step_aside_for_the_processor(&mut self, name: String) {
