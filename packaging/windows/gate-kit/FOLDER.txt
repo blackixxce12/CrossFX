@@ -16,8 +16,9 @@ The files:
                    packaging/windows/test-gate-kit.ps1, and read-only reads of the system)
   kit-step.ps1     one step, by name: its checks, its action, its output
   <step>.cmd       one thin file per step (kit-common.ps1's $KitSteps), the same three lines
-                   naming its step: Claude runs it from its elevated shell (cmd /c) or by a
-                   double-click
+                   naming its step: Claude runs it from its elevated shell (cmd /c from
+                   PowerShell; from Git Bash only as MSYS_NO_PATHCONV=1 cmd.exe /c, since MSYS
+                   turns /c into a path) or by a double-click
   checklist-ru.md  the sitting, step by step, in Russian (package W9's texts)
   report-ru.md     the template of Claude's report to the owner
 
