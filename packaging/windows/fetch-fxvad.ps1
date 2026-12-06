@@ -624,50 +624,21 @@ if ($CheckDir) {
 
 # ---- -SourceZip: the Corresponding Source archive, the tag as is ----
 
-function Read-GitBatch([string]$git, [string]$gitDir, [string[]]$ids) {
-    # `git cat-file --batch`: "<id> blob <size>\n<bytes>\n" per id, untouched by any filter.
-    $info = New-Object System.Diagnostics.ProcessStartInfo
-    $info.FileName = $git
-    $info.Arguments = (@('-C', $gitDir, 'cat-file', '--batch') | ForEach-Object { ConvertTo-Argument $_ }) -join ' '
-    $info.UseShellExecute = $false
-    $info.RedirectStandardInput = $true
-    $info.RedirectStandardOutput = $true
-    $info.RedirectStandardError = $true
-    $info.CreateNoWindow = $true
-    $process = [System.Diagnostics.Process]::Start($info)
-    $errorText = $process.StandardError.ReadToEndAsync()
-    # The raw stream: a StreamWriter could put an encoding preamble before the first id.
-    $writer = $process.StandardInput.BaseStream
-    $out = $process.StandardOutput.BaseStream
+function Read-GitBlobs([string]$git, [string]$gitDir, [string[]]$ids) {
+    # One `git cat-file blob <id>` per id: the blob's bytes, untouched by any filter, and nothing
+    # written to git's standard input. A redirected standard input is not byte-exact in Windows
+    # PowerShell 5.1: .NET Framework's Process.Start wraps it in a StreamWriter of the console's
+    # input encoding and flushes that encoding's preamble at once, so where the console's input
+    # code page is UTF-8 (GitHub's Windows runner) EF BB BF reached `git cat-file --batch` before
+    # the first id and git looked up '<BOM><id>' (CI run 47709895686).
     $blobs = @{}
-    # One id at a time: without --buffer, git flushes each answer, so neither pipe can fill up.
     foreach ($id in $ids) {
-        $line = [System.Text.Encoding]::ASCII.GetBytes("$id`n")
-        $writer.Write($line, 0, $line.Length)
-        $writer.Flush()
-        $header = New-Object System.Collections.Generic.List[byte]
-        while ($true) {
-            $b = $out.ReadByte()
-            if ($b -lt 0) { throw "git cat-file --batch ended early: $($errorText.Result)" }
-            if ($b -eq 10) { break }
-            $header.Add([byte]$b)
-        }
-        $fields = [System.Text.Encoding]::ASCII.GetString($header.ToArray()) -split ' '
-        if ($fields.Count -ne 3 -or $fields[0] -ne $id -or $fields[1] -ne 'blob') { throw "git cat-file --batch answered '$($fields -join ' ')' for $id" }
-        $size = [int]$fields[2]
-        $bytes = New-Object byte[] $size
-        $read = 0
-        while ($read -lt $size) {
-            $n = $out.Read($bytes, $read, $size - $read)
-            if ($n -le 0) { throw "git cat-file --batch ended inside blob $id" }
-            $read += $n
-        }
-        if ($out.ReadByte() -ne 10) { throw "git cat-file --batch: no newline after blob $id" }
-        $blobs[$id] = $bytes
+        $blob = Invoke-Captured $git @('-C', $gitDir, 'cat-file', 'blob', $id)
+        if ($blob.ExitCode -ne 0) { throw "git cat-file blob $id failed: $($blob.Stderr)" }
+        $found = Get-GitBlobId $blob.Stdout
+        if ($found -ne $id) { throw "git cat-file blob $id gave bytes whose blob id is $found" }
+        $blobs[$id] = $blob.Stdout
     }
-    $writer.Close()
-    $process.WaitForExit()
-    if ($process.ExitCode -ne 0) { throw "git cat-file --batch failed: $($errorText.Result)" }
     return $blobs
 }
 
@@ -707,7 +678,7 @@ if ($SourceZip) {
             throw "the source tree has no $($licence.path) with the blob $($licence.git_blob) the manifest pins"
         }
     }
-    $blobs = Read-GitBatch $git $SourceGitDir @($items | ForEach-Object { $_.Id } | Select-Object -Unique)
+    $blobs = Read-GitBlobs $git $SourceGitDir @($items | ForEach-Object { $_.Id } | Select-Object -Unique)
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem

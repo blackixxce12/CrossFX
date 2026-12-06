@@ -367,10 +367,10 @@ $refuseTool = Join-Path $WorkDir 'fake-signtool-refuse.cmd'
 
 $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
-function Invoke-Fetch([string[]]$arguments, [hashtable]$vars = @{}) {
+function Invoke-Fetch([string[]]$arguments, [hashtable]$vars = @{}, [string]$entry = $fetch) {
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $powershell
-    $all = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $fetch) + $arguments
+    $all = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $entry) + $arguments
     $info.Arguments = ($all | ForEach-Object { if ($_ -match '[\s"]' -or $_ -eq '') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
     $info.UseShellExecute = $false
     $info.RedirectStandardOutput = $true
@@ -737,6 +737,49 @@ Test-Case 'source zip: the tag as is, every blob untouched, under fxsound-driver
         }
     } finally { $zip.Dispose() }
     if (Test-Path -LiteralPath (Join-Path $out 'fxsound-driver-v14.1.0.0-source.zip.partial')) { throw 'the partial archive was left behind' }
+}
+
+# GitHub's Windows runner (CI run 47709895686): the console's input code page is UTF-8, and
+# .NET Framework's Process.Start writes that encoding's preamble (EF BB BF) into every redirected
+# standard input at once, before the script writes a byte. The wrapper sets the same console
+# input encoding in the fetch's own process, proves that a redirected standard input now starts
+# with the preamble (so the case cannot pass vacuously on a machine that differs), then runs the
+# fetch; the archive must be byte for byte the one the case above made.
+$preambleWrapper = Join-Path $WorkDir 'fetch-with-input-preamble.ps1'
+[System.IO.File]::WriteAllText($preambleWrapper, @'
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = New-Object System.Text.UTF8Encoding $true
+Write-Host "fixture: console input encoding $([Console]::InputEncoding.WebName), preamble $([Console]::InputEncoding.GetPreamble().Length) bytes"
+$info = New-Object System.Diagnostics.ProcessStartInfo
+$info.FileName = $env:FIXTURE_GIT
+$info.Arguments = 'hash-object --no-filters --stdin'
+$info.UseShellExecute = $false
+$info.RedirectStandardInput = $true
+$info.RedirectStandardOutput = $true
+$info.CreateNoWindow = $true
+$probe = [System.Diagnostics.Process]::Start($info)
+$probe.StandardInput.Close()
+$probeId = $probe.StandardOutput.ReadToEnd().Trim()
+$probe.WaitForExit()
+if ($probeId -ne $env:FIXTURE_BOM_BLOB) {
+    Write-Host "fixture: a redirected standard input carries no preamble here (blob $probeId); the case would prove nothing"
+    exit 3
+}
+Write-Host 'fixture: a redirected standard input starts with EF BB BF'
+& $env:FIXTURE_FETCH -Manifest $env:FIXTURE_MANIFEST -SourceZip -SourceGitDir $env:FIXTURE_SOURCE -OutDir $env:FIXTURE_OUT
+exit $LASTEXITCODE
+'@, [System.Text.Encoding]::ASCII)
+
+Test-Case 'source zip: the same archive when the console input encoding is UTF-8 with a preamble (GitHub''s runner)' {
+    $out = Get-Out 'zip-preamble'
+    $vars = @{
+        FIXTURE_GIT = $gitExe; FIXTURE_FETCH = $fetch; FIXTURE_MANIFEST = $good; FIXTURE_SOURCE = $srcDir; FIXTURE_OUT = $out
+        FIXTURE_BOM_BLOB = (Get-GitBlobIdOf ([byte[]](0xEF, 0xBB, 0xBF)))
+    }
+    $run = Invoke-Fetch @() $vars $preambleWrapper
+    Assert-Run $run 0 'fixture: a redirected standard input starts with EF BB BF'
+    Assert-Run $run 0 '5 files under fxsound-driver-v14.1.0.0/'
+    Assert-Bytes (Join-Path $out 'fxsound-driver-v14.1.0.0-source.zip') ([System.IO.File]::ReadAllBytes((Join-Path (Get-Out 'zip') 'fxsound-driver-v14.1.0.0-source.zip')))
 }
 
 Test-Case 'source zip: a tag that is not the pinned commit fails' {
