@@ -874,6 +874,19 @@ function Read-KitHklmValue([string]$subKey, [string]$name) {
     }
 }
 
+# Whether a key under HKLM exists (64-bit view); read only.
+function Test-KitHklmKey([string]$subKey) {
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $key = $base.OpenSubKey($subKey)
+        if ($null -eq $key) { return $false }
+        $key.Dispose()
+        return $true
+    } finally {
+        $base.Dispose()
+    }
+}
+
 # Every value of CrossFX's record (HKLM\SOFTWARE\CrossFX\Fxvad), or $null without one.
 function Read-KitRecord {
     $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)

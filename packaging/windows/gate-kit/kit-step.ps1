@@ -862,6 +862,14 @@ function Export-KitRegistry($export, [string]$file) {
     }
 }
 
+# A fresh export of a key Phase B exported, for Phase D's read-only comparison; reg.exe's exit code.
+function Export-KitRegistryNow($export, [string]$file) {
+    $arguments = @('export', [string]$export.key, $file, '/y')
+    if ($export.view) { $arguments += "/reg:$($export.view)" }
+    & reg.exe @arguments 2>&1 | Out-Null
+    return $LASTEXITCODE
+}
+
 function Get-BackupFolder($b3) {
     $folder = [string](Get-KitValue $b3 'backup_dir' '')
     if (-not $folder -or -not (Test-Path -LiteralPath $folder -PathType Container)) {
@@ -987,13 +995,13 @@ function Invoke-B4Uninstall {
     # B5, right after: the leftovers, the package's published name taken from here only.
     $packages = @(Read-FxvadPackages)
     $devnodes = @(Read-FxvadDevnodes)
-    $dfx23 = $null -ne (Read-KitHklmValue 'SOFTWARE\DFX\23' '')
+    $dfx23 = Test-KitHklmKey 'SOFTWARE\DFX\23'
     $overrides = (& powercfg.exe /requestsoverride 2>&1 | ForEach-Object { "$_" }) -join "`r`n"
     $listing = Save-KitPnpListing 'B5-leftovers'
     $lines = @('B5: the original FxSound''s leftovers, read right after its uninstall.', '')
     $lines += "fxvad.inf packages (DISM): $(@($packages | ForEach-Object { "$($_.published) original $($_.original) provider '$($_.provider)' $($_.version) $($_.date)" }) -join '; ')"
     $lines += "$FxvadHardwareId devnodes: $(@($devnodes | ForEach-Object { $_.instance }) -join '; ')"
-    $lines += "HKLM\Software\DFX\23 has a default value: $dfx23 (left as it is)"
+    $lines += "HKLM\Software\DFX\23 exists: $dfx23 (left as it is)"
     $lines += 'powercfg /requestsoverride (left as it is):'
     $lines += $overrides
     $lines += ''
@@ -1482,7 +1490,7 @@ function Invoke-D2Restore {
     foreach ($export in $exports) {
         $savedFile = Join-Path $folder "reg\$($export.file)"
         $nowFile = Join-Path $script:OutDir "D2-now-$($export.file)"
-        & reg.exe export $export.key $nowFile /y $(if ($export.view) { "/reg:$($export.view)" }) 2>&1 | Out-Null
+        [void](Export-KitRegistryNow $export $nowFile)
         if ((ConvertTo-KitRegText $savedFile) -ceq (ConvertTo-KitRegText $nowFile)) {
             Write-KitLine "  $($export.key)$(if ($export.view) { " (/reg:$($export.view))" }): as saved"
             continue
@@ -1497,7 +1505,7 @@ function Invoke-D2Restore {
         if ($export.view) { $importArgs += "/reg:$($export.view)" }
         $output = & reg.exe @importArgs 2>&1
         $actions += "imported $($export.file) back (reg.exe exit code $LASTEXITCODE)"
-        & reg.exe export $export.key $nowFile /y $(if ($export.view) { "/reg:$($export.view)" }) 2>&1 | Out-Null
+        [void](Export-KitRegistryNow $export $nowFile)
         if ((ConvertTo-KitRegText $savedFile) -cne (ConvertTo-KitRegText $nowFile)) {
             $regLeft += "$($export.file): still differs after the import (values the reinstall added stay; see D2-now-$($export.file)) $output"
         }
