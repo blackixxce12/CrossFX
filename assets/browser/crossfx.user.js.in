@@ -153,6 +153,7 @@ function createCrossfx(env) {
   const MathLN10 = Math.LN10;
   const NativeFloat32Array = Float32Array;
   const NativeFloat64Array = Float64Array;
+  const NativeUint8Array = Uint8Array;
   const MathRound = Math.round;
   const MathSin = Math.sin;
   const PromiseThen = typeof Promise === 'function' ? Promise.prototype.then : null;
@@ -2068,52 +2069,161 @@ function createCrossfx(env) {
     }
     return { buffer: buffer, pole: pole, bands: impulseBands(channels[0], channels[1], rate) };
   }
-  // An in-place iterative radix-2 FFT (forward) of re + j im, whose length is a power of two.
+  // The twiddle factors of a transform of length n (a power of two, 4 or more): cos and sin of
+  // 2 pi k / n for k under n / 2. Only the first eighth comes from Math.cos and Math.sin, the rest
+  // are the same numbers read around the circle: n / 8 calls of each, not a call for every index
+  // of every stage (n - 1 of each, a million calls at 2^19).
+  function twiddleTable(n) {
+    const half = n >> 1;
+    const quarter = n >> 2;
+    const eighth = n >> 3;
+    const cos = new NativeFloat64Array(half);
+    const sin = new NativeFloat64Array(half);
+    for (let k = 0; k <= eighth; k++) {
+      const angle = 2 * MathPI * k / n;
+      cos[k] = MathCos(angle);
+      sin[k] = MathSin(angle);
+    }
+    for (let k = eighth + 1; k <= quarter; k++) {
+      cos[k] = sin[quarter - k];
+      sin[k] = cos[quarter - k];
+    }
+    for (let k = quarter + 1; k < half; k++) {
+      cos[k] = -cos[half - k];
+      sin[k] = sin[half - k];
+    }
+    return { cos: cos, sin: sin };
+  }
+  // The forward FFT of re + j im, in place; the length is a power of two, 4 or more. A radix-2
+  // decimation in frequency: the input in natural order, bin m left at index rev(m) (the bits of
+  // m in reverse), which impulseBands reads as it is (no permutation pass). Two stages are fused
+  // in each pass over the arrays, so it sweeps them half as often; each pass walks a block's four
+  // quarters in step, and the last two stages, whose twiddles are 1 and -j, are one pass of
+  // additions. Five to six times quicker at 2^19 points than a radix-2 loop that takes a twiddle
+  // from Math.cos and Math.sin for every index of every stage and strides through the whole
+  // array for each (CI run 47648934265's fix round 2: that took the page's main thread 150 ms).
   function fftInPlace(re, im) {
     const n = re.length;
-    for (let i = 1, j = 0; i < n; i++) {
-      let bit = n >> 1;
-      for (; j & bit; bit >>= 1) j ^= bit;
-      j ^= bit;
-      if (i < j) {
-        const tr = re[i];
-        re[i] = re[j];
-        re[j] = tr;
-        const ti = im[i];
-        im[i] = im[j];
-        im[j] = ti;
-      }
-    }
-    for (let len = 2; len <= n; len <<= 1) {
+    const table = twiddleTable(n);
+    const wc = table.cos;
+    const ws = table.sin;
+    let len = n;
+    let stages = 0;
+    for (let m = n; m > 1; m >>= 1) stages++;
+    if ((stages & 1) !== 0) {            // an odd count: the first stage on its own
       const half = len >> 1;
-      const angle = -2 * MathPI / len;
       for (let k = 0; k < half; k++) {
-        const cr = MathCos(angle * k);
-        const ci = MathSin(angle * k);
-        for (let s = k; s < n; s += len) {
-          const t = s + half;
-          const br = re[t] * cr - im[t] * ci;
-          const bi = re[t] * ci + im[t] * cr;
-          re[t] = re[s] - br;
-          im[t] = im[s] - bi;
-          re[s] += br;
-          im[s] += bi;
+        const t = k + half;
+        const ur = re[k];
+        const ui = im[k];
+        const dr = ur - re[t];
+        const di = ui - im[t];
+        re[k] = ur + re[t];
+        im[k] = ui + im[t];
+        re[t] = dr * wc[k] + di * ws[k];
+        im[t] = di * wc[k] - dr * ws[k];
+      }
+      len = half;
+    }
+    // Two stages a pass, blocks of `len` and, inside, of len / 2: with q = len / 4 and the
+    // twiddles W1 = exp(-2 pi j k / len) and W2 = W1 squared,
+    //   u0 = x0 + x2, u1 = x1 + x3, u2 = (x0 - x2) W1, u3 = -j (x1 - x3) W1,
+    //   y0 = u0 + u1, y1 = (u0 - u1) W2, y2 = u2 + u3, y3 = (u2 - u3) W2.
+    for (; len >= 8; len >>= 2) {
+      const q = len >> 2;
+      const stride = n / len;
+      for (let b = 0; b < n; b += len) {
+        for (let k = 0, w = 0; k < q; k++, w += stride) {
+          const s0 = b + k;
+          const s1 = s0 + q;
+          const s2 = s1 + q;
+          const s3 = s2 + q;
+          const x0r = re[s0];
+          const x0i = im[s0];
+          const x1r = re[s1];
+          const x1i = im[s1];
+          const x2r = re[s2];
+          const x2i = im[s2];
+          const x3r = re[s3];
+          const x3i = im[s3];
+          const w1r = wc[w];
+          const w1i = -ws[w];
+          const w2r = wc[w << 1];
+          const w2i = -ws[w << 1];
+          const u0r = x0r + x2r;
+          const u0i = x0i + x2i;
+          const u1r = x1r + x3r;
+          const u1i = x1i + x3i;
+          const ar = x0r - x2r;
+          const ai = x0i - x2i;
+          const br = x1r - x3r;
+          const bi = x1i - x3i;
+          const u2r = ar * w1r - ai * w1i;
+          const u2i = ar * w1i + ai * w1r;
+          const u3r = br * w1i + bi * w1r;     // -j times (br + j bi) W1
+          const u3i = bi * w1i - br * w1r;
+          const pr = u0r - u1r;
+          const pi = u0i - u1i;
+          const qr = u2r - u3r;
+          const qi = u2i - u3i;
+          re[s0] = u0r + u1r;
+          im[s0] = u0i + u1i;
+          re[s1] = pr * w2r - pi * w2i;
+          im[s1] = pr * w2i + pi * w2r;
+          re[s2] = u2r + u3r;
+          im[s2] = u2i + u3i;
+          re[s3] = qr * w2r - qi * w2i;
+          im[s3] = qr * w2i + qi * w2r;
         }
       }
+    }
+    for (let b = 0; b < n; b += 4) {     // the last two stages
+      const x0r = re[b];
+      const x0i = im[b];
+      const x1r = re[b + 1];
+      const x1i = im[b + 1];
+      const x2r = re[b + 2];
+      const x2i = im[b + 2];
+      const x3r = re[b + 3];
+      const x3i = im[b + 3];
+      const u0r = x0r + x2r;
+      const u0i = x0i + x2i;
+      const u1r = x1r + x3r;
+      const u1i = x1i + x3i;
+      const u2r = x0r - x2r;
+      const u2i = x0i - x2i;
+      const u3r = x1i - x3i;               // -j times (x1 - x3)
+      const u3i = x3r - x1r;
+      re[b] = u0r + u1r;
+      im[b] = u0i + u1i;
+      re[b + 1] = u0r - u1r;
+      im[b + 1] = u0i - u1i;
+      re[b + 2] = u2r + u3r;
+      im[b + 2] = u2i + u3i;
+      re[b + 3] = u2r - u3r;
+      im[b + 3] = u2i - u3i;
     }
   }
   // The impulse's own band power, pink-weighted (fix of CI run 47648934265: the closed-form
   // estimate of the one-pole's passband, A |G|^2, missed a noise impulse's real band power by
   // +0.13 to +0.21 dB, a different amount at each rate, which put the wet above the -1 dB cap at
   // 48 and 96 kHz). One FFT of both channels at once (left as the real part, right as the
-  // imaginary) gives each channel's power |X_k|^2 at every bin k, the power gain of the impulse at
-  // f_k = k rate / n (unit energy: its mean over all bins is 1). Every bin over 20 Hz - 20 kHz and
-  // under Nyquist adds 1/f_k (pink: equal power per octave) times the two channels' mean power to
-  // the log band of BAND_POINTS it falls in, and 1/f_k to the reference `weight`; P is then
+  // imaginary) gives the power |X_m|^2 of the pair at every bin m, which is each channel's power
+  // at f = min(m, n - m) rate / n added: |L_k|^2 + |R_k|^2 = (|X_k|^2 + |X_(n-k)|^2) / 2 for real
+  // channels L and R, so the two bins of a frequency are read one by one, wherever the FFT left
+  // them, and each adds |X_m|^2 / 4 over f (pink: equal power per octave; the channels' mean
+  // power, unit energy, its mean over all bins 1) to the log band of BAND_POINTS that f falls in.
+  // 1/f over the same bins, once for each frequency, is the reference `weight`; P is then
   // sum_b |HP(f_b)|^2 energy_b / weight (bandCorrectionDb), the wet path's power gain on pink
-  // noise, with no model of the impulse's spectrum.
+  // noise, with no model of the impulse's spectrum. Only bins over 20 Hz - 20 kHz and under
+  // Nyquist count; the band of each is looked up from a table, filled once in order, not found by
+  // a logarithm per bin. The numbers are those of the straightforward transform to 1e-14, and
+  // the whole of a build, the impulse's noise and these sums, which runs on the page's main
+  // thread, took 13 ms at 48 kHz and 28 ms at 96 kHz for rt60 3.46 s, 67 ms at 96 kHz and
+  // 160 ms at 192 kHz for 5 s (Node on a development PC); with the straightforward transform
+  // 62, 146, 364 and 993 ms.
   function impulseBands(left, right, rate) {
-    let n = 1;
+    let n = 4;
     while (n < left.length) n *= 2;
     const re = new NativeFloat64Array(n);
     const im = new NativeFloat64Array(n);
@@ -2122,30 +2232,38 @@ function createCrossfx(env) {
       im[i] = right[i];
     }
     fftInPlace(re, im);
-    const energy = new NativeFloat64Array(BAND_POINTS);
-    const span = MathLog(BAND_HI_HZ / BAND_LO_HZ);
+    const half = n >> 1;
+    const hz = rate / n;
+    const edge = new NativeFloat64Array(BAND_POINTS + 1);
+    for (let b = 0; b <= BAND_POINTS; b++) edge[b] = BAND_LO_HZ * MathPow(BAND_HI_HZ / BAND_LO_HZ, b / BAND_POINTS);
+    // band[m] is 1 + the band of bin m, or 0 for a bin that counts for nothing (the bins under
+    // 20 Hz, over 20 kHz, 0 and Nyquist among them): energy[0] takes whatever lands there.
+    const band = new NativeUint8Array(half + 1);
     let weight = 0;
-    for (let k = 1; k < n / 2; k++) {
-      const f = k * rate / n;
-      if (f < BAND_LO_HZ || f > BAND_HI_HZ) continue;
-      // X_k = L_k + j R_k, and L_{n-k} = conj(L_k) for a real channel: L_k = (X_k + conj(X_{n-k}))
-      // / 2, R_k = (X_k - conj(X_{n-k})) / 2j.
-      const ar = re[k];
-      const ai = im[k];
-      const br = re[n - k];
-      const bi = im[n - k];
-      const lr = (ar + br) / 2;
-      const li = (ai - bi) / 2;
-      const rr = (ai + bi) / 2;
-      const ri = (br - ar) / 2;
-      const power = (lr * lr + li * li + rr * rr + ri * ri) / 2;
-      let band = MathFloor(BAND_POINTS * MathLog(f / BAND_LO_HZ) / span);
-      if (band >= BAND_POINTS) band = BAND_POINTS - 1;
-      if (band < 0) band = 0;
-      energy[band] += power / f;
+    for (let m = 1, b = 0; m < half; m++) {
+      const f = m * hz;
+      if (f < BAND_LO_HZ) continue;
+      if (f > BAND_HI_HZ) break;
+      while (b < BAND_POINTS - 1 && f >= edge[b + 1]) b++;
+      band[m] = b + 1;
       weight += 1 / f;
     }
-    return { energy: energy, weight: weight };
+    const energy = new NativeFloat64Array(BAND_POINTS + 1);
+    const scale = 1 / (4 * hz);
+    // The bins in the order the FFT left them: index p holds bin r = rev(p), which counts up
+    // from 1 as p does by adding one at the top bit and carrying downwards.
+    for (let p = 1, r = 0; p < n; p++) {
+      let bit = half;
+      for (; r & bit; bit >>= 1) r ^= bit;
+      r ^= bit;
+      const m = r < half ? r : n - r;
+      const x = re[p];
+      const y = im[p];
+      energy[band[m]] += (x * x + y * y) * scale / m;
+    }
+    const bands = new NativeFloat64Array(BAND_POINTS);
+    for (let b = 0; b < BAND_POINTS; b++) bands[b] = energy[b + 1];
+    return { energy: bands, weight: weight };
   }
   // The band correction c in dB (§4.6, fix V-1, R-1): c = -10 log10(P), with P the pink-weighted
   // power gain of the wet path over 20 Hz - 20 kHz: the impulse's own band power (impulseBands)

@@ -244,3 +244,168 @@ test('reverb calibration: the ceiling passes every sample under full scale and h
     assert.equal(waveShaped(curve, x), x > 0 ? 1 : -1, x + ' is held at full scale');
   });
 });
+
+// ------------------------------------------------------------------ the cost of a build
+// A build's band sums (impulseBands) once ran a plain radix-2 FFT of the impulse's two channels
+// on the page's main thread, with its twiddles from Math.cos and Math.sin at every stage and
+// index, its bins put in order by a swap pass and each one's band found by a logarithm: 150 ms
+// at 96 kHz for rt60 3.46 s, 360 ms for 5 s, a second at 192 kHz (CI run 47648934265's fix
+// round 2, calib-fft-main-thread-cost). Below, that algorithm is the reference. The script's own
+// sums must equal it at every length, and must cost a fraction of it: counted in the calls it
+// makes, which no machine changes, and timed against it in the same process, which any machine
+// scales alike.
+var calReferenceBands = (function () {
+  'use strict';
+  // The natives are taken once, as the script takes its own: a lookup of `Math` in the global
+  // scope of a test context costs more than the arithmetic.
+  var cos = Math.cos;
+  var sin = Math.sin;
+  var log = Math.log;
+  var floor = Math.floor;
+  var PI = Math.PI;
+  function fft(re, im) {
+    var n = re.length;
+    for (var i = 1, j = 0; i < n; i++) {
+      var bit = n >> 1;
+      for (; j & bit; bit >>= 1) j ^= bit;
+      j ^= bit;
+      if (i < j) {
+        var tr = re[i];
+        re[i] = re[j];
+        re[j] = tr;
+        var ti = im[i];
+        im[i] = im[j];
+        im[j] = ti;
+      }
+    }
+    for (var len = 2; len <= n; len <<= 1) {
+      var half = len >> 1;
+      var angle = -2 * PI / len;
+      for (var k = 0; k < half; k++) {
+        var cr = cos(angle * k);
+        var ci = sin(angle * k);
+        for (var s = k; s < n; s += len) {
+          var t = s + half;
+          var br = re[t] * cr - im[t] * ci;
+          var bi = re[t] * ci + im[t] * cr;
+          re[t] = re[s] - br;
+          im[t] = im[s] - bi;
+          re[s] += br;
+          im[s] += bi;
+        }
+      }
+    }
+  }
+  // The pink-weighted band sums of the impulse as the first version took them: both channels in
+  // one FFT, left as the real part and right as the imaginary, each bin of 20 Hz - 20 kHz under
+  // Nyquist adding its two channels' mean power over f to the log band (200 of them) it falls in.
+  return function (left, right, rate) {
+    var n = 1;
+    while (n < left.length) n *= 2;
+    var re = new Float64Array(n);
+    var im = new Float64Array(n);
+    for (var i = 0; i < left.length; i++) {
+      re[i] = left[i];
+      im[i] = right[i];
+    }
+    fft(re, im);
+    var energy = new Float64Array(200);
+    var span = log(20000 / 20);
+    var weight = 0;
+    for (var k = 1; k < n / 2; k++) {
+      var f = k * rate / n;
+      if (f < 20 || f > 20000) continue;
+      var lr = (re[k] + re[n - k]) / 2;
+      var li = (im[k] - im[n - k]) / 2;
+      var rr = (im[k] + im[n - k]) / 2;
+      var ri = (re[n - k] - re[k]) / 2;
+      var band = floor(200 * log(f / 20) / span);
+      if (band >= 200) band = 199;
+      if (band < 0) band = 0;
+      energy[band] += (lr * lr + li * li + rr * rr + ri * ri) / 2 / f;
+      weight += 1 / f;
+    }
+    return { energy: energy, weight: weight };
+  };
+})();
+
+// A build at `rate` for `rt60`: the page, its play, the bus and the one convolver.
+function costBuild(rate, rt60) {
+  var t = reverbBoot({ audio: { sampleRate: rate }, reverb: { rt60_s: rt60 } });
+  playBlob(t);
+  t.clock.advance(1200);
+  var bus = t.cf.debug().audio.bus;
+  assert(bus !== null && bus.convolvers.length === 1, rate + ': one convolver on the bus');
+  return bus.convolvers[0];
+}
+
+test('reverb cost: the band sums equal the straightforward transform\'s at every length, odd and even in stages', function () {
+  // FFT lengths 2^14 .. 2^19: 8 kHz 1 s, 16 kHz 1 s, 22.05 kHz 2.7 s, 44.1 kHz 2.7 s, 48 kHz 3.46 s, 96 kHz 3.46 s.
+  var cases = [[8000, 1], [16000, 1], [22050, 2.7], [44100, 2.7], [48000, 3.46], [96000, 3.46]];
+  var misses = [];
+  cases.forEach(function (c) {
+    var entry = costBuild(c[0], c[1]);
+    var buffer = entry.node.buffer;
+    var ref = calReferenceBands(buffer.getChannelData(0), buffer.getChannelData(1), c[0]);
+    var label = c[0] + ' Hz, rt60 ' + c[1] + ' s';
+    var got = entry.bands;
+    if (!(got.energy.length === 200)) misses.push(label + ': ' + got.energy.length + ' bands');
+    if (!(Math.abs(got.weight - ref.weight) <= 1e-12 * ref.weight)) {
+      misses.push(label + ': weight ' + got.weight + ', the reference ' + ref.weight);
+    }
+    var worst = 0;
+    var at = -1;
+    for (var i = 0; i < 200; i++) {
+      var miss = Math.abs(got.energy[i] - ref.energy[i]) / (ref.energy[i] > 0 ? ref.energy[i] : 1);
+      if (!(miss <= worst)) {
+        worst = miss;
+        at = i;
+      }
+    }
+    if (!(worst <= 1e-9)) misses.push(label + ': band ' + at + ' is ' + got.energy[at] + ', the reference ' + ref.energy[at]);
+  });
+  assert(misses.length === 0, misses.join('; '));
+});
+
+test('reverb cost: a build at 96 kHz takes its twiddles from a table and its bands from a lookup, not a call per stage, index and bin', function () {
+  var saved = { cos: Math.cos, sin: Math.sin, log: Math.log };
+  var counts = { cos: 0, sin: 0, log: 0 };
+  Object.keys(saved).forEach(function (name) {
+    Math[name] = function (x) {
+      counts[name]++;
+      return saved[name](x);
+    };
+  });
+  try {
+    costBuild(96000, 3.46);
+  } finally {
+    Object.keys(saved).forEach(function (name) {
+      Math[name] = saved[name];
+    });
+  }
+  // The FFT is 2^19 long. One Math.cos and one Math.sin for each of n - 1 twiddles (a stage's
+  // each index) was over a million calls, a Math.log for each of the 109 thousand bins in
+  // the band another; now an eighth of the circle, and a handful.
+  var n = 524288;
+  var trig = counts.cos + counts.sin;
+  assert(trig <= n / 2, trig + ' calls of Math.cos and Math.sin, at most ' + n / 2 + ' allowed');
+  assert(counts.log <= 1000, counts.log + ' calls of Math.log, at most 1000 allowed');
+});
+
+test('reverb cost: a build at 96 kHz, the impulse and the sums, takes under half of the straightforward transform alone', function () {
+  var script = Infinity;
+  var reference = Infinity;
+  for (var i = 0; i < 3; i++) {
+    var t0 = Date.now();
+    var entry = costBuild(96000, 3.46);
+    script = Math.min(script, Date.now() - t0);
+    var buffer = entry.node.buffer;
+    t0 = Date.now();
+    calReferenceBands(buffer.getChannelData(0), buffer.getChannelData(1), 96000);
+    reference = Math.min(reference, Date.now() - t0);
+  }
+  // About 30 ms against 150 on a development PC, the first version's build about as long as
+  // the reference. The best of three of each, so a busy moment does not decide it, and both in
+  // this process, so a slow machine slows both.
+  assert(script <= 0.5 * reference, 'a build takes ' + script + ' ms, the straightforward sums alone ' + reference + ' ms');
+});
