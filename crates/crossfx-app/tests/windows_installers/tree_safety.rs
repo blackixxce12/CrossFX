@@ -497,8 +497,8 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "packaging/windows/gate-kit/kit-common.ps1",
         Rule::Forbidden,
-        3,
-        "the DFX roots Phase D may restore (AGENTS.md §2.4's backup)",
+        4,
+        "the DFX root Phase D imports back (HKCU, AGENTS.md §2.4's backup) and the comment on the HKLM DFX keys it only compares (fix round 1 of wave 5, pb2)",
     ),
     (
         "packaging/windows/gate-kit/kit-common.ps1",
@@ -509,14 +509,14 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "packaging/windows/gate-kit/kit-step.ps1",
         Rule::Place,
-        17,
+        18,
         "Phase B's backup of %APPDATA%\\FxSound and %LOCALAPPDATA%\\FxSound, Phase D's copy-back and read-only comparison, B5's read of the power-request override (AGENTS.md §2.4)",
     ),
     (
         "packaging/windows/gate-kit/kit-step.ps1",
         Rule::Forbidden,
-        8,
-        "Phase B's exports of the DFX keys, B5's read of HKLM\\Software\\DFX\\23, the pre-check's read-only FxProperties scan, comments",
+        9,
+        "Phase B's exports of the DFX keys, B5's read of HKLM\\Software\\DFX\\23, the pre-check's read-only FxProperties scan, comments (D2's HKLM DFX comparison: fix round 1 of wave 5, pb2)",
     ),
     (
         "packaging/windows/test-gate-kit.ps1",

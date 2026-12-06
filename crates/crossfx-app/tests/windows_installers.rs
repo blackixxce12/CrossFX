@@ -1493,6 +1493,8 @@ fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
         "crates/crossfx-app/src/win/guard.rs",
         "crates/crossfx-app/src/app/driver.rs",
         "crates/crossfx-app/src/guard/tests.rs",
+        // Its test proves N11's line does NOT go to local_dir() in tests (wave 5 fix 1, pb13).
+        "crates/crossfx-app/src/app/driver/tests.rs",
     ] {
         known.insert(other.to_owned());
     }
@@ -1546,7 +1548,10 @@ fn an_uninstall_removes_crossfxs_own_local_files_and_keeps_the_users() {
     assert_eq!(attribute(icon, "Name"), Some("notification.png"));
     let scratch = tag_with(&wxs, "RemoveFile", "Id", "LocalScratchFiles");
     assert_eq!(attribute(scratch, "Name"), Some("*.tmp"));
-    assert_eq!(attribute(scratch, "Directory"), Some("NotificationIconFolder"));
+    assert_eq!(
+        attribute(scratch, "Directory"),
+        Some("NotificationIconFolder")
+    );
     assert_eq!(attribute(scratch, "On"), Some("uninstall"));
     let forget = tag_with(&wxs, "CustomAction", "Id", "ForgetLocalFiles");
     assert_eq!(attribute(forget, "Execute"), Some("immediate"));

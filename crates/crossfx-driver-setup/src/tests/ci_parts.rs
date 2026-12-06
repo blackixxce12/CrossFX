@@ -233,7 +233,10 @@ fn t_c5_a_refusal_at_the_load_the_next_run_undoes_everything() {
 /// `driver-legs.ps1` asserts per point with `Test-FaultFires` (payload-checks.ps1).
 #[test]
 fn t_c5_a_refusal_at_staging_or_at_the_install_ends_the_points_after_it_as_plain_refusals() {
-    for (fail, refused) in [("!stage", FaultPoint::Stage), ("!install", FaultPoint::Install)] {
+    for (fail, refused) in [
+        ("!stage", FaultPoint::Stage),
+        ("!install", FaultPoint::Install),
+    ] {
         for point in FaultPoint::ALL {
             let mut fake = Fake::new();
             fake.platform.workstation = Some(false);
@@ -255,7 +258,12 @@ fn t_c5_a_refusal_at_staging_or_at_the_install_ends_the_points_after_it_as_plain
                         "{fail} {point:?}"
                     );
                     let next = install(&mut fake, &mut record);
-                    assert_eq!(next.exit, Exit::Failed, "{fail} {point:?}: {:#?}", next.lines);
+                    assert_eq!(
+                        next.exit,
+                        Exit::Failed,
+                        "{fail} {point:?}: {:#?}",
+                        next.lines
+                    );
                     assert!(
                         next.lines.iter().any(|l| l.contains("row 3")),
                         "{fail} {point:?}: {:#?}",

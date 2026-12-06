@@ -3317,8 +3317,7 @@ impl App {
         // user's %LOCALAPPDATA%\CrossFX (wave 5 fix round 1, pb13).
         #[cfg(windows)]
         {
-            app.driver.local_dir_for_tests =
-                Some(std::env::temp_dir().join("crossfx-test-local"));
+            app.driver.local_dir_for_tests = Some(std::env::temp_dir().join("crossfx-test-local"));
         }
         app.start_the_stream_here();
         app
