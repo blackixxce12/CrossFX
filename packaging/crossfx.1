@@ -122,8 +122,8 @@ window unless CrossFX was last quit hidden. The keybinding options
 the options only CrossFX has and D-Bus never raise it.
 .BR \-\-status ", " \-\-watch " and " \-\-list\-apps
 print and exit without touching the window, and
-.B \-\-self\-test
-never contacts a running instance at all.
+.BR \-\-self\-test " and " \-\-launch\-on\-startup
+never contact a running instance at all.
 .PP
 This forwarding is what makes keyboard shortcuts possible. A Wayland client
 cannot grab global shortcuts, by design, so the compositor owns the binding and
@@ -527,6 +527,17 @@ does; but when CrossFX is already running, exit at once with status 0 and
 forward nothing. This is what the systemd user unit and the D-Bus activation
 file invoke, so that a bus call arriving while an instance started from the
 launcher is still starting does not hide its window.
+.TP
+.BR \-\-launch\-on\-startup [ =0|1 ]
+Start CrossFX when you log in
+.RB ( 1 ,
+or no value), or no longer
+.RB ( 0 ),
+and exit: what the switch \(lqLaunch on system startup\(rq in Settings does, for
+the user who runs it. It has to be the only option on the line. It starts
+nothing and is not forwarded to a running instance. The Windows setup program
+runs it when its box \(lqStart CrossFX with Windows\(rq is ticked. The exit
+status is 0, or 1 when the entry could not be changed.
 .TP
 .B \-\-show
 Show and raise the window of the running instance \(en a minimised one

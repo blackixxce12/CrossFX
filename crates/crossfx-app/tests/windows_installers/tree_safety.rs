@@ -435,13 +435,6 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
          read-only (D5)",
     ),
     (
-        "packaging/windows/crossfx.iss",
-        Rule::HardwareId,
-        2,
-        "Inno's own task syntax: \"*fxvad\" names the task fxvad in /TASKS= and /MERGETASKS=, \
-         and its comment; no device id",
-    ),
-    (
         "packaging/windows/fxvad/drift.toml",
         Rule::Forbidden,
         1,

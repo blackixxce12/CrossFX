@@ -207,6 +207,15 @@ fn main() -> eframe::Result<()> {
 
     let cli = Cli::parse();
 
+    // "Launch on system startup" from the command line, as the Windows setup program asks for it:
+    // the same write as the switch's, and nothing else of CrossFX runs.
+    if let Some(on) = cli.launch_on_startup {
+        std::process::exit(crossfx_app::platform::launch_on_startup(
+            on,
+            crossfx_app::platform::set_autostart,
+        ));
+    }
+
     // Step 1½: the self-test belongs to this process, not to an instance. It runs beside a
     // running CrossFX and in a container with no session, and it leaves no trace in either.
     if cli.self_test {

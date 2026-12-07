@@ -191,8 +191,13 @@ DefaultDirName={autopf}\{#AppDirName}
 ; Program Files and nowhere else, so no page to choose another folder on, and PrepareToInstall
 ; below refuses one given as /DIR=.
 DisableDirPage=yes
-; The one shortcut goes straight into the Start menu's program list, not into a folder of its own.
+; The Start menu shortcut goes straight into the program list, not into a folder of its own.
 DisableProgramGroupPage=yes
+; No task is taken over from the installation before: Inno would tick "autostart" again on every
+; upgrade, silent ones too, after the user has switched the automatic start off in CrossFX, and put
+; back a desktop shortcut the user has deleted. The two choices that are kept, the Start menu
+; shortcut and the driver, are kept by this script (RegisterPreviousData, SetTaskDefaults).
+UsePreviousTasks=no
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExeName}
 LicenseFile={#StageDir}\LICENSE
@@ -229,19 +234,19 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 #ifdef Fxvad
 ; The last page. With the driver, the standard text only: the code (DriverOutcome) puts the one
 ; sentence about the driver step's outcome before "Click Finish" and makes room for it above the
-; "Launch" box (design section 3.4; rev 2 section 3.4.2). NoIcons is the same page after a
-; /NOICONS install.
+; "Launch" box (design section 3.4; rev 2 section 3.4.2). NoIcons is the same page after an install
+; that made no shortcut.
 english.FinishedLabel=Setup has finished installing [name] on your computer. The application may be launched by selecting the installed shortcut.
 english.FinishedLabelNoIcons=Setup has finished installing [name] on your computer.
-russian.FinishedLabel=Программа [name] установлена на ваш компьютер. Приложение можно запустить с помощью ярлыка в меню «Пуск».
+russian.FinishedLabel=Программа [name] установлена на ваш компьютер. Программу можно запустить с помощью созданного ярлыка.
 russian.FinishedLabelNoIcons=Программа [name] установлена на ваш компьютер.
 #else
 ; The last page, with the one sentence about the device CrossFX plays through after the standard
 ; text, so that the layout makes room for it above the "Launch" box. NoIcons is the same page
-; after a /NOICONS install. A setup without the driver says nothing of it (D18).
+; after an install that made no shortcut. A setup without the driver says nothing of it (D18).
 english.FinishedLabel=Setup has finished installing [name] on your computer. The application may be launched by selecting the installed shortcut.%n%nCrossFX needs a virtual playback device, which it does not install: VB-Audio's VB-CABLE (https://vb-audio.com/Cable/) or another virtual cable, or the FxSound Audio Enhancer driver that comes with the original FxSound. While the original FxSound runs, CrossFX leaves the speakers to it.
 english.FinishedLabelNoIcons=Setup has finished installing [name] on your computer.%n%nCrossFX needs a virtual playback device, which it does not install: VB-Audio's VB-CABLE (https://vb-audio.com/Cable/) or another virtual cable, or the FxSound Audio Enhancer driver that comes with the original FxSound. While the original FxSound runs, CrossFX leaves the speakers to it.
-russian.FinishedLabel=Программа [name] установлена на ваш компьютер. Приложение можно запустить с помощью ярлыка в меню «Пуск».%n%nДля работы CrossFX нужно виртуальное устройство воспроизведения, которое программа не устанавливает сама: VB-CABLE от VB-Audio (https://vb-audio.com/Cable/), другой виртуальный кабель или драйвер FxSound Audio Enhancer из оригинального FxSound. Пока работает оригинальный FxSound, CrossFX уступает ему динамики.
+russian.FinishedLabel=Программа [name] установлена на ваш компьютер. Программу можно запустить с помощью созданного ярлыка.%n%nДля работы CrossFX нужно виртуальное устройство воспроизведения, которое программа не устанавливает сама: VB-CABLE от VB-Audio (https://vb-audio.com/Cable/), другой виртуальный кабель или драйвер FxSound Audio Enhancer из оригинального FxSound. Пока работает оригинальный FxSound, CrossFX уступает ему динамики.
 russian.FinishedLabelNoIcons=Программа [name] установлена на ваш компьютер.%n%nДля работы CrossFX нужно виртуальное устройство воспроизведения, которое программа не устанавливает сама: VB-CABLE от VB-Audio (https://vb-audio.com/Cable/), другой виртуальный кабель или драйвер FxSound Audio Enhancer из оригинального FxSound. Пока работает оригинальный FxSound, CrossFX уступает ему динамики.
 #endif
 #ifdef Fxvad
@@ -257,6 +262,18 @@ english.InstalledFromMsi=CrossFX is already installed from its .msi package. Uni
 russian.InstalledFromMsi=CrossFX уже установлен из пакета .msi. Сначала удалите его из списка установленных приложений или установите и эту версию из пакета .msi.
 english.OnlyProgramFiles=CrossFX can only be installed in %1. Every account on this computer runs it from its folder, and a folder elsewhere may be one that other accounts can change.
 russian.OnlyProgramFiles=CrossFX можно установить только в папку %1. Все учётные записи этого компьютера запускают программу из её папки, а папку в другом месте могут изменять и другие учётные записи.
+; The setup's own choices on the tasks page ([Tasks]). ShortcutsGroupUpgrade is the same heading
+; over an installed CrossFX, where the boxes say what to add and not what is there.
+english.ShortcutsGroup=Shortcuts and start-up:
+russian.ShortcutsGroup=Ярлыки и автозагрузка:
+english.ShortcutsGroupUpgrade=Shortcuts and start-up (an unticked box removes nothing):
+russian.ShortcutsGroupUpgrade=Ярлыки и автозагрузка (снятый флажок ничего не удаляет):
+english.StartMenuTask=Add CrossFX to the Start menu
+russian.StartMenuTask=Добавить CrossFX в меню «Пуск»
+english.DesktopTask=Create a desktop shortcut
+russian.DesktopTask=Создать ярлык на рабочем столе
+english.AutostartTask=Start CrossFX with Windows
+russian.AutostartTask=Запускать CrossFX вместе с Windows
 ; The uninstaller's question before it removes anything (CloseRunningProgram): CloseRunning when
 ; it is about to close CrossFX in this session, InUseElsewhere when crossfx.exe is in use
 ; where it cannot close it, either or both, then GoOn.
@@ -402,9 +419,15 @@ english.FxvadNotFinished=Installing FxSound LLC's driver did not finish; run thi
 russian.FxvadNotFinished=Установка драйвера FxSound LLC не завершилась; запустите программу установки ещё раз, чтобы завершить или отменить её.
 #endif
 
-#ifdef Fxvad
 [Tasks]
-; Ticked in the wizard; DriverOffered hides it where it is not offered and, in a silent install,
+; The setup's own choices, in every setup program: the Start menu shortcut ticked, the other two
+; not. A silent install makes the Start menu shortcut, and the others only when asked
+; (/MERGETASKS="desktopicon,autostart"). They only ever add: an unticked box removes nothing.
+Name: "startmenuicon"; Description: "{cm:StartMenuTask}"; GroupDescription: "{code:ShortcutsGroup}"
+Name: "desktopicon"; Description: "{cm:DesktopTask}"; GroupDescription: "{code:ShortcutsGroup}"; Flags: unchecked
+Name: "autostart"; Description: "{cm:AutostartTask}"; GroupDescription: "{code:ShortcutsGroup}"; Flags: unchecked
+#ifdef Fxvad
+; Last, above its text at the foot of the page. Ticked in the wizard; DriverOffered hides it where it is not offered and, in a silent install,
 ; unless /TASKS or /MERGETASKS names it (OD2). It decides only whether a driver is installed for
 ; the first time: an upgrade follows CrossFX's record whatever it says (DriverStep).
 Name: "fxvad"; Description: "{cm:FxvadTask}"; GroupDescription: "{cm:FxvadGroup}"; Check: DriverOffered
@@ -450,9 +473,17 @@ Root: HKLM64; Subkey: "SOFTWARE\CrossFX"; ValueType: string; ValueName: "Edition
 Root: HKLM64; Subkey: "SOFTWARE\CrossFX"; ValueType: dword; ValueName: "FxvadBundled"; ValueData: "{#FxvadBundled}"; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Comment: "System-wide audio enhancement"
+; For every account, as the program is. The uninstaller removes both, the one an earlier version
+; made and this one was not asked for too: an upgrade goes on with the same uninstall log.
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Comment: "System-wide audio enhancement"; Tasks: startmenuicon; Check: StartMenuWanted
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; Comment: "System-wide audio enhancement"; Tasks: desktopicon
 
 [Run]
+; "Start CrossFX with Windows": the program itself does what its switch "Launch on system startup"
+; does and ends at once, starting nothing. As the user who started the setup, whose Run value it
+; is, and not as the administrator the setup runs as: never HKLM. (Started from a process that was
+; elevated already, Setup knows no other user than that process's.)
+Filename: "{app}\{#AppExeName}"; Parameters: "--launch-on-startup"; Flags: runasoriginaluser; Tasks: autostart
 ; As the user who started the setup, not as the administrator the setup runs as.
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
@@ -519,6 +550,77 @@ begin
   Only := ExpandConstant('{autopf}\{#AppDirName}');
   if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), Only) <> 0 then
     Result := FmtMessage(CustomMessage('OnlyProgramFiles'), [Only]);
+end;
+
+// ------------------------------------------------------------------------- the setup's own choices
+
+var
+  // What an earlier setup was told of the Start menu shortcut and of the driver ('yes', 'no', or ''
+  // where nothing is known), read by InitializeWizard: by the time RegisterPreviousData writes the
+  // new choices, Setup has deleted the key the earlier ones were in.
+  EarlierStartMenu, EarlierDriver: String;
+  TaskDefaultsSet: Boolean;
+
+// The heading over the shortcuts and the automatic start: over an installed CrossFX it says that
+// an unticked box removes nothing.
+function ShortcutsGroup(Param: String): String;
+begin
+  if FileExists(ExpandConstant('{autopf}\{#AppDirName}\{#AppExeName}')) then
+    Result := CustomMessage('ShortcutsGroupUpgrade')
+  else
+    Result := CustomMessage('ShortcutsGroup');
+end;
+
+// What the command line says of Task: 1 when /TASKS= or /MERGETASKS= names it (or names it after
+// a "*") and no later "!" before its name takes it back, 0 when the last word on it is that "!" or
+// a /TASKS= list leaves it out (/TASKS= replaces the defaults), -1 when the command line says
+// nothing of it (Inno's own syntax for both switches).
+function TaskSwitch(const Task: String): Integer;
+var
+  I, Comma: Integer;
+  Arg, Name: String;
+begin
+  Result := -1;
+  for I := 1 to ParamCount do
+  begin
+    Arg := ParamStr(I);
+    if CompareText(Copy(Arg, 1, 7), '/TASKS=') = 0 then
+    begin
+      Arg := Copy(Arg, 8, Length(Arg));
+      Result := 0;
+    end
+    else if CompareText(Copy(Arg, 1, 12), '/MERGETASKS=') = 0 then
+      Arg := Copy(Arg, 13, Length(Arg))
+    else
+      Arg := '';
+    StringChangeEx(Arg, '"', '', True);
+    while Arg <> '' do
+    begin
+      Comma := Pos(',', Arg);
+      if Comma = 0 then
+        Comma := Length(Arg) + 1;
+      Name := Trim(Copy(Arg, 1, Comma - 1));
+      Arg := Copy(Arg, Comma + 1, Length(Arg));
+      if (CompareText(Name, Task) = 0) or (CompareText(Name, '*' + Task) = 0) then
+        Result := 1
+      else if CompareText(Name, '!' + Task) = 0 then
+        Result := 0;
+    end;
+  end;
+end;
+
+// Whether an earlier setup was told to make no Start menu shortcut and this command line says
+// nothing of it. Never so over 1.0, which had no such choice and always made the shortcut.
+function StartMenuDeclined: Boolean;
+begin
+  Result := (EarlierStartMenu = 'no') and (TaskSwitch('startmenuicon') = -1);
+end;
+
+// The Start menu shortcut's Check, beside its task. A silent upgrade shows no page on which
+// SetTaskDefaults could untick the task, so the earlier choice is looked up here.
+function StartMenuWanted: Boolean;
+begin
+  Result := not (WizardSilent and StartMenuDeclined);
 end;
 
 // ------------------------------------------------------------------ the driver helper, both forms
@@ -631,7 +733,7 @@ const
   HelperSha256 = '{#HelperSha256}';
 
 var
-  PlanDone, PlanOffered, DriverLabelPlaced, DriverPageFilled, TaskDefaultSet: Boolean;
+  PlanDone, PlanOffered, DriverLabelPlaced, DriverPageFilled: Boolean;
   // Whether the plan ran, and its exit code: 2, 7, 8 and 30 say that CrossFX's own device is
   // there, with its record or only its tag (rev 2 section 3.4.3 item 4), which DriverStep then
   // adopts, updates or repairs with "install --owned-only" whether or not the task is chosen.
@@ -650,48 +752,10 @@ var
   // Whether the step ran "install --owned-only" (CrossFX's record, the task not chosen).
   DriverOwnedOnly: Boolean;
 
-// What the command line says of the task: 1 when /TASKS= or /MERGETASKS= names "fxvad" (or
-// "*fxvad") and no later "!fxvad" takes it back, 0 when the last word on it is "!fxvad" or a
-// /TASKS= list leaves it out (/TASKS= replaces the defaults), -1 when the command line says
-// nothing of it (Inno's own syntax for both switches).
-function TaskSwitch: Integer;
-var
-  I, Comma: Integer;
-  Arg, Name: String;
-begin
-  Result := -1;
-  for I := 1 to ParamCount do
-  begin
-    Arg := ParamStr(I);
-    if CompareText(Copy(Arg, 1, 7), '/TASKS=') = 0 then
-    begin
-      Arg := Copy(Arg, 8, Length(Arg));
-      Result := 0;
-    end
-    else if CompareText(Copy(Arg, 1, 12), '/MERGETASKS=') = 0 then
-      Arg := Copy(Arg, 13, Length(Arg))
-    else
-      Arg := '';
-    StringChangeEx(Arg, '"', '', True);
-    while Arg <> '' do
-    begin
-      Comma := Pos(',', Arg);
-      if Comma = 0 then
-        Comma := Length(Arg) + 1;
-      Name := Trim(Copy(Arg, 1, Comma - 1));
-      Arg := Copy(Arg, Comma + 1, Length(Arg));
-      if (CompareText(Name, 'fxvad') = 0) or (CompareText(Name, '*fxvad') = 0) then
-        Result := 1
-      else if CompareText(Name, '!fxvad') = 0 then
-        Result := 0;
-    end;
-  end;
-end;
-
 // A silent install installs the driver only when the command line asks for it (OD2).
 function SilentAsksDriver: Boolean;
 begin
-  Result := TaskSwitch = 1;
+  Result := TaskSwitch('fxvad') = 1;
 end;
 
 function IsWorkstation: Boolean;
@@ -1142,7 +1206,7 @@ begin
   end;
 end;
 
-procedure InitializeWizard;
+procedure CreateDriverPages;
 begin
   DriverExit := DriverNotRun;
   // After the licence page and before the tasks: why the task is not offered, shown only then.
@@ -1258,61 +1322,80 @@ begin
   WizardForm.YesRadio.Top := WizardForm.YesRadio.Top + Delta;
   WizardForm.NoRadio.Top := WizardForm.NoRadio.Top + Delta;
 end;
+#endif
 
-// The task's default on the tasks page. Inno shows a task the earlier installation did not have at
-// its default, but 1.0's setup had no task at all, so whether Inno keeps the new one ticked on an
-// upgrade from 1.0 is not something to rely on [A]: the choice is kept here, in this setup's own
-// previous data (RegisterPreviousData), and where there is none — a first install, or an upgrade
-// from 1.0 — the task is ticked, its wizard default (design section 3.4, "Upgrades from 1.0":
-// no pinning of the cable, OD22). A choice made on an earlier 1.1 install stands, and so does a
-// /TASKS= or /MERGETASKS= on the command line that names the task or, for /TASKS=, leaves it out:
-// Inno has applied it already (fix round 1 of wave 3a, pa6).
-procedure SetTaskDefault;
+// ------------------------------------------------------------ the wizard's own events, both forms
+
+procedure InitializeWizard;
 begin
-  if TaskDefaultSet then
-    Exit;
-  TaskDefaultSet := True;
-  if WizardSilent or not DriverOffered then
-    Exit;
-  if TaskSwitch <> -1 then
-  begin
-    Log('The command line chooses the driver task: its default is left as it says');
-    Exit;
-  end;
-  if GetPreviousData('FxvadTask', '') = '' then
-  begin
-    Log('No earlier choice of the driver task: it is ticked');
-    WizardSelectTasks('fxvad');
-  end;
+  EarlierStartMenu := GetPreviousData('StartMenuTask', '');
+  EarlierDriver := GetPreviousData('FxvadTask', '');
+#ifdef Fxvad
+  CreateDriverPages;
+#endif
 end;
 
-// The task's choice, kept for the next upgrade: when it was offered, what the user chose; when it
-// was not, the earlier choice, carried over.
+// The choices an earlier setup was given, on the tasks page. Inno shows every task at its own
+// default (UsePreviousTasks=no), after what /TASKS= or /MERGETASKS= says: here a Start menu
+// shortcut or a driver that was declined before is unticked again, unless the command line says
+// something of it (fix round 1 of wave 3a, pa6). On a first install and over 1.0, which kept no
+// choice, both stay ticked (design section 3.4, "Upgrades from 1.0": no pinning of the cable,
+// OD22).
+procedure SetTaskDefaults;
+begin
+  if TaskDefaultsSet then
+    Exit;
+  TaskDefaultsSet := True;
+  if WizardSilent then
+    Exit;
+  if StartMenuDeclined then
+    WizardSelectTasks('!startmenuicon');
+#ifdef Fxvad
+  if DriverOffered and (EarlierDriver = 'no') and (TaskSwitch('fxvad') = -1) then
+  begin
+    Log('The driver was declined before: its task is not ticked');
+    WizardSelectTasks('!fxvad');
+  end;
+#endif
+end;
+
+// The two choices kept for the next upgrade. The driver's: when it was offered, what the user
+// chose; when it was not, the earlier choice, carried over.
 procedure RegisterPreviousData(PreviousDataKey: Integer);
 var
   Choice: String;
 begin
+  if WizardIsTaskSelected('startmenuicon') and StartMenuWanted then
+    SetPreviousData(PreviousDataKey, 'StartMenuTask', 'yes')
+  else
+    SetPreviousData(PreviousDataKey, 'StartMenuTask', 'no');
+  Choice := EarlierDriver;
+#ifdef Fxvad
   if PlanOffered then
   begin
     if WizardIsTaskSelected('fxvad') then
       Choice := 'yes'
     else
       Choice := 'no';
-  end
-  else
-    Choice := GetPreviousData('FxvadTask', '');
+  end;
+#endif
   if Choice <> '' then
     SetPreviousData(PreviousDataKey, 'FxvadTask', Choice);
 end;
 
-procedure CurPageChanged(CurPageID: Integer);
+#ifdef Fxvad
+// The driver's pages as they come up: the texts known only now go into their labels, and
+// AdjustHeight makes each label as high as its wrapped text at this font, language and DPI (it
+// returns the change); without it a label keeps the height of the text it was created with.
+procedure ShowDriverPage(CurPageID: Integer);
 var
   Height: Integer;
 begin
-  if CurPageID = wpSelectTasks then
-    SetTaskDefault;
   if CurPageID = PlanPage.ID then
-    PlanPage.MsgLabel.Caption := PlanText
+  begin
+    PlanPage.MsgLabel.Caption := PlanText;
+    PlanPage.MsgLabel.AdjustHeight;
+  end
   else if CurPageID = wpFinished then
     ShowDriverOutcome
   else if (CurPageID = wpSelectTasks) and DriverOffered and not DriverLabelPlaced then
@@ -1321,7 +1404,6 @@ begin
     DriverLabel.Left := WizardForm.TasksList.Left;
     DriverLabel.Width := WizardForm.TasksList.Width;
     DriverLabel.Caption := PlanText;
-    // AdjustHeight fits the label's height to its wrapped text (and returns the change).
     DriverLabel.AdjustHeight;
     Height := DriverLabel.Height;
     DriverLabel.Top := WizardForm.TasksList.Top + WizardForm.TasksList.Height - Height;
@@ -1334,7 +1416,18 @@ begin
     DriverPage.RichEditViewer.RTFText := DriverPageRtf;
   end;
 end;
+#endif
 
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpSelectTasks then
+    SetTaskDefaults;
+#ifdef Fxvad
+  ShowDriverPage(CurPageID);
+#endif
+end;
+
+#ifdef Fxvad
 // The helper writes FxvadOutcome at the end of every run that passes its place check. One that
 // never started (Smart App Control, security software) or was refused before that check (exit 10)
 // writes none, and DriverStep deleted the earlier one. Then this records the helper's own "failed,

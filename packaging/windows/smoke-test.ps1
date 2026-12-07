@@ -18,6 +18,7 @@
       * installed silently, per machine;
       * the setup program only: its edition values under HKLM\SOFTWARE\CrossFX, written at
         install and gone after the uninstall, and no driver package without /MERGETASKS="fxvad";
+      * neither installer makes a desktop shortcut or an automatic start that was not asked for;
       * the installed tree checked as the .zip's is (the setup program adds its uninstaller and
         the driver helper, and with the driver its licences), and
         the Start menu shortcut and the entry in the list of installed apps with it;
@@ -26,6 +27,10 @@
         version might have shipped and this one does not planted in its folder, which the
         upgrade has to leave out of the tree, and files beside them that are none of the
         package's, which it has to keep;
+      * the setup program only: run again with /MERGETASKS="desktopicon,autostart", which has to
+        make the desktop shortcut and the "CrossFX" Run value the program's own switch writes; then
+        without it, which has to leave both alone, and once more after the Run value is deleted,
+        which must not bring it back;
       * the setup program only: run again while a preset is held open, so that the upgrade fails
         part-way and is rolled back, which has to leave the installed tree as it was;
       * the setup program only: CrossFX started (--hide) to be running when it is
@@ -35,7 +40,7 @@
         with a neighbour of this script's own beside it, a Run value and a registration that
         no program uses and whose names begin like CrossFX's, so that the uninstall is seen to
         remove its own and only those;
-      * uninstalled silently, after which the folder, the shortcut, the entry, the "CrossFX"
+      * uninstalled silently, after which the folder, the shortcuts, the entry, the "CrossFX"
         value, the notifications' registration and their icon have to be gone, the neighbours
         still there as they were written, and neither CrossFX nor its crash guard running.
 
@@ -52,8 +57,8 @@
     is thrown away afterwards: the script refuses this mode (exit 1) unless it runs in GitHub
     Actions (GITHUB_ACTIONS is 'true'), on the runner the windows job of
     .github/workflows/packages.yml discards after the job. On a machine that is kept it would
-    install into and uninstall from Program Files, the Start menu and the list of installed apps,
-    write and delete values under HKCU, and start and stop CrossFX.
+    install into and uninstall from Program Files, the Start menu, the desktop and the list of
+    installed apps, write and delete values under HKCU, and start and stop CrossFX.
 
 .PARAMETER Version
     The version in the packages' file names, as build-windows.ps1's -Version; the tree's when
@@ -318,6 +323,7 @@ if (-not $InstallOnThisMachine) {
 $programFiles = [System.Environment]::GetFolderPath('ProgramFiles')
 $installDir = Join-Path $programFiles $product
 $shortcut = Join-Path ([System.Environment]::GetFolderPath('CommonPrograms')) "$product.lnk"
+$desktopShortcut = Join-Path ([System.Environment]::GetFolderPath('CommonDesktopDirectory')) "$product.lnk"
 $logs = Join-Path $root 'target\windows-package\smoke-test'
 New-Item -ItemType Directory -Path $logs -Force | Out-Null
 
@@ -365,6 +371,23 @@ function Assert-Installed([string]$what, [string[]]$extras, [string]$displayVers
     Assert ($entries[0].Publisher -eq $publisher) "$what's entry is published by $($entries[0].Publisher)"
     Assert ($entries[0].DisplayVersion -eq $displayVersion) "$what's entry is version $($entries[0].DisplayVersion), not $displayVersion"
     Write-Host "  shortcut, and an entry for $product $displayVersion by $publisher"
+}
+
+# The setup program's two boxes that are not ticked by default (crossfx.iss, desktopicon and
+# autostart): the desktop shortcut, and the Run value exactly as CrossFX's own switch writes it.
+function Assert-Extras([string]$what, [bool]$desktop, [bool]$autostart) {
+    Assert ((Test-Path -LiteralPath $desktopShortcut) -eq $desktop) "${what}: the desktop shortcut $desktopShortcut $(if ($desktop) { 'is missing' } else { 'is there' })"
+    if ($desktop) {
+        $target = (New-Object -ComObject WScript.Shell).CreateShortcut($desktopShortcut).TargetPath
+        Assert ($target -eq (Join-Path $installDir 'crossfx.exe')) "the desktop shortcut points at $target"
+    }
+    $have = Get-RunValue $product
+    if ($autostart) {
+        Assert ($have -ceq "`"$installDir\crossfx.exe`" --hide") "${what}: the '$product' Run value is '$have'"
+    } else {
+        Assert ($null -eq $have) "${what}: the '$product' Run value is there: $have"
+    }
+    Write-Host "  desktop shortcut: $desktop, automatic start: $autostart"
 }
 
 # What CrossFX writes for itself, which the installers do not install and an uninstall has to
@@ -460,6 +483,7 @@ function Assert-LocalFilesAfterUninstall([string]$what, [switch]$Kept) {
 function Assert-Uninstalled([string]$what, [switch]$Kept) {
     Assert (-not (Test-Path -LiteralPath $installDir)) "$what left $installDir behind"
     Assert (-not (Test-Path -LiteralPath $shortcut)) "$what left $shortcut behind"
+    Assert (-not (Test-Path -LiteralPath $desktopShortcut)) "$what left $desktopShortcut behind"
     Assert (@(Get-UninstallEntries).Count -eq 0) "$what left its Apps and Features entry behind"
     Assert ($null -eq (Get-RunValue $product)) "$what left the '$product' Run value behind"
     Assert ((Get-RunValue $neighbourValue) -eq $neighbourData) "$what changed the '$neighbourValue' Run value, which is not its own"
@@ -470,7 +494,7 @@ function Assert-Uninstalled([string]$what, [switch]$Kept) {
     Assert ($neighbour -and $neighbour.PSObject.Properties['DisplayName'] -and $neighbour.DisplayName -eq $neighbourAppId) "$what changed the registration of $neighbourAppId, which is not its own"
     Remove-Item -LiteralPath $neighbourKey -Recurse
     Assert-LocalFilesAfterUninstall $what -Kept:$Kept
-    Write-Host '  folder, shortcut, entry, Run value and notifications'' registration gone; the neighbours kept'
+    Write-Host '  folder, shortcuts, entry, Run value and notifications'' registration gone; the neighbours kept'
 }
 
 # The edition values each installer records under HKLM\SOFTWARE\CrossFX (driver design rev 3,
@@ -552,6 +576,7 @@ if ($msiBundled -eq 1) {
     $msiFiles += $driverLicences
 }
 Assert-Installed 'the .msi' $msiFiles $numeric
+Assert-Extras 'the .msi' $false $false
 Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64'))) 'a silent .msi install without ADDLOCAL installed the driver package'
 # Each installer refuses to go over the other's installation (two entries, one folder).
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-over-msi.log`"" -Refused
@@ -574,6 +599,7 @@ if ($bundled -eq 1) {
     $setupFiles += $driverLicences
 }
 Assert-Installed 'the setup program' $setupFiles $treeVersion
+Assert-Extras 'a silent install' $false $false
 Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64'))) 'a silent install without /MERGETASKS="fxvad" installed the driver package'
 Invoke-Installer 'msiexec.exe' "/i `"$msi`" /qn /norestart /l*v `"$logs\msi-over-setup.log`"" -Refused
 Assert (@(Get-UninstallEntries).Count -eq 1) 'the .msi installed over the setup program'
@@ -628,6 +654,20 @@ foreach ($relative in $kept) {
     [System.IO.File]::Delete($exact)
 }
 Write-Host "  an upgrade leaves out the $($dropped.Count) files this version does not ship and keeps the $($kept.Count) beside them that are none of its own"
+
+# The setup program's own choices: the desktop shortcut and the automatic start only when asked,
+# and an upgrade that does not ask changes neither: it removes nothing, and an automatic start
+# switched off since stays off. None of it asks for the driver.
+Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /MERGETASKS=`"desktopicon,autostart`" /LOG=`"$logs\setup-choices.log`""
+Assert-Extras 'an install with /MERGETASKS="desktopicon,autostart"' $true $true
+Assert (@(Get-Process -Name 'crossfx' -ErrorAction SilentlyContinue).Count -eq 0) 'the automatic start''s box left CrossFX running'
+Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-choices-kept.log`""
+Assert-Extras 'the upgrade after it' $true $true
+Remove-ItemProperty -LiteralPath $runKey -Name $product
+Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-choices-off.log`""
+Assert-Extras 'the upgrade after the automatic start was switched off' $true $false
+Assert-Installed 'the upgrade with the choices kept' $setupFiles $treeVersion
+Assert (-not (Test-Path -LiteralPath (Join-Path $installDir 'drivers\fxvad\x64'))) 'the other choices installed the driver package'
 
 # An upgrade that fails part-way, here on a preset another program holds open, which Setup cannot
 # replace: silent, it gives up (exit 5, Abort at the Retry box) and rolls back, deleting every file

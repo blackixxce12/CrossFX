@@ -635,6 +635,23 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub after_crash: bool,
 
+    /// Start CrossFX when you log in (1, or no value), or no longer (0), and exit: the switch
+    /// "Launch on system startup" in Settings, for the user who runs this.
+    ///
+    /// A CrossFX addition. Given alone; it runs in this process, starts nothing and forwards
+    /// nothing, so it works with CrossFX running or not. The Windows setup program runs it as the
+    /// user who started the setup when its start-up box is ticked.
+    #[arg(
+        long = "launch-on-startup",
+        alias = "launch_on_startup",
+        value_name = "0|1",
+        num_args = 0..=1,
+        default_missing_value = "1",
+        value_parser = parse_zero_or_one,
+        exclusive = true
+    )]
+    pub launch_on_startup: Option<bool>,
+
     /// Show and raise the window of the running instance, or start with it showing.
     ///
     /// A CrossFX addition (`docs/spec/07-startup-tray.md` §4.7). The original has no such option
@@ -980,6 +997,11 @@ impl Cli {
     /// one `--app-preset` on the same line can give.
     #[must_use]
     pub fn commands(&self) -> Vec<Command> {
+        // `main` does this one before the single instance is looked for, and exits; it is never a
+        // running instance's to do.
+        if self.launch_on_startup.is_some() {
+            return Vec::new();
+        }
         if self.self_test {
             return vec![Command::SelfTest { json: self.json }];
         }
@@ -1183,10 +1205,16 @@ impl Cli {
     }
 
     /// `true` when this invocation is a question — `--status`, `--watch`, `--self-test` or
-    /// `--list-apps` — rather than something to do, so the window is left alone.
+    /// `--list-apps` — rather than something to do, so the window is left alone; and for
+    /// `--launch-on-startup`, which is no instance's to do.
     #[must_use]
     pub const fn is_query(&self) -> bool {
-        self.status || self.watch || self.self_test || self.list_apps || self.browser_install_url
+        self.status
+            || self.watch
+            || self.self_test
+            || self.list_apps
+            || self.browser_install_url
+            || self.launch_on_startup.is_some()
     }
 
     fn power_command(&self) -> Option<PowerCommand> {
@@ -2661,6 +2689,33 @@ mod tests {
             assert!(cli.window_command().is_none(), "{args:?}");
         }
         assert!(!parse(&["--power=1"]).is_query());
+    }
+
+    /// `--launch-on-startup` stands alone on its line, and a line of it asks an instance for
+    /// nothing: no command, no window (`main` does it and exits).
+    #[test]
+    fn launch_on_startup_stands_alone_and_asks_an_instance_for_nothing() {
+        for (args, on) in [
+            (&["--launch-on-startup"][..], true),
+            (&["--launch-on-startup=1"][..], true),
+            (&["--launch-on-startup", "0"][..], false),
+            (&["--launch_on_startup=0"][..], false),
+        ] {
+            let cli = parse(args);
+            assert_eq!(cli.launch_on_startup, Some(on), "{args:?}");
+            assert!(cli.commands().is_empty(), "{args:?}");
+            assert!(cli.cold_start_commands().is_empty(), "{args:?}");
+            assert!(cli.window_command().is_none(), "{args:?}");
+            assert!(!cli.only_sets_things(), "{args:?}");
+        }
+        assert_eq!(parse(&[]).launch_on_startup, None);
+        assert!(!error(&["--launch-on-startup=2"]).is_empty());
+        for with in ["--hide", "--show", "--power=1", "--status"] {
+            assert!(
+                error(&["--launch-on-startup", with]).contains("--launch-on-startup"),
+                "{with}"
+            );
+        }
     }
 
     #[test]

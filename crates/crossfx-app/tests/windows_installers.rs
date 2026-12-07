@@ -1148,13 +1148,20 @@ fn the_setup_programs_driver_step_holds() {
     // The helper's word for row 11 (crossfx_driver_setup::json::SETUP_ACTION_NONE).
     let outcome = routine(&iss, "function DriverOutcome: String;");
     assert!(outcome.contains("(PlanValue(DriverLines, 'action', 'any') = 'none')"));
-    let default = routine(&iss, "procedure SetTaskDefault;");
-    assert!(default.contains("if TaskSwitch <> -1 then"));
+    // The task is ticked unless an earlier setup was told otherwise, and what the command line says
+    // of it stands.
+    assert!(iss.contains(
+        "\"{cm:FxvadTask}\"; GroupDescription: \"{cm:FxvadGroup}\"; Check: DriverOffered\n"
+    ));
+    let default = routine(&iss, "procedure SetTaskDefaults;");
+    assert!(default.contains(
+        "  if DriverOffered and (EarlierDriver = 'no') and (TaskSwitch('fxvad') = -1) then\n"
+    ));
+    assert!(!default.contains("WizardSelectTasks('fxvad')"));
+    // The silent opt-in is the driver's own name on the command line and nothing else.
     assert!(
-        default.find("TaskSwitch").expect("TaskSwitch")
-            < default
-                .find("WizardSelectTasks")
-                .expect("WizardSelectTasks")
+        routine(&iss, "function SilentAsksDriver: Boolean;")
+            .contains("Result := TaskSwitch('fxvad') = 1;")
     );
     // The silent install that does not ask for the driver still runs the read-only plan.
     let decide = routine(&iss, "procedure DecidePlan;");
@@ -1174,6 +1181,134 @@ fn the_setup_programs_driver_step_holds() {
         }
         assert!(!line.contains("подписан через Microsoft"), "{line}");
     }
+}
+
+/// The setup program's own choices (the owner, 2026-12-07), in every setup program, with the
+/// driver or without it: the Start menu shortcut ticked, the desktop shortcut and the automatic
+/// start not; the shortcuts per machine; the automatic start written by the program itself, as the
+/// user who started the setup; and no task taken over from the installation before, so that an
+/// upgrade neither drops the Start menu shortcut nor repeats an automatic start switched off since.
+#[test]
+fn the_setup_programs_own_choices_only_ever_add() {
+    let iss = text("crossfx.iss");
+    let common = outside_fxvad(&iss);
+    let row = |section: &str, start: &str| -> String {
+        let body = &common[common.find(&format!("\n{section}\n")).expect(section) + 1..];
+        let body = &body[..body[1..].find("\n[").map_or(body.len(), |at| at + 1)];
+        let rows: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with(start))
+            .collect();
+        let [row] = rows.as_slice() else {
+            panic!("{section} has {} rows {start}", rows.len());
+        };
+        (*row).to_owned()
+    };
+    assert!(common.contains("\nUsePreviousTasks=no\n"));
+    for (task, text, flags) in [
+        ("startmenuicon", "StartMenuTask", ""),
+        ("desktopicon", "DesktopTask", "; Flags: unchecked"),
+        ("autostart", "AutostartTask", "; Flags: unchecked"),
+    ] {
+        assert_eq!(
+            row("[Tasks]", &format!("Name: \"{task}\";")),
+            format!(
+                "Name: \"{task}\"; Description: \"{{cm:{text}}}\"; GroupDescription: \
+                 \"{{code:ShortcutsGroup}}\"{flags}"
+            )
+        );
+    }
+    let menu = row("[Icons]", "Name: \"{autoprograms}\\{#AppName}\";");
+    assert!(
+        menu.ends_with("; Tasks: startmenuicon; Check: StartMenuWanted"),
+        "{menu}"
+    );
+    let desktop = row("[Icons]", "Name: \"{autodesktop}\\{#AppName}\";");
+    assert!(desktop.ends_with("; Tasks: desktopicon"), "{desktop}");
+    // {auto...} is the machine's folder only in an administrative install.
+    assert!(common.contains("\nPrivilegesRequired=admin\n"));
+    assert!(!common.contains("PrivilegesRequiredOverridesAllowed"));
+
+    // The program's own option, which does nothing else, as the original user; and the setup itself
+    // writes no Run value, which crossfx.iss names only to delete it at an uninstall.
+    let option = "--launch-on-startup";
+    assert!(
+        iss.contains(&format!(
+            "Filename: \"{{app}}\\{{#AppExeName}}\"; Parameters: \"{option}\"; Flags: \
+             runasoriginaluser; Tasks: autostart\n"
+        )),
+        "no [Run] row starts crossfx.exe {option} as the original user for the task autostart"
+    );
+    {
+        use clap::Parser as _;
+        let cli = crossfx_app::cli::Cli::try_parse_from([BINARY, option]).expect(option);
+        assert_eq!(cli.launch_on_startup, Some(true));
+    }
+    let run_values: Vec<&str> = iss
+        .lines()
+        .filter(|line| !line.trim_start().starts_with([';', '/']))
+        .filter(|line| line.contains("CurrentVersion\\Run"))
+        .collect();
+    let [only] = run_values.as_slice() else {
+        panic!("crossfx.iss names the Run key in {run_values:#?}");
+    };
+    assert!(only.contains("RegDeleteValue(HKEY_CURRENT_USER"), "{only}");
+
+    // A declined Start menu shortcut is remembered by the script, from before Setup replaces the
+    // key it is kept in; nothing is known of 1.0, so over it the shortcut is made.
+    let wizard = routine(&iss, "procedure InitializeWizard;");
+    assert!(wizard.contains("EarlierStartMenu := GetPreviousData('StartMenuTask', '');"));
+    assert!(wizard.contains("EarlierDriver := GetPreviousData('FxvadTask', '');"));
+    assert_eq!(iss.matches(":= GetPreviousData(").count(), 2);
+    assert!(
+        routine(&iss, "function StartMenuDeclined: Boolean;")
+            .contains("(EarlierStartMenu = 'no') and (TaskSwitch('startmenuicon') = -1)")
+    );
+    assert!(!iss.contains("WizardSelectTasks('desktopicon"));
+    assert!(!iss.contains("WizardSelectTasks('autostart"));
+
+    // The smoke test installs with the two names and sees an upgrade leave them alone.
+    let smoke = text("smoke-test.ps1");
+    assert!(smoke.contains("/MERGETASKS=`\"desktopicon,autostart`\""));
+    for wanted in [
+        "Assert-Extras 'the .msi' $false $false",
+        "Assert-Extras 'a silent install' $false $false",
+        "Assert-Extras 'the upgrade after it' $true $true",
+        "Assert-Extras 'the upgrade after the automatic start was switched off' $true $false",
+    ] {
+        assert!(smoke.contains(wanted), "smoke-test.ps1 lacks {wanted}");
+    }
+    // The .msi stays as it was: the Start menu shortcut and no other.
+    let wxs = text("crossfx.wxs");
+    assert_eq!(tags(&wxs, "Shortcut").len(), 1);
+    assert!(!wxs.contains("DesktopFolder"));
+    assert!(!wxs.contains(option));
+}
+
+/// Every label the setup program fills once the wizard is up is made as high as its text: a label
+/// keeps the height of the text it was created with (the page that says why the driver is not
+/// offered showed only the first line of its reason; the check of 2026-12-07).
+#[test]
+fn the_labels_filled_at_run_time_get_the_height_of_their_text() {
+    let iss = text("crossfx.iss");
+    let mut filled = 0;
+    let lines: Vec<&str> = iss.lines().map(str::trim).collect();
+    for (at, line) in lines.iter().enumerate() {
+        let Some((label, _)) = line.split_once(".Caption := ") else {
+            continue;
+        };
+        // The progress pages' one-line status, which Setup itself rewrites as it goes.
+        if label.ends_with("StatusLabel") {
+            continue;
+        }
+        filled += 1;
+        assert!(
+            lines[at + 1].ends_with(&format!("{label}.AdjustHeight;")),
+            "{label} is filled at line {} and its height is not adjusted",
+            at + 1
+        );
+    }
+    assert_eq!(filled, 3, "the reason, the driver's text and the last page");
 }
 
 /// The CI-only legs (T-C3, T-C4) look for what crossfx-core names and run only on a throw-away

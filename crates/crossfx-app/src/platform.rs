@@ -205,6 +205,21 @@ pub fn set_autostart(enabled: bool) -> std::io::Result<()> {
     }
 }
 
+/// `--launch-on-startup`: `set` (which is [`set_autostart`]) asked for `on`, and the process's
+/// exit status: 0, or 1 with the reason on standard error.
+pub fn launch_on_startup(on: bool, set: impl FnOnce(bool) -> std::io::Result<()>) -> i32 {
+    match set(on) {
+        Ok(()) => 0,
+        Err(err) => {
+            print_report(
+                "",
+                &format!("crossfx: could not change the start-up entry: {err}"),
+            );
+            1
+        }
+    }
+}
+
 /// The XDG autostart entry "Launch on system startup" writes on Linux, byte for byte: CrossFX,
 /// started in the tray. `packaging/crossfx-autostart.desktop` is this file as the packages ship it
 /// for an example (`tests/linux_files.rs` holds the two equal), so it is defined on every system.
@@ -403,6 +418,22 @@ mod tests {
         assert!(!entry.exists());
         assert!(!autostart_enabled_in(config.path()));
         set_autostart_entry_in(config.path(), false).expect("again: a no-op");
+    }
+
+    /// `--launch-on-startup` asks for exactly what its value says, once, and its exit status says
+    /// whether that was done. The setter is a fake: no test touches the user's own entry.
+    #[test]
+    fn launch_on_startup_asks_for_what_it_was_given_and_says_whether_it_was_done() {
+        for on in [true, false] {
+            let mut asked = Vec::new();
+            let status = launch_on_startup(on, |wanted| {
+                asked.push(wanted);
+                Ok(())
+            });
+            assert_eq!((status, asked), (0, vec![on]));
+        }
+        let refused = launch_on_startup(true, |_| Err(std::io::Error::other("refused")));
+        assert_eq!(refused, 1);
     }
 
     /// A desktop's autostart editor turns an entry off by writing `Hidden=true` into it rather
