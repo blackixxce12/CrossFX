@@ -66,7 +66,23 @@ source_commit  = "2771cd2836a9dd8a3948bba9e0ecf02a8370c52c"
 # C1 (setup.exe) and C4 (.msi): the driver installed on a PC without FxSound; the defaults (D28).
 [[check]]
 id = "T-M1"
-result = "pending"
+installer = ["setup", "msi"]
+result = "passed"
+date = "2026-12-07"
+machine = "owner's PC: Windows 11 Home x64, build 26300.9711"
+crossfx_build = "CI run 47739228647, 1.0.0"
+apo_step = false
+memory_integrity = "off"
+secure_boot = "off"
+leftover_fxsound_package = true
+defaults_moved_setup = ["console", "communications"]
+defaults_restored_setup = true
+defaults_moved_msi_interactive = ["console", "communications"]
+defaults_moved_msi_addlocal = ["console", "communications"]
+defaults_restored_msi = true
+msi_session0_matches_user = true
+msi_session0_diverged_in = []
+notes = "Every step as planned (the short driver check, AGENTS.md section 2.10, run by Claude). C1's E1: E1 skipped: a staged FxSound package is at least as new as the bundle. Tone: CrossFX's stream showed a level on the real device in the volume mixer, so the sound went through the driver. B6 deleted nothing (pnputil did not delete oem64.inf (exit code -536870339)); the leftover package stays (tried twice; no device, connected or not, named it). Afterwards the original FxSound's silent reinstall needed its options in another order (/exelog before /qn): the kit's D1 stopped once, then found FxSound registered as before."
 
 # Secure Boot on: the driver loads. Not performed (OD24).
 [[check]]
@@ -87,7 +103,15 @@ reason = "FxSound LLC confirmed that fxvad.sys loads and runs normally on Window
 # A1 and A2: with the original FxSound installed, neither installer installs the driver.
 [[check]]
 id = "T-M4"
-result = "pending"
+installer = ["setup", "msi"]
+result = "passed"
+date = "2026-12-07"
+machine = "owner's PC: Windows 11 Home x64, build 26300.9711"
+crossfx_build = "CI run 47739228647, 1.0.0"
+apo_step = false
+memory_integrity = "off"
+secure_boot = "off"
+notes = "Every step as planned (the short driver check, AGENTS.md section 2.10, run by Claude)."
 
 # C7: FxSound's installer over CrossFX's driver, and back. Not performed (2026-12-01).
 [[check]]
@@ -100,7 +124,16 @@ reason = "The owner cut 1.1.0's manual checks to one short driver check (T-M4, T
 # C3 (setup.exe), C4 (.msi): the uninstall removes what CrossFX added and nothing else.
 [[check]]
 id = "T-M6"
-result = "pending"
+installer = ["setup", "msi"]
+result = "passed"
+date = "2026-12-07"
+machine = "owner's PC: Windows 11 Home x64, build 26300.9711"
+crossfx_build = "CI run 47739228647, 1.0.0"
+apo_step = false
+memory_integrity = "off"
+secure_boot = "off"
+leftover_fxsound_package = true
+notes = "Every step as planned (the short driver check, AGENTS.md section 2.10, run by Claude). B6 deleted nothing (pnputil did not delete oem64.inf (exit code -536870339)); the leftover package stays (tried twice; no device, connected or not, named it). Afterwards the original FxSound's silent reinstall needed its options in another order (/exelog before /qn): the kit's D1 stopped once, then found FxSound registered as before."
 
 # T-M7 ... T-M12: planned in Phase C (DR-5), not gate rows; not performed (2026-12-01).
 # An exclusive-mode client takes the driver's endpoint: one back-off (F8).
