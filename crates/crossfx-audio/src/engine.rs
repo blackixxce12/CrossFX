@@ -5651,6 +5651,30 @@ struct Choice {
     fresh_pick: bool,
     /// The ranking had just come into force ([`Preference::start_over`]).
     start_over: bool,
+    /// What the rules had seen before this run.
+    before: Seen,
+}
+
+/// What a lane's rules have seen, as their next run tells what arrived and what comes back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
+    /// [`Lane::previous_names`].
+    names: Vec<String>,
+    /// [`Preference::away`].
+    away: Vec<devices::Away>,
+}
+
+/// Have the lane's rules see again as they did before a run that only waits, so that the run that
+/// makes the move chooses as that one did: a device just plugged in is still new to it, and has
+/// overtaken nothing yet. What they had seen by now.
+fn unsee(shared: &mut Shared, direction: DeviceDirection, before: Seen) -> Seen {
+    Seen {
+        names: std::mem::replace(
+            &mut shared.lanes.get_mut(direction).previous_names,
+            before.names,
+        ),
+        away: std::mem::replace(&mut shared.preference.get_mut(direction).away, before.away),
+    }
 }
 
 /// The choosing half of [`apply_rules`]: ask the device rules for the lane's device, then
@@ -5677,6 +5701,7 @@ fn choose(shared: &mut Shared, direction: DeviceDirection) -> Choice {
     let now = Instant::now();
     let real = devices::candidates(&shared.devices, direction, ours);
     let mut seen: Vec<String> = real.iter().map(|d| d.name.clone()).collect();
+    let away = shared.preference.get(direction).away.clone();
     let lane = shared.lanes.get_mut(direction);
     // The device the lane was on, gone by itself or no longer heard, gets it back when it can be
     // heard again: noted only here, once the lane's wait for it ([`Hold`]) is up.
@@ -5685,6 +5710,7 @@ fn choose(shared: &mut Shared, direction: DeviceDirection) -> Choice {
         shared.memory.get(direction),
         &real,
         &lane.previous_names,
+        now,
     );
     lane.departures.retain(|departure| !departure.over(now));
     for departure in &lane.departures {
@@ -5692,7 +5718,7 @@ fn choose(shared: &mut Shared, direction: DeviceDirection) -> Choice {
             seen.push(departure.name.clone());
         }
     }
-    lane.previous_names = seen;
+    let names = std::mem::replace(&mut lane.previous_names, seen);
     // The user's pick has had its run. It stays fresh only if the pair built on it fails, so that
     // the retry honours it too. So has a ranking that just came into force.
     let preference = shared.preference.get_mut(direction);
@@ -5700,6 +5726,7 @@ fn choose(shared: &mut Shared, direction: DeviceDirection) -> Choice {
         selection,
         fresh_pick: std::mem::take(&mut preference.fresh_pick),
         start_over: std::mem::take(&mut preference.start_over),
+        before: Seen { names, away },
     }
 }
 
@@ -5722,6 +5749,7 @@ fn apply_rules(shared: &mut Shared, direction: DeviceDirection) {
         selection,
         fresh_pick,
         start_over,
+        before,
     } = choose(shared, direction);
 
     let selection = match selection {
@@ -5787,7 +5815,8 @@ fn apply_rules(shared: &mut Shared, direction: DeviceDirection) {
     // told to fall silent, has been heard to on the old device ([`switch_ready`]), and once no
     // claim on the default is under way, which may be this lane's own move ([`claim_and_switch`]).
     // Until then the rules are asked again, and what this run spent of the user's pick and of the
-    // ranking is given back, so that the run that makes the move chooses as this one did.
+    // ranking is given back, and what it saw for the first time unseen ([`unsee`]), so that the run
+    // that makes the move chooses as this one did.
     let keep = shared
         .lanes
         .get(direction)
@@ -5800,6 +5829,7 @@ fn apply_rules(shared: &mut Shared, direction: DeviceDirection) {
     if wait {
         shared.lanes.get_mut(direction).needs_rules = true;
         give_back_the_choice(shared, direction, &selection, fresh_pick, start_over);
+        unsee(shared, direction, before);
         return;
     }
 
@@ -5818,6 +5848,7 @@ fn apply_rules(shared: &mut Shared, direction: DeviceDirection) {
             route,
             selection,
             spent,
+            before,
         );
         return;
     }
@@ -5953,7 +5984,8 @@ fn attached(
 ///
 /// The device is looked up again when the move is made: one that went meanwhile, a pair that did,
 /// or a move called off ([`call_off_switch`]) moves nothing, and the lane's rules run again, with
-/// what they `spent` choosing it given back ([`give_back_the_choice`]).
+/// what they `spent` choosing it given back ([`give_back_the_choice`]). Until the move is made the
+/// rules see as they did `before` the run that chose it ([`unsee`]): they may run meanwhile.
 fn claim_and_switch(
     shared: &mut Shared,
     direction: DeviceDirection,
@@ -5961,7 +5993,10 @@ fn claim_and_switch(
     route: Option<&'static str>,
     selection: devices::Selection,
     spent: (bool, bool),
+    before: Seen,
 ) {
+    let away_before = before.away.clone();
+    let after = unsee(shared, direction, before);
     claim_default_then(
         shared,
         direction,
@@ -5988,6 +6023,12 @@ fn claim_and_switch(
             // from now on for the new device to fade in, when nothing did.
             let lane = shared.lanes.get(direction);
             lane.status.switch_mute.store(true, Ordering::Release);
+            // The run that chose the device has its move.
+            shared.lanes.get_mut(direction).previous_names = after.names;
+            let preference = shared.preference.get_mut(direction);
+            if preference.away == away_before {
+                preference.away = after.away;
+            }
             match switch_device(shared, &device, route) {
                 Ok(()) => {
                     attached(shared, &device, route, true);
@@ -13960,6 +14001,39 @@ mod tests {
                 "switched on again, it arrives, and is ranked above the speakers \
                  (gone with its card: {gone_for_good})"
             );
+        }
+    }
+
+    #[test]
+    fn a_device_plugged_in_while_music_plays_is_still_new_once_the_old_one_has_faded() {
+        const NEW: &str = "alsa_output.usb-dac";
+        for ranked in [true, false] {
+            let (mut shared, _messages) = shared_with_messages();
+            let output = DeviceDirection::Output;
+            add_device(&mut shared, device(57, SPEAKERS, output));
+            if ranked {
+                rank_outputs(&mut shared, &[NEW, SPEAKERS], false);
+            }
+            assert_eq!(run_and_commit(&mut shared, output), SPEAKERS);
+            shared.defaults.output.current = Some(our_node_name(output).to_owned());
+            let lane = &shared.lanes.output;
+            let runs = Wish::Run as u8;
+            lane.status.second_wish.store(runs, Ordering::Relaxed);
+
+            add_device(&mut shared, device(80, NEW, output));
+            // As [`apply_rules`] goes while the old device fades out, however often it is asked.
+            let now = Instant::now();
+            for _ in 0..2 {
+                let choice = choose(&mut shared, output);
+                let selection = choice.selection.expect("a device");
+                assert_eq!(selection.target, NEW, "ranked: {ranked}");
+                assert!(!switch_ready(&mut shared, output, now));
+                let after = unsee(&mut shared, output, choice.before);
+                assert!(after.names.iter().any(|name| name == NEW));
+                assert_eq!(shared.lanes.output.previous_names, [SPEAKERS]);
+            }
+            assert_eq!(run_and_commit(&mut shared, output), NEW);
+            assert_eq!(run_and_commit(&mut shared, output), NEW);
         }
     }
 

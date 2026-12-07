@@ -10,7 +10,12 @@
 //!   went because someone pulled it, and the lane moves at once.
 //! * After a wake every lane waits up to [`WAKE_WAIT`] for the device it was on before
 //!   ([`Wake::waits_for`]): docks and monitors need that long. The wait is spent once: if the
-//!   device did not come, a later wake does not wait for it again.
+//!   device did not come, a later wake does not wait for it again. A wake nobody was there for, for
+//!   the system's nightly maintenance say, leaves the monitor off and spends nothing
+//!   ([`Engine::settle_spent_waits`]).
+//!
+//! A device that is back but does not open silences nothing: the lane plays on where it was at once,
+//! nothing is reported, and the device is tried again later ([`Engine::stays_after_refusal`]).
 //!
 //! The user's pick, a desktop pick the lane follows, another sound mode, "Try again", the power off
 //! and the lane switched off end a wait at once ([`Engine::end_wait`]). A lane that would not play
@@ -24,7 +29,7 @@ use crossfx_core::DeviceDirection;
 use super::endpoints::Endpoint;
 use super::{Engine, RETURN_WAIT, System};
 use crate::AudioError;
-use crate::devices::FormFactor;
+use crate::devices::{FormFactor, Selection};
 
 /// How long a lane waits after a wake for the device it was on.
 pub(super) const WAKE_WAIT: Duration = Duration::from_secs(5);
@@ -42,8 +47,17 @@ pub(super) struct Missing {
     at: Instant,
     /// The lane may still wait [`RETURN_WAIT`] for it.
     hold: bool,
-    /// A wait after a wake has been spent on it.
-    waited: bool,
+    /// Whether a wait after a wake has been spent on it.
+    waited: Waited,
+}
+
+/// Whether the one wait after a wake has been spent on a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    No,
+    /// After the last wake, if the user is there before the next sleep.
+    Lately,
+    Yes,
 }
 
 /// The wait after a wake.
@@ -66,7 +80,7 @@ impl Wake {
     /// during it, or since — or, with its monitor, however long before: in Modern Standby the
     /// monitor goes minutes before the suspend.
     fn waits_for(self, missing: &Missing) -> bool {
-        !missing.waited && (missing.display || missing.at + BEFORE_SLEEP >= self.slept)
+        missing.waited == Waited::No && (missing.display || missing.at + BEFORE_SLEEP >= self.slept)
     }
 }
 
@@ -104,7 +118,7 @@ impl<S: System> Engine<S> {
                     display,
                     at: now,
                     hold: display,
-                    waited: false,
+                    waited: Waited::No,
                 });
             }
         }
@@ -179,8 +193,51 @@ impl<S: System> Engine<S> {
         };
         lane.wake = None;
         for missing in &mut lane.missing {
-            missing.waited |= missing.at < wake.until;
+            if missing.waited == Waited::No && missing.at < wake.until {
+                missing.waited = Waited::Lately;
+            }
         }
+    }
+
+    /// The system goes to sleep: the waits after the last wake were spent if the user has touched
+    /// the keyboard or the mouse since. Nobody there, the wake was Windows' own, with the monitor
+    /// off, and the user's next one waits for it.
+    pub(super) fn settle_spent_waits(&mut self, now: Instant) {
+        let awake = self.woke.map(|woke| now.saturating_duration_since(woke));
+        let unattended = awake.is_some_and(|awake| self.system.idle() > Some(awake));
+        for (_, lane) in self.lanes.iter_mut() {
+            for missing in &mut lane.missing {
+                if missing.waited == Waited::Lately {
+                    missing.waited = if unattended { Waited::No } else { Waited::Yes };
+                }
+            }
+        }
+    }
+
+    /// Whether the lane, refused a stream by a device that came back, plays on where it was: the
+    /// rules pass the device over from now on, for a while ([`crate::devices::Preference::refused`]).
+    pub(super) fn stays_after_refusal(
+        &mut self,
+        direction: DeviceDirection,
+        selection: &Selection,
+        error: &AudioError,
+        now: Instant,
+    ) -> bool {
+        let memory = self.memory.get(direction);
+        if !self.is_listed(direction, &memory.most_recent_playback)
+            || !self
+                .preference
+                .get_mut(direction)
+                .refused(&selection.target, memory, now)
+        {
+            return false;
+        }
+        log::warn!(
+            "{} lane: {} is back and does not open ({error}): the lane stays where it was",
+            direction.key(),
+            selection.target
+        );
+        true
     }
 
     /// The user acted on the lane: it waits for nothing any more.
@@ -190,7 +247,7 @@ impl<S: System> Engine<S> {
         lane.waiting = false;
         for missing in &mut lane.missing {
             missing.hold = false;
-            missing.waited = true;
+            missing.waited = Waited::Yes;
         }
     }
 }

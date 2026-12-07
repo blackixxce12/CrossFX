@@ -34,7 +34,7 @@ use crate::{AudioError, is_crossfx_node};
 
 mod away;
 
-pub use away::{Away, note_away};
+pub use away::{Away, Gone, note_away};
 
 /// `SND_DEVICES_MIN_NUM_CHANS` (`audiopassthru/include/sndDevices.h:190`).
 ///
@@ -1163,6 +1163,8 @@ pub struct Preference {
     /// gets the lane back once it can be heard again ([`Away`]'s module says when not). Kept by
     /// [`note_away`] after every run.
     pub away: Vec<Away>,
+    /// What else went lately, for telling what went with one of those.
+    pub gone: Vec<Gone>,
 }
 
 impl Preference {
@@ -1304,7 +1306,7 @@ pub fn choose_device(
     // The device the lane was on when it went, back beside others: the lane's own comes before any
     // device just added (`away`), and is dated as one.
     if target.is_none()
-        && let Some((_, back)) = preference.returning(&real, memory)
+        && let Some(back) = preference.returning(&real, memory, previous_names)
     {
         target = Some(back);
         write_previous_default = !previous_names.is_empty() && !previous_names.contains(&back.name);
@@ -1375,7 +1377,8 @@ pub fn choose_device(
 ///
 /// 1. the device the user has just picked, when it is present ([`Preference::fresh_pick`]);
 /// 2. the device the lane was on before it went by itself, once it can be heard again
-///    ([`Preference::away`]), unless a device that arrived since ranks above it;
+///    ([`Preference::away`]), unless a device that arrived since ranks above it: that one only
+///    calls the return off, and gets the lane by the next rule or not at all;
 /// 3. the current device — the one the lane last attached to — while it is present, unless a
 ///    device that was not there at the last enumeration ranks above it (`:1558-1584`): a newcomer
 ///    ranked below it never takes the lane from it. Not when the ranking has just come into force
@@ -1406,19 +1409,9 @@ fn choose_ranked(
         return Some(selection(picked, false));
     }
     let rank = |device: &&DeviceInfo| preference.rank(&device.name);
-    if let Some((away, back)) = preference.returning(real, memory) {
-        let rival = real
-            .iter()
-            .copied()
-            .filter(|device| preference.arrived(device, away, previous_names))
-            .min_by_key(rank);
-        return Some(match rival {
-            Some(rival) if rank(&rival) < rank(&back) => selection(rival, true),
-            _ => selection(
-                back,
-                !previous_names.is_empty() && !previous_names.contains(&back.name),
-            ),
-        });
+    if let Some(back) = preference.returning(real, memory, previous_names) {
+        let arrived = !previous_names.is_empty() && !previous_names.contains(&back.name);
+        return Some(selection(back, arrived));
     }
     // `min_by_key` keeps the first of equals, so unranked devices stay in the graph's order.
     let newcomer = if previous_names.is_empty() {

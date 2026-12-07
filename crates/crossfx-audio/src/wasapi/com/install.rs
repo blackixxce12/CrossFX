@@ -13,6 +13,7 @@
 //! (W2); the app only reads.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::Edition;
@@ -28,9 +29,11 @@ use windows::Win32::System::Registry::{
     RRF_RT_ANY, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
 };
 use windows::Win32::System::SystemInformation::{
-    GetSystemTimeAsFileTime, GetTickCount64, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64,
+    GetSystemTimeAsFileTime, GetTickCount, GetTickCount64, IMAGE_FILE_MACHINE,
+    IMAGE_FILE_MACHINE_ARM64,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows_core::{PCWSTR, PWSTR};
 
@@ -284,6 +287,19 @@ pub(crate) fn read() -> InstallFacts {
         original_installed: original_installed(),
         arm64: arm64(),
     }
+}
+
+/// How long ago the user last touched the keyboard or the mouse, in this session.
+pub(crate) fn idle() -> Option<Duration> {
+    let mut last = LASTINPUTINFO {
+        cbSize: u32::try_from(size_of::<LASTINPUTINFO>()).ok()?,
+        dwTime: 0,
+    };
+    // SAFETY: `last` is of the size it says, and outlives the call.
+    let known = unsafe { GetLastInputInfo(&raw mut last) }.as_bool();
+    // SAFETY: no arguments. Both count on through a sleep and wrap together.
+    let now = unsafe { GetTickCount() };
+    known.then(|| Duration::from_millis(now.wrapping_sub(last.dwTime).into()))
 }
 
 #[cfg(test)]

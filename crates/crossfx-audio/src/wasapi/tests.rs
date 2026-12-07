@@ -59,6 +59,10 @@ struct Fake {
     defaults: PerDirection<Defaults>,
     original: Option<String>,
     refuse_streams: bool,
+    /// The endpoint no stream plays to: refused as with `refuse_streams`.
+    refuses: Option<String>,
+    /// How long ago the user touched the keyboard or the mouse.
+    idle: Option<Duration>,
     /// What a stream refused for that is refused with.
     refused_with: AudioError,
     gain: Option<f32>,
@@ -302,7 +306,7 @@ impl System for Fake {
         system_mute: bool,
         gain: f32,
     ) -> Result<Box<dyn LaneStream>, StartFailure> {
-        if self.refuse_streams {
+        if self.refuse_streams || self.refuses.as_ref() == Some(&plan.render) {
             let error = self.refused_with.clone();
             return Err((
                 Box::new(Ended::with(Some(dsp), Outcome::Failed(error.clone()))),
@@ -404,6 +408,10 @@ impl System for Fake {
     fn playing(&mut self, id: &str) -> Vec<u32> {
         self.playing_asked += 1;
         self.playing.get(id).cloned().unwrap_or_default()
+    }
+
+    fn idle(&mut self) -> Option<Duration> {
+        self.idle
     }
 
     fn sessions(&mut self, id: &str) -> Vec<(u32, bool)> {
@@ -564,6 +572,8 @@ fn harness_kept(
         },
         original: None,
         refuse_streams: false,
+        refuses: None,
+        idle: Some(Duration::ZERO),
         refused_with: AudioError::DeviceUnavailable,
         gain: None,
         record,

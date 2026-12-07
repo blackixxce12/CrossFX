@@ -430,17 +430,103 @@ fn the_original_fxsound_and_the_console_come_before_a_wait() {
 }
 
 #[test]
-fn a_device_back_that_cannot_be_opened_leaves_the_lane_where_it_was() {
+fn a_device_back_that_does_not_open_never_silences_the_lane_and_has_it_once_it_does() {
+    for (device, error) in [
+        (monitor(), AudioError::DeviceNotPresent),
+        (bluetooth(), AudioError::DeviceUnavailable),
+    ] {
+        let mut h = playing_to(&device, true);
+        h.unplug(&device);
+        h.pass(Duration::from_secs(5));
+        h.forget();
+        h.fake().refuses = Some(device.id.clone());
+        h.fake().refused_with = error;
+        h.plug(&device);
+        // In the same beat as the refusal, and with no error.
+        let stopped = Did::Stopped(OUT, Duration::ZERO);
+        assert_eq!(h.did(), [stopped, plays(&speakers())], "no default moved");
+        assert_eq!(h.engine.lanes.output.target, Some(speakers().id));
+        h.pass(Duration::from_secs(4));
+        assert_eq!(h.errors(), []);
+        // It works since second 4, and is tried again before second 7.
+        h.fake().refuses = None;
+        h.forget();
+        h.pass(Duration::from_secs(3));
+        assert_eq!(started(&h), [plays(&device)], "{}", device.friendly_name);
+    }
+}
+
+#[test]
+fn a_device_that_never_opens_is_tried_a_few_times_and_again_when_asked() {
     let mut h = playing_to(&monitor(), true);
     h.unplug(&monitor());
     h.pass(Duration::from_secs(5));
     h.forget();
-    h.fake().refuse_streams = true;
+    h.fake().refuses = Some(monitor().id);
     h.plug(&monitor());
-    h.pass(Duration::from_secs(4));
-    h.fake().refuse_streams = false;
-    h.pass(Duration::from_secs(6));
-    assert_eq!(started(&h), [plays(&speakers())]);
+    h.pass(Duration::from_secs(600));
+    assert_eq!(started(&h), vec![plays(&speakers()); 6]);
+    assert_eq!(h.errors(), []);
+    h.fake().refuses = None;
+    h.forget();
+    h.pass(Duration::from_secs(60));
+    assert_eq!(started(&h), []);
+    h.send(UiToAudio::Restart);
+    assert_eq!(started(&h), [plays(&monitor())]);
+    // A pick of the user's is tried until it opens, as ever, and an error says why it does not.
+    let mut h = playing_to(&monitor(), true);
+    h.unplug(&monitor());
+    h.pass(Duration::from_secs(5));
+    h.fake().refuses = Some(monitor().id);
+    h.plug(&monitor());
+    h.forget();
+    h.pick(&monitor());
+    assert_eq!(started(&h), []);
+    assert!(!h.errors().is_empty());
+    h.fake().refuses = None;
+    h.pass(Duration::from_secs(1));
+    assert_eq!(started(&h), [plays(&monitor())]);
+}
+
+#[test]
+fn a_dock_s_outputs_that_go_one_event_apart_come_back_as_one() {
+    let dock = usb_headset();
+    let mut h = playing_to(&monitor(), true);
+    h.plug(&dock);
+    h.pick(&monitor());
+    h.pass(Duration::from_secs(60));
+    h.forget();
+    h.unplug(&dock);
+    h.pass(Duration::from_millis(200));
+    h.unplug(&monitor());
+    h.pass(Duration::from_secs(60));
+    h.plug(&dock);
+    h.pass(Duration::from_secs(2));
+    h.plug(&monitor());
+    assert_eq!(started(&h), [plays(&speakers()), plays(&monitor())]);
+}
+
+#[test]
+fn a_wake_with_nobody_there_does_not_spend_the_wait_for_the_monitor() {
+    for attended in [false, true] {
+        let mut h = playing_to(&monitor(), true);
+        h.sleep(true);
+        h.unplug(&monitor());
+        // 03:00, Windows' own, the screen off.
+        h.sleep(false);
+        h.pass(Duration::from_secs(120));
+        assert_eq!(started(&h), [plays(&speakers())]);
+        h.fake().idle = Some(Duration::from_secs(if attended { 60 } else { 6 * 3600 }));
+        h.sleep(true);
+        h.forget();
+        // The morning: the monitor needs 3 s.
+        h.sleep(false);
+        h.pass(Duration::from_secs(3));
+        let speakers_first: &[Did] = if attended { &[plays(&speakers())] } else { &[] };
+        assert_eq!(started(&h), speakers_first);
+        h.plug(&monitor());
+        assert_eq!(started(&h).last(), Some(&plays(&monitor())));
+    }
 }
 
 #[test]

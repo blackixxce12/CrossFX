@@ -11,23 +11,59 @@
 //! dock's headset, and off that onto the speakers: whichever comes back first gets the lane, and
 //! the monitor takes it from the headset, never the headset from the monitor.
 //!
-//! A device coming back is no arrival: neither one of the stack, nor one that went in the same run
-//! of the rules as the device waited for ([`Away::with`]). A dock brings its headset back seconds
-//! before its monitor, and the headset was there, passed over, while the lane was on the monitor.
+//! A device coming back is no arrival: neither one of the stack, nor one that went around the same
+//! time as the device waited for ([`Away::with`], [`TOGETHER`]). A dock takes its headset and its
+//! monitor away one after the other, in either order, and brings the headset back seconds before the
+//! monitor; and the headset was there, passed over, while the lane was on the monitor.
+//!
+//! A device that is back but does not open must not keep the lane silent: the lane stays where it
+//! plays, and the device is tried again later ([`Preference::refused`]).
 //!
 //! Without a ranking the original's rules do most of this already: the user's pick is theirs
 //! whenever it is there (rule 4), and a device that comes back counts as just added (rule 5). The
 //! stack only decides there which of several back at once was the lane's.
 
+use std::time::{Duration, Instant};
+
 use super::{DeviceInfo, Preference, SelectionMemory, find};
+
+/// How long before or after a device another may have gone and still have gone with it. The runs of
+/// the rules are what is compared, and one may come a wait for the device later (up to 5 s).
+const TOGETHER: Duration = Duration::from_secs(15);
+
+/// When a device that came back and did not open is tried again, in seconds after each refusal in a
+/// row. Every try interrupts the sound for a moment, so there are few.
+const TRY_AGAIN: [u64; 5] = [2, 4, 8, 15, 30];
 
 /// A device a lane was on that went by itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Away {
     /// Its `node.name`.
     pub name: String,
-    /// What else went in the same run of the rules: back, it is no arrival.
-    pub with: Vec<String>,
+    /// When the rules found it gone.
+    at: Instant,
+    /// What else went around then ([`TOGETHER`]): back, it is no arrival.
+    with: Vec<String>,
+    /// How many times in a row it was back and did not open.
+    refusals: usize,
+    /// It did not open: the lane does not go back to it now.
+    rest: Option<Rest>,
+}
+
+/// How long a device that did not open is left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    Until(Instant),
+    /// Refused after every try of [`TRY_AGAIN`]: until it goes and comes back, or the user or a
+    /// wake has everything tried again.
+    UntilItGoes,
+}
+
+/// A device that went a moment ago.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gone {
+    name: String,
+    at: Instant,
 }
 
 impl Preference {
@@ -55,6 +91,53 @@ impl Preference {
         self.away.iter().any(|away| away.name == name)
     }
 
+    /// `name`, back and chosen, did not open. Whether it is a device the lane goes back to, and the
+    /// lane can do without it: the rules pass it over from now on, and choose the device the lane
+    /// was on before the try. It is tried again after a while ([`Self::rested`]).
+    pub fn refused(&mut self, name: &str, memory: &SelectionMemory, now: Instant) -> bool {
+        if !self.awaited(memory).any(|away| away.name == name) {
+            return false;
+        }
+        for away in self.away.iter_mut().filter(|away| away.name == name) {
+            away.rest = Some(match TRY_AGAIN.get(away.refusals) {
+                Some(&seconds) => Rest::Until(now + Duration::from_secs(seconds)),
+                None => Rest::UntilItGoes,
+            });
+            away.refusals += 1;
+        }
+        true
+    }
+
+    /// Whether a device that did not open may be tried again now: the rules are to run.
+    pub fn rested(&mut self, now: Instant) -> bool {
+        let mut due = false;
+        for away in &mut self.away {
+            if matches!(away.rest, Some(Rest::Until(until)) if now >= until) {
+                away.rest = None;
+                due = true;
+            }
+        }
+        due
+    }
+
+    /// Every device that did not open is tried afresh: the user asked, or the system woke.
+    pub fn try_refused(&mut self) {
+        for away in &mut self.away {
+            away.rest = None;
+            away.refusals = 0;
+        }
+    }
+
+    /// The system slept for `time`, if the clock ran on meanwhile: what went just before the sleep
+    /// and what went during it went together.
+    pub fn slept(&mut self, time: Duration) {
+        for at in (self.away.iter_mut().map(|away| &mut away.at))
+            .chain(self.gone.iter_mut().map(|gone| &mut gone.at))
+        {
+            *at += time;
+        }
+    }
+
     /// The devices the lane would go back to from the one it is on, first choice first.
     pub fn awaited<'s>(&'s self, memory: &SelectionMemory) -> impl Iterator<Item = &'s Away> {
         self.away
@@ -62,31 +145,57 @@ impl Preference {
             .take_while(|away| away.name != memory.most_recent_playback)
             // A ranking that has just come into force keeps the user's own pick and nothing else.
             .filter(|away| !self.start_over || away.name == memory.user_selected)
+            .filter(|away| away.rest.is_none())
     }
 
-    /// The device that gets the lane back now: the first awaited that can be heard.
-    pub(super) fn returning<'s, 'd>(
-        &'s self,
+    /// The device that gets the lane back now: the first awaited that can be heard, and that no
+    /// device arriving in this very run overtakes.
+    pub(super) fn returning<'d>(
+        &self,
         real: &[&'d DeviceInfo],
         memory: &SelectionMemory,
-    ) -> Option<(&'s Away, &'d DeviceInfo)> {
+        previous_names: &[String],
+    ) -> Option<&'d DeviceInfo> {
         self.awaited(memory).find_map(|away| {
             let device = find(real, &away.name)?;
-            device.available.then_some((away, device))
+            (device.available && !self.is_overtaken(away, real, previous_names)).then_some(device)
         })
     }
 
-    /// Whether `device` arrived, rather than came back, while `away` was away.
-    pub(super) fn arrived(
-        &self,
-        device: &DeviceInfo,
-        away: &Away,
-        previous_names: &[String],
-    ) -> bool {
-        !previous_names.is_empty()
-            && !previous_names.contains(&device.name)
-            && !away.with.contains(&device.name)
-            && !self.is_away(&device.name)
+    /// Whether a device that ranks above `away` arrived, rather than came back, since the last run.
+    fn is_overtaken(&self, away: &Away, real: &[&DeviceInfo], previous_names: &[String]) -> bool {
+        !self.ranking.is_empty()
+            && !previous_names.is_empty()
+            && real.iter().any(|device| {
+                !previous_names.contains(&device.name)
+                    && !away.with.contains(&device.name)
+                    && !self.is_away(&device.name)
+                    && self.rank(&device.name) < self.rank(&away.name)
+            })
+    }
+
+    /// Keep what went lately, and with which device of the lane's.
+    fn note_gone(&mut self, real: &[&DeviceInfo], previous_names: &[String], now: Instant) {
+        self.gone
+            .retain(|gone| now <= gone.at + TOGETHER && find(real, &gone.name).is_none());
+        for name in previous_names {
+            if find(real, name).is_none() && !self.gone.iter().any(|gone| gone.name == *name) {
+                self.gone.push(Gone {
+                    name: name.clone(),
+                    at: now,
+                });
+            }
+        }
+        for away in &mut self.away {
+            for gone in &self.gone {
+                if gone.name != away.name
+                    && gone.at <= away.at + TOGETHER
+                    && !away.with.contains(&gone.name)
+                {
+                    away.with.push(gone.name.clone());
+                }
+            }
+        }
     }
 }
 
@@ -96,11 +205,14 @@ impl Preference {
 ///
 /// An entry goes only once the lane is committed to its device, so that a device whose stream
 /// failed to start is chosen again on the retry.
+///
+/// `now` is when the run was made.
 pub fn note_away(
     preference: &mut Preference,
     memory: &SelectionMemory,
     real: &[&DeviceInfo],
     previous_names: &[String],
+    now: Instant,
 ) {
     if preference.start_over {
         preference.picked(&memory.user_selected);
@@ -115,18 +227,21 @@ pub fn note_away(
         let overtaken: Vec<bool> = preference
             .away
             .iter()
-            .map(|away| {
-                real.iter().any(|device| {
-                    preference.arrived(device, away, previous_names)
-                        && preference.rank(&device.name) < preference.rank(&away.name)
-                })
-            })
+            .map(|away| preference.is_overtaken(away, real, previous_names))
             .collect();
         let mut overtaken = overtaken.into_iter();
         preference
             .away
             .retain(|_| !overtaken.next().unwrap_or(false));
     }
+    for away in &mut preference.away {
+        if find(real, &away.name).is_none() {
+            // Gone again: back, it is tried afresh.
+            away.rest = None;
+            away.refusals = 0;
+        }
+    }
+    preference.note_gone(real, previous_names, now);
     let current = memory.most_recent_playback.as_str();
     if current.is_empty() || (preference.fresh_pick && memory.user_selected != current) {
         // The user has just said where the lane goes: not back to this device, gone or not.
@@ -140,14 +255,18 @@ pub fn note_away(
         // It never left for another device, or went again before the rules next ran.
         (false, Some(at)) => preference.away.truncate(at + 1),
         (false, None) => {
-            let with = previous_names
+            let with = preference
+                .gone
                 .iter()
-                .filter(|name| *name != current && find(real, name).is_none())
-                .cloned()
+                .map(|gone| gone.name.clone())
+                .filter(|name| name != current)
                 .collect();
             preference.away.push(Away {
                 name: current.to_owned(),
+                at: now,
                 with,
+                refusals: 0,
+                rest: None,
             });
         }
     }
@@ -155,6 +274,8 @@ pub fn note_away(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use crossfx_core::DeviceDirection;
 
     use super::super::{BluezFacts, ChannelMap, FormFactor, choose_device, commit};
@@ -187,9 +308,22 @@ mod tests {
         memory: SelectionMemory,
         preference: Preference,
         previous: Vec<String>,
+        /// How long the lane has run.
+        time: Duration,
     }
 
+    /// When every lane of the tests began.
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
     impl Lane {
+        fn now(&self) -> Instant {
+            *START + self.time
+        }
+
+        fn pass(&mut self, seconds: u64) {
+            self.time += Duration::from_secs(seconds);
+        }
+
         fn ranked(names: &[&str]) -> Self {
             Self {
                 preference: Preference {
@@ -220,7 +354,14 @@ mod tests {
             )
             .expect("a device");
             let real = super::super::candidates(&devices, DeviceDirection::Output, "ours");
-            note_away(&mut self.preference, &self.memory, &real, &self.previous);
+            let now = self.now();
+            note_away(
+                &mut self.preference,
+                &self.memory,
+                &real,
+                &self.previous,
+                now,
+            );
             self.previous = real.iter().map(|device| device.name.clone()).collect();
             self.preference.fresh_pick = false;
             self.preference.start_over = false;
@@ -311,8 +452,17 @@ mod tests {
         // The headset ranks below the speakers and above the monitor.
         assert_eq!(lane.run(&["speakers", "headset"]), "speakers");
         assert_eq!(lane.run(&["speakers", "headset", "monitor"]), "speakers");
-        // In the same run as the return too.
+        // In the same run as the return too: the arrival calls the return off, and ranked below the
+        // speakers takes nothing from them itself.
         let mut lane = on_the_monitor();
+        assert_eq!(lane.run(&["speakers"]), "speakers");
+        assert_eq!(lane.run(&["speakers", "headset", "monitor"]), "speakers");
+        assert_eq!(lane.run(&["speakers", "headset", "monitor"]), "speakers");
+        // Ranked above them, it does.
+        let mut lane = Lane::ranked(&["headset", "speakers", "monitor"]);
+        lane.run(&["speakers", "monitor"]);
+        lane.pick("monitor");
+        lane.run(&["speakers", "monitor"]);
         assert_eq!(lane.run(&["speakers"]), "speakers");
         assert_eq!(lane.run(&["speakers", "headset", "monitor"]), "headset");
     }
@@ -366,6 +516,92 @@ mod tests {
         assert_eq!(lane.run(&["speakers"]), "speakers");
         assert_eq!(lane.run(&["headset", "speakers"]), "headset");
         assert_eq!(lane.run(&["headset", "speakers", "monitor"]), "monitor");
+    }
+
+    #[test]
+    fn what_went_a_run_before_or_after_the_device_went_with_it() {
+        // A dock's two outputs go one event apart. The headset ranks above the monitor.
+        for (first, second) in [
+            (["speakers", "monitor"], 1),
+            // The monitor first: the lane is on the speakers by then.
+            (["speakers", "headset"], 1),
+            (["speakers", "monitor"], 30),
+        ] {
+            let mut lane = Lane::ranked(&["speakers", "headset", "monitor"]);
+            lane.run(&["speakers", "headset", "monitor"]);
+            lane.pick("monitor");
+            assert_eq!(lane.run(&["speakers", "headset", "monitor"]), "monitor");
+            lane.pass(60);
+            lane.run(&first);
+            lane.pass(second);
+            assert_eq!(lane.run(&["speakers"]), "speakers");
+            lane.pass(3600);
+            assert_eq!(lane.run(&["speakers", "headset"]), "speakers");
+            lane.pass(2);
+            let last = lane.run(&["speakers", "headset", "monitor"]);
+            if second == 30 {
+                assert_eq!(last, "speakers", "pulled by itself, half a minute before");
+            } else {
+                assert_eq!(last, "monitor", "{first:?}");
+            }
+        }
+        // The lane on the dock's headset, ranked last; the monitor, passed over, goes after it.
+        let mut lane = Lane::ranked(&["speakers", "monitor", "headset"]);
+        lane.run(&["speakers", "headset", "monitor"]);
+        lane.pick("headset");
+        lane.run(&["speakers", "headset", "monitor"]);
+        assert_eq!(lane.run(&["speakers", "monitor"]), "speakers");
+        lane.pass(1);
+        assert_eq!(lane.run(&["speakers"]), "speakers");
+        lane.pass(60);
+        assert_eq!(lane.run(&["speakers", "monitor"]), "speakers");
+        assert_eq!(lane.run(&["speakers", "headset", "monitor"]), "headset");
+    }
+
+    #[test]
+    fn a_night_s_sleep_between_the_two_does_not_part_them() {
+        let mut lane = Lane::ranked(&["speakers", "headset", "monitor"]);
+        lane.run(&["speakers", "headset", "monitor"]);
+        lane.pick("monitor");
+        lane.run(&["speakers", "headset", "monitor"]);
+        // Undocked and put to sleep at once: the monitor is found gone after the wake.
+        assert_eq!(lane.run(&["speakers", "monitor"]), "monitor");
+        lane.pass(8 * 3600);
+        lane.preference.slept(Duration::from_secs(8 * 3600));
+        assert_eq!(lane.run(&["speakers"]), "speakers");
+        assert_eq!(lane.run(&["speakers", "headset"]), "speakers");
+        assert_eq!(lane.run(&["speakers", "headset", "monitor"]), "monitor");
+    }
+
+    #[test]
+    fn a_device_back_that_does_not_open_is_passed_over_for_a_while() {
+        let both = ["speakers", "monitor"];
+        let mut lane = on_the_monitor();
+        assert_eq!(lane.run(&["speakers"]), "speakers");
+        for seconds in TRY_AGAIN {
+            assert_eq!(lane.choose(&both).target, "monitor");
+            let now = lane.now();
+            assert!(lane.preference.refused("monitor", &lane.memory, now));
+            assert_eq!(lane.run(&both), "speakers");
+            lane.pass(seconds - 1);
+            let now = lane.now();
+            assert!(!lane.preference.rested(now));
+            assert_eq!(lane.run(&both), "speakers");
+            lane.pass(1);
+            let now = lane.now();
+            assert!(lane.preference.rested(now) && !lane.preference.rested(now));
+        }
+        assert_eq!(lane.choose(&both).target, "monitor");
+        let now = lane.now();
+        assert!(lane.preference.refused("monitor", &lane.memory, now));
+        lane.pass(3600);
+        let now = lane.now();
+        assert!(!lane.preference.rested(now), "enough");
+        assert_eq!(lane.run(&both), "speakers");
+        // Gone and back, it is tried again; and the lane's own device is nobody's to pass over.
+        assert_eq!(lane.run(&["speakers"]), "speakers");
+        assert_eq!(lane.run(&both), "monitor");
+        assert!(!lane.preference.refused("monitor", &lane.memory, now));
     }
 
     #[test]

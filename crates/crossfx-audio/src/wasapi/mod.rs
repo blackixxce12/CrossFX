@@ -335,10 +335,6 @@ const HAND_BACK_TAIL: Duration = Duration::from_millis(60);
 /// `RETURN_WAIT`.
 const RETURN_WAIT: Duration = Duration::from_millis(2500);
 
-/// How many times in a row a device back from being away may fail to open before the lane stays
-/// where it is instead: a few seconds, by [`BACKOFF_MS`].
-const RETURN_ATTEMPTS: u32 = 4;
-
 /// How long after the wake a lane stays silent at most while it waits: the Linux engine's
 /// `WAKE_MUTE`.
 const WAKE_MUTE: Duration = Duration::from_secs(2);
@@ -746,6 +742,8 @@ pub(crate) trait System {
     fn sessions(&mut self, id: &str) -> Vec<(u32, bool)>;
     /// When Windows last used `endpoint` as a default, as a number that only orders ([`likely`]).
     fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64>;
+    /// How long ago the user last touched the keyboard or the mouse. None when that cannot be told.
+    fn idle(&mut self) -> Option<Duration>;
     /// Whether a loopback of the playback endpoint `id` can be opened for the echo canceller's
     /// far end now: opened and closed at once, never touching a running stream ([`echo`], "A far
     /// device that cannot be had"). The control thread waits for it no longer than
@@ -1170,6 +1168,10 @@ impl System for Windows {
 
     fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64> {
         com::install::last_default(&endpoint.id, endpoint.direction)
+    }
+
+    fn idle(&mut self) -> Option<Duration> {
+        com::install::idle()
     }
 
     fn probe_far_end(&mut self, id: &str) -> Result<(), FarRefused> {
@@ -1602,6 +1604,8 @@ pub(crate) struct Engine<S: System> {
     /// Who wants the input lane's microphone open.
     recorders: Recorders,
     asleep_since: Option<Instant>,
+    /// When the system last woke.
+    woke: Option<Instant>,
     headset_warned: Option<(String, String)>,
     last_devices: Option<Vec<AudioDevice>>,
     devices_dirty: bool,
@@ -1750,6 +1754,7 @@ impl<S: System> Engine<S> {
             recorders_watched: None,
             recorders: Recorders::default(),
             asleep_since: None,
+            woke: None,
             headset_warned: None,
             last_devices: None,
             devices_dirty: true,
@@ -2401,6 +2406,7 @@ impl<S: System> Engine<S> {
                     // "Try again" (the notices N1–N3): each latch allows one attempt.
                     self.clear_latch(direction, "asked to try again");
                     self.end_wait(direction);
+                    self.preference.get_mut(direction).try_refused();
                     self.stop_lane(direction, Stop::Keep);
                 }
                 self.devices_dirty = true;
@@ -2889,6 +2895,7 @@ impl<S: System> Engine<S> {
         if self.asleep_since.is_none() {
             log::info!("the system is going to sleep: both lanes fall silent until it wakes");
             self.asleep_since = Some(now);
+            self.settle_spent_waits(now);
         }
         for (_, lane) in self.lanes.iter_mut() {
             lane.system_mute = true;
@@ -2910,8 +2917,12 @@ impl<S: System> Engine<S> {
             return;
         };
         log::info!("the system woke: both lanes look for their devices again");
+        self.woke = Some(now);
         for direction in DeviceDirection::ALL {
             self.clear_latch(direction, "the system woke");
+            let preference = self.preference.get_mut(direction);
+            preference.slept(now.saturating_duration_since(slept));
+            preference.try_refused();
             if self
                 .lane_events
                 .get(direction)
@@ -3837,6 +3848,11 @@ impl<S: System> Engine<S> {
             self.collect_left_behind(direction);
             self.lanes.get_mut(direction).forgive_if_stable(now);
             self.close_wake(direction, now);
+            if self.preference.get_mut(direction).rested(now) {
+                // A device that came back and did not open is tried again.
+                let lane = self.lanes.get_mut(direction);
+                lane.needs_rules |= lane.enabled;
+            }
             self.settle_wake_mute(direction, now);
         }
         self.reconcile_input_chain();
@@ -3872,7 +3888,7 @@ impl<S: System> Engine<S> {
     }
 
     /// Ask the device rules for a lane's device, and remember what they saw.
-    fn choose(&mut self, direction: DeviceDirection, ours: &str) -> Choice {
+    fn choose(&mut self, direction: DeviceDirection, ours: &str, now: Instant) -> Choice {
         let devices = self.device_infos();
         let current = if self.is_blind(direction) {
             // Nothing says which device is the user's: the likeliest ([`likely`]).
@@ -3902,6 +3918,7 @@ impl<S: System> Engine<S> {
             self.memory.get(direction),
             &seen,
             &lane.previous_names,
+            now,
         );
         // A cable that is still there has not gone: a lane stands on it, or the user no longer
         // chooses it.
@@ -4073,7 +4090,7 @@ impl<S: System> Engine<S> {
             selection,
             fresh_pick,
             start_over,
-        } = self.choose(direction, &ours);
+        } = self.choose(direction, &ours, now);
         let selection = match selection {
             Ok(selection) => selection,
             Err(error) => {
@@ -4233,6 +4250,12 @@ impl<S: System> Engine<S> {
                         default_moved: false,
                     };
                     self.latch(direction, latch, error, now);
+                } else if !fresh_pick
+                    && self.stays_after_refusal(direction, &selection, &error, now)
+                {
+                    self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
+                    self.apply_rules(direction, now);
+                    return;
                 } else {
                     if self.is_dying(direction, &selection.target, &error) {
                         // A monitor on its way out, or back: still listed, not to be opened.
@@ -4242,12 +4265,6 @@ impl<S: System> Engine<S> {
                         self.report_error(direction, error);
                     }
                     self.lanes.get_mut(direction).retry_later(now);
-                    if self.lanes.get(direction).attempts > RETURN_ATTEMPTS {
-                        // Listed again but not to be opened: the lane stays where it was.
-                        let target = &selection.target;
-                        let preference = self.preference.get_mut(direction);
-                        preference.away.retain(|away| away.name != *target);
-                    }
                 }
                 self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
             }
