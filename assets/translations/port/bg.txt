@@ -389,7 +389,7 @@ countries: bg
 "Third-party notices" = "Лицензи на трети страни"
 "No third-party notices are installed with this copy of CrossFX" = "С това копие на CrossFX не са инсталирани лицензи на трети страни"
 "The third-party notices are in %s" = "Лицензите на трети страни са в %s"
-"Use Next Speed Mode" = "Използване на следващия режим на скоростта"
+"Use Next Speed Mode" = "Следващ режим на скоростта"
 "Not set" = "Не е зададена"
 "Press a shortcut" = "Натиснете комбинация"
 "Esc: cancel, Backspace: clear" = "Esc: отказ, Backspace: изчистване"

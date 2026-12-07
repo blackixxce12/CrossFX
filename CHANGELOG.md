@@ -5,6 +5,107 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+CrossFX 1.1.1 is a release of fixes and comforts. It adds global keyboard shortcuts, an update check
+that runs only if you allow it, a diagnostics file you can save for a bug report and a double-click
+that resets a slider, and it gives the sound back to a monitor, a dock or a headset that went to
+sleep and returned. It is built with Rust 1.100.1 and the newest versions of its libraries. It reads
+the settings and files of 1.0 and 1.1.0 as they are, and what it writes stays readable by 1.1.0:
+every new key is written only when it is set.
+
+### Added
+- **Global keyboard shortcuts.** Settings > General > Keyboard shortcuts runs six commands: "Turn
+  CrossFX On/Off", "Open/Close CrossFX", "Use Next Preset", "Use Previous Preset", "Change Playback
+  Device" and "Use Next Speed Mode". None is set until you set one, so nothing changes for anyone
+  who does not. On Windows, click a row (or press Enter in it) and press the keys: a letter or a
+  digit with at least two of Ctrl, Alt, Shift and Win; F1 to F12, an arrow, Insert, Delete, Home,
+  End, Page Up, Page Down or a numeric-pad key with at least one of Ctrl, Alt and Win; F13 to F24
+  alone. Esc cancels, Backspace or Delete clears the row. A shortcut that Windows keeps for itself,
+  that another row has or that another program holds is refused with the reason under the row, and
+  the old one stays. CrossFX installs no keyboard hook. On Linux the desktop's GlobalShortcuts
+  portal asks you for the keys when you press "Set up shortcuts…"; a desktop without the portal
+  lists the commands to bind in its compositor, as before. The settings file gains a `[hotkeys]`
+  table, written only when a shortcut is set. New for scripts: `--next-speed-mode`.
+- **An update check, only if you allow it.** On Windows CrossFX asks once, when its window first
+  appears, whether it may look for updates once a day; closing the question is a no. Settings > Help
+  has the switch "Check for updates once a day", a "Check now" button and a line that says what the
+  last check found. With your consent CrossFX asks api.github.com for its latest release, over
+  HTTPS, at most once in 24 hours, and sends nothing about you or your computer: no version, no
+  cookies, no credentials. Nothing is downloaded: a newer version is told once, in the window or as
+  a notification, with the button "CrossFX releases…" that opens its page. On Linux the check is
+  off, nothing asks, and your package manager keeps CrossFX up to date; turned on, it needs the
+  `curl` program, which the packages now list as optional. The settings file gains `update_check`,
+  and when CrossFX last asked is in `update-check.toml` in `%LOCALAPPDATA%\CrossFX` (or
+  `~/.local/share/crossfx`), which both Windows uninstallers remove.
+- **"Save diagnostics…" in Settings > Help** writes one text file for a bug report, where you
+  choose: the versions, the kind of installation, `--status --json`, `--self-test`, every audio
+  device with its state and roles, the last crash report and the end of the crash guard's log. Your
+  home folder's path, account ids and anything that looks like a secret are taken out; your
+  settings files are not in it, and nothing is sent anywhere. Look through it before you attach it
+  to an issue: it names your audio devices and the programs that use them.
+- **A double-click resets** an effect, a level slider, an equalizer band or a frequency wheel, as a
+  right-click does; their tooltips say "Right-click or double-click to reset". The second press of
+  the double-click moves nothing itself.
+- **"Undo Preset Changes" in the preset list.** While the preset has unsaved changes, its closed
+  list shows a button for it, left of the arrow, in Pro and Lite, whenever the menu offers the same.
+- **Desktop notifications for what asks you to act while the window is hidden.** A settings file
+  that another program held at the start, changes that could not be saved and, if they still hold
+  after a minute, no audio mode, no virtual cable for the microphone or a lane that another program
+  stopped now also come as a notification, once a run each, and show in the window the first time
+  it is in sight. 1.1.0 raised them in the window alone, which a notice leaves after four seconds.
+
+### Changed
+- **A device that goes by itself gets its sound back when it returns,** however low it ranks in the
+  priority list: a monitor that sleeps, a dock, a USB or Bluetooth headset switched off. It does
+  not, if you picked another device meanwhile or one that ranks higher was connected. On Windows a
+  lane on a monitor's audio (HDMI or DisplayPort, however it is connected) waits 2.5 seconds in
+  silence for it before the sound moves to the speakers, and after the PC wakes every lane waits up
+  to 5 seconds, once, for the device that went with the sleep. Picking a device, turning the power
+  off, "Try again" and switching the lane off end a wait. `docs/1.1.0-windows-audio.md` has the
+  rules.
+- **At "Like the original FxSound LLC" = Interface and above, the effect sliders reset too,** as the
+  original's do since its 1.2.17; they did not at any level before.
+- **The audio modes' descriptions say when the virtual cable the microphone needs is installed:**
+  "A virtual cable is installed" in the two driver modes, "A second cable is installed" in the
+  cable mode.
+- **Settings and the other panes show CrossFX's mark before their titles,** and the window has its
+  icon on X11 too.
+- **Built with Rust 1.100.1 and the newest versions of the libraries:** egui and eframe 0.38,
+  windows 0.101, tray-icon 0.28, zbus 6.6, jiff 1.1, getrandom 0.4 and about a hundred more. The
+  new egui sets Chinese, Japanese and Korean text on a different baseline: it is drawn about two
+  pixels higher than in 1.1.0, as level as the Latin letters beside it. A focused text field on
+  Wayland no longer makes the window repaint all the time, and on Windows 10 before 1809 the tray
+  menu no longer calls undocumented functions of the theme library, which could crash it.
+
+### Fixed
+- **Windows: the sound no longer jumps to the speakers when a monitor with the sound on it goes to
+  sleep with the PC.** Windows removes the monitor's audio before it says the PC is sleeping, and
+  CrossFX moved at once; the lane now waits for it.
+- **Windows: a first start beside the original FxSound no longer takes a USB microphone's headphone
+  jack for the speakers.** With only a virtual device as the default, CrossFX looks for the device
+  you most likely hear: where the original plays, the communications default, the last default
+  Windows recorded, then the kind of device. The first priority list follows that order.
+- **Windows: three cases where a default device on a virtual cable was moved or remembered wrongly
+  around CrossFX's start.**
+- **A settings or applications file that another program held at the start no longer loses device
+  presets, names, order or application presets when CrossFX saves into it.**
+- **Unsaved changes of a preset named like a short file name (`ROCKCO~1`) are no longer lost;** they
+  are kept in `AutoSave\Short names`. An export to a FAT stick on Linux no longer replaces another
+  preset that way, and the Export window no longer asks about overwriting a file the folder does
+  not have.
+- **Windows: CrossFX started from Windows PowerShell 5.1 with `2> file` no longer stops after a
+  while.** PowerShell gives it a pipe that nothing reads, and CrossFX stopped when it was full; it
+  now drops what does not fit. The README says how to write the file in PowerShell and in cmd.exe.
+- **Windows: the setup program no longer removes a file that only looks like a preset of an older
+  version.**
+- **`--self-test` says what a refusal or a lasting "busy" from `--status` means,** and its error
+  no longer claims that CrossFX is running when it is not.
+- **Libraries flagged by 1.1.0's dependency audit are updated:** serde_json 1.0.157
+  (RUSTSEC-2026-0649 and -0650), rustix 1.1.6 (RUSTSEC-2026-0486) and the yanked clipboard-win and
+  pin-project-lite. The AUR recipe `crossfx-bin` had a wrong checksum; CI now checks it and builds
+  the package.
+
 ## [1.1.0] — 2026-12-07
 
 CrossFX 1.1 brings FxSound LLC's FxSound Audio Enhancer driver into CrossFX's Windows installers,
@@ -18,10 +119,10 @@ aside while the original runs.
 
 ### Added
 - **Windows: the setup program and the `.msi` can install FxSound LLC's driver,** the FxSound Audio
-  Enhancer virtual audio device that CrossFX plays through, unmodified and attestation-signed through
-  Microsoft. Its box is ticked by default in each wizard; a silent install installs it only with
-  `/MERGETASKS="fxvad"` (setup program) or `ADDLOCAL=ALL` (`.msi`). It is never installed where an
-  FxSound driver is already installed, never replaces a newer one, and is removed only if CrossFX
+  Enhancer virtual audio device that CrossFX plays through, unmodified and attestation-signed
+  through Microsoft. Its box is ticked by default in each wizard; a silent install installs it only
+  with `/MERGETASKS="fxvad"` (setup program) or `ADDLOCAL=ALL` (`.msi`). It is never installed where
+  an FxSound driver is already installed, never replaces a newer one, and is removed only if CrossFX
   installed it and the original FxSound is not installed. Its two licences are installed beside it
   and its source is linked and attached to the release; the shipped driver was built by FxSound LLC
   in 2021 and predates the published source tag. The `.zip` has no driver, and no installer offers
@@ -123,9 +224,10 @@ aside while the original runs.
   processing. "The audio device is unavailable" is replaced by the notices above.
 - **The Windows lanes follow the drift between their two clocks smoothly.** 1.0 skipped or repeated
   a frame per write, which covered about 2000 ppm at 48 kHz; the ring is now read at a fractional
-  rate through a 32-tap interpolator and held by a controller that settles on the clocks' difference,
-  up to 5000 ppm either way. Nothing is skipped or repeated, and a pause of 20 ms or longer neither
-  drops sound nor moves the pitch audibly. `docs/1.1.0-windows-audio.md` has the design.
+  rate through a 32-tap interpolator and held by a controller that settles on the clocks'
+  difference, up to 5000 ppm either way. Nothing is skipped or repeated, and a pause of 20 ms or
+  longer neither drops sound nor moves the pitch audibly. `docs/1.1.0-windows-audio.md` has the
+  design.
 - **Windows: both installers install the driver helper** (`crossfx-driver-setup.exe`) and write
   their edition under `HKLM\SOFTWARE\CrossFX`; the setup program logs to `%TEMP%`. Uninstalling now
   also removes what CrossFX keeps for itself in `%LOCALAPPDATA%\CrossFX` (the notifications' icon,
@@ -155,25 +257,24 @@ aside while the original runs.
 
 ## [1.0.0] — 2026-11-17
 
-CrossFX 1.0 is for Linux and for Windows 10 (version 1703 or later) and 11, and it is the release
-in which the program leaves the grey zone: what it ships, it ships on the terms of its licence. It
-no longer ships the Gilroy font: Manrope is the default, and anyone who bought Gilroy imports it.
-It has an icon of its own where it showed FxSound LLC's logo. And every package installs, beside
-CrossFX's own licence, the notices of RNNoise and of the Noto, Manrope and egui faces built into
-it, and THIRD-PARTY-NOTICES.txt, the licence and copyright notices of the Rust crates it is built
-from. Its name, and the clean break
-that comes with the name, are below.
+CrossFX 1.0 is for Linux and for Windows 10 (version 1703 or later) and 11, and it is the release in
+which the program leaves the grey zone: what it ships, it ships on the terms of its licence. It no
+longer ships the Gilroy font: Manrope is the default, and anyone who bought Gilroy imports it. It
+has an icon of its own where it showed FxSound LLC's logo. And every package installs, beside
+CrossFX's own licence, the notices of RNNoise and of the Noto, Manrope and egui faces built into it,
+and THIRD-PARTY-NOTICES.txt, the licence and copyright notices of the Rust crates it is built from.
+Its name, and the clean break that comes with the name, are below.
 
 ### Added
-- **CrossFX for Windows 10 (version 1703 or later) and 11, 64-bit.** The same window, presets, equalizer, effects,
-  voice chain and command line as on Linux, on WASAPI: a setup program
+- **CrossFX for Windows 10 (version 1703 or later) and 11, 64-bit.** The same window, presets,
+  equalizer, effects, voice chain and command line as on Linux, on WASAPI: a setup program
   (`crossfx-1.0.0-windows-x64-setup.exe`), a Windows Installer package
-  (`crossfx-1.0.0-windows-x64.msi`, built with WiX 7) and a portable `.zip`. The tray icon lives
-  in the notification area, notices are toasts, `crossfx --status`, `--watch` and every other
-  option reach the running instance over a named pipe, "Launch on system startup" is a
-  `CrossFX` value under `HKCU\…\Run`, and ending the session or quitting hands the default
-  devices back before the sound stops. `docs/1.0.0-windows-port.md` says, feature by feature,
-  what is the same, what differs and what Windows does not have.
+  (`crossfx-1.0.0-windows-x64.msi`, built with WiX 7) and a portable `.zip`. The tray icon lives in
+  the notification area, notices are toasts, `crossfx --status`, `--watch` and every other option
+  reach the running instance over a named pipe, "Launch on system startup" is a `CrossFX` value
+  under `HKCU\…\Run`, and ending the session or quitting hands the default devices back before the
+  sound stops. `docs/1.0.0-windows-port.md` says, feature by feature, what is the same, what differs
+  and what Windows does not have.
 - **What Windows needs: a virtual playback device that is already installed.** CrossFX ships no
   driver. It processes the sound that reaches VB-Audio's VB-CABLE (or another virtual cable),
   or the "FxSound Speakers" device of the driver of the original FxSound, and plays the result
@@ -201,14 +302,14 @@ that comes with the name, are below.
   CrossFX neither ships nor downloads it. The interface is set in Manrope (SIL Open Font
   License), which is built in. The "Interface font" choice in Settings, General tab, offers
   Gilroy to anyone who bought it: add the font files, or have them installed in the system.
-- **The notices of RNNoise, of the fonts and of the Rust crates ship.** The licences of RNNoise, of the Noto and
-  Manrope faces and of egui's built-in fonts (Ubuntu Light, Hack, egui's icons) are installed by
-  every package, beside CrossFX's own, with `THIRD-PARTY-NOTICES.txt`: the licence and copyright
-  notices of the Rust crates compiled into the binary, generated from `Cargo.lock` and kept current
-  by a test.
+- **The notices of RNNoise, of the fonts and of the Rust crates ship.** The licences of RNNoise, of
+  the Noto and Manrope faces and of egui's built-in fonts (Ubuntu Light, Hack, egui's icons) are
+  installed by every package, beside CrossFX's own, with `THIRD-PARTY-NOTICES.txt`: the licence and
+  copyright notices of the Rust crates compiled into the binary, generated from `Cargo.lock` and
+  kept current by a test.
 - **The Windows interface language follows the user's list of preferred languages:** the first
-  language in it that CrossFX has a table for, which is Windows' own rule for applications, and
-  not merely the display language. `--language=` and the language switch in Settings still override it.
+  language in it that CrossFX has a table for, which is Windows' own rule for applications, and not
+  merely the display language. `--language=` and the language switch in Settings still override it.
 - **The program is called CrossFX, on Linux and on Windows.** Up to 0.5.0 it was the FxSound
   Linux port, packaged as `fxsound-linux`. "FxSound" now means only the original FxSound by
   FxSound LLC: its driver, FxSound Speakers, the presets taken from it, and the "Like the original

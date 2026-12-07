@@ -52,9 +52,10 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
 - **A preset for each application** on Linux: a game on Gaming, a browser on Volume Boost, a voice
   chat's microphone on Headset, all at the same time.
 - **Stays out of the way.** Closing the window leaves CrossFX processing from the tray; it starts
-  with your session if you ask, and it speaks 30 languages, the interface following your system's.
+  with your session if you ask, it has global keyboard shortcuts for the commands you use most if
+  you set them, and it speaks 30 languages, the interface following your system's.
 - **Private.** No telemetry. CrossFX contacts nothing on the network, except GitHub to look for a
-  newer version, if you allow it.
+  newer version, if you allow it, and then it sends nothing about you or your computer.
 
 ## Install
 
@@ -186,8 +187,9 @@ sudo ./crossfx-1.1.0-x86_64/install.sh        # /usr/local unless you name anoth
    previous default back when CrossFX stops; on Windows it plays through a virtual device ([sound
    modes](#sound-modes-on-windows)) and gives your default back when it stops.
 3. **Shape the sound.** Move the effect sliders; flip the effect column to the equalizer's own
-   controls with the button at its top; a right click on a slider puts it back to its default. Edits
-   are kept as unsaved changes until you save the preset under a name in the window's menu, and a
+   controls with the button at its top; a right click or a double-click on a slider puts it back to
+   its default. Edits are kept as unsaved changes until you save the preset under a name in the
+   window's menu (or take them back with **Undo Preset Changes**, beside the preset list), and a
    crash loses at most a minute.
 4. **Close the window when you like.** CrossFX goes on from the tray, whose menu has **Open** and
    **Exit**. The power button switches all processing off and hands the sound back to your devices;
@@ -196,6 +198,13 @@ sudo ./crossfx-1.1.0-x86_64/install.sh        # /usr/local unless you name anoth
    for the device lists, the microphone, the language, the browser script and the experimental
    options. The interface font is Manrope; if you have bought Gilroy, the original's typeface, add
    its files under Settings > General > Interface font. CrossFX neither ships nor downloads it.
+
+**Keyboard shortcuts** are set in Settings > General > Keyboard shortcuts, for the power, the window,
+the next and the previous preset, the next playback device and the next speed mode; none is set
+until you set one. On Windows, click a row and press the keys you want, such as Ctrl+Alt+P: CrossFX
+tells you if Windows or another program already has that shortcut. On Linux the desktop asks you for
+the keys through its shortcuts portal, where it has one; otherwise bind the commands in your
+compositor, as the Hyprland recipe in [ARCHITECTURE.md](ARCHITECTURE.md) does.
 
 CrossFX can be driven without its window: `crossfx --help` lists every option, and
 `crossfx --status --json` says what it is doing. On Windows, wherever this page says `crossfx`, type
@@ -351,6 +360,16 @@ which shares no name with the original's. The FxSound driver that CrossFX instal
 the original installs are the same driver; CrossFX never installs it while the original is
 installed, and never removes it while the original is installed.
 
+## Updates
+
+CrossFX does not update itself. On Windows it asks once whether it may look for a newer version;
+say yes and it asks GitHub for the latest release at most once a day, and tells you when there is
+one, with a button that opens its page. The request carries nothing about you or your computer, not
+even the version you run, and nothing is downloaded. Say no, or close the question, and CrossFX
+never contacts the network. The switch, a **Check now** button and the last result are in Settings >
+Help. On Linux the check is off and your package manager updates CrossFX; to use the check, turn it
+on there and install `curl`.
+
 ## Troubleshooting
 
 **There is no sound.** When CrossFX is not processing, it says why: in the window and, on Windows,
@@ -359,6 +378,14 @@ own below: no virtual playback device, the original FxSound running, a device in
 If CrossFX says nothing is wrong, check that the output device picked in its window is the one you
 listen on. If the sound went silent after CrossFX was ended abnormally, choose your speakers again
 in Settings > System > Sound.
+
+**A monitor, a dock or a headset went away and came back.** While it is away CrossFX plays on the
+next device; when it returns, CrossFX gives the sound back to it, however low it ranks, unless you
+picked another device meanwhile or a better-ranked one was connected. On Windows a monitor's sound
+(HDMI or DisplayPort, however it is connected) gets 2.5 seconds of silence before the sound moves,
+since the monitor goes a moment before Windows says the PC is sleeping, and after a wake CrossFX
+waits up to 5 seconds for what went with the sleep. If the sound stays where it is, pick the device
+in the window's list.
 
 **CrossFX says it has no virtual playback device.** On Windows it needs the FxSound driver or a
 virtual cable ([sound modes](#sound-modes-on-windows)): run the setup program again and tick the
@@ -451,6 +478,13 @@ notification (if it had run for at least a minute, and no more than once in ten 
 stop leaves is in `%LOCALAPPDATA%\CrossFX`: `last-panic.txt` (the message, place, thread, version
 and time of the last panic) and `guard.log`. Attach them to a report; CrossFX sends nothing
 anywhere.
+
+The simplest report to attach is **Settings > Help > Save diagnostics…**: it writes one text file,
+where you choose, with the versions, the kind of installation, what `--status --json` and
+`--self-test` say, your audio devices with their states, the last panic and the end of the guard's
+log. It leaves out your settings, your home folder's path and anything that looks like a secret, and
+CrossFX sends it nowhere, but it names your audio devices and the programs that use them: look
+through it before you attach it.
 
 `crossfx --status --json` says what a running CrossFX is doing, and `crossfx --self-test` checks an
 installation without sound or a display. On Windows, this line in a Command Prompt saves the first

@@ -164,6 +164,38 @@ normal speed, so start both the same way. To remove the script, delete "CrossFX 
 manager: uninstalling CrossFX does not remove it (players then play at normal speed). The script's
 key, browser.toml in %LOCALAPPDATA%\CrossFX, stays behind on purpose, like the settings.
 
+KEYBOARD SHORTCUTS
+
+Settings > General > Keyboard shortcuts runs six commands from anywhere: the power, the window, the
+next and the previous preset, the next playback device and the next speed mode. None is set until
+you set one. Click a row (or press Enter in it) and press the keys: a letter or a digit with at
+least two of Ctrl, Alt, Shift and Win; F1 to F12, an arrow, Insert, Delete, Home, End, Page Up, Page
+Down or a numeric-pad key with at least one of Ctrl, Alt and Win; or F13 to F24 alone. Esc cancels,
+Backspace or Delete clears the row. A shortcut that Windows keeps for itself, that another row has
+or that another program holds is refused, with the reason under the row, and the old one stays.
+CrossFX installs no keyboard hook. On a keyboard layout with AltGr, Ctrl+Alt with a letter is also
+what AltGr with that letter types, so such a shortcut takes that character from every program.
+
+UPDATES
+
+CrossFX does not update itself. The first time its window appears it asks whether it may look for a
+newer version once a day; closing the question counts as no. If you say yes, it asks GitHub
+(api.github.com, over HTTPS) for the latest release, at most once in 24 hours, and tells you once
+when there is a newer one, with a button that opens its page. The request carries nothing about you
+or your computer, not even the version you run, and nothing is downloaded. The switch, "Check now"
+and the last result are in Settings > Help; when CrossFX last asked is in update-check.toml in
+%LOCALAPPDATA%\CrossFX, which uninstalling removes.
+
+DEVICES THAT GO AWAY AND COME BACK
+
+A monitor that goes to sleep, a dock or a headset that is switched off takes its sound device with
+it, and CrossFX plays on the next one meanwhile. When the device is back, CrossFX gives the sound to
+it again, however low it ranks in the priority list, unless you picked another device meanwhile or
+a better-ranked one was connected. A monitor's audio (HDMI or DisplayPort) goes a moment before
+Windows says the PC is sleeping, so CrossFX waits 2.5 seconds in silence for it before it moves the
+sound to the speakers; after a wake every lane waits up to 5 seconds, once, for the device that
+went with the sleep.
+
 WHAT IS IN THIS FOLDER
 
   crossfx.exe       the program
@@ -190,8 +222,9 @@ The setup program and the .msi install CrossFX into Program Files, and only ther
 account on the computer; it can be uninstalled from the list of installed apps in Windows Settings.
 Uninstalling removes the shortcuts, the start-up entry of the account that uninstalls and what
 CrossFX keeps for itself in %LOCALAPPDATA%\CrossFX (the notifications' icon, the crash guard's
-restart mark and logs, the last crash report, the level CrossFX left on the FxSound device,
-unfinished temporary files). It keeps your settings in %APPDATA%\CrossFX and,
+restart mark and logs, the last crash report, the record of the update check, the level CrossFX
+left on the FxSound device, unfinished temporary files). It keeps your settings in %APPDATA%\CrossFX
+and,
 in %LOCALAPPDATA%\CrossFX, the files that hold your own choices: the browser script's key
 (browser.toml) and the record of the default devices (claimed-defaults.toml,
 fxvad-defaults-done.toml). An upgrade keeps everything. The setup program asks whether to remove
@@ -209,7 +242,11 @@ every login.
 
 After an unexpected stop CrossFX restarts itself once and says so. What a stop leaves, the last
 panic's message and the crash guard's log, is in %LOCALAPPDATA%\CrossFX (last-panic.txt,
-guard.log): attach them to a report. CrossFX sends nothing anywhere.
+guard.log): attach them to a report. The simplest report is the one that Settings > Help > Save
+diagnostics... writes: one text file, where you choose, with the versions, what --status --json
+and --self-test say, your audio devices and the end of those two files. It leaves out your settings
+and anything that looks like a secret, but it names your audio devices and the programs that use
+them, so look through it before you attach it. CrossFX sends nothing anywhere.
 
 Source code, issues and releases: https://github.com/blackixxce12/CrossFX
 
@@ -392,6 +429,41 @@ Tampermonkey, Violentmonkey и ScriptCat скрипт никогда не обн
 не убирает (плееры тогда играют с обычной скоростью). Ключ скрипта, файл browser.toml в
 %LOCALAPPDATA%\CrossFX, намеренно остаётся, как и настройки.
 
+ГОРЯЧИЕ КЛАВИШИ
+
+«Настройки > Общие > Горячие клавиши» запускают из любого окна шесть команд: питание, окно,
+следующий и предыдущий шаблон, следующее устройство вывода и следующий режим скорости. Пока вы
+ничего не назначили, ни одно сочетание не действует. Щёлкните строку (или нажмите в ней Enter) и
+нажмите нужные клавиши: букву или цифру вместе по меньшей мере с двумя из Ctrl, Alt, Shift и Win;
+F1–F12, стрелку, Insert, Delete, Home, End, Page Up, Page Down или клавишу цифровой панели вместе
+по меньшей мере с одной из Ctrl, Alt и Win; либо F13–F24 без других клавиш. Esc отменяет запись,
+Backspace или Delete очищает строку. Сочетание, которое Windows оставляет за собой, которое уже
+назначено в другой строке или занято другой программой, не принимается: причина написана под
+строкой, а прежнее сочетание остаётся. CrossFX не ставит перехватчик клавиатуры. В раскладках с
+AltGr сочетание Ctrl+Alt с буквой вводит и то, что вводит AltGr с этой буквой, поэтому такое
+сочетание отнимет этот символ у всех программ.
+
+ОБНОВЛЕНИЯ
+
+CrossFX сам не обновляется. Когда его окно появляется впервые, он спрашивает, можно ли раз в день
+проверять, не вышла ли новая версия; если закрыть вопрос, это считается ответом «Нет». Если вы
+согласились, CrossFX не чаще раза в сутки спрашивает у GitHub (api.github.com, по HTTPS) о
+последнем выпуске и один раз сообщает, что вышла более новая версия: кнопка в сообщении открывает
+страницу выпуска. В запросе нет сведений ни о вас, ни о вашем компьютере, даже номера вашей версии,
+и ничего не скачивается. Переключатель, кнопка «Проверить сейчас» и результат последней проверки —
+в «Настройки > Справка»; когда CrossFX спрашивал в последний раз, записано в update-check.toml в
+%LOCALAPPDATA%\CrossFX, и при удалении этот файл убирается.
+
+УСТРОЙСТВА, КОТОРЫЕ ПРОПАДАЮТ И ВОЗВРАЩАЮТСЯ
+
+Монитор, ушедший в сон, док-станция или выключенная гарнитура уносят с собой звуковое устройство, а
+пока его нет, CrossFX играет на следующем. Когда устройство вернулось, CrossFX снова отдаёт звук
+ему, как бы низко оно ни стояло в списке приоритетов, если только за это время вы не выбрали другое
+устройство и не подключили устройство выше по списку. Звук монитора (HDMI или DisplayPort)
+пропадает чуть раньше, чем Windows сообщает о сне, поэтому CrossFX ждёт его 2,5 секунды в тишине и
+лишь потом переводит звук на колонки; после пробуждения каждый тракт один раз ждёт до 5 секунд
+устройство, пропавшее вместе со сном.
+
 СОДЕРЖИМОЕ ЭТОЙ ПАПКИ
 
   crossfx.exe       сама программа
@@ -420,8 +492,8 @@ Tampermonkey, Violentmonkey и ScriptCat скрипт никогда не обн
 учётных записей компьютера; удалить его можно из списка установленных приложений в параметрах
 Windows. При удалении убираются ярлыки, запись автозапуска той учётной записи, из которой идёт
 удаление, и то, что CrossFX хранит для себя в %LOCALAPPDATA%\CrossFX (значок уведомлений, отметка
-о перезапуске после сбоя и журналы, отчёт о последнем сбое, запись о громкости, которую CrossFX
-оставил на устройстве FxSound, недописанные временные файлы). Остаются
+о перезапуске после сбоя и журналы, отчёт о последнем сбое, запись о проверке обновлений, запись о
+громкости, которую CrossFX оставил на устройстве FxSound, недописанные временные файлы). Остаются
 ваши настройки в %APPDATA%\CrossFX, а в %LOCALAPPDATA%\CrossFX — файлы с вашим собственным
 выбором: ключ скрипта для браузера (browser.toml) и запись об устройствах по умолчанию
 (claimed-defaults.toml, fxvad-defaults-done.toml). При обновлении сохраняется всё. Программа
@@ -439,7 +511,11 @@ Windows. При удалении убираются ярлыки, запись �
 
 После неожиданной остановки CrossFX один раз запускается сам и сообщает об этом. То, что
 остаётся после остановки, — сообщение о последнем сбое и служебный журнал — лежит в
-%LOCALAPPDATA%\CrossFX (last-panic.txt, guard.log): приложите эти файлы к сообщению об ошибке.
-CrossFX ничего никуда не отправляет.
+%LOCALAPPDATA%\CrossFX (last-panic.txt, guard.log): приложите эти файлы к сообщению об ошибке. Проще
+всего приложить отчёт, который пишет кнопка «Настройки > Справка > Сохранить диагностику...»: один
+текстовый файл в выбранное вами место, с версиями, ответами --status --json и --self-test, вашими
+звуковыми устройствами и концом этих двух файлов. Ваших настроек и всего, что похоже на секрет, в
+нём нет, но есть названия ваших звуковых устройств и использующих их программ, поэтому просмотрите
+его, прежде чем прикладывать. CrossFX ничего никуда не отправляет.
 
 Исходный код, сообщения об ошибках и выпуски: https://github.com/blackixxce12/CrossFX
