@@ -68,7 +68,7 @@ pub struct Chrome {
     pub power: ChromeButton,
     /// Switch between Pro and Lite.
     pub flip: ChromeButton,
-    /// Minimise to tray.
+    /// Minimise.
     pub minimize: ChromeButton,
     /// Close.
     pub close: ChromeButton,

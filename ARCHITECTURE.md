@@ -513,9 +513,10 @@ Other users and other programs are handled by rules of their own:
 - **Another program processing the FxSound device.** A program that keeps taking the default device
   back from the lane (three moves within ten seconds) is fighting it: the lane stands aside by
   itself and offers "Try again" (N8). A program that plays both to the FxSound device and to the
-  lane's real device may be processing the same sound: CrossFX goes on, names it and offers "Step
-  aside for …" (N10). The answer is kept in `known_processors`, and for a program on that list the
-  lane stands aside without asking while the program plays there.
+  lane's real device may be processing the same sound: once it has done so for ten seconds, CrossFX
+  goes on, names it and offers "Step aside for …" (N10); the notice goes when the program ends. The
+  answer is kept in `known_processors`, and for a program on that list the lane stands aside without
+  asking while the program plays there.
 - **Exclusive mode.** When another application holds a device in exclusive mode
   (`AUDCLNT_E_DEVICE_IN_USE`), the lane stops, hands the default back and waits, without a retry on
   a timer, until the device or the session changes or the user clicks "Try again" in the notice
@@ -1016,14 +1017,19 @@ usually bound to `Super+Q`) hide the window while the audio keeps processing; th
 the system tray, and the tray's **Open** or `crossfx --show` bring the window back. **Exit** in the
 tray menu or `crossfx --quit` are the only ways out. This is what the original FxSound for Windows
 does too — with the difference that a Wayland client cannot unmap its own toplevel, so "hide" here
-really destroys the window and recreates it on demand. The minimise button hides the window into the
-tray as well while a tray icon is there to come back from (Hyprland and sway have no minimised state
-to put it in); on a desktop with no tray, such as GNOME without an AppIndicator extension, it
-minimises the window as the original does, instead of making it vanish, and `crossfx --show` or
-launching CrossFX again brings a minimised window back (on Wayland as a fresh window in its place,
-since an application cannot take its own window out of the minimised state there). CrossFX quit with
-its window in the tray starts in the tray next time, unless it is started with `--show` or no tray
-icon comes up to be in, when the window comes up minimised after a few seconds.
+really destroys the window and recreates it on demand. The minimise button minimises the window, as
+the original's does, on Windows and where `XDG_CURRENT_DESKTOP` names a desktop with a minimised
+state and a list of windows (KDE, GNOME, XFCE, X-Cinnamon, MATE, LXQt, LXDE, Budgie, Pantheon,
+Unity, Deepin, UKUI or COSMIC). Elsewhere, on Hyprland, sway and the other tiling compositors, which
+have no such state, and on a desktop CrossFX does not know, it hides the window into the tray while
+a tray icon is there to come back from, and minimises it when there is none. A minimised window
+draws nothing, counts as out of sight for the notices, and does not make the next start begin in the
+tray; the taskbar's *Close window* hides it as ✕ does. The tray's click, `--toggle-window`, a
+keyboard shortcut, `crossfx --show` and launching CrossFX again bring it back (on Wayland as a fresh
+window in its place, since an application cannot take its own window out of the minimised state
+there). CrossFX quit with its window in the tray starts in the tray next time, unless it is started
+with `--show` or no tray icon comes up to be in, when the window comes up minimised after a few
+seconds.
 
 Fullscreen (Hyprland's `fullscreen` dispatcher, Super+F in many configurations) and maximised
 windows scale the fixed design up to fit the monitor and centre it; the app never draws into a
@@ -1504,13 +1510,28 @@ browser allows it, and by CrossFX otherwise.
   been asked for, CrossFX listens for it in this run and, `browser.toml` being there, in later ones.
   `--speed-mode`, D-Bus and a mode remembered from the last run still choose a mode, which is then
   shown as chosen.
+- **When the script no longer answers.** The script asks only on a page with a player: twice a
+  second while it plays, every five seconds while it is paused. While none asks, and one was seen
+  before or a rate mode is in effect, the engine looks once a second whether a known browser
+  (`crossfx_core::browsers`; Tor Browser is left out) can be heard through CrossFX: on Windows a
+  session on the captured virtual device whose own meter is above -60 dBFS, on Linux a stream that
+  runs. A browser that records from a microphone is in a call and does not count. Fifteen seconds of
+  such sound within thirty, with no question meanwhile, make `browser.script_silent` true: the modes
+  are greyed as above, and a click says to reload the page (F5), to restart the browser or to
+  install the script again. With a rate mode in effect the same is said once after five seconds. The
+  first question of any script ends it. Nothing is judged in the server's first twenty seconds, when
+  a script may still be looking for it. Only who plays, how loud, and who records is read; nothing
+  of it is kept or logged (`crates/crossfx-app/src/app/speed/watch.rs`,
+  `crates/crossfx-audio/src/wasapi/browsers.rs`).
 - **What it needs:** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
   profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow
   User Scripts" switch turned on once (Opera: Developer mode as well). In Firefox, ScriptCat needs
   its user scripts permission allowed once, in about:addons > ScriptCat > Permissions.
 - **Installing:** Settings > Browser > *Install the browser script…* opens a CrossFX page in your
   default browser, and the manager asks you once to press *Install*. *Copy link* gives the same page
-  for another browser. Reload the tabs that were already open. The script never updates itself:
+  for another browser. Then reload the tabs with players (F5); if the speed does not change, close
+  the browser completely and open it again. From the moment a manager has fetched the script until
+  one answers, the page, the window and Settings > Browser say so. The script never updates itself:
   when a CrossFX update brings a new one, Settings > Browser offers *Update the browser script…*,
   which is the same single press.
 - **Browsers:** checked in December 2026 in Brave, Microsoft Edge and Firefox Nightly on Windows 11,
@@ -1594,7 +1615,8 @@ has the details under `speed_mode.browser`:
   (the window says which port CrossFX took instead);
 - `frames` and `playing` count the tabs and frames that poll (a closed one for up to 90 s more) and
   the players at the mode's speed;
-  `script` and `oldest_script` the revisions served and polling;
+  `script` and `oldest_script` the revisions served and polling; `script_silent` is true while a
+  browser plays and the script, seen before, does not answer;
 - `duplicates` above 0: the script is installed in two managers of one profile, keep it in one;
   `unsupported_handlers` or `stale_install_fetches` above 0: a manager CrossFX does not support
   (such as Greasemonkey) has the script, remove it there; `late` counts the frames where the
@@ -1930,16 +1952,16 @@ capture, a moment of digital silence; `crossfx-audio`'s `wasapi::live`) run only
 `CROSSFX_LIVE_TESTS=1` in the environment, as in CI, and otherwise say that they were skipped: a
 developer's machine may have a CrossFX at work. The ignored tests are live checks run by hand.
 
-Verified end to end on Linux: the window opens on Wayland at the original's exact geometry, a preset loads
-from disk and drives both the sliders and the equalizer curve, the Settings pane opens, the CLI
-parses every original option and reaches a running instance over the control socket, audio rendered
-offline through `cargo run -p crossfx-dsp --example process_wav` measures the preset's equalizer
-curve back out of the rendered file, and on a live PipeWire session the sink is published as
-**CrossFX (Output)**, claims the session default, accepts a stream, and hands processed samples to
-the chosen output device. Verified on Hyprland 0.56 as well: the window survives on a hidden
+Verified end to end on Linux: the window opens on Wayland at the original's exact geometry, a preset
+loads from disk and drives both the sliders and the equalizer curve, the Settings pane opens, the
+CLI parses every original option and reaches a running instance over the control socket, audio
+rendered offline through `cargo run -p crossfx-dsp --example process_wav` measures the preset's
+equalizer curve back out of the rendered file, and on a live PipeWire session the sink is published
+as **CrossFX (Output)**, claims the session default, accepts a stream, and hands processed samples
+to the chosen output device. Verified on Hyprland 0.56 as well: the window survives on a hidden
 workspace without tripping the compositor's "not responding" watchdog (the control socket keeps
-answering while the surface is unmapped), ✕ / minimise / `killactive` hide to the tray and
-`crossfx --show` brings a fresh, fully painted window back, the hamburger menu opens with the
+answering while the surface is unmapped), ✕, the minimise button and `killactive` hide to the tray
+and `crossfx --show` brings a fresh, fully painted window back, the hamburger menu opens with the
 original's items, and picking a microphone moves the session default source to **CrossFX (Input)**
 and hands it back afterwards.
 

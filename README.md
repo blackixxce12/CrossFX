@@ -296,11 +296,13 @@ the browser. Choose a mode with the four buttons in the Pro view's title bar, in
 menu or in the tray; Settings > Browser sets each mode's speed and the reverb's strength, and
 whether the mode is remembered after a restart.
 
-**Until the script has connected for the first time, Slowed, Speed and Slowed + Reverb are grey**
-in the title bar, the Lite view's menu and the tray. A click on one does not choose it: CrossFX
-says that the browser script is to be installed and offers the button for it (the tray offers
-*Install the browser script…*). The script connects the first time a page with a player is open in
-a browser that has it; from then on the buttons are ordinary, with no restart. A mode chosen with
+**Until the script has connected for the first time, Slowed, Speed and Slowed + Reverb are grey** in
+the title bar, the Lite view's menu and the tray. A click on one does not choose it: CrossFX says
+that the browser script is to be installed and offers the button for it (the tray offers *Install
+the browser script…*). The script connects the first time a page with a player is open in a browser
+that has it; from then on the buttons are ordinary, with no restart. They turn grey again if a
+browser plays through CrossFX for a while and the script does not answer: reload the page with the
+player (F5), restart the browser, or install the script again if it was removed. A mode chosen with
 `--speed-mode` or remembered from the last run is shown as chosen all the same.
 
 - **Script manager.** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
@@ -310,9 +312,10 @@ a browser that has it; from then on the buttons are ordinary, with no restart. A
   is not supported: if you installed the script in Greasemonkey, remove it there and use
   Tampermonkey, Violentmonkey or ScriptCat.
 - **Installing:** Settings > Browser > *Install the browser script…* opens a CrossFX page in your
-  default browser, and the manager asks you once to press *Install*. Reload the tabs that were
-  already open. The script never updates itself: when a CrossFX update brings a new one, Settings >
-  Browser offers *Update the browser script…*, which is the same single press.
+  default browser, and the manager asks you once to press *Install*. Then reload the tabs with
+  players (F5); if the speed does not change, close the browser completely and open it again. The
+  script never updates itself: when a CrossFX update brings a new one, Settings > Browser offers
+  *Update the browser script…*, which is the same single press.
 - **Browsers:** checked in December 2026 in Brave, Microsoft Edge and Firefox Nightly on Windows 11,
   with all three managers. Chrome, Firefox's other versions, Opera, Vivaldi and the other Chromium
   and Gecko browsers should work. CrossFX's CI runs the script by itself, without a manager, in the
@@ -325,7 +328,9 @@ a browser that has it; from then on the buttons are ordinary, with no restart. A
 - **Privacy:** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
   25463) for its browser script; nothing is reachable from the network and nothing leaves the
   computer. In Tampermonkey, Violentmonkey and ScriptCat the script never updates itself from that
-  port. CrossFX answers only programs of your own account.
+  port. CrossFX answers only programs of your own account. While the script says nothing, CrossFX
+  looks once a second at whether a browser plays sound through it (and not into a call), to tell
+  you that the script does not answer; it never looks at what is played and keeps nothing of it.
 - **Turning it off:** untick Settings > Browser > *Show the speed modes*. To remove the script,
   delete "CrossFX speed modes" in the manager: uninstalling CrossFX does not remove it, and without
   CrossFX it leaves every player at normal speed.
@@ -441,18 +446,22 @@ does not retry on a timer, but it also tries again by itself when the device cha
 ([above](#crossfx-and-the-original-fxsound)).
 
 **Another program may also be processing the FxSound device.** If a notice says so, **Step aside**
-makes CrossFX leave the device to it, so that nothing is processed twice.
+makes CrossFX leave the device to it, so that nothing is processed twice. The notice goes by itself
+when that program ends.
 
 **The speed modes are grey.** No browser script has connected yet: install it with Settings >
 Browser > *Install the browser script…* (or the button that a click on a grey mode offers), press
 *Install* in the manager, and open a page with a player. They are ordinary buttons as soon as the
-script has connected once.
+script has connected once. If they were ordinary before, the script no longer answers: reload the
+page with the player (F5), close the browser completely and open it again, or install the script
+again.
 
-**The speed modes do not change the speed.** Settings > Browser says what CrossFX sees, and below
-it the checks that usually explain it: the manager's "Allow User Scripts" switch, its site access
-("On all sites"), the script turned on, not a private window, the tabs reloaded. *Check* opens a
-page that tests the script in that browser. On Windows, a browser started as administrator beside a
-CrossFX that is not may get no answer and play at normal speed: start both the same way.
+**The speed modes do not change the speed.** Settings > Browser says what CrossFX sees, and below it
+the checks that usually explain it: the manager's "Allow User Scripts" switch, its site access ("On
+all sites"), the script turned on, not a private window, the tabs reloaded (F5) after installing, or
+the browser closed completely and opened again. *Check* opens a page that tests the script in that
+browser. On Windows, a browser started as administrator beside a CrossFX that is not may get no
+answer and play at normal speed: start both the same way.
 
 **The microphone is quiet, or echo is heard.** See [the microphone](#the-microphone): calibrate
 again, raise the makeup gain, or choose the echo reference.

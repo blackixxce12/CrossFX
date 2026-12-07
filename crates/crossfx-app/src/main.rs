@@ -50,11 +50,15 @@
 //!
 //! The original hides to the tray on ✕ and on the compositor's close request, and quits only from
 //! the tray's Exit (`docs/spec/01-window-layout.md` §7); its minimise button minimises
-//! (`ShowWindow(SW_MINIMIZE)`, `FxMainWindow.cpp:579-585`). Here the minimise button hides to the
-//! tray too while a tray icon is there to come back from — a Wayland compositor such as Hyprland
-//! or sway has no minimised state to put a window in — and minimises the window as the original
-//! does when there is none (0.4.0 audit #43), so that it cannot vanish on a GNOME session without
-//! the AppIndicator extension. ✕ hides either way: CrossFX processes the whole session's sound,
+//! (`ShowWindow(SW_MINIMIZE)`, `FxMainWindow.cpp:579-585`). So does the one here, on Windows and
+//! on a Linux desktop that has a minimised state and a list of windows to come back from
+//! ([`desktop_minimises`]; 1.1.0 hid to the tray with both buttons, finding o6). On Hyprland, sway
+//! and the other tiling compositors, which have no minimised state to put a window in, and on a
+//! desktop CrossFX does not know, it hides to the tray while a tray icon is there to come back
+//! from, and minimises when there is none (0.4.0 audit #43). A minimised window is still there:
+//! eframe runs [`Shell`]'s `logic` for it and no frame, at the keepalive's pace; it counts as out
+//! of sight for the notices and the microphone's meters; the tray's click and `--toggle-window`
+//! bring it back rather than hide it; and a start finds it open, not in the tray. ✕ hides either way: CrossFX processes the whole session's sound,
 //! and a close that quit would stop it; with no tray the one-time notice says how to get the
 //! window back (`crossfx --show`, or launching CrossFX again). Either brings a minimised window
 //! back too: out of the minimised state on X11, and on Wayland, where a client cannot do that,
@@ -556,8 +560,9 @@ fn main() -> eframe::Result<()> {
 /// Why a window run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum WindowExit {
-    /// Hide to the tray: ✕, the minimise button, `--hide`/`--toggle-window`, the tray's left
-    /// click, or the compositor's close request. The engine keeps running.
+    /// Hide to the tray: ✕, the minimise button where it hides ([`minimise_action`]),
+    /// `--hide`/`--toggle-window`, the tray's left click, or the close request of the compositor
+    /// or of Windows' taskbar. The engine keeps running.
     #[default]
     Hidden,
     /// Leave: the tray's Exit item or `crossfx --quit`.
@@ -1298,6 +1303,50 @@ struct Shell<'a> {
     minimised: bool,
     /// Whether the window had the focus at the last frame, to see it come back.
     was_focused: Option<bool>,
+    /// When the window was last asked to minimise.
+    minimise_asked: Option<Instant>,
+}
+
+/// Whether `request` shows the window there is: asked to, or a toggle — the tray's click,
+/// `--toggle-window`, a keyboard shortcut — of a `minimised` one, which is not on screen.
+const fn shows(request: WindowRequest, minimised: bool) -> bool {
+    request.show || (minimised && request.toggle && !request.hide)
+}
+
+/// How long a window asked to minimise may take to say that it did (X11, where the window manager
+/// answers in its own time).
+const MINIMISE_SETTLE: Duration = Duration::from_secs(1);
+
+/// What is known of whether the window is minimised.
+#[derive(Debug, Clone, Copy)]
+struct Minimised {
+    /// As the shell last had it.
+    record: bool,
+    /// The system's word; `None` on Wayland, which never tells.
+    reported: Option<bool>,
+    /// It was asked to minimise a moment ago.
+    asked_lately: bool,
+    /// It has just got the focus, or the pointer pressed in it.
+    touched: bool,
+}
+
+/// Whether the window is minimised: by the system's word where there is one, else by the shell's
+/// own record until the window is touched again.
+const fn is_minimised(known: &Minimised) -> bool {
+    match known.reported {
+        Some(true) => true,
+        Some(false) => known.record && known.asked_lately && !known.touched,
+        None => known.record && !known.touched,
+    }
+}
+
+/// Whether the window runs on Wayland, where nobody says that it is minimised and it cannot come
+/// back by itself. A Win32 window does both at its own program's word.
+fn on_wayland() -> bool {
+    #[cfg(target_os = "linux")]
+    return wayland_session(|name| std::env::var_os(name));
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// What `--show`, a bare relaunch or D-Bus `Show()` does to the window there is ([`show_action`]).
@@ -1432,6 +1481,7 @@ impl<'a> Shell<'a> {
             compositor_sized: false,
             confirm: None,
             minimised: false,
+            minimise_asked: None,
             was_focused: None,
         }
     }
@@ -1440,20 +1490,15 @@ impl<'a> Shell<'a> {
     ///
     /// Hiding and quitting both close the window — the difference is what [`Runtime::exit`]
     /// says when `run_native` returns. `show` wins over `hide`, and `toggle` on a window that is
-    /// showing means hide.
+    /// showing means hide; on a minimised one it means show.
     fn apply_window_request(&mut self, ctx: &egui::Context, request: WindowRequest) {
         if request.quit {
             self.rt.exit = WindowExit::Quit;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        if request.show {
-            #[cfg(target_os = "linux")]
-            let wayland = wayland_session(|name| std::env::var_os(name));
-            // A Win32 window is taken out of the minimised state at its own program's word.
-            #[cfg(windows)]
-            let wayland = false;
-            match show_action(self.minimised, wayland) {
+        if shows(request, self.minimised) {
+            match show_action(self.minimised, on_wayland()) {
                 ShowAction::Focus => ctx.send_viewport_cmd(egui::ViewportCommand::Focus),
                 ShowAction::Restore => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1478,33 +1523,58 @@ impl<'a> Shell<'a> {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// The title bar's minimise button: [`minimise_action`] for the tray there is now.
+    /// The title bar's minimise button: [`minimise_action`] for this desktop and the tray there is
+    /// now.
     fn minimise(&mut self, ctx: &egui::Context) {
-        match minimise_action(self.rt.tray_visible()) {
+        match minimise_action(has_minimised_state(), self.rt.tray_visible()) {
             MinimiseAction::HideToTray => Self::hide(ctx),
-            MinimiseAction::Minimise => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                self.set_minimised(true);
-            }
+            MinimiseAction::Minimise => self.minimise_window(ctx),
         }
+    }
+
+    fn minimise_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        self.minimise_asked = Some(Instant::now());
+        self.set_minimised(true);
     }
 
     /// The window went into the minimised state or out of it: the shell's own record for
     /// `--show`, and the app's, which weighs the notices of changes made out of sight.
     fn set_minimised(&mut self, minimised: bool) {
+        if cfg!(windows) && self.minimised && !minimised {
+            // The display's scale may have changed meanwhile: the size goes out again.
+            self.applied_size = None;
+        }
         self.minimised = minimised;
         self.rt.app.set_window_minimised(minimised);
     }
 
-    /// Notice the window coming back from minimised by the user's own hand — the dock, the
-    /// taskbar, Alt+Tab: it has the focus again, or the pointer pressed in it. The app is told of
-    /// the focus.
+    /// Notice the window minimised, or back from it, by the user's own hand — the dock, the
+    /// taskbar, Alt+Tab, Win+D ([`is_minimised`]). The app is told of the focus.
     fn follow_minimised(&mut self, ctx: &egui::Context) {
-        let (focused, pressed) = ctx.input(|i| (i.viewport().focused, i.pointer.any_pressed()));
-        if self.minimised && (pressed || (focused == Some(true) && self.was_focused == Some(false)))
-        {
-            self.set_minimised(false);
+        let (reported, focused, pressed) = ctx.input(|i| {
+            (
+                i.viewport().minimized,
+                i.viewport().focused,
+                i.pointer.any_pressed(),
+            )
+        });
+        let minimised = is_minimised(&Minimised {
+            record: self.minimised,
+            reported: reported.filter(|_| !on_wayland()),
+            asked_lately: self
+                .minimise_asked
+                .is_some_and(|asked| asked.elapsed() < MINIMISE_SETTLE),
+            touched: pressed || (focused == Some(true) && self.was_focused == Some(false)),
+        });
+        if minimised != self.minimised {
+            self.set_minimised(minimised);
         }
+        let tray = self.rt.tray_visible();
+        let state = &mut self.rt.app.state;
+        state.close_hides_to_tray = tray;
+        state.minimise_hides_to_tray =
+            minimise_action(has_minimised_state(), tray) == MinimiseAction::HideToTray;
         self.was_focused = focused;
         self.rt.app.set_window_focused(focused != Some(false));
         let covered = self.pane_open() || self.menu.open;
@@ -2362,7 +2432,11 @@ impl eframe::App for Shell<'_> {
         // A start in the tray that found no tray icon: minimised where the compositor has such a
         // thing, or into the tray after all should an icon have come up since.
         if std::mem::take(&mut self.rt.start_minimised) {
-            self.minimise(ctx);
+            if self.rt.tray_visible() {
+                Self::hide(ctx);
+            } else {
+                self.minimise_window(ctx);
+            }
         }
         self.follow_minimised(ctx);
         let request = self.rt.tick();
@@ -2375,7 +2449,12 @@ impl eframe::App for Shell<'_> {
         // The keepalive: what the producers bring wakes the window on its own (see the module
         // docs), and this is for what nothing announces — a notice due to go, sound starting on a
         // device that was running already. Once a second, sooner when something is due.
-        ctx.request_repaint_after(self.rt.pump_interval(Instant::now()));
+        let mut interval = self.rt.pump_interval(Instant::now());
+        if self.rt.app.calibration_is_live() {
+            // Measured behind a minimised window too, which has no frames.
+            interval = interval.min(FRAME_INTERVAL);
+        }
+        ctx.request_repaint_after(interval);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2458,8 +2537,8 @@ impl eframe::App for Shell<'_> {
             match action {
                 // The original's close button hides to the tray rather than quitting
                 // (`FxMainWindow.cpp:608-616`); Exit in the tray menu is the only way out. Its
-                // minimise button minimises (`:579-585`); here it hides to the tray while there is
-                // one and minimises while there is not (0.4.0 audit #43, see `minimise_action`).
+                // minimise button minimises (`:579-585`), as here wherever there is a minimised
+                // state (see `minimise_action`).
                 UiAction::Close => Self::hide(&ctx),
                 UiAction::Minimise => self.minimise(&ctx),
                 UiAction::DragWindow => ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag),
@@ -2489,7 +2568,7 @@ impl eframe::App for Shell<'_> {
             visualizer_settled: self.scratch.visualizer.is_settled(),
             meters_moved: self.rt.app.meters_moved(),
             calibrating: self.rt.app.calibration_is_live(),
-            out_of_sight: minimised == Some(true) && focused != Some(true),
+            out_of_sight: (minimised == Some(true) || self.minimised) && focused != Some(true),
         };
         if let Some(interval) = frame_interval(&pacing) {
             ctx.request_repaint_after(interval);
@@ -2524,17 +2603,39 @@ enum MinimiseAction {
     Minimise,
 }
 
-/// The minimise button's action (0.4.0 audit #43): into the tray while a tray icon is on screen,
-/// since Hyprland, sway and the other tiling compositors ignore a minimise request and would leave
-/// the window where it is; a real minimise while none is, where hiding would leave nothing on
-/// screen to come back through — CrossFX hid the window on GNOME without AppIndicator, and the
-/// user saw CrossFX vanish with only `crossfx --show` to bring it back.
-const fn minimise_action(tray_visible: bool) -> MinimiseAction {
-    if tray_visible {
+/// The minimise button's action: a real minimise where the desktop `minimises`
+/// ([`has_minimised_state`]; finding o6 of 1.1.0). Elsewhere into the tray while a tray icon is on
+/// screen, since Hyprland, sway and the other tiling compositors ignore a minimise request and
+/// would leave the window where it is; and a minimise while none is, where hiding would leave
+/// nothing on screen to come back through (0.4.0 audit #43).
+const fn minimise_action(minimises: bool, tray_visible: bool) -> MinimiseAction {
+    if tray_visible && !minimises {
         MinimiseAction::HideToTray
     } else {
         MinimiseAction::Minimise
     }
+}
+
+/// Whether a minimised window has somewhere to be here: Windows' taskbar, or a desktop's list of
+/// windows ([`desktop_minimises`]).
+fn has_minimised_state() -> bool {
+    cfg!(windows)
+        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| desktop_minimises(&desktop))
+}
+
+/// Whether `XDG_CURRENT_DESKTOP` (`ubuntu:GNOME`, the most particular name first) names a desktop
+/// with a minimised state and a list of windows. A tiling compositor, and a desktop CrossFX does
+/// not know, is none.
+fn desktop_minimises(desktop: &str) -> bool {
+    desktop.split(':').any(|name| {
+        matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "kde" | "gnome" | "xfce" | "x-cinnamon" | "mate" | "lxqt" | "lxde" | "budgie"
+                | "pantheon" | "unity" | "deepin"
+                // Deepin's name since its version 23.
+                | "dde" | "ukui" | "cosmic"
+        )
+    })
 }
 
 /// What decides the window's frame rate beyond the keepalive, as one frame left it.
@@ -2548,7 +2649,8 @@ struct Pacing {
     meters_moved: bool,
     /// The calibration wizard is counting down, measuring or analysing.
     calibrating: bool,
-    /// Minimised and not focused, where the compositor can say so (X11; Wayland never tells).
+    /// Minimised and not focused: by the system's word, or by the shell's own record on Wayland,
+    /// which never tells.
     out_of_sight: bool,
 }
 
@@ -4120,8 +4222,112 @@ mod minimise_tests {
     fn minimise_hides_to_the_tray_only_while_a_tray_icon_is_there() {
         // 0.4.0 audit #43: with no tray the window used to vanish, and only `crossfx --show` could
         // bring it back; the original minimises (`FxMainWindow.cpp:579-585`).
-        assert_eq!(minimise_action(true), MinimiseAction::HideToTray);
-        assert_eq!(minimise_action(false), MinimiseAction::Minimise);
+        // On a tiling compositor, or a desktop CrossFX does not know.
+        assert_eq!(minimise_action(false, true), MinimiseAction::HideToTray);
+        assert_eq!(minimise_action(false, false), MinimiseAction::Minimise);
+        // Finding o6 of 1.1.0: with a taskbar, the button and ✕ did the same.
+        assert_eq!(minimise_action(true, true), MinimiseAction::Minimise);
+        assert_eq!(minimise_action(true, false), MinimiseAction::Minimise);
+    }
+
+    #[test]
+    fn the_desktops_with_a_minimised_state_are_known_by_their_names() {
+        for desktop in [
+            "KDE",
+            "GNOME",
+            "ubuntu:GNOME",
+            "GNOME-Classic:GNOME",
+            "Budgie:GNOME",
+            "XFCE",
+            "X-Cinnamon",
+            "MATE",
+            "LXQt",
+            "LXDE",
+            "Pantheon",
+            "Unity:Unity7:ubuntu",
+            "Deepin",
+            "DDE",
+            "UKUI",
+            "COSMIC",
+            "cosmic",
+        ] {
+            assert!(desktop_minimises(desktop), "{desktop}");
+        }
+        for desktop in [
+            "",
+            "Hyprland",
+            "sway",
+            "sway:wlroots",
+            "niri",
+            "river",
+            "i3",
+            "dwm",
+            "NOTGNOME",
+        ] {
+            assert!(!desktop_minimises(desktop), "{desktop}");
+        }
+        assert!(cfg!(not(windows)) || has_minimised_state());
+    }
+
+    #[test]
+    fn a_toggle_brings_a_minimised_window_back_and_hides_one_on_screen() {
+        let toggle = WindowRequest {
+            toggle: true,
+            ..WindowRequest::default()
+        };
+        let hide = WindowRequest {
+            hide: true,
+            ..WindowRequest::default()
+        };
+        let show = WindowRequest {
+            show: true,
+            ..WindowRequest::default()
+        };
+        assert!(shows(toggle, true) && !shows(toggle, false));
+        assert!(!shows(hide, true) && !shows(hide, false));
+        assert!(shows(show, true) && shows(show, false));
+        assert!(!shows(WindowRequest::default(), true));
+    }
+
+    #[test]
+    fn the_system_s_word_on_a_minimised_window_is_taken_where_there_is_one() {
+        let known = Minimised {
+            record: false,
+            reported: Some(false),
+            asked_lately: false,
+            touched: false,
+        };
+        // Win+D, or a click on the taskbar's button.
+        assert!(is_minimised(&Minimised {
+            reported: Some(true),
+            ..known
+        }));
+        // Back from there, focused or not.
+        assert!(!is_minimised(&Minimised {
+            record: true,
+            ..known
+        }));
+        // Asked to, and the window manager has not answered yet.
+        assert!(is_minimised(&Minimised {
+            record: true,
+            asked_lately: true,
+            ..known
+        }));
+        // Wayland never tells: the record, until the window is touched.
+        let wayland = Minimised {
+            record: true,
+            reported: None,
+            ..known
+        };
+        assert!(is_minimised(&wayland));
+        assert!(!is_minimised(&Minimised {
+            touched: true,
+            ..wayland
+        }));
+        assert!(!is_minimised(&Minimised {
+            record: false,
+            ..wayland
+        }));
     }
 
     #[test]

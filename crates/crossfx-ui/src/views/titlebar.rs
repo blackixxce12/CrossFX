@@ -419,8 +419,20 @@ impl TitleButton {
                 ViewMode::Pro => "Switch to Lite view",
                 ViewMode::Lite => "Switch to Pro view",
             },
-            Self::Minimize => "Minimize",
-            Self::Close => "Close",
+            Self::Minimize => {
+                if state.minimise_hides_to_tray {
+                    "Hide to the tray"
+                } else {
+                    "Minimize"
+                }
+            }
+            Self::Close => {
+                if state.close_hides_to_tray {
+                    "Hide to the tray"
+                } else {
+                    "Close"
+                }
+            }
         })
     }
 }
@@ -997,6 +1009,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_two_window_buttons_say_which_of_them_goes_to_the_tray() {
+        let windows = UiState {
+            close_hides_to_tray: true,
+            ..state(ViewMode::Pro)
+        };
+        assert_eq!(TitleButton::Minimize.tip(&windows), "Minimize");
+        assert_eq!(TitleButton::Close.tip(&windows), "Hide to the tray");
+        let tiling = UiState {
+            minimise_hides_to_tray: true,
+            ..windows
+        };
+        assert_eq!(TitleButton::Minimize.tip(&tiling), "Hide to the tray");
     }
 
     #[test]

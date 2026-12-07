@@ -144,15 +144,18 @@ The speed modes Normal, Slowed, Speed and Slowed + Reverb play tracks in web pla
 faster, the pitch moving with the speed; Slowed + Reverb adds a hall reverb. They work through a
 small script CrossFX gives the browser. Requires Tampermonkey, Violentmonkey or ScriptCat (one
 manager per browser profile). Install the script once with Settings > Browser > Install the browser
-script... and press Install in the manager; in Chrome, Edge, Brave and the other Chromium browsers,
-also turn on the manager's "Allow User Scripts" switch once, and in Firefox allow ScriptCat its user
-scripts permission once, in about:addons > ScriptCat > Permissions. Checked in December 2026 in
-Brave, Microsoft Edge and Firefox Nightly with all three managers; other Chromium and Gecko browsers
-should work. Until the script has connected for the first time, Slowed, Speed and Slowed + Reverb
-are grey in the title bar, the Lite view's menu and the tray: a click on one does not choose it but
-says that the script is to be installed and offers the button for it (the tray has an "Install the
-browser script..." item), and the script connects the first time a page with a player is open in a
-browser that has it. From then on the buttons are ordinary, with no restart; a mode set with
+script... and press Install in the manager, then reload the tabs with players (F5); if the speed
+does not change, close the browser completely and open it again. In Chrome, Edge, Brave and the
+other Chromium browsers, also turn on the manager's "Allow User Scripts" switch once, and in Firefox
+allow ScriptCat its user scripts permission once, in about:addons > ScriptCat > Permissions. Checked
+in December 2026 in Brave, Microsoft Edge and Firefox Nightly with all three managers; other
+Chromium and Gecko browsers should work. Until the script has connected for the first time, Slowed,
+Speed and Slowed + Reverb are grey in the title bar, the Lite view's menu and the tray: a click on
+one does not choose it but says that the script is to be installed and offers the button for it (the
+tray has an "Install the browser script..." item), and the script connects the first time a page
+with a player is open in a browser that has it. From then on the buttons are ordinary, with no
+restart, and they turn grey again if a browser plays through CrossFX for a while and the script does
+not answer (CrossFX looks at whether a browser plays sound, never at what it plays); a mode set with
 --speed-mode, or remembered from the last run, is shown as chosen all the same. Settings > Browser
 also sets each mode's speed, the reverb strength, whether the mode is remembered after a restart,
 and whether the speed modes are shown at all. With speed modes in use CrossFX listens on 127.0.0.1
@@ -439,27 +442,30 @@ VB-CABLE это «CABLE Output»); пока тракт работает, эта 
 добавляет ещё и реверберацию. Они работают через небольшой скрипт, который CrossFX передаёт
 браузеру. Нужен Tampermonkey, Violentmonkey или ScriptCat (один менеджер на профиль браузера).
 Установите скрипт один раз кнопкой «Настройки > Браузер > Установить скрипт для браузера...» и
-нажмите «Установить» в менеджере; в Chrome, Edge, Brave и других браузерах на Chromium один раз
-включите ещё у менеджера переключатель «Allow User Scripts» («Разрешить пользовательские скрипты»),
-а в Firefox один раз разрешите ScriptCat пользовательские скрипты: about:addons > ScriptCat >
-«Разрешения». Работа проверена в декабре 2026 года в Brave, Microsoft Edge и Firefox Nightly со
-всеми тремя менеджерами; другие браузеры на Chromium и Gecko тоже должны работать. Пока скрипт ни
-разу не подключился, режимы «Замедленный», «Ускоренный» и «Замедленный + реверб» серые в заголовке
-окна, в меню вида Lite и в трее: щелчок по такому режиму не включает его, а сообщает, что нужно
-установить скрипт, и предлагает кнопку установки (в трее для этого есть пункт «Установить скрипт для
-браузера…»). Скрипт подключается, когда в браузере, где он установлен, открыта страница с плеером. С
-первого подключения кнопки работают как обычные, перезапускать CrossFX не нужно; режим, заданный
-параметром --speed-mode или сохранённый с прошлого запуска, показывается как выбранный и в этом
-случае. В разделе «Настройки > Браузер» также настраиваются скорость каждого режима, сила
-реверберации, запоминание режима после перезапуска и то, показывать ли режимы скорости вообще. Когда
-режимы скорости используются, CrossFX слушает адрес 127.0.0.1 (порт 27463, 21463, 23463 или 25463)
-для своего скрипта для браузера; из сети к нему не подключиться, и ничего не уходит с компьютера. В
-Tampermonkey, Violentmonkey и ScriptCat скрипт никогда не обновляется с этого порта. Greasemonkey не
-поддерживается. CrossFX отвечает только программам вашей учётной записи: браузер, запущенный от
-имени администратора, когда CrossFX запущен без этих прав, может не получить ответа и будет играть с
-обычной скоростью, поэтому запускайте их одинаково. Чтобы удалить скрипт, удалите в менеджере
-«Режимы скорости CrossFX» (в браузере на английском — «CrossFX speed modes»): удаление CrossFX его
-не убирает (плееры тогда играют с обычной скоростью). Ключ скрипта, файл browser.toml в
+нажмите «Установить» в менеджере, затем обновите вкладки с плеерами (F5); если скорость не меняется,
+полностью закройте браузер и откройте его снова. В Chrome, Edge, Brave и других браузерах на
+Chromium один раз включите ещё у менеджера переключатель «Allow User Scripts» («Разрешить
+пользовательские скрипты»), а в Firefox один раз разрешите ScriptCat пользовательские скрипты:
+about:addons > ScriptCat > «Разрешения». Работа проверена в декабре 2026 года в Brave, Microsoft
+Edge и Firefox Nightly со всеми тремя менеджерами; другие браузеры на Chromium и Gecko тоже должны
+работать. Пока скрипт ни разу не подключился, режимы «Замедленный», «Ускоренный» и «Замедленный +
+реверб» серые в заголовке окна, в меню вида Lite и в трее: щелчок по такому режиму не включает его,
+а сообщает, что нужно установить скрипт, и предлагает кнопку установки (в трее для этого есть пункт
+«Установить скрипт для браузера…»). Скрипт подключается, когда в браузере, где он установлен,
+открыта страница с плеером. С первого подключения кнопки работают как обычные, перезапускать CrossFX
+не нужно. Они снова станут серыми, если браузер какое-то время играет через CrossFX, а скрипт не
+отвечает (CrossFX смотрит только на то, идёт ли из браузера звук, но не на то, что именно играет).
+Режим, заданный параметром --speed-mode или сохранённый с прошлого запуска, показывается как
+выбранный и в этом случае. В разделе «Настройки > Браузер» также настраиваются скорость каждого
+режима, сила реверберации, запоминание режима после перезапуска и то, показывать ли режимы скорости
+вообще. Когда режимы скорости используются, CrossFX слушает адрес 127.0.0.1 (порт 27463, 21463,
+23463 или 25463) для своего скрипта для браузера; из сети к нему не подключиться, и ничего не уходит
+с компьютера. В Tampermonkey, Violentmonkey и ScriptCat скрипт никогда не обновляется с этого порта.
+Greasemonkey не поддерживается. CrossFX отвечает только программам вашей учётной записи: браузер,
+запущенный от имени администратора, когда CrossFX запущен без этих прав, может не получить ответа и
+будет играть с обычной скоростью, поэтому запускайте их одинаково. Чтобы удалить скрипт, удалите в
+менеджере «Режимы скорости CrossFX» (в браузере на английском — «CrossFX speed modes»): удаление
+CrossFX его не убирает (плееры тогда играют с обычной скоростью). Ключ скрипта, файл browser.toml в
 %LOCALAPPDATA%\CrossFX, намеренно остаётся, как и настройки.
 
 ГОРЯЧИЕ КЛАВИШИ

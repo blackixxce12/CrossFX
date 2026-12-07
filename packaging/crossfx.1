@@ -859,9 +859,10 @@ carries
 (a slider drag at most once a second, and its last value always);
 .B browser
 carries
-.BR listening ", " error ", " frames ", " playing ", " reverb ", " reverb_reason
+.BR listening ", " error ", " frames ", " playing ", " reverb ", " reverb_reason ,
+.B script_seen
 and
-.BR script_seen ,
+.BR script_silent ,
 at most once a second while they change;
 .B app_routed
 says where an application's streams went
@@ -1518,6 +1519,9 @@ usual, and nothing to act on),
 and
 .B script_seen
 (the oldest polling and the newest ever seen),
+.B script_silent
+(true while a browser plays sound through CrossFX and the script, seen before,
+does not answer),
 .BR last_seen_days ,
 .B stale_install_fetches
 (requests for the script under a dead link, such as Greasemonkey's update
@@ -2105,13 +2109,17 @@ crossfx \-\-self\-test \-\-json
 The window's close button, like the compositor's close request, hides the
 window and keeps processing: the tray's
 .BR Exit " and " \-\-quit
-are the ways out. With a tray icon on screen the minimise button hides the
-window into the tray as well; without one \(en GNOME without an AppIndicator
-extension \(en it minimises the window, as the original's does, so that
-the window cannot vanish with nothing left to bring it back. Where a window was
-hidden or minimised with no tray icon,
+are the ways out. The minimise button minimises the window, as the original's
+does, where
+.B XDG_CURRENT_DESKTOP
+names a desktop with a list of windows (KDE, GNOME, XFCE, X-Cinnamon, MATE,
+LXQt, LXDE, Budgie, Pantheon, Unity, Deepin, UKUI or COSMIC); on a tiling
+compositor and on any other desktop it hides the window into the tray while a
+tray icon is on screen, and minimises it without one. The tray's click and
+.B \-\-toggle\-window
+bring a minimised window back, and so do
 .B crossfx \-\-show
-or launching CrossFX again brings it back; on Wayland, where an application
+and launching CrossFX again, as they do a hidden one; on Wayland, where an application
 cannot take its own window out of the minimised state, as a fresh window in its
 place. The tray menu lists the playback
 devices under

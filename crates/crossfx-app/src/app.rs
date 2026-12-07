@@ -698,7 +698,7 @@ pub struct App {
     apps: per_app::AppPresets,
     /// The window is up ([`App::set_window_shown`]): its microphone meters can be looking.
     window_shown: bool,
-    /// The window is up but minimised, with no tray to hide in ([`App::set_window_minimised`]):
+    /// The window is up but minimised ([`App::set_window_minimised`]):
     /// a change made now is out of sight, like one made with no window at all.
     window_minimised: bool,
     /// The window has the focus ([`App::set_window_focused`]): one behind others is not looked at.
@@ -6285,16 +6285,16 @@ impl App {
         }
     }
 
-    /// The window went into the minimised state (`true`) — the minimise button with no tray
-    /// there, or a start in the tray that found none — or came back out of it (`false`). A
+    /// The window went into the minimised state (`true`) or came back out of it (`false`). A
     /// change made while it is minimised is not on screen, so its notice is an alert
-    /// (`App::notify`).
+    /// (`App::notify`), and the microphone is not held for meters nobody sees.
     pub fn set_window_minimised(&mut self, minimised: bool) {
         self.window_minimised = minimised;
         if minimised {
             self.poll_hotkeys(false);
             self.forget_the_notices_read();
         }
+        self.hold_microphone_as_needed();
         if !minimised && self.window_shown {
             // Back in sight: what was kept for it comes up (pb8).
             self.driver_window_in_sight();
@@ -6313,7 +6313,7 @@ impl App {
     /// microphone lane that is on, with the power on — the readout strip under the equalizer,
     /// which reads the input lane's meters (0.4.0 design §1.4).
     fn meters_watch_the_microphone(&self) -> bool {
-        self.window_shown
+        self.in_sight()
             && self.state.view == ViewMode::Pro
             && self.state.direction == DeviceDirection::Input
             && self.state.power
@@ -12771,6 +12771,15 @@ mod tests {
         assert_eq!(awake_requests(&engine.take_sent()), [true, false]);
         app.set_window_shown(true);
         assert_eq!(awake_requests(&engine.take_sent()), [true]);
+        // Nor behind a minimised one.
+        app.set_window_minimised(true);
+        assert_eq!(awake_requests(&engine.take_sent()), [false]);
+        app.set_window_minimised(false);
+        assert_eq!(awake_requests(&engine.take_sent()), [true]);
+        assert!(
+            !app.settings_run_minimized(),
+            "the next start has its window"
+        );
     }
 
     #[test]

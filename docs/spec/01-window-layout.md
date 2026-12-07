@@ -921,7 +921,7 @@ Command-line override: `--view 1|2` writes `settings["view"]` and sets `view_` i
 | **Close ✕** | `TitleBar::buttonClicked` → `FxWindow::closeButtonPressed()` → `FxMainWindow::closeButtonPressed()` (`:613-616`) → `FxController::hideMainWindow()` | **hides to tray; does NOT quit** |
 | **Alt+F4 / WM_CLOSE** | `FxMainWindow::userTriedToCloseWindow()` (`:608-611`) → `hideMainWindow()` | same |
 | **Hide to tray** | `FxController::hideMainWindow()` (`:911-927`): `removeFromDesktop(); setVisible(false); settings["run_minimized"] = true`; first time only, after **2000 ms**, pushes `TRANS("FxSound in system tray\r\nClick FxSound icon to reopen")` | window peer destroyed entirely |
-| **Minimise —** | `FxMainWindow::buttonClicked` (`:579-585`): `ShowWindow((HWND)getWindowHandle(), SW_MINIMIZE)` | normal taskbar minimise |
+| **Minimise —** | `FxMainWindow::buttonClicked` (`:579-585`): `ShowWindow((HWND)getWindowHandle(), SW_MINIMIZE)` | normal taskbar minimise. CrossFX does the same on Windows and on the Linux desktops with a list of windows; on a tiling or unknown one it hides to the tray while there is one (`minimise_action`) |
 | **Minimise-box enable** | `visibilityChanged()` (`:434-446`): OR `WS_MINIMIZEBOX` into `GWL_STYLE` if missing | makes taskbar minimise/restore work on a frameless window |
 | **Tray "Open"** | `FxSystemTrayView.cpp:253-255` → `FxController::showMainWindow()` (`:929-963`), which sets `run_minimized = false` and calls `show()` | |
 | **Quit** | only from the tray menu **Exit** (`FxSystemTrayView.cpp:285-287`) → `FxController::exit()` (`FxController.cpp:993-1000`): auto-saves the modified preset, then `systemRequestedQuit()` | |
@@ -1154,7 +1154,7 @@ fn layout(view: ViewType) -> Layout {
 | `Desktop::getAnimator().fadeIn/Out(600ms)` | store `t0: Instant`; `alpha = ((now - t0)/600ms).clamp(0,1)`; `ctx.request_repaint_after(…)`; tint the texture with `Color32::from_white_alpha(a)` |
 | `ComponentDragger` on the title bar | `if title_bar_response.drag_started() { ctx.send_viewport_cmd(ViewportCommand::StartDrag) }`. **This is the only correct way on Wayland** — manual `OuterPosition` is ignored. |
 | `setAlwaysOnTop(bool)` | `ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop \| Normal)` — see §11, this is an X11-only capability |
-| `ShowWindow(SW_MINIMIZE)` | `ViewportCommand::Minimized(true)` |
+| `ShowWindow(SW_MINIMIZE)` | `ViewportCommand::Minimized(true)`; eframe then runs `App::logic` alone, no frame, until the window is back |
 | `removeFromDesktop()` / `addToDesktop()` (hide to tray) | `ViewportCommand::Visible(false)` / `(true)` + `ViewportCommand::Focus`. Keep the event loop alive (`eframe` with `run_and_return = false` and a tray thread). |
 | `setOpaque(false)` + rounded fill | `ViewportBuilder::with_transparent(true)` + `with_decorations(false)`, then `CentralPanel::default().frame(Frame::NONE.fill(Color32::TRANSPARENT))` and paint the rounded rect yourself. |
 | `addToDesktop(windowAppearsOnTaskbar)` non-resizable | `ViewportBuilder::with_inner_size([1040.0, 588.0]).with_resizable(false).with_decorations(false)` |

@@ -522,6 +522,11 @@ pub struct UiState {
     /// application right after it raises the notice: [`UiState::notify`] clears it, so that a
     /// later notice never carries an earlier one's link.
     pub notice_link: Option<NoticeLink>,
+    /// What the title bar's ✕ and minimise button do now, for their tooltips: hide the window to
+    /// the tray. Without a tray ✕ closes the window; the button minimises wherever the desktop has
+    /// a minimised state.
+    pub close_hides_to_tray: bool,
+    pub minimise_hides_to_tray: bool,
     /// Suppresses every tooltip, matching the `hide_help_tooltips` setting.
     pub hide_tooltips: bool,
     /// The level of «Как в оригинальном FxSound LLC» / "Like the original FxSound LLC" in force —
@@ -610,6 +615,8 @@ impl Default for UiState {
             notification: None,
             notice_clock: None,
             notice_link: None,
+            close_hides_to_tray: false,
+            minimise_hides_to_tray: false,
             hide_tooltips: false,
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,

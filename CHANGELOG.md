@@ -120,7 +120,31 @@ writes stays readable by 1.1.0: every new key is written only when it is set.
   Wayland no longer makes the window repaint all the time, and on Windows 10 before 1809 the tray
   menu no longer calls undocumented functions of the theme library, which could crash it.
 
+- **The minimise button minimises the window; the close button hides it to the tray.** In 1.1.0 both
+  did the latter. The window now stays in the taskbar and comes back from there, with Alt+Tab, from
+  the tray, with a keyboard shortcut, with `crossfx --show` or by starting CrossFX again, and the
+  tooltip of each button says what it does. The same holds on the Linux desktops that have a list of
+  windows (KDE, GNOME, XFCE, Cinnamon, MATE, LXQt, LXDE, Budgie, Pantheon, Unity, Deepin, UKUI and
+  COSMIC); on Hyprland, sway and other tiling compositors the button goes on hiding the window to
+  the tray. A click on the tray icon brings a minimised window back instead of hiding it.
+- **The speed modes are grey again when the browser script does not answer.** If a browser has been
+  playing through CrossFX for about 15 seconds and no script has asked for the speed mode, a click
+  on a mode says to reload the page with the player (F5), to restart the browser or to install the
+  script again; with a mode already chosen CrossFX says so once, after about five seconds of sound.
+  The buttons are ordinary again as soon as a script answers. A browser in a call does not count.
+  For this CrossFX looks at whether a browser plays sound, never at what it plays, and keeps
+  nothing of it. `--status --json` gains `speed_mode.browser.script_silent`.
+- **After installing the browser script CrossFX says what comes next:** the install page, the window
+  and Settings > Browser say to confirm the installation in the script manager, to reload the tabs
+  with players (F5) and, if the speed does not change, to close the browser completely and open it
+  again.
+
 ### Fixed
+- **Windows: "… may also be processing the sound of …" no longer comes for a program that plays for
+  a moment.** CrossFX names a program only once it has played both to the FxSound device and to the
+  real one for ten seconds, and the notice goes by itself when the program ends.
+- **A notice no longer stays in another language than the window** after the language is changed in
+  Settings.
 - **Windows: the sound no longer jumps to the speakers when a monitor with the sound on it goes to
   sleep with the PC.** Windows removes the monitor's audio before it says the PC is sleeping, and
   CrossFX moved at once; the lane now waits for it.

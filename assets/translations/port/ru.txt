@@ -456,3 +456,4 @@ countries: ru
 "Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Подтвердите установку в менеджере скриптов, затем обновите вкладки с плеерами (F5). Если скорость не меняется, полностью закройте браузер и откройте его снова."
 "the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "вкладки с плеерами обновлены после установки (F5); если этого мало, браузер полностью закрыт и открыт снова."
 "The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Скрипт работает (%s, версия %s). Обновите вкладки с плеерами (F5). Эту страницу можно закрыть."
+"Hide to the tray" = "Скрыть в трей"
