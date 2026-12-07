@@ -1558,8 +1558,15 @@ impl SpeedModeStatus {
         };
         let browser = match (&self.browser.listening, &self.browser.error) {
             (Some(_), _) => format!(
-                "browser: {} of {} frames playing, script {}",
-                self.browser.playing, self.browser.frames, self.browser.script
+                "browser: {} of {} frames playing, script {}{}",
+                self.browser.playing,
+                self.browser.frames,
+                self.browser.script,
+                if self.browser.script_silent {
+                    ", the script does not answer"
+                } else {
+                    ""
+                }
             ),
             (None, Some(error)) => format!("browser: not listening, {error}"),
             (None, None) => "browser: not listening".to_owned(),

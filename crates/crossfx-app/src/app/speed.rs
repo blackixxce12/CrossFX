@@ -40,8 +40,15 @@ use crate::browser::{
     StartError, managers,
 };
 use crate::events::AppEvent;
+use crossfx_core::messages::UiToAudio;
 use crossfx_ui::dialogs::settings::SettingsState;
-use crossfx_ui::state::{BrowserSummary, NoticeLink, SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble};
+use crossfx_ui::state::{
+    BrowserSummary, NOTICE_LIFETIME, NoticeLink, SCRIPT_FETCHED_NOTICE, SCRIPT_SILENT_NOTICE,
+    SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
+};
+use watch::{Facts, ScriptWatch};
+
+mod watch;
 
 /// Why the command line and D-Bus refuse a mode while the speed modes are hidden (design §5.4).
 /// Plain English, as every refusal of theirs.
@@ -70,6 +77,13 @@ const STOPPING_POLL: Duration = Duration::from_millis(50);
 /// How long after a mode other than Normal is chosen, with no browser script ever seen, the window
 /// says that one is needed, unless one polls first (design §5.2).
 pub const SCRIPT_NOTICE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long after a manager has fetched the script the window says what to do next, unless one
+/// answers first.
+pub const FETCHED_NOTICE_WAIT: Duration = Duration::from_secs(3);
+
+/// How long that notice stays up: it is read beside the browser.
+const FETCHED_NOTICE: Duration = Duration::from_secs(12);
 
 /// The reinstall notice: `browser.toml` was unreadable or damaged, so new secrets were made and
 /// every installed script now gets only `404`s (design §2.2, §2.4 "Key changed").
@@ -162,6 +176,16 @@ struct FileFacts {
     last_seen_day: Option<u32>,
 }
 
+/// A manager has fetched the script through an install link, and none of the revision served has
+/// answered since (finding o5).
+#[derive(Debug, Clone, Copy)]
+struct Fetched {
+    /// The questions of such scripts up to then ([`browser::Heard::current`]).
+    current: u64,
+    /// When the window says what to do; `None` once it has.
+    notice_at: Option<Instant>,
+}
+
 /// What [`AppEvent::SpeedMode`] last said.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SpeedSaid {
@@ -183,6 +207,7 @@ pub(crate) struct BrowserSaid {
     reverb: &'static str,
     reverb_reason: Option<&'static str>,
     script_seen: u32,
+    script_silent: bool,
 }
 
 /// The controller's side of the speed modes.
@@ -227,6 +252,10 @@ pub(super) struct BrowserLink {
     script_notice_said: bool,
     /// The notice that a newer script is served was raised this run.
     update_notice_said: bool,
+    /// Whether the script still answers.
+    watch: ScriptWatch,
+    /// The script was fetched for an install.
+    fetched: Option<Fetched>,
     /// What the stream last said, and when each event may be said again.
     said: Option<SpeedSaid>,
     speed_due: Option<Instant>,
@@ -258,6 +287,8 @@ impl Default for BrowserLink {
             script_notice_at: None,
             script_notice_said: false,
             update_notice_said: false,
+            watch: ScriptWatch::default(),
+            fetched: None,
             said: None,
             speed_due: None,
             speed_last: None,
@@ -282,47 +313,6 @@ impl Drop for BrowserLink {
             let _ = stopping.join();
         }
     }
-}
-
-/// Whether `binary` is a browser's program (design §2.3, `browser_not_on_lane`): its last path
-/// component, without `.exe` and in any case.
-#[must_use]
-pub fn is_browser_binary(binary: &str) -> bool {
-    let name = binary
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
-    matches!(
-        name,
-        "firefox"
-            | "firefox-bin"
-            | "firefox-esr"
-            | "firefox-nightly"
-            | "firefox-developer-edition"
-            | "librewolf"
-            | "waterfox"
-            | "floorp"
-            | "zen"
-            | "zen-bin"
-            | "chrome"
-            | "google-chrome"
-            | "google-chrome-stable"
-            | "chromium"
-            | "chromium-browser"
-            | "brave"
-            | "brave-browser"
-            | "msedge"
-            | "microsoft-edge"
-            | "microsoft-edge-stable"
-            | "opera"
-            | "vivaldi"
-            | "vivaldi-bin"
-            | "yandex_browser"
-            | "browser"
-    )
 }
 
 /// Whether `message` is the output lane's "the original FxSound is running" warning, in English
@@ -526,7 +516,8 @@ impl App {
             .app_streams()
             .iter()
             .filter(|stream| {
-                stream.direction == DeviceDirection::Output && is_browser_binary(&stream.app.binary)
+                stream.direction == DeviceDirection::Output
+                    && crossfx_core::browsers::is_browser_app(&stream.app)
             })
             .peekable();
         browsers.peek().is_some()
@@ -602,7 +593,10 @@ impl App {
     #[must_use]
     pub fn browser_status(&self) -> BrowserStatus {
         if let Some(server) = &self.browser.server {
-            return server.status();
+            return BrowserStatus {
+                script_silent: self.script_silent(),
+                ..server.status()
+            };
         }
         let today = browser::secrets::unix_day(std::time::SystemTime::now());
         BrowserStatus {
@@ -623,6 +617,12 @@ impl App {
             sites_rev: browser::script::SiteLists::current().rev,
             ..BrowserStatus::default()
         }
+    }
+
+    /// Whether the browser script does not answer: `--status`'s `browser.script_silent`.
+    #[must_use]
+    pub const fn script_silent(&self) -> bool {
+        self.browser.watch.silent()
     }
 
     /// The server's `version` and `mode_since` while it runs: for the tests.
@@ -666,6 +666,9 @@ impl App {
         if self.speed_modes_hidden() {
             return Err(SPEED_MODES_HIDDEN);
         }
+        if mode.is_rate_mode() {
+            self.browser.watch.mode_chosen();
+        }
         if self.settings.speed_mode != mode {
             self.settings.speed_mode = mode;
             // The saved copy keeps the mode only while remembering, and drops it at Normal.
@@ -688,10 +691,10 @@ impl App {
     }
 
     /// Choose the speed mode from the window, the Lite menu or a tray (`--speed-mode` and D-Bus
-    /// call [`App::set_speed_mode`]). While no browser script has ever connected, a mode that
-    /// needs one is greyed there (the owner's decision of 2026-12-07): it is not chosen, and the
-    /// window says at once, every time, that the script is to be installed, with «Установить
-    /// скрипт…». The server starts listening for it, so that a script installed already connects,
+    /// call [`App::set_speed_mode`]). While no browser script has ever connected, or the one that
+    /// did does not answer, a mode that needs one is greyed there (the owner's decisions of
+    /// 2026-12-07): it is not chosen, and the window says at once, every time, what to do, with
+    /// «Установить скрипт…». The server starts listening for it, so that a script installed already connects,
     /// and busy ports are found: then their own line is said, with no link that could not work.
     ///
     /// # Errors
@@ -715,8 +718,8 @@ impl App {
     }
 
     /// Choose the speed mode after the one in use (`--next-speed-mode`, the keyboard shortcut),
-    /// by the window's rules ([`App::set_speed_mode_from_the_window`]): while no browser script
-    /// has ever connected the mode stays and the install notice is said. With no window to show
+    /// by the window's rules ([`App::set_speed_mode_from_the_window`]): while a mode is greyed the
+    /// mode in use stays and the notice that says why is said. With no window to show
     /// either, the notification is all the answer there is, as for a preset's keybind.
     ///
     /// # Errors
@@ -941,6 +944,8 @@ impl App {
             oldest_script: status.oldest_script,
             script_seen: status.script_seen,
             script_unknown: self.browser.facts_unread,
+            script_silent: self.browser.watch.silent(),
+            script_fetched: self.browser.fetched.is_some(),
             last_seen_days: status.last_seen_days,
             reverb_trouble,
             port_line: self.browser_port_notice(),
@@ -967,8 +972,19 @@ impl App {
 
     /// The two notices of the speed modes (design §5.2), each once a run: a mode other than Normal
     /// chosen and no script connected 10 s later, with «Установить скрипт…»; and a polling script
-    /// older than the one served, with «Обновить…». Read off what [`App::reflect_speed`] set.
+    /// older than the one served, with «Обновить…»; and, once for each install, what to do after
+    /// the manager has fetched the script. Read off what [`App::reflect_speed`] set.
     fn speed_notices(&mut self, now: Instant) {
+        // With no window in sight it waits for one, as long as it is so.
+        if self.fetched_notice_at().is_some_and(|at| now >= at) {
+            if let Some(fetched) = &mut self.browser.fetched {
+                fetched.notice_at = None;
+            }
+            self.raise_notice(Words::new(|| crossfx_core::i18n::tr(SCRIPT_FETCHED_NOTICE)));
+            if let Some((_, since)) = &mut self.state.notice_clock {
+                *since += FETCHED_NOTICE - NOTICE_LIFETIME;
+            }
+        }
         if self.browser.script_notice_at.is_some_and(|at| now >= at) {
             self.browser.script_notice_at = None;
             let browser = &self.state.browser;
@@ -991,6 +1007,71 @@ impl App {
             self.raise_notice(Words::new(|| crossfx_core::i18n::tr(SCRIPT_UPDATE_NOTICE)));
             self.state.notice_link = Some(NoticeLink::BrowserScriptUpdate);
         }
+    }
+
+    /// What [`ScriptWatch`] judges on.
+    fn script_facts(&self) -> Facts {
+        let heard = self.browser.server.as_ref().map(Server::heard);
+        let questions = heard.unwrap_or_default();
+        Facts {
+            listening: heard.is_some() && !self.speed_modes_hidden(),
+            questions: questions.questions,
+            last: Duration::from_millis(questions.last_ms),
+            seen: questions.questions > 0 || self.script_seen() > 0,
+            rate_mode: self.effective_speed_mode().is_rate_mode(),
+        }
+    }
+
+    /// When the window says what to do after the manager has fetched the script.
+    fn fetched_notice_at(&self) -> Option<Instant> {
+        self.browser
+            .fetched
+            .and_then(|fetched| fetched.notice_at)
+            .filter(|_| self.in_sight())
+    }
+
+    /// The engine's word on whether a browser can be heard through CrossFX.
+    pub(super) fn browser_audible(&mut self, audible: bool) {
+        self.browser.watch.audible(audible, Instant::now());
+    }
+
+    /// Whether the script still answers, at `now`, and whether one answers after an install; what
+    /// is due is said in [`App::speed_notices`]. Whether the user is to be told that it does not.
+    fn tend_the_script(&mut self, now: Instant) -> bool {
+        let step = self.browser.watch.step(self.script_facts(), now);
+        if let Some(watch) = step.watch {
+            self.send(UiToAudio::WatchBrowsers(watch));
+        }
+        if let Some(server) = &self.browser.server {
+            let answered = self
+                .browser
+                .fetched
+                .is_some_and(|fetched| server.heard().current > fetched.current);
+            if answered {
+                self.browser.fetched = None;
+            }
+            if self.browser.watch.waits_for_a_question() || self.browser.fetched.is_some() {
+                server.tell_when_heard();
+            }
+        }
+        step.tell
+    }
+
+    /// The notice that the script does not answer, or that one is needed where none ever did: in
+    /// the window, and on the desktop with no window in sight.
+    fn tell_of_a_silent_script(&mut self) {
+        if !self.script_facts().seen {
+            if std::mem::replace(&mut self.browser.script_notice_said, true) {
+                return;
+            }
+            self.browser.script_notice_at = None;
+            self.say_script_needed();
+        } else {
+            self.raise_notice(Words::new(|| crossfx_core::i18n::tr(SCRIPT_SILENT_NOTICE)));
+            self.state.notice_link = Some(NoticeLink::BrowserScript);
+        }
+        let line = self.state.notification.clone().unwrap_or_default();
+        self.notify_out_of_sight(crate::notify::Message::alert(line));
     }
 
     /// The speed modes as the trays show them ([`crate::tray::TraySpeed`]).
@@ -1036,7 +1117,7 @@ impl App {
 
     /// Act on what the server said: the gate's edges, the install tab, the counts. Right after
     /// every publish too, whose own gate edge it then hears at once.
-    fn take_browser_events(&mut self) {
+    fn take_browser_events(&mut self, now: Instant) {
         let events: Vec<BrowserEvent> = self.browser.rx.try_iter().collect();
         let mut counts = false;
         for event in events {
@@ -1054,6 +1135,14 @@ impl App {
                     }
                 }
                 BrowserEvent::Clients => counts = true,
+                // Judged right after ([`App::tend_the_script`]); the script's revision is known.
+                BrowserEvent::ScriptHeard => counts = true,
+                BrowserEvent::ScriptFetched { current } => {
+                    self.browser.fetched = Some(Fetched {
+                        current,
+                        notice_at: Some(now + FETCHED_NOTICE_WAIT),
+                    });
+                }
             }
         }
         if counts && let Some(server) = &self.browser.server {
@@ -1076,6 +1165,12 @@ impl App {
             )
             // The notice that the browser script is needed.
             .chain(self.browser.script_notice_at)
+            .chain(self.fetched_notice_at())
+            .chain(
+                self.browser
+                    .watch
+                    .deadline(self.script_facts(), Instant::now()),
+            )
             // The end of a linger, when the server is to stop.
             .chain(self.browser.unwanted_since.and_then(|since| {
                 let linger = self.browser.host.as_ref()?.linger;
@@ -1104,9 +1199,13 @@ impl App {
         } else {
             self.browser.engaged = false;
         }
-        self.take_browser_events();
+        self.take_browser_events(now);
+        let silent = self.tend_the_script(now);
         self.reflect_speed();
         self.speed_notices(now);
+        if silent {
+            self.tell_of_a_silent_script();
+        }
         // The gate's edges and the lane's availability reach the speakers here; every other
         // change of the snapshot goes through `sync_params_from_state`.
         let reverb = self.mode_reverb();
@@ -1311,6 +1410,7 @@ impl App {
             reverb: reverb.key(),
             reverb_reason: reason.map(ReverbReason::key),
             script_seen: status.script_seen,
+            script_silent: self.script_silent(),
         }
     }
 
@@ -1383,6 +1483,7 @@ impl App {
                 reverb: current.reverb,
                 reverb_reason: current.reverb_reason,
                 script_seen: current.script_seen,
+                script_silent: current.script_silent,
             });
             self.browser.browser_said = current;
         } else if self.browser.browser_due.is_none() {

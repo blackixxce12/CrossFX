@@ -144,6 +144,14 @@ pub const UPDATE_SCRIPT_NOTE: &str =
 /// The notice that a speed mode was chosen and no browser script has connected (design §5.2).
 pub const SCRIPT_NEEDED_NOTICE: &str =
     "To change the speed of players in the browser, install the browser script";
+/// The same where a script was seen before and does not answer (finding o4 of 1.1.0).
+pub const SCRIPT_SILENT_NOTICE: &str = "The browser script does not answer. Reload the page with \
+     the player (F5) or restart the browser. If the script was removed, install it again.";
+/// What the user does once a manager has fetched the script, until one answers (finding o5): the
+/// window's notice, the line under Settings ▸ Browser's button and the install page.
+pub const SCRIPT_FETCHED_NOTICE: &str = "Confirm the installation in your script manager, then \
+     reload the tabs with players (F5). If the speed does not change, close the browser completely \
+     and open it again.";
 /// The notice that a script older than the one CrossFX serves is polling (design §5.2).
 pub const SCRIPT_UPDATE_NOTICE: &str = "A new version of the browser script is available";
 
@@ -252,6 +260,10 @@ pub struct BrowserSummary {
     pub script_seen: u32,
     /// `browser.toml` could not be read yet, so a script may have been seen before.
     pub script_unknown: bool,
+    /// A script was seen before and does not answer: a browser plays, and nothing asks.
+    pub script_silent: bool,
+    /// A manager has fetched the script through an install link, and none has answered since.
+    pub script_fetched: bool,
     /// Days since a script last polled, if one ever did.
     pub last_seen_days: Option<u32>,
     /// Why CrossFX's reverb cannot sound now, if it cannot.
@@ -276,11 +288,12 @@ pub struct BrowserSummary {
 }
 
 impl BrowserSummary {
-    /// No browser script has ever connected, and none polls now: the modes that need one are
-    /// greyed ([`UiState::speed_mode_greyed`]). Not while that cannot be known.
+    /// No browser script has ever connected, and none polls now, or the one that did does not
+    /// answer: the modes that need one are greyed ([`UiState::speed_mode_greyed`]). Not while that
+    /// cannot be known.
     #[must_use]
     pub const fn script_missing(&self) -> bool {
-        self.script_seen == 0 && self.frames == 0 && !self.script_unknown
+        self.script_silent || (self.script_seen == 0 && self.frames == 0 && !self.script_unknown)
     }
 }
 

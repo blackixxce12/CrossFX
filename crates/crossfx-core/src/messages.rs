@@ -1068,6 +1068,10 @@ pub enum UiToAudio {
     /// device. The app keeps the name with its settings, for the next start's list. Linux takes it
     /// and ignores it.
     StepAsideFor(String),
+    /// Look once a second whether a known web browser can be heard through CrossFX
+    /// ([`crate::browsers`]), or stop looking: asked while no browser script says anything.
+    /// Answered with [`AudioToUi::BrowserAudible`], the first look's answer whatever it is.
+    WatchBrowsers(bool),
 }
 
 /// Control-thread notifications for the GUI.
@@ -1157,6 +1161,10 @@ pub enum AudioToUi {
     /// The process `name` of an [`AudioToUi::ProbableProcessor`] ended, or no longer plays to both
     /// devices, or the output lane has left the FxSound device: the hint is void.
     ProcessorGone { name: String },
+    /// Whether a known web browser can be heard through CrossFX, sent when it changes while
+    /// [`UiToAudio::WatchBrowsers`] asks. A browser that records from a microphone is in a call and
+    /// does not count. On Linux a stream that runs counts, its level not being known.
+    BrowserAudible(bool),
     /// The devices the lane `direction`'s next [`AudioToUi::Error`] is about, by the friendly
     /// names the Sound control panel shows (Windows only; the driver design rev 2 §4.9, notices
     /// N1–N3 and N9; the owner's decision of 2026-12-06): sent just before the error that a lane

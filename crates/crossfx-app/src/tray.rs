@@ -475,7 +475,7 @@ pub struct TraySpeed {
     pub effective: SpeedMode,
     /// «Запоминать режим скорости после перезапуска»: the badge is shown only while it is on.
     pub remember: bool,
-    /// No browser script has ever connected
+    /// No browser script has ever connected, or the one that did does not answer
     /// ([`crossfx_ui::state::BrowserSummary::script_missing`]): the modes that need one are greyed,
     /// and the submenu offers to install it.
     pub script_missing: bool,
@@ -516,7 +516,7 @@ pub enum SpeedRow {
         checked: bool,
         command: TrayCommand,
     },
-    /// A mode that needs the browser script while none has ever connected. The trays show it
+    /// A mode that needs the browser script while none is there (`script_missing`). The trays show it
     /// disabled, since a tray menu cannot say why; the Lite menu's still takes a click, which the
     /// window answers with a notice ([`crate::app::App::set_speed_mode_from_the_window`]).
     Greyed { label: String, command: TrayCommand },
@@ -530,7 +530,7 @@ pub enum SpeedRow {
 /// The «Режим скорости» submenu of both trays (design §5.2): the four modes, the selected one
 /// ticked; then, for a rate mode, a separator and its quick values, the current one ticked and a
 /// rate that is no quick value one extra ticked row in its place ([`crossfx_ui::speed::quick_rows`]).
-/// While no browser script has ever connected, the rate modes but the selected one are greyed, and
+/// While no browser script is there (`script_missing`), the rate modes but the selected one are greyed, and
 /// the install row follows the modes. Empty while the speed modes are hidden.
 #[must_use]
 pub fn speed_rows(speed: &TraySpeed) -> Vec<SpeedRow> {

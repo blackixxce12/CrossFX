@@ -42,6 +42,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -1131,6 +1132,47 @@ impl Device {
         pids.sort_unstable();
         pids.dedup();
         Ok(pids)
+    }
+
+    /// The processes, other than this one, that hold an active session on this playback endpoint,
+    /// the system sounds' left out, each with the peak its session's own meter shows now
+    /// (`0.0..=1.0`). Only read.
+    ///
+    /// # Errors
+    /// As [`Self::sessions`].
+    #[allow(unsafe_code)]
+    pub(crate) fn session_peaks(&self) -> windows_core::Result<Vec<(u32, f32)>> {
+        let own = own_pid();
+        let mut peaks = Vec::new();
+        // SAFETY: the device is alive; the manager, the enumerator and every session read from it
+        // are owned by this frame.
+        unsafe {
+            let manager = self.0.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            for index in 0..sessions.GetCount()? {
+                let Ok(session) = sessions.GetSession(index) else {
+                    continue;
+                };
+                if !matches!(session.GetState(), Ok(state) if state == AudioSessionStateActive) {
+                    continue;
+                }
+                let Ok(control) = session.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if control.IsSystemSoundsSession() == S_OK {
+                    continue;
+                }
+                let peak = session
+                    .cast::<IAudioMeterInformation>()
+                    .and_then(|meter| meter.GetPeakValue());
+                if let (Some(pid), Ok(peak)) = (session_pid(&control), peak)
+                    && pid != own
+                {
+                    peaks.push((pid, peak));
+                }
+            }
+        }
+        Ok(peaks)
     }
 
     /// Whether a loopback of this playback endpoint can be opened for the echo canceller's far

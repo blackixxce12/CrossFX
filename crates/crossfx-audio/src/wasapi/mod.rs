@@ -237,6 +237,7 @@
 //! Per-application routes are PipeWire's, and their messages are taken and ignored:
 //! [`Engine::control`] says why.
 
+mod browsers;
 mod coexist;
 #[allow(unsafe_code)]
 mod com;
@@ -751,6 +752,9 @@ pub(crate) trait System {
     fn playing(&mut self, id: &str) -> Vec<u32>;
     /// The processes that hold a session on the playback endpoint `id`, and whether it plays.
     fn sessions(&mut self, id: &str) -> Vec<(u32, bool)>;
+    /// The processes, other than CrossFX, that play to the playback endpoint `id` now, each with the
+    /// peak of its session's own meter, `0.0..=1.0`.
+    fn session_peaks(&mut self, id: &str) -> Vec<(u32, f32)>;
     /// When Windows last used `endpoint` as a default, as a number that only orders ([`likely`]).
     fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64>;
     /// How long ago the user last touched the keyboard or the mouse. None when that cannot be told.
@@ -786,6 +790,8 @@ pub(crate) trait System {
     /// The executable's file name of process `pid`, when it can be read (the probable-processor
     /// hint, [`coexist`]).
     fn process_name(&mut self, pid: u32) -> Option<String>;
+    /// The executable of `pid` with its path, or `None` as above.
+    fn process_path(&mut self, pid: u32) -> Option<String>;
     /// The master volume scalar of the playback endpoint `id` (`IAudioEndpointVolume`), only read:
     /// `None` when it cannot be (18.3's rule, [`level`]).
     fn endpoint_scalar(&mut self, id: &str) -> Option<f32>;
@@ -1203,6 +1209,14 @@ impl System for Windows {
             .unwrap_or_default()
     }
 
+    fn session_peaks(&mut self, id: &str) -> Vec<(u32, f32)> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.session_peaks())
+            .map_err(|error| log::debug!("{id}: its sessions' levels cannot be read ({error})"))
+            .unwrap_or_default()
+    }
+
     fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64> {
         com::install::last_default(&endpoint.id, endpoint.direction)
     }
@@ -1280,6 +1294,10 @@ impl System for Windows {
         std::path::Path::new(&image)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    fn process_path(&mut self, pid: u32) -> Option<String> {
+        com::process_image(pid).map(|image| image.to_string())
     }
 
     fn endpoint_scalar(&mut self, id: &str) -> Option<f32> {
@@ -1725,6 +1743,8 @@ pub(crate) struct Engine<S: System> {
     /// The known-processors list: the output lane stands aside for these at once
     /// ([`coexist`], `StartOptions::known_processors`, [`UiToAudio::StepAsideFor`]).
     known_processors: Vec<String>,
+    /// Whether a browser can be heard, while the application asks ([`browsers`]).
+    browser_watch: Option<browsers::BrowserWatch>,
     /// Who plays to both of the output lane's devices now ([`coexist`], N10).
     suspects: Vec<coexist::Suspect>,
     /// The probable processors the GUI has been told of in this run, by name, each as often as it
@@ -1846,6 +1866,7 @@ impl<S: System> Engine<S> {
             one_shot: first_defaults::OneShot::Open,
             record_seeded: false,
             known_processors: options.known_processors.clone(),
+            browser_watch: None,
             suspects: Vec::new(),
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
@@ -2562,6 +2583,7 @@ impl<S: System> Engine<S> {
             UiToAudio::SetAppRoutes(_) => {}
             UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
             UiToAudio::StepAsideFor(name) => self.step_aside_for(name, now),
+            UiToAudio::WatchBrowsers(watch) => self.watch_browsers(watch, now),
             UiToAudio::ReadDeviceEffects(request) => self.effects.asked(request, now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
@@ -3910,6 +3932,7 @@ impl<S: System> Engine<S> {
             self.next_processor_look = now + ORIGINAL_EVERY;
             self.look_for_processors(now);
         }
+        self.look_for_browsers(now);
         // Who records from the input lane's cable: asked on every tick where its changes are not
         // heard, and otherwise every `RECORDERS_CHECK` — and a microphone kept open for a recorder
         // that has stopped is let go of once its moment is up (module docs, "The microphone").

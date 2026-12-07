@@ -12,6 +12,8 @@
 use super::NonceKind;
 use super::managers::{self, ManagerStatus};
 use super::script::{base64, manager_tag};
+use crossfx_ui::dialogs::settings::TABS_RELOADED;
+use crossfx_ui::state::SCRIPT_FETCHED_NOTICE;
 
 /// The landing page's template.
 const TEMPLATE: &str = include_str!("../../../../assets/browser/install.html.in");
@@ -149,10 +151,7 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
             tr("the script is turned on in the manager;"),
         ),
         ("check_private", tr("this is not a private window;")),
-        (
-            "check_reload",
-            tr("the tabs with players are reloaded after installing."),
-        ),
+        ("check_reload", tr(TABS_RELOADED)),
         ("steps_title", tr("Set up the browser")),
         (
             "step_chrome",
@@ -216,10 +215,11 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         (
             "installed",
             tr(
-                "Installed (%s, revision %s). CrossFX now shows “connected” on its own. You can \
+                "The script works (%s, revision %s). Reload the tabs with players (F5). You can \
                 close this page.",
             ),
         ),
+        ("fetched", tr(SCRIPT_FETCHED_NOTICE)),
         (
             "expiring",
             tr(

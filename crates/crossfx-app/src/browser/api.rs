@@ -162,6 +162,25 @@ pub enum BrowserEvent {
     Engaged(bool),
     /// The clients or the status counts changed.
     Clients,
+    /// A manager fetched the script through an install link, the first time for that link;
+    /// [`Heard::current`] as it was then.
+    ScriptFetched {
+        /// The questions of scripts of the revision served, up to then.
+        current: u64,
+    },
+    /// A script asked something: the first time since [`Core::tell_when_heard`].
+    ScriptHeard,
+}
+
+/// What the server has heard of the scripts since it started (`hello` and `state`, with the key).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Heard {
+    /// Their questions.
+    pub questions: u64,
+    /// How long ago the last one came; zero before the first.
+    pub last_ms: u64,
+    /// The questions of scripts of the revision served, or a newer one.
+    pub current: u64,
 }
 
 /// One frame's last report (design §2.3, the clients table).
@@ -337,6 +356,9 @@ pub struct BrowserStatus {
     pub oldest_script: Option<u32>,
     /// The newest revision ever seen polling (`browser.toml`), 0 for never.
     pub script_seen: u32,
+    /// A script was seen before and does not answer: a browser plays sound, and nothing polls
+    /// (the app's to fill).
+    pub script_silent: bool,
     /// Days since a script last polled, if one ever did.
     pub last_seen_days: Option<u32>,
     /// Requests for the script under a dead install link (a Greasemonkey 4 update check, or an
@@ -483,6 +505,12 @@ pub struct Core {
     file_dirty: bool,
     counts_dirty: bool,
     last_counts_event_ms: Option<u64>,
+    /// The questions heard, and when the last came.
+    questions: u64,
+    current_questions: u64,
+    last_question_ms: u64,
+    /// The next question is to be told at once.
+    tell_heard: bool,
     events: Vec<BrowserEvent>,
 }
 
@@ -549,6 +577,10 @@ impl Core {
             file_dirty: false,
             counts_dirty: false,
             last_counts_event_ms: None,
+            questions: 0,
+            current_questions: 0,
+            last_question_ms: 0,
+            tell_heard: false,
             events: Vec::new(),
         }
     }
@@ -867,9 +899,35 @@ impl Core {
         response.header("X-CrossFX-Proof", self.secrets.proof())
     }
 
+    /// What was heard of the scripts up to `now_ms`.
+    #[must_use]
+    pub fn heard(&self, now_ms: u64) -> Heard {
+        Heard {
+            questions: self.questions,
+            last_ms: if self.questions == 0 {
+                0
+            } else {
+                now_ms.saturating_sub(self.last_question_ms)
+            },
+            current: self.current_questions,
+        }
+    }
+
+    /// Have the next question told at once ([`BrowserEvent::ScriptHeard`]).
+    pub const fn tell_when_heard(&mut self) {
+        self.tell_heard = true;
+    }
+
     /// A script was seen polling: its revision and today, for `browser.toml`.
-    fn note_script(&mut self, revision: u16, day: u32) {
+    fn note_script(&mut self, revision: u16, cx: &Context<'_>) {
         let revision = u32::from(revision);
+        let day = cx.day;
+        self.questions += 1;
+        self.current_questions += u64::from(revision >= script::served_rev());
+        self.last_question_ms = cx.now_ms;
+        if std::mem::take(&mut self.tell_heard) {
+            self.events.push(BrowserEvent::ScriptHeard);
+        }
         if revision > self.script_seen {
             self.script_seen = revision;
             self.file_dirty = true;
@@ -885,7 +943,7 @@ impl Core {
 
     fn hello(&mut self, request: &Request, cx: &Context<'_>) -> Response {
         let revision = count(request, "s");
-        self.note_script(revision, cx.day);
+        self.note_script(revision, cx);
         // An older revision answering an update's page is not the update installed: the page
         // keeps waiting, and reloads itself once the new one is (review finding pc3).
         if flag(request, "l")
@@ -943,7 +1001,7 @@ impl Core {
             } else {
                 self.clients.get(id).and_then(|old| old.need)
             };
-            self.note_script(report.s, cx.day);
+            self.note_script(report.s, cx);
             match self.clients.get(id) {
                 Some(old) if old.same_counts(&report) => {}
                 _ => self.counts_dirty = true,
@@ -1048,7 +1106,11 @@ impl Core {
             self.counts_dirty = true;
             return Response::empty(404);
         };
-        nonce.fetched = true;
+        let first = !std::mem::replace(&mut nonce.fetched, true);
+        if first {
+            let current = self.current_questions;
+            self.events.push(BrowserEvent::ScriptFetched { current });
+        }
         let note = script::fallback_note(self.scriptcat, cx.tr);
         let text = script::fill(&script::Fill {
             secrets: &self.secrets,

@@ -6,7 +6,8 @@
 // simulated page load (run-node.js); its globals are the fake window below.
 
 var PAGE_TEXTS = {
-  't-installed': 'Installed (%s, revision %s). CrossFX now shows “connected” on its own.',
+  't-installed': 'The script works (%s, revision %s). Reload the tabs with players (F5).',
+  't-fetched': 'Confirm the installation in your script manager, then reload the tabs with players (F5).',
   't-expiring': 'This link is about to expire, or has expired.',
   't-greasemonkey': 'Greasemonkey is not supported: use Tampermonkey or Violentmonkey.',
   't-other': 'This manager (%s) is not supported: use Tampermonkey or Violentmonkey.',
@@ -88,7 +89,7 @@ function PageDocument(kind, scriptcat) {
   this.documentElement.appendChild(body);
   var self = this;
   ['lead', 'install', 'status', 'warnings', 'checklist', 'check-switch', 'link', 'copy', 'copied',
-    'expiry', 't-installed', 't-expiring', 't-greasemonkey', 't-other', 't-duplicate',
+    'expiry', 't-fetched', 't-installed', 't-expiring', 't-greasemonkey', 't-other', 't-duplicate',
     't-scriptcat']
     .forEach(function (id) {
       var el = new PageElement(self, id === 'copy' ? 'button' : 'p', id);
@@ -333,7 +334,7 @@ test('page.js: an install in the link\'s last 30 s still says Installed, and no 
     return tab.tick();
   }).then(function () {
     assert.equal(tab.el('status').textContent,
-      'Installed (Tampermonkey, revision 1). CrossFX now shows “connected” on its own.');
+      'The script works (Tampermonkey, revision 1). Reload the tabs with players (F5).');
     assert.equal(tab.el('expiry').hidden, true, 'the expiry line goes once installed');
     tab.answer = 404;
     return tab.tick();
@@ -429,12 +430,12 @@ test('page.js: Installed names the manager from a fixed map, others as they are'
   if (tab === null) return;
   return tab.settle().then(function () {
     assert.equal(tab.el('status').textContent,
-      'Installed (ScriptCat, revision 1). CrossFX now shows “connected” on its own.');
+      'The script works (ScriptCat, revision 1). Reload the tabs with players (F5).');
     assert.deepEqual(tab.warnings(), [PAGE_TEXTS['t-scriptcat']]);
     var other = pageTab({ answer: { fetched: true, seen: true, script: 2, handler: 'fire.monkey', expires_in_s: 300 } });
     return other.settle().then(function () {
       assert.equal(other.el('status').textContent,
-        'Installed (fire.monkey, revision 2). CrossFX now shows “connected” on its own.');
+        'The script works (fire.monkey, revision 2). Reload the tabs with players (F5).');
     });
   });
 });
@@ -452,7 +453,25 @@ test('page.js: once installed, no line says to install and the main button is a 
     assert.equal(tab.el('lead').hidden, true);
     assert.equal(tab.el('install').className, '');
     assert.equal(tab.el('install').hidden, false, 'the link itself stays');
-    assert(tab.el('status').textContent.indexOf('Installed (Tampermonkey') === 0);
+    assert(tab.el('status').textContent.indexOf('The script works (Tampermonkey') === 0);
+  });
+});
+
+test('page.js: from the fetch until the script answers, the page says what is left to do (o5)', function () {
+  var tab = pageTab({ answer: { fetched: false, seen: false, expires_in_s: 600 } });
+  if (tab === null) return;
+  return tab.settle().then(function () {
+    assert.equal(tab.el('status').textContent, PAGE_TEXTS.status);
+    tab.answer = { fetched: true, seen: false, expires_in_s: 590 };
+    return tab.tick();
+  }).then(function () {
+    assert.equal(tab.el('status').textContent, PAGE_TEXTS['t-fetched']);
+    assert.equal(tab.el('status').className, 'status next', 'large');
+    tab.answer = { fetched: true, seen: true, script: 1, handler: 'scriptcat', expires_in_s: 580 };
+    return tab.tick();
+  }).then(function () {
+    assert(tab.el('status').textContent.indexOf('The script works (ScriptCat') === 0);
+    assert.equal(tab.el('status').className, 'status');
   });
 });
 

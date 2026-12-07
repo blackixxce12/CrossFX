@@ -89,7 +89,7 @@
 //!
 //! [`AudioToUi::AppStreams`]: crossfx_core::messages::AudioToUi::AppStreams
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crossfx_core::messages::AppStream;
 use crossfx_core::{AppKey, DeviceDirection};
@@ -463,6 +463,8 @@ pub(crate) struct AppStreams {
     /// The preset of the route each stream has been moved onto, by stream id
     /// (`engine::route_pairs`): what [`AppStream::route`] reports.
     routes: HashMap<u32, String>,
+    /// The streams whose node runs, by stream id ([`Self::a_browser_plays`]).
+    running: HashSet<u32>,
     /// What the app was last told: nothing, until something was.
     reported: Vec<AppStream>,
 }
@@ -504,6 +506,44 @@ impl AppStreams {
             self.changed = true;
         }
         completes
+    }
+
+    /// Whether the node of the stream under `id` runs, as its info says it.
+    pub(crate) fn stream_runs(&mut self, id: u32, runs: bool) {
+        if runs {
+            self.running.insert(id);
+        } else {
+            self.running.remove(&id);
+        }
+    }
+
+    /// Whether a known web browser plays through CrossFX now
+    /// ([`crossfx_core::messages::UiToAudio::WatchBrowsers`]): a player of its runs on a route, on
+    /// CrossFX's sink by its own target, or on the default sink while that is CrossFX's. Its level is
+    /// not known. A browser that records from a microphone is in a call, which the browser script
+    /// leaves alone, and does not count.
+    #[must_use]
+    pub(crate) fn a_browser_plays(&self) -> bool {
+        let running = |direction| {
+            self.streams.iter().filter(move |stream| {
+                stream.direction == direction
+                    && stream.complete
+                    && self.running.contains(&stream.id)
+            })
+        };
+        running(DeviceDirection::Output).any(|stream| {
+            let app = self.key(stream);
+            let through_crossfx = self.routes.contains_key(&stream.id)
+                || match &stream.target {
+                    Some(target) => target.is_crossfx(&self.own),
+                    None => self.crossfx_default,
+                };
+            through_crossfx
+                && crossfx_core::browsers::is_browser_app(&app)
+                && !running(DeviceDirection::Input).any(|recorder| {
+                    !self.records_a_sink(recorder) && self.key(recorder).matches(&app)
+                })
+        })
     }
 
     /// A stream whose node could not be bound: its registry global is all there will be, and it
@@ -567,6 +607,7 @@ impl AppStreams {
         if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
             self.streams.remove(index);
             self.routes.remove(&id);
+            self.running.remove(&id);
             self.changed = true;
             return Some(Tracked::Stream);
         }
@@ -589,6 +630,7 @@ impl AppStreams {
         self.clients.clear();
         self.own.clear();
         self.routes.clear();
+        self.running.clear();
         self.crossfx_default = false;
         self.changed = true;
     }
@@ -881,6 +923,49 @@ mod tests {
         );
         assert_eq!(player(80, "mpv").direction, DeviceDirection::Output);
         assert_eq!(recorder(81, "OBS").direction, DeviceDirection::Input);
+    }
+
+    #[test]
+    fn a_browser_plays_while_its_stream_runs_through_crossfx_and_it_is_in_no_call() {
+        let player_to = |id: u32, name: &str, target: Option<&str>| {
+            let mut pairs = vec![
+                ("media.class", PLAYBACK_MEDIA_CLASS),
+                ("application.name", name),
+            ];
+            pairs.extend(target.map(|target| ("target.object", target)));
+            stream(id, &pairs)
+        };
+        let mut streams = AppStreams::default();
+        streams.default_sink_is(Some(SINK_NODE_NAME));
+        streams.stream_appeared(player_to(80, "Firefox", None));
+        streams.stream_appeared(player_to(81, "mpv", None));
+        streams.stream_runs(81, true);
+        assert!(!streams.a_browser_plays(), "a paused player");
+        streams.stream_runs(80, true);
+        assert!(streams.a_browser_plays());
+        // In a call; a recorder of a sink's monitor is none.
+        streams.stream_appeared(recorder(82, "Firefox"));
+        assert!(streams.a_browser_plays(), "the recorder does not run");
+        streams.stream_runs(82, true);
+        assert!(!streams.a_browser_plays());
+        streams.remove(82);
+        assert!(streams.a_browser_plays());
+        // Past CrossFX: the default is another sink, or the stream names one.
+        streams.default_sink_is(Some("alsa_output.usb"));
+        assert!(!streams.a_browser_plays());
+        streams.set_routes(HashMap::from([(80, "Rock".to_owned())]));
+        assert!(streams.a_browser_plays(), "on a route");
+        streams.default_sink_is(Some(SINK_NODE_NAME));
+        streams.stream_appeared(player_to(80, "Firefox", Some("alsa_output.usb")));
+        streams.stream_runs(80, true);
+        assert!(!streams.a_browser_plays());
+        // An id handed on is another stream.
+        streams.stream_appeared(player_to(80, "Firefox", None));
+        assert!(!streams.a_browser_plays());
+        streams.stream_runs(80, true);
+        assert!(streams.a_browser_plays());
+        streams.clear();
+        assert!(!streams.a_browser_plays());
     }
 
     #[test]

@@ -66,8 +66,7 @@ pub use per_app::{
     AppRuleRefusal, ListedApp, NamedAppRule, apps_named, list_apps, unseen_description, unseen_key,
 };
 pub use speed::{
-    REINSTALL_NOTICE, RETRY_INTERVAL, ReverbReason, ReverbState, SPEED_MODES_HIDDEN,
-    WATCH_INTERVAL, is_browser_binary,
+    REINSTALL_NOTICE, RETRY_INTERVAL, ReverbReason, ReverbState, SPEED_MODES_HIDDEN, WATCH_INTERVAL,
 };
 pub use updates::UPDATE_QUESTION;
 pub use words::Words;
@@ -1364,6 +1363,7 @@ impl App {
                 self.probable_processor(name, device);
             }
             AudioToUi::ProcessorGone { name } => self.processor_gone(&name),
+            AudioToUi::BrowserAudible(audible) => self.browser_audible(audible),
             // The devices the lane's next error names (N1–N3, N9; the driver design rev 2 §4.9).
             AudioToUi::TroubleDevices {
                 direction,

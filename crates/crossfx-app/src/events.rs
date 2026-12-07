@@ -114,7 +114,8 @@ pub enum AppEvent {
     },
     /// The browser server and the reverb (design §5.4), at most once a second: where it listens
     /// (`None` while it does not), why not, the frames polling and the players playing at the
-    /// mode's rate, the reverb's state and reason, and the newest script revision seen.
+    /// mode's rate, the reverb's state and reason, the newest script revision seen, and whether that
+    /// script does not answer.
     Browser {
         listening: Option<String>,
         error: Option<String>,
@@ -123,6 +124,7 @@ pub enum AppEvent {
         reverb: &'static str,
         reverb_reason: Option<&'static str>,
         script_seen: u32,
+        script_silent: bool,
     },
     /// The sound mode on Windows (item 3.5, the selector design §7.8): the `audio_mode` object of
     /// the status, said when the choice, the effective entry, a reason or the original FxSound's
@@ -377,6 +379,7 @@ impl AppEvent {
                 reverb,
                 reverb_reason,
                 script_seen,
+                script_silent,
             } => vec![
                 ("listening", Value::from(listening.clone())),
                 ("error", Value::from(error.clone())),
@@ -385,6 +388,7 @@ impl AppEvent {
                 ("reverb", Value::from(*reverb)),
                 ("reverb_reason", Value::from(*reverb_reason)),
                 ("script_seen", Value::from(*script_seen)),
+                ("script_silent", Value::from(*script_silent)),
             ],
             Self::AudioMode(status) => {
                 // Destructured in full, so a new field has to be given a place here.

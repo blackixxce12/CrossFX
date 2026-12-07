@@ -37,6 +37,7 @@ const OWNER_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-500";
 const OTHER_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 
 // The FxSound driver's first defaults and the coexistence rules (the driver design §4.5, §4.7).
+mod browsers;
 mod coexistence;
 
 // 18.3's level rule: the FxSound endpoint after the original (the driver design §4.13).
@@ -101,6 +102,10 @@ struct Fake {
     playing: HashMap<String, Vec<u32>>,
     /// How often who plays was asked.
     playing_asked: usize,
+    /// The peak of a process's session, 0.5 where none is given ([`System::session_peaks`]).
+    peaks: HashMap<u32, f32>,
+    /// How often they were asked.
+    peaks_asked: usize,
     /// What a probe of a far device answers ([`System::probe_far_end`]): `None` for success.
     far_refused: Option<FarRefused>,
     /// The far devices probed, in order.
@@ -491,6 +496,15 @@ impl System for Fake {
         playing.into_iter().map(|pid| (pid, true)).collect()
     }
 
+    fn session_peaks(&mut self, id: &str) -> Vec<(u32, f32)> {
+        self.peaks_asked += 1;
+        let playing = self.playing.get(id).cloned().unwrap_or_default();
+        playing
+            .into_iter()
+            .map(|pid| (pid, self.peaks.get(&pid).copied().unwrap_or(0.5)))
+            .collect()
+    }
+
     fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64> {
         self.last_defaults.get(&endpoint.id).copied()
     }
@@ -534,6 +548,10 @@ impl System for Fake {
 
     fn mark_defaults_done(&mut self, record_id: &str) {
         self.done = Some(record_id.to_owned());
+    }
+
+    fn process_path(&mut self, pid: u32) -> Option<String> {
+        self.names.get(&pid).cloned()
     }
 
     fn process_name(&mut self, pid: u32) -> Option<String> {
@@ -664,6 +682,8 @@ fn harness_kept(
         recorder_pids: Vec::new(),
         playing: HashMap::new(),
         playing_asked: 0,
+        peaks: HashMap::new(),
+        peaks_asked: 0,
         far_refused: None,
         probed: Vec::new(),
         far_state: stream::EchoState::Running,

@@ -2129,6 +2129,8 @@ struct Shared {
     /// what the GUI was last told of them (`crate::app_streams`, `docs/0.4.0-apps.md`). Belongs to
     /// the session, like the probes that feed it, and is emptied with them.
     apps: AppStreams,
+    /// The GUI asks whether a web browser plays ([`publish_browsers`]), and what it was told.
+    browser_watch: Option<Option<bool>>,
     /// One bound proxy per application stream and per client, keyed by registry global id, kept
     /// alive only to receive their `info` events: a stream's binary, its target and whether it may
     /// move are not in its registry global, and a native stream's binary and a Flatpak's id are its
@@ -2264,6 +2266,7 @@ impl Shared {
             card_probes: std::collections::HashMap::new(),
             card_routes: std::collections::HashMap::new(),
             apps: AppStreams::default(),
+            browser_watch: None,
             app_probes: std::collections::HashMap::new(),
             retired_probes: Vec::new(),
             stranded: Stranded::default(),
@@ -2876,6 +2879,10 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         UiToAudio::SetAudioMode(_) => {}
         // Nor an FxSound device to share with another processor.
         UiToAudio::StepAsideFor(_) => {}
+        UiToAudio::WatchBrowsers(watch) => {
+            shared.browser_watch = watch.then_some(None);
+            publish_browsers(shared);
+        }
         // Nor effects of Windows' to read.
         UiToAudio::ReadDeviceEffects(_) => {}
         UiToAudio::Shutdown => unreachable!("handled by handle_control"),
@@ -4311,6 +4318,10 @@ fn track_stream(
         .info({
             let shared = Rc::clone(shared);
             move |info| {
+                if let Ok(mut guard) = shared.try_borrow_mut() {
+                    let runs = matches!(info.state(), pw::node::NodeState::Running);
+                    guard.apps.stream_runs(id, runs);
+                }
                 // Only an info that carries the properties says anything about who the stream is;
                 // one for a state change would read as a stream that says nothing at all.
                 if !info.change_mask().contains(pw::node::NodeChangeMask::PROPS) {
@@ -8030,6 +8041,19 @@ fn publish(shared: &mut Shared) {
     }
 
     publish_app_streams(shared);
+    publish_browsers(shared);
+}
+
+/// Tell the GUI whether a web browser plays through CrossFX, while it asks
+/// ([`UiToAudio::WatchBrowsers`]): the first answer, and every change.
+fn publish_browsers(shared: &mut Shared) {
+    if let Some(said) = shared.browser_watch {
+        let plays = shared.apps.a_browser_plays();
+        if said != Some(plays) {
+            shared.browser_watch = Some(Some(plays));
+            shared.notify(AudioToUi::BrowserAudible(plays));
+        }
+    }
 }
 
 /// Tell the GUI which applications play and record, when that has changed since it was last told

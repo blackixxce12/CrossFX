@@ -50,9 +50,11 @@
     return window.performance && performance.now ? performance.now() : Date.now();
   }
 
-  function setStatus(line) {
+  function setStatus(line, next) {
     var status = byId('status');
-    if (status && status.textContent !== line) status.textContent = line;
+    if (!status) return;
+    status.className = next ? 'status next' : 'status';
+    if (status.textContent !== line) status.textContent = line;
   }
 
   // --------------------------------------------------------------------------- warnings
@@ -127,6 +129,8 @@
     state.seen = answer.seen === true;
     state.script = typeof answer.script === 'number' ? answer.script : null;
     state.handler = typeof answer.handler === 'string' ? answer.handler : null;
+    // The manager has the script: what is left to do, large, until the script answers.
+    if (state.fetched && !state.seen) setStatus(text('t-fetched'), true);
     // CrossFX says `seen` only for the revision it serves (an update's page keeps its button
     // until the new one answers): nothing left to install, so no line that says to, and the
     // button is a plain link.
@@ -138,7 +142,7 @@
       var install = byId('install');
       if (install) install.className = '';
       setStatus(fill(text('t-installed'), [handlerName(state.handler || 'other'),
-        String(state.script === null ? '?' : state.script)]));
+        String(state.script === null ? '?' : state.script)]), false);
       var checklist = byId('checklist');
       if (checklist) checklist.hidden = true;
       scriptcatNote(state.handler);

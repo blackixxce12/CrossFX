@@ -29,6 +29,7 @@ section, .card { background: var(--card); border: 1px solid var(--line); border-
   padding: 16px 18px; margin: 16px 0; }
 .lead { font-size: 1.15rem; margin: 16px 0; }
 .status { font-weight: 600; }
+.status.next { font-size: 1.3rem; line-height: 1.4; }
 .warn { background: var(--warn-bg); color: var(--warn-fg); border-radius: 8px; padding: 10px 14px;
   margin: 10px 0; }
 a { color: var(--accent); }
@@ -87,6 +88,7 @@ button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid
 <p class="small">{{removal}}</p>
 <p class="small" id="expiry">{{expires}}</p>
 <div hidden>
+<span id="t-fetched">{{fetched}}</span>
 <span id="t-installed">{{installed}}</span>
 <span id="t-expiring">{{expiring}}</span>
 <span id="t-greasemonkey">{{greasemonkey}}</span>

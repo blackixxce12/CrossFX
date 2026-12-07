@@ -66,7 +66,7 @@ use crate::modes::ModesPane;
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
-    VB_CABLE_EXPLAINED,
+    SCRIPT_FETCHED_NOTICE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -4846,6 +4846,9 @@ pub const NEEDS_MANAGER: &str = "Needs a script manager: %s.";
 pub const CHROMIUM_SWITCH: &str = "In Chrome, Edge, Brave and other Chromium browsers, turn on \
                                    “Allow User Scripts” for the manager once (Opera: also \
                                    Developer mode).";
+/// The checklists' last line, here and on the install page.
+pub const TABS_RELOADED: &str = "the tabs with players are reloaded after installing (F5); if that \
+     is not enough, the browser has been closed completely and opened again.";
 /// Reload the tabs (item 8).
 pub const RELOAD_TABS: &str = "Reload open tabs after installing.";
 /// One manager only (item 8).
@@ -5013,8 +5016,8 @@ pub fn shows_checklist(browser: &BrowserSummary) -> bool {
 
 /// What the pane shows, top to bottom (design §5.2, items 1–10), in the translation `tr`.
 ///
-/// While no script has ever connected ([`BrowserSummary::script_missing`], the rule that greys
-/// the speed modes) the pane is where the user is sent to install one, so the status and the
+/// While no script has ever connected, or the one that did does not answer
+/// ([`BrowserSummary::script_missing`], the rule that greys the speed modes), the pane is where the user is sent to install one, so the status and the
 /// buttons come right under the switch, in sight without scrolling in every language, then the
 /// manager and the browser switch they need (live check, b4).
 #[must_use]
@@ -5032,6 +5035,9 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
 
     // 5–7. The buttons, and what the last of them came to.
     let mut buttons = vec![BrowserItem::Buttons];
+    if browser.script_fetched {
+        buttons.push(text(tr(SCRIPT_FETCHED_NOTICE), BrowserTone::Status));
+    }
     if let Some(message) = &state.browser_message {
         buttons.push(text(message.clone(), BrowserTone::Status));
     }
@@ -5109,7 +5115,7 @@ fn browser_status_items(tr: Translate<'_>, state: &SettingsState) -> Vec<Browser
     let text = |text: String, tone| BrowserItem::Text { text, tone };
     let browser = &state.browser;
     let mut items = Vec::new();
-    if browser.frames > 0 {
+    if browser.frames > 0 && !browser.script_silent {
         let revision = browser.oldest_script.unwrap_or(browser.script);
         items.push(text(
             filled(tr(SCRIPT_CONNECTED), &revision.to_string()),
@@ -5165,7 +5171,7 @@ fn browser_checklist(
             tr("the manager's site access: “On all sites”;"),
             tr("the script is turned on in the manager;"),
             tr("this is not a private window;"),
-            tr("the tabs with players are reloaded after installing."),
+            tr(TABS_RELOADED),
         ]
         .map(|line| note(format!("• {line}"))),
     );

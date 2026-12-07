@@ -576,11 +576,6 @@ fn browser_streams_all_on_routes_make_the_reverb_unavailable_on_linux() {
             "{streams:?}"
         );
     }
-    assert!(is_browser_binary(
-        "C:\\Program Files\\BraveSoftware\\brave.exe"
-    ));
-    assert!(is_browser_binary("MSEDGE.EXE"));
-    assert!(!is_browser_binary("spotify"));
 }
 
 #[test]
@@ -1810,5 +1805,236 @@ fn the_next_speed_mode_offers_the_script_until_one_connects_and_then_goes_round(
     assert!(toasts.recv_timeout(Duration::from_millis(100)).is_err());
     app.set_speed_modes_off(true);
     assert!(commands::run_hotkey(&mut app, HotkeyCommand::NextSpeedMode).failed);
+    app.stop_the_browser_server();
+}
+
+// ---- the script that does not answer, and the one just fetched (findings o4, o5) ---------------
+
+/// What the engine was asked about browsers since the last look.
+fn asked_of_browsers(engine: &FakeEngine) -> Vec<bool> {
+    engine
+        .take_sent()
+        .into_iter()
+        .filter_map(|message| match message {
+            UiToAudio::WatchBrowsers(watch) => Some(watch),
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`serving`], after a script has connected once, at a time when the engine looks for browsers.
+fn left_by_its_script() -> (App, FakeEngine, tempfile::TempDir, String, Instant) {
+    let (mut app, engine, dir, key) = serving();
+    app.browser.script_awaited = true;
+    app.refresh_speed();
+    let (_, since) = app.browser_versions().expect("the server listens");
+    assert!(matches!(poll(&app, &key, "f1", since, 0), 200 | 204));
+    refresh_until(&mut app, |browser| browser.frames > 0);
+    assert!(!app.state.browser.script_missing());
+    let _ = engine.take_sent();
+    let now = Instant::now() + Duration::from_secs(60);
+    app.poll_audio_at(now);
+    assert_eq!(asked_of_browsers(&engine), [true]);
+    (app, engine, dir, key, now)
+}
+
+#[test]
+fn a_script_that_does_not_answer_greys_the_modes_until_one_does() {
+    use crate::tray::TrayCommand;
+    use crossfx_ui::state::SCRIPT_SILENT_NOTICE;
+    let (mut app, engine, _dir, key, now) = left_by_its_script();
+    let _ = app.take_tray_refresh();
+    app.browser.watch.audible(true, now);
+    assert_eq!(app.speed_deadline(), Some(now + watch::SILENT_AFTER));
+    app.poll_audio_at(now + Duration::from_secs(14));
+    assert!(!app.tray_speed().script_missing);
+    app.poll_audio_at(now + watch::SILENT_AFTER);
+    assert!(app.tray_speed().script_missing);
+    assert!(app.take_tray_refresh(), "the trays are drawn again");
+    assert_eq!(app.state.notification, None, "Normal: nothing is said");
+    // The status says it, in both forms.
+    let status = commands::SpeedModeStatus::of(&app);
+    assert!(status.browser.script_silent);
+    assert!(
+        serde_json::to_string(&status)
+            .unwrap()
+            .contains("\"script_silent\":true")
+    );
+    assert!(
+        status
+            .line()
+            .unwrap()
+            .ends_with("the script does not answer")
+    );
+    // A click, a tray's command and the next mode behave as for a script that never connected.
+    let offer = (
+        SpeedMode::Original,
+        Some(SCRIPT_SILENT_NOTICE),
+        Some(&NoticeLink::BrowserScript),
+    );
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert_eq!(shown(&app), offer);
+    app.state.dismiss_notification();
+    app.handle_tray(TrayCommand::SetSpeedMode(SpeedMode::Speed));
+    assert_eq!(shown(&app), offer);
+    app.state.dismiss_notification();
+    app.next_speed_mode().unwrap();
+    assert_eq!(shown(&app), offer);
+    app.state.dismiss_notification();
+    assert!(app.browser_address().is_some(), "the server goes on");
+    // A page with the script: ordinary at once, with nothing but its first question.
+    let (_, since) = app.browser_versions().unwrap();
+    assert!(matches!(poll(&app, &key, "f2", since, 1), 200 | 204));
+    let heard = app
+        .browser
+        .rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("told at once");
+    assert_eq!(heard, BrowserEvent::ScriptHeard);
+    app.refresh_speed();
+    assert!(!app.tray_speed().script_missing);
+    assert_eq!(asked_of_browsers(&engine), [false]);
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn a_mode_in_effect_that_changes_nothing_is_said_once_in_the_window() {
+    use crossfx_ui::state::SCRIPT_SILENT_NOTICE;
+    let (mut app, _engine, _dir, _key, now) = left_by_its_script();
+    app.set_window_shown(true);
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    // Nothing plays yet: the page may be opened later.
+    app.poll_audio_at(now + Duration::from_secs(600));
+    assert_eq!(shown(&app), (SpeedMode::Slowed, None, None));
+    let now = now + Duration::from_secs(600);
+    app.browser.watch.audible(true, now);
+    app.poll_audio_at(now + Duration::from_secs(4));
+    assert_eq!(app.state.notification, None);
+    app.poll_audio_at(now + watch::TELL_AFTER);
+    assert_eq!(
+        shown(&app),
+        (
+            SpeedMode::Slowed,
+            Some(SCRIPT_SILENT_NOTICE),
+            Some(&NoticeLink::BrowserScript)
+        )
+    );
+    app.state.dismiss_notification();
+    app.poll_audio_at(now + Duration::from_secs(60));
+    assert_eq!(app.state.notification, None, "once");
+    // Greyed by now, but for the one in use.
+    assert!(app.state.speed_mode_greyed(SpeedMode::Speed));
+    assert!(!app.state.speed_mode_greyed(SpeedMode::Slowed));
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn with_the_window_hidden_the_desktop_says_it_and_with_the_power_off_nobody_does() {
+    use crossfx_ui::state::SCRIPT_SILENT_NOTICE;
+    struct Delivered(crossbeam_channel::Sender<String>);
+    impl crate::notify::Sink for Delivered {
+        fn deliver(&mut self, message: &crate::notify::Message, _: Option<u32>) -> Option<u32> {
+            let _ = self.0.send(message.body.clone());
+            Some(1)
+        }
+    }
+    let (mut app, _engine, _dir, _key, now) = left_by_its_script();
+    let (tx, toasts) = crossbeam_channel::unbounded();
+    app.notifier = crate::notify::Notifier::with_sink(false, Delivered(tx));
+    app.notifications_armed = true;
+    let patience = Duration::from_secs(5);
+    // The keyboard shortcut, with no window up.
+    app.next_speed_mode().unwrap();
+    assert_eq!(
+        toasts.recv_timeout(patience).as_deref(),
+        Ok("Speed mode: Slowed")
+    );
+    app.browser.watch.audible(true, now);
+    app.state.power = false;
+    app.poll_audio_at(now + Duration::from_secs(10));
+    assert!(toasts.try_recv().is_err(), "the mode is not in effect");
+    app.state.power = true;
+    app.poll_audio_at(now + Duration::from_secs(11));
+    assert_eq!(
+        toasts.recv_timeout(patience).as_deref(),
+        Ok(SCRIPT_SILENT_NOTICE)
+    );
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn hiding_the_speed_modes_ends_the_silence_and_the_look_for_browsers() {
+    let (mut app, engine, _dir, _key, now) = left_by_its_script();
+    app.browser.watch.audible(true, now);
+    app.poll_audio_at(now + watch::SILENT_AFTER);
+    assert!(app.script_silent());
+    app.handle(&[UiAction::SetSpeedModesShown(false)]);
+    assert!(!app.script_silent());
+    assert_eq!(asked_of_browsers(&engine), [false]);
+}
+
+#[test]
+fn with_every_port_busy_a_silent_script_is_not_judged() {
+    let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let (mut app, engine, _dir) = started();
+    let mut file = BrowserFile::new().unwrap();
+    file.script_seen = 1;
+    app.serve_the_browser_for_tests(vec![port], file, Duration::from_millis(100));
+    app.poll_audio_at(Instant::now() + Duration::from_secs(60));
+    assert_eq!(app.browser_status().error.as_deref(), Some("ports_busy"));
+    assert!(asked_of_browsers(&engine).is_empty());
+    assert!(!app.script_silent());
+}
+
+/// The install link's script, fetched as a manager does.
+fn fetch_the_script(app: &mut App) {
+    let url = app.browser_link(crate::browser::NonceKind::Link).unwrap();
+    let addr = app.browser_address().unwrap();
+    let path = url.split_once(&addr.to_string()).unwrap().1.to_owned();
+    assert_eq!(get(addr, &format!("{path}crossfx.user.js"), "").0, 200);
+    app.refresh_speed();
+}
+
+#[test]
+fn after_the_manager_fetched_the_script_the_window_says_what_to_do_until_one_answers() {
+    use crossfx_ui::state::SCRIPT_FETCHED_NOTICE;
+    let (mut app, _engine, _dir, key) = serving();
+    app.set_window_shown(true);
+    fetch_the_script(&mut app);
+    assert!(app.state.browser.script_fetched, "Settings > Browser");
+    let fetched = Instant::now();
+    app.poll_audio_at(fetched + Duration::from_secs(2));
+    assert_eq!(app.state.notification, None);
+    app.poll_audio_at(fetched + FETCHED_NOTICE_WAIT);
+    assert_eq!(
+        app.state.notification.as_deref(),
+        Some(SCRIPT_FETCHED_NOTICE)
+    );
+    app.handle(&[UiAction::DismissNotice]);
+    app.poll_audio_at(fetched + Duration::from_secs(60));
+    assert_eq!(app.state.notification, None, "once");
+    assert!(app.state.browser.script_fetched, "Settings still say it");
+    let (_, since) = app.browser_versions().unwrap();
+    assert!(matches!(poll(&app, &key, "f1", since, 1), 200 | 204));
+    app.refresh_speed();
+    assert!(!app.state.browser.script_fetched);
+
+    // One that answers within three seconds has nothing said; with the window away it waits.
+    fetch_the_script(&mut app);
+    assert!(matches!(poll(&app, &key, "f1", since, 1), 200 | 204));
+    app.poll_audio_at(Instant::now() + FETCHED_NOTICE_WAIT);
+    assert_eq!(app.state.notification, None);
+    app.set_window_shown(false);
+    fetch_the_script(&mut app);
+    let later = Instant::now() + FETCHED_NOTICE_WAIT * 2;
+    app.poll_audio_at(later);
+    assert_eq!(app.state.notification, None);
+    app.set_window_shown(true);
+    app.poll_audio_at(later);
+    assert_eq!(
+        app.state.notification.as_deref(),
+        Some(SCRIPT_FETCHED_NOTICE)
+    );
     app.stop_the_browser_server();
 }

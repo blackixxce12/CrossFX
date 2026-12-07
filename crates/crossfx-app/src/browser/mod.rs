@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{RecvTimeoutError, TrySendError};
 
-pub use api::{BrowserEvent, BrowserStatus, ReverbParams, Snapshot};
+pub use api::{BrowserEvent, BrowserStatus, Heard, ReverbParams, Snapshot};
 use api::{Context, Core, CoreSetup};
 use http::{ReadError, Response, TokenBucket};
 use managers::ManagerStatus;
@@ -483,6 +483,18 @@ impl Server {
     #[must_use]
     pub fn instance(&self) -> String {
         self.shared.core().instance().to_owned()
+    }
+
+    /// What was heard of the scripts ([`api::Core::heard`]).
+    #[must_use]
+    pub fn heard(&self) -> Heard {
+        let now = self.shared.now_ms();
+        self.shared.core().heard(now)
+    }
+
+    /// Have the next question of a script told at once ([`BrowserEvent::ScriptHeard`]).
+    pub fn tell_when_heard(&self) {
+        self.shared.core().tell_when_heard();
     }
 
     /// The served `version` and `mode_since`.

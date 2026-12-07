@@ -13,7 +13,9 @@
 use crossfx_core::i18n::tr;
 use crossfx_core::{ReverbStrength, SpeedMode, SpeedRates};
 
-use crate::state::{BrowserSummary, SCRIPT_NEEDED_NOTICE, SpeedReverbTrouble, UiState};
+use crate::state::{
+    BrowserSummary, SCRIPT_NEEDED_NOTICE, SCRIPT_SILENT_NOTICE, SpeedReverbTrouble, UiState,
+};
 
 /// A translation: [`tr`], or one table's lookup in a test.
 pub type Translate<'a> = &'a dyn Fn(&str) -> String;
@@ -137,6 +139,10 @@ pub fn status_line(browser: &BrowserSummary) -> String {
 pub fn status_line_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
     if browser.ports_busy {
         return tr("The browser script cannot connect: all of CrossFX's ports are busy");
+    }
+    // Before the frames, which are kept for a while after their last question.
+    if browser.script_silent {
+        return tr(SCRIPT_SILENT_NOTICE);
     }
     if browser.frames > 0 {
         return if browser.playing > 0 {
@@ -263,10 +269,10 @@ pub fn segment_tip_in(tr: Translate<'_>, state: &UiState, mode: SpeedMode) -> St
 }
 
 /// Why a speed mode is greyed, as its tooltip and a click on it say it: the browser script is to
-/// be installed, or, while every port is busy and none could connect, that.
+/// be installed, or does not answer, or, while every port is busy and none could connect, that.
 #[must_use]
 pub fn script_needed_line_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
-    if browser.ports_busy {
+    if browser.ports_busy || browser.script_silent {
         status_line_in(tr, browser)
     } else {
         tr(SCRIPT_NEEDED_NOTICE)
