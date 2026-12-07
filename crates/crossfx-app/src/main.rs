@@ -1664,7 +1664,8 @@ impl<'a> Shell<'a> {
     /// `docs/spec/03-controls.md` §8.5).
     ///
     /// Absent on purpose: Donate (removed from CrossFX), Download Bonus Presets and Check for
-    /// updates (no network; the bonus presets ship in the package), Always On Top (winit's
+    /// updates (the original's updater: CrossFX has none, its update check by consent is in
+    /// Settings > Help; the bonus presets ship in the package), Always On Top (winit's
     /// Wayland backend ignores window levels, and a control that does nothing is worse than
     /// none). Save New Preset and Rename Preset open the original's inline name editor
     /// (`FxPresetMenuItem`, `FxMainWindow.cpp:27-176`) under their row instead of in a submenu.

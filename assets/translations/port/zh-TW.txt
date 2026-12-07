@@ -413,7 +413,7 @@ countries: Taiwan
 "Up to date, checked today" = "已是最新版本，今天已檢查"
 "Up to date, checked yesterday" = "已是最新版本，昨天已檢查"
 "Up to date, checked on %s" = "已是最新版本，檢查於 %s"
-"CrossFX %s is available" = "CrossFX %s 已可使用"
+"CrossFX %s is available" = "CrossFX %s 可用"
 "Could not check for updates" = "無法檢查更新"
 "Checking for updates needs the curl program, which is not installed" = "檢查更新需要 curl 程式，但尚未安裝"
 "Save diagnostics…" = "儲存診斷資訊…"

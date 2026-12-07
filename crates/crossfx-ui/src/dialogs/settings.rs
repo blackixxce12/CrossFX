@@ -38,10 +38,11 @@
 //!    it ([`HotkeyPane::Editors`]). On Linux the desktop owns the keys: its `GlobalShortcuts`
 //!    portal asks for them ([`HotkeyPane::Portal`]), or, without one, the rows are a reference
 //!    table of the commands to bind in the compositor ([`HotkeyPane::Commands`]).
-//! 2. **"Automatic updates" is gone.** `updater.exe /silent` has no Linux analogue and CrossFX
-//!    never contacts the network; §9.6 says to drop the toggle and keep the key, and
-//!    `crossfx_core::settings` already documents it as inert. The Maintenance section says so in
-//!    one line instead of offering a switch that does nothing.
+//! 2. **"Automatic updates" is gone.** `updater.exe /silent` has no analogue in CrossFX, which has
+//!    no updater and installs nothing by itself; §9.6 says to drop the toggle and keep the key,
+//!    and `crossfx_core::settings` already documents it as inert. The Maintenance section says so
+//!    in one line instead of offering a switch that does nothing. What CrossFX does have, since
+//!    1.1.1, is an update check by consent that downloads nothing: its own block, below.
 //! 3. **"Reset presets to factory defaults" asks first, and does less.** The original deletes every
 //!    user preset file with no confirmation at all (`FxController.cpp:1334-1382`, Open question
 //!    4). CrossFX's reset discards unsaved changes and keeps every saved preset, so the button
