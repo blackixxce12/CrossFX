@@ -65,7 +65,7 @@ Comment:
      assets/presets/BonusPresets are the original FxSound's own files, byte
      for byte, so that a preset means the same thing in both programs.
    * The interface artwork under assets/images is the original's, from its
-     repository, apart from three Settings icons CrossFX drew to match. The
+     repository, apart from four Settings icons CrossFX drew to match. The
      two paragraphs after this one say which are whose.
    * The translation tables assets/translations/*.txt are the original
      FxSound's own JUCE LocalisedStrings files, extracted from the

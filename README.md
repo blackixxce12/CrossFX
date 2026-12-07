@@ -298,14 +298,23 @@ installed, and never removes it while the original is installed.
 
 ## Troubleshooting
 
+**There is no sound.** When CrossFX is not processing, it says why: in the window and, on Windows,
+in the tray's tooltip, and `crossfx --status` prints it. The usual causes have an entry of their
+own below: no virtual playback device, the original FxSound running, a device in exclusive use.
+If CrossFX says nothing is wrong, check that the output device picked in its window is the one you
+listen on. If the sound went silent after CrossFX was ended abnormally, choose your speakers again
+in Settings > System > Sound.
+
 **CrossFX says it has no virtual playback device.** On Windows it needs the FxSound driver or a
 virtual cable ([sound modes](#sound-modes-on-windows)): run the setup program again and tick the
 driver, or choose "Get VB-CABLE…". Settings > Experimental > Audio mode shows, for each entry, why
-it cannot be used, and "Details…" says what to do. If the sound is silent after CrossFX was
-ended abnormally, choose your speakers again in Settings > System > Sound.
+it cannot be used, and "Details…" says what to do.
 
-**The setup could not install the driver.** The mode's reason says "Could not be installed (code
-N)" with the code that the setup's driver helper ended with:
+<details>
+<summary><b>The setup could not install the driver</b> (codes 12, 13, 20 and 21)</summary>
+
+The mode's reason says "Could not be installed (code N)" with the code that the setup's driver
+helper ended with:
 
 - **12:** a file of the driver's package is missing or damaged. Nothing was installed. Download the
   setup program again, check it against `SHA256SUMS` and run it again.
@@ -323,6 +332,8 @@ with 100 (the driver step failed and left nothing), 101 (the undo is incomplete)
 not finish). The `.msi` writes a log only when asked: uninstall CrossFX, then install again from a
 command prompt with `msiexec /i crossfx-1.1.0-windows-x64.msi /l*v crossfx-install.log`. CrossFX
 stays installed whatever happens to the driver, and a virtual cable works meanwhile.
+
+</details>
 
 **The device is in exclusive use.** Another application holds the virtual device, your speakers or
 the microphone in exclusive mode, so CrossFX stopped and gave the sound back; its notice names the

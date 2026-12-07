@@ -738,7 +738,10 @@ dependency audit) it runs:
 - **the browser script's tests** under the pinned Node.js (`scripts/browser-tests.sh`), and its
   **end-to-end run** in Playwright's own Chromium and Firefox builds, headless, with a sound server
   for a device clock;
-- **`workflows`**: actionlint over the workflow files.
+- **`workflows`**: actionlint over the workflow files, and the release's own scripts on made-up
+  input, on every push: the asset checks (`packaging/test-check-release-assets.sh`) and the release
+  notes' extraction (`packaging/test-release-notes.sh`, on fixtures and on `CHANGELOG.md` itself,
+  under every awk the runner has).
 
 `release.yml` on a `v*` tag runs `verify` (the tag against every version stamp; `bundle`; the fork's
 tag; the release gate and the driver's texts), the packages and `publish`, which checks every asset
