@@ -490,6 +490,9 @@ impl App {
         let Some(up) = up else {
             return;
         };
+        if self.silent_notice_dismissed(&up) {
+            return;
+        }
         if self
             .driver
             .processor
@@ -537,9 +540,17 @@ impl App {
             })
     }
 
+    /// Whether a notice of the driver's or a silent device's stands, or waits for the window.
+    pub(super) fn driver_notice_stands(&self) -> bool {
+        !self.driver.for_the_window.is_empty()
+            || self.silence_stands()
+            || (!self.driver.standing_dismissed && self.standing_notice().is_some())
+    }
+
     /// Keep the driver's notices up while the window is in sight and no other notice is: a kept
-    /// one first (N11, R11's N4, A9), recording what it records; else the standing one (pb2, pb3,
-    /// pb8). Every poll, and when the window comes into sight.
+    /// one first (N11, R11's N4, A9), recording what it records; else a silent device's
+    /// ([`super::device_notices`]), else the standing one (pb2, pb3, pb8). Every poll, and when the
+    /// window comes into sight.
     pub(super) fn keep_driver_notices_up(&mut self) {
         if !self.in_sight() || self.state.notification.is_some() {
             return;
@@ -556,7 +567,7 @@ impl App {
             }
             return;
         }
-        if self.driver.standing_dismissed {
+        if self.put_up_the_silent_notice() || self.driver.standing_dismissed {
             return;
         }
         if let Some((text, link)) = self.standing_notice() {
@@ -578,10 +589,8 @@ impl App {
             Some(R11::Waiting { since, .. }) => Some(*since + R11_GRACE),
             _ => None,
         };
-        let due_now = self.in_sight()
-            && self.state.notification.is_none()
-            && (!self.driver.for_the_window.is_empty()
-                || (!self.driver.standing_dismissed && self.standing_notice().is_some()));
+        let due_now =
+            self.in_sight() && self.state.notification.is_none() && self.driver_notice_stands();
         r11.into_iter().chain(due_now.then(Instant::now)).min()
     }
 
@@ -823,7 +832,8 @@ impl App {
     /// comes up now.
     pub(super) fn driver_window_in_sight(&mut self) {
         self.driver.standing_dismissed = false;
-        self.keep_driver_notices_up();
+        // Which puts up what stands.
+        self.tell_of_a_silence();
     }
 
     /// What `--status` says of exclusive use: per lane, what holds it.

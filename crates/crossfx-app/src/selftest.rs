@@ -446,6 +446,12 @@ pub fn run(env: &Environment) -> Report {
             .then(crossfx_audio::wasapi_guard::original_fxsound_running);
         checks.push(check_original_fxsound(original));
         checks.push(check_third_party_notices(&env.exe, &mode));
+        let running = matches!(service, Some(crate::win::audio::Service::Running));
+        let levels = running.then(|| crossfx_audio::output_levels().map_err(|err| err.to_string()));
+        checks.push(check_output_levels(levels));
+        let effects =
+            running.then(|| crossfx_audio::device_effects().map_err(|err| err.to_string()));
+        checks.push(check_device_effects(effects));
         checks.push(check_control_pipe(env.control_pipe.as_deref()));
     }
     checks.push(check_browser_server(&env.browser));
@@ -680,6 +686,80 @@ const DRIVER_NOTICES: [(&str, &[&str]); 4] = [
         &["Copyright (c) 1997-2000 Microsoft Corporation"],
     ),
 ];
+
+/// The real outputs that are muted or at 0 % in Windows, by name: the first thing to look at where
+/// there is no sound. Never a failure.
+#[cfg(windows)]
+fn check_output_levels(levels: Option<Result<Vec<crossfx_audio::OutputLevels>, String>>) -> Check {
+    use crossfx_core::silent_output::Why;
+    const NAME: &str = "output_levels";
+    let levels = match levels {
+        None => return Check::skip(NAME, "not read"),
+        Some(Err(why)) => return Check::skip(NAME, why),
+        Some(Ok(levels)) => levels,
+    };
+    let silent: Vec<String> = levels
+        .iter()
+        .filter(|output| !output.is_virtual)
+        .filter_map(|output| {
+            let why = match output.levels?.silent()? {
+                Why::Muted => "muted",
+                Why::Zero => "at 0 %",
+            };
+            Some(format!("{} is {why} in Windows", output.label))
+        })
+        .collect();
+    if silent.is_empty() {
+        Check::ok(NAME, "no real output is known to be muted or at 0 %")
+    } else {
+        Check::ok(NAME, silent.join("; "))
+    }
+}
+
+/// The effects Windows and the devices' makers apply ([`crossfx_core::enhancers`]): what is known of
+/// each device. Never a failure.
+#[cfg(windows)]
+fn check_device_effects(
+    effects: Option<Result<crossfx_core::enhancers::EffectFacts, String>>,
+) -> Check {
+    const NAME: &str = "device_effects";
+    let facts = match effects {
+        None => return Check::skip(NAME, "not read"),
+        Some(Err(why)) => return Check::skip(NAME, why),
+        Some(Ok(facts)) => facts,
+    };
+    let outputs = facts.outputs.iter().map(|output| {
+        let mut known = Vec::new();
+        if let Some(spatial) = output.spatial {
+            known.push(format!("spatial sound {}", spatial.key()));
+        }
+        known.extend(
+            output
+                .kinds
+                .iter()
+                .flatten()
+                .map(|kind| kind.key().to_owned()),
+        );
+        known.extend(output.products.iter().cloned());
+        (&output.label, known)
+    });
+    let microphones = facts.microphones.iter().map(|microphone| {
+        let clarity = microphone
+            .voice_clarity
+            .map(|clarity| format!("Voice Clarity {}", clarity.key()));
+        (&microphone.label, clarity.into_iter().collect())
+    });
+    let devices: Vec<String> = outputs
+        .chain(microphones)
+        .filter(|(_, known)| !known.is_empty())
+        .map(|(label, known)| format!("{label}: {}", known.join(", ")))
+        .collect();
+    if devices.is_empty() {
+        Check::ok(NAME, "nothing known")
+    } else {
+        Check::ok(NAME, devices.join("; "))
+    }
+}
 
 /// The third-party notices an installed copy carries beside `crossfx.exe` (the driver design
 /// §4.10, T-S5): CrossFX's own `LICENSE` and `THIRD-PARTY-NOTICES.txt`, and in an installer that
@@ -1627,6 +1707,8 @@ pub(crate) mod tests {
                     | "fxsound_driver"
                     | "original_fxsound"
                     | "third_party_notices"
+                    | "output_levels"
+                    | "device_effects"
                     | "browser_server"
             ) {
                 Status::Skip
@@ -1808,6 +1890,8 @@ pub(crate) mod tests {
                 "fxsound_driver",
                 "original_fxsound",
                 "third_party_notices",
+                "output_levels",
+                "device_effects",
                 "control_pipe",
                 "browser_server",
             ]
@@ -1854,6 +1938,61 @@ pub(crate) mod tests {
             })),
             &crossfx_core::AudioMode::Auto,
         )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_silent_output_and_the_devices_effects_are_named_and_never_fail() {
+        use crossfx_core::enhancers::{EffectFacts, Kind, OutputFacts, Spatial};
+        use crossfx_core::silent_output::Levels;
+        let output =
+            |label: &str, is_virtual, levels: Option<(bool, u8)>| crossfx_audio::OutputLevels {
+                id: label.to_owned(),
+                label: label.to_owned(),
+                is_virtual,
+                is_default: false,
+                levels: levels.map(|(muted, percent)| Levels { muted, percent }),
+            };
+        let check = check_output_levels(Some(Ok(vec![
+            output("Speakers", false, Some((true, 0))),
+            output("Headphones", false, Some((false, 0))),
+            output("HDMI", false, None),
+            output("USB", false, Some((false, 20))),
+            output("CABLE Input", true, Some((true, 0))),
+        ])));
+        assert_eq!(check.status, Status::Ok);
+        assert_eq!(
+            check.detail,
+            "Speakers is muted in Windows; Headphones is at 0 % in Windows"
+        );
+        assert_eq!(check_output_levels(Some(Ok(Vec::new()))).status, Status::Ok);
+        let failed = || Some(Err("no answer".to_owned()));
+        assert_eq!(check_output_levels(failed()).status, Status::Skip);
+        assert_eq!(check_output_levels(None).status, Status::Skip);
+
+        let check = check_device_effects(Some(Ok(EffectFacts {
+            outputs: vec![
+                OutputFacts {
+                    label: "Speakers".to_owned(),
+                    spatial: Some(Spatial::Off),
+                    kinds: Some(vec![Kind::of(7)]),
+                    products: vec!["Dolby".to_owned()],
+                    ..OutputFacts::default()
+                },
+                OutputFacts::default(),
+            ],
+            microphones: Vec::new(),
+        })));
+        assert_eq!(check.status, Status::Ok);
+        assert_eq!(
+            check.detail,
+            "Speakers: spatial sound off, loudness_equalizer, Dolby"
+        );
+        assert_eq!(
+            check_device_effects(Some(Err("late".to_owned()))).status,
+            Status::Skip
+        );
+        assert_eq!(check_device_effects(None).status, Status::Skip);
     }
 
     #[cfg(windows)]

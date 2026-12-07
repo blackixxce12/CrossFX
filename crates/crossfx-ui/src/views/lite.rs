@@ -193,10 +193,9 @@ fn notice_strip(
 
     // The strip first and the button over it: the later of two is the one a click on both
     // reaches.
-    let whole = link.map_or_else(
-        || text.to_owned(),
-        |link| format!("{text}\n\n{}", link.note()),
-    );
+    let whole = link
+        .and_then(NoticeLink::note)
+        .map_or_else(|| text.to_owned(), |note| format!("{text}\n\n{note}"));
     let hit = ui.interact(strip, Id::unique("fx_notice_strip"), Sense::click());
     if hit.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -234,7 +233,9 @@ fn notice_strip(
         if hit.clicked() {
             response.push(UiAction::OpenNoticeLink(link.clone()));
         }
-        let _ = hit.on_hover_text(link.note());
+        if let Some(note) = link.note() {
+            let _ = hit.on_hover_text(note);
+        }
     }
 
     placed

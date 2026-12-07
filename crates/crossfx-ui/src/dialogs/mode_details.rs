@@ -46,7 +46,7 @@ fn caption_font() -> egui::FontId {
 }
 
 /// The face the paragraphs are set in.
-fn body_font() -> egui::FontId {
+pub(super) fn body_font() -> egui::FontId {
     theme::regular(14.0)
 }
 
@@ -58,7 +58,7 @@ pub fn text_width(content: Rect) -> f32 {
 
 /// Whether the dialog opens with this frame: it was not drawn in the one before. Read off the
 /// frames rather than off its closing, since Settings can go with the dialog still open in it.
-fn just_opened(ui: &Ui, id: Id) -> bool {
+pub(super) fn just_opened(ui: &Ui, id: Id) -> bool {
     let frame = ui.ctx().cumulative_frame_nr();
     let last = ui.data_mut(|d| {
         let last = d.get_temp::<u64>(id);

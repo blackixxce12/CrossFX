@@ -454,8 +454,10 @@ pub fn show(
         {
             response.push(action);
         }
-        if !state.settings.hide_help_tooltips {
-            let _ = button.on_hover_text(link.note());
+        if !state.settings.hide_help_tooltips
+            && let Some(note) = link.note()
+        {
+            let _ = button.on_hover_text(note);
         }
     }
 

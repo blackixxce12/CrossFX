@@ -7,6 +7,7 @@
 //! the whole UI crate stays free of audio and file-system dependencies and can be tested headless.
 
 use crossfx_core::i18n::{tr, tr_args};
+use crossfx_core::silent_output::Why;
 use crossfx_core::{
     AudioDevice, DenoiseLevel, DeviceDirection, DspCompat, Effect, EqBand, ReverbStrength,
     SpectrumFrame, SpeedMode, SpeedRates, ThemeMode, ViewMode, WindowsLook, WindowsParity,
@@ -60,6 +61,31 @@ pub enum NoticeLink {
     /// later starts. The payload is that program, as the notice names it: the button shows it
     /// ([`step_aside_label`], elided to [`STEP_ASIDE_NAME_CHARS`]) and acts on it.
     StepAside(String),
+    /// "Open Windows settings", with the notice that a real device is muted or at 0 %: the page of
+    /// the output with this endpoint ID in Windows' settings.
+    WindowsSettings(String),
+    /// "Device effects…", with the notice of a finding about the devices' effects: Settings > Audio
+    /// with that dialog open.
+    DeviceEffects,
+}
+
+/// The button that opens a device's own page in Windows' settings.
+pub const OPEN_WINDOWS_SETTINGS: &str = "Open Windows settings";
+/// The button that opens the dialog of [`crate::dialogs::device_effects`].
+pub const DEVICE_EFFECTS_BUTTON: &str = "Device effects…";
+
+/// The notice that the real device is muted, while there is sound to be heard from it.
+pub const SILENT_MUTED: &str = "No sound: %s is muted in Windows.";
+/// The notice that the real device's slider is at 0 %, likewise.
+pub const SILENT_ZERO: &str = "No sound: %s is at 0% in Windows.";
+
+/// The notice that nothing is heard of the real device labelled `device`, and `why`.
+#[must_use]
+pub fn silent_notice(why: Why, device: &str) -> String {
+    match why {
+        Why::Muted => tr_args(SILENT_MUTED, &[device]),
+        Why::Zero => tr_args(SILENT_ZERO, &[device]),
+    }
 }
 
 /// The button of the notices N1–N3 and N8.
@@ -146,13 +172,16 @@ impl NoticeLink {
             Self::CrossfxReleases | Self::NewRelease => tr(CROSSFX_RELEASES_LINK),
             Self::TryAgain => tr(TRY_AGAIN_LINK),
             Self::StepAside(name) => step_aside_label(name),
+            Self::WindowsSettings(_) => tr(OPEN_WINDOWS_SETTINGS),
+            Self::DeviceEffects => tr(DEVICE_EFFECTS_BUTTON),
         }
     }
 
-    /// What the button says on hover, translated: the note that goes with the link.
+    /// What the button says on hover, translated: the note that goes with the link, where its label
+    /// does not say it all.
     #[must_use]
-    pub fn note(&self) -> String {
-        match self {
+    pub fn note(&self) -> Option<String> {
+        Some(match self {
             Self::VbCable => tr(VB_CABLE_EXPLAINED),
             Self::BrowserScript => tr(INSTALL_SCRIPT_NOTE),
             Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_NOTE),
@@ -161,13 +190,14 @@ impl NoticeLink {
             }
             Self::TryAgain => tr(TRY_AGAIN_NOTE),
             Self::StepAside(_) => tr(STEP_ASIDE_NOTE),
-        }
+            Self::WindowsSettings(_) | Self::DeviceEffects => return None,
+        })
     }
 
     /// The page the button opens, where it is a fixed one: VB-Audio's, or CrossFX's releases. The
     /// browser script's page is CrossFX's own, made fresh for each click, a newer release's is the
-    /// application's to build, and "Try again" and "Step aside" open no page (`None`): the
-    /// application acts on them.
+    /// application's to build, and the others open no web page (`None`): the application acts on
+    /// them.
     #[must_use]
     pub const fn url(&self) -> Option<&'static str> {
         match self {
@@ -177,7 +207,9 @@ impl NoticeLink {
             | Self::BrowserScriptUpdate
             | Self::NewRelease
             | Self::TryAgain
-            | Self::StepAside(_) => None,
+            | Self::StepAside(_)
+            | Self::WindowsSettings(_)
+            | Self::DeviceEffects => None,
         }
     }
 }

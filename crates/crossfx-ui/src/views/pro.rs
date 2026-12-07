@@ -456,7 +456,9 @@ fn notice_bubble(
         if hit.clicked() {
             response.push(UiAction::OpenNoticeLink(link.clone()));
         }
-        let _ = hit.on_hover_text(link.note());
+        if let Some(note) = link.note() {
+            let _ = hit.on_hover_text(note);
+        }
     }
     bubble
 }

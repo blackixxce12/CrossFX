@@ -9,7 +9,9 @@
 //! - no sound mode at all, which a lost FxSound driver (N4, N5) can come to as well; no virtual
 //!   cable for the microphone; a lane stopped by another program (N1–N3, N8): when it is still so
 //!   after [`GRACE`], since CrossFX starts with Windows, often before the devices are there, and a
-//!   program holds a device for a moment without harm.
+//!   program holds a device for a moment without harm;
+//! - a real device the lane found muted or at 0 % ([`super::device_notices`]): at once, since the
+//!   engine has waited already, and once a silence rather than once a run.
 //!
 //! The desktop shows one notification of CrossFX's at a time ([`crate::notify`]), so what is due
 //! together goes out as one, and N11's sentence goes with the first of a run started after a crash.
@@ -37,6 +39,8 @@ pub(super) enum Cause {
     NoMicrophoneCable,
     /// Another program holds the lane (N1–N3), or processes its device (N8).
     Stopped(DeviceDirection),
+    /// The real device is muted or at 0 %.
+    Silent,
 }
 
 #[derive(Debug)]
@@ -78,7 +82,7 @@ impl App {
     /// is out of sight.
     pub(super) fn alert(&mut self, text: &str, cause: Cause) {
         let alerts = &mut self.alerts;
-        if alerts.said.iter().any(|said| said == text)
+        if (cause != Cause::Silent && alerts.said.iter().any(|said| said == text))
             || alerts.waiting.iter().any(|alert| alert.text == text)
             || (self.window_shown && !self.window_minimised)
         {
@@ -95,10 +99,9 @@ impl App {
         alerts.waiting.push(Alert {
             text: text.to_owned(),
             cause,
-            due: if cause == Cause::File {
-                now
-            } else {
-                now + GRACE
+            due: match cause {
+                Cause::File | Cause::Silent => now,
+                Cause::NoMode | Cause::NoMicrophoneCable | Cause::Stopped(_) => now + GRACE,
             },
         });
     }
@@ -146,6 +149,8 @@ impl App {
     fn still_so(&self, cause: Cause) -> bool {
         let lane = match cause {
             Cause::File => return true,
+            // Whatever the power says: the lane plays with it off, too.
+            Cause::Silent => return self.silence_stands(),
             Cause::NoMode => DeviceDirection::Output,
             Cause::NoMicrophoneCable => DeviceDirection::Input,
             Cause::Stopped(direction) => direction,
@@ -155,7 +160,7 @@ impl App {
         }
         let mode = self.audio_mode.as_ref();
         match cause {
-            Cause::File => true,
+            Cause::File | Cause::Silent => true,
             Cause::NoMode => mode.is_none_or(|mode| mode.effective.is_none()),
             Cause::NoMicrophoneCable => mode.is_none_or(|mode| {
                 // In the cable mode the speakers take the first one.

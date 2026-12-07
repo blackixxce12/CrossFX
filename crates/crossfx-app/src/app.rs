@@ -51,6 +51,7 @@ use crossfx_core::settings::CalibrationRecord;
 use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
 mod alerts;
+mod device_notices;
 mod driver;
 mod hotkeys;
 mod modes;
@@ -553,6 +554,8 @@ pub struct App {
     real_output: Option<crossfx_core::silent_output::RealOutput>,
     /// What is known of the devices' effects (Windows, `AudioToUi::DeviceEffects`).
     device_effects: crossfx_core::enhancers::DeviceEffects,
+    /// What the user is told of both ([`device_notices`]).
+    device_notices: device_notices::DeviceNotices,
     /// The stage ordering the selected voice preset names, as last told to the audio thread.
     /// Not part of the snapshot, because the audio thread cannot act on it in place: a chain is
     /// built, not set, and the building happens on its main loop.
@@ -802,6 +805,7 @@ impl App {
             echo_cancel_stats: None,
             real_output: None,
             device_effects: crossfx_core::enhancers::DeviceEffects::default(),
+            device_notices: device_notices::DeviceNotices::default(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
             voice_presets,
             devices_seen: false,
@@ -1006,6 +1010,7 @@ impl App {
             .chain(self.app_rules_due())
             .chain(self.speed_deadline())
             .chain(self.driver_deadline())
+            .chain(self.effect_notice_deadline())
             .chain(self.alert_deadline())
             .min()
     }
@@ -1048,6 +1053,7 @@ impl App {
         // Before the driver's notices: a standing one comes back the moment none is up.
         self.tend_help_tools(now);
         self.tend_driver_notices(now);
+        self.tend_effect_notice(now);
         self.tend_alerts(now);
 
         self.meters_moved = false;
@@ -1349,8 +1355,8 @@ impl App {
                 device,
                 given_back_to,
             } => self.trouble_devices(direction, device, given_back_to),
-            AudioToUi::RealOutput(output) => self.real_output = output,
-            AudioToUi::DeviceEffects(effects) => self.device_effects = effects,
+            AudioToUi::RealOutput(output) => self.real_output_heard(output),
+            AudioToUi::DeviceEffects(effects) => self.device_effects_heard(effects, Instant::now()),
         }
     }
 
@@ -1722,6 +1728,13 @@ impl App {
                 self.step_aside_for_the_processor(name);
             }
             UiAction::OpenNoticeLink(NoticeLink::NewRelease) => self.open_new_release(),
+            UiAction::OpenNoticeLink(NoticeLink::WindowsSettings(device)) => {
+                self.open_windows_settings(&device, DeviceDirection::Output);
+            }
+            // The window opens the dialog.
+            UiAction::OpenNoticeLink(NoticeLink::DeviceEffects) => {
+                self.state.dismiss_notification();
+            }
             UiAction::OpenNoticeLink(link) => match link.url() {
                 Some(url) => self.open_link(url),
                 // The browser script's page is CrossFX's own, made for this click (design §5.2).
@@ -3315,6 +3328,7 @@ impl App {
             echo_cancel_stats: None,
             real_output: None,
             device_effects: crossfx_core::enhancers::DeviceEffects::default(),
+            device_notices: device_notices::DeviceNotices::for_tests(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
             voice_presets: InputPresetStore::with_dirs(
                 Vec::new(),
@@ -5852,6 +5866,17 @@ impl App {
             A::ShowModeDetails(entry) => state.mode_details = Some(*entry),
             A::CloseModeDetails => state.mode_details = None,
 
+            // The dialog "Device effects": a state of the pane, and nothing of Windows is changed.
+            A::ShowDeviceEffects => state.device_effects_open = true,
+            A::CloseDeviceEffects => state.device_effects_open = false,
+            A::KeepDeviceEffect(finding) => {
+                self.keep_device_effect(finding);
+                state.device_effects = self.device_effects_pane();
+            }
+            A::OpenWindowsSettings(device, direction) => {
+                self.open_windows_settings(device, *direction);
+            }
+
             // The window layer owns these: it has the viewport, the hotkey example is a
             // dialog-local hint, and the changelog and the calibration wizard are panes of their
             // own.
@@ -6007,6 +6032,9 @@ impl App {
         state.refresh_browser(&self.state.browser, Instant::now());
         // Settings ▸ Experimental ▸ «Режим звука»: the choice and what the engine made of it.
         self.copy_audio_mode(state);
+        if state.device_effects_open {
+            state.device_effects = self.device_effects_pane();
+        }
         // A calibration applied while the pane is open is the pane's last-calibration line.
         if state.settings.calibration != self.settings.calibration {
             state

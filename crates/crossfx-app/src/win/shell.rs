@@ -2,14 +2,18 @@
 //!
 //! The shell runs whatever it is given — a program's path, a document's, a `file:` URL — so
 //! nothing reaches it here that has not been checked to be what the caller says it is: an
-//! `http`/`https` URL, or a directory that exists (`crate::platform`).
+//! `http`/`https` URL, or a directory that exists (`crate::platform`), or a page of Windows' own
+//! settings (`device_page`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use crossfx_core::DeviceDirection;
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
@@ -37,7 +41,13 @@ fn shell_status(code: usize) -> Result<(), String> {
 /// The shell may hand the call to an extension that wants an apartment-threaded caller, so it is
 /// made from one ([`apartment_threaded`]).
 fn open(target: &std::ffi::OsStr) -> Result<(), String> {
+    open_with(target, "")
+}
+
+/// [`open`], with `arguments` for a program.
+fn open_with(target: &std::ffi::OsStr, arguments: &str) -> Result<(), String> {
     let target = wide(target);
+    let arguments = (!arguments.is_empty()).then(|| wide(arguments));
     apartment_threaded(move || {
         // SAFETY: NUL-terminated strings that outlive the call; no window owns the error UI.
         let code = unsafe {
@@ -45,7 +55,9 @@ fn open(target: &std::ffi::OsStr) -> Result<(), String> {
                 None,
                 w!("open"),
                 PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
+                arguments
+                    .as_ref()
+                    .map_or(PCWSTR::null(), |arguments| PCWSTR(arguments.as_ptr())),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             )
@@ -98,9 +110,76 @@ pub fn open_folder(dir: &Path) -> Result<(), String> {
     open(dir.as_os_str())
 }
 
+/// Whether Windows' settings have a page for each audio device: from Windows 11 on.
+#[must_use]
+pub fn device_has_its_own_page() -> bool {
+    static OWN: LazyLock<bool> =
+        LazyLock::new(|| super::system::build().is_some_and(|build| build >= 22000));
+    *OWN
+}
+
+/// The address of the page of the device with the endpoint ID `id` in Windows' settings; `None`
+/// for anything that is no such ID, which holds braces, hexadecimal digits, dots and hyphens.
+fn device_page(id: &str) -> Option<String> {
+    (!id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || matches!(c, '{' | '}' | '.' | '-')))
+    .then(|| format!("ms-settings:sound-properties?endpointId={id}"))
+}
+
+/// What the Control Panel opens its list of devices with: playback, or recording.
+const fn device_list(direction: DeviceDirection) -> &'static str {
+    match direction {
+        DeviceDirection::Output => "mmsys.cpl",
+        DeviceDirection::Input => "mmsys.cpl,,1",
+    }
+}
+
+/// Open Windows' settings at the device with the endpoint ID `id`, or the list of devices where
+/// that page is not there or does not open.
+///
+/// # Errors
+///
+/// What the shell said of the list.
+pub fn open_device_page(id: &str, direction: DeviceDirection) -> Result<(), String> {
+    if let Some(page) = device_page(id).filter(|_| device_has_its_own_page()) {
+        match open(std::ffi::OsStr::new(&page)) {
+            Ok(()) => return Ok(()),
+            Err(err) => log::info!("{page} did not open: {err}"),
+        }
+    }
+    let mut folder = [0_u16; 260];
+    // SAFETY: a buffer of this frame, its length with it.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut folder)) } as usize;
+    let folder = folder
+        .get(..length)
+        .filter(|folder| !folder.is_empty())
+        .ok_or("Windows' folder is not known")?;
+    let control = PathBuf::from(String::from_utf16_lossy(folder)).join("control.exe");
+    open_with(control.as_os_str(), device_list(direction))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_s_page_takes_an_endpoint_id_and_nothing_else() {
+        let id = "{0.0.0.00000000}.{9444587a-6d9a-48ab-8b9a-7fe4c67d0647}";
+        assert_eq!(
+            device_page(id).as_deref(),
+            Some(
+                "ms-settings:sound-properties?endpointId={0.0.0.00000000}.\
+                 {9444587a-6d9a-48ab-8b9a-7fe4c67d0647}"
+            )
+        );
+        for other in ["", "alsa_output.pci", "{0}&x=1", r"..\calc.exe", "a b"] {
+            assert_eq!(device_page(other), None, "{other}");
+        }
+        assert_eq!(device_list(DeviceDirection::Output), "mmsys.cpl");
+        assert_eq!(device_list(DeviceDirection::Input), "mmsys.cpl,,1");
+    }
     use windows::Win32::System::Com::{
         APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, COINIT_MULTITHREADED,
         CoGetApartmentType,

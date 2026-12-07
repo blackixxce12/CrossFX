@@ -23,17 +23,25 @@
 //! chosen and not found.
 //!
 //! The files are named `<window>-<lang>-<face>.png`: `pro`, `lite` and `settings-<tab>` for each
-//! tab, and `settings-general-gilroy-missing` for the explanation the General pane gives then.
+//! tab, and `settings-general-gilroy-missing` for the explanation the General pane gives then. For
+//! Windows also `device-effects` and `device-effects-findings`, the dialog without and with both of
+//! its notices, and each notice about the devices in `pro-` and `lite-`.
 
+use crossfx_core::enhancers::{
+    DeviceEffects, EffectFacts, EffectLanes, Kind, MicrophoneFacts, OutputFacts, Processing,
+    Spatial, VoiceClarity, findings,
+};
+use crossfx_core::silent_output::Why;
 use crossfx_core::{
     AppKey, AudioDevice, DeviceDirection, InterfaceFont, Platform, ThemeMode, ViewMode,
     WindowsParity,
 };
+use crossfx_ui::dialogs::device_effects::{DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::settings::{
     AppLane, AppRow, DevicePriority, FontPane, GilroyFound, NavIcons, SettingsDialog,
     SettingsState, SettingsTab, WINDOW_SIZE,
 };
-use crossfx_ui::state::PresetEntry;
+use crossfx_ui::state::{NoticeLink, PresetEntry, silent_notice};
 use crossfx_ui::typeface::{self, FaceReading, GilroyFaces};
 use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, views};
 use egui::epaint::{ClippedPrimitive, Primitive};
@@ -185,6 +193,56 @@ impl Shots<'_> {
                     message: None,
                 };
                 written += self.settings("settings-general-gilroy-missing", &settings);
+            }
+        }
+        if platform.device_effects {
+            written += self.device_effects(platform, parity);
+        }
+        written
+    }
+
+    /// The dialog "Device effects", and the notices about the devices in both views.
+    fn device_effects(&self, platform: Platform, parity: WindowsParity) -> usize {
+        let russian = self.language == "ru";
+        let mut written = 0;
+        let mut notices = Vec::new();
+        for both in [false, true] {
+            let pane = demo_effects(russian, both);
+            let name = if both {
+                "device-effects-findings"
+            } else {
+                "device-effects"
+            };
+            if both {
+                let text = |at: usize| finding_text(&pane.effects, &pane.findings[at].finding);
+                notices.push(("spatial", text(0), NoticeLink::DeviceEffects));
+                notices.push(("voice", text(1), NoticeLink::DeviceEffects));
+            }
+            let mut settings = demo_settings(platform, SettingsTab::Audio, parity);
+            settings.device_effects = pane;
+            settings.device_effects_open = true;
+            written += self.settings(name, &settings);
+        }
+        let real = demo_effects(russian, false)
+            .effects
+            .facts
+            .map_or_else(String::new, |facts| facts.outputs[0].label.clone());
+        for (name, why) in [("muted", Why::Muted), ("zero", Why::Zero)] {
+            let text = Some(silent_notice(why, &real));
+            notices.push((name, text, NoticeLink::WindowsSettings(String::new())));
+        }
+        for (name, text, link) in notices {
+            for (view, window) in [(ViewMode::Pro, "pro"), (ViewMode::Lite, "lite")] {
+                let mut state = demo_state();
+                state.windows_parity = parity;
+                state.view = view;
+                state.notification.clone_from(&text);
+                state.notice_link = Some(link.clone());
+                let mut scratch = ViewScratch::new();
+                let size = views::window_size(view);
+                written += self.write(&format!("{window}-{name}"), size, |ui, assets, _| {
+                    let _ = views::show(ui, &state, &mut scratch, self.palette, assets);
+                });
             }
         }
         written
@@ -567,6 +625,72 @@ fn demo_state() -> UiState {
         input_active: true,
         spectrum: [0.62, 0.71, 0.55, 0.48, 0.66, 0.52, 0.4, 0.33, 0.24, 0.15],
         ..UiState::default()
+    }
+}
+
+/// The devices' effects as they were read on a PC with Realtek speakers and a USB microphone, or
+/// with `both` findings that raise a notice.
+fn demo_effects(russian: bool, both: bool) -> DeviceEffectsPane {
+    let (speakers, microphone) = if russian {
+        ("Динамики", "Микрофон")
+    } else {
+        ("Speakers", "Microphone")
+    };
+    let spatial = Some(if both {
+        Spatial::On(Some("Dolby Atmos for Headphones"))
+    } else {
+        Spatial::Off
+    });
+    let effects = DeviceEffects {
+        facts: Some(EffectFacts {
+            outputs: vec![
+                OutputFacts {
+                    id: "real".to_owned(),
+                    label: format!("{speakers} (Realtek(R) Audio)"),
+                    spatial,
+                    kinds: Some([7, 9, 15].map(Kind::of).to_vec()),
+                    products: vec!["Dolby".to_owned(), "Realtek".to_owned()],
+                    ..OutputFacts::default()
+                },
+                OutputFacts {
+                    id: "virtual".to_owned(),
+                    label: format!("{speakers} (FxSound Audio Enhancer)"),
+                    spatial,
+                    ..OutputFacts::default()
+                },
+            ],
+            microphones: vec![MicrophoneFacts {
+                id: "microphone".to_owned(),
+                label: format!("{microphone} (2- fifine Microphone)"),
+                voice_clarity: Some(VoiceClarity::Enabled),
+                program: None,
+            }],
+        }),
+        lanes: EffectLanes {
+            output_runs: true,
+            real: Some("real".to_owned()),
+            virtual_output: Some("virtual".to_owned()),
+            virtual_channels: Some(2),
+            input_runs: true,
+            microphone: Some("microphone".to_owned()),
+            raw: Some(!both),
+            cable: None,
+        },
+    };
+    let processing = Processing {
+        power: true,
+        noise_reduction: true,
+    };
+    DeviceEffectsPane {
+        findings: findings(&effects, processing)
+            .into_iter()
+            .map(|finding| ShownFinding {
+                finding,
+                kept: false,
+            })
+            .collect(),
+        effects,
+        own_page: true,
     }
 }
 

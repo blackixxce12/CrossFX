@@ -10,6 +10,7 @@
 //! | | Linux | Windows |
 //! |---|---|---|
 //! | [`open_url`], [`open_folder`] | `xdg-open` | `ShellExecuteW` (`win::shell`) |
+//! | [`open_device_page`] | nothing | `ms-settings:`, or `mmsys.cpl` (`win::shell`) |
 //! | [`notices_dir`] | the package's documentation folder | the folder of `crossfx.exe` |
 //! | [`cable_missing`] | `false`: no cable is needed | no virtual cable among the endpoints (`crossfx_audio::InstalledCables`) |
 //! | [`autostart_enabled`], [`set_autostart`] | `~/.config/autostart/io.github.blackixxce12.CrossFX.desktop` ([`AUTOSTART_ENTRY`]) | `HKCU\…\Run`, `CrossFX` (`win::autostart`) |
@@ -57,6 +58,39 @@ pub fn cable_missing() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Whether [`open_device_page`] opens the device's own page, as Windows 11 has one, and not the
+/// list of devices.
+#[must_use]
+pub fn device_has_its_own_page() -> bool {
+    #[cfg(windows)]
+    {
+        crate::win::shell::device_has_its_own_page()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Open Windows' settings at the device with the endpoint ID `id`, where its slider, its mute and
+/// its effects are: its own page, or the list of devices where Windows has no such page. Nothing is
+/// changed. Linux has nothing of the kind, and never asks.
+///
+/// # Errors
+///
+/// A sentence for the log: neither could be opened.
+pub fn open_device_page(id: &str, direction: crossfx_core::DeviceDirection) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        crate::win::shell::open_device_page(id, direction)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, direction);
+        Err("there is no such page here".to_owned())
     }
 }
 

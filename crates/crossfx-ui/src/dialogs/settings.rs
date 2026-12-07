@@ -56,6 +56,7 @@
 //! `~/.config/autostart/io.github.blackixxce12.CrossFX.desktop` (§9.6), and on Windows its own
 //! `CrossFX` Run value.
 
+use super::device_effects::DeviceEffectsPane;
 use super::{
     ChromeResponse, DialogChrome, DialogResponse, TextButton, draw_fitted, draw_truncated,
     draw_wrapped, link, normal_font, small_font, title_font,
@@ -64,13 +65,15 @@ use crate::assets::{AssetCache, FxImage, rasterise};
 use crate::modes::ModesPane;
 use crate::speed::Translate;
 use crate::state::{
-    BrowserSummary, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE, VB_CABLE_EXPLAINED,
+    BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
+    VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
 use crate::widgets::icon_button::{self, IconButton};
 use crate::widgets::slider::{self, FxSlider};
 use crossfx_core::audio_mode::Entry;
+use crossfx_core::enhancers::Finding;
 use crossfx_core::{
     AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
     InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, Settings, SpeedMode,
@@ -1025,6 +1028,13 @@ pub struct SettingsState {
     /// [`SettingsAction::ShowModeDetails`] and [`SettingsAction::CloseModeDetails`], a state of the
     /// window alone.
     pub mode_details: Option<Entry>,
+    /// The dialog "Device effects" (Windows, [`Platform::device_effects`]): what it says. Live
+    /// state, as [`SettingsState::modes`] is.
+    pub device_effects: DeviceEffectsPane,
+    /// That dialog is open over the window: set and cleared by
+    /// [`SettingsAction::ShowDeviceEffects`] and [`SettingsAction::CloseDeviceEffects`], and set by
+    /// the notice that leads to it.
+    pub device_effects_open: bool,
     /// Settings ▸ General ▸ "Keyboard shortcuts".
     pub hotkeys: HotkeyPane,
     /// Settings ▸ Help: what the update check says.
@@ -1171,6 +1181,8 @@ impl SettingsState {
             browser_clipboard: None,
             modes: ModesPane::default(),
             mode_details: None,
+            device_effects: DeviceEffectsPane::default(),
+            device_effects_open: false,
             hotkeys: HotkeyPane::on(crossfx_core::PLATFORM),
             updates: UpdatesPane::default(),
             diagnostics: DiagnosticsPane::default(),
@@ -1444,6 +1456,16 @@ pub enum SettingsAction {
     /// The Details dialog's ✕ or Escape.
     CloseModeDetails,
 
+    // ---- the dialog "Device effects" ([`super::device_effects`]; Windows) ---------------------
+    /// Settings ▸ Audio ▸ "Device effects…": open the dialog over the window.
+    ShowDeviceEffects,
+    /// The dialog's ✕ or Escape.
+    CloseDeviceEffects,
+    /// "Keep" under a finding: it is said from now on without its buttons.
+    KeepDeviceEffect(Finding),
+    /// "Open Windows settings": the page of the device with this endpoint ID there.
+    OpenWindowsSettings(String, DeviceDirection),
+
     // ---- browser pane (item 3.10, `speed-modes/design.md` §5.2) -------------------------------
     /// «Показывать режимы скорости» ticked or unticked: `!Settings::speed_modes_off`.
     SetSpeedModesShown(bool),
@@ -1527,14 +1549,16 @@ impl<'a> SettingsDialog<'a> {
         // A Details dialog open over the pane (item 3.5) has the Escape: it takes it when it is
         // drawn, below, and closes alone.
         let details = self.state.mode_details;
+        let effects = self.state.device_effects_open;
+        let covered = details.is_some() || effects;
         response.push_if(
-            details.is_none() && ui.input(|i| i.key_pressed(Key::Escape)),
+            !covered && ui.input(|i| i.key_pressed(Key::Escape)),
             SettingsAction::Close,
         );
 
         // What is under the dialog takes neither the pointer nor the keyboard focus: drawn
         // disabled, at full strength, since the dialog's own backdrop dims it.
-        if details.is_some() {
+        if covered {
             ui.scope(|ui| {
                 ui.style_mut().visuals.disabled_alpha = 1.0;
                 ui.disable();
@@ -1548,8 +1572,14 @@ impl<'a> SettingsDialog<'a> {
         if response.actions.contains(&SettingsAction::Close) {
             ui.data_mut(|d| d.remove::<ParityDrag>(parity_drag_id(id)));
         }
-        // The Details dialog of the sound-mode selector, over everything.
-        if let Some(entry) = details {
+        if effects {
+            let shown = super::device_effects::DeviceEffectsDialog::new(&self.state.device_effects)
+                .show(ui, outer, palette, assets, id.with("device-effects"));
+            for action in shown.actions {
+                response.push(action);
+            }
+        } else if let Some(entry) = details {
+            // The Details dialog of the sound-mode selector, over everything.
             let view = crate::modes::details(entry, &self.state.modes);
             let shown = super::mode_details::ModeDetailsPane::new(&view).show(
                 ui,
@@ -1915,6 +1945,24 @@ pub fn vb_cable_rects(ctx: &Context, offer: Rect, label: &str) -> (Rect, Rect) {
     (button, note)
 }
 
+/// "Device effects…" (Windows): at the right of the pane's title row, as wide as its `label` needs.
+/// The rows under it are full in every language.
+#[must_use]
+pub fn device_effects_button_rect(ctx: &Context, pane: Rect, label: &str) -> Rect {
+    let row = pane_title_rect(pane);
+    let text = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    });
+    let width = (text + TITLE_HEIGHT).min(row.width() / 2.0);
+    Rect::from_min_max(
+        pos2(group_rect(pane).right() - width, row.top()),
+        pos2(group_rect(pane).right(), row.bottom()),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audio_pane(
     ui: &mut Ui,
@@ -1925,6 +1973,16 @@ fn audio_pane(
     id: Id,
     response: &mut DialogResponse<SettingsAction>,
 ) {
+    if state.platform.device_effects {
+        let label = tr(DEVICE_EFFECTS_BUTTON);
+        let rect = device_effects_button_rect(ui.ctx(), pane, &label);
+        if TextButton::new(&label)
+            .show(ui, rect, palette, id.with("device-effects-button"))
+            .clicked()
+        {
+            response.push(SettingsAction::ShowDeviceEffects);
+        }
+    }
     ui.painter().rect_filled(
         group_rect(pane),
         CornerRadius::same(audio::GROUP_CORNER as u8),

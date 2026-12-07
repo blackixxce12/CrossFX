@@ -195,6 +195,16 @@ fn a_finding_is_asked_once_for_a_label_whatever_the_endpoint_s_id() {
         ..found
     };
     assert!(again.asked(&notices));
+    // Shown is not kept, and kept is shown.
+    assert!(!again.kept(&notices));
+    notices.clear();
+    assert!(again.keep(&mut notices));
+    assert!(!again.keep(&mut notices));
+    assert!(again.asked(&notices) && again.kept(&notices));
+    assert_eq!(
+        notices,
+        ["spatial_twice:Speakers", "spatial_twice_kept:Speakers"]
+    );
     let headphones = Finding {
         label: "Headphones".to_owned(),
         ..again

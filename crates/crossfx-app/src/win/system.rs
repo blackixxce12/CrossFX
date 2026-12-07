@@ -56,6 +56,12 @@ fn number(key: &str, name: &str) -> Option<u32> {
     Some(number)
 }
 
+/// Windows' build number: 22000 and above is Windows 11.
+#[must_use]
+pub fn build() -> Option<u32> {
+    text(CURRENT_VERSION, "CurrentBuildNumber")?.parse().ok()
+}
+
 /// Windows' edition, version, build and processor architecture. (`ProductName` still says
 /// "Windows 10" on Windows 11: the build, 22000 and above, tells them apart.)
 #[must_use]

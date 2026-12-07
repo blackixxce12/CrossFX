@@ -371,15 +371,32 @@ pub struct Finding {
 }
 
 impl Finding {
-    /// Whether it was shown before, or the user kept it.
+    /// Whether it was shown before.
     #[must_use]
     pub fn asked(&self, notices: &[String]) -> bool {
         device_notices::contains(notices, self.id.key(), &self.label)
     }
 
-    /// It is shown now, or the user keeps it. Whether `notices` changed.
+    /// It is shown now. Whether `notices` changed.
     pub fn ask(&self, notices: &mut Vec<String>) -> bool {
         device_notices::add(notices, self.id.key(), &self.label)
+    }
+
+    /// Whether the user chose "Keep": the dialog goes on saying it, without its buttons. Apart from
+    /// [`Self::asked`], since one that was only shown keeps them.
+    #[must_use]
+    pub fn kept(&self, notices: &[String]) -> bool {
+        device_notices::contains(notices, &self.kept_id(), &self.label)
+    }
+
+    /// The user chose "Keep". Whether `notices` changed.
+    pub fn keep(&self, notices: &mut Vec<String>) -> bool {
+        let asked = self.ask(notices);
+        device_notices::add(notices, &self.kept_id(), &self.label) || asked
+    }
+
+    fn kept_id(&self) -> String {
+        format!("{}_kept", self.id.key())
     }
 }
 

@@ -136,7 +136,7 @@ use crossfx_ui::{
         settings::{NavIcons, SettingsAction, SettingsDialog, SettingsState},
     },
     layout,
-    state::PresetEntry,
+    state::{NoticeLink, PresetEntry},
     theme,
     views::ViewScratch,
     widgets::combo,
@@ -1507,6 +1507,8 @@ impl<'a> Shell<'a> {
         }
         self.was_focused = focused;
         self.rt.app.set_window_focused(focused != Some(false));
+        let covered = self.pane_open() || self.menu.open;
+        self.rt.app.set_view_covered(covered);
     }
 
     /// Resize the viewport when the user flips between Pro and Lite, or opens a pane.
@@ -1617,6 +1619,15 @@ impl<'a> Shell<'a> {
         if self.settings.is_none() {
             self.rt.app.hotkeys_reopened();
             self.settings = Some(self.rt.app.settings_state());
+        }
+    }
+
+    /// Settings ▸ Audio with the dialog "Device effects" open: the button of a notice about them.
+    fn open_device_effects(&mut self) {
+        self.open_settings();
+        if let Some(state) = &mut self.settings {
+            state.tab = dialogs::SettingsTab::Audio;
+            state.device_effects_open = true;
         }
     }
 
@@ -2035,14 +2046,19 @@ impl<'a> Shell<'a> {
         let window = self.window_rect();
         let Some(mut state) = self.settings.take() else {
             self.rt.app.poll_hotkeys(false);
+            self.rt.app.device_effects_in_front(false);
             return;
         };
+        let focused = ctx.input(|i| i.viewport().focused) != Some(false);
+        self.rt
+            .app
+            .device_effects_in_front(state.device_effects_open && focused);
         // A row of Settings ▸ General that records has the keys only while it is in sight.
         let in_sight = state.tab == dialogs::SettingsTab::General
             && !self.changelog
             && self.calibration.is_none()
             && self.confirm.is_none()
-            && ctx.input(|i| i.viewport().focused) != Some(false);
+            && focused;
         if self.rt.app.poll_hotkeys(in_sight) {
             ctx.request_repaint_after(FRAME_INTERVAL);
         }
@@ -2448,6 +2464,9 @@ impl eframe::App for Shell<'_> {
                 UiAction::Minimise => self.minimise(&ctx),
                 UiAction::DragWindow => ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag),
                 UiAction::OpenSettings => self.open_settings(),
+                UiAction::OpenNoticeLink(NoticeLink::DeviceEffects) if !self.pane_open() => {
+                    self.open_device_effects();
+                }
                 // A pane owns the window while it is open, as the original's modal dialogs do.
                 UiAction::OpenMenu if !self.pane_open() => self.menu.toggle(),
                 _ => {}
@@ -5177,6 +5196,21 @@ mod popup_tests {
             let (_, clicked, ..) = frame(vec![button(false)]);
             assert_eq!(clicked, [answers, false], "row {row}");
         }
+    }
+
+    #[test]
+    fn the_notice_about_the_devices_effects_opens_their_dialog_over_settings_audio() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = calibration_tests::runtime(dir.path(), false);
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        shell.open_device_effects();
+        let state = shell.settings.as_ref().expect("Settings is open");
+        assert_eq!(state.tab, dialogs::SettingsTab::Audio);
+        assert!(state.device_effects_open);
+        // Opened the ordinary way, Settings comes up without it.
+        shell.settings = None;
+        shell.open_settings();
+        assert!(!shell.settings.as_ref().expect("open").device_effects_open);
     }
 
     #[test]

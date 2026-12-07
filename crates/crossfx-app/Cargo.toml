@@ -111,8 +111,10 @@ windows = { workspace = true, features = [
     # The user's preferred and display languages, for the interface's "the system's language"
     # (`win::language`).
     "Win32_Globalization",
-    # Links and folders (`ShellExecuteW`), and COM for the shell and the audio endpoints.
+    # Links and folders (`ShellExecuteW`), Windows' own folder for `control.exe`, and COM for the
+    # shell and the audio endpoints.
     "Win32_UI_Shell",
+    "Win32_System_SystemInformation",
     "Win32_System_Com",
     # `--self-test`: the Windows audio service and its playback endpoints, read and left alone.
     "Win32_System_Services",

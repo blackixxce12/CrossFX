@@ -25,18 +25,26 @@
 use crossfx_core::audio_mode::{
     CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts, Reason, resolve,
 };
+use crossfx_core::enhancers::{
+    DeviceEffects, EffectFacts, EffectLanes, Kind, MicrophoneFacts, OutputFacts, Processing,
+    Spatial, VoiceClarity, findings,
+};
 use crossfx_core::i18n::{self, LANGUAGES};
+use crossfx_core::silent_output::Why;
 use crossfx_core::{
     AppKey, AudioDevice, AudioMode, DeviceDirection, InterfaceFont, Platform, Settings, SpeedMode,
     ThemeMode, ViewMode, WindowsParity,
 };
+use crossfx_ui::dialogs::device_effects::{self, DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::mode_pane;
 use crossfx_ui::dialogs::settings::{
     self, AppLane, AppRow, DevicePriority, FontMessage, FontPane, GilroyFound, NavIcons,
     SettingsDialog, SettingsState, SettingsTab, WINDOW_SIZE,
 };
 use crossfx_ui::modes::{self, Halt, Line, ModesPane};
-use crossfx_ui::state::{BrowserSummary, PresetEntry, SpeedReverbTrouble};
+use crossfx_ui::state::{
+    BrowserSummary, NoticeLink, PresetEntry, SpeedReverbTrouble, silent_notice,
+};
 use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, typeface, views};
 use egui::epaint::ClippedShape;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2, pos2};
@@ -1464,6 +1472,140 @@ fn every_language_keeps_crossfx_1_2_as_written_in_entry_ones_values_and_dialog()
             found.push(format!(
                 "{code}: the paragraph loses CrossFX 1.2: {paragraph:?}"
             ));
+        }
+        found
+    });
+}
+
+const REAL_SPEAKERS: &str = "Speakers (Realtek(R) Audio)";
+
+/// The dialog "Device effects" with everything it can say at once.
+fn device_effects_pane() -> DeviceEffectsPane {
+    let spatial = Some(Spatial::On(Some("Dolby Atmos for Headphones")));
+    let microphone = |id: &str, label: &str| MicrophoneFacts {
+        id: id.to_owned(),
+        label: label.to_owned(),
+        voice_clarity: Some(VoiceClarity::Enabled),
+        program: None,
+    };
+    let effects = DeviceEffects {
+        facts: Some(EffectFacts {
+            outputs: vec![
+                OutputFacts {
+                    id: "real".to_owned(),
+                    label: REAL_SPEAKERS.to_owned(),
+                    spatial,
+                    kinds: Some([6, 7, 8, 9].map(Kind::of).to_vec()),
+                    products: vec!["Dolby".to_owned(), "Realtek".to_owned()],
+                    ..OutputFacts::default()
+                },
+                OutputFacts {
+                    id: "virtual".to_owned(),
+                    label: "Speakers (FxSound Audio Enhancer)".to_owned(),
+                    spatial,
+                    ..OutputFacts::default()
+                },
+            ],
+            microphones: vec![
+                microphone("microphone", "Microphone (2- fifine Microphone)"),
+                microphone("cable", "CABLE Output (VB-Audio Virtual Cable)"),
+            ],
+        }),
+        lanes: EffectLanes {
+            output_runs: true,
+            real: Some("real".to_owned()),
+            virtual_output: Some("virtual".to_owned()),
+            virtual_channels: Some(2),
+            input_runs: true,
+            microphone: Some("microphone".to_owned()),
+            raw: Some(false),
+            cable: Some("cable".to_owned()),
+        },
+    };
+    let processing = Processing {
+        power: true,
+        noise_reduction: true,
+    };
+    DeviceEffectsPane {
+        findings: findings(&effects, processing)
+            .into_iter()
+            .map(|finding| ShownFinding {
+                finding,
+                kept: false,
+            })
+            .collect(),
+        effects,
+        own_page: false,
+    }
+}
+
+#[test]
+fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devices() {
+    let pane = device_effects_pane();
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        // It wraps and scrolls: nothing is cut on the right or with "…".
+        let mut state = SettingsState::new(Settings::default());
+        state.platform = Platform::WINDOWS;
+        state.device_effects = pane.clone();
+        state.device_effects_open = true;
+        let mut painted = settings_window(&state);
+        let title = i18n::tr(device_effects::DEVICE_EFFECTS_TITLE);
+        let at = painted
+            .iter()
+            .rposition(|p| p.text == title)
+            .expect("the dialog is drawn");
+        let window = format!("{code} device effects");
+        found.extend(problems(
+            &window,
+            WINDOW_SIZE,
+            &painted.split_off(at),
+            |p| {
+                !p.elided
+                    && p.rect.left() >= p.clip.left() - SLACK
+                    && p.rect.right() <= p.clip.right() + SLACK
+                    && p.rect.top() < p.clip.bottom()
+            },
+        ));
+
+        // The Pro bubble holds each notice whole. The Lite strip may cut the text, which its
+        // tooltip has whole, and never the button.
+        let mut notices: Vec<(String, NoticeLink)> = pane
+            .findings
+            .iter()
+            .filter(|shown| shown.finding.id.is_notice())
+            .filter_map(|shown| finding_text(&pane.effects, &shown.finding))
+            .map(|text| (text, NoticeLink::DeviceEffects))
+            .collect();
+        assert_eq!(notices.len(), 2);
+        for why in [Why::Muted, Why::Zero] {
+            notices.push((
+                silent_notice(why, REAL_SPEAKERS),
+                NoticeLink::WindowsSettings(String::new()),
+            ));
+        }
+        for (text, link) in notices {
+            for view in [ViewMode::Pro, ViewMode::Lite] {
+                let state = UiState {
+                    view,
+                    notification: Some(text.clone()),
+                    notice_link: Some(link.clone()),
+                    ..UiState::default()
+                };
+                let painted = main_window(&state, None);
+                let screen = Rect::from_min_size(Pos2::ZERO, views::window_size(view));
+                let whole = |text: &str| {
+                    painted
+                        .iter()
+                        .any(|p| p.text == text && !p.elided && screen.contains_rect(p.rect))
+                };
+                if !whole(&link.label()) {
+                    found.push(format!("{code} {view:?}: {:?} is cut", link.label()));
+                }
+                if view == ViewMode::Pro && !whole(&text) {
+                    found.push(format!("{code}: {text:?} is cut in the Pro window"));
+                }
+            }
         }
         found
     });

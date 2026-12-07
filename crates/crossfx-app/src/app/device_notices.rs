@@ -1,0 +1,289 @@
+//! What the user is told about their devices on Windows: that the real one is muted or at 0 %
+//! ([`crossfx_core::silent_output`]), and that an effect of Windows works twice
+//! ([`crossfx_core::enhancers`]). Each is told once and kept in
+//! [`crossfx_core::Settings::device_notices`].
+//!
+//! - **A silent device** has a notice with "Open Windows settings". It stands as N1–N3 do
+//!   ([`super::driver`]): it comes back while the window is in sight and no other notice is up,
+//!   until the device can be heard, the lane stops or moves, or the user closes it. With the window
+//!   out of sight the desktop hears of it, at once, if the lane found the device so; a mute made
+//!   while the lane played there is somebody's own act and waits for the window.
+//! - **An effect that works twice** has one notice with "Device effects…", one a run: with the
+//!   window in front, nothing over it and no other notice up or standing, once the lane has run for
+//!   [`LANE_RUN`]. Never on the desktop.
+
+use super::App;
+use super::alerts::Cause;
+use crate::events::AppEvent;
+use crossfx_core::DeviceDirection;
+use crossfx_core::enhancers::{DeviceEffects, Finding, FindingId, Processing, findings};
+use crossfx_core::i18n::tr;
+use crossfx_core::messages::UiToAudio;
+use crossfx_core::silent_output::{RealOutput, Telling, Why};
+use crossfx_ui::dialogs::device_effects::{DeviceEffectsPane, ShownFinding, finding_text};
+use crossfx_ui::state::{NOTICE_LIFETIME, NoticeLink, silent_notice};
+use std::time::{Duration, Instant};
+
+/// How long a lane has to run before something is said of its devices' effects.
+pub(super) const LANE_RUN: Duration = Duration::from_secs(10);
+
+/// How long that notice stays up: two devices' names take longer to read than the four seconds of
+/// the others.
+pub(super) const EFFECT_NOTICE: Duration = Duration::from_secs(12);
+
+/// What the notices about the devices keep between the engine's messages.
+#[derive(Debug, Default)]
+pub(super) struct DeviceNotices {
+    telling: Telling,
+    /// The silence the window's notice stands for, and the device's label.
+    silent: Option<(Why, String)>,
+    /// The one the stream was last told of, so that bringing it back is not a new event.
+    silent_said: Option<(Why, String)>,
+    /// Its text as it was last put up.
+    silent_up: Option<String>,
+    /// A notice about the devices' effects was shown in this run.
+    effect_shown: bool,
+    /// Per lane (output, input), the device it runs on and since when.
+    running: [Option<(String, Instant)>; 2],
+    /// A pane or a question covers the window's view, and with it the notices.
+    covered: bool,
+    /// The dialog "Device effects" is open in the window in front.
+    dialog_in_front: bool,
+    /// The pages of Windows' settings the tests' applications asked for, instead of opening them;
+    /// `None` in a real run.
+    pages_for_tests: Option<Vec<(String, DeviceDirection)>>,
+}
+
+impl DeviceNotices {
+    /// A headless application's: no page of Windows' settings is ever opened.
+    pub(super) fn for_tests() -> Self {
+        Self {
+            pages_for_tests: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+}
+
+impl App {
+    // ---- a silent device -----------------------------------------------------------------------
+
+    /// The engine's word on the real device.
+    pub(super) fn real_output_heard(&mut self, output: Option<RealOutput>) {
+        self.real_output = output;
+        self.tell_of_a_silence();
+    }
+
+    /// The real device the output lane plays to, for `--status`.
+    #[must_use]
+    pub fn real_output(&self) -> Option<&RealOutput> {
+        self.real_output.as_ref()
+    }
+
+    /// Judge the silence again: the engine spoke, or the window came into sight.
+    pub(super) fn tell_of_a_silence(&mut self) {
+        let in_sight = self.in_sight();
+        let tell = self.device_notices.telling.next(
+            self.real_output.as_ref(),
+            in_sight,
+            &mut self.settings.device_notices,
+        );
+        if tell.save {
+            self.persist_settings();
+        }
+        if self.device_notices.silent != tell.notice {
+            self.device_notices.silent = tell.notice;
+            self.take_down_the_silent_notice();
+        }
+        if tell.desktop
+            && let Some((why, label)) = self.device_notices.silent.clone()
+        {
+            log::info!("{label} is silent in Windows ({why:?}): told on the desktop");
+            let text = silent_notice(why, &label);
+            self.device_notices.silent_said = Some((why, label));
+            self.alert(&text, Cause::Silent);
+            self.events.push(AppEvent::Notice { message: text });
+        }
+        self.keep_driver_notices_up();
+    }
+
+    /// Whether a silent device's notice stands.
+    pub(super) const fn silence_stands(&self) -> bool {
+        self.device_notices.silent.is_some()
+    }
+
+    /// Put the silent device's notice up, its text in the language in force. Whether there is one.
+    pub(super) fn put_up_the_silent_notice(&mut self) -> bool {
+        let Some((why, label)) = self.device_notices.silent.clone() else {
+            return false;
+        };
+        let text = silent_notice(why, &label);
+        self.device_notices.silent_up = Some(text.clone());
+        if self.device_notices.silent_said == self.device_notices.silent {
+            self.state.notify(text);
+        } else {
+            self.device_notices.silent_said = Some((why, label));
+            self.raise_notice(text);
+        }
+        self.state.notice_link = self
+            .real_output
+            .as_ref()
+            .map(|output| NoticeLink::WindowsSettings(output.device.clone()));
+        true
+    }
+
+    /// The silence the notice up speaks of is over, or another: take it down with its button.
+    fn take_down_the_silent_notice(&mut self) {
+        if let Some(up) = self.device_notices.silent_up.take()
+            && self.state.notification.as_ref() == Some(&up)
+        {
+            self.state.dismiss_notification();
+        }
+    }
+
+    /// The user closed the notice `up`. Whether it was the silent device's, which then stays away
+    /// for as long as this silence does.
+    pub(super) fn silent_notice_dismissed(&mut self, up: &str) -> bool {
+        let silent = self.device_notices.silent_up.as_deref() == Some(up);
+        if silent {
+            self.device_notices.telling.dismissed();
+            self.device_notices.silent = None;
+            self.device_notices.silent_up = None;
+        }
+        silent
+    }
+
+    // ---- the devices' effects ------------------------------------------------------------------
+
+    /// The engine's word on the devices' effects and the lanes' devices.
+    pub(super) fn device_effects_heard(&mut self, effects: DeviceEffects, now: Instant) {
+        let lanes = &effects.lanes;
+        for (running, device) in self.device_notices.running.iter_mut().zip([
+            lanes.real.as_ref().filter(|_| lanes.output_runs),
+            lanes.microphone.as_ref().filter(|_| lanes.input_runs),
+        ]) {
+            if running.as_ref().map(|(device, _)| device) != device {
+                *running = device.map(|device| (device.clone(), now));
+            }
+        }
+        self.device_effects = effects;
+    }
+
+    /// What is known of the devices' effects, for `--status`.
+    #[must_use]
+    pub const fn device_effects(&self) -> &DeviceEffects {
+        &self.device_effects
+    }
+
+    /// What is worth telling about them now, the notices first.
+    #[must_use]
+    pub fn device_effect_findings(&self) -> Vec<Finding> {
+        findings(
+            &self.device_effects,
+            Processing {
+                power: self.state.power,
+                noise_reduction: self.input_params.rnnoise,
+            },
+        )
+    }
+
+    /// The finding there is to show a notice of, and when its lane has run long enough; `None`
+    /// while the window is not in front, or something else is up or stands.
+    fn effect_notice(&self) -> Option<(Finding, Instant)> {
+        let notices = &self.device_notices;
+        if notices.effect_shown
+            || notices.covered
+            || !self.in_sight()
+            || !self.window_focused
+            || self.state.notification.is_some()
+            || self.driver_notice_stands()
+        {
+            return None;
+        }
+        self.device_effect_findings()
+            .into_iter()
+            .filter(|finding| {
+                finding.id.is_notice() && !finding.asked(&self.settings.device_notices)
+            })
+            .find_map(|finding| {
+                let lane = usize::from(finding.id == FindingId::VoiceTwice);
+                let (_, since) = notices.running[lane].as_ref()?;
+                let due = *since + LANE_RUN;
+                Some((finding, due))
+            })
+    }
+
+    /// When a notice about the devices' effects is next due.
+    pub(super) fn effect_notice_deadline(&self) -> Option<Instant> {
+        self.effect_notice().map(|(_, due)| due)
+    }
+
+    /// The effects' work of a poll at `now`. Shown counts as asked, whatever the user does with it.
+    pub(super) fn tend_effect_notice(&mut self, now: Instant) {
+        let Some((finding, _)) = self.effect_notice().filter(|(_, due)| *due <= now) else {
+            return;
+        };
+        self.device_notices.effect_shown = true;
+        let Some(text) = finding_text(&self.device_effects, &finding) else {
+            return;
+        };
+        log::info!("{} at {}: told once", finding.id.key(), finding.label);
+        self.raise_notice(text.clone());
+        self.state.notice_link = Some(NoticeLink::DeviceEffects);
+        self.state.notice_clock = Some((text, now + (EFFECT_NOTICE - NOTICE_LIFETIME)));
+        if finding.ask(&mut self.settings.device_notices) {
+            self.persist_settings();
+        }
+    }
+
+    /// A pane or a question covers the window's view, or no longer does: said with every frame.
+    pub const fn set_view_covered(&mut self, covered: bool) {
+        self.device_notices.covered = covered;
+    }
+
+    /// Whether the dialog "Device effects" is open in the window in front: said with every frame.
+    /// The effects are read again whenever it comes to be.
+    pub fn device_effects_in_front(&mut self, in_front: bool) {
+        if in_front && !self.device_notices.dialog_in_front {
+            self.send(UiToAudio::ReadDeviceEffects);
+        }
+        self.device_notices.dialog_in_front = in_front;
+    }
+
+    /// What the dialog "Device effects" shows.
+    pub(super) fn device_effects_pane(&self) -> DeviceEffectsPane {
+        DeviceEffectsPane {
+            effects: self.device_effects.clone(),
+            findings: self
+                .device_effect_findings()
+                .into_iter()
+                .map(|finding| ShownFinding {
+                    kept: finding.kept(&self.settings.device_notices),
+                    finding,
+                })
+                .collect(),
+            own_page: crate::platform::device_has_its_own_page(),
+        }
+    }
+
+    /// "Keep" under `finding`.
+    pub(super) fn keep_device_effect(&mut self, finding: &Finding) {
+        if finding.keep(&mut self.settings.device_notices) {
+            self.persist_settings();
+        }
+    }
+
+    /// "Open Windows settings": the page of the device `id`, or Windows' list of them.
+    pub(super) fn open_windows_settings(&mut self, id: &str, direction: DeviceDirection) {
+        if let Some(pages) = &mut self.device_notices.pages_for_tests {
+            pages.push((id.to_owned(), direction));
+            return;
+        }
+        if let Err(err) = crate::platform::open_device_page(id, direction) {
+            log::warn!("could not open Windows' settings of {id}: {err}");
+            self.raise_notice(tr("Could not open the link"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

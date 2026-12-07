@@ -12,6 +12,7 @@ use crossfx_core::audio_mode::{
 };
 use crossfx_core::i18n::{tr, tr_args};
 
+use crate::dialogs::device_effects::DEVICE_EFFECTS_TITLE;
 use crate::state::{NoticeLink, VB_CABLE_EXPLAINED};
 
 /// Notice N7 (the selector design §7.9): the explicit choice cannot run, so CrossFX runs another
@@ -824,6 +825,20 @@ pub struct ModeDetails {
     pub blocks: Vec<DetailsBlock>,
 }
 
+/// In the Details dialogs of entries 2 to 4: there are two devices then, and spatial sound belongs
+/// on one of them, which the dialog of [`crate::dialogs::device_effects`] names.
+pub const SPATIAL_ONCE: &str = "Switch spatial sound on at one device only. Settings > Audio > \
+                                Device effects… tells you which.";
+
+/// [`SPATIAL_ONCE`] under the name of the dialog it points to.
+fn spatial_once() -> DetailsBlock {
+    DetailsBlock {
+        caption: Some(tr(DEVICE_EFFECTS_TITLE)),
+        text: tr(SPATIAL_ONCE),
+        link: false,
+    }
+}
+
 /// `entry`'s Details dialog on `pane`. Entry 1's is its one paragraph (§7.0); entry 2's is its
 /// long forms, and while no cable is installed what VB-CABLE is and that CrossFX does not install
 /// it (the reason's remedy); entries 3 and 4's is the driver design's dialog (built by `driver_details`).
@@ -852,6 +867,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
                     })
                 })
                 .collect();
+            blocks.push(spatial_once());
             if let Some(reason) = pane.reason(entry) {
                 blocks.insert(
                     0,
@@ -918,6 +934,7 @@ fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
             long_form(entry, line, pane.microphone_cables())?,
         ))
     }));
+    blocks.push(spatial_once());
     if let Some(reason) = pane.reason(entry)
         && let Some(remedy) = remedy(reason, pane.edition(), pane.own_driver())
     {
@@ -1384,7 +1401,7 @@ mod tests {
         assert_eq!(apo.blocks[0].caption, None);
         assert!(apo.blocks[0].text.contains("CrossFX 1.2"));
         assert!(apo.blocks[0].text.contains("in development"));
-        // Entry 2: the five long forms, each under its caption.
+        // Entry 2: the five long forms and where spatial sound goes, each under its caption.
         let cable = details(Entry::Cable, &pane_);
         let captions: Vec<_> = cable
             .blocks
@@ -1398,13 +1415,15 @@ mod tests {
                 "Plays unprocessed",
                 "Default device",
                 "Microphone",
-                "The original FxSound"
+                "The original FxSound",
+                "Device effects"
             ]
         );
+        assert_eq!(cable.blocks[5].text, SPATIAL_ONCE);
         // With none installed, it opens with what VB-CABLE is and that CrossFX installs none.
         let without = pane(&auto, &pc(false, false), None);
         let cable = details(Entry::Cable, &without);
-        assert_eq!(cable.blocks.len(), 6);
+        assert_eq!(cable.blocks.len(), 7);
         assert_eq!(
             cable.blocks[0].caption.as_deref(),
             Some("No virtual cable installed")
@@ -1490,7 +1509,8 @@ mod tests {
             "{}",
             blocks[4].1
         );
-        // The five long forms under their captions, then the reason's label with its remedy.
+        // The five long forms under their captions, where spatial sound goes, then the reason's
+        // label with its remedy.
         let captions: Vec<_> = blocks[5..]
             .iter()
             .map(|(caption, _)| caption.unwrap())
@@ -1503,6 +1523,7 @@ mod tests {
                 "Default device",
                 "Microphone",
                 "The original FxSound",
+                "Device effects",
                 "Not installed: tick it in CrossFX's setup"
             ]
         );
@@ -1523,15 +1544,15 @@ mod tests {
             "Installed by another program. CrossFX is not affiliated with FxSound LLC."
         );
         assert_eq!(four.blocks[0].caption, None);
-        // Where the entry can run there is no reason and no remedy: the dialog ends on the long
-        // forms.
+        // Where the entry can run there is no reason and no remedy: the dialog ends on where
+        // spatial sound goes.
         let runs = driver_pane(Edition::Setup, |facts| {
             facts.devnode = Some(DriverState::Working);
         });
         let working = details(Entry::FxsoundCrossfx, &runs);
         assert_eq!(
             working.blocks.last().unwrap().caption.as_deref(),
-            Some("The original FxSound")
+            Some("Device effects")
         );
         // The licence texts are where the installer carried the driver: not in the `.zip`, and not
         // for an installer that carried none.
@@ -1564,7 +1585,7 @@ mod tests {
         );
         assert_eq!(
             unknown.blocks.last().unwrap().caption.as_deref(),
-            Some("The original FxSound")
+            Some("Device effects")
         );
     }
 

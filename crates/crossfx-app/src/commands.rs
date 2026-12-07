@@ -1132,6 +1132,150 @@ pub struct StatusDocument {
     /// Whether the original FxSound runs, so that the lanes stand aside (§4.7; the detection
     /// `audio_mode.waiting` reads too). `null` on Linux.
     pub original_fxsound_running: Option<bool>,
+    /// The real device the output lane plays to from its virtual device, with its mute and slider in
+    /// Windows. `null` on Linux and while the lane does not play.
+    pub real_output: Option<RealOutputStatus>,
+    /// The effects Windows and the devices' makers apply, and what CrossFX finds worth telling of
+    /// them. `null` on Linux and until they have first been read.
+    pub device_effects: Option<DeviceEffectsStatus>,
+}
+
+/// The `real_output` object of the status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RealOutputStatus {
+    pub name: String,
+    pub id: String,
+    /// Whether Windows has it muted, and its slider in per cent; `null` when not known.
+    pub muted: Option<bool>,
+    pub percent: Option<u8>,
+}
+
+impl RealOutputStatus {
+    fn of(output: &crossfx_core::silent_output::RealOutput) -> Self {
+        Self {
+            name: output.label.clone(),
+            id: output.device.clone(),
+            muted: output.levels.map(|levels| levels.muted),
+            percent: output.levels.map(|levels| levels.percent),
+        }
+    }
+
+    /// The text `--status` line's value, while nothing can be heard of the device.
+    fn silent_line(&self) -> Option<String> {
+        match (self.muted?, self.percent?) {
+            (true, _) => Some(format!("{} is muted in Windows", self.name)),
+            (false, 0) => Some(format!("{} is at 0 % in Windows", self.name)),
+            (false, _) => None,
+        }
+    }
+}
+
+/// The `device_effects` object of the status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceEffectsStatus {
+    /// Every active output.
+    pub outputs: Vec<OutputEffectsStatus>,
+    /// Every active microphone.
+    pub microphones: Vec<MicrophoneEffectsStatus>,
+    pub findings: Vec<EffectFindingStatus>,
+}
+
+/// One of [`DeviceEffectsStatus::outputs`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutputEffectsStatus {
+    pub name: String,
+    pub id: String,
+    /// `real`, `virtual` or `other`: what the output lane uses it as.
+    pub role: &'static str,
+    /// The spatial format's name, `off`, `unknown_format`, or `null` when not known.
+    pub spatial: Option<&'static str>,
+    /// The kinds of effects that run there, as the device's maker declares them.
+    pub kinds: Option<Vec<&'static str>>,
+    /// Whose effects are installed there.
+    pub products: Vec<String>,
+    /// Whether its "Audio enhancements" are switched off; `null` when Windows keeps no word on it.
+    pub enhancements_disabled: Option<bool>,
+    /// The program whose virtual device it is, where CrossFX knows it.
+    pub program: Option<&'static str>,
+}
+
+/// One of [`DeviceEffectsStatus::microphones`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MicrophoneEffectsStatus {
+    pub name: String,
+    pub id: String,
+    /// `chosen`, `cable` or `other`: what the microphone lane uses it as.
+    pub role: &'static str,
+    /// `enabled`, `not_enabled`, `not_supported`, or `null` when not known.
+    pub voice_clarity: Option<&'static str>,
+    /// Whether CrossFX takes it without Windows' processing; `null` for every one but the chosen,
+    /// and while its lane does not run.
+    pub raw: Option<bool>,
+    /// The program whose virtual device it is, where CrossFX knows it.
+    pub program: Option<&'static str>,
+}
+
+/// One of [`DeviceEffectsStatus::findings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EffectFindingStatus {
+    /// `spatial_twice`, `voice_twice` (which raise a notice), `spatial_other_place`, `voice_cable`
+    /// or `device_effects`.
+    pub id: &'static str,
+    pub device: String,
+    /// Its notice was shown before.
+    pub asked: bool,
+}
+
+impl DeviceEffectsStatus {
+    fn of(app: &App) -> Option<Self> {
+        let effects = app.device_effects();
+        let (facts, lanes) = (effects.facts.as_ref()?, &effects.lanes);
+        Some(Self {
+            outputs: facts
+                .outputs
+                .iter()
+                .map(|output| OutputEffectsStatus {
+                    name: output.label.clone(),
+                    id: output.id.clone(),
+                    role: lanes.role(&output.id),
+                    spatial: output.spatial.map(crossfx_core::enhancers::Spatial::key),
+                    kinds: output
+                        .kinds
+                        .as_ref()
+                        .map(|kinds| kinds.iter().map(|kind| kind.key()).collect()),
+                    products: output.products.clone(),
+                    enhancements_disabled: output.enhancements_disabled,
+                    program: output.program,
+                })
+                .collect(),
+            microphones: facts
+                .microphones
+                .iter()
+                .map(|microphone| {
+                    let role = lanes.role(&microphone.id);
+                    MicrophoneEffectsStatus {
+                        name: microphone.label.clone(),
+                        id: microphone.id.clone(),
+                        role,
+                        voice_clarity: microphone
+                            .voice_clarity
+                            .map(crossfx_core::enhancers::VoiceClarity::key),
+                        raw: lanes.raw.filter(|_| role == "chosen"),
+                        program: microphone.program,
+                    }
+                })
+                .collect(),
+            findings: app
+                .device_effect_findings()
+                .into_iter()
+                .map(|finding| EffectFindingStatus {
+                    id: finding.id.key(),
+                    asked: finding.asked(&app.settings().device_notices),
+                    device: finding.label,
+                })
+                .collect(),
+        })
+    }
 }
 
 /// The `fxsound_driver` object of the status (the driver design §4.10).
@@ -1948,6 +2092,14 @@ pub fn status_document(app: &App) -> StatusDocument {
         original_fxsound_running: crossfx_core::PLATFORM
             .audio_modes
             .then(|| app.original_fxsound_running()),
+        real_output: app
+            .real_output()
+            .filter(|_| crossfx_core::PLATFORM.device_effects)
+            .map(RealOutputStatus::of),
+        device_effects: crossfx_core::PLATFORM
+            .device_effects
+            .then(|| DeviceEffectsStatus::of(app))
+            .flatten(),
     }
 }
 
@@ -2082,7 +2234,7 @@ pub(crate) fn rounded(value: f32, places: i32) -> f64 {
 /// preset, a line per lane for the device and the preset, `direction` (the edit direction), the
 /// controls, the format and the ring, and the microphone's telemetry as `input_*`. While the
 /// microphone is hidden there is no line for its device or its preset.
-fn status_report(app: &App) -> String {
+pub(crate) fn status_report(app: &App) -> String {
     status_report_of(app, &status_document(app))
 }
 
@@ -2144,6 +2296,24 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
                     let _ = writeln!(out, "exclusive_hold: {lane} {held}");
                 }
             }
+        }
+    }
+    // "No sound", and an effect of Windows that works twice.
+    if let Some(silent) = doc
+        .real_output
+        .as_ref()
+        .and_then(RealOutputStatus::silent_line)
+    {
+        let _ = writeln!(out, "real_output: {silent}");
+    }
+    for finding in app.device_effect_findings() {
+        if finding.id.is_notice() && doc.device_effects.is_some() {
+            let _ = writeln!(
+                out,
+                "device_effects: {} {}",
+                finding.id.key(),
+                finding.label
+            );
         }
     }
 
@@ -4675,8 +4845,8 @@ mod tests {
         }
         let report: Value =
             serde_json::from_str(&self_test_outcome(&env, true).stdout).expect("JSON");
-        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 15.
-        assert_eq!(report["checks"].as_array().map(Vec::len), Some(15));
+        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 17.
+        assert_eq!(report["checks"].as_array().map(Vec::len), Some(17));
     }
 
     #[cfg(target_os = "linux")]
