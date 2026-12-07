@@ -89,7 +89,7 @@ function helpers(browser, engine, server) {
       const context = await browser.newContext();
       contexts.push(context);
       const copies = options.copies === undefined ? 1 : options.copies;
-      if (copies > 0) await context.addInitScript({ content: initScript(copies, testConfig(options.config)) });
+      if (copies > 0) await context.addInitScript({ content: initScript(copies, testConfig(options.config), options) });
       const page = await context.newPage();
       page.on('pageerror', (error) => h.notes.push('page error: ' + error.message));
       return page;

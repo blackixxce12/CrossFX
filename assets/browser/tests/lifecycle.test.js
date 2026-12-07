@@ -34,10 +34,10 @@ test('start: every @exclude host, and its subdomains, leaves the script inert', 
 
 // ---------------------------------------------------------------------------------- dormancy
 test('dormancy: unset seen_ms: no hooks, exactly two listeners, no requests without media', function () {
-  var t = boot({ store: {}, url: 'https://soundcloud.com/track' });
+  var t = boot({ store: {}, url: 'https://www.youtube.com/watch' });
   var d = t.cf.debug();
   assert.equal(d.dormant, true);
-  assert.equal(d.hooks, 0, 'no hooks on a hook-list host while dormant');
+  assert.equal(d.hooks, 0);
   assert.equal(t.win.listenerCount(), 2);
   assert.equal(t.win.listenerCount('play'), 1);
   assert.equal(t.win.listenerCount('crossfx-' + TEST_EVENTS + '-probe'), 1);
@@ -82,8 +82,42 @@ test('dormancy: the first play makes one probe, each candidate once, and no retr
   assert.equal(el._writes.length, 0);
 });
 
-test('dormancy: a valid answer stores seen_ms and wakes the script, DOM-only for this load', function () {
-  var t = boot({ store: {}, url: 'https://soundcloud.com/x' });
+test('dormancy: on the hook list\'s hosts the one hello goes out at the start, and an answer wakes it with the hooks (b10)', function () {
+  var t = boot({ store: {}, url: 'https://soundcloud.com/track' });
+  assert.equal(t.cf.debug().dormant, true);
+  assert.equal(t.cf.debug().hooks, 0, 'no hooks before the answer');
+  assert.equal(helloCount(t), 1, 'the hello without a play');
+  t.clock.advance(50);
+  assert.equal(t.cf.debug().dormant, false);
+  assert.equal(t.cf.debug().hooks, 4);
+  assert.equal(t.store.setCount('seen_ms'), 1);
+  assert.equal(t.net.count('/v1/state'), 0, 'no polls without media');
+  // SoundCloud's player: never attached, its events reach no listener on the window.
+  var el = t.page.media({ tag: 'audio', attached: false, duration: 240 });
+  el.play();
+  t.clock.advance(50);
+  assert.equal(el.playbackRate, 0.85);
+  assert.equal(helloCount(t), 1, 'one hello per page load');
+});
+
+test('dormancy: on the hook list\'s hosts without CrossFX: one refused round per load, no listener but the probe\'s (b10)', function () {
+  var t = boot({ store: {}, url: 'https://soundcloud.com/track', server: false });
+  t.clock.advance(100);
+  assert.deepEqual(t.net.urls().map(function (u) { return parseUrl(u).port; }), TEST_PORTS);
+  assert.equal(t.win.listenerCount(), 1);
+  assert.equal(t.win.listenerCount('crossfx-' + TEST_EVENTS + '-probe'), 1);
+  var el = playingMedia(t);
+  el.pause();
+  el.play();
+  t.clock.advance(120000);
+  assert.equal(t.net.log.length, 4, 'nothing more in this load');
+  assert.equal(t.cf.debug().dormant, true);
+  assert.equal(t.cf.debug().hooks, 0);
+  assert.equal(el._writes.length, 0);
+});
+
+test('dormancy: a valid answer stores seen_ms and wakes the script', function () {
+  var t = boot({ store: {} });
   var el = playingMedia(t);
   t.clock.advance(50);
   assert.equal(helloCount(t), 1);
@@ -91,13 +125,13 @@ test('dormancy: a valid answer stores seen_ms and wakes the script, DOM-only for
   assert(t.cf.debug().seen - t.store.values.seen_ms < 100, 'the memory copy moves on, the store once an hour');
   var d = t.cf.debug();
   assert.equal(d.dormant, false);
-  assert.equal(d.hooks, 0, 'hooks only from the next load');
   assert.equal(el.playbackRate, 0.85, 'the element that woke it gets the rate');
   assert(t.net.count('/v1/state') >= 1);
   assert(t.win.listenerCount('timeupdate') === 1, 'the full listener set after waking');
   assert.equal(t.win.listenerCount('play'), 1, 'the dormant play listener is gone');
   var next = boot({ store: t.store.values, url: 'https://soundcloud.com/x' });
-  assert.equal(next.cf.debug().hooks, 4, 'the next load hooks');
+  assert.equal(next.cf.debug().dormant, false, 'the next load starts awake');
+  assert.equal(next.cf.debug().hooks, 4);
 });
 
 test('dormancy: a proof-less answer does not wake it', function () {
@@ -202,18 +236,20 @@ function wrapperOf(win) {
   return wrapper;
 }
 
-test('world: each Gecko sign alone gives w=gecko', function () {
+var GECKO_NAVIGATOR = { oscpu: 'Windows NT 10.0; Win64; x64' };
+
+test('world: a Gecko engine with each content-world sign alone gives w=gecko', function () {
   var exported = [];
   var exportFunction = function (fn, target, options) {
     exported.push(options.defineAs);
     target[options.defineAs] = fn;
     return fn;
   };
-  var a = boot({ exportFunction: exportFunction, url: 'https://soundcloud.com/' });
+  var a = boot({ exportFunction: exportFunction, url: 'https://soundcloud.com/', navigator: GECKO_NAVIGATOR });
   assert.equal(a.cf.debug().world, 'gecko');
   assert.equal(a.cf.debug().engine, 'gecko');
   assert.deepEqual(exported.sort(), ['attachShadow', 'load', 'pause', 'play']);
-  var b = makeEnv({ url: 'https://soundcloud.com/' });
+  var b = makeEnv({ url: 'https://soundcloud.com/', navigator: GECKO_NAVIGATOR });
   b.win.wrappedJSObject = {};
   var nativePlay = b.page.HTMLMediaElement.prototype.play;
   b.cf = createCrossfx(b.env).start();
@@ -225,8 +261,66 @@ test('world: each Gecko sign alone gives w=gecko', function () {
   bel.play();
   b.clock.advance(20);
   assert.equal(bel.playbackRate, 0.85, 'DOM-only still works');
-  var c = boot({ exportFunction: exportFunction, info: { scriptHandler: 'Violentmonkey', injectInto: 'content' } });
+  var c = boot({ exportFunction: exportFunction, navigator: GECKO_NAVIGATOR,
+    info: { scriptHandler: 'Violentmonkey', injectInto: 'content' } });
   assert.equal(c.cf.debug().world, 'gecko', 'the Gecko sign comes before the setting');
+});
+
+test('world: any one sign of a Gecko engine is enough beside exportFunction (b2)', function () {
+  var signs = {
+    'mozInnerScreenX on the page\'s window': function (t, wrapper) { t.win.mozInnerScreenX = 0; wrapper.mozInnerScreenX = undefined; },
+    'mozInnerScreenX on window': function (t, wrapper) { wrapper.mozInnerScreenX = 12.5; },
+    'navigator.buildID': function (t) { t.win.navigator = { buildID: '20181001000000' }; },
+    'navigator.oscpu': function (t) { t.win.navigator = { oscpu: 'Linux x86_64' }; },
+  };
+  Object.keys(signs).forEach(function (name) {
+    var t = makeEnv({ url: 'https://open.spotify.com/', navigator: {}, exportFunction: function (fn, target, o) {
+      target[o.defineAs] = fn;
+    } });
+    t.env.win = wrapperOf(t.win);
+    t.env.page = t.win;
+    signs[name](t, t.env.win);
+    t.cf = createCrossfx(t.env).start();
+    assert.equal(t.cf.debug().world, 'gecko', name);
+    assert.equal(t.cf.debug().engine, 'gecko', name);
+    assert.equal(t.cf.debug().guard, 0, name);
+  });
+});
+
+test('world: a manager\'s own exportFunction on Chromium is no Gecko sign (b2)', function () {
+  var calls = 0;
+  var standIn = function (fn, target, options) {
+    calls++;
+    target[options.defineAs] = fn;
+    return fn;
+  };
+  [[{ scriptHandler: 'Tampermonkey', sandboxMode: 'raw' }, 'page', 4],
+    [{ scriptHandler: 'Violentmonkey', injectInto: 'page' }, 'page', 4],
+    [{ scriptHandler: 'Tampermonkey', sandboxMode: 'js' }, 'isolated', 0],
+    [{ scriptHandler: 'Violentmonkey', injectInto: 'content' }, 'isolated', 0]].forEach(function (c) {
+    var t = makeEnv({ url: 'https://soundcloud.com/', info: c[0], exportFunction: standIn });
+    var before = Object.getOwnPropertyDescriptor(t.page.HTMLMediaElement.prototype, 'play');
+    t.cf = createCrossfx(t.env).start();
+    var d = t.cf.debug();
+    assert.equal(d.world, c[1], JSON.stringify(c[0]));
+    assert.equal(d.engine, 'chromium');
+    assert.equal(d.hooks, c[2]);
+    var after = Object.getOwnPropertyDescriptor(t.page.HTMLMediaElement.prototype, 'play');
+    assert.equal(after.enumerable, before.enumerable, 'the property keeps its shape');
+    playingMedia(t);
+    t.clock.advance(20);
+    assert.equal(lastQuery(t.server, '/v1/state').w, c[1]);
+    assert.equal(lastQuery(t.server, '/v1/state').e, 'chromium');
+  });
+  assert.equal(calls, 0, 'the hooks do not go through the stand-in');
+});
+
+test('world: ScriptCat in Firefox, in the page world, is w=page with a Gecko engine', function () {
+  var t = boot({ url: 'https://open.spotify.com/', info: { scriptHandler: 'ScriptCat' }, navigator: GECKO_NAVIGATOR });
+  assert.equal(t.cf.debug().world, 'page');
+  assert.equal(t.cf.debug().engine, 'gecko');
+  assert.equal(t.cf.debug().hooks, 4);
+  assert.equal(t.cf.debug().guard, 2);
 });
 
 test('world: a wrapped window with "raw" or "page" is the page world, hooks on unsafeWindow', function () {
@@ -348,25 +442,99 @@ test('hooks: attachShadow registers the root, open or closed, and its media even
 });
 
 // ------------------------------------------------------------------------------- late start
-test('late start: readyState past loading: DOM-only, an initial scan, j=1', function () {
-  var clock = new FakeClock();
-  var t = makeEnv({ url: 'https://soundcloud.com/', readyState: 'interactive', clock: clock });
-  var existing = t.page.media({ paused: false, duration: 200 });
-  t.cf = createCrossfx(t.env).start();
-  assert.equal(t.cf.debug().late, true);
-  assert.equal(t.cf.debug().hooks, 0);
-  t.clock.advance(20);
-  assert(t.cf.debug().record(existing) !== null, 'scanned');
-  assert.equal(existing.playbackRate, 0.85);
-  assert.equal(lastQuery(t.server, '/v1/state').j, '1');
+// The two ways a start is late; the fakes' document is past loading, or holds a page script.
+var LATE_STARTS = [
+  { readyState: 'interactive' },
+  { scripts: [makeScript({ src: 'https://cdn.example.com/app.js' })] },
+  { scripts: [makeScript({ src: 'http://cdn.example.com/app.js' })] },
+];
+
+test('late start: an initial scan, j=1, and off the hook list no hooks', function () {
+  LATE_STARTS.forEach(function (opts) {
+    var t = makeEnv({ readyState: opts.readyState, scripts: opts.scripts });
+    var existing = t.page.media({ paused: false, duration: 200 });
+    t.cf = createCrossfx(t.env).start();
+    assert.equal(t.cf.debug().late, true);
+    assert.equal(t.cf.debug().hooks, 0);
+    t.clock.advance(20);
+    assert(t.cf.debug().record(existing) !== null, 'scanned');
+    assert.equal(existing.playbackRate, 0.85);
+    assert.equal(lastQuery(t.server, '/v1/state').j, '1');
+  });
 });
 
-test('late start: a parser-style <script src="https://..."> already in the document', function () {
-  var t = boot({ url: 'https://soundcloud.com/', scripts: [makeScript({ src: 'https://cdn.example.com/app.js' })] });
-  assert.equal(t.cf.debug().late, true);
-  assert.equal(t.cf.debug().hooks, 0);
-  var http = boot({ url: 'https://soundcloud.com/', scripts: [makeScript({ src: 'http://cdn.example.com/a.js' })] });
-  assert.equal(http.cf.debug().late, true);
+test('late start: the hook list\'s hosts get the hooks, over the page\'s own patched play() (b1)', function () {
+  LATE_STARTS.forEach(function (opts) {
+    var t = makeEnv({ url: 'https://soundcloud.com/', readyState: opts.readyState, scripts: opts.scripts });
+    var proto = t.page.HTMLMediaElement.prototype;
+    var native = proto.play;
+    var calls = [];
+    proto.play = function () {
+      calls.push([this, arguments.length, arguments[0]]);
+      native.call(this);
+      return 'from the page';
+    };
+    var patched = proto.play;
+    // Already playing, never attached: no scan finds it, its next call does.
+    var early = t.page.media({ tag: 'audio', attached: false, duration: 240, paused: false });
+    t.cf = createCrossfx(t.env).start();
+    assert.equal(t.cf.debug().late, true);
+    assert.equal(t.cf.debug().hooks, 4);
+    assert(proto.play !== patched);
+    var el = t.page.media({ tag: 'audio', attached: false, duration: 240 });
+    assert.equal(el.play('x'), 'from the page', 'what the page\'s play() returns');
+    assert.equal(calls.length, 1);
+    assert(calls[0][0] === el, 'the page\'s receiver');
+    assert.deepEqual(calls[0].slice(1), [1, 'x'], 'and its arguments');
+    t.clock.advance(20);
+    assert.equal(el.playbackRate, 0.85, 'the never-attached element is slowed');
+    assert.equal(lastQuery(t.server, '/v1/state').j, '1');
+    assert.equal(lastQuery(t.server, '/v1/state').o, '0');
+    assert.equal(t.cf.debug().record(early), null);
+    early.pause();
+    t.clock.advance(20);
+    assert.equal(early.playbackRate, 0.85, 'found by its next pause()');
+    // The self-check still drops the hooks, and puts back the page's patch, not the native.
+    t.page.media().fire('play');
+    t.page.media().fire('play');
+    assert.equal(t.cf.debug().hookMiss, 1);
+    assert(proto.play === patched, 'the page\'s own play() is back');
+  });
+});
+
+test('late start: a play() the page called just before the hooks went in is no miss (b1)', function () {
+  var t = makeEnv({ url: 'https://soundcloud.com/', readyState: 'interactive' });
+  var root = t.page.shadowRoot('open');
+  var playing = [t.page.media({ duration: 200 }), t.page.media({ duration: 200 }), t.page.media({ duration: 200, root: root })];
+  playing.forEach(function (el) { el.play(); });        // the `play` events are still queued
+  t.cf = createCrossfx(t.env).start();
+  t.clock.advance(50);
+  assert.equal(t.cf.debug().hookMiss, 0);
+  assert.equal(t.cf.debug().hooksOn, true);
+  playing.forEach(function (el) { assert.equal(el.playbackRate, 0.85); });
+  // So on a wake-up out of dormancy within the load.
+  var d = makeEnv({ url: 'https://soundcloud.com/', store: {} });
+  d.cf = createCrossfx(d.env).start();
+  var before = [d.page.media({ duration: 200 }), d.page.media({ duration: 200 })];
+  before.forEach(function (el) { el.paused = false; });
+  d.clock.advance(50);
+  assert.equal(d.cf.debug().dormant, false);
+  before.forEach(function (el) { el.fire('play'); });
+  assert.equal(d.cf.debug().hooksOn, true);
+  assert.equal(d.cf.debug().hookMiss, 0);
+});
+
+test('late start: players in about:blank frames the scan finds are no miss: they have prototypes of their own (b1)', function () {
+  var t = makeEnv({ url: 'https://soundcloud.com/', readyState: 'complete' });
+  var frame = t.page.frame('about:blank');
+  t.cf = createCrossfx(t.env).start();
+  for (var i = 0; i < 3; i++) {
+    var ad = t.page.media({ root: frame, duration: 30 });
+    ad.ownerDocument = frame;
+    ad.fire('play');
+  }
+  assert.equal(t.cf.debug().hooksOn, true);
+  assert.equal(t.cf.debug().hookMiss, 0);
 });
 
 test('late start: not late with inline, extension, blob:, async, defer or module scripts only', function () {

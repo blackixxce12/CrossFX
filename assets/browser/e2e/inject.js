@@ -34,16 +34,27 @@ function testConfig(overrides) {
   }, overrides || {});
 }
 
+// What Tampermonkey and Violentmonkey give scripts on Chromium under Firefox's name (b2): a plain
+// define on the target, counted in window.__crossfxE2E.standInCalls.
+const STAND_IN = '(function (fn, target, options) {'
+  + ' window.__crossfxE2E.standInCalls = (window.__crossfxE2E.standInCalls || 0) + 1;'
+  + ' if (options && options.defineAs) Object.defineProperty(target, options.defineAs,'
+  + ' { value: fn, writable: true, enumerable: true, configurable: true });'
+  + ' return fn; })';
+
 // One init script: the shim, then `copies` copies of the script. One script rather than several,
-// because Playwright does not define the order in which several run.
-function initScript(copies, config) {
+// because Playwright does not define the order in which several run. `options.standIn`: the copies
+// get a manager's own exportFunction.
+function initScript(copies, config, options) {
   const configJson = JSON.stringify(JSON.stringify(config));
+  const exportFunction = options && options.standIn ? STAND_IN : 'undefined';
   let text = SHIM + '\n';
   for (let i = 0; i < copies; i++) {
     text += '(function (GM_xmlhttpRequest, GM_getValue, GM_setValue, GM_info) {\n'
       + TEMPLATE
       + '\n;window.__crossfxE2E.copies.push(crossfxBootstrap({ xhr: GM_xmlhttpRequest, getValue: GM_getValue,'
-      + ' setValue: GM_setValue, info: GM_info, win: window, page: window, configJson: ' + configJson + ' }));\n'
+      + ' setValue: GM_setValue, info: GM_info, win: window, page: window, exportFunction: ' + exportFunction
+      + ', configJson: ' + configJson + ' }));\n'
       + '})(window.__crossfxE2E.gm.xhr, window.__crossfxE2E.gm.getValue, window.__crossfxE2E.gm.setValue,'
       + ' window.__crossfxE2E.gm.info);\n';
   }

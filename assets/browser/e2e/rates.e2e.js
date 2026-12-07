@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // The rate cases in real engines (design 1.1.0 item 3.10 §8.2, WP10): rate and pitch flag on an
 // attached, a never-attached and a closed-shadow-root element, Normal putting them back, a rate
-// change within a mode, a cross-origin frame, and two copies of the script in one frame (§2.1.9).
+// change within a mode, a cross-origin frame, two copies of the script in one frame (§2.1.9), a
+// late start on a hook-list host (b1), and a manager's own exportFunction with the rate guard (b2).
 'use strict';
+
+const { initScript, testConfig } = require('./inject.js');
 
 // The elements of rate.html as the page sees them.
 function readTop(page) {
@@ -59,7 +62,8 @@ function debugOf(page, index) {
     const copy = window.__crossfxE2E.copies[i];
     if (!copy) return null;
     const d = copy.debug();
-    return { inert: d.inert, world: d.world, late: d.late, hooksOn: d.hooksOn, hooks: d.hooks,
+    return { inert: d.inert, world: d.world, engine: d.engine, late: d.late, hooksOn: d.hooksOn, hooks: d.hooks,
+      hookMiss: d.hookMiss, guard: d.guard, standInCalls: window.__crossfxE2E.standInCalls || 0,
       duplicateAnswered: d.duplicateAnswered, frameId: d.frameId, rate: d.rate };
   }, index);
 }
@@ -141,6 +145,106 @@ module.exports = [
       const ids = new Set(queries.map((q) => q.c));
       h.assert(ids.size === 1, 'only one copy asks CrossFX in the top frame: ' + JSON.stringify([...ids]));
       h.assert(queries.length > 0 && queries[queries.length - 1].d === '1', 'the working copy reports d=1');
+    },
+  },
+  {
+    // Tampermonkey starts the script after the page's own scripts (live check, b1).
+    name: 'rates: a late start hooks too, over the page\'s patched play(); a play() just before it is no miss',
+    async run(h) {
+      const page = await h.page({ copies: 0 });
+      await page.goto(h.url('player', 'rate.html'));
+      // A gesture on the empty margin, so that the page may play.
+      await page.mouse.click(2, 2);
+      // In one task, as a manager's injection falls between two of the page's: the page patches
+      // play(), plays a never-attached element and the two attached ones, and then the script
+      // starts, with their `play` events still to come.
+      await page.evaluate((script) => {
+        const native = HTMLMediaElement.prototype.play;
+        window.e2e.played = [];
+        window.e2e.patched = HTMLMediaElement.prototype.play = function () {
+          window.e2e.played.push(this);
+          return native.apply(this, arguments);
+        };
+        window.e2e.early = new Audio('/tone.wav');
+        window.e2e.early.loop = true;
+        window.e2e.early.play();
+        document.getElementById('attached').play();
+        document.getElementById('own').play();
+        const el = document.createElement('script');
+        el.textContent = script;
+        document.head.appendChild(el);
+      }, initScript(1, testConfig()));
+      const started = await debugOf(page, 0);
+      h.note('script: ' + JSON.stringify(started));
+      h.assert(started && started.inert === '' && started.world === 'page' && started.late === true
+        && started.hooksOn === true && started.hooks === 4, 'a late start with its hooks: ' + JSON.stringify(started));
+      const early = () => page.evaluate(() => ({ rate: window.e2e.early.playbackRate,
+        playing: !window.e2e.early.paused && window.e2e.early.currentTime > 0 }));
+      await h.waitFor('the early elements playing', async () => ((await early()).playing && (await readOwn(page)).playing));
+      const settled = await debugOf(page, 0);
+      h.assert(settled.hooksOn === true && settled.hookMiss === 0,
+        'the two play events the hook did not see are no misses: ' + JSON.stringify(settled));
+      // What the page starts from now on, never-attached and closed-shadow elements included.
+      await page.click('#play');
+      h.crossfx.serveMode('slowed', 0.85);
+      await topAt(h, page, 0.85, false, 'Slowed on all three after a late start');
+      h.assert(await page.evaluate(() => window.e2e.played.includes(window.e2e.detached)),
+        'the page\'s own play() still gets the element');
+      // The never-attached element that already played: unknown until the page's next call.
+      h.assert((await early()).rate === 1, 'not found yet: ' + JSON.stringify(await early()));
+      await page.evaluate(() => {
+        window.e2e.early.pause();
+        window.e2e.early.play();
+      });
+      await h.waitFor('Slowed on the early element', async () => ((await early()).rate === 0.85));
+      h.crossfx.serveMode('original');
+      await topAt(h, page, 1, true, 'Normal after a late start');
+      const queries = h.crossfx.stateQueries('player.crossfx.test');
+      h.assert(queries.length > 0 && queries.every((q) => q.j === '1' && q.o === '0'),
+        'reported as late, no hook miss: ' + JSON.stringify(queries.slice(-1)));
+    },
+  },
+  {
+    // Tampermonkey and Violentmonkey have an exportFunction of their own on Chromium (b2).
+    name: 'rates: a manager\'s own exportFunction is the page world with the rate guard on Chromium, the content world in Firefox',
+    async run(h) {
+      const page = await h.page({ standIn: true,
+        config: { sites: { hook: ['crossfx.test'], guard: ['crossfx.test'], skip: [] } } });
+      await startTop(h, page);
+      const d = await debugOf(page, 0);
+      h.note('script: ' + JSON.stringify(d));
+      const gecko = h.engine === 'firefox';
+      h.assert(d && d.inert === '' && d.hooks === 4 && d.hooksOn === true, 'its hooks: ' + JSON.stringify(d));
+      h.assert(d.world === (gecko ? 'gecko' : 'page') && (d.engine === 'gecko') === gecko,
+        'the world and the engine: ' + JSON.stringify(d));
+      h.assert(d.guard === (gecko ? 0 : 2) && d.standInCalls === (gecko ? 4 : 0),
+        'the guard, and who defines the hooks: ' + JSON.stringify(d));
+      h.crossfx.serveMode('slowed', 0.85);
+      // The real rate, past the guard's accessors: the getter of a fresh frame, which is on no list.
+      const rates = () => page.evaluate(() => {
+        if (!window.e2e.pristine) {
+          const frame = document.body.appendChild(document.createElement('iframe'));
+          window.e2e.pristine = Object.getOwnPropertyDescriptor(frame.contentWindow.HTMLMediaElement.prototype,
+            'playbackRate').get;
+        }
+        const el = window.e2e.detached;
+        return { real: window.e2e.pristine.call(el), page: el.playbackRate };
+      });
+      const slowed = await h.waitFor('Slowed on the never-attached element', async () => {
+        const r = await rates();
+        return r.real === 0.85 ? r : false;
+      });
+      h.assert(slowed.page === (gecko ? 0.85 : 1), 'what the page reads: ' + JSON.stringify(slowed));
+      // The site sets its own rate back, as Spotify does at every track.
+      await page.evaluate(() => {
+        window.e2e.detached.playbackRate = 1;
+      });
+      if (!gecko) {
+        const after = await rates();
+        h.assert(after.real === 0.85, 'the guard keeps ours at once: ' + JSON.stringify(after));
+      }
+      h.crossfx.serveMode('original');
+      await h.waitFor('Normal on the never-attached element', async () => ((await rates()).real === 1));
     },
   },
 ];
