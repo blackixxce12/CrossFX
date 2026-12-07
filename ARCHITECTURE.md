@@ -100,15 +100,17 @@ The binary lands at `target/release/crossfx` and can be run straight from there.
 
 ## The crates
 
-The workspace has twelve crates. Seven are the product's layers, and the dependencies point one way:
-every crate depends on `crossfx-core` and on little else of ours.
+The workspace has twelve crates: eight make up the program, and four are for Windows alone, mostly
+the installers' side (`crossfx-policy` is linked by the engine too). The dependencies point one way.
+`crossfx-core`, `crossfx-rnnoise`, `crossfx-aec` and `crossfx-policy` depend on no other crate of
+the workspace; the rest build on `crossfx-core`.
 
 | Crate | What it is |
 |---|---|
 | `crossfx-core` | the shared vocabulary: units and scales, the settings and their file, the application store, the translations, the platform's capabilities, and the pure rules both systems share, among them the sound-mode resolver (`audio_mode`) and what is known of FxSound LLC's driver (`fxvad`: the devnode classifier, the ownership rule, the record's reader, the bundled driver's constants) |
 | `crossfx-dsp` | the engine ported from the original: biquads, the graphic equalizer, the five effects, the limiter, the volume leveller, the spectrum, the voice chain; nothing allocates, locks or blocks once constructed |
 | `crossfx-rnnoise` | RNNoise, vendored from `nnnoiseless`, with an in-place reset and its band gains exposed (BSD-3-Clause) |
-| `crossfx-aec` | the echo canceller of the Windows microphone lane: WebRTC's AEC3 through `sonora`, a pure-Rust port, with only the canceller switched on (BSD-3-Clause) |
+| `crossfx-aec` | the echo canceller of the Windows microphone lane: WebRTC's AEC3 through `sonora`, a pure-Rust port (BSD-3-Clause, from crates.io), with only the canceller switched on |
 | `crossfx-preset` | the `.fac` reader and writer, the TOML voice presets, the preset stores, the trash |
 | `crossfx-audio` | the audio backends: PipeWire on Linux (two lanes, per-application routes, echo cancellation), WASAPI on Windows (two lanes on a virtual device; the sound modes' facts, the default devices, the exclusive-mode back-off, the guard's lane duty, the FxSound endpoint's level rule) |
 | `crossfx-ui` | the egui front end: palettes, geometry, widgets, views and dialogs, among them the Audio mode pane; it has no audio dependency and renders what it is handed |
@@ -197,25 +199,23 @@ A prebuilt tarball is attached to each [release](https://github.com/blackixxce12
 check it against the release's `SHA256SUMS` before unpacking. It is this same script's output, built
 on Debian 12's glibc so the binary runs on anything newer, and it carries the same `install.sh`. The
 archive is a prefix in miniature: `bin/crossfx`, `lib/systemd/user/crossfx.service`,
-`share/dbus-1/services/` (D-Bus activation), `share/applications/`, `share/icons/hicolor/` (the
-app icon and the tray's three status icons), `share/crossfx/presets/`, `share/man/man1/crossfx.1`,
-`share/metainfo/` and `share/doc/crossfx/` (README, CHANGELOG, `NOTICE`, LICENSE, the licences of
-the bundled RNNoise code, the Noto and Manrope faces and egui's Ubuntu Light, Hack and icon faces,
-`THIRD-PARTY-NOTICES.txt`, the Hyprland rules and the autostart
-entry).
-`install.sh` copies all of that into the prefix and rewrites the unit's `ExecStart` and
-`ExecStop`, and the activation file's `Exec`, to `<prefix>/bin/crossfx`; it warns if the prefix
-is anything other than `/usr` or `/usr/local`, because those are the only two the binary searches
-for presets. It refuses a prefix inside a home folder, such as `~/.local`, where CrossFX keeps that
-user's own presets: the home of whoever runs it, of the user `sudo`, `doas` or `pkexec` was run by,
-and of every account of a person's the password database lists — any uid from `UID_MIN` of
-`/etc/login.defs` (1000 when it names none) up, the high uids a directory service such as SSSD or
-FreeIPA gives people included, but not 65534 or 4294967294, the ids of `nobody` and of an owner
-the system cannot map; run as root, also anything under `/home` or root's home, and anything in a
-folder that belongs to a person's account, which keeps clear the homes a directory service does
-not list. It also refuses a prefix whose
-`share/crossfx` leads into such a folder, or already holds anything that neither the archive ships
-nor an earlier `install.sh` put there, such as a user's own presets or unsaved edits. Over an
+`share/dbus-1/services/` (D-Bus activation), `share/applications/`, `share/icons/hicolor/` (the app
+icon and the tray's three status icons), `share/crossfx/presets/`, `share/man/man1/crossfx.1`,
+`share/metainfo/` and `share/doc/crossfx/` (README, this document, CHANGELOG, `NOTICE`, LICENSE, the
+licences of the bundled RNNoise code, the Noto and Manrope faces and egui's Ubuntu Light, Hack and
+icon faces, `THIRD-PARTY-NOTICES.txt`, the Hyprland rules and the autostart entry). `install.sh`
+copies all of that into the prefix and rewrites the unit's `ExecStart` and `ExecStop`, and the
+activation file's `Exec`, to `<prefix>/bin/crossfx`; it warns if the prefix is anything other than
+`/usr` or `/usr/local`, because those are the only two the binary searches for presets. It refuses a
+prefix inside a home folder, such as `~/.local`, where CrossFX keeps that user's own presets: the
+home of whoever runs it, of the user `sudo`, `doas` or `pkexec` was run by, and of every account of
+a person's the password database lists — any uid from `UID_MIN` of `/etc/login.defs` (1000 when it
+names none) up, the high uids a directory service such as SSSD or FreeIPA gives people included, but
+not 65534 or 4294967294, the ids of `nobody` and of an owner the system cannot map; run as root,
+also anything under `/home` or root's home, and anything in a folder that belongs to a person's
+account, which keeps clear the homes a directory service does not list. It also refuses a prefix
+whose `share/crossfx` leads into such a folder, or already holds anything that neither the archive
+ships nor an earlier `install.sh` put there, such as a user's own presets or unsaved edits. Over an
 earlier install, `install.sh` upgrades: it removes the presets the earlier archive installed and
 this one no longer ships, by the list `share/crossfx/.installed-files` it leaves at every install.
 On an older distribution than Debian 12, build from source instead.
@@ -234,7 +234,7 @@ On an older distribution than Debian 12, build from source instead.
 | `/usr/share/icons/hicolor/scalable/status/` | the tray's three status icons |
 | `/usr/share/man/man1/crossfx.1` | the manual page: every option, the status document and the D-Bus interface |
 | `/usr/share/metainfo/io.github.blackixxce12.CrossFX.metainfo.xml` | what GNOME Software and Discover show |
-| `/usr/share/doc/crossfx/` | the README and the CHANGELOG, `NOTICE` (the credits and the third-party components in one document; the `.deb` gzips it), the Hyprland rules and the autostart entry |
+| `/usr/share/doc/crossfx/` | the README, this document and the CHANGELOG, `NOTICE` (the credits and the third-party components in one document), all four gzipped in the `.deb`, the Hyprland rules and the autostart entry |
 | `/usr/share/licenses/crossfx/` | the AGPL, and the licences of the RNNoise code, the Noto and Manrope faces and egui's Ubuntu Light, Hack and icon faces built into the binary, and `THIRD-PARTY-NOTICES.txt`, the notices of the Rust crates it is built from (the `.deb` carries the licences in `/usr/share/doc/crossfx/copyright` and the crates' notices gzipped beside it); the Fedora package adds `LICENSE.dependencies`, the licence of each crate the binary is built from, and `cargo-vendor.txt`, the list of those crates |
 
 CrossFX started by the user unit — enabled, or by a D-Bus call such as a status bar's — runs in the
@@ -321,7 +321,8 @@ driver" dialog that says whose driver it is (FxSound LLC's, unmodified, and that
 affiliated with FxSound LLC), its source and its two licences. Entry 1 takes focus and hover so
 that its reason can be read, and changes nothing when activated. Its Needs line and its dialog
 both name "CrossFX 1.2", the same text in every translation table.
-"Choose automatically", and a right click on a row, put the choice back to `auto`.
+After an explicit pick the link "Choose automatically" appears under the status line; it, and a
+right click on a row, put the choice back to `auto`.
 
 `audio_mode` in `settings.toml` is `auto` | `apo` | `cable` | `fxsound-crossfx` | `fxsound-other`,
 written only when it is not `auto`, and read leniently: a value this version does not know is kept
@@ -359,7 +360,7 @@ Notices, as the application raises them (all in the 29 translation tables):
 | N5 | the driver is installed but disabled in Device Manager or in Sound settings, has a problem code or no playback device |
 | N6 | the original FxSound runs and the lane stands aside, with the hint that the original has its own start with Windows |
 | N7 | the explicit choice cannot run, so CrossFX uses another entry |
-| N8, N9, N10 | another program processes the FxSound device's sound (N8), CrossFX in another user's session holds the lane (N9), a program that plays to both the FxSound device and the real device may be processing it too, with a "Step aside" button naming it (N10) |
+| N8, N9, N10 | another program fights CrossFX for the FxSound device, or is one the user told CrossFX to step aside for, and the lane stands aside (N8); this session is not the console's, so another user's CrossFX has the device (N9); a program that plays to both the FxSound device and the real device may be processing it too, with a "Step aside" button naming it (N10) |
 | N11 | CrossFX was restarted after an unexpected stop |
 | E3 | no mode can run: where CrossFX's setup could install the driver, "No playback device: add the FxSound driver", else 1.0's "No virtual playback device: install VB-CABLE" |
 | A9 | once, to a 1.0 user whose cable CrossFX 1.1 no longer uses |
@@ -498,14 +499,18 @@ and never removes it while the original is installed.
 
 Other users and other programs are handled by rules of their own:
 
-- **Several users.** The console session wins. The lane takes a `Global\CrossFX.Lane.<hash>`
-  hand-over mutex per endpoint and a session notification handler tells it when the console
-  session changes; a CrossFX in a session that is not the console's, or that finds another user's
-  CrossFX holding the lane, stands aside (N9) and the status says `Stopped: another user's CrossFX
-  uses it`.
-- **Another program processing the FxSound device.** A guard watches for a program that fights over
-  the device (N8) and names a probable processor with a "Step aside" button (N10); the answer is
-  kept in `known_processors`.
+- **Several users.** The console session wins: a CrossFX whose session is not the console's stands
+  aside (N9, "Stopped: another user's CrossFX uses it"), whatever the mutex says, and a session
+  notification handler tells it when that changes. The `Global\CrossFX.Lane.<hash>` mutex, one per
+  virtual endpoint, is only a hand-over aid: the console session's lane waits for it at most two
+  seconds and then renders anyway (`lane_mutex_untrusted` in the log), so that a program squatting
+  the mutex cannot silence the console's user.
+- **Another program processing the FxSound device.** A program that keeps taking the default device
+  back from the lane (three moves within ten seconds) is fighting it: the lane stands aside by
+  itself and offers "Try again" (N8). A program that plays both to the FxSound device and to the
+  lane's real device may be processing the same sound: CrossFX goes on, names it and offers "Step
+  aside for …" (N10). The answer is kept in `known_processors`, and for a program on that list the
+  lane stands aside without asking while the program plays there.
 - **Exclusive mode.** When another application holds a device in exclusive mode
   (`AUDCLNT_E_DEVICE_IN_USE`), the lane stops, hands the default back and waits, without a retry on
   a timer, until the device or the session changes or the user clicks "Try again" in the notice
@@ -577,7 +582,8 @@ The same catalog check runs again on the stage and on the `.msi`'s administrativ
 (`-CheckDir`). `-SourceZip` writes the corresponding-source archive from a clone of the driver's
 repository: the pinned tag must resolve to the pinned commit, and every blob of its tree goes in as
 git stores it, under `fxsound-driver-v14.1.0.0/`. **Nothing is fetched on a developer's machine**;
-a build with the driver is CI's only, and a push or pull-request build never packs it.
+a build with the driver is CI's only. The installers that a push or pull-request run uploads never
+carry it; that run's driver legs pack it into CI-only installers, which are never uploaded.
 
 **Where it goes.**
 
@@ -605,7 +611,7 @@ or `SetupDiRemoveDevice` (a test greps for them).
 
 | Verb | What it does |
 |---|---|
-| `plan [--summary] [--json] [--owned-only]`, `status [--json]` | read only; say what `install` would do (the setup program's task page and finish page use `plan`, the `.msi`'s log `status`) |
+| `plan [--summary] [--json] [--owned-only]`, `status [--json]` | read only; say what `install` would do (the setup program's pages use `plan`; `status` is the same read for a person or a script, and no installer runs it) |
 | `install [--owned-only] [--record-id ID] [--msi-user SID]` | one transaction, steps E0 to E6, each written ahead of itself in the record, with its undo and the recovery of an interrupted run |
 | `remove [--dry-run]`, `forget` | removes CrossFX's own device, or only forgets the record; `--dry-run` says what would go |
 | `rollback --record-id ID` | the `.msi`'s rollback action: undoes only what the run with that id created |
@@ -701,10 +707,10 @@ settings in `%APPDATA%\CrossFX`, and in `%LOCALAPPDATA%\CrossFX` the browser scr
 The build checks its payload before anything is uploaded (`packaging/windows/payload-checks.ps1`):
 the setup program's own manifest of compiled-in files and the `.msi`'s File, Component and Feature
 tables against the stage, file by file with SHA-256; the `.zip` holds the stage and nothing else;
-no APO file in any 1.1.0 build; no image equals FxSound LLC's artwork; `crossfx.exe`, the helper
-and the DLL import no C runtime DLL, and are linked with `/DEPENDENTLOADFLAG:0x800`, the helper's
-delay-load list being the hardening crate's. The setup program and the `.msi` of a release are
-built on CI only.
+no APO file in any 1.1.0 build; no image equals one of the pieces of FxSound LLC's artwork that this
+tree once had and no longer ships; `crossfx.exe`, the helper and the DLL import no C runtime DLL,
+and the helper and the DLL are linked with `/DEPENDENTLOADFLAG:0x800`, the helper's delay-load list
+being the hardening crate's. The setup program and the `.msi` of a release are built on CI only.
 
 ### The release gate and CI
 
@@ -716,12 +722,13 @@ statement about the restart after a crash. The checklist the checks follow, with
 each, is `packaging/windows/gate-kit/` (`gate-kit.ps1`, built by `fxvad-gate-kit.yml`); it reads and
 changes only what the checklist says, and never runs in a user's installation.
 
-`ci.yml` runs on every push and pull request, and for a dispatch it takes a `run` input:
-`ci` (the ordinary jobs), `first-pin` (the driver's first pin: fetches both binaries by blob and
-prints what to pin) or `gate-kit` (the gate's kit). Beside the Linux jobs (tests on Ubuntu 24.04 and on Arch,
-packages for Arch, Debian 13, Ubuntu 24.04, Fedora and the tarball (built on Debian 12), the bit-for-bit
-comparisons of the output DSP against 0.4.0 and a pinned earlier commit, the manual page, the
-dependency audit) it runs:
+`ci.yml` runs on every push to `main` and `release/**` and on every pull request. A push to any
+other branch starts nothing: run it there by a dispatch, which takes a `run` input: `ci` (the
+ordinary jobs), `first-pin` (the driver's first pin: fetches both binaries by blob and prints what
+to pin) or `gate-kit` (the gate's kit). Beside the Linux jobs (tests on Ubuntu 24.04 and on Arch,
+packages for Arch, Debian 13, Ubuntu 24.04, Fedora and the tarball (built on Debian 12), the
+bit-for-bit comparisons of the output DSP against 0.4.0 and a pinned earlier commit, the manual
+page, the dependency audit) it runs:
 
 - **Windows tests and lint** (`windows`), and **the three Windows files** (`packages.yml`): the
   setup program and the `.msi` are installed, the `.zip` is unpacked, each is run (`crossfx --version`,
@@ -739,9 +746,9 @@ dependency audit) it runs:
   **end-to-end run** in Playwright's own Chromium and Firefox builds, headless, with a sound server
   for a device clock;
 - **`workflows`**: actionlint over the workflow files, and the release's own scripts on made-up
-  input, on every push: the asset checks (`packaging/test-check-release-assets.sh`) and the release
-  notes' extraction (`packaging/test-release-notes.sh`, on fixtures and on `CHANGELOG.md` itself,
-  under every awk the runner has).
+  input, in every ordinary run: the asset checks (`packaging/test-check-release-assets.sh`) and the
+  release notes' extraction (`packaging/test-release-notes.sh`, on fixtures and on `CHANGELOG.md`
+  itself, under every awk the runner has).
 
 `release.yml` on a `v*` tag runs `verify` (the tag against every version stamp; `bundle`; the fork's
 tag; the release gate and the driver's texts), the packages and `publish`, which checks every asset
@@ -1722,7 +1729,7 @@ Settings tabs among them, stay as they are.
 | `crossfx-aec` — WebRTC AEC3 for the Windows microphone lane | complete; the design is `docs/1.1.0-windows-aec.md` |
 | `crossfx-audio` — the PipeWire backend (Linux): two lanes, per-application routes, echo cancellation; the WASAPI backend (Windows): two lanes on a virtual device, the sound modes' facts, echo cancellation in the microphone lane, the ring that follows the clocks' drift (`docs/1.1.0-windows-audio.md`) | Linux: complete, verified on a live PipeWire 1.6 session, its graph tests run a private daemon. Windows: what `docs/1.0.0-windows-port.md` lists, with 1.1's changes; the end-to-end checks on a live machine are run by hand, not in CI |
 | `crossfx-app` — controller, CLI, IPC, D-Bus (Linux), event stream, tray, notifications, window shell, the browser script's server, the crash guard | complete on both systems |
-| `crossfx-hardening`, `crossfx-policy`, `crossfx-driver-setup`, `crossfx-msi-actions` — the Windows installers' side | complete; the helper and the installers are exercised in CI against a driver built for CI, and the release gate records the checks that the shipped driver itself has passed ([the release gate](#the-release-gate-and-ci)) |
+| `crossfx-hardening`, `crossfx-policy`, `crossfx-driver-setup`, `crossfx-msi-actions` — the Windows installers' side | complete; CI exercises the helper and the installers in CI-only builds of both, with FxSound LLC's real package, which Windows Server does not load; the release gate records the checks that the driver itself has passed ([the release gate](#the-release-gate-and-ci)) |
 
 The test counts are not kept here: `cargo test --workspace` is the count, and the Linux-only tests
 run on Linux.

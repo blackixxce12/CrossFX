@@ -12,8 +12,9 @@ so that the speakers no longer need a virtual cable or the original FxSound (the
 needs a cable), with a selector for the sound mode. It adds echo cancellation to the Windows
 microphone, speed modes for web players, a smoother Windows engine and a restart after a crash. It
 reads the settings and files of 1.0 as they are. **On Windows, install CrossFX without the original
-FxSound:** it is not needed, since CrossFX's setup program installs the driver itself. Running both
-is supported: CrossFX stands aside while the original runs.
+FxSound:** it is not needed, since CrossFX's setup program installs the driver itself. To replace
+it, uninstall FxSound first, then run CrossFX's setup. Running both is supported: CrossFX stands
+aside while the original runs.
 
 ### Added
 - **Windows: the setup program and the `.msi` can install FxSound LLC's driver,** the FxSound Audio
@@ -30,12 +31,13 @@ is supported: CrossFX stands aside while the original runs.
 - **Windows: a selector for the sound mode** under Settings > Experimental > Audio mode: "APO"
   (CrossFX's own effect, in development for CrossFX 1.2 and not selectable yet), "Virtual cable",
   "FxSound driver (installed by CrossFX)" and "FxSound driver (installed separately)", each with
-  what it needs and why it cannot run, and "Choose automatically", the default: the driver, then a
-  virtual cable. `--audio-mode=auto|apo|cable|fxsound-crossfx|fxsound-other`; `--status --json` gains
-  `audio_mode`, `apo`, `fxsound_driver`, `edition`, `exclusive_hold` and `original_fxsound_running`,
-  `--watch` an `audio_mode` event, `--self-test` the checks `audio_mode`, `fxsound_driver`,
-  `original_fxsound` and `third_party_notices`; the settings file gains `audio_mode`,
-  `audio_mode_notice`, `known_processors` and `fxvad_restart_seen`, each written only when set.
+  what it needs and why it cannot run. By default CrossFX chooses automatically: the driver, then a
+  virtual cable. New for scripts: `--audio-mode=auto|apo|cable|fxsound-crossfx|fxsound-other`;
+  `--status --json` gains `audio_mode`, `apo`, `fxsound_driver`, `edition`, `exclusive_hold` and
+  `original_fxsound_running`, `--watch` an `audio_mode` event, `--self-test` the checks
+  `audio_mode`, `fxsound_driver`, `original_fxsound` and `third_party_notices`; the settings file
+  gains `audio_mode`, `audio_mode_notice`, `known_processors` and `fxvad_restart_seen`, each written
+  only when set.
 - **Windows: notices that say what happened.** When another application holds the virtual device,
   the speakers or the microphone in exclusive mode, CrossFX stops, gives the sound back and offers
   "Try again", naming the device. It also says when the FxSound driver is gone or not working, when
@@ -53,19 +55,23 @@ is supported: CrossFX stands aside while the original runs.
   into the microphone, and a preset with gain such as "Noisy Room" has no echo to build a howl from.
   It takes the echo from a loopback of the device you hear: the one picked under Settings >
   Microphone > "Echo reference", else the device a call application plays to, the speakers' lane's
-  device, the communications default, the default, the last one used. With none found the
-  microphone runs without cancellation and says so. `--status --json` reports under `echo_cancel`
-  where the echo comes from and what the lane measured. `docs/1.1.0-windows-aec.md` has the design.
+  device, the communications default, the default, the last one used. With none found the microphone
+  runs without cancellation and says so. `--status --json` reports under `echo_cancel` where the
+  echo comes from and what the lane measured. The settings file gains `echo_reference` and
+  `echo_cancel_chosen`; without the latter, Windows takes a 1.0 file's `echo_cancel = false` for
+  on. `docs/1.1.0-windows-aec.md` has the design.
 - **Speed modes for web players: Normal, Slowed, Speed and Slowed + Reverb,** as the "slowed" and
-  "sped up" versions of songs are made, the pitch moving with the speed. A small script that
-  CrossFX serves to Tampermonkey or Violentmonkey (ScriptCat should work but is not officially
-  supported yet; Greasemonkey is not supported) sets the speed in the browser's own player, and a
-  reverb is added in the tab or in CrossFX's output chain. Settings > Browser installs the script
-  with one press of "Install" and sets each mode's speed (Slowed and Slowed + Reverb 0.85x, Speed
-  1.25x), the reverb strength and whether the mode is remembered. The four modes are in the Pro
-  title bar, the Lite menu and the tray. CrossFX listens on 127.0.0.1 only, for programs of your
-  own account; nothing leaves the computer. `--speed-mode`, `--browser-install-url`, a `speed_mode`
-  object in the status, `--watch` events, D-Bus members and a `browser_server` self-test check.
+  "sped up" versions of songs are made, the pitch moving with the speed. A small script that CrossFX
+  serves to Tampermonkey or Violentmonkey (ScriptCat should work but is not officially supported
+  yet; Greasemonkey is not supported) sets the speed in the browser's own player, and a reverb is
+  added in the tab or in CrossFX's output chain. Settings > Browser installs the script with one
+  press of "Install" and sets each mode's speed (Slowed and Slowed + Reverb 0.85x, Speed 1.25x), the
+  reverb strength and whether the mode is remembered. The four modes are in the Pro title bar, the
+  Lite menu and the tray. CrossFX listens on 127.0.0.1 only, for programs of your own account;
+  nothing leaves the computer. New for scripts: `--speed-mode`, `--browser-install-url`, a
+  `speed_mode` object in the status, `--watch` events, D-Bus members and a `browser_server`
+  self-test check. The settings file gains `speed_modes_off`, `speed_mode_remember`, `speed_mode`,
+  `speed_rate_slowed`, `speed_rate_speed`, `speed_rate_slowed_reverb` and `speed_reverb_strength`.
   Uninstalling CrossFX does not remove the script: delete "CrossFX speed modes" in the manager.
   `docs/1.1.0-speed-modes.md` has the design.
 - **`--status --json` reports each lane's ring:** `output.ring` and `input.ring` with
@@ -94,8 +100,8 @@ is supported: CrossFX stands aside while the original runs.
   VB-CABLE's two playback points play into one recording point, so recording from it heard the
   microphone mixed with everything the speakers played. With one cable for both, the microphone has
   none until a second is installed. In the driver modes one cable is enough.
-- **Windows: CrossFX stands aside** when it is not in the console session or another user's CrossFX
-  has the lane, and when another program processes the FxSound device's sound.
+- **Windows: CrossFX stands aside** while its session is not the console's, so that another user's
+  CrossFX can work, and when another program keeps taking the default device back from it.
 - **Windows: exclusive use no longer causes a retry every few seconds;** the lane waits for the
   device or the session to change, or for "Try again".
 - **Windows: a 1.0 user who ran on a virtual cable is moved to the FxSound driver** if the upgrade
@@ -114,6 +120,8 @@ is supported: CrossFX stands aside while the original runs.
   the guard's mark and logs, the last crash report, the level left on the FxSound device,
   temporary files) and keeps your settings and the files that hold your own choices
   (`browser.toml`, `claimed-defaults.toml`, `fxvad-defaults-done.toml`). An upgrade keeps all.
+- **The technical documentation is now in `ARCHITECTURE.md`,** which the Linux packages install
+  beside the README: status bars and D-Bus, Hyprland, the presets' file formats, the audio paths.
 
 ### Fixed
 - **Windows: sound was quieter than with the original FxSound right after taking over its device.**

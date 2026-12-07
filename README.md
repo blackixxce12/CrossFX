@@ -41,7 +41,8 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
 
 - **Better sound for everything the computer plays.** A graphic equalizer of 5 to 31 bands, five
   effects (Fidelity, Ambience, Surround, Dynamic Boost, Bass) and 34 factory and bonus presets. The
-  signal processing is the original FxSound's own, ported line by line, with its defects fixed.
+  signal processing is ported line by line from the original FxSound's open source, with [some
+  deliberate changes](ARCHITECTURE.md#deliberate-differences-from-the-original-fxsound).
 - **A voice chain for the microphone,** beside the speakers' own, with 13 voice presets: noise
   suppression (RNNoise), de-reverb, gate, equalizer, de-esser, compressor and limiter, and echo
   cancellation so that the other side of a call does not hear themselves. A calibration wizard
@@ -51,7 +52,7 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
 - **A preset for each application** on Linux: a game on Gaming, a browser on Volume Boost, a voice
   chat's microphone on Headset, all at the same time.
 - **Stays out of the way.** Closing the window leaves CrossFX processing from the tray; it starts
-  with your session if you ask, and it speaks 29 languages, the interface following your system's.
+  with your session if you ask, and it speaks 30 languages, the interface following your system's.
 - **Private.** No telemetry and no update check: CrossFX contacts nothing on the network.
 
 ## Install
@@ -59,6 +60,10 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
 Download the file for your system from the
 [latest release](https://github.com/blackixxce12/CrossFX/releases/latest). Every file has a
 SHA-256 sum in `SHA256SUMS`; check it before you install.
+
+[Windows](#windows) · [Arch Linux](#arch-linux-and-derivatives) ·
+[Debian and Ubuntu](#debian-and-ubuntu) · [Fedora](#fedora) ·
+[other distributions](#any-other-distribution-the-tarball)
 
 ### Windows
 
@@ -71,15 +76,13 @@ has three Windows files:
 | `crossfx-1.1.0-windows-x64.msi` | the Windows Installer package, for deployment tools and administrators. Its driver is a feature, selected in the wizard |
 | `crossfx-1.1.0-windows-x64.zip` | portable, with no driver: unpack it into a folder of your own, such as one under `%LOCALAPPDATA%\Programs`, keep the `presets` folder beside `crossfx.exe`, and run it |
 
-A silent install of the setup program or the `.msi` installs the driver only when asked:
-`/MERGETASKS="fxvad"` for the setup program, `ADDLOCAL=ALL` for the `.msi`. The `.zip` carries no
-driver, and no installer offers one on ARM64 in this version. Before deleting a portable copy, turn
-off "Launch on system startup" in its Settings, or Windows keeps trying to start it.
 
 > [!TIP]
 > **On Windows, install CrossFX without the original FxSound.** You do not need the original:
 > CrossFX's setup program installs the driver itself. Running both is supported: while the original
-> FxSound runs, CrossFX stands aside and says so, and processes again when you close it.
+> FxSound runs, CrossFX stands aside and says so, and processes again when you close it. If FxSound
+> is installed now and you want to replace it, uninstall it first, then run CrossFX's setup: the
+> setup does not install the driver while the original is there.
 
 **The Windows files are not code-signed.** The first time you open the setup program or the
 `.msi`, Microsoft Defender SmartScreen may say "Windows protected your PC". Choose **More info**,
@@ -98,32 +101,49 @@ Settings > System > Sound.
 FxSound LLC's driver, which the setup program and the `.msi` can install, is attestation-signed
 through Microsoft; what SmartScreen and Smart App Control react to are CrossFX's own unsigned files.
 
+<details>
+<summary><b>Silent install, ARM64, the portable copy, your default devices</b></summary>
+
+A silent install of the setup program or the `.msi` installs the driver only when asked:
+`/MERGETASKS="fxvad"` for the setup program, `ADDLOCAL=ALL` for the `.msi`. The `.zip` carries no
+driver, and no installer offers one on ARM64 in this version. Before deleting a portable copy, turn
+off "Launch on system startup" in its Settings, or Windows keeps trying to start it.
+
 **Your default devices.** When the setup installs the driver, Windows makes the new FxSound device
 your default for everything. The setup program puts your previous defaults back; the `.msi` leaves
 that to CrossFX's first start, which does the same. If the install needs a restart, CrossFX does the
 same at its first start after it. CrossFX then uses the FxSound device for music and system sounds
 while it runs. Calls keep your own device.
 
-### Arch Linux and derivatives
+</details>
+
+### Linux
+
+CrossFX needs PipeWire 1.0 or newer with WirePlumber, and a Wayland compositor (X11 works through
+XWayland but is not a target). There is no Flatpak or AppImage: the point of the program is to own a
+node in your PipeWire graph and drive your real output device, which a sandbox exists to prevent.
+Building from source, and every package's contents, are in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+#### Arch Linux and derivatives
 
 ```bash
 sudo pacman -U crossfx-1.1.0-1-x86_64.pkg.tar.zst
 ```
 
-### Debian and Ubuntu
+#### Debian and Ubuntu
 
 ```bash
 sudo apt install ./crossfx_1.1.0-1_amd64.trixie.deb    # Debian 13
 sudo apt install ./crossfx_1.1.0-1_amd64.noble.deb     # Ubuntu 24.04
 ```
 
-### Fedora
+#### Fedora
 
 ```bash
 sudo dnf install ./crossfx-1.1.0-1.fc*.x86_64.rpm
 ```
 
-### Any other distribution: the tarball
+#### Any other distribution: the tarball
 
 It was built on Debian 12, so its binary runs on anything with glibc 2.36 or newer.
 
@@ -132,11 +152,6 @@ sha256sum -c --ignore-missing SHA256SUMS
 tar xf crossfx-1.1.0-x86_64.tar.gz
 sudo ./crossfx-1.1.0-x86_64/install.sh        # /usr/local unless you name another prefix
 ```
-
-CrossFX needs PipeWire 1.0 or newer with WirePlumber, and a Wayland compositor (X11 works through
-XWayland but is not a target). There is no Flatpak or AppImage: the point of the program is to own a
-node in your PipeWire graph and drive your real output device, which a sandbox exists to prevent.
-Building from source, and every package's contents, are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## First steps
 
@@ -155,23 +170,25 @@ Building from source, and every package's contents, are in [ARCHITECTURE.md](ARC
 4. **Close the window when you like.** CrossFX goes on from the tray, whose menu has **Open** and
    **Exit**. The power button switches all processing off and hands the sound back to your devices;
    with it off, presets can still be chosen.
-5. **The window has a smaller Lite view,** and a **Settings** dialog for the device lists, the
-   microphone, the language, the browser script and the experimental options. The interface font is
-   Manrope; if you have bought Gilroy, the original's typeface, add its files under Settings >
-   General > Interface font. CrossFX neither ships nor downloads it.
+5. **The window has two views,** Pro (the full one) and the smaller Lite, and a **Settings** dialog
+   for the device lists, the microphone, the language, the browser script and the experimental
+   options. The interface font is Manrope; if you have bought Gilroy, the original's typeface, add
+   its files under Settings > General > Interface font. CrossFX neither ships nor downloads it.
 
 CrossFX can be driven without its window: `crossfx --help` lists every option, and
-`crossfx --status --json` says what it is doing. On Linux the same is a D-Bus interface, and the
-window can be bound to compositor keys; [ARCHITECTURE.md](ARCHITECTURE.md) has the recipes for
-status bars and for Hyprland.
+`crossfx --status --json` says what it is doing. On Windows, wherever this page says `crossfx`, type
+the full path in a Command Prompt, such as `"C:\Program Files\CrossFX\crossfx.exe" --status` (for
+the `.zip`, the path of your own folder). On Linux the same is a D-Bus interface, and the window can
+be bound to compositor keys; [ARCHITECTURE.md](ARCHITECTURE.md) has the recipes for status bars and
+for Hyprland.
 
 ## Sound modes on Windows
 
 ![Settings > Experimental > Audio mode: four entries, "APO" greyed with "In development", a status line and the details of the selected entry](docs/images/audio-modes.png)
 
 On Windows applications play into a **virtual playback device**, which CrossFX captures, processes
-and plays on your real speakers. Which device that is, is the **sound mode**, chosen under Settings >
-Experimental > Audio mode: four entries, in this order.
+and plays on your real speakers. The **sound mode** decides which device that is. Choose it under
+Settings > Experimental > Audio mode, which has four entries, in this order:
 
 | Entry | What it needs | Windows 10 | Notes |
 |---|---|---|---|
@@ -180,18 +197,19 @@ Experimental > Audio mode: four entries, in this order.
 | **FxSound driver (installed by CrossFX)** | FxSound LLC's driver, from CrossFX's setup program or `.msi` | yes | the first choice; it comes ticked in the wizard |
 | **FxSound driver (installed separately)** | an FxSound driver that another program installed, such as the original FxSound | yes | CrossFX uses it and never changes it |
 
-**Choose automatically** is the default and sits under the entries: CrossFX takes the FxSound
-driver CrossFX installed, else one that another program installed, else a virtual cable. If your
-choice cannot run, CrossFX uses the next best and says why; the choice stays saved and comes back
-when its entry does. Select an entry to see what it needs, what plays unprocessed, what happens to
-your default devices and what it means for the microphone; "Details…" says more, and a right click on
-an entry chooses automatically.
+By default CrossFX chooses by itself (the status line says "Chosen automatically"): it takes the
+FxSound driver CrossFX installed, else one that another program installed, else a virtual cable.
+Point at an entry, without clicking, to see what it needs, what plays unprocessed, what happens to
+your default devices and what it means for the microphone; "Details…" says more. A click chooses the
+entry. **Choose automatically**, which then appears under the status line, or a right click on an
+entry, gives the choice back. If your choice cannot run, CrossFX uses the next best and says why;
+the choice stays saved and comes back when its entry does.
 
 - **The microphone needs a virtual cable of its own in every mode.** FxSound's driver has no
   recording side. In the driver modes one cable is enough; in the cable mode the speakers and the
   microphone need two cables. [The microphone](#the-microphone) says how it works.
-- **Presets for applications are Linux's** in this version: on Windows every application plays on
-  the preset of the lane.
+- **Presets for applications are Linux's** in this version: on Windows every application plays with
+  the one preset chosen in the window.
 - **Some sound is not processed** in any mode: calls keep the device you chose for them, an
   application you point at another device plays there, and an application that takes a device in
   exclusive mode bypasses CrossFX.
@@ -205,25 +223,29 @@ its recording side.
 
 ![Settings > Microphone: the microphone list with a voice preset each, noise suppression, echo cancellation, the echo reference and the calibration button](docs/images/microphone.png)
 
-- **Switching it on.** Pick a microphone in the window's device list or under Settings >
-  Microphone. The lane stays **Off** until you do: CrossFX captures nothing and takes no cable
-  before that. Then choose CrossFX's microphone in your call application. A voice preset is
-  remembered for each microphone; **Calibrate microphone…** listens to your room and your voice
-  and proposes one.
-- **Echo cancellation** sits in front of the voice chain, so that a little of your headphones'
-  sound leaking into the microphone does not reach the other side of a call. On Windows it is on
-  until you switch it off in Settings > Microphone, and it takes the echo from the device you hear,
-  which CrossFX finds by itself; if it picks the wrong one, choose it under **Echo reference** on
-  the same page. Until the lane has found that no echo is left, a voice preset's makeup gain is held
-  up to 3 dB lower. On Linux, switch it on there; it needs PipeWire's WebRTC canceller.
-- **Windows captures the microphone in RAW mode** where the device supports it, without Windows'
-  own processing such as Voice Clarity, so that the voice preset does the work. The voice may be
-  quieter than in 1.0 and the room's noise louder: raise the preset's makeup gain, or run the
+- **Switching it on.** On Windows, install a virtual cable first, such as
+  [VB-CABLE](https://vb-audio.com/Cable/); if the speakers already use a cable, the microphone needs
+  a second, different one. Then pick a microphone in the window's device list or under Settings >
+  Microphone. Microphone processing stays **Off** until you do: CrossFX captures nothing and takes
+  no cable before that. A voice preset is remembered for each microphone; **Calibrate microphone…**
+  listens to your room and your voice and proposes one.
+- **In your call application.** While the processing runs, the processed microphone is the default
+  one. In an application with a microphone setting of its own, choose `CrossFX (Input)` on Linux, or
+  the cable's recording side on Windows (with VB-CABLE, "CABLE Output").
+- **Echo cancellation** sits in front of the voice chain, so that a little of your headphones' sound
+  leaking into the microphone does not reach the other side of a call. On Windows it is on until you
+  switch it off in Settings > Microphone, and it takes the echo from the device you hear, which
+  CrossFX finds by itself; if it picks the wrong one, choose it under **Echo reference** on the same
+  page. At the start, until CrossFX has found that no echo is left, your voice may be up to 3 dB
+  quieter. On Linux, switch it on there; it needs PipeWire's WebRTC canceller.
+- **On Windows, CrossFX captures the microphone in RAW mode** where the device supports it, without
+  Windows' own processing such as Voice Clarity, so that the voice preset does the work. The voice
+  may be quieter than in 1.0 and the room's noise louder: raise the preset's makeup gain, or run the
   calibration again. **If you calibrated the microphone in 1.0, calibrate it again**: that
   calibration was measured with Windows' processing. Applications that record the microphone
   themselves still get Windows' processing.
-- **From a 1.0 settings file** in which the microphone lane was turned on once and "Microphone
-  processing" turned off later, the lane comes up at once at the first start of 1.1, on the
+- **From a 1.0 settings file** in which a microphone was switched on once and "Microphone
+  processing" turned off later, the processing starts at once at the first start of 1.1, on the
   microphone it remembers, with echo cancellation. Pick **Off** under Settings > Microphone to stop
   it. A fresh install never captures anything until you pick a microphone.
 
@@ -231,15 +253,15 @@ its recording side.
 
 ![Settings > Browser: the speed of each mode, the reverb strength, the install button and what CrossFX sees of the script](docs/images/speed-modes.png)
 
-The speed modes play tracks in web players slower or faster, as the "slowed" and "sped up"
-versions of songs are made, the pitch moving with the speed: **Normal**, **Slowed** (0.85×),
-**Speed** (1.25×) and **Slowed + Reverb** (0.85× with a hall reverb). A live output stream cannot
-be slowed down, so the tempo changes in the browser's own player, through a small script that
-CrossFX gives the browser. Choose a mode with the four buttons in the Pro window's title bar, in
-the Lite view's menu or in the tray; Settings > Browser sets each mode's speed and the reverb's
-strength, and whether the mode is remembered after a restart.
+The speed modes play tracks in web players slower or faster, as the "slowed" and "sped up" versions
+of songs are made, the pitch moving with the speed: **Normal**, **Slowed** (0.85×), **Speed**
+(1.25×) and **Slowed + Reverb** (0.85× with a hall reverb). A live output stream cannot be slowed
+down, so the tempo changes in the browser's own player, through a small script that CrossFX gives
+the browser. Choose a mode with the four buttons in the Pro view's title bar, in the Lite view's
+menu or in the tray; Settings > Browser sets each mode's speed and the reverb's strength, and
+whether the mode is remembered after a restart.
 
-- **What it needs:** Requires Tampermonkey or Violentmonkey (one manager per browser profile).
+- **Script manager.** Requires Tampermonkey or Violentmonkey (one manager per browser profile).
   ScriptCat should work but is not officially supported: it has not been checked yet. In Chrome,
   Edge, Brave and the other Chromium browsers the manager also needs its "Allow User Scripts"
   switch turned on once (Opera: Developer mode as well). Greasemonkey is not supported: if you
@@ -252,8 +274,10 @@ strength, and whether the mode is remembered after a restart.
   builds that Playwright ships, headless; it does not run the managers or any particular browser
   product. Chrome, Brave, Edge, Firefox, Opera, Vivaldi and the other Chromium and Gecko browsers
   are expected to work.
-- **What is left alone:** games, calls and web messengers (Telegram, WhatsApp, Discord and Slack:
-  the script skips them), native players, live streams, and web players that play through Web
+- **The reverb** is added in the tab itself where the browser allows it. Where it does not, CrossFX
+  adds it to everything it plays, for as long as such a slowed track is heard.
+- **Whose speed is left alone:** games, calls and web messengers (Telegram, WhatsApp, Discord,
+  Slack: the script skips them), native players, live streams, and web players that play through Web
   Audio. To keep a site at normal speed, turn the script off for it in the manager's menu.
 - **Privacy:** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
   25463) for its browser script; nothing is reachable from the network and nothing leaves the
@@ -263,9 +287,8 @@ strength, and whether the mode is remembered after a restart.
   delete "CrossFX speed modes" in the manager: uninstalling CrossFX does not remove it, and without
   CrossFX it leaves every player at normal speed.
 
-On Windows, a browser started as administrator beside a CrossFX that is not may get no answer and
-play at normal speed: start both the same way. The design, the protocol and the security checks are
-in [docs/1.1.0-speed-modes.md](docs/1.1.0-speed-modes.md).
+The design, the protocol and the security checks are in
+[docs/1.1.0-speed-modes.md](docs/1.1.0-speed-modes.md).
 
 ## Presets
 
@@ -277,19 +300,19 @@ in `~/.local/share/crossfx/presets` on Linux and `%APPDATA%\CrossFX\presets` on 
 settings in `~/.config/crossfx/settings.toml` and `%APPDATA%\CrossFX\settings.toml`. Settings and
 presets are written durably, and **Delete Preset** moves a file to the desktop's trash.
 
-A preset sounds close to, not exactly like, the original's: CrossFX fixes defects of the original's
-signal processing instead of copying them, and
+A preset sounds close to, not exactly like, the original's: CrossFX deliberately changes some
+details of the signal processing, and
 [ARCHITECTURE.md](ARCHITECTURE.md#deliberate-differences-from-the-original-fxsound) lists each
-difference. If you want the original's own behaviour, **Settings > Experimental > "Like the
-original FxSound LLC"** brings back its window, command line and tray ("Interface") and, with
-"Interface and sound", its sound.
+difference. If you want the original's own behaviour, **Settings > Experimental > "Like the original
+FxSound LLC"** brings back its window, command line and tray ("Interface") and, with "Interface and
+sound", its sound.
 
 ## CrossFX and the original FxSound
 
 CrossFX and the original FxSound for Windows can be installed on the same machine, but only one of
-them can process at a time: both would take the same device. While `FxSound.exe` runs, CrossFX's
-speakers' lane **stands aside**: it neither takes your default device nor processes anything, and
-the window says why. Close the original to let CrossFX work. To keep the original from starting
+them can process at a time: both would take the same device. While `FxSound.exe` runs, CrossFX
+**stands aside** for the speakers: it neither takes your default playback device nor processes its
+sound, and the window says why. Close the original to let CrossFX work. To keep it from starting
 with Windows, turn that off in its own settings. CrossFX never reads, changes or deletes the
 original's files, settings, driver or start-up entry.
 
@@ -309,23 +332,29 @@ in Settings > System > Sound.
 
 **CrossFX says it has no virtual playback device.** On Windows it needs the FxSound driver or a
 virtual cable ([sound modes](#sound-modes-on-windows)): run the setup program again and tick the
-driver, or choose "Get VB-CABLE…". Settings > Experimental > Audio mode shows, for each entry, why
-it cannot be used, and "Details…" says what to do.
+driver (with the `.msi`: Windows Settings > Apps > CrossFX > Modify, and select the driver), or
+choose "Get VB-CABLE…". Settings > Experimental > Audio mode shows, for each entry, why it cannot be
+used, and "Details…" says what to do.
 
 <details>
 <summary><b>The setup could not install the driver</b> (codes 12, 13, 20 and 21)</summary>
 
 The mode's reason says "Could not be installed (code N)" with the code that the setup's driver
-helper ended with:
+helper ended with. Below, "run the setup again" means: with the setup program, run it again; with
+the `.msi`, uninstall CrossFX from the list of installed apps and install the `.msi` again (the
+setup program does not run over an `.msi` installation).
 
 - **12:** a file of the driver's package is missing or damaged. Nothing was installed. Download the
-  setup program again, check it against `SHA256SUMS` and run it again.
-- **13:** the install did not finish in its three minutes, or another run of the helper holds
-  the install. Nothing more is changed; run the setup program again, which finishes or undoes it.
-- **20:** Windows did not install or start the driver, and CrossFX undid what it had done. The same
-  code is recorded when the setup's driver helper could not start at all.
-- **21:** the install failed and the undo did not finish. Run the setup program again to complete
-  the undo, then try again.
+  file again, check it against `SHA256SUMS` and run the setup again.
+- **13:** the install did not finish in its three minutes, or another run of the helper was in the
+  way. The driver may be half installed: run the setup again, and it finishes the install or undoes
+  it.
+- **20:** Windows did not install or start the driver, and CrossFX undid what it had done; the same
+  code is recorded when the setup's driver helper could not start at all. Restart Windows and run
+  the setup again. If the code comes back, use a virtual cable meanwhile and
+  [report it](#reporting-a-problem) with the log.
+- **21:** the install failed and the undo did not finish. Run the setup again: it completes the undo
+  first.
 - **30** is no failure: the driver starts after Windows restarts.
 
 The setup program writes a log, a `Setup Log` text file in your Temp folder (open `%TEMP%`; the
@@ -351,8 +380,8 @@ makes CrossFX leave the device to it, so that nothing is processed twice.
 **The speed modes do not change the speed.** Settings > Browser says what CrossFX sees, and below
 it the checks that usually explain it: the manager's "Allow User Scripts" switch, its site access
 ("On all sites"), the script turned on, not a private window, the tabs reloaded. *Check* opens a
-page that tests the script in that browser. A browser started as administrator beside a CrossFX
-that is not may get no answer.
+page that tests the script in that browser. On Windows, a browser started as administrator beside a
+CrossFX that is not may get no answer and play at normal speed: start both the same way.
 
 **The microphone is quiet, or echo is heard.** See [the microphone](#the-microphone): calibrate
 again, raise the makeup gain, or choose the echo reference.
@@ -368,9 +397,11 @@ again, raise the makeup gain, or choose the echo reference.
   `FxSound.exe` was running during the uninstall, the FxSound device stays: install CrossFX again
   and uninstall it with that program closed, and it is removed. A copy from the `.zip` is deleted
   with its folder, after "Launch on system startup" is turned off.
-- **Linux:** remove the package with your package manager; `pkill crossfx` hands your audio
-  straight back. A tarball install has no uninstaller: remove the files that `install.sh` copied,
-  whose layout the archive shows.
+- **Linux:** if you ticked "Smooth moves in WirePlumber" under Settings > Experimental, untick it
+  first: it leaves a script for WirePlumber in your home that no package removes. Then remove the
+  package with your package manager; `pkill crossfx` hands your audio straight back. Your settings
+  (`~/.config/crossfx`) and presets (`~/.local/share/crossfx`) stay. A tarball install has no
+  uninstaller: remove the files that `install.sh` copied, whose layout the archive shows.
 - **The browser script** is deleted in its manager ("CrossFX speed modes").
 
 ## Reporting a problem
@@ -382,11 +413,20 @@ LLC.**
 After an unexpected stop, CrossFX on Windows restarts itself once, hidden, and says so in a
 notification (if it had run for at least a minute, and no more than once in ten minutes). What a
 stop leaves is in `%LOCALAPPDATA%\CrossFX`: `last-panic.txt` (the message, place, thread, version
-and time of the last panic) and `guard.log`. Attach them to a report;
-CrossFX sends nothing anywhere. `crossfx --status --json` says what a running CrossFX is doing, and
-`crossfx --self-test` checks an installation without sound or a display. The texts that are new in
-1.1 (the sound-mode selector, the driver's notices and the rest) are translated into 28 languages
-and were not reviewed by native speakers: corrections are welcome as issues or pull requests.
+and time of the last panic) and `guard.log`. Attach them to a report; CrossFX sends nothing
+anywhere.
+
+`crossfx --status --json` says what a running CrossFX is doing, and `crossfx --self-test` checks an
+installation without sound or a display. On Windows, this line in a Command Prompt saves the first
+to a file in your user folder:
+
+```bat
+"C:\Program Files\CrossFX\crossfx.exe" --status --json > "%USERPROFILE%\crossfx-status.txt"
+```
+
+The texts that are new in 1.1 (the sound-mode selector, the driver's notices and the rest) are
+translated into 29 languages, 28 of them without a native speaker's review: corrections are welcome
+as issues or pull requests.
 
 ## The FxSound driver (Windows)
 
@@ -455,8 +495,8 @@ Gilroy is not in the tree, and CrossFX neither ships nor downloads it.
 FxSound is by [FxSound LLC](https://www.fxsound.com), with major DSP contributions from
 [Theremino](https://www.theremino.com). CrossFX would not be possible without their decision to
 open the source. The Windows setup program and the `.msi` can also install FxSound LLC's FxSound
-Audio Enhancer virtual audio driver, unmodified; see "The FxSound driver (Windows)" above, and
-thanks to FxSound LLC for allowing it. CrossFX is an independent community project, not affiliated
+Audio Enhancer virtual audio driver, unmodified ([the driver](#the-fxsound-driver-windows)). Thank
+you to FxSound LLC for allowing it. CrossFX is an independent community project, not affiliated
 with, endorsed by or supported by FxSound LLC.
 
 It stands on the shoulders of Xiph's RNNoise (through Joe Neeman's `nnnoiseless`), WebRTC's audio

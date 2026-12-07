@@ -2045,8 +2045,10 @@ while the output lane runs, captures it, and plays the result on the device
 chosen with
 .BR \-\-output ;
 it gives each default back when the lane stops, on Exit, and at the end of the
-Windows session. The microphone lane writes to the playback side of a second
-cable and applications record from its recording side. With no virtual device
+Windows session. The microphone lane writes to the playback side of a virtual
+cable of its own (a second one where the output lane stands on a cable), and
+applications record from its recording side (with VB-CABLE,
+\(lqCABLE Output\(rq). With no virtual device
 the lane processes nothing and the window says so, and offers
 \(lqGet VB-CABLE\(el\(rq, which opens
 .UR https://vb-audio.com/Cable/
@@ -2058,9 +2060,10 @@ Audio mode, or
 .BR \-\-audio\-mode :
 four entries, \(lqAPO\(rq (in development for CrossFX 1.2, shown but not
 selectable), \(lqVirtual cable\(rq, \(lqFxSound driver (installed by CrossFX)\(rq
-and \(lqFxSound driver (installed separately)\(rq. \(lqChoose automatically\(rq, the
-default, which takes the FxSound driver before a cable, is a link under them, not
-an entry. An entry that cannot run says why. A 1.0 user whose cable CrossFX 1.1
+and \(lqFxSound driver (installed separately)\(rq. By default CrossFX chooses
+automatically and takes the FxSound driver before a cable; once an entry has been
+picked, the link \(lqChoose automatically\(rq under them gives the choice back. An
+entry that cannot run says why. A 1.0 user whose cable CrossFX 1.1
 no longer uses after the upgrade is told so once, the first time the window is
 shown.
 .PP
@@ -2101,12 +2104,13 @@ panel shows it), without retrying on a timer, until something
 changes or \(lqTry again\(rq is clicked in its notice, which stays in the window
 until then unless it is closed
 .RB ( exclusive_hold
-in the status). The output lane also stands aside, and says so, while CrossFX
-in another user's session uses the FxSound device or this session is not the
-console's, and while another program processes the FxSound device's sound; a
-program that plays both to that device and to the real device is named, with
-a \(lqStep aside for\(rq button that names it too, in a notice that stays until it is answered or closed, which
-CrossFX remembers
+in the status). The output lane also stands aside, and says so, while this
+session is not the console's (another user's CrossFX then has the device), and
+when another program keeps taking the default device back from it. A
+program that plays both to the FxSound device and to the real device may be
+processing the same sound: CrossFX goes on and names it, with
+a \(lqStep aside for\(rq button that names it too, in a notice that stays until
+it is answered or closed; CrossFX remembers the answer
 .RB ( known_processors
 in the settings file). When the FxSound driver the mode ran on goes away, is
 disabled or stops working, CrossFX moves to another mode and says what happened
@@ -2237,11 +2241,13 @@ where the setup program or the .msi carried FxSound LLC's driver.
 .BR systemctl (1)
 .PP
 .I /usr/share/doc/crossfx/README.md
-(gzipped on Debian and Ubuntu) is the user's page, and
+is the user's page,
+.I /usr/share/doc/crossfx/ARCHITECTURE.md
+the technical documentation, with the recipes for status bars, D-Bus and
+Hyprland, and
 .I /usr/share/doc/crossfx/NOTICE
-names the credits and the third-party components. The technical documentation,
-.IR ARCHITECTURE.md ,
-is in the source tree.
+names the credits and the third-party components (all gzipped on Debian and
+Ubuntu).
 .SH BUGS
 Report at
 .UR https://github.com/blackixxce12/CrossFX/issues

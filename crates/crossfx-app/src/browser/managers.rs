@@ -22,7 +22,7 @@ pub enum ManagerStatus {
     /// `unsupported_handlers`.
     Unsupported,
     /// Not checked yet: behaves in the app exactly as [`ManagerStatus::ShouldWork`]; only the
-    /// docs differ ("not checked yet"). No release ships it (design §8.3).
+    /// docs differ ("not checked yet"). 1.1.0 ships ScriptCat so.
     Unchecked,
 }
 
