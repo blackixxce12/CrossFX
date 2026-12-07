@@ -28,7 +28,9 @@
 //!   leave it alone. Every borrow keeps what was redirected where it was sent — `crossfx --status
 //!   --json > status.json`, `crossfx --watch | findstr preset`, `crossfx 2> crossfx.log` typed in
 //!   cmd.exe — although attaching a console gives the process that console's standard handles in
-//!   place of the ones cmd.exe started it with.
+//!   place of the ones cmd.exe started it with. Windows PowerShell 5.1 is another matter: it gives
+//!   a GUI program a pipe for `>` and `2>` and never reads it, so the file stays empty. There,
+//!   `crossfx --status | Out-File status.txt`, or the same line inside `cmd /c "…"`, does it.
 //! - **The console closing**, and log-off and shutdown for a process the system tells through its
 //!   console (`CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`, `CTRL_SHUTDOWN_EVENT`): the flag, and then
 //!   the handler waits — the process ends as soon as it returns — until the way out has handed
@@ -276,9 +278,14 @@ pub fn release_borrowed_console() -> Relays {
 /// still on the virtual cable. A pipe of CrossFX's own is read for as long as CrossFX runs, so no
 /// write into it fails; what reaches the relay once the reader has gone is dropped.
 ///
-/// Dropped, the relays put the standard handles back, let their threads pass on what is still in
-/// their pipes, and wait for that a moment (`RELAY_DRAIN`, for all of them together): the last
-/// lines of the way out are not lost to the process ending first.
+/// Nor does a write into it wait for a reader that is there and does not read: Windows PowerShell
+/// 5.1 gives `crossfx 2> crossfx.log` such a pipe, and the log, written from every thread, stopped
+/// the window and the engine once the pipe was full (app-followup#2). What does not fit in the
+/// relay's backlog ([`RELAY_BACKLOG`]) is dropped.
+///
+/// Dropped, the relays let their threads pass on what is still in their pipes, and wait for that
+/// a moment (`RELAY_DRAIN`, for all of them together): the last lines of the way out are not lost
+/// to the process ending first. Then they put the standard handles back.
 #[must_use = "the relays are put away when dropped"]
 pub struct Relays(Vec<Relay>);
 
@@ -293,7 +300,7 @@ struct Relay {
     write: Option<std::io::PipeWriter>,
     /// Whether a write into `original` has failed: its reader is gone.
     broken: Arc<AtomicBool>,
-    /// Told when the thread has passed on everything and ended.
+    /// Told when the threads have passed on everything and ended.
     done: std::sync::mpsc::Receiver<()>,
 }
 
@@ -327,18 +334,10 @@ const RELAY_DRAIN: Duration = Duration::from_secs(1);
 impl Drop for Relays {
     fn drop(&mut self) {
         for relay in &mut self.0 {
-            let broken = relay.broken.load(Ordering::SeqCst);
-            for &(which, original) in &relay.which {
-                // Back to the handle CrossFX was started with, unless its reader is gone: then to
-                // no handle, which Rust's standard streams take as a write that went through.
-                let back = if broken {
-                    HANDLE::default()
-                } else {
-                    HANDLE(original as *mut _)
-                };
-                // SAFETY: this process's own standard handle, set to one it was started with and
-                // still has open, or to none.
-                let _ = unsafe { SetStdHandle(which, back) };
+            for &(which, _) in &relay.which {
+                // No handle, which Rust's standard streams take as a write that went through.
+                // SAFETY: this process's own standard handle, set to none.
+                let _ = unsafe { SetStdHandle(which, HANDLE::default()) };
             }
             // The thread reads to the end of what is in the pipe, and then ends.
             drop(relay.write.take());
@@ -347,9 +346,19 @@ impl Drop for Relays {
         // holds up the way out once, not once per relay.
         let deadline = Instant::now() + RELAY_DRAIN;
         for relay in &self.0 {
-            let _ = relay
+            let drained = relay
                 .done
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_ok();
+            // Back to the handles CrossFX was started with, unless their reader is gone or does
+            // not read: the next write would fail there, or wait.
+            if drained && !relay.broken.load(Ordering::SeqCst) {
+                for &(which, original) in &relay.which {
+                    // SAFETY: this process's own standard handle, set to the one it was started
+                    // with and still has open.
+                    let _ = unsafe { SetStdHandle(which, HANDLE(original as *mut _)) };
+                }
+            }
         }
     }
 }
@@ -385,42 +394,52 @@ type RelayParts = (
     std::sync::mpsc::Receiver<()>,
 );
 
-/// A pipe of CrossFX's own, and the thread that copies what is written into it to `original`, a
-/// handle the thread never closes ([`relay`]).
+/// How many reads of at most 4 KiB a relay keeps for a reader that is slow to take them: 1 MiB.
+const RELAY_BACKLOG: usize = 256;
+
+/// A pipe of CrossFX's own, and the two threads that copy what is written into it to `original`, a
+/// handle they never close: one always reads, and one writes ([`relay`]).
 fn start_relay(original: isize) -> std::io::Result<RelayParts> {
     let (read, write) = std::io::pipe()?;
     let broken = Arc::new(AtomicBool::new(false));
     let (tell, done) = std::sync::mpsc::channel();
     let flag = Arc::clone(&broken);
+    let (keep, kept) = std::sync::mpsc::sync_channel(RELAY_BACKLOG);
     thread::Builder::new()
         .name("crossfx-stdio".into())
         .spawn(move || {
-            relay(read, original, &flag);
+            relay(&kept, original, &flag);
             let _ = tell.send(());
         })?;
+    thread::Builder::new()
+        .name("crossfx-stdio-in".into())
+        .spawn(move || read_on(read, &keep))?;
     Ok((write, broken, done))
 }
 
-/// Copy what `read` gives to `original` until every write end of the pipe is gone. Once a write
-/// to `original` fails — its reader is gone — what follows is read and dropped, so that no write
-/// into the pipe ever waits on a reader that is not there.
-fn relay(mut read: std::io::PipeReader, original: isize, broken: &AtomicBool) {
-    use std::io::{Read as _, Write as _};
+/// Read the pipe until every write end of it is gone, and `keep` what it gives for [`relay`]; what
+/// its backlog has no room for is dropped, so that no write into the pipe ever waits.
+fn read_on(mut read: std::io::PipeReader, keep: &std::sync::mpsc::SyncSender<Vec<u8>>) {
+    use std::io::Read as _;
+    let mut buffer = [0; 4096];
+    // A pipe whose write ends are all gone reads as its end.
+    while let Ok(n @ 1..) = read.read(&mut buffer) {
+        let _ = keep.try_send(buffer[..n].to_vec());
+    }
+}
+
+/// Write what was `kept` to `original` until there is no more to come. Once a write to `original`
+/// fails — its reader is gone — what follows is dropped.
+fn relay(kept: &std::sync::mpsc::Receiver<Vec<u8>>, original: isize, broken: &AtomicBool) {
+    use std::io::Write as _;
     // SAFETY: a handle this process has open for as long as it runs; `ManuallyDrop` never
     // closes it.
     let mut to = std::mem::ManuallyDrop::new(unsafe {
         std::fs::File::from_raw_handle(original as *mut std::ffi::c_void)
     });
-    let mut buffer = [0; 4096];
-    loop {
-        match read.read(&mut buffer) {
-            // A pipe whose write ends are all gone reads as its end.
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
-                if !broken.load(Ordering::SeqCst) && to.write_all(&buffer[..n]).is_err() {
-                    broken.store(true, Ordering::SeqCst);
-                }
-            }
+    for bytes in kept {
+        if !broken.load(Ordering::SeqCst) && to.write_all(&bytes).is_err() {
+            broken.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -473,6 +492,8 @@ fn on_the_terminal_with(stdout: &str, stderr: &str, print: impl FnOnce()) {
         print();
     }
     if held {
+        // Letting go of the console took it away already (build 26300, `the_next_commands`), and
+        // this fails then; it is for a Windows that keeps the list.
         // SAFETY: as above; takes away what was added.
         let _ = unsafe { SetConsoleCtrlHandler(Some(the_next_commands), false) };
     }
@@ -493,12 +514,14 @@ const fn borrows_again(terminal: u8, console_streams: u8, stdout: &str, stderr: 
 
 /// While [`on_the_terminal`] borrows the terminal again: Ctrl+C and Ctrl+Break are for whatever
 /// the shell runs next, and CrossFX, which is not the shell's job, takes them as handled — from
-/// the moment this is installed to the moment it is taken away, and no longer. The console sends
-/// its events from the moment of the attach, before this can be installed, and one still on its
-/// way when the console is let go reaches the default handler once this is gone: at either edge a
-/// Ctrl+C ends CrossFX as though there were no handler, and no order of the calls closes those
-/// edges, which is why nothing is borrowed with nothing to say on the terminal
-/// ([`borrows_again`]). The console closing goes on to the next handler: nothing keeps a process
+/// the moment this is installed to the moment the console is let go, and no longer. Both
+/// `AttachConsole` and `FreeConsole` empty the process's list of handlers (measured on build
+/// 26300): one installed before the attach is not called after it, and one installed while
+/// attached is not called once the console is free. So the console's events come unhandled from
+/// the attach until this is installed, and one still on its way when the console is let go
+/// reaches the default handler: at either edge a Ctrl+C ends CrossFX as though there were no
+/// handler. Installing this earlier or keeping it longer closes neither, which is why nothing is
+/// borrowed with nothing to say on the terminal ([`borrows_again`]). The console closing goes on to the next handler: nothing keeps a process
 /// attached to a console that closes, whatever its handler answers.
 unsafe extern "system" fn the_next_commands(event: u32) -> BOOL {
     matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT).into()
@@ -886,6 +909,38 @@ mod tests {
         done.recv_timeout(Duration::from_secs(5))
             .expect("the relay ended");
         assert!(broken.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_relay_never_waits_for_a_reader_that_does_not_read() {
+        // `crossfx 2> crossfx.log` in Windows PowerShell 5.1 (app-followup#2).
+        let (mut reader, original) = std::io::pipe().unwrap();
+        let (mut write, broken, done) = start_relay(original.as_raw_handle() as isize).unwrap();
+        // Twice what the relay keeps, on a thread of its own: a write that waits fails the test
+        // rather than hanging it.
+        let (tell, written) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            for _ in 0..2 * RELAY_BACKLOG {
+                write.write_all(&[b'.'; 4096]).unwrap();
+            }
+            tell.send(write).unwrap();
+        });
+        let write = written
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the writes went through");
+        assert!(done.try_recv().is_err(), "still waiting for the reader");
+        // Read after all, it gives what was kept.
+        drop(write);
+        let reading = thread::spawn(move || {
+            let mut got = Vec::new();
+            reader.read_to_end(&mut got).unwrap();
+            got.len()
+        });
+        done.recv_timeout(Duration::from_secs(30))
+            .expect("the relay ended");
+        drop(original);
+        assert!(reading.join().unwrap() >= RELAY_BACKLOG * 1024);
+        assert!(!broken.load(Ordering::SeqCst));
     }
 
     #[test]

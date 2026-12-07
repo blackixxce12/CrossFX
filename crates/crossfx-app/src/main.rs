@@ -90,8 +90,9 @@
 //! notification area for the StatusNotifierItem, no D-Bus service, and the power notification for
 //! logind. A release build is a GUI program, so that no console window opens with it; it takes
 //! the console of the terminal it was started from, if any, so that `crossfx --status` still
-//! prints there, and what was redirected, `crossfx --status > status.txt`, stays where it was
-//! sent. The running CrossFX gives the console back before its engine starts
+//! prints there, and what was redirected in cmd.exe, `crossfx --status > status.txt`, stays where
+//! it was sent (Windows PowerShell 5.1 reads no pipe of a GUI program's redirection: there,
+//! `crossfx --status | Out-File status.txt`). The running CrossFX gives the console back before its engine starts
 //! (`crossfx_app::platform::release_terminal`), borrowing it again only when the options it was
 //! started with have something to report on a stream that was the terminal's, and only for the
 //! moment it takes to print that (`crossfx_app::platform::on_the_terminal`). The tray-only state
@@ -271,7 +272,8 @@ fn main() -> eframe::Result<()> {
                     std::process::exit(response.exit_code());
                 }
                 Err(err) => {
-                    eprintln!("could not reach the running instance: {err}");
+                    // Not "the running instance": another program may hold the control pipe's name.
+                    eprintln!("could not reach a running CrossFX: {err}");
                     std::process::exit(1);
                 }
             }

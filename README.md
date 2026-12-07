@@ -460,6 +460,13 @@ to a file in your user folder:
 "C:\Program Files\CrossFX\crossfx.exe" --status --json > "%USERPROFILE%\crossfx-status.txt"
 ```
 
+In Windows PowerShell, `>` leaves the file of a program like CrossFX empty. This line does the same
+there:
+
+```powershell
+& "C:\Program Files\CrossFX\crossfx.exe" --status --json | Out-File "$HOME\crossfx-status.txt"
+```
+
 The texts that are new in 1.1 (the sound-mode selector, the driver's notices and the rest) are
 translated into 29 languages, 28 of them without a native speaker's review: corrections are welcome
 as issues or pull requests.

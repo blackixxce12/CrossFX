@@ -45,7 +45,10 @@
 //! 9. `control_pipe`: the control pipe is in use, or free and a pipe of the same security can be
 //!    created. Nothing connects to a pipe in use — a running CrossFX would have a caller to
 //!    answer — so what holds it is not known here: CrossFX while it runs, or a program that took
-//!    the name first and keeps CrossFX from starting, which `crossfx --status` tells apart.
+//!    the name first and keeps CrossFX from starting. `crossfx --status` tells CrossFX by its
+//!    answer; a refusal, or "busy" every time, is another program or a CrossFX that hangs. Only
+//!    the first to connect to such a program is told what it is, and that is often CrossFX's own
+//!    start at the log-in.
 //!
 //! Nothing there opens a stream or changes a device; the probe pipe has a name of its own and goes
 //! at once.
@@ -763,8 +766,9 @@ fn check_control_pipe(pipe: Option<&Path>) -> Check {
         return Check::ok(
             NAME,
             format!(
-                "{} (in use: CrossFX's if `crossfx --status` answers; CrossFX cannot start while \
-                 another program holds it)",
+                "{} (in use: CrossFX's if `crossfx --status` answers; if it is refused or stays \
+                 busy, another program or a CrossFX that hangs has it. CrossFX cannot start \
+                 while another program holds it)",
                 pipe.display()
             ),
         );
@@ -2268,8 +2272,10 @@ pub(crate) mod tests {
             held.detail
         );
         assert!(
-            held.detail
-                .contains("cannot start while another program holds it"),
+            held.detail.contains("if it is refused or stays busy")
+                && held
+                    .detail
+                    .contains("cannot start while another program holds it"),
             "{}",
             held.detail
         );

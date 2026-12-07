@@ -1064,7 +1064,7 @@ pub fn watch_to(
         // Turned away before the request was read; the reason is still there to print.
         Err(e) if hung_up(&e) => Some(e),
         Err(e) => {
-            let _ = writeln!(err, "could not reach the running instance: {e}");
+            let _ = writeln!(err, "could not reach a running CrossFX: {e}");
             return 1;
         }
     };
@@ -1089,7 +1089,7 @@ pub fn watch_to(
         if let Some(e) = unsent.take()
             && !line.ends_with('\n')
         {
-            let _ = writeln!(err, "could not reach the running instance: {e}");
+            let _ = writeln!(err, "could not reach a running CrossFX: {e}");
             return 1;
         }
         match read {

@@ -279,8 +279,9 @@ pub fn adopt_desktop_language() {
 /// Attach to the console of the process that started this one, when there is one: a release
 /// build on Windows is a GUI program, which gets no console of its own, so `crossfx --status`,
 /// `--help` and `--version` typed in a terminal would print nowhere without it. What was
-/// redirected stays where it was sent: `crossfx --status --json > status.json`, `crossfx --watch
-/// | findstr preset`. A no-op where there is no parent console — CrossFX started from the Start
+/// redirected in cmd.exe stays where it was sent: `crossfx --status --json > status.json`,
+/// `crossfx --watch | findstr preset`. Windows PowerShell 5.1 leaves a file after `>` empty for
+/// any GUI program; there, `crossfx --status --json | Out-File status.json` writes it. A no-op where there is no parent console — CrossFX started from the Start
 /// menu — and on Linux, where a program always has the terminal it was started from.
 pub fn attach_parent_console() {
     #[cfg(windows)]
