@@ -1189,3 +1189,38 @@ fn a_nonce_one_digit_off_is_dead() {
         200
     );
 }
+
+/// A script whose manager handed it a `204` without its headers asks again without `i` (live
+/// check, b11): the whole state, with the gate, the version and the counts as they were. A
+/// version of 0 beside `i` would end the gate's hold, which is why the script does not send one.
+#[test]
+fn asking_for_the_whole_state_again_leaves_the_gate_alone() {
+    let mut rig = rig();
+    rig.slowed_reverb(0, true);
+    let since = rig.core.mode_since();
+    rig.poll(100, "f1", since, 1, 0, 0);
+    let version = rig.core.version();
+    assert_eq!(rig.poll(600, "f1", version, 1, 0, 0).status, 204);
+    rig.core.housekeep(2000);
+    assert!(rig.core.engaged());
+    assert_eq!(rig.poll(2050, "f1", version, 1, 0, 0).status, 204);
+    let _ = rig.core.take_events();
+    let again = format!(
+        "/v1/state?c=f1&v={version}&m=1&p=1&r=0&q=0&x=0&t=1&h=tampermonkey&e=chromium&j=0&w=page\
+         &o=0&s=1&d=0&k=1"
+    );
+    let body = json(&rig.api(2060, &again));
+    assert_eq!(body["version"], version);
+    assert_eq!(body["reverb"]["crossfx_engaged"], true);
+    // The hold runs from the poll before it, and nothing changed for the app.
+    rig.core.housekeep(3549);
+    assert!(rig.core.engaged());
+    assert_eq!(rig.core.take_events(), []);
+    rig.core.housekeep(3550);
+    assert!(!rig.core.engaged());
+    // With a version of 0 beside `i` instead, the gate falls at once.
+    rig.poll(4000, "f1", rig.core.version(), 1, 0, 0);
+    assert!(rig.core.engaged());
+    rig.poll(4010, "f1", 0, 1, 0, 0);
+    assert!(!rig.core.engaged());
+}

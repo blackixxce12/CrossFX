@@ -207,6 +207,8 @@ function createCrossfx(env) {
   const PAUSED_POLL_MS = 5000;
   const RETRY_MS = ObjectFreeze([1000, 2000, 4000, 8000, 15000]);
   const KICK_GAP_MS = 50;
+  const BARE_RETRIES = 3;                // bare answers asked again in one round (b11): the first
+  const BARE_GAP_MS = 150;               // at once, the others after this gap
   const RATE_MIN = 0.5;
   const RATE_MAX = 2.0;
   const WRITE_MIN = 0.0625;
@@ -1700,13 +1702,16 @@ function createCrossfx(env) {
     if (landing !== null) query += pair('l', '1') + pair('n', landing);
     return query;
   }
-  function stateQuery() {
+  // `whole` asks for the whole state, a 200 even when nothing changed (b11): no instance. Not a
+  // version of 0, which beside this instance's `i` would end the reverb gate's hold in CrossFX:
+  // a report without `i` leaves the hold of the frame's last report as it was.
+  function stateQuery(whole) {
     const c = counts();
     const r = c.r > c.p ? c.p : c.r;
     const q = c.q > c.p - r ? c.p - r : c.q;
     let query = '?c=' + frameId;
     query += pair('v', applied !== null ? '' + applied.version : '0');
-    if (applied !== null) query += pair('i', applied.instance);
+    if (applied !== null && !whole) query += pair('i', applied.instance);
     query += pair('m', countValue(c.m)) + pair('p', countValue(c.p)) + pair('r', countValue(r))
       + pair('q', countValue(q)) + pair('x', countValue(c.x)) + commonQuery() + pair('k', '' + sites.rev);
     return query;
@@ -2710,13 +2715,17 @@ function createCrossfx(env) {
     return false;
   }
   // One answer: 'valid' (with its body, or null for a 204), 'busy' (a 503), 'refused' (a
-  // connection error), or 'miss' (a 404, no proof, not CrossFX, unparsable, a timeout).
+  // connection error), 'bare' (no header text at all: ScriptCat in Firefox hands over many a 204
+  // that way, b11; it proves nothing and nothing in it is believed), or 'miss' (a 404, no proof,
+  // not CrossFX, unparsable, a timeout).
   function classify(kind, response) {
     if (kind === 'error') return { kind: 'refused' };
     if (kind !== 'load') return { kind: 'miss' };
     const status = safeRead(response, 'status');
     if (status === 503) return { kind: 'busy' };
-    if (!hasProof(safeRead(response, 'responseHeaders'))) return { kind: 'miss' };
+    const headers = safeRead(response, 'responseHeaders');
+    if (typeof headers !== 'string' || headers.length === 0) return { kind: 'bare' };
+    if (!hasProof(headers)) return { kind: 'miss' };
     if (status === 204) return { kind: 'valid', body: null };
     if (status !== 200) return { kind: 'miss' };
     let body;
@@ -2801,18 +2810,26 @@ function createCrossfx(env) {
     }
     return order;
   }
-  // One round: each candidate at most once, in order, stopping at the first valid answer.
-  function runRound(path, query, done) {
+  // One round: each candidate at most once, in order, stopping at the first valid answer. Only a
+  // bare answer (b11) has its port asked again, for the whole state (a 200 keeps its headers),
+  // before the other candidates: on Windows a closed port takes the whole request timeout, and
+  // three of them outlast the fail-safe. BARE_RETRIES a round, whatever the ports; a bare answer
+  // after that is a miss.
+  function runRound(path, makeQuery, done) {
     const order = searchOrder();
     const lastGood = net.lastGoodPort;
     const result = { ok: false, port: 0, body: null, saw503: false, lastGoodRefused: false };
+    let query = makeQuery(false);
     let index = 0;
+    let bare = 0;
     const next = function () {
       if (index >= order.length) {
         done(result);
         return;
       }
-      const port = order[index++];
+      ask(order[index++]);
+    };
+    const ask = function (port) {
       sendOne(port, path, query, function (outcome) {
         if (outcome.kind === 'valid') {
           result.ok = true;
@@ -2823,8 +2840,27 @@ function createCrossfx(env) {
         }
         if (outcome.kind === 'busy') result.saw503 = true;
         if (outcome.kind === 'refused' && port === lastGood) result.lastGoodRefused = true;
+        if (outcome.kind === 'bare' && bare < BARE_RETRIES) {
+          bare++;
+          if (bare === 1) {
+            askAgain(port);
+            return;
+          }
+          later(function () {
+            askAgain(port);
+          }, BARE_GAP_MS);
+          return;
+        }
         next();
       });
+    };
+    const askAgain = function (port) {
+      if (inert || quiet) {
+        done(result);   // the script stopped meanwhile: nothing more is sent
+        return;
+      }
+      query = makeQuery(true);
+      ask(port);
     };
     next();
   }
@@ -2880,7 +2916,7 @@ function createCrossfx(env) {
     net.lastRoundAt = startedAt;
     if (net.failStreak === 0) net.streakStartAt = startedAt;
     if (applied !== null) armWatchdog();
-    runRound(PATH_STATE, stateQuery(), function (result) {
+    runRound(PATH_STATE, stateQuery, function (result) {
       net.inFlight = false;
       if (inert || quiet) return;
       if (result.ok) onValidState(result);
@@ -2888,11 +2924,14 @@ function createCrossfx(env) {
     });
   }
   function onValidState(result) {
-    if (result.body !== null && !takeState(result.body)) {
+    // A 200 with the state already in force (a bare 204 asked again, b11) counts as a 204.
+    const changed = result.body !== null && !inForce(result.body);
+    if (changed && !takeState(result.body)) {
       // A proof but a broken state: no rate from it, a miss like any other.
       onFailedRound({ ok: false, saw503: false, lastGoodRefused: false });
       return;
     }
+    if (result.body !== null) takeSitesOf(result.body);
     if (quiet) return;   // the served skip list named this host
     const at = now();
     net.lastGoodPort = result.port;
@@ -2902,11 +2941,11 @@ function createCrossfx(env) {
     net.watchdog = null;
     noteSeen(at);
     restored = false;
-    // Every valid answer, a 204 too, ends the hold of elements routed before it (V2-3); a 200
-    // is a version change, a passing-condition event of the in-page reverb (§4.6).
+    // Every valid answer, a 204 too, ends the hold of elements routed before it (V2-3); a new
+    // version is a passing-condition event of the in-page reverb (§4.6).
     fx.answerSeq++;
     applyAll();
-    reverbEvaluate(result.body !== null ? 'version' : null, true);
+    reverbEvaluate(changed ? 'version' : null, true);
     if (net.again) {
       startStateRound();
       return;
@@ -2974,6 +3013,14 @@ function createCrossfx(env) {
       crossfxEngaged: own(value, 'crossfx_engaged') === true,
     });
   }
+  function inForce(body) {
+    return applied !== null && own(body, 'instance') === applied.instance
+      && own(body, 'version') === applied.version;
+  }
+  function takeSitesOf(body) {
+    const served = own(body, 'sites');
+    if (served !== undefined) takeServedSites(served);
+  }
   function takeState(body) {
     const instance = own(body, 'instance');
     const version = own(body, 'version');
@@ -2996,8 +3043,6 @@ function createCrossfx(env) {
     // A new instance drops the cached version and is taken as new (§2.1.6); a new mode re-arms
     // every element's fight budget (§2.1.5).
     if (previous === null || previous.modeSince !== next.modeSince) rearmAll();
-    const served = own(body, 'sites');
-    if (served !== undefined) takeServedSites(served);
     return true;
   }
 
@@ -3005,7 +3050,7 @@ function createCrossfx(env) {
   function helloRound(done) {
     if (helloDone) return;
     helloDone = true;
-    runRound(PATH_HELLO, helloQuery(), function (result) {
+    runRound(PATH_HELLO, helloQuery, function (result) {
       if (inert) return;
       if (result.ok) {
         const at = now();

@@ -443,6 +443,9 @@ function proofHeaders(proof) {
   return 'content-type: application/json\r\nX-CrossFX-Proof: ' + proof + '\r\ncache-control: no-store\r\n';
 }
 
+// A real answer without the proof still has header text; none at all is a bare answer (b11).
+var PLAIN_HEADERS = 'content-length: 0\r\ncache-control: no-store\r\n';
+
 // A fake CrossFX: answers /v1/hello and /v1/state like design §2.2-2.3.
 function FakeServer(state) {
   this.key = TEST_KEY;
@@ -467,14 +470,14 @@ FakeServer.prototype.answer = function (parsed, headers) {
   this.queries.push({ path: parsed.path, query: parsed.query });
   if (this.status === 'busy') return { status: 503, responseHeaders: 'retry-after: 1\r\n', responseText: '' };
   if (headers['X-CrossFX-Key'] !== this.key || this.status === 'notfound') {
-    return { status: 404, responseHeaders: '', responseText: '' };
+    return { status: 404, responseHeaders: PLAIN_HEADERS, responseText: '' };
   }
-  var proof = this.status === 'noproof' ? '' : proofHeaders(this.proof);
+  var proof = this.status === 'noproof' ? PLAIN_HEADERS : proofHeaders(this.proof);
   if (parsed.path === '/v1/hello') {
     return { status: 200, responseHeaders: proof, responseText: JSON.stringify({ app: 'CrossFX', version: '1.1.0',
       api: 1, script: 1, instance: this.state.instance }) };
   }
-  if (parsed.path !== '/v1/state') return { status: 404, responseHeaders: '', responseText: '' };
+  if (parsed.path !== '/v1/state') return { status: 404, responseHeaders: PLAIN_HEADERS, responseText: '' };
   var q = parsed.query;
   var rev = this.state.sites ? this.state.sites.rev : 0;
   if (q.i === this.state.instance && q.v === String(this.state.version) && q.k === String(rev)) {
