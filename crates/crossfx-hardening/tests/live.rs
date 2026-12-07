@@ -6,6 +6,8 @@
 
 #![cfg(windows)]
 
+use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crossfx_core::fxvad::RegValue;
@@ -17,25 +19,56 @@ use crossfx_hardening::lock::{LockError, LockName, acquire_for_run};
 /// A key of the tests' own beside the record, removed at the end.
 const LIVE_KEY: &str = r"SOFTWARE\CrossFX\HardeningLiveTest";
 
+/// The lock tests take turns. They are threads of one process, and Windows opens a private
+/// namespace under one prefix once per process: a second open is `ERROR_DUP_NAME` (52; CI run
+/// 47738486327). The helper takes its lock once per run, and each run is a process of its own.
+static ONE_NAMESPACE: Mutex<()> = Mutex::new(());
+
+/// Set for the process that plays the second run: how long it waits for the lock, in milliseconds.
+const SECOND_RUN: &str = "CROSSFX_HARDENING_SECOND_RUN";
+
+/// What a second run, a process of its own like every run of the helper, gets when it asks for the
+/// lock and waits `millis` for it: this binary's lock test again, with [`SECOND_RUN`] set.
+fn second_run(millis: u64) -> String {
+    let output = Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--ignored",
+            "--exact",
+            "the_lock_is_taken_once_and_refused_to_a_second_run_until_released",
+            "--nocapture",
+        ])
+        .env(SECOND_RUN, millis.to_string())
+        .output()
+        .expect("the second run starts");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find_map(|line| line.split_once("second run: "))
+        .map_or_else(
+            || panic!("the second run said nothing ({}): {stdout}", output.status),
+            |(_, got)| got.to_owned(),
+        )
+}
+
 #[test]
 #[ignore = "creates a private namespace and a named mutex; needs an elevated token: CI's Windows runner only (W4)"]
 fn the_lock_is_taken_once_and_refused_to_a_second_run_until_released() {
+    if let Ok(millis) = std::env::var(SECOND_RUN) {
+        let wait = Duration::from_millis(millis.parse().expect("milliseconds"));
+        let got = acquire_for_run(LockName::FxvadTransaction, wait).map(|_| ());
+        println!("second run: {got:?}");
+        return;
+    }
+    let _turn = ONE_NAMESPACE.lock().unwrap_or_else(PoisonError::into_inner);
     let held = acquire_for_run(LockName::FxvadTransaction, Duration::from_secs(5)).expect("taken");
     assert!(!held.was_abandoned());
-    // A second "run" on another thread (a mutex is owned per thread) waits and gives up.
-    let second = std::thread::spawn(|| {
-        acquire_for_run(LockName::FxvadTransaction, Duration::from_millis(200)).map(|_| ())
-    })
-    .join()
-    .expect("thread");
-    assert_eq!(second, Err(LockError::Busy));
+    // A second run finds the namespace, waits for the mutex and gives up.
+    let busy: Result<(), LockError> = Err(LockError::Busy);
+    assert_eq!(second_run(200), format!("{busy:?}"));
     drop(held);
-    let third = std::thread::spawn(|| {
-        acquire_for_run(LockName::FxvadTransaction, Duration::from_secs(5)).map(|_| ())
-    })
-    .join()
-    .expect("thread");
-    assert_eq!(third, Ok(()));
+    // Released, the next run takes it.
+    let taken: Result<(), LockError> = Ok(());
+    assert_eq!(second_run(5000), format!("{taken:?}"));
 }
 
 #[test]
@@ -175,6 +208,7 @@ fn an_unelevated_token_cannot_squat_the_namespace_or_its_mutex() {
     use windows::Win32::Security::RevertToSelf;
     use windows::Win32::System::Threading::SetThreadToken;
 
+    let _turn = ONE_NAMESPACE.lock().unwrap_or_else(PoisonError::into_inner);
     let token = filtered_impersonation_token();
     // SAFETY: the raw handle value crosses to the squatter's thread, which only impersonates it.
     let raw = token.0 as usize;
