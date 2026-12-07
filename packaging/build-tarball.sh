@@ -24,8 +24,8 @@
 #   share/crossfx/presets/{Factsoft,BonusPresets}/*.fac  share/crossfx/presets/Input/*.toml
 #   share/man/man1/crossfx.1
 #   share/metainfo/io.github.blackixxce12.CrossFX.metainfo.xml
-#   share/doc/crossfx/{README.md,CHANGELOG.md,NOTICE,LICENSE,COPYING.rnnoise,OFL.noto,OFL.manrope,
-#                      UFL.ubuntu,MIT.hack,MIT.emoji-icons,THIRD-PARTY-NOTICES.txt,
+#   share/doc/crossfx/{README.md,ARCHITECTURE.md,CHANGELOG.md,NOTICE,LICENSE,COPYING.rnnoise,
+#                      OFL.noto,OFL.manrope,UFL.ubuntu,MIT.hack,MIT.emoji-icons,THIRD-PARTY-NOTICES.txt,
 #                      hyprland.conf.example,crossfx-autostart.desktop}
 #   install.sh
 #
@@ -102,8 +102,9 @@ install -Dm644 packaging/crossfx.1 "${pkg}/share/man/man1/crossfx.1"
 install -Dm644 packaging/io.github.blackixxce12.CrossFX.metainfo.xml \
   "${pkg}/share/metainfo/io.github.blackixxce12.CrossFX.metainfo.xml"
 # share/doc/crossfx: the package name, as on every distribution. NOTICE is the credits and the
-# third-party components in one document, which every package carries.
-install -Dm644 README.md CHANGELOG.md NOTICE LICENSE \
+# third-party components in one document, which every package carries; ARCHITECTURE.md has the
+# recipes (status bars, D-Bus, Hyprland) that the README points to.
+install -Dm644 README.md ARCHITECTURE.md CHANGELOG.md NOTICE LICENSE \
   packaging/hyprland.conf.example packaging/crossfx-autostart.desktop \
   -t "${pkg}/share/doc/crossfx/"
 # Beside the AGPL, the notices of the parts compiled into the binary that are not AGPL, whose

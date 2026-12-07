@@ -116,6 +116,7 @@ impl Tree {
             "assets",
             "crates",
             "README.md",
+            "ARCHITECTURE.md",
             "CHANGELOG.md",
             "NOTICE",
             "LICENSE",
@@ -291,6 +292,9 @@ fn assert_notices_in(dir: &Path, package: &str) {
 /// as policy has what is over 4 KiB there).
 const NOTICE: &str = "NOTICE";
 
+/// The technical documentation, which the Linux packages carry beside the README that points to it.
+const ARCHITECTURE: &str = "ARCHITECTURE.md";
+
 /// An Arch recipe names in license=() the licences of what the binary carries besides the code of
 /// the Rust crates, whose texts it installs: BSD, OFL, the Ubuntu Font Licence, MIT and Bitstream
 /// Vera.
@@ -390,30 +394,33 @@ fn the_tarball_and_the_bin_package_made_from_it_carry_the_notices_of_rnnoise_and
     assert_declares_the_notices(&declared, "crossfx-bin");
 }
 
-/// `dir` holds `NOTICE` as the tree has it.
-fn assert_notice_in(dir: &Path, package: &str) {
-    let installed = dir.join(NOTICE);
-    assert!(
-        installed.is_file(),
-        "{package} does not install NOTICE into {}",
-        dir.display()
-    );
-    assert_eq!(
-        read(&installed),
-        read(repo().join(NOTICE)),
-        "{package}: {} is not the tree's NOTICE",
-        installed.display()
-    );
+/// `dir` holds the README, `ARCHITECTURE.md` (the recipes the README points to) and `NOTICE` as
+/// the tree has them.
+fn assert_documents_in(dir: &Path, package: &str) {
+    for name in ["README.md", ARCHITECTURE, NOTICE] {
+        let installed = dir.join(name);
+        assert!(
+            installed.is_file(),
+            "{package} does not install {name} into {}",
+            dir.display()
+        );
+        assert_eq!(
+            read(&installed),
+            read(repo().join(name)),
+            "{package}: {} is not the tree's {name}",
+            installed.display()
+        );
+    }
 }
 
 #[test]
-fn the_tarball_and_the_arch_packages_carry_the_notice_file_beside_the_readme() {
+fn the_tarball_and_the_arch_packages_carry_notice_and_architecture_beside_the_readme() {
     let tree = Tree::new("notice-file");
     let run = tree.build_tarball(Some(TREE_VERSION), None);
     assert!(run.status.success(), "{}", transcript(&run));
     let unpacked = tree.scratch.join("unpacked");
     tree.unpack_tarball(&unpacked);
-    assert_notice_in(&unpacked.join("share/doc/crossfx"), "the tarball");
+    assert_documents_in(&unpacked.join("share/doc/crossfx"), "the tarball");
 
     // crossfx-bin copies everything the tarball keeps in share/doc/crossfx into the package's
     // documentation folder.
@@ -428,7 +435,7 @@ fn the_tarball_and_the_arch_packages_carry_the_notice_file_beside_the_readme() {
             &unpacked,
         ),
     );
-    assert_notice_in(&pkgdir.join("usr/share/doc/crossfx"), "crossfx-bin");
+    assert_documents_in(&pkgdir.join("usr/share/doc/crossfx"), "crossfx-bin");
 
     // The Arch package built from the tree.
     let tree = Tree::new("notice-file-arch");
@@ -440,29 +447,33 @@ fn the_tarball_and_the_arch_packages_carry_the_notice_file_beside_the_readme() {
         &startdir,
         ("", Path::new("")),
     );
-    assert_notice_in(&pkgdir.join("usr/share/doc/crossfx"), "packaging/PKGBUILD");
+    assert_documents_in(&pkgdir.join("usr/share/doc/crossfx"), "packaging/PKGBUILD");
 }
 
 #[test]
-fn the_fedora_and_debian_packages_carry_the_notice_file_beside_the_readme() {
+fn the_fedora_and_debian_packages_carry_notice_and_architecture_beside_the_readme() {
     let spec = text(repo().join("packaging/fedora/crossfx.spec"));
     let files = spec_section(&spec, "%files");
-    assert!(
-        files
-            .iter()
-            .any(|line| line.split_whitespace().collect::<Vec<_>>() == ["%doc", NOTICE]),
-        "the spec's %files has no `%doc NOTICE`"
-    );
     let docs = text(repo().join("packaging/debian/crossfx.docs"));
-    assert!(
-        docs.lines().any(|line| line.trim() == NOTICE),
-        "debian/crossfx.docs does not install NOTICE"
-    );
     let script = text(repo().join("packaging/build-deb.sh"));
-    assert!(
-        script.contains("gzip -9nc \"$REPO/NOTICE\" > \"$DOCDIR/NOTICE.gz\""),
-        "packaging/build-deb.sh does not gzip NOTICE into the package's doc folder"
-    );
+    for name in ["README.md", ARCHITECTURE, NOTICE] {
+        assert!(
+            files
+                .iter()
+                .any(|line| line.split_whitespace().collect::<Vec<_>>() == ["%doc", name]),
+            "the spec's %files has no `%doc {name}`"
+        );
+        assert!(
+            docs.lines().any(|line| line.trim() == name),
+            "debian/crossfx.docs does not install {name}"
+        );
+        assert!(
+            script.contains(&format!(
+                "gzip -9nc \"$REPO/{name}\" > \"$DOCDIR/{name}.gz\""
+            )),
+            "packaging/build-deb.sh does not gzip {name} into the package's doc folder"
+        );
+    }
     let copyright = text(repo().join("packaging/debian/copyright"));
     assert!(
         words(&copyright)

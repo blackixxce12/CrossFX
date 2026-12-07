@@ -35,8 +35,8 @@
     </p>
     <p>
       It is a native port of FxSound, FxSound LLC's audio enhancer for Windows, written in
-      Rust with egui. The DSP is ported line by line from the original with some of its defects
-      fixed, so a preset voiced in the original sounds slightly different here; for its factory
+      Rust with egui. The DSP is ported line by line from the original with some deliberate
+      changes, so a preset voiced in the original sounds slightly different here; for its factory
       and bonus presets it keeps the original's preset files unchanged. A running instance can
       be driven from the command line, over D-Bus and from compositor keybindings.
     </p>

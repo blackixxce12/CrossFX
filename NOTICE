@@ -6,8 +6,9 @@ Source code, issues and releases: https://github.com/blackixxce12/CrossFX
 Copyright. Copyright (C) 2025-2026 CrossFX contributors. Parts of CrossFX are the original
 FxSound's work, carried across with its licence: Copyright (C) 2025 FxSound LLC for the signal
 processing ported line by line from its C sources, its factory presets, its translation tables
-and the interface artwork in assets/images (apart from the four images CrossFX drew, listed in
-ARCHITECTURE.md). CrossFX's icon is CrossFX's own.
+and the interface artwork in assets/images (apart from the four images CrossFX drew:
+microphone.svg, applications.svg, experimental.svg and browser.svg). CrossFX's icon is CrossFX's
+own.
 
 Licence. CrossFX is free software under the GNU Affero General Public License, version 3 or later
 (the file LICENSE), inherited from the original FxSound.
