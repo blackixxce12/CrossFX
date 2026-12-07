@@ -52,8 +52,9 @@ every new key is written only when it is set.
 - **Desktop notifications for what asks you to act while the window is hidden.** A settings file
   that another program held at the start, changes that could not be saved and, if they still hold
   after a minute, no audio mode, no virtual cable for the microphone or a lane that another program
-  stopped now also come as a notification, once a run each, and show in the window the first time
-  it is in sight. 1.1.0 raised them in the window alone, which a notice leaves after four seconds.
+  stopped now also come as a notification, once a run each; the two about files also show in the
+  window the first time it is in sight. 1.1.0 raised them in the window alone, which a notice leaves
+  after four seconds.
 
 ### Changed
 - **A device that goes by itself gets its sound back when it returns,** however low it ranks in the
@@ -65,7 +66,7 @@ every new key is written only when it is set.
   off, "Try again" and switching the lane off end a wait. `docs/1.1.0-windows-audio.md` has the
   rules.
 - **At "Like the original FxSound LLC" = Interface and above, the effect sliders reset too,** as the
-  original's do since its 1.2.17; they did not at any level before.
+  original's do since its 1.2.17; until now a right-click there moved the slider instead.
 - **The audio modes' descriptions say when the virtual cable the microphone needs is installed:**
   "A virtual cable is installed" in the two driver modes, "A second cable is installed" in the
   cable mode.
@@ -88,6 +89,9 @@ every new key is written only when it is set.
   Windows recorded, then the kind of device. The first priority list follows that order.
 - **Windows: three cases where a default device on a virtual cable was moved or remembered wrongly
   around CrossFX's start.**
+- **Linux: a device connected while music plays gets the sound when it should.** If it ranked above
+  the device in use, or there was no priority list, the sound faded out for a moment and came back
+  where it was.
 - **A settings or applications file that another program held at the start no longer loses device
   presets, names, order or application presets when CrossFX saves into it.**
 - **Unsaved changes of a preset named like a short file name (`ROCKCO~1`) are no longer lost;** they

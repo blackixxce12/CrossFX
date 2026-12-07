@@ -114,6 +114,7 @@ fn a_newer_version_is_told_once_in_the_window_after_the_notice_that_is_up() {
     let (mut app, started, dir) = serving(&fake);
     let later = started + AFTER_START;
     app.set_window_shown(true);
+    app.set_window_focused(true);
     app.raise_notice("another notice");
     settle(&mut app, later, NOW);
     assert_eq!(app.state.notification.as_deref(), Some("another notice"));
@@ -137,24 +138,46 @@ fn a_newer_version_is_told_once_in_the_window_after_the_notice_that_is_up() {
 
 #[test]
 fn out_of_sight_a_newer_version_is_a_notification_and_hidden_ones_wait_for_the_window() {
+    // With no window, and with one open behind another program's.
+    for behind in [false, true] {
+        let fake = Arc::new(Fake::new([Ok(release("v1.1.2"))]));
+        let (mut app, started, _dir) = serving(&fake);
+        let later = started + AFTER_START;
+        app.set_window_shown(behind);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        app.notifier = crate::notify::Notifier::with_sink(true, Delivered(tx));
+        settle(&mut app, later, NOW);
+        assert_eq!(kept(&app).told, None);
+        assert_eq!(app.state.notification, None);
+        app.notifier.set_hidden(false);
+        app.tend_updates(later, NOW);
+        app.tend_updates(later, NOW);
+        let message = rx.recv_timeout(Duration::from_secs(5)).expect("told");
+        assert_eq!(
+            message.link.expect("its button").url,
+            "https://github.com/blackixxce12/CrossFX/releases/tag/v1.1.2"
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        assert_eq!(kept(&app).told.as_deref(), Some("v1.1.2"));
+        assert_eq!(app.state.notification, None);
+    }
+}
+
+#[test]
+fn with_notifications_hidden_a_newer_version_waits_for_the_window_s_focus() {
     let fake = Arc::new(Fake::new([Ok(release("v1.1.2"))]));
     let (mut app, started, _dir) = serving(&fake);
     let later = started + AFTER_START;
-    let (tx, rx) = crossbeam_channel::unbounded();
+    let (tx, _rx) = crossbeam_channel::unbounded();
     app.notifier = crate::notify::Notifier::with_sink(true, Delivered(tx));
+    app.set_window_shown(true);
     settle(&mut app, later, NOW);
     assert_eq!(kept(&app).told, None);
-    app.notifier.set_hidden(false);
-    app.tend_updates(later, NOW);
-    app.tend_updates(later, NOW);
-    let message = rx.recv_timeout(Duration::from_secs(5)).expect("told");
-    assert_eq!(
-        message.link.expect("its button").url,
-        "https://github.com/blackixxce12/CrossFX/releases/tag/v1.1.2"
-    );
-    assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-    assert_eq!(kept(&app).told.as_deref(), Some("v1.1.2"));
     assert_eq!(app.state.notification, None);
+    app.set_window_focused(true);
+    app.tend_updates(later, NOW);
+    assert_eq!(app.state.notification, Some(tr_args(AVAILABLE, &["1.1.2"])));
+    assert_eq!(kept(&app).told.as_deref(), Some("v1.1.2"));
 }
 
 #[test]

@@ -687,6 +687,8 @@ pub struct App {
     /// The window is up but minimised, with no tray to hide in ([`App::set_window_minimised`]):
     /// a change made now is out of sight, like one made with no window at all.
     window_minimised: bool,
+    /// The window has the focus ([`App::set_window_focused`]): one behind others is not looked at.
+    window_focused: bool,
     /// The calibration wizard's hold on the microphone, as it last asked (U9, U19).
     wizard_holds_microphone: bool,
     /// What the engine was last told about holding the microphone awake
@@ -846,6 +848,7 @@ impl App {
             },
             window_shown: false,
             window_minimised: false,
+            window_focused: false,
             wizard_holds_microphone: false,
             microphone_held: false,
             // The user's WirePlumber only for a run that may write the user's files, and never on
@@ -3346,6 +3349,7 @@ impl App {
             apps: per_app::AppPresets::default(),
             window_shown: false,
             window_minimised: false,
+            window_focused: false,
             wizard_holds_microphone: false,
             microphone_held: false,
             wireplumber: wireplumber::WirePlumberHost::none(),
@@ -6201,6 +6205,7 @@ impl App {
         self.window_shown = shown;
         // Each window comes up out of the minimised state, and one gone is not minimised.
         self.window_minimised = false;
+        self.window_focused = false;
         // A window that comes or goes has no row recording.
         self.poll_hotkeys(false);
         self.hold_microphone_as_needed();
@@ -6224,6 +6229,11 @@ impl App {
             // Back in sight: what was kept for it comes up (pb8).
             self.driver_window_in_sight();
         }
+    }
+
+    /// The window has the focus, or lost it: said with every frame.
+    pub const fn set_window_focused(&mut self, focused: bool) {
+        self.window_focused = focused;
     }
 
     /// Whether the microphone meters are in sight: the window is up in the Pro view, editing a

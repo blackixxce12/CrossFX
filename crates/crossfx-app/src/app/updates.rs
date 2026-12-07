@@ -319,12 +319,13 @@ impl App {
         }
     }
 
-    /// Say that `release` is out: in the window once no other notice is up, or on the desktop
-    /// while the window is out of sight. Whether it was said; with notifications hidden it waits
-    /// for the window.
+    /// Say that `release` is out, the once: in the window while it has the focus and no other notice
+    /// is up, or on the desktop while it is out of sight or behind others, where a notice of four
+    /// seconds would go unread. Whether it was said; with notifications hidden it waits for the
+    /// window's focus.
     fn tell_of(&mut self, release: &Release) -> bool {
         let text = tr_args(AVAILABLE, &[&release.version()]);
-        if self.in_sight() {
+        if self.in_sight() && self.window_focused {
             if self.state.notification.is_some() {
                 return false;
             }

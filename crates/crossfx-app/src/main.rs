@@ -1497,7 +1497,8 @@ impl<'a> Shell<'a> {
     }
 
     /// Notice the window coming back from minimised by the user's own hand — the dock, the
-    /// taskbar, Alt+Tab: it has the focus again, or the pointer pressed in it.
+    /// taskbar, Alt+Tab: it has the focus again, or the pointer pressed in it. The app is told of
+    /// the focus.
     fn follow_minimised(&mut self, ctx: &egui::Context) {
         let (focused, pressed) = ctx.input(|i| (i.viewport().focused, i.pointer.any_pressed()));
         if self.minimised && (pressed || (focused == Some(true) && self.was_focused == Some(false)))
@@ -1505,6 +1506,7 @@ impl<'a> Shell<'a> {
             self.set_minimised(false);
         }
         self.was_focused = focused;
+        self.rt.app.set_window_focused(focused != Some(false));
     }
 
     /// Resize the viewport when the user flips between Pro and Lite, or opens a pane.
