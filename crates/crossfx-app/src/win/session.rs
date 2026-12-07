@@ -281,7 +281,7 @@ pub fn release_borrowed_console() -> Relays {
 /// Nor does a write into it wait for a reader that is there and does not read: Windows PowerShell
 /// 5.1 gives `crossfx 2> crossfx.log` such a pipe, and the log, written from every thread, stopped
 /// the window and the engine once the pipe was full (app-followup#2). What does not fit in the
-/// relay's backlog ([`RELAY_BACKLOG`]) is dropped.
+/// relay's backlog (`RELAY_BACKLOG`) is dropped.
 ///
 /// Dropped, the relays let their threads pass on what is still in their pipes, and wait for that
 /// a moment (`RELAY_DRAIN`, for all of them together): the last lines of the way out are not lost
