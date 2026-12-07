@@ -1,5 +1,5 @@
 //! The Windows resources of `crossfx.exe`: its icon, its version information and its application
-//! manifest. Every other target builds exactly as it did before this script existed.
+//! manifest; and where Windows looks for its DLLs. Every other target builds exactly as it did before this script existed.
 //!
 //! * The icon is what Explorer, Start and the installers' shortcuts show for the executable;
 //!   without it they show Windows' blank default. `assets/windows/crossfx.ico`, CrossFX's icon
@@ -12,6 +12,15 @@
 //! * The manifest (`assets/windows/crossfx.exe.manifest`) declares per-monitor DPI awareness,
 //!   Common Controls 6, Windows 10 and 11, and `asInvoker`; its comments say why each.
 //!
+//! And one link flag, `/DEPENDENTLOADFLAG:0x800`, as `crossfx-driver-setup` has it: the loader
+//! looks for the DLLs crossfx.exe imports in System32 alone. Without it those that are not
+//! KnownDLLs (winhttp.dll, version.dll and a dozen more) are looked for in the program's own folder
+//! first, and the copy from the .zip runs from a download folder, where anything may lie. Every DLL
+//! it imports is Windows' own; comctl32.dll still comes from the side-by-side store, as the
+//! manifest asks. The released build has the C runtime in it. A developer's build imports
+//! vcruntime140.dll, which is in System32 wherever the Visual C++ build tools or their
+//! redistributable are installed. `tests/dll_search.rs` reads both from the built file.
+//!
 //! A build script runs on the build machine, so what decides is the target being built
 //! (`CARGO_CFG_TARGET_OS`), not `cfg(windows)`: a Linux build checked on a Windows host must get
 //! nothing. `winresource` is a build-dependency of Windows hosts only (`Cargo.toml`), so a Linux
@@ -23,6 +32,10 @@ fn main() {
     refuse_the_crash_test_build_in_a_release();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // LOAD_LIBRARY_SEARCH_SYSTEM32 (`crossfx_hardening::dll::DEPENDENT_LOAD_FLAG`).
+        println!("cargo::rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
     resources::embed();
 }
