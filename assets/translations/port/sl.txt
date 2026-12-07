@@ -120,7 +120,6 @@ countries: sl
 "Switch to Pro view" = "Preklopi na pogled Pro"
 "Equalizer settings" = "Nastavitve izenačevalnika"
 "Effects" = "Učinki"
-"Right-click to reset" = "Desni klik za ponastavitev"
 "Ctrl+Alt+drag to hear this band alone" = "Ctrl+Alt+vlečenje za poslušanje samo tega pasu"
 "Recording Device Select" = "Izbira naprave za snemanje"
 "Experimental" = "Eksperimen{-}talno"

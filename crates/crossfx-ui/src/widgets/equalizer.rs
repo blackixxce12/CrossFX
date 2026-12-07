@@ -1096,6 +1096,12 @@ impl<'a> EqualizerWidget<'a> {
 
             if powered {
                 let mut new_gain = *gain;
+                // Two clicks to solo, or one each on two curves, are no reset.
+                let double = slider::double_press(
+                    ui,
+                    &band_response,
+                    !solo_keys && !interaction.outlived && !curve_changed,
+                );
 
                 if primary_pressed
                     && !interaction.outlived
@@ -1126,11 +1132,13 @@ impl<'a> EqualizerWidget<'a> {
                     }
                 }
 
-                // Right-click resets the band to flat (`FxEqualizer.cpp:481-494`).
-                if band_response.secondary_clicked() {
+                // Right-click resets the band to flat (`FxEqualizer.cpp:481-494`), and so does a
+                // double-click, as in the original since 1.2.17.
+                if band_response.secondary_clicked() || double.clicked {
                     new_gain = 0.0;
                 } else if band_response.is_pointer_button_down_on()
                     && !interaction.outlived
+                    && !double.held
                     && let Some(pointer) = band_response.interact_pointer_pos()
                     && !interaction.holds(band, pointer)
                 {
@@ -1659,7 +1667,7 @@ fn paint_db_scale(painter: &egui::Painter, ctx: &PaintCtx, layout: &EqLayout) {
     }
 }
 
-/// One frequency wheel: hit testing, the two arcs, the thumb and the right-click reset.
+/// One frequency wheel: hit testing, the two arcs, the thumb and the reset.
 #[allow(clippy::too_many_arguments)]
 fn wheel(
     ui: &Ui,
@@ -1703,9 +1711,11 @@ fn wheel(
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let mut new_hz = eq_band.center_hz;
+        let double = slider::double_press(ui, &wheel_response, !interaction.outlived);
 
-        if wheel_response.secondary_clicked() {
-            // Right-click restores the band's default centre (`FxEqualizer.cpp:589-647`).
+        if wheel_response.secondary_clicked() || double.clicked {
+            // Right-click restores the band's default centre (`FxEqualizer.cpp:589-647`), and so
+            // does a double-click, as in the original since 1.2.17.
             let default = default_band_frequency(band, layout.num_bands);
             // The controller rejects anything outside the range rather than clamping
             // (`FxController.cpp:1855-1858`), so do the same and drop it.
@@ -3119,6 +3129,73 @@ mod tests {
                 vec![Event::PointerMoved(at), button(at, true, modifiers)],
             );
             (harness, actions)
+        }
+
+        fn clicked_at(harness: &mut Harness, state: &UiState, at: Pos2) -> Vec<UiAction> {
+            let modifiers = harness.modifiers;
+            let mut actions = Vec::new();
+            for events in [
+                vec![Event::PointerMoved(at)],
+                vec![button(at, true, modifiers)],
+                vec![button(at, false, modifiers)],
+            ] {
+                actions.extend(harness.frame(state, events).0);
+            }
+            actions
+        }
+
+        #[test]
+        fn a_double_click_puts_a_band_back_to_flat_and_its_second_press_moves_nothing() {
+            let mut state = curve();
+            let mut harness = Harness::new(ThemeMode::Dark);
+            harness.settle(&state);
+            // On the track, above the thumb: the first click takes the band there.
+            let at = pos2(thumb(&state, 5).x, thumb(&UiState::default(), 5).y + 40.0);
+            let first = gain_moves(&clicked_at(&mut harness, &state, at));
+            let &[(5, gain)] = first.as_slice() else {
+                panic!("{first:?}");
+            };
+            state.eq_bands[5].boost_db = gain;
+            let second = gain_moves(&clicked_at(&mut harness, &state, at + vec2(0.0, -5.0)));
+            assert_eq!(second, [(5, 0.0)]);
+        }
+
+        #[test]
+        fn two_quick_clicks_to_solo_and_a_click_on_each_of_two_curves_are_no_reset() {
+            let state = curve();
+            let mut harness = Harness::new(ThemeMode::Dark);
+            harness.settle(&state);
+            harness.modifiers = CTRL_ALT;
+            let at = thumb(&state, 5);
+            for _ in 0..2 {
+                assert!(gain_moves(&clicked_at(&mut harness, &state, at)).is_empty());
+            }
+
+            let state = with_presets(state);
+            let other = UiState {
+                selected_preset: Some(1),
+                ..state.clone()
+            };
+            let mut harness = Harness::new(ThemeMode::Dark);
+            harness.settle(&state);
+            assert!(gain_moves(&clicked_at(&mut harness, &state, at)).is_empty());
+            assert!(gain_moves(&clicked_at(&mut harness, &other, at)).is_empty());
+        }
+
+        #[test]
+        fn a_double_click_puts_a_wheel_back_to_its_bands_default() {
+            let mut state = UiState::default();
+            let layout = EqLayout::new(10);
+            let default = default_band_frequency(4, 10);
+            state.eq_bands[4].center_hz = default * 1.1;
+            let at = layout.wheel_rect(4).expect("a wheel").center() + panel();
+            let mut harness = Harness::new(ThemeMode::Dark);
+            harness.settle(&state);
+            assert!(clicked_at(&mut harness, &state, at).is_empty());
+            assert_eq!(
+                clicked_at(&mut harness, &state, at),
+                [UiAction::SetBandFrequency(4, default)]
+            );
         }
 
         /// `state` with two presets listed and the first selected.

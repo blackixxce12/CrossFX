@@ -428,7 +428,7 @@ pub fn show(
         );
         draw_fitted(
             ui.painter(),
-            &modes::value(shown, line),
+            &modes::value(shown, line, modes_pane.microphone_cables()),
             small_font(),
             palette.color(FxColor::DefaultText),
             value_rect(rect, column),

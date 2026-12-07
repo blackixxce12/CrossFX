@@ -118,7 +118,6 @@ countries: kr
 "Switch to Pro view" = "Pro 보기로 전환"
 "Equalizer settings" = "이퀄라이저 설정"
 "Effects" = "효과"
-"Right-click to reset" = "오른쪽 클릭으로 초기화"
 "Ctrl+Alt+drag to hear this band alone" = "Ctrl+Alt+드래그로 이 대역만 듣기"
 "Recording Device Select" = "녹음 장치 선택"
 "Experimental" = "실험 기능"

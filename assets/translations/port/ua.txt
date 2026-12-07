@@ -119,7 +119,6 @@ countries: ua
 "Switch to Pro view" = "Перейти до вигляду Pro"
 "Equalizer settings" = "Налаштування еквалайзера"
 "Effects" = "Ефекти"
-"Right-click to reset" = "Правий клік — скидання"
 "Ctrl+Alt+drag to hear this band alone" = "Ctrl+Alt+перетягування — слухати лише цю смугу"
 "Recording Device Select" = "Вибрати пристрій введення"
 "Experimental" = "Експеримен{-}тальне"

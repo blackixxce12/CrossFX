@@ -119,7 +119,6 @@ countries: vn
 "Switch to Pro view" = "Chuyển sang chế độ xem Pro"
 "Equalizer settings" = "Cài đặt equalizer"
 "Effects" = "Hiệu ứng"
-"Right-click to reset" = "Nhấp chuột phải để đặt lại"
 "Ctrl+Alt+drag to hear this band alone" = "Ctrl+Alt+kéo để chỉ nghe dải này"
 "Recording Device Select" = "Chọn thiết bị đầu vào"
 "Experimental" = "Thử nghiệm"

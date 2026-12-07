@@ -118,7 +118,6 @@ countries: cn sg
 "Switch to Pro view" = "切换到 Pro 视图"
 "Equalizer settings" = "均衡器设置"
 "Effects" = "音效"
-"Right-click to reset" = "右键单击以重置"
 "Ctrl+Alt+drag to hear this band alone" = "按住 Ctrl+Alt 拖动以单独试听此频段"
 "Recording Device Select" = "录音设备选择"
 "Experimental" = "实验性"

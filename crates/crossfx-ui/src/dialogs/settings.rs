@@ -4494,7 +4494,7 @@ fn experimental_pane(
     let last = (WindowsParity::SLIDER_LEVELS.len() - 1) as f32;
     let mut slider = FxSlider::new(&mut position, 0.0, last, 1.0)
         .default_value(0.0)
-        .reset_on_secondary_click(true)
+        .resets(true)
         .show(
             ui,
             parity_slider_rect(pane),
@@ -9258,6 +9258,24 @@ mod tests {
             vec![pointer(at, secondary, false)],
             Vec::new(),
         ] {
+            actions.extend(window.frame(&state, events).0);
+        }
+        assert_eq!(
+            actions,
+            [SettingsAction::SetWindowsParity(WindowsParity::Off)]
+        );
+    }
+
+    #[test]
+    fn a_double_click_on_the_slider_goes_back_to_off() {
+        let state = experimental_state(WindowsParity::Sound);
+        let mut window = Window::new(ThemeMode::Dark);
+        let at = detent(WindowsParity::Sound);
+        let mut actions = Vec::new();
+        for pressed in [None, Some(true), Some(false), Some(true), Some(false), None] {
+            let mut events = vec![egui::Event::PointerMoved(at)];
+            events
+                .extend(pressed.map(|pressed| pointer(at, egui::PointerButton::Primary, pressed)));
             actions.extend(window.frame(&state, events).0);
         }
         assert_eq!(

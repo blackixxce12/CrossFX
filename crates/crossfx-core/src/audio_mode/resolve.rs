@@ -485,6 +485,10 @@ pub struct ModeFacts {
     pub other_kind: Option<crate::fxvad::DriverKind>,
     /// A virtual cable's playback side is present.
     pub cable: bool,
+    /// How many cables the microphone could go through: those with a recording side, each counted
+    /// once however many playback endpoints lead into it. Nothing is resolved on it; the selector's
+    /// microphone line says it.
+    pub microphone_cables: u8,
     /// This CrossFX's session is not the active console session (the console rule, the driver
     /// design §4.7): every lane stands aside, entries 3 and 4 read `other_session`, and what is
     /// effective here says nothing of what the user meets in the console session, so nothing is

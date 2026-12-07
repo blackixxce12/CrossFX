@@ -295,6 +295,9 @@ const CABLE_DEFAULT_DEVICE_LONG: &str = "The cable while CrossFX processes, give
 const CABLE_MICROPHONE: &str = "Needs a second cable";
 const CABLE_MICROPHONE_LONG: &str =
     "Needs a second virtual cable; echo cancellation as in the other modes";
+const CABLE_MICROPHONE_THERE: &str = "A second cable is installed";
+const CABLE_MICROPHONE_THERE_LONG: &str =
+    "Uses the second virtual cable; echo cancellation as in the other modes";
 const CABLE_ORIGINAL: &str = "CrossFX steps aside";
 const CABLE_ORIGINAL_LONG: &str = "CrossFX steps aside while it runs";
 
@@ -318,6 +321,10 @@ const DRIVER_DEFAULT_DEVICE_LONG: &str =
 const DRIVER_MICROPHONE: &str = "Needs a virtual cable";
 const DRIVER_MICROPHONE_LONG: &str = "Needs a virtual cable: the FxSound driver records nothing; \
                                       echo cancellation as in the other modes";
+const DRIVER_MICROPHONE_THERE: &str = "A virtual cable is installed";
+const DRIVER_MICROPHONE_THERE_LONG: &str = "Uses the installed virtual cable: the FxSound driver \
+                                            records nothing; echo cancellation as in the other \
+                                            modes";
 const DRIVER_ORIGINAL: &str = "Not installed beside it";
 const DRIVER_ORIGINAL_LONG: &str = "CrossFX's setup does not install the driver while the original \
                                     FxSound is installed, and never removes a driver while the \
@@ -483,9 +490,11 @@ impl Line {
 }
 
 /// `entry`'s short value of `line`, translated: one line of the panel, in every language (§7.1).
-/// Every entry has all seven (the driver design §4.1 for entries 3 and 4).
+/// Every entry has all seven (the driver design §4.1 for entries 3 and 4). `cables` is how many
+/// cables the microphone could go through ([`ModesPane::microphone_cables`]): its line says that
+/// the one it needs is installed where it is.
 #[must_use]
-pub fn value(entry: Entry, line: Line) -> String {
+pub fn value(entry: Entry, line: Line, cables: u8) -> String {
     match (entry, line) {
         (Entry::Apo, Line::Needs) => tr(APO_NEEDS),
         (Entry::Apo, Line::Windows10) => tr(APO_WINDOWS_10),
@@ -495,12 +504,16 @@ pub fn value(entry: Entry, line: Line) -> String {
         (Entry::Apo, Line::Original) => tr(APO_ORIGINAL),
         (Entry::Cable, Line::Needs) => tr(CABLE_NEEDS),
         (Entry::Cable, Line::DefaultDevice) => tr(CABLE_DEFAULT_DEVICE),
+        (Entry::Cable, Line::Microphone) if cables >= 2 => tr(CABLE_MICROPHONE_THERE),
         (Entry::Cable, Line::Microphone) => tr(CABLE_MICROPHONE),
         (Entry::Cable, Line::Original) => tr(CABLE_ORIGINAL),
         (Entry::FxsoundCrossfx, Line::Needs) => tr(DRIVER_NEEDS),
         (Entry::FxsoundOther, Line::Needs) => tr(DRIVER_OTHER_NEEDS),
         (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::DefaultDevice) => {
             tr(DRIVER_DEFAULT_DEVICE)
+        }
+        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) if cables >= 1 => {
+            tr(DRIVER_MICROPHONE_THERE)
         }
         (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) => tr(DRIVER_MICROPHONE),
         (Entry::FxsoundCrossfx, Line::Original) => tr(DRIVER_ORIGINAL),
@@ -517,19 +530,23 @@ pub fn value(entry: Entry, line: Line) -> String {
 /// same five lines as the cable; what plays unprocessed is the cable's text, for the lane modes
 /// treat the same streams alike.
 #[must_use]
-pub fn long_form(entry: Entry, line: Line) -> Option<String> {
+pub fn long_form(entry: Entry, line: Line, cables: u8) -> Option<String> {
     match (entry, line) {
         (Entry::Cable, Line::Needs) => Some(tr(CABLE_NEEDS_LONG)),
         (Entry::Cable | Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Unprocessed) => {
             Some(tr(CABLE_UNPROCESSED_LONG))
         }
         (Entry::Cable, Line::DefaultDevice) => Some(tr(CABLE_DEFAULT_DEVICE_LONG)),
+        (Entry::Cable, Line::Microphone) if cables >= 2 => Some(tr(CABLE_MICROPHONE_THERE_LONG)),
         (Entry::Cable, Line::Microphone) => Some(tr(CABLE_MICROPHONE_LONG)),
         (Entry::Cable, Line::Original) => Some(tr(CABLE_ORIGINAL_LONG)),
         (Entry::FxsoundCrossfx, Line::Needs) => Some(tr(DRIVER_NEEDS_LONG)),
         (Entry::FxsoundOther, Line::Needs) => Some(tr(DRIVER_OTHER_NEEDS_LONG)),
         (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::DefaultDevice) => {
             Some(tr(DRIVER_DEFAULT_DEVICE_LONG))
+        }
+        (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) if cables >= 1 => {
+            Some(tr(DRIVER_MICROPHONE_THERE_LONG))
         }
         (Entry::FxsoundCrossfx | Entry::FxsoundOther, Line::Microphone) => {
             Some(tr(DRIVER_MICROPHONE_LONG))
@@ -732,6 +749,15 @@ impl ModesPane {
         chosen.chosen().entry().is_some()
     }
 
+    /// How many cables the microphone could go through, on the engine's facts; none before it has
+    /// said.
+    #[must_use]
+    pub fn microphone_cables(&self) -> u8 {
+        self.resolution
+            .as_ref()
+            .map_or(0, |resolution| resolution.facts.microphone_cables)
+    }
+
     /// How this copy of CrossFX was installed, as the engine's facts have it ([`Edition::Zip`]
     /// until it has spoken): what decides how the driver is got (the driver design §4.1).
     #[must_use]
@@ -821,7 +847,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
                 .filter_map(|line| {
                     Some(DetailsBlock {
                         caption: Some(line.caption()),
-                        text: long_form(entry, line)?,
+                        text: long_form(entry, line, pane.microphone_cables())?,
                         link: false,
                     })
                 })
@@ -886,11 +912,12 @@ fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
     if facts.is_some_and(|facts| facts.bundled && facts.edition != Edition::Zip) {
         blocks.push(plain(tr(DRIVER_LICENCE_FILES)));
     }
-    blocks.extend(
-        Line::ALL
-            .into_iter()
-            .filter_map(|line| Some(captioned(line.caption(), long_form(entry, line)?))),
-    );
+    blocks.extend(Line::ALL.into_iter().filter_map(|line| {
+        Some(captioned(
+            line.caption(),
+            long_form(entry, line, pane.microphone_cables())?,
+        ))
+    }));
     if let Some(reason) = pane.reason(entry)
         && let Some(remedy) = remedy(reason, pane.edition(), pane.own_driver())
     {
@@ -1195,14 +1222,14 @@ mod tests {
     fn every_entry_has_all_seven_values_and_the_cable_and_the_drivers_five_long_forms() {
         for entry in Entry::ALL {
             for line in Line::ALL {
-                let value = value(entry, line);
+                let value = value(entry, line, 0);
                 assert!(!value.is_empty() && !value.contains("%s"), "{value:?}");
             }
         }
         let long_forms = |entry| {
             Line::ALL
                 .into_iter()
-                .filter(|&line| long_form(entry, line).is_some())
+                .filter(|&line| long_form(entry, line, 0).is_some())
                 .collect::<Vec<_>>()
         };
         let five = [
@@ -1217,7 +1244,7 @@ mod tests {
         }
         assert!(long_forms(Entry::Apo).is_empty());
         // The values entry 1's owner decisions fix (§7.0), word for word.
-        let apo = |line| value(Entry::Apo, line);
+        let apo = |line| value(Entry::Apo, line, 0);
         assert_eq!(apo(Line::Needs), "CrossFX 1.2");
         assert_eq!(apo(Line::Windows10), "No, Windows 11 only");
         assert_eq!(apo(Line::AppPresets), "No");
@@ -1226,7 +1253,7 @@ mod tests {
         assert_eq!(apo(Line::Microphone), "Known when it ships");
         assert_eq!(apo(Line::Original), "CrossFX pauses while it runs");
         // Entry 2's: the cable has presets for applications in no version yet (item 3.6 is 1.2.0).
-        let cable = |line| value(Entry::Cable, line);
+        let cable = |line| value(Entry::Cable, line, 0);
         assert_eq!(cable(Line::Windows10), "Yes");
         assert_eq!(cable(Line::AppPresets), "Not in this version");
         assert_eq!(cable(Line::Microphone), "Needs a second cable");
@@ -1234,10 +1261,55 @@ mod tests {
     }
 
     #[test]
+    fn the_microphone_line_says_the_cable_it_needs_is_installed_where_it_is() {
+        let text = |entry, cables| {
+            let pane = ModesPane {
+                resolution: Some(crossfx_core::audio_mode::resolve(
+                    &AudioMode::Auto,
+                    &crossfx_core::audio_mode::ModeFacts {
+                        cable: cables > 0,
+                        microphone_cables: cables,
+                        ..Default::default()
+                    },
+                )),
+                halt: None,
+            };
+            let long = details(entry, &pane)
+                .blocks
+                .into_iter()
+                .find(|block| block.caption == Some(Line::Microphone.caption()))
+                .expect("a microphone paragraph");
+            (
+                value(entry, Line::Microphone, pane.microphone_cables()),
+                long.text,
+            )
+        };
+        let starts = |entry, cables, short: &str, long: &str| {
+            let (a, b) = text(entry, cables);
+            assert_eq!(a, short, "{entry}, {cables}");
+            assert!(b.starts_with(long), "{entry}, {cables}: {b}");
+        };
+        for entry in [Entry::FxsoundCrossfx, Entry::FxsoundOther] {
+            starts(entry, 0, "Needs a virtual cable", "Needs a virtual cable:");
+            for cables in [1, 2] {
+                let long = "Uses the installed virtual cable:";
+                starts(entry, cables, "A virtual cable is installed", long);
+            }
+        }
+        // The cable mode's speakers take the first one.
+        for cables in [0, 1] {
+            let long = "Needs a second virtual cable;";
+            starts(Entry::Cable, cables, "Needs a second cable", long);
+        }
+        let long = "Uses the second virtual cable;";
+        starts(Entry::Cable, 2, "A second cable is installed", long);
+    }
+
+    #[test]
     fn entries_three_and_four_have_the_driver_designs_values_word_for_word() {
         // The driver design §4.1's table: what each of the two says on its own, and what they share.
-        let three = |line| value(Entry::FxsoundCrossfx, line);
-        let four = |line| value(Entry::FxsoundOther, line);
+        let three = |line| value(Entry::FxsoundCrossfx, line, 0);
+        let four = |line| value(Entry::FxsoundOther, line, 0);
         assert_eq!(three(Line::Needs), "FxSound LLC's driver, from setup");
         assert_eq!(four(Line::Needs), "FxSound driver from another program");
         assert_eq!(three(Line::Original), "Not installed beside it");
@@ -1253,26 +1325,26 @@ mod tests {
         // What the lane modes treat alike is the cable's: Windows 10, no application presets in
         // this version (item 3.6 is 1.2.0's), the same streams played unprocessed.
         for entry in [Entry::FxsoundCrossfx, Entry::FxsoundOther] {
-            assert_eq!(value(entry, Line::Windows10), "Yes");
-            assert_eq!(value(entry, Line::AppPresets), "Not in this version");
+            assert_eq!(value(entry, Line::Windows10, 0), "Yes");
+            assert_eq!(value(entry, Line::AppPresets, 0), "Not in this version");
             assert_eq!(
-                value(entry, Line::Unprocessed),
-                value(Entry::Cable, Line::Unprocessed)
+                value(entry, Line::Unprocessed, 0),
+                value(Entry::Cable, Line::Unprocessed, 0)
             );
             assert_eq!(
-                long_form(entry, Line::Unprocessed),
-                long_form(Entry::Cable, Line::Unprocessed)
+                long_form(entry, Line::Unprocessed, 0),
+                long_form(Entry::Cable, Line::Unprocessed, 0)
             );
         }
         // At most 35 characters in English (§4.1), and never the two entries' own labels.
         for entry in [Entry::FxsoundCrossfx, Entry::FxsoundOther] {
             for line in Line::ALL {
-                let text = value(entry, line);
+                let text = value(entry, line, 0);
                 assert!(text.chars().count() <= 35, "{entry} {line:?}: {text}");
             }
         }
         // The long forms, word for word.
-        let long = |entry, line| long_form(entry, line).unwrap();
+        let long = |entry, line| long_form(entry, line, 0).unwrap();
         assert_eq!(
             long(Entry::FxsoundCrossfx, Line::Needs),
             "FxSound LLC's signed driver, unmodified, installed by CrossFX's setup.exe or .msi"

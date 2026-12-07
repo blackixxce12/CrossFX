@@ -239,6 +239,11 @@ defaults:
 | **Focus** | Every slider sets `setWantsKeyboardFocus(true)` (`FxAudioControls.cpp:193`, `FxAudioSlider.cpp:39`, `FxBalanceSlider.cpp:39`) and draws the α-0.1 halo when focused | as cited |
 | **Cursor** | `PointingHandCursor` while enabled; effect sliders switch back to `NormalCursor` when disabled (`FxAudioControls.cpp:213-223`) | as cited |
 
+**The original changed this in 1.2.17**: a double-click resets every slider, band and frequency wheel,
+and the right button and a double-click reset the five effect sliders too. CrossFX does the same at
+every level of «Like the original FxSound LLC», except that the second press of the double-click
+moves nothing (`slider::double_press`), where JUCE's jumps to the pointer first.
+
 **The port departs on the thumb (0.4.0 audit #14).** A left press that lands on the thumb (within
 its 8 px radius of the centre) moves nothing until the pointer has moved 2 px sideways; from then on
 it is the absolute drag above. This holds on every slider: the thumb's radius is more than half a
@@ -247,7 +252,7 @@ centre moved them a whole step, and a value between two positions — an effect'
 `--master_gain=3` on the 2 dB interval — was snapped to one. A press on the track off the thumb still
 jumps.
 
-egui note: egui's `Response::double_clicked()` should be left unused here; implement
+egui note: egui's `Response::double_clicked()` is left unused here (`slider::double_press`); implement
 right-click-reset with `response.secondary_clicked()`, wheel with
 `ui.input(|i| i.raw_scroll_delta.y)` gated on `response.hovered()`, and drag with
 `response.drag_started()/dragged()` + `interact_pointer_pos()` so that press-to-jump works.
@@ -852,6 +857,11 @@ with their exact enable predicates (`model` = `FxModel`, `power_state` = `model.
 | `Always On Top` | always, ticked by current state | toggles always-on-top |
 | — separator — | | |
 | `Donate` | always | opens a PayPal URL |
+
+**The original added a button in 1.2.18**, and CrossFX has it since 1.1.1: while the preset has unsaved
+changes and the menu offers `Undo Preset Changes` (`UiState::undo_offered`), the preset list's closed
+box shows it left of the arrow (`combo::button_box`), in Pro and Lite and at every level of «Like the
+original FxSound LLC». The name gives way to it, the ` *` does not.
 
 **The port departs (0.4.0 audit #16, #17, #18, #20).** The table above is the original's. In the
 port:

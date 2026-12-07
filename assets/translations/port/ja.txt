@@ -118,7 +118,6 @@ countries: ja
 "Switch to Pro view" = "Pro 表示に切り替え"
 "Equalizer settings" = "イコライザー設定"
 "Effects" = "エフェクト"
-"Right-click to reset" = "右クリックでリセット"
 "Ctrl+Alt+drag to hear this band alone" = "Ctrl+Alt+ドラッグでこの帯域だけを聴く"
 "Recording Device Select" = "録音デバイスの選択"
 "Experimental" = "実験的機能"

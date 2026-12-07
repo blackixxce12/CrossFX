@@ -6,7 +6,7 @@
 //! a blur. Every bitmap of the icon is the drawing meant for its size drawn at that size, never
 //! another size resampled: the PNGs beside the drawings, which the packages install under
 //! `hicolor/<size>x<size>/apps`, every frame of `crossfx.exe`'s icon (`assets/windows/crossfx.ico`)
-//! and the window's icon on Windows. `examples/icons.rs` draws the files, and `tests/icons.rs`
+//! and the window's icon on Windows and X11. `examples/icons.rs` draws the files, and `tests/icons.rs`
 //! holds the ones in the tree to what [`pixmap`] draws.
 //!
 //! The tray's three icons are the same wave-X without the tile, one colour per state

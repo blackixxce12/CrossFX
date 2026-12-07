@@ -1281,8 +1281,9 @@ the original since 1.2.12: the band count, the master gain, the volume leveling,
 the balance and Restore Defaults. Each slider has the original's range and step, except that the
 master gain and the balance step by 1 dB where the original steps by 2, so every value
 `--master_gain` and `--balance` take can be set from the window too. The volume leveling reads its 0
-to 4 amount without the "dB" the original puts after it. A right-click puts any slider back to its
-default, the effects included (which it switches off), and every slider's tooltip says so. A press
+to 4 amount without the "dB" the original puts after it. A right-click or a
+double-click puts any slider back to its default, the effects included (which it switches off), and
+every slider's tooltip says so; the second press of a double-click moves nothing itself. A press
 on a slider's thumb moves nothing until the pointer does, where the original jumps to the pointer
 and can move the gain or the balance by a step, and one wheel notch is one step. Every title-bar
 button and the flip button say on hover what they do, and *Hide help tips* hides that too.
@@ -1795,9 +1796,8 @@ the volume leveling reads "dB", the light theme's power-off graphs turn white an
 vanish again, the slider fill overshoots as it did, a long preset name loses its ` *` with the cut,
 the equalizer's curve joins the band values with straight lines, the first and last wheels on five
 and ten bands turn one way from 62.5 Hz and 16 kHz (a band a preset already put further out stays
-there and can only come back in), a right-click on an effect slider moves it as a click does instead
-of switching the effect off, the tooltips are the original's own and no more (none on the title bar,
-the flip button or the level sliders, none of the right-click and solo lines), the Audio, General
+there and can only come back in), the tooltips are the original's own and no more (none on the title
+bar, the flip button or the level sliders, none of the reset and solo lines), the Audio, General
 and Help captions are set in the normal font and cut where their button ends, the language switch
 runs in the original's order (with the right names), and with the power off the preset list, the
 menu's preset items and the tray's preset menu go grey or away — the command line and D-Bus still

@@ -477,6 +477,20 @@ impl<'a> OutputKinds<'a> {
     }
 }
 
+/// How many cables among `endpoints` the microphone's lane could stand on
+/// ([`ModeFacts::microphone_cables`]): playback endpoints into one recording side are one cable.
+pub(crate) fn microphone_cables(endpoints: &[Endpoint]) -> u8 {
+    let mut twins: Vec<&str> = endpoints
+        .iter()
+        .filter(|endpoint| endpoint.direction == DeviceDirection::Output)
+        .filter_map(|render| capture_twin(render, endpoints))
+        .map(|twin| twin.id.as_str())
+        .collect();
+    twins.sort_unstable();
+    twins.dedup();
+    u8::try_from(twins.len()).unwrap_or(u8::MAX)
+}
+
 /// The sound-mode facts the endpoint list gives (the resolver's inputs,
 /// `crossfx_core::audio_mode`): entry 3's devnode working when one of its playback endpoints
 /// (`owned`) is listed, entry 4's when another FxSound playback endpoint is, and whether a cable's
@@ -500,6 +514,7 @@ pub(crate) fn lane_facts(endpoints: &[Endpoint], owned: &[String]) -> ModeFacts 
     let mut facts = ModeFacts {
         other_driver: working(fxsound(false)),
         cable: renders().any(|(kind, _)| kind.is_cable()),
+        microphone_cables: microphone_cables(endpoints),
         ..ModeFacts::default()
     };
     facts.crossfx_driver.devnode = working(fxsound(true));
@@ -1544,6 +1559,23 @@ pub(crate) mod tests {
                 ..hands_free
             }
         ));
+    }
+
+    #[test]
+    fn the_microphones_cables_are_those_with_a_recording_side_each_counted_once() {
+        let [playback, recording] = cable();
+        assert_eq!(microphone_cables(&[]), 0);
+        assert_eq!(microphone_cables(&[speakers(), microphone(), fxsound()]), 0);
+        assert_eq!(
+            microphone_cables(std::slice::from_ref(&playback)),
+            0,
+            "its recording side is disabled"
+        );
+        // VB-CABLE's two playback endpoints are one cable.
+        let mut all = vec![playback, cable_16ch(), recording];
+        assert_eq!(microphone_cables(&all), 1);
+        all.extend(cable_a());
+        assert_eq!(microphone_cables(&all), 2);
     }
 
     #[test]

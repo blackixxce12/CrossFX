@@ -118,7 +118,6 @@ countries: ar co es mx
 "Switch to Pro view" = "Cambiar a la vista Pro"
 "Equalizer settings" = "Ajustes del ecualizador"
 "Effects" = "Efectos"
-"Right-click to reset" = "Clic derecho para restablecer"
 "Ctrl+Alt+drag to hear this band alone" = "Ctrl+Alt+arrastrar para oír solo esta banda"
 "Recording Device Select" = "Seleccionar dispositivo de grabación"
 "Experimental" = "Experimental"

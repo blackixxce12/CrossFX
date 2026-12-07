@@ -932,25 +932,24 @@ fn effect_column(
         let mut value = state.effect(effect);
         // 0…10 in whole steps (`FxAudioControls.cpp:113`), and with Shift one stored value at a
         // time (0.4.0 audit #14): the eleven positions stand over 128 values a preset can store.
-        // A right-click switches the effect off, as it puts a level back to its neutral value on
-        // the other face: the original gives only `FxAudioSlider` and `FxBalanceSlider` the reset
-        // (`docs/spec/03-controls.md` §3.5), and CrossFX gives it these five too (0.4.0 audit R9).
+        // A right-click or a double-click switches the effect off, as it puts a level back to its
+        // neutral value on the other face: at every level of «Like the original FxSound LLC», since
+        // the original does so too from 1.2.17 on (0.4.0 audit R9; 1.2.16 did not).
         //
-        // At «Like the original FxSound LLC» = Interface and above the original's again: no
-        // right-click reset ([`WindowsLook::EffectReset`]), no word of one in the tip, and the fill
-        // painted as `drawLinearSlider` paints it ([`WindowsLook::SliderFill`]). On a microphone
-        // the five are inert at every level — no reset, and the tip says why — so there is nothing
-        // of CrossFX's own for Interface to keep on that lane.
+        // At Interface and above the original's otherwise: no word of the reset in the tip, and the
+        // fill painted as `drawLinearSlider` paints it ([`WindowsLook::SliderFill`]). On a
+        // microphone the five are inert at every level — no reset, and the tip says why — so there
+        // is nothing of CrossFX's own for Interface to keep on that lane.
         let steps = StoredSteps(effect, state.dsp_compat());
         let slider = FxSlider::new(&mut value, 0.0, scale::SLIDER_MAX, 1.0)
             .fine_steps(&steps)
             .default_value(0.0)
-            .reset_on_secondary_click(!state.windows_look(WindowsLook::EffectReset))
+            .resets(true)
             .fidelity(slider_fidelity(state))
             .enabled(enabled)
             .show(ui, rect, palette, assets, effect.key());
         let changed = slider.changed();
-        // The five help tips (`FxAudioControls.cpp:157-161`), with the right-click under them,
+        // The five help tips (`FxAudioControls.cpp:157-161`), with the reset under them,
         // cleared while the user has ticked "Hide help tips for audio controls" (`:169-176`). On a
         // microphone the tip is replaced rather than dropped: the question a greyed control raises
         // is "why", and the answer has to be somewhere the user is already looking.
@@ -1618,20 +1617,25 @@ mod tests {
 
     #[test]
     fn a_right_click_on_an_effect_switches_it_off_without_moving_it_to_the_pointer_first() {
-        // 0.4.0 audit R9: the original gives the reset to the level sliders only.
-        let mut harness = Harness::new(ThemeMode::Dark);
-        let state = state();
-        harness.settle(&state);
-        for effect in Effect::ALL {
-            let track = slider::track_rect(effects::slider_rect(column(), effect as usize));
-            let at = pos2(track.right() - 2.0, track.center().y);
-            let actions = press(&mut harness, &state, at, PointerButton::Secondary);
-            assert_eq!(
-                actions,
-                vec![UiAction::SetEffect(effect, 0.0)],
-                "{effect:?}"
-            );
+        // 0.4.0 audit R9; the original since 1.2.17, so at every level of «Like the original
+        // FxSound LLC».
+        for state in [state(), windows_state(), sound_state()] {
+            let mut harness = Harness::new(ThemeMode::Dark);
+            harness.settle(&state);
+            for effect in Effect::ALL {
+                let track = slider::track_rect(effects::slider_rect(column(), effect as usize));
+                let at = pos2(track.right() - 2.0, track.center().y);
+                let actions = press(&mut harness, &state, at, PointerButton::Secondary);
+                assert_eq!(
+                    actions,
+                    vec![UiAction::SetEffect(effect, 0.0)],
+                    "{effect:?}"
+                );
+            }
         }
+        let state = state();
+        let mut harness = Harness::new(ThemeMode::Dark);
+        harness.settle(&state);
         // An effect already off has nothing to reset.
         let mut off = state.clone();
         off.effects[Effect::Bass as usize] = 0.0;
@@ -1647,23 +1651,27 @@ mod tests {
         }
     }
 
+    fn sound_state() -> UiState {
+        UiState {
+            windows_parity: crossfx_core::WindowsParity::Sound,
+            ..state()
+        }
+    }
+
     #[test]
-    fn at_interface_a_right_click_on_an_effect_is_a_press_like_any_other_as_on_windows() {
-        // 0.4.0 audit R9 set back: the original gives the reset to the level sliders only, and a
-        // JUCE slider with no popup menu takes the right button as it takes the left — the thumb
-        // goes to the pointer — where CrossFX's right-click switches the effect off.
-        let mut harness = Harness::new(ThemeMode::Dark);
-        let state = windows_state();
-        harness.settle(&state);
-        for effect in Effect::ALL {
+    fn a_double_click_on_an_effect_switches_it_off_at_every_level() {
+        for state in [state(), windows_state(), sound_state()] {
+            let effect = Effect::Bass;
             let track = slider::track_rect(effects::slider_rect(column(), effect as usize));
-            let at = pos2(track.right() - 2.0, track.center().y);
-            let actions = press(&mut harness, &state, at, PointerButton::Secondary);
-            assert_eq!(
-                actions,
-                vec![UiAction::SetEffect(effect, 10.0)],
-                "{effect:?}"
-            );
+            let t = state.effect(effect) / scale::SLIDER_MAX;
+            assert!(t > 0.0, "an effect that is on");
+            let thumb = pos2(track.left() + track.width() * t, track.center().y);
+            let mut harness = Harness::new(ThemeMode::Dark);
+            harness.settle(&state);
+            let first = press(&mut harness, &state, thumb, PointerButton::Primary);
+            assert!(first.is_empty(), "{first:?}");
+            let second = press(&mut harness, &state, thumb, PointerButton::Primary);
+            assert_eq!(second, vec![UiAction::SetEffect(effect, 0.0)]);
         }
     }
 

@@ -1214,12 +1214,15 @@ fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
             // Each entry's seven values beside that column.
             for entry in Entry::ALL {
                 for (line, rect) in Line::ALL.into_iter().zip(rects.details) {
-                    check(
-                        &format!("a value of {entry} {line:?}"),
-                        &modes::value(entry, line),
-                        &small,
-                        mode_pane::value_rect(rect, column).width(),
-                    );
+                    // With no cable for the microphone, and with the two either mode can need.
+                    for cables in [0, 2] {
+                        check(
+                            &format!("a value of {entry} {line:?}"),
+                            &modes::value(entry, line, cables),
+                            &small,
+                            mode_pane::value_rect(rect, column).width(),
+                        );
+                    }
                 }
             }
             // "Details…" beside the longest action button.
@@ -1434,7 +1437,7 @@ fn the_worst_case_of_k24_paints_entry_threes_seven_values_a_reason_and_both_butt
                 i18n::tr(modes::DETAILS),
                 i18n::tr(button),
             ];
-            wanted.extend(Line::ALL.map(|line| modes::value(Entry::FxsoundCrossfx, line)));
+            wanted.extend(Line::ALL.map(|line| modes::value(Entry::FxsoundCrossfx, line, 0)));
             wanted.extend(Line::ALL.map(Line::caption));
             for text in wanted {
                 if !painted.contains(&text) {
@@ -1452,7 +1455,7 @@ fn every_language_keeps_crossfx_1_2_as_written_in_entry_ones_values_and_dialog()
     // "Needs" value of the APO entry and is in its Details paragraph, unchanged in every table.
     in_every_language(|code| {
         let mut found = Vec::new();
-        let needs = modes::value(Entry::Apo, Line::Needs);
+        let needs = modes::value(Entry::Apo, Line::Needs, 0);
         if needs != "CrossFX 1.2" {
             found.push(format!("{code}: Needs is {needs:?}"));
         }

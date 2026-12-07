@@ -4085,7 +4085,7 @@ impl App {
         PresetMenu {
             save_new: offered(PresetCommand::SaveAs(String::new())),
             overwrite: offered(PresetCommand::Overwrite),
-            undo: offered(PresetCommand::Undo),
+            undo: self.state.undo_offered(),
             rename: offered(PresetCommand::Rename(String::new())),
             delete: offered(PresetCommand::Delete),
             export: transfer,

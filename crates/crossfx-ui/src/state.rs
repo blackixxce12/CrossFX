@@ -621,6 +621,13 @@ impl UiState {
         self.power || !self.windows_look(WindowsLook::PresetsNeedPower)
     }
 
+    /// Whether "Undo Preset Changes" is offered: the menu's item and the preset list's button both
+    /// ask here.
+    #[must_use]
+    pub fn undo_offered(&self) -> bool {
+        self.presets_offered() && self.preset().is_some_and(|preset| preset.modified)
+    }
+
     /// Whose mapping of an effect slider to a stored value the window shows: the original's
     /// from «Like the original FxSound LLC» = Interface and sound on (Ambience's straight line,
     /// audit report #39), as the application reads and writes the values

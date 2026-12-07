@@ -120,7 +120,6 @@ countries: ir
 "Switch to Pro view" = "رفتن به نمای Pro"
 "Equalizer settings" = "تنظیمات اکولایزر"
 "Effects" = "افکت‌ها"
-"Right-click to reset" = "برای بازنشانی کلیک راست کنید"
 "Ctrl+Alt+drag to hear this band alone" = "برای شنیدن تنها این باند، با Ctrl+Alt بکشید"
 "Recording Device Select" = "انتخاب دستگاه ضبط"
 "Experimental" = "آزمایشی"

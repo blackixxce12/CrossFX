@@ -1230,6 +1230,7 @@ const MEAN_THE_ORIGINAL: [&str; 55] = [
     "FxSound device, while processing",
     "The FxSound device while CrossFX processes, given back when it stops",
     "Needs a virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes",
+    "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes",
     "CrossFX's setup does not install the driver while the original FxSound is installed, and never removes a driver while the original FxSound is installed",
     "Often the original FxSound's own device; CrossFX steps aside while it runs",
     "FxSound driver",

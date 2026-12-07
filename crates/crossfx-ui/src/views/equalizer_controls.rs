@@ -469,7 +469,7 @@ pub fn show(
         let mut value = before;
         let slider = FxSlider::new(&mut value, range.min, range.max, range.step)
             .default_value(range.default)
-            .reset_on_secondary_click(true)
+            .resets(true)
             .fidelity(super::pro::slider_fidelity(state))
             .enabled(enabled)
             .lit(level.in_path(state))
@@ -482,7 +482,7 @@ pub fn show(
         if slider.changed() && value != before {
             response.push(level.action(value));
         }
-        // The original has no tooltip here, and so nothing that tells of the right-click reset
+        // The original has no tooltip here, and so nothing that tells of the reset
         // (0.4.0 audit R9); "Hide help tips" hides it with the rest, and «Like the original FxSound
         // LLC» = Interface and above go without it as the original does. The microphone's levels
         // are CrossFX's own, with nothing in the original to follow, and keep theirs at every
@@ -1234,6 +1234,22 @@ mod tests {
             let actions = press(&mut harness, &state, target, PointerButton::Secondary);
             assert_eq!(actions, vec![expected], "row {row}");
         }
+    }
+
+    #[test]
+    fn a_double_click_puts_a_level_back_to_its_default_and_its_second_press_says_nothing_else() {
+        let mut harness = turned_over(ThemeMode::Dark);
+        let mut state = speakers();
+        harness.settle(&state);
+        let track = slider::track_rect(slider_rect(column(), 0));
+        let target = pos2(track.right() - 2.0, track.center().y);
+        let first = press(&mut harness, &state, target, PointerButton::Primary);
+        let Some(UiAction::SetMasterGain(gain)) = first.last() else {
+            panic!("{first:?}");
+        };
+        state.master_gain_db = *gain;
+        let second = press(&mut harness, &state, target, PointerButton::Primary);
+        assert_eq!(second, vec![UiAction::SetMasterGain(0.0)]);
     }
 
     #[test]

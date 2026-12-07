@@ -271,6 +271,7 @@ pub(crate) fn facts(
             endpoint.direction == DeviceDirection::Output
                 && endpoint.virtual_kind().is_some_and(VirtualKind::is_cable)
         }),
+        microphone_cables: super::endpoints::microphone_cables(endpoints),
         ..ModeFacts::default()
     };
     DriverFacts {

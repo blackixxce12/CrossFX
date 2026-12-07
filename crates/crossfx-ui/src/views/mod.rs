@@ -27,15 +27,15 @@ pub mod pro;
 pub mod speed;
 pub mod titlebar;
 
-use crate::assets::AssetCache;
+use crate::assets::{AssetCache, FxImage};
 use crate::layout;
 use crate::state::{PresetEntry, UiAction, UiResponse, UiState};
 use crate::theme::Palette;
 use crate::widgets::combo::SectionHeader;
-use crate::widgets::{EqInteraction, FxComboBox, VisualizerAnimation, combo};
+use crate::widgets::{EqInteraction, FxComboBox, IconButton, VisualizerAnimation, combo};
 use crossfx_core::i18n::tr;
 use crossfx_core::{AudioDevice, DeviceDirection, ViewMode, WindowsLook};
-use egui::{Pos2, Rect, Ui, Vec2};
+use egui::{CornerRadius, Pos2, Rect, Ui, Vec2};
 
 /// Which face of the Pro window's effect column is showing.
 ///
@@ -222,6 +222,11 @@ pub fn device_sections(devices: &[AudioDevice]) -> DeviceSections {
 /// At «Like the original FxSound LLC» = Interface and above both are the original's again: the list
 /// goes grey with the power ([`WindowsLook::PresetsNeedPower`]) and a long name is cut with its `*`
 /// ([`WindowsLook::ModifiedMarkCut`]).
+///
+/// A preset with unsaved changes has "Undo Preset Changes" in the closed box, left of the arrow, as
+/// in the original since 1.2.18: at every level, and whenever the menu offers it
+/// ([`UiState::undo_offered`]). The button takes room from the name, never from the mark: at
+/// Interface the mark is cut only where the original's box would cut it without the button.
 pub(crate) fn preset_combo(
     ui: &mut Ui,
     state: &UiState,
@@ -235,20 +240,71 @@ pub(crate) fn preset_combo(
         .iter()
         .map(|preset| combo::preset_label(&preset.name, preset.modified))
         .collect();
-    let keep = if state.windows_look(WindowsLook::ModifiedMarkCut) {
-        ""
-    } else {
-        combo::MODIFIED_SUFFIX
+    let undo = state.undo_offered();
+    let cut_by_the_original = || {
+        let room = combo::text_box(rect).width();
+        let font = crate::theme::semibold(combo::font_size(rect.height()));
+        state
+            .selected_preset
+            .and_then(|index| presets.get(index))
+            .is_some_and(|label| !combo::shows_whole(ui.painter(), label, font, room))
     };
+    let keep =
+        if state.windows_look(WindowsLook::ModifiedMarkCut) && (!undo || cut_by_the_original()) {
+            ""
+        } else {
+            combo::MODIFIED_SUFFIX
+        };
     let (combo, picked) = FxComboBox::new(&presets, state.selected_preset)
         .enabled(state.presets_offered())
         .keep_suffix(keep)
+        .button(undo)
         .separator_before(first_user_preset(&state.presets))
         .show(ui, rect, palette, assets, "preset_list");
     if let Some(index) = picked {
         response.push(UiAction::SelectPreset(index));
     }
+    if undo && !combo::is_open(ui.ctx(), &combo) {
+        undo_button(ui, state, palette, assets, rect, &combo, response);
+    }
     combo
+}
+
+/// The "Undo Preset Changes" button in the preset list's closed box, `rect`.
+fn undo_button(
+    ui: &mut Ui,
+    state: &UiState,
+    palette: Palette,
+    assets: &mut AssetCache,
+    rect: Rect,
+    combo: &egui::Response,
+    response: &mut UiResponse,
+) {
+    let place = combo::button_box(rect);
+    let label = tr("Undo Preset Changes");
+    let button = IconButton::new(FxImage::RestoreDefaultsButton)
+        .hover(FxImage::RestoreDefaultsButtonHover)
+        .edge_indent(4.0)
+        .min_hit_size(0.0)
+        .tooltip(&label)
+        .hide_tooltips(state.hide_tooltips)
+        .show(ui, place, palette, assets, "undo_preset_changes");
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    if button.has_focus() {
+        ui.painter().rect_stroke(
+            place,
+            CornerRadius::same(4),
+            egui::Stroke::new(1.0, combo::outline_colour(palette, None, true)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if button.clicked() {
+        // The button goes with the changes: the keyboard goes on from the list it stood in.
+        if button.has_focus() {
+            combo.request_focus();
+        }
+        response.push(UiAction::UndoPresetChanges);
+    }
 }
 
 /// What a microphone picker says on hover while it shows a Bluetooth headset's microphone
@@ -1286,6 +1342,140 @@ mod tests {
             [(combo::preset_label(long, true), true)],
             "one label, cut with its mark"
         );
+    }
+
+    /// A preset list showing `name`, its changes unsaved or not.
+    fn preset_state(view: ViewMode, name: &str, modified: bool) -> UiState {
+        UiState {
+            view,
+            presets: vec![PresetEntry {
+                name: name.to_owned(),
+                factory: false,
+                modified,
+            }],
+            selected_preset: Some(0),
+            ..UiState::default()
+        }
+    }
+
+    fn preset_box(view: ViewMode) -> Rect {
+        match view {
+            ViewMode::Pro => crate::layout::pro::preset_combo(),
+            ViewMode::Lite => crate::layout::lite::preset_combo(),
+        }
+    }
+
+    #[test]
+    fn a_changed_preset_has_an_undo_button_in_its_closed_box_that_does_not_open_the_list() {
+        use crossfx_core::WindowsParity;
+        let undo = [UiAction::UndoPresetChanges];
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            let at = combo::button_box(preset_box(view)).center();
+            for parity in WindowsParity::SLIDER_LEVELS {
+                let state = UiState {
+                    windows_parity: parity,
+                    ..preset_state(view, "Rock", true)
+                };
+                let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+                harness.settle(&state);
+                assert_eq!(harness.click(&state, at), undo, "{view:?} {parity:?}");
+                assert_eq!(harness.click(&state, at), undo, "no list came up over it");
+
+                // With the power off it goes where the menu's item goes grey.
+                let off = UiState {
+                    power: false,
+                    ..state
+                };
+                let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+                harness.settle(&off);
+                let sent = harness.click(&off, at);
+                assert_eq!(!sent.is_empty(), off.undo_offered(), "{view:?} {parity:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn without_changes_or_with_the_list_open_there_is_no_undo_button() {
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            let rect = preset_box(view);
+            let at = combo::button_box(rect).center();
+            let clean = preset_state(view, "Rock", false);
+            let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+            harness.settle(&clean);
+            assert!(harness.click(&clean, at).is_empty(), "it opened the list");
+
+            let changed = preset_state(view, "Rock", true);
+            let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+            harness.settle(&changed);
+            harness.click(&changed, rect.left_center() + egui::vec2(20.0, 0.0));
+            harness.settle(&changed);
+            assert!(harness.click(&changed, at).is_empty(), "it closed the list");
+            harness.settle(&changed);
+            assert_eq!(
+                harness.click(&changed, at),
+                [UiAction::UndoPresetChanges],
+                "and the button is back"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_goes_from_the_preset_list_to_the_undo_button_and_enter_presses_it() {
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let state = preset_state(ViewMode::Pro, "Rock", true);
+        let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+        harness.settle(&state);
+        let mut sent = Vec::new();
+        for _ in 0..40 {
+            harness.frame(&state, vec![key(egui::Key::Tab)]);
+            harness.frame(&state, Vec::new());
+            let focused = harness.ctx.memory(egui::Memory::focused);
+            if focused == Some(egui::Id::unique("fx_icon_button").with("undo_preset_changes")) {
+                sent = harness.frame(&state, vec![key(egui::Key::Enter)]).0;
+                harness.frame(&state, Vec::new());
+                break;
+            }
+        }
+        assert_eq!(sent, [UiAction::UndoPresetChanges]);
+        assert_eq!(
+            harness.ctx.memory(egui::Memory::focused),
+            Some(egui::Id::unique("fx_combo_box").with("preset_list"))
+        );
+    }
+
+    #[test]
+    fn the_undo_button_never_takes_the_mark_of_a_name_the_box_would_hold() {
+        use crossfx_core::WindowsParity;
+        // Whole in the box's own room, too long beside the button.
+        let name = "Evening Headphones";
+        for parity in WindowsParity::SLIDER_LEVELS {
+            let rect = preset_box(ViewMode::Lite);
+            let state = UiState {
+                windows_parity: parity,
+                ..preset_state(ViewMode::Lite, name, true)
+            };
+            let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+            let shapes = harness.settle(&state);
+            let mark = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == combo::MODIFIED_SUFFIX => {
+                        Some(clipped.shape.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{parity:?}: no mark"));
+            assert!(
+                mark.right() <= combo::button_box(rect).left(),
+                "{parity:?}: {mark:?}"
+            );
+        }
     }
 
     #[test]

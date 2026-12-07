@@ -204,16 +204,26 @@ pub fn logo_rect(title_bar: Rect) -> Rect {
     Align2::LEFT_CENTER.align_size_within_rect(vec2(ICON_WIDTH, ICON_HEIGHT), title_bar)
 }
 
-/// Where a named window's title text goes: from the left of the bar, filling it up to the close
-/// button.
-///
-/// The original puts its bars logo in front of the title, 14 points tall, and starts the text two
-/// points after it (`FxWindow.cpp:280-283`). The bars are FxSound LLC's, not CrossFX's, so the
-/// title starts where they did.
+/// The side of CrossFX's glyph in front of a named window's title: the original's bars logo stands
+/// there, as tall (`FxWindow.cpp:280-283`).
+pub const TITLE_GLYPH_SIZE: f32 = 14.0;
+/// What the title keeps clear of the glyph.
+const TITLE_GLYPH_GAP: f32 = 6.0;
+
+/// Where a named window shows CrossFX's glyph: at the left of the bar, in the middle of its height.
+#[must_use]
+pub fn title_glyph_rect(title_bar: Rect) -> Rect {
+    Align2::LEFT_CENTER.align_size_within_rect(Vec2::splat(TITLE_GLYPH_SIZE), title_bar)
+}
+
+/// Where a named window's title text goes: after the glyph, filling the bar up to the close button.
 #[must_use]
 pub fn title_text_rect(title_bar: Rect) -> Rect {
     Rect::from_min_max(
-        title_bar.min,
+        pos2(
+            title_glyph_rect(title_bar).right() + TITLE_GLYPH_GAP,
+            title_bar.top(),
+        ),
         pos2(close_button_rect(title_bar).left(), title_bar.bottom()),
     )
 }
@@ -291,7 +301,7 @@ pub struct ChromeResponse {
 ///
 /// Constructed with a title for the three big dialogs (`"Settings"`, `"Import Presets"`,
 /// `"Export Presets"`) and without one for the message boxes, which is what selects between the
-/// title text and the wordmark (`FxWindow.cpp:270-284`).
+/// title text with CrossFX's glyph and the wordmark (`FxWindow.cpp:270-284`).
 pub struct DialogChrome<'a> {
     title: Option<&'a str>,
     draggable: bool,
@@ -397,6 +407,11 @@ impl<'a> DialogChrome<'a> {
                 palette.color(FxColor::HighlightedText),
             ),
             Some(text) => {
+                wordmark::paint_glyph(
+                    ui.painter(),
+                    title_glyph_rect(title_bar),
+                    palette.color(FxColor::HighlightedText),
+                );
                 draw_truncated(
                     ui.painter(),
                     text,
@@ -937,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn a_nameless_window_shows_the_wordmark_and_a_named_one_its_title_from_the_left() {
+    fn a_nameless_window_shows_the_wordmark_and_a_named_one_its_title_after_the_glyph() {
         let outer = Rect::from_min_size(pos2(0.0, 0.0), outer_size(vec2(600.0, 510.0)));
         let bar = title_bar_rect(outer);
 
@@ -948,14 +963,17 @@ mod tests {
         assert!((logo.left() - bar.left()).abs() < 1e-4);
         assert!((logo.center().y - bar.center().y).abs() < 1e-4);
 
-        // A named window's title starts where the original's bars logo stood…
-        assert!((title_text_rect(bar).left() - bar.left()).abs() < 1e-4);
+        // A named window's glyph stands where the original's bars logo stood, the title after it…
+        let glyph = title_glyph_rect(bar);
+        assert!((glyph.left() - bar.left()).abs() < 1e-4);
+        assert!((glyph.center().y - bar.center().y).abs() < 1e-4);
+        assert!(title_text_rect(bar).left() > glyph.right());
         // …and never runs under the close button.
         assert!(title_text_rect(bar).right() <= close_button_rect(bar).left() + 1e-4);
     }
 
     #[test]
-    fn a_message_box_shows_crossfx_mark_and_a_named_window_only_its_title() {
+    fn a_message_box_shows_crossfx_mark_and_a_named_window_its_glyph_and_title() {
         // The original's logotype and bars are FxSound LLC's: CrossFX's windows show neither. A
         // window with no name shows CrossFX's mark there, its glyph and its name.
         let ctx = test_context();
@@ -983,23 +1001,22 @@ mod tests {
                 .filter(|clipped| matches!(clipped.shape, egui::Shape::Circle(_)))
                 .map(|clipped| clipped.shape.visual_bounding_rect())
                 .collect();
-            if title.is_none() {
-                // The glyph at the left of the logotype's box, the name after it, both in it.
+            assert_eq!(caps.len(), 4, "{title:?}: the glyph's four ends");
+            let glyph = caps.iter().fold(Rect::NOTHING, |all, cap| all.union(*cap));
+            // The glyph at the left of its box, the text after it.
+            let place = if title.is_none() {
                 let logo = logo_rect(bar);
                 assert!(logo.expand(1.0).contains_rect(*rect), "{rect:?}");
-                assert_eq!(caps.len(), 4, "the glyph's four ends");
-                let glyph = caps.iter().fold(Rect::NOTHING, |all, cap| all.union(*cap));
-                assert!(logo.contains_rect(glyph), "{glyph:?} in {logo:?}");
-                assert!((glyph.left() - logo.left()).abs() <= 0.5, "{glyph:?}");
-                assert!(glyph.right() < rect.left(), "{glyph:?} before {rect:?}");
+                logo
             } else {
-                // A title from the bar's left, and no glyph.
-                assert!(
-                    (rect.left() - bar.left()).abs() <= 1.0,
-                    "{title:?}: {rect:?} in {bar:?}"
-                );
-                assert!(caps.is_empty(), "{title:?}: {caps:?}");
-            }
+                title_glyph_rect(bar)
+            };
+            assert!(
+                place.expand(0.1).contains_rect(glyph),
+                "{glyph:?} in {place:?}"
+            );
+            assert!((glyph.left() - place.left()).abs() <= 0.5, "{glyph:?}");
+            assert!(glyph.right() < rect.left(), "{glyph:?} before {rect:?}");
             // No artwork at all: the frame, its rule, the glyph and the ✕ are shapes, the rest
             // text.
             assert!(

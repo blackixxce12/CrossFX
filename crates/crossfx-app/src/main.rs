@@ -1160,8 +1160,7 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
         .with_decorations(false)
         // Needed for the 21 px rounded corners not to be filled in black.
         .with_transparent(true);
-    #[cfg(windows)]
-    let viewport = with_windows_icon(viewport);
+    let viewport = with_own_icon(viewport);
     eframe::NativeOptions {
         viewport,
         // See the module docs: on Linux vsync blocks the main thread on a workspace the
@@ -1182,15 +1181,27 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
     }
 }
 
-/// CrossFX's icon on the window, for its taskbar button and Alt+Tab. A desktop on Linux finds the
-/// icon through the app id above; Windows takes it from the window itself, and eframe puts egui's
-/// own logo there when it is given none. eframe makes the window's big and small icons by scaling
+/// The size of the icon a window on Linux carries, in pixels.
+#[cfg(not(windows))]
+const X11_ICON_SIZE: u32 = 64;
+
+/// CrossFX's icon on the window, for its taskbar button and Alt+Tab: every window CrossFX opens is
+/// this one, Settings and the preset windows being drawn in it.
+///
+/// On Linux a desktop finds the icon through the app id above. An X11 panel or window manager that
+/// knows nothing of desktop files takes it from the window (`_NET_WM_ICON`), which had none before
+/// 1.1.1; Wayland has no use for it.
+///
+/// Windows takes it from the window itself, and eframe puts egui's own logo there when it is given
+/// none. eframe makes the window's big and small icons by scaling
 /// the one picture it is given, so it is given the big one, drawn at that size from the drawing
 /// meant for that size (`crossfx_app::icon`): the big icon, the taskbar's, is then the drawing
 /// itself, and the small one is scaled from it rather than from a 256-pixel picture.
-#[cfg(windows)]
-fn with_windows_icon(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
+fn with_own_icon(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    #[cfg(windows)]
     let size = crossfx_app::win::big_icon_size();
+    #[cfg(not(windows))]
+    let size = X11_ICON_SIZE;
     match crossfx_app::icon::rgba(size) {
         Some(rgba) => viewport.with_icon(Arc::new(egui::IconData {
             rgba,
@@ -1198,7 +1209,7 @@ fn with_windows_icon(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
             height: size,
         })),
         None => {
-            log::warn!("the window keeps eframe's icon: CrossFX's could not be drawn at {size} px");
+            log::warn!("the window has no icon of CrossFX's: it could not be drawn at {size} px");
             viewport
         }
     }
@@ -5634,6 +5645,18 @@ mod vsync_tests {
         assert_eq!(
             options.viewport.app_id.as_deref(),
             Some("io.github.blackixxce12.CrossFX")
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_window_carries_crossfx_own_icon_for_an_x11_panel() {
+        let options = native_options(ViewMode::Pro);
+        let icon = options.viewport.icon.expect("an icon of CrossFX's own");
+        assert_eq!((icon.width, icon.height), (X11_ICON_SIZE, X11_ICON_SIZE));
+        assert_eq!(
+            Some(&icon.rgba),
+            crossfx_app::icon::rgba(X11_ICON_SIZE).as_ref()
         );
     }
 }

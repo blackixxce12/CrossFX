@@ -20,11 +20,12 @@
 //! ## Interaction
 //!
 //! None of the sliders customise JUCE's defaults, so: clicking the track jumps to that position
-//! and starts a drag, the wheel steps by the interval, the arrow keys step by the interval, and
-//! **double-click does nothing** — the original has no double-click-to-reset. Right-click resets to
-//! the default on the audio sliders and on balance, and — a CrossFX addition (0.4.0 audit R9) — on
-//! the five effect sliders too, which the original leaves without it; every slider's tooltip says
-//! so ([`RESET_TIP`]), since nothing else would.
+//! and starts a drag, the wheel steps by the interval, the arrow keys step by the interval.
+//! A right-click or a double-click resets to the default, on the audio sliders, on balance and on
+//! the five effect sliders, as in the original since 1.2.17 (1.2.16 had the right-click alone, and
+//! not on the effects; CrossFX gave them it in the 0.4.0 audit, R9). Every slider's tooltip says so
+//! ([`RESET_TIP`]), since nothing else would. The second press of a double-click moves nothing
+//! ([`double_press`]), where the original's jumps to the pointer before its reset.
 //!
 //! Two departures (0.4.0 audit #14). On **every** slider a press on the thumb moves nothing until
 //! the pointer does, where JUCE jumps to the pointer there too: a value can sit between a
@@ -107,7 +108,7 @@ pub struct FxSlider<'a> {
     default: f32,
     enabled: bool,
     lit: bool,
-    reset_on_secondary_click: bool,
+    resets: bool,
     fidelity: Fidelity,
     track: Track,
     fine: Option<&'a dyn FineSteps>,
@@ -124,7 +125,7 @@ impl<'a> FxSlider<'a> {
             default: min,
             enabled: true,
             lit: true,
-            reset_on_secondary_click: false,
+            resets: false,
             fidelity: Fidelity::default(),
             track: Track::default(),
             fine: None,
@@ -139,20 +140,18 @@ impl<'a> FxSlider<'a> {
         self
     }
 
-    /// The value a right-click resets to. Only meaningful with
-    /// [`FxSlider::reset_on_secondary_click`].
+    /// The value a reset goes to. Only meaningful with [`FxSlider::resets`].
     #[must_use]
     pub fn default_value(mut self, default: f32) -> Self {
         self.default = default;
         self
     }
 
-    /// Enable right-click-to-reset, which `FxAudioSlider` and `FxBalanceSlider` have, and which
-    /// CrossFX gives the five effect sliders too (0.4.0 audit R9). A slider with it should say so
-    /// in its tooltip ([`with_reset_tip`]).
+    /// Let a right-click and a double-click put the slider back to its default, as in the
+    /// original. A slider with it should say so in its tooltip ([`with_reset_tip`]).
     #[must_use]
-    pub fn reset_on_secondary_click(mut self, reset: bool) -> Self {
-        self.reset_on_secondary_click = reset;
+    pub fn resets(mut self, resets: bool) -> Self {
+        self.resets = resets;
         self
     }
 
@@ -204,7 +203,7 @@ impl<'a> FxSlider<'a> {
             default,
             enabled,
             lit,
-            reset_on_secondary_click,
+            resets,
             fidelity,
             track: style,
             fine,
@@ -232,8 +231,13 @@ impl<'a> FxSlider<'a> {
             // `FxAudioSlider` and `FxBalanceSlider` take the right button for themselves and never
             // hand it to `Slider::mouseDown` (`FxAudioSlider.cpp:74-87`), so a right-click on them
             // resets without first dragging the thumb to the pointer.
-            let resetting = reset_on_secondary_click
-                && ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
+            let resetting =
+                resets && ui.input(|i| i.pointer.button_down(egui::PointerButton::Secondary));
+            let double = if resets {
+                double_press(ui, &response, true)
+            } else {
+                DoublePress::default()
+            };
             // Shift asks for the fine values, where the slider has them.
             let fine = fine.filter(|_| ui.input(|i| i.modifiers.shift));
 
@@ -241,6 +245,7 @@ impl<'a> FxSlider<'a> {
             // JUCE's `snapsToMousePos` default — except a press on the thumb, which holds the
             // value until the pointer moves (see the module documentation).
             if !resetting
+                && !double.held
                 && response.is_pointer_button_down_on()
                 && let Some(pointer) = response.interact_pointer_pos()
                 && !held_on_thumb(ui, id, rect, track, (*value - min) / span, pointer)
@@ -253,7 +258,7 @@ impl<'a> FxSlider<'a> {
                 interacted = true;
             }
 
-            if reset_on_secondary_click && response.secondary_clicked() {
+            if resets && (response.secondary_clicked() || double.clicked) {
                 new_value = default;
                 interacted = true;
             }
@@ -322,9 +327,111 @@ impl<'a> FxSlider<'a> {
     }
 }
 
-/// What a slider that resets on a right-click adds to its tooltip (0.4.0 audit R9): the reset is
-/// invisible otherwise, and nobody finds a gesture nothing mentions.
-pub const RESET_TIP: &str = "Right-click to reset";
+/// What a double-click on a control that resets has come to in this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct DoublePress {
+    /// The button is down on the second press and has not moved away: the value stays as it is.
+    pub held: bool,
+    /// The second press was let go as a click: reset.
+    pub clicked: bool,
+}
+
+/// How long after a click another press still makes it a double-click, in seconds. Windows counts
+/// half a second from press to press; this runs from the first release.
+const DOUBLE_PRESS_SECS: f64 = 0.4;
+
+/// What [`double_press`] keeps about one control.
+#[derive(Debug, Clone, Copy, Default)]
+struct Presses {
+    /// Where and when the last click on the control ended.
+    click: Option<(egui::Pos2, f64)>,
+    /// The press the button is down on.
+    press: Option<Press>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    origin: egui::Pos2,
+    /// It follows a click at the same place.
+    second: bool,
+    /// The pointer has left the place: a drag, for good.
+    moved: bool,
+    /// It means something else ([`double_press`]'s `counts`).
+    void: bool,
+}
+
+/// The double-click that resets a control a press otherwise moves.
+///
+/// egui's own `double_clicked` knows the second click only when it is over, after the press has
+/// taken the value to the pointer, and it asks nothing about the first: a quick click on each of two
+/// neighbouring bands would be one. Here both clicks are on `response`, at the same place, and the
+/// second press is known as it starts, so that nothing but the reset is heard of it. A third quick
+/// click resets again instead of jumping.
+///
+/// `counts` is false while a press means something else (a solo); such a press is neither of the
+/// two clicks.
+pub(crate) fn double_press(ui: &Ui, response: &Response, counts: bool) -> DoublePress {
+    let key = response.id.with("double_press");
+    let mut presses = ui.data(|d| d.get_temp::<Presses>(key)).unwrap_or_default();
+    let reach = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let (now, primary_down, origin, pointer) = ui.input(|i| {
+        (
+            i.time,
+            i.pointer.primary_down(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+        )
+    });
+    let mut double = DoublePress::default();
+    let follows = |click: Option<(egui::Pos2, f64)>, at: egui::Pos2| {
+        click.is_some_and(|(place, then)| {
+            now - then < DOUBLE_PRESS_SECS && place.distance(at) <= reach
+        })
+    };
+    if !counts {
+        presses.click = None;
+    }
+
+    if response.clicked_by(egui::PointerButton::Primary) {
+        let press = presses.press.take();
+        let at = pointer.unwrap_or_else(|| response.rect.center());
+        // A press and its release in one frame were never seen as a press.
+        let second = press.map_or_else(|| follows(presses.click, at), |press| press.second);
+        let void = !counts || press.is_some_and(|press| press.void);
+        double.clicked = second && !void;
+        presses.click = (!void).then_some((at, now));
+    } else if response.clicked_by(egui::PointerButton::Secondary) {
+        presses.click = None;
+    }
+
+    if primary_down && response.is_pointer_button_down_on() {
+        if let Some(origin) = origin {
+            let mut press = presses
+                .press
+                .filter(|press| press.origin == origin)
+                .unwrap_or_else(|| Press {
+                    origin,
+                    second: follows(presses.click, origin),
+                    moved: false,
+                    void: false,
+                });
+            press.void |= !counts;
+            press.moved |= pointer.is_some_and(|pointer| pointer.distance(origin) > reach);
+            double.held = press.second && !press.moved && !press.void;
+            presses.press = Some(press);
+        }
+    } else if presses.press.take().is_some() {
+        // A drag came to its end: the click before it is no longer half of anything.
+        presses.click = None;
+    }
+
+    ui.data_mut(|d| d.insert_temp(key, presses));
+    double
+}
+
+/// What a slider that resets on a right-click or a double-click adds to its tooltip (0.4.0 audit
+/// R9): the reset is invisible otherwise, and nobody finds a gesture nothing mentions.
+pub const RESET_TIP: &str = "Right-click or double-click to reset";
 
 /// A slider's tooltip with [`RESET_TIP`] under it, translated; [`RESET_TIP`] alone for a slider
 /// with nothing else to say.
@@ -690,6 +797,7 @@ mod tests {
         assets: crate::assets::AssetCache,
         value: f32,
         fine: Option<&'static dyn FineSteps>,
+        resets: bool,
     }
 
     impl Rig {
@@ -699,6 +807,7 @@ mod tests {
                 assets: crate::assets::AssetCache::new(),
                 value,
                 fine: None,
+                resets: false,
             }
         }
 
@@ -717,9 +826,10 @@ mod tests {
                 assets,
                 value,
                 fine,
+                resets,
             } = self;
             let mut output = ctx.run_ui(input, |ui| {
-                let mut slider = FxSlider::new(value, min, max, step);
+                let mut slider = FxSlider::new(value, min, max, step).resets(*resets);
                 if let Some(fine) = *fine {
                     slider = slider.fine_steps(fine);
                 }
@@ -732,6 +842,96 @@ mod tests {
     }
 
     const GAIN: (f32, f32, f32) = (-20.0, 20.0, 1.0);
+
+    fn primary(at: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A slider that resets, with the pointer over it at `at`.
+    fn resetting(value: f32, at: egui::Pos2) -> Rig {
+        let mut rig = Rig::new(value);
+        rig.resets = true;
+        rig.frame(EFFECT, vec![egui::Event::PointerMoved(at)]);
+        rig
+    }
+
+    /// Press and let go at `at`, the value after each.
+    fn click(rig: &mut Rig, at: egui::Pos2) -> [f32; 2] {
+        [true, false].map(|pressed| {
+            let events = vec![egui::Event::PointerMoved(at), primary(at, pressed)];
+            rig.frame(EFFECT, events);
+            rig.value
+        })
+    }
+
+    fn on_track(t: f32) -> egui::Pos2 {
+        let track = track_rect(slider_rect());
+        pos2(track.left() + track.width() * t, track.center().y)
+    }
+
+    #[test]
+    fn a_double_click_resets_and_its_second_press_moves_nothing() {
+        // Five points from where the first click put the thumb, the second press would be a step
+        // on its own; it and a third only reset.
+        let first = on_track(0.74);
+        let second = first + vec2(5.0, 0.0);
+        let mut rig = resetting(2.0, first);
+        assert_eq!(click(&mut rig, first), [7.0, 7.0]);
+        assert_eq!(click(&mut rig, second), [7.0, 0.0]);
+        assert_eq!(click(&mut rig, second), [0.0, 0.0], "a third");
+    }
+
+    #[test]
+    fn a_double_click_on_the_thumb_is_heard_as_the_reset_alone() {
+        let at = on_track(0.4) + vec2(3.0, 0.0);
+        let mut rig = resetting(4.0, at);
+        assert_eq!(click(&mut rig, at), [4.0, 4.0]);
+        assert_eq!(click(&mut rig, at), [4.0, 0.0]);
+    }
+
+    #[test]
+    fn two_clicks_apart_in_place_or_time_are_two_clicks() {
+        let (here, there) = (on_track(0.3), on_track(0.8));
+        let mut rig = resetting(0.0, here);
+        assert_eq!(click(&mut rig, here), [3.0, 3.0]);
+        assert_eq!(click(&mut rig, there), [8.0, 8.0]);
+        // 0.4 s of frames at egui's sixtieth.
+        for _ in 0..25 {
+            rig.frame(EFFECT, Vec::new());
+        }
+        assert_eq!(click(&mut rig, there), [8.0, 8.0]);
+    }
+
+    #[test]
+    fn a_second_press_that_moves_away_is_a_drag() {
+        let at = on_track(0.5);
+        let mut rig = resetting(5.0, at);
+        click(&mut rig, at);
+        rig.frame(EFFECT, vec![primary(at, true)]);
+        let away = on_track(0.8);
+        rig.frame(EFFECT, vec![egui::Event::PointerMoved(away)]);
+        assert_eq!(rig.value, 8.0);
+        rig.frame(EFFECT, vec![egui::Event::PointerMoved(at)]);
+        assert_eq!(rig.value, 5.0, "back at its start it is a drag still");
+        rig.frame(EFFECT, vec![primary(at, false)]);
+        assert_eq!(rig.value, 5.0);
+        // And the click after it is the first of a new pair.
+        assert_eq!(click(&mut rig, at), [5.0, 5.0]);
+    }
+
+    #[test]
+    fn a_slider_without_a_reset_takes_a_double_click_as_two_clicks() {
+        let at = on_track(0.7);
+        let mut rig = resetting(0.0, at);
+        rig.resets = false;
+        click(&mut rig, at);
+        assert_eq!(click(&mut rig, at), [7.0, 7.0]);
+    }
 
     /// An effect-like slider: whole positions 0 to 10, and fine values between them.
     const EFFECT: (f32, f32, f32) = (0.0, 10.0, 1.0);
@@ -996,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn the_right_click_reset_is_named_under_a_tooltip_or_alone() {
+    fn the_reset_is_named_under_a_tooltip_or_alone() {
         assert_eq!(with_reset_tip(None), RESET_TIP);
         assert_eq!(with_reset_tip(Some("")), RESET_TIP);
         assert_eq!(

@@ -302,7 +302,7 @@ pub enum WindowsLook {
     ModifiedMarkCut,
     /// Only the tooltips the original has (#27 and the tips CrossFX added to the original's
     /// controls): none on the title bar's buttons, the card's flip button or the level sliders,
-    /// and no line about a right-click reset or the solo. CrossFX's own features, the microphone
+    /// and no line about the reset or the solo. CrossFX's own features, the microphone
     /// lane among them, keep theirs.
     WindowsTooltips,
     /// The original's three tabs of Settings caption themselves in the normal font on one line,
@@ -321,10 +321,6 @@ pub enum WindowsLook {
     /// The equalizer's curve is the straight line through the bands' gains, not the response
     /// that plays (R8).
     CurveThroughBands,
-    /// A right-click does not reset an effect slider (R9): it presses it as the left button does,
-    /// as a JUCE slider takes it. The level sliders and the bands keep their reset, which the
-    /// original has.
-    EffectReset,
     /// The language switch runs in the original's order (#28): the order only, never its wrong
     /// names.
     LanguageOrder,
@@ -334,7 +330,7 @@ pub enum WindowsLook {
 
 impl WindowsLook {
     /// Every row, in the audit's order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 12] = [
         Self::LevelSteps,
         Self::LevelingUnit,
         Self::Palette,
@@ -345,7 +341,6 @@ impl WindowsLook {
         Self::EndBandWheels,
         Self::PresetsNeedPower,
         Self::CurveThroughBands,
-        Self::EffectReset,
         Self::LanguageOrder,
         Self::TrayNames,
     ];
@@ -365,7 +360,6 @@ impl WindowsLook {
             | Self::EndBandWheels
             | Self::PresetsNeedPower
             | Self::CurveThroughBands
-            | Self::EffectReset
             | Self::LanguageOrder
             | Self::TrayNames => ParityClass::Interface,
         }
@@ -385,7 +379,6 @@ impl WindowsLook {
             Self::EndBandWheels => "R6",
             Self::PresetsNeedPower => "R7",
             Self::CurveThroughBands => "R8",
-            Self::EffectReset => "R9",
             Self::LanguageOrder => "#28",
             Self::TrayNames => "#31",
         }

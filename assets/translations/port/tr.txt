@@ -118,7 +118,6 @@ countries: tr
 "Switch to Pro view" = "Pro görünümüne geç"
 "Equalizer settings" = "Ekolayzır ayarları"
 "Effects" = "Efektler"
-"Right-click to reset" = "Sıfırlamak için sağ tıklayın"
 "Ctrl+Alt+drag to hear this band alone" = "Yalnızca bu bandı duymak için Ctrl+Alt ile sürükleyin"
 "Recording Device Select" = "Kayıt Cihazı Seçimi"
 "Experimental" = "Deneysel"

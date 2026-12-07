@@ -120,7 +120,6 @@ countries: it
 "Switch to Pro view" = "Passa alla vista Pro"
 "Equalizer settings" = "Impostazioni dell'equalizzatore"
 "Effects" = "Effetti"
-"Right-click to reset" = "Clic destro per ripristinare"
 "Ctrl+Alt+drag to hear this band alone" = "Ctrl+Alt+trascina per ascoltare solo questa banda"
 "Recording Device Select" = "Seleziona dispositivo di registrazione"
 "Experimental" = "Sperimen{-}tale"

@@ -31,11 +31,10 @@
 //!
 //! ## Save and undo
 //!
-//! There are deliberately **no save or undo affordances next to the box** (`docs/spec/03-controls.md`
-//! §8.5). `Save New Preset`, `Overwrite Existing Preset` and `Undo Preset Changes` all live in the
-//! hamburger menu, each with its own enable predicate (`FxMainWindow.cpp:509-551`), and the only
-//! trace of them in the combo is the `*` that [`preset_label`] appends while a preset is modified.
-//! A widget that grew its own save button would put the control in two places at once.
+//! `Save New Preset`, `Overwrite Existing Preset` and `Undo Preset Changes` live in the hamburger
+//! menu, each with its own enable predicate (`FxMainWindow.cpp:509-551`, `docs/spec/03-controls.md`
+//! §8.5). The preset list has a button for the last one besides, as the original's since 1.2.18: the
+//! view draws it in [`button_box`], and [`FxComboBox::button`] keeps the label clear of it.
 //!
 //! ## Section headers **(CrossFX addition)**
 //!
@@ -183,6 +182,26 @@ pub fn text_box(rect: Rect) -> Rect {
             rect.right() - TEXT_RIGHT_INSET,
             rect.bottom() - TEXT_Y_INSET,
         ),
+    )
+}
+
+/// The side of a button in the closed box ([`FxComboBox::button`]), hit area included.
+pub const BUTTON_SIZE: f32 = 24.0;
+/// What the button keeps clear of the arrow.
+const BUTTON_GAP: f32 = 4.0;
+/// What the label keeps clear of the button.
+const BUTTON_TEXT_GAP: f32 = 2.0;
+
+/// Where a button stands in the closed box: left of the arrow, in the middle of the height
+/// **(CrossFX addition)**.
+#[must_use]
+pub fn button_box(rect: Rect) -> Rect {
+    Rect::from_center_size(
+        pos2(
+            arrow_box(rect).left() - BUTTON_GAP - BUTTON_SIZE / 2.0,
+            rect.center().y,
+        ),
+        Vec2::splat(BUTTON_SIZE),
     )
 }
 
@@ -410,6 +429,7 @@ pub struct FxComboBox<'a> {
     row_height: Option<f32>,
     accent: bool,
     keep: &'a str,
+    button: bool,
 }
 
 impl<'a> FxComboBox<'a> {
@@ -431,7 +451,16 @@ impl<'a> FxComboBox<'a> {
             row_height: None,
             accent: false,
             keep: "",
+            button: false,
         }
+    }
+
+    /// Keep the closed box's label clear of [`button_box`], where the caller draws a button
+    /// **(CrossFX addition)**. While the list is open there is none, and the label has its room.
+    #[must_use]
+    pub fn button(mut self, button: bool) -> Self {
+        self.button = button;
+        self
     }
 
     /// A suffix that is never elided **(CrossFX addition)**: an item ending in it that does not fit
@@ -543,6 +572,7 @@ impl<'a> FxComboBox<'a> {
             row_height,
             accent,
             keep,
+            button,
         } = self;
 
         let id = Id::unique("fx_combo_box").with(id_salt);
@@ -556,6 +586,11 @@ impl<'a> FxComboBox<'a> {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
 
+        let right = if button && !is_open(ui.ctx(), &response) {
+            button_box(rect).left() - BUTTON_TEXT_GAP
+        } else {
+            text_box(rect).right()
+        };
         paint_box(
             ui,
             rect,
@@ -567,6 +602,7 @@ impl<'a> FxComboBox<'a> {
                 placeholder,
                 current,
                 keep,
+                right,
             },
             enabled,
             error,
@@ -603,6 +639,14 @@ struct BoxText<'a> {
     current: Option<&'a str>,
     /// [`FxComboBox::keep_suffix`].
     keep: &'a str,
+    /// Where the text ends.
+    right: f32,
+}
+
+/// Whether the list of the box with `response` is open.
+#[must_use]
+pub fn is_open(ctx: &egui::Context, response: &Response) -> bool {
+    egui::Popup::is_id_open(ctx, egui::Popup::default_response_id(response))
 }
 
 /// Everything `FxTheme::drawComboBox` puts on screen, in its order (`FxTheme.cpp:135-164`).
@@ -624,6 +668,7 @@ fn paint_box(
         placeholder,
         current,
         keep,
+        right,
     } = text;
     let painter = ui.painter().clone();
     let corner = CornerRadius::same(corner_radius(rect.height()) as u8);
@@ -660,15 +705,14 @@ fn paint_box(
         ),
     };
     if !label.is_empty() {
-        let box_ = text_box(rect);
         draw_truncated(
             &painter,
             (label, keep),
             font,
             colour,
             left,
-            box_.right(),
-            box_.center().y,
+            right,
+            text_box(rect).center().y,
         );
     }
 
@@ -705,8 +749,7 @@ fn popup(
     (row_height, keep): (f32, &str),
     response: &Response,
 ) -> Option<usize> {
-    let popup_id = egui::Popup::default_response_id(response);
-    let opening = egui::Popup::is_id_open(ui.ctx(), popup_id) || response.clicked();
+    let opening = is_open(ui.ctx(), response) || response.clicked();
 
     let font = theme::semibold(popup_font_size(row_height));
     let header_font = theme::semibold(popup_header_font_size(row_height));
