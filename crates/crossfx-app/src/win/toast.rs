@@ -165,6 +165,16 @@ fn icon_path() -> Option<PathBuf> {
     crossfx_core::Settings::local_dir().map(|dir| dir.join("notification.png"))
 }
 
+/// The toast's XML, `xml`, as the document a toast is made of. The process's multithreaded
+/// apartment is held first, as before every use of the Windows Runtime here
+/// ([`super::hold_the_multithreaded_apartment`]).
+fn document(xml: &str) -> windows::core::Result<XmlDocument> {
+    super::hold_the_multithreaded_apartment();
+    let document = XmlDocument::new()?;
+    document.LoadXml(&HSTRING::from(xml))?;
+    Ok(document)
+}
+
 /// Delivery as toasts (see the module docs). Replaces `notify::DesktopSink` on Windows.
 #[derive(Debug, Default)]
 pub struct ToastSink {
@@ -187,6 +197,7 @@ impl ToastSink {
         if let Some(notifier) = &self.notifier {
             return Ok(notifier.clone());
         }
+        super::hold_the_multithreaded_apartment();
         static REGISTERED: AtomicBool = AtomicBool::new(false);
         if !REGISTERED.swap(true, Ordering::SeqCst)
             && let Err(err) = register_app_id(toast_icon().as_ref())
@@ -202,8 +213,7 @@ impl ToastSink {
     }
 
     fn show(&mut self, message: &Message) -> windows::core::Result<()> {
-        let document = XmlDocument::new()?;
-        document.LoadXml(&HSTRING::from(content(message)))?;
+        let document = document(&content(message))?;
         let toast = ToastNotification::CreateToastNotification(&document)?;
         toast.SetTag(&HSTRING::from(SLOT))?;
         toast.SetGroup(&HSTRING::from(SLOT))?;
@@ -245,6 +255,7 @@ impl Sink for ToastSink {
 
 impl Drop for ToastSink {
     fn drop(&mut self) {
+        // A toast was shown, so the apartment is held already (`document`).
         if self.shown.take().is_some()
             && let Ok(history) = ToastNotificationManager::History()
         {
@@ -302,10 +313,7 @@ mod tests {
             xml.contains("<text>Preset: Rock &amp; &lt;Roll&gt; &quot;live&quot;</text>"),
             "{xml}"
         );
-        let document = XmlDocument::new().expect("a document");
-        document
-            .LoadXml(&HSTRING::from(xml))
-            .expect("the toast's XML parses");
+        document(&xml).expect("the toast's XML parses");
     }
 
     #[test]
@@ -320,6 +328,68 @@ mod tests {
         assert!(
             xml.contains(r#"<action content="Read it." arguments="link"/>"#),
             "{xml}"
+        );
+    }
+
+    /// Set in the child run below: only there does [`the_mta_scenario`] run.
+    const MTA_SCENARIO: &str = "CROSSFX_TEST_TOAST_MTA_SCENARIO";
+
+    /// The scenario of the review finding `lib-test-binary-access-violation`, in a process of its
+    /// own: a thread with no apartment of its own (the notifier's worker, a test's thread) makes a
+    /// toast's document while another thread — an audio thread, another test — holds the process's
+    /// multithreaded apartment, and so uses it as its implicit apartment; the windows crate keeps
+    /// the agile factory it got for the process. Then that other thread leaves the apartment, the
+    /// last one in it. Without an apartment of the process's own, COM tore it down and unloaded
+    /// what it had loaded, and the next document — made with the kept factory — or the first one
+    /// still in use died of an access violation.
+    #[test]
+    fn the_mta_scenario() {
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+        if std::env::var_os(MTA_SCENARIO).is_none() {
+            return;
+        }
+        let (joined_tx, joined) = std::sync::mpsc::channel();
+        let (leave_tx, leave) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            // SAFETY: a plain call; left below, on this thread.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+                .ok()
+                .expect("the multithreaded apartment");
+            joined_tx.send(()).expect("told");
+            let _ = leave.recv();
+            // SAFETY: the `CoInitializeEx` above, on this thread.
+            unsafe { CoUninitialize() };
+        });
+        joined.recv().expect("the other thread is in the apartment");
+        let xml = content(&Message::preset_selected("Rock"));
+        let first = document(&xml).expect("a document while the other thread is in");
+        leave_tx.send(()).expect("told");
+        other.join().expect("the other thread left");
+        for _ in 0..3 {
+            let next = document(&xml).expect("a document after the other thread left");
+            assert_eq!(
+                next.GetXml().expect("its XML").to_string(),
+                first.GetXml().expect("its XML").to_string()
+            );
+        }
+        drop(first);
+    }
+
+    #[test]
+    fn a_toast_document_outlives_the_last_other_thread_in_the_multithreaded_apartment() {
+        let name = "win::toast::tests::the_mta_scenario";
+        let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", name, "--test-threads=1"])
+            .env(MTA_SCENARIO, "1")
+            .output()
+            .expect("the child run starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed"),
+            "the child run ended with {:?} ({:#x}):\n{stdout}\n{stderr}",
+            output.status,
+            output.status.code().unwrap_or_default() as u32,
         );
     }
 }
