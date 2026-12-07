@@ -450,7 +450,7 @@ fn outside_wix_fxvad(wxs: &str) -> String {
 /// The .msi's driver (driver design rev 3, section 3.5): the child feature FxvadDriver with only
 /// the package's three files, only in the driver-bearing form; its levels (the silent opt-in, and
 /// not offered while the original FxSound is installed, on a server, on ARM64 — never for memory
-/// integrity, OD23); its description with section 12.4's two clauses; no ConfigurableDirectory;
+/// integrity, OD23); its description, whole in the wizard's box; no ConfigurableDirectory;
 /// the edition values and the record read under crossfx-core's names; the record never deleted.
 #[test]
 fn the_packages_driver_feature_is_1_1_0s() {
@@ -463,30 +463,33 @@ fn the_packages_driver_feature_is_1_1_0s() {
     );
     assert_eq!(attribute(feature, "Level"), Some("1"));
     let description = attribute(feature, "Description").expect("the feature's description");
-    // The Feature table's Description column holds 255 characters.
-    assert!(description.chars().count() <= 255, "{description}");
+    // The wizard's box shows five lines of some 35 characters and cuts the rest (the check of
+    // 2026-12-07): its longest line there was "attestation-signed through Microsoft;".
+    let mut lines = vec![String::new()];
+    for word in description.split(' ') {
+        let line = lines.last_mut().expect("a line");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= 37 {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_owned());
+        }
+    }
+    assert!(lines.len() <= 5, "{lines:#?}");
+    assert!(description.chars().count() <= 150, "{description}");
     for wanted in [
+        "FxSound LLC's driver",
         "unmodified",
         "attestation-signed through Microsoft",
-        "separate program",
-        "removed only if CrossFX installed it",
-        "Source as published by FxSound LLC",
-        "predates that tag",
+        "only if CrossFX installed it and FxSound is absent",
     ] {
         assert!(
             description.contains(wanted),
             "the description lacks {wanted}"
         );
     }
-    // The source by repository, tag and commit, as the setup program's driver page has it (section
-    // 12.4; pc4): crossfx.iss's two defines, which fxvad_manifest.rs holds to manifest.toml.
-    let iss = text("crossfx.iss");
-    let source = format!(
-        "fxsound-driver {}, commit {};",
-        define(&iss, "FxvadSourceTag"),
-        define(&iss, "FxvadSourceCommit")
-    );
-    assert!(description.contains(&source), "{description}");
     let levels = tags(&wxs, "Level");
     let level = |value: &str| -> Vec<&str> {
         levels

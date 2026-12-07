@@ -224,13 +224,15 @@
              first installation, so that a later maintenance run cannot disable an installed
              feature (and orphan it). ADDLOCAL=ALL passes over a Level 0 that a condition sets;
              the helper still refuses there (exits 3 and 11).
+           The description fits the wizard's box, five lines of some 35 characters, which cuts
+           the rest of a longer one; the driver's source is in NOTICE.txt and on the licence page.
            Memory integrity is no condition (the owner's decision of 2026-11-29). The two rows
            exclude each other: the Condition table defines no order between true rows, so the
            101 row is true only where the 0 row is not (fix round 1 of wave 3a, pb2), and a
            silent major upgrade cannot migrate the feature where it is not offered. -->
       <Feature Id="FxvadDriver" Level="1" AllowAdvertise="no"
                Title="FxSound Audio Enhancer driver (by FxSound LLC)"
-               Description="The unmodified driver, attestation-signed through Microsoft; a separate program, removed only if CrossFX installed it and FxSound is absent. Source as published by FxSound LLC: fxsound-driver v14.1.0.0, commit 2771cd28; the 2021 binary predates that tag.">
+               Description="FxSound LLC's driver, unmodified, attestation-signed through Microsoft. Removed with CrossFX only if CrossFX installed it and FxSound is absent.">
   <?ifdef CiServerDriverTest?>
         <Level Value="101" Condition="UILevel &lt; 5 AND NOT (NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620))" />
         <Level Value="0" Condition="NOT Installed AND (FXSOUNDINSTALLED OR WIX_NATIVE_MACHINE = 43620)" />
