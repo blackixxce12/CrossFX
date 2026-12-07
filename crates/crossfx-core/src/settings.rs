@@ -953,7 +953,7 @@ impl Settings {
     /// file is left as it is ([`crate::held::merge`] writes only what changed since these
     /// defaults, and the record did not change), so a 1.0 file there is decided at the start
     /// that reads it; the fresh file written over a `.bad` one is a file 1.1 creates.
-    fn unread() -> Self {
+    pub(crate) fn unread() -> Self {
         Self::created(crate::PLATFORM)
     }
 
@@ -988,6 +988,21 @@ impl Settings {
         crate::atomic::write(path, text.as_bytes())?;
         crate::held::merged(path, &ours);
         Ok(())
+    }
+
+    /// Make a change that is CrossFX's own and not the user's: the devices it learns, the volume a
+    /// new device starts at. While the file at `path` is one a load found held
+    /// ([`crate::held::by_itself`]), such a change never replaces what the user's file says: these
+    /// settings started as the defaults, so a device known for years looks new to them.
+    pub fn by_itself<R>(&mut self, path: &Path, change: impl FnOnce(&mut Self) -> R) -> R {
+        let before = crate::held::is_left_unread(path).then(|| toml::to_string_pretty(self));
+        let answer = change(self);
+        if let Some(Ok(before)) = before
+            && let Ok(after) = toml::to_string_pretty(self)
+        {
+            crate::held::by_itself(path, &before, &after, &Self::KEYED);
+        }
+        answer
     }
 
     /// The lists of the file whose entries a merge into a held file ([`crate::held::merge`])
@@ -1121,6 +1136,14 @@ impl Settings {
         self.device_volumes
             .iter()
             .find(|entry| entry.is_for(direction, target, port))
+    }
+
+    /// Whether a volume is remembered for the lane, device and port of `volume`.
+    #[must_use]
+    pub fn knows_volume_of(&self, volume: &TargetVolume) -> bool {
+        self.device_volumes
+            .iter()
+            .any(|entry| entry.same_place(volume))
     }
 
     /// Remember a volume the engine reported ([`crate::AudioToUi::TargetVolume`]), replacing the

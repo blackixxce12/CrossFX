@@ -232,6 +232,49 @@ mod tests {
         }
     }
 
+    #[test]
+    fn devices_learned_while_the_settings_file_was_held_leave_the_users_list_alone() {
+        use crossfx_core::held;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        let mut users = Settings::default();
+        for (name, preset) in [("usb", "Rock"), ("hdmi", ""), ("speakers", "Jazz")] {
+            users.remember_device_preset(name, &format!("My {name}"), preset, "headphones", OUT);
+        }
+        users.save_to(&path).unwrap();
+        let saved =
+            || toml::from_str::<Settings>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+
+        // What a start on the held file knows: the defaults.
+        let mut session = Settings::load_from(&tmp.path().join("missing.toml"));
+        held::left_unread(&path, &toml::to_string_pretty(&session).unwrap());
+        let devices = [
+            default_device("speakers", OUT),
+            device("usb", OUT),
+            device("new", OUT),
+        ];
+        session.by_itself(&path, |session| learn(session, &devices, [None, None]));
+        assert_eq!(names(&session, OUT), ["speakers", "usb", "new"]);
+        session.save_to(&path).unwrap();
+        assert_eq!(saved().device_configs, users.device_configs);
+
+        // A preset the user picks for one of them changes that and nothing else, and the order
+        // the user gives them is theirs, in the places they hold.
+        session.remember_device_preset("usb", "USB", "Blues", "", OUT);
+        session.save_to(&path).unwrap();
+        users.device_configs[0].preset = "Blues".to_owned();
+        assert_eq!(saved().device_configs[0].preset, "Blues");
+        assert_eq!(saved().device_configs[0].device_form_factor, "headphones");
+        assert_eq!(saved().device_configs[0].device_name, "My usb");
+        assert_eq!(saved().device_configs[1..], users.device_configs[1..]);
+        session.device_configs.swap(0, 1);
+        session.save_to(&path).unwrap();
+        session.device_configs.swap(0, 1);
+        session.save_to(&path).unwrap();
+        assert_eq!(names(&saved(), OUT), ["speakers", "hdmi", "usb"]);
+        held::read_after_all(&path);
+    }
+
     fn names(settings: &Settings, direction: DeviceDirection) -> Vec<String> {
         ranked(settings, direction)
             .map(|config| config.device_id.clone())

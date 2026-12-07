@@ -13,7 +13,10 @@
 //! A save over such a file ([`merge_if_unread`]) reads it again. While it is still held, the save
 //! is refused. Once it can be read, what changed since the load (or since the last such save) is
 //! written into the user's file, and everything else in it stays as the user had it: the
-//! session's changes are kept, and so is the file. The next load that reads the file ends all
+//! session's changes are kept, and so is the file. What the session did by itself is no change of
+//! the user's: the devices it learned go into the base ([`by_itself`]), and the application store
+//! repeats its operations on the user's file instead of merging two lists (`AppRules::save_to`,
+//! which reads the file with [`read_unread`]). The next load that reads the file ends all
 //! this ([`read_after_all`]). Unix has no such locks; there nothing here ever applies.
 
 use std::io;
@@ -27,10 +30,19 @@ const TRIES: u32 = 5;
 /// The wait between two of those tries: about half a second in all.
 const PAUSE: Duration = Duration::from_millis(100);
 
-/// The files a load found held and left unread, each with the TOML text of what this run last
-/// wrote into it, or of what the load gave in its place: the base a save's changes are told
-/// from.
-static UNREAD: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+/// The files a load found held and left unread.
+static UNREAD: Mutex<Vec<Unread>> = Mutex::new(Vec::new());
+
+/// A file a load found held and left unread.
+struct Unread {
+    path: PathBuf,
+    /// The TOML text of what this run last wrote into it, or of what the load gave in its place,
+    /// with what the run changed by itself since ([`by_itself`]): the base a save's changes are
+    /// told from.
+    base: String,
+    /// How many of the store's operations are in the file already ([`replayed`]).
+    replayed: usize,
+}
 
 /// Whether `err` says another program has the file open without sharing it, or has locked a
 /// part of it: an error that passes, not one about the file.
@@ -59,7 +71,7 @@ pub fn read_to_string(path: &Path) -> io::Result<String> {
     }
 }
 
-fn unread() -> std::sync::MutexGuard<'static, Vec<(PathBuf, String)>> {
+fn unread() -> std::sync::MutexGuard<'static, Vec<Unread>> {
     UNREAD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -70,22 +82,24 @@ fn unread() -> std::sync::MutexGuard<'static, Vec<(PathBuf, String)>> {
 /// every save over it goes through [`merge_if_unread`].
 pub fn left_unread(path: &Path, loaded: &str) {
     let mut unread = unread();
-    match unread.iter_mut().find(|(known, _)| known == path) {
-        Some((_, base)) => loaded.clone_into(base),
-        None => unread.push((path.to_path_buf(), loaded.to_owned())),
-    }
+    unread.retain(|known| known.path != path);
+    unread.push(Unread {
+        path: path.to_path_buf(),
+        base: loaded.to_owned(),
+        replayed: 0,
+    });
 }
 
 /// A load read the file at `path`: saves replace it again.
 pub fn read_after_all(path: &Path) {
-    unread().retain(|(known, _)| known != path);
+    unread().retain(|known| known.path != path);
 }
 
 /// Whether the file at `path` is [left unread](left_unread): the running instance is on
 /// defaults where the user's file may say otherwise.
 #[must_use]
 pub fn is_left_unread(path: &Path) -> bool {
-    unread().iter().any(|(known, _)| known == path)
+    unread().iter().any(|known| known.path == path)
 }
 
 /// How the entries of one top-level array of a file are told apart, for [`merge`]: `key` names
@@ -111,48 +125,94 @@ pub struct Keyed {
 /// fails otherwise; [`io::ErrorKind::InvalidData`] when the file is not TOML (the next load sets
 /// it aside, as it does any broken file).
 pub fn merge_if_unread(path: &Path, ours: &str, keyed: &[Keyed]) -> io::Result<Option<String>> {
-    let Some(base) = unread()
-        .iter()
-        .find(|(known, _)| known == path)
-        .map(|(_, base)| base.clone())
-    else {
+    let Some(theirs) = read_unread(path)? else {
         return Ok(None);
     };
-    let theirs = match read_to_string(path) {
-        Ok(theirs) => theirs,
+    let base = unread()
+        .iter()
+        .find(|known| known.path == path)
+        .map(|known| known.base.clone())
+        .unwrap_or_default();
+    merge(&base, ours, &theirs, keyed)
+        .map(Some)
+        .ok_or_else(|| not_ours_to_write(path))
+}
+
+/// The text of the file at `path`, when it is [left unread](left_unread): what a save has to write
+/// its changes into. `None` when it is not, or when it has gone since: the save writes it whole.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::ResourceBusy`] while the file is still held; what the read gave when it
+/// fails otherwise.
+pub fn read_unread(path: &Path) -> io::Result<Option<String>> {
+    if !is_left_unread(path) {
+        return Ok(None);
+    }
+    match read_to_string(path) {
+        Ok(theirs) => Ok(Some(theirs)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             // Gone: nothing of the user's is left to keep.
             read_after_all(path);
-            return Ok(None);
+            Ok(None)
         }
-        Err(err) if is_held(&err) => {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                format!(
-                    "{} is in use by another program; it is not replaced before CrossFX has \
-                     read it ({err})",
-                    path.display()
-                ),
-            ));
-        }
-        Err(err) => return Err(err),
-    };
-    merge(&base, ours, &theirs, keyed).map(Some).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
+        Err(err) if is_held(&err) => Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
             format!(
-                "{} is not a TOML file CrossFX can write its changes into",
+                "{} is in use by another program; it is not replaced before CrossFX has read it \
+                 ({err})",
                 path.display()
             ),
-        )
-    })
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+/// The [`io::ErrorKind::InvalidData`] of a save into a [left unread](left_unread) file that does
+/// not parse.
+pub(crate) fn not_ours_to_write(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "{} is not a TOML file CrossFX can write its changes into",
+            path.display()
+        ),
+    )
+}
+
+/// How many of the operations of the store at `path` a save has repeated on the file already
+/// since it was [left unread](left_unread).
+#[must_use]
+pub(crate) fn replayed(path: &Path) -> usize {
+    unread()
+        .iter()
+        .find(|known| known.path == path)
+        .map_or(0, |known| known.replayed)
+}
+
+/// The first `count` operations of the store at `path` are in the file now.
+pub(crate) fn set_replayed(path: &Path, count: usize) {
+    if let Some(known) = unread().iter_mut().find(|known| known.path == path) {
+        known.replayed = count;
+    }
+}
+
+/// The program itself, not the user, changed `before` to `after` (TOML): nothing a save may take
+/// for the user's change, so it goes into the base the next save tells them from. Nothing happens
+/// when the file at `path` is not [left unread](left_unread).
+pub fn by_itself(path: &Path, before: &str, after: &str, keyed: &[Keyed]) {
+    if let Some(known) = unread().iter_mut().find(|known| known.path == path)
+        && let Some(base) = merge(before, after, &known.base, keyed)
+    {
+        known.base = base;
+    }
 }
 
 /// `ours` (TOML) is now in the file at `path`, as far as this run's changes go: the next save's
 /// changes are told from it.
 pub fn merged(path: &Path, ours: &str) {
-    if let Some((_, base)) = unread().iter_mut().find(|(known, _)| known == path) {
-        ours.clone_into(base);
+    if let Some(known) = unread().iter_mut().find(|known| known.path == path) {
+        ours.clone_into(&mut known.base);
     }
 }
 
@@ -163,9 +223,9 @@ pub fn merged(path: &Path, ours: &str) {
 /// key keeps the value `theirs` gives it. Tables are merged key by key.
 ///
 /// An array `keyed` names is a list of entries, each told apart by its key, and is merged entry
-/// by entry, in the order `theirs` has them: an entry `ours` changed or added takes `ours`'s
-/// value in its place, one `ours` dropped goes, and every other entry is `theirs`'s. An entry
-/// only `ours` has goes in after the one before it in `ours` (first when there is none), and
+/// by entry, in the order `theirs` has them: an entry `ours` changed or added takes the keys
+/// `ours` changed in it, in its place, and keeps its others; one `ours` dropped goes, and every
+/// other entry is `theirs`'s. An entry only `ours` has, and changed, goes in after the one before it in `ours` (first when there is none), and
 /// when `ours` reordered the entries `base` had, those of `ours` take `ours`'s order in the
 /// places they hold. So a ranked list such as the remembered devices keeps one entry per device,
 /// and the user's ranking, beside what this session changed.
@@ -231,6 +291,24 @@ fn merge_tables(base: &toml::Table, ours: &toml::Table, theirs: &mut toml::Table
     }
 }
 
+/// One entry of a keyed array: `other` with the keys that changed from `was` to `now`, each
+/// whole. A list inside an entry, such as a volume's channels, is one value, not two to join.
+fn merge_entry(was: Option<&toml::Value>, now: &toml::Value, other: &toml::Value) -> toml::Value {
+    let (Some(now), Some(other)) = (now.as_table(), other.as_table()) else {
+        return now.clone();
+    };
+    let none = toml::Table::new();
+    let was = was.and_then(toml::Value::as_table).unwrap_or(&none);
+    let mut merged = other.clone();
+    merged.retain(|key, _| !was.contains_key(key) || now.contains_key(key));
+    for (key, value) in now {
+        if was.get(key) != Some(value) {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    toml::Value::Table(merged)
+}
+
 /// A keyed array merged entry by entry: see [`merge`].
 fn merge_entries(
     was: &[toml::Value],
@@ -262,7 +340,9 @@ fn merge_entries(
         }
         match (find(was, &name), find(mine, &name)) {
             (Some(_), None) => {}
-            (before, Some(now)) if before.as_ref() != Some(&now) => out.push(now),
+            (before, Some(now)) if before.as_ref() != Some(&now) => {
+                out.push(merge_entry(before.as_ref(), &now, value));
+            }
             _ => out.push(value.clone()),
         }
     }
@@ -512,6 +592,60 @@ window = \"F15\"
     }
 
     #[test]
+    fn an_entry_changed_in_one_thing_keeps_the_rest_of_the_users() {
+        // A list inside an entry is one value, not two to join.
+        let merged_text = merge(
+            "list = [{ id = \"X\", v = [1], gone = 1, same = 1 }]",
+            "list = [{ id = \"X\", v = [2], same = 1 }]",
+            "list = [{ id = \"X\", v = [7, 8], gone = 9, same = 9, later = 5 }]",
+            &LIST,
+        )
+        .unwrap();
+        let expected: toml::Table =
+            toml::from_str("list = [{ id = \"X\", v = [2], same = 9, later = 5 }]").unwrap();
+        assert_eq!(merged_text.parse::<toml::Table>().unwrap(), expected);
+    }
+
+    #[test]
+    fn the_first_volume_of_a_device_in_a_held_session_leaves_the_users() {
+        use crate::{DeviceDirection, Settings, TargetVolume};
+        let volume = |target: &str, level: f32| TargetVolume {
+            target: target.to_owned(),
+            channel_volumes: vec![level, level],
+            direction: DeviceDirection::Output,
+            ..TargetVolume::default()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        let users = Settings {
+            device_volumes: vec![volume("A", 0.25), volume("B", 0.5)],
+            ..Settings::default()
+        };
+        users.save_to(&path).unwrap();
+        let mut session = Settings::unread();
+        left_unread(&path, &toml::to_string_pretty(&session).unwrap());
+        for target in ["B", "A"] {
+            assert!(session.by_itself(&path, |session| {
+                session.remember_target_volume(volume(target, 1.0))
+            }));
+        }
+        session.save_to(&path).unwrap();
+        let saved = |path: &Path| -> Settings {
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        assert_eq!(saved(&path).device_volumes, users.device_volumes);
+
+        // A level the user then sets is kept.
+        assert!(session.remember_target_volume(volume("B", 0.75)));
+        session.save_to(&path).unwrap();
+        assert_eq!(
+            saved(&path).device_volumes,
+            [volume("A", 0.25), volume("B", 0.75)]
+        );
+        read_after_all(&path);
+    }
+
+    #[test]
     fn sanitise_keeps_the_first_entry_for_a_device() {
         let mut settings: crate::Settings = toml::from_str(
             "[[device_configs]]\ndevice_id = \"X\"\npreset = \"Music\"\n\
@@ -602,19 +736,26 @@ window = \"F15\"
     #[cfg(windows)]
     #[test]
     fn a_held_app_store_is_neither_moved_aside_nor_saved_over_while_held() {
-        use crate::AppRules;
+        use crate::{AppKey, AppRules, DeviceDirection};
+        let player = AppKey {
+            binary: "player.exe".to_owned(),
+            ..AppKey::default()
+        };
         for share in [0, SHARE_DELETE] {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("apps.toml");
-            AppRules::default().save_to(&path).unwrap();
+            let mut users = AppRules::default();
+            users.upsert(&player, DeviceDirection::Output, "Rock", 5);
+            users.save_to(&path).unwrap();
             let mine = std::fs::read(&path).unwrap();
 
             let holder = hold(&path, share);
-            let loaded = AppRules::load_from(&path);
+            let mut loaded = AppRules::load_from(&path);
             assert!(
                 !AppRules::bad_path(&path).exists(),
                 "share {share}: moved aside"
             );
+            assert!(loaded.seen(&player, 5), "the session does not know it");
             assert!(
                 loaded.save_to(&path).is_err(),
                 "share {share}: saved while held"
@@ -622,7 +763,7 @@ window = \"F15\"
             drop(holder);
             assert_eq!(std::fs::read(&path).unwrap(), mine, "share {share}");
             loaded.save_to(&path).unwrap();
-            assert!(AppRules::load_from(&path).apps.is_empty(), "share {share}");
+            assert_eq!(AppRules::load_from(&path), users, "share {share}");
         }
     }
 }

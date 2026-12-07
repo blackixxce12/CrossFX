@@ -355,20 +355,24 @@ pub struct AppRules {
     /// One entry per remembered application, in the order they were first remembered.
     #[serde(rename = "app")]
     pub apps: Vec<AppRule>,
+    /// Everything done to this store since it was loaded, when the load found the file held and
+    /// the store started empty: what [`AppRules::save_to`] does again to the user's file. `None`
+    /// for a store whose file was read.
+    #[serde(skip)]
+    journal: Option<Vec<Change>>,
+}
+
+/// One operation on an [`AppRules`] whose file was held through the load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change {
+    Seen(AppKey, u64),
+    Upsert(AppKey, DeviceDirection, String, u64),
+    /// The application of the rule that was forgotten.
+    Forget(AppKey),
+    Rename(DeviceDirection, String, String),
 }
 
 impl AppRules {
-    /// The file's list of rules as a merge into a held file ([`crate::held::merge`]) tells them
-    /// apart: by the application they are for, as [`AppRules::sanitise`] does.
-    const KEYED: crate::held::Keyed = crate::held::Keyed {
-        array: "app",
-        key: |value| {
-            let rule: AppRule = value.clone().try_into().ok()?;
-            let (flatpak, binary, name) = rule.key.identity();
-            Some(format!("{flatpak}\n{binary}\n{name}"))
-        },
-    };
-
     /// `~/.config/crossfx/apps.toml` (or `$XDG_CONFIG_HOME/crossfx/apps.toml`), beside
     /// `settings.toml`.
     #[must_use]
@@ -421,11 +425,7 @@ impl AppRules {
                      entries made meanwhile are saved into it once it can be read",
                     path.display()
                 );
-                let empty = Self::default();
-                if let Ok(text) = toml::to_string_pretty(&empty) {
-                    crate::held::left_unread(path, &text);
-                }
-                return empty;
+                return Self::left_unread(path);
             }
             // Not only EISDIR: Windows refuses to open any directory as a file with "access
             // denied", and Unix one this user may not read with EACCES. Both are PermissionDenied,
@@ -447,6 +447,52 @@ impl AppRules {
             Err(err) => {
                 Self::move_aside(path, &err);
                 Self::default()
+            }
+        }
+    }
+
+    /// The store of a file that was held through the load: empty, and keeping what is done to it
+    /// for the save that can read the file.
+    fn left_unread(path: &Path) -> Self {
+        crate::held::left_unread(path, "");
+        Self {
+            journal: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
+
+    /// Note an operation, when the store's file is still to be read.
+    fn note(&mut self, change: impl FnOnce() -> Change) {
+        if let Some(journal) = &mut self.journal {
+            journal.push(change());
+        }
+    }
+
+    /// Do to this store, which a held file turned out to hold, what the session did to its own.
+    ///
+    /// The operations, and not the entries they left: an application the session saw follows the
+    /// user's rule for it, if there is one, and a preset chosen for one direction leaves the
+    /// other's. A rule is forgotten only when it is for the very application the user forgot, not
+    /// when it is a more general one that covers it too.
+    fn replay(&mut self, changes: &[Change]) {
+        for change in changes {
+            match change {
+                Change::Seen(key, now) => {
+                    self.seen(key, *now);
+                }
+                Change::Upsert(key, direction, preset, now) => {
+                    self.upsert(key, *direction, preset, *now);
+                }
+                Change::Forget(key) => {
+                    if let Some(index) = self.best_match(key)
+                        && self.apps[index].key.match_strength(key) == key.strongest()
+                    {
+                        self.apps.remove(index);
+                    }
+                }
+                Change::Rename(direction, from, to) => {
+                    self.rename_preset(*direction, from, to);
+                }
             }
         }
     }
@@ -494,25 +540,27 @@ impl AppRules {
     /// Write the store to `path` by durable replace (`crate::atomic`), creating the directory if
     /// needed: an interrupted save leaves the previous file whole. What is written is sanitised
     /// first, so the file never holds an entry the loader would have to drop.
+    ///
+    /// A file the load found held is the user's, whole, and this store started empty: what was
+    /// done to it since is done again to the file ([`crate::held`]), and the rest of the file stays.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         let mut checked = self.clone();
         checked.sanitise();
         let ours = toml::to_string_pretty(&checked)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        // A store the load found held is the user's, whole, and this one started empty: the
-        // entries are merged one by one ([`crate::held::merge`]), so where both name one
-        // application the session's entry takes the user's place, and one made since goes in
-        // first.
-        let Some(merged) = crate::held::merge_if_unread(path, &ours, &[Self::KEYED])? else {
+        let Some(theirs) = crate::held::read_unread(path)? else {
             return crate::atomic::write(path, ours.as_bytes());
         };
-        let mut merged: Self = toml::from_str(&merged)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        merged.sanitise();
-        let text = toml::to_string_pretty(&merged)
+        let mut theirs: Self =
+            toml::from_str(&theirs).map_err(|_| crate::held::not_ours_to_write(path))?;
+        theirs.sanitise();
+        let journal = self.journal.as_deref().unwrap_or_default();
+        theirs.replay(&journal[crate::held::replayed(path).min(journal.len())..]);
+        theirs.sanitise();
+        let text = toml::to_string_pretty(&theirs)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         crate::atomic::write(path, text.as_bytes())?;
-        crate::held::merged(path, &ours);
+        crate::held::set_replayed(path, journal.len());
         Ok(())
     }
 
@@ -604,6 +652,7 @@ impl AppRules {
             return false;
         }
         let now = now.min(TOML_INTEGER_MAX);
+        self.note(|| Change::Upsert(key.clone(), direction, preset.to_owned(), now));
         let best = self.best_match(key);
         if let Some(index) = best
             && self.apps[index].key.match_strength(key) == key.strongest()
@@ -647,6 +696,8 @@ impl AppRules {
             rule.last_seen = now;
             return true;
         }
+        // Only the first time, not every refresh: the journal of a long session stays short.
+        self.note(|| Change::Seen(key.clone(), now));
         let before = self.apps.len();
         self.apps.push(AppRule {
             key: key.clone(),
@@ -668,7 +719,8 @@ impl AppRules {
     pub fn forget(&mut self, key: &AppKey) -> bool {
         match self.best_match(key) {
             Some(index) => {
-                self.apps.remove(index);
+                let forgotten = self.apps.remove(index).key;
+                self.note(|| Change::Forget(forgotten));
                 true
             }
             None => false,
@@ -678,6 +730,7 @@ impl AppRules {
     /// A preset of `direction` was renamed from `from` to `to`: every rule that chose it follows
     /// the new name. Returns how many rules changed.
     pub fn rename_preset(&mut self, direction: DeviceDirection, from: &str, to: &str) -> usize {
+        self.note(|| Change::Rename(direction, from.to_owned(), to.to_owned()));
         let mut changed = 0;
         for rule in &mut self.apps {
             if rule.preset(direction) == from && from != to {
@@ -980,6 +1033,7 @@ mod tests {
                 "",
                 1_790_000_000,
             )],
+            ..AppRules::default()
         };
         let text = toml::to_string_pretty(&rules).expect("serialise");
         let expected = [
@@ -1088,6 +1142,7 @@ output_preset = \"Volume Boost\"
                     1_790_000_200,
                 ),
             ],
+            ..AppRules::default()
         };
         rules.save_to(&path).expect("save");
         assert_eq!(AppRules::load_from(&path), rules);
@@ -1301,6 +1356,7 @@ last_seen = 40
         let path = dir.path().join("apps.toml");
         let rules = AppRules {
             apps: vec![rule(key("mpv", "mpv", ""), "Movies", "", u64::MAX)],
+            ..AppRules::default()
         };
         rules.save_to(&path).expect("save");
         let loaded = AppRules::load_from(&path);
@@ -1314,6 +1370,7 @@ last_seen = 40
             apps: (0..count)
                 .map(|n| rule(key(&format!("app{n}"), "", ""), "", "", n as u64))
                 .collect(),
+            ..AppRules::default()
         }
     }
 
@@ -1374,6 +1431,7 @@ last_seen = 40
             apps: (0..=MAX_REMEMBERED_APPS)
                 .map(|n| rule(key(&format!("app{n}"), "", ""), "", "", 7))
                 .collect(),
+            ..AppRules::default()
         };
         rules.sanitise();
         assert_eq!(rules.apps.len(), MAX_REMEMBERED_APPS);
@@ -1412,6 +1470,7 @@ last_seen = 40
             apps: (0..MAX_REMEMBERED_APPS)
                 .map(|n| rule(key(&format!("game{n}"), "", ""), "", "Headset", n as u64))
                 .collect(),
+            ..AppRules::default()
         };
         let before = rules.clone();
         assert!(
@@ -1451,6 +1510,7 @@ last_seen = 40
                     )
                 })
                 .collect(),
+            ..AppRules::default()
         };
         rules
             .apps
@@ -1514,6 +1574,7 @@ last_seen = 40
     fn an_empty_or_blank_preset_follows_the_lane() {
         let rules = AppRules {
             apps: vec![rule(key("mpv", "", ""), "", "   ", 1)],
+            ..AppRules::default()
         };
         assert_eq!(rules.preset_for(&key("mpv", "", ""), OUT), None);
         assert_eq!(rules.preset_for(&key("mpv", "", ""), IN), None);
@@ -1545,6 +1606,7 @@ last_seen = 40
                 rule(key("discord", "", ""), "Jazz", "", 2),
                 rule(key("", "", "com.discordapp.Discord"), "Gaming", "", 3),
             ],
+            ..AppRules::default()
         };
         assert_eq!(
             rules.preset_for(&key("discord", "Discord", "com.discordapp.Discord"), OUT),
@@ -1570,6 +1632,7 @@ last_seen = 40
                 rule(key("firefox", "", ""), "Rock", "", 1),
                 rule(key("firefox", "Firefox", ""), "Jazz", "", 2),
             ],
+            ..AppRules::default()
         };
         // Both match by binary; the second carries exactly the key's identifiers.
         assert_eq!(
@@ -1799,6 +1862,140 @@ last_seen = 40
         assert_eq!(rules.preset_for(&running, OUT), Some("Music"));
     }
 
+    /// What `session` leaves in a file of `users` that was held when it was loaded, saved after
+    /// each of its steps.
+    fn after_a_held_load(users: &[AppRule], session: &[fn(&mut AppRules)]) -> Vec<AppRule> {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("apps.toml");
+        AppRules {
+            apps: users.to_vec(),
+            ..AppRules::default()
+        }
+        .save_to(&path)
+        .unwrap();
+        let mut rules = AppRules::left_unread(&path);
+        for step in session {
+            step(&mut rules);
+            rules.save_to(&path).unwrap();
+        }
+        AppRules::load_from(&path).apps
+    }
+
+    #[test]
+    fn an_application_seen_while_the_file_was_held_keeps_the_users_rule() {
+        // Its own rule (R1), seen again later with another case of the binary.
+        let mine = rule(key("ayugram", "AyuGram", ""), "Voice", "Headset", 5);
+        let seen = after_a_held_load(
+            std::slice::from_ref(&mine),
+            &[|rules| assert!(rules.seen(&key("AyuGram", "AyuGram", ""), 9))],
+        );
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            (
+                seen[0].output_preset.as_str(),
+                seen[0].input_preset.as_str()
+            ),
+            ("Voice", "Headset")
+        );
+        assert_eq!(seen[0].key, mine.key);
+
+        // A general rule of the user's stays in force: no narrower one is added beside it.
+        let general = rule(key("", "Discord", ""), "Gaming", "", 5);
+        let seen = after_a_held_load(
+            &[general],
+            &[|rules| assert!(rules.seen(&key("discord.exe", "Discord", ""), 9))],
+        );
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].output_preset, "Gaming");
+
+        // One the file does not know is added.
+        let seen = after_a_held_load(
+            &[mine],
+            &[|rules| assert!(rules.seen(&key("vlc", "", ""), 9))],
+        );
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn a_preset_chosen_while_the_file_was_held_changes_one_direction_only() {
+        const OUT: DeviceDirection = DeviceDirection::Output;
+        let discord = || key("discord.exe", "Discord", "");
+        let own = rule(discord(), "Gaming", "Headset", 5);
+        let general = rule(key("", "Discord", ""), "Gaming", "Headset", 5);
+        let choose: fn(&mut AppRules) = |rules| {
+            let discord = key("discord.exe", "Discord", "");
+            rules.seen(&discord, 8);
+            rules.upsert(&discord, DeviceDirection::Output, "Rock", 9);
+        };
+        let left = after_a_held_load(std::slice::from_ref(&own), &[choose]);
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            (
+                left[0].output_preset.as_str(),
+                left[0].input_preset.as_str()
+            ),
+            ("Rock", "Headset")
+        );
+
+        // Over a general rule: one of its own, with what the general one says for the other.
+        let left = AppRules {
+            apps: after_a_held_load(&[general], &[choose]),
+            ..AppRules::default()
+        };
+        assert_eq!(left.apps.len(), 2);
+        assert_eq!(left.preset_for(&discord(), OUT), Some("Rock"));
+        assert_eq!(
+            left.preset_for(&discord(), DeviceDirection::Input),
+            Some("Headset")
+        );
+
+        // "Follow the lane" is a choice too, though it looks like what a seen application has.
+        let left = after_a_held_load(
+            &[own],
+            &[choose, |rules| {
+                rules.upsert(
+                    &key("discord.exe", "Discord", ""),
+                    DeviceDirection::Output,
+                    "",
+                    10,
+                );
+            }],
+        );
+        assert_eq!(
+            (
+                left[0].output_preset.as_str(),
+                left[0].input_preset.as_str()
+            ),
+            ("", "Headset")
+        );
+    }
+
+    #[test]
+    fn a_rule_forgotten_while_the_file_was_held_takes_no_other_with_it() {
+        let own = rule(key("discord.exe", "Discord", ""), "Rock", "", 5);
+        let general = rule(key("", "Discord", ""), "Gaming", "", 5);
+        let seen: fn(&mut AppRules) = |rules| {
+            rules.seen(&key("discord.exe", "Discord", ""), 8);
+        };
+        let forget: fn(&mut AppRules) =
+            |rules| assert!(rules.forget(&key("discord.exe", "Discord", "")));
+        // Saved again afterwards: what is in the file already is not done twice.
+        let left = after_a_held_load(&[own, general.clone()], &[seen, forget, |_| {}]);
+        assert_eq!(left, std::slice::from_ref(&general));
+        let left = after_a_held_load(std::slice::from_ref(&general), &[seen, forget]);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].output_preset, "Gaming");
+
+        // A preset renamed meanwhile is renamed in the user's rules.
+        let left = after_a_held_load(
+            &[general],
+            &[|rules| {
+                rules.rename_preset(DeviceDirection::Output, "Gaming", "Raid");
+            }],
+        );
+        assert_eq!(left[0].output_preset, "Raid");
+    }
+
     #[test]
     fn forgetting_removes_the_row_with_the_same_identifiers() {
         // Two rows matching each other by the binary, as a hand edit can leave them: each row's
@@ -1810,6 +2007,7 @@ last_seen = 40
                 rule(general.clone(), "Rock", "", 1),
                 rule(specific.clone(), "Jazz", "", 2),
             ],
+            ..AppRules::default()
         };
         assert!(rules.forget(&specific));
         assert_eq!(rules.apps, vec![rule(general.clone(), "Rock", "", 1)]);
@@ -1819,6 +2017,7 @@ last_seen = 40
                 rule(general.clone(), "Rock", "", 1),
                 rule(specific.clone(), "Jazz", "", 2),
             ],
+            ..AppRules::default()
         };
         assert!(rules.forget(&general));
         assert_eq!(rules.apps, vec![rule(specific, "Jazz", "", 2)]);
@@ -1907,6 +2106,7 @@ last_seen = 40
                 rule(key("brave", "", ""), "Gaming", "Gaming", 2),
                 rule(key("mpv", "", ""), "Movies", "", 3),
             ],
+            ..AppRules::default()
         };
         assert_eq!(rules.rename_preset(OUT, "Gaming", "Shooters"), 2);
         assert_eq!(rules.apps[0].output_preset, "Shooters");
@@ -1957,6 +2157,7 @@ last_seen = 40
                 rule(key("brave", "", ""), "Volume Boost", "", 2),
                 rule(key("", "", "com.brave.Browser"), "Gaming", "", 3),
             ],
+            ..AppRules::default()
         };
         for stream in [
             key("brave", "Chromium", ""),

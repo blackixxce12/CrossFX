@@ -1306,7 +1306,17 @@ impl App {
             // written with the next flush once `VOLUME_SAVE_DELAY` has passed: a mixer drag
             // reports every step, and one file write per step is what that must not cost.
             AudioToUi::TargetVolume(volume) => {
-                if self.settings.remember_target_volume(volume) {
+                // The first one for a device is what its pair started at, not a level the user
+                // set: no reason to replace the one in a settings file that was held at the start.
+                let remembered = if self.settings.knows_volume_of(&volume) {
+                    self.settings.remember_target_volume(volume)
+                } else {
+                    self.settings
+                        .by_itself(&Settings::config_path(), |settings| {
+                            settings.remember_target_volume(volume)
+                        })
+                };
+                if remembered {
                     self.volume_save_due
                         .get_or_insert_with(|| Instant::now() + VOLUME_SAVE_DELAY);
                 }
@@ -1354,7 +1364,11 @@ impl App {
     fn adopt_device_list(&mut self, mut devices: Vec<AudioDevice>) -> Vec<UiToAudio> {
         self.devices_seen = true;
         let attached = [self.attached[0].as_deref(), self.attached[1].as_deref()];
-        let learned = priority::learn(&mut self.settings, &devices, attached);
+        let learned = self
+            .settings
+            .by_itself(&Settings::config_path(), |settings| {
+                priority::learn(settings, &devices, attached)
+            });
         if learned.changed {
             self.settings_dirty = true;
         }
