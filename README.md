@@ -280,7 +280,9 @@ presets are written durably, and **Delete Preset** moves a file to the desktop's
 A preset sounds close to, not exactly like, the original's: CrossFX fixes defects of the original's
 signal processing instead of copying them, and
 [ARCHITECTURE.md](ARCHITECTURE.md#deliberate-differences-from-the-original-fxsound) lists each
-difference.
+difference. If you want the original's own behaviour, **Settings > Experimental > "Like the
+original FxSound LLC"** brings back its window, command line and tray ("Interface") and, with
+"Interface and sound", its sound.
 
 ## CrossFX and the original FxSound
 

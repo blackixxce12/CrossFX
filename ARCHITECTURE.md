@@ -1486,6 +1486,14 @@ point says otherwise; what is different on Windows is in
   of a note — every application, when the power comes back on — fades in instead of starting at
   full level. No shipped preset was re-voiced, and each genre preset still ranks where it did for
   its genre.
+- **«Like the original FxSound LLC» restores the original's behaviour.** The mode, in Settings >
+  Experimental (`--windows-parity=off|interface|sound`), brings back the original's window, command
+  line and tray (`interface`) and, with `sound`, plays Volume Leveling, Dynamic Boost, Ambience, the
+  equalizer, the master gain and the balance as the original does and reads a preset as it does;
+  moving between the levels while something plays does not click
+  ([`docs/0.5.0-windows-parity.md`](docs/0.5.0-windows-parity.md)). Its fourth level, Everything,
+  comes in a later version: this one refuses `full`, and runs a `settings.toml` that says `full` as
+  `sound` while keeping `full` in the file for that version.
 - **No update check and no telemetry.** Nothing contacts the network; updates come from your package
   manager. The speed modes' server listens on 127.0.0.1 only, for the browser script, and neither
   CrossFX nor the supported script managers check that script for updates. The original's keys
