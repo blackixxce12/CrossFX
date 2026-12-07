@@ -4934,7 +4934,7 @@ mod tests {
 
     #[test]
     fn preset_commands_run_with_the_power_off_where_the_original_ignored_them() {
-        // A deliberate difference (README): the original's menu greys its preset items out while
+        // A deliberate difference (ARCHITECTURE.md): the original's menu greys its preset items out while
         // the power is off and its command line ignores them, but a script here is answered, and
         // the menu offers them too (0.4.0 audit R7).
         let tag = "power-off";

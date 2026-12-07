@@ -451,7 +451,8 @@ pub const TOO_MANY_APPLICATION_PRESETS: &str =
     "%s stays on CrossFX's preset: at most %s application presets can run at once";
 
 /// What the Windows engine tells the user, translated, while the original FxSound — FxSound LLC's,
-/// under `…\FxSound LLC\FxSound\` — runs ([`AudioToUi::Warning`] for the output lane): it holds the
+/// found as a process named `FxSound.exe` wherever it is installed — runs ([`AudioToUi::Warning`]
+/// for the output lane): it holds the
 /// same virtual device, the one it makes every application play into, so the output lane neither
 /// takes the default nor processes until it has quit. Two programs capturing one device and
 /// playing it to the speakers would play every sound twice, and each would take the default back

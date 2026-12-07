@@ -2180,7 +2180,17 @@ Settings, the applications' file and the user's own presets are in
 fonts added in Settings in
 .IR %APPDATA%\eCrossFX\efonts ,
 and what CrossFX keeps for this machine alone in
-.IR %LOCALAPPDATA%\eCrossFX .
+.IR %LOCALAPPDATA%\eCrossFX :
+.IR browser.toml ,
+.IR claimed\-defaults.toml ,
+.IR fxvad\-defaults\-done.toml ,
+.IR fxsound\-level.toml ,
+.IR guard\-restart.toml ,
+.I guard.log
+and
+.I last\-panic.txt
+(above), and the notifications' icon. Uninstalling removes them all but the first
+three, which hold the user's own choices.
 \(lqLaunch on system startup\(rq is the value
 .B CrossFX
 under
@@ -2212,7 +2222,13 @@ that is set in the environment is taken first, as on Linux.
 .PP
 What each Linux feature is on Windows is in
 .I docs/1.0.0\-windows\-port.md
-in the source tree.
+in the source tree, and what 1.1 changed, the sound modes and how CrossFX lives
+beside the original FxSound, in
+.IR docs/1.1.0\-windows\-modes.md .
+Settings \(-> Help \(-> Third\-party notices opens the folder that holds the licences
+and notices, which on Windows is the installation folder, with
+.I drivers\efxvad
+where the setup program or the .msi carried FxSound LLC's driver.
 .SH SEE ALSO
 .BR pipewire (1),
 .BR wireplumber (1),
@@ -2221,7 +2237,11 @@ in the source tree.
 .BR systemctl (1)
 .PP
 .I /usr/share/doc/crossfx/README.md
-(gzipped on Debian and Ubuntu).
+(gzipped on Debian and Ubuntu) is the user's page, and
+.I /usr/share/doc/crossfx/NOTICE
+names the credits and the third-party components. The technical documentation,
+.IR ARCHITECTURE.md ,
+is in the source tree.
 .SH BUGS
 Report at
 .UR https://github.com/blackixxce12/CrossFX/issues

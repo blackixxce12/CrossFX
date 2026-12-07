@@ -567,8 +567,7 @@ fn notice_txt_agrees_with_the_manifest() {
 
 // ---- T-R4's release half and T-R6 (design §7.3, §12; package W4) ----
 
-/// A file of the repository, LF line ends, or `None` where it does not exist (yet: the README's
-/// driver section and `NOTICE` are W8's).
+/// A file of the repository, LF line ends, or `None` where it does not exist.
 fn repo_text(relative: &str) -> Option<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")

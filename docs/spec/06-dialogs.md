@@ -626,6 +626,16 @@ Hyperlink rendering (`GUI/FxHyperlink.cpp:27-42`): `getNormalFont()` with `under
 colour `ColourScheme::defaultText` (alpha × 0.4 when disabled), justification `topLeft` for all
 four links in this pane.
 
+**CrossFX's Help pane has four rows, not eight** (1.1; `help_rows` in
+`crates/crossfx-ui/src/dialogs/settings.rs`): the Version title and its text, a **Changelog** link
+that opens the bundled `CHANGELOG.md` in-app instead of the original's website, and a **Third-party
+notices** link of CrossFX's own under it, which opens the folder that holds the licences and
+notices (on Windows the installation folder, with `drivers\fxvad` where the setup program or the
+`.msi` carried FxSound LLC's driver; on Linux the package's documentation folder). The rows of
+"Support" and its "Help center" link, and of "Maintenance" with the "Automatic updates" toggle,
+are gone: they pointed at the original's website and its updater, and CrossFX never contacts the
+network. The table above is the original's layout.
+
 **Declared but never shown** — the port should decide whether to implement or drop them:
 
 | Member | String id | URL | Status |
