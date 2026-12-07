@@ -95,7 +95,8 @@ line ~ /^[ \t]*$/ {
     out("")
     next
 }
-line ~ /^#/ || line ~ /^[ \t]*(---+|\*\*\*+|___+)[ \t]*$/ {
+# A heading is one to six hashes and a blank: "#668" at the start of a wrapped line is text.
+line ~ /^##?#?#?#?#?([ \t]|$)/ || line ~ /^[ \t]*(---+|\*\*\*+|___+)[ \t]*$/ {
     flush()
     out(line)
     next

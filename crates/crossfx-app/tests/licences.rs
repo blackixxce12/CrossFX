@@ -628,3 +628,18 @@ fn the_architecture_doc_names_the_generated_notices_of_the_crates_and_how_they_a
         );
     }
 }
+
+/// The root `NOTICE`, which every package carries, names each notice the packages install beside
+/// `LICENSE`: a new part under a licence of its own has to be in it too.
+#[test]
+fn the_notice_file_names_the_notice_of_every_component() {
+    let notice = text("NOTICE");
+    let all = notices();
+    assert!(!all.is_empty(), "no notices in packaging/build-tarball.sh");
+    for name in &all {
+        assert!(
+            notice.contains(name.as_str()),
+            "NOTICE does not name {name}"
+        );
+    }
+}

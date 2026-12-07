@@ -92,8 +92,9 @@ lines.
      continued
   2. second ordered
 
-A paragraph after the list, wrapped
-here.
+A paragraph after the list, wrapped before
+#12, which is no heading, and
+1.1, which is no item.
 
 ```sh
 a long line   with  spaces
@@ -148,7 +149,7 @@ An opening paragraph that wraps over three lines.
   1. ordered nested continued
   2. second ordered
 
-A paragraph after the list, wrapped here.
+A paragraph after the list, wrapped before #12, which is no heading, and 1.1, which is no item.
 
 ```sh
 a long line   with  spaces
@@ -271,7 +272,7 @@ soft_wraps() {
         /^[ \t]*$/ { prev = ""; next }
         {
             item = ($0 ~ /^[ \t]*([-*+]|[0-9][0-9]*[.)])([ \t]+|$)/)
-            other = ($0 ~ /^#/ || $0 ~ /^[ \t]*[|>]/ || $0 ~ /^[ \t]*(---+|\*\*\*+|___+)[ \t]*$/)
+            other = ($0 ~ /^##?#?#?#?#?([ \t]|$)/ || $0 ~ /^[ \t]*[|>]/ || $0 ~ /^[ \t]*(---+|\*\*\*+|___+)[ \t]*$/)
             if (prev != "" && !item && !other && prev !~ /(  |\\)$/) {
                 print "line " NR " should have been joined to the one before: " $0
                 bad = 1

@@ -286,6 +286,44 @@ fn the_windows_packages_carry_every_notice_the_linux_ones_do() {
     }
 }
 
+/// The repository's `NOTICE` is staged as `NOTICE.txt`, so it is in all three Windows files, and
+/// `smoke-test.ps1` expects it in every tree. The driver's notice has the same name, and the
+/// setup program's driver page extracts it by that name: `ExtractTemporaryFile` takes the first
+/// `[Files]` entry of a name, so the driver's has to come before the staged tree.
+#[test]
+fn the_windows_packages_carry_notice_txt_and_the_driver_page_shows_the_drivers_own() {
+    let build = text("build-windows.ps1");
+    for line in [
+        "$noticeText = [System.IO.File]::ReadAllText((Join-Path $root 'NOTICE'), [System.Text.Encoding]::UTF8)",
+        "[System.IO.File]::WriteAllText((Join-Path $stage 'NOTICE.txt'), $noticeText, (New-Object System.Text.UTF8Encoding $true))",
+    ] {
+        assert!(
+            build.lines().any(|have| have == line),
+            "build-windows.ps1 does not stage NOTICE as NOTICE.txt (no line `{line}`)"
+        );
+    }
+    let smoke = text("smoke-test.ps1");
+    assert!(
+        smoke
+            .lines()
+            .any(|line| line.starts_with("$expected = [ordered]@{")
+                && line.contains("'NOTICE.txt' =")),
+        "smoke-test.ps1 does not expect NOTICE.txt in every tree"
+    );
+    let iss = text("crossfx.iss");
+    let entry = |start: &str| {
+        iss.lines()
+            .position(|line| line.starts_with(start))
+            .unwrap_or_else(|| panic!("crossfx.iss has no line starting `{start}`"))
+    };
+    assert!(
+        entry(r#"Source: "{#FxvadDir}\NOTICE.txt"; Flags: dontcopy"#)
+            < entry(r#"Source: "{#StageDir}\*""#),
+        "crossfx.iss packs the stage, with CrossFX's NOTICE.txt, before the driver's: the driver \
+         page would show the wrong one"
+    );
+}
+
 #[test]
 fn no_installer_names_a_value_key_or_folder_of_the_original_fxsound() {
     for name in ["crossfx.iss", "crossfx.wxs", "smoke-test.ps1"] {

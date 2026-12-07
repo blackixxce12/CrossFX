@@ -76,10 +76,10 @@ A silent install of the setup program or the `.msi` installs the driver only whe
 driver, and no installer offers one on ARM64 in this version. Before deleting a portable copy, turn
 off "Launch on system startup" in its Settings, or Windows keeps trying to start it.
 
-**On Windows, install CrossFX without the original FxSound.** You do not need the original:
-CrossFX's setup program installs the driver itself, and CrossFX adds the microphone's voice chain,
-the speed modes and, on Linux, presets for applications. Running both is supported: while the
-original FxSound runs, CrossFX stands aside and says so, and processes again when you close it.
+> [!TIP]
+> **On Windows, install CrossFX without the original FxSound.** You do not need the original:
+> CrossFX's setup program installs the driver itself. Running both is supported: while the original
+> FxSound runs, CrossFX stands aside and says so, and processes again when you close it.
 
 **The Windows files are not code-signed.** The first time you open the setup program or the
 `.msi`, Microsoft Defender SmartScreen may say "Windows protected your PC". Choose **More info**,
