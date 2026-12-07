@@ -174,6 +174,27 @@ fn the_install_link_is_the_main_button_only_on_a_copied_link() {
 }
 
 #[test]
+fn the_page_explains_several_install_pages_and_says_nothing_of_a_late_start() {
+    // Live check, b7: every enabled manager takes the script's link and opens a page of its own,
+    // so two managers show two. And b3: a late start costs nothing a user could act on.
+    let english = |key: &str| key.to_owned();
+    for kind in [NonceKind::Install, NonceKind::Check, NonceKind::Link] {
+        let html = render_landing(&landing(kind, ManagerStatus::Unchecked, "en"), &english);
+        let lines: Vec<&str> = html.lines().collect();
+        let button = lines
+            .iter()
+            .position(|line| line.contains("id=\"install\""))
+            .expect("the install link");
+        assert!(
+            lines[button + 1].contains("Several install pages opened? Every manager"),
+            "{kind:?}: right under the button"
+        );
+        assert!(!html.contains("starts late"), "{kind:?}");
+    }
+    assert!(!PAGE_JS.contains("t-late"));
+}
+
+#[test]
 fn the_policies_are_the_designs() {
     for directive in [
         "default-src 'none'",

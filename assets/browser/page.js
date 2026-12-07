@@ -16,7 +16,7 @@
   var RELOAD_KEY = 'crossfx-reload-at';
   var MIN_LEFT_MS = 30000;
 
-  var state = { fetched: false, seen: false, script: null, handler: null, late: false };
+  var state = { fetched: false, seen: false, script: null, handler: null };
   var deadline = null;
   // No more reloads: the link has under 30 s left, or is gone (the expiry line is up).
   var noReload = false;
@@ -125,21 +125,24 @@
     }
     state.fetched = answer.fetched === true;
     state.seen = answer.seen === true;
-    state.late = answer.late === true;
     state.script = typeof answer.script === 'number' ? answer.script : null;
     state.handler = typeof answer.handler === 'string' ? answer.handler : null;
+    // CrossFX says `seen` only for the revision it serves (an update's page keeps its button
+    // until the new one answers): nothing left to install, so no line that says to, and the
+    // button is a plain link.
     if (state.seen) {
       var expiry = byId('expiry');
       if (expiry) expiry.hidden = true;
+      var lead = byId('lead');
+      if (lead) lead.hidden = true;
+      var install = byId('install');
+      if (install) install.className = '';
       setStatus(fill(text('t-installed'), [handlerName(state.handler || 'other'),
         String(state.script === null ? '?' : state.script)]));
       var checklist = byId('checklist');
       if (checklist) checklist.hidden = true;
       scriptcatNote(state.handler);
     }
-    // CrossFX says `late` only with the `hello` that makes `seen`: the hint is a warning under
-    // "Installed", never a line of the self-check (which is hidden by then).
-    if (state.seen && state.late) warn('late', text('t-late'));
   }
 
   // One question to CrossFX: the parsed answer, 'gone' for a 404 (the link expired), or null.

@@ -240,12 +240,12 @@ test('guard: an element not ours passes straight through, a registered short one
   assert.equal(other._rate, 0.7);
 });
 
-test('guard: only on the guard list\'s hosts, in the page world, at an early start', function () {
+test('guard: only on the guard list\'s hosts, in the page world', function () {
   [['https://www.youtube.com/watch', {}], ['https://soundcloud.com/a', {}], ['https://spotify.com/', {}],
     ['https://notopen.spotify.com.example/', {}],
     ['https://open.spotify.com/', { info: { scriptHandler: 'Tampermonkey', sandboxMode: 'js' } }],
-    ['https://open.spotify.com/', { exportFunction: function (fn, target, o) { target[o.defineAs] = fn; } }],
-    ['https://open.spotify.com/', { readyState: 'interactive' }],
+    ['https://open.spotify.com/', { exportFunction: function (fn, target, o) { target[o.defineAs] = fn; },
+      navigator: { oscpu: 'Windows NT 10.0; Win64; x64' } }],
   ].forEach(function (c) {
     var opts = c[1];
     opts.url = c[0];
@@ -259,13 +259,50 @@ test('guard: only on the guard list\'s hosts, in the page world, at an early sta
   });
 });
 
-test('guard: a script woken from dormancy installs no guard in that page load', function () {
-  var t = boot({ url: 'https://open.spotify.com/', store: {} });
-  var el = playingMedia(t, { duration: 300 });
-  t.clock.advance(50);
-  assert.equal(t.cf.debug().dormant, false);
-  assert.equal(t.cf.debug().guard, 0);
-  assert.equal(el.playbackRate, 0.85);
+test('guard: a late start and a wake-up out of dormancy install it too, over the page\'s own accessors (b1, b10)', function () {
+  [{ readyState: 'interactive' }, { scripts: [makeScript({ src: 'https://cdn.example.com/app.js' })] },
+    { store: {} }].forEach(function (opts) {
+    opts.url = 'https://open.spotify.com/';
+    var t = makeEnv(opts);
+    // The page wrapped the rate accessor before the script came.
+    var proto = t.page.HTMLMediaElement.prototype;
+    var native = Object.getOwnPropertyDescriptor(proto, 'playbackRate');
+    var through = 0;
+    Object.defineProperty(proto, 'playbackRate', { configurable: true, enumerable: true, get: native.get,
+      set: function (value) {
+        through++;
+        native.set.call(this, value);
+      } });
+    t.cf = createCrossfx(t.env).start();
+    t.clock.advance(50);
+    var what = JSON.stringify(Object.keys(opts));
+    assert.equal(t.cf.debug().dormant, false, what);
+    assert.equal(t.cf.debug().guard, 2, what);
+    var el = t.page.media({ attached: false, duration: 300 });
+    el.play();
+    t.clock.advance(50);
+    assert.equal(el._rate, 0.85, what + ': the element plays ours');
+    assert.equal(el.playbackRate, 1, what + ': the page reads its own value');
+    assert.equal(through, 1, what + ': our write went through what the prototype held');
+    el.playbackRate = 1;
+    t.clock.advance(2000);
+    assert.equal(el._rate, 0.85, what + ': the site does not set it back');
+    newMode(t, 'original', null);
+    assert.equal(el._rate, 1, what + ': Normal restores');
+  });
+});
+
+test('guard: Tampermonkey and Violentmonkey on Chromium, with their own exportFunction, get the guard (b2)', function () {
+  [{ scriptHandler: 'Tampermonkey', sandboxMode: 'raw' }, { scriptHandler: 'Violentmonkey', injectInto: 'page' }]
+    .forEach(function (info) {
+      var t = boot({ url: 'https://open.spotify.com/', info: info,
+        exportFunction: function (fn, target, o) { target[o.defineAs] = fn; } });
+      assert.equal(t.cf.debug().guard, 2, info.scriptHandler);
+      var el = playingMedia(t, { duration: 300 });
+      t.clock.advance(20);
+      el.playbackRate = 1;
+      assert.equal(el._rate, 0.85, info.scriptHandler);
+    });
 });
 
 test('guard: a served guard list replaces the constant at the next start', function () {

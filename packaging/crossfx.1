@@ -1399,8 +1399,11 @@ see the log; or
 (the script's secrets exist; never the secrets themselves),
 .BR frames " and " playing
 (the frames that polled in the last 90 seconds and the players at the mode's
-speed),
-.BR reverb_in_page ", " pending_in_page ", " uncontrolled ", " late ,
+speed, of the frames that polled in the last 5),
+.BR reverb_in_page ", " pending_in_page ", " uncontrolled ,
+.B late
+(frames where the manager started the script after the page's own scripts:
+usual, and nothing to act on),
 .BR sites_rev ,
 .B unsupported_handlers
 (frames of a manager CrossFX does not support),

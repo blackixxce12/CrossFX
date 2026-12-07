@@ -12,7 +12,6 @@ var PAGE_TEXTS = {
   't-other': 'This manager (%s) is not supported: use Tampermonkey or Violentmonkey.',
   't-duplicate': 'The script is installed in more than one manager: keep it in one.',
   't-scriptcat': 'ScriptCat is not officially supported. More reliable: Tampermonkey or Violentmonkey.',
-  't-late': 'The script starts late in this browser.',
   'check-switch': 'the browser\'s “Allow User Scripts” switch for the manager;',
   status: 'Waiting for the script…',
   expiry: 'This link expires in 10 minutes.',
@@ -88,14 +87,15 @@ function PageDocument(kind, scriptcat) {
   var body = new PageElement(this, 'body');
   this.documentElement.appendChild(body);
   var self = this;
-  ['install', 'status', 'warnings', 'checklist', 'check-switch', 'link', 'copy', 'copied',
+  ['lead', 'install', 'status', 'warnings', 'checklist', 'check-switch', 'link', 'copy', 'copied',
     'expiry', 't-installed', 't-expiring', 't-greasemonkey', 't-other', 't-duplicate',
-    't-scriptcat', 't-late']
+    't-scriptcat']
     .forEach(function (id) {
       var el = new PageElement(self, id === 'copy' ? 'button' : 'p', id);
       el.textContent = PAGE_TEXTS[id] || '';
       body.appendChild(el);
     });
+  this.ids.install.className = kind === 'link' ? 'primary' : '';
   this.ids.checklist.hidden = true;
   // The self-check's "Allow User Scripts" line, which Firefox does not have.
   this.ids['check-switch'].attributes['data-not-family'] = 'firefox';
@@ -329,7 +329,7 @@ test('page.js: an install in the link\'s last 30 s still says Installed, and no 
     return tab.tick();
   }).then(function () {
     assert.equal(tab.el('expiry').textContent, PAGE_TEXTS['t-expiring'], 'under 30 s: the line');
-    tab.answer = { fetched: true, seen: true, script: 1, handler: 'tampermonkey', late: false, expires_in_s: 20 };
+    tab.answer = { fetched: true, seen: true, script: 1, handler: 'tampermonkey', expires_in_s: 20 };
     return tab.tick();
   }).then(function () {
     assert.equal(tab.el('status').textContent,
@@ -363,7 +363,7 @@ test('page.js: the self-check comes 5 s after a reload with no hello, not after 
   }).then(function () {
     assert.equal(tab.el('checklist').hidden, false, 'the checklist after 5 s');
     assert.equal(tab.el('check-switch').hidden, false, 'Chrome has the switch the list names');
-    assert.deepEqual(tab.warnings(), [], 'no late-start hint without an answer');
+    assert.deepEqual(tab.warnings(), []);
     // Another reload where the hello lands at 4.9 s, between two polls.
     tab.wall += 10000;
     tab.load('reload');
@@ -439,13 +439,30 @@ test('page.js: Installed names the manager from a fixed map, others as they are'
   });
 });
 
-test('page.js: a late start is a warning under Installed, as CrossFX reports it with seen', function () {
-  var tab = pageTab({ answer: { fetched: true, seen: true, late: true, script: 1,
-    handler: 'violentmonkey', expires_in_s: 300 } });
+test('page.js: once installed, no line says to install and the main button is a plain link (b6)', function () {
+  // Until the served revision answers (an older one does not make `seen`), both stay.
+  var tab = pageTab({ kind: 'link', answer: { fetched: true, seen: false, expires_in_s: 300 } });
   if (tab === null) return;
   return tab.settle().then(function () {
-    assert(tab.el('status').textContent.indexOf('Violentmonkey') >= 0, 'Installed');
-    assert.deepEqual(tab.warnings(), [PAGE_TEXTS['t-late']]);
+    assert.equal(tab.el('lead').hidden, false);
+    assert.equal(tab.el('install').className, 'primary');
+    tab.answer = { fetched: true, seen: true, script: 1, handler: 'tampermonkey', expires_in_s: 290 };
+    return tab.tick();
+  }).then(function () {
+    assert.equal(tab.el('lead').hidden, true);
+    assert.equal(tab.el('install').className, '');
+    assert.equal(tab.el('install').hidden, false, 'the link itself stays');
+    assert(tab.el('status').textContent.indexOf('Installed (Tampermonkey') === 0);
+  });
+});
+
+test('page.js: a late start is no warning (b3)', function () {
+  var tab = pageTab({ answer: { fetched: true, seen: true, late: true, script: 1,
+    handler: 'tampermonkey', expires_in_s: 300 } });
+  if (tab === null) return;
+  return tab.settle().then(function () {
+    assert(tab.el('status').textContent.indexOf('Tampermonkey') >= 0, 'Installed');
+    assert.deepEqual(tab.warnings(), []);
     assert.equal(tab.el('checklist').hidden, true, 'no self-check after an answer');
   });
 });

@@ -769,7 +769,6 @@ fn seen_reports_the_fetch_and_only_this_links_hello() {
     assert_eq!(body["fetched"], false);
     assert_eq!(body["seen"], false);
     assert!(body["script"].is_null() && body["handler"].is_null());
-    assert_eq!(body["late"], false);
     assert_eq!(body["expires_in_s"], 588);
     rig.get(13_000, &format!("/install/{NONCE}/crossfx.user.js"), &[]);
     assert_eq!(json(&rig.get(13_000, &seen, &[]))["fetched"], true);
@@ -799,7 +798,6 @@ fn seen_reports_the_fetch_and_only_this_links_hello() {
     assert_eq!(body["seen"], true);
     assert_eq!(body["script"], SCRIPT_REV);
     assert_eq!(body["handler"], "scriptcat");
-    assert_eq!(body["late"], true);
     assert_eq!(body["expires_in_s"], 585);
 }
 
@@ -862,7 +860,7 @@ fn each_kind_of_link_has_its_own_first_line() {
         assert!(html.contains(&format!("data-nonce-kind=\"{}\"", kind.key())));
         let lead = html
             .lines()
-            .find(|line| line.starts_with("<p class=\"lead\">"))
+            .find(|line| line.starts_with("<p id=\"lead\" class=\"lead\">"))
             .unwrap()
             .to_owned();
         lines.push(lead);
@@ -963,6 +961,56 @@ fn clients_expire_after_90_s_and_the_oldest_goes_when_full() {
             .clients
             .contains_key(&format!("f{}", MAX_CLIENTS + 9))
     );
+}
+
+#[test]
+fn a_silent_frames_players_leave_the_counts_after_5_s_and_the_frame_after_90() {
+    // Live check, b5: a closed or reloaded page's players were counted for up to 90 s more.
+    let mut rig = rig();
+    let clients = |rig: &mut Rig, now: u64| {
+        rig.core.housekeep(now);
+        rig.core.take_events().contains(&BrowserEvent::Clients)
+    };
+    rig.api(
+        0,
+        "/v1/state?c=closed&v=0&p=3&r=1&q=1&x=2&j=1&d=1&o=1&h=tampermonkey&e=chromium&w=page&s=1",
+    );
+    rig.api(0, "/v1/state?c=paused&v=0&m=1");
+    assert!(clients(&mut rig, 0));
+    let players = |rig: &Rig, now| {
+        let status = rig.core.status(now, DAY);
+        (
+            status.playing,
+            status.reverb_in_page,
+            status.pending_in_page,
+            status.uncontrolled,
+        )
+    };
+    assert_eq!(players(&rig, PLAYERS_LIFE_MS - 1), (3, 1, 1, 2));
+    assert!(!clients(&mut rig, PLAYERS_LIFE_MS - 1));
+    assert_eq!(players(&rig, PLAYERS_LIFE_MS), (0, 0, 0, 0));
+    assert!(clients(&mut rig, PLAYERS_LIFE_MS), "the window is told");
+    assert!(!clients(&mut rig, PLAYERS_LIFE_MS + 2000), "once");
+    // Everything else about the frame stays for its 90 s.
+    let status = rig.core.status(CLIENT_LIFE_MS - 1, DAY);
+    assert_eq!(status.frames, 2);
+    assert_eq!(
+        (status.late, status.duplicates, status.hook_misses),
+        (1, 1, 1)
+    );
+    assert_eq!(status.handlers["tampermonkey"], 1);
+    assert_eq!(status.engines["chromium"], 1);
+    assert_eq!(status.worlds.page, 1);
+    // A frame with nothing playing, polling every 5 s or more: no event at each of its polls.
+    rig.api(8000, "/v1/state?c=paused&v=0&m=1");
+    assert!(!clients(&mut rig, 10_000));
+    // The silent frame comes back with the same report: counted, and the window told.
+    rig.api(
+        12_000,
+        "/v1/state?c=closed&v=0&p=3&r=1&q=1&x=2&j=1&d=1&o=1&h=tampermonkey&e=chromium&w=page&s=1",
+    );
+    assert_eq!(players(&rig, 12_000), (3, 1, 1, 2));
+    assert!(clients(&mut rig, 12_000));
 }
 
 #[test]

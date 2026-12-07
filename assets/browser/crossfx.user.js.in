@@ -98,7 +98,8 @@ const CROSSFX_CANDIDATE_PORTS = Object.freeze([27463, 21463, 23463, 25463]);
  *   AudioContext of the in-page reverb, §4.6);
  * - `page`: the page's own global (`unsafeWindow`), whose prototypes the hooks patch; `win`
  *   when absent;
- * - `exportFunction`: Firefox's exportFunction, present only in a Gecko content world;
+ * - `exportFunction`: the `exportFunction` in the script's scope: Firefox's own in a Gecko content
+ *   world; Tampermonkey and Violentmonkey also give scripts one of theirs on Chromium;
  * - `now()`: milliseconds of wall-clock time; `setTimer(fn, ms)` / `clearTimer(id)`;
  * - `randomHex(n)`: n random lower-case hex digits (the frame id).
  *
@@ -109,8 +110,9 @@ function createCrossfx(env) {
 
   // ------------------------------------------------------------------ natives, taken at start
   // A page that patches built-ins after this point cannot reach into the script (§2.1.1); one
-  // that patched them before a late start can, which §7.3 accepts. Every helper below calls a
-  // function value captured here, never a method looked up later.
+  // that patched them before a late start can, which §7.3 accepts, on the hook list's hosts as
+  // everywhere else. Every helper below calls a function value captured here, never a method
+  // looked up later.
   const bindCall = (fn) => Function.prototype.call.bind(fn);
   const ReflectApply = Reflect.apply;
   const ObjectFreeze = Object.freeze;
@@ -647,14 +649,29 @@ function createCrossfx(env) {
     const value = safeRead(env.info, name);
     return typeof value === 'string' ? strToLowerCase(value) : '';
   }
-  // §2.1.1: the Gecko content world is the one observable sign; a handler setting that says
-  // isolated gives DOM-only; anything else is the page world, provisionally (the self-check
+  // A Gecko engine, by any one of several signs (live check, b2). The two mistakes do not cost
+  // the same: a Firefox content world taken for the page world would put unexported functions on
+  // the page's prototypes, and the site's own play() would fail; Chromium taken for Gecko loses
+  // the guard and miscounts.
+  function isGeckoEngine() {
+    const windows = [page, win];
+    for (let i = 0; i < windows.length; i++) {
+      if (typeof safeRead(windows[i], 'mozInnerScreenX') === 'number') return true;
+      const navigator = safeRead(windows[i], 'navigator');
+      if (typeof safeRead(navigator, 'buildID') === 'string') return true;
+      if (typeof safeRead(navigator, 'oscpu') === 'string') return true;
+    }
+    return false;
+  }
+  // §2.1.1: the Gecko content world is a Gecko engine with `exportFunction` or `wrappedJSObject`
+  // in the script's scope; without a Gecko engine an `exportFunction` is a manager's stand-in
+  // (Tampermonkey and Violentmonkey on Chromium, b2) and says nothing. A handler setting that
+  // says isolated gives DOM-only; anything else is the page world, provisionally (the self-check
   // decides). `window !== unsafeWindow` is not a sign: with grants both managers wrap `window`
   // even in the page world (fix V-2).
   function detectWorld() {
-    let gecko = typeof env.exportFunction === 'function';
-    if (!gecko) gecko = safeRead(win, 'wrappedJSObject') != null;
-    if (gecko) return 'gecko';
+    if (isGeckoEngine()
+      && (typeof env.exportFunction === 'function' || safeRead(win, 'wrappedJSObject') != null)) return 'gecko';
     const sandbox = infoSetting('sandboxMode');      // [A: Tampermonkey's strings; L0]
     const inject = infoSetting('injectInto');        // [A: Violentmonkey's strings; L0]
     if (sandbox === 'js' || sandbox === 'dom' || inject === 'content') return 'isolated';
@@ -662,7 +679,7 @@ function createCrossfx(env) {
   }
   // [A: per engine] `e` is a count only; nothing depends on it.
   function detectEngine() {
-    if (world === 'gecko' || typeof safeRead(page, 'mozInnerScreenX') === 'number') return 'gecko';
+    if (isGeckoEngine()) return 'gecko';
     if (safeRead(safeRead(win, 'navigator'), 'userAgentData') != null) return 'chromium';
     return 'other';
   }
@@ -681,7 +698,8 @@ function createCrossfx(env) {
     }
   }
   // Late start (§2.1.1): the document is past loading, or a page script is already in it. The
-  // natives may then be the page's patched ones, so no hooks, only DOM discovery and a scan.
+  // managers start the script late more often than not (live check, b1), so it is a report only
+  // (j=1): the hooks and the guard go in all the same, over whatever the prototypes hold then.
   function detectLateStart() {
     const doc = safeRead(win, 'document');
     try {
@@ -693,7 +711,7 @@ function createCrossfx(env) {
       }
       return false;
     } catch (e) {
-      return true;   // unknown: the safe side is DOM-only
+      return true;   // unknown: reported as late
     }
   }
   function frameHost() {
@@ -773,7 +791,8 @@ function createCrossfx(env) {
   }
   // Served lists come only inside a valid answer (the proof); they choose among behaviours the
   // script has, and never reach a request. The hook and guard lists take effect at the next
-  // start (hooks are decided before any answer can arrive); `skip` at once.
+  // start (an awake start decides them before any answer can arrive, and a wake-up out of
+  // dormancy before its first state answer); `skip` at once.
   function takeServedSites(served) {
     const rev = own(served, 'rev');
     if (!isIntIn(rev, 1, SITES_REV_MAX) || rev === sites.rev) return;
@@ -797,9 +816,12 @@ function createCrossfx(env) {
   }
 
   // ----------------------------------------------------------------------- hooks (§2.1.1-2.1.2)
-  // Only on hook-list hosts, early start, page or Gecko content world, not dormant. The hooks
-  // register the element and call the native. No disguise: no global patch of the functions'
-  // text form, so a page can see them on these three hosts (§7.3).
+  // Only on hook-list hosts, page or Gecko content world, not dormant; at any moment of a page
+  // load (b1). The hooks register the element and call what the prototype held when they went
+  // in, the native or, at a late start, the page's own patch of it, with the caller's receiver
+  // and arguments. An element the page already plays by then is found by its next play(), load()
+  // or pause(). No disguise: no global patch of the functions' text form, so a page can see them
+  // on these three hosts (§7.3).
   function defineHook(proto, name, wrapper, desc) {
     if (world === 'gecko' && typeof env.exportFunction === 'function') {
       env.exportFunction(wrapper, proto, { defineAs: name });
@@ -891,10 +913,13 @@ function createCrossfx(env) {
     installedHooks.length = 0;
   }
   // The hook self-check (§2.1.1): a `play` for an element the patched play() never saw, with
-  // neither `autoplay` nor `controls` set, is a miss. Two misses in one load: o=1, DOM-only.
+  // neither `autoplay` nor `controls` set, is a miss. Two misses in one load: o=1, DOM-only. An
+  // element of a same-origin about:blank or srcdoc frame is no sign: it plays through that
+  // frame's own prototypes, which are never hooked (a late start's scan finds such frames).
   function selfCheck(el) {
     if (!hooksOn || weakSetHas(seenByPlay, el)) return;
     if (safeRead(el, 'autoplay') || safeRead(el, 'controls')) return;
+    if (weakSetHas(frameDocs, safeRead(el, 'ownerDocument'))) return;
     hookMisses++;
     if (hookMisses >= HOOK_MISSES_TO_DROP) {
       hookMiss = 1;
@@ -906,7 +931,7 @@ function createCrossfx(env) {
   }
 
   // ------------------------------------------------------------- the guard's accessors (§2.1.5)
-  // Only on guard-list hosts (Spotify, Apple Music), page world, early start, awake. While an
+  // Only on guard-list hosts (Spotify, Apple Music), page world, awake. While an
   // element is ours, the page's writes of playbackRate / defaultPlaybackRate go to the record
   // (the values restore puts back) and the page reads its own values; the element keeps ours.
   // Elsewhere the accessors pass straight through to the natives.
@@ -2991,9 +3016,9 @@ function createCrossfx(env) {
       if (done) done(result.ok);
     });
   }
-  // Out of dormancy (or never in it). Hooks only when the start allows them; a wake-up within
-  // the page load is DOM-only (hooks come with the next load).
-  function wake(allowHooks) {
+  // Out of dormancy (or never in it): the hooks and the guard, the listeners, then the scan. A
+  // late start, or a wake-up within a page load, installs the same hooks (b1, b10).
+  function wake() {
     dormant = false;
     if (dormantPlayListener !== null) {
       unlisten('play', dormantPlayListener, true);
@@ -3002,20 +3027,27 @@ function createCrossfx(env) {
     // In the Gecko content world only through exportFunction: a plain defineProperty would put
     // an unexported content-script function on the page's prototypes (fix sb4).
     const geckoOk = world !== 'gecko' || typeof env.exportFunction === 'function';
-    if (allowHooks && world !== 'isolated' && geckoOk && !late && hostIn(host, sites.hook)) installHooks();
+    if (world !== 'isolated' && geckoOk && hostIn(host, sites.hook)) installHooks();
     // The guard redefines accessors of the page's own prototype: the page world only (not
-    // through the Gecko content world's wrappers), early start, guard-list hosts.
-    if (allowHooks && world === 'page' && !late && hostIn(host, sites.guard)) installGuard();
+    // through the Gecko content world's wrappers), guard-list hosts.
+    if (world === 'page' && hostIn(host, sites.guard)) installGuard();
     addMediaListeners();
     addDiscoveryListeners();
     scanAll();
+    // The page may have called play() on what the scan found just before the hooks went in, its
+    // `play` event still to come: no miss of theirs (b1).
+    if (hooksOn) {
+      forEachRecord(function (rec) {
+        weakSetAdd(seenByPlay, rec.el);
+      });
+    }
   }
   function onDormantPlay(event) {
     if (helloDone) return;
     const el = safeRead(event, 'target');
     helloRound(function (ok) {
       if (!ok || inert || !dormant) return;
-      wake(false);
+      wake();
       register(el);
     });
   }
@@ -3066,15 +3098,23 @@ function createCrossfx(env) {
       markLanding('data-crossfx-handler', handler);
       if (indexIn(KNOWN_HANDLERS, handler) < 0) markLanding('data-crossfx-unsupported', 'other');
       helloRound(function (ok) {
-        if (ok && dormant && !inert) wake(false);
+        if (ok && dormant && !inert) wake();
       });
     }
     if (dormant) {
+      // The hook list's hosts play elements that are never attached, whose events reach no
+      // listener on the window: there the one hello goes out now, not at a `play` (b10).
+      if (hostIn(host, sites.hook)) {
+        helloRound(function (ok) {
+          if (ok && dormant && !inert) wake();
+        });
+        return;
+      }
       dormantPlayListener = guard(onDormantPlay);
       listen('play', dormantPlayListener, CAPTURE_PASSIVE);
       return;
     }
-    wake(true);
+    wake();
   }
 
   // A read-only view for the tests; the bootstrap never exposes it to the page.

@@ -123,6 +123,14 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         ("title", tr("CrossFX browser script")),
         ("lead", lead),
         ("install", tr("Install the script")),
+        // Every enabled manager takes the `.user.js` link, and each opens a page of its own (b7).
+        (
+            "several",
+            tr(
+                "Several install pages opened? Every manager in this browser shows its own: \
+                install the script in one and close the others.",
+            ),
+        ),
         ("waiting", tr("Waiting for the script…")),
         (
             "check_head",
@@ -144,13 +152,6 @@ pub fn render_landing(page: &Landing<'_>, tr: &dyn Fn(&str) -> String) -> String
         (
             "check_reload",
             tr("the tabs with players are reloaded after installing."),
-        ),
-        (
-            "late",
-            tr(
-                "The script starts late in this browser: in Violentmonkey turn on “Synchronous \
-                page mode” or “Alternative page mode”, or use Tampermonkey.",
-            ),
         ),
         ("steps_title", tr("Set up the browser")),
         (

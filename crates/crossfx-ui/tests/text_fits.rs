@@ -488,7 +488,6 @@ fn browser_states(platform: Platform) -> Vec<(&'static str, SettingsState)> {
         listening: true,
         frames: 3,
         playing: 2,
-        late: 1,
         duplicates: 1,
         unsupported_handlers: 1,
         stale_install_fetches: 2,

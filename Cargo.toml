@@ -47,9 +47,11 @@ crossfx-hardening = { path = "crates/crossfx-hardening" }
 crossfx-policy = { path = "crates/crossfx-policy" }
 
 egui = "=0.37.0"
+# `clipboard` is the system clipboard, a feature of its own since eframe 0.37: without it what is
+# copied stays inside the program (`crates/crossfx-app/tests/window_features.rs`).
 # `wayland` and `x11` are winit's Linux backends and do nothing on Windows, where winit always
 # drives a Win32 window; `glow` is OpenGL on both.
-eframe = { version = "=0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "=0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 
 pipewire = "0.10.1"
 libspa = "0.10.1"
