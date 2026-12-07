@@ -80,7 +80,7 @@ rustup cannot satisfy; and `RUSTC_BOOTSTRAP=1`, which Fedora's own `%__cargo` se
 cargo take the `-Z avoid-dev-deps` that `%cargo_build` passes:
 
 ```bash
-curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.0
+curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
 export PATH="$HOME/.cargo/bin:$PATH"
 rpmbuild -ba --nodeps --without check \
     --define "__cargo /usr/bin/env RUSTC_BOOTSTRAP=1 $HOME/.cargo/bin/cargo" \
@@ -88,7 +88,7 @@ rpmbuild -ba --nodeps --without check \
     --define "__rustdoc $HOME/.cargo/bin/rustdoc" ~/rpmbuild/SPECS/crossfx.spec
 ```
 
-The unpacked source carries `rust-toolchain.toml`, so rustup's proxies pick 1.100.0 on their own.
+The unpacked source carries `rust-toolchain.toml`, so rustup's proxies pick 1.100.1 on their own.
 
 ## COPR
 

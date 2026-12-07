@@ -76,11 +76,11 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: 3
   DEBIAN_FRONTEND: noninteractive
-  # The toolchain the workspace pins (rust-toolchain.toml, Cargo.toml rust-version). Every recipe
+  # The toolchain the workspace pins (rust-toolchain.toml). Every recipe
   # now honours a RUSTUP_TOOLCHAIN that is already set, so the legs that build through rustup get
   # exactly this and no download; the distributions whose own cargo is used (Arch, and Fedora when
   # its rust is new enough) ignore the variable, which is harmless.
-  RUSTUP_TOOLCHAIN: '1.100.0'
+  RUSTUP_TOOLCHAIN: '1.100.1'
   # Inside the workspace so that one cache path serves every leg, and so that the Arch build
   # user, who owns the workspace, can write to it. rustup-init puts its proxies under $CARGO_HOME/bin
   # when the variable is set, which is why that directory is what goes on PATH below.
@@ -222,7 +222,7 @@ jobs:
         if: env.TAG_BUILD != 'true'
         with:
           path: ${{ matrix.cache }}
-          key: packages-${{ matrix.leg }}-${{ hashFiles('Cargo.lock') }}-1.100.0
+          key: packages-${{ matrix.leg }}-${{ hashFiles('Cargo.lock') }}-1.100.1
           restore-keys: |
             packages-${{ matrix.leg }}-
 
@@ -246,7 +246,7 @@ jobs:
         if: matrix.family == 'deb' || matrix.family == 'tarball' || steps.fedora-rust.outputs.use_rustup == 'true'
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain 1.100.0 --no-modify-path
+            | sh -s -- -y --profile minimal --default-toolchain 1.100.1 --no-modify-path
           echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
           "$CARGO_HOME/bin/rustc" --version
           "$CARGO_HOME/bin/cargo" --version
@@ -593,7 +593,7 @@ jobs:
             .cargo-home/registry
             .cargo-home/git
             target
-          key: packages-windows-lite-${{ hashFiles('Cargo.lock') }}-1.100.0
+          key: packages-windows-lite-${{ hashFiles('Cargo.lock') }}-1.100.1
           restore-keys: |
             packages-windows-lite-
 
@@ -693,7 +693,7 @@ jobs:
             .cargo-home/registry
             .cargo-home/git
             target
-          key: packages-windows-installers-${{ hashFiles('Cargo.lock') }}-1.100.0
+          key: packages-windows-installers-${{ hashFiles('Cargo.lock') }}-1.100.1
           restore-keys: |
             packages-windows-installers-
 

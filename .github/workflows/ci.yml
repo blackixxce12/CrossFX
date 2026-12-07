@@ -101,7 +101,7 @@ jobs:
           # between profiles: the only card — PipeWire `Device` — a private daemon can make without
           # hardware is Bluetooth's enumerator, on a private system bus.
 
-      # rust-toolchain.toml pins 1.100.0 and asks for rustfmt and clippy, so rustup installs
+      # rust-toolchain.toml pins 1.100.1 and asks for rustfmt and clippy, so rustup installs
       # exactly what the developers use rather than whatever the runner image happens to ship.
       - name: Show the toolchain
         run: |
