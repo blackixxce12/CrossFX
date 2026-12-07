@@ -37,7 +37,10 @@ windowrule {
 
 # Global hotkeys ----------------------------------------------------------
 # A Wayland client cannot grab global shortcuts the way the original FxSound
-# for Windows does. Bind them in the compositor instead; each one is forwarded
+# for Windows does. With xdg-desktop-portal-hyprland running, "Set up
+# shortcuts..." in Settings > General registers CrossFX's commands as Hyprland
+# global shortcuts (`hyprctl globalshortcuts` lists them for the `global`
+# dispatcher). Or bind the commands themselves, as below; each one is forwarded
 # over CrossFX's control socket to the running instance, and none of them
 # raises the window (only --toggle-window, --show and --view do); one that
 # starts CrossFX starts it in the tray. The bind syntax has not changed.
@@ -50,6 +53,7 @@ bind = SUPER ALT, W,            exec, crossfx --toggle-window
 bind = SUPER ALT, bracketright, exec, crossfx --next-preset
 bind = SUPER ALT, bracketleft,  exec, crossfx --prev-preset
 bind = SUPER ALT, O,            exec, crossfx --next-output
+bind = SUPER ALT, S,            exec, crossfx --next-speed-mode
 
 # hyprland.lua (Hyprland 0.55 and newer) ----------------------------------
 # The same rule and binds for the Lua config. The backslashes are doubled
@@ -64,3 +68,4 @@ bind = SUPER ALT, O,            exec, crossfx --next-output
 #   hl.bind("SUPER + ALT + bracketright", hl.dsp.exec_cmd("crossfx --next-preset"))
 #   hl.bind("SUPER + ALT + bracketleft", hl.dsp.exec_cmd("crossfx --prev-preset"))
 #   hl.bind("SUPER + ALT + O", hl.dsp.exec_cmd("crossfx --next-output"))
+#   hl.bind("SUPER + ALT + S", hl.dsp.exec_cmd("crossfx --next-speed-mode"))

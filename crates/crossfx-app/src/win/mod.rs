@@ -19,6 +19,7 @@
 //! | `--self-test`'s PipeWire and session-bus probes | the audio service and its playback endpoints | [`audio`] |
 //! | `LANG` and friends, the session's language | the user's preferred languages | [`language`] |
 //! | the browser server's peer check: `/proc/net/tcp` names a socket's user | `GetExtendedTcpTable` names its process, the process token its user | [`peer`] |
+//! | the `GlobalShortcuts` portal | `RegisterHotKey`, and the keys a row of Settings records | [`hotkeys`] |
 //!
 //! There is no D-Bus interface on Windows: the control pipe, which carries every command line, is
 //! the scripting surface there.
@@ -37,6 +38,7 @@ pub mod autostart;
 #[cfg(test)]
 mod crash_report;
 pub mod guard;
+pub mod hotkeys;
 pub mod language;
 pub mod peer;
 pub mod pipe;

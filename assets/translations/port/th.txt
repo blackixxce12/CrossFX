@@ -4,7 +4,6 @@ countries: th
 
 
 "%s preset files already exist in the export path, do you want to overwrite them?" = "มีไฟล์พรีเซ็ต %s ไฟล์อยู่ในโฟลเดอร์ส่งออกแล้ว ต้องการเขียนทับหรือไม่?"
-"A Wayland client cannot bind global shortcuts: the compositor owns them. Bind these commands in your compositor's configuration — each one reaches the running instance over CrossFX's control socket." = "ไคลเอนต์ Wayland ไม่สามารถกำหนดปุ่มลัดทั่วทั้งระบบได้: สิทธิ์นั้นเป็นของคอมโพสิเตอร์ โปรดผูกคำสั่งเหล่านี้ในการตั้งค่าคอมโพสิเตอร์ของคุณ — แต่ละคำสั่งจะส่งถึง CrossFX ที่กำลังทำงานผ่านซ็อกเก็ตควบคุม"
 "A preset named %s already exists" = "มีพรีเซ็ตชื่อ %s อยู่แล้ว"
 "Audio disconnected" = "เสียงถูกตัดการเชื่อมต่อ"
 "Choose folder…" = "เลือกโฟลเดอร์…"

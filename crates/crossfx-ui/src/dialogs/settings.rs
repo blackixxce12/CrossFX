@@ -32,17 +32,12 @@
 //!
 //! ## Three deliberate departures
 //!
-//! 1. **The five hotkey rows are read-only.** A Wayland client cannot register a global shortcut —
-//!    `RegisterHotKey` has no equivalent, and the `GlobalShortcuts` portal hands the binding UI to
-//!    the desktop, not to the app (`docs/spec/06-dialogs.md` §9.5). The rows still list the five
-//!    commands and the chords the original ships, because those are what a user wants to
-//!    reproduce, but they are a **reference table**, not editors: there is no border to click
-//!    into, no focus ring and no "press a chord now" state, and the note above them says where the
-//!    binding really lives. The "Disable keyboard shortcuts" checkbox is gone with them — with
-//!    nothing to register there is nothing for it to switch off, and a checkbox whose only effect
-//!    is to grey out a table of text is exactly the dead control §9.5 warns against. The `hotkeys`
-//!    key and the five chord strings stay in [`crossfx_core::Settings`] regardless, so the schema
-//!    still migrates (Open question 5).
+//! 1. **The hotkey rows start empty, and there are six.** The original ships five chords and a
+//!    "Disable keyboard shortcuts" checkbox; CrossFX assigns nothing until the user does, so there
+//!    is nothing for such a checkbox to switch off. On Windows a row records the chord pressed in
+//!    it ([`HotkeyPane::Editors`]). On Linux the desktop owns the keys: its `GlobalShortcuts`
+//!    portal asks for them ([`HotkeyPane::Portal`]), or, without one, the rows are a reference
+//!    table of the commands to bind in the compositor ([`HotkeyPane::Commands`]).
 //! 2. **"Automatic updates" is gone.** `updater.exe /silent` has no Linux analogue and CrossFX
 //!    never contacts the network; §9.6 says to drop the toggle and keep the key, and
 //!    `crossfx_core::settings` already documents it as inert. The Maintenance section says so in
@@ -639,60 +634,122 @@ impl NavIcons {
 // Hotkeys (`docs/spec/06-dialogs.md` §1.8, §9.5)
 // =============================================================================================
 
-/// The five commands a global shortcut can run, in the original's order
-/// (`FxSettingsDialog.cpp:342-344`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HotkeyCommand {
-    OnOff,
-    OpenClose,
-    NextPreset,
-    PreviousPreset,
-    ChangeOutput,
+use crossfx_core::hotkeys::ChordError;
+pub use crossfx_core::hotkeys::HotkeyCommand;
+
+/// What Settings ▸ General ▸ "Keyboard shortcuts" shows. Live state: the app layer fills it in
+/// while the window is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyPane {
+    /// Windows: a row per command, whose chord the user records in it.
+    Editors {
+        rows: [HotkeyRow; HotkeyCommand::COUNT],
+        /// The row waiting for a chord.
+        recording: Option<HotkeyCommand>,
+    },
+    /// Linux without the `GlobalShortcuts` portal, or before it has answered: the commands to bind
+    /// in the compositor.
+    Commands,
+    /// Linux with the portal: the keys the desktop says it gave each command.
+    Portal {
+        triggers: [Option<String>; HotkeyCommand::COUNT],
+        /// The desktop is being asked; the button waits.
+        asking: bool,
+        /// The desktop did not set the shortcuts up when last asked.
+        failed: bool,
+    },
 }
 
-impl HotkeyCommand {
-    pub const ALL: [Self; 5] = [
-        Self::OnOff,
-        Self::OpenClose,
-        Self::NextPreset,
-        Self::PreviousPreset,
-        Self::ChangeOutput,
-    ];
+/// One command's row on Windows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotkeyRow {
+    /// The chord, as the user's keyboard layout names it.
+    pub chord: Option<String>,
+    /// Why the chord does not work, or why the last one pressed was not taken.
+    pub problem: Option<HotkeyProblem>,
+}
 
-    /// The row's caption.
+/// What a row says under itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyProblem {
+    /// The chord the user pressed is not one a shortcut can have.
+    Chord(ChordError),
+    /// Another row has this chord.
+    Used { chord: String, by: HotkeyCommand },
+    /// Another program holds it.
+    Taken(String),
+    /// Windows did not register it, for another reason.
+    Refused(String),
+}
+
+impl HotkeyProblem {
+    /// The line, translated.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub fn line(&self) -> String {
         match self {
-            Self::OnOff => "Turn CrossFX On/Off",
-            Self::OpenClose => "Open/Close CrossFX",
-            Self::NextPreset => "Use Next Preset",
-            Self::PreviousPreset => "Use Previous Preset",
-            Self::ChangeOutput => "Change Playback Device",
+            Self::Chord(ChordError::NeedsTwoModifiers) => {
+                tr("Hold at least two of Ctrl, Alt, Shift and Win with a letter or a digit.")
+            }
+            Self::Chord(ChordError::NeedsModifier) => tr("Hold Ctrl, Alt or Win with this key."),
+            Self::Chord(ChordError::UnusableKey) => tr("A shortcut cannot use this key."),
+            Self::Chord(ChordError::Reserved) => tr("Windows keeps this shortcut for itself."),
+            Self::Used { chord, by } => {
+                let command = *by;
+                i18n::tr_args("%s is already used: %s", &[chord, &tr(command.label())])
+            }
+            Self::Taken(chord) => i18n::tr_args("%s is taken by another program", &[chord]),
+            Self::Refused(chord) => i18n::tr_args("Windows does not allow %s", &[chord]),
+        }
+    }
+}
+
+impl HotkeyPane {
+    /// What a window opened on `platform` shows before anything is known.
+    #[must_use]
+    pub fn on(platform: Platform) -> Self {
+        if platform.compositor_shortcuts {
+            Self::Commands
+        } else {
+            Self::Editors {
+                rows: Default::default(),
+                recording: None,
+            }
         }
     }
 
-    /// What a compositor keybinding should actually run.
-    ///
-    /// These are the flags `packaging/hyprland.conf.example` binds; each one reaches the running
-    /// instance over the control socket. This is the column that makes the table useful rather
-    /// than decorative — it is the thing the user copies. Each one runs the program by its
-    /// command, [`crossfx_core::identity::BINARY`].
-    #[must_use]
-    pub const fn command_line(self) -> &'static str {
+    /// Whether `command`'s row has a line under it.
+    fn has_problem(&self, command: HotkeyCommand) -> bool {
+        matches!(self, Self::Editors { rows, .. } if rows[command as usize].problem.is_some())
+    }
+
+    /// The note between the heading and the rows.
+    const fn note(&self) -> Option<(&'static str, f32)> {
         match self {
-            Self::OnOff => "crossfx --toggle-power",
-            Self::OpenClose => "crossfx --toggle-window",
-            Self::NextPreset => "crossfx --next-preset",
-            Self::PreviousPreset => "crossfx --prev-preset",
-            Self::ChangeOutput => "crossfx --next-output",
+            Self::Editors { .. } => None,
+            Self::Commands => Some((HOTKEY_NOTE, general::NOTE_HEIGHT)),
+            Self::Portal { failed: true, .. } => {
+                Some((PORTAL_FAILED_NOTE, general::PORTAL_NOTE_HEIGHT))
+            }
+            Self::Portal { .. } => Some((PORTAL_NOTE, general::PORTAL_NOTE_HEIGHT)),
         }
     }
 }
 
-/// What the note above the hotkey table says.
-pub const HOTKEY_NOTE: &str = "A Wayland client cannot bind global shortcuts: the compositor owns \
-them. Bind these commands in your compositor's configuration — each one reaches the running \
-instance over CrossFX's control socket.";
+/// A row with no chord.
+pub const HOTKEY_NOT_SET: &str = "Not set";
+/// A row that records.
+pub const HOTKEY_PRESS: &str = "Press a shortcut";
+/// At the end of the heading's row while a row records.
+pub const HOTKEY_KEYS: &str = "Esc: cancel, Backspace: clear";
+/// The button that asks the desktop's portal.
+pub const HOTKEY_SET_UP: &str = "Set up shortcuts…";
+/// What the note above the rows says where the desktop's portal owns the keys.
+pub const PORTAL_NOTE: &str = "Your desktop assigns the keys: it asks you for them.";
+/// The same, after the desktop refused or failed.
+pub const PORTAL_FAILED_NOTE: &str = "The desktop did not set the shortcuts up.";
+
+/// What the note above the command table says: no portal here, so the compositor's configuration.
+pub const HOTKEY_NOTE: &str = "This desktop has no global shortcuts portal. Bind these commands in your compositor's configuration: each one reaches the running CrossFX.";
 /// The shipped example the note points at.
 pub const HOTKEY_EXAMPLE_FILE: &str = "packaging/hyprland.conf.example";
 /// Heading of the hotkey block, which replaces the original's "Disable keyboard shortcuts".
@@ -964,6 +1021,8 @@ pub struct SettingsState {
     /// [`SettingsAction::ShowModeDetails`] and [`SettingsAction::CloseModeDetails`], a state of the
     /// window alone.
     pub mode_details: Option<Entry>,
+    /// Settings ▸ General ▸ "Keyboard shortcuts".
+    pub hotkeys: HotkeyPane,
 }
 
 /// A playback device "Echo reference" offers.
@@ -1083,6 +1142,7 @@ impl SettingsState {
             browser_clipboard: None,
             modes: ModesPane::default(),
             mode_details: None,
+            hotkeys: HotkeyPane::on(crossfx_core::PLATFORM),
         }
     }
 
@@ -1262,6 +1322,10 @@ pub enum SettingsAction {
     /// Show the shipped `packaging/hyprland.conf.example`. The app knows where its own data files
     /// were installed; this crate must not guess.
     ShowHotkeyExample,
+    /// Record the next chord pressed for this command; on the row that records already, stop.
+    RecordHotkey(HotkeyCommand),
+    /// "Set up shortcuts…": ask the desktop's portal.
+    SetUpHotkeys,
     /// Something under "Interface font": the face chosen, or one of Gilroy's two buttons.
     Font(FontAction),
     /// Settings ▸ Audio's "Get VB-CABLE…": open VB-Audio's page ([`crate::state::VB_CABLE_PAGE`]).
@@ -2322,21 +2386,25 @@ pub mod general {
     pub const HOTKEY_ROW_HEIGHT: f32 = 20.0;
     /// `HOTKEY_LABEL_HEIGHT + 10` (`FxSettingsDialog.cpp:446`).
     pub const HOTKEY_PITCH: f32 = HOTKEY_ROW_HEIGHT + 10.0;
+    /// The pitch under a note, which leaves the sixth row, the next speed mode's, less room.
+    pub const HOTKEY_PITCH_UNDER_NOTE: f32 = HOTKEY_ROW_HEIGHT + 7.0;
+    /// The chord's box on Windows reaches this far above and below its row.
+    pub const HOTKEY_BOX_OUTSET: f32 = 3.0;
+    /// The line under a row that says why a chord was not taken.
+    pub const HOTKEY_PROBLEM_HEIGHT: f32 = 20.0;
     /// `FxHotkeyLabel::HOTKEY_LABEL_WIDTH` — the command's name column
     /// (`FxHotkeyLabel.h:56`, `.cpp:34-43`).
     /// The original's 170 (`FxHotkeyLabel.cpp:56`) plus the chord column it no longer needs: on
     /// Wayland the binding lives in the compositor, so the row shows the command to bind instead.
     pub const HOTKEY_NAME_WIDTH: f32 = 200.0;
-    /// `FxHotkeyEditor::HOTKEY_EDITOR_WIDTH` — the chord column, which is a label here, not an
-    /// editor.
-    pub const HOTKEY_CHORD_WIDTH: f32 = 120.0;
     /// A one-point gutter, as in `.withX(171)`.
     /// The original's columns touch (`FxHotkeyLabel.cpp:56-60`); a translated command name
     /// runs right up to the command line without a gutter, so CrossFX keeps ten points clear.
     pub const HOTKEY_GUTTER: f32 = 10.0;
-    /// Height of the explanatory note above the table — four lines of the small font, which is
-    /// what the English text wraps to at the pane's width.
-    pub const NOTE_HEIGHT: f32 = 70.0;
+    /// Height of the note above the command table: three lines of the small font.
+    pub const NOTE_HEIGHT: f32 = 54.0;
+    /// Height of the note above the portal's rows: two lines.
+    pub const PORTAL_NOTE_HEIGHT: f32 = 38.0;
     /// The "Interface font" row: the checkboxes' height, in the slot under them that the
     /// original's fourth, "Disable keyboard shortcuts", had.
     pub const FONT_ROW_HEIGHT: f32 = TOGGLE_HEIGHT;
@@ -2470,29 +2538,29 @@ pub fn font_caption_rect(pane: Rect) -> Rect {
 }
 
 /// Where the General pane puts what follows the font's row, for `font_lines` points of lines and
-/// buttons under that row ([`font_lines`]) on `platform`.
+/// buttons under that row ([`font_lines`]) and what `hotkeys` shows.
 ///
-/// The shortcut table, CrossFX's in place of the original's five editors, starts five points
-/// under them. Where the compositor owns the shortcuts (Wayland, [`Platform::compositor_shortcuts`])
-/// the note saying so stands between its heading and its rows, and the link to the example
-/// configuration at the right end of the heading's row; elsewhere there is neither.
+/// The shortcuts start five points under them. On Linux a note stands between their heading and
+/// their rows, and at the right end of the heading's row the link to the example configuration, or
+/// the portal's button; on Windows there is neither, and a row whose chord was not taken has a line
+/// of its own under it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeneralLayout {
     /// The lines and buttons under the font's row.
     pub font_lines: Rect,
     /// The shortcut table's heading, its row as wide as the pane allows.
     pub hotkey_title: Rect,
-    /// The note under the heading: the compositor owns the bindings.
+    /// The note under the heading: who owns the keys.
     pub hotkey_note: Option<Rect>,
-    /// The five rows: `(45, …, paneWidth - 45, 20)`, thirty apart (`FxSettingsDialog.cpp:442-447`).
-    pub hotkey_rows: [Rect; 5],
-    /// The link to `packaging/hyprland.conf.example`: the heading's row, which it ends.
-    pub hotkey_link: Option<Rect>,
+    /// The rows: `(45, …, paneWidth - 45, 20)`, thirty apart (`FxSettingsDialog.cpp:442-447`).
+    pub hotkey_rows: [Rect; HotkeyCommand::COUNT],
+    /// The bottom of the last row, and of the line under it.
+    hotkeys_bottom: f32,
 }
 
 impl GeneralLayout {
     #[must_use]
-    pub fn new(pane: Rect, font_lines: f32, platform: Platform) -> Self {
+    pub fn new(pane: Rect, font_lines: f32, hotkeys: &HotkeyPane) -> Self {
         let row = font_row_rect(pane);
         let lines = Rect::from_min_size(
             pos2(
@@ -2513,37 +2581,47 @@ impl GeneralLayout {
             ),
             vec2(pane.width() - X_MARGIN * 2.0, general::HOTKEY_ROW_HEIGHT),
         );
-        // As wide as the original's rows, to the pane's edge: the width the note's four lines
-        // were measured in.
-        let hotkey_note = platform.compositor_shortcuts.then(|| {
+        // As wide as the original's rows, to the pane's edge.
+        let hotkey_note = hotkeys.note().map(|(_, height)| {
             Rect::from_min_size(
                 pos2(hotkey_title.left(), hotkey_title.bottom() + 5.0),
-                vec2(pane.width() - X_MARGIN, general::NOTE_HEIGHT),
+                vec2(pane.width() - X_MARGIN, height),
             )
         });
-        let first = hotkey_note.unwrap_or(hotkey_title).bottom() + 5.0;
-        let hotkey_rows = std::array::from_fn(|index| {
-            Rect::from_min_size(
-                pos2(
-                    pane.left() + general::HOTKEY_X,
-                    first + index as f32 * general::HOTKEY_PITCH,
-                ),
+        let pitch = if hotkey_note.is_some() {
+            general::HOTKEY_PITCH_UNDER_NOTE
+        } else {
+            general::HOTKEY_PITCH
+        };
+        let mut top = hotkey_note.unwrap_or(hotkey_title).bottom() + 5.0;
+        let mut hotkeys_bottom = top;
+        let hotkey_rows = HotkeyCommand::ALL.map(|command| {
+            let row = Rect::from_min_size(
+                pos2(pane.left() + general::HOTKEY_X, top),
                 vec2(pane.width() - general::HOTKEY_X, general::HOTKEY_ROW_HEIGHT),
-            )
+            );
+            let line = if hotkeys.has_problem(command) {
+                general::HOTKEY_PROBLEM_HEIGHT
+            } else {
+                0.0
+            };
+            hotkeys_bottom = row.bottom() + line;
+            top += pitch + line;
+            row
         });
         Self {
             font_lines: lines,
             hotkey_title,
             hotkey_note,
             hotkey_rows,
-            hotkey_link: platform.compositor_shortcuts.then_some(hotkey_title),
+            hotkeys_bottom,
         }
     }
 
-    /// The bottom of the last row.
+    /// The bottom of the last row, and of the line under it.
     #[must_use]
-    pub fn bottom(&self) -> f32 {
-        self.hotkey_rows[HotkeyCommand::ALL.len() - 1].bottom()
+    pub const fn bottom(&self) -> f32 {
+        self.hotkeys_bottom
     }
 }
 
@@ -2658,7 +2736,7 @@ fn general_pane(
 ) {
     let lines = font_lines(state);
     let height = font_lines_height(ui.ctx(), &lines, font_row_rect(pane).width());
-    let needed = GeneralLayout::new(pane, height, state.platform).bottom() + general::BOTTOM_MARGIN;
+    let needed = GeneralLayout::new(pane, height, &state.hotkeys).bottom() + general::BOTTOM_MARGIN;
     if needed <= pane.bottom() {
         general_contents(
             ui, pane, &lines, height, state, palette, assets, id, response,
@@ -2713,7 +2791,7 @@ fn general_contents(
     id: Id,
     response: &mut DialogResponse<SettingsAction>,
 ) {
-    let layout = GeneralLayout::new(pane, lines_height, state.platform);
+    let layout = GeneralLayout::new(pane, lines_height, &state.hotkeys);
     let choice = LanguageChoice::current(&state.settings);
     if let Some(next) = language_switch(
         ui,
@@ -2762,22 +2840,64 @@ fn general_contents(
         ui, pane, &layout, lines, state, palette, assets, id, response,
     );
 
-    // The link to the example ends the heading's row; the heading has what is left of it.
-    let mut title = layout.hotkey_title;
-    if let Some(row) = layout.hotkey_link {
-        let placed = super::link_in(
-            ui,
-            row,
-            HOTKEY_EXAMPLE_FILE,
-            small_font(),
-            palette,
-            Align2::RIGHT_CENTER,
-            id.with("hotkey-example"),
-        );
-        if placed.clicked() {
-            response.push(SettingsAction::ShowHotkeyExample);
+    hotkey_block(ui, &layout, &state.hotkeys, palette, id, response);
+}
+
+/// "Keyboard shortcuts": the heading and what ends its row, the note, and the rows.
+fn hotkey_block(
+    ui: &mut Ui,
+    layout: &GeneralLayout,
+    hotkeys: &HotkeyPane,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    // What ends the heading's row; the heading has what is left of it.
+    let row = layout.hotkey_title;
+    let mut title = row;
+    match hotkeys {
+        HotkeyPane::Commands => {
+            let placed = super::link_in(
+                ui,
+                row,
+                HOTKEY_EXAMPLE_FILE,
+                small_font(),
+                palette,
+                Align2::RIGHT_CENTER,
+                id.with("hotkey-example"),
+            );
+            if placed.clicked() {
+                response.push(SettingsAction::ShowHotkeyExample);
+            }
+            title.set_right(placed.rect.left() - general::HOTKEY_GUTTER);
         }
-        title.set_right(placed.rect.left() - general::HOTKEY_GUTTER);
+        HotkeyPane::Portal { asking, .. } => {
+            let button = Rect::from_min_max(
+                pos2(row.center().x, row.top() - general::HOTKEY_BOX_OUTSET),
+                pos2(row.right(), row.bottom() + general::HOTKEY_BOX_OUTSET),
+            );
+            if TextButton::new(&tr(HOTKEY_SET_UP))
+                .enabled(!asking)
+                .show(ui, button, palette, id.with("hotkey-set-up"))
+                .clicked()
+            {
+                response.push(SettingsAction::SetUpHotkeys);
+            }
+            title.set_right(button.left() - general::HOTKEY_GUTTER);
+        }
+        HotkeyPane::Editors { recording, .. } if recording.is_some() => {
+            let hint = Rect::from_min_max(pos2(row.center().x, row.top()), row.max);
+            draw_fitted(
+                ui.painter(),
+                &tr(HOTKEY_KEYS),
+                small_font(),
+                palette.color(FxColor::HintText),
+                hint,
+                Align2::RIGHT_CENTER,
+            );
+            title.set_right(hint.left() - general::HOTKEY_GUTTER);
+        }
+        HotkeyPane::Editors { .. } => {}
     }
     draw_fitted(
         ui.painter(),
@@ -2787,19 +2907,64 @@ fn general_contents(
         title,
         Align2::LEFT_CENTER,
     );
-    if let Some(note) = layout.hotkey_note {
+    if let (Some(rect), Some((note, _))) = (layout.hotkey_note, hotkeys.note()) {
         draw_wrapped(
             ui.painter(),
-            &tr(HOTKEY_NOTE),
+            &tr(note),
             small_font(),
             palette.color(FxColor::DefaultText),
-            note,
+            rect,
         );
     }
 
     let names = hotkey_name_font(ui.ctx());
     for (row, command) in layout.hotkey_rows.into_iter().zip(HotkeyCommand::ALL) {
-        hotkey_row(ui, row, command, &names, palette);
+        let value = hotkey_row(ui, row, command, &names, palette);
+        match hotkeys {
+            HotkeyPane::Editors { rows, recording } => {
+                let shown = &rows[command as usize];
+                let recording = *recording == Some(command);
+                if hotkey_editor(ui, value, shown, recording, command, palette, id) {
+                    response.push(SettingsAction::RecordHotkey(command));
+                }
+                if let Some(problem) = &shown.problem {
+                    draw_fitted(
+                        ui.painter(),
+                        &problem.line(),
+                        small_font(),
+                        palette.color(FxColor::HighlightedText),
+                        Rect::from_min_max(
+                            pos2(row.left(), row.bottom() + general::HOTKEY_BOX_OUTSET),
+                            pos2(value.right(), row.bottom() + general::HOTKEY_PROBLEM_HEIGHT),
+                        ),
+                        Align2::LEFT_CENTER,
+                    );
+                }
+            }
+            HotkeyPane::Commands => {
+                draw_truncated(
+                    ui.painter(),
+                    command.command_line(),
+                    small_font(),
+                    palette.color(FxColor::DefaultText),
+                    value,
+                    Align2::LEFT_CENTER,
+                );
+            }
+            HotkeyPane::Portal { triggers, .. } => {
+                let trigger = triggers[command as usize]
+                    .clone()
+                    .unwrap_or_else(|| tr(HOTKEY_NOT_SET));
+                draw_fitted(
+                    ui.painter(),
+                    &trigger,
+                    small_font(),
+                    palette.color(FxColor::DefaultText),
+                    value,
+                    Align2::LEFT_CENTER,
+                );
+            }
+        }
     }
 }
 
@@ -2895,20 +3060,15 @@ fn hotkey_names_font(ctx: &Context, names: &[String]) -> egui::FontId {
         .unwrap_or_else(small_font)
 }
 
-/// One row of the hotkey reference table.
-///
-/// `FxHotkeyLabel` puts a 170-point name beside a 120-point `FxHotkeyEditor` — a focusable text
-/// field with a rounded two-point border that thickens on focus and accepts a chord
-/// (`FxHotkeyLabel.cpp:56-222`). None of that is drawn here: the field cannot accept a binding on
-/// Wayland, and a bordered box that takes focus and then refuses to do anything is worse than no
-/// box at all. What is left is two columns of text — the command and the command line to bind.
+/// A row's name column; returns the place for what stands beside it: the command to bind, the
+/// desktop's trigger, or the chord's box.
 fn hotkey_row(
-    ui: &mut Ui,
+    ui: &Ui,
     rect: Rect,
     command: HotkeyCommand,
     name_font: &egui::FontId,
     palette: Palette,
-) {
+) -> Rect {
     let name = Rect::from_min_size(rect.min, vec2(general::HOTKEY_NAME_WIDTH, rect.height()));
     draw_truncated(
         ui.painter(),
@@ -2918,22 +3078,65 @@ fn hotkey_row(
         name,
         Align2::LEFT_CENTER,
     );
-
-    // The original's chord is not shown, and since 0.4.0 not kept in the settings either
-    // (audit #35): it is not what runs the command here, and the compositor's own binding is the
-    // user's to choose (`packaging/hyprland.conf.example` suggests some).
-    let line = Rect::from_min_max(
+    Rect::from_min_max(
         pos2(name.right() + general::HOTKEY_GUTTER, rect.top()),
-        rect.max,
-    );
-    draw_truncated(
+        pos2(rect.right() - X_MARGIN, rect.bottom()),
+    )
+}
+
+/// A row's box with its chord, `FxHotkeyEditor`'s rounded border (`FxHotkeyLabel.cpp:56-222`) and
+/// all: a click, or Enter or Space with the focus in it, records. True when pressed.
+fn hotkey_editor(
+    ui: &mut Ui,
+    rect: Rect,
+    row: &HotkeyRow,
+    recording: bool,
+    command: HotkeyCommand,
+    palette: Palette,
+    id: Id,
+) -> bool {
+    let field = rect.expand2(vec2(0.0, general::HOTKEY_BOX_OUTSET));
+    let placed = ui.interact(field, id.with(("hotkey", command)), Sense::click());
+    let text = if recording {
+        tr(HOTKEY_PRESS)
+    } else {
+        row.chord.clone().unwrap_or_else(|| tr(HOTKEY_NOT_SET))
+    };
+    placed.widget_info(|| {
+        let name = format!("{}: {text}", tr(command.label()));
+        egui::WidgetInfo::labeled(egui::Role::Button, true, name)
+    });
+    let corner = CornerRadius::same(5);
+    ui.painter()
+        .rect_filled(field, corner, palette.color(FxColor::ControlBackground));
+    if recording || placed.has_focus() {
+        ui.painter().rect_stroke(
+            field,
+            corner,
+            Stroke::new(
+                if recording { 2.0 } else { 1.0 },
+                palette.color(FxColor::HighlightedText),
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    let colour = if recording || row.chord.is_none() {
+        FxColor::HintText
+    } else {
+        FxColor::DefaultText
+    };
+    draw_fitted(
         ui.painter(),
-        command.command_line(),
+        &text,
         small_font(),
-        palette.color(FxColor::DefaultText),
-        line,
-        Align2::LEFT_CENTER,
+        palette.color(colour),
+        field.shrink2(vec2(8.0, 0.0)),
+        Align2::CENTER_CENTER,
     );
+    if placed.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    placed.clicked()
 }
 
 /// `FxLanguage` (`FxLanguage.h:29-38`, `.cpp:40-111`): a rounded box with a ‹ and a › either side
@@ -5960,56 +6163,116 @@ mod tests {
         assert!((font.min - pos2(20.0, 230.0)).length() < 1e-4, "{font:?}");
         assert!((font.height() - 30.0).abs() < 1e-4);
         // …and the shortcut table five points under it.
-        for platform in [Platform::LINUX, Platform::WINDOWS] {
-            let layout = GeneralLayout::new(pane, 0.0, platform);
+        for (hotkeys, pitch) in [
+            (HotkeyPane::on(Platform::LINUX), 27.0),
+            (HotkeyPane::on(Platform::WINDOWS), 30.0),
+        ] {
+            let layout = GeneralLayout::new(pane, 0.0, &hotkeys);
             let title = local(pane, layout.hotkey_title);
             assert!((title.top() - 265.0).abs() < 1e-4, "{title:?}");
             let first = layout.hotkey_note.unwrap_or(layout.hotkey_title);
             assert!(first.bottom() <= layout.hotkey_rows[0].top());
 
-            // Five rows, thirty apart, indented to x 45 and 20 tall — all as in the original.
+            // Six rows, thirty apart on Windows, indented to x 45 and 20 tall — all as in the original.
             for row in &layout.hotkey_rows {
                 assert!((row.left() - (pane.left() + 45.0)).abs() < 1e-4);
                 assert!((row.height() - 20.0).abs() < 1e-4);
             }
             for pair in layout.hotkey_rows.windows(2) {
-                assert!((pair[1].top() - pair[0].top() - 30.0).abs() < 1e-4);
+                assert!((pair[1].top() - pair[0].top() - pitch).abs() < 1e-4);
             }
             // And the whole of it fits the pane without scrolling.
             assert!(layout.bottom() + general::BOTTOM_MARGIN <= pane.bottom());
         }
-        // The note and the link to the example are Wayland's: the link ends the heading's row.
-        let linux = GeneralLayout::new(pane, 0.0, Platform::LINUX);
-        assert_eq!(linux.hotkey_link, Some(linux.hotkey_title));
+        // The note is Linux's; a chord that was not taken makes room for its line on Windows.
+        let linux = GeneralLayout::new(pane, 0.0, &HotkeyPane::on(Platform::LINUX));
         assert!(linux.hotkey_note.is_some());
-        let windows = GeneralLayout::new(pane, 0.0, Platform::WINDOWS);
-        assert!(windows.hotkey_note.is_none() && windows.hotkey_link.is_none());
+        let windows = GeneralLayout::new(pane, 0.0, &HotkeyPane::on(Platform::WINDOWS));
+        assert!(windows.hotkey_note.is_none());
+        let refused = GeneralLayout::new(pane, 0.0, &recording(HotkeyCommand::NextPreset));
+        assert_eq!(refused.hotkey_rows[2], windows.hotkey_rows[2]);
+        for index in 3..HotkeyCommand::COUNT {
+            let moved = refused.hotkey_rows[index].top() - windows.hotkey_rows[index].top();
+            assert!((moved - general::HOTKEY_PROBLEM_HEIGHT).abs() < 1e-4);
+        }
+        assert!(refused.bottom() + general::BOTTOM_MARGIN <= pane.bottom());
+    }
+
+    /// Windows' rows, `command`'s recording after a chord that was not taken.
+    fn recording(command: HotkeyCommand) -> HotkeyPane {
+        let mut rows: [HotkeyRow; HotkeyCommand::COUNT] = Default::default();
+        rows[command as usize] = HotkeyRow {
+            chord: Some("Ctrl+Alt+P".to_owned()),
+            problem: Some(HotkeyProblem::Taken("Ctrl+Alt+N".to_owned())),
+        };
+        HotkeyPane::Editors {
+            rows,
+            recording: Some(command),
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_shortcuts_box_records_it_and_linux_has_no_box() {
+        let content = content();
+        let mut state = SettingsState {
+            tab: SettingsTab::General,
+            hotkeys: HotkeyPane::on(Platform::WINDOWS),
+            platform: Platform::WINDOWS,
+            ..SettingsState::default()
+        };
+        for command in HotkeyCommand::ALL {
+            let layout = GeneralLayout::new(pane_rect(content), 0.0, &state.hotkeys);
+            let row = layout.hotkey_rows[command as usize];
+            let at = pos2(row.right() - 60.0, row.center().y);
+            assert_eq!(
+                click_settings(&state, at),
+                [SettingsAction::RecordHotkey(command)]
+            );
+        }
+        state.hotkeys = HotkeyPane::Commands;
+        state.platform = Platform::LINUX;
+        let layout = GeneralLayout::new(pane_rect(content), 0.0, &state.hotkeys);
+        let row = layout.hotkey_rows[0];
+        assert!(click_settings(&state, pos2(row.right() - 60.0, row.center().y)).is_empty());
+        // The portal's button asks the desktop, unless it is being asked already.
+        for asking in [false, true] {
+            state.hotkeys = HotkeyPane::Portal {
+                triggers: Default::default(),
+                asking,
+                failed: false,
+            };
+            let title = GeneralLayout::new(pane_rect(content), 0.0, &state.hotkeys).hotkey_title;
+            let pressed = click_settings(&state, pos2(title.right() - 30.0, title.center().y));
+            assert_eq!(pressed == [SettingsAction::SetUpHotkeys], !asking);
+        }
     }
 
     #[test]
     fn every_languages_hotkey_note_fits_the_box_it_is_wrapped_into() {
         // Measured with the real faces, because a note that overflows would be painted straight
-        // over the first row of the table. Italian wraps to four lines, and Chinese lines are
-        // taller for the CJK face.
+        // over the first row of the table. Chinese lines are taller for the CJK face.
         let ctx = test_context();
         let pane = pane_rect(content());
-        let box_ = GeneralLayout::new(pane, 0.0, Platform::LINUX)
-            .hotkey_note
-            .expect("Linux has the note");
+        let portal = |failed| HotkeyPane::Portal {
+            triggers: Default::default(),
+            asking: false,
+            failed,
+        };
         let mut problems = Vec::new();
         frame(&ctx, |ui| {
-            for (code, text) in every_translation(HOTKEY_NOTE) {
-                let size = ui
-                    .painter()
-                    .layout(
-                        text.clone(),
-                        small_font(),
-                        Color32::PLACEHOLDER,
-                        box_.width(),
-                    )
-                    .size();
-                if size.y > box_.height() || size.x > box_.width() {
-                    problems.push(format!("{code}: {size:?} in {:?}", box_.size()));
+            for hotkeys in [HotkeyPane::Commands, portal(false), portal(true)] {
+                let (note, _) = hotkeys.note().expect("a note");
+                let box_ = GeneralLayout::new(pane, 0.0, &hotkeys)
+                    .hotkey_note
+                    .expect("its box");
+                for (code, text) in every_translation(note) {
+                    let size = ui
+                        .painter()
+                        .layout(text, small_font(), Color32::PLACEHOLDER, box_.width())
+                        .size();
+                    if size.y > box_.height() || size.x > box_.width() {
+                        problems.push(format!("{code}: {size:?} in {:?}", box_.size()));
+                    }
                 }
             }
         });
@@ -6017,14 +6280,16 @@ mod tests {
     }
 
     #[test]
-    fn the_five_hotkey_commands_are_the_originals_five_in_order() {
+    fn the_hotkey_commands_are_the_originals_five_in_order_and_the_next_speed_mode() {
         let expected = [
             ("Turn CrossFX On/Off", "crossfx --toggle-power"),
             ("Open/Close CrossFX", "crossfx --toggle-window"),
             ("Use Next Preset", "crossfx --next-preset"),
             ("Use Previous Preset", "crossfx --prev-preset"),
             ("Change Playback Device", "crossfx --next-output"),
+            ("Use Next Speed Mode", "crossfx --next-speed-mode"),
         ];
+        assert_eq!(expected.len(), HotkeyCommand::COUNT);
         for (command, (label, line)) in HotkeyCommand::ALL.into_iter().zip(expected) {
             assert_eq!(command.label(), label);
             assert_eq!(command.command_line(), line);

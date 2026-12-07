@@ -149,6 +149,16 @@ pub fn run_forwarded(app: &mut App, commands: &[Command], raises_like_windows: b
     outcome
 }
 
+/// Run a global keyboard shortcut: the very commands its option is, as a compositor's keybind
+/// forwards them, with the same notifications.
+pub fn run_hotkey(app: &mut App, command: crossfx_core::HotkeyCommand) -> Outcome {
+    use clap::Parser as _;
+    match crate::cli::Cli::try_parse_from(command.command_line().split(' ')) {
+        Ok(cli) => run(app, &cli.commands()),
+        Err(err) => Outcome::refused(err.to_string()),
+    }
+}
+
 /// The self-test's report as a command's answer: on stdout, and failed when a check failed. The
 /// environment is a parameter so a test can point the checks at a scratch prefix instead of this
 /// host's installation, PipeWire socket and session bus.
@@ -246,6 +256,11 @@ fn run_one(app: &mut App, command: &Command) -> Outcome {
         Command::NoiseSuppression(choice) => app.set_noise_suppression(*choice),
         Command::SpeedMode(mode) => {
             if let Err(refusal) = app.set_speed_mode(*mode) {
+                return Outcome::refused(refusal);
+            }
+        }
+        Command::NextSpeedMode => {
+            if let Err(refusal) = app.next_speed_mode() {
                 return Outcome::refused(refusal);
             }
         }
@@ -2320,6 +2335,28 @@ mod tests {
             vec![voice("Clean Voice"), voice("Flat Voice")],
         );
         WithPresets { app: a, root }
+    }
+
+    #[test]
+    fn a_shortcut_runs_the_commands_of_its_own_option() {
+        use crossfx_core::HotkeyCommand;
+        let mut app = app();
+        let power = app.state.power;
+        assert!(!run_hotkey(&mut app, HotkeyCommand::OnOff).failed);
+        assert_ne!(app.state.power, power);
+        assert_eq!(
+            run_hotkey(&mut app, HotkeyCommand::OpenClose).window,
+            WindowRequest {
+                toggle: true,
+                ..WindowRequest::default()
+            }
+        );
+        for command in HotkeyCommand::ALL {
+            let cli = crate::cli::Cli::try_parse_from(command.command_line().split(' '))
+                .expect("an option of the program's");
+            assert_eq!(cli.commands().len(), 1, "{command:?}");
+            assert!(!cli.raises_like_windows(), "{command:?}");
+        }
     }
 
     #[test]

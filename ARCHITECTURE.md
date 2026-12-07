@@ -55,7 +55,7 @@ CrossFX is an independent community project, not affiliated with FxSound LLC.
 | JUCE 6.1.6 GUI | AGPL framework built around its own event loop, `LookAndFeel` painting and HWND-backed windows | egui 0.38 with custom painters, one per JUCE `LookAndFeel` override |
 | FxSound Audio Enhancer virtual driver | A signed Windows kernel driver, not in this source tree, and a driver of CrossFX's own would need Microsoft's signing; not buildable for Linux | Linux: a PipeWire virtual sink the application owns, plus a capture/render pair. Windows: a virtual playback device, which CrossFX captures from and plays on to the real device: FxSound LLC's driver itself, unmodified, which CrossFX's installers can install ([the driver](#the-fxsound-driver)); a virtual cable such as VB-CABLE that the user installs; or the driver of an original FxSound that is installed |
 | WASAPI + COM endpoint enumeration | Windows-only API surface | Linux: the PipeWire registry. Windows: WASAPI and COM again, from Rust |
-| `RegisterHotKey` global shortcuts | A Wayland client cannot grab global shortcuts, by design | Linux: compositor keybinds that call the CLI, forwarded over a control socket. Windows: the same commands, forwarded over a named pipe, for any tool that binds a key (a shortcut's Shortcut key, PowerToys, AutoHotkey) |
+| `RegisterHotKey` global shortcuts | A Wayland client cannot grab global shortcuts, by design | Linux: the desktop's `GlobalShortcuts` portal, or compositor keybinds that call the CLI, forwarded over a control socket. Windows: `RegisterHotKey` again, with the chords the user records |
 | Registry persistence | — | TOML under `$XDG_CONFIG_HOME` (Linux) or `%APPDATA%\CrossFX` (Windows), with the original's key names kept |
 
 The DSP is the exception. `dsp/` in the original's tree is real C source, and it is ported
@@ -844,11 +844,25 @@ keeps only for this machine in `%LOCALAPPDATA%\CrossFX`: `browser.toml`, `claime
 `last-panic.txt` and the notifications' icon. A running CrossFX answers every option of `crossfx`
 over the named pipe `\\.\pipe\crossfx-<user SID>`, which only your account can open and which is
 also the single-instance lock, so `crossfx --status --json`, `--watch`, `--power=off` and the rest
-work as on Linux. There is no D-Bus on Windows. Windows has no compositor to bind keys in either:
-`--toggle-power`, `--next-preset`, `--prev-preset`, `--next-output` and `--toggle-window` are there
-for whatever tool binds a key to a command (a shortcut's Shortcut key, PowerToys, AutoHotkey).
+work as on Linux. There is no D-Bus on Windows.
 `crossfx.exe` is a program with a window; started from a terminal it attaches to that console to
 print what its command line has to say.
+
+**Keyboard shortcuts** are set in Settings > General > Keyboard shortcuts; none is set until you set
+one. Click a row, or press Enter in it, and press the keys: a letter or a digit with at least two of
+Ctrl, Alt, Shift and Win; F1 to F12, an arrow, Insert, Delete, Home, End, Page Up, Page Down or a
+numeric-pad key with at least one of Ctrl, Alt and Win; F13 to F24 alone. Esc cancels, Backspace or
+Delete clears the row. The chords are registered with `RegisterHotKey` by virtual-key code, so they
+work in every keyboard layout; a row shows the key as the active layout names it. A chord Windows
+keeps for itself, one another row has and one another program holds are refused with the reason
+under the row, and the old one stays. A saved chord that cannot be registered at a start keeps its
+place and is tried again when Settings opens. On layouts with AltGr, Ctrl+Alt and a letter is also
+what AltGr and that letter type. While a row records, CrossFX reads the keys from its own window's
+messages, installs no keyboard hook, and releases its own chords. The file keeps them in
+`[hotkeys]`, for example `power = "Ctrl+Alt+P"`; the names are `power`, `window`, `next_preset`,
+`previous_preset`, `next_output` and `next_speed_mode`. Each runs the option of the same meaning
+(`--toggle-power`, `--toggle-window`, `--next-preset`, `--prev-preset`, `--next-output`,
+`--next-speed-mode`), which any tool that binds a key to a command can run too.
 
 **Language.** The interface language is the first language in the list of preferred languages
 (Windows Settings > Time & language) that CrossFX has a translation table for, the rule Windows
@@ -863,7 +877,7 @@ whole life (`CoIncrementMTAUsage`, once, never released), so that COM never tear
 under a kept factory when the last audio thread in it ends.
 
 What Windows does not have is per-application presets (Settings > Applications, which are
-Linux's), the D-Bus interface, the WirePlumber hook and the compositor shortcuts. Without
+Linux's), the D-Bus interface and the WirePlumber hook. Without
 per-application presets, the reverb CrossFX adds for the [speed
 modes](#speed-modes-in-the-browser) cannot be kept to the browser on Windows: it is on the whole
 speakers' lane while a slowed track needs it.
@@ -932,8 +946,14 @@ Lite view and the Settings pages are drawn scaled inside it.
 
 Global shortcuts are the one feature that cannot work the way it does on Windows. A Wayland client
 is not allowed to grab keys it does not have focus for — that is a deliberate security property of
-the protocol, not a gap. The same file binds them in the compositor instead, which reaches the
-running instance through its control socket. It uses Super+Alt, which few desktops and no
+the protocol, not a gap. Where the desktop has the `org.freedesktop.portal.GlobalShortcuts` portal,
+Settings > General > Keyboard shortcuts has a "Set up shortcuts…" button: the desktop asks which
+keys run which command and keeps them, and the rows show what it says they are. CrossFX proposes no
+keys, speaks to the portal only once Settings is opened or the shortcuts were set up before
+(`portal = true` under `[hotkeys]` in `settings.toml`), and tells it the application's id through
+`org.freedesktop.host.portal.Registry` where that exists. Elsewhere the block lists the commands to
+bind, and the same file binds them in the compositor, which reaches the running instance through
+its control socket. It uses Super+Alt, which few desktops and no
 applications use, because a compositor binding takes its keys from every application — the
 original's own Ctrl+Shift+Q is how Chromium quits:
 
@@ -1000,7 +1020,7 @@ The module hides while CrossFX is not running, and `restart-interval` picks the 
 once it is. `--meters` adds the microphone's readouts, at most four times a second.
 
 The [speed modes](#speed-modes-in-the-browser) have `crossfx --speed-mode=slowed` (`original`,
-`slowed`, `speed` or `slowed_reverb`), the `speed_mode` object of the status, the `speed_mode` and
+`slowed`, `speed` or `slowed_reverb`) and `--next-speed-mode`, the `speed_mode` object of the status, the `speed_mode` and
 `browser` events of `--watch`, and `crossfx --browser-install-url`, which prints a fresh link to
 the script's install page for a browser that is not the default one.
 
@@ -1570,7 +1590,8 @@ point says otherwise; what is different on Windows is in
   exit status 1, and `io.github.blackixxce12.CrossFX.Error.Refused` on D-Bus. «Like the original
   FxSound LLC» = Interface greys the window's list and menu items and drops the tray's preset menu
   with the power again; the command line and D-Bus still work.
-- **Global hotkeys live in the compositor.** See above.
+- **No hotkey is set until you set one.** The original ships five chords. On Windows you record your
+  own in Settings > General; on Linux the desktop's portal or the compositor has them. See above.
 - **Window position is not restored.** Wayland gives a client no way to place its own toplevel, so
   the compositor places the window.
 - **The command line raises the window only when asked to.** In the original every option but

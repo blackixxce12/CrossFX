@@ -4,7 +4,6 @@ countries: fi
 
 
 "%s preset files already exist in the export path, do you want to overwrite them?" = "%s esiasetustiedostoa on jo vientikansiossa, korvataanko ne?"
-"A Wayland client cannot bind global shortcuts: the compositor owns them. Bind these commands in your compositor's configuration — each one reaches the running instance over CrossFX's control socket." = "Wayland-asiakas ei voi määrittää yleisiä pikanäppäimiä: ne kuuluvat kompositorille. Sido nämä komennot kompositorisi asetuksissa — jokainen tavoittaa käynnissä olevan CrossFX:n sen ohjausvastakkeen kautta."
 "A preset named %s already exists" = "Esiasetus nimeltä %s on jo olemassa"
 "Audio disconnected" = "Ääni katkaistu"
 "Choose folder…" = "Valitse kansio…"

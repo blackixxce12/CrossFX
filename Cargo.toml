@@ -80,6 +80,8 @@ rfd = "0.18.0"
 # (`ksni-0.3.8/src/compat.rs:24-35`). Pin the flavour here instead of inheriting whatever ksni's
 # own transitive `features = ["rt", "macros"]` happens to resolve to.
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+# The winit eframe 0.38 is built on, for what eframe does not pass on: its Windows message hook.
+winit = { version = "0.30.13", default-features = false }
 # The zbus the D-Bus service, the desktop notifications and the suspend watcher speak through: the
 # major version notify-rust 4.19 is built on, which `crates/crossfx-app/src/notify.rs` relies on to
 # send notify-rust's own encoding of its hints. ksni 0.3.8 keeps zbus 5 to itself, and no type

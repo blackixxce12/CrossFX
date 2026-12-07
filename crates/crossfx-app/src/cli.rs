@@ -433,6 +433,18 @@ pub struct Cli {
     )]
     pub speed_mode: Option<crossfx_core::SpeedMode>,
 
+    /// Use the next speed mode: Normal, Slowed, Speed, Slowed + Reverb, and Normal again.
+    ///
+    /// A CrossFX addition, meant for a keyboard shortcut. While no browser script has ever
+    /// connected the mode stays as it is and CrossFX says that the script is needed. Refused while
+    /// the speed modes are hidden.
+    #[arg(
+        long = "next-speed-mode",
+        alias = "next_speed_mode",
+        conflicts_with = "speed_mode"
+    )]
+    pub next_speed_mode: bool,
+
     /// Print a fresh link to the browser script's landing page, valid for ten minutes, and exit.
     ///
     /// A CrossFX addition (item 3.10), for a browser on which the window's button cannot open the
@@ -864,6 +876,8 @@ pub enum Command {
     NoiseSuppression(NoiseSuppressionOverride),
     /// The speed mode the browser script applies (`--speed-mode`, item 3.10).
     SpeedMode(crossfx_core::SpeedMode),
+    /// The speed mode after the one in use (`--next-speed-mode`).
+    NextSpeedMode,
     /// The preset an application runs through in one direction (`--app-preset`,
     /// `--app-input-preset`). `app` is the text the user named it by; the store resolves it.
     AppPreset {
@@ -1073,6 +1087,9 @@ impl Cli {
         }
         if let Some(mode) = self.speed_mode {
             commands.push(Command::SpeedMode(mode));
+        }
+        if self.next_speed_mode {
+            commands.push(Command::NextSpeedMode);
         }
         if let Some(bands) = self.num_bands {
             commands.push(Command::NumBands(bands));
@@ -1353,6 +1370,8 @@ impl Command {
             // Chosen at start like any setting; a stored mode is the settings file's, while
             // remembering is on.
             Self::SpeedMode(_) => true,
+            // Steps from the mode the start begins with, which the settings say.
+            Self::NextSpeedMode => true,
             // A toggle of a window that is not there yet brings it up: `main` reads it as `--show`.
             Self::Window(window) => matches!(window, WindowCommand::Hide | WindowCommand::Toggle),
             // Questions for a running instance, which a cold start proves there is not; `main`
@@ -1392,7 +1411,7 @@ impl Command {
             // `ListApps` does.
             Self::ListApps { .. } => ParityClass::Full,
             // The speed modes are CrossFX's own, hidden at Everything (design §5.4).
-            Self::SpeedMode(_) | Self::BrowserInstallUrl => ParityClass::Full,
+            Self::SpeedMode(_) | Self::NextSpeedMode | Self::BrowserInstallUrl => ParityClass::Full,
             Self::Power(power) => match power {
                 PowerCommand::On | PowerCommand::Off => ParityClass::Interface,
                 // `--toggle-power` is the stand-in for the original's hotkey, which never raised

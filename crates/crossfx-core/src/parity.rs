@@ -413,9 +413,6 @@ pub enum LaterFeature {
     /// Importing foreign preset formats (0.7.0): up to Interface and sound, hidden at
     /// Everything.
     ForeignFormats,
-    /// Global shortcuts through the portal (0.7.0): every level, since they bring back the
-    /// original's hotkeys.
-    GlobalShortcuts,
     /// The MCP server and `--diag` (0.6.0): every level.
     Mcp,
     /// `crossfx cava` / `fxcava` (0.7.0): independent of the level.
@@ -424,14 +421,13 @@ pub enum LaterFeature {
 
 impl LaterFeature {
     /// Every feature, in the order of the contract document.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Themes,
         Self::SystemPalette,
         Self::VisualizerModes,
         Self::RainbowWordmark,
         Self::Glass,
         Self::ForeignFormats,
-        Self::GlobalShortcuts,
         Self::Mcp,
         Self::Cava,
     ];
@@ -446,7 +442,7 @@ impl LaterFeature {
             | Self::RainbowWordmark
             | Self::Glass => ParityClass::Interface,
             Self::ForeignFormats => ParityClass::Full,
-            Self::GlobalShortcuts | Self::Mcp | Self::Cava => ParityClass::Never,
+            Self::Mcp | Self::Cava => ParityClass::Never,
         }
     }
 }
@@ -627,8 +623,8 @@ mod tests {
     #[test]
     fn a_later_feature_gives_way_at_the_level_the_contract_names() {
         use LaterFeature::{
-            Cava, ForeignFormats, Glass, GlobalShortcuts, Mcp, RainbowWordmark, SystemPalette,
-            Themes, VisualizerModes,
+            Cava, ForeignFormats, Glass, Mcp, RainbowWordmark, SystemPalette, Themes,
+            VisualizerModes,
         };
         for feature in LaterFeature::ALL {
             assert!(WindowsParity::Off.keeps(feature), "{feature:?}");
@@ -645,7 +641,7 @@ mod tests {
         }
         assert!(WindowsParity::Sound.keeps(ForeignFormats));
         assert!(!WindowsParity::Full.keeps(ForeignFormats));
-        for feature in [GlobalShortcuts, Mcp, Cava] {
+        for feature in [Mcp, Cava] {
             assert!(WindowsParity::Full.keeps(feature), "{feature:?}");
         }
     }

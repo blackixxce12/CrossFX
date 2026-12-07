@@ -193,11 +193,15 @@ fn merge_tables(base: &toml::Table, ours: &toml::Table, theirs: &mut toml::Table
             continue;
         }
         let merged = match (was, mine, theirs.get_mut(key)) {
+            // A table new in `ours` is merged into one `theirs` has, as from an empty one: a
+            // shortcut set this session leaves the user's others.
             (
-                Some(toml::Value::Table(was)),
+                was @ (None | Some(toml::Value::Table(_))),
                 toml::Value::Table(mine),
                 Some(toml::Value::Table(other)),
             ) => {
+                let none = toml::Table::new();
+                let was = was.and_then(toml::Value::as_table).unwrap_or(&none);
                 // Arrays are told apart by key only at the top level, where `keyed` names them.
                 merge_tables(was, mine, other, &[]);
                 continue;
@@ -450,6 +454,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(entries(&merged_text), ["B:1", "A:2"]);
+    }
+
+    #[test]
+    fn a_table_made_while_the_file_was_held_joins_the_one_in_it() {
+        let merged = merge(
+            "a = 1
+",
+            "a = 1
+[hotkeys]
+power = \"F13\"
+",
+            "a = 2
+[hotkeys]
+power = \"F14\"
+window = \"F15\"
+",
+            &[],
+        )
+        .expect("TOML");
+        let merged: toml::Table = toml::from_str(&merged).unwrap();
+        let expected: toml::Table = toml::from_str(
+            "a = 2
+[hotkeys]
+power = \"F13\"
+window = \"F15\"
+",
+        )
+        .unwrap();
+        assert_eq!(merged, expected);
     }
 
     #[test]

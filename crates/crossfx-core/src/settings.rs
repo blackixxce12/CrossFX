@@ -7,8 +7,8 @@
 //! stays greppable against the original C++ and a user's settings are recognisable.
 //!
 //! The original's keys nothing here reads are not settings of CrossFX's (0.4.0 audit #35): the
-//! five hotkey chords and the `hotkeys` switch (a Wayland client cannot grab global shortcuts; the
-//! compositor binds them to the command line), `window_x`/`window_y` (Wayland gives a client no way
+//! five hotkey chords (CrossFX's own are the `[hotkeys]` table, [`crate::hotkeys`], which keeps an
+//! on/off `hotkeys` as it is), `window_x`/`window_y` (Wayland gives a client no way
 //! to place its own toplevel), `always_on_top` (winit ignores window levels there),
 //! `automatic_updates` and `last_update_time` (CrossFX never contacts the network), and
 //! `device_configs_version`. CrossFX writes none of them; a file that has one keeps it, as it keeps
@@ -656,6 +656,12 @@ pub struct Settings {
     )]
     pub speed_reverb_strength: u8,
 
+    /// The global keyboard shortcuts, `[hotkeys]` ([`crate::hotkeys`]). Nothing is set by default,
+    /// and the table is written only when something is. Read without ever failing; 1.1.0 and 1.0
+    /// keep it as a key they do not know.
+    #[serde(skip_serializing_if = "crate::HotkeySettings::is_empty")]
+    pub hotkeys: crate::HotkeySettings,
+
     /// Every key of the file this version does not know, kept and written back as it was read.
     /// This is the file's top level; a key inside an entry of `device_configs` or
     /// `device_volumes`, or inside `[calibration]`, is kept by that entry's own `extra`.
@@ -726,6 +732,7 @@ impl Default for Settings {
             speed_rate_speed: crate::speed::SPEED_DEFAULT,
             speed_rate_slowed_reverb: crate::speed::SLOWED_REVERB_DEFAULT,
             speed_reverb_strength: crate::reverb::STRENGTH_DEFAULT,
+            hotkeys: crate::HotkeySettings::default(),
             extra: toml::Table::new(),
         }
     }

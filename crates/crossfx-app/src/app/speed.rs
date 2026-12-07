@@ -713,6 +713,28 @@ impl App {
         self.set_speed_mode(mode)
     }
 
+    /// Choose the speed mode after the one in use (`--next-speed-mode`, the keyboard shortcut),
+    /// by the window's rules ([`App::set_speed_mode_from_the_window`]): while no browser script
+    /// has ever connected the mode stays and the install notice is said. With no window to show
+    /// either, the notification is all the answer there is, as for a preset's keybind.
+    ///
+    /// # Errors
+    /// As [`App::set_speed_mode`].
+    pub fn next_speed_mode(&mut self) -> Result<(), &'static str> {
+        let was = self.settings.speed_mode;
+        let all = SpeedMode::ALL;
+        let at = all.iter().position(|mode| *mode == was).unwrap_or(0);
+        self.set_speed_mode_from_the_window(all[(at + 1) % all.len()])?;
+        let mode = self.settings.speed_mode;
+        let line = if mode == was {
+            crossfx_ui::speed::script_needed_line_in(&crossfx_core::i18n::tr, &self.state.browser)
+        } else {
+            crossfx_core::i18n::tr_args("Speed mode: %s", &[&crossfx_core::i18n::tr(mode.label())])
+        };
+        self.notify_out_of_sight(crate::notify::Message::new(line));
+        Ok(())
+    }
+
     /// The notice that the browser script is to be installed, with its link; with every port
     /// busy, the line that says so instead: no script could connect, and an install link could
     /// not be made (review ua5).

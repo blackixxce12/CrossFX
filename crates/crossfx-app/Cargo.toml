@@ -65,8 +65,8 @@ ksni = { workspace = true, features = ["blocking"] }
 notify-rust = { workspace = true }
 # A runtime per job, never a shared one: ksni's tray service runs on a private current-thread
 # runtime of its own (`docs/api/linux-desktop-crates.md` §1), and the D-Bus service
-# (`src/dbus.rs`), the suspend watcher (`src/sleep.rs`) and the notifications' kept connection
-# (`src/notify.rs`) each build another. `net` and `time` are those runtimes' drivers — zbus
+# (`src/dbus.rs`), the suspend watcher (`src/sleep.rs`), the shortcuts portal (`src/portal.rs`) and
+# the notifications' kept connection (`src/notify.rs`) each build another. `net` and `time` are those runtimes' drivers — zbus
 # registers its socket with the reactor, and a method call waits for the GUI thread under a
 # timeout — and `sync` is the oneshot the answer comes back on. zbus asks for all three itself;
 # naming them here keeps the build from depending on that.
@@ -100,6 +100,8 @@ windows = { workspace = true, features = [
     # notification area's icon size at the screen's DPI.
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
+    # The global keyboard shortcuts (`win::hotkeys`): `RegisterHotKey`, and the keys' names.
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
     # "Run at startup": `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
@@ -127,6 +129,8 @@ windows = { workspace = true, features = [
     "Data_Xml_Dom",
     "UI_Notifications",
 ] }
+# The winit eframe runs on, for its message hook (`win::hotkeys::message`).
+winit = { workspace = true }
 # The notification-area icon and its menu (`win::tray`), on a thread with a message loop of its own.
 tray-icon = { workspace = true }
 

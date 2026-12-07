@@ -4,7 +4,6 @@ countries: cn sg
 
 
 "%s preset files already exist in the export path, do you want to overwrite them?" = "导出文件夹中已存在 %s 个预设文件，是否覆盖？"
-"A Wayland client cannot bind global shortcuts: the compositor owns them. Bind these commands in your compositor's configuration — each one reaches the running instance over CrossFX's control socket." = "Wayland 客户端无法绑定全局快捷键：这由合成器负责。请在合成器的配置中绑定这些命令 — 每条命令都会通过 CrossFX 的控制套接字送达正在运行的实例。"
 "A preset named %s already exists" = "名为 %s 的预设已存在"
 "Audio disconnected" = "音频已断开"
 "Choose folder…" = "选择文件夹…"

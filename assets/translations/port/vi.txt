@@ -4,7 +4,6 @@ countries: vn
 
 
 "%s preset files already exist in the export path, do you want to overwrite them?" = "%s tệp preset đã tồn tại trong thư mục xuất, bạn có muốn ghi đè không?"
-"A Wayland client cannot bind global shortcuts: the compositor owns them. Bind these commands in your compositor's configuration — each one reaches the running instance over CrossFX's control socket." = "Ứng dụng Wayland không thể gán phím tắt toàn cục: chúng thuộc về trình quản lý cửa sổ (compositor). Hãy gán các lệnh này trong cấu hình compositor của bạn — mỗi lệnh sẽ đến phiên bản CrossFX đang chạy qua socket điều khiển."
 "A preset named %s already exists" = "Đã có preset tên %s"
 "Audio disconnected" = "Âm thanh đã ngắt kết nối"
 "Choose folder…" = "Chọn thư mục…"

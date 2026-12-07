@@ -1270,6 +1270,9 @@ attention flag rather than focus.
 `cmd_previous_preset` / `cmd_change_output`, `FxController.h:54-58`; defaults `393297`, `393285`,
 `393281`, `393306`, `393303`, `Settings.cpp:33-37`).
 
+**As built (1.1.1):** Windows registers the chords the user records (`crossfx-app/src/hotkeys.rs`,
+`win/hotkeys.rs`); Linux has parts 1 and 3 below, part 1 with `zbus` itself (`portal.rs`).
+
 **Linux:** a Wayland client **cannot grab global keys**, full stop. Three-part answer:
 
 1. **XDG desktop portal `org.freedesktop.portal.GlobalShortcuts`** — the sanctioned route.

@@ -126,8 +126,11 @@ print and exit without touching the window, and
 never contact a running instance at all.
 .PP
 This forwarding is what makes keyboard shortcuts possible. A Wayland client
-cannot grab global shortcuts, by design, so the compositor owns the binding and
-calls
+cannot grab global shortcuts, by design, so the desktop owns the binding. Where
+it has the
+.B org.freedesktop.portal.GlobalShortcuts
+portal, Settings \(-> General \(-> Keyboard shortcuts asks it for the keys.
+Elsewhere the compositor's configuration calls
 .B crossfx
 with the matching option; see
 .B EXAMPLES
@@ -669,9 +672,9 @@ minutes, and exit. It asks the running CrossFX, as
 does, opens nothing by itself, and is refused with no CrossFX running.
 .SS Shortcut targets
 .PP
-These exist so a compositor keybinding has something to call. They have no
-counterpart in the original FxSound for Windows, which registers global hotkeys
-itself.
+These exist so a compositor keybinding has something to call, and are what the
+shortcuts of Settings \(-> General \(-> Keyboard shortcuts run. They have no
+counterpart in the original FxSound for Windows.
 .TP
 .B \-\-toggle\-power
 Toggle audio processing, as
@@ -712,6 +715,13 @@ devices only. With no CrossFX running it is refused as
 is, and a CrossFX that has only just started waits for the device list as
 .B \-\-next\-output
 does.
+.TP
+.B \-\-next\-speed\-mode
+Use the next speed mode: Normal, Slowed, Speed, Slowed + Reverb, and Normal
+again. While no browser script has ever connected the mode stays as it is and
+CrossFX says that the script is needed. Refused while the speed modes are
+hidden, and not together with
+.BR \-\-speed\-mode .
 .SS Control
 .TP
 .B \-\-status
@@ -1792,7 +1802,17 @@ or the calibration record.
 .B windows_parity
 and
 .B export_unshifted
-are written only when they are not the default.
+are written only when they are not the default, and
+.B [hotkeys]
+only when a keyboard shortcut is set: on Windows a chord per command, such as
+.IR "power = \(dqCtrl+Alt+P\(dq" ,
+under
+.BR power ", " window ", " next_preset ", " previous_preset ", " next_output
+and
+.BR next_speed_mode ;
+on Linux
+.BR "portal = true" ,
+once the desktop's portal has set the shortcuts up.
 This file,
 .I apps.toml
 and a preset may be symbolic links, as a dotfile manager leaves them: a save
@@ -2186,14 +2206,9 @@ where its installer carried it; read only). There is no D-Bus
 interface, no per-application preset
 .RB ( \-\-app\-preset
 and the other application options are accepted, but nothing is routed), no
-WirePlumber script and no compositor. The shortcut targets
-.RB ( \-\-toggle\-power ,
-.BR \-\-next\-preset ,
-.BR \-\-prev\-preset ,
-.BR \-\-next\-output ,
-.BR \-\-toggle\-window )
-are commands for whatever tool binds a key to one: a shortcut's Shortcut key,
-PowerToys, AutoHotkey.
+WirePlumber script and no compositor. Global keyboard shortcuts are recorded in
+Settings \(-> General \(-> Keyboard shortcuts and registered with Windows; none
+is set until the user sets one.
 .PP
 Settings, the applications' file and the user's own presets are in
 .IR %APPDATA%\eCrossFX ,

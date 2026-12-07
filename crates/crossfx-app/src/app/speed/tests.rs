@@ -1751,3 +1751,64 @@ fn a_lost_key_asks_for_the_script_again_until_a_frame_polls_with_the_new_one() {
     assert!(!app.browser.key_lost);
     app.stop_the_browser_server();
 }
+
+/// `--next-speed-mode` and the keyboard shortcut step by the window's rules.
+#[test]
+fn the_next_speed_mode_offers_the_script_until_one_connects_and_then_goes_round() {
+    use crossfx_core::HotkeyCommand;
+    use crossfx_ui::state::SCRIPT_NEEDED_NOTICE;
+    struct Delivered(crossbeam_channel::Sender<String>);
+    impl crate::notify::Sink for Delivered {
+        fn deliver(&mut self, message: &crate::notify::Message, _: Option<u32>) -> Option<u32> {
+            let _ = self.0.send(message.body.clone());
+            Some(1)
+        }
+    }
+    let (mut app, _engine, _dir, key) = serving();
+    let (tx, toasts) = crossbeam_channel::unbounded();
+    app.notifier = crate::notify::Notifier::with_sink(false, Delivered(tx));
+    app.notifications_armed = true;
+    let next = |app: &mut App| {
+        let outcome = commands::run_hotkey(app, HotkeyCommand::NextSpeedMode);
+        assert!(!outcome.failed, "{}", outcome.stderr);
+    };
+    // With no window up the toast is the answer.
+    next(&mut app);
+    assert_eq!(
+        shown(&app),
+        (
+            SpeedMode::Original,
+            Some(SCRIPT_NEEDED_NOTICE),
+            Some(&NoticeLink::BrowserScript)
+        )
+    );
+    let patience = Duration::from_secs(5);
+    assert_eq!(
+        toasts.recv_timeout(patience).as_deref(),
+        Ok(SCRIPT_NEEDED_NOTICE)
+    );
+    app.state.dismiss_notification();
+    let (_, since) = app.browser_versions().expect("the server listens");
+    assert!(matches!(poll(&app, &key, "f1", since, 0), 200 | 204));
+    refresh_until(&mut app, |browser| browser.frames > 0);
+    next(&mut app);
+    assert_eq!(app.speed_mode(), SpeedMode::Slowed);
+    assert_eq!(
+        toasts.recv_timeout(patience).as_deref(),
+        Ok("Speed mode: Slowed")
+    );
+    // A window on screen shows the mode itself.
+    app.set_window_shown(true);
+    for mode in [
+        SpeedMode::Speed,
+        SpeedMode::SlowedReverb,
+        SpeedMode::Original,
+    ] {
+        next(&mut app);
+        assert_eq!(app.speed_mode(), mode);
+    }
+    assert!(toasts.recv_timeout(Duration::from_millis(100)).is_err());
+    app.set_speed_modes_off(true);
+    assert!(commands::run_hotkey(&mut app, HotkeyCommand::NextSpeedMode).failed);
+    app.stop_the_browser_server();
+}

@@ -4,7 +4,6 @@ countries: tr
 
 
 "%s preset files already exist in the export path, do you want to overwrite them?" = "%s ön ayar dosyası dışa aktarma klasöründe zaten var, üzerine yazılsın mı?"
-"A Wayland client cannot bind global shortcuts: the compositor owns them. Bind these commands in your compositor's configuration — each one reaches the running instance over CrossFX's control socket." = "Bir Wayland istemcisi genel kısayollar atayamaz: bunlar birleştiriciye (compositor) aittir. Bu komutları birleştiricinizin yapılandırmasında bağlayın — her biri CrossFX'in denetim soketi üzerinden çalışan örneğe ulaşır."
 "A preset named %s already exists" = "%s adında bir ön ayar zaten var"
 "Audio disconnected" = "Ses bağlantısı kesildi"
 "Choose folder…" = "Klasör seç…"

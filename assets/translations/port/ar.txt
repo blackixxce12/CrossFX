@@ -4,7 +4,6 @@ countries: EG sa
 
 
 "%s preset files already exist in the export path, do you want to overwrite them?" = "يوجد بالفعل %s ملفات إعدادات مسبقة في مجلد التصدير، هل تريد استبدالها؟"
-"A Wayland client cannot bind global shortcuts: the compositor owns them. Bind these commands in your compositor's configuration — each one reaches the running instance over CrossFX's control socket." = "لا يمكن لعميل Wayland ربط اختصارات عامة: فهي من اختصاص مدير النوافذ (compositor). اربط هذه الأوامر في إعدادات مدير النوافذ لديك — يصل كل منها إلى CrossFX قيد التشغيل عبر مقبس التحكم الخاص به."
 "A preset named %s already exists" = "يوجد بالفعل إعداد مسبق باسم %s"
 "Audio disconnected" = "انقطع الصوت"
 "Choose folder…" = "اختر مجلدًا…"

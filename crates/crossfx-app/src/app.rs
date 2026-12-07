@@ -51,6 +51,7 @@ use crossfx_core::settings::CalibrationRecord;
 use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
 mod driver;
+mod hotkeys;
 mod modes;
 mod per_app;
 mod speed;
@@ -698,6 +699,8 @@ pub struct App {
     /// The speed modes' side: the browser server, the reverb gate, what the stream said of them
     /// (item 3.10, [`speed`]).
     browser: speed::BrowserLink,
+    /// The global keyboard shortcuts ([`hotkeys`]).
+    hotkeys: hotkeys::HotkeyLink,
     /// The speed modes' reverb the speakers' chain was last given ([`App::mode_reverb`]).
     params_sent_reverb: crossfx_core::ModeReverb,
     /// The sound mode as the Windows engine last resolved it (`AudioToUi::AudioMode`, item 3.5):
@@ -847,6 +850,7 @@ impl App {
             cable_missing: crate::platform::cable_missing(),
             read_cable_missing: crate::platform::cable_missing,
             browser: speed::BrowserLink::default(),
+            hotkeys: hotkeys::HotkeyLink::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
             driver: driver::DriverSurface::default(),
@@ -3311,6 +3315,7 @@ impl App {
             cable_missing: false,
             read_cable_missing: || false,
             browser: speed::BrowserLink::default(),
+            hotkeys: hotkeys::HotkeyLink::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
             driver: driver::DriverSurface::default(),
@@ -5430,6 +5435,13 @@ impl App {
         }
     }
 
+    /// A toast for what the window shows by itself while it is on screen: only with none up.
+    pub(crate) fn notify_out_of_sight(&self, message: Message) {
+        if !self.window_shown || self.window_minimised {
+            self.notify(message);
+        }
+    }
+
     /// `"CrossFX is on."` / `"CrossFX is off."` — the command-line and keybind path's toast
     /// (`FxController.cpp:1933`); the window's own power button says nothing.
     pub fn notify_power(&self) {
@@ -5777,6 +5789,8 @@ impl App {
             // The window layer owns these: it has the viewport, the hotkey example is a
             // dialog-local hint, and the changelog and the calibration wizard are panes of their
             // own.
+            A::RecordHotkey(command) => self.record_hotkey(*command),
+            A::SetUpHotkeys => self.set_up_hotkeys(),
             A::ShowHotkeyExample | A::ShowChangelog | A::OpenCalibration | A::Close => {}
         }
     }
@@ -5874,6 +5888,7 @@ impl App {
     /// through [`App::handle_settings`].
     pub fn refresh_settings_state(&self, state: &mut SettingsState) {
         state.cable_missing = self.cable_missing;
+        state.hotkeys = self.hotkey_pane();
         // Before the rows: a row's preset is an index into this list, counted in the live
         // store's order, and a save, rename or delete from the command line or D-Bus while the
         // pane is open moves the names under it. A stale list would show a row one name and bind
@@ -6133,6 +6148,8 @@ impl App {
         self.window_shown = shown;
         // Each window comes up out of the minimised state, and one gone is not minimised.
         self.window_minimised = false;
+        // A window that comes or goes has no row recording.
+        self.poll_hotkeys(false);
         self.hold_microphone_as_needed();
         if shown {
             // A notice raised out of sight (N11, R11's N4, A9) comes up with the window, and a
@@ -6147,6 +6164,9 @@ impl App {
     /// (`App::notify`).
     pub fn set_window_minimised(&mut self, minimised: bool) {
         self.window_minimised = minimised;
+        if minimised {
+            self.poll_hotkeys(false);
+        }
         if !minimised && self.window_shown {
             // Back in sight: what was kept for it comes up (pb8).
             self.driver_window_in_sight();

@@ -79,7 +79,7 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
             "Experimental",
         ],
     ),
-    // `HotkeyCommand::label` in `dialogs/settings.rs`.
+    // `HotkeyCommand::label` in `hotkeys.rs`.
     (
         "command.label()",
         &[
@@ -88,6 +88,17 @@ const INDIRECT_CALLS: &[(&str, &[&str])] = &[
             "Use Next Preset",
             "Use Previous Preset",
             "Change Playback Device",
+            "Use Next Speed Mode",
+        ],
+    ),
+    // `HotkeyPane::note` in `dialogs/settings.rs`.
+    (
+        "note",
+        &[
+            "This desktop has no global shortcuts portal. Bind these commands in your \
+             compositor's configuration: each one reaches the running CrossFX.",
+            "Your desktop assigns the keys: it asks you for them.",
+            "The desktop did not set the shortcuts up.",
         ],
     ),
     // The tray tooltip's device line in `tray.rs`.
@@ -1086,6 +1097,7 @@ const TOLD_APART: &[(&str, &[&str])] = &[
             "Use Next Preset",
             "Use Previous Preset",
             "Change Playback Device",
+            "Use Next Speed Mode",
         ],
     ),
     // The tray menu (`tray.rs`), top level.

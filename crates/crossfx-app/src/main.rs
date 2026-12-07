@@ -483,6 +483,10 @@ fn main() -> eframe::Result<()> {
     // only. It listens only while the speed modes want it; its events wake the pump.
     app.serve_the_browser(&waker);
 
+    // Step 8: the global keyboard shortcuts the user set, in this primary instance only. A press
+    // wakes the pump.
+    app.serve_hotkeys(&waker);
+
     let mut runtime = Runtime {
         app,
         #[cfg(target_os = "linux")]
@@ -720,6 +724,13 @@ impl Runtime {
             );
             request.merge(outcome.window);
             forwarded.respond_with(outcome.stdout, outcome.stderr, outcome.failed);
+        }
+        for command in self.app.take_hotkeys() {
+            let outcome = commands::run_hotkey(&mut self.app, command);
+            if outcome.failed {
+                log::info!("the shortcut {}: {}", command.key(), outcome.stderr);
+            }
+            request.merge(outcome.window);
         }
         while let Ok(command) = self.tray_rx.try_recv() {
             match command {
@@ -1014,6 +1025,7 @@ impl Runtime {
         if let Some(dbus) = self.dbus.take() {
             dbus.shutdown();
         }
+        self.app.stop_hotkeys();
         // The browser script hears `rate: null` for a second, then the port closes (design §2.2).
         self.app.stop_the_browser_server();
         drop(self.sleep.take());
@@ -1155,6 +1167,13 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
             vsync: !cfg!(target_os = "linux"),
             ..Default::default()
         },
+        // Read once, for the one event loop every window runs on: while a row of Settings ▸
+        // General records a shortcut, the keys of the window's messages are the row's.
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows as _;
+            builder.with_msg_hook(crossfx_app::win::hotkeys::message);
+        })),
         ..Default::default()
     }
 }
@@ -1360,6 +1379,7 @@ impl<'a> Shell<'a> {
         } = std::mem::take(&mut rt.panes);
         // The tray's Settings item may have been chosen while there was no window.
         if std::mem::take(&mut rt.settings_requested) && settings.is_none() {
+            rt.app.hotkeys_reopened();
             settings = Some(rt.app.settings_state());
         }
         // A gesture in progress and the visualizer's history went with the last window, as the
@@ -1570,6 +1590,7 @@ impl<'a> Shell<'a> {
         self.menu.close();
         self.scratch.speed_popup = None;
         if self.settings.is_none() {
+            self.rt.app.hotkeys_reopened();
             self.settings = Some(self.rt.app.settings_state());
         }
     }
@@ -1987,8 +2008,18 @@ impl<'a> Shell<'a> {
     fn show_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: Palette) {
         let window = self.window_rect();
         let Some(mut state) = self.settings.take() else {
+            self.rt.app.poll_hotkeys(false);
             return;
         };
+        // A row of Settings ▸ General that records has the keys only while it is in sight.
+        let in_sight = state.tab == dialogs::SettingsTab::General
+            && !self.changelog
+            && self.calibration.is_none()
+            && self.confirm.is_none()
+            && ctx.input(|i| i.viewport().focused) != Some(false);
+        if self.rt.app.poll_hotkeys(in_sight) {
+            ctx.request_repaint_after(FRAME_INTERVAL);
+        }
         dim_backdrop(ui, window, "settings");
         let outer = egui::Rect::from_center_size(window.center(), dialogs::settings::WINDOW_SIZE);
 
@@ -2018,6 +2049,10 @@ impl<'a> Shell<'a> {
         // the changelog is open on top, in which case Escape is its.
         let escaped = !self.changelog && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let closed = self.act_on_settings(&response.actions, &mut state);
+        if !response.actions.is_empty() {
+            // A row that has just begun to record shows it, and listens, from the next frame.
+            ctx.request_repaint();
+        }
         // Settings ▸ Browser ▸ «Скопировать ссылку»: the link the controller made, on the
         // clipboard through egui (design §5.2, item 7).
         if let Some(link) = state.browser_clipboard.take() {

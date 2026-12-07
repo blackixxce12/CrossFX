@@ -677,6 +677,7 @@ dependencies = [
  "tray-icon",
  "usvg",
  "windows 0.101.0",
+ "winit",
  "winresource",
  "zbus 6.6.0",
 ]

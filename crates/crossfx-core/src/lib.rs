@@ -17,6 +17,7 @@ pub mod audio_mode;
 pub mod fonts;
 pub mod fxvad;
 pub mod held;
+pub mod hotkeys;
 pub mod i18n;
 pub mod identity;
 pub mod messages;
@@ -30,6 +31,7 @@ pub mod test_support;
 
 pub use apps::{AppKey, AppPreset, AppRule, AppRules, MAX_ROUTES_PER_LANE};
 pub use audio_mode::AudioMode;
+pub use hotkeys::{HotkeyCommand, HotkeySettings};
 pub use messages::{
     AppRoute, AppStream, AudioToUi, DspCompat, ModeReverb, RouteParams, TargetVolume, UiToAudio,
 };

@@ -322,7 +322,7 @@ async fn next_message(stream: &mut MessageStream) -> Option<zbus::Result<Message
 }
 
 /// `work`, unless the handle goes away first — `None` then.
-async fn until_stopped<F: Future>(
+pub(crate) async fn until_stopped<F: Future>(
     work: F,
     stopped: &mut oneshot::Receiver<()>,
 ) -> Option<F::Output> {

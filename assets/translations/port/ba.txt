@@ -4,7 +4,6 @@ countries: ba
 
 
 "%s preset files already exist in the export path, do you want to overwrite them?" = "%s datoteka preseta već postoji u folderu za izvoz, želite li ih prepisati?"
-"A Wayland client cannot bind global shortcuts: the compositor owns them. Bind these commands in your compositor's configuration — each one reaches the running instance over CrossFX's control socket." = "Wayland klijent ne može postavljati globalne prečice: one pripadaju kompozitoru. Dodijelite ove komande u konfiguraciji svog kompozitora — svaka stiže do pokrenute instance preko upravljačkog socketa CrossFX-a."
 "A preset named %s already exists" = "Preset pod nazivom %s već postoji"
 "Audio disconnected" = "Zvuk isključen"
 "Choose folder…" = "Odaberi folder…"

@@ -33,11 +33,14 @@ pub mod dbus;
 pub mod events;
 pub mod fonts;
 pub mod guard;
+pub mod hotkeys;
 pub mod icon;
 pub mod ipc;
 pub mod notify;
 pub mod panic_file;
 pub mod platform;
+#[cfg(target_os = "linux")]
+pub mod portal;
 mod priority;
 #[cfg(all(test, target_os = "linux"))]
 mod private_bus;

@@ -54,8 +54,10 @@ pub struct Platform {
     /// applications the preset list's tip names are the engine's to report, and an engine without
     /// routes reports none.
     pub app_presets: bool,
-    /// Global shortcuts belong to the compositor, which binds CrossFX's commands to keys: the
-    /// Wayland note over the shortcut table and the link to the example configuration under it.
+    /// Global shortcuts belong to the desktop: its `GlobalShortcuts` portal asks the user for the
+    /// keys, or, where there is none, the compositor's configuration binds CrossFX's commands
+    /// (the table, with its note and the link to the example). Windows registers the chords the
+    /// user records in Settings ▸ General itself ([`crate::hotkeys`]).
     pub compositor_shortcuts: bool,
     /// The sound mode is the user's to choose: Settings ▸ Experimental ▸ «Режим звука» / "Audio
     /// mode", with its four entries (APO, virtual cable, the FxSound driver installed by CrossFX or
