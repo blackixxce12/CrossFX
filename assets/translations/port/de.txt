@@ -426,3 +426,4 @@ countries: de at ch
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Nutzt das zweite virtuelle Kabel; Echounterdrückung wie in den anderen Modi"
 "A virtual cable is installed" = "Ein virtuelles Kabel ist installiert"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Nutzt das installierte virtuelle Kabel: Der FxSound-Treiber nimmt nichts auf; Echounterdrückung wie in den anderen Modi"
+"No longer typed with AltGr: %s" = "Nicht mehr mit AltGr einzugeben: %s"

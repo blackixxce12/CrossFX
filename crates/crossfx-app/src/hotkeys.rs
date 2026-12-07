@@ -41,6 +41,10 @@ pub trait Registrar {
 
     /// The chord as the user's keyboard layout names it.
     fn name(&self, chord: Chord) -> String;
+
+    /// The characters the user's keyboard layouts type with `chord`, through AltGr: registered, it
+    /// takes them from every program.
+    fn types(&self, chord: Chord) -> Option<String>;
 }
 
 /// Why a chord does not run its command.
@@ -163,7 +167,11 @@ impl Shortcuts {
                 .or_else(|| {
                     self.failed[command as usize].filter(|_| self.recording != Some(command))
                 })
-                .map(|problem| self.said(problem)),
+                .map(|problem| self.said(problem))
+                .or_else(|| {
+                    let held = self.held[command as usize]?;
+                    self.registrar.types(held).map(HotkeyProblem::Types)
+                }),
         });
         HotkeyPane::Editors {
             rows,
@@ -283,6 +291,8 @@ pub(crate) mod tests {
         pub(crate) taken: Vec<Chord>,
         pub(crate) refuses: Vec<Chord>,
         pub(crate) presses: Vec<Press>,
+        /// What the keyboard layout types with a chord.
+        pub(crate) types: Option<(Chord, String)>,
         pub(crate) listening: bool,
     }
 
@@ -328,6 +338,12 @@ pub(crate) mod tests {
 
         fn name(&self, chord: Chord) -> String {
             chord.to_string()
+        }
+
+        fn types(&self, chord: Chord) -> Option<String> {
+            let fake = self.0.borrow();
+            let (typed, text) = fake.types.as_ref()?;
+            (*typed == chord).then(|| text.clone())
         }
     }
 
@@ -478,6 +494,25 @@ pub(crate) mod tests {
         assert!(rows(&shortcuts, &saved).0[0].problem.is_some());
         shortcuts.reopened(&saved);
         assert!(rows(&shortcuts, &saved).0[0].problem.is_none());
+    }
+
+    #[test]
+    fn a_chord_altgr_types_with_is_taken_and_its_row_says_what_is_lost() {
+        let system = FakeRegistrar::default();
+        system.0.borrow_mut().types = Some((chord("Ctrl+Alt+E"), "€".to_owned()));
+        let mut saved = HotkeySettings::default();
+        let mut shortcuts = Shortcuts::new(Box::new(system.clone()), &saved);
+        shortcuts.toggle_recording(OnOff, &saved);
+        system.0.borrow_mut().presses = vec![press("Ctrl+Alt+E")];
+        assert!(shortcuts.poll(&mut saved));
+        let shown = |shortcuts: &Shortcuts| rows(shortcuts, &saved).0[0].problem.clone();
+        assert_eq!(
+            shown(&shortcuts),
+            Some(HotkeyProblem::Types("€".to_owned()))
+        );
+        // Released while a row records: AltGr types again.
+        shortcuts.toggle_recording(OpenClose, &saved);
+        assert_eq!(shown(&shortcuts), None);
     }
 
     #[test]

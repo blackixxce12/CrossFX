@@ -426,3 +426,4 @@ countries: ir
 "Uses the second virtual cable; echo cancellation as in the other modes" = "از کابل مجازی دوم استفاده می‌کند؛ حذف پژواک مانند حالت‌های دیگر"
 "A virtual cable is installed" = "یک کابل مجازی نصب شده است"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "از کابل مجازی نصب‌شده استفاده می‌کند: درایور FxSound چیزی ضبط نمی‌کند؛ حذف پژواک مانند حالت‌های دیگر"
+"No longer typed with AltGr: %s" = "دیگر با AltGr تایپ نمی‌شود: %s"

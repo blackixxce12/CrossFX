@@ -857,11 +857,13 @@ one. Click a row, or press Enter in it, and press the keys: a letter or a digit 
 Ctrl, Alt, Shift and Win; F1 to F12, an arrow, Insert, Delete, Home, End, Page Up, Page Down or a
 numeric-pad key with at least one of Ctrl, Alt and Win; F13 to F24 alone. Esc cancels, Backspace or
 Delete clears the row. The chords are registered with `RegisterHotKey` by virtual-key code, so they
-work in every keyboard layout; a row shows the key as the active layout names it. A chord Windows
+work in every keyboard layout; a row shows the key as the active layout names it (a letter by its
+Latin name if the layout's alphabet is not Latin, Greek or Cyrillic). A chord Windows
 keeps for itself, one another row has and one another program holds are refused with the reason
 under the row, and the old one stays. A saved chord that cannot be registered at a start keeps its
-place and is tried again when Settings opens. On layouts with AltGr, Ctrl+Alt and a letter is also
-what AltGr and that letter type. While a row records, CrossFX reads the keys from its own window's
+place and is tried again when Settings opens. On layouts with AltGr, Ctrl+Alt and a letter or a
+digit is also what AltGr and that key type; the row names the characters such a shortcut takes, by
+every layout the user has. While a row records, CrossFX reads the keys from its own window's
 messages, installs no keyboard hook, and releases its own chords. The file keeps them in
 `[hotkeys]`, for example `power = "Ctrl+Alt+P"`; the names are `power`, `window`, `next_preset`,
 `previous_preset`, `next_output` and `next_speed_mode`. Each runs the option of the same meaning

@@ -425,3 +425,4 @@ countries: se
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Använder den andra virtuella kabeln; ekoreducering som i de andra lägena"
 "A virtual cable is installed" = "En virtuell kabel är installerad"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Använder den installerade virtuella kabeln: FxSound-drivrutinen spelar inte in något; ekoreducering som i de andra lägena"
+"No longer typed with AltGr: %s" = "Kan inte längre skrivas med AltGr: %s"

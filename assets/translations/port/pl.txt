@@ -407,7 +407,7 @@ countries: pl
 "This desktop has no global shortcuts portal. Bind these commands in your compositor's configuration: each one reaches the running CrossFX." = "Ten pulpit nie ma portalu skrótów globalnych. Przypisz te polecenia w konfiguracji kompozytora: każde z nich trafia do uruchomionego programu CrossFX."
 "Check for updates once a day? CrossFX asks GitHub which version is the newest; nothing about you or your computer is sent." = "Sprawdzać aktualizacje raz dziennie? CrossFX pyta GitHub, która wersja jest najnowsza; nic o użytkowniku ani o jego komputerze nie jest wysyłane."
 "Check for updates once a day" = "Sprawdzaj aktualizacje raz dziennie"
-"CrossFX installed as a package is updated by your package manager." = "CrossFX zainstalowany jako pakiet aktualizuje menedżer pakietów."
+"CrossFX installed as a package is updated by your package manager." = "Jeśli CrossFX zainstalowano jako pakiet, aktualizuje go menedżer pakietów."
 "Check now" = "Sprawdź teraz"
 "Checking…" = "Sprawdzanie…"
 "Up to date, checked today" = "Masz najnowszą wersję, sprawdzono dzisiaj"
@@ -425,3 +425,4 @@ countries: pl
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Używa drugiego kabla wirtualnego; usuwanie echa jak w innych trybach"
 "A virtual cable is installed" = "Kabel wirtualny jest zainstalowany"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Używa zainstalowanego kabla wirtualnego: sterownik FxSound niczego nie nagrywa; usuwanie echa jak w innych trybach"
+"No longer typed with AltGr: %s" = "Z AltGr nie da się już wpisać: %s"

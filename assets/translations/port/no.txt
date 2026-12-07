@@ -429,3 +429,4 @@ countries: no
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Bruker den andre virtuelle kabelen; ekkokansellering som i de andre modusene"
 "A virtual cable is installed" = "En virtuell kabel er installert"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Bruker den installerte virtuelle kabelen: FxSound-driveren tar ikke opp noe; ekkokansellering som i de andre modusene"
+"No longer typed with AltGr: %s" = "Kan ikke lenger skrives med AltGr: %s"

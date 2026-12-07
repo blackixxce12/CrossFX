@@ -425,3 +425,4 @@ countries: tr
 "Uses the second virtual cable; echo cancellation as in the other modes" = "İkinci sanal kabloyu kullanır; yankı giderme diğer modlardaki gibi"
 "A virtual cable is installed" = "Bir sanal kablo kurulu"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Kurulu sanal kabloyu kullanır: FxSound sürücüsü hiçbir şey kaydetmez; yankı giderme diğer modlardaki gibi"
+"No longer typed with AltGr: %s" = "Artık AltGr ile yazılamaz: %s"

@@ -424,3 +424,4 @@ countries: fi
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Käyttää toista virtuaalikaapelia; kaiunpoisto kuten muissa tiloissa"
 "A virtual cable is installed" = "Virtuaalikaapeli on asennettu"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Käyttää asennettua virtuaalikaapelia: FxSound-ohjain ei tallenna mitään; kaiunpoisto kuten muissa tiloissa"
+"No longer typed with AltGr: %s" = "Ei enää kirjoitettavissa AltGr-näppäimellä: %s"

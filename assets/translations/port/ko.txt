@@ -424,3 +424,4 @@ countries: kr
 "Uses the second virtual cable; echo cancellation as in the other modes" = "두 번째 가상 케이블을 사용합니다. 에코 제거는 다른 모드와 같습니다"
 "A virtual cable is installed" = "가상 케이블이 설치되어 있음"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "설치된 가상 케이블을 사용합니다. FxSound 드라이버는 녹음하지 않습니다. 에코 제거는 다른 모드와 같습니다"
+"No longer typed with AltGr: %s" = "AltGr로 더 이상 입력할 수 없음: %s"

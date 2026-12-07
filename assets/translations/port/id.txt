@@ -425,3 +425,4 @@ countries: id
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Memakai kabel virtual kedua; peredam gema seperti di mode lain"
 "A virtual cable is installed" = "Kabel virtual terpasang"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Memakai kabel virtual yang terpasang: driver FxSound tidak merekam apa pun; peredam gema seperti di mode lain"
+"No longer typed with AltGr: %s" = "Tidak lagi bisa diketik dengan AltGr: %s"

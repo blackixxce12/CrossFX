@@ -425,3 +425,4 @@ countries: vn
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Dùng cáp ảo thứ hai; khử tiếng vọng như các chế độ khác"
 "A virtual cable is installed" = "Đã cài một cáp ảo"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Dùng cáp ảo đã cài: driver FxSound không ghi âm gì; khử tiếng vọng như các chế độ khác"
+"No longer typed with AltGr: %s" = "Không còn gõ được bằng AltGr: %s"

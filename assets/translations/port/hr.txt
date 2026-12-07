@@ -427,3 +427,4 @@ countries: HR
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Koristi drugi virtualni kabel; poništavanje jeke kao u drugim načinima"
 "A virtual cable is installed" = "Virtualni kabel je instaliran"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Koristi instalirani virtualni kabel: FxSound upravljački program ništa ne snima; poništavanje jeke kao u drugim načinima"
+"No longer typed with AltGr: %s" = "Više se ne može upisati s AltGr: %s"

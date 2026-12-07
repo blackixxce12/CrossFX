@@ -426,3 +426,4 @@ countries: ro
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Folosește al doilea cablu virtual; anularea ecoului ca în celelalte moduri"
 "A virtual cable is installed" = "Un cablu virtual este instalat"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Folosește cablul virtual instalat: driverul FxSound nu înregistrează nimic; anularea ecoului ca în celelalte moduri"
+"No longer typed with AltGr: %s" = "Nu se mai poate tasta cu AltGr: %s"

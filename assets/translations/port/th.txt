@@ -424,3 +424,4 @@ countries: th
 "Uses the second virtual cable; echo cancellation as in the other modes" = "ใช้สายเคเบิลเสมือนเส้นที่สอง การตัดเสียงสะท้อนเหมือนโหมดอื่น"
 "A virtual cable is installed" = "ติดตั้งสายเคเบิลเสมือนแล้ว"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "ใช้สายเคเบิลเสมือนที่ติดตั้งไว้: ไดรเวอร์ FxSound ไม่บันทึกอะไร การตัดเสียงสะท้อนเหมือนโหมดอื่น"
+"No longer typed with AltGr: %s" = "พิมพ์ด้วย AltGr ไม่ได้อีกต่อไป: %s"

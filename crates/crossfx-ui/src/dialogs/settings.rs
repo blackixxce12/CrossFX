@@ -666,7 +666,7 @@ pub enum HotkeyPane {
 pub struct HotkeyRow {
     /// The chord, as the user's keyboard layout names it.
     pub chord: Option<String>,
-    /// Why the chord does not work, or why the last one pressed was not taken.
+    /// Why the chord does not work, why the last one pressed was not taken, or what it costs.
     pub problem: Option<HotkeyProblem>,
 }
 
@@ -681,6 +681,8 @@ pub enum HotkeyProblem {
     Taken(String),
     /// Windows did not register it, for another reason.
     Refused(String),
+    /// It works, and takes these characters, which the keyboard layout types with AltGr.
+    Types(String),
 }
 
 impl HotkeyProblem {
@@ -700,6 +702,7 @@ impl HotkeyProblem {
             }
             Self::Taken(chord) => i18n::tr_args("%s is taken by another program", &[chord]),
             Self::Refused(chord) => i18n::tr_args("Windows does not allow %s", &[chord]),
+            Self::Types(signs) => i18n::tr_args("No longer typed with AltGr: %s", &[signs]),
         }
     }
 }

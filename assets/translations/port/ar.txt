@@ -426,3 +426,4 @@ countries: EG sa
 "Uses the second virtual cable; echo cancellation as in the other modes" = "يستخدم الكبل الظاهري الثاني؛ إلغاء الصدى كما في الأوضاع الأخرى"
 "A virtual cable is installed" = "كبل ظاهري مثبَّت"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "يستخدم الكبل الظاهري المثبَّت: برنامج تشغيل FxSound لا يسجّل شيئًا؛ إلغاء الصدى كما في الأوضاع الأخرى"
+"No longer typed with AltGr: %s" = "لم يعد يُكتب باستخدام AltGr: %s"

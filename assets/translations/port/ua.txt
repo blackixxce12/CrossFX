@@ -407,7 +407,7 @@ countries: ua
 "This desktop has no global shortcuts portal. Bind these commands in your compositor's configuration: each one reaches the running CrossFX." = "На цьому робочому столі немає порталу глобальних гарячих клавіш. Призначте ці команди в налаштуваннях композитора: кожна з них передається запущеному CrossFX."
 "Check for updates once a day? CrossFX asks GitHub which version is the newest; nothing about you or your computer is sent." = "Перевіряти оновлення раз на день? CrossFX запитує в GitHub номер останньої версії й не передає відомостей про вас і ваш комп’ютер."
 "Check for updates once a day" = "Перевіряти оновлення раз на день"
-"CrossFX installed as a package is updated by your package manager." = "CrossFX, встановлений із пакета, оновлює менеджер пакетів."
+"CrossFX installed as a package is updated by your package manager." = "Якщо CrossFX встановлено з пакета, його оновлює менеджер пакетів."
 "Check now" = "Перевірити зараз"
 "Checking…" = "Перевірка…"
 "Up to date, checked today" = "Версія актуальна, перевірено сьогодні"
@@ -425,3 +425,4 @@ countries: ua
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Працює через другий віртуальний кабель; усунення луни — як в інших режимах"
 "A virtual cable is installed" = "Віртуальний кабель встановлено"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Працює через встановлений віртуальний кабель: драйвер FxSound нічого не записує; усунення луни — як в інших режимах"
+"No longer typed with AltGr: %s" = "З AltGr більше не ввести: %s"

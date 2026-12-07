@@ -173,8 +173,9 @@ least two of Ctrl, Alt, Shift and Win; F1 to F12, an arrow, Insert, Delete, Home
 Down or a numeric-pad key with at least one of Ctrl, Alt and Win; or F13 to F24 alone. Esc cancels,
 Backspace or Delete clears the row. A shortcut that Windows keeps for itself, that another row has
 or that another program holds is refused, with the reason under the row, and the old one stays.
-CrossFX installs no keyboard hook. On a keyboard layout with AltGr, Ctrl+Alt with a letter is also
-what AltGr with that letter types, so such a shortcut takes that character from every program.
+CrossFX installs no keyboard hook. On a keyboard layout with AltGr, Ctrl+Alt with a letter or
+a digit is also what AltGr with that key types, so such a shortcut takes that character from every
+program; a line under the row names it.
 
 UPDATES
 
@@ -440,8 +441,8 @@ F1–F12, стрелку, Insert, Delete, Home, End, Page Up, Page Down или �
 Backspace или Delete очищает строку. Сочетание, которое Windows оставляет за собой, которое уже
 назначено в другой строке или занято другой программой, не принимается: причина написана под
 строкой, а прежнее сочетание остаётся. CrossFX не ставит перехватчик клавиатуры. В раскладках с
-AltGr сочетание Ctrl+Alt с буквой вводит и то, что вводит AltGr с этой буквой, поэтому такое
-сочетание отнимет этот символ у всех программ.
+AltGr сочетание Ctrl+Alt с буквой или цифрой вводит и то, что вводит AltGr с этой клавишей, поэтому
+такое сочетание отнимет этот символ у всех программ; какой именно, написано под строкой.
 
 ОБНОВЛЕНИЯ
 

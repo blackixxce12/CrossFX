@@ -406,7 +406,7 @@ countries: cz
 "This desktop has no global shortcuts portal. Bind these commands in your compositor's configuration: each one reaches the running CrossFX." = "Toto pracovní prostředí nemá portál globálních zkratek. Svažte tyto příkazy v nastavení kompozitoru: každý z nich dorazí ke spuštěnému programu CrossFX."
 "Check for updates once a day? CrossFX asks GitHub which version is the newest; nothing about you or your computer is sent." = "Kontrolovat aktualizace jednou denně? CrossFX se na GitHubu zeptá, která verze je nejnovější; nic o vás ani o vašem počítači se neodesílá."
 "Check for updates once a day" = "Kontrolovat aktualizace jednou denně"
-"CrossFX installed as a package is updated by your package manager." = "CrossFX nainstalovaný jako balíček aktualizuje správce balíčků."
+"CrossFX installed as a package is updated by your package manager." = "Je-li CrossFX nainstalován jako balíček, aktualizuje ho správce balíčků."
 "Check now" = "Zkontrolovat nyní"
 "Checking…" = "Kontroluje se…"
 "Up to date, checked today" = "Máte nejnovější verzi, zkontrolováno dnes"
@@ -424,3 +424,4 @@ countries: cz
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Používá druhý virtuální kabel; potlačení ozvěny jako v jiných režimech"
 "A virtual cable is installed" = "Virtuální kabel je nainstalován"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Používá nainstalovaný virtuální kabel: ovladač FxSound nic nenahrává; potlačení ozvěny jako v jiných režimech"
+"No longer typed with AltGr: %s" = "S AltGr už nelze napsat: %s"

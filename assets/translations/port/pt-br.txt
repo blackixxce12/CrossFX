@@ -426,3 +426,4 @@ countries: br
 "Uses the second virtual cable; echo cancellation as in the other modes" = "Usa o segundo cabo virtual; cancelamento de eco como nos outros modos"
 "A virtual cable is installed" = "Um cabo virtual está instalado"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "Usa o cabo virtual instalado: o driver FxSound não grava nada; cancelamento de eco como nos outros modos"
+"No longer typed with AltGr: %s" = "Não dá mais para digitar com AltGr: %s"

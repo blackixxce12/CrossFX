@@ -424,3 +424,4 @@ countries: ja
 "Uses the second virtual cable; echo cancellation as in the other modes" = "2 本目の仮想ケーブルを使います。エコー キャンセルは他のモードと同じです"
 "A virtual cable is installed" = "仮想ケーブルがインストール済み"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "インストール済みの仮想ケーブルを使います。FxSound ドライバーは録音しません。エコー キャンセルは他のモードと同じです"
+"No longer typed with AltGr: %s" = "AltGr で入力できなくなる文字: %s"

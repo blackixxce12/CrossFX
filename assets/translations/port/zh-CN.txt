@@ -425,3 +425,4 @@ countries: cn sg
 "Uses the second virtual cable; echo cancellation as in the other modes" = "使用第二条虚拟线缆；回声消除与其他模式相同"
 "A virtual cable is installed" = "已安装虚拟线缆"
 "Uses the installed virtual cable: the FxSound driver records nothing; echo cancellation as in the other modes" = "使用已安装的虚拟线缆：FxSound 驱动程序不录音；回声消除与其他模式相同"
+"No longer typed with AltGr: %s" = "无法再用 AltGr 输入：%s"
