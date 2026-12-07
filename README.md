@@ -289,19 +289,20 @@ says that the browser script is to be installed and offers the button for it (th
 a browser that has it; from then on the buttons are ordinary, with no restart. A mode chosen with
 `--speed-mode` or remembered from the last run is shown as chosen all the same.
 
-- **Script manager.** Requires Tampermonkey or Violentmonkey (one manager per browser profile).
-  ScriptCat should work but is not officially supported: it has not been checked yet. In Chrome,
-  Edge, Brave and the other Chromium browsers the manager also needs its "Allow User Scripts"
-  switch turned on once (Opera: Developer mode as well). Greasemonkey is not supported: if you
-  installed the script in Greasemonkey, remove it there and use Tampermonkey or Violentmonkey.
+- **Script manager.** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
+  profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow
+  User Scripts" switch turned on once (Opera: Developer mode as well). In Firefox, ScriptCat needs
+  its user scripts permission allowed once, in about:addons > ScriptCat > Permissions. Greasemonkey
+  is not supported: if you installed the script in Greasemonkey, remove it there and use
+  Tampermonkey, Violentmonkey or ScriptCat.
 - **Installing:** Settings > Browser > *Install the browser script…* opens a CrossFX page in your
   default browser, and the manager asks you once to press *Install*. Reload the tabs that were
   already open. The script never updates itself: when a CrossFX update brings a new one, Settings >
   Browser offers *Update the browser script…*, which is the same single press.
-- **Browsers:** what CrossFX's CI runs is the script's own behaviour in the Chromium and Firefox
-  builds that Playwright ships, headless; it does not run the managers or any particular browser
-  product. Chrome, Brave, Edge, Firefox, Opera, Vivaldi and the other Chromium and Gecko browsers
-  are expected to work.
+- **Browsers:** checked in December 2026 in Brave, Microsoft Edge and Firefox Nightly on Windows 11,
+  with all three managers. Chrome, Firefox's other versions, Opera, Vivaldi and the other Chromium
+  and Gecko browsers should work. CrossFX's CI runs the script by itself, without a manager, in the
+  Chromium and Firefox builds that Playwright ships.
 - **The reverb** is added in the tab itself where the browser allows it. Where it does not, CrossFX
   adds it to everything it plays, for as long as such a slowed track is heard.
 - **Whose speed is left alone:** games, calls and web messengers (Telegram, WhatsApp, Discord,
@@ -309,8 +310,8 @@ a browser that has it; from then on the buttons are ordinary, with no restart. A
   Audio. To keep a site at normal speed, turn the script off for it in the manager's menu.
 - **Privacy:** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
   25463) for its browser script; nothing is reachable from the network and nothing leaves the
-  computer. In Tampermonkey and Violentmonkey the script never updates itself from that port.
-  CrossFX answers only programs of your own account.
+  computer. In Tampermonkey, Violentmonkey and ScriptCat the script never updates itself from that
+  port. CrossFX answers only programs of your own account.
 - **Turning it off:** untick Settings > Browser > *Show the speed modes*. To remove the script,
   delete "CrossFX speed modes" in the manager: uninstalling CrossFX does not remove it, and without
   CrossFX it leaves every player at normal speed.

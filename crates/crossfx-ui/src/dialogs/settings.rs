@@ -10054,6 +10054,8 @@ mod tests {
                 let mut state = browser_state(Platform::WINDOWS);
                 state.settings.speed_mode = SpeedMode::SlowedReverb;
                 state.browser = browser;
+                // The longer list, which the app gives while ScriptCat is official.
+                state.browser.managers = tr("Tampermonkey, Violentmonkey or ScriptCat");
                 assert!(state.browser.script_missing());
                 frame(&ctx, |ui| {
                     let layout = browser_layout(

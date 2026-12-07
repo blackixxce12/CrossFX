@@ -1385,21 +1385,22 @@ browser allows it, and by CrossFX otherwise.
   been asked for, CrossFX listens for it in this run and, `browser.toml` being there, in later ones.
   `--speed-mode`, D-Bus and a mode remembered from the last run still choose a mode, which is then
   shown as chosen.
-- **What it needs:** Requires Tampermonkey or Violentmonkey (one manager per browser profile).
-  ScriptCat should work but is not officially supported: it has not been checked yet. In Chrome,
-  Edge, Brave and the other Chromium browsers the manager also needs its "Allow User Scripts"
-  switch turned on once (Opera: Developer mode as well).
+- **What it needs:** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
+  profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow
+  User Scripts" switch turned on once (Opera: Developer mode as well). In Firefox, ScriptCat needs
+  its user scripts permission allowed once, in about:addons > ScriptCat > Permissions.
 - **Installing:** Settings > Browser > *Install the browser script…* opens a CrossFX page in your
   default browser, and the manager asks you once to press *Install*. *Copy link* gives the same page
   for another browser. Reload the tabs that were already open. The script never updates itself:
   when a CrossFX update brings a new one, Settings > Browser offers *Update the browser script…*,
   which is the same single press.
-- **Browsers:** what CrossFX's CI checks (`browser-e2e` in `ci.yml`) is the script's own behaviour in
-  the two engines Playwright ships, a Chromium build and a Firefox build, headless: rates on
-  attached, never-attached and shadow-root elements, a cross-origin frame, the in-page reverb's
-  routing and level. It tests neither a script manager nor a particular browser product, and nothing
-  more is claimed: Brave, Edge, Chrome, Firefox, Opera, Vivaldi, Yandex Browser and the other
-  Chromium and Gecko browsers are expected to work.
+- **Browsers:** checked in December 2026 in Brave, Microsoft Edge and Firefox Nightly on Windows 11,
+  with all three managers. Chrome, Firefox's other versions, Opera, Vivaldi, Yandex Browser and the
+  other Chromium and Gecko browsers should work. CrossFX's CI (`browser-e2e` in `ci.yml`) checks the
+  script's own behaviour in the two engines Playwright ships, a Chromium build and a Firefox build,
+  headless: rates on attached, never-attached and shadow-root elements, a cross-origin frame, the
+  in-page reverb's routing and level. It runs neither a script manager nor a particular browser
+  product.
 - **Not covered:** games, calls and web messengers (Telegram, WhatsApp, Discord, Slack: the script
   skips them), native players, live streams, and web players that play through Web Audio. To keep a
   site at normal speed, turn the script off for that site in the manager's menu.
@@ -1415,10 +1416,10 @@ browser allows it, and by CrossFX otherwise.
 
 **Privacy.** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
 25463) for its browser script; nothing is reachable from the network and nothing leaves the
-computer. In Tampermonkey and Violentmonkey the script never updates itself from that port. The
-script sends CrossFX only anonymous counts and flags (how many players play, whether a reverb is
-needed, which manager and browser engine, the script's version, a random id for each frame it
-runs in), never an address, a title or a page. Web pages can tell that the script is installed
+computer. In Tampermonkey, Violentmonkey and ScriptCat the script never updates itself from that
+port. The script sends CrossFX only anonymous counts and flags (how many players play, whether a
+reverb is needed, which manager and browser engine, the script's version, a random id for each frame
+it runs in), never an address, a title or a page. Web pages can tell that the script is installed
 and which mode is on: they can read the playback rate of their own media, and on Spotify,
 SoundCloud and Apple Music the script's hooks are visible. A web page may also be able to tell
 that the port is open. While the script sleeps, or on a page without media, a page cannot detect
@@ -1427,8 +1428,8 @@ it: the only listener it keeps answers an event name that is secret to each inst
 **Unsupported managers.** Greasemonkey is not supported: it always updates a script from the
 address it was installed from, which for this script is a plain-HTTP address on 127.0.0.1 that any
 program may hold once CrossFX is closed or uninstalled. If you installed the script in
-Greasemonkey, remove it there and use Tampermonkey or Violentmonkey. Other managers are not
-checked and may do the same; CrossFX's page warns when it sees one.
+Greasemonkey, remove it there and use Tampermonkey, Violentmonkey or ScriptCat. Other managers are
+not checked and may do the same; CrossFX's page warns when it sees one.
 
 **Other accounts on this PC.** CrossFX talks to the browser script only on `127.0.0.1`, and only
 with programs of your own user account. On Linux and on Windows it drops every connection that

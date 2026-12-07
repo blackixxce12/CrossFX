@@ -1,9 +1,9 @@
 //! The docs say of ScriptCat what `SCRIPTCAT_STATUS` says (item 3.10, design §2.1, §5.6, §8.1
 //! fix r-12; the owner's answer 9.N2).
 //!
-//! ScriptCat becomes the third official manager only once it passes every live check on the
-//! owner's PC; the switch is one constant, `crossfx_app::browser::managers::SCRIPTCAT_STATUS`, and
-//! the app's pages and the Settings tab follow it by themselves. The README, the technical
+//! ScriptCat is the third official manager since it passed its live checks on the owner's PC
+//! (2026-12-07); the switch is one constant, `crossfx_app::browser::managers::SCRIPTCAT_STATUS`,
+//! and the app's pages and the Settings tab follow it by themselves. The README, the technical
 //! description (`docs/1.1.0-speed-modes.md`, and `ARCHITECTURE.md`, which item 3.11 created) and
 //! the Windows README (English and Russian) are written by hand, so this test holds them to the
 //! constant: each carries exactly the managers sentence and the privacy sentences of the current
@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crossfx_app::browser::PORT_CANDIDATES;
-use crossfx_app::browser::managers::{ManagerStatus, SCRIPTCAT_STATUS};
+use crossfx_app::browser::managers::{FIREFOX_PERMISSION_STEP, ManagerStatus, SCRIPTCAT_STATUS};
 
 /// The repository this test binary was built from.
 fn repo() -> PathBuf {
@@ -317,6 +317,16 @@ fn intro(status: ManagerStatus) -> &'static str {
     }
 }
 
+/// The managers the metainfo's 1.1.0 entry names, for one status.
+fn metainfo(status: ManagerStatus) -> &'static str {
+    match status {
+        ManagerStatus::Official => "a small script for Tampermonkey, Violentmonkey or ScriptCat,",
+        ManagerStatus::ShouldWork | ManagerStatus::Unsupported | ManagerStatus::Unchecked => {
+            "a small script for Tampermonkey or Violentmonkey,"
+        }
+    }
+}
+
 /// Every way `text` (named `name`) does not say `wanted` for the status, or says what another
 /// status's `phrase` does.
 fn phrase_shortfalls(
@@ -341,9 +351,9 @@ fn phrase_shortfalls(
 }
 
 #[test]
-fn the_man_page_the_changelog_and_the_docs_intro_name_the_managers_of_scriptcats_status() {
-    // Review ub8: three more texts state the status by hand, and nothing held them to it; after
-    // the sittings they could ship still saying ScriptCat is not officially supported.
+fn the_other_texts_written_by_hand_name_the_managers_of_scriptcats_status() {
+    // Review ub8: the man page, the CHANGELOG, the docs file's first paragraph and the metainfo
+    // state the status by hand too, and could ship still naming another status's managers.
     let mut wrong = phrase_shortfalls(
         "packaging/crossfx.1",
         &flowing("packaging/crossfx.1"),
@@ -366,10 +376,56 @@ fn the_man_page_the_changelog_and_the_docs_intro_name_the_managers_of_scriptcats
         &first,
         intro,
     ));
+    let name = "packaging/io.github.blackixxce12.CrossFX.metainfo.xml";
+    wrong.extend(phrase_shortfalls(name, &flowing(name), metainfo));
     assert!(
         wrong.is_empty(),
         "SCRIPTCAT_STATUS is {SCRIPTCAT_STATUS:?}, and the docs disagree:\n{}",
         wrong.join("\n")
+    );
+}
+
+#[test]
+fn the_docs_say_what_an_official_scriptcat_needs_in_firefox_and_what_was_checked() {
+    if SCRIPTCAT_STATUS != ManagerStatus::Official {
+        return;
+    }
+    let (en, ru) = windows_readme();
+    let english = "about:addons > ScriptCat > Permissions";
+    let checked = "hecked in December 2026 in Brave, Microsoft Edge and Firefox Nightly";
+    let mut wrong = Vec::new();
+    for (name, text, permission, checked) in [
+        ("README.md", flowing("README.md"), english, checked),
+        (
+            "ARCHITECTURE.md",
+            flowing("ARCHITECTURE.md"),
+            english,
+            checked,
+        ),
+        ("packaging/windows/README.txt (en)", en, english, checked),
+        (
+            "packaging/windows/README.txt (ru)",
+            ru,
+            "about:addons > ScriptCat > «Разрешения»",
+            "проверена в декабре 2026 года в Brave, Microsoft Edge и Firefox Nightly",
+        ),
+    ] {
+        if text.contains(permission) != FIREFOX_PERMISSION_STEP {
+            wrong.push(format!(
+                "{name}: {permission:?} against FIREFOX_PERMISSION_STEP {FIREFOX_PERMISSION_STEP}"
+            ));
+        }
+        if !text.contains(checked) {
+            wrong.push(format!("{name}: no {checked:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
     );
 }
 

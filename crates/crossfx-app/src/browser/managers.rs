@@ -5,8 +5,8 @@
 //! not: Greasemonkey 4 updates a script from its install URL whatever the metadata says, and an
 //! unknown manager may do the same, which over plain HTTP from `127.0.0.1` would let any program
 //! holding the port push code (§7.3). ScriptCat honours `@updateURL none` and `@downloadURL none`
-//! and becomes the third official manager only if it passes every live check on the owner's PC
-//! (§8.3, "ScriptCat's gate"); until that result is recorded it is [`ManagerStatus::Unchecked`].
+//! and is the third official manager: it passed its gate (§8.3, "ScriptCat's gate") in Brave,
+//! Microsoft Edge and Firefox Nightly on 2026-12-07.
 //!
 //! The userscript never reads this: the switch lives in CrossFX alone, so moving it needs no new
 //! script revision and no reinstall.
@@ -22,7 +22,7 @@ pub enum ManagerStatus {
     /// `unsupported_handlers`.
     Unsupported,
     /// Not checked yet: behaves in the app exactly as [`ManagerStatus::ShouldWork`]; only the
-    /// docs differ ("not checked yet"). 1.1.0 ships ScriptCat so.
+    /// docs differ ("not checked yet").
     Unchecked,
 }
 
@@ -53,14 +53,15 @@ impl ManagerStatus {
     }
 }
 
-/// ScriptCat's status. `Unchecked` until the owner's live checks record the gate's result
-/// (design §8.3); set once, at release time, from `live-results.md`, together with the docs'
-/// sentences for it (a test in `crossfx-app/tests/` holds the two together, WP8).
-pub const SCRIPTCAT_STATUS: ManagerStatus = ManagerStatus::Unchecked;
+/// ScriptCat's status: `Official`, since ScriptCat 1.5.2 passed the six items of its gate (design
+/// §8.3) in Brave, Microsoft Edge and Firefox Nightly on 2026-12-07 (`live-results.md`). The docs
+/// have sentences of their own for each status, and `crossfx-app/tests/speed_docs.rs` holds them to
+/// this constant: change them together.
+pub const SCRIPTCAT_STATUS: ManagerStatus = ManagerStatus::Official;
 
 /// Whether the landing page shows Firefox's one-time permission step for a Manifest V3 manager
-/// (ScriptCat): the optional user-scripts permission in `about:addons`. The live check L-SC records
-/// whether it is needed (design §5.3); until then the step is shown, worded "if the manager asks".
+/// (ScriptCat): the optional user-scripts permission in `about:addons` (design §5.3). It is needed:
+/// in the live check of 2026-12-07 ScriptCat 1.5.2 in Firefox Nightly had to be allowed it once.
 pub const FIREFOX_PERMISSION_STEP: bool = true;
 
 /// The handler names the script reports for the three managers CrossFX knows (`GM_info
@@ -118,6 +119,16 @@ mod tests {
                 assert!(is_unsupported(other, status), "{other}");
             }
         }
+    }
+
+    #[test]
+    fn scriptcat_is_official_and_every_recommendation_names_it() {
+        // Its gate was passed on 2026-12-07 (design §8.3, the owner's answer 9.N2).
+        assert_eq!(SCRIPTCAT_STATUS, ManagerStatus::Official);
+        assert_eq!(
+            recommended(SCRIPTCAT_STATUS, &str::to_owned),
+            "Tampermonkey, Violentmonkey or ScriptCat"
+        );
     }
 
     #[test]

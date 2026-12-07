@@ -480,6 +480,8 @@ fn browser_states(platform: Platform) -> Vec<(&'static str, SettingsState)> {
     let with = |what, browser: BrowserSummary, edit: &dyn Fn(&mut SettingsState)| {
         let mut state = base();
         state.browser = browser;
+        // The longer list, which the app gives while ScriptCat is official.
+        state.browser.managers = i18n::tr("Tampermonkey, Violentmonkey or ScriptCat");
         edit(&mut state);
         (what, state)
     };

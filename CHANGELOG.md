@@ -72,21 +72,20 @@ aside while the original runs.
   on. `docs/1.1.0-windows-aec.md` has the design.
 - **Speed modes for web players: Normal, Slowed, Speed and Slowed + Reverb,** as the "slowed" and
   "sped up" versions of songs are made, the pitch moving with the speed. A small script that CrossFX
-  serves to Tampermonkey or Violentmonkey (ScriptCat should work but is not officially supported
-  yet; Greasemonkey is not supported) sets the speed in the browser's own player, and a reverb is
-  added in the tab or in CrossFX's output chain. Settings > Browser installs the script with one
-  press of "Install" and sets each mode's speed (Slowed and Slowed + Reverb 0.85x, Speed 1.25x), the
-  reverb strength and whether the mode is remembered. The four modes are in the Pro title bar, the
-  Lite menu and the tray. Slowed, Speed and Slowed + Reverb are grey until a script has connected
-  for the first time: a click on one does not choose it but offers the script's installation (the
-  tray has an item for it), and they are ordinary buttons from the first connection on, with no
-  restart. CrossFX listens on 127.0.0.1 only, for programs of your own account; nothing leaves the
-  computer. New for scripts: `--speed-mode`, `--browser-install-url`, a
-  `speed_mode` object in the status, `--watch` events, D-Bus members and a `browser_server`
-  self-test check. The settings file gains `speed_modes_off`, `speed_mode_remember`, `speed_mode`,
-  `speed_rate_slowed`, `speed_rate_speed`, `speed_rate_slowed_reverb` and `speed_reverb_strength`.
-  Uninstalling CrossFX does not remove the script: delete "CrossFX speed modes" in the manager.
-  `docs/1.1.0-speed-modes.md` has the design.
+  serves to Tampermonkey, Violentmonkey or ScriptCat (Greasemonkey is not supported) sets the speed
+  in the browser's own player, and a reverb is added in the tab or in CrossFX's output chain.
+  Settings > Browser installs the script with one press of "Install" and sets each mode's speed
+  (Slowed and Slowed + Reverb 0.85x, Speed 1.25x), the reverb strength and whether the mode is
+  remembered. The four modes are in the Pro title bar, the Lite menu and the tray. Slowed, Speed and
+  Slowed + Reverb are grey until a script has connected for the first time: a click on one does not
+  choose it but offers the script's installation (the tray has an item for it), and they are
+  ordinary buttons from the first connection on, with no restart. CrossFX listens on 127.0.0.1 only,
+  for programs of your own account; nothing leaves the computer. New for scripts: `--speed-mode`,
+  `--browser-install-url`, a `speed_mode` object in the status, `--watch` events, D-Bus members and
+  a `browser_server` self-test check. The settings file gains `speed_modes_off`,
+  `speed_mode_remember`, `speed_mode`, `speed_rate_slowed`, `speed_rate_speed`,
+  `speed_rate_slowed_reverb` and `speed_reverb_strength`. Uninstalling CrossFX does not remove the
+  script: delete "CrossFX speed modes" in the manager. `docs/1.1.0-speed-modes.md` has the design.
 - **`--status --json` reports each lane's ring:** `output.ring` and `input.ring` with
   `device_starved`, `overflow_jumps`, `drift_ppm`, `fill_frames` and `target_frames`, and
   `processed_secs` for each lane. Every key of 1.0 keeps its place; the new counters are 0 on Linux.
