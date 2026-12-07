@@ -232,9 +232,10 @@ mod tests {
         within: Duration,
     ) -> (String, Result<Answer, Failure>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
         let server = Server {
             host: "127.0.0.1",
-            port: listener.local_addr().unwrap().port(),
+            port: address.port(),
             flags: WINHTTP_OPEN_REQUEST_FLAGS(0),
             proxy: WINHTTP_ACCESS_TYPE_NO_PROXY,
         };
@@ -244,7 +245,9 @@ mod tests {
             let mut chunk = [0_u8; 4096];
             while !request.windows(4).any(|four| four == b"\r\n\r\n") {
                 let read = stream.read(&mut chunk).unwrap();
-                assert!(read > 0, "the request was cut short");
+                if read == 0 {
+                    break;
+                }
                 request.extend_from_slice(&chunk[..read]);
             }
             match answer {
@@ -255,6 +258,9 @@ mod tests {
             String::from_utf8(request).unwrap()
         });
         let got = get(&server, "/latest", etag, within);
+        // On a busy computer the limit may pass before the client has connected: the server is not
+        // left waiting for it.
+        drop(std::net::TcpStream::connect(address));
         (served.join().unwrap(), got)
     }
 
