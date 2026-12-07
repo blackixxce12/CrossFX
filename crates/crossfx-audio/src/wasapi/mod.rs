@@ -1741,6 +1741,8 @@ pub(crate) struct Engine<S: System> {
     level_lane: Option<(audio_mode::Entry, String)>,
     /// The real device the output lane's running stream plays to ([`silent`]).
     real_output: Option<silent::RealDevice>,
+    /// The real device the output lane's last stream left, if somebody had silenced it by then.
+    silenced_by_somebody: Option<String>,
     /// What the GUI was last told of it ([`AudioToUi::RealOutput`]).
     real_output_told: Option<RealOutput>,
     /// The devices' effects ([`enhancers`]).
@@ -1847,6 +1849,7 @@ impl<S: System> Engine<S> {
             levels,
             level_lane: None,
             real_output: None,
+            silenced_by_somebody: None,
             real_output_told: None,
             effects: enhancers::Reads::default(),
         };
@@ -2555,7 +2558,7 @@ impl<S: System> Engine<S> {
             UiToAudio::SetAppRoutes(_) => {}
             UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
             UiToAudio::StepAsideFor(name) => self.step_aside_for(name),
-            UiToAudio::ReadDeviceEffects => self.effects.asked(now),
+            UiToAudio::ReadDeviceEffects(request) => self.effects.asked(request, now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
         // item 9, [`first_defaults`]).

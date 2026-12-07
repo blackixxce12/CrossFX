@@ -25,6 +25,7 @@ fn this_pc() -> DeviceEffects {
         ..OutputFacts::default()
     };
     DeviceEffects {
+        answers: 0,
         facts: Some(EffectFacts {
             outputs: vec![
                 output("r", REAL, &[7, 9, 15], &["Dolby", "Realtek"]),

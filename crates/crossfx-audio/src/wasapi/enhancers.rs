@@ -11,8 +11,8 @@
 //! # When
 //!
 //! [`READ_DELAY`] after a lane's stream started or the endpoints changed, a burst of them joined
-//! into one read, and when the dialog asks ([`UiToAudio::ReadDeviceEffects`]), then no sooner than
-//! [`READ_APART`] after the last read. No polling. A first read takes a third of a second and nothing
+//! into one read, and when the application asks ([`UiToAudio::ReadDeviceEffects`]: the dialog, or a
+//! notice that is due), then no sooner than [`READ_APART`] after the last read. No polling. A first read takes a third of a second and nothing
 //! bounds it, so each is made on a thread of its own, one at a time (`super::deadline`): once one is
 //! out for [`READ_TIMEOUT`] the facts of before are dropped, and no other starts until it is back.
 //!
@@ -34,7 +34,7 @@ use super::{Engine, System, com};
 /// How long after a lane's start or a change of the endpoints they are read.
 pub(super) const READ_DELAY: Duration = Duration::from_secs(2);
 
-/// How far apart the reads the dialog asks for are at least.
+/// How far apart the reads the application asks for are at least.
 pub(super) const READ_APART: Duration = Duration::from_secs(5);
 
 /// How long a read may be out before the facts of before are dropped.
@@ -145,7 +145,9 @@ pub(super) fn read(source: &impl EffectsSource, wanted: &[Wanted]) -> EffectFact
 
 /// [`read`] of Windows, in an apartment joined for it; `None` without one.
 pub(super) fn read_windows(wanted: &[Wanted]) -> Option<EffectFacts> {
-    let _apartment = com::Apartment::join()
+    // Before the first `Windows.Media` class: the `windows` crate keeps their factories.
+    let _apartment = com::keep_apartment()
+        .and_then(|()| com::Apartment::join())
         .map_err(|error| log::debug!("no apartment to read the devices' effects in: {error}"))
         .ok()?;
     Some(read(&com::effects::WindowsEffects, wanted))
@@ -160,6 +162,11 @@ pub(super) struct Reads {
     last: Option<Instant>,
     /// One is out.
     out: bool,
+    /// The last request heard, the last one heard when the last read started, and the one `facts`
+    /// answer ([`DeviceEffects::answers`]).
+    asked: u64,
+    reading: u64,
+    answers: u64,
     facts: Option<EffectFacts>,
     /// What the GUI was last told.
     told: DeviceEffects,
@@ -171,8 +178,9 @@ impl Reads {
         self.due = Some(now + READ_DELAY);
     }
 
-    /// The dialog opened, or the window came back with it open.
-    pub(super) fn asked(&mut self, now: Instant) {
+    /// The application asks for a read: its request `request`.
+    pub(super) fn asked(&mut self, request: u64, now: Instant) {
+        self.asked = request;
         let due = self.last.map_or(now, |last| now.max(last + READ_APART));
         self.due = Some(self.due.map_or(due, |already| already.min(due)));
     }
@@ -187,6 +195,7 @@ impl<S: System> Engine<S> {
                 Waited::Done(facts) => {
                     self.effects.out = false;
                     self.effects.facts = Some(facts);
+                    self.effects.answers = self.effects.reading;
                 }
                 Waited::Overdue => {
                     if self.effects.facts.take().is_some() {
@@ -202,6 +211,7 @@ impl<S: System> Engine<S> {
         if !self.effects.out && self.effects.due.is_some_and(|due| now >= due) {
             self.effects.due = None;
             self.effects.last = Some(now);
+            self.effects.reading = self.effects.asked;
             self.effects.out = self.system.start_effects_read(Wanted::all(&self.endpoints));
             if !self.effects.out {
                 self.effects.facts = None;
@@ -212,11 +222,13 @@ impl<S: System> Engine<S> {
     /// [`AudioToUi::DeviceEffects`], when it reads otherwise than the GUI was last told.
     pub(super) fn publish_effects(&mut self) {
         let lanes = self.effect_lanes();
-        if self.effects.told.lanes == lanes && self.effects.told.facts == self.effects.facts {
+        let (told, effects) = (&self.effects.told, &self.effects);
+        if told.lanes == lanes && told.answers == effects.answers && told.facts == effects.facts {
             return;
         }
         self.effects.told = DeviceEffects {
             facts: self.effects.facts.clone(),
+            answers: self.effects.answers,
             lanes,
         };
         self.notify(AudioToUi::DeviceEffects(self.effects.told.clone()));

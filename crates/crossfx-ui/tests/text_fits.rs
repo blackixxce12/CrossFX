@@ -1489,6 +1489,7 @@ fn device_effects_pane() -> DeviceEffectsPane {
         program: None,
     };
     let effects = DeviceEffects {
+        answers: 0,
         facts: Some(EffectFacts {
             outputs: vec![
                 OutputFacts {

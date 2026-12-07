@@ -311,6 +311,9 @@ impl EffectLanes {
 pub struct DeviceEffects {
     /// The last read; `None` before the first, and while one has not come back in time.
     pub facts: Option<EffectFacts>,
+    /// The last [`crate::messages::UiToAudio::ReadDeviceEffects`] the read of `facts` started
+    /// after; 0 for none. Whoever asked knows by it that the facts are not from before.
+    pub answers: u64,
     pub lanes: EffectLanes,
 }
 
@@ -413,7 +416,7 @@ pub fn findings_at(
     effects: &DeviceEffects,
     processing: Processing,
 ) -> Vec<Finding> {
-    let DeviceEffects { facts, lanes } = effects;
+    let DeviceEffects { facts, lanes, .. } = effects;
     let Some(facts) = facts.as_ref().filter(|_| processing.power) else {
         return Vec::new();
     };

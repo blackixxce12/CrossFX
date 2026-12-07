@@ -6,11 +6,14 @@
 //! - **A silent device** has a notice with "Open Windows settings". It stands as N1–N3 do
 //!   ([`super::driver`]): it comes back while the window is in sight and no other notice is up,
 //!   until the device can be heard, the lane stops or moves, or the user closes it. With the window
-//!   out of sight the desktop hears of it, at once, if the lane found the device so; a mute made
-//!   while the lane played there is somebody's own act and waits for the window.
-//! - **An effect that works twice** has one notice with "Device effects…", one a run: with the
-//!   window in front, nothing over it and no other notice up or standing, once the lane has run for
-//!   [`LANE_RUN`]. Never on the desktop.
+//!   out of sight the desktop hears of it, at once, if the lane found the device so and
+//!   notifications are not hidden; a mute made while the lane played there is somebody's own act
+//!   and waits for the window.
+//! - **An effect that works twice** has one notice with "Device effects…", told once for a device,
+//!   and at most one in a run: with the window in front, nothing over it and no other notice up or
+//!   standing, once the lane has run for [`LANE_RUN`]. Windows does not say when an effect is
+//!   switched, so the effects are read again first, and the notice comes only if the finding still
+//!   holds. Never on the desktop.
 
 use super::App;
 use super::alerts::Cause;
@@ -43,6 +46,11 @@ pub(super) struct DeviceNotices {
     silent_up: Option<String>,
     /// A notice about the devices' effects was shown in this run.
     effect_shown: bool,
+    /// The number of the last read of the effects asked for ([`UiToAudio::ReadDeviceEffects`]).
+    last_read: u64,
+    /// The read the notice that is due waits for; forgotten as the window leaves the front, where
+    /// the user goes to switch an effect.
+    notice_read: Option<u64>,
     /// Per lane (output, input), the device it runs on and since when.
     running: [Option<(String, Instant)>; 2],
     /// A pane or a question covers the window's view, and with it the notices.
@@ -85,10 +93,15 @@ impl App {
         let tell = self.device_notices.telling.next(
             self.real_output.as_ref(),
             in_sight,
+            self.notifier.reaches_the_desktop(),
             &mut self.settings.device_notices,
         );
         if tell.save {
             self.persist_settings();
+        }
+        if tell.notice.is_none() {
+            // The next one is another silence, and an event of its own.
+            self.device_notices.silent_said = None;
         }
         if self.device_notices.silent != tell.notice {
             self.device_notices.silent = tell.notice;
@@ -212,27 +225,61 @@ impl App {
             })
     }
 
-    /// When a notice about the devices' effects is next due.
+    /// When a notice about the devices' effects is next due; `None` while one waits for a read,
+    /// whose answer wakes the application.
     pub(super) fn effect_notice_deadline(&self) -> Option<Instant> {
-        self.effect_notice().map(|(_, due)| due)
+        let (_, due) = self.effect_notice()?;
+        self.device_notices
+            .notice_read
+            .is_none_or(|read| self.device_effects.answers >= read)
+            .then_some(due)
     }
 
     /// The effects' work of a poll at `now`. Shown counts as asked, whatever the user does with it.
     pub(super) fn tend_effect_notice(&mut self, now: Instant) {
         let Some((finding, _)) = self.effect_notice().filter(|(_, due)| *due <= now) else {
+            self.device_notices.notice_read = None;
             return;
         };
-        self.device_notices.effect_shown = true;
+        let read = self.device_notices.notice_read.unwrap_or_else(|| {
+            let read = self.read_device_effects();
+            self.device_notices.notice_read = Some(read);
+            read
+        });
+        if self.device_effects.answers < read {
+            return;
+        }
         let Some(text) = finding_text(&self.device_effects, &finding) else {
+            self.device_notices.effect_shown = true;
             return;
         };
+        let before = self.settings.device_notices.clone();
+        if finding.ask(&mut self.settings.device_notices) {
+            self.persist_settings();
+        }
+        if self.state.notification.is_some() {
+            // The save was refused, which has a notice of its own: this one comes after it.
+            self.settings.device_notices = before;
+            return;
+        }
+        self.device_notices.effect_shown = true;
         log::info!("{} at {}: told once", finding.id.key(), finding.label);
         self.raise_notice(text.clone());
         self.state.notice_link = Some(NoticeLink::DeviceEffects);
         self.state.notice_clock = Some((text, now + (EFFECT_NOTICE - NOTICE_LIFETIME)));
-        if finding.ask(&mut self.settings.device_notices) {
-            self.persist_settings();
-        }
+    }
+
+    /// Have the engine read the effects again; the read's number.
+    fn read_device_effects(&mut self) -> u64 {
+        self.device_notices.last_read += 1;
+        let read = self.device_notices.last_read;
+        self.send(UiToAudio::ReadDeviceEffects(read));
+        read
+    }
+
+    /// The window left the front: what was read for a notice by then is old when it is back.
+    pub(super) const fn forget_the_notices_read(&mut self) {
+        self.device_notices.notice_read = None;
     }
 
     /// A pane or a question covers the window's view, or no longer does: said with every frame.
@@ -244,7 +291,7 @@ impl App {
     /// The effects are read again whenever it comes to be.
     pub fn device_effects_in_front(&mut self, in_front: bool) {
         if in_front && !self.device_notices.dialog_in_front {
-            self.send(UiToAudio::ReadDeviceEffects);
+            self.read_device_effects();
         }
         self.device_notices.dialog_in_front = in_front;
     }

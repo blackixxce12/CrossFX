@@ -33,6 +33,7 @@ fn microphone(id: &str, label: &str, voice_clarity: Option<VoiceClarity>) -> Mic
 /// speakers' own effects running, Voice Clarity on at the microphone and CrossFX taking it RAW.
 fn this_pc() -> DeviceEffects {
     DeviceEffects {
+        answers: 0,
         facts: Some(EffectFacts {
             outputs: vec![
                 output(REAL, "Speakers", Some(Spatial::Off), &[7, 9, 15]),

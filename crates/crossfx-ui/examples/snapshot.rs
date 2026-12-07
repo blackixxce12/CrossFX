@@ -642,6 +642,7 @@ fn demo_effects(russian: bool, both: bool) -> DeviceEffectsPane {
         Spatial::Off
     });
     let effects = DeviceEffects {
+        answers: 0,
         facts: Some(EffectFacts {
             outputs: vec![
                 OutputFacts {

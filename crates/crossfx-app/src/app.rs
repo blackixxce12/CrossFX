@@ -629,6 +629,9 @@ pub struct App {
     settings_dirty: bool,
     /// `false` in tests, so a test run can never write over the user's real settings file.
     persist: bool,
+    /// Where a test that looks at the settings' saves has them written.
+    #[cfg(test)]
+    settings_file: Option<PathBuf>,
     /// The files a save of which was refused this run because, held through the load, they are
     /// not files CrossFX can write its changes into ([`App::save_failed`]): each is told once.
     refused_saves: Vec<PathBuf>,
@@ -830,6 +833,8 @@ impl App {
             assets: AssetCache::new(),
             settings_dirty: false,
             persist,
+            #[cfg(test)]
+            settings_file: None,
             refused_saves: Vec::new(),
             alerts: alerts::Alerts::default(),
             export_dir: if persist {
@@ -3355,6 +3360,8 @@ impl App {
             assets: AssetCache::new(),
             settings_dirty: false,
             persist: false,
+            #[cfg(test)]
+            settings_file: None,
             refused_saves: Vec::new(),
             alerts: alerts::Alerts::default(),
             export_dir: std::env::temp_dir().join("crossfx-test-export"),
@@ -5958,6 +5965,13 @@ impl App {
     }
 
     fn persist_settings(&mut self) {
+        #[cfg(test)]
+        if let Some(path) = self.settings_file.clone() {
+            if let Err(err) = self.settings.save_to(&path) {
+                self.save_failed(&path, &err);
+            }
+            return;
+        }
         if self.persist
             && let Err(err) = self.settings.save()
         {
@@ -6244,7 +6258,7 @@ impl App {
         self.window_shown = shown;
         // Each window comes up out of the minimised state, and one gone is not minimised.
         self.window_minimised = false;
-        self.window_focused = false;
+        self.set_window_focused(false);
         // A window that comes or goes has no row recording.
         self.poll_hotkeys(false);
         self.hold_microphone_as_needed();
@@ -6263,6 +6277,7 @@ impl App {
         self.window_minimised = minimised;
         if minimised {
             self.poll_hotkeys(false);
+            self.forget_the_notices_read();
         }
         if !minimised && self.window_shown {
             // Back in sight: what was kept for it comes up (pb8).
@@ -6273,6 +6288,9 @@ impl App {
     /// The window has the focus, or lost it: said with every frame.
     pub const fn set_window_focused(&mut self, focused: bool) {
         self.window_focused = focused;
+        if !focused {
+            self.forget_the_notices_read();
+        }
     }
 
     /// Whether the microphone meters are in sight: the window is up in the Pro view, editing a

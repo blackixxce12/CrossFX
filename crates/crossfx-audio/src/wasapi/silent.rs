@@ -30,7 +30,8 @@ impl<S: System> Engine<S> {
     /// the lane's target is not watched: its sound goes on from there, and its level is somebody
     /// else's to set.
     pub(super) fn watch_real_output(&mut self, id: &str, now: Instant) {
-        self.real_output = None;
+        self.leave_real_output();
+        let left = self.silenced_by_somebody.take();
         if !self
             .endpoints
             .iter()
@@ -43,7 +44,12 @@ impl<S: System> Engine<S> {
         self.real_output = Some(RealDevice {
             id: id.to_owned(),
             label: self.label_of(id),
-            watch: Watch::new(now, real, self.virtual_levels()),
+            watch: Watch::new(
+                now,
+                real,
+                self.virtual_levels(),
+                left.as_deref() == Some(id),
+            ),
             volume,
         });
     }
@@ -51,7 +57,15 @@ impl<S: System> Engine<S> {
     /// The stream of `direction`'s lane is no more.
     pub(super) fn forget_real_output(&mut self, direction: DeviceDirection) {
         if direction == DeviceDirection::Output {
-            self.real_output = None;
+            self.leave_real_output();
+        }
+    }
+
+    /// A device somebody silenced while the lane played there is remembered until the lane's next
+    /// stream: started anew on the same device, the lane did not find it so.
+    fn leave_real_output(&mut self) {
+        if let Some(real) = self.real_output.take() {
+            self.silenced_by_somebody = real.watch.silenced_by_somebody().then_some(real.id);
         }
     }
 

@@ -63,8 +63,8 @@ use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantToGUID, PropVariantToStringAlloc, PropVariantToUInt32,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    CoUninitialize, STGM_READ,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -176,6 +176,26 @@ impl Drop for Apartment {
         // (the value is not `Send`), after the objects declared after it have been released.
         unsafe { CoUninitialize() };
     }
+}
+
+/// Keep the process's multithreaded apartment to its end, with or without a thread in it. The
+/// `windows` crate keeps the factory of every WinRT class it was asked for; once the last thread left
+/// the apartment, COM would unload the classes' DLLs under them.
+///
+/// # Errors
+/// COM's, when it will not; asked again the next time.
+#[allow(unsafe_code)]
+pub(crate) fn keep_apartment() -> windows_core::Result<()> {
+    static KEPT: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !*kept {
+        // SAFETY: no pointers; the cookie is never given back.
+        unsafe { CoIncrementMTAUsage() }?;
+        *kept = true;
+    }
+    Ok(())
 }
 
 /// This thread registered with MMCSS as "Pro Audio" for as long as the value lives: the Windows

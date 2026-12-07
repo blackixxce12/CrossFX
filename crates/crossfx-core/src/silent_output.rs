@@ -88,7 +88,8 @@ pub struct Silence {
     pub why: Why,
     /// The device was silent when the lane came to it: it was once the lane's first [`SETTLE`]
     /// there was over, and has been since. Otherwise somebody silenced it while the lane played
-    /// there, which is their own act and never a desktop notification.
+    /// there, with this stream or the ones before it, which is their own act and never a desktop
+    /// notification.
     pub found: bool,
 }
 
@@ -132,6 +133,9 @@ pub struct Watch {
     real: Option<Levels>,
     virtual_device: Option<Levels>,
     found: bool,
+    /// Somebody silenced the real device while the lane played there, and it has not been known
+    /// to be heard since.
+    by_somebody: bool,
     /// Seconds are being counted.
     counting: Option<Counting>,
     /// A silence was found, and the real device has been silent since.
@@ -140,14 +144,22 @@ pub struct Watch {
 
 impl Watch {
     /// The lane starts at `now` on a real device, from a virtual one, at these levels.
+    /// `by_somebody`: the lane's stream before this one played to the same device and left it
+    /// [`Watch::silenced_by_somebody`].
     #[must_use]
-    pub fn new(now: Instant, real: Option<Levels>, virtual_device: Option<Levels>) -> Self {
+    pub fn new(
+        now: Instant,
+        real: Option<Levels>,
+        virtual_device: Option<Levels>,
+        by_somebody: bool,
+    ) -> Self {
         Self {
             settled_at: now + SETTLE,
             settled: false,
             real,
             virtual_device,
             found: false,
+            by_somebody: by_somebody && !real.is_some_and(|levels| levels.silent().is_none()),
             counting: None,
             standing: false,
         }
@@ -160,6 +172,9 @@ impl Watch {
         if self.real.and_then(Levels::silent).is_none() {
             self.found = false;
             self.standing = false;
+            self.by_somebody &= self.real.is_none();
+        } else {
+            self.by_somebody |= self.settled && !self.found;
         }
         self.recount();
     }
@@ -207,6 +222,13 @@ impl Watch {
         self.real
     }
 
+    /// Whether somebody silenced the device while the lane played there: what the lane's next
+    /// stream there has to know ([`Watch::new`]).
+    #[must_use]
+    pub fn silenced_by_somebody(&self) -> bool {
+        self.by_somebody
+    }
+
     /// The silence to tell of.
     #[must_use]
     pub fn silence(&self) -> Option<Silence> {
@@ -223,11 +245,12 @@ impl Watch {
         self.settled && self.real.is_some_and(|levels| levels.silent().is_none())
     }
 
-    /// The levels at the end of the lane's first [`SETTLE`] are what it found.
+    /// The levels at the end of the lane's first [`SETTLE`] are what it found, unless somebody
+    /// made them so before its stream started anew.
     fn settle(&mut self, now: Instant) {
         if !self.settled && now >= self.settled_at {
             self.settled = true;
-            self.found = self.real.and_then(Levels::silent).is_some();
+            self.found = !self.by_somebody && self.real.and_then(Levels::silent).is_some();
         }
     }
 
@@ -269,14 +292,16 @@ impl Telling {
     /// What to do now that the real device is `output` (`None`: the lane does not play) and the
     /// window is in sight or not, with `notices` the settings' list. Called for every
     /// [`crate::messages::AudioToUi::RealOutput`] and when the window comes into sight.
+    /// `desktop`: a desktop notification would be shown ("Hide notifications" is off).
     ///
-    /// A silence counts as told once the window in sight shows its notice or the desktop does. One
-    /// somebody made while the window was hidden waits in the window, untold, and is gone with
-    /// the silence if nobody looks.
+    /// A silence counts as told once the window in sight shows its notice or the desktop does. With
+    /// the window hidden, one somebody made, and any at all without the `desktop`, waits in the
+    /// window, untold, and is gone with the silence if nobody looks.
     pub fn next(
         &mut self,
         output: Option<&RealOutput>,
         window_in_sight: bool,
+        desktop: bool,
         notices: &mut Vec<String>,
     ) -> Tell {
         let mut tell = Tell::default();
@@ -300,7 +325,7 @@ impl Telling {
             self.standing = Some(output.device.clone());
         }
         tell.notice = Some((silence.why, output.label.clone()));
-        if !told && (window_in_sight || silence.found) {
+        if !told && (window_in_sight || (silence.found && desktop)) {
             tell.desktop = !window_in_sight;
             tell.save |= device_notices::add(notices, NOTICE, &output.label);
         }

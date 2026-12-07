@@ -809,6 +809,17 @@ impl Notifier {
         self.hidden = hidden;
     }
 
+    /// Whether a message queued now would be handed to the desktop: notifications are not hidden,
+    /// and the worker that delivers them runs.
+    #[must_use]
+    pub fn reaches_the_desktop(&self) -> bool {
+        !self.hidden
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+    }
+
     /// Queue a message. Returns `false` when it was dropped because notifications are hidden —
     /// the check at `FxSystemTrayView.cpp:66`, which suppresses the toast entirely rather than
     /// queueing it for later.

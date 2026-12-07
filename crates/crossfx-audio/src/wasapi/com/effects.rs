@@ -344,6 +344,31 @@ fn subkeys(key: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// Only the apartment: no class is asked for.
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_apartment_outlives_the_thread_that_read() {
+        use windows::Win32::System::Com::{
+            APTTYPE, APTTYPE_MTA, APTTYPEQUALIFIER, CoGetApartmentType,
+        };
+        std::thread::spawn(|| {
+            super::super::keep_apartment().expect("the apartment is kept");
+        })
+        .join()
+        .expect("the thread that read");
+        // A thread that joined nothing is in the multithreaded apartment while there is one.
+        let (result, kind) = std::thread::spawn(|| {
+            let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+            // SAFETY: two locals to write to.
+            let result = unsafe { CoGetApartmentType(&raw mut kind, &raw mut qualifier) };
+            (result, kind)
+        })
+        .join()
+        .expect("another thread");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(kind, APTTYPE_MTA);
+    }
+
     #[test]
     fn class_ids_are_read_from_a_string_and_from_a_list_and_nothing_else_is_one() {
         let id = "{62dc1a93-ae24-464c-a43e-452f824c4250}";

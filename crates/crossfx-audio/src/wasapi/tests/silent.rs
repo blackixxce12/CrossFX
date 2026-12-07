@@ -141,6 +141,22 @@ fn the_watch_goes_with_the_lane_and_to_the_device_it_moves_to() {
             found: false
         })
     );
+    // The stream starts anew on them: still somebody's, and no find of the lane's.
+    for want in [false, true] {
+        h.send(UiToAudio::SetAsDefault {
+            direction: OUT,
+            want,
+        });
+    }
+    assert_eq!(watched(&mut h), [headphones().id]);
+    play(&mut h, 10, 0.3);
+    assert_eq!(
+        last_silence(&h),
+        Some(Silence {
+            why: Why::Muted,
+            found: false
+        })
+    );
     // The headphones pulled: the lane is back on the silent speakers, judged afresh.
     h.fake().endpoints = vec![speakers(), fxsound(), microphone()];
     h.event(Event::Devices);
@@ -248,20 +264,28 @@ fn the_dialog_s_reads_are_five_seconds_apart_and_never_two_at_once() {
     h.tick(Duration::from_secs(2));
     h.fake().effects_answer = Waited::Done(facts("first"));
     h.tick(BEAT);
-    for _ in 0..3 {
-        h.send(UiToAudio::ReadDeviceEffects);
+    assert_eq!(effects_told(&h).map(|told| told.answers), Some(0));
+    for request in 1..=3 {
+        h.send(UiToAudio::ReadDeviceEffects(request));
         h.tick(Duration::from_secs(1));
     }
     assert_eq!(reads(&mut h), 1, "asked for too soon");
     h.tick(Duration::from_secs(2));
     assert_eq!(reads(&mut h), 2, "and made once it may be");
+    // The same facts, told again for whoever asked; a request made since is not answered by them.
+    h.send(UiToAudio::ReadDeviceEffects(4));
+    h.fake().effects_answer = Waited::Done(facts("first"));
+    h.tick(BEAT);
+    assert_eq!(effects_told(&h).map(|told| told.answers), Some(3));
+    h.tick(Duration::from_secs(5));
+    assert_eq!(reads(&mut h), 3);
     // It does not come back: the facts of before are dropped, and no other starts.
     h.fake().effects_answer = Waited::Overdue;
     h.tick(Duration::from_secs(5));
     assert_eq!(effects_told(&h).map(|told| told.facts), Some(None));
-    h.send(UiToAudio::ReadDeviceEffects);
+    h.send(UiToAudio::ReadDeviceEffects(5));
     h.tick(Duration::from_secs(9));
-    assert_eq!(reads(&mut h), 2);
+    assert_eq!(reads(&mut h), 3);
     // Back at last: taken, and the one asked for since is made.
     h.fake().effects_answer = Waited::Done(facts("late"));
     h.tick(BEAT);
@@ -269,11 +293,11 @@ fn the_dialog_s_reads_are_five_seconds_apart_and_never_two_at_once() {
         effects_told(&h).and_then(|told| told.facts),
         Some(facts("late"))
     );
-    assert_eq!(reads(&mut h), 3);
+    assert_eq!(reads(&mut h), 4);
     // A read that ended without an answer says nothing and holds nothing up.
     h.fake().effects_answer = Waited::Lost;
     h.tick(BEAT);
-    h.send(UiToAudio::ReadDeviceEffects);
+    h.send(UiToAudio::ReadDeviceEffects(6));
     h.tick(Duration::from_secs(6));
-    assert_eq!(reads(&mut h), 4);
+    assert_eq!(reads(&mut h), 5);
 }

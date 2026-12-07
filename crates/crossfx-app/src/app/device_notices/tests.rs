@@ -136,6 +136,44 @@ fn a_mute_made_while_the_lane_plays_is_the_windows_to_say() {
 }
 
 #[test]
+fn with_notifications_hidden_a_silence_waits_for_the_window_through_a_lane_restart() {
+    let (mut app, _sent) = in_the_tray();
+    app.notifier.set_hidden(true);
+    hear(&mut app, output(SPEAKERS, true, 0, Some(true)));
+    assert!(told(&app).is_empty(), "nothing was shown");
+    // The PC sleeps and wakes.
+    hear(&mut app, None);
+    hear(&mut app, output(SPEAKERS, true, 0, None));
+    hear(&mut app, output(SPEAKERS, true, 0, Some(true)));
+    app.set_window_shown(true);
+    assert_eq!(up(&app), Some(MUTED));
+    assert_eq!(told(&app), [format!("silent:{SPEAKERS}")]);
+}
+
+#[test]
+fn every_silence_is_an_event_of_its_own() {
+    let (mut app, _sent) = in_the_tray();
+    app.set_window_shown(true);
+    let _ = app.drain_events();
+    for _ in 0..2 {
+        hear(&mut app, output(SPEAKERS, true, 60, Some(false)));
+        // Back up after its four seconds: the same one.
+        app.poll_audio_at(Instant::now() + NOTICE_LIFETIME);
+        assert_eq!(up(&app), Some(MUTED));
+        hear(&mut app, output(SPEAKERS, false, 60, None));
+    }
+    let notices: Vec<AppEvent> = app
+        .drain_events()
+        .into_iter()
+        .filter(|event| matches!(event, AppEvent::Notice { .. }))
+        .collect();
+    let muted = AppEvent::Notice {
+        message: MUTED.to_owned(),
+    };
+    assert_eq!(notices, vec![muted; 2]);
+}
+
+#[test]
 fn a_silence_told_before_is_not_told_at_the_next_start_until_the_device_was_heard() {
     let (mut app, sent) = in_the_tray();
     app.settings.device_notices = vec![format!("silent:{SPEAKERS}"), "later:X".to_owned()];
@@ -202,6 +240,8 @@ fn effects(real: Spatial, virtual_device: Spatial, raw: bool) -> DeviceEffects {
         ..OutputFacts::default()
     };
     DeviceEffects {
+        // Read after whatever was asked for.
+        answers: u64::MAX,
         facts: Some(EffectFacts {
             outputs: vec![
                 output("r", "Speakers", real),
@@ -297,6 +337,74 @@ fn an_effect_that_works_twice_is_told_once_a_run_after_ten_seconds_in_front() {
 }
 
 #[test]
+fn the_notice_speaks_only_from_effects_read_since_the_window_came_to_the_front() {
+    let start = Instant::now();
+    let due = start + LANE_RUN;
+    let read = |answers, virtual_device| DeviceEffects {
+        answers,
+        ..effects(SONIC, virtual_device, true)
+    };
+    let asked = |engine: &FakeEngine| -> Vec<u64> {
+        let sent = engine.take_sent().into_iter();
+        sent.filter_map(|message| match message {
+            UiToAudio::ReadDeviceEffects(read) => Some(read),
+            _ => None,
+        })
+        .collect()
+    };
+    // Read at the login, hours ago.
+    let mut app = in_front(read(0, SONIC), start);
+    let engine = FakeEngine::new();
+    app.engine = Some(AudioLink::Fake(engine.clone()));
+    app.poll_audio_at(due);
+    app.poll_audio_at(due);
+    assert_eq!(asked(&engine), [1], "one read, and no polling");
+    assert_eq!(app.next_deadline(), None, "the answer wakes it");
+    assert_eq!(up(&app), None);
+    // Switched off at one of them since: nothing is said, and nothing is used up.
+    app.device_effects_heard(read(1, Spatial::Off), due);
+    app.poll_audio_at(due);
+    assert!(up(&app).is_none() && told(&app).is_empty());
+
+    // On again. The user goes to Windows' settings before the answer is here: it is asked anew.
+    app.device_effects_heard(read(1, SONIC), due);
+    app.poll_audio_at(due);
+    assert_eq!(asked(&engine), [2]);
+    app.set_window_focused(false);
+    app.device_effects_heard(read(2, SONIC), due);
+    app.set_window_focused(true);
+    app.poll_audio_at(due);
+    assert_eq!(up(&app), None);
+    assert_eq!(asked(&engine), [3]);
+    app.device_effects_heard(read(3, SONIC), due);
+    assert_eq!(app.next_deadline(), Some(due));
+    app.poll_audio_at(due);
+    assert!(up(&app).is_some());
+    assert_eq!(told(&app), ["spatial_twice:Speakers"]);
+}
+
+#[test]
+fn a_refused_save_is_told_first_and_the_effects_notice_after_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("settings.toml");
+    std::fs::write(&path, "not = = toml").expect("write");
+    crossfx_core::held::left_unread(&path, "");
+    let start = Instant::now();
+    let due = start + LANE_RUN;
+    let mut app = in_front(effects(SONIC, SONIC, true), start);
+    app.settings_file = Some(path.clone());
+    app.poll_audio_at(due);
+    assert!(up(&app).is_some_and(|text| text.starts_with("Your changes are not saved")));
+    assert_eq!(app.state.notice_link, None);
+    app.state.dismiss_notification();
+    app.poll_audio_at(due);
+    crossfx_core::held::read_after_all(&path);
+    assert!(up(&app).is_some_and(|text| text.starts_with("Spatial sound is on at both")));
+    assert_eq!(app.state.notice_link, Some(NoticeLink::DeviceEffects));
+    assert_eq!(told(&app), ["spatial_twice:Speakers"]);
+}
+
+#[test]
 fn a_lane_that_moves_starts_its_ten_seconds_again_and_a_silent_device_goes_first() {
     let start = Instant::now();
     let due = start + LANE_RUN;
@@ -346,12 +454,15 @@ fn the_dialog_reads_the_effects_as_it_comes_to_the_front_and_keeps_what_the_user
     let mut app = in_front(effects(SONIC, SONIC, true), Instant::now());
     let engine = FakeEngine::new();
     app.engine = Some(AudioLink::Fake(engine.clone()));
-    for (in_front, reads) in [(true, 1), (true, 0), (false, 0), (true, 1)] {
+    for (in_front, read) in [
+        (true, Some(1)),
+        (true, None),
+        (false, None),
+        (true, Some(2)),
+    ] {
         app.device_effects_in_front(in_front);
-        assert_eq!(
-            engine.take_sent(),
-            vec![UiToAudio::ReadDeviceEffects; reads]
-        );
+        let read: Vec<_> = read.map(UiToAudio::ReadDeviceEffects).into_iter().collect();
+        assert_eq!(engine.take_sent(), read);
     }
 
     let mut state = app.settings_state();

@@ -29,9 +29,15 @@ impl Lane {
     fn start(real: Option<Levels>, virtual_device: Option<Levels>) -> Self {
         let now = Instant::now();
         Self {
-            watch: Watch::new(now, real, virtual_device),
+            watch: Watch::new(now, real, virtual_device, false),
             now,
         }
+    }
+
+    /// The lane's stream starts anew on the same device, which is at `real` by then.
+    fn again(&mut self, real: Option<Levels>) {
+        let by_somebody = self.watch.silenced_by_somebody();
+        self.watch = Watch::new(self.now, real, FULL, by_somebody);
     }
 
     /// `seconds` of beats that each bring `peak`; whether there is a silence to tell of then.
@@ -188,20 +194,50 @@ fn a_mute_made_while_the_lane_played_there_is_not_one_it_found() {
     assert_eq!(lane.play(5.0, MUSIC), by_somebody);
 }
 
+#[test]
+fn a_mute_somebody_made_stays_theirs_when_the_stream_starts_anew() {
+    let by_somebody = Some(Silence {
+        why: Why::Muted,
+        found: false,
+    });
+    let mut lane = Lane::start(FULL, FULL);
+    lane.play(8.0, MUSIC);
+    lane.real(MUTED);
+    // Twice, the second time before the first 5 s are over, and with the levels unknown between.
+    lane.again(MUTED);
+    lane.play(2.0, MUSIC);
+    lane.again(None);
+    lane.real(MUTED);
+    assert_eq!(lane.play(9.0, MUSIC), by_somebody);
+    lane.again(MUTED);
+    assert_eq!(lane.play(9.0, MUSIC), by_somebody);
+    // Heard meanwhile: what the next stream finds is found.
+    lane.again(FULL);
+    lane.real(MUTED);
+    assert_eq!(lane.play(9.0, MUSIC), found(Why::Muted));
+    // And one that was found stays so.
+    lane.again(MUTED);
+    assert_eq!(lane.play(9.0, MUSIC), found(Why::Muted));
+}
+
 /// The application's side: the settings' list, kept from one start to the next.
 #[derive(Default)]
 struct App {
     telling: Telling,
     notices: Vec<String>,
+    /// "Hide notifications".
+    notifications_hidden: bool,
 }
 
 impl App {
     fn hear(&mut self, output: &RealOutput, window: bool) -> Tell {
-        self.telling.next(Some(output), window, &mut self.notices)
+        let desktop = !self.notifications_hidden;
+        self.telling
+            .next(Some(output), window, desktop, &mut self.notices)
     }
 
     fn lane_stops(&mut self) -> Tell {
-        self.telling.next(None, true, &mut self.notices)
+        self.telling.next(None, true, true, &mut self.notices)
     }
 
     fn restart(&mut self) {
@@ -280,6 +316,22 @@ fn a_hidden_window_has_the_desktop_tell_of_a_silence_found_and_of_no_other() {
     assert!(!tell.desktop && !tell.save && app.notices.is_empty());
     // The window opened on it shows it, and then it is told.
     let tell = app.hear(&lane.output("speakers"), true);
+    assert!(tell.notice.is_some() && tell.save && !tell.desktop);
+}
+
+#[test]
+fn a_silence_the_desktop_cannot_show_waits_for_the_window() {
+    let mut app = App {
+        notifications_hidden: true,
+        ..App::default()
+    };
+    let tell = app.hear(&silent_lane(MUTED).output("speakers"), false);
+    assert!(tell.notice.is_some() && !tell.desktop && !tell.save);
+    // Neither a lane that starts anew nor another start of CrossFX takes it for told.
+    app.lane_stops();
+    assert!(!app.hear(&silent_lane(MUTED).output("speakers"), false).save);
+    app.restart();
+    let tell = app.hear(&silent_lane(MUTED).output("speakers"), true);
     assert!(tell.notice.is_some() && tell.save && !tell.desktop);
 }
 
