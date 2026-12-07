@@ -140,6 +140,12 @@ whose entries keep the names of their time. The format follows
   apart from `underrun_frames`, and the lane skips back over the silence the device played at
   once (within a quarter of a second for a device that delivers in bursts), rather than staying
   that much later for a minute or more.
+- **Windows: CrossFX can no longer crash when it shows a notification after an audio lane has
+  stopped.** The notifications use Windows Runtime objects that CrossFX keeps for as long as it
+  runs. When the last audio lane in the process's multithreaded apartment ended (a stream that
+  stopped, a device that changed), COM freed that apartment and, with it, those objects, and
+  the next notification read freed memory. CrossFX now keeps the apartment for the life of the
+  process. 1.0.0 has the same flaw.
 
 ## [1.0.0] — 2026-11-17
 
