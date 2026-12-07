@@ -1706,6 +1706,11 @@ point says otherwise; what is different on Windows is in
 - **The device priority list can be told to step aside.** Settings > Audio's list (and Settings >
   Microphone's list of microphones, a CrossFX addition) picks the device as the original's does:
   every device seen joins it, at the bottom or, with *Prioritize new output devices*, at the top.
+  Unlike the original's, it gives a device back its lane: one the lane was on that went by itself —
+  a monitor asleep, a dock, a headset switched off — is played to again once it is back, however
+  low it ranks, unless another was picked or a better-ranked one arrived meanwhile. On Windows a lane
+  on a monitor's audio waits 2.5 s in silence for it, and after a wake any lane waits up to 5 s for
+  the device that went with the sleep, before another one plays.
   *Follow the system's default device*, which the original does not have (its issue #629),
   hands that choice back to the desktop's sound settings and keeps the list for later: a device
   picked there moves the lane and CrossFX stays the default, even after a device was picked in

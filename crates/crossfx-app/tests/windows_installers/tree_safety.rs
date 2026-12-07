@@ -21,7 +21,8 @@
 //! place, or a fixture, and is listed below with its reason: a file, the list it hits and how many
 //! lines. A Markdown document is one by its kind. A new hit — or one more line in a listed file —
 //! fails this test until it is read and listed; no code path, script or installer may read, write
-//! or delete such a place.
+//! or delete such a place. One exception, since 1.1.1: the audio engine reads, and never writes,
+//! Windows' `Role:N` values of an audio endpoint, to guess the user's device at a first start.
 
 use std::fs;
 use std::path::Path;
@@ -286,6 +287,12 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
         Rule::HardwareId,
         4,
         "tests of the hardware-id parser (cfg(test)), FxSound's and the DFX drivers' ids",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/com/install.rs",
+        Rule::Forbidden,
+        1,
+        "the one key read, never written: when Windows last used an endpoint as a default",
     ),
     (
         "crates/crossfx-audio/src/wasapi/driver/tests.rs",

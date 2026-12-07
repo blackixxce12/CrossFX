@@ -48,13 +48,14 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_STREAMOPTIONS_RAW,
     AUDIO_VOLUME_NOTIFICATION_DATA, AudioCategory_Other, AudioClientProperties,
-    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive, DEVICE_STATE,
-    DEVICE_STATE_ACTIVE, EDataFlow, ERole, IAudioCaptureClient, IAudioClient, IAudioClient2,
-    IAudioRenderClient, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
-    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
+    AudioSessionStateInactive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioRenderClient, IAudioSessionControl,
+    IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
+    eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantToGUID, PropVariantToStringAlloc, PropVariantToUInt32,
@@ -971,14 +972,30 @@ fn session_pid(control: &IAudioSessionControl2) -> Option<u32> {
 
 impl Device {
     /// The processes, other than this one, that hold an active session on this playback endpoint
-    /// — that play to it now — by the ID that created each (`session_pid`), the system sounds'
-    /// session left out: where a call application plays (`super::endpoints::far_end`, rule 2).
+    /// — that play to it now — by the ID that created each, the system sounds' session left out:
+    /// where a call application plays (`super::endpoints::far_end`, rule 2).
+    ///
+    /// # Errors
+    /// As [`Self::sessions`].
+    pub(crate) fn playing(&self) -> windows_core::Result<Vec<u32>> {
+        let mut pids: Vec<u32> = self
+            .sessions()?
+            .into_iter()
+            .filter_map(|(pid, active)| active.then_some(pid))
+            .collect();
+        pids.dedup();
+        Ok(pids)
+    }
+
+    /// The processes, other than this one, that hold a session on this playback endpoint, and
+    /// whether it is active, sorted: by the ID that created each (`session_pid`), the system sounds'
+    /// session and every one that has ended left out.
     /// Read on the control thread, a fraction of a millisecond.
     ///
     /// # Errors
     /// When the endpoint has no session manager, or its sessions cannot be listed.
     #[allow(unsafe_code)]
-    pub(crate) fn playing(&self) -> windows_core::Result<Vec<u32>> {
+    pub(crate) fn sessions(&self) -> windows_core::Result<Vec<(u32, bool)>> {
         let own = own_pid();
         let mut pids = Vec::new();
         // SAFETY: the device is alive; the manager, the enumerator and every session read from it
@@ -990,9 +1007,11 @@ impl Device {
                 let Ok(session) = sessions.GetSession(index) else {
                     continue;
                 };
-                if session.GetState().ok() != Some(AudioSessionStateActive) {
-                    continue;
-                }
+                let active = match session.GetState() {
+                    Ok(state) if state == AudioSessionStateActive => true,
+                    Ok(state) if state == AudioSessionStateInactive => false,
+                    _ => continue,
+                };
                 let Ok(control) = session.cast::<IAudioSessionControl2>() else {
                     continue;
                 };
@@ -1000,7 +1019,7 @@ impl Device {
                     continue;
                 }
                 if let Some(pid) = session_pid(&control).filter(|&pid| pid != own) {
-                    pids.push(pid);
+                    pids.push((pid, active));
                 }
             }
         }

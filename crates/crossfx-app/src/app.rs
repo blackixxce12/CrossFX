@@ -4663,6 +4663,13 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         names: priority::ranking(settings, direction),
         new_devices_first: settings.prioritize_new_output,
     };
+    let saved = |direction| {
+        if settings.lane_enabled(direction) {
+            settings.device_name(direction).to_owned()
+        } else {
+            String::new()
+        }
+    };
     crossfx_audio::StartOptions {
         language: Some(language.to_owned()),
         target_volumes: settings.device_volumes.clone(),
@@ -4673,6 +4680,8 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         audio_mode: settings.audio_mode.clone(),
         // The programs notice N10's answers named: stood aside for at once.
         known_processors: settings.known_processors.clone(),
+        output_device: saved(DeviceDirection::Output),
+        input_device: saved(DeviceDirection::Input),
     }
 }
 
@@ -4937,9 +4946,12 @@ fn lane_selection(
 /// announced afresh when it appears, which the engine's own rules make a no-op when the lane is
 /// already attached to it. While the priority list decides (U4), it is not: every `SelectDevice`
 /// is a fresh pick that beats the ranking once, so announcing a device that comes back would let
-/// one ranked below the lane's device take the lane from it. It competes by its rank in the
-/// engine instead, as a device plugged in does in the original's `updateOutputs`
-/// (`FxController.cpp:1540-1612`), and the lane's `AudioToUi::Attached` says where it went. So
+/// one ranked below the lane's device take the lane from it, whatever had happened since. The
+/// engine decides instead: a device the lane was on when it went gets the lane back, unless the
+/// user picked another or a better-ranked one arrived meanwhile (`crossfx_audio::devices::Away`);
+/// one the lane was not on competes by its rank, as a device plugged in does in the original's
+/// `updateOutputs` (`FxController.cpp:1540-1612`). The lane's `AudioToUi::Attached` says where it
+/// went. So
 /// with a ranking the saved device is announced at start-up and when the lane is switched back
 /// on, and otherwise only by the user's own picks.
 fn saved_device_to_announce(
@@ -14444,6 +14456,23 @@ mod tests {
         );
         assert_eq!(options.input_priority.names, owned(&[MIC]));
         assert!(options.input_priority.new_devices_first);
+        // A saved device says from the start whose it is; a lane left off has none.
+        let mut saved = settings.clone();
+        saved.set_device_name(OUT, HEADPHONES);
+        saved.set_device_name(IN, MIC);
+        for enabled in [true, false] {
+            saved.output_enabled = enabled;
+            saved.input_enabled = enabled;
+            let options = engine_start_options(&saved, "ru");
+            let expected = if enabled { [HEADPHONES, MIC] } else { ["", ""] };
+            assert_eq!(
+                [
+                    options.output_device.as_str(),
+                    options.input_device.as_str()
+                ],
+                expected
+            );
+        }
         assert_eq!(
             rankings(&startup_messages(&settings)),
             [

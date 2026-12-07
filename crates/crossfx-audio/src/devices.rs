@@ -32,6 +32,10 @@ use crossfx_core::{AudioDevice, DeviceDirection};
 
 use crate::{AudioError, is_crossfx_node};
 
+mod away;
+
+pub use away::{Away, note_away};
+
 /// `SND_DEVICES_MIN_NUM_CHANS` (`audiopassthru/include/sndDevices.h:190`).
 ///
 /// The fewest channels a lane's pair ever runs, not the fewest a device may have. A device with
@@ -1097,7 +1101,7 @@ pub struct Selection {
     pub write_previous_default: bool,
 }
 
-fn find<'a>(devices: &'a [&DeviceInfo], name: &str) -> Option<&'a DeviceInfo> {
+fn find<'d>(devices: &[&'d DeviceInfo], name: &str) -> Option<&'d DeviceInfo> {
     if name.is_empty() {
         return None;
     }
@@ -1125,7 +1129,9 @@ pub struct Preference {
     ///
     /// With a ranking, this is the one moment the pick outranks the ranking: the original's menu
     /// sets the output and leaves the list alone (`FxController::setOutput`), and from then on the
-    /// pick is simply the current device, kept until a better-ranked one arrives or it goes.
+    /// pick is simply the current device, kept until a better-ranked one arrives or it goes. One the
+    /// lane was on, and that went by itself, gets the lane back when it returns, as any device of
+    /// the lane's does ([`Self::away`]).
     pub fresh_pick: bool,
     /// Where a device the ranking does not name yet stands: before every ranked one when `true`,
     /// after every one when `false` — the app's "prioritize new output devices"
@@ -1153,6 +1159,10 @@ pub struct Preference {
     /// one and keep the lane for as long as it is there, the ranking's first device present beside
     /// it or not.
     pub start_over: bool,
+    /// The devices the lane was on that went by themselves, in the order the lane was on them: each
+    /// gets the lane back once it can be heard again ([`Away`]'s module says when not). Kept by
+    /// [`note_away`] after every run.
+    pub away: Vec<Away>,
 }
 
 impl Preference {
@@ -1291,6 +1301,15 @@ pub fn choose_device(
         target = find(&real, &memory.user_selected);
     }
 
+    // The device the lane was on when it went, back beside others: the lane's own comes before any
+    // device just added (`away`), and is dated as one.
+    if target.is_none()
+        && let Some((_, back)) = preference.returning(&real, memory)
+    {
+        target = Some(back);
+        write_previous_default = !previous_names.is_empty() && !previous_names.contains(&back.name);
+    }
+
     // 5 — a device was just added (`:197-231`). The original only looked for the new device when
     // the count had grown (`:197`), and so missed it whenever something left in the same batch of
     // registry events: a USB DAC swapped for another, a dock handing its outputs over, a device
@@ -1355,12 +1374,14 @@ pub fn choose_device(
 /// (`FxController.cpp:1540-1612`), for either direction.
 ///
 /// 1. the device the user has just picked, when it is present ([`Preference::fresh_pick`]);
-/// 2. the current device — the one the lane last attached to — while it is present, unless a
+/// 2. the device the lane was on before it went by itself, once it can be heard again
+///    ([`Preference::away`]), unless a device that arrived since ranks above it;
+/// 3. the current device — the one the lane last attached to — while it is present, unless a
 ///    device that was not there at the last enumeration ranks above it (`:1558-1584`): a newcomer
 ///    ranked below it never takes the lane from it. Not when the ranking has just come into force
 ///    on a device the user did not pick ([`Preference::start_over`]): that device is no choice
 ///    to keep;
-/// 3. once the current device has gone, the first present device by rank (`getPreferredOutput`,
+/// 4. once the current device has gone, the first present device by rank (`getPreferredOutput`,
 ///    `:2677-2698`); unranked devices come after every ranked one — or before, while the app puts
 ///    new devices first ([`Preference::new_devices_first`]) — in the graph's order
 ///    (`sortByDeviceConfigPriority`, a stable sort, `:1714-1725`).
@@ -1385,6 +1406,20 @@ fn choose_ranked(
         return Some(selection(picked, false));
     }
     let rank = |device: &&DeviceInfo| preference.rank(&device.name);
+    if let Some((away, back)) = preference.returning(real, memory) {
+        let rival = real
+            .iter()
+            .copied()
+            .filter(|device| preference.arrived(device, away, previous_names))
+            .min_by_key(rank);
+        return Some(match rival {
+            Some(rival) if rank(&rival) < rank(&back) => selection(rival, true),
+            _ => selection(
+                back,
+                !previous_names.is_empty() && !previous_names.contains(&back.name),
+            ),
+        });
+    }
     // `min_by_key` keeps the first of equals, so unranked devices stay in the graph's order.
     let newcomer = if previous_names.is_empty() {
         None
@@ -4218,9 +4253,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pick_that_went_and_came_back_is_an_arrival_like_any_other() {
-        // Following the system, rule 4 would take it back; with a ranking it has to outrank the
-        // device the lane went to meanwhile.
+    fn a_pick_the_lane_was_never_on_is_an_arrival_like_any_other_when_it_comes() {
+        // Following the system, rule 4 would take it; with a ranking it has to outrank the device
+        // the lane is on (one the lane was on before it went gets it back: `away`'s own tests).
         let devices = [sink("usb-dac", 2), sink("speakers", 2)];
         let memory = SelectionMemory {
             user_selected: "speakers".into(),

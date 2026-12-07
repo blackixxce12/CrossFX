@@ -2991,6 +2991,8 @@ fn reconcile_echo_cancel(shared: &mut Shared, context: Option<&pw::context::Cont
 /// graph would report "no input devices" for a microphone that is merely not listed yet.
 fn select_device(shared: &mut Shared, direction: DeviceDirection, node_name: String) {
     let repeated = repeats_what_the_lane_has(shared, direction, &node_name, Instant::now());
+    // Whatever went from under the lane before is not what the user wants now (`devices::Away`).
+    shared.preference.get_mut(direction).picked(&node_name);
     shared.memory.get_mut(direction).user_selected = node_name;
     // With a ranking, the pick outranks it this once ([`Preference::fresh_pick`]) — unless it is
     // no pick at all.
@@ -3164,6 +3166,7 @@ fn rank_devices(preference: &mut Preference, names: Vec<String>, new_devices_fir
     if preference.ranking == ranking && preference.new_devices_first == new_devices_first {
         return false;
     }
+    preference.forget_unranked(&ranking);
     preference.ranking = ranking;
     preference.new_devices_first = new_devices_first;
     true
@@ -3192,8 +3195,10 @@ fn detach_lane(shared: &mut Shared, direction: DeviceDirection) {
     if shared.asleep_since.is_none() {
         lane.system_mute.store(false, Ordering::Relaxed);
     }
-    // A pick not yet honoured is not honoured by a lane that is off.
-    shared.preference.get_mut(direction).fresh_pick = false;
+    // A pick not yet honoured is not honoured by a lane that is off, and no device gets it back.
+    let preference = shared.preference.get_mut(direction);
+    preference.fresh_pick = false;
+    preference.away.clear();
     shared.notify(AudioToUi::Attached {
         direction,
         node_name: None,
@@ -5215,6 +5220,7 @@ fn desktop_pick(shared: &mut Shared, direction: DeviceDirection) {
     if is_ours(&picked) || !lane.enabled || !shared.preference.get(direction).ranking.is_empty() {
         return;
     }
+    shared.preference.get_mut(direction).picked(&picked);
     let memory = shared.memory.get_mut(direction);
     if memory.user_selected != picked {
         log::info!(
@@ -5669,11 +5675,17 @@ fn choose(shared: &mut Shared, direction: DeviceDirection) -> Choice {
     // while its card stayed, until its wait is up: back under its name, it is the device it was,
     // not one just plugged in ([`Departure`]).
     let now = Instant::now();
-    let mut seen: Vec<String> = devices::candidates(&shared.devices, direction, ours)
-        .into_iter()
-        .map(|d| d.name.clone())
-        .collect();
+    let real = devices::candidates(&shared.devices, direction, ours);
+    let mut seen: Vec<String> = real.iter().map(|d| d.name.clone()).collect();
     let lane = shared.lanes.get_mut(direction);
+    // The device the lane was on, gone by itself or no longer heard, gets it back when it can be
+    // heard again: noted only here, once the lane's wait for it ([`Hold`]) is up.
+    devices::note_away(
+        shared.preference.get_mut(direction),
+        shared.memory.get(direction),
+        &real,
+        &lane.previous_names,
+    );
     lane.departures.retain(|departure| !departure.over(now));
     for departure in &lane.departures {
         if departure.expected(now) && !seen.contains(&departure.name) {
@@ -13947,6 +13959,50 @@ mod tests {
                 HEADSET_SINK,
                 "switched on again, it arrives, and is ranked above the speakers \
                  (gone with its card: {gone_for_good})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_picked_device_ranked_below_the_others_gets_its_lane_back_however_it_went() {
+        for card_stays in [false, true] {
+            let (mut shared, _messages) = shared_with_messages();
+            shared.cards.push(headset_card());
+            add_device(&mut shared, headset_sink(70, 70));
+            add_device(&mut shared, device(57, SPEAKERS, DeviceDirection::Output));
+            rank_outputs(&mut shared, &[SPEAKERS, HEADSET_SINK], false);
+            select_device(
+                &mut shared,
+                DeviceDirection::Output,
+                HEADSET_SINK.to_owned(),
+            );
+            assert_eq!(
+                run_and_commit(&mut shared, DeviceDirection::Output),
+                HEADSET_SINK
+            );
+            remove_device(&mut shared, 70);
+            assert!(
+                shared.lanes.output.hold.is_some() && shared.preference.output.away.is_empty(),
+                "the lane waits for it first, and nothing is noted meanwhile"
+            );
+            if card_stays {
+                // The wait is up.
+                shared.lanes.output.hold = None;
+            } else {
+                assert!(remove_card(&mut shared, HEADSET_CARD));
+            }
+            assert_eq!(
+                run_and_commit(&mut shared, DeviceDirection::Output),
+                SPEAKERS
+            );
+            if !card_stays {
+                shared.cards.push(headset_card());
+            }
+            add_device(&mut shared, headset_sink(74, 74));
+            assert_eq!(
+                run_and_commit(&mut shared, DeviceDirection::Output),
+                HEADSET_SINK,
+                "back, it has its lane again (its card stayed: {card_stays})"
             );
         }
     }

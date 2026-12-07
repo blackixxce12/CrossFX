@@ -88,7 +88,9 @@ pub(crate) fn sort_by_rank(devices: &mut [AudioDevice], settings: &Settings) {
 /// time a direction is seen at all, its devices are the list, in the order the original's
 /// `initDeviceConfigs` gives them (`DeviceConfig.cpp:26-52`): the one in use first — the lane's
 /// saved device, then the one it is attached to (`attached`, outputs first), then the session
-/// default — and the rest as listed. Taken in any other order, the first list would rank some
+/// default — and the rest as listed, which on Windows is the likeliest device of the user's first
+/// (the engine's own guess where nothing says which is in use: its list may come before the lane
+/// is attached, and with the original FxSound's device the default). Taken in any other order, the first list would rank some
 /// device above the one playing, and the engine would move the lane to it.
 ///
 /// A virtual cable ([`AudioDevice::is_virtual`]) is nobody's device by being there: Windows makes
@@ -272,6 +274,20 @@ mod tests {
         // Nothing remembered with them.
         assert!(settings.device_configs.iter().all(|c| c.preset.is_empty()));
         assert_eq!(settings.device_configs[0].device_name, "SPEAKERS");
+    }
+
+    #[test]
+    fn the_first_list_keeps_the_engine_s_order_where_nothing_is_in_use_and_a_later_one_never_does()
+    {
+        // The first start beside the original FxSound: its device is the default and not listed,
+        // and the engine lists the likeliest device first.
+        let devices = [device("speakers", OUT), device("fifine-jack", OUT)];
+        let mut settings = Settings::default();
+        learn(&mut settings, &devices, [None, None]);
+        assert_eq!(names(&settings, OUT), ["speakers", "fifine-jack"]);
+        let mut settings = known(&[("fifine-jack", OUT), ("speakers", OUT)]);
+        learn(&mut settings, &devices, [None, None]);
+        assert_eq!(names(&settings, OUT), ["fifine-jack", "speakers"]);
     }
 
     #[test]

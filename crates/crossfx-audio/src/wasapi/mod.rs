@@ -164,6 +164,12 @@
 //! saved stays theirs. Nor is a cable just installed taking the default, nor a default moved onto
 //! a cable a lane stands on ("Whose default it is").
 //!
+//! # A device that comes back
+//!
+//! A device the lane was on that went by itself — with the sleep, with its monitor, with a dock,
+//! pulled — gets the lane back once it is listed again ([`crate::devices::Away`]), and for some of
+//! them the lane waits, silent, rather than play elsewhere meanwhile ([`returns`]).
+//!
 //! # The original FxSound
 //!
 //! While the original FxSound runs ([`original`]) it holds the virtual device: the output lane
@@ -244,12 +250,14 @@ mod first_defaults;
 mod format;
 pub mod guard;
 mod level;
+mod likely;
 mod original;
 pub(crate) mod presence;
 mod probe;
 mod pump;
 mod raw;
 mod record;
+mod returns;
 mod ring;
 mod stream;
 
@@ -323,9 +331,13 @@ const REPAIR_PATIENCE: Duration = Duration::from_secs(3);
 /// then is still heard rather than cut off.
 const HAND_BACK_TAIL: Duration = Duration::from_millis(60);
 
-/// How long a lane waits for the device it was on after the system wakes: the Linux engine's
-/// `RETURN_WAIT`. A Bluetooth headset reconnects a few seconds after the system does.
+/// How long a lane on a monitor's audio waits for it to come back ([`returns`]): the Linux engine's
+/// `RETURN_WAIT`.
 const RETURN_WAIT: Duration = Duration::from_millis(2500);
+
+/// How many times in a row a device back from being away may fail to open before the lane stays
+/// where it is instead: a few seconds, by [`BACKOFF_MS`].
+const RETURN_ATTEMPTS: u32 = 4;
 
 /// How long after the wake a lane stays silent at most while it waits: the Linux engine's
 /// `WAKE_MUTE`.
@@ -730,6 +742,10 @@ pub(crate) trait System {
     /// active render session there (the echo canceller's far end, [`endpoints::far_end`], rule
     /// 2). None when that cannot be told.
     fn playing(&mut self, id: &str) -> Vec<u32>;
+    /// The processes that hold a session on the playback endpoint `id`, and whether it plays.
+    fn sessions(&mut self, id: &str) -> Vec<(u32, bool)>;
+    /// When Windows last used `endpoint` as a default, as a number that only orders ([`likely`]).
+    fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64>;
     /// Whether a loopback of the playback endpoint `id` can be opened for the echo canceller's
     /// far end now: opened and closed at once, never touching a running stream ([`echo`], "A far
     /// device that cannot be had"). The control thread waits for it no longer than
@@ -1144,6 +1160,18 @@ impl System for Windows {
             .unwrap_or_default()
     }
 
+    fn sessions(&mut self, id: &str) -> Vec<(u32, bool)> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.sessions())
+            .map_err(|error| log::debug!("{id}: its sessions cannot be listed ({error})"))
+            .unwrap_or_default()
+    }
+
+    fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64> {
+        com::install::last_default(&endpoint.id, endpoint.direction)
+    }
+
     fn probe_far_end(&mut self, id: &str) -> Result<(), FarRefused> {
         // One that has not come back is still in its activation: none other beside it.
         if let Some(stuck) = self.far_probe.as_ref() {
@@ -1363,8 +1391,12 @@ struct Lane {
     totals: Totals,
     /// When the lane's current stream was started.
     built_at: Option<Instant>,
-    /// After a wake: until when the rules wait for the device the lane was on.
-    wake_wait: Option<Instant>,
+    /// The lane's devices that went and are not back ([`returns`]).
+    missing: Vec<returns::Missing>,
+    /// After a wake: until when the rules wait for the device the lane was on ([`returns`]).
+    wake: Option<returns::Wake>,
+    /// The lane's rules wait for a device that went, the lane silent on its target ([`returns`]).
+    waiting: bool,
     /// After a wake: until when the lane stays silent at most.
     wake_mute_until: Option<Instant>,
     /// The engine holds the lane silent (the sleep).
@@ -1438,7 +1470,9 @@ impl Lane {
             last_format: None,
             totals: Totals::default(),
             built_at: None,
-            wake_wait: None,
+            missing: Vec::new(),
+            wake: None,
+            waiting: false,
             wake_mute_until: None,
             system_mute: false,
             exclusive: None,
@@ -1469,9 +1503,10 @@ impl Lane {
     }
 
     /// What the lane is attached to, as the GUI is told it: its device while it plays there, or
-    /// is held there by the power or by the original FxSound, or waits there for a recorder.
+    /// is held there by the power or by the original FxSound, or waits there for a recorder or for
+    /// a device that went ([`returns`]).
     fn attachment(&self) -> Option<&str> {
-        if self.enabled && (self.stream.is_some() || self.held || self.dormant) {
+        if self.enabled && (self.stream.is_some() || self.held || self.dormant || self.waiting) {
             self.target.as_deref()
         } else {
             None
@@ -1518,6 +1553,12 @@ pub(crate) struct Engine<S: System> {
     /// ([`AudioToUi::RememberedDefault`]), which the app writes there. The settings' word on a
     /// cable is the user's ([`Self::remembers`]).
     settings_default: PerDirection<String>,
+    /// The device the app is about to announce for each lane, from its settings
+    /// ([`StartOptions::output_device`]): the user's pick until one is made ([`Self::remembers`]).
+    saved: PerDirection<String>,
+    /// Every endpoint of each direction, the likeliest device of the user's first
+    /// ([`Self::weigh_devices`]).
+    likely: PerDirection<Vec<String>>,
     /// Until when a default found on a cable at the start — of Windows' or the user's, with
     /// nothing yet to tell which — waits for the app's first word before CrossFX moves it as
     /// Windows' ([`Self::put_placements_back`]): the settings may remember the cable as the
@@ -1528,7 +1569,8 @@ pub(crate) struct Engine<S: System> {
     /// they are looked at again once the rules have run ([`Self::settle`]).
     placements_due: bool,
     /// When each endpoint listed was first listed in this run — `None` for one listed by the first
-    /// read, there before CrossFX — for telling Windows giving a cable just installed the default
+    /// read, there before CrossFX, unless it is a cable, which may have been installed just then —
+    /// for telling Windows giving a cable just installed the default
     /// from the user picking one that was there ([`Self::decide_default`]).
     arrived: HashMap<String, Option<Instant>>,
     echoes: PerDirection<Echoes>,
@@ -1680,6 +1722,11 @@ impl<S: System> Engine<S> {
             placed: PerDirection::default(),
             users_cables,
             settings_default: PerDirection::default(),
+            saved: PerDirection {
+                output: options.output_device.clone(),
+                input: options.input_device.clone(),
+            },
+            likely: PerDirection::default(),
             waiting_for_app: None,
             placements_due: false,
             arrived: HashMap::new(),
@@ -1846,6 +1893,7 @@ impl<S: System> Engine<S> {
             Ok(endpoints) => {
                 let before = std::mem::replace(&mut self.endpoints, endpoints);
                 self.clear_latches_on_change(&before);
+                self.note_missing(&before, now);
                 // The driver's devnodes and the install, read on every device change (§4.2).
                 self.scan = self.system.driver_scan(&self.endpoints);
                 self.fxsound_listed.extend(
@@ -1881,7 +1929,9 @@ impl<S: System> Engine<S> {
         for endpoint in &self.endpoints {
             let at = match self.arrived.get(&endpoint.id) {
                 Some(&at) => at,
-                None if first => None,
+                // A cable of the first read may have been installed a moment ago, Windows still
+                // giving it its defaults: it counts as arriving now.
+                None if first => self.is_cable(&endpoint.id).then_some(now),
                 None => {
                     // Listed for the first time: a cable Windows put a default on before it could
                     // be read is looked at now (`decide_default`).
@@ -1926,8 +1976,9 @@ impl<S: System> Engine<S> {
         true
     }
 
-    /// The device list as the GUI wants it: every output by name, then every input by name —
-    /// the Linux engine's order, which the GUI draws its sections from.
+    /// The device list as the GUI wants it: every output, then every input, the Linux engine's
+    /// sections, each with the likeliest device of the user's first ([`likely`]): the order the
+    /// app's first priority list takes them in. The GUI shows them by that list.
     fn devices(&self) -> Vec<AudioDevice> {
         let ours = self.crossfx_endpoints();
         let mut published = Vec::new();
@@ -1944,7 +1995,11 @@ impl<S: System> Engine<S> {
                         .to_audio_device(self.ids.get(&endpoint.id).copied().unwrap_or(0), default)
                 })
                 .collect();
-            group.sort_by(|a, b| a.description.cmp(&b.description));
+            let likely = self.likely.get(direction);
+            group.sort_by_cached_key(|device| {
+                let place = likely.iter().position(|id| *id == device.name);
+                (place.unwrap_or(usize::MAX), device.description.clone())
+            });
             published.extend(group);
         }
         published
@@ -1995,14 +2050,16 @@ impl<S: System> Engine<S> {
 
     /// Whether the user's own word names `id` as the device, or the default, of the lane of
     /// `direction`: they picked it — in CrossFX's list, the saved device the app announces among
-    /// such picks, or as the system's default the lane followed — or the settings remember it as
+    /// such picks, known from the start ([`Self::saved`]), or as the system's default the lane followed — or the settings remember it as
     /// the default from before CrossFX ([`Self::settings_default`]). What the rules chose, played
     /// to or found the default on by themselves is not among it ([`SelectionMemory`]'s other
     /// slots): a cable they came to by mistake would otherwise be the user's for good.
     fn remembers(&self, direction: DeviceDirection, id: &str) -> bool {
-        !id.is_empty()
-            && (self.memory.get(direction).user_selected == id
-                || self.settings_default.get(direction) == id)
+        let picked = match self.memory.get(direction).user_selected.as_str() {
+            "" => self.saved.get(direction),
+            picked => picked,
+        };
+        !id.is_empty() && (picked == id || self.settings_default.get(direction) == id)
     }
 
     /// Whether `role`'s default of `direction`, on `id`, is the user's own on a virtual cable: they
@@ -2331,6 +2388,7 @@ impl<S: System> Engine<S> {
                 lane.want_default = want;
                 lane.needs_rules = lane.enabled;
                 if !want {
+                    self.end_wait(direction);
                     // Now, and on a lane that is off too: whatever it holds goes back.
                     self.stop_lane(direction, Stop::HandBack);
                     let lane = self.lanes.get_mut(direction);
@@ -2342,6 +2400,7 @@ impl<S: System> Engine<S> {
                 for direction in DeviceDirection::ALL {
                     // "Try again" (the notices N1–N3): each latch allows one attempt.
                     self.clear_latch(direction, "asked to try again");
+                    self.end_wait(direction);
                     self.stop_lane(direction, Stop::Keep);
                 }
                 self.devices_dirty = true;
@@ -2450,6 +2509,7 @@ impl<S: System> Engine<S> {
         self.audio_mode = mode;
         for direction in DeviceDirection::ALL {
             self.clear_latch(direction, "another sound mode was chosen");
+            self.end_wait(direction);
         }
         if self.mode.is_some() {
             // Resolved on the endpoints as last read; before the first read the read resolves it.
@@ -2575,18 +2635,80 @@ impl<S: System> Engine<S> {
     /// default — a virtual device the default, or a cable Windows made it (module docs, "Whose
     /// default it is") — or after such a choice, with nothing learnt since.
     fn commit(&mut self, direction: DeviceDirection, selection: &Selection) {
-        let defaults = self.defaults.get(direction);
-        let knew = selection.write_previous_default
-            || defaults.main_role().is_some_and(|role| {
-                defaults.get(role).is_some_and(|default| {
-                    !self.is_virtual(default) && !self.windows_default(direction, role, default)
-                })
-            });
+        let knew = selection.write_previous_default || self.users_default_known(direction);
         let memory = self.memory.get_mut(direction);
         let empty = *memory == SelectionMemory::default();
         devices::commit(memory, selection);
         let lane = self.lanes.get_mut(direction);
         lane.blind = !knew && (lane.blind || empty);
+    }
+
+    /// Whether the default of `direction` is on a device of the user's.
+    fn users_default_known(&self, direction: DeviceDirection) -> bool {
+        let defaults = self.defaults.get(direction);
+        defaults.main_role().is_some_and(|role| {
+            defaults.get(role).is_some_and(|default| {
+                !self.is_virtual(default) && !self.windows_default(direction, role, default)
+            })
+        })
+    }
+
+    /// Whether a run of the rules now would choose blindly ([`Lane::blind`]): nothing remembered,
+    /// nor where a role Windows moved was before, and no device of the user's the default.
+    fn is_blind(&self, direction: DeviceDirection) -> bool {
+        *self.memory.get(direction) == SelectionMemory::default()
+            && !self.users_default_known(direction)
+            && self
+                .rules_default(direction)
+                .is_none_or(|id| !self.may_hold_default(direction, &id))
+    }
+
+    /// The likeliest device of the user's among `infos` ([`likely`]).
+    fn likeliest(&self, direction: DeviceDirection, infos: &[DeviceInfo]) -> Option<String> {
+        let here = |id: &&String| {
+            infos
+                .iter()
+                .any(|info| info.direction == direction && info.name == **id)
+        };
+        self.likely.get(direction).iter().find(here).cloned()
+    }
+
+    /// Order the devices of each direction, the likeliest to be the user's first ([`likely`]):
+    /// when one is listed that was not ordered yet, and while a lane's choice is blind.
+    fn weigh_devices(&mut self) {
+        for direction in DeviceDirection::ALL {
+            let known = self.endpoints.iter().all(|endpoint| {
+                endpoint.direction != direction || self.likely.get(direction).contains(&endpoint.id)
+            });
+            if known && !self.lanes.get(direction).blind && !self.is_blind(direction) {
+                continue;
+            }
+            let communications = self.defaults.get(direction).get(Role::Communications);
+            let original = direction == DeviceDirection::Output && self.original.is_some();
+            let system = &mut self.system;
+            let order = likely::order(&self.endpoints, direction, |endpoint| likely::Evidence {
+                original: original
+                    .then(|| {
+                        let sessions = system.sessions(&endpoint.id);
+                        sessions
+                            .into_iter()
+                            .filter(|&(pid, _)| {
+                                system
+                                    .process_name(pid)
+                                    .is_some_and(|name| original::is_image(&name))
+                            })
+                            .map(|(_, active)| active)
+                            .max()
+                    })
+                    .flatten(),
+                communications: communications == Some(endpoint.id.as_str()),
+                last_default: system.last_default(endpoint),
+            });
+            if *self.likely.get(direction) != order {
+                *self.likely.get_mut(direction) = order;
+                self.list_dirty = true;
+            }
+        }
     }
 
     /// Attach a lane to the device the user picked, enabling it if it was off (the Linux
@@ -2600,10 +2722,12 @@ impl<S: System> Engine<S> {
                 && memory.most_recent_playback == node_name
                 && lane.attachment() == Some(node_name.as_str())
         };
+        let preference = self.preference.get_mut(direction);
+        // Whatever went from under the lane before is not what the user wants now.
+        preference.picked(&node_name);
+        preference.fresh_pick |= !repeated;
         self.memory.get_mut(direction).user_selected = node_name;
-        if !repeated {
-            self.preference.get_mut(direction).fresh_pick = true;
-        }
+        self.end_wait(direction);
         let lane = self.lanes.get_mut(direction);
         // The user's word: nothing the rules chose before it was blind any more.
         lane.blind = false;
@@ -2620,7 +2744,6 @@ impl<S: System> Engine<S> {
         lane.attempts = 0;
         lane.next_attempt = now;
         lane.last_error = None;
-        lane.wake_wait = None;
         self.clear_latch(direction, "the user picked a device");
         self.apply_rules(direction, now);
         self.publish_attachment(direction);
@@ -2679,12 +2802,16 @@ impl<S: System> Engine<S> {
         // A lane that is off stands on nothing: the microphone's cable is a device again.
         lane.virtual_device = None;
         lane.attached = None;
-        lane.wake_wait = None;
+        lane.missing.clear();
+        lane.wake = None;
+        lane.waiting = false;
         lane.wake_mute_until = None;
         if !asleep {
             lane.system_mute = false;
         }
-        self.preference.get_mut(direction).fresh_pick = false;
+        let preference = self.preference.get_mut(direction);
+        preference.fresh_pick = false;
+        preference.away.clear();
         if direction == DeviceDirection::Output {
             // The speakers' cable may be the microphone's now.
             self.lanes.input.needs_rules = self.lanes.input.enabled;
@@ -2768,19 +2895,20 @@ impl<S: System> Engine<S> {
             if let Some(stream) = lane.stream.as_ref() {
                 stream.shared().set_system_mute(true);
             }
-            lane.wake_wait = None;
+            // A wait this sleep cuts short is not spent.
+            lane.wake = None;
             lane.wake_mute_until = None;
         }
     }
 
     /// The system woke: both chains forget the world from before the suspend, and each lane's
     /// streams are built again — Windows invalidates most of them across a suspend — with a wait
-    /// for the device it was on, silent until it is attached or [`WAKE_MUTE`] is up.
+    /// for the device it was on ([`returns`]), silent until it is attached or [`WAKE_MUTE`] is up.
     fn wake_up(&mut self, now: Instant) {
-        if self.asleep_since.take().is_none() {
+        let Some(slept) = self.asleep_since.take() else {
             log::debug!("told the system woke, with no sleep before it");
             return;
-        }
+        };
         log::info!("the system woke: both lanes look for their devices again");
         for direction in DeviceDirection::ALL {
             self.clear_latch(direction, "the system woke");
@@ -2798,7 +2926,7 @@ impl<S: System> Engine<S> {
             if self.lanes.get(direction).enabled {
                 self.stop_lane(direction, Stop::Keep);
                 let lane = self.lanes.get_mut(direction);
-                lane.wake_wait = Some(now + RETURN_WAIT);
+                lane.wake = Some(returns::Wake::after(slept, now));
                 lane.wake_mute_until = Some(now + WAKE_MUTE);
                 lane.next_attempt = now;
                 lane.needs_rules = true;
@@ -2808,21 +2936,6 @@ impl<S: System> Engine<S> {
         }
         self.devices_dirty = true;
         self.apply_idle_events();
-    }
-
-    /// Whether a lane's rules wait for the device it was on, after a wake.
-    fn waits_after_wake(&mut self, direction: DeviceDirection, now: Instant) -> bool {
-        let lane = self.lanes.get(direction);
-        let Some(until) = lane.wake_wait else {
-            return false;
-        };
-        if now >= until {
-            self.lanes.get_mut(direction).wake_wait = None;
-            return false;
-        }
-        lane.target
-            .as_deref()
-            .is_some_and(|target| !self.is_listed(direction, target))
     }
 
     /// Hear a lane again after the wake once it is attached, or [`WAKE_MUTE`] is up.
@@ -3297,7 +3410,12 @@ impl<S: System> Engine<S> {
             let leaving = endpoints::device_of(&on, &self.endpoints);
             let before = placed.and_then(|placed| placed.before).filter(|before| {
                 !leaving.contains(before)
-                    && (claim_endpoint.as_deref() == Some(before.as_str())
+                    && ((claim_endpoint.as_deref() == Some(before.as_str())
+                        // A claim outlives its endpoint until its lane's rules run.
+                        && self
+                            .endpoints
+                            .iter()
+                            .any(|endpoint| endpoint.id == *before))
                         || self.may_hold_default(direction, before)
                         // The cable the user had the role on themselves, still listed: theirs
                         // for the role, though no lane plays to it.
@@ -3366,6 +3484,8 @@ impl<S: System> Engine<S> {
                 node_name: picked.to_owned(),
             });
         }
+        self.preference.get_mut(direction).picked(picked);
+        self.end_wait(direction);
         let lane = self.lanes.get_mut(direction);
         lane.blind = false;
         lane.needs_rules = true;
@@ -3510,6 +3630,8 @@ impl<S: System> Engine<S> {
                 // The FxSound driver's defaults its setup left (§4.5 rule 1), before any lane
                 // claims.
                 self.first_defaults(now);
+                // With the original FxSound looked for: where it plays is the best evidence.
+                self.weigh_devices();
             }
             self.mark_enabled_lanes();
         }
@@ -3714,6 +3836,7 @@ impl<S: System> Engine<S> {
             }
             self.collect_left_behind(direction);
             self.lanes.get_mut(direction).forgive_if_stable(now);
+            self.close_wake(direction, now);
             self.settle_wake_mute(direction, now);
         }
         self.reconcile_input_chain();
@@ -3751,7 +3874,12 @@ impl<S: System> Engine<S> {
     /// Ask the device rules for a lane's device, and remember what they saw.
     fn choose(&mut self, direction: DeviceDirection, ours: &str) -> Choice {
         let devices = self.device_infos();
-        let current = self.rules_default(direction);
+        let current = if self.is_blind(direction) {
+            // Nothing says which device is the user's: the likeliest ([`likely`]).
+            self.likeliest(direction, &devices)
+        } else {
+            self.rules_default(direction)
+        };
         let selection = devices::choose_device(
             &devices,
             direction,
@@ -3766,12 +3894,24 @@ impl<S: System> Engine<S> {
         // the user chooses later — makes it the system's default, say, which a ranking leaves with
         // them — has been there all along, and is no newcomer to take the lane.
         let offered = self.offered_infos(|_| true);
-        self.lanes.get_mut(direction).previous_names =
-            devices::candidates(&offered, direction, ours)
-                .into_iter()
-                .map(|device| device.name.clone())
-                .collect();
+        let seen = devices::candidates(&offered, direction, ours);
+        let lane = self.lanes.get_mut(direction);
         let preference = self.preference.get_mut(direction);
+        devices::note_away(
+            preference,
+            self.memory.get(direction),
+            &seen,
+            &lane.previous_names,
+        );
+        // A cable that is still there has not gone: a lane stands on it, or the user no longer
+        // chooses it.
+        preference.away.retain(|away| {
+            !self
+                .endpoints
+                .iter()
+                .any(|endpoint| endpoint.id == away.name && endpoint.virtual_kind().is_some())
+        });
+        lane.previous_names = seen.iter().map(|device| device.name.clone()).collect();
         Choice {
             selection,
             fresh_pick: std::mem::take(&mut preference.fresh_pick),
@@ -3801,7 +3941,7 @@ impl<S: System> Engine<S> {
         if !lane.enabled {
             return;
         }
-        // Asleep, waiting for a device after the wake, or with no list of endpoints to choose
+        // Asleep, or with no list of endpoints to choose
         // among — the audio service gone, and the engine reading them again with the backoff: a
         // list from before it went, or none, would have the lane report a device missing that
         // is not (the service's error is the one the GUI has had).
@@ -3809,17 +3949,23 @@ impl<S: System> Engine<S> {
         // what it puts back is decided before the lane claims anything.
         let one_shot_waits = direction == DeviceDirection::Output
             && matches!(self.one_shot, first_defaults::OneShot::Waiting(_));
-        if self.asleep_since.is_some()
-            || self.endpoint_retry.is_some()
-            || one_shot_waits
-            || self.waits_after_wake(direction, now)
-        {
+        if self.asleep_since.is_some() || self.endpoint_retry.is_some() || one_shot_waits {
             self.lanes.get_mut(direction).needs_rules = true;
             return;
         }
         // The console rule decides first (the driver design §4.7, [`coexist`]): outside the console
         // session nothing is claimed or played, whatever the lane would stand on.
         if self.stand_aside_for_the_console(direction) {
+            self.lanes.get_mut(direction).waiting = false;
+            return;
+        }
+        // Then the waits for a device that went, at sleep or with its monitor ([`returns`]): asked
+        // again on the next beat.
+        let waits = self.waits_for_a_device(direction, now);
+        let lane = self.lanes.get_mut(direction);
+        lane.waiting = waits;
+        if waits {
+            lane.needs_rules = true;
             return;
         }
 
@@ -4088,8 +4234,20 @@ impl<S: System> Engine<S> {
                     };
                     self.latch(direction, latch, error, now);
                 } else {
-                    self.report_error(direction, error);
+                    if self.is_dying(direction, &selection.target, &error) {
+                        // A monitor on its way out, or back: still listed, not to be opened.
+                        self.devices_dirty = true;
+                        self.lanes.get_mut(direction).waiting = true;
+                    } else {
+                        self.report_error(direction, error);
+                    }
                     self.lanes.get_mut(direction).retry_later(now);
+                    if self.lanes.get(direction).attempts > RETURN_ATTEMPTS {
+                        // Listed again but not to be opened: the lane stays where it was.
+                        let target = &selection.target;
+                        let preference = self.preference.get_mut(direction);
+                        preference.away.retain(|away| away.name != *target);
+                    }
                 }
                 self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
             }
@@ -4295,7 +4453,27 @@ impl<S: System> Engine<S> {
             console: defaults.get(Role::Console),
             last_output: self.far.last_output.as_deref(),
         };
-        let choice = endpoints::far_end(&self.endpoints, &facts);
+        let mut choice = endpoints::far_end(&self.endpoints, &facts);
+        let heard = matches!(
+            choice,
+            endpoints::FarChoice::Device {
+                rule: endpoints::FarRule::Pick | endpoints::FarRule::CallApplication,
+                ..
+            } | endpoints::FarChoice::Nothing { ambiguous: true }
+        );
+        let running = self.lanes.input.stream.as_ref();
+        if self.lanes.output.waiting
+            && !heard
+            && let Some(far) = running.and_then(|stream| stream.plan().echo.as_ref())
+            && Some(&far.far) == self.lanes.output.target.as_ref()
+        {
+            // The speakers' lane waits, silent, for this very device ([`returns`]): the microphone
+            // is not restarted for another one and back.
+            choice = endpoints::FarChoice::Device {
+                id: far.far.clone(),
+                rule: endpoints::FarRule::OutputLane,
+            };
+        }
         if choice != self.far.choice {
             match &choice {
                 endpoints::FarChoice::Device { id, rule } => log::info!(
@@ -4972,7 +5150,7 @@ impl<S: System> Engine<S> {
     /// The device a default of `direction` goes back to when it leaves the endpoints `leaving`
     /// (`devices::restore_default_candidate`): the one the rules remember first — the user's pick,
     /// the device the lane played to, a default from before CrossFX — and with nothing remembered
-    /// here, the device the lane is on, or failing that the first real device. A default left on a
+    /// here, the device the lane is on, or failing that the likeliest real device ([`likely`]). A default left on a
     /// virtual device swallows every sound, which is worse than any real device; and none of these
     /// is ever a cable the user has not chosen ([`Self::device_infos`]), Windows having made it the
     /// default or not.
@@ -4990,6 +5168,7 @@ impl<S: System> Engine<S> {
                     .target
                     .clone()
                     .filter(|target| self.is_listed(direction, target) && elsewhere(target))
+                    .or_else(|| self.likeliest(direction, &infos))
                     .or_else(|| {
                         infos
                             .iter()
@@ -5306,6 +5485,7 @@ fn rank_devices(preference: &mut Preference, names: Vec<String>, new_devices_fir
     if preference.ranking == ranking && preference.new_devices_first == new_devices_first {
         return false;
     }
+    preference.forget_unranked(&ranking);
     preference.ranking = ranking;
     preference.new_devices_first = new_devices_first;
     true

@@ -48,6 +48,9 @@ mod crash_guard;
 // T-U14 and T-U15 in every lane mode: the original FxSound running.
 mod original_runs;
 
+// A device that vanishes, at sleep or with its monitor, and comes back; the first start's guess.
+mod returns;
+
 /// The system the tests describe.
 struct Fake {
     endpoints: Vec<Endpoint>,
@@ -56,6 +59,8 @@ struct Fake {
     defaults: PerDirection<Defaults>,
     original: Option<String>,
     refuse_streams: bool,
+    /// What a stream refused for that is refused with.
+    refused_with: AudioError,
     gain: Option<f32>,
     /// CrossFX's record of the defaults it holds (`record`), as the last run left it.
     record: PerDirection<Option<String>>,
@@ -123,6 +128,8 @@ struct Fake {
     /// The levels file ([`System::fxsound_levels`]), and how often it was kept.
     levels: level::Levels,
     levels_kept: usize,
+    /// When Windows last used an endpoint as a default ([`System::last_default`]).
+    last_defaults: HashMap<String, u64>,
 }
 
 /// What a fake hand-over mutex does when taken.
@@ -296,12 +303,10 @@ impl System for Fake {
         gain: f32,
     ) -> Result<Box<dyn LaneStream>, StartFailure> {
         if self.refuse_streams {
+            let error = self.refused_with.clone();
             return Err((
-                Box::new(Ended::with(
-                    Some(dsp),
-                    Outcome::Failed(AudioError::DeviceUnavailable),
-                )),
-                AudioError::DeviceUnavailable,
+                Box::new(Ended::with(Some(dsp), Outcome::Failed(error.clone()))),
+                error,
             ));
         }
         let held = [
@@ -399,6 +404,15 @@ impl System for Fake {
     fn playing(&mut self, id: &str) -> Vec<u32> {
         self.playing_asked += 1;
         self.playing.get(id).cloned().unwrap_or_default()
+    }
+
+    fn sessions(&mut self, id: &str) -> Vec<(u32, bool)> {
+        let playing = self.playing.get(id).cloned().unwrap_or_default();
+        playing.into_iter().map(|pid| (pid, true)).collect()
+    }
+
+    fn last_default(&mut self, endpoint: &Endpoint) -> Option<u64> {
+        self.last_defaults.get(&endpoint.id).copied()
     }
 
     fn probe_far_end(&mut self, id: &str) -> Result<(), FarRefused> {
@@ -550,6 +564,7 @@ fn harness_kept(
         },
         original: None,
         refuse_streams: false,
+        refused_with: AudioError::DeviceUnavailable,
         gain: None,
         record,
         users_cables,
@@ -584,6 +599,7 @@ fn harness_kept(
         scalar_writes: Vec::new(),
         levels: level::Levels::default(),
         levels_kept: 0,
+        last_defaults: HashMap::new(),
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();
@@ -3420,6 +3436,8 @@ fn with_a_ranking_a_cable_the_user_makes_the_default_is_no_newcomer_to_take_the_
         h.did().first(),
         Some(&Did::Started(OUT, fxsound().id, speakers().id))
     );
+    // Past the moment a cable found at the start counts as just installed.
+    h.tick(PICK_WAIT);
     h.forget();
     // A streaming program's setup: the sound settings make "CABLE Input" the default.
     for role in [Role::Console, Role::Multimedia] {

@@ -675,6 +675,13 @@ pub struct StartOptions {
     /// by executable name, for which the output lane stands aside at once while one plays both to
     /// the FxSound device it captures and to its real device. Empty by default. Linux ignores it.
     pub known_processors: Vec<String>,
+    /// The device the settings save for the output lane, which the app announces once the device
+    /// list names it (Windows only); empty for none, or for a lane left off. It chooses nothing:
+    /// it says from the start that a virtual cable saved there is the user's, before the defaults
+    /// found on it could be taken for Windows' own and moved. Linux ignores it.
+    pub output_device: String,
+    /// The device the settings save for the input lane, as [`Self::output_device`].
+    pub input_device: String,
 }
 
 impl Default for StartOptions {
@@ -688,6 +695,8 @@ impl Default for StartOptions {
             output_enabled: true,
             audio_mode: crossfx_core::AudioMode::Auto,
             known_processors: Vec::new(),
+            output_device: String::new(),
+            input_device: String::new(),
         }
     }
 }
@@ -900,9 +909,11 @@ impl AudioEngine {
             input_priority,
             want_default,
             output_enabled,
-            // Linux has no sound modes, and no FxSound device to share.
+            // Linux has no sound modes, no FxSound device to share and no cables to tell apart.
             audio_mode: _,
             known_processors: _,
+            output_device: _,
+            input_device: _,
         } = options;
         let (mut handle, mut config, ready) = EngineHandle::wire(remote, language.as_deref());
         config.aec_library = aec_library;

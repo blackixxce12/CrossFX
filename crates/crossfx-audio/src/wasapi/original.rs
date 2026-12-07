@@ -34,9 +34,12 @@ pub(crate) struct Process {
 /// The original FxSound among `processes`, if it runs: the first process called `FxSound.exe`,
 /// without regard to case (module docs).
 pub(crate) fn find(processes: &[Process]) -> Option<&Process> {
-    processes
-        .iter()
-        .find(|process| process.exe.eq_ignore_ascii_case(IMAGE_NAME))
+    processes.iter().find(|process| is_image(&process.exe))
+}
+
+/// Whether `exe` is the original's executable (module docs).
+pub(crate) fn is_image(exe: &str) -> bool {
+    exe.eq_ignore_ascii_case(IMAGE_NAME)
 }
 
 #[cfg(test)]

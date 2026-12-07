@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::Edition;
 use crossfx_core::fxvad::{self, RegValue};
 use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
@@ -23,8 +24,8 @@ use windows::Win32::System::ApplicationInstallationAndServicing::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Registry::{
-    HKEY_LOCAL_MACHINE, REG_DWORD, REG_MULTI_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY,
-    RRF_SUBKEY_WOW6464KEY, RegGetValueW,
+    HKEY_LOCAL_MACHINE, REG_BINARY, REG_DWORD, REG_MULTI_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
+    RRF_RT_ANY, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
 };
 use windows::Win32::System::SystemInformation::{
     GetSystemTimeAsFileTime, GetTickCount64, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64,
@@ -35,6 +36,11 @@ use windows_core::{PCWSTR, PWSTR};
 
 use super::cfgmgr;
 use crate::wasapi::driver::InstallFacts;
+use crate::wasapi::likely;
+
+/// Where Windows keeps every audio endpoint, under `HKLM`: only ever read, and only here
+/// ([`last_default`]).
+const ENDPOINTS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio";
 
 /// `text` as a NUL-terminated wide string.
 fn wide(text: &str) -> Vec<u16> {
@@ -43,8 +49,14 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Value `name` of `HKLM\<key>` in the 64-bit view, as [`RegValue`]; `None` when it is not there
 /// or of a type the record does not use.
-#[allow(unsafe_code)]
 fn value(key: &str, name: &str) -> Option<RegValue> {
+    let (kind, bytes) = raw(key, name)?;
+    decode(kind, &bytes)
+}
+
+/// Value `name` of `HKLM\<key>` in the 64-bit view: its type and its bytes.
+#[allow(unsafe_code)]
+fn raw(key: &str, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
     let key = wide(key);
     let name = wide(name);
     let flags = RRF_RT_ANY | RRF_SUBKEY_WOW6464KEY;
@@ -85,7 +97,25 @@ fn value(key: &str, name: &str) -> Option<RegValue> {
         return None;
     }
     buffer.truncate(size as usize);
-    decode(kind, &buffer)
+    Some((kind, buffer))
+}
+
+/// When Windows last used the endpoint `id` as the default of any role, by the `Role:N` values it
+/// keeps under [`ENDPOINTS_KEY`]: undocumented, read only, and nothing unless one reads as a time
+/// ([`likely::time`]).
+pub(crate) fn last_default(id: &str, direction: DeviceDirection) -> Option<u64> {
+    let (_, guid) = id.rsplit_once('.')?;
+    let flow = match direction {
+        DeviceDirection::Output => "Render",
+        DeviceDirection::Input => "Capture",
+    };
+    let key = format!(r"{ENDPOINTS_KEY}\{flow}\{guid}");
+    (0..3)
+        .filter_map(|role| {
+            let (kind, bytes) = raw(&key, &format!("Role:{role}"))?;
+            (kind == REG_BINARY).then(|| likely::time(&bytes)).flatten()
+        })
+        .max()
 }
 
 /// A registry value's bytes as [`RegValue`] (pure).
