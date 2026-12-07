@@ -723,9 +723,10 @@ packages for Arch, Debian 13, Ubuntu 24.04, Fedora and the tarball (built on Deb
 comparisons of the output DSP against 0.4.0 and a pinned earlier commit, the manual page, the
 dependency audit) it runs:
 
-- **Windows tests, lint and the two Windows packages** (`windows`, `packages.yml`): the `.zip`,
-  the setup program and the `.msi`; each installed, run (`crossfx --version`, `--self-test`) and
-  uninstalled on a Windows Server 2025 runner by `packaging/windows/smoke-test.ps1`;
+- **Windows tests and lint** (`windows`), and **the three Windows files** (`packages.yml`): the
+  setup program and the `.msi` are installed, the `.zip` is unpacked, each is run (`crossfx --version`,
+  `crossfx --self-test`) and the installed ones uninstalled, on a Windows Server 2025 runner, by
+  `packaging/windows/smoke-test.ps1`;
 - **the driver legs** (`windows-driver-legs`, `packaging/windows/driver-legs.ps1`): on a
   throw-away elevated runner, from a clean state each, both installers silent with and without the
   driver, the helper's install, adoption, update, repair, remove and rollback, a helper that cannot
@@ -1426,6 +1427,35 @@ has the details under `speed_mode.browser`:
   script late, turn on its "Synchronous page mode" or "Alternative page mode", or use Tampermonkey;
 - `other_users` counts connections from other accounts of the PC, dropped; on Windows
   `unidentified_clients` counts connections whose program could not be confirmed as yours (above).
+
+### The local server
+
+The script gets its mode from a small HTTP server inside CrossFX (`crates/crossfx-app/src/browser/`:
+the threads in `mod.rs`, the HTTP subset in `http.rs`, the routes and checks in `api.rs`, the script
+template in `script.rs`, the landing pages in `page.rs`, the secrets in `secrets.rs`, the managers
+in `managers.rs`, the peer check in `peer.rs` and, for Windows, `win/peer.rs`). Only the primary
+instance runs it, and only while the speed modes are shown and the mode is not Normal, or a script
+has been seen, or an install link is alive: a user who never touches the feature has no open port.
+
+- **Binding.** `127.0.0.1` only, never every address, on the first free of the ports 27463, 21463,
+  23463 and 25463, the one it last used first. All four busy is `error: "ports_busy"` in the status.
+- **HTTP.** A `GET`-only subset: four workers behind one accept thread, a head of at most 8 KiB, a
+  host that must be `127.0.0.1` with the bound port (DNS rebinding gets `421`), no cookie, no CORS,
+  `Cache-Control: no-store` on every answer.
+- **Install and API.** The script is installed from `/install/NONCE/crossfx.user.js`, where the
+  nonce (128 bits, ten minutes) is in the address and the key never is; it is served as `text/plain`
+  and carries no update address. The running script polls `/v1/state` with its key in
+  `X-CrossFX-Key` and checks the proof `X-CrossFX-Proof` in every answer, so that a program squatting
+  a port is ignored. API 1 only gains fields. The key, the proof and the token of the duplicate guard are
+  made together, kept in `browser.toml` beside the settings that stay on this computer (mode 600 on
+  Linux), and never logged, shown in a URL or put in the status.
+- **Whose connections.** Every accepted connection is checked before a byte is read: on Linux the
+  owner of both ends of the connection in `/proc/net/tcp`, on Windows `GetExtendedTcpTable` and the
+  token of the client's process, which must be this user's. The Windows check fails closed, so a
+  program that CrossFX cannot inspect, such as a browser started as administrator beside a CrossFX
+  that is not, gets no answer: `speed_mode.browser.unidentified_clients` counts them.
+- **Stopping.** On a normal stop the server serves `rate: null` for a second, so that scripts restore
+  normal speed at once; after a crash the script's own fail-safe does.
 
 [`docs/1.1.0-speed-modes.md`](docs/1.1.0-speed-modes.md) describes the design: the script, the
 local server and its protocol, the reverb and the security checks.
