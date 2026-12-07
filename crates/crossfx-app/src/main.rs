@@ -933,6 +933,7 @@ impl Runtime {
     /// in between until something arrives ([`Runtime::wait`]).
     fn run_headless(&mut self) -> HeadlessExit {
         log::info!("window hidden; CrossFX keeps running in the system tray");
+        self.app.runs_in_the_tray();
         loop {
             // Before the tick, so that a wake-up that comes during it is still pending after it.
             self.waker.clear();

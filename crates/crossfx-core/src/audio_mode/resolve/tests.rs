@@ -18,6 +18,7 @@ fn everything() -> ModeFacts {
         other_driver: Some(DriverState::Working),
         other_kind: Some(crate::fxvad::DriverKind::Fxvad),
         cable: true,
+        microphone_cables: 0,
         outside_console: false,
     }
 }

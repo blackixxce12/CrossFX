@@ -1663,6 +1663,12 @@ point says otherwise; what is different on Windows is in
   normal urgency; a preset or an output picked in the window is sent at low urgency, which GNOME
   files in the message list without a banner. Every notice stays in GNOME's list until it is
   dismissed or CrossFX quits.
+- **Notices that ask you to do something, while the window is hidden**, are desktop notifications too,
+  once a run each: a settings file another program held at the start, changes that cannot be saved,
+  and, when it still holds after a minute, no audio mode at all, no virtual cable for the microphone,
+  or a lane another program stopped (`crossfx-app/src/app/alerts.rs`).
+- **Undo in the preset list.** A preset with unsaved changes has an *Undo Preset Changes* button in the
+  closed list, left of the arrow, in Pro and Lite, whenever the menu offers the same item.
 - **CrossFX takes the session default automatically — politely.** Picking an output device makes
   `CrossFX (Output)` the default sink so every application plays through it without any manual
   routing; the previous default is remembered first and handed back on exit or when a lane is

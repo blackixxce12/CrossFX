@@ -2080,10 +2080,15 @@ pub(crate) fn rounded(value: f32, places: i32) -> f64 {
 /// Plain `key: value` lines so it can be grepped from a shell script or a compositor rule, which
 /// is the only reason anyone runs it: the version and the power, the edit direction's lane and
 /// preset, a line per lane for the device and the preset, `direction` (the edit direction), the
-/// controls, the format and the ring, and the microphone's telemetry as `input_*`.
+/// controls, the format and the ring, and the microphone's telemetry as `input_*`. While the
+/// microphone is hidden there is no line for its device or its preset.
 fn status_report(app: &App) -> String {
+    status_report_of(app, &status_document(app))
+}
+
+/// [`status_report`] of `doc`.
+fn status_report_of(app: &App, doc: &StatusDocument) -> String {
     use std::fmt::Write as _;
-    let doc = status_document(app);
     let mut out = String::new();
     let on_off = |on: bool| if on { "on" } else { "off" };
     let running = |on: bool| if on { "running" } else { "stopped" };
@@ -2101,9 +2106,14 @@ fn status_report(app: &App) -> String {
     // `output:` is the output lane's device whichever lane the window shows; the microphone has
     // `input:` beside it.
     let _ = writeln!(out, "output: {}", or_none(&doc.output.device));
-    let _ = writeln!(out, "input: {}", or_none(&doc.input.lane.device));
+    let microphone = !doc.input.hidden;
+    if microphone {
+        let _ = writeln!(out, "input: {}", or_none(&doc.input.lane.device));
+    }
     let _ = writeln!(out, "output_preset: {}", preset(&doc.output));
-    let _ = writeln!(out, "input_preset: {}", preset(&doc.input.lane));
+    if microphone {
+        let _ = writeln!(out, "input_preset: {}", preset(&doc.input.lane));
+    }
     let _ = writeln!(out, "direction: {}", doc.edit_direction);
     let _ = writeln!(out, "view: {}", doc.view);
     let _ = writeln!(out, "theme: {}", doc.theme);
@@ -6104,6 +6114,24 @@ mod tests {
         assert!(!a.microphone_hidden());
         assert!(!run_line(&mut a, &["--edit=input"]).failed);
         assert_eq!(a.state.direction, DeviceDirection::Input);
+    }
+
+    #[test]
+    fn the_status_text_has_no_line_for_a_hidden_microphones_device_or_preset() {
+        let app = app();
+        let mut doc = status_document(&app);
+        let has = |doc: &StatusDocument, key: &str| {
+            status_report_of(&app, doc)
+                .lines()
+                .any(|line| line.starts_with(key))
+        };
+        for hidden in [false, true] {
+            doc.input.hidden = hidden;
+            for key in ["input: ", "input_preset: "] {
+                assert_eq!(has(&doc, key), !hidden, "{key}");
+            }
+            assert!(has(&doc, "output: ") && has(&doc, "output_preset: "));
+        }
     }
 
     #[test]

@@ -50,6 +50,7 @@ use crossfx_core::i18n::{self, tr, tr_args};
 use crossfx_core::settings::CalibrationRecord;
 use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
+mod alerts;
 mod driver;
 mod hotkeys;
 mod modes;
@@ -623,6 +624,8 @@ pub struct App {
     /// The files a save of which was refused this run because, held through the load, they are
     /// not files CrossFX can write its changes into ([`App::save_failed`]): each is told once.
     refused_saves: Vec<PathBuf>,
+    /// The notices the desktop hears while the window is out of sight ([`alerts`]).
+    alerts: alerts::Alerts,
     /// Where Export Presets writes. A field rather than a constant so the tests can point it at
     /// a scratch directory instead of the user's documents.
     export_dir: PathBuf,
@@ -751,7 +754,7 @@ impl App {
             crossfx_core::AppRules::config_path(),
         ] {
             if crossfx_core::held::is_left_unread(&path) {
-                app.raise_notice(tr_args(
+                app.raise_about_a_file(tr_args(
                     "%s was in use by another program: CrossFX started on the defaults and will save your changes into it",
                     &[&shown_name(&path)],
                 ));
@@ -815,6 +818,7 @@ impl App {
             settings_dirty: false,
             persist,
             refused_saves: Vec::new(),
+            alerts: alerts::Alerts::default(),
             export_dir: if persist {
                 default_export_dir()
             } else {
@@ -992,6 +996,7 @@ impl App {
             .chain(self.app_rules_due())
             .chain(self.speed_deadline())
             .chain(self.driver_deadline())
+            .chain(self.alert_deadline())
             .min()
     }
 
@@ -1033,6 +1038,7 @@ impl App {
         // Before the driver's notices: a standing one comes back the moment none is up.
         self.tend_help_tools(now);
         self.tend_driver_notices(now);
+        self.tend_alerts(now);
 
         self.meters_moved = false;
         let Some(engine) = self.engine.as_mut() else {
@@ -1214,11 +1220,19 @@ impl App {
                 // No mode at all where the FxSound driver CrossFX's setup installs can be offered:
                 // notice E3's driver variant, with CrossFX's releases (the selector design §7.9).
                 if let Some(link) = self.e3_driver_link(&message) {
-                    self.raise_notice(tr(E3_DRIVER));
+                    let text = tr(E3_DRIVER);
+                    self.alert(&text, alerts::Cause::NoMode);
+                    self.raise_notice(text);
                     self.state.notice_link = Some(link);
                     return;
                 }
-                self.raise_notice(engine_error_notice(&message));
+                let text = engine_error_notice(&message);
+                if message == crossfx_audio::AudioError::NoVirtualDevice.to_string() {
+                    self.alert(&text, alerts::Cause::NoMode);
+                } else if message == crossfx_audio::AudioError::NoVirtualInputDevice.to_string() {
+                    self.alert(&text, alerts::Cause::NoMicrophoneCable);
+                }
+                self.raise_notice(text);
                 // Nothing to work through, and no cable to stand on: the notice links to VB-CABLE's
                 // page. Looked at now, not at start: the user may have installed one since.
                 if needs_a_virtual_cable(&message) {
@@ -3300,6 +3314,7 @@ impl App {
             settings_dirty: false,
             persist: false,
             refused_saves: Vec::new(),
+            alerts: alerts::Alerts::default(),
             export_dir: std::env::temp_dir().join("crossfx-test-export"),
             announced_device: [None, None],
             notifier: Notifier::new(true),
@@ -3475,7 +3490,7 @@ impl App {
             && !self.refused_saves.iter().any(|known| known == path)
         {
             self.refused_saves.push(path.to_path_buf());
-            self.raise_notice(tr_args(
+            self.raise_about_a_file(tr_args(
                 "Your changes are not saved: CrossFX cannot read %s",
                 &[&shown_name(path)],
             ));
@@ -3840,6 +3855,16 @@ impl App {
     /// with those, because only it owns a viewport.
     pub fn handle_tray(&mut self, command: crate::tray::TrayCommand) {
         use crate::tray::TrayCommand;
+        // A menu drawn before the microphone was hidden still has its rows.
+        if self.state.microphone_hidden
+            && let TrayCommand::SelectPreset { direction, .. }
+            | TrayCommand::SelectDevice { direction, .. }
+            | TrayCommand::Detach(direction) = &command
+            && *direction == DeviceDirection::Input
+        {
+            log::info!("the microphone is hidden; the tray's pick for it did nothing");
+            return;
+        }
         match command {
             TrayCommand::SetPower(on) => {
                 if on != self.state.power {
@@ -15512,6 +15537,31 @@ mod tests {
 
     fn tray_names(lane: &crate::tray::TrayLane) -> Vec<&str> {
         lane.presets.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    #[test]
+    fn the_trays_picks_for_a_hidden_microphone_do_nothing() {
+        use crate::tray::TrayCommand;
+        let (mut app, engine, _dir) = both_lanes_attached();
+        let voice = app
+            .lane_preset(IN)
+            .map(|(name, _)| name.to_owned())
+            .expect("a voice preset");
+        let name = "Quiet".to_owned();
+        assert_ne!(voice, name);
+        let pick = TrayCommand::SelectPreset {
+            direction: IN,
+            name: name.clone(),
+        };
+        app.state.microphone_hidden = true;
+        let _ = engine.take_sent();
+        app.handle_tray(pick.clone());
+        app.handle_tray(TrayCommand::Detach(IN));
+        assert_eq!(app.lane_preset(IN).map(|(name, _)| name), Some(&*voice));
+        assert!(engine.take_sent().is_empty());
+        app.state.microphone_hidden = false;
+        app.handle_tray(pick);
+        assert_eq!(app.lane_preset(IN).map(|(name, _)| name), Some(&*name));
     }
 
     #[test]

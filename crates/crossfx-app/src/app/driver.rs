@@ -49,6 +49,8 @@ use crossfx_ui::modes::{
 use crossfx_ui::state::NoticeLink;
 
 use super::App;
+use super::alerts::Cause;
+use crate::events::AppEvent;
 use crate::notify::Message;
 
 /// How long a negative R11 judgement waits for a driver still arriving at the start after the
@@ -197,6 +199,8 @@ pub(super) struct Kept {
     pub(super) text: String,
     pub(super) link: Option<NoticeLink>,
     pub(super) on_shown: Option<OnShown>,
+    /// The stream was told when it was raised.
+    pub(super) told: bool,
 }
 
 /// N11's line in the guard's log, for the instance `pid`, written whole in one write
@@ -392,6 +396,13 @@ impl App {
         // A new trouble stands again, whatever was dismissed before.
         self.driver.standing_dismissed = false;
         self.driver.standing_said = Some(text.clone());
+        // "Try again" is the user's to click; N9 asks nothing of them.
+        if link.is_some() {
+            self.alert(
+                &text,
+                Cause::Stopped(direction.unwrap_or(DeviceDirection::Output)),
+            );
+        }
         self.raise_notice(text);
         self.state.notice_link = link;
         self.tray_stale = true;
@@ -534,7 +545,11 @@ impl App {
             return;
         }
         if let Some(kept) = self.driver.for_the_window.pop_front() {
-            self.raise_notice(kept.text);
+            if kept.told {
+                self.state.notify(kept.text);
+            } else {
+                self.raise_notice(kept.text);
+            }
             self.state.notice_link = kept.link;
             if let Some(on_shown) = kept.on_shown {
                 self.record_shown(on_shown);
@@ -709,7 +724,11 @@ impl App {
             return false;
         };
         log::info!("the FxSound driver is lost for this lane: {notice:?}");
-        self.raise_notice(notice.text(edition));
+        let text = notice.text(edition);
+        if notice != DriverNotice::OtherSession {
+            self.alert(&text, Cause::NoMode);
+        }
+        self.raise_notice(text);
         if notice.offers_the_setup() {
             self.state.notice_link = link;
         }
@@ -758,8 +777,37 @@ impl App {
                 text,
                 link,
                 on_shown,
+                told: false,
             });
         }
+    }
+
+    /// Keep `text` for the first time the window is in sight, the stream being told now
+    /// ([`super::alerts`]).
+    pub(super) fn keep_for_the_window_told(&mut self, text: String) {
+        self.events.push(AppEvent::Notice {
+            message: text.clone(),
+        });
+        if !self
+            .driver
+            .for_the_window
+            .iter()
+            .any(|kept| kept.text == text)
+        {
+            self.driver.for_the_window.push_back(Kept {
+                text,
+                link: None,
+                on_shown: None,
+                told: true,
+            });
+        }
+    }
+
+    /// Whether another program holds `direction`'s lane (N1–N3) or processes its device (N8).
+    pub(super) fn lane_is_stopped(&self, direction: DeviceDirection) -> bool {
+        self.driver.exclusive[slot(direction)].is_some()
+            || (direction == DeviceDirection::Output
+                && self.driver.aside == Some(Aside::AnotherProgram))
     }
 
     /// What a kept notice records once it has been in sight.

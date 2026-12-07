@@ -25,7 +25,7 @@
 //! the five effect sliders, as in the original since 1.2.17 (1.2.16 had the right-click alone, and
 //! not on the effects; CrossFX gave them it in the 0.4.0 audit, R9). Every slider's tooltip says so
 //! ([`RESET_TIP`]), since nothing else would. The second press of a double-click moves nothing
-//! ([`double_press`]), where the original's jumps to the pointer before its reset.
+//! (`double_press`), where the original's jumps to the pointer before its reset.
 //!
 //! Two departures (0.4.0 audit #14). On **every** slider a press on the thumb moves nothing until
 //! the pointer does, where JUCE jumps to the pointer there too: a value can sit between a

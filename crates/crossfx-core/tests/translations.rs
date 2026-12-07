@@ -1187,7 +1187,7 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 55] = [
+const MEAN_THE_ORIGINAL: [&str; 56] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The speed modes' reverb cannot sound beside it (item 3.10, `crossfx-ui/src/speed.rs`).
