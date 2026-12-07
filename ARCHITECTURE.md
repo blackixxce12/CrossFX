@@ -728,7 +728,8 @@ the page that says why the driver is not offered, the driver's text on the tasks
 page's, each for every reason it can give; before, the first kept the height of an empty label and
 showed one line. The two one-line status texts of the driver step are not. The driver feature's
 description in the `.msi` has to fit the wizard's box, five lines of about 35 characters; the
-driver's source is in `NOTICE.txt` and on the licence page.
+driver's source is in `NOTICE.txt`, which both installers put beside the driver, on the setup
+program's driver page and in the README.
 
 The build checks its payload before anything is uploaded (`packaging/windows/payload-checks.ps1`):
 the setup program's own manifest of compiled-in files and the `.msi`'s File, Component and Feature

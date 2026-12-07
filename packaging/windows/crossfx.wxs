@@ -225,7 +225,8 @@
              feature (and orphan it). ADDLOCAL=ALL passes over a Level 0 that a condition sets;
              the helper still refuses there (exits 3 and 11).
            The description fits the wizard's box, five lines of some 35 characters, which cuts
-           the rest of a longer one; the driver's source is in NOTICE.txt and on the licence page.
+           the rest of a longer one; the driver's source is in NOTICE.txt, which the package
+           installs beside the driver, and in the README.
            Memory integrity is no condition (the owner's decision of 2026-11-29). The two rows
            exclude each other: the Condition table defines no order between true rows, so the
            101 row is true only where the 0 row is not (fix round 1 of wave 3a, pb2), and a
