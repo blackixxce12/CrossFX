@@ -113,7 +113,7 @@ every crate depends on `crossfx-core` and on little else of ours.
 | `crossfx-audio` | the audio backends: PipeWire on Linux (two lanes, per-application routes, echo cancellation), WASAPI on Windows (two lanes on a virtual device; the sound modes' facts, the default devices, the exclusive-mode back-off, the guard's lane duty, the FxSound endpoint's level rule) |
 | `crossfx-ui` | the egui front end: palettes, geometry, widgets, views and dialogs, among them the Audio mode pane; it has no audio dependency and renders what it is handed |
 | `crossfx-app` | the application: controller, command line, the control socket or pipe, D-Bus (Linux), the event stream, tray, notifications, the window shell, the browser script's server, the self-test, the crash guard |
-| `crossfx-hardening` | Windows only: what the elevated helpers share ([the driver helper](#the-driver-helper)) |
+| `crossfx-hardening` | Windows only: what an elevated helper needs ([the driver helper](#the-driver-helper)) |
 | `crossfx-policy` | Windows only: `IPolicyConfig` and the default render endpoints, shared by the engine and the helper |
 | `crossfx-driver-setup` | Windows only: `crossfx-driver-setup.exe`, the elevated helper the installers run to install and remove the driver |
 | `crossfx-msi-actions` | Windows only: `crossfx_msi_actions.dll`, the three custom actions the `.msi` needs besides what the helper does |
@@ -272,7 +272,7 @@ the engine, the window, `--status` and `--self-test` share:
 
 | Entry | `audio_mode` value | What it is |
 |---|---|---|
-| 1 | `apo` | «APO», CrossFX's own effect in Windows' audio engine. It is CrossFX 1.2's: in 1.1.0 the entry is shown, disabled, with the reason `in_development`, and no 1.1.0 build has any APO code |
+| 1 | `apo` | «APO», CrossFX's own effect in Windows' audio engine, in development for CrossFX 1.2: in 1.1.0 the entry is shown, disabled, with the reason `in_development`, and no 1.1.0 build has any APO code |
 | 2 | `cable` | a virtual cable, such as VB-CABLE, that the user installed |
 | 3 | `fxsound-crossfx` | FxSound LLC's driver, installed by CrossFX's setup program or `.msi` |
 | 4 | `fxsound-other` | the same driver, installed by the original FxSound or another program |
@@ -328,7 +328,7 @@ written only when it is not `auto`, and read leniently: a value this version doe
 as it was and run as `auto`, and written back verbatim, so a later version finds its own value again
 and nothing is moved aside to `.bad`. `apo` is a known value in 1.1.0: a file that holds it (from
 `--audio-mode=apo`, or from a later version) runs as `auto` without the APO and is written back
-unchanged, so 1.2.0 needs no migration. A 1.0 file has no such key and reads as `auto`. Linux has
+unchanged, so a later version that has the APO needs no migration. A 1.0 file has no such key and reads as `auto`. Linux has
 no sound modes and ignores the key.
 
 On the command line, `--audio-mode=auto|apo|cable|fxsound-crossfx|fxsound-other` sets and saves
@@ -631,8 +631,8 @@ outcome for the reason `install_failed` and, with the last boot time, for the ex
 driver installed with "restart needed" that has not appeared after the next Windows boot counts as
 lost. It trusts the edition values only when it runs from the installed `crossfx.exe`.
 
-`crates/crossfx-hardening` is the hardening both elevated helpers share (a second helper is for
-1.2.0): the **place check** (the helper runs only from the Program Files folder named by the
+`crates/crossfx-hardening` is the hardening an elevated helper needs, in a crate of its own so that
+any other elevated helper can link it: the **place check** (the helper runs only from the Program Files folder named by the
 known-folder API, never by the `ProgramFiles` variable, the image's path resolved through 8.3
 names, `\\?\` forms and reparse points), `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`
 first, a **single-run lock in a private namespace** bounded by `BUILTIN\Administrators`, the
@@ -822,8 +822,8 @@ factories are kept for the whole process, the process holds its multithreaded CO
 whole life (`CoIncrementMTAUsage`, once, never released), so that COM never tears the apartment down
 under a kept factory when the last audio thread in it ends.
 
-What Windows does not have is per-application presets (Settings > Applications, which are Linux's
-and 1.2.0's), the D-Bus interface, the WirePlumber hook and the compositor shortcuts. Without
+What Windows does not have is per-application presets (Settings > Applications, which are
+Linux's), the D-Bus interface, the WirePlumber hook and the compositor shortcuts. Without
 per-application presets, the reverb CrossFX adds for the [speed
 modes](#speed-modes-in-the-browser) cannot be kept to the browser on Windows: it is on the whole
 speakers' lane while a slowed track needs it.
