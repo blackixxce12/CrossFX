@@ -1219,6 +1219,31 @@ Test-Case 'driver-legs.ps1''s reads take a file another process holds open for a
     }
 }
 
+Test-Case 'T-C15 tells Windows Error Reporting''s copy of a crashed instance from an extra start' {
+    # The ids, times and lines of CI run 47807768690.
+    $start = [datetime]'2026-12-07T12:27:35'
+    $crash = $start.AddSeconds(61)
+    $exe = 'D:crash-testcrossfx.exe'
+    $crashed = [pscustomobject]@{ Id = 7280; Parent = 2728; Line = "`"$exe`" --hide "; Image = $exe; Started = $start }
+    $cases = @(
+        @{ What = 'an unreadable copy'; Parent = 7280; Line = ''; Image = ''; At = $crash; Want = $true }
+        @{ What = 'a readable copy'; Parent = 7280; Line = $crashed.Line; Image = $exe; At = $crash.AddSeconds(1); Want = $true }
+        @{ What = 'a copy without its line'; Parent = 7280; Line = ''; Image = $exe; At = $crash; Want = $true }
+        @{ What = 'the guard'; Parent = 7280; Line = "`"$exe`" --guard 7280"; Image = $exe; At = $start.AddSeconds(1); Want = $false }
+        @{ What = 'an unreadable child before the crash'; Parent = 7280; Line = ''; Image = ''; At = $crash.AddSeconds(-5); Want = $false }
+        @{ What = 'a second instance before the crash'; Parent = 7280; Line = $crashed.Line; Image = $exe; At = $crash.AddSeconds(-5); Want = $false }
+        @{ What = 'a restart by the instance'; Parent = 7280; Line = "`"$exe`" --hide --after-crash"; Image = $exe; At = $crash; Want = $false }
+        @{ What = 'another program''s image'; Parent = 7280; Line = ''; Image = 'C:othercrossfx.exe'; At = $crash; Want = $false }
+        @{ What = 'a restart by the guard'; Parent = 8344; Line = "`"$exe`" --hide --after-crash"; Image = $exe; At = $crash; Want = $false }
+        @{ What = 'the guard''s child, unreadable'; Parent = 8344; Line = ''; Image = ''; At = $crash; Want = $false }
+    )
+    foreach ($case in $cases) {
+        $process = [pscustomobject]@{ Id = 3108; Parent = $case.Parent; Line = $case.Line; Image = $case.Image; Started = $case.At }
+        $got = Test-CrashReflection $process $crashed $crash
+        if ($got -ne $case.Want) { throw "$($case.What): $got" }
+    }
+}
+
 Test-Case 'driver-legs.ps1 reads files only through the shared reads' {
     $tokens = $null
     $errors = $null

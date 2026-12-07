@@ -1676,3 +1676,16 @@ function Get-StageFaultLeftover([string]$Point, [string[]]$Packages, [string[]]$
     }
     return $packages[0]
 }
+
+# T-C15: whether the crossfx.exe $Process is Windows Error Reporting's reflection of the instance
+# $Crashed, which panicked at $CrashedAt: a clone the dying process makes of itself for the dump, so
+# a child of it that started no earlier than the panic (a second is left for the clocks). Its
+# command line and image are the instance's, or cannot be read: Windows gives a process that is
+# being made or taken down neither. The instance starts nothing of its own once it has panicked; a
+# process of any other parent, a guard's child above all, is a start, readable or not. Both records
+# are driver-legs.ps1's: Id, Parent, Line, Image, Started.
+function Test-CrashReflection($Process, $Crashed, [datetime]$CrashedAt) {
+    return ($Process.Parent -eq $Crashed.Id -and $Process.Started -ge $CrashedAt.AddSeconds(-1) -and
+        (-not $Process.Line -or $Process.Line -ceq $Crashed.Line) -and
+        (-not $Process.Image -or $Process.Image -ieq $Crashed.Image))
+}

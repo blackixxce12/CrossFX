@@ -1514,7 +1514,9 @@ end;
 //   short 8.3 name it gives a long name as well, as it does on the system drive by default, and by
 //   the rules of DOS: *.fac finds a Flat.fac_orig kept by hand by its short name, FLAT~1.FAC, and
 //   COPYING.* finds a COPYING without an extension. WildcardMatch does not ignore case, so both
-//   sides are lowercased.
+//   sides are lowercased, the name by Lowercase: it folds A-Z alone, as the stores do, and changes
+//   nothing else. AnsiLowercase goes through the ANSI code page, which makes a full stop of a
+//   look-alike (U+FF0E), and Flat.fac<U+FF0E>fac, no preset, was deleted as a Flat.fac.fac.
 // * It is more than an extension. The stores and the self-test take a preset by its extension as
 //   Rust's Path::extension gives it, and a name whose only dot is its first character has none:
 //   .fac and .toml are never listed, ..fac and .x.toml are. No name COPYING.* or OFL.* matches is
@@ -1529,7 +1531,7 @@ var
   Last: String;
 begin
   Last := Copy(Name, Length(Name), 1);
-  Result := WildcardMatch(AnsiLowercase(Name), Kind) and
+  Result := WildcardMatch(Lowercase(Name), Kind) and
     ((Copy(Name, 1, 1) <> '.') or (Pos('.', Copy(Name, 2, Length(Name))) > 0)) and
     (Last <> ' ') and (Last <> '.');
 end;

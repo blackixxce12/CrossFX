@@ -614,6 +614,8 @@ Write-Host '  the .msi refuses to install over it'
 # short 8.3 name it gives a long name as well, as it does on the system drive by default, and so
 # finds a copy of a preset kept by hand as Flat.fac_orig by its short name, FLAT~1.FAC; and for
 # COPYING.* and OFL.*, which by the rules of DOS find a COPYING and an OFL without an extension.
+# Flat.fac<U+FF0E>fac is found by its short name too: its last dot only looks like one, so its
+# extension is no .fac, and the ANSI code page must not make it one.
 # A .fac or a .toml that is only the extension is no preset: the stores go by Rust's
 # Path::extension, which gives it none. And a name that ends in a space or a dot, which only a \\?\
 # path can make, is one Windows' path rules change: told to delete 'COPYING.rnnoise ' or
@@ -625,18 +627,21 @@ foreach ($relative in $dropped) {
     [System.IO.File]::WriteAllText((Join-Path $installDir $relative), "shipped by an earlier version`n")
 }
 $byShortName = 'presets\Factsoft\Flat.fac_orig'
-$kept = @($byShortName, 'COPYING', 'OFL', 'presets\Factsoft\.fac', 'presets\Input\.toml', 'COPYING.rnnoise ', 'OFL.noto.')
+$lookAlike = 'presetsFactsoftFlat.fac' + [char]0xFF0E + 'fac'
+$kept = @($byShortName, $lookAlike, 'COPYING', 'OFL', 'presets\Factsoft\.fac', 'presets\Input\.toml', 'COPYING.rnnoise ', 'OFL.noto.')
 foreach ($relative in $kept) {
     [System.IO.File]::WriteAllText('\\?\' + (Join-Path $installDir $relative), "not a file of $product's`n")
 }
 # The short name is the one thing here that depends on the machine: where Windows makes none,
-# *.fac does not find Flat.fac_orig, and the leg shows less.
-$short = (New-Object -ComObject Scripting.FileSystemObject).GetFile((Join-Path $installDir $byShortName)).ShortName
-if ($short -notlike '*.fac') {
-    $note = "$byShortName has no short name *.fac finds on this machine (it is '$short'), so the upgrade is not seen to keep such a file"
-    Write-Warning $note
-    if ($env:GITHUB_ACTIONS -eq 'true') {
-        Write-Host "::warning title=Smoke test::$note"
+# *.fac does not find these two, and the leg shows less.
+foreach ($relative in @($byShortName, $lookAlike)) {
+    $short = (New-Object -ComObject Scripting.FileSystemObject).GetFile((Join-Path $installDir $relative)).ShortName
+    if ($short -notlike '*.fac') {
+        $note = "$relative has no short name *.fac finds on this machine (it is '$short'), so the upgrade is not seen to keep such a file"
+        Write-Warning $note
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            Write-Host "::warning title=Smoke test::$note"
+        }
     }
 }
 # The local folder's files, CrossFX's own and the user's: an upgrade keeps every one (wave 5).

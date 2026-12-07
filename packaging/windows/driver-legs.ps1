@@ -1378,6 +1378,11 @@ if ($Leg -contains 'T-C15') {
                     Image = [string]$p.ExecutablePath; Started = $p.CreationDate
                 }
                 Write-Host ("    seen {0,6} (parent {1,6}) {2}" -f $p.ProcessId, $p.ParentProcessId, $p.CommandLine)
+            } elseif (-not $seen[[int]$p.ProcessId].Line -and $p.CommandLine) {
+                # Seen before its command line could be read.
+                $seen[[int]$p.ProcessId].Line = [string]$p.CommandLine
+                $seen[[int]$p.ProcessId].Image = [string]$p.ExecutablePath
+                Write-Host ("    seen {0,6} is {1}" -f $p.ProcessId, $p.CommandLine)
             }
         }
     }
@@ -1411,6 +1416,17 @@ if ($Leg -contains 'T-C15') {
     function Get-AfterCrashStarts {
         return @($seen.Values | Where-Object { $_.Line -match '\s--after-crash(\s|$)' })
     }
+    # When the instance that started at $started panicked: the panic hook writes last-panic.txt
+    # just before the process dies, and the test build panics after 61 s.
+    function Get-CrashTime([datetime]$started) {
+        $file = Join-Path $localDir 'last-panic.txt'
+        $crash = $started.AddSeconds(60)
+        if (Test-Path -LiteralPath $file) {
+            $written = (Get-Item -LiteralPath $file).LastWriteTime
+            if ($written -gt $crash) { $crash = $written }
+        }
+        return $crash
+    }
     function Get-GuardLogText {
         if (Test-Path -LiteralPath $guardLog) { return (Read-SharedText $guardLog) }
         return ''
@@ -1427,6 +1443,7 @@ if ($Leg -contains 'T-C15') {
         # 2. Its panic after 61 s: the exit code an exception, the run at least a minute.
         [void](Wait-For { $first.HasExited } 120 'the first instance did not end within 120 s of its start')
         $ran = ((Get-Date) - $firstStart).TotalSeconds
+        $crashes = @{ $first.Id = Get-CrashTime $seen[$first.Id].Started }
         Assert ($first.ExitCode -eq $panicCode) ("${name}: the first instance ended with 0x{0:X8}, not 0xC0000409" -f $first.ExitCode)
         Assert ($ran -ge 60) "${name}: the first instance ended after $([int]$ran) s, before the minute the restart needs"
         Write-Host "  the first instance panicked after about $([int]$ran) s (0xC0000409)"
@@ -1498,6 +1515,7 @@ if ($Leg -contains 'T-C15') {
         $null = $second.Handle
         $secondGuard = Wait-For { Get-GuardOf $second.Id } 30 "the second instance ($($second.Id)) started no guard"
         [void](Wait-For { $second.HasExited } 120 'the second instance did not end within 120 s of its start')
+        $crashes[$second.Id] = Get-CrashTime $seen[$second.Id].Started
         Assert ($second.ExitCode -eq $panicCode) ("${name}: the second instance ended with 0x{0:X8}, not 0xC0000409" -f $second.ExitCode)
         [void](Wait-For { -not (Test-Alive $secondGuard.Id) } 30 "the second instance's guard did not end")
         Watch-For 20
@@ -1510,16 +1528,16 @@ if ($Leg -contains 'T-C15') {
         #    when a process dies of a fail-fast exception (0xC0000409), Windows Error Reporting
         #    takes its dump from a reflection, a clone the dying process makes of itself
         #    (RtlCreateProcessReflection), so its parent is the crashed instance and its image and
-        #    command line are that instance's. The clone runs none of CrossFX's code and ends with
+        #    command line are that instance's, or cannot be read (CI run 47807768690: 3108, parent
+        #    7280, no command line); Test-CrashReflection (payload-checks.ps1) knows it. The clone runs none of CrossFX's code and ends with
         #    the dump, whenever Windows Error Reporting is done with it (CI run 47718871379: 7000,
         #    parent 7852, "--hide", seen as 7852 panicked). Anything else - a second --hide
         #    instance a CrossFX started itself, a second restart - fails the leg, and so does any
         #    of the leg's own processes still running.
         $known = @($first.Id, $firstGuard.Id, $restart.Id, $restartGuard.Id, $watch.Id, $second.Id, $secondGuard.Id)
         function Test-Reflection($p) {
-            if ($null -eq $p -or @($first.Id, $second.Id) -notcontains $p.Parent -or -not $seen.ContainsKey($p.Parent)) { return $false }
-            $crashed = $seen[$p.Parent]
-            return ($p.Line -ceq $crashed.Line -and $p.Image -ieq $exe -and $p.Started -ge $crashed.Started.AddSeconds(55))
+            if ($null -eq $p -or -not $crashes.ContainsKey($p.Parent)) { return $false }
+            return (Test-CrashReflection $p $seen[$p.Parent] $crashes[$p.Parent])
         }
         $deadline = (Get-Date).AddSeconds(30)
         do {
