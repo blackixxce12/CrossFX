@@ -192,8 +192,10 @@ sudo ./crossfx-1.1.0-x86_64/install.sh        # /usr/local unless you name anoth
    window's menu (or take them back with **Undo Preset Changes**, beside the preset list), and a
    crash loses at most a minute.
 4. **Close the window when you like.** CrossFX goes on from the tray, whose menu has **Open** and
-   **Exit**. The power button switches all processing off and hands the sound back to your devices;
-   with it off, presets can still be chosen.
+   **Exit**. The ✕ hides the window to the tray; the minimise button minimises it to the taskbar, as
+   in any program (on a tiling desktop, which has no minimised windows, it hides to the tray too).
+   The power button switches all processing off and hands the sound back to your devices; with it
+   off, presets can still be chosen.
 5. **The window has two views,** Pro (the full one) and the smaller Lite, and a **Settings** dialog
    for the device lists, the microphone, the language, the browser script and the experimental
    options. The interface font is Manrope; if you have bought Gilroy, the original's typeface, add

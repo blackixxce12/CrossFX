@@ -374,6 +374,14 @@ The settings file gains `audio_mode_notice` (absent in a 1.0 file, `checked` in 
 `shown` or `checked` once decided), `known_processors` (the programs the user told CrossFX to step
 aside for) and `fxvad_restart_seen`, each written only when set.
 
+A notice is kept as what it says, not as a finished text (`Words`, `crossfx-app/src/app/words.rs`):
+the standing and the kept notices, the desktop alerts that wait for a window and the lines of the
+diagnostics are put into words when they are shown, in the language in force then. When Settings or
+`--language` changes the language, `App::language_changed` makes the tray's labels, the browser
+summary and the notice that is up in the new language, its time and its button kept, or takes the
+notice down if its words cannot follow; the audio engine, which heard of the notice when it was
+raised, is not told again.
+
 ### The virtual devices and the default devices
 
 CrossFX stands on a virtual playback device that is installed. The Windows backend

@@ -8,12 +8,14 @@ whose entries keep the names of their time. The format follows
 ## [Unreleased]
 
 CrossFX 1.1.1 is a release of fixes and comforts. It adds global keyboard shortcuts, an update check
-that runs only if you allow it, a diagnostics file you can save for a bug report and a double-click
-that resets a slider, and it gives the sound back to a monitor, a dock or a headset that went to
-sleep and returned. On Windows it also tells you when the speakers or headphones it plays to are
-muted or at 0 % and where to switch spatial sound on. It is built with Rust 1.100.1 and the newest
-versions of its libraries. It reads the settings and files of 1.0 and 1.1.0 as they are, and what it
-writes stays readable by 1.1.0: every new key is written only when it is set.
+that runs only if you allow it, a diagnostics file you can save for a bug report, a double-click
+that resets a slider, a minimise button that minimises the window (only the close button hides it to
+the tray) and a hint, on the speed modes, for when the browser script does not answer, and it gives
+the sound back to a monitor, a dock or a headset that went to sleep and returned. On Windows it also
+tells you when the speakers or headphones it plays to are muted or at 0 % and where to switch
+spatial sound on. It is built with Rust 1.100.1 and the newest versions of its libraries. It reads
+the settings and files of 1.0 and 1.1.0 as they are, and what it writes stays readable by 1.1.0:
+every new key is written only when it is set.
 
 ### Added
 - **Global keyboard shortcuts.** Settings > General > Keyboard shortcuts runs six commands: "Turn
@@ -119,7 +121,6 @@ writes stays readable by 1.1.0: every new key is written only when it is set.
   pixels higher than in 1.1.0, as level as the Latin letters beside it. A focused text field on
   Wayland no longer makes the window repaint all the time, and on Windows 10 before 1809 the tray
   menu no longer calls undocumented functions of the theme library, which could crash it.
-
 - **The minimise button minimises the window; the close button hides it to the tray.** In 1.1.0 both
   did the latter. The window now stays in the taskbar and comes back from there, with Alt+Tab, from
   the tray, with a keyboard shortcut, with `crossfx --show` or by starting CrossFX again, and the

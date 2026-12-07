@@ -1407,6 +1407,13 @@ hides to tray (`FxMainWindow.cpp:608-616`). Three distinct behaviours — keep a
 - `SW_MINIMIZE` → `Window::set_minimized(true)` (xdg_toplevel.set_minimized). Hyprland
   has no minimise concept and will ignore it; consider mapping the minimise button to
   "hide to tray" on compositors without minimise support, behind a setting.
+  *CrossFX 1.1.1 does so, without a setting:* `minimise_action(minimises, tray)` in `main.rs`
+  minimises the window on Windows and on the desktops named in `desktop_minimises` (KDE, GNOME,
+  XFCE, Cinnamon, MATE, LXQt, LXDE, Budgie, Pantheon, Unity, Deepin, UKUI, COSMIC), hides it to the
+  tray on a tiling compositor or an unknown desktop while a tray icon is there, and minimises it
+  when there is none. The ✕ hides to the tray, so the three behaviours stay three; the tooltip of
+  each button says which it is ("Minimize", "Hide to the tray", and "Close" while no tray icon is
+  there).
 
 ### 7.2 Launch on system startup
 
