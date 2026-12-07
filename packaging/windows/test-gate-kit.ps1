@@ -111,6 +111,93 @@ Test-Case 'every .ps1 of the kit parses in Windows PowerShell 5.1' {
     }
 }
 
+# ---- files another process holds open (CI run 47718871379, T-C15: tc15-shared-read) ----
+
+# Starts a Windows PowerShell that opens $path for appending as CrossFX's crash guard opens
+# guard.log (Rust's OpenOptions: write access, sharing read, write and delete), writes $text, and
+# holds the file until $path.stop exists (60 s at most). Returns the process once the line is
+# written.
+function Start-FileHolder([string]$path, [string]$text) {
+    $script = Join-Path $WorkDir 'hold-file.ps1'
+    [System.IO.File]::WriteAllText($script, @'
+param([string]$Path, [string]$Text)
+$stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, [System.IO.FileShare]'ReadWrite, Delete')
+$bytes = (New-Object System.Text.UTF8Encoding $false).GetBytes($Text)
+$stream.Write($bytes, 0, $bytes.Length)
+$stream.Flush()
+[System.IO.File]::WriteAllText("$Path.ready", 'ready')
+$deadline = (Get-Date).AddSeconds(60)
+while (-not (Test-Path -LiteralPath "$Path.stop") -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+$stream.Dispose()
+'@)
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $holder = Start-Process -FilePath $powershell -ArgumentList @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "`"$script`"", '-Path', "`"$path`"", '-Text', "`"$text`"") -WindowStyle Hidden -PassThru
+    $deadline = (Get-Date).AddSeconds(30)
+    while (-not (Test-Path -LiteralPath "$path.ready") -and -not $holder.HasExited -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+    if (-not (Test-Path -LiteralPath "$path.ready")) {
+        Stop-FileHolder $holder $path
+        throw "the holder of $path did not start"
+    }
+    return $holder
+}
+
+function Stop-FileHolder($holder, [string]$path) {
+    [System.IO.File]::WriteAllText("$path.stop", 'stop')
+    if (-not $holder.WaitForExit(15000)) { Stop-Process -Id $holder.Id -Force -ErrorAction SilentlyContinue }
+}
+
+Test-Case 'the kit reads a file another process holds open for appending, as the crash guard holds guard.log' {
+    $path = Join-Path $WorkDir 'held-guard.log'
+    $line = 'guard: the parent ended with 0xc0000409 after 61 s; repair none, restart true'
+    $holder = Start-FileHolder $path $line
+    try {
+        # What C4-first-start and every read of a live writer's file did before: refused.
+        $refused = $null
+        try { [void][System.IO.File]::ReadAllText($path) } catch { $refused = $_.Exception }
+        if ($null -eq $refused) { throw 'ReadAllText read a file another process holds open for writing; this case proves nothing here' }
+        if ($refused.InnerException -isnot [System.IO.IOException] -and $refused -isnot [System.IO.IOException]) { throw "ReadAllText failed otherwise: $($refused.Message)" }
+        Assert-Equal $line (Read-KitSharedText $path) 'Read-KitSharedText'
+        Assert-Equal $line ((New-Object System.Text.UTF8Encoding $false).GetString((Read-KitSharedBytes $path))) 'Read-KitSharedBytes'
+        Assert-Equal (Get-KitTextSha256 $line) (Get-KitSha256 $path) 'Get-KitSha256'
+        # Held by the reader too, the file can still be renamed, as a guard rotates guard.log.
+        $reader = Open-KitSharedRead $path
+        try {
+            [System.IO.File]::Move($path, "$path.old")
+        } finally {
+            $reader.Dispose()
+        }
+        Assert-Equal $line (Read-KitSharedText "$path.old") 'the renamed file'
+    } finally {
+        Stop-FileHolder $holder $path
+    }
+    # Text decodes as ReadAllText decodes it: UTF-16 with its byte order mark (msiexec's verbose
+    # log), UTF-8 with and without one.
+    $utf16 = Join-Path $WorkDir 'msiexec-like.log'
+    [System.IO.File]::WriteAllText($utf16, "=== Verbose logging started`r`nProperty(S): FXVAD = 1`r`n", [System.Text.Encoding]::Unicode)
+    $utf8 = Join-Path $WorkDir 'utf8-bom.txt'
+    [System.IO.File]::WriteAllText($utf8, "record_id = `"x`"`n", (New-Object System.Text.UTF8Encoding $true))
+    $plain = Join-Path $WorkDir 'utf8-plain.txt'
+    [System.IO.File]::WriteAllBytes($plain, [byte[]](0x61, 0xC3, 0xA9, 0x0A))
+    foreach ($file in @($utf16, $utf8, $plain)) {
+        Assert-Equal ([System.IO.File]::ReadAllText($file)) (Read-KitSharedText $file) (Split-Path -Leaf $file)
+    }
+}
+
+Test-Case 'kit-step.ps1 and kit-common.ps1 read files only through the shared reads' {
+    foreach ($name in @('kit-step.ps1', 'kit-common.ps1')) {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $kitDir $name), [ref]$tokens, [ref]$errors)
+        $calls = @($ast.FindAll({
+                    param($node)
+                    $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $node.Static -and
+                    $node.Expression.TypeName.FullName -match '^(System\.)?IO\.File$' -and
+                    $node.Member.Value -match '^(ReadAllText|ReadAllLines|ReadAllBytes|ReadLines|OpenRead|OpenText)$'
+                }, $true) | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" })
+        if ($calls.Count -gt 0) { throw "$name reads a file sharing it for reading only: $($calls -join '; ')" }
+    }
+}
+
 Test-Case 'kit-step.ps1 dispatches exactly the steps' {
     $text = [System.IO.File]::ReadAllText((Join-Path $kitDir 'kit-step.ps1'))
     $table = $text.Substring($text.IndexOf('$table = @{'))

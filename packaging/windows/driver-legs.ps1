@@ -369,7 +369,7 @@ function Invoke-Uninstall([string]$log) {
 
 function Get-LogText([string]$log) {
     Assert (Test-Path -LiteralPath $log -PathType Leaf) "no log at $log"
-    return [System.IO.File]::ReadAllText($log)
+    return (Read-SharedText $log)
 }
 
 # What every leg starts from: no CrossFX, no FxSound, no FXVAD devnode, no fxvad.inf package, no
@@ -490,7 +490,7 @@ function Use-CiHelper([string]$name) {
     Copy-Item -LiteralPath $CiHelper -Destination $installed -Force
     $out = Join-Path $LogDir "$name-ci-helper-version.txt"
     $code = Invoke-Helper '--version' $out
-    $said = ([System.IO.File]::ReadAllText($out)).Trim()
+    $said = (Read-SharedText $out).Trim()
     Assert ($code -eq 0 -and $said.Contains($CiOnlyMarker)) "${name}: the helper at the helper's path says '$said', not the CI-only build's line"
     Write-Host "  ${name}: the CI-only helper at the helper's path: $said"
 }
@@ -1043,7 +1043,7 @@ if ($Leg -contains 'T-C6') {
     $recordFile = Join-Path $LogDir "$name-foreign-instance.txt"
     $code = Invoke-ForeignTool "create `"$recordFile`"" (Join-Path $LogDir "$name-create.txt")
     Assert ($code -eq 0) "${name}: the tool's create exited with $code"
-    $instance = ([System.IO.File]::ReadAllText($recordFile)).Trim()
+    $instance = (Read-SharedText $recordFile).Trim()
     $devnodes = @(Get-FxvadDevnodes)
     Assert ($devnodes.Count -eq 1 -and $devnodes[0] -eq $instance) "${name}: the tool recorded '$instance', the devnodes are $($devnodes -join ', ')"
     Write-PnpListing "$name-foreign"
@@ -1412,7 +1412,7 @@ if ($Leg -contains 'T-C15') {
         return @($seen.Values | Where-Object { $_.Line -match '\s--after-crash(\s|$)' })
     }
     function Get-GuardLogText {
-        if (Test-Path -LiteralPath $guardLog) { return [System.IO.File]::ReadAllText($guardLog) }
+        if (Test-Path -LiteralPath $guardLog) { return (Read-SharedText $guardLog) }
         return ''
     }
 
@@ -1469,10 +1469,10 @@ if ($Leg -contains 'T-C15') {
         # 6. W7's rows: N11's line in the restarted instance's log and last-panic.txt.
         if ($N11Line) {
             Assert ($N11Log -and (Test-Path -LiteralPath $N11Log -PathType Leaf)) "${name}: no log $N11Log for N11's line"
-            Assert ([System.IO.File]::ReadAllText($N11Log).Contains($N11Line)) "${name}: the restarted instance did not log N11 ('$N11Line')"
+            Assert ((Read-SharedText $N11Log).Contains($N11Line)) "${name}: the restarted instance did not log N11 ('$N11Line')"
             $lastPanic = Join-Path $localDir 'last-panic.txt'
             Assert (Test-Path -LiteralPath $lastPanic -PathType Leaf) "${name}: no $lastPanic"
-            Assert ([System.IO.File]::ReadAllText($lastPanic).Contains('crash-test build: deliberate panic')) "${name}: $lastPanic does not hold the crash-test panic's message"
+            Assert ((Read-SharedText $lastPanic).Contains('crash-test build: deliberate panic')) "${name}: $lastPanic does not hold the crash-test panic's message"
             Write-Host '  N11 logged; last-panic.txt holds the panic'
         } else {
             $note = "${name}: N11's line and last-panic.txt are not asserted yet: both come with W7 (the panic hook and the notice)"
@@ -1503,16 +1503,52 @@ if ($Leg -contains 'T-C15') {
         $decisions = [regex]::Matches((Get-GuardLogText), 'guard: the parent ended with 0xc0000409 after \d+ s; repair \w+, restart (true|false)')
         Assert ($decisions.Count -eq 2) "${name}: the guard's log gives $($decisions.Count) decisions on a panic, not 2"
         Assert ($decisions[1].Groups[1].Value -eq 'false') "${name}: the second panic was to be restarted"
-        $running = @(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'")
-        Assert ($running.Count -eq 0) "${name}: crossfx.exe still runs: $(@($running | ForEach-Object { $_.CommandLine }) -join '; ')"
+        # 9. Every crossfx.exe the leg saw is one it accounts for, and none of them runs on. Besides
+        #    the instances, their guards and the --watch call, a crash shows one more process:
+        #    when a process dies of a fail-fast exception (0xC0000409), Windows Error Reporting
+        #    takes its dump from a reflection, a clone the dying process makes of itself
+        #    (RtlCreateProcessReflection), so its parent is the crashed instance and its image and
+        #    command line are that instance's. The clone runs none of CrossFX's code and ends with
+        #    the dump, whenever Windows Error Reporting is done with it (CI run 47718871379: 7000,
+        #    parent 7852, "--hide", seen as 7852 panicked). Anything else - a second --hide
+        #    instance a CrossFX started itself, a second restart - fails the leg, and so does any
+        #    of the leg's own processes still running.
+        $known = @($first.Id, $firstGuard.Id, $restart.Id, $restartGuard.Id, $watch.Id, $second.Id, $secondGuard.Id)
+        function Test-Reflection($p) {
+            if ($null -eq $p -or @($first.Id, $second.Id) -notcontains $p.Parent -or -not $seen.ContainsKey($p.Parent)) { return $false }
+            $crashed = $seen[$p.Parent]
+            return ($p.Line -ceq $crashed.Line -and $p.Image -ieq $exe -and $p.Started -ge $crashed.Started.AddSeconds(55))
+        }
+        $deadline = (Get-Date).AddSeconds(30)
+        do {
+            Update-Seen
+            $running = @(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'" | Where-Object { -not (Test-Reflection $seen[[int]$_.ProcessId]) })
+            if ($running.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 500
+        } while ((Get-Date) -lt $deadline)
+        Assert ($running.Count -eq 0) "${name}: crossfx.exe still runs 30 s on: $(@($running | ForEach-Object { "$($_.ProcessId) (parent $($_.ParentProcessId)) $($_.CommandLine)" }) -join '; ')"
+        foreach ($p in @($seen.Values | Where-Object { $known -notcontains $_.Id } | Sort-Object Id)) {
+            Assert (Test-Reflection $p) "${name}: crossfx.exe $($p.Id) (parent $($p.Parent), started $($p.Started.ToString('HH:mm:ss'))) is none of the leg's processes and no crash's reflection: $($p.Line)"
+            Write-Host "  $($p.Id): Windows Error Reporting's reflection of the crashed instance $($p.Parent), for its dump$(if (Test-Alive $p.Id) { ' (still there; ended below)' })"
+        }
         Write-Host '  a second panic within 10 minutes of the restart: no restart (two panics in all)'
     } finally {
-        foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'")) {
+        $left = @(Get-CimInstance Win32_Process -Filter "Name = 'crossfx.exe'")
+        foreach ($p in $left) {
             Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
         }
+        foreach ($p in $left) {
+            Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+        }
+        # Copied through a shared read: a guard still ending may hold guard.log, and a failure
+        # here must not hide the leg's own.
         foreach ($file in @($guardLog, $mark)) {
             if (Test-Path -LiteralPath $file) {
-                Copy-Item -LiteralPath $file -Destination (Join-Path $LogDir "$name-$(Split-Path -Leaf $file)")
+                try {
+                    [System.IO.File]::WriteAllBytes((Join-Path $LogDir "$name-$(Split-Path -Leaf $file)"), (Read-SharedBytes $file))
+                } catch {
+                    Write-Warning "${name}: $file not copied into the logs: $($_.Exception.Message)"
+                }
             }
         }
     }

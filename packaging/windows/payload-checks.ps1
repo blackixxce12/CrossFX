@@ -23,6 +23,46 @@ function Get-FileSha256([string]$path) {
     return (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+# ------------------------------------------------- reads of files another process may hold open
+
+# Reads of a file whose writer may still run: CrossFX's crash guard keeps guard.log open for
+# appending for as long as it runs, a CrossFX started with its output redirected holds that log,
+# and msiexec or a setup program may still hold its log. .NET's File.ReadAllText, ReadAllLines
+# and ReadAllBytes open a file sharing it for reading only, which Windows refuses while another
+# handle has it open for writing ("being used by another process"; CI run 47718871379, T-C15).
+# These share it for reading, writing and deleting (the guard renames guard.log to guard.old.log),
+# and decode text as ReadAllText does: UTF-8 unless a byte order mark says otherwise.
+# driver-legs.ps1 reads every such file through them; test-payload-checks.ps1 holds a file open
+# for appending in another process, as the guard does, and reads it through them.
+function Open-SharedRead([string]$path) {
+    return [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+}
+
+function Read-SharedText([string]$path) {
+    $stream = Open-SharedRead $path
+    try {
+        $reader = New-Object System.IO.StreamReader -ArgumentList $stream, (New-Object System.Text.UTF8Encoding $false), $true
+        try {
+            return $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Read-SharedBytes([string]$path) {
+    $stream = Open-SharedRead $path
+    try {
+        $buffer = New-Object System.IO.MemoryStream
+        $stream.CopyTo($buffer)
+        return , $buffer.ToArray()
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 # ---------------------------------------------------------------- the PE images' tables (T-B6)
 
 # The parts of a PE image the checks read: its bytes, whether it is PE32+, its data directories

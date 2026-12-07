@@ -163,7 +163,7 @@ function New-KitDirectorySecurity {
 }
 
 function Read-KitListText([string]$path) {
-    $bytes = [System.IO.File]::ReadAllBytes($path)
+    $bytes = Read-KitSharedBytes $path
     return (New-Object System.Text.UTF8Encoding $false, $true).GetString($bytes)
 }
 
@@ -234,7 +234,7 @@ function Read-KitStepOutput([string]$label, [switch]$Required) {
         }
         return $null
     }
-    return ([System.IO.File]::ReadAllText($path) | ConvertFrom-Json)
+    return ((Read-KitSharedText $path) | ConvertFrom-Json)
 }
 
 function Get-KitStepFacts([string]$label, [switch]$Required, [switch]$MustBeOk) {
@@ -270,7 +270,7 @@ function Invoke-KitCapture([string]$file, [string[]]$arguments, [string]$outFile
     if (-not $process.WaitForExit($seconds * 1000)) {
         Stop-KitStep "$file $($arguments -join ' ') did not end within $seconds s"
     }
-    return @{ Code = $process.ExitCode; Out = [System.IO.File]::ReadAllText($outFile); Err = [System.IO.File]::ReadAllText($errFile) }
+    return @{ Code = $process.ExitCode; Out = (Read-KitSharedText $outFile); Err = (Read-KitSharedText $errFile) }
 }
 
 function Save-KitText([string]$name, [string]$text) {
@@ -350,7 +350,7 @@ function Read-KitLog([string]$path) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
         Stop-KitStep "no log at $path"
     }
-    return [System.IO.File]::ReadAllText($path)
+    return (Read-KitSharedText $path)
 }
 
 # A Windows Installer deferred action ran (driver-legs.ps1's Test-ActionRan).
@@ -792,7 +792,7 @@ function Invoke-A2Msi([string]$kind) {
 function Invoke-A2MsiUninstall {
     $kit = Get-KitInstallers
     $statePath = Join-Path $script:OutDir 'A2-last-install.state'
-    $kind = if (Test-Path -LiteralPath $statePath -PathType Leaf) { ([System.IO.File]::ReadAllText($statePath)).Trim() } else { '' }
+    $kind = if (Test-Path -LiteralPath $statePath -PathType Leaf) { (Read-KitSharedText $statePath).Trim() } else { '' }
     if (@('interactive', 'silent') -notcontains $kind) {
         Stop-KitStep 'no A2 install has run yet'
     }
@@ -917,7 +917,7 @@ function Assert-BackupIntact([string]$folder) {
     if (-not (Test-Path -LiteralPath $listPath -PathType Leaf)) {
         Stop-KitStep "$folder has no backup-sha256.txt"
     }
-    $listed = ConvertFrom-KitFolderHashList ([System.IO.File]::ReadAllText($listPath))
+    $listed = ConvertFrom-KitFolderHashList (Read-KitSharedText $listPath)
     $now = Get-KitFolderHashes $folder @('backup-sha256.txt')
     foreach ($name in $listed.Keys) {
         if (-not $now.Contains($name) -or $now[$name] -ne $listed[$name]) {
@@ -1320,7 +1320,7 @@ function Read-C4Last {
     if (-not (Test-Path -LiteralPath $path)) {
         Stop-KitStep 'no C4 install has run yet'
     }
-    return ([System.IO.File]::ReadAllText($path) | ConvertFrom-Json)
+    return ((Read-KitSharedText $path) | ConvertFrom-Json)
 }
 
 function Invoke-C4Install([string]$kind) {
@@ -1399,7 +1399,7 @@ function Invoke-C4FirstStart {
     do {
         Start-Sleep -Seconds 1
         if (Test-Path -LiteralPath $mark -PathType Leaf) {
-            $found = [regex]::Match([System.IO.File]::ReadAllText($mark), '(?m)^record_id\s*=\s*"([^"]*)"')
+            $found = [regex]::Match((Read-KitSharedText $mark), '(?m)^record_id\s*=\s*"([^"]*)"')
             if ($found.Success) { $named = $found.Groups[1].Value.Trim() }
         }
     } while ($named -ine $recordId -and (Get-Date) -lt $deadline)
@@ -1409,7 +1409,7 @@ function Invoke-C4FirstStart {
     $effective = [string](Get-KitValue (Get-KitValue $status 'audio_mode' $null) 'effective' '')
     $oneShot = @()
     if ($started -and (Test-Path -LiteralPath $logFile)) {
-        $oneShot = [string[]]@([System.IO.File]::ReadAllText($logFile) -split "`r?`n" | Where-Object { $_ -match "setup left the|role_kept_on_fxvad|account that installed it" })
+        $oneShot = [string[]]@((Read-KitSharedText $logFile) -split "`r?`n" | Where-Object { $_ -match "setup left the|role_kept_on_fxvad|account that installed it" })
     }
     foreach ($line in $oneShot) { Write-KitLine "  one-shot: $line" }
     $on = @($after.roles_on_fxvad)
@@ -1501,7 +1501,7 @@ function Invoke-D1Reinstall {
 
 function ConvertTo-KitRegText([string]$path) {
     if (-not (Test-Path -LiteralPath $path)) { return '' }
-    return ([System.IO.File]::ReadAllText($path)).Replace("`r`n", "`n").Trim()
+    return (Read-KitSharedText $path).Replace("`r`n", "`n").Trim()
 }
 
 function Invoke-D2Restore {
@@ -1559,7 +1559,7 @@ function Invoke-D2Restore {
     # HKCU\Software\DFX: a differing one is imported back. The HKLM DFX keys: compared only, a
     # difference reported, never imported (the reinstall wrote DFX\23\devices for the endpoint it
     # made, whose id may be new; design section 8, Phase D step 9; wave 5 fix round 1, pb2).
-    $exports = @([System.IO.File]::ReadAllText((Join-Path $folder 'exports.json')) | ConvertFrom-Json)
+    $exports = @((Read-KitSharedText (Join-Path $folder 'exports.json')) | ConvertFrom-Json)
     $regLeft = @()
     $hklmDiffer = @()
     foreach ($export in $exports) {
@@ -1571,7 +1571,7 @@ function Invoke-D2Restore {
             Write-KitLine "  ${shown}: as saved"
             continue
         }
-        $keys = @(Get-RegFileKeys ([System.IO.File]::ReadAllText($savedFile)))
+        $keys = @(Get-RegFileKeys (Read-KitSharedText $savedFile))
         $outside = @($keys | Where-Object { -not (Test-RegKeyRestorable $_) })
         if ($keys.Count -eq 0 -or $outside.Count -gt 0) {
             if ([string]$export.key -like 'HKLM\*') {
@@ -1599,7 +1599,7 @@ function Invoke-D2Restore {
     Set-KitFact 'registry_left' ([string[]]$regLeft)
     Set-KitFact 'hklm_dfx_differences' ([string[]]$hklmDiffer)
     # The Run value, set back to its recorded data.
-    $runs = [System.IO.File]::ReadAllText((Join-Path $folder 'run-values.json')) | ConvertFrom-Json
+    $runs = (Read-KitSharedText (Join-Path $folder 'run-values.json')) | ConvertFrom-Json
     foreach ($hiveName in @('hkcu', 'hklm')) {
         $saved = Get-KitValue $runs $hiveName $null
         $hive = if ($hiveName -eq 'hkcu') { [Microsoft.Win32.RegistryHive]::CurrentUser } else { [Microsoft.Win32.RegistryHive]::LocalMachine }
@@ -1672,7 +1672,7 @@ function Invoke-D8Check {
     Add-KitCheck "FxSound Speakers is back: one $FxvadHardwareId devnode without a problem" ($nodes.Count -eq 1 -and [int]$nodes[0].problem -eq 0) "$(@($nodes | ForEach-Object { "$($_.instance) $($_.name) problem $($_.problem)" }) -join '; ')"
     Add-KitCheck 'its endpoint is there (found by name, its id may be new)' (@($state.fxvad_endpoints).Count -ge 1) "$(@($state.fxvad_endpoints | ForEach-Object { "$($_.id) $($_.name)" }) -join '; ')"
     Add-KitCheck "the original's $FxvadInfName package is staged again" (@($state.packages).Count -ge 1) "$((Get-PackageList $state) -join ', ')"
-    $runs = [System.IO.File]::ReadAllText((Join-Path $folder 'run-values.json')) | ConvertFrom-Json
+    $runs = (Read-KitSharedText (Join-Path $folder 'run-values.json')) | ConvertFrom-Json
     $runNow = Read-RunValue ([Microsoft.Win32.RegistryHive]::CurrentUser)
     Add-KitCheck "the Run value $FxsoundRunValueName is as recorded" ($runNow.present -eq [bool]$runs.hkcu.present -and (-not $runNow.present -or $runNow.data -ceq [string]$runs.hkcu.data))
     Add-KitCheck 'no CrossFX and no CrossFX record' (@($state.crossfx_entries).Count -eq 0 -and $null -eq $state.record)
@@ -1701,7 +1701,7 @@ function Invoke-RecordRows {
         if (-not $form.Success) {
             continue
         }
-        $o = [System.IO.File]::ReadAllText($file.FullName) | ConvertFrom-Json
+        $o = (Read-KitSharedText $file.FullName) | ConvertFrom-Json
         $label = [string](Get-KitValue $o 'label' '')
         if (-not $label) {
             continue
@@ -1720,9 +1720,9 @@ function Invoke-RecordRows {
         foreach ($run in $earlier[$label]) { Write-KitLine "  an earlier run of $label was not ok: $run" }
     }
     $verdictPath = Join-Path $script:OutDir 'tone-verdict.txt'
-    $verdict = if (Test-Path -LiteralPath $verdictPath -PathType Leaf) { [System.IO.File]::ReadAllText($verdictPath) } else { '' }
+    $verdict = if (Test-Path -LiteralPath $verdictPath -PathType Leaf) { (Read-KitSharedText $verdictPath) } else { '' }
     Write-KitLine "the tone's verdict (out\tone-verdict.txt): $(ConvertFrom-KitToneVerdict $verdict)"
-    $info = [System.IO.File]::ReadAllText((Get-KitFile $KitInfoName))
+    $info = (Read-KitSharedText (Get-KitFile $KitInfoName))
     $rows = New-KitRecordRows $outputs $info $earlier $verdict
     $path = Save-KitText 'record-rows.toml' $rows.Text
     foreach ($id in $rows.Rows.Keys) {
@@ -1745,7 +1745,7 @@ function Invoke-RemoveKit {
         if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
             Stop-KitStep "no ${KitBackupCopiedMarker}: the backup has not been copied out and checked yet"
         }
-        $text = [System.IO.File]::ReadAllText($marker)
+        $text = (Read-KitSharedText $marker)
         foreach ($backup in $backups) {
             $list = Join-Path $backup.FullName 'backup-sha256.txt'
             if (-not (Test-Path -LiteralPath $list)) {

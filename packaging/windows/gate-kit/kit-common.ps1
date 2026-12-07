@@ -160,7 +160,7 @@ function ConvertTo-KitAscii([string]$text) {
 }
 
 function Get-KitSha256([string]$path) {
-    $stream = [System.IO.File]::OpenRead($path)
+    $stream = Open-KitSharedRead $path
     try {
         $sha = [System.Security.Cryptography.SHA256]::Create()
         try {
@@ -168,6 +168,43 @@ function Get-KitSha256([string]$path) {
         } finally {
             $sha.Dispose()
         }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+# Reads of a file whose writer may still run: a CrossFX the kit started with its output redirected
+# holds its log (C4-first-start), CrossFX's crash guard keeps guard.log open for appending, and
+# msiexec or a setup program may still hold its log. .NET's File.ReadAllText and ReadAllBytes
+# open a file sharing it for reading only, which Windows refuses while another handle has it open
+# for writing ("being used by another process"; CI run 47718871379, T-C15). These share it for
+# reading, writing and deleting, and decode text as ReadAllText does: UTF-8 unless a byte order
+# mark says otherwise (msiexec's verbose logs are UTF-16). kit-step.ps1 reads every file through
+# them; test-gate-kit.ps1 holds a file open for appending in another process and reads it so.
+function Open-KitSharedRead([string]$path) {
+    return [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+}
+
+function Read-KitSharedText([string]$path) {
+    $stream = Open-KitSharedRead $path
+    try {
+        $reader = New-Object System.IO.StreamReader -ArgumentList $stream, (New-Object System.Text.UTF8Encoding $false), $true
+        try {
+            return $reader.ReadToEnd()
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Read-KitSharedBytes([string]$path) {
+    $stream = Open-KitSharedRead $path
+    try {
+        $buffer = New-Object System.IO.MemoryStream
+        $stream.CopyTo($buffer)
+        return , $buffer.ToArray()
     } finally {
         $stream.Dispose()
     }
