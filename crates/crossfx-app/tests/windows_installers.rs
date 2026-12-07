@@ -900,6 +900,18 @@ fn the_packages_driver_steps_are_1_1_0s() {
     ] {
         assert!(lead.contains(wanted), "{lead}");
     }
+    // The source by tag and commit, as the setup program's driver page has it (section 12.4; the
+    // feature's description has no room for it): crossfx.iss's two defines, which
+    // fxvad_manifest.rs holds to manifest.toml.
+    let iss = text("crossfx.iss");
+    let source = format!(
+        "Its source as published by FxSound LLC: \
+         https://github.com/fxsound2/fxsound-driver/tree/{} (commit {}); the shipped binary was \
+         built by FxSound LLC in 2021 and predates that tag.",
+        define(&iss, "FxvadSourceTag"),
+        define(&iss, "FxvadSourceCommit")
+    );
+    assert!(lead.contains(&source), "{lead}");
     assert!(build.contains("'-d', \"HelperFile=$helper\","));
 }
 

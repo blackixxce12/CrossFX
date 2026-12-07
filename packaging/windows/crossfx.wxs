@@ -225,7 +225,8 @@
              feature (and orphan it). ADDLOCAL=ALL passes over a Level 0 that a condition sets;
              the helper still refuses there (exits 3 and 11).
            The description fits the wizard's box, five lines of some 35 characters, which cuts
-           the rest of a longer one; the driver's source is in NOTICE.txt, which the package
+           the rest of a longer one; the driver's source is on the licence page
+           ($MsiDriverLicenceLead in build-windows.ps1), in NOTICE.txt, which the package
            installs beside the driver, and in the README.
            Memory integrity is no condition (the owner's decision of 2026-11-29). The two rows
            exclude each other: the Condition table defines no order between true rows, so the

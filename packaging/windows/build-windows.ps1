@@ -441,7 +441,7 @@ function Find-Wix {
 # with -d Fxvad=1) passes $MsiDriverLicenceLead as $lead: one paragraph before the
 # licence, the .msi's form of the setup program's LicenseLabel3 sentence (driver design rev 3,
 # section 3.5 item 4). No acceptance of the driver's terms is asked (A5).
-$MsiDriverLicenceLead = "This package also contains FxSound LLC's FxSound Audio Enhancer driver, a separate program under its own licences, which it installs as drivers\fxvad\LICENSE, license.rtf and NOTICE.txt in CrossFX's folder. Where this computer can use the driver, the page after this one lets you leave it out."
+$MsiDriverLicenceLead = "This package also contains FxSound LLC's FxSound Audio Enhancer driver, a separate program under its own licences, which it installs as drivers\fxvad\LICENSE, license.rtf and NOTICE.txt in CrossFX's folder. Its source as published by FxSound LLC: https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0 (commit 2771cd28); the shipped binary was built by FxSound LLC in 2021 and predates that tag. Where this computer can use the driver, the page after this one lets you leave it out."
 
 function ConvertTo-Rtf([string]$text, [string]$lead = '') {
     if ($lead) {
