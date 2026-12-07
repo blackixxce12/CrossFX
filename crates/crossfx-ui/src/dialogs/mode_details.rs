@@ -7,7 +7,7 @@
 //! scrollable and wrapped, since the dialog is where the text grows — every value on the selector's
 //! own panel is one line. It is part of the Settings window ([`super::settings::SettingsDialog`]
 //! draws it last, over a dimmed backdrop that takes the pointer), so that it is a window state of
-//! Settings alone: Escape and the ✕ close it and not Settings.
+//! Settings alone: Escape and the ✕ close it and not Settings. It opens at its top every time.
 
 use super::{ChromeResponse, DialogChrome, DialogResponse, frame_rect};
 use crate::AssetCache;
@@ -54,6 +54,19 @@ fn body_font() -> egui::FontId {
 #[must_use]
 pub fn text_width(content: Rect) -> f32 {
     content.width() - TEXT_INSET.x * 2.0 - SCROLL_BAR_ROOM
+}
+
+/// Whether the dialog opens with this frame: it was not drawn in the one before. Read off the
+/// frames rather than off its closing, since Settings can go with the dialog still open in it.
+fn just_opened(ui: &Ui, id: Id) -> bool {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let last = ui.data_mut(|d| {
+        let last = d.get_temp::<u64>(id);
+        d.insert_temp(id, frame);
+        last
+    });
+    // The same frame again is a second pass of it.
+    last.is_none_or(|last| last != frame && last + 1 != frame)
 }
 
 /// The dialog.
@@ -110,57 +123,59 @@ impl<'a> ModeDetailsPane<'a> {
         child.set_clip_rect(inner);
         let body = palette.color(FxColor::DefaultText);
         let heading = palette.color(FxColor::HighlightedText);
-        ScrollArea::vertical()
+        let mut text = ScrollArea::vertical()
             .id_salt(id.with("scroll"))
-            .auto_shrink([false, false])
-            .show(&mut child, |ui| {
-                ui.set_width(text_width(content));
-                ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
-                if let Some(name) = &self.details.heading {
-                    ui.label(
-                        RichText::new(name)
-                            .font(super::normal_font())
-                            .color(heading),
-                    );
+            .auto_shrink([false, false]);
+        // Opened at its top, wherever it was last scrolled to: egui keeps the position by id.
+        if just_opened(ui, id.with("drawn")) {
+            text = text.vertical_scroll_offset(0.0);
+        }
+        text.show(&mut child, |ui| {
+            ui.set_width(text_width(content));
+            ui.spacing_mut().item_spacing = vec2(0.0, 4.0);
+            if let Some(name) = &self.details.heading {
+                ui.label(
+                    RichText::new(name)
+                        .font(super::normal_font())
+                        .color(heading),
+                );
+                ui.add_space(6.0);
+            }
+            for block in &self.details.blocks {
+                if let Some(caption) = &block.caption {
                     ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(caption).font(caption_font()).color(heading),
+                        )
+                        .wrap(),
+                    );
                 }
-                for block in &self.details.blocks {
-                    if let Some(caption) = &block.caption {
-                        ui.add_space(6.0);
-                        ui.add(
+                if block.link {
+                    // The project's link look (`super::link`): the body's colour, underlined,
+                    // the pointing hand on hover; wrapped like the paragraphs.
+                    let clicked = ui
+                        .add(
                             egui::Label::new(
-                                RichText::new(caption).font(caption_font()).color(heading),
+                                RichText::new(&block.text)
+                                    .font(body_font())
+                                    .color(body)
+                                    .underline(),
                             )
+                            .wrap()
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked();
+                    response.push_if(clicked, ModeDetailsAction::OpenUrl(block.text.clone()));
+                } else {
+                    ui.add(
+                        egui::Label::new(RichText::new(&block.text).font(body_font()).color(body))
                             .wrap(),
-                        );
-                    }
-                    if block.link {
-                        // The project's link look (`super::link`): the body's colour, underlined,
-                        // the pointing hand on hover; wrapped like the paragraphs.
-                        let clicked = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(&block.text)
-                                        .font(body_font())
-                                        .color(body)
-                                        .underline(),
-                                )
-                                .wrap()
-                                .sense(Sense::click()),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked();
-                        response.push_if(clicked, ModeDetailsAction::OpenUrl(block.text.clone()));
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&block.text).font(body_font()).color(body),
-                            )
-                            .wrap(),
-                        );
-                    }
+                    );
                 }
-            });
+            }
+        });
         response
     }
 }

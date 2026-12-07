@@ -1037,6 +1037,72 @@ mod tests {
         }
     }
 
+    /// Where the dialog's first line is drawn, from the top of the window.
+    fn heading_top(harness: &mut Harness, state: &SettingsState, heading: &str) -> f32 {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, WINDOW_SIZE)),
+            ..Default::default()
+        };
+        let mut output = harness.ctx.run_ui(input, |ui| {
+            SettingsDialog::new(state).show(
+                ui,
+                outer(),
+                harness.palette,
+                &mut harness.assets,
+                &mut harness.icons,
+            );
+        });
+        let top = std::mem::take(&mut output.shapes)
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                Shape::Text(text) if text.galley.text() == heading => Some(text.pos.y),
+                _ => None,
+            })
+            .next_back();
+        output.drop_without_applying_deltas();
+        top.unwrap_or_else(|| panic!("no {heading:?} drawn"))
+    }
+
+    #[test]
+    fn the_details_dialogs_open_at_their_top_every_time() {
+        let mut harness = Harness::new();
+        let closed = state(AudioMode::Auto, Some(facts(true, true)));
+        // The first block under the heading is scrolled with it, and is drawn in the dialog alone.
+        for entry in [Entry::FxsoundOther, Entry::FxsoundCrossfx] {
+            let mut open = state(AudioMode::Auto, Some(facts(true, true)));
+            open.mode_details = Some(entry);
+            let first = crate::modes::details(entry, &open.modes).blocks[0]
+                .text
+                .clone();
+            harness.frame(&closed, vec![]);
+            let top = heading_top(&mut harness, &open, &first);
+            assert_eq!(heading_top(&mut harness, &open, &first), top);
+            // Scrolled a little, and the position holds while the dialog stays open.
+            let middle = outer().center();
+            harness.point(&open, middle);
+            harness.frame(
+                &open,
+                vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -30.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            for _ in 0..60 {
+                harness.frame(&open, vec![]);
+            }
+            let scrolled = heading_top(&mut harness, &open, &first);
+            assert!(scrolled < top - 10.0, "{entry:?}: {scrolled} after {top}");
+            assert_eq!(heading_top(&mut harness, &open, &first), scrolled);
+            // Closed and opened again: at its top, and it stays there.
+            harness.frame(&closed, vec![]);
+            assert_eq!(heading_top(&mut harness, &open, &first), top, "{entry:?}");
+            assert_eq!(heading_top(&mut harness, &open, &first), top, "{entry:?}");
+        }
+    }
+
     #[test]
     fn the_details_dialog_covers_settings_and_takes_escape_and_the_pointer_alone() {
         let rects = rects(pane());
