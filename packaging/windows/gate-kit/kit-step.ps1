@@ -1488,7 +1488,8 @@ function Invoke-D1Reinstall {
     }
     $installer = Get-FxsoundInstaller $d.Version
     $log = Join-Path $script:OutDir 'D1-fxsound-install.log'
-    $exit = Invoke-KitProcess $installer "/exenoui /qn /norestart /exelog `"$log`"" 30 "the original FxSound's $($d.Version) installer, silent"
+    # Its own options first, then Windows Installer's: the other order is "Invalid command line".
+    $exit = Invoke-KitProcess $installer "/exenoui /exelog `"$log`" /qn /norestart" 30 "the original FxSound's $($d.Version) installer, silent"
     Set-KitFact 'exit_code' $exit
     Set-KitFact 'already_installed' $false
     Add-KitCheck 'the installer exited with 0 or 3010' ($exit -eq 0 -or $exit -eq 3010) "$exit"

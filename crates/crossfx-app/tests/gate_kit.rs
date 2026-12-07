@@ -303,6 +303,20 @@ fn steps_that_start_with_the_phase_c_check() -> Vec<String> {
     steps
 }
 
+/// D1's command: the installer's own options, then Windows Installer's (the other order is its
+/// "Invalid command line", as the check of 2026-12-07 found), in the step and in the checklist.
+#[test]
+fn d1_gives_the_installers_own_options_first() {
+    let step = read(&kit_dir().join("kit-step.ps1"));
+    let checklist = russian_text("checklist-ru.md");
+    assert!(step.contains(
+        "Invoke-KitProcess $installer \"/exenoui /exelog `\"$log`\" /qn /norestart\" 30"
+    ));
+    assert!(checklist.contains(
+        "`fxsound_setup.exe /exenoui /exelog \"out\\D1-fxsound-install.log\" /qn /norestart`"
+    ));
+}
+
 #[test]
 fn section_14_sends_claude_to_no_step_that_refuses_over_a_leftover_devnode() {
     // pc8-r: the row for "D1 refuses over the driver's device left after T-M6" once told Claude to
