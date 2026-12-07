@@ -379,12 +379,14 @@ on there and install `curl`.
 **There is no sound.** When CrossFX is not processing, it says why: in the window and, on Windows,
 in the tray's tooltip, and `crossfx --status` prints it. The usual causes have an entry of their
 own below: no virtual playback device, the original FxSound running, a device in exclusive use.
-On Windows it also says when the speakers you hear are muted or at 0 % in Windows: while CrossFX
-plays, Windows' slider moves the virtual device, so it cannot unmute them, and the notice's button
-**Open Windows settings** goes to their page (CrossFX never changes a device's volume). If CrossFX
-says nothing is wrong, check that the output device picked in its window is the one you listen on.
-If the sound went silent after CrossFX was ended abnormally, choose your speakers again in
-Settings > System > Sound.
+On Windows it also says when the speakers or headphones it plays to are muted or at 0 % in Windows:
+while CrossFX plays, Windows' slider moves the virtual device, so it cannot unmute them, and the
+notice's button **Open Windows settings** goes to their page (CrossFX never changes their volume
+itself). Turn Windows' usual volume down first, then switch the mute off or raise the volume there a
+little at a time. CrossFX says this once; after that, look at the device's own volume and mute in
+Windows' sound settings, or run `crossfx --status`. If nothing is wrong there, check that the output
+device picked in CrossFX's window is the one you listen on. If the sound went silent after CrossFX
+was ended abnormally, choose your speakers again in Settings > System > Sound.
 
 **A monitor, a dock or a headset went away and came back.** While it is away CrossFX plays on the
 next device; when it returns, CrossFX gives the sound back to it, however low it ranks, unless you

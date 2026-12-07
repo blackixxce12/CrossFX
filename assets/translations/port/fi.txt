@@ -443,7 +443,7 @@ countries: fi
 "volume levelling" = "äänenvoimakkuuden tasoitus"
 "bass boost" = "basson tehostus"
 "virtual surround" = "virtuaalinen tilaääni"
-"If the sound is harsh or its volume jumps, try switching these effects off in the program of the device's maker." = "Jos ääni on kova tai sen voimakkuus vaihtelee, kokeile poistaa nämä tehosteet käytöstä laitteen valmistajan ohjelmassa."
+"If the sound is harsh or its volume jumps, try switching these effects off in the program of the device's maker." = "Jos ääni on terävä tai sen voimakkuus vaihtelee, kokeile poistaa nämä tehosteet käytöstä laitteen valmistajan ohjelmassa."
 "Voice Clarity is on for other programs; CrossFX takes this microphone without it" = "Voice Clarity on käytössä muille ohjelmille; CrossFX ottaa tämän mikrofonin ilman sitä"
 "Voice Clarity is on" = "Voice Clarity on käytössä"
 "Spatial sound is on at both %s and %s. Switch it off at %s." = "Tilaääni on käytössä sekä laitteessa ”%s” että laitteessa ”%s”. Poista se käytöstä laitteessa ”%s”."

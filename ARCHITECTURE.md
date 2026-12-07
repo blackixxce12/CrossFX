@@ -829,7 +829,8 @@ rule, each given its time and its facts, so that the tests need no device:
 - **`Telling`** lives in the application and says it once per silence: as the window's notice, which
   stands like the driver's notices N1 to N3 (`app/device_notices.rs`) until the device is heard
   (also counted after the first 5 seconds) or the lane stops or moves, and as a desktop notification
-  only when the lane found the device so; a mute made while the sound played waits for the window. A
+  only when the lane found the device so and "Hide notifications" is off; a mute made while the
+  sound played waits for the window, also when the lane's stream starts anew on the same device. A
   told silence is an entry `silent:<device label>` in `Settings::device_notices`, so that a user who
   keeps a device muted on purpose hears of it once. A lane restart does not bring the notice back.
   The list is written only when it has an entry, 1.1.0 ignores it, and an ordinary save merges it
@@ -848,10 +849,12 @@ Spatial sound (Windows Sonic, Dolby Atmos, DTS), the effects a device's maker in
 Clarity on a microphone work beside CrossFX, and CrossFX changes none of them: Windows does not let
 a program. It reads them (`crossfx_audio::device_effects()`, `wasapi/enhancers.rs` and
 `wasapi/com/effects.rs`) without administrator rights and without opening a stream: spatial sound
-and its formats through `SpatialAudioDeviceConfiguration`, Voice Clarity through
-`IAudioEffectsManager`, and the effects the maker declares and registers (their kinds and whose they
-are) from the device's properties. Before a `Windows.Media` class is used the code asks Windows
-whether it has the class, since the `windows` crate would otherwise look for
+and its format through `SpatialAudioDeviceConfiguration`, the kinds of effects that run through
+`AudioEffectsManager`, whose effects are installed from the device's `FxProperties` and the version
+information of the effects' files, and Voice Clarity through `AudioEffectsPackConfiguration`. The
+process keeps its multithreaded COM apartment from the first read on, as for the notifications
+(below), since these classes' factories are kept too. Before a `Windows.Media` class is used the
+code asks Windows whether it has the class, since the `windows` crate would otherwise look for
 `Windows.Media.Audio.dll` in CrossFX's own folder on an older Windows 10. A read that comes back
 late is taken, and no second one starts meanwhile. The facts are
 `crossfx_core::enhancers::EffectFacts`, every one an `Option`: **unknown is not "off"**, and a
@@ -864,11 +867,14 @@ the noise reduction): `SpatialTwice` (spatial sound at both devices of the outpu
 user is given, "switch spatial sound on at X and leave it off at Y", has its place in
 `enhancers::SPATIAL_PLACE`: at the real device, where it is applied after CrossFX, always heard and
 never twice, at the price that games and films in 5.1 or 7.1 reach the user as stereo (the dialog
-says so). The notice comes once a run, with the window in front, nothing over it and the lane having
-run for 10 seconds; its button opens the dialog (`dialogs/device_effects.rs`), which reads the
-effects again when it opens and when the window regains focus (`UiToAudio::ReadDeviceEffects`). A
-finding shown is an entry `<finding id>:<device label>` in `Settings::device_notices`, and "Keep"
-adds `<finding id>_kept:<device label>`, since a finding that was only shown keeps its buttons.
+says so). Each notice is told once for a device, and at most one of them in a run: with the window
+in front, nothing over it and the lane having run for 10 seconds. Windows does not say when an
+effect is switched, so the effects are read again first (`UiToAudio::ReadDeviceEffects`, whose
+number comes back as `DeviceEffects::answers`), and the notice comes only if the finding still
+holds. Its button opens the dialog (`dialogs/device_effects.rs`), which has the effects read again
+when it opens and when the window regains focus. A finding shown is an entry
+`<finding id>:<device label>` in `Settings::device_notices`, and "Keep" adds
+`<finding id>_kept:<device label>`, since a finding that was only shown keeps its buttons.
 `--status --json` gives `device_effects`, and `--self-test` the checks `output_levels` and
 `device_effects`, which cannot fail.
 

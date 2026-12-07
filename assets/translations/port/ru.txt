@@ -438,7 +438,7 @@ countries: ru
 "spatial sound off" = "пространственный звук выключен"
 "spatial sound: %s" = "пространственный звук: %s"
 "spatial sound on" = "пространственный звук включён"
-"working now: %s" = "сейчас работают: %s"
+"working now: %s" = "сейчас включено: %s"
 "installed effects: %s" = "установленные эффекты: %s"
 "equaliser" = "эквалайзер"
 "volume levelling" = "выравнивание громкости"

@@ -316,8 +316,9 @@ its label plus 24 points of padding, at most half the row, its right edge on the
 The rows under the title are full in every language (the reset button takes two lines in some), so
 the button takes no row of its own. It opens the dialog "Device effects" over the window; nothing
 of Windows is changed by it. The dialog gives the rule for spatial sound with the user's devices'
-names, a line for each playback device and microphone (spatial sound, the effects that run, whose
-effects are installed, Voice Clarity), the findings with the buttons "Open Windows settings" and
+names, a line for the device the user hears (spatial sound, the effects that run, whose effects are
+installed), one for the device CrossFX takes the sound from (spatial sound only), one for the chosen
+microphone when Voice Clarity is on there, the findings with the buttons "Open Windows settings" and
 "Keep", and a note when nothing is known yet; the notices of the two findings that raise one
 (spatial sound on at both devices, Voice Clarity beside CrossFX's noise reduction) carry the same
 button. The page is described in `docs/1.1.0-windows-audio.md`.

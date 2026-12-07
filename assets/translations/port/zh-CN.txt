@@ -445,7 +445,7 @@ countries: cn sg
 "bass boost" = "低音增强"
 "virtual surround" = "虚拟环绕声"
 "If the sound is harsh or its volume jumps, try switching these effects off in the program of the device's maker." = "如果声音刺耳或音量忽大忽小，请尝试在设备制造商的程序中关闭这些效果。"
-"Voice Clarity is on for other programs; CrossFX takes this microphone without it" = "其他程序已开启 Voice Clarity；CrossFX 获取此麦克风时不使用它"
+"Voice Clarity is on for other programs; CrossFX takes this microphone without it" = "Voice Clarity 对其他程序有效；CrossFX 获取此麦克风时不使用它"
 "Voice Clarity is on" = "已开启 Voice Clarity"
 "Spatial sound is on at both %s and %s. Switch it off at %s." = "“%s”和“%s”上都开启了空间音效。请在“%s”上将其关闭。"
 "Voice Clarity already cleans the microphone %s. Switch off either Voice Clarity or CrossFX's noise reduction." = "Voice Clarity 已在清理“%s”的声音。请关闭 Voice Clarity 或 CrossFX 的降噪功能（二选一即可）。"

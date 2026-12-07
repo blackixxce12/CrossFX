@@ -200,28 +200,34 @@ went with the sleep.
 NO SOUND?
 
 While CrossFX plays from the virtual device (the FxSound driver or a cable) to your speakers or
-headphones, the volume slider of Windows and the volume keys move the virtual device, not the real
-one. A real device that is muted or at 0 % in Windows therefore stays silent whatever you do with
-them; the original FxSound could leave a device so. About eight seconds after the sound should have
-reached such a device, CrossFX says "No sound: … is muted in Windows" (or "… is at 0% in
+headphones, the volume slider of Windows and the volume keys set the virtual device's volume, not
+the real one's. A real device that is muted or at 0 % in Windows therefore stays silent whatever you
+do with them; the original FxSound could leave a device so. About eight seconds after the sound
+should have reached such a device, CrossFX says "No sound: … is muted in Windows" (or "… is at 0% in
 Windows") in its window, with the button "Open Windows settings", which opens that device's page (on
-Windows 10, the Sound control panel): switch the mute off or raise the volume there. With the window
-hidden, CrossFX tells the desktop only if the device was already silent when the sound started. Each
-silence is told once, and CrossFX never changes a device's volume or mute itself. If it says
-nothing, check that the output device picked in its window is the one you listen on.
+Windows 10, the Sound control panel). Turn Windows' usual volume down first, then switch the mute
+off or raise the volume there a little at a time.
+
+With the window hidden, CrossFX shows a Windows notification only if the device was already silent
+when the sound started, and none while "Hide notifications" is on. It tells of each silence once. If
+it says nothing, look at the device's own mute and volume in Windows' sound settings, or run
+"C:\Program Files\CrossFX\crossfx.exe" --status in a Command Prompt: it has a real_output line while
+the device is muted or at 0 %. Check also that the output device picked in CrossFX's window is the
+one you listen on. CrossFX never changes a real device's volume or mute itself.
 
 SPATIAL SOUND
 
 Windows Sonic, Dolby Atmos, DTS and the like belong on one device. Settings > Audio > Device
 effects… (the button at the right of the title) says where, with your devices' names: on at the
 speakers you hear, off at the device CrossFX takes the sound from (the FxSound device or the cable);
-games and films in 5.1 or 7.1 then reach you as stereo. The window also gives, for every playback
-device, its spatial sound, the effects that run there and whose effects are installed, and for every
-microphone whether Voice Clarity is on. When spatial sound is on at both devices, or Voice Clarity
-and CrossFX's noise reduction clean the same microphone, a notice says so, once a run; "Keep" in the
-window leaves things as they are, and "Open Windows settings" there goes to the device's page.
-CrossFX only reads these settings, without administrator rights, and never changes them: Windows
-does not let a program.
+games and films in 5.1 or 7.1 then reach you as stereo. Under it the window gives, for the device
+you hear, its spatial sound, the effects that run there and whose effects are installed; for the
+device CrossFX takes the sound from, its spatial sound; and the chosen microphone when Voice Clarity
+is on there. When spatial sound is on at both devices, or Voice Clarity and CrossFX's noise
+reduction clean the same microphone, a notice says so, once for each device and at most one in a
+run; "Keep" in the window leaves things as they are, and "Open Windows settings" there goes to the
+device's page. CrossFX only reads these settings, without administrator rights, and never changes
+them: Windows does not let a program.
 
 WHAT IS IN THIS FOLDER
 
@@ -493,32 +499,39 @@ CrossFX сам не обновляется. Когда его окно появ�
 
 НЕТ ЗВУКА?
 
-Пока CrossFX играет с виртуального устройства (драйвера FxSound или кабеля) на ваши колонки или
-наушники, ползунок громкости Windows и клавиши громкости двигают виртуальное устройство, а не
-настоящее. Настоящее устройство, у которого в Windows выключен звук или громкость 0 %, поэтому
-молчит, что бы вы ни делали этими средствами; оригинальный FxSound мог оставить устройство в таком
-состоянии. Примерно через восемь секунд после того, как звук должен был дойти до такого устройства,
-CrossFX пишет в своём окне «Звука нет: в Windows у устройства „…“ выключен звук» (или «… громкость
-0 %») и показывает кнопку «Открыть параметры Windows», которая открывает страницу этого устройства
-(в Windows 10 — панель управления «Звук»): включите там звук или поднимите громкость. Если окно
-скрыто, CrossFX сообщает рабочему столу только о том, что устройство уже молчало, когда звук
-начался. О каждом молчании говорится один раз, а громкость и выключение звука у устройства CrossFX
-сам никогда не меняет. Если CrossFX ни о чём не сообщает, проверьте, что в его окне выбрано то
-устройство вывода, на котором вы слушаете.
+Пока CrossFX выводит звук с виртуального устройства (драйвера FxSound или кабеля) на ваши колонки
+или наушники, ползунок громкости Windows и клавиши громкости меняют громкость виртуального
+устройства, а не настоящего. Поэтому если у настоящего устройства в Windows выключен звук или
+громкость 0 %, звука не будет: обычный ползунок и клавиши тут не помогут. В таком состоянии
+устройство мог оставить оригинальный FxSound. Примерно через восемь секунд после того, как звук
+должен был дойти до такого устройства, CrossFX пишет в своём окне «Звука нет: в Windows у устройства
+„…“ выключен звук» (или «… громкость 0 %») и показывает кнопку «Открыть параметры Windows», которая
+открывает страницу этого устройства (в Windows 10 — панель управления «Звук»). Сначала убавьте
+обычную громкость Windows, затем включите там звук или понемногу поднимайте громкость.
+
+Если окно скрыто, CrossFX показывает уведомление Windows, только если устройство было без звука уже
+тогда, когда началось воспроизведение, и не показывает, если включён параметр «Скрыть уведомления».
+О каждом таком случае CrossFX сообщает один раз. Если он ни о чём не сообщает, проверьте в
+параметрах звука Windows, не выключен ли звук у самого устройства и какая у него громкость, или
+выполните в командной строке "C:\Program Files\CrossFX\crossfx.exe" --status: пока у устройства
+выключен звук или громкость 0 %, в ответе есть строка real_output. Проверьте также, что в окне
+CrossFX выбрано то устройство вывода, на котором вы слушаете. Сам CrossFX никогда не меняет
+громкость настоящего устройства и не включает и не выключает его звук.
 
 ПРОСТРАНСТВЕННЫЙ ЗВУК
 
 Windows Sonic, Dolby Atmos, DTS и подобное нужно включать на одном устройстве. «Настройки > Аудио >
 Эффекты устройств…» (кнопка справа от заголовка) подсказывает, на каком, с названиями ваших
 устройств: включить на колонках, которые вы слышите, и выключить на устройстве, с которого CrossFX
-берёт звук (устройство FxSound или кабель); игры и фильмы 5.1 и 7.1 тогда звучат в стерео. В окне
-для каждого устройства вывода указано, включён ли пространственный звук и в каком формате, какие
-эффекты работают и чьи эффекты установлены, а для каждого микрофона — включена ли Voice Clarity.
-Если пространственный звук включён на обоих устройствах или Voice Clarity и шумоподавление CrossFX
-очищают один и тот же микрофон, об этом один раз за запуск сообщает уведомление; кнопка «Оставить
-как есть» оставляет всё как есть, а «Открыть параметры Windows» в окне ведёт на страницу устройства.
-CrossFX эти параметры только читает, без прав администратора, и никогда не меняет: Windows не даёт
-этого программам.
+берёт звук (устройство FxSound или кабель); игры и фильмы 5.1 и 7.1 тогда звучат в стерео. Ниже в
+этом окне для устройства, которое вы слышите, указано, включён ли пространственный звук и в каком
+формате, какие эффекты работают и чьи эффекты установлены; для устройства, с которого CrossFX берёт
+звук, — включён ли пространственный звук; а выбранный микрофон показан, если на нём включена Voice
+Clarity. Если пространственный звук включён на обоих устройствах или Voice Clarity и шумоподавление
+CrossFX очищают звук одного и того же микрофона, об этом CrossFX сообщает один раз для каждого
+устройства и не больше одного раза за запуск; кнопка «Оставить как есть» в окне ничего не меняет, а
+«Открыть параметры Windows» ведёт на страницу устройства. CrossFX эти параметры только читает, без
+прав администратора, и никогда не меняет: Windows не даёт этого программам.
 
 СОДЕРЖИМОЕ ЭТОЙ ПАПКИ
 
