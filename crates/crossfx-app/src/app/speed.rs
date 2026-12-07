@@ -11,7 +11,9 @@
 //!   ([`crossfx_core::Settings::effective_speed_mode`]).
 //! - **The server** ([`crate::browser::Server`]) runs only in the primary instance, which asks for
 //!   it with [`App::serve_the_browser`]; it listens while the speed modes are shown and the
-//!   selected mode is not Normal, a script was seen before, or an install link is alive (§2.2).
+//!   selected mode is not Normal, a script was seen before, an install link is alive (§2.2), or
+//!   the user asked for the script this run ([`App::set_speed_mode_from_the_window`],
+//!   [`App::browser_link`]).
 //!   Every change of what it serves is published at once; the server itself coalesces rate and
 //!   strength changes to four a second (§2.2), so a slider drag may publish every frame.
 //! - **The gate** (§2.3, §4.5): the server tells the app its edges ([`BrowserEvent::Engaged`]);
@@ -38,9 +40,7 @@ use crate::browser::{
 };
 use crate::events::AppEvent;
 use crossfx_ui::dialogs::settings::SettingsState;
-use crossfx_ui::state::{
-    BrowserSummary, NoticeLink, SCRIPT_NEEDED_NOTICE, SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
-};
+use crossfx_ui::state::{BrowserSummary, NoticeLink, SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble};
 
 /// Why the command line and D-Bus refuse a mode while the speed modes are hidden (design §5.4).
 /// Plain English, as every refusal of theirs.
@@ -202,6 +202,11 @@ pub(super) struct BrowserLink {
     /// `browser.toml` was held by another program when its facts were to be read: a script may
     /// have been seen, so the server is wanted and its start reads the file again (pb3).
     facts_unread: bool,
+    /// The user asked for the browser script this run: pressed a greyed mode, or had an install,
+    /// check or copied link made. The server then listens for the rest of the run, since with the
+    /// modes greyed nothing else would let a script connect that was installed, or whose first
+    /// page came, after the link's ten minutes.
+    script_awaited: bool,
     /// Since when the running server has not been wanted (it lingers, [`SERVER_LINGER`]).
     unwanted_since: Option<Instant>,
     /// The output lane stands aside for the original FxSound (Windows): its warning was heard and
@@ -242,6 +247,7 @@ impl Default for BrowserLink {
             retry_at: None,
             facts: FileFacts::default(),
             facts_unread: false,
+            script_awaited: false,
             unwanted_since: None,
             original_running: false,
             reinstall_said: false,
@@ -463,6 +469,7 @@ impl App {
             && (self.settings.speed_mode != SpeedMode::Original
                 || self.script_seen() > 0
                 || self.browser.facts_unread
+                || self.browser.script_awaited
                 || self
                     .browser
                     .server
@@ -675,6 +682,46 @@ impl App {
         Ok(())
     }
 
+    /// Choose the speed mode from the window, the Lite menu or a tray (`--speed-mode` and D-Bus
+    /// call [`App::set_speed_mode`]). While no browser script has ever connected, a mode that
+    /// needs one is greyed there (the owner's decision of 2026-12-07): it is not chosen, and the
+    /// window says at once, every time, that the script is to be installed, with «Установить
+    /// скрипт…». The server starts listening for it, so that a script installed already connects,
+    /// and busy ports are found: then their own line is said, with no link that could not work.
+    ///
+    /// # Errors
+    /// As [`App::set_speed_mode`].
+    pub fn set_speed_mode_from_the_window(&mut self, mode: SpeedMode) -> Result<(), &'static str> {
+        if !self.speed_modes_hidden() {
+            self.reflect_speed();
+            if self.state.speed_mode_greyed(mode) {
+                self.browser.script_awaited = true;
+                // A start that failed is tried again for the click.
+                self.browser.retry_at = None;
+                self.refresh_speed();
+                // Asked again: the start may have read that a script was seen.
+                if self.state.speed_mode_greyed(mode) {
+                    self.say_script_needed();
+                    return Ok(());
+                }
+            }
+        }
+        self.set_speed_mode(mode)
+    }
+
+    /// The notice that the browser script is to be installed, with its link; with every port
+    /// busy, the line that says so instead: no script could connect, and an install link could
+    /// not be made (review ua5).
+    fn say_script_needed(&mut self) {
+        let browser = &self.state.browser;
+        let busy = browser.ports_busy;
+        let line = crossfx_ui::speed::script_needed_line_in(&crossfx_core::i18n::tr, browser);
+        self.raise_notice(line);
+        if !busy {
+            self.state.notice_link = Some(NoticeLink::BrowserScript);
+        }
+    }
+
     /// Set a rate mode's rate, snapped to its step and range (design §3.1). A change of the
     /// selected mode's rate is served (`version` moves, `mode_since` does not); any other only
     /// updates the setting.
@@ -713,8 +760,8 @@ impl App {
         }
     }
 
-    /// A fresh landing-page link of `kind` (design §5.2): the server starts for it if needed (a
-    /// live link keeps it listening).
+    /// A fresh landing-page link of `kind` (design §5.2): the server starts for it if needed, and
+    /// listens for the rest of the run.
     ///
     /// # Errors
     /// The speed modes are hidden, the server cannot listen, or the secrets cannot be saved.
@@ -743,6 +790,7 @@ impl App {
         let url = server
             .new_nonce(kind)
             .map_err(|err| format!("no link for the browser script: {err}"))?;
+        self.browser.script_awaited = true;
         self.refresh_speed();
         Ok(url)
     }
@@ -784,13 +832,18 @@ impl App {
         Ok(())
     }
 
-    /// The notice link buttons «Установить скрипт…» and «Обновить…» (design §5.2): an `install`
-    /// link opened in the browser. What went wrong is a translated notice; the details go to the
-    /// log.
-    pub(super) fn install_browser_script_from_the_window(&mut self) {
-        if let Err(err) = self.install_browser_script() {
-            let notice = self.browser_button_failed(&err);
-            self.raise_notice(notice);
+    /// The notice link buttons «Установить скрипт…» and «Обновить…» (design §5.2), and the tray's
+    /// install row: an `install` link opened in the browser. What went wrong is a translated
+    /// notice; the details go to the log. Returns whether it went well: the tray's failure is a
+    /// notice in a window that may be hidden, which the shell then shows.
+    pub fn install_browser_script_or_say(&mut self) -> bool {
+        match self.install_browser_script() {
+            Ok(()) => true,
+            Err(err) => {
+                let notice = self.browser_button_failed(&err);
+                self.raise_notice(notice);
+                false
+            }
         }
     }
 
@@ -859,6 +912,7 @@ impl App {
             script: status.script,
             oldest_script: status.oldest_script,
             script_seen: status.script_seen,
+            script_unknown: self.browser.facts_unread,
             last_seen_days: status.last_seen_days,
             reverb_trouble,
             port_line: self.browser_port_notice(),
@@ -867,6 +921,10 @@ impl App {
             managers: managers::recommended(managers::SCRIPTCAT_STATUS, &crossfx_core::i18n::tr),
             key_lost: self.browser.key_lost,
         };
+        // The trays grey the modes by it, and no event of theirs says it.
+        if browser.script_missing() != self.state.browser.script_missing() {
+            self.tray_stale = true;
+        }
         let effective = self.effective_speed_mode();
         let hidden = self.settings.speed_modes_hidden();
         let state = &mut self.state;
@@ -887,21 +945,12 @@ impl App {
             self.browser.script_notice_at = None;
             let browser = &self.state.browser;
             if !self.browser.script_notice_said
-                && browser.script_seen == 0
-                && browser.frames == 0
+                && browser.script_missing()
                 && self.settings.speed_mode.is_rate_mode()
                 && !self.speed_modes_hidden()
             {
                 self.browser.script_notice_said = true;
-                if browser.ports_busy {
-                    // Every port is held by another program: no script could connect, and an
-                    // install link could not be made. Say why instead (review ua5).
-                    let line = crossfx_ui::speed::status_line(browser);
-                    self.raise_notice(line);
-                } else {
-                    self.raise_notice(crossfx_core::i18n::tr(SCRIPT_NEEDED_NOTICE));
-                    self.state.notice_link = Some(NoticeLink::BrowserScript);
-                }
+                self.say_script_needed();
             }
         }
         let browser = &self.state.browser;
@@ -930,6 +979,7 @@ impl App {
                 .map(crossfx_ui::speed::hundredths),
             effective: self.effective_speed_mode(),
             remember: self.settings.speed_mode_remember,
+            script_missing: self.state.browser.script_missing(),
         }
     }
 

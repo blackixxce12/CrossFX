@@ -1134,6 +1134,7 @@ fn the_tray_badge_shows_exactly_while_remembering_and_the_mode_in_effect_is_not_
                 for parity in WindowsParity::ALL {
                     for off in [false, true] {
                         let (mut app, _engine, _dir) = started();
+                        app.browser.facts.script_seen = 1;
                         app.handle(&[UiAction::SetSpeedRemember(remember)]);
                         app.handle(&[UiAction::SetSpeedMode(mode)]);
                         power(&mut app, on);
@@ -1173,6 +1174,7 @@ fn the_tray_badge_shows_exactly_while_remembering_and_the_mode_in_effect_is_not_
 fn with_remembering_on_normal_takes_the_badge_away_at_once_and_another_mode_brings_it_back() {
     use crossfx_ui::speed::SpeedBadge;
     let (mut app, _engine, _dir) = started();
+    app.browser.facts.script_seen = 1;
     app.handle(&[UiAction::SetSpeedRemember(true)]);
     assert_eq!(app.tray_state().badge(), None, "Normal: no badge");
     app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
@@ -1204,6 +1206,7 @@ fn with_remembering_on_normal_takes_the_badge_away_at_once_and_another_mode_brin
 #[test]
 fn the_window_shows_what_each_speed_action_set() {
     let (mut app, _engine, _dir) = started();
+    app.browser.facts.script_seen = 1;
     app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
     assert_eq!(app.state.speed_mode, SpeedMode::Speed);
     assert_eq!(app.state.speed_effective, SpeedMode::Speed);
@@ -1252,7 +1255,7 @@ fn a_mode_chosen_with_no_script_ever_seen_says_once_after_ten_seconds_that_one_i
     use crossfx_ui::state::{NoticeLink, SCRIPT_NEEDED_NOTICE};
     let (mut app, _engine, _dir) = started();
     let chosen = Instant::now();
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
     let due = app.speed_deadline().expect("the notice is due");
     assert!(due >= chosen + SCRIPT_NOTICE_WAIT, "{due:?}");
     app.refresh_speed_at(chosen + SCRIPT_NOTICE_WAIT - Duration::from_secs(1));
@@ -1269,8 +1272,8 @@ fn a_mode_chosen_with_no_script_ever_seen_says_once_after_ten_seconds_that_one_i
     )));
     // Once a run.
     app.state.dismiss_notification();
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Original)]);
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    app.set_speed_mode(SpeedMode::Original).unwrap();
+    app.set_speed_mode(SpeedMode::Speed).unwrap();
     app.refresh_speed_at(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
     assert_eq!(app.state.notification, None);
 }
@@ -1278,20 +1281,20 @@ fn a_mode_chosen_with_no_script_ever_seen_says_once_after_ten_seconds_that_one_i
 #[test]
 fn no_notice_comes_when_normal_is_back_or_a_script_was_seen() {
     let (mut app, _engine, _dir) = started();
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Original)]);
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    app.set_speed_mode(SpeedMode::Original).unwrap();
     app.refresh_speed_at(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
     assert_eq!(app.state.notification, None, "Normal again: nothing to say");
 
     let (mut app, _engine, _dir) = started();
     app.browser.facts.script_seen = 3;
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
     app.refresh_speed_at(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
     assert_eq!(app.state.notification, None, "a script was seen before");
 
     // A frame that polls in the meantime is the script, connected.
     let (mut app, _engine, _dir) = started();
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
     app.browser.script_notice_at = Some(Instant::now());
     app.state.browser.frames = 1;
     app.speed_notices(Instant::now());
@@ -1303,7 +1306,7 @@ fn with_every_port_busy_the_ten_second_notice_says_so_rather_than_offer_an_insta
     // Review ua5: «install the script» with «Установить скрипт…», whose link then failed, while
     // no script could connect because other programs held every port.
     let (mut app, _engine, _dir) = started();
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
     let due = app.speed_deadline().expect("the notice is due");
     app.state.browser.ports_busy = true;
     app.speed_notices(due);
@@ -1317,10 +1320,143 @@ fn with_every_port_busy_the_ten_second_notice_says_so_rather_than_offer_an_insta
     // Once a run, as the install notice.
     app.state.dismiss_notification();
     app.state.browser.ports_busy = false;
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Original)]);
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    app.set_speed_mode(SpeedMode::Original).unwrap();
+    app.set_speed_mode(SpeedMode::Speed).unwrap();
     app.speed_notices(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
     assert_eq!(app.state.notification, None);
+}
+
+/// The window's mode, notice and notice link.
+fn shown(app: &App) -> (SpeedMode, Option<&str>, Option<&NoticeLink>) {
+    let state = &app.state;
+    (
+        state.speed_mode,
+        state.notification.as_deref(),
+        state.notice_link.as_ref(),
+    )
+}
+
+/// The owner's decision of 2026-12-07: without a script a click on a mode offers the script.
+#[test]
+fn a_greyed_mode_is_not_chosen_and_every_click_on_it_offers_the_script_at_once() {
+    use crate::tray::TrayCommand;
+    use crossfx_ui::state::SCRIPT_NEEDED_NOTICE;
+    let offer = (
+        SpeedMode::Original,
+        Some(SCRIPT_NEEDED_NOTICE),
+        Some(&NoticeLink::BrowserScript),
+    );
+    let (mut app, _engine, _dir, _key) = serving();
+    assert!(app.tray_speed().script_missing);
+    assert!(app.browser_address().is_none(), "nobody asked yet");
+    for mode in [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb] {
+        app.handle(&[UiAction::SetSpeedMode(mode)]);
+        assert_eq!(shown(&app), offer, "{mode}");
+        app.state.dismiss_notification();
+    }
+    app.handle_tray(TrayCommand::SetSpeedMode(SpeedMode::Speed));
+    assert_eq!(shown(&app), offer, "a tray's menu drawn before");
+    app.state.dismiss_notification();
+    assert!(speed_events(&mut app).is_empty(), "no mode changed");
+    // Nothing more comes ten seconds later, and the server waits for the script.
+    app.refresh_speed_at(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
+    assert_eq!(app.state.notification, None);
+    assert!(app.browser_address().is_some());
+    // The command line still chooses: shown as chosen, with the notice ten seconds later; another
+    // mode is greyed beside it, and Normal is not.
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    assert_eq!(shown(&app), (SpeedMode::Slowed, None, None));
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    assert_eq!(shown(&app), (SpeedMode::Slowed, offer.1, offer.2));
+    app.state.dismiss_notification();
+    app.refresh_speed_at(Instant::now() + SCRIPT_NOTICE_WAIT * 2);
+    assert_eq!(shown(&app), (SpeedMode::Slowed, offer.1, offer.2));
+    app.state.dismiss_notification();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Original)]);
+    assert_eq!(shown(&app), (SpeedMode::Original, None, None));
+    // Hidden: a refusal, and no notice.
+    app.handle(&[UiAction::SetSpeedModesShown(false)]);
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert_eq!(shown(&app), (SpeedMode::Original, None, None));
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn once_a_script_connects_the_modes_are_ordinary_buttons_without_a_restart() {
+    let (mut app, _engine, _dir, key) = serving();
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert!(app.state.speed_mode_greyed(SpeedMode::Slowed));
+    app.state.dismiss_notification();
+    let _ = app.take_tray_refresh();
+    let (_, since) = app
+        .browser_versions()
+        .expect("the click started the server");
+    assert!(matches!(poll(&app, &key, "f1", since, 0), 200 | 204));
+    refresh_until(&mut app, |browser| browser.frames > 0);
+    for mode in SpeedMode::ALL {
+        assert!(!app.state.speed_mode_greyed(mode), "{mode}");
+    }
+    assert!(!app.tray_speed().script_missing);
+    assert!(app.take_tray_refresh(), "the trays are drawn again");
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert_eq!(shown(&app), (SpeedMode::Slowed, None, None));
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn a_greyed_mode_with_every_port_busy_says_so_and_a_later_click_offers_the_script() {
+    use crossfx_ui::state::SCRIPT_NEEDED_NOTICE;
+    let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let (mut app, _engine, _dir) = started();
+    app.serve_the_browser_for_tests(
+        vec![port],
+        BrowserFile::new().unwrap(),
+        Duration::from_millis(100),
+    );
+    let busy = "The browser script cannot connect: all of CrossFX's ports are busy";
+    for _ in 0..2 {
+        app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+        assert_eq!(shown(&app), (SpeedMode::Original, Some(busy), None));
+        app.state.dismiss_notification();
+    }
+    drop(held);
+    // Not only at the next retry: the click looks again.
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert_eq!(
+        shown(&app),
+        (
+            SpeedMode::Original,
+            Some(SCRIPT_NEEDED_NOTICE),
+            Some(&NoticeLink::BrowserScript)
+        )
+    );
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn a_browser_toml_not_read_yet_greys_nothing() {
+    let (mut app, _engine, _dir) = started();
+    app.browser.facts_unread = true;
+    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    assert!(!app.tray_speed().script_missing);
+    assert_eq!(shown(&app), (SpeedMode::Slowed, None, None));
+}
+
+#[test]
+fn the_trays_install_row_opens_a_link_and_its_failure_is_said() {
+    let (mut app, _engine, _dir) = started();
+    assert!(!app.install_browser_script_or_say(), "no server here");
+    assert_eq!(
+        app.state.notification.as_deref(),
+        Some("Could not open the link")
+    );
+    let (mut app, _engine, _dir, _key) = serving();
+    app.handle_tray(crate::tray::TrayCommand::InstallBrowserScript);
+    assert_eq!(app.state.notification, None);
+    // The server waits for the script for the rest of the run, not for the link's ten minutes.
+    assert!(app.browser.script_awaited && app.browser_address().is_some());
+    app.stop_the_browser_server();
 }
 
 #[test]
@@ -1366,7 +1502,7 @@ fn the_notices_link_opens_an_install_link_and_says_so_when_it_cannot() {
 fn the_window_reads_the_scripts_counts_and_the_reverbs_trouble() {
     use crossfx_ui::state::SpeedReverbTrouble;
     let (mut app, _engine, _dir, key) = serving();
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::SlowedReverb)]);
+    app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
     assert!(app.state.browser.listening);
     assert_eq!(app.state.browser.frames, 0);
     let (_, since) = app.browser_versions().unwrap();
@@ -1422,6 +1558,7 @@ fn refresh_until(app: &mut App, done: impl Fn(&crossfx_ui::state::BrowserSummary
 fn the_browser_panes_speed_settings_reach_the_controller_and_the_pane_follows() {
     use crossfx_ui::dialogs::settings::SettingsAction as A;
     let (mut app, _engine, _dir) = started();
+    app.browser.facts.script_seen = 1;
     let mut pane = app.settings_state();
     assert_eq!(
         pane.picked_speed_mode(),
@@ -1532,7 +1669,7 @@ fn the_browser_panes_buttons_say_in_the_pane_what_they_came_to() {
 fn a_scriptcat_frame_brings_the_note_while_scriptcat_is_not_official() {
     use crate::browser::managers::{ManagerStatus, SCRIPTCAT_STATUS};
     let (mut app, _engine, _dir, key) = serving();
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
     assert_eq!(
         app.state.browser.managers,
         crate::browser::managers::recommended(SCRIPTCAT_STATUS, &crossfx_core::i18n::tr)
@@ -1558,7 +1695,7 @@ fn a_scriptcat_frame_brings_the_note_while_scriptcat_is_not_official() {
 #[test]
 fn a_lost_key_asks_for_the_script_again_until_a_frame_polls_with_the_new_one() {
     let (mut app, _engine, _dir, key) = serving();
-    app.handle(&[UiAction::SetSpeedMode(SpeedMode::Speed)]);
+    app.set_speed_mode(SpeedMode::Speed).unwrap();
     app.browser.key_lost = true;
     app.refresh_speed();
     assert!(app.state.browser.key_lost);

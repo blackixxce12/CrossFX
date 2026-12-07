@@ -731,6 +731,12 @@ impl Runtime {
                     self.settings_requested = true;
                     request.ask_to_show();
                 }
+                // It says what went wrong in the window, which may be hidden.
+                TrayCommand::InstallBrowserScript => {
+                    if !self.app.install_browser_script_or_say() {
+                        request.ask_to_show();
+                    }
+                }
                 other => self.app.handle_tray(other),
             }
         }
@@ -1676,7 +1682,7 @@ impl<'a> Shell<'a> {
         ];
         if let Some(speed) = &speed {
             measured.push((tr("Speed mode"), false));
-            measured.extend(speed.iter().map(|(label, _, _)| (label.clone(), false)));
+            measured.extend(speed.iter().map(|row| (row.label.clone(), false)));
         }
         let width = menu_width(ctx, &measured, &[tr(SAVE_NEW_HINT), tr(RENAME_HINT)]);
 
@@ -1742,14 +1748,21 @@ impl<'a> Shell<'a> {
                             // is the window's only control for the modes (answer 7).
                             if let Some(speed) = &speed {
                                 menu_row(ui, &tr("Speed mode"), false, Mark::None, palette, width);
-                                for (label, checked, choice) in speed {
-                                    if let Some(choice) = choice {
-                                        if menu_row(ui, label, true, tick(*checked), palette, width)
-                                        {
-                                            chosen = Some(*choice);
-                                        }
-                                    } else {
+                                for row in speed {
+                                    let Some(choice) = row.choice else {
                                         menu_separator(ui, palette, width);
+                                        continue;
+                                    };
+                                    // A greyed mode takes the click all the same: the window
+                                    // answers it with the notice that the script is needed.
+                                    let clicked = if row.greyed {
+                                        greyed_menu_row(ui, &row.label, palette, width)
+                                    } else {
+                                        let mark = tick(row.checked);
+                                        menu_row(ui, &row.label, true, mark, palette, width)
+                                    };
+                                    if clicked {
+                                        chosen = Some(choice);
                                     }
                                 }
                                 menu_separator(ui, palette, width);
@@ -2640,8 +2653,9 @@ enum MenuChoice {
 /// The Lite menu's speed rows under its «Режим скорости» heading (item 3.10, design §5.2): the
 /// four modes, the selected one ticked; then, for a rate mode, a separator (`None`) and its quick
 /// values, the current one ticked and a rate that is no quick value one extra ticked row
-/// ([`crossfx_ui::speed::quick_rows`]) — the trays' submenu ([`tray::speed_rows`]), row for row.
-fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<(String, bool, Option<MenuChoice>)> {
+/// ([`crossfx_ui::speed::quick_rows`]) — the trays' submenu ([`tray::speed_rows`]), row for row,
+/// but for the install row: here a click on a greyed mode brings the notice with its button.
+fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<SpeedMenuRow> {
     let speed = tray::TraySpeed {
         hidden: state.speed_modes_hidden,
         mode: state.speed_mode,
@@ -2651,27 +2665,55 @@ fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<(String, bool, Option<Men
             .map(crossfx_ui::speed::hundredths),
         effective: state.speed_effective,
         remember: state.speed_mode_remember,
+        script_missing: state.browser.script_missing(),
     };
-    tray::speed_rows(&speed)
-        .into_iter()
-        .map(|row| match row {
+    let choice = |command| match command {
+        tray::TrayCommand::SetSpeedMode(mode) => Some(MenuChoice::SpeedMode(mode)),
+        tray::TrayCommand::SetSpeedRate(mode, hundredths) => {
+            Some(MenuChoice::SpeedRate(mode, hundredths))
+        }
+        _ => None,
+    };
+    let mut rows: Vec<SpeedMenuRow> = Vec::new();
+    for row in tray::speed_rows(&speed) {
+        let row = match row {
             tray::SpeedRow::Check {
                 label,
                 checked,
                 command,
-            } => {
-                let choice = match command {
-                    tray::TrayCommand::SetSpeedMode(mode) => Some(MenuChoice::SpeedMode(mode)),
-                    tray::TrayCommand::SetSpeedRate(mode, hundredths) => {
-                        Some(MenuChoice::SpeedRate(mode, hundredths))
-                    }
-                    _ => None,
-                };
-                (label, checked, choice)
+            } => SpeedMenuRow {
+                label,
+                checked,
+                greyed: false,
+                choice: choice(command),
+            },
+            tray::SpeedRow::Greyed { label, command } => SpeedMenuRow {
+                label,
+                checked: false,
+                greyed: true,
+                choice: choice(command),
+            },
+            // Left out, with the separator before it.
+            tray::SpeedRow::Install { .. } => {
+                rows.pop();
+                continue;
             }
-            tray::SpeedRow::Separator => (String::new(), false, None),
-        })
-        .collect()
+            tray::SpeedRow::Separator => SpeedMenuRow::default(),
+        };
+        rows.push(row);
+    }
+    rows
+}
+
+/// One speed row of the Lite menu ([`speed_menu_rows`]); the default is a separator.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SpeedMenuRow {
+    label: String,
+    checked: bool,
+    /// Drawn as a disabled row, and clickable.
+    greyed: bool,
+    /// What a click asks for; `None` for a separator.
+    choice: Option<MenuChoice>,
 }
 
 /// What a speed row of the Lite menu asks the controller for: the selector's own actions.
@@ -2758,6 +2800,26 @@ fn menu_row(
     } else {
         egui::Sense::hover()
     };
+    sensing_menu_row(ui, label, enabled, sense, mark, palette, width)
+}
+
+/// A row that looks disabled (greyed, no highlight, no keyboard focus) and still takes a click: a
+/// speed mode that needs the browser script while none has ever connected.
+fn greyed_menu_row(ui: &mut egui::Ui, label: &str, palette: Palette, width: f32) -> bool {
+    let sense = egui::Sense::CLICK;
+    sensing_menu_row(ui, label, false, sense, Mark::None, palette, width)
+}
+
+/// [`menu_row`], drawn as `enabled` says and taking the pointer as `sense` says.
+fn sensing_menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    sense: egui::Sense,
+    mark: Mark,
+    palette: Palette,
+    width: f32,
+) -> bool {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, MENU_ROW_HEIGHT), sense);
     if !ui.is_rect_visible(rect) {
         return false;
@@ -2831,7 +2893,8 @@ fn menu_row(
         }
     }
 
-    enabled && response.clicked()
+    // A row that does not sense clicks is never clicked.
+    response.clicked()
 }
 
 fn menu_separator(ui: &mut egui::Ui, palette: Palette, width: f32) {
@@ -4930,6 +4993,59 @@ mod popup_tests {
     }
 
     #[test]
+    fn a_greyed_menu_row_looks_disabled_and_takes_a_click_where_a_disabled_one_takes_none() {
+        let ctx = context();
+        let palette = Palette::new(ThemeMode::Dark);
+        let frame = |events: Vec<egui::Event>| {
+            let mut clicked = [false; 2];
+            let mut rows = [Rect::NOTHING; 2];
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0))),
+                events,
+                ..RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let top = ui.cursor().min;
+                clicked[0] = greyed_menu_row(ui, "Slowed", palette, 200.0);
+                let next = ui.cursor().min;
+                clicked[1] = menu_row(ui, "Speed mode", false, Mark::None, palette, 200.0);
+                let size = vec2(200.0, MENU_ROW_HEIGHT);
+                rows = [top, next].map(|min| Rect::from_min_size(min, size));
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            let highlighted = shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(rect)
+                    if rect.fill == palette.color(FxColor::MenuHighlightBackground))
+            });
+            let colours: Vec<_> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.sections[0].format.color),
+                    _ => None,
+                })
+                .collect();
+            (rows, clicked, highlighted, colours)
+        };
+        let (rows, ..) = frame(Vec::new());
+        for (row, answers) in [(0, true), (1, false)] {
+            let pos = rows[row].center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let (_, _, highlighted, colours) = frame(vec![button(true)]);
+            assert!(!highlighted, "row {row}");
+            assert_eq!(colours, [palette.color(FxColor::HintText); 2]);
+            let (_, clicked, ..) = frame(vec![button(false)]);
+            assert_eq!(clicked, [answers, false], "row {row}");
+        }
+    }
+
+    #[test]
     fn a_pane_closes_the_speed_popup_so_that_it_does_not_float_over_it() {
         // Review ua2: the popup is a foreground area over the panes' content layer, and the Pro
         // view is drawn under every pane.
@@ -5083,14 +5199,15 @@ mod popup_tests {
             speed_mode: SpeedMode::SlowedReverb,
             ..crossfx_ui::UiState::default()
         };
+        state.browser.script_seen = 1;
         assert!(state.speed_rates.set_rate(SpeedMode::SlowedReverb, 0.83));
         let rows = speed_menu_rows(&state);
         let shown: Vec<String> = rows
             .iter()
-            .map(|(label, checked, choice)| match choice {
+            .map(|row| match row.choice {
                 None => "---".to_owned(),
-                Some(_) if *checked => format!("[x] {label}"),
-                Some(_) => label.clone(),
+                Some(_) if row.checked => format!("[x] {}", row.label),
+                Some(_) => row.label.clone(),
             })
             .collect();
         assert_eq!(
@@ -5108,14 +5225,36 @@ mod popup_tests {
                 "0.90×"
             ]
         );
-        assert_eq!(rows[0].2, Some(MenuChoice::SpeedMode(SpeedMode::Original)));
+        assert!(rows.iter().all(|row| !row.greyed));
         assert_eq!(
-            rows[5].2,
+            rows[0].choice,
+            Some(MenuChoice::SpeedMode(SpeedMode::Original))
+        );
+        assert_eq!(
+            rows[5].choice,
             Some(MenuChoice::SpeedRate(SpeedMode::SlowedReverb, 75))
         );
         // Normal: the modes alone.
         state.speed_mode = SpeedMode::Original;
         assert_eq!(speed_menu_rows(&state).len(), 4);
+        // No script ever connected: the three greyed, each still with its click, and no row for
+        // the installation, which the notice offers.
+        state.browser.script_seen = 0;
+        assert_eq!(
+            speed_menu_rows(&state)
+                .iter()
+                .map(|row| (row.greyed, row.choice))
+                .collect::<Vec<_>>(),
+            SpeedMode::ALL
+                .map(|mode| (mode.is_rate_mode(), Some(MenuChoice::SpeedMode(mode))))
+                .to_vec()
+        );
+        // A remembered mode is ticked, with its rates after one separator.
+        state.speed_mode = SpeedMode::Slowed;
+        let rows = speed_menu_rows(&state);
+        assert!(rows[1].checked && !rows[1].greyed && rows[2].greyed);
+        assert_eq!(rows.iter().filter(|row| row.choice.is_none()).count(), 1);
+        assert_eq!(rows.len(), 9);
         // Hidden: none.
         state.speed_modes_hidden = true;
         assert!(speed_menu_rows(&state).is_empty());

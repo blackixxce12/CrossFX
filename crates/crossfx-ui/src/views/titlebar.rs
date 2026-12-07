@@ -927,7 +927,8 @@ mod tests {
 
     #[test]
     fn a_click_on_a_speed_segment_chooses_its_mode_from_the_title_bar() {
-        let state = state(ViewMode::Pro);
+        let mut state = state(ViewMode::Pro);
+        state.browser.script_seen = 1;
         let selector = crate::views::speed::SELECTOR;
         let (mode, segment) = crate::views::speed::segments(selector)[1];
         assert_eq!(

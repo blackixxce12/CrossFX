@@ -1445,7 +1445,9 @@ the threads in `mod.rs`, the HTTP subset in `http.rs`, the routes and checks in 
 template in `script.rs`, the landing pages in `page.rs`, the secrets in `secrets.rs`, the managers
 in `managers.rs`, the peer check in `peer.rs` and, for Windows, `win/peer.rs`). Only the primary
 instance runs it, and only while the speed modes are shown and the mode is not Normal, or a script
-has been seen, or an install link is alive: a user who never touches the feature has no open port.
+has been seen, or an install link is alive, or the user has asked for the script since CrossFX
+started (a click on a greyed mode, or a link made): a user who never touches the feature has no open
+port.
 
 - **Binding.** `127.0.0.1` only, never every address, on the first free of the ports 27463, 21463,
   23463 and 25463, the one it last used first. All four busy is `error: "ports_busy"` in the status.

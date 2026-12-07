@@ -1673,13 +1673,15 @@ impl App {
             UiAction::OpenNoticeLink(link) => match link.url() {
                 Some(url) => self.open_link(url),
                 // The browser script's page is CrossFX's own, made for this click (design §5.2).
-                None => self.install_browser_script_from_the_window(),
+                None => {
+                    self.install_browser_script_or_say();
+                }
             },
 
             // The speed modes (item 3.10, design §5.2): the selector, the menus, the trays and
             // Settings ▸ Browser.
             UiAction::SetSpeedMode(mode) => {
-                if let Err(err) = self.set_speed_mode(mode) {
+                if let Err(err) = self.set_speed_mode_from_the_window(mode) {
                     log::info!("speed mode {mode} not chosen: {err}");
                 }
             }
@@ -3871,6 +3873,10 @@ impl App {
                 mode,
                 crossfx_ui::speed::from_hundredths(hundredths),
             )]),
+            // The shell asks for this itself, to show the window when it fails.
+            TrayCommand::InstallBrowserScript => {
+                self.install_browser_script_or_say();
+            }
             // Handled by the shell.
             TrayCommand::ToggleWindow | TrayCommand::Open | TrayCommand::Exit => {}
         }

@@ -438,6 +438,8 @@ pub enum Row {
     Item(String, TrayCommand),
     /// An item with a tick when it is the one in use.
     Check(String, bool, TrayCommand),
+    /// A disabled item: a speed mode that needs the browser script while none ever connected.
+    Greyed(String),
     Separator,
     Submenu(String, Vec<Row>),
 }
@@ -479,6 +481,8 @@ pub fn menu_rows(state: &TrayState) -> Vec<Row> {
                 checked,
                 command,
             } => Row::Check(label, checked, command),
+            SpeedRow::Greyed { label, .. } => Row::Greyed(label),
+            SpeedRow::Install { label } => Row::Item(label, TrayCommand::InstallBrowserScript),
             SpeedRow::Separator => Row::Separator,
         })
         .collect();
@@ -611,6 +615,7 @@ fn build_item(
             *checked,
             None,
         )),
+        Row::Greyed(label) => Box::new(MenuItem::new(menu_text(label), false, None)),
         Row::Separator => Box::new(PredefinedMenuItem::separator()),
         Row::Submenu(label, rows) => {
             let submenu = Submenu::new(menu_text(label), true);
@@ -1195,9 +1200,10 @@ mod tests {
     fn labels(rows: &[Row]) -> Vec<String> {
         rows.iter()
             .map(|row| match row {
-                Row::Item(label, _) | Row::Check(label, _, _) | Row::Submenu(label, _) => {
-                    label.clone()
-                }
+                Row::Item(label, _)
+                | Row::Check(label, _, _)
+                | Row::Greyed(label)
+                | Row::Submenu(label, _) => label.clone(),
                 Row::Separator => "---".to_owned(),
             })
             .collect()
@@ -1229,6 +1235,7 @@ mod tests {
                 rate: Some(83),
                 effective: crossfx_core::SpeedMode::Slowed,
                 remember,
+                script_missing: false,
             },
             ..populated()
         }
@@ -1276,6 +1283,32 @@ mod tests {
             false,
             TrayCommand::SetSpeedRate(crossfx_core::SpeedMode::Slowed, 75)
         )));
+        // No script ever connected: the other rate modes disabled, and the way to install it.
+        let mut without = speeding(false);
+        without.speed.script_missing = true;
+        let rows = menu_rows(&without);
+        assert_eq!(
+            submenu(&rows, "Speed mode")[..6],
+            [
+                Row::Check(
+                    "Normal".to_owned(),
+                    false,
+                    TrayCommand::SetSpeedMode(crossfx_core::SpeedMode::Original)
+                ),
+                Row::Check(
+                    "Slowed".to_owned(),
+                    true,
+                    TrayCommand::SetSpeedMode(crossfx_core::SpeedMode::Slowed)
+                ),
+                Row::Greyed("Speed".to_owned()),
+                Row::Greyed("Slowed + Reverb".to_owned()),
+                Row::Separator,
+                Row::Item(
+                    "Install the browser script…".to_owned(),
+                    TrayCommand::InstallBrowserScript
+                ),
+            ]
+        );
         // Hidden: no submenu.
         let mut hidden = speeding(false);
         hidden.speed.hidden = true;

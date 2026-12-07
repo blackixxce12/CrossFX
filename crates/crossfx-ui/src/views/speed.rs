@@ -8,6 +8,11 @@
 //! «Скорость» slider, for Slowed + Reverb the «Сила реверберации» slider, and «По умолчанию».
 //! Normal has no popup. The popup closes on a click outside it and on Esc.
 //!
+//! While no browser script has ever connected, the three rate segments are greyed
+//! ([`UiState::speed_mode_greyed`]): no highlight, no pointing hand and no keyboard focus, as the
+//! window's other greyed controls. Unlike those they take a click, of either button: it sends the
+//! same action, for which the application offers the script instead of choosing the mode.
+//!
 //! The selector's rectangle is no part of the title bar's drag region
 //! ([`crate::views::titlebar::is_draggable`]'s companion check in `titlebar::drag_region`), so a
 //! press on it is never a window move. It is not drawn while the speed modes are hidden
@@ -99,6 +104,13 @@ pub fn label_room(segment: Rect) -> f32 {
     segment.width() - 2.0 * LABEL_PAD
 }
 
+/// The label colour of a segment that is not selected: the window's text, and greyed, the grey
+/// the equalizer's captions have with the power off, which still reads in both palettes.
+#[must_use]
+pub fn label_colour(palette: Palette, greyed: bool) -> egui::Color32 {
+    crate::widgets::equalizer::gain_label_colour(palette, !greyed)
+}
+
 /// Where the popup for the segment `segment` opens in a window `window` wide (both in the same
 /// coordinates): under the title bar, its left edge under the segment's, moved left as far as it
 /// must to stay [`POPUP_MARGIN`] inside the window.
@@ -132,10 +144,15 @@ pub fn show(
 
     for (mode, rect) in segments(selector) {
         let selected = state.speed_mode == mode;
+        let greyed = state.speed_mode_greyed(mode);
         let id = Id::unique(("crossfx.speed.segment", mode.key()));
-        let mut hit = ui
-            .interact(rect, id, Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
+        let mut hit = if greyed {
+            // Clicks without `Sense::click`'s keyboard focus.
+            ui.interact(rect, id, Sense::CLICK)
+        } else {
+            ui.interact(rect, id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+        };
         if state.crossfx_tips_shown() {
             hit = hit.on_hover_text(icon_button::tooltip_text(
                 &segment_tip(state, mode),
@@ -148,7 +165,7 @@ pub fn show(
                 CornerRadius::same(5),
                 palette.color(FxColor::ImageButton),
             );
-        } else if hit.hovered() {
+        } else if hit.hovered() && !greyed {
             painter.rect_filled(
                 rect.shrink(2.0),
                 CornerRadius::same(5),
@@ -158,7 +175,7 @@ pub fn show(
         let colour = if selected {
             palette.color(FxColor::HighlightedText)
         } else {
-            palette.color(FxColor::DefaultText)
+            label_colour(palette, greyed)
         };
         draw_fitted(
             &painter,
@@ -169,6 +186,13 @@ pub fn show(
             Align2::CENTER_CENTER,
         );
 
+        if greyed {
+            if hit.clicked() || hit.secondary_clicked() {
+                *popup = None;
+                response.push(UiAction::SetSpeedMode(mode));
+            }
+            continue;
+        }
         if hit.clicked() {
             if !selected {
                 *popup = None;
@@ -416,7 +440,15 @@ mod tests {
         ctx
     }
 
+    /// The Pro window, a browser script having connected before.
     fn pro() -> UiState {
+        let mut state = without_script();
+        state.browser.script_seen = 1;
+        state
+    }
+
+    /// The Pro window while no browser script has ever connected.
+    fn without_script() -> UiState {
         UiState {
             view: ViewMode::Pro,
             ..UiState::default()
@@ -674,6 +706,130 @@ mod tests {
             PointerButton::Secondary,
         );
         assert_eq!(popup, None);
+    }
+
+    /// The colour of `mode`'s label, whether a highlight lies under it, and the cursor, with the
+    /// pointer on its segment.
+    fn pointed_at(state: &UiState, mode: SpeedMode) -> (egui::Color32, bool, CursorIcon) {
+        let ctx = context();
+        let palette = Palette::new(crossfx_core::ThemeMode::Dark);
+        let mut seen = None;
+        for _ in 0..3 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    crate::views::window_size(ViewMode::Pro),
+                )),
+                events: vec![Event::PointerMoved(segment(mode).center())],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                show(
+                    ui,
+                    state,
+                    &mut None,
+                    palette,
+                    Pos2::ZERO,
+                    &mut UiResponse::default(),
+                );
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            let colour = shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == mode.label() => {
+                    Some(text.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            });
+            let highlight = shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Rect(rect)
+                    if rect.fill == palette.color(FxColor::MenuHighlightBackground))
+            });
+            seen = colour.map(|colour| (colour, highlight, output.platform_output.cursor_icon));
+            output.drop_without_applying_deltas();
+        }
+        seen.expect("the label is drawn")
+    }
+
+    #[test]
+    fn without_a_script_the_rate_segments_are_greyed_and_ordinary_once_one_has_connected() {
+        let palette = Palette::new(crossfx_core::ThemeMode::Dark);
+        let plain = (
+            palette.color(FxColor::DefaultText),
+            true,
+            CursorIcon::PointingHand,
+        );
+        let grey = (label_colour(palette, true), false, CursorIcon::Default);
+        assert_ne!(plain.0, grey.0);
+        let mut state = without_script();
+        for mode in [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb] {
+            state.browser.script_seen = 0;
+            assert_eq!(pointed_at(&state, mode), grey, "{mode:?}");
+            // The script connects: the next frame draws an ordinary button.
+            state.browser.script_seen = 1;
+            assert_eq!(pointed_at(&state, mode), plain, "{mode:?}");
+        }
+        state.browser.script_seen = 0;
+        state.speed_mode = SpeedMode::Slowed;
+        assert_eq!(pointed_at(&state, SpeedMode::Original), plain);
+        // The mode in effect is shown as chosen.
+        assert_eq!(
+            pointed_at(&state, SpeedMode::Slowed).0,
+            palette.color(FxColor::HighlightedText)
+        );
+    }
+
+    #[test]
+    fn a_greyed_segment_sends_every_click_and_opens_no_popup_and_takes_no_focus() {
+        let ctx = context();
+        let mut state = without_script();
+        let mut popup = None;
+        let at = segment(SpeedMode::Speed).center();
+        for which in [
+            PointerButton::Primary,
+            PointerButton::Primary,
+            PointerButton::Secondary,
+        ] {
+            let actions = click(&ctx, &state, &mut popup, at, which);
+            assert_eq!(
+                actions,
+                vec![UiAction::SetSpeedMode(SpeedMode::Speed)],
+                "{which:?}"
+            );
+            assert_eq!(popup, None, "{which:?}");
+        }
+        // Tab goes from Normal past the greyed ones and out.
+        let tab = || Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let walk = |state: &UiState| {
+            let ctx = context();
+            let mut popup = None;
+            let _ = frame(&ctx, state, &mut popup, Vec::new());
+            let mut met = Vec::new();
+            for _ in 0..4 {
+                let _ = frame(&ctx, state, &mut popup, vec![tab()]);
+                let _ = frame(&ctx, state, &mut popup, Vec::new());
+                if let Some(id) = ctx.memory(egui::Memory::focused)
+                    && !met.contains(&id)
+                {
+                    met.push(id);
+                }
+            }
+            met.len()
+        };
+        assert_eq!(walk(&state), 1, "Normal alone");
+        state.browser.script_seen = 1;
+        assert_eq!(walk(&state), 4);
+        // A remembered mode, chosen, keeps its popup.
+        state.browser.script_seen = 0;
+        state.speed_mode = SpeedMode::Speed;
+        let actions = click(&ctx, &state, &mut popup, at, PointerButton::Primary);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(popup.map(|p| p.mode), Some(SpeedMode::Speed));
     }
 
     #[test]

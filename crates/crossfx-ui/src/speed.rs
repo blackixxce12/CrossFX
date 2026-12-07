@@ -13,7 +13,7 @@
 use crossfx_core::i18n::tr;
 use crossfx_core::{ReverbStrength, SpeedMode, SpeedRates};
 
-use crate::state::{BrowserSummary, SpeedReverbTrouble, UiState};
+use crate::state::{BrowserSummary, SCRIPT_NEEDED_NOTICE, SpeedReverbTrouble, UiState};
 
 /// A translation: [`tr`], or one table's lookup in a test.
 pub type Translate<'a> = &'a dyn Fn(&str) -> String;
@@ -231,7 +231,8 @@ pub fn status_lines_for(
 
 /// The selector's tooltip on `mode`'s segment (design §5.2): the mode and its rate (and, for
 /// Slowed + Reverb, the strength), the status lines, and on a rate segment the hint that a second
-/// click chooses the speed.
+/// click chooses the speed. On a greyed segment, instead of both, what a click on it says
+/// ([`script_needed_line_in`]).
 #[must_use]
 pub fn segment_tip(state: &UiState, mode: SpeedMode) -> String {
     segment_tip_in(&tr, state, mode)
@@ -250,12 +251,26 @@ pub fn segment_tip_in(tr: Translate<'_>, state: &UiState, mode: SpeedMode) -> St
             )
         );
     }
+    if state.speed_mode_greyed(mode) {
+        return format!("{first}\n{}", script_needed_line_in(tr, &state.browser));
+    }
     let mut lines = vec![first];
     lines.extend(status_lines_in(tr, state));
     if mode.is_rate_mode() {
         lines.push(tr("Click again to choose the speed"));
     }
     lines.join("\n")
+}
+
+/// Why a speed mode is greyed, as its tooltip and a click on it say it: the browser script is to
+/// be installed, or, while every port is busy and none could connect, that.
+#[must_use]
+pub fn script_needed_line_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
+    if browser.ports_busy {
+        status_line_in(tr, browser)
+    } else {
+        tr(SCRIPT_NEEDED_NOTICE)
+    }
 }
 
 /// The tray tooltip's line for the mode in effect (design §3.3), while it is not Normal:
@@ -588,14 +603,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_segments_tip_names_the_mode_the_rate_the_status_and_on_a_rate_mode_the_second_click() {
-        let state = UiState::default();
+        let mut state = UiState::default();
+        state.browser.script_seen = 1;
         assert_eq!(
             segment_tip_in(&english, &state, SpeedMode::Speed),
-            "Speed, 1.25×\nThe browser script has not connected yet\nClick again to choose the speed"
+            "Speed, 1.25×\nThe browser script is not connected\nClick again to choose the speed"
         );
         assert_eq!(
             segment_tip_in(&english, &state, SpeedMode::Original),
-            "Normal\nThe browser script has not connected yet"
+            "Normal\nThe browser script is not connected"
         );
         let tip = segment_tip_in(&english, &state, SpeedMode::SlowedReverb);
         assert!(
@@ -606,6 +622,59 @@ pub(crate) mod tests {
         assert!(
             ru.starts_with("Замедленный + реверб, 0,85×, Сила реверберации: 50\u{a0}%\n"),
             "{ru}"
+        );
+    }
+
+    #[test]
+    fn a_mode_is_greyed_only_while_no_script_ever_connected_and_it_is_not_the_selected_one() {
+        let mut state = UiState::default();
+        let greyed = |state: &UiState| SpeedMode::ALL.map(|mode| state.speed_mode_greyed(mode));
+        assert_eq!(greyed(&state), [false, true, true, true], "never Normal");
+        // A remembered mode, or the command line's, is shown as chosen.
+        state.speed_mode = SpeedMode::Slowed;
+        assert_eq!(greyed(&state), [false, false, true, true]);
+        state.speed_mode = SpeedMode::Original;
+        // A script that connected once, one that polls now, and a file not read yet.
+        for browser in [
+            BrowserSummary {
+                script_seen: 1,
+                ..BrowserSummary::default()
+            },
+            BrowserSummary {
+                frames: 1,
+                ..BrowserSummary::default()
+            },
+            BrowserSummary {
+                script_unknown: true,
+                ..BrowserSummary::default()
+            },
+        ] {
+            state.browser = browser;
+            assert_eq!(greyed(&state), [false; 4], "{:?}", state.browser);
+        }
+    }
+
+    #[test]
+    fn a_greyed_segments_tip_says_what_a_click_on_it_says() {
+        let mut state = UiState::default();
+        assert_eq!(
+            segment_tip_in(&english, &state, SpeedMode::Speed),
+            "Speed, 1.25×\nTo change the speed of players in the browser, install the browser script"
+        );
+        assert_eq!(
+            segment_tip_in(&table("ru"), &state, SpeedMode::Slowed),
+            "Замедленный, 0,85×\nЧтобы менять скорость плееров в браузере, установите скрипт для \
+             браузера"
+        );
+        // Normal is no greyed segment.
+        assert_eq!(
+            segment_tip_in(&english, &state, SpeedMode::Original),
+            "Normal\nThe browser script has not connected yet"
+        );
+        state.browser.ports_busy = true;
+        assert_eq!(
+            segment_tip_in(&english, &state, SpeedMode::Speed),
+            "Speed, 1.25×\nThe browser script cannot connect: all of CrossFX's ports are busy"
         );
     }
 }

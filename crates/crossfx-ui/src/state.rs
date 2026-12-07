@@ -213,6 +213,8 @@ pub struct BrowserSummary {
     pub oldest_script: Option<u32>,
     /// The newest revision ever seen polling, 0 for never.
     pub script_seen: u32,
+    /// `browser.toml` could not be read yet, so a script may have been seen before.
+    pub script_unknown: bool,
     /// Days since a script last polled, if one ever did.
     pub last_seen_days: Option<u32>,
     /// Why CrossFX's reverb cannot sound now, if it cannot.
@@ -234,6 +236,15 @@ pub struct BrowserSummary {
     /// polled with it since: every copy installed before needs installing again (design §2.4,
     /// "Key changed"), and the tab's button says «Установить заново…».
     pub key_lost: bool,
+}
+
+impl BrowserSummary {
+    /// No browser script has ever connected, and none polls now: the modes that need one are
+    /// greyed ([`UiState::speed_mode_greyed`]). Not while that cannot be known.
+    #[must_use]
+    pub const fn script_missing(&self) -> bool {
+        self.script_seen == 0 && self.frames == 0 && !self.script_unknown
+    }
 }
 
 /// One preset as the combo box needs it.
@@ -579,6 +590,15 @@ impl UiState {
         !self.hide_tooltips && !self.windows_look(WindowsLook::WindowsTooltips)
     }
 
+    /// Whether the speed mode `mode` is greyed (the owner's decision of 2026-12-07): Slowed, Speed
+    /// and Slowed + Reverb, while no browser script has ever connected. A click on it then offers
+    /// the script instead of choosing it. The selected mode — a remembered one, or the command
+    /// line's — is shown as chosen.
+    #[must_use]
+    pub fn speed_mode_greyed(&self, mode: SpeedMode) -> bool {
+        mode.is_rate_mode() && mode != self.speed_mode && self.browser.script_missing()
+    }
+
     /// [`Self::crossfx_tips_shown`] for a control of the lane on screen: the level sliders, the
     /// equalizer's bands and its wheels. The microphone lane is CrossFX's own, with nothing in the
     /// original to set it back to, so there those tips go only with "Hide help tips".
@@ -911,7 +931,8 @@ pub enum UiAction {
     SetBalance(f32),
     SetVolumeLeveling(f32),
 
-    /// Choose the speed mode (design §3.2).
+    /// Choose the speed mode (design §3.2). For a greyed one ([`UiState::speed_mode_greyed`]) the
+    /// application offers the browser script instead.
     SetSpeedMode(SpeedMode),
     /// Set a rate mode's rate; the application snaps it to the step and the range.
     SetSpeedRate(SpeedMode, f64),

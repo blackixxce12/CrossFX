@@ -475,6 +475,10 @@ pub struct TraySpeed {
     pub effective: SpeedMode,
     /// «Запоминать режим скорости после перезапуска»: the badge is shown only while it is on.
     pub remember: bool,
+    /// No browser script has ever connected
+    /// ([`crossfx_ui::state::BrowserSummary::script_missing`]): the modes that need one are greyed,
+    /// and the submenu offers to install it.
+    pub script_missing: bool,
 }
 
 impl TraySpeed {
@@ -512,14 +516,22 @@ pub enum SpeedRow {
         checked: bool,
         command: TrayCommand,
     },
-    /// Between the modes and the rates.
+    /// A mode that needs the browser script while none has ever connected. The trays show it
+    /// disabled, since a tray menu cannot say why; the Lite menu's still takes a click, which the
+    /// window answers with a notice ([`crate::app::App::set_speed_mode_from_the_window`]).
+    Greyed { label: String, command: TrayCommand },
+    /// «Установить скрипт для браузера…», while modes are greyed: what the trays offer in place of
+    /// that notice.
+    Install { label: String },
+    /// Between the modes, the install row and the rates.
     Separator,
 }
 
 /// The «Режим скорости» submenu of both trays (design §5.2): the four modes, the selected one
 /// ticked; then, for a rate mode, a separator and its quick values, the current one ticked and a
 /// rate that is no quick value one extra ticked row in its place ([`crossfx_ui::speed::quick_rows`]).
-/// Empty while the speed modes are hidden.
+/// While no browser script has ever connected, the rate modes but the selected one are greyed, and
+/// the install row follows the modes. Empty while the speed modes are hidden.
 #[must_use]
 pub fn speed_rows(speed: &TraySpeed) -> Vec<SpeedRow> {
     if speed.hidden {
@@ -527,12 +539,27 @@ pub fn speed_rows(speed: &TraySpeed) -> Vec<SpeedRow> {
     }
     let mut rows: Vec<SpeedRow> = SpeedMode::ALL
         .into_iter()
-        .map(|mode| SpeedRow::Check {
-            label: tr(mode.label()),
-            checked: speed.mode == mode,
-            command: TrayCommand::SetSpeedMode(mode),
+        .map(|mode| {
+            let label = tr(mode.label());
+            let checked = speed.mode == mode;
+            let command = TrayCommand::SetSpeedMode(mode);
+            if speed.script_missing && mode.is_rate_mode() && !checked {
+                SpeedRow::Greyed { label, command }
+            } else {
+                SpeedRow::Check {
+                    label,
+                    checked,
+                    command,
+                }
+            }
         })
         .collect();
+    if speed.script_missing {
+        rows.push(SpeedRow::Separator);
+        rows.push(SpeedRow::Install {
+            label: tr("Install the browser script…"),
+        });
+    }
     let quick = crossfx_ui::speed::quick_rows(
         speed.mode,
         speed.rate.map(crossfx_ui::speed::from_hundredths),
@@ -743,6 +770,9 @@ pub enum TrayCommand {
     /// ([`crossfx_ui::speed::hundredths`]): the mode, not the selected one at the click, so that a
     /// mode changed in between keeps its own rate.
     SetSpeedRate(SpeedMode, u32),
+    /// Menu ▸ Speed mode ▸ Install the browser script…: the page that installs it, opened in the
+    /// browser. Offered while no script has ever connected.
+    InstallBrowserScript,
     /// Menu ▸ Exit. The only way to quit from the UI in the original (`:285-287`).
     Exit,
 }
@@ -1004,7 +1034,8 @@ impl FxTray {
     }
 
     /// `Speed mode ▸ the four modes | the quick values` (item 3.10, design §5.2), as two radio
-    /// groups around a separator ([`speed_rows`]). None while the speed modes are hidden.
+    /// groups around a separator ([`speed_rows`]), with the install row between them while no
+    /// browser script has ever connected. None while the speed modes are hidden.
     fn speed_menu(&self) -> Option<MenuItem<Self>> {
         let rows = speed_rows(&self.state.speed);
         if rows.is_empty() {
@@ -1016,20 +1047,44 @@ impl FxTray {
             let mut commands = Vec::new();
             let mut selected = 0;
             for row in group {
-                if let SpeedRow::Check {
-                    label,
-                    checked,
-                    command,
-                } = row
-                {
-                    if *checked {
-                        selected = options.len();
+                match row {
+                    SpeedRow::Check {
+                        label,
+                        checked,
+                        command,
+                    } => {
+                        if *checked {
+                            selected = options.len();
+                        }
+                        options.push(RadioItem {
+                            label: label.clone(),
+                            ..Default::default()
+                        });
+                        commands.push(command.clone());
                     }
-                    options.push(RadioItem {
-                        label: label.clone(),
-                        ..Default::default()
-                    });
-                    commands.push(command.clone());
+                    SpeedRow::Greyed { label, command } => {
+                        options.push(RadioItem {
+                            label: label.clone(),
+                            enabled: false,
+                            ..Default::default()
+                        });
+                        commands.push(command.clone());
+                    }
+                    // A group of its own, after the modes.
+                    SpeedRow::Install { label } => {
+                        submenu.push(MenuItem::Separator);
+                        submenu.push(
+                            StandardItem {
+                                label: label.clone(),
+                                activate: Box::new(|tray: &mut Self| {
+                                    tray.send(TrayCommand::InstallBrowserScript);
+                                }),
+                                ..Default::default()
+                            }
+                            .into(),
+                        );
+                    }
+                    SpeedRow::Separator => {}
                 }
             }
             if options.is_empty() {
@@ -1637,6 +1692,7 @@ mod tests {
             rate: Some(83),
             effective: SpeedMode::Slowed,
             remember: true,
+            script_missing: false,
         };
         let (mut tray, rx) = with_state(TrayState {
             speed,
@@ -1695,6 +1751,25 @@ mod tests {
         assert_eq!(data(&tray.icon_pixmap()), data(&plain));
         let menu = tray.menu();
         assert_eq!(labels(submenu_of(&menu, "Speed mode")), ["<radio>"]);
+        // No script ever connected: the modes that need one disabled, and the way to install it.
+        tray.state.speed.script_missing = true;
+        let menu = tray.menu();
+        let submenu = submenu_of(&menu, "Speed mode");
+        assert_eq!(
+            labels(submenu),
+            ["<radio>", "---", "Install the browser script…"]
+        );
+        let enabled: Vec<bool> = radio_groups(submenu)[0]
+            .options
+            .iter()
+            .map(|option| option.enabled)
+            .collect();
+        assert_eq!(enabled, [true, false, false, false]);
+        activate(submenu, "Install the browser script…", &mut tray);
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [TrayCommand::InstallBrowserScript]
+        );
         // Hidden: no submenu at all.
         tray.state.speed.hidden = true;
         assert!(!labels(&tray.menu()).contains(&"Speed mode".to_owned()));
@@ -2542,16 +2617,20 @@ mod speed_tests {
             rate: rate.map(crossfx_ui::speed::hundredths),
             effective: mode,
             remember: false,
+            script_missing: false,
         }
     }
 
-    /// Each row as its label, `[x] ` before a ticked one, `---` for the separator.
+    /// Each row as its label, `[x] ` before a ticked one, `(…)` around a greyed one, `---` for the
+    /// separator.
     fn shown(rows: &[SpeedRow]) -> Vec<String> {
         rows.iter()
             .map(|row| match row {
                 SpeedRow::Check { label, checked, .. } => {
                     format!("{}{label}", if *checked { "[x] " } else { "" })
                 }
+                SpeedRow::Greyed { label, .. } => format!("({label})"),
+                SpeedRow::Install { label } => label.clone(),
                 SpeedRow::Separator => "---".to_owned(),
             })
             .collect()
@@ -2588,7 +2667,7 @@ mod speed_tests {
             .iter()
             .filter_map(|row| match row {
                 SpeedRow::Check { command, .. } => Some(command.clone()),
-                SpeedRow::Separator => None,
+                _ => None,
             })
             .collect();
         assert_eq!(commands[0], TrayCommand::SetSpeedMode(SpeedMode::Original));
@@ -2610,6 +2689,44 @@ mod speed_tests {
             ..speed(SpeedMode::Slowed, Some(0.85))
         };
         assert!(speed_rows(&hidden).is_empty());
+    }
+
+    #[test]
+    fn without_a_script_the_rate_modes_are_greyed_and_the_install_row_follows_them() {
+        let mut state = speed(SpeedMode::Original, None);
+        state.script_missing = true;
+        assert_eq!(
+            shown(&speed_rows(&state)),
+            [
+                "[x] Normal",
+                "(Slowed)",
+                "(Speed)",
+                "(Slowed + Reverb)",
+                "---",
+                "Install the browser script…"
+            ]
+        );
+        // A remembered mode stays ticked and keeps its rates.
+        let mut state = speed(SpeedMode::Slowed, Some(0.85));
+        state.script_missing = true;
+        assert_eq!(
+            shown(&speed_rows(&state)),
+            [
+                "Normal",
+                "[x] Slowed",
+                "(Speed)",
+                "(Slowed + Reverb)",
+                "---",
+                "Install the browser script…",
+                "---",
+                "0.75×",
+                "0.80×",
+                "[x] 0.85×",
+                "0.90×"
+            ]
+        );
+        state.hidden = true;
+        assert!(speed_rows(&state).is_empty());
     }
 
     #[test]
@@ -2658,6 +2775,7 @@ mod speed_tests {
                         rate: None,
                         effective,
                         remember,
+                        script_missing: false,
                     };
                     let expected = match effective {
                         _ if !remember || hidden => None,
