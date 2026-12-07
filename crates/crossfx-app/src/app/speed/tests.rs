@@ -1007,9 +1007,49 @@ fn unread_facts_keep_the_server_wanted() {
     assert!(!app.browser.facts_unread, "the start read it");
     app.refresh_speed();
     assert!(
-        app.browser_address().is_none(),
-        "nothing seen after all: stopped"
+        app.browser_address().is_some(),
+        "an earlier run's file: a script installed then may still connect"
     );
+    app.stop_the_browser_server();
+}
+
+/// A script installed in an earlier run that had not connected before CrossFX quit: the file the
+/// server wrote then keeps the next run listening in Normal, so that the script's first page
+/// connects it. With no file nothing listens, and nothing is written.
+#[test]
+fn a_script_asked_for_in_an_earlier_run_can_still_connect() {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let path = dir.path().join("browser.toml");
+    let run = || {
+        let (mut app, engine, scratch) = started();
+        app.browser.host = Some(Host {
+            ports: Some(vec![0]),
+            file_path: Some(path.clone()),
+            memory: None,
+            waker: None,
+            stop_grace: Duration::from_millis(50),
+            linger: Duration::ZERO,
+            stop_in_background: false,
+            open_urls: false,
+        });
+        app.read_browser_facts();
+        app.refresh_speed();
+        (app, engine, scratch)
+    };
+    let (mut app, _engine, _scratch) = run();
+    assert!(app.browser_address().is_none(), "never asked for: no port");
+    assert!(!path.exists());
+    app.install_browser_script().expect("a link");
+    app.stop_the_browser_server();
+
+    let (mut app, _engine, _scratch) = run();
+    assert_eq!(app.speed_mode(), SpeedMode::Original);
+    assert_eq!(app.browser_status().script_seen, 0);
+    assert!(app.browser_address().is_some(), "listening for the script");
+    // The modes stay greyed until it connects; hidden, nothing listens.
+    assert!(app.tray_speed().script_missing);
+    app.set_speed_modes_off(true);
+    assert!(app.browser_address().is_none());
     app.stop_the_browser_server();
 }
 

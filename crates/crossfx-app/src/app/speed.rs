@@ -202,10 +202,12 @@ pub(super) struct BrowserLink {
     /// `browser.toml` was held by another program when its facts were to be read: a script may
     /// have been seen, so the server is wanted and its start reads the file again (pb3).
     facts_unread: bool,
-    /// The user asked for the browser script this run: pressed a greyed mode, or had an install,
-    /// check or copied link made. The server then listens for the rest of the run, since with the
-    /// modes greyed nothing else would let a script connect that was installed, or whose first
-    /// page came, after the link's ten minutes.
+    /// The user asked for the browser script: pressed a greyed mode, or had an install, check or
+    /// copied link made, this run; or `browser.toml` was there when this run first read it, which
+    /// the server writes at its first start, so the speed modes were in use in an earlier run. The
+    /// server then listens for the rest of the run, since with the modes greyed nothing else would
+    /// let a script connect that was installed, or whose first page came, after the link's ten
+    /// minutes or a restart.
     script_awaited: bool,
     /// Since when the running server has not been wanted (it lingers, [`SERVER_LINGER`]).
     unwanted_since: Option<Instant>,
@@ -428,6 +430,8 @@ impl App {
                     last_seen_day: file.last_seen_day,
                 };
                 self.browser.facts_unread = false;
+                // An earlier run's file: a script installed then may not have connected yet.
+                self.browser.script_awaited |= origin == Origin::Read;
             }
             Err(err) => {
                 log::warn!("{}: {err}", path.display());
@@ -1192,6 +1196,8 @@ impl App {
                 log::info!("browser server: listening on {}", server.addr());
                 self.browser.error = None;
                 self.browser.retry_at = None;
+                // As `read_browser_facts` has it, for the file held at that time.
+                self.browser.script_awaited |= self.browser.facts_unread && origin == Origin::Read;
                 self.browser.facts_unread = false;
                 self.browser.facts = FileFacts {
                     key: true,
