@@ -254,9 +254,7 @@ impl<F: PresetFile> Store<F> {
 
         let mut entries = merge(factory, user);
         for entry in &mut entries {
-            entry.modified = self
-                .own_autosave(&entry.name)
-                .is_some_and(|autosave| autosave.is_file());
+            entry.modified = self.own_autosave(&entry.name).is_some();
         }
         self.entries = entries;
     }
@@ -292,10 +290,7 @@ impl<F: PresetFile> Store<F> {
     pub fn load(&self, name: &str) -> Result<(F, bool), F::Error> {
         let entry = self.find(name).ok_or_else(|| F::unknown(name))?;
 
-        if let Some(autosave) = self
-            .own_autosave(name)
-            .filter(|autosave| autosave.is_file())
-        {
+        if let Some(autosave) = self.own_autosave(name) {
             match F::load(&autosave) {
                 Ok(mut preset) => {
                     // The autosave carries the edited values but the canonical name.
@@ -334,23 +329,39 @@ impl<F: PresetFile> Store<F> {
     ///
     /// The path, whatever the volume finds there: on Windows it can be the 8.3 short name of
     /// another preset's autosave, which the store then neither reads as this name's edits nor
-    /// removes (`own_autosave`) nor writes over ([`Store::autosave`]).
+    /// removes nor writes over: the name's are in `second_autosave` instead.
     #[must_use]
     pub fn autosave_path(&self, name: &str) -> PathBuf {
         self.autosave_dir
             .join(format!("{}.{}", sanitise_preset_name(name), F::EXTENSION))
     }
 
-    /// Where `name`'s unsaved edits are, [`Store::autosave_path`] — unless the volume finds
-    /// another file there, one the name reaches only as that file's alias (`alias_of`). That file
-    /// holds another preset's edits, and the name must neither read them as its own nor remove
-    /// them; [`Store::autosave`] refuses to write over them.
+    /// Where a name's unsaved edits go when its [`Store::autosave_path`] is another file's alias:
+    /// `AutoSave/Short names/` and the same file name. Only such names are ever written there, and
+    /// a name that is a short name itself is given no other, so they do not meet again there.
+    ///
+    /// They used to be refused, and a switch of presets or the exit then dropped them without a
+    /// word (preset-alias-stash-lost-silently).
+    fn second_autosave(&self, name: &str) -> PathBuf {
+        self.autosave_dir.join("Short names").join(format!(
+            "{}.{}",
+            sanitise_preset_name(name),
+            F::EXTENSION
+        ))
+    }
+
+    /// The file `name`'s unsaved edits are in, if it has any: [`Store::autosave_path`] — unless the
+    /// volume finds another file there, one the name reaches only as that file's alias
+    /// (`alias_of`) — or else `second_autosave`. The aliased file holds another preset's edits, and
+    /// the name must neither read them as its own nor remove them nor write over them.
     ///
     /// On Windows `AutoSave/ROCKCO~1.fac` is `AutoSave/Rock Concert Live.fac` once NTFS has given
     /// that file the 8.3 short name: a preset called `ROCKCO~1` was listed with Rock Concert Live's
     /// `*`, loaded its edits, and dropped them with its own undo, save or delete.
     fn own_autosave(&self, name: &str) -> Option<PathBuf> {
-        Some(self.autosave_path(name)).filter(|slot| alias_of(slot).is_none())
+        [self.autosave_path(name), self.second_autosave(name)]
+            .into_iter()
+            .find(|slot| slot.is_file() && alias_of(slot).is_none())
     }
 
     /// Stash the user's unsaved edits so they survive a preset switch or a restart.
@@ -360,32 +371,42 @@ impl<F: PresetFile> Store<F> {
     /// Never over another file the volume finds under that name (`alias_of`): on Windows,
     /// `AutoSave/ROCKCO~1.fac` is Rock Concert Live's autosave once NTFS has given it that 8.3
     /// short name, and writing there replaced Rock Concert Live's unsaved edits with
-    /// `ROCKCO~1`'s. That stash is refused instead, and the edits are left with the caller; the
-    /// name is free again once the other preset's are saved or undone.
+    /// `ROCKCO~1`'s. That stash goes to `second_autosave` instead.
     ///
     /// # Errors
-    /// The preset's name leaves nothing to file it under, its file in `AutoSave/` is another
-    /// file's alias, or the file cannot be written.
+    /// The preset's name leaves nothing to file it under, both its files are other files' aliases,
+    /// or the file cannot be written.
     pub fn autosave(&self, preset: &F) -> Result<(), F::Error> {
         let name = preset.name();
         let file = Self::file_name(name)?;
-        let path = self.autosave_dir.join(&file);
-        if let Some(found) = alias_of(&path) {
+        let first = self.autosave_path(name);
+        let second = self.second_autosave(name);
+        if alias_of(&first).is_none() {
+            preset.save(&first)?;
+            // Older edits, from when the first place was another's.
+            if alias_of(&second).is_none() {
+                remove_if_there(&second);
+            }
+        } else if let Some(found) = alias_of(&second) {
             return Err(F::shared_file(
                 name,
                 &self.alias_holder(&found, name),
                 &file,
             ));
+        } else {
+            preset.save(&second)?;
         }
-        preset.save(&path)?;
         Ok(())
     }
 
     /// Drop a preset's autosave, clearing its modified marker — never another preset's that the
     /// name reaches only as an alias (`own_autosave`).
     pub fn clear_autosave(&mut self, name: &str) {
-        if let Some(autosave) = self.own_autosave(name) {
+        while let Some(autosave) = self.own_autosave(name) {
             remove_if_there(&autosave);
+            if autosave.exists() {
+                break;
+            }
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.name == name) {
             entry.modified = false;
@@ -473,10 +494,7 @@ impl<F: PresetFile> Store<F> {
         }
         let path = entry.path.clone();
         let discarded = self.discard(&path)?;
-        if let Some(autosave) = self
-            .own_autosave(name)
-            .filter(|autosave| autosave.is_file())
-        {
+        if let Some(autosave) = self.own_autosave(name) {
             match self.discard(&autosave) {
                 Ok(Discarded::Trash(to) | Discarded::Backup(to)) => {
                     log::info!("{name}: its unsaved changes went to {}", to.display());
@@ -518,10 +536,10 @@ impl<F: PresetFile> Store<F> {
     ///
     /// A file the volume finds under the new name but keeps under another — on Windows an 8.3
     /// short name, `ROCKCO~1.fac` for `Rock Concert Live.fac` (`alias_of`) — is no file of the new
-    /// name's to set aside or to trash. One in the user directory refuses the rename, and so does
-    /// another preset's autosave when this preset brings unsaved edits to put in its place; without
-    /// them the rename goes through and the other's autosave stays. The preset's own file and
-    /// autosave are its own under any name: renamed to its own short name, it moves.
+    /// name's to set aside or to trash. One in the user directory refuses the rename; another
+    /// preset's autosave stays, and the edits this preset brings go beside it (`second_autosave`).
+    /// The preset's own file and autosave are its own under any name: renamed to its own short
+    /// name, it moves.
     ///
     /// # Errors
     /// `old` is not a user preset, `new` leaves nothing to file it under or is another preset's
@@ -548,20 +566,24 @@ impl<F: PresetFile> Store<F> {
         {
             return Err(F::shared_file(new, &other.name, &file));
         }
-        // A file the new name reaches only as another's alias: one in the user directory, which
-        // would be set aside under the new name's `.bak`, or another preset's unsaved edits, which
-        // this one's would replace. Not this preset's own file or autosave, whatever it is called.
-        let old_autosave = self.own_autosave(old).filter(|autosave| autosave.is_file());
-        let new_autosave = self.autosave_dir.join(&file);
-        let reached = alias_of(&to)
-            .filter(|_| !same_file(&from, &to))
-            .or_else(|| {
-                let own = old_autosave.as_deref()?;
-                alias_of(&new_autosave).filter(|_| !same_file(own, &new_autosave))
-            });
-        if let Some(found) = reached {
+        // A file in the user directory that the new name reaches only as another's alias, which
+        // would be set aside under the new name's `.bak`. Not this preset's own file, whatever it
+        // is called.
+        if let Some(found) = alias_of(&to).filter(|_| !same_file(&from, &to)) {
             return Err(F::shared_file(new, &self.alias_holder(&found, new), &file));
         }
+        // Where its unsaved edits go: not over another preset's, which the new name may reach as
+        // an alias too. Its own are no other's.
+        let old_autosave = self.own_autosave(old);
+        let is_own = |slot: &Path| {
+            old_autosave
+                .as_deref()
+                .is_some_and(|own| same_file(own, slot))
+        };
+        let slots = [self.autosave_path(new), self.second_autosave(new)];
+        let new_autosave = slots
+            .iter()
+            .find(|slot| is_own(slot) || alias_of(slot).is_none());
 
         let mut preset = F::load(&from)?;
         preset.set_name(new);
@@ -578,23 +600,31 @@ impl<F: PresetFile> Store<F> {
         // its curve loaded in place of the file's on the next pick or start (0.4.0 review FA). It
         // goes where a deleted preset's edits go, not over them. Another preset's autosave that
         // the new name reaches only as an alias is no leftover of the new name's, and stays.
-        if let Some(old_autosave) = old_autosave {
-            let moved = F::load(&old_autosave).and_then(|mut stash| {
+        for leftover in &slots {
+            if (old_autosave.is_none() || Some(leftover) != new_autosave)
+                && !is_own(leftover)
+                && leftover.is_file()
+                && alias_of(leftover).is_none()
+                && let Err(err) = self.discard(leftover)
+            {
+                log::warn!("{}: {err}; removing it", leftover.display());
+                if let Err(err) = std::fs::remove_file(leftover) {
+                    log::warn!("{}: {err}", leftover.display());
+                }
+            }
+        }
+        if let (Some(old_autosave), Some(new_autosave)) = (&old_autosave, new_autosave) {
+            let moved = F::load(old_autosave).and_then(|mut stash| {
                 stash.set_name(new);
-                stash.save(&old_autosave)?;
-                std::fs::rename(&old_autosave, &new_autosave)?;
+                stash.save(old_autosave)?;
+                if let Some(dir) = new_autosave.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::rename(old_autosave, new_autosave)?;
                 Ok(())
             });
             if let Err(err) = moved {
                 log::warn!("{}: {err}", old_autosave.display());
-            }
-        } else if new_autosave.is_file()
-            && alias_of(&new_autosave).is_none()
-            && let Err(err) = self.discard(&new_autosave)
-        {
-            log::warn!("{}: {err}; removing it", new_autosave.display());
-            if let Err(err) = std::fs::remove_file(&new_autosave) {
-                log::warn!("{}: {err}", new_autosave.display());
             }
         }
         self.rescan();
@@ -709,9 +739,8 @@ impl<F: PresetFile> Store<F> {
     /// `Rock Concert Live.fac` after NTFS has given it that 8.3 short name (`alias_of`). The
     /// case-insensitive rule between *names* is the controller's, as the sanitiser's own note says.
     ///
-    /// Public so a caller that has to know where a preset will land — the export window, asking
-    /// about a file already there before it writes — asks the store rather than keeping a copy of
-    /// the rule that could drift from it.
+    /// Public so a caller that has to know where a preset will land asks the store rather than
+    /// keeping a copy of the rule that could drift from it.
     ///
     /// # Errors
     /// The name leaves nothing to file it under.
@@ -721,6 +750,18 @@ impl<F: PresetFile> Store<F> {
             return Err(F::empty_name());
         }
         Ok(format!("{stem}.{}", F::EXTENSION))
+    }
+
+    /// Whether an export of `name` to `dir` would replace a file of that name: what the Export
+    /// window asks about first. Not a file the name only reaches as an alias (`alias_of`), which
+    /// the folder does not list under it and an export refuses to replace: to offer to overwrite
+    /// that one was to promise what could not be done.
+    #[must_use]
+    pub fn export_replaces(name: &str, dir: &Path) -> bool {
+        Self::file_name(name).is_ok_and(|file| {
+            let path = dir.join(file);
+            path.exists() && alias_of(&path).is_none()
+        })
     }
 
     /// The listed preset, if any, other than `name` itself whose file is `file`: the file its
@@ -913,17 +954,51 @@ fn alias_of(path: &Path) -> Option<String> {
     (!listed).then_some(found)
 }
 
-/// Nothing, on Unix, where a name is its bytes (`same_file_name`). Where a filesystem there finds
-/// a file under another name after all — another case of it on a FAT stick or in a case-folding
-/// ext4 directory, or a FAT short name, which Linux's `vfat` opens as Windows does — `listed_from`
-/// still finds a listed preset's file by asking the filesystem (`same_file`). The autosave and the
-/// export a FAT short name reaches are not looked after: no Unix call names the file a path opens,
-/// and a scan of the directory by inode would still have to tell a short name from the other
-/// spellings such a filesystem folds together, case among them, without its rules. A preset folder
-/// on FAT is the rare case that leaves.
+/// The name of the file the filesystem finds at `path` when that is not `path`'s own. On most Unix
+/// filesystems a name is its bytes, and what a path opens its directory lists. But Linux's `vfat`
+/// opens a file under its FAT short name as Windows does, so on a stick `ROCKCO~1.fac` is
+/// `Rock Concert Live.fac`, and an export of the one replaced the other.
+///
+/// No Unix call names the file a path opens, so the directory is read: `path` opens a file, yet no
+/// entry has its name. Another case of the name counts as the name's own, and so does a link. A
+/// filesystem that folds more than case together can make this refuse a write to a file of the
+/// name's own, which loses nothing.
 #[cfg(unix)]
-fn alias_of(_path: &Path) -> Option<String> {
-    None
+fn alias_of(path: &Path) -> Option<String> {
+    let own = path.file_name()?.to_str()?;
+    if !path.exists() {
+        return None;
+    }
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let entries = std::fs::read_dir(dir).ok()?.flatten().map(|entry| {
+        (
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+        )
+    });
+    alias_among(own, entries, |entry| same_file(entry, path))
+}
+
+/// [`alias_of`] by the directory's listing: the entry that `opens` the same file as the name
+/// `own`, when no entry has that name in any case.
+#[cfg(any(unix, test))]
+fn alias_among<T>(
+    own: &str,
+    entries: impl Iterator<Item = (String, T)>,
+    opens: impl Fn(&T) -> bool,
+) -> Option<String> {
+    let own = own.to_lowercase();
+    let entries: Vec<(String, T)> = entries.collect();
+    if entries.iter().any(|(name, _)| name.to_lowercase() == own) {
+        return None;
+    }
+    entries
+        .into_iter()
+        .find(|(_, entry)| opens(entry))
+        .map(|(name, _)| name)
 }
 
 /// The order the list is in: numbered factory files first, by number; the rest of the factory
@@ -1852,6 +1927,39 @@ mod tests {
         made
     }
 
+    #[test]
+    fn a_directory_tells_a_short_name_from_a_name_of_the_files_own() {
+        let alias = |own: &str, listed: &[(&str, bool)]| {
+            alias_among(
+                own,
+                listed.iter().map(|&(name, opens)| (name.to_owned(), opens)),
+                |opens| *opens,
+            )
+        };
+        let live = ("Rock Concert Live.fac", true);
+        assert_eq!(
+            alias("ROCKCO~1.fac", &[("Jazz.fac", false), live]).as_deref(),
+            Some("Rock Concert Live.fac")
+        );
+        // The name's own file in another case, and a link of that name beside its target.
+        assert_eq!(alias("rock.fac", &[("Rock.fac", true)]), None);
+        assert_eq!(alias("ROCKCO~1.fac", &[live, ("ROCKCO~1.fac", true)]), None);
+        // Nothing the directory lists: it came or went meanwhile.
+        assert_eq!(alias("new.fac", &[("Jazz.fac", false)]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_a_file_or_link_of_the_name_is_its_own() {
+        let tmp = tempdir("unix-alias");
+        let file = tmp.join("Rock.fac");
+        std::fs::write(&file, "").expect("write");
+        std::os::unix::fs::symlink(&file, tmp.join("Link.fac")).expect("link");
+        for name in ["Rock.fac", "Link.fac", "Missing.fac"] {
+            assert_eq!(alias_of(&tmp.join(name)), None, "{name}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn on_windows_a_name_that_is_another_files_short_name_never_takes_its_place() {
@@ -1904,18 +2012,20 @@ mod tests {
         let (own, from_autosave) = store.load("ROCKCO~1").expect("load ROCKCO~1");
         assert_eq!((own.main_midi[0], from_autosave), (1, false));
 
-        // Its own stash, which would replace them, is refused as a file of Rock Concert Live's.
-        let err = store.autosave(&valued("ROCKCO~1", 66)).unwrap_err();
-        assert!(
-            matches!(&err, PresetError::SharedFile { name, existing, file }
-                if name == "ROCKCO~1" && existing == "Rock Concert Live" && file == "ROCKCO~1.fac"),
-            "{err}"
-        );
+        // Its own stash, which would replace them, goes beside them, and is read from there.
+        store
+            .autosave(&valued("ROCKCO~1", 66))
+            .expect("its own unsaved edits");
+        store.rescan();
         kept(&store, "its stash");
+        assert!(store.find("ROCKCO~1").expect("listed").modified);
+        let (own, from_autosave) = store.load("ROCKCO~1").expect("load ROCKCO~1");
+        assert_eq!((own.main_midi[0], from_autosave), (66, true));
 
         // Its undo, its save and its delete leave them alone.
         store.clear_autosave("ROCKCO~1");
         kept(&store, "its undo");
+        assert_eq!(store.load("ROCKCO~1").expect("undone").0.main_midi[0], 1);
         save(&mut store, "ROCKCO~1", 3);
         kept(&store, "its save");
         store
@@ -1924,25 +2034,22 @@ mod tests {
             .expect("it was listed");
         kept(&store, "its delete");
 
-        // A rename onto the name that brings unsaved edits would put them in their place: refused
-        // before anything moves. Without any, it goes through and they stay.
+        // A rename onto the name brings unsaved edits along, and they go beside Rock Concert
+        // Live's too.
         save(&mut store, "Other", 4);
         store
             .autosave(&valued("Other", 44))
             .expect("Other's unsaved edits");
         store.rescan();
-        let err = store.rename("Other", "ROCKCO~1").unwrap_err();
-        assert!(
-            matches!(&err, PresetError::SharedFile { existing, .. } if existing == "Rock Concert Live"),
-            "{err}"
-        );
-        let (other, from_autosave) = store.load("Other").expect("Other is still there");
+        store.rename("Other", "ROCKCO~1").expect("a rename");
+        let (other, from_autosave) = store.load("ROCKCO~1").expect("renamed");
         assert_eq!((other.main_midi[0], from_autosave), (44, true));
-        kept(&store, "a refused rename");
-        store.clear_autosave("Other");
-        store
-            .rename("Other", "ROCKCO~1")
-            .expect("a rename with nothing unsaved");
+        kept(&store, "a rename with unsaved edits");
+        // Away and back, they come along.
+        store.rename("ROCKCO~1", "Other").expect("a rename away");
+        assert_eq!(store.load("Other").expect("load").0.main_midi[0], 44);
+        store.rename("Other", "ROCKCO~1").expect("a rename back");
+        store.clear_autosave("ROCKCO~1");
         assert!(!store.find("ROCKCO~1").expect("renamed").modified);
         assert_eq!(store.load("ROCKCO~1").expect("load").0.main_midi[0], 4);
         kept(&store, "a rename");
@@ -1978,6 +2085,11 @@ mod tests {
         store
             .export("Rock Concert Live", &out)
             .expect("export Rock Concert Live");
+        assert!(PresetStore::export_replaces("Rock Concert Live", &out));
+        assert!(
+            !PresetStore::export_replaces("ROCKCO~1", &out),
+            "no file of its own to ask about"
+        );
         let err = store.export("ROCKCO~1", &out).unwrap_err();
         assert!(
             matches!(&err, PresetError::SharedFile { existing, .. } if existing == "Rock Concert Live"),

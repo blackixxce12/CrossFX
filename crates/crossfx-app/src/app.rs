@@ -460,8 +460,8 @@ trait LaneStore {
     fn entries(&self) -> &[crossfx_preset::PresetEntry];
     /// The extension the store's files carry, without the dot — what Import looks for.
     fn extension(&self) -> &'static str;
-    /// The file `name` is kept under, and so the one an export of it writes.
-    fn file_name(&self, name: &str) -> Option<String>;
+    /// Whether an export of `name` to `dir` replaces a file ([`Store::export_replaces`]).
+    fn export_replaces(&self, name: &str, dir: &Path) -> bool;
     fn rescan(&mut self);
     fn clear_autosave(&mut self, name: &str);
     /// Move a user preset to the trash ([`Store::delete`], 0.4.0 audit #16).
@@ -482,8 +482,8 @@ impl<F: PresetFile> LaneStore for Store<F> {
         F::EXTENSION
     }
 
-    fn file_name(&self, name: &str) -> Option<String> {
-        Store::<F>::file_name(name).ok()
+    fn export_replaces(&self, name: &str, dir: &Path) -> bool {
+        Store::<F>::export_replaces(name, dir)
     }
 
     fn rescan(&mut self) {
@@ -2221,8 +2221,8 @@ impl App {
     }
 
     /// Stash unsaved edits in their own lane's store, so they survive a preset switch or a
-    /// restart. A failure is logged: the edits are still in the window, and nothing the user
-    /// asked for has failed.
+    /// restart. A failure is logged: only the disk can make one, and nothing else here can hold
+    /// the edits then.
     fn autosave_lane_preset(&self, preset: &LanePreset) {
         let result = match preset {
             LanePreset::Music(preset) => self.presets.autosave(preset).map_err(|e| e.to_string()),
@@ -4517,19 +4517,15 @@ impl App {
         self.persist_settings();
     }
 
-    /// The presets among `names` whose file already exists in the export directory — the file
-    /// `lane`'s store will write, asked of the store, so the question comes up for exactly the
-    /// files an export would replace. The lane is the Export window's ([`ExportState::lane`]),
+    /// The presets among `names` whose file already exists in the export directory — asked of
+    /// `lane`'s store ([`Store::export_replaces`]), so the question comes up for exactly the files
+    /// an export would replace, and not for one it refuses to (preset-export-alias-prompt). The lane is the Export window's ([`ExportState::lane`]),
     /// not the edit direction, which may have moved while the window was open.
     fn export_collisions(&self, lane: DeviceDirection, names: &[String]) -> Vec<String> {
         let store = self.store(lane);
         names
             .iter()
-            .filter(|name| {
-                store
-                    .file_name(name)
-                    .is_some_and(|file| self.export_dir.join(file).exists())
-            })
+            .filter(|name| store.export_replaces(name, &self.export_dir))
             .cloned()
             .collect()
     }
