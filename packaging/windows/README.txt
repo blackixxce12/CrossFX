@@ -82,7 +82,7 @@ Microsoft Defender SmartScreen may say "Windows protected your PC". Choose More 
 anyway; Windows asks once for that file.
 
 Smart App Control (Windows 11) is stricter. While it is on, it blocks unsigned programs and
-installers and offers no way to run them anyway - this includes CrossFX itself and its
+installers and offers no way to run them anyway — this includes CrossFX itself and its
 uninstaller, so CrossFX can neither run nor be uninstalled while Smart App Control is on. To
 install or remove CrossFX, turn it off in Windows Security > App & browser control > Smart App
 Control settings. Microsoft says recent Windows updates let you turn Smart App Control back on

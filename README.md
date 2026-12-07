@@ -145,9 +145,9 @@ Building from source, and every package's contents, are in [ARCHITECTURE.md](ARC
    Settings.
 2. **Pick your speakers or headphones** in the window's device list, and a preset. CrossFX then
    processes what applications play and plays it on that device. On Linux it publishes a sink,
-   `CrossFX (Output)`, and takes it as the default only when you ask; on Windows it plays through a
-   virtual device ([sound modes](#sound-modes-on-windows)) and gives your default back when it
-   stops.
+   `CrossFX (Output)`, which becomes the default once you pick an output device and hands the
+   previous default back when CrossFX stops; on Windows it plays through a virtual device ([sound
+   modes](#sound-modes-on-windows)) and gives your default back when it stops.
 3. **Shape the sound.** Move the effect sliders; flip the effect column to the equalizer's own
    controls with the button at its top; a right click on a slider puts it back to its default. Edits
    are kept as unsaved changes until you save the preset under a name in the window's menu, and a
@@ -170,8 +170,8 @@ status bars and for Hyprland.
 ![Settings > Experimental > Audio mode: four entries, "APO" greyed with "In development", a status line and the details of the selected entry](docs/images/audio-modes.png)
 
 On Windows applications play into a **virtual playback device**, which CrossFX captures, processes
-and plays on your real speakers. Which device is the **sound mode**, under Settings > Experimental >
-Audio mode: four entries, in this order.
+and plays on your real speakers. Which device that is, is the **sound mode**, chosen under Settings >
+Experimental > Audio mode: four entries, in this order.
 
 | Entry | What it needs | Windows 10 | Notes |
 |---|---|---|---|
@@ -183,9 +183,9 @@ Audio mode: four entries, in this order.
 **Choose automatically** is the default and sits under the entries: CrossFX takes the FxSound
 driver CrossFX installed, else one that another program installed, else a virtual cable. If your
 choice cannot run, CrossFX uses the next best and says why; the choice stays saved and comes back
-when its entry does. Select an entry to see what it needs, what plays unprocessed, what happens to your
-default devices and what it means for the microphone; "Details…" says more, and a right click on an
-entry chooses automatically.
+when its entry does. Select an entry to see what it needs, what plays unprocessed, what happens to
+your default devices and what it means for the microphone; "Details…" says more, and a right click on
+an entry chooses automatically.
 
 - **The microphone needs a virtual cable of its own in every mode.** FxSound's driver has no
   recording side. In the driver modes one cable is enough; in the cable mode the speakers and the
@@ -269,9 +269,9 @@ in [docs/1.1.0-speed-modes.md](docs/1.1.0-speed-modes.md).
 
 ## Presets
 
-CrossFX reads and writes FxSound's `.fac` presets, a line-based text format, in the original's
-format, so presets copy in both directions between CrossFX and the original FxSound for Windows. 34
-factory and bonus presets ship, 13 voice presets for the microphone, and **Save New Preset**,
+CrossFX reads and writes the original FxSound's `.fac` presets, a line-based text format, so presets
+copy in both directions between CrossFX and the original FxSound for Windows. 34 factory and bonus
+presets ship, with 13 voice presets for the microphone, and **Save New Preset**,
 **Import Presets** and **Export Presets** in the window's menu work with your own. Your presets are
 in `~/.local/share/crossfx/presets` on Linux and `%APPDATA%\CrossFX\presets` on Windows, and the
 settings in `~/.config/crossfx/settings.toml` and `%APPDATA%\CrossFX\settings.toml`. Settings and
@@ -342,7 +342,7 @@ page that tests the script in that browser. A browser started as administrator b
 that is not may get no answer.
 
 **The microphone is quiet, or echo is heard.** See [the microphone](#the-microphone): calibrate
-again, raise the preset's makeup gain, or choose the echo reference.
+again, raise the makeup gain, or choose the echo reference.
 
 ## Uninstalling
 
@@ -355,9 +355,9 @@ again, raise the preset's makeup gain, or choose the echo reference.
   `FxSound.exe` was running during the uninstall, the FxSound device stays: install CrossFX again
   and uninstall it with that program closed, and it is removed. A copy from the `.zip` is deleted
   with its folder, after "Launch on system startup" is turned off.
-- **Linux:** remove the package with your package manager. CrossFX holds nothing awake: `pkill
-  crossfx` hands your audio straight back. A tarball install has no uninstaller; remove the files
-  that `install.sh` copied, whose layout the archive shows.
+- **Linux:** remove the package with your package manager; `pkill crossfx` hands your audio
+  straight back. A tarball install has no uninstaller: remove the files that `install.sh` copied,
+  whose layout the archive shows.
 - **The browser script** is deleted in its manager ("CrossFX speed modes").
 
 ## Reporting a problem
@@ -367,8 +367,9 @@ pull requests. **Problems with the driver as CrossFX installed it go to CrossFX,
 LLC.**
 
 After an unexpected stop, CrossFX on Windows restarts itself once, hidden, and says so in a
-notification (if it had run for at least a minute, and no more than once in ten minutes). What a stop leaves is in `%LOCALAPPDATA%\CrossFX`: `last-panic.txt` (the message,
-place, thread, version and time of the last panic) and `guard.log`. Attach them to a report;
+notification (if it had run for at least a minute, and no more than once in ten minutes). What a
+stop leaves is in `%LOCALAPPDATA%\CrossFX`: `last-panic.txt` (the message, place, thread, version
+and time of the last panic) and `guard.log`. Attach them to a report;
 CrossFX sends nothing anywhere. `crossfx --status --json` says what a running CrossFX is doing, and
 `crossfx --self-test` checks an installation without sound or a display. The texts that are new in
 1.1 (the sound-mode selector, the driver's notices and the rest) are translated into 28 languages
@@ -383,6 +384,8 @@ does not mean that Microsoft tested or endorses it. fxvad: Copyright (C) 2021 Fx
 Portions Copyright (c) 1997-2000 Microsoft Corporation, all rights reserved. CrossFX plays through
 it: applications play into the driver's device, and CrossFX processes that and plays it on your
 speakers. Windows shows the device under FxSound's own names, and CrossFX never renames it.
+
+![The "FxSound driver" dialog, opened from entries 3 and 4 of the audio mode: whose driver it is, its source and its licences](docs/images/fxsound-driver.png)
 
 The driver is based on Microsoft's Virtual Audio Device Driver sample; FxSound LLC's changes are
 under the GNU AGPL 3.0 and the parts derived from Microsoft's sample under the Microsoft Limited

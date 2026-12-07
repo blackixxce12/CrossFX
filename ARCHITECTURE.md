@@ -292,7 +292,7 @@ auto:
 an explicit choice X: X if it can run, else `auto` without X, with notice N7; the choice stays saved
 ```
 
-The order is the owner's: the driver, then a cable. The APO row of the full design sits between the
+The order is deliberate: the driver, then a cable. The APO row of the full design sits between the
 drivers and the cable and never applies in 1.1.0. Whether the original FxSound runs is no input:
 the mode does not change, the lane stands aside while the original runs and the status says
 `waiting: original_fxsound`. A driver that is disabled, has a problem code, has no playback device
@@ -312,15 +312,15 @@ quotes: "“%s” is unavailable, so CrossFX uses “%s”. %s."
 
 The window's side is `crates/crossfx-ui`: `modes.rs` holds the entries' names, the reasons, the
 remedies and the notices' texts, and `dialogs/mode_pane.rs` and `dialogs/mode_details.rs` draw
-**Settings > Experimental > Audio mode**: four rows in the owner's order, a status line (In use,
+**Settings > Experimental > Audio mode**: four rows in this order, a status line (In use,
 Chosen automatically, Waiting: the original FxSound is running, Stopped: the device is in
 exclusive use, Stopped: another user's CrossFX uses it), seven detail lines for the entry under the
 pointer or selected, and one button row with "Details…" and, where the remedy is CrossFX's own
 installer, "Download CrossFX setup…" or "CrossFX releases…". Entries 3 and 4 open a "FxSound
 driver" dialog that says whose driver it is (FxSound LLC's, unmodified, and that CrossFX is not
 affiliated with FxSound LLC), its source and its two licences. Entry 1 takes focus and hover so
-that its reason can be read, and changes nothing when activated; its Needs line and its dialog
-name "CrossFX 1.2", and must be changed before 1.2.0 is released if the APO does not make it.
+that its reason can be read, and changes nothing when activated. Its Needs line and its dialog
+both name "CrossFX 1.2", the same text in every translation table.
 "Choose automatically", and a right click on a row, put the choice back to `auto`.
 
 `audio_mode` in `settings.toml` is `auto` | `apo` | `cable` | `fxsound-crossfx` | `fxsound-other`,
