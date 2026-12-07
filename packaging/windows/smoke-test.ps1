@@ -627,7 +627,7 @@ foreach ($relative in $dropped) {
     [System.IO.File]::WriteAllText((Join-Path $installDir $relative), "shipped by an earlier version`n")
 }
 $byShortName = 'presets\Factsoft\Flat.fac_orig'
-$lookAlike = 'presetsFactsoftFlat.fac' + [char]0xFF0E + 'fac'
+$lookAlike = 'presets\Factsoft\Flat.fac' + [char]0xFF0E + 'fac'
 $kept = @($byShortName, $lookAlike, 'COPYING', 'OFL', 'presets\Factsoft\.fac', 'presets\Input\.toml', 'COPYING.rnnoise ', 'OFL.noto.')
 foreach ($relative in $kept) {
     [System.IO.File]::WriteAllText('\\?\' + (Join-Path $installDir $relative), "not a file of $product's`n")

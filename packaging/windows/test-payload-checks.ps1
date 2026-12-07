@@ -1223,7 +1223,7 @@ Test-Case 'T-C15 tells Windows Error Reporting''s copy of a crashed instance fro
     # The ids, times and lines of CI run 47807768690.
     $start = [datetime]'2026-12-07T12:27:35'
     $crash = $start.AddSeconds(61)
-    $exe = 'D:crash-testcrossfx.exe'
+    $exe = 'D:\crash-test\crossfx.exe'
     $crashed = [pscustomobject]@{ Id = 7280; Parent = 2728; Line = "`"$exe`" --hide "; Image = $exe; Started = $start }
     $cases = @(
         @{ What = 'an unreadable copy'; Parent = 7280; Line = ''; Image = ''; At = $crash; Want = $true }
@@ -1233,7 +1233,7 @@ Test-Case 'T-C15 tells Windows Error Reporting''s copy of a crashed instance fro
         @{ What = 'an unreadable child before the crash'; Parent = 7280; Line = ''; Image = ''; At = $crash.AddSeconds(-5); Want = $false }
         @{ What = 'a second instance before the crash'; Parent = 7280; Line = $crashed.Line; Image = $exe; At = $crash.AddSeconds(-5); Want = $false }
         @{ What = 'a restart by the instance'; Parent = 7280; Line = "`"$exe`" --hide --after-crash"; Image = $exe; At = $crash; Want = $false }
-        @{ What = 'another program''s image'; Parent = 7280; Line = ''; Image = 'C:othercrossfx.exe'; At = $crash; Want = $false }
+        @{ What = 'another program''s image'; Parent = 7280; Line = ''; Image = 'C:\other\crossfx.exe'; At = $crash; Want = $false }
         @{ What = 'a restart by the guard'; Parent = 8344; Line = "`"$exe`" --hide --after-crash"; Image = $exe; At = $crash; Want = $false }
         @{ What = 'the guard''s child, unreadable'; Parent = 8344; Line = ''; Image = ''; At = $crash; Want = $false }
     )
@@ -1241,6 +1241,24 @@ Test-Case 'T-C15 tells Windows Error Reporting''s copy of a crashed instance fro
         $process = [pscustomobject]@{ Id = 3108; Parent = $case.Parent; Line = $case.Line; Image = $case.Image; Started = $case.At }
         $got = Test-CrashReflection $process $crashed $crash
         if ($got -ne $case.Want) { throw "$($case.What): $got" }
+    }
+}
+
+Test-Case 'smoke-test.ps1 puts the files only a short name makes presets where the upgrade looks for presets' {
+    # Anywhere else the upgrade's clean-up never meets them, and the leg that keeps them shows
+    # nothing: one of the two once lay beside crossfx.exe, its path written without backslashes.
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $here 'smoke-test.ps1'), [ref]$tokens, [ref]$errors)
+    if ($errors.Count -ne 0) { throw "smoke-test.ps1 does not parse: $($errors[0].Message)" }
+    $folder = 'presets\Factsoft\'
+    if ([System.IO.File]::ReadAllText((Join-Path $here 'crossfx.iss')).IndexOf("'$folder', '*.fac'", [System.StringComparison]::Ordinal) -lt 0) { throw "crossfx.iss clears no *.fac in $folder" }
+    $names = @{ byShortName = 'Flat.fac_orig'; lookAlike = "Flat.fac$([char]0xFF0E)fac" }
+    foreach ($variable in $names.Keys) {
+        $set = @($ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq "`$$variable" }, $true))
+        if ($set.Count -ne 1) { throw "`$$variable is set $($set.Count) times" }
+        $path = & ([scriptblock]::Create($set[0].Right.Extent.Text))
+        if ($path -cne ($folder + $names[$variable])) { throw "`$$variable is '$path'" }
     }
 }
 
