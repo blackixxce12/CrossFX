@@ -141,6 +141,8 @@ aside while the original runs.
   The original keeps the FxSound device at the real device's volume, so the two volumes
   multiplied. CrossFX now sets the FxSound device to 100 % once when it only mirrored the
   speakers' volume, and never writes the real device's volume.
+- **Copying and pasting between CrossFX's text fields and other programs works,** on Windows and
+  Linux. 1.0 kept what was copied inside the program and pasted nothing from outside.
 - **A stalled Windows lane comes back at its latency, not a third of a second behind it.** 1.0
   dropped the newest audio on overflow and then played late for about two and a half minutes;
   CrossFX drops the oldest, in one short cross-fade.

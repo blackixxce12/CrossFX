@@ -58,7 +58,7 @@ That is **not** the default feature set. Concrete consequences, all verified:
 * **`accesskit` is OFF** → `UserEvent` has only the `RequestRepaint` variant (`src/native/winit_integration.rs:64-80`); no screen-reader/AT-SPI support.
 * **`links` is OFF** → `egui::Hyperlink` / `ui.hyperlink` will not open a browser (`egui-winit` `links` feature gates `webbrowser`).
 * **`winit/default` is OFF.** eframe's `default` feature is what pulls it in (`Cargo.toml` `default = [... "winit/default" ...]`). winit 0.30.13's own defaults are `["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"]` (`winit-0.30.13/Cargo.toml`). The `x11` / `wayland` eframe features re-enable `winit/x11` and `winit/wayland`, but **`wayland-dlopen` and `wayland-csd-adwaita` stay off**. Practical effect on Linux: libwayland is link-time rather than dlopen'd, and there are **no client-side decorations** on compositors that don't draw server-side ones (GNOME/Mutter). If the window shows up with no titlebar, that's this, not a bug in your code. Fix by adding `winit = { version = "0.30.13", features = ["wayland-csd-adwaita", "wayland-dlopen"] }` to the workspace (feature unification does the rest).
-* Clipboard **is** on regardless: eframe hard-codes `egui-winit` with `features = ["clipboard"]` (`Cargo.toml`).
+* Clipboard **is** on regardless: eframe hard-codes `egui-winit` with `features = ["clipboard"]` (`Cargo.toml`). Not in 0.37, where `clipboard` is a feature of eframe's own that CrossFX asks for.
 
 ---
 
