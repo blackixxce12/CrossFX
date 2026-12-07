@@ -394,6 +394,47 @@ fn the_tarball_and_the_bin_package_made_from_it_carry_the_notices_of_rnnoise_and
     assert_declares_the_notices(&declared, "crossfx-bin");
 }
 
+/// The checksum of `crossfx-bin` is 64 hex digits, and CI holds it to its two states — zeros until
+/// the release, the release's sum after it — and builds the package for real in the Arch leg.
+#[test]
+fn the_bin_recipe_has_one_checksum_and_ci_checks_it_and_builds_the_package() {
+    let recipe = text(repo().join("packaging/aur/crossfx-bin/PKGBUILD"));
+    let sums: Vec<&str> = recipe
+        .lines()
+        .filter_map(|line| line.strip_prefix("sha256sums="))
+        .collect();
+    let [sum] = sums.as_slice() else {
+        panic!("one sha256sums line, not {sums:?}");
+    };
+    let hex = sum
+        .strip_prefix("('")
+        .and_then(|rest| rest.strip_suffix("')"))
+        .unwrap_or_else(|| panic!("one quoted sum, not {sum}"));
+    assert!(
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{hex}"
+    );
+
+    let ci = text(repo().join(".github/workflows/ci.yml"));
+    for step in [
+        "sh packaging/test-check-aur-sum.sh\n",
+        "if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')\n        \
+         run: sh packaging/check-aur-sum.sh\n",
+    ] {
+        assert!(ci.contains(step), "ci.yml: {step}");
+    }
+    let packages = text(repo().join(".github/workflows/packages.yml"));
+    assert!(packages.contains("packaging/aur/crossfx-bin/PKGBUILD > \"$work/PKGBUILD\"\n"));
+
+    let scratch = ScratchDir::new("aur-sum");
+    let run = command("sh")
+        .arg(repo().join("packaging/test-check-aur-sum.sh"))
+        .env("CROSSFX_TEST_DIR", scratch.join("fixture"))
+        .output()
+        .expect("sh runs");
+    assert!(run.status.success(), "{}", transcript(&run));
+}
+
 /// `dir` holds the README, `ARCHITECTURE.md` (the recipes the README points to) and `NOTICE` as
 /// the tree has them.
 fn assert_documents_in(dir: &Path, package: &str) {

@@ -426,6 +426,14 @@ jobs:
           fi
           CROSSFX_TEST_UNRELEASED=1 CROSSFX_TEST_DIR="$RUNNER_TEMP/release-notes-fixture" sh packaging/test-release-notes.sh
 
+      # The -bin AUR recipe's checksum: zeros until the release of its version is there, then the
+      # sum in that release's SHA256SUMS. 1.0.0 and 1.1.0 went out with a sum that was neither.
+      - name: The check of crossfx-bin's checksum, on fixtures
+        run: CROSSFX_TEST_DIR="$RUNNER_TEMP/aur-sum-fixture" sh packaging/test-check-aur-sum.sh
+      - name: crossfx-bin's checksum
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')
+        run: sh packaging/check-aur-sum.sh
+
   # Every package the tree can produce, built inside the distribution it targets, installed
   # there and smoke-tested — see packages.yml. Independent of `check`: a packaging failure and a
   # test failure are different news, and waiting for the tests would only delay the first.

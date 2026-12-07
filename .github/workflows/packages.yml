@@ -298,6 +298,31 @@ jobs:
           mkdir -p ../dist
           cp ./crossfx-[0-9]*.pkg.tar.zst ../dist/
 
+      # The AUR's crossfx-bin, as makepkg builds it from a tarball of this tree whose sum is put into
+      # the recipe: package() is run for real before a release, whose own tarball the recipe names.
+      # The binary is the one just built for the package above: cargo is a stand-in that does
+      # nothing, because makepkg's RUSTFLAGS are not the script's and it would compile everything
+      # again; build-tarball.sh still refuses a binary that is not this tree's version. Nothing of
+      # this goes to dist/, whose crossfx-*-x86_64.tar.gz is the tarball leg's.
+      - name: Build crossfx-bin from a tarball of this tree (Arch)
+        if: matrix.family == 'arch'
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          mkdir "$work/bin"
+          printf '#!/bin/sh\nexit 0\n' > "$work/bin/cargo"
+          chmod 755 "$work/bin/cargo"
+          tarball=$(PATH="$work/bin:$PATH" packaging/build-tarball.sh)
+          mv "$tarball" "$work/"
+          sum=$(sha256sum "$work/$(basename "$tarball")" | cut -d ' ' -f 1)
+          sed "s/^sha256sums=.*/sha256sums=('$sum')/" packaging/aur/crossfx-bin/PKGBUILD > "$work/PKGBUILD"
+          chown -R builder "$work"
+          cd "$work"
+          sudo -u builder env HOME=/home/builder makepkg -f --noconfirm
+          tar -tf ./crossfx-bin-[0-9]*.pkg.tar.zst > files.txt
+          grep -qx usr/bin/crossfx files.txt
+          grep -qx usr/share/licenses/crossfx/THIRD-PARTY-NOTICES.txt files.txt
+
       # ------------------------------------------------------------------ Debian, Ubuntu
       - name: Build and install (Debian, Ubuntu)
         if: matrix.family == 'deb'

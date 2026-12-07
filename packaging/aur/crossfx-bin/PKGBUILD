@@ -35,11 +35,12 @@ provides=("${_pkgname}")
 conflicts=("${_pkgname}")
 options=('!strip')   # the release build is already stripped of what it can spare
 source=("${url}/releases/download/v${pkgver}/${_pkgname}-${pkgver}-x86_64.tar.gz")
-# Replace on every version bump with the tarball's line from the release's SHA256SUMS — the
-# release workflow prints the exact `sha256sums=(...)` line in its job summary — or let
-# `makepkg -g` regenerate it. Never SKIP here — a checksum is the only thing standing between a
-# user and a tampered release asset.
-sha256sums=('4bb713c9243acc96c8d10fdb561ea703e9f42c4602e8ca83eb399b100ddb77d8')
+# A tag cannot contain the sum of the tarball built from it. So a version bump makes this line 64
+# zeros, which makepkg refuses, and after the release a commit on main puts the real sum here: the
+# release workflow prints the exact line in its job summary. packaging/check-aur-sum.sh holds both
+# in CI. Never SKIP here — a checksum is the only thing standing between a user and a tampered
+# release asset.
+sha256sums=('43869dd3b9fb41abe2cff9a0a64837f0d827d3a59cf453c3ca37157c585b24f2')
 
 package() {
   cd "${srcdir}/${_pkgname}-${pkgver}-x86_64"

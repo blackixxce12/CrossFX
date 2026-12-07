@@ -404,7 +404,8 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: false
 
-      # The -bin AUR recipe wants the tarball's checksum; print it so the bump is a paste.
+      # The -bin AUR recipe has zeros for the tarball's checksum until now
+      # (packaging/check-aur-sum.sh); print it so that the commit on main is a paste.
       - name: Job summary
         run: |
           ver='${{ needs.verify.outputs.version }}'
@@ -418,7 +419,7 @@ jobs:
             echo
             echo '## packaging/aur/crossfx-bin/PKGBUILD'
             echo
-            echo 'Paste over the placeholders, then regenerate .SRCINFO with `makepkg --printsrcinfo`:'
+            echo 'Put the sum over the zeros in a commit on main, whose CI checks it:'
             echo
             echo '```'
             echo "pkgver=$ver"
