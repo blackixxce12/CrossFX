@@ -14,6 +14,10 @@
 //! own (`org.freedesktop.host.portal.Registry`); where that interface is missing the portal works
 //! the id out from the systemd unit the desktop started CrossFX in.
 //!
+//! The portal can restart under CrossFX: an update, a compositor's start-up script. Its sessions go
+//! with it, so the bus is asked to say when its name changes hands: CrossFX tells the new one its id,
+//! and binds again what was bound.
+//!
 //! # Threads and runtimes
 //!
 //! As the suspend watcher ([`crate::sleep`]): a thread of its own, `crossfx-portal`, with a
@@ -35,6 +39,7 @@ use zbus::{MatchRule, Message, MessageStream, OwnedObjectPath, OwnedVariant, Var
 use crate::sleep::until_stopped;
 use crate::wake::WakingSender;
 
+const BUS: &str = "org.freedesktop.DBus";
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PATH: &str = "/org/freedesktop/portal/desktop";
 const SHORTCUTS: &str = "org.freedesktop.portal.GlobalShortcuts";
@@ -166,6 +171,7 @@ async fn serve(
     worker.say(PortalEvent::Available(true));
     loop {
         match next(&mut asked, &mut signals).await {
+            Next::Owner(owner) => worker.owned_by(&owner).await,
             Next::Asked(descriptions) => worker.set_up(descriptions).await,
             Next::Signal(message) => worker.heard(&message).await,
             Next::Over => break,
@@ -175,23 +181,43 @@ async fn serve(
     worker.say(PortalEvent::Closed);
 }
 
+/// What the bus passes on.
+struct Signals {
+    portal: MessageStream,
+    /// `NameOwnerChanged` for the portal's name.
+    owners: MessageStream,
+}
+
 enum Next {
+    /// The portal's name has another owner, or none.
+    Owner(String),
     Asked(Descriptions),
     Signal(Message),
     Over,
 }
 
-/// Whichever comes first: something to ask of the portal, or something it says.
-async fn next(
-    asked: &mut mpsc::UnboundedReceiver<Descriptions>,
-    signals: &mut MessageStream,
-) -> Next {
+/// Whichever comes first: the portal's name changing hands, something to ask of it, or something it
+/// says.
+async fn next(asked: &mut mpsc::UnboundedReceiver<Descriptions>, signals: &mut Signals) -> Next {
     std::future::poll_fn(|cx| {
+        while let Poll::Ready(changed) = Pin::new(&mut signals.owners).poll_next(cx) {
+            let Some(changed) = changed else {
+                return Poll::Ready(Next::Over);
+            };
+            let owner = changed.and_then(|changed| {
+                let (_, _, owner) = changed.body().deserialize::<(String, String, String)>()?;
+                Ok(owner)
+            });
+            match owner {
+                Ok(owner) => return Poll::Ready(Next::Owner(owner)),
+                Err(err) => log::debug!("an unreadable message from the bus: {err}"),
+            }
+        }
         if let Poll::Ready(asked) = asked.poll_recv(cx) {
             return Poll::Ready(asked.map_or(Next::Over, Next::Asked));
         }
         loop {
-            match Pin::new(&mut *signals).poll_next(cx) {
+            match Pin::new(&mut signals.portal).poll_next(cx) {
                 Poll::Ready(Some(Ok(message))) => return Poll::Ready(Next::Signal(message)),
                 Poll::Ready(Some(Err(err))) => {
                     log::debug!("an unreadable message from the portal: {err}");
@@ -215,7 +241,7 @@ enum Step {
 struct Worker<'a> {
     connection: zbus::Connection,
     events: &'a WakingSender<PortalEvent>,
-    /// The portal's own name on the bus: only its signals count.
+    /// The portal's own name on the bus: only its signals count. Empty while there is no portal.
     owner: String,
     version: u32,
     /// Makes each request's and session's token its own.
@@ -223,6 +249,10 @@ struct Worker<'a> {
     pending: Option<(OwnedObjectPath, Step)>,
     /// The session the shortcuts come through, and the keys it last had.
     bound: Option<(OwnedObjectPath, Vec<(HotkeyCommand, String)>)>,
+    /// What was last asked for.
+    last: Option<Descriptions>,
+    /// Bound when the portal went: the next one is asked for it.
+    again: Option<Descriptions>,
 }
 
 impl<'a> Worker<'a> {
@@ -230,7 +260,7 @@ impl<'a> Worker<'a> {
     async fn connect(
         bus: &PortalBus,
         events: &'a WakingSender<PortalEvent>,
-    ) -> Result<(Self, MessageStream), String> {
+    ) -> Result<(Self, Signals), String> {
         let address = match bus {
             PortalBus::Session => zbus::Address::session(),
             PortalBus::Address(address) => zbus::Address::try_from(address.as_str()),
@@ -239,23 +269,40 @@ impl<'a> Worker<'a> {
         let connection = within(zbus::connection::Builder::address(address).build())
             .await
             .map_err(|err| format!("the session bus could not be reached ({err})"))?;
-        let rule = MatchRule::builder()
+        let portal = MatchRule::builder()
             .msg_type(Type::Signal)
             .sender(PORTAL)
-            .path_namespace(PATH)
-            .build()
-            .map_err(|err| err.to_string())?;
-        let signals = within(MessageStream::for_match_rule(
-            rule,
-            &connection,
-            std::num::NonZero::new(64),
-        ))
-        .await
-        .map_err(|err| format!("the bus refused the subscription ({err})"))?;
+            .path_namespace(PATH);
+        let owners = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(BUS)
+            .interface(BUS)
+            .member("NameOwnerChanged")
+            .arg(0, PORTAL);
+        let signals = Signals {
+            portal: subscribe(&connection, portal).await?,
+            owners: subscribe(&connection, owners).await?,
+        };
+        let mut worker = Self {
+            connection,
+            events,
+            owner: String::new(),
+            version: 0,
+            tokens: 0,
+            pending: None,
+            bound: None,
+            last: None,
+            again: None,
+        };
+        worker.greet().await?;
+        Ok((worker, signals))
+    }
 
+    /// Tell a portal CrossFX has not spoken to yet who CrossFX is, and find the interface.
+    async fn greet(&mut self) -> Result<(), String> {
         // Before any other call on this connection, or the portal does not take it.
         let nothing: HashMap<&str, Variant<'_>> = HashMap::new();
-        if let Err(err) = within(connection.call_method(
+        if let Err(err) = within(self.connection.call_method(
             Some(PORTAL),
             PATH,
             Some(REGISTRY),
@@ -266,7 +313,7 @@ impl<'a> Worker<'a> {
         {
             log::debug!("the portal was not told CrossFX's id: {err}");
         }
-        let reply = within(connection.call_method(
+        let reply = within(self.connection.call_method(
             Some(PORTAL),
             PATH,
             Some("org.freedesktop.DBus.Properties"),
@@ -276,22 +323,42 @@ impl<'a> Worker<'a> {
         .await
         .map_err(|err| err.to_string())?;
         let version: OwnedVariant = reply.body().deserialize().map_err(|err| err.to_string())?;
-        let version = u32::try_from(version).map_err(|err| err.to_string())?;
-        let owner = reply
+        self.version = u32::try_from(version).map_err(|err| err.to_string())?;
+        self.owner = reply
             .header()
             .sender()
             .map(ToString::to_string)
             .unwrap_or_default();
-        let worker = Self {
-            connection,
-            events,
-            owner,
-            version,
-            tokens: 0,
-            pending: None,
-            bound: None,
-        };
-        Ok((worker, signals))
+        Ok(())
+    }
+
+    /// The portal's name is `owner`'s now. Its sessions and its open dialog went with the one
+    /// before.
+    async fn owned_by(&mut self, owner: &str) {
+        if owner == self.owner {
+            return;
+        }
+        if self.bound.take().is_some() {
+            log::info!("the shortcuts portal went, and the shortcuts' session with it");
+            self.again.clone_from(&self.last);
+            self.say(PortalEvent::Closed);
+        }
+        if self.pending.take().is_some() {
+            log::info!("the shortcuts portal went before it answered");
+            self.say(PortalEvent::Failed);
+        }
+        self.owner.clear();
+        if owner.is_empty() {
+            return;
+        }
+        match self.greet().await {
+            Ok(()) => {
+                if let Some(descriptions) = self.again.take() {
+                    self.set_up(descriptions).await;
+                }
+            }
+            Err(why) => log::info!("the new shortcuts portal does not answer: {why}"),
+        }
     }
 
     fn say(&self, event: PortalEvent) {
@@ -322,6 +389,15 @@ impl<'a> Worker<'a> {
         if self.pending.is_some() {
             return;
         }
+        self.again = None;
+        if self.owner.is_empty()
+            && let Err(why) = self.greet().await
+        {
+            log::warn!("the shortcuts portal does not answer: {why}");
+            self.say(PortalEvent::Failed);
+            return;
+        }
+        self.last = Some(descriptions.clone());
         // From its second version on the portal opens its own page for a session that is bound.
         if self.version >= 2
             && let Some((session, keys)) = &self.bound
@@ -498,6 +574,21 @@ impl<'a> Worker<'a> {
     }
 }
 
+/// The messages `rule` matches.
+async fn subscribe(
+    connection: &zbus::Connection,
+    rule: zbus::match_rule::Builder<'_>,
+) -> Result<MessageStream, String> {
+    let rule = rule.build().map_err(|err| err.to_string())?;
+    within(MessageStream::for_match_rule(
+        rule,
+        connection,
+        std::num::NonZero::new(64),
+    ))
+    .await
+    .map_err(|err| format!("the bus refused the subscription ({err})"))
+}
+
 /// `a(sa{sv})`: a shortcut's id and what the portal says of it.
 type Shortcuts = Vec<(String, HashMap<String, OwnedVariant>)>;
 
@@ -577,9 +668,11 @@ mod tests {
     struct FakePortal {
         asked: Sender<Asked>,
         version: u32,
-        /// The code `BindShortcuts` is answered with.
+        /// The code `BindShortcuts` is answered with; [`NEVER`] leaves its dialog open.
         answer: u32,
     }
+
+    const NEVER: u32 = u32::MAX;
 
     #[zbus::interface(name = "org.freedesktop.portal.GlobalShortcuts")]
     impl FakePortal {
@@ -629,7 +722,9 @@ mod tests {
                 })
                 .collect();
             let results = HashMap::from([("shortcuts", Variant::new(given))]);
-            respond(connection, &header, &request, self.answer, results).await;
+            if self.answer != NEVER {
+                respond(connection, &header, &request, self.answer, results).await;
+            }
             request
         }
 
@@ -768,6 +863,67 @@ mod tests {
             );
             assert_eq!(events.recv_timeout(PATIENCE), Ok(expected));
         }
+    }
+
+    #[test]
+    fn a_portal_that_restarts_is_told_the_id_and_has_the_shortcuts_bound_again() {
+        let Some(bus) = PrivateBus::start() else {
+            return;
+        };
+        let expect = |events: &Receiver<PortalEvent>, expected: &PortalEvent| {
+            assert_eq!(events.recv_timeout(PATIENCE).as_ref(), Ok(expected));
+        };
+        let bound = PortalEvent::Bound(vec![(HotkeyCommand::OnOff, "Press Super+P".to_owned())]);
+        let (desktop, _asked) = portal_on(&bus, 2, 0);
+        let (portal, events) = start(&bus);
+        expect(&events, &PortalEvent::Available(true));
+        assert!(portal.set_up(descriptions()));
+        expect(&events, &bound);
+
+        // Bound: bound again by itself, its presses heard.
+        desktop.close().expect("the portal goes");
+        expect(&events, &PortalEvent::Closed);
+        let (desktop, asked) = portal_on(&bus, 2, 0);
+        expect(&events, &bound);
+        assert_eq!(
+            asked.recv_timeout(PATIENCE),
+            Ok(Asked::Register(crossfx_core::identity::APP_ID.to_owned()))
+        );
+        assert_eq!(asked.recv_timeout(PATIENCE), Ok(Asked::Create));
+        press(&desktop, &path("session", "crossfx5"), "next_preset");
+        expect(&events, &PortalEvent::Activated(HotkeyCommand::NextPreset));
+    }
+
+    #[test]
+    fn a_portal_that_dies_with_its_dialog_open_can_be_asked_again() {
+        let Some(bus) = PrivateBus::start() else {
+            return;
+        };
+        let (desktop, asked) = portal_on(&bus, 1, NEVER);
+        let (portal, events) = start(&bus);
+        assert!(portal.set_up(descriptions()));
+        for expected in [
+            Asked::Register(crossfx_core::identity::APP_ID.to_owned()),
+            Asked::Create,
+        ] {
+            assert_eq!(asked.recv_timeout(PATIENCE), Ok(expected));
+        }
+        assert!(matches!(asked.recv_timeout(PATIENCE), Ok(Asked::Bind(_))));
+        assert_eq!(
+            events.recv_timeout(PATIENCE),
+            Ok(PortalEvent::Available(true))
+        );
+        desktop.close().expect("the portal goes");
+        assert_eq!(events.recv_timeout(PATIENCE), Ok(PortalEvent::Failed));
+        // Nobody there to ask, and then a new one.
+        assert!(portal.set_up(descriptions()));
+        assert_eq!(events.recv_timeout(PATIENCE), Ok(PortalEvent::Failed));
+        let (_desktop, _asked) = portal_on(&bus, 1, 0);
+        assert!(portal.set_up(descriptions()));
+        assert!(matches!(
+            events.recv_timeout(PATIENCE),
+            Ok(PortalEvent::Bound(_))
+        ));
     }
 
     #[test]
