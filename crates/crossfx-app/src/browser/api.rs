@@ -26,6 +26,11 @@ pub const NONCE_LIFE_MS: u64 = 10 * 60 * 1000;
 pub const OPEN_FALLBACK_MS: u64 = 10_000;
 /// How long a client entry lives after its last poll (Chrome's once-a-minute timers included).
 pub const CLIENT_LIFE_MS: u64 = 90_000;
+/// How long a frame's last report counts its players (`playing`, `reverb_in_page`,
+/// `pending_in_page` and `uncontrolled` of the status): a frame that plays polls about twice a
+/// second, a throttled one every second, so a longer silence is a closed or reloaded page (live
+/// check, b5). What says which scripts are about keeps [`CLIENT_LIFE_MS`].
+pub const PLAYERS_LIFE_MS: u64 = 5000;
 /// The most client entries kept; the least recently seen goes first.
 pub const MAX_CLIENTS: usize = 256;
 /// The most live nonces kept; the oldest goes first.
@@ -181,9 +186,23 @@ struct Client {
     /// The time and version of this frame's last report that asked for CrossFX's reverb: the gate
     /// holds 1.5 s past it, whatever the frame reports since (design §2.3, §4.6).
     need: Option<(u64, u64)>,
+    /// Its players went out of the status's counts when the frame fell silent
+    /// ([`PLAYERS_LIFE_MS`]), and the app was told: told again if it comes back.
+    lapsed: bool,
 }
 
 impl Client {
+    /// Whether the status counts this frame's players at `now_ms`.
+    fn counts_players(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.seen_ms) < PLAYERS_LIFE_MS
+    }
+
+    /// Whether it has any to count.
+    fn has_players(&self) -> bool {
+        // `r` and `q` are among `p`.
+        self.p > 0 || self.x > 0
+    }
+
     /// Whether this report asks for CrossFX's reverb: an audible element at our rate that is
     /// neither reverbed in the page nor pending.
     fn asks_reverb(&self) -> bool {
@@ -217,7 +236,6 @@ impl Client {
 struct Seen {
     script: u16,
     handler: String,
-    late: bool,
 }
 
 /// One install link.
@@ -288,7 +306,8 @@ pub struct BrowserStatus {
     pub key: bool,
     /// Frames that polled within the last 90 s.
     pub frames: u32,
-    /// Audible elements playing at our rate, over all frames.
+    /// Audible elements playing at our rate, over the frames that polled within the last 5 s
+    /// (as the three counts below).
     pub playing: u32,
     /// Of those, reverbed in the page.
     pub reverb_in_page: u32,
@@ -651,6 +670,12 @@ impl Core {
         if self.clients.len() != before {
             self.counts_dirty = true;
         }
+        for client in self.clients.values_mut() {
+            if !client.lapsed && client.has_players() && !client.counts_players(now_ms) {
+                client.lapsed = true;
+                self.counts_dirty = true;
+            }
+        }
         let port = self.port;
         for nonce in &mut self.nonces {
             if nonce.kind == NonceKind::Install
@@ -871,7 +896,6 @@ impl Core {
             nonce.seen = Some(Seen {
                 script: revision,
                 handler: word(request, "h"),
-                late: flag(request, "j"),
             });
         }
         let body = serde_json::json!({
@@ -909,6 +933,7 @@ impl Core {
                 k: number(request, "k").unwrap_or(0),
                 v: number(request, "v").unwrap_or(0),
                 need: None,
+                lapsed: false,
             };
             // A version means something only from this instance: a frame still on the last
             // instance's answer has applied nothing of this one (review finding pa6).
@@ -1011,7 +1036,6 @@ impl Core {
             "seen": nonce.seen.is_some(),
             "script": nonce.seen.as_ref().map(|seen| seen.script),
             "handler": nonce.seen.as_ref().map(|seen| seen.handler.clone()),
-            "late": nonce.seen.as_ref().is_some_and(|seen| seen.late),
             "expires_in_s": left_ms / 1000,
         });
         self.landing_loaded(id, now);
@@ -1058,10 +1082,12 @@ impl Core {
             .filter(|client| now_ms.saturating_sub(client.seen_ms) < CLIENT_LIFE_MS)
         {
             status.frames += 1;
-            status.playing += u32::from(client.p);
-            status.reverb_in_page += u32::from(client.r);
-            status.pending_in_page += u32::from(client.q);
-            status.uncontrolled += u32::from(client.x);
+            if client.counts_players(now_ms) {
+                status.playing += u32::from(client.p);
+                status.reverb_in_page += u32::from(client.r);
+                status.pending_in_page += u32::from(client.q);
+                status.uncontrolled += u32::from(client.x);
+            }
             status.late += u32::from(client.j);
             status.duplicates += u32::from(client.d);
             status.hook_misses += u32::from(client.o);

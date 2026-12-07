@@ -201,8 +201,6 @@ pub struct BrowserSummary {
     pub playing: u32,
     /// Of those, reverbed in the page.
     pub reverb_in_page: u32,
-    /// Frames whose script started late.
-    pub late: u32,
     /// Frames whose script answered a second copy's probe.
     pub duplicates: u32,
     /// Frames of a manager that is not supported.

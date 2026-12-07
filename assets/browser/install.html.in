@@ -50,8 +50,9 @@ button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid
 <img src="data:image/png;base64,{{icon}}" width="48" height="48" alt="">
 <h1>{{title}}</h1>
 </header>
-<p class="lead">{{lead}}</p>
+<p id="lead" class="lead">{{lead}}</p>
 <p><a id="install" class="{{install_class}}" href="crossfx.user.js" target="_blank" rel="noopener">{{install}}</a></p>
+<p class="small">{{several}}</p>
 <p id="status" class="status" role="status" aria-live="polite">{{waiting}}</p>
 <div id="warnings"></div>
 <section id="checklist" hidden>
@@ -92,7 +93,6 @@ button { font: inherit; padding: 4px 12px; border-radius: 6px; border: 1px solid
 <span id="t-other">{{other}}</span>
 <span id="t-duplicate">{{duplicate}}</span>
 <span id="t-scriptcat">{{scriptcat_note}}</span>
-<span id="t-late">{{late}}</span>
 </div>
 </main>
 <script src="page.js"></script>

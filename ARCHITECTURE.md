@@ -1403,7 +1403,8 @@ browser allows it, and by CrossFX otherwise.
 - **Removing:** delete "CrossFX speed modes" in the manager (a manager in another language shows
   the name translated, such as «Режимы скорости CrossFX»). Uninstalling CrossFX does not remove
   it: without CrossFX the script leaves every player at normal speed, and after 14 days without an
-  answer it sleeps, asking once per page load with media. The script's key, `browser.toml` in
+  answer it sleeps, asking once per page load with media (on Spotify, SoundCloud and Apple Music
+  once per page load). The script's key, `browser.toml` in
   `%LOCALAPPDATA%\CrossFX` or `~/.local/share/crossfx`, stays behind on purpose, like the
   settings.
 
@@ -1466,12 +1467,13 @@ has the details under `speed_mode.browser`:
   for example while another program holds it) or `start_failed` (see the log);
   `preferred_port_taken` is true while the port the script tries first is held by another program
   (the window says which port CrossFX took instead);
-- `frames` and `playing` count the tabs and frames that poll and the players at the mode's speed;
+- `frames` and `playing` count the tabs and frames that poll (a closed one for up to 90 s more) and
+  the players at the mode's speed;
   `script` and `oldest_script` the revisions served and polling;
 - `duplicates` above 0: the script is installed in two managers of one profile, keep it in one;
   `unsupported_handlers` or `stale_install_fetches` above 0: a manager CrossFX does not support
-  (such as Greasemonkey) has the script, remove it there; `late` above 0: Violentmonkey starts the
-  script late, turn on its "Synchronous page mode" or "Alternative page mode", or use Tampermonkey;
+  (such as Greasemonkey) has the script, remove it there; `late` counts the frames where the
+  manager started the script after the page's own scripts, which is usual and needs nothing done;
 - `other_users` counts connections from other accounts of the PC, dropped; on Windows
   `unidentified_clients` counts connections whose program could not be confirmed as yours (above).
 

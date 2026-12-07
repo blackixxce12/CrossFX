@@ -906,7 +906,6 @@ impl App {
             frames: status.frames,
             playing: status.playing,
             reverb_in_page: status.reverb_in_page,
-            late: status.late,
             duplicates: status.duplicates,
             unsupported_handlers: status.unsupported_handlers,
             script: status.script,

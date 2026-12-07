@@ -4508,9 +4508,6 @@ pub const SCRIPT_CONNECTED: &str = "Connected, script revision %s";
 pub const SCRIPT_KEY_LOST: &str = "The script's key was lost: install the script again.";
 /// The heading of the short checklist under "never seen" and "silent" (design §2.4, §5.3).
 pub const SCRIPT_CHECKLIST: &str = "If the script does not connect, check:";
-/// A frame said its script started late (`j=1`): the window's twin of the landing page's hint.
-pub const SCRIPT_LATE: &str = "The script starts late on some pages: in Violentmonkey turn on \
-                               “Synchronous page mode” or “Alternative page mode”.";
 /// A manager CrossFX does not support runs the script (`unsupported_handlers`, design §2.1).
 pub const UNSUPPORTED_MANAGER: &str = "The script runs in a manager CrossFX does not support, \
                                        which may update it over plain HTTP from 127.0.0.1: \
@@ -4715,23 +4712,83 @@ pub fn shows_checklist(browser: &BrowserSummary) -> bool {
 }
 
 /// What the pane shows, top to bottom (design §5.2, items 1–10), in the translation `tr`.
+///
+/// While no script has ever connected ([`BrowserSummary::script_missing`], the rule that greys
+/// the speed modes) the pane is where the user is sent to install one, so the status and the
+/// buttons come right under the switch, in sight without scrolling in every language, then the
+/// manager and the browser switch they need (live check, b4).
 #[must_use]
 pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserItem> {
     let text = |text: String, tone| BrowserItem::Text { text, tone };
-    let settings = &state.settings;
     let browser = &state.browser;
     let mut items = vec![
         BrowserItem::ShowSwitch,
         text(tr(SHOW_SPEED_MODES_NOTE), BrowserTone::Note),
     ];
     // Unticked: the switch and its note, nothing else (§5.2).
-    if settings.speed_modes_off {
+    if state.settings.speed_modes_off {
         return items;
     }
 
-    // 2. The speed of each rate mode and the reverb's strength.
-    items.extend([
-        BrowserItem::Gap,
+    // 5–7. The buttons, and what the last of them came to.
+    let mut buttons = vec![BrowserItem::Buttons];
+    if let Some(message) = &state.browser_message {
+        buttons.push(text(message.clone(), BrowserTone::Status));
+    }
+    // 8. What the script needs before anything else.
+    let needs = [
+        filled(tr(NEEDS_MANAGER), &managers(tr, browser)),
+        tr(CHROMIUM_SWITCH),
+    ]
+    .map(|note| text(note, BrowserTone::Note));
+    // 8–10. The other notes.
+    let notes = [
+        tr(RELOAD_TABS),
+        tr(ONE_MANAGER),
+        tr(PER_SITE),
+        tr(REMOVE_SCRIPT),
+        if state.platform.app_presets {
+            tr(REVERB_SCOPE_LINUX)
+        } else {
+            tr(REVERB_SCOPE_WINDOWS)
+        },
+    ]
+    .map(|note| text(note, BrowserTone::Note));
+
+    items.push(BrowserItem::Gap);
+    if browser.script_missing() {
+        items.extend(browser_status_items(tr, state));
+        items.extend(buttons);
+        items.extend(needs);
+        // The switch the first line names is the note right above it here.
+        items.extend(browser_checklist(
+            browser,
+            tr("the browser's “Allow User Scripts” switch for the manager;"),
+            tr,
+        ));
+        items.push(BrowserItem::Gap);
+        items.extend(browser_mode_items(tr));
+    } else {
+        items.extend(browser_mode_items(tr));
+        items.extend(browser_status_items(tr, state));
+        items.extend(browser_checklist(
+            browser,
+            tr("the browser's “Allow User Scripts” switch for the manager (see the steps below);"),
+            tr,
+        ));
+        items.extend(buttons);
+        items.push(BrowserItem::Gap);
+        items.extend(needs);
+    }
+    items.extend(notes);
+    items
+}
+
+/// Items 2 and 3 of the pane, with the gap under them: the speed of each rate mode and the
+/// reverb's strength, and remembering.
+fn browser_mode_items(tr: Translate<'_>) -> Vec<BrowserItem> {
+    let text = |text: String, tone| BrowserItem::Text { text, tone };
+    vec![
         text(tr(SPEED_PICKER_CAPTION), BrowserTone::Heading),
         BrowserItem::Picker,
         BrowserItem::QuickValues,
@@ -4740,17 +4797,18 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
         BrowserItem::StrengthValue,
         BrowserItem::StrengthSlider,
         BrowserItem::Defaults,
-    ]);
-
-    // 3. Remembering.
-    items.extend([
         BrowserItem::Gap,
         BrowserItem::RememberSwitch,
         text(tr(REMEMBER_SPEED_MODE_NOTE), BrowserTone::Note),
         BrowserItem::Gap,
-    ]);
+    ]
+}
 
-    // 4. What the script is doing.
+/// Item 4 of the pane: what the script is doing, and what is wrong with it.
+fn browser_status_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserItem> {
+    let text = |text: String, tone| BrowserItem::Text { text, tone };
+    let browser = &state.browser;
+    let mut items = Vec::new();
     if browser.frames > 0 {
         let revision = browser.oldest_script.unwrap_or(browser.script);
         items.push(text(
@@ -4758,15 +4816,12 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
             BrowserTone::Status,
         ));
     }
-    for line in crate::speed::status_lines_for(tr, settings.speed_mode, browser) {
+    for line in crate::speed::status_lines_for(tr, state.settings.speed_mode, browser) {
         items.push(text(line, BrowserTone::Status));
     }
     let list = managers(tr, browser);
     if browser.key_lost {
         items.push(text(tr(SCRIPT_KEY_LOST), BrowserTone::Status));
-    }
-    if browser.late > 0 {
-        items.push(text(tr(SCRIPT_LATE), BrowserTone::Status));
     }
     if browser.unsupported_handlers > 0 {
         items.push(text(
@@ -4786,42 +4841,34 @@ pub fn browser_items(tr: Translate<'_>, state: &SettingsState) -> Vec<BrowserIte
             BrowserTone::Status,
         ));
     }
-    if shows_checklist(browser) {
-        items.push(text(tr(SCRIPT_CHECKLIST), BrowserTone::Note));
-        for line in [
-            tr("the browser's “Allow User Scripts” switch for the manager (see the steps below);"),
+    items
+}
+
+/// The short checklist of item 4 ([`shows_checklist`]), `switch` being its line about the
+/// browser's “Allow User Scripts” switch; nothing while it is not shown.
+fn browser_checklist(
+    browser: &BrowserSummary,
+    switch: String,
+    tr: Translate<'_>,
+) -> Vec<BrowserItem> {
+    if !shows_checklist(browser) {
+        return Vec::new();
+    }
+    let note = |text: String| BrowserItem::Text {
+        text,
+        tone: BrowserTone::Note,
+    };
+    let mut items = vec![note(tr(SCRIPT_CHECKLIST))];
+    items.extend(
+        [
+            switch,
             tr("the manager's site access: “On all sites”;"),
             tr("the script is turned on in the manager;"),
             tr("this is not a private window;"),
             tr("the tabs with players are reloaded after installing."),
-        ] {
-            items.push(text(format!("• {line}"), BrowserTone::Note));
-        }
-    }
-
-    // 5–7. The buttons, and what the last of them came to.
-    items.push(BrowserItem::Buttons);
-    if let Some(message) = &state.browser_message {
-        items.push(text(message.clone(), BrowserTone::Status));
-    }
-
-    // 8–10. The notes.
-    items.push(BrowserItem::Gap);
-    for note in [
-        filled(tr(NEEDS_MANAGER), &list),
-        tr(CHROMIUM_SWITCH),
-        tr(RELOAD_TABS),
-        tr(ONE_MANAGER),
-        tr(PER_SITE),
-        tr(REMOVE_SCRIPT),
-        if state.platform.app_presets {
-            tr(REVERB_SCOPE_LINUX)
-        } else {
-            tr(REVERB_SCOPE_WINDOWS)
-        },
-    ] {
-        items.push(text(note, BrowserTone::Note));
-    }
+        ]
+        .map(|line| note(format!("• {line}"))),
+    );
     items
 }
 
@@ -9904,9 +9951,145 @@ mod tests {
         );
     }
 
+    /// A script connected once and has been silent for four days.
+    fn silent() -> BrowserSummary {
+        BrowserSummary {
+            script: 1,
+            script_seen: 1,
+            last_seen_days: Some(4),
+            ..BrowserSummary::default()
+        }
+    }
+
+    #[test]
+    fn until_a_script_connects_the_tab_starts_with_the_status_and_the_buttons() {
+        // Live check, b4: the notice and the greyed modes send the user here to install the
+        // script, and its button was at the bottom of the column, out of sight.
+        let mut state = browser_state(Platform::WINDOWS);
+        state.browser_message = Some(LINK_COPIED.to_owned());
+        assert!(state.browser.script_missing());
+        let items = browser_items(&english, &state);
+        let text = |text: &str, tone| BrowserItem::Text {
+            text: text.to_owned(),
+            tone,
+        };
+        assert_eq!(
+            items[..9],
+            [
+                BrowserItem::ShowSwitch,
+                text(SHOW_SPEED_MODES_NOTE, BrowserTone::Note),
+                BrowserItem::Gap,
+                text(
+                    "The browser script has not connected yet",
+                    BrowserTone::Status
+                ),
+                BrowserItem::Buttons,
+                text(LINK_COPIED, BrowserTone::Status),
+                text(
+                    "Needs a script manager: Tampermonkey or Violentmonkey.",
+                    BrowserTone::Note
+                ),
+                text(CHROMIUM_SWITCH, BrowserTone::Note),
+                text(SCRIPT_CHECKLIST, BrowserTone::Note),
+            ]
+        );
+        // The switch's note is above the checklist here, not below it.
+        assert_eq!(
+            items[9],
+            text(
+                "• the browser's “Allow User Scripts” switch for the manager;",
+                BrowserTone::Note
+            )
+        );
+        // The same items as once a script has connected, but for that line and the status line.
+        let mut seen = state.clone();
+        seen.browser = silent();
+        let count = |items: &[BrowserItem]| {
+            items
+                .iter()
+                .filter(|item| **item != BrowserItem::Gap)
+                .count()
+        };
+        assert_eq!(count(&items), count(&browser_items(&english, &seen)));
+        // Not while it cannot be known whether one ever connected, nor while one polls.
+        for browser in [
+            silent(),
+            connected(),
+            BrowserSummary {
+                script_unknown: true,
+                ..BrowserSummary::default()
+            },
+        ] {
+            state.browser = browser;
+            let items = browser_items(&english, &state);
+            let at = |wanted: &BrowserItem| items.iter().position(|item| item == wanted);
+            assert!(at(&BrowserItem::Picker) < at(&BrowserItem::Buttons));
+        }
+    }
+
+    #[test]
+    fn the_install_button_is_in_sight_without_scrolling_until_a_script_connects() {
+        use crate::speed::tests::table;
+        let ctx = test_context();
+        let body = browser_body_rect(shown_pane());
+        for language in &crossfx_core::i18n::LANGUAGES {
+            let tr = table(language.code);
+            // What can be said over the buttons then: every line at once.
+            let everything = BrowserSummary {
+                key_lost: true,
+                stale_install_fetches: 1,
+                port_line: Some(
+                    tr("Port %s is in use by another program. CrossFX is running on port %s.")
+                        .replacen("%s", "27463", 1)
+                        .replacen("%s", "21463", 1),
+                ),
+                reverb_trouble: Some(crate::state::SpeedReverbTrouble::OriginalFxSound),
+                ..BrowserSummary::default()
+            };
+            let busy = BrowserSummary {
+                ports_busy: true,
+                ..BrowserSummary::default()
+            };
+            for browser in [BrowserSummary::default(), busy, everything] {
+                let mut state = browser_state(Platform::WINDOWS);
+                state.settings.speed_mode = SpeedMode::SlowedReverb;
+                state.browser = browser;
+                assert!(state.browser.script_missing());
+                frame(&ctx, |ui| {
+                    let layout = browser_layout(
+                        ui.ctx(),
+                        &tr,
+                        &state,
+                        browser_items(&tr, &state),
+                        body.min,
+                        browser_column_width(body),
+                    );
+                    let row = layout
+                        .items
+                        .iter()
+                        .find(|(item, _)| *item == BrowserItem::Buttons)
+                        .expect("the buttons")
+                        .1;
+                    let labels = browser_button_labels(&tr, &state.browser);
+                    let (button, install) = browser_buttons(ui.ctx(), &labels, row)[0];
+                    assert_eq!(button, BrowserButton::Install);
+                    assert!(
+                        install.bottom() <= body.bottom(),
+                        "{}: the install button ends at {}, the pane at {}: {:?}",
+                        language.code,
+                        install.bottom(),
+                        body.bottom(),
+                        state.browser
+                    );
+                });
+            }
+        }
+    }
+
     #[test]
     fn the_tab_lists_the_designs_items_in_their_order() {
-        let state = browser_state(Platform::LINUX);
+        let mut state = browser_state(Platform::LINUX);
+        state.browser = silent();
         let items = browser_items(&english, &state);
         let kinds: Vec<&BrowserItem> = items
             .iter()
@@ -9931,8 +10114,8 @@ mod tests {
         assert_eq!(lines[0], SHOW_SPEED_MODES_NOTE);
         assert_eq!(lines[1], SPEED_PICKER_CAPTION);
         assert_eq!(lines[2], REMEMBER_SPEED_MODE_NOTE);
-        // Never seen: the status line, then the short checklist of §5.3.
-        assert_eq!(lines[3], "The browser script has not connected yet");
+        // Silent for days: the status line, then the short checklist of §5.3.
+        assert_eq!(lines[3], "The browser script has been silent for days: 4");
         assert_eq!(lines[4], SCRIPT_CHECKLIST);
         assert!(lines[5..10].iter().all(|line| line.starts_with("• ")));
         // The notes after the buttons, the managers line first and the reverb's scope last.
@@ -9976,7 +10159,6 @@ mod tests {
         assert!(plain.contains(&"Players in this mode: 2".to_owned()));
         for absent in [
             SCRIPT_CHECKLIST,
-            SCRIPT_LATE,
             SCRIPT_KEY_LOST,
             "The script is installed in more than one manager: keep it in one.",
         ] {
@@ -9987,7 +10169,6 @@ mod tests {
         }
 
         state.browser = BrowserSummary {
-            late: 1,
             duplicates: 1,
             unsupported_handlers: 2,
             stale_install_fetches: 1,
@@ -10006,7 +10187,6 @@ mod tests {
             "Reverb unavailable: CrossFX has no output device".to_owned(),
             "The script is installed in more than one manager: keep it in one.".to_owned(),
             SCRIPT_KEY_LOST.to_owned(),
-            SCRIPT_LATE.to_owned(),
             UNSUPPORTED_MANAGER.replace("%s", list),
             GREASEMONKEY_UNSUPPORTED.replace("%s", list),
             SCRIPTCAT_UNOFFICIAL.replace("%s", list),
@@ -10136,7 +10316,6 @@ mod tests {
             let mut state = browser_state(platform);
             states.push(state.clone());
             state.browser = BrowserSummary {
-                late: 1,
                 duplicates: 1,
                 unsupported_handlers: 1,
                 stale_install_fetches: 1,
@@ -10216,7 +10395,9 @@ mod tests {
 
     #[test]
     fn the_browser_panes_controls_ask_for_what_they_show() {
-        let state = browser_state(Platform::LINUX);
+        // A script has connected: the controls are in sight without scrolling.
+        let mut state = browser_state(Platform::LINUX);
+        state.browser = connected();
         let tick = |row: Rect| pos2(row.left() + TICK_BOX_SIDE / 2.0, row.center().y);
         // The switch, ticked: hides.
         let switch = browser_rect(&state, &BrowserItem::ShowSwitch);
