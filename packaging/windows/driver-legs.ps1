@@ -86,7 +86,7 @@
     starts exactly one crossfx.exe --hide --after-crash of the same image, after writing
     guard-restart.toml, then ends; the restarted instance never panics (the feature arms only the
     main instance started without --after-crash), and its own guard still runs 61 s after its
-    start; a --status --watch call of the test build, kept open past 61 s, does not panic either.
+    start; a --watch call of the test build, kept open past 61 s, does not panic either.
     The restarted instance ended with taskkill /F (exit 1) is not restarted; the test build
     started once more without --after-crash panics within 10 minutes of the restart and is not
     restarted (two panics in all). The guard's log has to say each decision. N11's line and
@@ -1449,7 +1449,9 @@ if ($Leg -contains 'T-C15') {
         Write-Host "  restarted once: $($restart.Id) by the guard $($firstGuard.Id), which ended; the new guard $($restartGuard.Id)"
 
         # 4. A --watch call of the test build, kept open past 61 s, beside the restarted instance.
-        $watch = Start-Process -FilePath $exe -ArgumentList '--status', '--watch' -PassThru `
+        #    --watch alone: with --status on the same line crossfx answers --status once and ends
+        #    (cli.rs: a question answered once wins over a stream; CI run 47729926541).
+        $watch = Start-Process -FilePath $exe -ArgumentList '--watch' -PassThru `
             -RedirectStandardOutput (Join-Path $LogDir "$name-watch.out") -RedirectStandardError (Join-Path $LogDir "$name-watch.err")
         $null = $watch.Handle
         $watchStart = Get-Date

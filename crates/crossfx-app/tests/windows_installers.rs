@@ -1197,6 +1197,12 @@ fn the_driver_legs_look_for_crossfx_cores_names_and_run_only_on_a_hosted_runner(
         "$decoyNames = @('newdev.dll', 'cfgmgr32.dll', 'msi.dll', 'bcryptprimitives.dll')"
     ));
     assert!(legs.contains("Assert (Test-Path -LiteralPath \"$control.loaded\" -PathType Leaf)"));
+    // T-C15's long CLI call is --watch alone: `--status --watch` answers --status once and ends
+    // (cli.rs, `commands`), which the leg would take for a crash (CI run 47729926541).
+    assert!(
+        legs.contains("$watch = Start-Process -FilePath $exe -ArgumentList '--watch' -PassThru")
+    );
+    assert!(!legs.contains("'--status', '--watch'"));
     let decoy = text("decoy-dll.rs");
     assert!(decoy.contains("pub unsafe extern \"system\" fn DllMain("));
     assert!(decoy.contains("b'.' as u16,"));
