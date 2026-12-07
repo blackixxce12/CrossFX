@@ -53,7 +53,8 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
   chat's microphone on Headset, all at the same time.
 - **Stays out of the way.** Closing the window leaves CrossFX processing from the tray; it starts
   with your session if you ask, and it speaks 30 languages, the interface following your system's.
-- **Private.** No telemetry and no update check: CrossFX contacts nothing on the network.
+- **Private.** No telemetry. CrossFX contacts nothing on the network, except GitHub to look for a
+  newer version, if you allow it.
 
 ## Install
 

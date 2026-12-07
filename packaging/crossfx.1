@@ -1813,6 +1813,14 @@ and
 on Linux
 .BR "portal = true" ,
 once the desktop's portal has set the shortcuts up.
+.B update_check
+is there once the user has said whether CrossFX may ask GitHub, at most once a
+day, for its newest version (Settings \(-> Help); without it CrossFX does not ask.
+When it last asked is in
+.I ~/.local/share/crossfx/update\-check.toml
+.RI ( %LOCALAPPDATA%\eCrossFX
+on Windows). On Linux the request is made by
+.BR curl (1).
 This file,
 .I apps.toml
 and a preset may be symbolic links, as a dotfile manager leaves them: a save
@@ -2221,7 +2229,8 @@ and what CrossFX keeps for this machine alone in
 .IR fxvad\-defaults\-done.toml ,
 .IR fxsound\-level.toml ,
 .IR guard\-restart.toml ,
-.I guard.log
+.IR guard.log ,
+.I update\-check.toml
 and
 .I last\-panic.txt
 (above), and the notifications' icon. Uninstalling removes them all but the first

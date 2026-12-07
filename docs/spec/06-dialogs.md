@@ -633,8 +633,9 @@ notices** link of CrossFX's own under it, which opens the folder that holds the 
 notices (on Windows the installation folder, with `drivers\fxvad` where the setup program or the
 `.msi` carried FxSound LLC's driver; on Linux the package's documentation folder). The rows of
 "Support" and its "Help center" link, and of "Maintenance" with the "Automatic updates" toggle,
-are gone: they pointed at the original's website and its updater, and CrossFX never contacts the
-network. The table above is the original's layout.
+are gone: they pointed at the original's website and its updater. Under the four rows CrossFX 1.1.1
+has two blocks of its own (`help_blocks`): its update check, off until the user allows it, and "Save
+diagnostics…". The table above is the original's layout.
 
 **Declared but never shown** — the port should decide whether to implement or drop them:
 

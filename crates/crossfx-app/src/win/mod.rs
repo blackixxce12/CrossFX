@@ -19,6 +19,8 @@
 //! | `--self-test`'s PipeWire and session-bus probes | the audio service and its playback endpoints | [`audio`] |
 //! | `LANG` and friends, the session's language | the user's preferred languages | [`language`] |
 //! | the browser server's peer check: `/proc/net/tcp` names a socket's user | `GetExtendedTcpTable` names its process, the process token its user | [`peer`] |
+//! | the curl program, for the update check | WinHTTP | [`http`] |
+//! | `/etc/os-release` and the kernel's release, for the diagnostics | `HKLM\…\CurrentVersion` | [`system`] |
 //! | the `GlobalShortcuts` portal | `RegisterHotKey`, and the keys a row of Settings records | [`hotkeys`] |
 //!
 //! There is no D-Bus interface on Windows: the control pipe, which carries every command line, is
@@ -39,12 +41,14 @@ pub mod autostart;
 mod crash_report;
 pub mod guard;
 pub mod hotkeys;
+pub mod http;
 pub mod language;
 pub mod peer;
 pub mod pipe;
 pub mod power;
 pub mod session;
 pub mod shell;
+pub mod system;
 pub mod toast;
 pub mod tray;
 mod user;

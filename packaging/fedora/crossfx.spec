@@ -214,6 +214,8 @@ Recommends:     wireplumber
 # every compositor. debian/control and the PKGBUILD name the same three.
 Recommends:     xdg-desktop-portal
 Recommends:     (xdg-desktop-portal-gtk or xdg-desktop-portal-kde or xdg-desktop-portal-gnome)
+# The update check in Settings > Help, off until the user turns it on.
+Suggests:       curl
 
 %description
 CrossFX is a Rust/egui port of FxSound, FxSound LLC's audio enhancer for Windows. It

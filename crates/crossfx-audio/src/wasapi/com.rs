@@ -372,6 +372,42 @@ impl Enumerator {
             .collect()
     }
 
+    /// Every endpoint of `direction` Windows remembers, unplugged and disabled ones too, each
+    /// with its state and what a microphone's "Listen to this device" says: for a person to read
+    /// (`super::endpoint_list`). One that cannot be read is left out.
+    ///
+    /// # Errors
+    /// When the enumeration itself fails.
+    #[allow(unsafe_code)]
+    pub(crate) fn every_endpoint(
+        &self,
+        direction: DeviceDirection,
+    ) -> windows_core::Result<Vec<KnownEndpoint>> {
+        use windows::Win32::Media::Audio::DEVICE_STATE;
+        /// `DEVICE_STATEMASK_ALL`.
+        const EVERY_STATE: DEVICE_STATE = DEVICE_STATE(0xf);
+
+        // SAFETY: the enumerator is alive (owned by `self`); the collection it returns is owned
+        // by this frame.
+        let collection = unsafe { self.0.EnumAudioEndpoints(flow(direction), EVERY_STATE) }?;
+        // SAFETY: as above.
+        let count = unsafe { collection.GetCount() }?;
+        Ok((0..count)
+            .filter_map(|index| {
+                // SAFETY: `index` is below the count the same collection reported.
+                let device = unsafe { collection.Item(index) }.ok()?;
+                // SAFETY: the device is alive, owned by this frame.
+                let state = unsafe { device.GetState() }.ok()?.0;
+                let device = Device(device);
+                Some(KnownEndpoint {
+                    endpoint: device.describe(direction).ok()?,
+                    state,
+                    listens: device.listens(),
+                })
+            })
+            .collect())
+    }
+
     /// The default endpoint of `direction` for `role`, by ID; `None` when there is none.
     #[allow(unsafe_code)]
     pub(crate) fn default_id(&self, direction: DeviceDirection, role: Role) -> Option<String> {
@@ -511,10 +547,40 @@ impl IMMNotificationClient_Impl for Notifier_Impl {
     }
 }
 
+/// An endpoint Windows remembers ([`Enumerator::every_endpoint`]).
+pub(crate) struct KnownEndpoint {
+    pub(crate) endpoint: Endpoint,
+    /// Its `DEVICE_STATE`.
+    pub(crate) state: u32,
+    /// "Listen to this device" is ticked: Windows plays this microphone to a playback device.
+    pub(crate) listens: bool,
+}
+
+/// "Listen to this device" on a microphone's Listen tab: Windows' own key, in no header.
+const PKEY_LISTEN: PROPERTYKEY = PROPERTYKEY {
+    fmtid: windows_core::GUID::from_u128(0x24dbb0fc_9311_4b3d_9cf0_18ff155639d4),
+    pid: 1,
+};
+
 /// One endpoint.
 pub(crate) struct Device(IMMDevice);
 
 impl Device {
+    /// Whether "Listen to this device" is ticked for it; not where that cannot be read.
+    #[allow(unsafe_code)]
+    fn listens(&self) -> bool {
+        use windows::Win32::System::Com::StructuredStorage::PropVariantToBoolean;
+        // SAFETY: the device is alive; the store and the variant, which clears itself when dropped
+        // (see `describe`), are owned by this frame.
+        unsafe {
+            self.0
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|store| store.GetValue(&PKEY_LISTEN))
+                .and_then(|value| PropVariantToBoolean(&raw const value))
+        }
+        .is_ok_and(|on| on.as_bool())
+    }
+
     /// The endpoint ID (`IMMDevice::GetId`).
     #[allow(unsafe_code)]
     pub(crate) fn id(&self) -> windows_core::Result<String> {

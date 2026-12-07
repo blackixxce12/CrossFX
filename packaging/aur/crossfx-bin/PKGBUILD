@@ -29,6 +29,7 @@ optdepends=(
   'xdg-desktop-portal: native file dialogs for preset import and export'
   'xdg-desktop-portal-gtk: a file-chooser backend for those dialogs (or -kde, -gnome)'
   'libnotify: desktop notifications'
+  'curl: the update check in Settings, off until you turn it on'
 )
 provides=("${_pkgname}")
 conflicts=("${_pkgname}")

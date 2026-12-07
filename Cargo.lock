@@ -662,6 +662,7 @@ dependencies = [
  "eframe",
  "env_logger",
  "getrandom",
+ "jiff",
  "ksni",
  "log",
  "notify-rust",

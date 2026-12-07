@@ -113,8 +113,8 @@ use crossfx_app::dbus::{self, DbusHandle};
 use crossfx_app::{
     App, WindowVisibility,
     app::{
-        FORBIDDEN_PRESET_NAME_CHARS, MAX_PRESET_NAME_CHARS, PresetMenu, preset_name_available,
-        rename_name_available,
+        FORBIDDEN_PRESET_NAME_CHARS, MAX_PRESET_NAME_CHARS, PresetMenu, UPDATE_QUESTION,
+        preset_name_available, rename_name_available,
     },
     cli::{Cli, Command},
     commands::{self, WindowRequest},
@@ -486,6 +486,10 @@ fn main() -> eframe::Result<()> {
     // Step 8: the global keyboard shortcuts the user set, in this primary instance only. A press
     // wakes the pump.
     app.serve_hotkeys(&waker);
+
+    // Step 9: the update check, which asks nothing of the network before the user allows it, and
+    // "Save diagnostics…". Their threads wake the pump.
+    app.serve_updates(&waker);
 
     let mut runtime = Runtime {
         app,
@@ -1332,6 +1336,8 @@ enum Confirm {
     /// Settings ▸ Experimental ▸ Restart WirePlumber (roadmap 0.5.0 §7, D5): the sound of every
     /// application stops for a moment.
     RestartWirePlumber,
+    /// Whether CrossFX may ask GitHub for its newest version ([`App::update_question_due`]).
+    UpdateCheck,
 }
 
 impl Confirm {
@@ -1343,6 +1349,7 @@ impl Confirm {
             Self::Delete { .. } => tr(DELETE_QUESTION),
             Self::ResetPresets => tr(RESET_QUESTION),
             Self::RestartWirePlumber => tr(RESTART_WIREPLUMBER_QUESTION),
+            Self::UpdateCheck => tr(UPDATE_QUESTION),
         };
         self.question_from(ctx, &template)
     }
@@ -1352,7 +1359,9 @@ impl Confirm {
     fn question_from(&self, ctx: &egui::Context, template: &str) -> String {
         match self {
             Self::Delete { name, .. } => dialogs::message::message_with_name(ctx, template, name),
-            Self::ResetPresets | Self::RestartWirePlumber => template.to_owned(),
+            Self::ResetPresets | Self::RestartWirePlumber | Self::UpdateCheck => {
+                template.to_owned()
+            }
         }
     }
 }
@@ -2090,6 +2099,18 @@ impl<'a> Shell<'a> {
         closed
     }
 
+    /// Put up the update check's question once the window is in sight with nothing over it.
+    fn ask_about_updates(&mut self, ctx: &egui::Context) {
+        if !self.minimised
+            && !self.menu.open
+            && !self.pane_open()
+            && self.rt.app.update_question_due()
+            && ctx.input(|i| i.viewport().minimized) != Some(true)
+        {
+            self.confirm = Some(Confirm::UpdateCheck);
+        }
+    }
+
     /// Ask the question in [`Shell::confirm`], if there is one, and act on the answer.
     fn show_confirmation(&mut self, ctx: &egui::Context, palette: Palette) {
         let Some(confirm) = self.confirm.clone() else {
@@ -2115,10 +2136,16 @@ impl<'a> Shell<'a> {
         let Some(confirm) = self.confirm.take() else {
             return;
         };
+        // Any answer is one, closing the question too: it is never asked again.
+        if confirm == Confirm::UpdateCheck {
+            self.rt.app.set_update_check(choice == ConfirmChoice::Yes);
+            return;
+        }
         if choice != ConfirmChoice::Yes {
             return;
         }
         match confirm {
+            Confirm::UpdateCheck => {}
             Confirm::Delete { lane, name } => {
                 let app = &mut self.rt.app;
                 if app.state.direction == lane && app.state.preset().is_some_and(|p| p.name == name)
@@ -2310,6 +2337,7 @@ impl eframe::App for Shell<'_> {
             self.open_settings();
         }
         self.apply_window_request(ctx, request);
+        self.ask_about_updates(ctx);
 
         // The keepalive: what the producers bring wakes the window on its own (see the module
         // docs), and this is for what nothing announces — a notice due to go, sound starting on a
@@ -4287,17 +4315,21 @@ mod confirmation_tests {
             for language in &LANGUAGES {
                 let table = Catalogue::for_language(language);
                 let translate = |key: &str| table.get(key).unwrap_or(key).to_owned();
-                for confirm in [Confirm::ResetPresets, Confirm::RestartWirePlumber]
-                    .into_iter()
-                    .chain(names.iter().map(|name| Confirm::Delete {
-                        lane: DeviceDirection::Output,
-                        name: name.clone(),
-                    }))
-                {
+                for confirm in [
+                    Confirm::ResetPresets,
+                    Confirm::RestartWirePlumber,
+                    Confirm::UpdateCheck,
+                ]
+                .into_iter()
+                .chain(names.iter().map(|name| Confirm::Delete {
+                    lane: DeviceDirection::Output,
+                    name: name.clone(),
+                })) {
                     let key = match confirm {
                         Confirm::Delete { .. } => DELETE_QUESTION,
                         Confirm::ResetPresets => RESET_QUESTION,
                         Confirm::RestartWirePlumber => RESTART_WIREPLUMBER_QUESTION,
+                        Confirm::UpdateCheck => UPDATE_QUESTION,
                     };
                     let question = confirm.question_from(ui.ctx(), &translate(key));
                     let galley =
@@ -4529,6 +4561,56 @@ mod confirmation_tests {
             Some(crossfx_ui::dialogs::settings::WirePlumberHook::default()),
             "nothing to restart in a test run"
         );
+    }
+
+    #[test]
+    fn the_update_question_comes_once_the_window_is_in_sight_and_never_after_an_answer() {
+        struct Nobody;
+        impl crossfx_app::updates::Transport for Nobody {
+            fn get(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: Duration,
+            ) -> Result<crossfx_app::updates::Answer, crossfx_app::updates::Failure> {
+                panic!("nothing is asked of GitHub here")
+            }
+        }
+        let ctx = egui::Context::default();
+        for (choice, allowed) in [
+            (ConfirmChoice::Yes, true),
+            (ConfirmChoice::No, false),
+            // Closing it is a no, and no less an answer.
+            (ConfirmChoice::Dismissed, false),
+        ] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut rt = runtime(dir.path());
+            rt.app
+                .serve_updates_with(Arc::new(Nobody), None, true, &Waker::new());
+            let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+            shell.set_minimised(true);
+            shell.ask_about_updates(&ctx);
+            assert_eq!(shell.confirm, None, "minimised");
+            shell.set_minimised(false);
+            shell.open_settings();
+            shell.ask_about_updates(&ctx);
+            assert_eq!(shell.confirm, None, "under a pane");
+            shell.settings = None;
+            shell.ask_about_updates(&ctx);
+            assert_eq!(shell.confirm, Some(Confirm::UpdateCheck));
+            // The window hidden with the question up: nobody answered.
+            drop(shell);
+            let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+            shell.ask_about_updates(&ctx);
+            assert_eq!(shell.confirm, Some(Confirm::UpdateCheck));
+            shell.answer(choice);
+            assert_eq!(
+                shell.rt.app.settings_state().settings.update_check,
+                Some(allowed)
+            );
+            shell.ask_about_updates(&ctx);
+            assert_eq!(shell.confirm, None);
+        }
     }
 }
 

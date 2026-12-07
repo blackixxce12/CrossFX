@@ -55,6 +55,7 @@ mod hotkeys;
 mod modes;
 mod per_app;
 mod speed;
+mod updates;
 mod wireplumber;
 
 pub use driver::{Aside, Hold, LaneTrouble, LossDecision, loss_notice};
@@ -65,6 +66,7 @@ pub use speed::{
     REINSTALL_NOTICE, RETRY_INTERVAL, ReverbReason, ReverbState, SPEED_MODES_HIDDEN,
     WATCH_INTERVAL, is_browser_binary,
 };
+pub use updates::UPDATE_QUESTION;
 
 /// The characters `PresetNameInputFilter` strips from a typed preset name
 /// (`FxPresetNameEditor.cpp:6-33`): the Windows reserved-filename set, kept on Linux so a preset
@@ -701,6 +703,8 @@ pub struct App {
     browser: speed::BrowserLink,
     /// The global keyboard shortcuts ([`hotkeys`]).
     hotkeys: hotkeys::HotkeyLink,
+    /// The update check and "Save diagnostics…" ([`updates`]).
+    help_tools: updates::HelpTools,
     /// The speed modes' reverb the speakers' chain was last given ([`App::mode_reverb`]).
     params_sent_reverb: crossfx_core::ModeReverb,
     /// The sound mode as the Windows engine last resolved it (`AudioToUi::AudioMode`, item 3.5):
@@ -851,6 +855,7 @@ impl App {
             read_cable_missing: crate::platform::cable_missing,
             browser: speed::BrowserLink::default(),
             hotkeys: hotkeys::HotkeyLink::default(),
+            help_tools: updates::HelpTools::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
             driver: driver::DriverSurface::default(),
@@ -1025,6 +1030,8 @@ impl App {
         // The browser server's edges and counts, and the stream's held events.
         self.poll_browser(now);
         // R11's wait, and the driver's notices that stand or wait for the window (pb2-pb4, pb8).
+        // Before the driver's notices: a standing one comes back the moment none is up.
+        self.tend_help_tools(now);
         self.tend_driver_notices(now);
 
         self.meters_moved = false;
@@ -1674,6 +1681,7 @@ impl App {
             UiAction::OpenNoticeLink(NoticeLink::StepAside(name)) => {
                 self.step_aside_for_the_processor(name);
             }
+            UiAction::OpenNoticeLink(NoticeLink::NewRelease) => self.open_new_release(),
             UiAction::OpenNoticeLink(link) => match link.url() {
                 Some(url) => self.open_link(url),
                 // The browser script's page is CrossFX's own, made for this click (design §5.2).
@@ -3316,6 +3324,7 @@ impl App {
             read_cable_missing: || false,
             browser: speed::BrowserLink::default(),
             hotkeys: hotkeys::HotkeyLink::default(),
+            help_tools: updates::HelpTools::default(),
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
             driver: driver::DriverSurface::default(),
@@ -5673,6 +5682,13 @@ impl App {
             A::OpenUrl(url) => self.open_link(url),
             A::GetVbCable => self.open_link(VB_CABLE_PAGE),
             A::ShowThirdPartyNotices => self.show_third_party_notices(),
+            A::SetUpdateCheck(on) => {
+                self.set_update_check(*on);
+                state.settings.update_check = Some(*on);
+            }
+            A::CheckForUpdates => self.check_for_updates(),
+            A::OpenNewRelease => self.open_new_release(),
+            A::SaveDiagnostics => self.save_diagnostics(),
             A::Font(action) => {
                 if crate::fonts::act(action, &mut self.settings, state) {
                     self.persist_settings();
@@ -5889,6 +5905,8 @@ impl App {
     pub fn refresh_settings_state(&self, state: &mut SettingsState) {
         state.cable_missing = self.cable_missing;
         state.hotkeys = self.hotkey_pane();
+        state.updates = self.updates_pane();
+        state.diagnostics = self.diagnostics_pane();
         // Before the rows: a row's preset is an index into this list, counted in the live
         // store's order, and a save, rename or delete from the command line or D-Bus while the
         // pane is open moves the names under it. A stale list would show a row one name and bind

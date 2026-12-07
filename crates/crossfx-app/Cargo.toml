@@ -44,6 +44,8 @@ serde_json = { workspace = true }
 # aside, and a self-test must not write anything.
 toml = { workspace = true }
 dirs = { workspace = true }
+# The local date: the day of the last update check, the diagnostics' name and time.
+jiff = { workspace = true }
 # The browser script's key, proof and event token (`src/browser/secrets.rs`).
 getrandom = { workspace = true }
 log = { workspace = true }
@@ -124,6 +126,8 @@ windows = { workspace = true, features = [
     # with the token calls above.
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
+    # The update check's request (`win::http`).
+    "Win32_Networking_WinHttp",
     # Notifications: a toast through the WinRT notification manager.
     "Foundation",
     "Data_Xml_Dom",

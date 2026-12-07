@@ -132,6 +132,8 @@ Recommends:
 Suggests:
 # Only relevant if something on the machine still speaks PulseAudio.
  pipewire-pulse,
+# The update check in Settings > Help, off until the user turns it on.
+ curl,
 Description: system-wide audio enhancement for PipeWire
  CrossFX processes everything the machine plays — a ten-band equalizer plus
  fidelity, ambience, surround, dynamic boost and bass — by presenting itself to

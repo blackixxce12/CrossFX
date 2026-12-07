@@ -9,9 +9,8 @@
 //! (`Settings::local_dir()`, `%LOCALAPPDATA%\CrossFX`) **before** the abort, replacing the one
 //! there, at most [`CAP`] bytes, and then lets the default hook run as before.
 //!
-//! **Nothing is sent anywhere.** In 1.1.0 the file is read by the owner's diagnostics script and
-//! named in the README's "Reporting a problem"; 1.2.0's «Сохранить диагностику» puts it into its
-//! report. Notice N11 does not name it. Linux keeps the default hook alone (OD28): its panics
+//! **Nothing is sent anywhere.** The file is named in the README's "Reporting a problem", and
+//! "Save diagnostics…" ([`crate::diagnostics`]) puts it into its report. Notice N11 does not name it. Linux keeps the default hook alone (OD28): its panics
 //! reach the journal or the terminal that started CrossFX.
 //!
 //! The text is CrossFX's own: the panic's message, which is a program's, not the user's, and never

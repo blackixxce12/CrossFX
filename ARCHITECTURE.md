@@ -841,7 +841,7 @@ Settings and applications are in `%APPDATA%\CrossFX` (`settings.toml`, `apps.tom
 presets in `%APPDATA%\CrossFX\presets`, fonts you add in `%APPDATA%\CrossFX\fonts`, and what CrossFX
 keeps only for this machine in `%LOCALAPPDATA%\CrossFX`: `browser.toml`, `claimed-defaults.toml`,
 `fxvad-defaults-done.toml`, `fxsound-level.toml`, `guard-restart.toml`, `guard.log`,
-`last-panic.txt` and the notifications' icon. A running CrossFX answers every option of `crossfx`
+`last-panic.txt`, `update-check.toml` and the notifications' icon. A running CrossFX answers every option of `crossfx`
 over the named pipe `\\.\pipe\crossfx-<user SID>`, which only your account can open and which is
 also the single-instance lock, so `crossfx --status --json`, `--watch`, `--power=off` and the rest
 work as on Linux. There is no D-Bus on Windows.
@@ -1568,8 +1568,18 @@ point says otherwise; what is different on Windows is in
   ([`docs/0.5.0-windows-parity.md`](docs/0.5.0-windows-parity.md)). Its fourth level, Everything,
   comes in a later version: this one refuses `full`, and runs a `settings.toml` that says `full` as
   `sound` while keeping `full` in the file for that version.
-- **No update check and no telemetry.** Nothing contacts the network; updates come from your package
-  manager. The speed modes' server listens on 127.0.0.1 only, for the browser script, and neither
+- **An update check only by consent, and no telemetry.** On Windows the window asks once whether
+  CrossFX may look for updates; on Linux nothing asks, and the package manager updates CrossFX.
+  Closing the question is a no. The switch and **Check now** are in Settings > Help; the answer is
+  `update_check` in `settings.toml`, absent until there is one. CrossFX then asks
+  `api.github.com` for its latest release, at most once in 24 hours across restarts whatever comes
+  of it, and no sooner than a minute after a start. The request carries the name `CrossFX`, no
+  version, no cookies and no credentials, is HTTPS alone, follows a redirect on the same host
+  only, and is held to 15 seconds and 1 MiB: WinHTTP with the system's proxy on Windows, the
+  `curl` program on Linux. A newer stable version is told once, with a button that opens its page;
+  nothing is downloaded. The time, the ETag and the version last told are in `update-check.toml` in
+  `%LOCALAPPDATA%\CrossFX` or `~/.local/share/crossfx`. Nothing else contacts the network. The
+  speed modes' server listens on 127.0.0.1 only, for the browser script, and neither
   CrossFX nor the supported script managers check that script for updates. The original's keys
   for the update check, the hotkey chords, the window position and always-on-top are read from an
   older `settings.toml` without complaint and no longer written back.
@@ -1618,15 +1628,19 @@ point says otherwise; what is different on Windows is in
   where the original cut every name after 30 characters and PipeWire's names of one card's outputs
   all looked alike. «Like the original FxSound LLC» = Interface cuts the playback devices after 30
   again.
-- **No Donate button, no update check, no bonus-preset download, no Help center.** The heart in
+- **No Donate button, no updater, no bonus-preset download, no Help center.** The heart in
   the title bar and the Donate items in the menu and the tray are gone: CrossFX is not the
-  original developers' product and must not solicit money for them. "Check for updates" and the
-  "Automatic updates" toggle need a network the package never uses, the bonus presets ship inside
-  the package, and Settings > Help keeps only the version, a **Changelog** that opens the
+  original developers' product and must not solicit money for them. The original's "Check for
+  updates" and "Automatic updates" run its updater, which CrossFX has none of, the bonus presets
+  ship inside the package, and Settings > Help has the version, a **Changelog** that opens the
   bundled `CHANGELOG.md` in-app instead of the original's website, and **Third-party notices**, which
   opens the folder that holds the licences and notices (on Windows the installation folder, with
   `drivers\fxvad` where the setup program or the `.msi` carried the driver; on Linux the package's
-  documentation folder). "Always On Top" is also absent:
+  documentation folder), the update check above and **Save diagnostics…**. That writes one text file
+  for a bug report, where you choose: the versions, the kind of install, `--status --json`,
+  `--self-test`, the audio devices, the last panic and the end of the crash guard's log. The home
+  folder's path, account SIDs and anything that looks like a secret are taken out, the settings
+  files are not in it, and it is sent nowhere. "Always On Top" is also absent:
   winit ignores window levels on Wayland, and a control that does nothing is worse than none.
 - **Translated, from the original's own tables.** The 29 JUCE `LocalisedStrings` files embedded in
   the original's Windows binary (`assets/translations/`, extracted from its `BinaryData.cpp` as of

@@ -631,5 +631,7 @@ fn demo_settings(platform: Platform, tab: SettingsTab, parity: WindowsParity) ->
         ..SettingsState::default()
     };
     state.settings.windows_parity = parity;
+    state.updates.line = Some(crossfx_core::i18n::tr("Up to date, checked today"));
+    state.diagnostics.line = Some(crossfx_core::i18n::tr("Collecting the diagnostics…"));
     state
 }

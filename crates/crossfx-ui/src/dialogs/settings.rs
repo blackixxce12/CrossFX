@@ -1023,6 +1023,31 @@ pub struct SettingsState {
     pub mode_details: Option<Entry>,
     /// Settings ▸ General ▸ "Keyboard shortcuts".
     pub hotkeys: HotkeyPane,
+    /// Settings ▸ Help: what the update check says.
+    pub updates: UpdatesPane,
+    /// Settings ▸ Help: what "Save diagnostics…" says.
+    pub diagnostics: DiagnosticsPane,
+}
+
+/// What Settings ▸ Help says under "Check for updates once a day". The switch itself is
+/// `settings.update_check`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdatesPane {
+    /// A check runs: "Check now" waits for it.
+    pub checking: bool,
+    /// What the last one came to, translated.
+    pub line: Option<String>,
+    /// The line names a newer version, and opens its page.
+    pub newer: bool,
+}
+
+/// What Settings ▸ Help says at "Save diagnostics…".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnosticsPane {
+    /// The file is being chosen or written.
+    pub busy: bool,
+    /// What came of it, translated.
+    pub line: Option<String>,
 }
 
 /// A playback device "Echo reference" offers.
@@ -1143,6 +1168,8 @@ impl SettingsState {
             modes: ModesPane::default(),
             mode_details: None,
             hotkeys: HotkeyPane::on(crossfx_core::PLATFORM),
+            updates: UpdatesPane::default(),
+            diagnostics: DiagnosticsPane::default(),
         }
     }
 
@@ -1342,6 +1369,14 @@ pub enum SettingsAction {
     /// carried it (the driver design §4.1, §12.4). The app knows where its own files were
     /// installed; this crate must not guess.
     ShowThirdPartyNotices,
+    /// "Check for updates once a day" ticked or unticked.
+    SetUpdateCheck(bool),
+    /// "Check now": ask GitHub for the newest version, whatever the switch says.
+    CheckForUpdates,
+    /// The line that names a newer version was clicked: open its page.
+    OpenNewRelease,
+    /// "Save diagnostics…": choose a file, and write the report into it.
+    SaveDiagnostics,
 
     // ---- microphone pane ----------------------------------------------------------------------
     /// The noise-suppression level over every voice preset, or `Preset` to follow each preset.
@@ -5597,6 +5632,14 @@ pub mod help {
     pub const GAP: f32 = 10.0;
     /// Gap from a section's last row to the next heading (`FxSettingsDialog.cpp:523`).
     pub const SECTION_GAP: f32 = 20.0;
+    /// A text button of CrossFX's own.
+    pub const BUTTON_HEIGHT: f32 = 30.0;
+    /// Gap between the rows of a block of CrossFX's own.
+    pub const ROW_GAP: f32 = 6.0;
+    /// The Linux note under the update switch: two lines.
+    pub const NOTE_HEIGHT: f32 = 40.0;
+    /// The note under "Save diagnostics…": five lines.
+    pub const DIAGNOSTICS_NOTE_HEIGHT: f32 = 96.0;
 }
 
 /// `"Version"` (`FxSettingsDialog.cpp:472`).
@@ -5606,12 +5649,24 @@ pub const CHANGELOG_LINK: &str = "Changelog";
 /// The link under "Changelog" that shows where the licences and notices of the third-party
 /// software CrossFX is made of are (the driver design §4.1: "Help > Third-party notices").
 pub const THIRD_PARTY_NOTICES_LINK: &str = "Third-party notices";
+/// The update check's switch.
+pub const CHECK_FOR_UPDATES: &str = "Check for updates once a day";
+/// Under it on Linux.
+pub const PACKAGES_UPDATE: &str =
+    "CrossFX installed as a package is updated by your package manager.";
+/// Its button, which works with the switch off too.
+pub const CHECK_NOW: &str = "Check now";
+/// The button that writes the report.
+pub const SAVE_DIAGNOSTICS: &str = "Save diagnostics…";
+/// Under it: what the report holds.
+pub const DIAGNOSTICS_NOTE: &str = "The report holds the names of your audio devices and of the \
+programs that use them. Look through it before you send it to anyone; CrossFX sends it nowhere.";
 
-/// The four rows of the Help pane, top to bottom — what is left of the original's eight
+/// The first four rows of the Help pane, top to bottom — what is left of the original's eight
 /// (`docs/spec/06-dialogs.md` §1.9), and CrossFX's own link to its third-party notices under the
-/// changelog's. "Support" and its "Help center" link pointed at the original's website,
-/// "Maintenance" only held the updater's toggle, and neither belongs in CrossFX, which never
-/// contacts the network; the changelog is bundled and shown in-app instead.
+/// changelog's. "Support" and its "Help center" link pointed at the original's website; the
+/// changelog is bundled and shown in-app instead. CrossFX's own update check and diagnostics follow
+/// ([`help_blocks`]).
 #[must_use]
 fn help_rows(pane: Rect) -> [Rect; 4] {
     let left = pane.left() + X_MARGIN;
@@ -5637,6 +5692,148 @@ fn help_rows(pane: Rect) -> [Rect; 4] {
         vec2(indent_width, help::LINK_HEIGHT),
     );
     [version_title, version_text, changelog, notices]
+}
+
+/// Where CrossFX's own two blocks of the Help pane are, under [`help_rows`].
+#[derive(Debug, Clone, Copy)]
+struct HelpBlocks {
+    switch: Rect,
+    /// Linux alone.
+    packages: Option<Rect>,
+    check: Rect,
+    update_line: Rect,
+    save: Rect,
+    diagnostics_line: Rect,
+    diagnostics_note: Rect,
+}
+
+fn help_blocks(pane: Rect, platform: Platform) -> HelpBlocks {
+    let left = pane.left() + X_MARGIN;
+    let width = pane.width() - 2.0 * X_MARGIN;
+    let mut top = help_rows(pane)[3].bottom() + help::SECTION_GAP;
+    let mut row = |height: f32, gap: f32| {
+        let row = Rect::from_min_size(pos2(left, top), vec2(width, height));
+        top = row.bottom() + gap;
+        row
+    };
+    HelpBlocks {
+        switch: row(help::SECTION_HEIGHT, help::ROW_GAP),
+        packages: (platform == Platform::LINUX).then(|| row(help::NOTE_HEIGHT, help::ROW_GAP)),
+        check: row(help::BUTTON_HEIGHT, help::ROW_GAP),
+        update_line: row(help::TEXT_HEIGHT, help::SECTION_GAP),
+        save: row(help::BUTTON_HEIGHT, help::ROW_GAP),
+        diagnostics_line: row(help::TEXT_HEIGHT, help::ROW_GAP),
+        diagnostics_note: row(help::DIAGNOSTICS_NOTE_HEIGHT, 0.0),
+    }
+}
+
+/// A text button as wide as its label, at the left of `row`.
+fn help_button_rect(ctx: &Context, label: &str, row: Rect) -> Rect {
+    Rect::from_min_size(
+        row.min,
+        vec2(browser_button_width(ctx, label, row.width()), row.height()),
+    )
+}
+
+/// The Help pane's update check and diagnostics.
+fn help_tools(
+    ui: &mut Ui,
+    pane: Rect,
+    state: &SettingsState,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    let blocks = help_blocks(pane, state.platform);
+    let text = palette.color(FxColor::DefaultText);
+    let hint = palette.color(FxColor::HintText);
+
+    let on = state.settings.update_check == Some(true);
+    if toggle(
+        ui,
+        blocks.switch,
+        &tr(CHECK_FOR_UPDATES),
+        on,
+        true,
+        palette,
+        id.with("update-check"),
+    ) {
+        response.push(SettingsAction::SetUpdateCheck(!on));
+    }
+    if let Some(rect) = blocks.packages {
+        draw_wrapped(ui.painter(), &tr(PACKAGES_UPDATE), small_font(), hint, rect);
+    }
+    let label = tr(CHECK_NOW);
+    if TextButton::new(&label)
+        .enabled(!state.updates.checking)
+        .show(
+            ui,
+            help_button_rect(ui.ctx(), &label, blocks.check),
+            palette,
+            id.with("check-now"),
+        )
+        .clicked()
+    {
+        response.push(SettingsAction::CheckForUpdates);
+    }
+    if let Some(line) = &state.updates.line {
+        if state.updates.newer {
+            let font = super::fitted_font(ui.ctx(), line, small_font(), blocks.update_line.width());
+            if super::link_in(
+                ui,
+                blocks.update_line,
+                line,
+                font,
+                palette,
+                Align2::LEFT_CENTER,
+                id.with("new-release"),
+            )
+            .clicked()
+            {
+                response.push(SettingsAction::OpenNewRelease);
+            }
+        } else {
+            draw_fitted(
+                ui.painter(),
+                line,
+                small_font(),
+                text,
+                blocks.update_line,
+                Align2::LEFT_CENTER,
+            );
+        }
+    }
+
+    let label = tr(SAVE_DIAGNOSTICS);
+    if TextButton::new(&label)
+        .enabled(!state.diagnostics.busy)
+        .show(
+            ui,
+            help_button_rect(ui.ctx(), &label, blocks.save),
+            palette,
+            id.with("save-diagnostics"),
+        )
+        .clicked()
+    {
+        response.push(SettingsAction::SaveDiagnostics);
+    }
+    if let Some(line) = &state.diagnostics.line {
+        draw_fitted(
+            ui.painter(),
+            line,
+            small_font(),
+            text,
+            blocks.diagnostics_line,
+            Align2::LEFT_CENTER,
+        );
+    }
+    draw_wrapped(
+        ui.painter(),
+        &tr(DIAGNOSTICS_NOTE),
+        small_font(),
+        hint,
+        blocks.diagnostics_note,
+    );
 }
 
 fn help_pane(
@@ -5690,6 +5887,7 @@ fn help_pane(
     {
         response.push(SettingsAction::ShowThirdPartyNotices);
     }
+    help_tools(ui, pane, state, palette, id, response);
 }
 
 // =============================================================================================
@@ -6457,6 +6655,79 @@ mod tests {
             assert!(notices.top() >= changelog.bottom());
         }
         assert_eq!(THIRD_PARTY_NOTICES_LINK, "Third-party notices");
+    }
+
+    #[test]
+    fn the_help_panes_update_check_and_diagnostics_each_ask_for_their_own_thing() {
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            let mut state = SettingsState {
+                tab: SettingsTab::Help,
+                platform,
+                ..SettingsState::default()
+            };
+            let blocks = help_blocks(shown_pane(), platform);
+            let on = |row: Rect| pos2(row.left() + 9.0, row.center().y);
+            let click = |state: &SettingsState, row: Rect| {
+                Window::new(ThemeMode::Dark).click(state, on(row))
+            };
+            assert_eq!(
+                click(&state, blocks.switch),
+                [SettingsAction::SetUpdateCheck(true)]
+            );
+            state.settings.update_check = Some(true);
+            assert_eq!(
+                click(&state, blocks.switch),
+                [SettingsAction::SetUpdateCheck(false)]
+            );
+            assert_eq!(
+                click(&state, blocks.check),
+                [SettingsAction::CheckForUpdates]
+            );
+            assert_eq!(
+                click(&state, blocks.save),
+                [SettingsAction::SaveDiagnostics]
+            );
+            // A plain line is no link; a newer version's is.
+            state.updates.line = Some("a line of text".to_owned());
+            assert_eq!(click(&state, blocks.update_line), []);
+            state.updates.newer = true;
+            assert_eq!(
+                click(&state, blocks.update_line),
+                [SettingsAction::OpenNewRelease]
+            );
+            state.updates.checking = true;
+            state.diagnostics.busy = true;
+            assert_eq!(click(&state, blocks.check), []);
+            assert_eq!(click(&state, blocks.save), []);
+        }
+    }
+
+    #[test]
+    fn the_help_panes_blocks_stay_in_the_pane_and_hold_every_languages_notes() {
+        for platform in [Platform::LINUX, Platform::WINDOWS] {
+            let blocks = help_blocks(shown_pane(), platform);
+            assert!(blocks.diagnostics_note.bottom() <= shown_pane().bottom() - 8.0);
+            assert_eq!(blocks.packages.is_some(), platform == Platform::LINUX);
+        }
+        let ctx = test_context();
+        frame(&ctx, |ui| {
+            let width = shown_pane().width() - 2.0 * X_MARGIN;
+            for (key, height) in [
+                (PACKAGES_UPDATE, help::NOTE_HEIGHT),
+                (DIAGNOSTICS_NOTE, help::DIAGNOSTICS_NOTE_HEIGHT),
+            ] {
+                for (language, text) in every_translation(key) {
+                    let galley = ui
+                        .painter()
+                        .layout(text, small_font(), Color32::WHITE, width);
+                    assert!(
+                        galley.size().y <= height,
+                        "{language}: {key:?} is {} tall",
+                        galley.size().y
+                    );
+                }
+            }
+        });
     }
 
     #[test]

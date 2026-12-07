@@ -41,6 +41,83 @@ pub fn probe() -> Result<String, AudioError> {
         })
 }
 
+/// Every endpoint Windows remembers, unplugged and disabled ones too, with its state, the roles it
+/// is the default for and its ID: a section of "Save diagnostics…". Read only, on a thread of its
+/// own as [`probe`] is.
+///
+/// # Errors
+/// [`AudioError::WindowsAudioUnavailable`] when COM or the MMDevice API cannot be reached.
+pub fn endpoint_list() -> Result<String, AudioError> {
+    let unavailable =
+        |error: windows_core::Error| AudioError::WindowsAudioUnavailable(error.message());
+    std::thread::Builder::new()
+        .name("crossfx-endpoints".to_owned())
+        .spawn(move || {
+            let _apartment = com::Apartment::join().map_err(unavailable)?;
+            let enumerator = com::Enumerator::new().map_err(unavailable)?;
+            let mut out = String::new();
+            for direction in DeviceDirection::ALL {
+                let known = enumerator.every_endpoint(direction).map_err(unavailable)?;
+                list_endpoints(&mut out, direction, &known, &enumerator.defaults(direction));
+            }
+            Ok(out)
+        })
+        .map_err(|error| AudioError::WindowsAudioUnavailable(error.to_string()))?
+        .join()
+        .unwrap_or_else(|_| {
+            Err(AudioError::WindowsAudioUnavailable(
+                "the endpoints' thread panicked".to_owned(),
+            ))
+        })
+}
+
+/// One direction's part of [`endpoint_list`], the active endpoints first.
+fn list_endpoints(
+    out: &mut String,
+    direction: DeviceDirection,
+    known: &[com::KnownEndpoint],
+    defaults: &Defaults,
+) {
+    let _ = writeln!(
+        out,
+        "{}:",
+        match direction {
+            DeviceDirection::Output => "Playback",
+            DeviceDirection::Input => "Recording",
+        }
+    );
+    let mut known: Vec<_> = known.iter().collect();
+    known.sort_by_key(|known| known.state);
+    for com::KnownEndpoint {
+        endpoint,
+        state,
+        listens,
+    } in known
+    {
+        let state = match state {
+            1 => "active",
+            2 => "disabled",
+            4 => "not present",
+            8 => "unplugged",
+            _ => "unknown state",
+        };
+        let _ = write!(out, "  {state}: {} {}", endpoint.label(), endpoint.id);
+        for (role, name) in [
+            (Role::Console, "default"),
+            (Role::Multimedia, "default for multimedia"),
+            (Role::Communications, "default for communications"),
+        ] {
+            if defaults.get(role) == Some(endpoint.id.as_str()) {
+                let _ = write!(out, ", {name}");
+            }
+        }
+        if *listens {
+            let _ = write!(out, ", \"Listen to this device\" is on");
+        }
+        out.push('\n');
+    }
+}
+
 impl crate::InstalledCables {
     /// The virtual cables among the active endpoints of both directions, read the way
     /// [`crate::wasapi_probe`] reads them: on a thread of its own, in the multithreaded apartment, so that the
@@ -515,6 +592,20 @@ fn name_of(all: &[Endpoint], id: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_endpoint_list_is_read_and_has_both_directions() {
+        match super::endpoint_list() {
+            Ok(list) => {
+                println!("{list}");
+                assert!(list.starts_with("Playback:\n") && list.contains("\nRecording:\n"));
+            }
+            Err(crate::AudioError::WindowsAudioUnavailable(why)) => {
+                eprintln!("skipping: the Windows audio service cannot be reached: {why}");
+            }
+            Err(other) => panic!("the endpoints are not listed: {other}"),
+        }
+    }
+
     #[test]
     fn the_installed_cables_are_read_without_changing_anything() {
         // Whatever this machine has: the read answers, and answers the same twice. A CI runner

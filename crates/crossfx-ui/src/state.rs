@@ -48,6 +48,9 @@ pub enum NoticeLink {
     /// `setup.exe` does not run over the `.msi` and the remedy is the `.msi`'s own (the driver
     /// design §4.1, "Buttons").
     CrossfxReleases,
+    /// "CrossFX releases…": the page of a newer CrossFX the update check found. The application
+    /// knows which.
+    NewRelease,
     /// "Try again", with the notices N1–N3 and N8 (the driver design §4.6, §4.7): a lane stopped
     /// for another application's exclusive use, or stood aside in a fight over the FxSound device,
     /// makes one attempt again (`UiToAudio::Restart`).
@@ -140,7 +143,7 @@ impl NoticeLink {
             Self::BrowserScript => tr(INSTALL_SCRIPT_LINK),
             Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_LINK),
             Self::CrossfxSetup => tr(DOWNLOAD_SETUP_LINK),
-            Self::CrossfxReleases => tr(CROSSFX_RELEASES_LINK),
+            Self::CrossfxReleases | Self::NewRelease => tr(CROSSFX_RELEASES_LINK),
             Self::TryAgain => tr(TRY_AGAIN_LINK),
             Self::StepAside(name) => step_aside_label(name),
         }
@@ -153,15 +156,18 @@ impl NoticeLink {
             Self::VbCable => tr(VB_CABLE_EXPLAINED),
             Self::BrowserScript => tr(INSTALL_SCRIPT_NOTE),
             Self::BrowserScriptUpdate => tr(UPDATE_SCRIPT_NOTE),
-            Self::CrossfxSetup | Self::CrossfxReleases => tr(CROSSFX_RELEASES_NOTE),
+            Self::CrossfxSetup | Self::CrossfxReleases | Self::NewRelease => {
+                tr(CROSSFX_RELEASES_NOTE)
+            }
             Self::TryAgain => tr(TRY_AGAIN_NOTE),
             Self::StepAside(_) => tr(STEP_ASIDE_NOTE),
         }
     }
 
     /// The page the button opens, where it is a fixed one: VB-Audio's, or CrossFX's releases. The
-    /// browser script's page is CrossFX's own, made fresh for each click, and "Try again" and "Step
-    /// aside" open no page (`None`): the application acts on them.
+    /// browser script's page is CrossFX's own, made fresh for each click, a newer release's is the
+    /// application's to build, and "Try again" and "Step aside" open no page (`None`): the
+    /// application acts on them.
     #[must_use]
     pub const fn url(&self) -> Option<&'static str> {
         match self {
@@ -169,6 +175,7 @@ impl NoticeLink {
             Self::CrossfxSetup | Self::CrossfxReleases => Some(CROSSFX_RELEASES_PAGE),
             Self::BrowserScript
             | Self::BrowserScriptUpdate
+            | Self::NewRelease
             | Self::TryAgain
             | Self::StepAside(_) => None,
         }

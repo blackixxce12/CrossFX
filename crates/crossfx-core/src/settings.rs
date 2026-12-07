@@ -10,7 +10,7 @@
 //! five hotkey chords (CrossFX's own are the `[hotkeys]` table, [`crate::hotkeys`], which keeps an
 //! on/off `hotkeys` as it is), `window_x`/`window_y` (Wayland gives a client no way
 //! to place its own toplevel), `always_on_top` (winit ignores window levels there),
-//! `automatic_updates` and `last_update_time` (CrossFX never contacts the network), and
+//! `automatic_updates` and `last_update_time` (CrossFX's own consent is `update_check`), and
 //! `device_configs_version`. CrossFX writes none of them; a file that has one keeps it, as it keeps
 //! every key it does not know ([`Settings::extra`]). `run_minimized` is written whenever the window
 //! hides to the tray or shows.
@@ -662,6 +662,12 @@ pub struct Settings {
     #[serde(skip_serializing_if = "crate::HotkeySettings::is_empty")]
     pub hotkeys: crate::HotkeySettings,
 
+    /// "Check for updates once a day": whether CrossFX may ask GitHub for its newest version.
+    /// Absent until the user answers, which is a no; 1.1.0 and 1.0 keep the key as one they do not
+    /// know. When it last asked is not a setting, and is kept elsewhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_check: Option<bool>,
+
     /// Every key of the file this version does not know, kept and written back as it was read.
     /// This is the file's top level; a key inside an entry of `device_configs` or
     /// `device_volumes`, or inside `[calibration]`, is kept by that entry's own `extra`.
@@ -733,6 +739,7 @@ impl Default for Settings {
             speed_rate_slowed_reverb: crate::speed::SLOWED_REVERB_DEFAULT,
             speed_reverb_strength: crate::reverb::STRENGTH_DEFAULT,
             hotkeys: crate::HotkeySettings::default(),
+            update_check: None,
             extra: toml::Table::new(),
         }
     }

@@ -30,6 +30,7 @@ pub mod commands;
 pub mod crash_test;
 #[cfg(target_os = "linux")]
 pub mod dbus;
+pub mod diagnostics;
 pub mod events;
 pub mod fonts;
 pub mod guard;
@@ -51,6 +52,7 @@ pub mod sleep;
 #[cfg(windows)]
 pub use win::power as sleep;
 pub mod tray;
+pub mod updates;
 pub mod wake;
 #[cfg(windows)]
 pub mod win;

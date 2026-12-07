@@ -1573,7 +1573,7 @@ fn the_legs_run_the_elevated_plan_the_adoption_and_a_helper_that_does_not_start(
 /// The files CrossFX writes into `%LOCALAPPDATA%\CrossFX` (`Settings::local_dir()`), each with the
 /// constant that names it in the code, and what a real uninstall does with it (wave 5,
 /// uninstall-local-files): CrossFX's own files go, the files that record the user's choices stay.
-const LOCAL_REMOVED: [(&str, &str); 7] = [
+const LOCAL_REMOVED: [(&str, &str); 8] = [
     ("notification.png", "crates/crossfx-app/src/win/toast.rs"),
     ("guard-restart.toml", "crates/crossfx-app/src/guard.rs"),
     ("guard.log", "crates/crossfx-app/src/guard.rs"),
@@ -1587,6 +1587,7 @@ const LOCAL_REMOVED: [(&str, &str); 7] = [
         "fxsound-level.toml",
         "crates/crossfx-audio/src/wasapi/level.rs",
     ),
+    ("update-check.toml", "crates/crossfx-app/src/updates.rs"),
 ];
 const LOCAL_KEPT: [(&str, &str); 3] = [
     ("browser.toml", "crates/crossfx-app/src/browser/secrets.rs"),

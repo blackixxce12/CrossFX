@@ -2078,8 +2078,8 @@ begin
     // ran CrossFX unless an administrator's account was used to elevate.
     //
     // In %LOCALAPPDATA%\CrossFX (Settings::local_dir()) the files CrossFX keeps for itself go: the
-    // notifications' icon, the crash guard's restart mark and logs, the last panic's files and the
-    // level CrossFX left on the FxSound device (18.3). What records the user's own choices stays,
+    // notifications' icon, the crash guard's restart mark and logs, the last panic's files, the
+    // level CrossFX left on the FxSound device (18.3) and the last update check. What records the user's own choices stays,
     // as %APPDATA%\CrossFX does: browser.toml (the browser script's key, kept on purpose so that an
     // installed script works again after a reinstall), claimed-defaults.toml (the defaults CrossFX
     // holds, with the user's own picks in it) and fxvad-defaults-done.toml (the first defaults
@@ -2098,6 +2098,7 @@ begin
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\last-panic.txt'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\last-panic-guard.txt'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\fxsound-level.toml'));
+        DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\update-check.toml'));
         // CrossFX's scratch files, its own whatever file they were written for: <name>.toml.tmp
         // and .<name>.<pid>.<n>.tmp, which a write leaves when CrossFX is killed between the
         // write and the rename. Nothing ever reads them back.

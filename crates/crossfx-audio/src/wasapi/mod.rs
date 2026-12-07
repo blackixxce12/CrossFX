@@ -285,7 +285,7 @@ use crate::{
     ONE_HEADSET_ON_BOTH_LANES, ORIGINAL_FXSOUND_RUNNING, START_TIMEOUT, StartOptions,
 };
 
-pub use probe::{ModeProbe, probe};
+pub use probe::{ModeProbe, endpoint_list, probe};
 
 use defaults::{Claim, Defaults, Echoes, Placed, Placements, Role};
 use endpoints::{Endpoint, VirtualDevice, VirtualKind};
