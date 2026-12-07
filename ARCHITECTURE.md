@@ -704,32 +704,35 @@ settings in `%APPDATA%\CrossFX`, and in `%LOCALAPPDATA%\CrossFX` the browser scr
 (`browser.toml`) and the records of the default devices (`claimed-defaults.toml`,
 `fxvad-defaults-done.toml`). An upgrade keeps everything.
 
-**The setup program's own choices** are three tasks of `crossfx.iss` in a group of their own, "Shortcuts
-and start-up", above the driver's: `startmenuicon` (ticked), `desktopicon` and `autostart` (neither
-ticked). The shortcuts are `[Icons]` rows in the common Start menu and the common desktop, so they
-are for every account and the uninstaller removes both, and the Start menu one that an earlier
-version made as well: an upgrade goes on with the same uninstall log. `autostart` is a `[Run]` row
-that starts `crossfx.exe --launch-on-startup` as the user who started the setup (`runasoriginaluser`,
-never the elevated account): that option runs the program's own switch "Launch on system startup"
-(`platform::set_autostart`, the `CrossFX` value under that user's `HKCU\...\Run`, never `HKLM`) and
-exits at once, starting nothing and asking no running instance; the switch in Settings shows the
-value and turns it off, and an uninstall removes the uninstalling user's value as before. Tasks only
-ever add: an unticked one removes nothing. A silent install makes the Start menu shortcut and the
-others only when asked (`/MERGETASKS="desktopicon,autostart"`; `fxvad` in the same list for the
-driver; `!startmenuicon` takes the Start menu shortcut out). `UsePreviousTasks=no`, because Inno
-would otherwise tick `autostart` again on every upgrade after the user has switched it off in the
-program; the two choices that should last are kept by the script itself (`StartMenuTask` and
-`FxvadTask` in the setup's previous data, read in `InitializeWizard` before Setup deletes the key
-they are in, applied by `SetTaskDefaults` on the tasks page and by `StartMenuWanted` in a silent
-run), so an upgrade over 1.0, which kept none, ticks both. The `.msi` has the Start menu shortcut
-(`StartMenuShortcut`) and neither of the others. A label that gets a text that may wrap only at run
-time is made as high as that text (`AdjustHeight`, which knows the font, the language and the DPI):
-the page that says why the driver is not offered, the driver's text on the tasks page and the finish
-page's, each for every reason it can give; before, the first kept the height of an empty label and
-showed one line. The two one-line status texts of the driver step are not. The driver feature's
-description in the `.msi` has to fit the wizard's box, five lines of about 35 characters; the
-driver's source is in `NOTICE.txt`, which both installers put beside the driver, on the setup
-program's driver page and in the README.
+**The setup program's own choices** are three tasks of `crossfx.iss` in a group of their own,
+"Shortcuts and start-up", above the driver's: `startmenuicon` (ticked), `desktopicon` and
+`autostart` (neither ticked). The shortcuts are `[Icons]` rows in the common Start menu and the
+common desktop, so they are for every account and the uninstaller removes both, and the Start menu
+one that an earlier version made as well: an upgrade goes on with the same uninstall log.
+`autostart` is a `[Run]` row that starts `crossfx.exe --launch-on-startup` as the user who started
+the setup (`runasoriginaluser`, not the account that elevates it; a setup started by a process that
+is already elevated knows no other user than that one, which under a deployment tool is SYSTEM):
+that option runs the program's own switch "Launch on system startup" (`platform::set_autostart`, the
+`CrossFX` value under that user's `HKCU\...\Run`, never `HKLM`) and exits at once, starting nothing
+and asking no running instance; the switch in Settings shows the value and turns it off, and an
+uninstall removes the uninstalling user's value as before. Tasks only ever add: an unticked one
+removes nothing. A silent install makes the Start menu shortcut and the others only when asked
+(`/MERGETASKS="desktopicon,autostart"`; `fxvad` in the same list for the driver; `!startmenuicon`
+takes the Start menu shortcut out). `UsePreviousTasks=no`, because Inno would otherwise tick
+`autostart` again on every upgrade after the user has switched it off in the program; the two
+choices that should last are kept by the script itself (`StartMenuTask` and `FxvadTask` in the
+setup's previous data, read in `InitializeWizard` before Setup deletes the key they are in, applied
+by `SetTaskDefaults` on the tasks page and by `StartMenuWanted` in a silent run), so an upgrade over
+1.0, which kept none, ticks both. The `.msi` has the Start menu shortcut (`StartMenuShortcut`) and
+neither of the others. A label that gets a text that may wrap only at run time is made as high as
+that text (`AdjustHeight`, which knows the font, the language and the DPI): the page that says why
+the driver is not offered, the driver's text on the tasks page and the finish page's, each for every
+reason it can give; before, the first kept the height of an empty label and showed one line. The two
+one-line status texts of the driver step are not. The driver feature's description in the `.msi` has
+to fit the wizard's box, five lines of about 35 characters; the driver's source is in `NOTICE.txt`,
+which both installers put beside the driver, on the setup program's driver page, in the paragraph
+before the licence on the `.msi`'s licence page (`$MsiDriverLicenceLead` in `build-windows.ps1`) and
+in the README.
 
 The build checks its payload before anything is uploaded (`packaging/windows/payload-checks.ps1`):
 the setup program's own manifest of compiled-in files and the `.msi`'s File, Component and Feature
@@ -1378,8 +1381,10 @@ browser allows it, and by CrossFX otherwise.
   trays. A click on one in the window or the Lite menu does not choose it: the window says at once,
   every time, that the browser script is to be installed, with the button for it (with every port
   busy, the line that says so instead); the trays disable the items and add *Install the browser
-  script…*. From the first connection on they are ordinary, with no restart. `--speed-mode`, D-Bus
-  and a mode remembered from the last run still choose a mode, which is then shown as chosen.
+  script…*. From the first connection on they are ordinary, with no restart. Once the script has
+  been asked for, CrossFX listens for it in this run and, `browser.toml` being there, in later ones.
+  `--speed-mode`, D-Bus and a mode remembered from the last run still choose a mode, which is then
+  shown as chosen.
 - **What it needs:** Requires Tampermonkey or Violentmonkey (one manager per browser profile).
   ScriptCat should work but is not officially supported: it has not been checked yet. In Chrome,
   Edge, Brave and the other Chromium browsers the manager also needs its "Allow User Scripts"

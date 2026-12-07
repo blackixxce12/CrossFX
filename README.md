@@ -28,10 +28,6 @@
   <a href="#more-documentation">Documentation</a>
 </p>
 
-<p align="center">
-  <img src="docs/images/main-window.png" alt="CrossFX's main window: the four speed modes in the title bar, the preset list and the pickers for the speakers and the microphone above the equalizer's spectrum, the five effect sliders (Clarity, Ambience, Surround Sound, Dynamic Boost, Bass Boost) and the equalizer's bands" width="720">
-</p>
-
 CrossFX is a native port of [FxSound](https://www.fxsound.com), written in Rust, for **Linux**
 (PipeWire, Wayland) and **Windows 10 and 11**. It is free software, under the AGPL. It is an
 independent community project, not affiliated with FxSound LLC, the makers of the original; it has
@@ -123,11 +119,12 @@ through Microsoft; what SmartScreen and Smart App Control react to are CrossFX's
 A silent install of the setup program makes the Start menu shortcut and nothing else unless it is
 asked, by task name, in one list: `/MERGETASKS="fxvad,desktopicon,autostart"` installs the driver
 (`fxvad`), makes the desktop shortcut (`desktopicon`) and switches on starting with Windows
-(`autostart`); name only the ones you want, and put `!startmenuicon` in the list to leave the Start
-menu shortcut out. A silent install of the `.msi` makes the Start menu shortcut and installs the
-driver only with `ADDLOCAL=ALL`. The `.zip` carries no driver, and no installer offers one on ARM64
-in this version. Before deleting a portable copy, turn off "Launch on system startup" in its
-Settings, or Windows keeps trying to start it.
+(`autostart`), for the account that starts the setup only: run by a deployment tool as SYSTEM, it
+starts CrossFX for nobody. Name only the ones you want, and put `!startmenuicon` in the list to
+leave the Start menu shortcut out. A silent install of the `.msi` makes the Start menu shortcut and
+installs the driver only with `ADDLOCAL=ALL`. The `.zip` carries no driver, and no installer offers
+one on ARM64 in this version. Before deleting a portable copy, turn off "Launch on system startup"
+in its Settings, or Windows keeps trying to start it.
 
 **Your default devices.** When the setup installs the driver, Windows makes the new FxSound device
 your default for everything. The setup program puts your previous defaults back; the `.msi` leaves
