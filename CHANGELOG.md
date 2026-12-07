@@ -7,145 +7,129 @@ whose entries keep the names of their time. The format follows
 
 ## [Unreleased]
 
+CrossFX 1.1 brings FxSound LLC's FxSound Audio Enhancer driver into CrossFX's Windows installers,
+so that the speakers no longer need a virtual cable or the original FxSound (the microphone still
+needs a cable), with a selector for the sound mode. It adds echo cancellation to the Windows
+microphone, speed modes for web players, a smoother Windows engine and a restart after a crash. It
+reads the settings and files of 1.0 as they are. **On Windows, install CrossFX without the original
+FxSound:** it is not needed, since CrossFX's setup program installs the driver itself. Running both
+is supported: CrossFX stands aside while the original runs.
+
 ### Added
-- **Echo cancellation on Windows.** The microphone lane now runs WebRTC's AEC3 echo canceller in
-  front of the voice chain and every gain, so that the other side of a call does not hear
-  themselves when the headphones' sound leaks into the microphone, and a preset with gain such as
-  "Noisy Room" has no echo to build a howl from. The echo is taken from what you hear: a loopback
-  of the real playback device, chosen in this order: the one picked under Settings > Microphone >
-  "Echo reference", the device a call application recording from CrossFX plays to, the device the
-  speakers' lane plays to (also while the original FxSound runs: normally the device the original
-  plays to; if you hear another, pick it under "Echo reference"), the communications default, the
-  default device, and the last device the speakers' lane played to. "Automatic" leaves the choice
-  to these rules; with no device found, the microphone runs without cancellation and Settings says
-  so. When that device changes, the microphone is restarted for it (a break of about a tenth of a
-  second) only once the new device has held for half a second, so a device that flickers costs
-  nothing. Until the lane has found that no echo is left, the voice preset's makeup gain is held
-  up to 3 dB lower. The canceller is pure Rust (the `sonora` crates): nothing is installed for it.
-  `--status --json` reports under `echo_cancel` where the echo is taken from and what the lane
-  measured: `detail`, `far_end`, `far_end_from`, `echo_left`, `echo_heard`, `removed_db`,
-  `echo_removed`, `gain_capped`, `floor_db`, `erle_db`, `delay_ms`, `converged`, `echo_found`,
-  `non_finite_samples`, `delay_hint_ms` and `far_fifo` (the far end's FIFO: its packets, gaps,
-  late and dropped frames, jumps, quiet spells, drift and fill); the text `--status` adds the far
-  end, the echo removed, the delay and the delay hint to its `echo_cancel:` line.
-  `docs/1.1.0-windows-aec.md` describes the design.
-- **Speed modes for web players: Normal, Slowed, Speed and Slowed + Reverb.** Tracks in the
-  browser play slower or faster, the pitch moving with the speed, as the "slowed" and "sped up"
-  versions of songs are made; Slowed + Reverb adds a hall reverb. A live output stream cannot be
-  slowed down, so the speed is set in the browser's own player, by a small script CrossFX serves
-  to a script manager: Tampermonkey or Violentmonkey (ScriptCat should work but is not
-  officially supported yet; Greasemonkey is not supported). Settings > Browser installs it with
-  one button and one press of "Install" in the manager, and offers an update when CrossFX brings
-  a newer script; the script never updates itself. The modes are chosen with four buttons in the
-  Pro window's title bar (a second click opens a mode's speeds), in the Lite view's menu and in
-  the tray menu, each with quick values. Settings > Browser sets each mode's speed (Slowed and
-  Slowed + Reverb 0.85x, Speed 1.25x by default), the reverb strength (50 % by default),
-  whether the mode is remembered after a restart (off by default; while it is on, the tray icon
-  carries a small arrow whenever the mode is not Normal) and whether the speed modes are shown
-  at all. The reverb is added in the tab itself where the browser allows it, and otherwise by a
-  new reverb stage in CrossFX's output chain, which runs only while a slowed track needs it:
-  with the speed modes unused, the output is bit for bit what it was. Games, calls, web
-  messengers, native players and live streams are left alone. For the script CrossFX listens on
-  127.0.0.1 only, on port 27463, 21463, 23463 or 25463, and only while the modes are in use or a
-  script has been installed; it answers only programs of the user's own account (on Windows a
-  browser started as administrator beside a CrossFX that is not may get no answer). Nothing leaves
-  the computer. New options `--speed-mode` and `--browser-install-url`; `--status --json` gains a
-  `speed_mode` object, `--watch` the `speed_mode` and `browser` events, D-Bus `SetSpeedMode`,
-  `BrowserInstallUrl` and the property `SpeedMode`, and `--self-test` a `browser_server` check. The
-  settings file gains `speed_modes_off`, `speed_mode_remember`, `speed_mode`, the three
-  `speed_rate_*` keys and `speed_reverb_strength`, each written only when set; the script's key is
-  kept in `browser.toml` beside the settings that stay on this computer. Uninstalling CrossFX does
-  not remove the script from the browser: delete "CrossFX speed modes" in the manager.
-  `docs/1.1.0-speed-modes.md` describes the design.
+- **Windows: the setup program and the `.msi` can install FxSound LLC's driver,** the FxSound Audio
+  Enhancer virtual audio device that CrossFX plays through, unmodified and attestation-signed through
+  Microsoft. Its box is ticked by default in each wizard; a silent install installs it only with
+  `/MERGETASKS="fxvad"` (setup program) or `ADDLOCAL=ALL` (`.msi`). It is never installed where an
+  FxSound driver is already installed, never replaces a newer one, and is removed only if CrossFX
+  installed it and the original FxSound is not installed. Its two licences are installed beside it
+  and its source is linked and attached to the release; the shipped driver was built by FxSound LLC
+  in 2021 and predates the published source tag. The `.zip` has no driver, and no installer offers
+  one on ARM64. The setup puts your default devices back after installing the driver (the `.msi`
+  leaves that to CrossFX's first start); calls keep your own device. CrossFX is not affiliated with
+  FxSound LLC.
+- **Windows: a selector for the sound mode** under Settings > Experimental > Audio mode: "APO"
+  (CrossFX's own effect, in development for CrossFX 1.2 and not selectable yet), "Virtual cable",
+  "FxSound driver (installed by CrossFX)" and "FxSound driver (installed separately)", each with
+  what it needs and why it cannot run, and "Choose automatically", the default: the driver, then a
+  virtual cable. `--audio-mode=auto|apo|cable|fxsound-crossfx|fxsound-other`; `--status --json` gains
+  `audio_mode`, `apo`, `fxsound_driver`, `edition`, `exclusive_hold` and `original_fxsound_running`,
+  `--watch` an `audio_mode` event, `--self-test` the checks `audio_mode`, `fxsound_driver`,
+  `original_fxsound` and `third_party_notices`; the settings file gains `audio_mode`,
+  `audio_mode_notice`, `known_processors` and `fxvad_restart_seen`, each written only when set.
+- **Windows: notices that say what happened.** When another application holds the virtual device,
+  the speakers or the microphone in exclusive mode, CrossFX stops, gives the sound back and offers
+  "Try again", naming the device. It also says when the FxSound driver is gone or not working, when
+  another program may be processing the FxSound device (with a "Step aside" button naming it), when
+  CrossFX in another user's session holds it, and that it was restarted after a crash.
+- **Windows: CrossFX restarts itself once after an unexpected stop** and says so. A guard process
+  beside every instance also gives the default devices back at once if CrossFX ends without doing
+  so. A panic leaves its message, place and time in `%LOCALAPPDATA%\CrossFX\last-panic.txt` (the
+  guard's log is `guard.log` beside it); nothing is sent anywhere.
+- **Settings > Help > Third-party notices** opens the folder that holds the licences and notices,
+  including the driver's. A new `NOTICE` file names the credits, the third-party components and the
+  driver, and every package carries it.
+- **Echo cancellation on Windows.** The microphone lane runs WebRTC's AEC3 in front of the voice
+  chain, so that the other side of a call does not hear themselves when the headphones' sound leaks
+  into the microphone, and a preset with gain such as "Noisy Room" has no echo to build a howl from.
+  It takes the echo from a loopback of the device you hear: the one picked under Settings >
+  Microphone > "Echo reference", else the device a call application plays to, the speakers' lane's
+  device, the communications default, the default, the last one used. With none found the
+  microphone runs without cancellation and says so. `--status --json` reports under `echo_cancel`
+  where the echo comes from and what the lane measured. `docs/1.1.0-windows-aec.md` has the design.
+- **Speed modes for web players: Normal, Slowed, Speed and Slowed + Reverb,** as the "slowed" and
+  "sped up" versions of songs are made, the pitch moving with the speed. A small script that
+  CrossFX serves to Tampermonkey or Violentmonkey (ScriptCat should work but is not officially
+  supported yet; Greasemonkey is not supported) sets the speed in the browser's own player, and a
+  reverb is added in the tab or in CrossFX's output chain. Settings > Browser installs the script
+  with one press of "Install" and sets each mode's speed (Slowed and Slowed + Reverb 0.85x, Speed
+  1.25x), the reverb strength and whether the mode is remembered. The four modes are in the Pro
+  title bar, the Lite menu and the tray. CrossFX listens on 127.0.0.1 only, for programs of your
+  own account; nothing leaves the computer. `--speed-mode`, `--browser-install-url`, a `speed_mode`
+  object in the status, `--watch` events, D-Bus members and a `browser_server` self-test check.
+  Uninstalling CrossFX does not remove the script: delete "CrossFX speed modes" in the manager.
+  `docs/1.1.0-speed-modes.md` has the design.
+- **`--status --json` reports each lane's ring:** `output.ring` and `input.ring` with
+  `device_starved`, `overflow_jumps`, `drift_ppm`, `fill_frames` and `target_frames`, and
+  `processed_secs` for each lane. Every key of 1.0 keeps its place; the new counters are 0 on Linux.
 
 ### Changed
-- **Microphone processing on Windows is no longer experimental.** With its echo canceller, the
-  microphone is an ordinary part of CrossFX on Windows, as on Linux: the window, the tray and
-  Settings > Microphone show it, and Settings > Experimental has no "Microphone processing" any
-  more. Whether the microphone's lane comes up is decided by its own switch alone (the settings'
-  `input_enabled`), as on Linux. What a 1.0 user finds on the first start of 1.1:
-  - Never switched the microphone on (a fresh 1.0 install: "Microphone processing" off, the
-    lane off): the microphone is shown, and its lane is `Off` until you pick a microphone.
-    Nothing is captured and no cable is taken before that.
-  - **"Microphone processing" off, but the lane still switched on in the settings** (it was
-    turned on once and the switch turned off later; 1.0 kept the lane for next time): **the lane
-    comes up at once** on the microphone it remembers, now with echo cancellation, and captures
-    without asking again. Pick `Off` under Settings > Microphone to stop it.
-  - "Microphone processing" on and the lane on: the lane comes up as in 1.0, now with echo
-    cancellation. With the lane off, the microphone is shown and stays `Off`.
-  - Echo cancellation is on on Windows until you switch it off in Settings > Microphone. A 1.0
-    settings file always says `echo_cancel = false`, which nobody on Windows could have chosen,
-    so it is read as on; your own choice is kept from then on (`echo_cancel_chosen`).
-  - Command lines with `--input`, `--next-input`, `--edit=input` or `--noise-suppression` are no
-    longer refused, and `--status --json` reports the input lane as not hidden.
-  The settings file gains `echo_cancel_chosen` and `echo_reference`, written only when set, and
-  `input_enabled` is read and written as it is, never rewritten. 1.0's `windows_microphone` no
-  longer decides anything; it is kept, and is set when you switch the microphone on, so a 1.0
-  that reads the file again shows the microphone.
-- **Windows: the microphone is captured without Windows' own processing where the device allows
-  it.** CrossFX now opens the microphone in RAW mode wherever the device supports it, so Windows'
-  own capture effects (Voice Clarity, the driver's noise suppression, gain or beamforming) no
-  longer run in front of the echo canceller and the voice chain. **The microphone's sound changes
-  for 1.0 users** with such a device: the voice may be quieter than in 1.0, and the room's noise
-  louder, because nothing in CrossFX follows the input level to make up for Windows' gain. Raise
-  the voice preset's makeup gain, or run Settings > Microphone > *Calibrate microphone…* again.
-  **If you calibrated the microphone in 1.0, calibrate it again:** the 1.0 calibration was
-  measured with Windows' processing. Where the device does not support RAW, or refuses it, the
-  microphone is opened as in 1.0, and the log says which. Applications that record the
-  microphone directly still get Windows' processing. `--status --json` reports it as
-  `input.raw` (`true`, `false`, or `null` without a stream), the text `--status` as `input_raw:`.
-- **The Windows lanes follow the drift between their two clocks smoothly.** A Windows lane
-  captures on one device's clock and plays on another's. 1.0 made up the difference by skipping
-  or repeating one frame per write, which covered at most about 2000 ppm at 48 kHz: devices
-  further apart than that ran out of sound or piled it up. The ring between the two is now read
-  at a fractional rate through a 32-tap interpolator, whose errors stay at least 90 dB below full
-  scale for tones up to 16 kHz, and held at its fill by a controller that settles on the clocks'
-  difference, up to 5000 ppm either way, and then barely moves. Nothing is skipped or repeated any
-  more. A pause in the music of two packets (20 ms) or longer neither drops sound nor moves the
-  pitch audibly (by a fraction of a cent at most) when it resumes, also on devices with long
-  periods such as Bluetooth headphones. A shorter gap is filled with silence where it was when
-  the capture stream gives time stamps; without them its frames are made up by moving the pitch
-  about a cent for a few seconds. A packet that only comes late is told from such a
-  pause and leaves the pitch alone; the silence that played in its place is counted in
-  `underrun_frames`, as the gap it is. A device that delivers its sound a few packets at
-  a time, up to a tenth of a second's worth, as some Bluetooth and USB microphones do, gets the
-  cushion it needs.
-  `docs/1.1.0-windows-audio.md` describes the design.
-- **`--status --json` reports each lane's ring.** `output.ring` and `input.ring` carry the
-  counters of the document's `ring` for that lane alone, and `device_starved`, `overflow_jumps`,
-  `drift_ppm`, `fill_frames` and `target_frames`; `output.processed_secs` and
-  `input.processed_secs` say how much audio each lane has processed. The text `--status` has
-  `output_ring:` and `input_ring:` lines after `ring:`. Every key of 1.0 keeps its place and its
-  meaning, and the new counters are 0 on Linux.
-- **Uninstalling on Windows cleans up what CrossFX kept for itself in `%LOCALAPPDATA%\CrossFX`.**
-  Both installers now remove the crash guard's restart mark and logs, the last crash report and
-  the level CrossFX left on the FxSound device and any temporary file a killed CrossFX left half
-  written, besides the notifications' icon as in 1.0. They keep your settings in
-  `%APPDATA%\CrossFX` and, in `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices: the
-  browser script's key (`browser.toml`) and the record of the default devices
-  (`claimed-defaults.toml`, `fxvad-defaults-done.toml`); the folder goes only when
-  nothing is left in it. An upgrade keeps everything.
+- **The microphone on Windows is no longer experimental.** Settings > Experimental > Microphone
+  processing is gone: the microphone lane, with echo cancellation (on until you switch it off), is
+  shown in the window, the tray and Settings, and comes up by its own switch alone, as on Linux.
+  What a 1.0 user finds on the first start of 1.1:
+  - lane never switched on: the microphone is shown and the lane stays `Off` until you pick a
+    microphone; nothing is captured and no cable is taken before that;
+  - **"Microphone processing" off, but the lane still switched on in the file** (1.0 kept it for
+    next time): **the lane comes up at once** on the microphone it remembers, with echo
+    cancellation. Pick `Off` under Settings > Microphone to stop it;
+  - command lines with `--input`, `--next-input`, `--edit=input` or `--noise-suppression` are no
+    longer refused.
+- **Windows: the microphone is captured without Windows' own processing** (RAW mode) where the
+  device supports it, so that Voice Clarity and a driver's noise suppression or gain no longer run
+  in front of the echo canceller. **The voice may be quieter and the room's noise louder** than in
+  1.0: raise the voice preset's makeup gain, or run Settings > Microphone > Calibrate microphone…
+  again. **If you calibrated in 1.0, calibrate again:** that calibration was measured with
+  Windows' processing. `input.raw` in the status says which way a microphone is opened.
+- **Windows: the microphone no longer takes the other playback point of the speakers' cable.**
+  VB-CABLE's two playback points play into one recording point, so recording from it heard the
+  microphone mixed with everything the speakers played. With one cable for both, the microphone has
+  none until a second is installed. In the driver modes one cable is enough.
+- **Windows: CrossFX stands aside** when it is not in the console session or another user's CrossFX
+  has the lane, and when another program processes the FxSound device's sound.
+- **Windows: exclusive use no longer causes a retry every few seconds;** the lane waits for the
+  device or the session to change, or for "Try again".
+- **Windows: a 1.0 user who ran on a virtual cable is moved to the FxSound driver** if the upgrade
+  brings one, and is told once; the choice is in Settings > Experimental > Audio mode.
+- **Windows: the self-test's `virtual_device` names the mode,** its notice about the original
+  FxSound says how to keep it from starting with Windows, and the tray's tooltip says what stops the
+  processing. "The audio device is unavailable" is replaced by the notices above.
+- **The Windows lanes follow the drift between their two clocks smoothly.** 1.0 skipped or repeated
+  a frame per write, which covered about 2000 ppm at 48 kHz; the ring is now read at a fractional
+  rate through a 32-tap interpolator and held by a controller that settles on the clocks' difference,
+  up to 5000 ppm either way. Nothing is skipped or repeated, and a pause of 20 ms or longer neither
+  drops sound nor moves the pitch audibly. `docs/1.1.0-windows-audio.md` has the design.
+- **Windows: both installers install the driver helper** (`crossfx-driver-setup.exe`) and write
+  their edition under `HKLM\SOFTWARE\CrossFX`; the setup program logs to `%TEMP%`. Uninstalling now
+  also removes what CrossFX keeps for itself in `%LOCALAPPDATA%\CrossFX` (the notifications' icon,
+  the guard's mark and logs, the last crash report, the level left on the FxSound device,
+  temporary files) and keeps your settings and the files that hold your own choices
+  (`browser.toml`, `claimed-defaults.toml`, `fxvad-defaults-done.toml`). An upgrade keeps all.
 
 ### Fixed
-- **A stalled Windows lane comes back at its latency, not a third of a second behind it.** When
-  its ring overflowed, 1.0 dropped the newest audio and then played a third of a second late for
-  about two and a half minutes. CrossFX now drops the oldest, in one short cross-fade back to the
-  ring's fill, and does the same with a backlog that has not drained within half a second.
-- **The Windows microphone is no longer padded with silence when its packets come late.** The
-  rule that makes up silence once an application stops playing into the virtual device applied to
-  the microphone lane too, so a late packet put silence ahead of the voice, and the delay grew
-  with every gap. A gap in the microphone's packets is now late data, counted as an underrun.
-- **A Windows render device that ran empty is counted, and costs no latency.** A lane whose
-  thread came back too late for its device left no trace in 1.0; `device_starved` counts it now,
-  apart from `underrun_frames`, and the lane skips back over the silence the device played at
-  once (within a quarter of a second for a device that delivers in bursts), rather than staying
-  that much later for a minute or more.
-- **Windows: CrossFX can no longer crash when it shows a notification after an audio lane has
-  stopped.** The notifications use Windows Runtime objects that CrossFX keeps for as long as it
-  runs. When the last audio lane in the process's multithreaded apartment ended (a stream that
-  stopped, a device that changed), COM freed that apartment and, with it, those objects, and
-  the next notification read freed memory. CrossFX now keeps the apartment for the life of the
-  process. 1.0.0 has the same flaw.
+- **Windows: sound was quieter than with the original FxSound right after taking over its device.**
+  The original keeps the FxSound device at the real device's volume, so the two volumes
+  multiplied. CrossFX now sets the FxSound device to 100 % once when it only mirrored the
+  speakers' volume, and never writes the real device's volume.
+- **A stalled Windows lane comes back at its latency, not a third of a second behind it.** 1.0
+  dropped the newest audio on overflow and then played late for about two and a half minutes;
+  CrossFX drops the oldest, in one short cross-fade.
+- **The Windows microphone is no longer padded with silence when its packets come late,** which
+  made the delay grow with every gap, and a render device that ran empty is counted in
+  `device_starved` and costs no latency.
+- **Windows: CrossFX can no longer crash when it shows a notification after an audio lane stopped.**
+  The notifications' Windows Runtime objects outlived their COM apartment when the last audio
+  thread in it ended; CrossFX now keeps the apartment for the life of the process. 1.0.0 has the
+  same flaw.
 
 ## [1.0.0] — 2026-11-17
 
