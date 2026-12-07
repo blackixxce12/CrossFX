@@ -31,6 +31,7 @@
         presets\Factsoft\*.fac   presets\BonusPresets\*.fac   presets\Input\*.toml
         LICENSE   COPYING.rnnoise   OFL.noto   OFL.manrope   UFL.ubuntu   MIT.hack   MIT.emoji-icons
         THIRD-PARTY-NOTICES.txt
+        NOTICE.txt   (the repository's NOTICE: the credits and the third-party components)
         README.txt
 
     The installers add the driver helper (never staged: the .zip packs the stage) and, with the
@@ -752,6 +753,13 @@ foreach ($name in $notices.Keys) {
 $readme = [System.IO.File]::ReadAllText((Join-Path $here 'README.txt'), [System.Text.Encoding]::UTF8)
 $readme = $readme.Replace("`r`n", "`n").Replace("`n", "`r`n")
 [System.IO.File]::WriteAllText((Join-Path $stage 'README.txt'), $readme, (New-Object System.Text.UTF8Encoding $true))
+
+# NOTICE, the credits and the third-party components in one document, as NOTICE.txt in the same
+# form, in all three files: Windows line ends and a byte-order mark. The driver's own notice is
+# drivers\fxvad\NOTICE.txt, which is another file.
+$noticeText = [System.IO.File]::ReadAllText((Join-Path $root 'NOTICE'), [System.Text.Encoding]::UTF8)
+$noticeText = $noticeText.Replace("`r`n", "`n").Replace("`n", "`r`n")
+[System.IO.File]::WriteAllText((Join-Path $stage 'NOTICE.txt'), $noticeText, (New-Object System.Text.UTF8Encoding $true))
 
 $staged = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)
 foreach ($file in $staged) {

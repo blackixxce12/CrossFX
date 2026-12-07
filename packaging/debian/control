@@ -143,7 +143,7 @@ Description: system-wide audio enhancement for PipeWire
  This is a native Linux port of FxSound, FxSound LLC's audio enhancer for
  Windows, written in Rust with egui. It is a fork rather than a wrapper: the
  GUI, the device layer and the persistence are new, but the DSP is ported line
- by line from the original C, with some of its defects fixed, so a preset
+ by line from the original C, with some deliberate changes, so a preset
  voiced in the original sounds slightly different here. The factory and bonus
  .fac presets are installed alongside it and are the original's files
  unchanged.

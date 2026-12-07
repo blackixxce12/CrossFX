@@ -567,8 +567,7 @@ fn notice_txt_agrees_with_the_manifest() {
 
 // ---- T-R4's release half and T-R6 (design §7.3, §12; package W4) ----
 
-/// A file of the repository, LF line ends, or `None` where it does not exist (yet: the README's
-/// driver section and `NOTICE` are W8's).
+/// A file of the repository, LF line ends, or `None` where it does not exist.
 fn repo_text(relative: &str) -> Option<String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -580,8 +579,9 @@ fn repo_text(relative: &str) -> Option<String> {
 
 /// The texts that name the driver's source to users (§12.3, §12.4, §6.2): `NOTICE.txt` is held by
 /// `notice_txt_agrees_with_the_manifest` above.
-const SOURCE_TEXTS: [&str; 4] = [
+const SOURCE_TEXTS: [&str; 5] = [
     "README.md",
+    "ARCHITECTURE.md",
     "NOTICE",
     "packaging/windows/README.txt",
     "CHANGELOG.md",
@@ -620,6 +620,25 @@ fn no_text_calls_the_tag_the_binarys_source() {
                 );
             }
         }
+    }
+}
+
+/// The root `NOTICE` (item 3.11) is plain text in lines of at most 100 columns, ASCII (the Windows
+/// installers stage it as `NOTICE.txt` with Windows line ends and a byte-order mark), and says no
+/// "Official Driver" (AGENTS.md section 2.2).
+#[test]
+fn the_root_notice_is_plain_ascii_in_short_lines() {
+    let notice = repo_text("NOTICE").expect("NOTICE is at the root of the tree");
+    for (n, line) in notice.lines().enumerate() {
+        assert!(
+            line.chars().count() <= 100,
+            "NOTICE:{} is longer than 100 columns",
+            n + 1
+        );
+        assert!(line.is_ascii(), "NOTICE:{} is not ASCII: {line}", n + 1);
+    }
+    for banned in ["Official Driver", "official driver"] {
+        assert!(!notice.contains(banned), "NOTICE says {banned:?}");
     }
 }
 

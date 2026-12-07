@@ -4,7 +4,7 @@
 //! ScriptCat becomes the third official manager only once it passes every live check on the
 //! owner's PC; the switch is one constant, `crossfx_app::browser::managers::SCRIPTCAT_STATUS`, and
 //! the app's pages and the Settings tab follow it by themselves. The README, the technical
-//! description (`docs/1.1.0-speed-modes.md`, and `ARCHITECTURE.md` once item 3.11 creates it) and
+//! description (`docs/1.1.0-speed-modes.md`, and `ARCHITECTURE.md`, which item 3.11 created) and
 //! the Windows README (English and Russian) are written by hand, so this test holds them to the
 //! constant: each carries exactly the managers sentence and the privacy sentences of the current
 //! status, and none of another status's. For `ShouldWork` and `Unsupported` the sentence ends in a
@@ -215,10 +215,6 @@ fn the_docs_say_of_scriptcat_what_its_status_says() {
     let english_docs = ["README.md", "docs/1.1.0-speed-modes.md", "ARCHITECTURE.md"];
     let mut wrong = Vec::new();
     for name in english_docs {
-        if name == "ARCHITECTURE.md" && !repo().join(name).exists() {
-            // Item 3.11 splits the README; until then the docs file holds the details.
-            continue;
-        }
         wrong.extend(shortfalls(name, &flowing(name), &english(SCRIPTCAT_STATUS)));
     }
     let (en, ru) = windows_readme();

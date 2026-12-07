@@ -283,23 +283,20 @@ jobs:
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
 
-      # The body is the tag's own CHANGELOG.md section, verbatim — the same text the app shows in
-      # its changelog pane — followed by where the artefacts came from.
+      # The body is the tag's own CHANGELOG.md section — the text the app shows in its changelog
+      # pane — followed by where the artefacts came from. CHANGELOG.md is hard-wrapped and GitHub
+      # shows every line break of a release body, so packaging/release-notes.sh joins each
+      # paragraph and each list item into one line (headings, blank lines, nested bullets, tables
+      # and fenced blocks keep their lines). It stops at the next section or at the link
+      # references below the oldest one, and fails for a missing or an empty section.
       - name: Release notes from CHANGELOG.md
         run: |
           set -euo pipefail
           ver='${{ needs.verify.outputs.version }}'
-          awk -v ver="$ver" '
-            /^## \[/ {
-              if (found) exit
-              if (index($0, "## [" ver "]") == 1) { found = 1; next }
-            }
-            # Keep-a-Changelog link references ("[0.4.0]: https://...") sit below the oldest
-            # section, so they belong to no section and must not become part of the body when
-            # the section wanted is the last one in the file.
-            found && /^\[[^]]*\]: / { exit }
-            found { print }
-          ' CHANGELOG.md > release-notes.md
+          if ! sh packaging/release-notes.sh "$ver" > release-notes.md; then
+            echo "::error::the '## [$ver]' section of CHANGELOG.md is missing or cannot be read"
+            exit 1
+          fi
           if ! grep -q '[^[:space:]]' release-notes.md; then
             echo "::error::the '## [$ver]' section of CHANGELOG.md is empty"
             exit 1

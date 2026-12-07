@@ -1,0 +1,87 @@
+CrossFX - notice
+
+CrossFX is a free sound enhancer for Linux and Windows, a port of the open-source FxSound to Rust.
+Source code, issues and releases: https://github.com/blackixxce12/CrossFX
+
+Copyright. Copyright (C) 2025-2026 CrossFX contributors. Parts of CrossFX are the original
+FxSound's work, carried across with its licence: Copyright (C) 2025 FxSound LLC for the signal
+processing ported line by line from its C sources, its factory presets, its translation tables
+and the interface artwork in assets/images (apart from the four images CrossFX drew:
+microphone.svg, applications.svg, experimental.svg and browser.svg). CrossFX's icon is CrossFX's
+own.
+
+Licence. CrossFX is free software under the GNU Affero General Public License, version 3 or later
+(the file LICENSE), inherited from the original FxSound.
+
+Credit. FxSound is by FxSound LLC (https://www.fxsound.com), with major DSP contributions from
+Theremino (https://www.theremino.com). CrossFX would not be possible without their decision to
+open the source. CrossFX is an independent community project: it is not affiliated with, endorsed
+by or supported by FxSound LLC, and problems with CrossFX are to be reported to CrossFX
+(https://github.com/blackixxce12/CrossFX/issues), not to FxSound LLC.
+
+Components under other licences, compiled into the program, whose licence texts every package
+installs beside LICENSE:
+
+  RNNoise (Xiph; Joe Neeman's nnnoiseless port, with its model)
+      BSD-3-Clause (COPYING.rnnoise)
+  Noto fallback fonts
+      SIL Open Font License 1.1 (OFL.noto)
+  Manrope, the interface font
+      SIL Open Font License 1.1 (OFL.manrope)
+  Ubuntu Light (Copyright Canonical Ltd.), from egui
+      Ubuntu Font Licence 1.0 (UFL.ubuntu)
+  Hack, from egui
+      MIT licence and the Bitstream Vera licence (MIT.hack)
+  egui's icons, a subset of emoji-icon-font
+      MIT licence (MIT.emoji-icons)
+
+The program is also built from Rust crates, among them egui, WebRTC's audio processing (through
+the sonora crates) and the crates of PipeWire's bindings, each under a licence of its own. The
+licence and copyright notices of every one of them, as their sources ship them, are in
+THIRD-PARTY-NOTICES.txt.
+
+Not included. The Gilroy typeface of the original FxSound is Radomir Tinkov's commercial
+typeface: CrossFX neither ships nor downloads it, and uses it only if the user adds the files
+they bought. VB-CABLE is VB-Audio's donationware: CrossFX neither ships, downloads nor installs
+it; it only links to https://vb-audio.com/Cable/.
+
+FxSound Audio Enhancer driver (Windows only). CrossFX's setup program and its .msi for Windows can
+install the FxSound Audio Enhancer virtual audio driver (fxvad 14.1.0.0) by FxSound LLC. No other
+package carries it. The driver is a separate program, not a part of CrossFX, and CrossFX's licence
+does not cover it. It is exactly as FxSound LLC publishes it: unmodified, and attestation-signed
+through Microsoft (Microsoft Windows Hardware Compatibility Publisher). Attestation signing does
+not mean that Microsoft tested or endorses the driver.
+
+Copyright of the driver.
+  fxvad: Copyright (C) 2021 FxSound LLC. FxSound LLC's changes are under the GNU Affero General
+  Public License version 3 (LICENSE).
+  Portions Copyright (c) 1997-2000 Microsoft Corporation, all rights reserved, under the Microsoft
+  Limited Public License 1.1 (license.rtf).
+The driver is based on Microsoft's Virtual Audio Device Driver sample. Both licence texts are
+installed with it, in the drivers\fxvad folder of CrossFX's installation, with the driver's own
+notice (NOTICE.txt).
+
+Source code. FxSound LLC publishes the source of this driver at
+  https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0
+  (fxsound-driver v14.1.0.0, commit 2771cd2836a9dd8a3948bba9e0ecf02a8370c52c).
+The binary in the installers was built by FxSound LLC in 2021 and predates that tag; it is not a
+build of the tag, and the tag is the source as FxSound LLC published it. A copy of the tag, as is,
+is kept at https://github.com/blackixxce12/fxsound-driver and attached to every CrossFX release
+that includes the driver, as fxsound-driver-v14.1.0.0-source.zip.
+
+Redistribution. FxSound LLC stated its conditions for redistributing this unmodified driver in
+https://github.com/fxsound2/fxsound-app/issues/668 (now
+https://github.com/fxsound2/fxsound-app/discussions/683). In
+https://github.com/fxsound2/fxsound-driver/issues/10 FxSound LLC said that it is fine with
+CrossFX redistributing the driver on the same licensing terms and acknowledgement requirements.
+CrossFX follows these conditions. CrossFX is not affiliated with FxSound LLC.
+
+What CrossFX does with the driver. The installers install it when you choose it. It is chosen by
+default in their wizards; a silent install installs it only when asked (setup program:
+/MERGETASKS="fxvad"; .msi: ADDLOCAL=ALL). Neither installs anything when an FxSound driver is
+installed already, and neither replaces a newer one. CrossFX removes the driver only if CrossFX
+installed it, and never while the original FxSound is installed. The package files are FxSound
+LLC's signed files, unmodified; fxvad.inf has the Windows (CRLF) line endings that its signature
+covers, which the fxsound-app repository stores as LF. FxSound's name only identifies the driver
+and its maker: Windows shows the device under FxSound's own names, and CrossFX never renames it.
+Please report problems with the driver as CrossFX installed it to CrossFX, not to FxSound LLC.

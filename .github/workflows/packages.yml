@@ -493,6 +493,27 @@ jobs:
           rm -rf "$unpacked"
           echo "::endgroup::"
 
+          # NOTICE, the credits and the third-party components in one document, is documentation
+          # beside the README: /usr/share/doc/crossfx/NOTICE, gzipped in the .deb. The RPM leg is
+          # left out, since a container image may leave docs uninstalled (tests/packaging.rs holds
+          # the spec).
+          echo "::group::NOTICE"
+          case '${{ matrix.family }}' in
+            arch)
+              bsdtar -xOf "$(ls dist/crossfx-[0-9]*.pkg.tar.zst)" usr/share/doc/crossfx/NOTICE \
+                | cmp - "$GITHUB_WORKSPACE/NOTICE"
+              ;;
+            deb)
+              dpkg-deb --fsys-tarfile "$(ls dist/crossfx_*.deb)" \
+                | tar -xOf - ./usr/share/doc/crossfx/NOTICE.gz | gzip -dc \
+                | cmp - "$GITHUB_WORKSPACE/NOTICE"
+              ;;
+            tarball)
+              cmp "$prefix/share/doc/crossfx/NOTICE" "$GITHUB_WORKSPACE/NOTICE"
+              ;;
+          esac
+          echo "::endgroup::"
+
           # The expected counts come from the checkout, not from a number written here, so a new
           # preset in the tree is a new preset that has to be installed.
           echo "::group::presets"

@@ -411,6 +411,21 @@ jobs:
           fi
           CROSSFX_TEST_DIR="$RUNNER_TEMP/release-assets-fixture" bash packaging/test-check-release-assets.sh
 
+      # The release body is the tag's CHANGELOG.md section, cut by packaging/release-notes.sh, which
+      # joins every paragraph and list item into one line (GitHub shows each line break of a release
+      # body). On fixtures and on the real CHANGELOG.md, unreleased section included, under every awk
+      # the runner has: Ubuntu's own is mawk, gawk is added, and gawk's --traditional and --posix
+      # modes stand in for older ones. A mistake in the script would show first at the tag, which
+      # cannot be moved.
+      - name: The release notes' extraction on fixtures and on CHANGELOG.md
+        run: |
+          set -euo pipefail
+          if ! command -v gawk > /dev/null || ! command -v mawk > /dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gawk mawk
+          fi
+          CROSSFX_TEST_UNRELEASED=1 CROSSFX_TEST_DIR="$RUNNER_TEMP/release-notes-fixture" sh packaging/test-release-notes.sh
+
   # Every package the tree can produce, built inside the distribution it targets, installed
   # there and smoke-tested — see packages.yml. Independent of `check`: a packaging failure and a
   # test failure are different news, and waiting for the tests would only delay the first.

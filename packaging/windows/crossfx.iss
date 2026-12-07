@@ -413,7 +413,9 @@ Name: "fxvad"; Description: "{cm:FxvadTask}"; GroupDescription: "{cm:FxvadGroup}
 [Files]
 ; First, so that a solid archive need not unpack anything else before them: the copies the wizard
 ; extracts into {tmp} (ExtractTemporaryFile), the helper for its read-only plan and the driver's
-; notice and licence for its page.
+; notice and licence for its page. First for a second reason too: ExtractTemporaryFile takes the first
+; entry of a name, and the stage below has a NOTICE.txt of its own (CrossFX's), which is not the
+; driver's.
 Source: "{#HelperFile}"; DestName: "crossfx-driver-setup.exe"; Flags: dontcopy noencryption
 #ifdef Fxvad
 Source: "{#FxvadDir}\NOTICE.txt"; Flags: dontcopy noencryption

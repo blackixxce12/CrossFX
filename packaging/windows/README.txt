@@ -1,31 +1,124 @@
 CrossFX for Windows
 ===================
 
-CrossFX is the FxSound audio enhancer, ported to Rust: the equalizer, the effects and the
-factory presets of the original FxSound for everything Windows plays. It is made by the CrossFX
-contributors and is not FxSound LLC's FxSound; the two can be installed side by side.
+CrossFX is a free sound enhancer, a port of the open-source FxSound to Rust: the equalizer, the
+effects and the factory presets of the original FxSound for everything Windows plays. It is made
+by the CrossFX contributors and is not FxSound LLC's FxSound; the two can be installed side by
+side, although the original is not needed (see the driver, below). If FxSound is installed now and
+you want to replace it, uninstall it first, then run CrossFX's setup: the setup does not install
+the driver while the original is there.
 
 It runs on 64-bit Windows 10 version 1703 (build 15063) or later and on Windows 11.
 
-CrossFX needs a virtual playback device, which it does not install: VB-Audio's VB-CABLE
-(https://vb-audio.com/Cable/, donationware that you install yourself) or another virtual cable,
-or the FxSound Audio Enhancer driver that comes with the original FxSound. While the original
-FxSound runs, CrossFX leaves the speakers to it: it neither processes their sound nor changes the
-default playback device.
+SOUND MODES
 
-The microphone has a lane of its own, which needs a second virtual cable: CrossFX writes the
-processed voice to its playback side, and call and recording applications record from its
-recording side. The lane is off until you pick a microphone. In front of its voice chain an echo
-canceller takes the sound you hear out of the microphone, so that the other side of a call does
-not hear themselves, even with headphones. It is on until you switch it off in Settings >
-Microphone > Echo cancellation, and it takes the echo from the playback device you hear, which
-CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under Echo reference
-on the same page. Where the microphone supports it, CrossFX captures it in RAW mode, without
-Windows' own processing such as Voice Clarity. The voice may then sound quieter than in 1.0: raise
-the voice preset's makeup gain, or run Settings > Microphone > Calibrate microphone... again. If
-you calibrated the microphone in 1.0, calibrate it again: that calibration was measured on the
-sound Windows had already processed. Settings from 1.0 that had the microphone lane switched on
-bring it up at the first start of 1.1, without asking again.
+CrossFX processes the sound that reaches a virtual playback device. The sound mode decides which
+device that is: Settings > Experimental > Audio mode, which has four entries, in this order.
+
+  APO                  CrossFX's own effect in Windows' audio engine. It is in development for
+                       CrossFX 1.2: the entry is shown, and cannot be selected in this version.
+  Virtual cable        VB-Audio's VB-CABLE (https://vb-audio.com/Cable/, donationware that you
+                       install yourself) or another virtual cable. CrossFX does not install,
+                       download or bundle it.
+  FxSound driver (installed by CrossFX)
+                       FxSound LLC's driver, from CrossFX's setup program or .msi.
+  FxSound driver (installed separately)
+                       An FxSound driver that another program, such as the original FxSound,
+                       installed. CrossFX uses it and never changes it.
+
+By default CrossFX chooses automatically: it takes the FxSound driver that CrossFX installed, else
+one that another program installed, else a virtual cable. Once you have chosen an entry yourself,
+the link "Choose automatically" under the list gives the choice back. A mode that cannot run says
+why in the window, and CrossFX uses the next one. While the original FxSound runs, CrossFX leaves
+the speakers to it, whatever the mode: it neither processes their sound nor changes the default
+playback device, and says so; it processes again when the original is closed. Calls keep the
+device you chose for them, and sound that an application sends in exclusive mode is not processed.
+When another application holds a device in exclusive mode, CrossFX stops, gives the sound back and
+asks you to try again once that application lets go.
+
+THE FXSOUND DRIVER
+
+The setup program and the .msi can install the FxSound Audio Enhancer virtual audio driver (fxvad
+14.1.0.0) by FxSound LLC: unmodified, as FxSound LLC publishes it, and attestation-signed through
+Microsoft, which does not mean that Microsoft tested or endorses it. fxvad: Copyright (C) 2021
+FxSound LLC. Portions Copyright (c) 1997-2000 Microsoft Corporation, all rights reserved. The
+driver is based on Microsoft's Virtual Audio Device Driver sample: FxSound LLC's changes are under
+the GNU AGPL 3.0 and the parts derived from Microsoft's sample under the Microsoft Limited Public
+License 1.1. Both texts are in the drivers\fxvad folder, with the driver's own notice.
+
+Source: the driver's source as published by FxSound LLC
+(https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0, commit 2771cd28); the shipped binary
+was built by FxSound LLC in 2021 and predates that tag. A copy is at
+https://github.com/blackixxce12/fxsound-driver, and fxsound-driver-v14.1.0.0-source.zip is
+attached to each release that includes the driver.
+
+Redistribution: CrossFX includes the driver on the conditions FxSound LLC stated in
+https://github.com/fxsound2/fxsound-app/issues/668 (now
+https://github.com/fxsound2/fxsound-app/discussions/683); in
+https://github.com/fxsound2/fxsound-driver/issues/10 FxSound LLC said that it is fine with CrossFX
+redistributing it on those terms. CrossFX is not affiliated with FxSound LLC.
+
+The driver is installed when you choose it: its box is ticked by default in the wizard of the
+setup program and of the .msi, and a silent install installs it only when asked
+(/MERGETASKS="fxvad" for the setup program, ADDLOCAL=ALL for the .msi). Only the setup program and
+the .msi contain it; the portable .zip does not, and no installer offers it on ARM64 in this
+version. It is installed only when no FxSound driver is there already, and never replaces a newer
+one. CrossFX removes the driver only if CrossFX installed it, and never while the original FxSound
+is installed. Please report problems with the driver as CrossFX installed it to CrossFX, not to
+FxSound LLC.
+
+When the setup installs the driver, Windows makes the new FxSound device your default for
+everything. The setup program puts your previous defaults back; the .msi leaves that to CrossFX's
+first start, which does the same. If the install needs a restart, CrossFX does the same at its
+first start after it. CrossFX then uses the FxSound device for music and system sounds while it
+runs. Calls keep your own device.
+
+If the driver could not be installed, CrossFX still works with a virtual cable. The setup program
+writes a log, a "Setup Log" text file in your Temp folder; the .msi writes one only when asked:
+uninstall CrossFX, then install it again with
+msiexec /i crossfx-1.1.0-windows-x64.msi /l*v crossfx-install.log
+The README at https://github.com/blackixxce12/CrossFX explains the codes the setup reports (12, 13,
+20 and 21) and what to do.
+
+THE FILES ARE NOT CODE-SIGNED
+
+The Windows files are not code-signed. The first time you open the setup program or the .msi,
+Microsoft Defender SmartScreen may say "Windows protected your PC". Choose More info, then Run
+anyway; Windows asks once for that file.
+
+Smart App Control (Windows 11) is stricter. While it is on, it blocks unsigned programs and
+installers and offers no way to run them anyway — this includes CrossFX itself and its
+uninstaller, so CrossFX can neither run nor be uninstalled while Smart App Control is on. To
+install or remove CrossFX, turn it off in Windows Security > App & browser control > Smart App
+Control settings. Microsoft says recent Windows updates let you turn Smart App Control back on
+later without reinstalling Windows. While it is on, CrossFX does not run.
+
+If the sound goes silent after Smart App Control blocked CrossFX, choose your speakers again in
+Settings > System > Sound.
+
+FxSound LLC's driver, which the setup program and the .msi can install, is attestation-signed
+through Microsoft; what SmartScreen and Smart App Control react to are CrossFX's own unsigned
+files.
+
+THE MICROPHONE
+
+The microphone has a lane of its own, which needs a virtual cable: CrossFX writes the processed
+voice to its playback side, and call and recording applications record from its recording side
+(with VB-CABLE, "CABLE Output"), which is the default microphone while the lane runs. The FxSound
+driver has no recording side, so the microphone needs a cable in every mode; with the speakers on
+a cable, it needs a second one. The lane is off until you pick a microphone. In front of its voice
+chain an echo canceller takes the sound you hear out of the microphone, so that the other side of
+a call does not hear themselves, even with headphones. It is on until you switch it off in
+Settings > Microphone > Echo cancellation, and it takes the echo from the playback device you
+hear, which CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under
+Echo reference on the same page. Where the microphone supports it, CrossFX captures it in RAW
+mode, without Windows' own processing such as Voice Clarity. The voice may then sound quieter than
+in 1.0: raise the voice preset's makeup gain, or run Settings > Microphone > Calibrate
+microphone... again. If you calibrated the microphone in 1.0, calibrate it again: that calibration
+was measured on the sound Windows had already processed. Settings from 1.0 that had the microphone
+lane switched on bring it up at the first start of 1.1, without asking again.
+
+SPEED MODES IN THE BROWSER
 
 The speed modes Normal, Slowed, Speed and Slowed + Reverb play tracks in web players slower or
 faster, the pitch moving with the speed; Slowed + Reverb adds a hall reverb. They work through a
@@ -44,11 +137,18 @@ same way. To remove the script, delete "CrossFX speed modes" in the manager: uni
 does not remove it (players then play at normal speed). The script's key, browser.toml in
 %LOCALAPPDATA%\CrossFX, stays behind on purpose, like the settings.
 
-What is in this folder
+WHAT IS IN THIS FOLDER
 
   crossfx.exe       the program
+  crossfx-driver-setup.exe
+                    the helper that installs and removes FxSound LLC's driver (the setup program
+                    and the .msi only)
   presets\          the factory presets: Factsoft and BonusPresets (.fac), Input (.toml)
+  drivers\fxvad\    FxSound LLC's driver: its licences (LICENSE, license.rtf) and NOTICE.txt, and
+                    in x64\ the driver package if you chose it (the setup program and the .msi
+                    only)
   LICENSE           CrossFX's licence, the GNU Affero General Public License 3 or later
+  NOTICE.txt        the credits, the third-party components and FxSound LLC's driver
   COPYING.rnnoise   BSD-3-Clause, for the RNNoise noise suppression built into crossfx.exe
   OFL.noto          SIL Open Font License 1.1, for the Noto fonts built into crossfx.exe
   OFL.manrope       SIL Open Font License 1.1, for the Manrope font built into crossfx.exe
@@ -62,10 +162,16 @@ What is in this folder
 The setup program and the .msi install CrossFX into Program Files, and only there, for every
 account on the computer; it can be uninstalled from the list of installed apps in Windows Settings.
 Uninstalling removes what CrossFX keeps for itself in %LOCALAPPDATA%\CrossFX (the notifications'
-icon, the crash guard's logs, the last crash report, unfinished temporary files). It keeps your
-settings in %APPDATA%\CrossFX and, in %LOCALAPPDATA%\CrossFX, the files that hold your own
-choices: the browser script's key (browser.toml) and the record of the default devices
-(claimed-defaults.toml, fxvad-defaults-done.toml). An upgrade keeps everything.
+icon, the crash guard's restart mark and logs, the last crash report, the level CrossFX left on
+the FxSound device, unfinished temporary files). It keeps your settings in %APPDATA%\CrossFX and,
+in %LOCALAPPDATA%\CrossFX, the files that hold your own choices: the browser script's key
+(browser.toml) and the record of the default devices (claimed-defaults.toml,
+fxvad-defaults-done.toml). An upgrade keeps everything. The setup program asks whether to remove
+the driver as well; the .msi removes it without asking. CrossFX removes the driver only if it
+installed it, and not while the original FxSound is installed; if a program named FxSound.exe is
+running during the uninstall, the FxSound device stays: install CrossFX again and uninstall it
+with that program closed, and it is removed.
+
 The .zip needs no installation: unpack it into a folder of your own, such as one in your user
 folder (%LOCALAPPDATA%\Programs), and run crossfx.exe, keeping the presets folder beside it. Not
 into a folder other accounts can change, as they can any new folder directly on C:\: whoever
@@ -73,38 +179,140 @@ replaces crossfx.exe there decides what runs when you start it. Before deleting 
 .zip, turn off "Launch on system startup" in its settings, or Windows keeps trying to start it at
 every login.
 
+After an unexpected stop CrossFX restarts itself once and says so. What a stop leaves, the last
+panic's message and the crash guard's log, is in %LOCALAPPDATA%\CrossFX (last-panic.txt,
+guard.log): attach them to a report. CrossFX sends nothing anywhere.
+
 Source code, issues and releases: https://github.com/blackixxce12/CrossFX
 
 
 CrossFX для Windows
 ===================
 
-CrossFX — это программа для улучшения звука FxSound, перенесённая на Rust: эквалайзер, эффекты
-и заводские пресеты оригинального FxSound для всего, что воспроизводит Windows. Её делают
-участники проекта CrossFX, и это не FxSound от FxSound LLC; обе программы можно установить на
-один компьютер.
+CrossFX — бесплатная программа для улучшения звука, созданная на основе открытого кода FxSound и
+переписанная на Rust: эквалайзер, эффекты и заводские шаблоны оригинального FxSound для всего, что
+воспроизводит Windows. Её делают участники проекта CrossFX, и это не FxSound от FxSound LLC; обе
+программы можно установить на один компьютер, хотя оригинал не нужен (см. раздел о драйвере). Если
+FxSound уже установлен и вы хотите от него отказаться, сначала удалите его, а затем запустите
+установщик CrossFX: пока оригинал установлен, драйвер не ставится.
 
-Для работы CrossFX нужно виртуальное устройство воспроизведения, которое программа не
-устанавливает сама: VB-CABLE от VB-Audio (https://vb-audio.com/Cable/; распространяется за
-добровольные пожертвования, устанавливаете его вы сами), другой виртуальный кабель или драйвер
-FxSound Audio Enhancer из оригинального FxSound. Пока работает оригинальный FxSound, CrossFX
-уступает ему динамики: не обрабатывает их звук и не меняет устройство воспроизведения
-по умолчанию.
+Программа работает в 64-разрядной Windows 10 версии 1703 (сборка 15063) и новее и в Windows 11.
 
-У микрофона свой тракт, и ему нужен второй виртуальный кабель: CrossFX выводит обработанный
-голос на его сторону воспроизведения, а программы для звонков и записи берут звук с его стороны
-записи. Тракт выключен, пока вы не выберете микрофон. Перед голосовой цепочкой стоит
-эхоподавление: оно убирает из сигнала микрофона звук, который вы слышите, чтобы собеседник не
-слышал самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы не выключите его
-в разделе «Настройки ▸ Микрофон ▸ Эхоподавление», и берёт эхо с того устройства
-воспроизведения, которое вы слышите: CrossFX находит его сам. Если он выбрал не то устройство
-или не нашёл никакого, укажите нужное там же, в пункте «Источник эха». Если микрофон
-поддерживает режим RAW, CrossFX записывает его без обработки Windows (например, без Voice
-Clarity). Голос тогда может звучать тише, чем в 1.0; громкость можно вернуть калибровкой
-микрофона («Настройки ▸ Микрофон ▸ Калибровать микрофон...») или компенсирующим усилением
-шаблона голоса. Если вы калибровали микрофон в 1.0, откалибруйте его заново: та калибровка
-сделана по звуку, уже обработанному Windows. Если в настройках 1.0 тракт микрофона был
-включён, при первом запуске 1.1 он заработает сразу, без нового вопроса.
+РЕЖИМЫ ЗВУКА
+
+CrossFX обрабатывает звук, который попадает на виртуальное устройство воспроизведения. Какое
+именно устройство, определяет режим звука: «Настройки > Экспериментальное > Режим звука». В
+списке четыре пункта в таком порядке.
+
+  APO                  Собственный эффект CrossFX в звуковом движке Windows. Он разрабатывается
+                       для CrossFX 1.2: пункт показан, но в этой версии его нельзя выбрать.
+  Виртуальный кабель   VB-CABLE от VB-Audio (https://vb-audio.com/Cable/, распространяется за
+                       добровольные пожертвования, устанавливаете его вы сами) или другой
+                       виртуальный кабель. CrossFX не устанавливает, не скачивает и не включает
+                       его в свой состав.
+  Драйвер FxSound (установлен CrossFX)
+                       Драйвер FxSound LLC из программы установки CrossFX или из пакета .msi.
+  Драйвер FxSound (установлен отдельно)
+                       Драйвер FxSound, который установила другая программа, например
+                       оригинальный FxSound. CrossFX пользуется им и никогда не меняет его.
+
+По умолчанию CrossFX выбирает режим сам: сначала драйвер FxSound, который установил CrossFX, затем
+драйвер, который установила другая программа, затем виртуальный кабель. Если вы выбрали пункт
+вручную, вернуть автоматический выбор можно ссылкой «Выбирать автоматически» под списком. Если
+режим нельзя использовать, окно объясняет почему, и CrossFX переходит к следующему. Пока работает
+оригинальный FxSound, CrossFX уступает ему динамики в любом режиме: не обрабатывает их звук и не
+меняет устройство воспроизведения по умолчанию, о чём говорит в окне; когда оригинал закрыт,
+обработка возобновляется. Звонки остаются на устройстве, которое вы выбрали для них, а звук,
+который программа выводит в монопольном режиме, не обрабатывается. Если другая программа заняла
+устройство в монопольном режиме, CrossFX останавливается, возвращает звук и просит повторить
+попытку, когда та программа освободит устройство.
+
+ДРАЙВЕР FXSOUND
+
+Программа установки и пакет .msi могут установить виртуальный аудиодрайвер FxSound Audio Enhancer
+(fxvad 14.1.0.0) от FxSound LLC: без изменений, в том виде, в каком его публикует FxSound LLC, и
+с подписью аттестации Microsoft; это не значит, что Microsoft проверила его или одобряет.
+fxvad: Copyright (C) 2021 FxSound LLC. Portions Copyright (c) 1997-2000 Microsoft Corporation,
+all rights reserved. Драйвер основан на образце Virtual Audio Device Driver от Microsoft:
+изменения FxSound LLC распространяются по лицензии GNU AGPL 3.0, а части, взятые из образца
+Microsoft, — по Microsoft Limited Public License 1.1. Тексты обеих лицензий лежат в папке
+drivers\fxvad вместе с файлом NOTICE.txt о самом драйвере.
+
+Исходный код — в том виде, в каком его опубликовала FxSound LLC
+(https://github.com/fxsound2/fxsound-driver/tree/v14.1.0.0, коммит 2771cd28); поставляемый
+двоичный файл собран FxSound LLC в 2021 году, раньше этого тега. Копия лежит по адресу
+https://github.com/blackixxce12/fxsound-driver, а архив fxsound-driver-v14.1.0.0-source.zip
+прилагается к каждому выпуску, в который входит драйвер.
+
+Распространение: CrossFX включает драйвер на условиях, которые FxSound LLC изложила в
+https://github.com/fxsound2/fxsound-app/issues/668 (теперь это
+https://github.com/fxsound2/fxsound-app/discussions/683); в
+https://github.com/fxsound2/fxsound-driver/issues/10 FxSound LLC написала, что не возражает
+против распространения драйвера в CrossFX на этих условиях. CrossFX не связан с FxSound LLC.
+
+Драйвер устанавливается, если вы его выбрали: флажок отмечен по умолчанию в мастере программы
+установки и пакета .msi, а при тихой установке драйвер ставится, только если это указано в
+командной строке (/MERGETASKS="fxvad" для программы установки, ADDLOCAL=ALL для .msi). Драйвер
+есть только в программе установки и в пакете .msi; в переносном архиве .zip его нет, и ни один
+установщик не предлагает его на ARM64 в этой версии. Драйвер устанавливается, только если драйвера
+FxSound ещё нет, и никогда не заменяет более новый. CrossFX удаляет драйвер, только если сам его
+установил, и никогда не удаляет, пока установлен оригинальный FxSound. О проблемах с драйвером,
+который установил CrossFX, сообщайте в проект CrossFX, а не в FxSound LLC.
+
+При установке драйвера Windows делает новое устройство FxSound устройством по умолчанию для всех
+звуков, в том числе для звонков. Программа установки сразу возвращает прежние устройства по
+умолчанию, а после установки из .msi это делает сам CrossFX при первом запуске. Если нужна
+перезагрузка, CrossFX вернёт их при первом запуске после неё. Затем, пока CrossFX работает, он
+использует устройство FxSound для музыки и системных звуков. Звонки остаются на вашем устройстве.
+
+Если драйвер не удалось установить, CrossFX всё равно работает с виртуальным кабелем. Программа
+установки пишет журнал — текстовый файл «Setup Log» в вашей папке Temp; .msi пишет журнал только
+по запросу: удалите CrossFX и установите его заново командой
+msiexec /i crossfx-1.1.0-windows-x64.msi /l*v crossfx-install.log
+Что означают коды установки (12, 13, 20 и 21) и что делать, объясняет README на странице
+https://github.com/blackixxce12/CrossFX.
+
+ФАЙЛЫ НЕ ПОДПИСАНЫ
+
+Файлы CrossFX для Windows не подписаны. При первом запуске установщика или .msi SmartScreen
+может показать «Система Windows защитила ваш компьютер»: нажмите «Подробнее», затем «Выполнить в
+любом случае»; для каждого файла Windows спросит один раз.
+
+Интеллектуальное управление приложениями (Smart App Control, Windows 11) строже. Пока оно
+включено, неподписанные программы и установщики блокируются без кнопки «Выполнить в любом
+случае» — в том числе сам CrossFX и его удаление: пока эта защита включена, CrossFX не
+запустится и не удалится. Чтобы установить или удалить CrossFX, выключите её: «Безопасность
+Windows» > «Управление приложениями и браузером» > «Параметры интеллектуального управления
+приложениями». По словам Microsoft, в последних обновлениях Windows эту защиту можно снова
+включить без переустановки системы. Пока она включена, CrossFX не работает.
+
+Если после блокировки CrossFX пропал звук, снова выберите свои динамики в «Параметры > Система >
+Звук».
+
+Драйвер FxSound LLC, который могут установить установщик и .msi, подписан Microsoft (подпись
+аттестации); SmartScreen и интеллектуальное управление приложениями реагируют на собственные
+неподписанные файлы CrossFX.
+
+МИКРОФОН
+
+У микрофона свой тракт, и ему нужен виртуальный кабель: CrossFX выводит обработанный голос на его
+сторону воспроизведения, а программы для звонков и записи берут звук с его стороны записи (у
+VB-CABLE это «CABLE Output»); пока тракт работает, эта сторона служит микрофоном по умолчанию. У
+драйвера FxSound нет стороны записи, поэтому в любом режиме микрофону нужен кабель, а если
+динамики работают через кабель, то второй. Тракт выключен, пока вы не выберете микрофон. Перед
+голосовой цепочкой стоит эхоподавление: оно убирает из сигнала микрофона звук, который вы слышите,
+чтобы собеседник не слышал самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы
+не выключите его в разделе «Настройки > Микрофон > Эхоподавление», и берёт эхо с того устройства
+воспроизведения, которое вы слышите: CrossFX находит его сам. Если CrossFX выбрал не то устройство
+или не нашёл никакого, укажите нужное там же, в пункте «Источник эха». Если микрофон поддерживает
+режим RAW, CrossFX записывает его без обработки Windows (например, без Voice Clarity). Голос тогда
+может звучать тише, чем в 1.0; громкость можно вернуть калибровкой микрофона («Настройки >
+Микрофон > Калибровать микрофон...») или компенсирующим усилением шаблона голоса. Если вы
+калибровали микрофон в 1.0, откалибруйте его заново: та калибровка сделана по звуку, уже
+обработанному Windows. Если в настройках 1.0 тракт микрофона был включён, при первом запуске 1.1
+он заработает сразу, без нового вопроса.
+
+РЕЖИМЫ СКОРОСТИ В БРАУЗЕРЕ
 
 Режимы скорости «Обычный», «Замедленный», «Ускоренный» и «Замедленный + реверб» замедляют или
 ускоряют треки в веб-плеерах, а высота звука меняется вместе со скоростью; «Замедленный +
@@ -126,12 +334,19 @@ Tampermonkey и Violentmonkey скрипт никогда не обновляе�
 удаление CrossFX его не убирает (плееры тогда играют с обычной скоростью). Ключ скрипта, файл
 browser.toml в %LOCALAPPDATA%\CrossFX, намеренно остаётся, как и настройки.
 
-Содержимое этой папки
+СОДЕРЖИМОЕ ЭТОЙ ПАПКИ
 
   crossfx.exe       сама программа
-  presets\          заводские пресеты: Factsoft и BonusPresets (.fac), Input (.toml)
+  crossfx-driver-setup.exe
+                    помощник, который устанавливает и удаляет драйвер FxSound LLC (только в
+                    программе установки и в пакете .msi)
+  presets\          заводские шаблоны: Factsoft и BonusPresets (.fac), Input (.toml)
+  drivers\fxvad\    драйвер FxSound LLC: его лицензии (LICENSE, license.rtf) и NOTICE.txt, а в
+                    x64\ — пакет драйвера, если вы его выбрали (только в программе установки и
+                    в пакете .msi)
   LICENSE           лицензия CrossFX — GNU Affero General Public License версии 3 или более
                     поздней
+  NOTICE.txt        благодарности, сторонние компоненты и драйвер FxSound LLC
   COPYING.rnnoise   лицензия BSD-3-Clause для встроенного в crossfx.exe шумоподавления RNNoise
   OFL.noto          SIL Open Font License 1.1 для встроенных в crossfx.exe шрифтов Noto
   OFL.manrope       SIL Open Font License 1.1 для встроенного в crossfx.exe шрифта Manrope
@@ -143,19 +358,29 @@ browser.toml в %LOCALAPPDATA%\CrossFX, намеренно остаётся, к�
                     crossfx.exe
   README.txt        этот файл
 
-Программа установки и пакет .msi устанавливают CrossFX в Program Files, и только туда, для
-всех учётных записей компьютера; удалить его можно из списка установленных приложений в
-параметрах Windows. При удалении убирается то, что CrossFX хранит для себя в
-%LOCALAPPDATA%\CrossFX (значок уведомлений, журналы защиты от сбоев, отчёт о последнем сбое,
-недописанные временные файлы). Остаются ваши настройки в %APPDATA%\CrossFX, а в
-%LOCALAPPDATA%\CrossFX — файлы с вашим собственным выбором: ключ скрипта для браузера
-(browser.toml) и запись об устройствах по умолчанию (claimed-defaults.toml,
-fxvad-defaults-done.toml). При обновлении сохраняется всё.
-Архив .zip устанавливать не нужно: распакуйте его в свою папку, например в
-папку внутри вашего профиля (%LOCALAPPDATA%\Programs), и запустите crossfx.exe, не отделяя от
-него папку presets. Только не в папку, которую могут изменять другие учётные записи, как любую
-новую папку прямо на диске C:\: кто заменит там crossfx.exe, тот и решает, что запустится у вас.
-Прежде чем удалить копию из архива, выключите в её настройках параметр «Автоматически запускать
-при входе в систему», иначе Windows будет пытаться запускать её при каждом входе.
+Программа установки и пакет .msi устанавливают CrossFX в Program Files, и только туда, для всех
+учётных записей компьютера; удалить его можно из списка установленных приложений в параметрах
+Windows. При удалении убирается то, что CrossFX хранит для себя в %LOCALAPPDATA%\CrossFX (значок
+уведомлений, отметка о перезапуске после сбоя и журналы, отчёт о последнем сбое, запись о
+громкости, которую CrossFX оставил на устройстве FxSound, недописанные временные файлы). Остаются
+ваши настройки в %APPDATA%\CrossFX, а в %LOCALAPPDATA%\CrossFX — файлы с вашим собственным
+выбором: ключ скрипта для браузера (browser.toml) и запись об устройствах по умолчанию
+(claimed-defaults.toml, fxvad-defaults-done.toml). При обновлении сохраняется всё. Программа
+установки спрашивает, удалять ли и драйвер; .msi удаляет его без вопроса. CrossFX удаляет драйвер,
+только если сам его установил, и никогда не удаляет, пока установлен оригинальный FxSound; если во
+время удаления была запущена программа с именем FxSound.exe, устройство FxSound остаётся: снова
+установите CrossFX и удалите его, закрыв эту программу, — тогда устройство будет удалено.
+
+Архив .zip устанавливать не нужно: распакуйте его в свою папку, например в папку внутри вашего
+профиля (%LOCALAPPDATA%\Programs), и запустите crossfx.exe, не отделяя от него папку presets.
+Только не в папку, которую могут изменять другие учётные записи, как любую новую папку прямо на
+диске C:\: кто заменит там crossfx.exe, тот и решает, что запустится у вас. Прежде чем удалить
+копию из архива, выключите в её настройках параметр «Автоматически запускать при входе в систему»,
+иначе Windows будет пытаться запускать её при каждом входе.
+
+После неожиданной остановки CrossFX один раз запускается сам и сообщает об этом. То, что
+остаётся после остановки, — сообщение о последнем сбое и служебный журнал — лежит в
+%LOCALAPPDATA%\CrossFX (last-panic.txt, guard.log): приложите эти файлы к сообщению об ошибке.
+CrossFX ничего никуда не отправляет.
 
 Исходный код, сообщения об ошибках и выпуски: https://github.com/blackixxce12/CrossFX

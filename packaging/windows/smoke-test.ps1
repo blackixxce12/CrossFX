@@ -133,8 +133,9 @@ $msi = Join-Path $dist "$base.msi"
 $setup = Join-Path $dist "$base-setup.exe"
 
 # What every installed or unpacked tree holds, as relative path => the file in the checkout it
-# has to equal, or $null where only its presence is checked (the executable, README.txt).
-$expected = [ordered]@{ 'crossfx.exe' = $null; 'README.txt' = $null }
+# has to equal, or $null where only its presence is checked (the executable, README.txt and
+# NOTICE.txt, which are staged with Windows line ends and a byte-order mark).
+$expected = [ordered]@{ 'crossfx.exe' = $null; 'README.txt' = $null; 'NOTICE.txt' = $null }
 $expected['LICENSE'] = Join-Path $root 'LICENSE'
 $expected['COPYING.rnnoise'] = Join-Path $root 'crates\crossfx-rnnoise\COPYING'
 $expected['OFL.noto'] = Join-Path $root 'assets\fonts\OFL.txt'
