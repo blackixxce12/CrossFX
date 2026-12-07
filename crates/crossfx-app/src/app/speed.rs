@@ -43,8 +43,8 @@ use crate::events::AppEvent;
 use crossfx_core::messages::UiToAudio;
 use crossfx_ui::dialogs::settings::SettingsState;
 use crossfx_ui::state::{
-    BrowserSummary, NOTICE_LIFETIME, NoticeLink, SCRIPT_FETCHED_NOTICE, SCRIPT_SILENT_NOTICE,
-    SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
+    BrowserSummary, NOTICE_LIFETIME, NoticeLink, SCRIPT_FETCHED_NOTICE, SCRIPT_NEEDED_NOTICE,
+    SCRIPT_SILENT_NOTICE, SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
 };
 use watch::{Facts, ScriptWatch};
 
@@ -82,8 +82,9 @@ pub const SCRIPT_NOTICE_WAIT: Duration = Duration::from_secs(10);
 /// answers first.
 pub const FETCHED_NOTICE_WAIT: Duration = Duration::from_secs(3);
 
-/// How long that notice stays up: it is read beside the browser.
-const FETCHED_NOTICE: Duration = Duration::from_secs(12);
+/// How long that notice stays up, and the one that the script does not answer: they are read beside
+/// the browser.
+const LONG_NOTICE: Duration = Duration::from_secs(12);
 
 /// The reinstall notice: `browser.toml` was unreadable or damaged, so new secrets were made and
 /// every installed script now gets only `404`s (design §2.2, §2.4 "Key changed").
@@ -981,9 +982,7 @@ impl App {
                 fetched.notice_at = None;
             }
             self.raise_notice(Words::new(|| crossfx_core::i18n::tr(SCRIPT_FETCHED_NOTICE)));
-            if let Some((_, since)) = &mut self.state.notice_clock {
-                *since += FETCHED_NOTICE - NOTICE_LIFETIME;
-            }
+            self.keep_the_notice_longer();
         }
         if self.browser.script_notice_at.is_some_and(|at| now >= at) {
             self.browser.script_notice_at = None;
@@ -1006,6 +1005,20 @@ impl App {
             self.browser.update_notice_said = true;
             self.raise_notice(Words::new(|| crossfx_core::i18n::tr(SCRIPT_UPDATE_NOTICE)));
             self.state.notice_link = Some(NoticeLink::BrowserScriptUpdate);
+        }
+    }
+
+    /// The notice just raised stays up for [`LONG_NOTICE`].
+    fn keep_the_notice_longer(&mut self) {
+        if let Some((_, since)) = &mut self.state.notice_clock {
+            *since += LONG_NOTICE - NOTICE_LIFETIME;
+        }
+    }
+
+    /// Take the notice down if it is the one of `key`: what it asks for is done.
+    fn take_down_the_script_notice(&mut self, key: &'static str) {
+        if self.is_up(&Words::new(move || crossfx_core::i18n::tr(key))) {
+            self.state.dismiss_notification();
         }
     }
 
@@ -1042,23 +1055,34 @@ impl App {
         if let Some(watch) = step.watch {
             self.send(UiToAudio::WatchBrowsers(watch));
         }
+        if step.over {
+            self.take_down_the_script_notice(SCRIPT_SILENT_NOTICE);
+            self.take_down_the_script_notice(SCRIPT_NEEDED_NOTICE);
+        }
         if let Some(server) = &self.browser.server {
-            let answered = self
-                .browser
-                .fetched
-                .is_some_and(|fetched| server.heard().current > fetched.current);
+            let current = server.heard().current;
+            let mut answered = false;
+            if let Some(fetched) = &mut self.browser.fetched {
+                answered = current > fetched.current;
+                // A server started since the fetch counts from zero again (pa4).
+                fetched.current = fetched.current.min(current);
+            }
             if answered {
                 self.browser.fetched = None;
             }
             if self.browser.watch.waits_for_a_question() || self.browser.fetched.is_some() {
                 server.tell_when_heard();
             }
+            if answered {
+                self.take_down_the_script_notice(SCRIPT_FETCHED_NOTICE);
+            }
         }
         step.tell
     }
 
     /// The notice that the script does not answer, or that one is needed where none ever did: in
-    /// the window, and on the desktop with no window in sight.
+    /// the window, and on the desktop unless the window has the focus. The user has just started
+    /// something in the browser, which may well cover the window.
     fn tell_of_a_silent_script(&mut self) {
         if !self.script_facts().seen {
             if std::mem::replace(&mut self.browser.script_notice_said, true) {
@@ -1070,8 +1094,11 @@ impl App {
             self.raise_notice(Words::new(|| crossfx_core::i18n::tr(SCRIPT_SILENT_NOTICE)));
             self.state.notice_link = Some(NoticeLink::BrowserScript);
         }
-        let line = self.state.notification.clone().unwrap_or_default();
-        self.notify_out_of_sight(crate::notify::Message::alert(line));
+        self.keep_the_notice_longer();
+        if !self.in_sight() || !self.window_focused {
+            let line = self.state.notification.clone().unwrap_or_default();
+            self.notify(crate::notify::Message::alert(line));
+        }
     }
 
     /// The speed modes as the trays show them ([`crate::tray::TraySpeed`]).

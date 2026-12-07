@@ -304,8 +304,10 @@ that the browser script is to be installed and offers the button for it (the tra
 the browser script…*). The script connects the first time a page with a player is open in a browser
 that has it; from then on the buttons are ordinary, with no restart. They turn grey again if a
 browser plays through CrossFX for a while and the script does not answer: reload the page with the
-player (F5), restart the browser, or install the script again if it was removed. A mode chosen with
-`--speed-mode` or remembered from the last run is shown as chosen all the same.
+player (F5), restart the browser, or install the script again if it was removed. The same happens on
+sites the script leaves alone (web messengers, games, web players on Web Audio): there nothing is
+wrong, and the buttons are ordinary again as soon as a page with another player is open. A mode
+chosen with `--speed-mode` or remembered from the last run is shown as chosen all the same.
 
 - **Script manager.** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
   profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow
@@ -456,7 +458,8 @@ Browser > *Install the browser script…* (or the button that a click on a grey 
 *Install* in the manager, and open a page with a player. They are ordinary buttons as soon as the
 script has connected once. If they were ordinary before, the script no longer answers: reload the
 page with the player (F5), close the browser completely and open it again, or install the script
-again.
+again. After a web messenger, a game or a web player on Web Audio, which the script leaves alone,
+opening a page with another player is enough.
 
 **The speed modes do not change the speed.** Settings > Browser says what CrossFX sees, and below it
 the checks that usually explain it: the manager's "Allow User Scripts" switch, its site access ("On

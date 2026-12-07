@@ -1928,9 +1928,8 @@ fn a_mode_in_effect_that_changes_nothing_is_said_once_in_the_window() {
     app.stop_the_browser_server();
 }
 
-#[test]
-fn with_the_window_hidden_the_desktop_says_it_and_with_the_power_off_nobody_does() {
-    use crossfx_ui::state::SCRIPT_SILENT_NOTICE;
+/// What goes to the desktop from now on.
+fn toasts_of(app: &mut App) -> crossbeam_channel::Receiver<String> {
     struct Delivered(crossbeam_channel::Sender<String>);
     impl crate::notify::Sink for Delivered {
         fn deliver(&mut self, message: &crate::notify::Message, _: Option<u32>) -> Option<u32> {
@@ -1938,10 +1937,50 @@ fn with_the_window_hidden_the_desktop_says_it_and_with_the_power_off_nobody_does
             Some(1)
         }
     }
-    let (mut app, _engine, _dir, _key, now) = left_by_its_script();
     let (tx, toasts) = crossbeam_channel::unbounded();
     app.notifier = crate::notify::Notifier::with_sink(false, Delivered(tx));
     app.notifications_armed = true;
+    toasts
+}
+
+#[test]
+fn a_window_behind_the_browser_has_the_desktop_say_it_too_and_the_notice_goes_with_an_answer() {
+    use crossfx_ui::state::SCRIPT_SILENT_NOTICE;
+    for focused in [false, true] {
+        let (mut app, _engine, _dir, key, now) = left_by_its_script();
+        let toasts = toasts_of(&mut app);
+        app.set_window_shown(true);
+        app.handle(&[UiAction::SetSpeedMode(SpeedMode::Slowed)]);
+        app.set_window_focused(focused);
+        app.browser.watch.audible(true, now);
+        let before = Instant::now();
+        app.poll_audio_at(now + watch::TELL_AFTER);
+        if focused {
+            assert!(toasts.recv_timeout(Duration::from_millis(100)).is_err());
+        } else {
+            assert_eq!(
+                toasts.recv_timeout(Duration::from_secs(5)).as_deref(),
+                Ok(SCRIPT_SILENT_NOTICE)
+            );
+        }
+        let (text, since) = app.state.notice_clock.clone().expect("in the window");
+        assert_eq!(text, SCRIPT_SILENT_NOTICE);
+        assert!(since + NOTICE_LIFETIME >= before + LONG_NOTICE);
+        // The script answers: there is nothing left to do.
+        let (_, since) = app.browser_versions().unwrap();
+        assert!(matches!(poll(&app, &key, "f2", since, 1), 200 | 204));
+        app.refresh_speed();
+        assert_eq!(app.state.notification, None);
+        assert_eq!(app.state.notice_link, None);
+        app.stop_the_browser_server();
+    }
+}
+
+#[test]
+fn with_the_window_hidden_the_desktop_says_it_and_with_the_power_off_nobody_does() {
+    use crossfx_ui::state::SCRIPT_SILENT_NOTICE;
+    let (mut app, _engine, _dir, _key, now) = left_by_its_script();
+    let toasts = toasts_of(&mut app);
     let patience = Duration::from_secs(5);
     // The keyboard shortcut, with no window up.
     app.next_speed_mode().unwrap();
@@ -2036,5 +2075,37 @@ fn after_the_manager_fetched_the_script_the_window_says_what_to_do_until_one_ans
         app.state.notification.as_deref(),
         Some(SCRIPT_FETCHED_NOTICE)
     );
+    // It is up as the script answers: done, so it goes.
+    assert!(matches!(poll(&app, &key, "f1", since, 1), 200 | 204));
+    app.refresh_speed();
+    assert_eq!(app.state.notification, None);
+    app.stop_the_browser_server();
+}
+
+#[test]
+fn a_server_started_again_after_the_fetch_knows_the_first_answer() {
+    let (mut app, _engine, _dir, key) = serving();
+    app.browser.script_awaited = true;
+    app.refresh_speed();
+    let (_, since) = app.browser_versions().unwrap();
+    for _ in 0..5 {
+        assert!(matches!(poll(&app, &key, "f1", since, 1), 200 | 204));
+    }
+    fetch_the_script(&mut app);
+    assert_eq!(app.browser.fetched.map(|fetched| fetched.current), Some(5));
+    // The modes hidden and shown again: a new server, whose count starts at zero.
+    app.handle(&[UiAction::SetSpeedModesShown(false)]);
+    assert!(app.browser_address().is_none());
+    app.handle(&[UiAction::SetSpeedModesShown(true)]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.browser_address().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        app.refresh_speed();
+    }
+    assert!(app.state.browser.script_fetched, "still to be confirmed");
+    let (_, since) = app.browser_versions().expect("the server listens again");
+    assert!(matches!(poll(&app, &key, "f2", since, 1), 200 | 204));
+    app.refresh_speed();
+    assert!(!app.state.browser.script_fetched);
     app.stop_the_browser_server();
 }

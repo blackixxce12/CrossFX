@@ -10,7 +10,9 @@
 //! - **Silent** is [`SILENT_AFTER`] of a browser's sound within [`WINDOW`], and no question since
 //!   the count began. The first question ends it; with nothing playing it stays as it is.
 //! - **A notice** is due after [`TELL_AFTER`] of that sound while a rate mode is in effect: once,
-//!   until a mode is chosen again or a script has been talking in between.
+//!   until a mode is chosen again. A script that talks in between does not bring it back: the
+//!   script leaves some sites alone (web messengers, games), and whoever goes from a page with a
+//!   player to one of those would be told again each time (pa1).
 //!
 //! In memory only, on the clock it is given.
 
@@ -30,8 +32,6 @@ pub(super) const FIRST_QUESTION: Duration = Duration::from_secs(20);
 const USUAL_GAP: Duration = Duration::from_secs(5);
 /// A longer silence than this between two questions is a script that was away, not a slow one.
 const LONGEST_GAP: Duration = Duration::from_secs(70);
-/// Questions this close are a script at work, not a tab left behind.
-const TALKING_GAP: Duration = Duration::from_secs(10);
 
 /// What a step is judged on.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +54,8 @@ pub(super) struct Step {
     pub(super) watch: Option<bool>,
     /// Tell the user now.
     pub(super) tell: bool,
+    /// A script answered, or nothing is judged any more: what was said of its silence is over.
+    pub(super) over: bool,
 }
 
 /// See the module's notes.
@@ -73,7 +75,7 @@ pub(super) struct ScriptWatch {
     audible: Option<Instant>,
     heard: Vec<(Instant, Instant)>,
     silent: bool,
-    /// The user is to be told of a silent script: a mode was chosen, or a script talked, since.
+    /// The user is to be told of a silent script: a mode was chosen since the last time.
     tell: bool,
 }
 
@@ -160,14 +162,20 @@ impl ScriptWatch {
     /// Judge `facts` at `now`.
     pub(super) fn step(&mut self, facts: Facts, now: Instant) -> Step {
         let now = self.no_earlier(now);
+        let mut over = false;
         if !facts.listening {
+            let over = self.waits_for_a_question();
             let watch = self.watching.then_some(false);
             *self = Self {
                 tell: self.tell,
                 latest: self.latest,
                 ..Self::default()
             };
-            return Step { watch, tell: false };
+            return Step {
+                watch,
+                over,
+                ..Step::default()
+            };
         }
         if self.listening.is_none() {
             self.listening = Some(now);
@@ -182,7 +190,7 @@ impl ScriptWatch {
             let gap = before.map(|before| at.saturating_duration_since(before) / count);
             self.gap = gap.filter(|gap| *gap <= LONGEST_GAP).unwrap_or(USUAL_GAP);
             self.last = Some(at);
-            self.tell |= gap.is_some_and(|gap| gap <= TALKING_GAP);
+            over = self.waits_for_a_question();
             self.silent = false;
             self.forget_the_sound();
         }
@@ -192,7 +200,11 @@ impl ScriptWatch {
         self.watching = watching;
         if !watching {
             self.forget_the_sound();
-            return Step { watch, tell: false };
+            return Step {
+                watch,
+                over,
+                ..Step::default()
+            };
         }
         self.heard
             .retain(|(_, to)| now.saturating_duration_since(*to) < WINDOW);
@@ -201,7 +213,7 @@ impl ScriptWatch {
         self.silent |= facts.seen && sound >= SILENT_AFTER;
         let tell = self.tell && facts.rate_mode && sound >= TELL_AFTER;
         self.tell &= !tell;
-        Step { watch, tell }
+        Step { watch, tell, over }
     }
 
     /// When the next step is due, with nothing new to judge: the script's next question missed, or

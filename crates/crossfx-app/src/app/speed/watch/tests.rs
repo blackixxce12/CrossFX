@@ -89,15 +89,42 @@ fn a_script_removed_while_a_video_plays_is_silent_after_fifteen_seconds_and_told
     bench.facts.questions += 1;
     bench.step();
     assert!(!bench.watch.silent() && !bench.engine);
-    // It talks, and goes again: said again.
+    // A mode chosen again has it said again.
     bench.sound = true;
     bench.run(30, Some(1));
+    bench.watch.mode_chosen();
     bench.run(30, None);
     assert_eq!((bench.watch.silent(), bench.told), (true, 2));
-    // So does a mode chosen again.
-    bench.watch.mode_chosen();
-    bench.run(1, None);
-    assert_eq!(bench.told, 3);
+}
+
+#[test]
+fn going_between_players_and_sites_the_script_leaves_alone_is_said_once() {
+    // A track, then a game or a messenger's video, over and over.
+    let mut bench = Bench::new(true);
+    bench.sound = true;
+    for _ in 0..5 {
+        bench.run(60, Some(1));
+        assert!(!bench.watch.silent());
+        bench.run(60, None);
+        assert!(bench.watch.silent());
+    }
+    assert_eq!(bench.told, 1);
+}
+
+#[test]
+fn what_was_said_of_the_silence_is_over_with_the_first_question_or_the_server() {
+    let mut bench = Bench::new(true);
+    bench.sound = true;
+    bench.run(10, None);
+    assert_eq!((bench.watch.silent(), bench.told), (false, 1));
+    bench.facts.questions += 1;
+    assert!(bench.watch.step(bench.facts, bench.now).over);
+    bench.facts.questions += 1;
+    assert!(!bench.watch.step(bench.facts, bench.now).over);
+    bench.run(60, None);
+    bench.facts.listening = false;
+    assert!(bench.watch.step(bench.facts, bench.now).over);
+    assert!(!bench.watch.step(bench.facts, bench.now).over);
 }
 
 #[test]

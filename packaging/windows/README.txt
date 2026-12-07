@@ -155,17 +155,19 @@ one does not choose it but says that the script is to be installed and offers th
 tray has an "Install the browser script..." item), and the script connects the first time a page
 with a player is open in a browser that has it. From then on the buttons are ordinary, with no
 restart, and they turn grey again if a browser plays through CrossFX for a while and the script does
-not answer (CrossFX looks at whether a browser plays sound, never at what it plays); a mode set with
---speed-mode, or remembered from the last run, is shown as chosen all the same. Settings > Browser
-also sets each mode's speed, the reverb strength, whether the mode is remembered after a restart,
-and whether the speed modes are shown at all. With speed modes in use CrossFX listens on 127.0.0.1
-(port 27463, 21463, 23463 or 25463) for its browser script; nothing is reachable from the network
-and nothing leaves the computer. In Tampermonkey, Violentmonkey and ScriptCat the script never
-updates itself from that port. Greasemonkey is not supported. CrossFX answers only programs of your
-own account: a browser started as administrator while CrossFX is not may get no answer and play at
-normal speed, so start both the same way. To remove the script, delete "CrossFX speed modes" in the
-manager: uninstalling CrossFX does not remove it (players then play at normal speed). The script's
-key, browser.toml in %LOCALAPPDATA%\CrossFX, stays behind on purpose, like the settings.
+not answer (CrossFX looks at whether a browser plays sound, never at what it plays). The same
+happens on sites the script leaves alone (web messengers, games, web players on Web Audio), until a
+page with another player is open. A mode set with --speed-mode, or remembered from the last run, is
+shown as chosen all the same. Settings > Browser also sets each mode's speed, the reverb strength,
+whether the mode is remembered after a restart, and whether the speed modes are shown at all. With
+speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or 25463) for its browser
+script; nothing is reachable from the network and nothing leaves the computer. In Tampermonkey,
+Violentmonkey and ScriptCat the script never updates itself from that port. Greasemonkey is not
+supported. CrossFX answers only programs of your own account: a browser started as administrator
+while CrossFX is not may get no answer and play at normal speed, so start both the same way. To
+remove the script, delete "CrossFX speed modes" in the manager: uninstalling CrossFX does not remove
+it (players then play at normal speed). The script's key, browser.toml in %LOCALAPPDATA%\CrossFX,
+stays behind on purpose, like the settings.
 
 KEYBOARD SHORTCUTS
 
@@ -455,18 +457,20 @@ Edge и Firefox Nightly со всеми тремя менеджерами; др�
 открыта страница с плеером. С первого подключения кнопки работают как обычные, перезапускать CrossFX
 не нужно. Они снова станут серыми, если браузер какое-то время играет через CrossFX, а скрипт не
 отвечает (CrossFX смотрит только на то, идёт ли из браузера звук, но не на то, что именно играет).
-Режим, заданный параметром --speed-mode или сохранённый с прошлого запуска, показывается как
-выбранный и в этом случае. В разделе «Настройки > Браузер» также настраиваются скорость каждого
-режима, сила реверберации, запоминание режима после перезапуска и то, показывать ли режимы скорости
-вообще. Когда режимы скорости используются, CrossFX слушает адрес 127.0.0.1 (порт 27463, 21463,
-23463 или 25463) для своего скрипта для браузера; из сети к нему не подключиться, и ничего не уходит
-с компьютера. В Tampermonkey, Violentmonkey и ScriptCat скрипт никогда не обновляется с этого порта.
-Greasemonkey не поддерживается. CrossFX отвечает только программам вашей учётной записи: браузер,
-запущенный от имени администратора, когда CrossFX запущен без этих прав, может не получить ответа и
-будет играть с обычной скоростью, поэтому запускайте их одинаково. Чтобы удалить скрипт, удалите в
-менеджере «Режимы скорости CrossFX» (в браузере на английском — «CrossFX speed modes»): удаление
-CrossFX его не убирает (плееры тогда играют с обычной скоростью). Ключ скрипта, файл browser.toml в
-%LOCALAPPDATA%\CrossFX, намеренно остаётся, как и настройки.
+То же бывает на сайтах, которые скрипт не трогает (веб-мессенджеры, игры, веб-плееры на Web Audio),
+пока не открыта страница с другим плеером. Режим, заданный параметром --speed-mode или сохранённый с
+прошлого запуска, показывается как выбранный и в этом случае. В разделе «Настройки > Браузер» также
+настраиваются скорость каждого режима, сила реверберации, запоминание режима после перезапуска и то,
+показывать ли режимы скорости вообще. Когда режимы скорости используются, CrossFX слушает адрес
+127.0.0.1 (порт 27463, 21463, 23463 или 25463) для своего скрипта для браузера; из сети к нему не
+подключиться, и ничего не уходит с компьютера. В Tampermonkey, Violentmonkey и ScriptCat скрипт
+никогда не обновляется с этого порта. Greasemonkey не поддерживается. CrossFX отвечает только
+программам вашей учётной записи: браузер, запущенный от имени администратора, когда CrossFX запущен
+без этих прав, может не получить ответа и будет играть с обычной скоростью, поэтому запускайте их
+одинаково. Чтобы удалить скрипт, удалите в менеджере «Режимы скорости CrossFX» (в браузере на
+английском — «CrossFX speed modes»): удаление CrossFX его не убирает (плееры тогда играют с обычной
+скоростью). Ключ скрипта, файл browser.toml в %LOCALAPPDATA%\CrossFX, намеренно остаётся, как и
+настройки.
 
 ГОРЯЧИЕ КЛАВИШИ
 

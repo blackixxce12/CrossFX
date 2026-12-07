@@ -379,8 +379,8 @@ the standing and the kept notices, the desktop alerts that wait for a window and
 diagnostics are put into words when they are shown, in the language in force then. When Settings or
 `--language` changes the language, `App::language_changed` makes the tray's labels, the browser
 summary and the notice that is up in the new language, its time and its button kept, or takes the
-notice down if its words cannot follow; the audio engine, which heard of the notice when it was
-raised, is not told again.
+notice down if its words cannot follow; the event stream (`--watch`, the D-Bus `Notice` signal),
+which was told when the notice was raised, is not told again.
 
 ### The virtual devices and the default devices
 
@@ -1526,11 +1526,15 @@ browser allows it, and by CrossFX otherwise.
   runs. A browser that records from a microphone is in a call and does not count. Fifteen seconds of
   such sound within thirty, with no question meanwhile, make `browser.script_silent` true: the modes
   are greyed as above, and a click says to reload the page (F5), to restart the browser or to
-  install the script again. With a rate mode in effect the same is said once after five seconds. The
-  first question of any script ends it. Nothing is judged in the server's first twenty seconds, when
-  a script may still be looking for it. Only who plays, how loud, and who records is read; nothing
-  of it is kept or logged (`crates/crossfx-app/src/app/speed/watch.rs`,
-  `crates/crossfx-audio/src/wasapi/browsers.rs`).
+  install the script again. With a rate mode in effect the same is said once after five seconds, and
+  not again until a mode is chosen again: in the window for twelve seconds, and on the desktop too
+  unless the window has the focus. The first question of any script ends it and takes the notice
+  down. The sites the script leaves alone (web messengers, games) and web players on Web Audio
+  cannot be told from a script that is gone: there the modes turn grey, and the notice may come
+  once, although the script works; the next page with a player it handles makes them ordinary.
+  Nothing is judged in the server's first twenty seconds, when a script may still be looking for it.
+  Only who plays, how loud, and who records is read; nothing of it is kept or logged
+  (`crates/crossfx-app/src/app/speed/watch.rs`, `crates/crossfx-audio/src/wasapi/browsers.rs`).
 - **What it needs:** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
   profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow
   User Scripts" switch turned on once (Opera: Developer mode as well). In Firefox, ScriptCat needs

@@ -131,10 +131,12 @@ every new key is written only when it is set.
 - **The speed modes are grey again when the browser script does not answer.** If a browser has been
   playing through CrossFX for about 15 seconds and no script has asked for the speed mode, a click
   on a mode says to reload the page with the player (F5), to restart the browser or to install the
-  script again; with a mode already chosen CrossFX says so once, after about five seconds of sound.
-  The buttons are ordinary again as soon as a script answers. A browser in a call does not count.
-  For this CrossFX looks at whether a browser plays sound, never at what it plays, and keeps
-  nothing of it. `--status --json` gains `speed_mode.browser.script_silent`.
+  script again; with a mode already chosen CrossFX says so once, after about five seconds of sound,
+  and on the desktop too unless its window is in front. The buttons are ordinary again as soon as a
+  script answers. A browser in a call does not count. On sites the script leaves alone (web
+  messengers, games, web players on Web Audio) the modes can turn grey too, until a page with
+  another player is open. For this CrossFX looks at whether a browser plays sound, never at what it
+  plays, and keeps nothing of it. `--status --json` gains `speed_mode.browser.script_silent`.
 - **After installing the browser script CrossFX says what comes next:** the install page, the window
   and Settings > Browser say to confirm the installation in the script manager, to reload the tabs
   with players (F5) and, if the speed does not change, to close the browser completely and open it
