@@ -1,6 +1,7 @@
-//! What the README says of the licences has to be what the tree ships: a packager reads its
-//! Licence section to tell which files carry terms other than CrossFX's own, and its lists of what
-//! the archive and the packages install beside `LICENSE`. A `.deb`'s packager reads
+//! What ARCHITECTURE.md says of the licences has to be what the tree ships: a packager reads its
+//! Licences and notices section to tell which files carry terms other than CrossFX's own, and its
+//! lists of what the archive and the packages install beside `LICENSE`. (The README's Licence
+//! section is a summary and points there.) A `.deb`'s packager reads
 //! `debian/copyright` instead, which has to give the artwork the holders the section gives it.
 //!
 //! The section has gone stale more than once. It counted two parts of the binary under licences
@@ -20,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 /// The files of `assets/images` that are the original's: FxSound LLC's interface artwork, taken
 /// across from `fxsound/Images` in its repository (`docs/spec/13-assets.md`). Every other image in
-/// the folder is one CrossFX drew to match, which the Licence section names.
+/// the folder is one CrossFX drew to match, which the Licences and notices section names.
 const ORIGINAL_IMAGES: [&str; 56] = [
     "Slider_Thumb.svg",
     "Slider_Thumb_blue.svg",
@@ -83,7 +84,7 @@ const ORIGINAL_IMAGES: [&str; 56] = [
 /// The notices of the faces of egui's `epaint_default_fonts` that eframe's `default_fonts` feature
 /// compiles into the binary (Ubuntu Light, Hack, egui's icons), by the names every package installs
 /// them under, and the files of `assets/fonts` they come from. They are not parts of the tree, so
-/// the Licence section counts them apart from the three it has.
+/// the Licences and notices section counts them apart from the three it has.
 const EGUI_FACE_NOTICES: [&str; 3] = ["UFL.ubuntu", "MIT.hack", "MIT.emoji-icons"];
 
 /// The generated notices of the Rust crates compiled into the binary, at the root of the tree and
@@ -106,19 +107,20 @@ fn text(relative: &str) -> String {
         .replace("\r\n", "\n")
 }
 
-/// `text` with every run of whitespace, line breaks included, made one space: the README is
+/// `text` with every run of whitespace, line breaks included, made one space: the document is
 /// wrapped by hand, and a name may be broken across two lines anywhere.
 fn flowing(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The README's Licence section: its heading and everything up to the next heading of its level.
-fn licence_section(readme: &str) -> &str {
-    let start = readme
-        .find("\n## Licence\n")
-        .expect("README.md has a Licence section")
+/// The Licences and notices section of ARCHITECTURE.md: its heading and everything up to the next
+/// heading of its level.
+fn licence_section(doc: &str) -> &str {
+    let start = doc
+        .find("\n## Licences and notices\n")
+        .expect("ARCHITECTURE.md has a Licences and notices section")
         + 1;
-    let section = &readme[start..];
+    let section = &doc[start..];
     let end = section.find("\n## ").map_or(section.len(), |end| end + 1);
     &section[..end]
 }
@@ -266,11 +268,11 @@ fn holders<'a>(stanzas: &'a [Stanza], path: &str) -> &'a str {
         .unwrap_or_else(|| panic!("no Files paragraph of debian/copyright covers {path}"))
 }
 
-/// The Licence section counts the parts of the tree compiled into the binary under licences of
-/// their own and names the notice of each, and the README's lists of what the archive's
+/// The Licences and notices section counts the parts of the tree compiled into the binary under licences of
+/// their own and names the notice of each, and its lists of what the archive's
 /// `share/doc/crossfx` and the packages' `/usr/share/licenses/crossfx` hold name each such part.
 #[test]
-fn the_readme_counts_and_names_the_notice_of_every_part_of_the_tree_under_a_licence_of_its_own() {
+fn the_architecture_doc_counts_and_names_the_notice_of_every_part_of_the_tree_under_a_licence_of_its_own() {
     let all = notices();
     for expected in EGUI_FACE_NOTICES {
         assert!(
@@ -290,8 +292,8 @@ fn the_readme_counts_and_names_the_notice_of_every_part_of_the_tree_under_a_lice
             "packaging/build-tarball.sh no longer installs {expected}: {notices:?}"
         );
     }
-    let readme = text("README.md");
-    let section = licence_section(&readme);
+    let doc = text("ARCHITECTURE.md");
+    let section = licence_section(&doc);
     let count = [
         "No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
     ]
@@ -301,23 +303,23 @@ fn the_readme_counts_and_names_the_notice_of_every_part_of_the_tree_under_a_lice
         flowing(section).contains(&format!(
             "{count} parts of the tree are under other licences"
         )),
-        "README.md's Licence section does not count the {} parts of the tree under other \
+        "ARCHITECTURE.md's Licences and notices section does not count the {} parts of the tree under other \
          licences, one for each notice in {notices:?}:\n{section}",
         notices.len()
     );
-    let archive = readme
+    let archive = doc
         .split_once("`share/doc/crossfx/` (")
         .and_then(|(_, rest)| rest.split_once(')'))
         .map(|(list, _)| list)
-        .expect("README.md says what the archive's share/doc/crossfx holds");
-    let packages = readme
+        .expect("ARCHITECTURE.md says what the archive's share/doc/crossfx holds");
+    let packages = doc
         .lines()
         .find(|line| line.starts_with("| `/usr/share/licenses/crossfx/` |"))
-        .expect("README.md says what /usr/share/licenses/crossfx holds");
+        .expect("ARCHITECTURE.md says what /usr/share/licenses/crossfx holds");
     for notice in &notices {
         assert!(
             section.contains(&format!("`{notice}`")),
-            "README.md's Licence section does not name {notice}:\n{section}"
+            "ARCHITECTURE.md's Licences and notices section does not name {notice}:\n{section}"
         );
         // COPYING.rnnoise is RNNoise's notice, OFL.manrope Manrope's.
         let part = notice.rsplit('.').next().expect("a name");
@@ -327,7 +329,7 @@ fn the_readme_counts_and_names_the_notice_of_every_part_of_the_tree_under_a_lice
         ] {
             assert!(
                 list.to_lowercase().contains(part),
-                "README.md leaves the licence of {part} out of what {what} holds: {list}"
+                "ARCHITECTURE.md leaves the licence of {part} out of what {what} holds: {list}"
             );
         }
     }
@@ -341,14 +343,14 @@ fn the_readme_counts_and_names_the_notice_of_every_part_of_the_tree_under_a_lice
 /// and the three faces 0.37.0 compiles in, each with its licence. With no such crate, it names
 /// none.
 #[test]
-fn the_readme_names_the_faces_egui_compiles_into_the_binary() {
-    let readme = text("README.md");
-    let section = flowing(licence_section(&readme));
+fn the_architecture_doc_names_the_faces_egui_compiles_into_the_binary() {
+    let doc = text("ARCHITECTURE.md");
+    let section = flowing(licence_section(&doc));
     let versions = locked_versions("epaint_default_fonts");
     if versions.is_empty() {
         assert!(
             !section.contains("epaint_default_fonts"),
-            "Cargo.lock has no epaint_default_fonts, and README.md's Licence section still names \
+            "Cargo.lock has no epaint_default_fonts, and ARCHITECTURE.md's Licences and notices section still names \
              its faces:\n{section}"
         );
         return;
@@ -356,7 +358,7 @@ fn the_readme_names_the_faces_egui_compiles_into_the_binary() {
     for version in &versions {
         assert!(
             section.contains(&format!("`epaint_default_fonts` {version}")),
-            "README.md's Licence section does not name epaint_default_fonts {version}, the one \
+            "ARCHITECTURE.md's Licences and notices section does not name epaint_default_fonts {version}, the one \
              Cargo.lock resolves; read which faces it compiles in, and say so:\n{section}"
         );
     }
@@ -369,7 +371,7 @@ fn the_readme_names_the_faces_egui_compiles_into_the_binary() {
     ] {
         assert!(
             section.contains(named),
-            "README.md's Licence section does not name {named}, of the faces egui compiles into \
+            "ARCHITECTURE.md's Licences and notices section does not name {named}, of the faces egui compiles into \
              the binary:\n{section}"
         );
     }
@@ -384,7 +386,7 @@ fn the_readme_names_the_faces_egui_compiles_into_the_binary() {
     ]) {
         assert!(
             section.contains(&format!("`{name}`")) && section.contains(&format!("`{file}`")),
-            "README.md's Licence section does not name {name} and {file}, the notice of a face \
+            "ARCHITECTURE.md's Licences and notices section does not name {name} and {file}, the notice of a face \
              egui compiles into the binary:\n{section}"
         );
         assert!(
@@ -437,11 +439,11 @@ fn debian_copyright_counts_every_part_of_the_original_it_carries_across() {
     }
 }
 
-/// The Licence section says whose the artwork in each folder of it is, by naming the folder: what
+/// The Licences and notices section says whose the artwork in each folder of it is, by naming the folder: what
 /// the original's repository gave and what CrossFX drew are told apart folder by folder, not
 /// given to one of them as a whole.
 #[test]
-fn the_readme_names_every_folder_of_artwork_the_tree_ships() {
+fn the_architecture_doc_names_every_folder_of_artwork_the_tree_ships() {
     let mut folders: Vec<String> = Vec::new();
     for file in artwork() {
         let folder = file.rsplit_once('/').map_or("", |(folder, _)| folder);
@@ -455,12 +457,12 @@ fn the_readme_names_every_folder_of_artwork_the_tree_ships() {
             "no artwork in {expected}: {folders:?}"
         );
     }
-    let readme = text("README.md");
-    let section = licence_section(&readme);
+    let doc = text("ARCHITECTURE.md");
+    let section = licence_section(&doc);
     for folder in &folders {
         assert!(
             section.contains(&format!("`{folder}")),
-            "README.md's Licence section does not say whose the artwork in {folder} is:\n{section}"
+            "ARCHITECTURE.md's Licences and notices section does not say whose the artwork in {folder} is:\n{section}"
         );
     }
 }
@@ -471,9 +473,9 @@ fn the_readme_names_every_folder_of_artwork_the_tree_ships() {
 /// one of `ORIGINAL_IMAGES` has to be named, and none of those; and each of those has to be
 /// there, so that the list stays the folder's.
 #[test]
-fn the_readme_names_each_image_crossfx_drew_and_none_of_the_originals() {
-    let readme = text("README.md");
-    let section = licence_section(&readme);
+fn the_architecture_doc_names_each_image_crossfx_drew_and_none_of_the_originals() {
+    let doc = text("ARCHITECTURE.md");
+    let section = licence_section(&doc);
     let images: Vec<String> = artwork()
         .iter()
         .filter_map(|path| path.strip_prefix("assets/images/"))
@@ -486,7 +488,7 @@ fn the_readme_names_each_image_crossfx_drew_and_none_of_the_originals() {
         );
         assert!(
             !section.contains(&format!("`{original}`")),
-            "README.md's Licence section names {original}, the original's, among the images \
+            "ARCHITECTURE.md's Licences and notices section names {original}, the original's, among the images \
              CrossFX drew:\n{section}"
         );
     }
@@ -496,18 +498,18 @@ fn the_readme_names_each_image_crossfx_drew_and_none_of_the_originals() {
     {
         assert!(
             section.contains(&format!("`{image}`")),
-            "assets/images/{image} is not one of the original's files, and README.md's Licence \
+            "assets/images/{image} is not one of the original's files, and ARCHITECTURE.md's Licence \
              section does not name it among the images CrossFX drew (were it the original's, it \
              would belong in ORIGINAL_IMAGES):\n{section}"
         );
     }
 }
 
-/// `debian/copyright`, which a `.deb`'s packager reads in place of the README, gives the artwork
+/// `debian/copyright`, which a `.deb`'s packager reads in place of that section, gives the artwork
 /// the holders the section gives it: FxSound LLC each of the original's images, and CrossFX's
 /// contributors alone everything else, the images CrossFX drew and its own icon.
 #[test]
-fn debian_copyright_gives_the_artwork_the_holders_the_readme_gives_it() {
+fn debian_copyright_gives_the_artwork_the_holders_the_architecture_doc_gives_it() {
     let stanzas = stanzas(&text("packaging/debian/copyright"));
     let mut wrong = Vec::new();
     for path in artwork() {
@@ -577,12 +579,12 @@ fn every_image_in_assets_images_is_used_by_the_source() {
 }
 
 /// The notices of the Rust crates compiled into the binary are a file of the tree, which every
-/// package installs, and the Licence section says so: what the file is, that it is generated from
+/// package installs, and the Licences and notices section says so: what the file is, that it is generated from
 /// `Cargo.lock` by a test, and the commands that compare it with `Cargo.lock` (after fetching
 /// every target's crates) and rewrite it. The archive's and the packages' lists
 /// name it too.
 #[test]
-fn the_readme_names_the_generated_notices_of_the_crates_and_how_they_are_kept_current() {
+fn the_architecture_doc_names_the_generated_notices_of_the_crates_and_how_they_are_kept_current() {
     assert!(
         notices().iter().any(|notice| notice == THIRD_PARTY),
         "packaging/build-tarball.sh no longer installs {THIRD_PARTY}"
@@ -591,8 +593,8 @@ fn the_readme_names_the_generated_notices_of_the_crates_and_how_they_are_kept_cu
         !text(THIRD_PARTY).trim().is_empty(),
         "{THIRD_PARTY} is empty"
     );
-    let readme = text("README.md");
-    let section = licence_section(&readme);
+    let doc = text("ARCHITECTURE.md");
+    let section = licence_section(&doc);
     let flat = flowing(section);
     for needed in [
         format!("`{THIRD_PARTY}`"),
@@ -603,25 +605,25 @@ fn the_readme_names_the_generated_notices_of_the_crates_and_how_they_are_kept_cu
     ] {
         assert!(
             flat.contains(&needed),
-            "README.md's Licence section does not mention {needed}:\n{section}"
+            "ARCHITECTURE.md's Licences and notices section does not mention {needed}:\n{section}"
         );
     }
-    let archive = readme
+    let archive = doc
         .split_once("`share/doc/crossfx/` (")
         .and_then(|(_, rest)| rest.split_once(')'))
         .map(|(list, _)| list)
-        .expect("README.md says what the archive's share/doc/crossfx holds");
-    let packages = readme
+        .expect("ARCHITECTURE.md says what the archive's share/doc/crossfx holds");
+    let packages = doc
         .lines()
         .find(|line| line.starts_with("| `/usr/share/licenses/crossfx/` |"))
-        .expect("README.md says what /usr/share/licenses/crossfx holds");
+        .expect("ARCHITECTURE.md says what /usr/share/licenses/crossfx holds");
     for (what, list) in [
         ("the archive's share/doc/crossfx", archive),
         ("/usr/share/licenses/crossfx", packages),
     ] {
         assert!(
             list.contains(THIRD_PARTY),
-            "README.md leaves {THIRD_PARTY} out of what {what} holds: {list}"
+            "ARCHITECTURE.md leaves {THIRD_PARTY} out of what {what} holds: {list}"
         );
     }
 }

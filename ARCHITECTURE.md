@@ -121,7 +121,7 @@ every crate depends on `crossfx-core` and on little else of ours.
 ## Building the packages
 
 Every [release](https://github.com/blackixxce12/CrossFX/releases) carries the packages below,
-built by CI; the [README](README.md#installing) says how to install them. This section is for
+built by CI; the [README](README.md#install) says how to install them. This section is for
 building them from a working tree. Build a real package rather than copying the binary around: it
 puts the presets, the `.desktop` entry, the icons and the systemd user unit where the desktop
 expects them, and your package manager takes all of it back out again. (The Windows packages are
@@ -535,9 +535,9 @@ timer and the DPC with `ExAllocatePool2`, which came with Windows 10 2004, while
 `fxvad.sys` imports only `ExAllocatePoolWithTag`. So the tag is the source as FxSound LLC published
 it, a copy of the tag as is is kept at `https://github.com/blackixxce12/fxsound-driver` and attached
 to every release that carries the driver as `fxsound-driver-v14.1.0.0-source.zip`, and no text of
-CrossFX may call the tag what the binary was "built from" or "compiled from", or its "exact source":
-`crates/crossfx-core/tests/fxvad_manifest.rs` and `release.yml` refuse those words in any paragraph
-that names the tag, the commit or `fxsound-driver`. FxSound LLC confirmed in fxsound-driver#10 that
+CrossFX may present the tag as the binary's own source: `crates/crossfx-core/tests/fxvad_manifest.rs`
+and `release.yml` refuse the usual wordings for that in any paragraph that names the tag, the commit
+or `fxsound-driver`. FxSound LLC confirmed in fxsound-driver#10 that
 the shipped binary (seven of its ten pool allocations ask for executable `NonPagedPool`) loads and
 runs on Windows 11 with Memory Integrity on; a later build with the fix would be an ordinary pin
 bump.
@@ -726,12 +726,14 @@ dependency audit) it runs:
 - **Windows tests, lint and the two Windows packages** (`windows`, `packages.yml`): the `.zip`,
   the setup program and the `.msi`; each installed, run (`crossfx --version`, `--self-test`) and
   uninstalled on a Windows Server 2025 runner by `packaging/windows/smoke-test.ps1`;
-- **the driver legs** (`windows-driver-legs`, `packaging/windows/driver-legs.ps1`): on an elevated
-  runner, from a clean state each, the helper's install, update, repair, remove and rollback against
-  a real devnode with a driver built from the fixture for CI only (a helper built with the CI-only
-  features `ci-faults` and `ci-server-accept`, which the published helper provably lacks), the
-  `.msi`'s legs, Restart Manager under the installers, and the crash-test leg. The attestation-signed
-  driver does not load on a runner, so the real driver's own checks are the gate's;
+- **the driver legs** (`windows-driver-legs`, `packaging/windows/driver-legs.ps1`): on a
+  throw-away elevated runner, from a clean state each, both installers silent with and without the
+  driver, the helper's install, adoption, update, repair, remove and rollback, a helper that cannot
+  start, a foreign devnode, Restart Manager under the installers, and the crash guard's restart.
+  Windows Server never loads the attestation-signed driver, so the legs run on CI-only builds of
+  the installers and the helper (`CiServerDriverTest`, and the helper's `ci-faults` and
+  `ci-server-accept` features) that no release carries, and prove that the published ones lack
+  them. The real driver's own checks are the release gate's;
 - **the browser script's tests** under the pinned Node.js (`scripts/browser-tests.sh`), and its
   **end-to-end run** in Playwright's own Chromium and Firefox builds, headless, with a sound server
   for a device clock;

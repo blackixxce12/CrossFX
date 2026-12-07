@@ -580,8 +580,9 @@ fn repo_text(relative: &str) -> Option<String> {
 
 /// The texts that name the driver's source to users (§12.3, §12.4, §6.2): `NOTICE.txt` is held by
 /// `notice_txt_agrees_with_the_manifest` above.
-const SOURCE_TEXTS: [&str; 4] = [
+const SOURCE_TEXTS: [&str; 5] = [
     "README.md",
+    "ARCHITECTURE.md",
     "NOTICE",
     "packaging/windows/README.txt",
     "CHANGELOG.md",

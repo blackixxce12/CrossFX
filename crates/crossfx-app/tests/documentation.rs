@@ -1,12 +1,12 @@
-//! What the README and the manual tell a script to type has to do what they say it does.
+//! What ARCHITECTURE.md and the manual tell a script to type has to do what they say it does.
 //!
-//! The one case held here was found by the 0.4.0 live check on a private session bus: both told
-//! a status bar to read the program's `Power` property with `busctl --user --auto-start=no
-//! get-property …` so that polling would not start it again after the user quit it. On
-//! systemd 262 `busctl` honours `--auto-start=no` for `call` only; `get-property` and `introspect`
-//! send their message without `NO_AUTO_START`, and the bus started the program on the first poll.
-//! The documented read is a `call` of `org.freedesktop.DBus.Properties.Get`, which does carry the
-//! flag.
+//! The one case held here was found by the 0.4.0 live check on a private session bus: the README
+//! (then) and the manual both told a status bar to read the program's `Power` property with
+//! `busctl --user --auto-start=no get-property …` so that polling would not start it again after
+//! the user quit it. On systemd 262 `busctl` honours `--auto-start=no` for `call` only;
+//! `get-property` and `introspect` send their message without `NO_AUTO_START`, and the bus started
+//! the program on the first poll. The documented read is a `call` of
+//! `org.freedesktop.DBus.Properties.Get`, which does carry the flag.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,10 +35,11 @@ fn commands_of(relative: &str) -> String {
         .join(" ")
 }
 
-/// The README (docs) and `packaging/crossfx.1` (packaging) under CrossFX's names.
+/// ARCHITECTURE.md (docs, where the scripting section lives since item 3.11) and `packaging/crossfx.1`
+/// (packaging) under CrossFX's names.
 #[test]
 fn the_documented_way_to_read_a_property_never_starts_crossfx() {
-    for document in ["README.md", "packaging/crossfx.1"] {
+    for document in ["ARCHITECTURE.md", "packaging/crossfx.1"] {
         let commands = commands_of(document);
         for ignores_the_flag in ["--auto-start=no get-property", "--auto-start=no introspect"] {
             assert!(
