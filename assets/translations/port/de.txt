@@ -453,3 +453,8 @@ countries: de at ch
 "Keep" = "So lassen"
 "Switch spatial sound off there." = "Schalten Sie dort den räumlichen Sound aus."
 "Switch Voice Clarity off there." = "Schalten Sie dort Voice Clarity aus."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "Das Skript im Browser antwortet nicht. Laden Sie die Seite mit dem Player neu (F5) oder starten Sie den Browser neu. Wurde das Skript entfernt, installieren Sie es erneut."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Bestätigen Sie die Installation in Ihrem Skriptmanager und laden Sie dann die Tabs mit Playern neu (F5). Ändert sich die Geschwindigkeit nicht, schließen Sie den Browser vollständig und öffnen Sie ihn erneut."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "die Tabs mit Playern wurden nach der Installation neu geladen (F5); falls das nicht reicht, wurde der Browser vollständig geschlossen und neu geöffnet."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Das Skript funktioniert (%s, Version %s). Laden Sie die Tabs mit Playern neu (F5). Sie können diese Seite schließen."
+"Hide to the tray" = "In den Systembereich ausblenden"

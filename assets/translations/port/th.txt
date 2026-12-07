@@ -451,3 +451,8 @@ countries: th
 "Keep" = "คงไว้ตามเดิม"
 "Switch spatial sound off there." = "ปิดเสียงเชิงพื้นที่ที่นั่น"
 "Switch Voice Clarity off there." = "ปิด Voice Clarity ที่นั่น"
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "สคริปต์ในเบราว์เซอร์ไม่ตอบสนอง ให้โหลดหน้าที่มีเครื่องเล่นใหม่ (F5) หรือเริ่มเบราว์เซอร์ใหม่ หากลบสคริปต์ไปแล้ว ให้ติดตั้งอีกครั้ง"
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "ยืนยันการติดตั้งในตัวจัดการสคริปต์ แล้วโหลดแท็บที่มีเครื่องเล่นใหม่ (F5) หากความเร็วไม่เปลี่ยน ให้ปิดเบราว์เซอร์ให้หมดแล้วเปิดใหม่อีกครั้ง"
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "โหลดแท็บที่มีเครื่องเล่นใหม่หลังติดตั้งแล้ว (F5) หากยังไม่พอ ให้ปิดเบราว์เซอร์ให้หมดแล้วเปิดใหม่"
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "สคริปต์ทำงานแล้ว (%s, รุ่น %s) โหลดแท็บที่มีเครื่องเล่นใหม่ (F5) คุณปิดหน้านี้ได้"
+"Hide to the tray" = "ซ่อนไปที่ถาดระบบ"

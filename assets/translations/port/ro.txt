@@ -453,3 +453,8 @@ countries: ro
 "Keep" = "Lăsați așa"
 "Switch spatial sound off there." = "Dezactivați acolo sunetul spațial."
 "Switch Voice Clarity off there." = "Dezactivați acolo Voice Clarity."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "Scriptul din browser nu răspunde. Reîncărcați pagina cu playerul (F5) sau reporniți browserul. Dacă scriptul a fost eliminat, instalați-l din nou."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Confirmați instalarea în managerul de scripturi, apoi reîncărcați filele cu playere (F5). Dacă viteza nu se schimbă, închideți complet browserul și deschideți-l din nou."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "filele cu playere au fost reîncărcate după instalare (F5); dacă nu ajunge, browserul a fost închis complet și deschis din nou."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Scriptul funcționează (%s, versiunea %s). Reîncărcați filele cu playere (F5). Puteți închide această pagină."
+"Hide to the tray" = "Ascunde în bara de sistem"

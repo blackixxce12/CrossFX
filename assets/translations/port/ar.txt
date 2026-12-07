@@ -453,3 +453,8 @@ countries: EG sa
 "Keep" = "إبقاء كما هو"
 "Switch spatial sound off there." = "أوقف الصوت المكاني هناك."
 "Switch Voice Clarity off there." = "أوقف Voice Clarity هناك."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "السكربت في المتصفح لا يستجيب. أعد تحميل الصفحة التي فيها المشغّل (F5) أو أعد تشغيل المتصفح. إذا حُذف السكربت، فثبّته من جديد."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "أكّد التثبيت في مدير السكربتات، ثم أعد تحميل علامات التبويب التي فيها مشغلات (F5). إذا لم تتغير السرعة، فأغلق المتصفح تمامًا ثم افتحه من جديد."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "أُعيد تحميل علامات التبويب التي فيها مشغلات بعد التثبيت (F5)؛ وإن لم يكفِ ذلك، أُغلق المتصفح تمامًا ثم فُتح من جديد."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "السكربت يعمل (%s، الإصدار %s). أعد تحميل علامات التبويب التي فيها مشغلات (F5). يمكنك إغلاق هذه الصفحة."
+"Hide to the tray" = "إخفاء في شريط النظام"

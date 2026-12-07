@@ -451,3 +451,8 @@ countries: cz
 "Keep" = "Nechat tak"
 "Switch spatial sound off there." = "Vypněte tam prostorový zvuk."
 "Switch Voice Clarity off there." = "Vypněte tam Voice Clarity."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "Skript v prohlížeči neodpovídá. Znovu načtěte stránku s přehrávačem (F5) nebo prohlížeč restartujte. Pokud byl skript odstraněn, nainstalujte ho znovu."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Potvrďte instalaci ve správci skriptů a pak znovu načtěte karty s přehrávači (F5). Pokud se rychlost nemění, prohlížeč úplně zavřete a znovu otevřete."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "karty s přehrávači jsou po instalaci znovu načteny (F5); pokud to nestačí, prohlížeč je úplně zavřen a znovu otevřen."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Skript funguje (%s, verze %s). Znovu načtěte karty s přehrávači (F5). Tuto stránku můžete zavřít."
+"Hide to the tray" = "Skrýt do oznamovací oblasti"

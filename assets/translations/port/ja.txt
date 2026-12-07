@@ -451,3 +451,8 @@ countries: ja
 "Keep" = "そのままにする"
 "Switch spatial sound off there." = "そこで立体音響をオフにしてください。"
 "Switch Voice Clarity off there." = "そこで Voice Clarity をオフにしてください。"
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "ブラウザー内のスクリプトが応答していません。プレーヤーのあるページを再読み込みするか（F5）、ブラウザーを再起動してください。スクリプトを削除した場合は、もう一度インストールしてください。"
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "スクリプトマネージャーでインストールを承認してから、プレーヤーのあるタブを再読み込みしてください（F5）。速度が変わらない場合は、ブラウザーを完全に終了してから開き直してください。"
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "インストール後にプレーヤーのあるタブを再読み込みしたこと（F5）。それでも足りない場合は、ブラウザーを完全に終了して開き直したこと"
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "スクリプトは動作しています（%s、バージョン %s）。プレーヤーのあるタブを再読み込みしてください（F5）。このページは閉じてかまいません。"
+"Hide to the tray" = "トレイに隠す"

@@ -452,3 +452,8 @@ countries: tr
 "Keep" = "Olduğu gibi bırak"
 "Switch spatial sound off there." = "Uzamsal sesi orada kapatın."
 "Switch Voice Clarity off there." = "Voice Clarity özelliğini orada kapatın."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "Tarayıcıdaki betik yanıt vermiyor. Oynatıcının bulunduğu sayfayı yenileyin (F5) veya tarayıcıyı yeniden başlatın. Betik kaldırıldıysa yeniden yükleyin."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Yüklemeyi komut dosyası yöneticinizde onaylayın, ardından oynatıcı içeren sekmeleri yenileyin (F5). Hız değişmezse tarayıcıyı tamamen kapatıp yeniden açın."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "oynatıcı içeren sekmeler yüklemeden sonra yenilendi (F5); bu yetmezse tarayıcı tamamen kapatılıp yeniden açıldı."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Komut dosyası çalışıyor (%s, sürüm %s). Oynatıcı içeren sekmeleri yenileyin (F5). Bu sayfayı kapatabilirsiniz."
+"Hide to the tray" = "Sistem tepsisine gizle"

@@ -452,3 +452,8 @@ countries: vn
 "Keep" = "Giữ nguyên"
 "Switch spatial sound off there." = "Hãy tắt âm thanh không gian ở đó."
 "Switch Voice Clarity off there." = "Hãy tắt Voice Clarity ở đó."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "Tập lệnh trong trình duyệt không phản hồi. Hãy tải lại trang có trình phát (F5) hoặc khởi động lại trình duyệt. Nếu tập lệnh đã bị xóa, hãy cài đặt lại."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Hãy xác nhận việc cài đặt trong trình quản lý tập lệnh, rồi tải lại các thẻ có trình phát (F5). Nếu tốc độ không thay đổi, hãy đóng hoàn toàn trình duyệt rồi mở lại."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "các thẻ có trình phát đã được tải lại sau khi cài đặt (F5); nếu vẫn chưa đủ, trình duyệt đã được đóng hoàn toàn rồi mở lại."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Tập lệnh hoạt động (%s, phiên bản %s). Hãy tải lại các thẻ có trình phát (F5). Bạn có thể đóng trang này."
+"Hide to the tray" = "Ẩn vào khay hệ thống"

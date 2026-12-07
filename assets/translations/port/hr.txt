@@ -454,3 +454,8 @@ countries: HR
 "Keep" = "Ostavi kako jest"
 "Switch spatial sound off there." = "Ondje isključite prostorni zvuk."
 "Switch Voice Clarity off there." = "Ondje isključite Voice Clarity."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "Skripta u pregledniku ne odgovara. Ponovno učitajte stranicu s playerom (F5) ili ponovno pokrenite preglednik. Ako je skripta uklonjena, instalirajte je ponovno."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Potvrdite instalaciju u upravitelju skripti, zatim ponovno učitajte kartice s playerima (F5). Ako se brzina ne mijenja, potpuno zatvorite preglednik i ponovno ga otvorite."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "kartice s playerima ponovno su učitane nakon instalacije (F5); ako to nije dovoljno, preglednik je potpuno zatvoren i ponovno otvoren."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Skripta radi (%s, verzija %s). Ponovno učitajte kartice s playerima (F5). Ovu stranicu možete zatvoriti."
+"Hide to the tray" = "Sakrij u sustavsku traku"

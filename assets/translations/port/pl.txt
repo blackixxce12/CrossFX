@@ -452,3 +452,8 @@ countries: pl
 "Keep" = "Zostaw bez zmian"
 "Switch spatial sound off there." = "Wyłącz tam dźwięk przestrzenny."
 "Switch Voice Clarity off there." = "Wyłącz tam Voice Clarity."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "Skrypt w przeglądarce nie odpowiada. Odśwież stronę z odtwarzaczem (F5) lub uruchom przeglądarkę ponownie. Jeśli skrypt został usunięty, zainstaluj go ponownie."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Potwierdź instalację w menedżerze skryptów, potem odśwież karty z odtwarzaczami (F5). Jeśli prędkość się nie zmienia, zamknij przeglądarkę całkowicie i otwórz ją ponownie."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "karty z odtwarzaczami zostały odświeżone po instalacji (F5); jeśli to nie wystarcza, przeglądarka została całkowicie zamknięta i otwarta ponownie."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Skrypt działa (%s, wersja %s). Odśwież karty z odtwarzaczami (F5). Możesz zamknąć tę stronę."
+"Hide to the tray" = "Ukryj w zasobniku systemowym"

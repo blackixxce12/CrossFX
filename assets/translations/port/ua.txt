@@ -452,3 +452,8 @@ countries: ua
 "Keep" = "Залишити як є"
 "Switch spatial sound off there." = "Вимкніть там просторовий звук."
 "Switch Voice Clarity off there." = "Вимкніть там Voice Clarity."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "Скрипт у браузері не відповідає. Перезавантажте сторінку з плеєром (F5) або перезапустіть браузер. Якщо скрипт видалено, встановіть його знову."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "Підтвердьте встановлення в менеджері скриптів, потім перезавантажте вкладки з плеєрами (F5). Якщо швидкість не змінюється, повністю закрийте браузер і відкрийте його знову."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "вкладки з плеєрами перезавантажено після встановлення (F5); якщо цього замало, браузер повністю закрито й відкрито знову."
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "Скрипт працює (%s, версія %s). Перезавантажте вкладки з плеєрами (F5). Цю сторінку можна закрити."
+"Hide to the tray" = "Сховати в системний лоток"

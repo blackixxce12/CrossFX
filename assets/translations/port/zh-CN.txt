@@ -452,3 +452,8 @@ countries: cn sg
 "Keep" = "保持原样"
 "Switch spatial sound off there." = "请在那里关闭空间音效。"
 "Switch Voice Clarity off there." = "请在那里关闭 Voice Clarity。"
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "浏览器中的脚本没有响应。请重新加载带播放器的页面（F5），或重新启动浏览器。如果脚本已被删除，请重新安装。"
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "请在脚本管理器中确认安装，然后重新加载有播放器的标签页（F5）。如果速度没有变化，请完全关闭浏览器后再重新打开。"
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "安装后已重新加载有播放器的标签页（F5）；如果这还不够，已完全关闭并重新打开浏览器。"
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "脚本运行正常（%s，版本 %s）。请重新加载有播放器的标签页（F5）。你可以关闭此页面。"
+"Hide to the tray" = "隐藏到托盘"

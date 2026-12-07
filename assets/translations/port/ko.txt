@@ -451,3 +451,8 @@ countries: kr
 "Keep" = "그대로 두기"
 "Switch spatial sound off there." = "그곳에서 공간 음향을 끄세요."
 "Switch Voice Clarity off there." = "그곳에서 Voice Clarity를 끄세요."
+"The browser script does not answer. Reload the page with the player (F5) or restart the browser. If the script was removed, install it again." = "브라우저의 스크립트가 응답하지 않습니다. 플레이어가 있는 페이지를 새로 고치거나(F5) 브라우저를 다시 시작하세요. 스크립트를 삭제했다면 다시 설치하세요."
+"Confirm the installation in your script manager, then reload the tabs with players (F5). If the speed does not change, close the browser completely and open it again." = "스크립트 관리자에서 설치를 확인한 다음, 플레이어가 있는 탭을 새로 고치세요(F5). 속도가 바뀌지 않으면 브라우저를 완전히 닫았다가 다시 여세요."
+"the tabs with players are reloaded after installing (F5); if that is not enough, the browser has been closed completely and opened again." = "설치 후 플레이어가 있는 탭을 새로 고쳤는지(F5), 그래도 안 되면 브라우저를 완전히 닫았다가 다시 열었는지"
+"The script works (%s, revision %s). Reload the tabs with players (F5). You can close this page." = "스크립트가 작동합니다(%s, 버전 %s). 플레이어가 있는 탭을 새로 고치세요(F5). 이 페이지는 닫아도 됩니다."
+"Hide to the tray" = "트레이로 숨기기"
