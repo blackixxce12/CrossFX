@@ -65,6 +65,18 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.1.1" date="2026-12-08">
+      <description>
+        <p>
+          Global keyboard shortcuts, an update check that runs only if you allow it, a diagnostics
+          file for a bug report and a double-click that resets a slider. The sound returns to a
+          monitor, a dock or a headset that went to sleep and came back. On Windows, CrossFX says
+          when the speakers it plays to are muted and where to switch spatial sound on. The speed
+          buttons show when the browser script does not answer.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.1.0" date="2026-12-07">
       <description>
         <p>

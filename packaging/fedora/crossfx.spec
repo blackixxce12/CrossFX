@@ -49,7 +49,7 @@
 # into CrossFX-<version>: that is srcname, which %%prep gives %%autosetup.
 %global srcname CrossFX
 Name:           crossfx
-Version:        1.1.0
+Version:        1.1.1
 Release:        1%{?dist}
 Summary:        System-wide audio enhancement: EQ, ambience, surround, bass and dynamic boost
 
@@ -408,6 +408,12 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Tue Dec 08 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.1-1
+- Update to 1.1.1: global keyboard shortcuts through the desktop's portal, an update check that is
+  off until it is switched on, a saved diagnostics file, a double-click that resets a slider, and the
+  sound back on a device that went away and returned
+- curl is an optional dependency: only the update check uses it
+
 * Mon Dec 07 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.0-1
 - Update to 1.1.0: speed modes for web players, per-lane ring counters in the status document;
   for Windows, FxSound LLC's driver in the installers, a sound-mode selector, echo cancellation for

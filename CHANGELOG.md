@@ -5,7 +5,7 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.1] — 2026-12-08
 
 CrossFX 1.1.1 is a release of fixes and comforts. It adds global keyboard shortcuts, an update check
 that runs only if you allow it, a diagnostics file you can save for a bug report, a double-click
