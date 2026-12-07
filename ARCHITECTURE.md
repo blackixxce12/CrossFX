@@ -65,7 +65,9 @@ the original, and where the original is defective 0.4.0 fixes it rather than cop
 
 ## Requirements
 
-To build, on either system: Rust 1.100.0 (edition 2024).
+To build, on either system: Rust 1.100.0 or newer (edition 2024). `rust-toolchain.toml` pins 1.100.1,
+which rustup installs by itself; `rust-version` in `Cargo.toml` is the floor a distribution's own
+rustc must reach.
 
 **Linux**
 
@@ -846,7 +848,9 @@ over the named pipe `\\.\pipe\crossfx-<user SID>`, which only your account can o
 also the single-instance lock, so `crossfx --status --json`, `--watch`, `--power=off` and the rest
 work as on Linux. There is no D-Bus on Windows.
 `crossfx.exe` is a program with a window; started from a terminal it attaches to that console to
-print what its command line has to say.
+print what its command line has to say. Its log goes there too, through a relay that always reads
+and drops what a 1 MiB backlog cannot hold, so that a pipe nobody reads, such as the one Windows
+PowerShell 5.1 gives `2> file`, never stops the program.
 
 **Keyboard shortcuts** are set in Settings > General > Keyboard shortcuts; none is set until you set
 one. Click a row, or press Enter in it, and press the keys: a letter or a digit with at least two of
@@ -863,6 +867,16 @@ messages, installs no keyboard hook, and releases its own chords. The file keeps
 `previous_preset`, `next_output` and `next_speed_mode`. Each runs the option of the same meaning
 (`--toggle-power`, `--toggle-window`, `--next-preset`, `--prev-preset`, `--next-output`,
 `--next-speed-mode`), which any tool that binds a key to a command can run too.
+
+**A settings or applications file that another program holds at the start** (an antivirus, a backup
+tool, an editor) is neither read nor overwritten: the session starts from the defaults, says so, and
+each save merges what the session changed into the user's file as it is then
+(`crates/crossfx-core/src/held.rs`). `apps.toml`'s store keeps a journal of its operations, an
+application seen, a preset set, a rule forgotten or renamed, and repeats each on the user's file
+once, so an application that was only seen keeps its presets and a preset set for one direction
+leaves the other's. `settings.toml` merges entry by entry, so one changed thing changes only that
+thing, and what CrossFX did by itself, the devices its priority list learns and the first volume it
+sees on a device, is no change of the user's and cannot replace the user's entry.
 
 **Language.** The interface language is the first language in the list of preferred languages
 (Windows Settings > Time & language) that CrossFX has a translation table for, the rule Windows
@@ -1330,7 +1344,11 @@ original FxSound LLC» = Interface, as in the original, the first waits for chan
 for none. A new preset's name is cut to the 126 bytes the original FxSound for Windows reads a name
 in (63 Cyrillic letters), and a line break or a tab in it becomes a space. Saving over one of your
 presets writes the file it was listed from, whatever that file is called, such as a preset file you
-copied in by hand.
+copied in by hand. Unsaved edits of a preset whose name is another file's 8.3 short name (the
+file system gives `Rock Collection.fac` the alias `ROCKCO~1.fac`, and a preset named `ROCKCO~1`
+would be that file) go to `AutoSave/Short names/`, which 1.1.0 ignores, so that the alias cannot
+take them; on Linux a FAT stick's aliases are found from the directory's listing. **Export Presets**
+asks about overwriting only where the folder really has that file.
 **Reset presets** in Settings asks first, then discards every unsaved change and keeps your saved
 presets. `max_user_presets` in the settings file allows 10 to 1000 presets.
 
@@ -1752,7 +1770,9 @@ point says otherwise; what is different on Windows is in
   a monitor asleep, a dock, a headset switched off — is played to again once it is back, however
   low it ranks, unless another was picked or a better-ranked one arrived meanwhile. On Windows a lane
   on a monitor's audio waits 2.5 s in silence for it, and after a wake any lane waits up to 5 s for
-  the device that went with the sleep, before another one plays.
+  the device that went with the sleep, before another one plays
+  ([`docs/1.1.0-windows-audio.md`](docs/1.1.0-windows-audio.md) has the rules and the first start's
+  guess at the device you hear).
   *Follow the system's default device*, which the original does not have (its issue #629),
   hands that choice back to the desktop's sound settings and keeps the list for later: a device
   picked there moves the lane and CrossFX stays the default, even after a device was picked in

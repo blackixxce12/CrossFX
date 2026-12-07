@@ -72,6 +72,19 @@ priority list; set on the device a lane is on, it takes over at once. A renamed
 preset takes its devices with it; a device whose preset was deleted keeps the
 preset the lane is running when it comes back.
 .PP
+A device a lane was on that goes by itself, such as a monitor that sleeps, a
+dock that is undocked or a headset that is switched off, gets the lane back when
+it can be heard again, however long it was away and however low it ranks in the
+priority list, unless a device was picked in CrossFX or on the desktop
+meanwhile, or one that ranks above it arrived. On Windows a lane on a monitor's
+audio (HDMI or DisplayPort, however it is connected) waits 2.5 seconds in
+silence for it before the sound moves to another device, and after the PC wakes
+each lane waits up to 5 seconds, once, for the device that went with the sleep.
+A pick, another sound mode
+.RB ( \-\-audio\-mode ),
+the power off and the lane switched off end a wait, and nothing is waited for
+while the lane would not play anyway.
+.PP
 Run with no options,
 .B crossfx
 starts and shows its window, unless it was last quit with its window hidden to
@@ -893,6 +906,16 @@ does, for the
 .B browser_server
 line. The
 exit status is 0 if and only if every check that was not skipped passed.
+.IP
+Settings \(-> Help \(-> Save diagnostics... writes what a bug report needs into
+one text file, where the user says: the versions, the kind of installation, what
+.B \-\-status \-\-json
+and
+.B \-\-self\-test
+say, the audio devices with their states and roles, the last panic and the end
+of the crash guard's log. The home directory's path, account SIDs and anything
+that looks like a secret are taken out, the settings files are not in it, and
+nothing is sent anywhere.
 .TP
 .B \-\-quit
 Quit the running instance, autosaving a modified preset first.

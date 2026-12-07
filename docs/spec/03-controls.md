@@ -1351,7 +1351,8 @@ write is cheap enough to do on every drag frame (the original writes on every `v
 14. **Right-click-to-reset is undiscoverable and undocumented in the UI** (no tooltip mentions it,
     §3.5). Consider adding a visible affordance (a small reset glyph on hover) in the Linux port,
     or at least mention it in the tooltip text. *Resolved in 0.4.0 (audit R9): every slider's
-    tooltip names the right-click reset, and the effect sliders now reset to 0.*
+    tooltip names the right-click reset, and the effect sliders now reset to 0. Since 1.1.1 a
+    double-click resets too, and the tooltips say "Right-click or double-click to reset".*
 15. **Theme switching re-creates every `Drawable` from SVG** (`FxPowerButton.cpp:62-67`,
     `FxTheme.cpp:99-102`) and `FxBalanceSlider` re-parses its thumb on *every value change*
     (`FxBalanceSlider.cpp:154-155`). Cache aggressively in Rust; a naive `resvg` call per frame
