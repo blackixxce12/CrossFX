@@ -28,6 +28,10 @@
   <a href="#more-documentation">Documentation</a>
 </p>
 
+<p align="center">
+  <img src="docs/images/main-window.png" alt="CrossFX's main window: the four speed modes and the power button in the title bar, the preset list and the pickers for the speakers and the microphone, the spectrum, the five effect sliders (Clarity, Ambience, Surround Sound, Dynamic Boost, Bass Boost) and the ten-band equalizer" width="720">
+</p>
+
 CrossFX is a native port of [FxSound](https://www.fxsound.com), written in Rust, for **Linux**
 (PipeWire, Wayland) and **Windows 10 and 11**. It is free software, under the AGPL. It is an
 independent community project, not affiliated with FxSound LLC, the makers of the original; it has
@@ -268,7 +272,7 @@ its recording side.
 
 ## Speed modes in the browser
 
-![Settings > Browser: the "Show the speed modes" box, the Slowed, Speed and Slowed + Reverb selector with its quick speeds and the sliders for the speed and the reverb strength, the "Remember the speed mode" box and the script's status, "The browser script has not connected yet"](docs/images/speed-modes.png)
+![Settings > Browser: the "Show the speed modes" box, the Slowed, Speed and Slowed + Reverb selector with its quick speeds and the sliders for the speed and the reverb strength, the "Remember the speed mode" box and the script's status, "Connected, script revision 4"](docs/images/speed-modes.png)
 
 The speed modes play tracks in web players slower or faster, as the "slowed" and "sped up" versions
 of songs are made, the pitch moving with the speed: **Normal**, **Slowed** (0.85×), **Speed**
