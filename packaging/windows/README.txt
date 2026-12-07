@@ -100,6 +100,25 @@ FxSound LLC's driver, which the setup program and the .msi can install, is attes
 through Microsoft; what SmartScreen and Smart App Control react to are CrossFX's own unsigned
 files.
 
+THE SETUP PROGRAM'S CHOICES
+
+The tasks page of the setup program has a group, "Shortcuts and start-up", with three boxes: "Add
+CrossFX to the Start menu" (ticked), "Create a desktop shortcut" and "Start CrossFX with Windows"
+(neither ticked). The shortcuts are made for every account on the computer, and uninstalling
+CrossFX removes both. "Start CrossFX with Windows" does, for the account that runs the setup, what
+Settings > General > Launch on system startup does: CrossFX then starts hidden, in the tray, when
+that account logs in, and the same switch in Settings turns it off again. An unticked box never
+removes anything: running the setup over an installed CrossFX keeps the shortcuts and the automatic
+start that you have, and does not bring back an automatic start you switched off since. The
+driver's own box, below that group, is described above.
+
+A silent install of the setup program makes the Start menu shortcut and nothing else unless it is
+asked, by task name, in one list: /MERGETASKS="fxvad,desktopicon,autostart" installs the driver
+(fxvad), makes the desktop shortcut (desktopicon) and switches on starting with Windows
+(autostart). Name only the ones you want, and put !startmenuicon in the list to leave the Start menu
+shortcut out. A silent install of the .msi makes the Start menu shortcut and installs the driver
+only with ADDLOCAL=ALL.
+
 THE MICROPHONE
 
 The microphone has a lane of its own, which needs a virtual cable: CrossFX writes the processed
@@ -126,16 +145,22 @@ small script CrossFX gives the browser. Requires Tampermonkey or Violentmonkey (
 browser profile). ScriptCat should work but is not officially supported: it has not been checked
 yet. Install the script once with Settings > Browser > Install the browser script... and press
 Install in the manager; in Chrome, Edge, Brave and the other Chromium browsers, also turn on the
-manager's "Allow User Scripts" switch once. The same page sets each mode's speed, the reverb
-strength, whether the mode is remembered after a restart, and whether the speed modes are shown
-at all. With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or 25463)
-for its browser script; nothing is reachable from the network and nothing leaves the computer.
-In Tampermonkey and Violentmonkey the script never updates itself from that port. Greasemonkey
-is not supported. CrossFX answers only programs of your own account: a browser started as
-administrator while CrossFX is not may get no answer and play at normal speed, so start both the
-same way. To remove the script, delete "CrossFX speed modes" in the manager: uninstalling CrossFX
-does not remove it (players then play at normal speed). The script's key, browser.toml in
-%LOCALAPPDATA%\CrossFX, stays behind on purpose, like the settings.
+manager's "Allow User Scripts" switch once. Until the script has connected for the first time,
+Slowed, Speed and Slowed + Reverb are grey in the title bar, the Lite view's menu and the tray: a
+click on one does not choose it but says that the script is to be installed and offers the button
+for it (the tray has an "Install the browser script..." item), and the script connects the first
+time a page with a player is open in a browser that has it. From then on the buttons are ordinary,
+with no restart; a mode set with --speed-mode, or remembered from the last run, is shown as chosen
+all the same. The same page sets each mode's speed, the reverb strength, whether the mode is
+remembered after a restart, and whether the speed modes are shown at all. With speed modes in use
+CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or 25463) for its browser script; nothing is
+reachable from the network and nothing leaves the computer. In Tampermonkey and Violentmonkey the
+script never updates itself from that port. Greasemonkey is not supported. CrossFX answers only
+programs of your own account: a browser started as administrator while CrossFX is not may get no
+answer and play at normal speed, so start both the same way. To remove the script, delete "CrossFX
+speed modes" in the manager: uninstalling CrossFX does not remove it (players then play at normal
+speed). The script's key, browser.toml in %LOCALAPPDATA%\CrossFX, stays behind on purpose, like the
+settings.
 
 WHAT IS IN THIS FOLDER
 
@@ -161,9 +186,10 @@ WHAT IS IN THIS FOLDER
 
 The setup program and the .msi install CrossFX into Program Files, and only there, for every
 account on the computer; it can be uninstalled from the list of installed apps in Windows Settings.
-Uninstalling removes what CrossFX keeps for itself in %LOCALAPPDATA%\CrossFX (the notifications'
-icon, the crash guard's restart mark and logs, the last crash report, the level CrossFX left on
-the FxSound device, unfinished temporary files). It keeps your settings in %APPDATA%\CrossFX and,
+Uninstalling removes the shortcuts, the start-up entry of the account that uninstalls and what
+CrossFX keeps for itself in %LOCALAPPDATA%\CrossFX (the notifications' icon, the crash guard's
+restart mark and logs, the last crash report, the level CrossFX left on the FxSound device,
+unfinished temporary files). It keeps your settings in %APPDATA%\CrossFX and,
 in %LOCALAPPDATA%\CrossFX, the files that hold your own choices: the browser script's key
 (browser.toml) and the record of the default devices (claimed-defaults.toml,
 fxvad-defaults-done.toml). An upgrade keeps everything. The setup program asks whether to remove
@@ -287,11 +313,31 @@ Windows» > «Управление приложениями и браузеро�
 включить без переустановки системы. Пока она включена, CrossFX не работает.
 
 Если после блокировки CrossFX пропал звук, снова выберите свои динамики в «Параметры > Система >
-Звук».
+Звук» (в новых сборках Windows 11 приложение «Параметры» называется «Настройки»).
 
 Драйвер FxSound LLC, который могут установить установщик и .msi, подписан Microsoft (подпись
 аттестации); SmartScreen и интеллектуальное управление приложениями реагируют на собственные
 неподписанные файлы CrossFX.
+
+ВЫБОР В ПРОГРАММЕ УСТАНОВКИ
+
+На странице задач программы установки есть группа «Ярлыки и автозагрузка» с тремя флажками:
+«Добавить CrossFX в меню „Пуск“» (отмечен), «Создать ярлык на рабочем столе» и «Запускать CrossFX
+вместе с Windows» (не отмечены). Ярлыки создаются для всех учётных записей компьютера, и при
+удалении CrossFX исчезают оба. Флажок «Запускать CrossFX вместе с Windows» делает для учётной
+записи, из которой запущена установка, то же, что переключатель «Настройки > Общие >
+Автоматически запускать при входе в систему»: при входе этой учётной записи CrossFX запускается
+скрыто, в трее, а тем же переключателем в настройках автозапуск выключается. Снятый флажок никогда
+ничего не удаляет: при установке поверх CrossFX сохраняются ярлыки и автозапуск, которые у вас уже
+есть, а автозапуск, выключенный вами позже, заново не включается. Флажок драйвера, расположенный
+ниже этой группы, описан выше.
+
+При тихой установке программа установки создаёт ярлык в меню «Пуск» и больше ничего, пока вы не
+попросите об этом по именам задач, одним списком: /MERGETASKS="fxvad,desktopicon,autostart"
+устанавливает драйвер (fxvad), создаёт ярлык на рабочем столе (desktopicon) и включает запуск вместе
+с Windows (autostart). Укажите только то, что нужно, а чтобы не создавать ярлык в меню «Пуск»,
+добавьте в список !startmenuicon. При тихой установке из .msi создаётся ярлык в меню «Пуск», а
+драйвер ставится только с ADDLOCAL=ALL.
 
 МИКРОФОН
 
@@ -321,9 +367,16 @@ VB-CABLE это «CABLE Output»); пока тракт работает, эта 
 ScriptCat должен работать, но официально не поддерживается: он ещё не проверен. Установите
 скрипт один раз кнопкой «Настройки > Браузер > Установить скрипт для браузера...» и нажмите
 «Установить» в менеджере; в Chrome, Edge, Brave и других браузерах на Chromium один раз включите
-ещё у менеджера переключатель «Allow User Scripts» («Разрешить пользовательские скрипты»). На
-той же странице настраиваются скорость каждого режима, сила реверберации, запоминание режима
-после перезапуска и то, показывать ли режимы скорости вообще. Когда режимы скорости
+ещё у менеджера переключатель «Allow User Scripts» («Разрешить пользовательские скрипты»). Пока
+скрипт ни разу не подключился, режимы «Замедленный», «Ускоренный» и «Замедленный + реверб» серые в
+заголовке окна, в меню вида Lite и в трее: щелчок по такому режиму не включает его, а сообщает,
+что нужно установить скрипт, и предлагает кнопку установки (в трее для этого есть пункт
+«Установить скрипт для браузера…»). Скрипт подключается, когда в браузере, где он установлен,
+открыта страница с плеером. С первого подключения кнопки работают как обычные, перезапускать
+CrossFX не нужно; режим, заданный параметром --speed-mode или сохранённый с прошлого запуска,
+показывается как выбранный и в этом случае. На той же странице настраиваются скорость каждого
+режима, сила реверберации, запоминание режима после перезапуска и то, показывать ли режимы
+скорости вообще. Когда режимы скорости
 используются, CrossFX слушает адрес 127.0.0.1 (порт 27463, 21463, 23463 или 25463) для своего
 скрипта для браузера; из сети к нему не подключиться, и ничего не уходит с компьютера. В
 Tampermonkey и Violentmonkey скрипт никогда не обновляется с этого порта. Greasemonkey не
@@ -360,9 +413,10 @@ browser.toml в %LOCALAPPDATA%\CrossFX, намеренно остаётся, к�
 
 Программа установки и пакет .msi устанавливают CrossFX в Program Files, и только туда, для всех
 учётных записей компьютера; удалить его можно из списка установленных приложений в параметрах
-Windows. При удалении убирается то, что CrossFX хранит для себя в %LOCALAPPDATA%\CrossFX (значок
-уведомлений, отметка о перезапуске после сбоя и журналы, отчёт о последнем сбое, запись о
-громкости, которую CrossFX оставил на устройстве FxSound, недописанные временные файлы). Остаются
+Windows. При удалении убираются ярлыки, запись автозапуска той учётной записи, из которой идёт
+удаление, и то, что CrossFX хранит для себя в %LOCALAPPDATA%\CrossFX (значок уведомлений, отметка
+о перезапуске после сбоя и журналы, отчёт о последнем сбое, запись о громкости, которую CrossFX
+оставил на устройстве FxSound, недописанные временные файлы). Остаются
 ваши настройки в %APPDATA%\CrossFX, а в %LOCALAPPDATA%\CrossFX — файлы с вашим собственным
 выбором: ключ скрипта для браузера (browser.toml) и запись об устройствах по умолчанию
 (claimed-defaults.toml, fxvad-defaults-done.toml). При обновлении сохраняется всё. Программа

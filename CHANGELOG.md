@@ -28,6 +28,16 @@ aside while the original runs.
   one on ARM64. The setup puts your default devices back after installing the driver (the `.msi`
   leaves that to CrossFX's first start); calls keep your own device. CrossFX is not affiliated with
   FxSound LLC.
+- **Windows: the setup program asks about shortcuts and starting with Windows.** Its tasks page has
+  a group of three boxes: "Add CrossFX to the Start menu" (ticked), "Create a desktop shortcut" and
+  "Start CrossFX with Windows" (neither ticked). The shortcuts are made for every account, and
+  uninstalling removes both. Starting with Windows does, for the account that runs the setup, what
+  Settings > General > Launch on system startup does, and that switch turns it off again; an
+  unticked box never removes anything, so an upgrade keeps the shortcuts and the automatic start you
+  have. A silent install makes the Start menu shortcut, and the other two only with
+  `/MERGETASKS="desktopicon,autostart"` (`!startmenuicon` leaves it out; the driver's `fxvad` is
+  named in the same list); the `.msi` makes the Start menu shortcut only. New for scripts:
+  `--launch-on-startup[=0|1]`, which sets that switch and exits.
 - **Windows: a selector for the sound mode** under Settings > Experimental > Audio mode: "APO"
   (CrossFX's own effect, in development for CrossFX 1.2 and not selectable yet), "Virtual cable",
   "FxSound driver (installed by CrossFX)" and "FxSound driver (installed separately)", each with
@@ -67,8 +77,11 @@ aside while the original runs.
   added in the tab or in CrossFX's output chain. Settings > Browser installs the script with one
   press of "Install" and sets each mode's speed (Slowed and Slowed + Reverb 0.85x, Speed 1.25x), the
   reverb strength and whether the mode is remembered. The four modes are in the Pro title bar, the
-  Lite menu and the tray. CrossFX listens on 127.0.0.1 only, for programs of your own account;
-  nothing leaves the computer. New for scripts: `--speed-mode`, `--browser-install-url`, a
+  Lite menu and the tray. Slowed, Speed and Slowed + Reverb are grey until a script has connected
+  for the first time: a click on one does not choose it but offers the script's installation (the
+  tray has an item for it), and they are ordinary buttons from the first connection on, with no
+  restart. CrossFX listens on 127.0.0.1 only, for programs of your own account; nothing leaves the
+  computer. New for scripts: `--speed-mode`, `--browser-install-url`, a
   `speed_mode` object in the status, `--watch` events, D-Bus members and a `browser_server`
   self-test check. The settings file gains `speed_modes_off`, `speed_mode_remember`, `speed_mode`,
   `speed_rate_slowed`, `speed_rate_speed`, `speed_rate_slowed_reverb` and `speed_reverb_strength`.

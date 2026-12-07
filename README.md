@@ -29,7 +29,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/main-window.png" alt="CrossFX's main window: the preset list, the five effect sliders and the equalizer's spectrum, with the power button, the speed modes and the device pickers in the title bar" width="720">
+  <img src="docs/images/main-window.png" alt="CrossFX's main window: the four speed modes in the title bar, the preset list and the pickers for the speakers and the microphone above the equalizer's spectrum, the five effect sliders (Clarity, Ambience, Surround Sound, Dynamic Boost, Bass Boost) and the equalizer's bands" width="720">
 </p>
 
 CrossFX is a native port of [FxSound](https://www.fxsound.com), written in Rust, for **Linux**
@@ -40,9 +40,9 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
 ## What it does
 
 - **Better sound for everything the computer plays.** A graphic equalizer of 5 to 31 bands, five
-  effects (Fidelity, Ambience, Surround, Dynamic Boost, Bass) and 34 factory and bonus presets. The
-  signal processing is ported line by line from the original FxSound's open source, with [some
-  deliberate changes](ARCHITECTURE.md#deliberate-differences-from-the-original-fxsound).
+  effects (Clarity, Ambience, Surround Sound, Dynamic Boost, Bass Boost) and 34 factory and bonus
+  presets. The signal processing is ported line by line from the original FxSound's open source,
+  with [some deliberate changes](ARCHITECTURE.md#deliberate-differences-from-the-original-fxsound).
 - **A voice chain for the microphone,** beside the speakers' own, with 13 voice presets: noise
   suppression (RNNoise), de-reverb, gate, equalizer, de-esser, compressor and limiter, and echo
   cancellation so that the other side of a call does not hear themselves. A calibration wizard
@@ -72,10 +72,26 @@ has three Windows files:
 
 | File | What it is |
 |---|---|
-| `crossfx-1.1.0-windows-x64-setup.exe` | the **setup program**, recommended. It installs CrossFX into Program Files for every account, and can install FxSound LLC's driver as well ([the driver](#the-fxsound-driver-windows)): the box is ticked in the wizard |
-| `crossfx-1.1.0-windows-x64.msi` | the Windows Installer package, for deployment tools and administrators. Its driver is a feature, selected in the wizard |
+| `crossfx-1.1.0-windows-x64-setup.exe` | the **setup program**, recommended. It installs CrossFX into Program Files for every account, asks about shortcuts and starting with Windows (below), and can install FxSound LLC's driver as well ([the driver](#the-fxsound-driver-windows)): the box is ticked in the wizard |
+| `crossfx-1.1.0-windows-x64.msi` | the Windows Installer package, for deployment tools and administrators. It makes the Start menu shortcut, and its driver is a feature, selected in the wizard |
 | `crossfx-1.1.0-windows-x64.zip` | portable, with no driver: unpack it into a folder of your own, such as one under `%LOCALAPPDATA%\Programs`, keep the `presets` folder beside `crossfx.exe`, and run it |
 
+**The setup program's choices.** Its tasks page has a group, **Shortcuts and start-up**, with
+three boxes:
+
+| Box | Ticked by default |
+|---|---|
+| **Add CrossFX to the Start menu** | yes |
+| **Create a desktop shortcut** | no |
+| **Start CrossFX with Windows** | no |
+
+The shortcuts are made for every account on the computer, and uninstalling CrossFX removes both.
+**Start CrossFX with Windows** does, for the account that runs the setup, what **Settings >
+General > Launch on system startup** does: CrossFX then starts hidden, in the tray, when that
+account logs in, and the same switch in Settings turns it off again. An unticked box never removes
+anything: running the setup over an installed CrossFX keeps the shortcuts and the automatic start
+that you have, and does not bring back an automatic start you switched off since. The driver's own
+box, below that group, is described [further down](#the-fxsound-driver-windows).
 
 > [!TIP]
 > **On Windows, install CrossFX without the original FxSound.** You do not need the original:
@@ -104,10 +120,14 @@ through Microsoft; what SmartScreen and Smart App Control react to are CrossFX's
 <details>
 <summary><b>Silent install, ARM64, the portable copy, your default devices</b></summary>
 
-A silent install of the setup program or the `.msi` installs the driver only when asked:
-`/MERGETASKS="fxvad"` for the setup program, `ADDLOCAL=ALL` for the `.msi`. The `.zip` carries no
-driver, and no installer offers one on ARM64 in this version. Before deleting a portable copy, turn
-off "Launch on system startup" in its Settings, or Windows keeps trying to start it.
+A silent install of the setup program makes the Start menu shortcut and nothing else unless it is
+asked, by task name, in one list: `/MERGETASKS="fxvad,desktopicon,autostart"` installs the driver
+(`fxvad`), makes the desktop shortcut (`desktopicon`) and switches on starting with Windows
+(`autostart`); name only the ones you want, and put `!startmenuicon` in the list to leave the Start
+menu shortcut out. A silent install of the `.msi` makes the Start menu shortcut and installs the
+driver only with `ADDLOCAL=ALL`. The `.zip` carries no driver, and no installer offers one on ARM64
+in this version. Before deleting a portable copy, turn off "Launch on system startup" in its
+Settings, or Windows keeps trying to start it.
 
 **Your default devices.** When the setup installs the driver, Windows makes the new FxSound device
 your default for everything. The setup program puts your previous defaults back; the `.msi` leaves
@@ -156,8 +176,8 @@ sudo ./crossfx-1.1.0-x86_64/install.sh        # /usr/local unless you name anoth
 ## First steps
 
 1. **Start CrossFX** from the Start menu or your launcher. On Linux, `systemctl --user enable --now
-   crossfx` starts it with your session; on Windows, switch on "Launch on system startup" in
-   Settings.
+   crossfx` starts it with your session; on Windows, tick "Start CrossFX with Windows" in the setup
+   program, or switch on "Launch on system startup" in Settings.
 2. **Pick your speakers or headphones** in the window's device list, and a preset. CrossFX then
    processes what applications play and plays it on that device. On Linux it publishes a sink,
    `CrossFX (Output)`, which becomes the default once you pick an output device and hands the
@@ -184,7 +204,7 @@ for Hyprland.
 
 ## Sound modes on Windows
 
-![Settings > Experimental > Audio mode: four entries, "APO" greyed with "In development", a status line and the details of the selected entry](docs/images/audio-modes.png)
+![Settings > Experimental: the "Like the original FxSound LLC" slider and, under Audio mode, four entries, "APO" and "FxSound driver (installed separately)" greyed and "FxSound driver (installed by CrossFX)" chosen, then "Chosen automatically", what the chosen entry needs and does, and the Details… button](docs/images/audio-modes.png)
 
 On Windows applications play into a **virtual playback device**, which CrossFX captures, processes
 and plays on your real speakers. The **sound mode** decides which device that is. Choose it under
@@ -221,7 +241,7 @@ a microphone of their own. On Linux this is a virtual source, `CrossFX (Input)`.
 virtual cable: CrossFX writes the processed voice to its playback side, and applications record from
 its recording side.
 
-![Settings > Microphone: the microphone list with a voice preset each, noise suppression, echo cancellation, the echo reference and the calibration button](docs/images/microphone.png)
+![Settings > Microphone: noise suppression, denoiser channels, de-esser and de-reverb, the echo cancellation box with its echo reference, the calibration button ("Not calibrated yet") and the list of microphones, each with a voice preset to pick](docs/images/microphone.png)
 
 - **Switching it on.** On Windows, install a virtual cable first, such as
   [VB-CABLE](https://vb-audio.com/Cable/); if the speakers already use a cable, the microphone needs
@@ -251,7 +271,7 @@ its recording side.
 
 ## Speed modes in the browser
 
-![Settings > Browser: the speed of each mode, the reverb strength, the install button and what CrossFX sees of the script](docs/images/speed-modes.png)
+![Settings > Browser: the "Show the speed modes" box, the Slowed, Speed and Slowed + Reverb selector with its quick speeds and the sliders for the speed and the reverb strength, the "Remember the speed mode" box and the script's status, "The browser script has not connected yet"](docs/images/speed-modes.png)
 
 The speed modes play tracks in web players slower or faster, as the "slowed" and "sped up" versions
 of songs are made, the pitch moving with the speed: **Normal**, **Slowed** (0.85×), **Speed**
@@ -260,6 +280,13 @@ down, so the tempo changes in the browser's own player, through a small script t
 the browser. Choose a mode with the four buttons in the Pro view's title bar, in the Lite view's
 menu or in the tray; Settings > Browser sets each mode's speed and the reverb's strength, and
 whether the mode is remembered after a restart.
+
+**Until the script has connected for the first time, Slowed, Speed and Slowed + Reverb are grey**
+in the title bar, the Lite view's menu and the tray. A click on one does not choose it: CrossFX
+says that the browser script is to be installed and offers the button for it (the tray offers
+*Install the browser script…*). The script connects the first time a page with a player is open in
+a browser that has it; from then on the buttons are ordinary, with no restart. A mode chosen with
+`--speed-mode` or remembered from the last run is shown as chosen all the same.
 
 - **Script manager.** Requires Tampermonkey or Violentmonkey (one manager per browser profile).
   ScriptCat should work but is not officially supported: it has not been checked yet. In Chrome,
@@ -377,6 +404,11 @@ does not retry on a timer, but it also tries again by itself when the device cha
 **Another program may also be processing the FxSound device.** If a notice says so, **Step aside**
 makes CrossFX leave the device to it, so that nothing is processed twice.
 
+**The speed modes are grey.** No browser script has connected yet: install it with Settings >
+Browser > *Install the browser script…* (or the button that a click on a grey mode offers), press
+*Install* in the manager, and open a page with a player. They are ordinary buttons as soon as the
+script has connected once.
+
 **The speed modes do not change the speed.** Settings > Browser says what CrossFX sees, and below
 it the checks that usually explain it: the manager's "Allow User Scripts" switch, its site access
 ("On all sites"), the script turned on, not a private window, the tabs reloaded. *Check* opens a
@@ -389,10 +421,11 @@ again, raise the makeup gain, or choose the echo reference.
 ## Uninstalling
 
 - **Windows:** use the list of installed apps in Windows Settings. It removes CrossFX's program
-  files and what CrossFX keeps for itself in `%LOCALAPPDATA%\CrossFX`, and keeps your settings in
-  `%APPDATA%\CrossFX` and, in `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices (the
-  browser script's key and the record of the default devices). The setup program asks whether to
-  remove the driver as well; the `.msi` removes it without asking. **CrossFX removes the driver only
+  files, its shortcuts, the start-up entry of the account that uninstalls and what CrossFX keeps
+  for itself in `%LOCALAPPDATA%\CrossFX`, and keeps your settings in `%APPDATA%\CrossFX` and, in
+  `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices (the browser script's key and the
+  record of the default devices). The setup program asks whether to remove the driver as well; the
+  `.msi` removes it without asking. **CrossFX removes the driver only
   if it installed it, and not while the original FxSound is installed.** If a program named
   `FxSound.exe` was running during the uninstall, the FxSound device stays: install CrossFX again
   and uninstall it with that program closed, and it is removed. A copy from the `.zip` is deleted
@@ -438,7 +471,7 @@ Portions Copyright (c) 1997-2000 Microsoft Corporation, all rights reserved. Cro
 it: applications play into the driver's device, and CrossFX processes that and plays it on your
 speakers. Windows shows the device under FxSound's own names, and CrossFX never renames it.
 
-![The "FxSound driver" dialog, opened from entries 3 and 4 of the audio mode: whose driver it is, its source and its licences](docs/images/fxsound-driver.png)
+![The "FxSound driver" dialog, opened from entries 3 and 4 of the audio mode: whose driver it is, the address of its source, its two licences, and what it needs and does](docs/images/fxsound-driver.png)
 
 The driver is based on Microsoft's Virtual Audio Device Driver sample; FxSound LLC's changes are
 under the GNU AGPL 3.0 and the parts derived from Microsoft's sample under the Microsoft Limited

@@ -1424,7 +1424,10 @@ Exposed as the **"Launch on system startup"** toggle in General Preferences
 
 Note: the installer *also* drops a Startup-folder shortcut (`Installer/fxsound.aip:457`),
 so autostart can be on from two independent places, and the toggle only reflects the
-registry one. Do not reproduce that split.
+registry one. Do not reproduce that split. (CrossFX does not: the box "Start CrossFX with Windows" of
+its Windows setup program runs `crossfx.exe --launch-on-startup`, which writes the same Run value as
+the toggle, named `CrossFX` and starting the program with `--hide`, and the setup makes no
+Startup-folder shortcut.)
 
 (Both registry calls ignore the `RegOpenKeyEx` return value and use `hkey` regardless —
 `FxController.cpp:2792-2795, 2806-2816`. Don't copy that.)
