@@ -1150,9 +1150,13 @@ pub enum AudioToUi {
     /// A process other than CrossFX plays both to the FxSound device the output lane captures and
     /// to the lane's real device, and may be processing that device's sound itself (Windows only;
     /// the driver design §4.7, notice N10): `name` is its executable, `device` the FxSound device's
-    /// name. Sent once per name in a run; nothing is done on it alone — the answer is
-    /// [`UiToAudio::StepAsideFor`].
+    /// name. Sent once the process has done so for ten seconds, at most twice per name in a run, the
+    /// second time only after [`AudioToUi::ProcessorGone`]; nothing is done on it alone — the answer
+    /// is [`UiToAudio::StepAsideFor`].
     ProbableProcessor { name: String, device: String },
+    /// The process `name` of an [`AudioToUi::ProbableProcessor`] ended, or no longer plays to both
+    /// devices, or the output lane has left the FxSound device: the hint is void.
+    ProcessorGone { name: String },
     /// The devices the lane `direction`'s next [`AudioToUi::Error`] is about, by the friendly
     /// names the Sound control panel shows (Windows only; the driver design rev 2 §4.9, notices
     /// N1–N3 and N9; the owner's decision of 2026-12-06): sent just before the error that a lane

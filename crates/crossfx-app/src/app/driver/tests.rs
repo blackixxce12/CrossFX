@@ -1137,3 +1137,45 @@ fn n10s_button_names_its_program_and_acts_on_it_alone() {
     );
     assert_eq!(app.settings.known_processors, ["SteelSeriesSonar.exe"]);
 }
+
+#[test]
+fn n10_goes_by_itself_once_the_program_has_gone_and_is_forgotten_unseen() {
+    // Finding o1: the owner's window kept the notice of a program that had ended.
+    let hint = |name: &str| AudioToUi::ProbableProcessor {
+        name: name.to_owned(),
+        device: "FxSound Speakers".to_owned(),
+    };
+    let gone = |name: &str| AudioToUi::ProcessorGone {
+        name: name.to_owned(),
+    };
+    let sonar = modes::n10("Sonar.exe", "FxSound Speakers");
+    let (mut app, _engine) = with_engine();
+    // Not shown yet: forgotten.
+    app.receive(hint("Sonar.exe"));
+    app.receive(gone("Sonar.exe"));
+    app.set_window_shown(true);
+    assert_eq!(app.state.notification, None);
+    assert!(notices(&mut app).is_empty());
+    // Up: it goes, with its button, and may come once more.
+    app.receive(hint("Sonar.exe"));
+    assert_eq!(app.state.notification.as_deref(), Some(sonar.as_str()));
+    app.receive(gone("SONAR.exe"));
+    app.poll_audio();
+    assert_eq!(app.state.notification, None);
+    assert_eq!(app.state.notice_link, None);
+    app.receive(hint("Sonar.exe"));
+    assert_eq!(notices(&mut app), [sonar.clone(), sonar.clone()]);
+    // Another program's notice does not take this one's place for good, nor its end this one.
+    app.receive(hint("Other.exe"));
+    app.receive(gone("Other.exe"));
+    app.poll_audio();
+    assert_eq!(app.state.notification.as_deref(), Some(sonar.as_str()));
+    // Answered: not asked again in this run, whatever the engine says.
+    app.handle(&[UiAction::DismissNotice]);
+    app.receive(gone("Sonar.exe"));
+    let _ = notices(&mut app);
+    app.receive(hint("Sonar.exe"));
+    app.poll_audio();
+    assert_eq!(app.state.notification, None);
+    assert!(notices(&mut app).is_empty());
+}

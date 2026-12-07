@@ -17,6 +17,7 @@
 
 use super::App;
 use super::alerts::Cause;
+use super::words::Words;
 use crate::events::AppEvent;
 use crossfx_core::DeviceDirection;
 use crossfx_core::enhancers::{DeviceEffects, Finding, FindingId, Processing, findings};
@@ -42,8 +43,8 @@ pub(super) struct DeviceNotices {
     silent: Option<(Why, String)>,
     /// The one the stream was last told of, so that bringing it back is not a new event.
     silent_said: Option<(Why, String)>,
-    /// Its text as it was last put up.
-    silent_up: Option<String>,
+    /// Its words as they were last put up.
+    silent_up: Option<Words>,
     /// A notice about the devices' effects was shown in this run.
     effect_shown: bool,
     /// The number of the last read of the effects asked for ([`UiToAudio::ReadDeviceEffects`]).
@@ -70,6 +71,12 @@ impl DeviceNotices {
             ..Self::default()
         }
     }
+}
+
+/// What is said of the silent device `label`.
+fn silent_words(why: Why, label: &str) -> Words {
+    let label = label.to_owned();
+    Words::new(move || silent_notice(why, &label))
 }
 
 impl App {
@@ -111,10 +118,12 @@ impl App {
             && let Some((why, label)) = self.device_notices.silent.clone()
         {
             log::info!("{label} is silent in Windows ({why:?}): told on the desktop");
-            let text = silent_notice(why, &label);
+            let words = silent_words(why, &label);
             self.device_notices.silent_said = Some((why, label));
-            self.alert(&text, Cause::Silent);
-            self.events.push(AppEvent::Notice { message: text });
+            self.alert(&words, Cause::Silent);
+            self.events.push(AppEvent::Notice {
+                message: words.text(),
+            });
         }
         self.keep_driver_notices_up();
     }
@@ -124,18 +133,18 @@ impl App {
         self.device_notices.silent.is_some()
     }
 
-    /// Put the silent device's notice up, its text in the language in force. Whether there is one.
+    /// Put the silent device's notice up. Whether there is one.
     pub(super) fn put_up_the_silent_notice(&mut self) -> bool {
         let Some((why, label)) = self.device_notices.silent.clone() else {
             return false;
         };
-        let text = silent_notice(why, &label);
-        self.device_notices.silent_up = Some(text.clone());
+        let words = silent_words(why, &label);
+        self.device_notices.silent_up = Some(words.clone());
         if self.device_notices.silent_said == self.device_notices.silent {
-            self.state.notify(text);
+            self.put_up(words);
         } else {
             self.device_notices.silent_said = Some((why, label));
-            self.raise_notice(text);
+            self.raise_notice(words);
         }
         self.state.notice_link = self
             .real_output
@@ -147,7 +156,7 @@ impl App {
     /// The silence the notice up speaks of is over, or another: take it down with its button.
     fn take_down_the_silent_notice(&mut self) {
         if let Some(up) = self.device_notices.silent_up.take()
-            && self.state.notification.as_ref() == Some(&up)
+            && self.is_up(&up)
         {
             self.state.dismiss_notification();
         }
@@ -156,7 +165,11 @@ impl App {
     /// The user closed the notice `up`. Whether it was the silent device's, which then stays away
     /// for as long as this silence does.
     pub(super) fn silent_notice_dismissed(&mut self, up: &str) -> bool {
-        let silent = self.device_notices.silent_up.as_deref() == Some(up);
+        let silent = self
+            .device_notices
+            .silent_up
+            .as_ref()
+            .is_some_and(|words| words.text() == up);
         if silent {
             self.device_notices.telling.dismissed();
             self.device_notices.silent = None;
@@ -249,10 +262,10 @@ impl App {
         if self.device_effects.answers < read {
             return;
         }
-        let Some(text) = finding_text(&self.device_effects, &finding) else {
+        if finding_text(&self.device_effects, &finding).is_none() {
             self.device_notices.effect_shown = true;
             return;
-        };
+        }
         let before = self.settings.device_notices.clone();
         if finding.ask(&mut self.settings.device_notices) {
             self.persist_settings();
@@ -264,8 +277,12 @@ impl App {
         }
         self.device_notices.effect_shown = true;
         log::info!("{} at {}: told once", finding.id.key(), finding.label);
-        self.raise_notice(text.clone());
+        let effects = self.device_effects.clone();
+        self.raise_notice(Words::new(move || {
+            finding_text(&effects, &finding).unwrap_or_default()
+        }));
         self.state.notice_link = Some(NoticeLink::DeviceEffects);
+        let text = self.state.notification.clone().unwrap_or_default();
         self.state.notice_clock = Some((text, now + (EFFECT_NOTICE - NOTICE_LIFETIME)));
     }
 

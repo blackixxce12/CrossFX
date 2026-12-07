@@ -35,6 +35,7 @@ use crossfx_ui::state::NoticeLink;
 
 use super::App;
 use super::driver::Aside;
+use super::words::Words;
 use crate::commands::AudioModeStatus;
 
 /// The note `--audio-mode` writes on stderr on a platform without sound modes.
@@ -185,7 +186,7 @@ impl App {
             && let Some((unavailable, effective)) = n7_now
             && n7_now != n7_before
         {
-            self.raise_notice(modes::n7(unavailable, effective));
+            self.raise_notice(Words::new(move || modes::n7(unavailable, effective)));
         }
         self.note_audio_mode();
     }
@@ -215,7 +216,7 @@ impl App {
                 // shows it the first time it comes up, and a run that never shows it records
                 // nothing, so the next start decides again.
                 self.raise_for_the_window(
-                    modes::a9(now, before),
+                    Words::new(move || modes::a9(now, before)),
                     None,
                     Some(super::driver::OnShown::UpgradeShown),
                 );

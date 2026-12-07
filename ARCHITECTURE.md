@@ -1925,7 +1925,10 @@ Settings tabs among them, stay as they are.
 | `crossfx-hardening`, `crossfx-policy`, `crossfx-driver-setup`, `crossfx-msi-actions` — the Windows installers' side | complete; CI exercises the helper and the installers in CI-only builds of both, with FxSound LLC's real package, which Windows Server does not load; the release gate records the checks that the driver itself has passed ([the release gate](#the-release-gate-and-ci)) |
 
 The test counts are not kept here: `cargo test --workspace` is the count, and the Linux-only tests
-run on Linux.
+run on Linux. On Windows the tests that open a stream on the machine's own devices (a loopback
+capture, a moment of digital silence; `crossfx-audio`'s `wasapi::live`) run only with
+`CROSSFX_LIVE_TESTS=1` in the environment, as in CI, and otherwise say that they were skipped: a
+developer's machine may have a CrossFX at work. The ignored tests are live checks run by hand.
 
 Verified end to end on Linux: the window opens on Wayland at the original's exact geometry, a preset loads
 from disk and drives both the sliders and the equalizer curve, the Settings pane opens, the CLI

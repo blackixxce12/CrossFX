@@ -26,7 +26,8 @@
 //!   came first: the toast has one slot, and N11's is the one a crash depends on.
 //! - **N10** is the engine's hint of a probable other processor, with "Step aside", which sends
 //!   `UiToAudio::StepAsideFor` and keeps the name in the settings (`known_processors`). It stands
-//!   like N1–N3 until answered: "Step aside", or dismissed (pb8).
+//!   like N1–N3 until answered — "Step aside", or dismissed (pb8) — or until the program no longer
+//!   plays to both devices (o1).
 //! - **N11** is the restarted instance's (`--after-crash`): a toast, and in the window the first
 //!   time it is in sight, since the restart is hidden; and a line in the guard's log for T-C15.
 //!
@@ -34,6 +35,9 @@
 //! window is out of sight (hidden in the tray, or minimised) and raised the first time it is in
 //! sight; what it records (R11's mark, A9's `shown`) is written only then (pb3, pb8). One that is
 //! never seen in a run records nothing, and is decided again at the next start.
+//!
+//! Kept and standing notices are kept as what they are about, and put into words when they are
+//! shown ([`super::words`], o2).
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -50,6 +54,7 @@ use crossfx_ui::state::NoticeLink;
 
 use super::App;
 use super::alerts::Cause;
+use super::words::Words;
 use crate::events::AppEvent;
 use crate::notify::Message;
 
@@ -184,6 +189,28 @@ pub struct TroubleNames {
     pub given_back_to: Option<String>,
 }
 
+/// What a lane trouble's notice says, and its button.
+fn trouble_words(trouble: LaneTrouble, names: Option<TroubleNames>) -> (Words, Option<NoticeLink>) {
+    let (_, link) = trouble.notice(names.as_ref());
+    (Words::new(move || trouble.notice(names.as_ref()).0), link)
+}
+
+/// A program notice N10 names, unanswered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Processor {
+    /// Its executable.
+    name: String,
+    /// The FxSound device whose sound it may be processing.
+    device: String,
+}
+
+impl Processor {
+    fn words(&self) -> Words {
+        let Self { name, device } = self.clone();
+        Words::new(move || modes::n10(&name, &device))
+    }
+}
+
 /// What a kept notice records once it has been in sight (pb3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OnShown {
@@ -196,7 +223,7 @@ pub(super) enum OnShown {
 /// A notice raised while the window was out of sight, for the first time it is in sight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Kept {
-    pub(super) text: String,
+    pub(super) words: Words,
     pub(super) link: Option<NoticeLink>,
     pub(super) on_shown: Option<OnShown>,
     /// The stream was told when it was raised.
@@ -239,16 +266,18 @@ pub(super) struct DriverSurface {
     pub(super) exclusive_names: [Option<TroubleNames>; 2],
     /// The devices [`Self::aside`]'s notice names.
     pub(super) aside_names: Option<TroubleNames>,
-    /// The program notice N10 last named and the notice's text, until it is answered: what
+    /// The programs notice N10 named, the newest last, each until it is answered or has gone: what
     /// "Step aside" stands aside for.
-    pub(super) processor: Option<(String, String)>,
+    pub(super) processors: Vec<Processor>,
+    /// Those answered, by name: not asked about again in this run.
+    pub(super) processors_answered: Vec<String>,
     /// Notices raised while the window was out of sight, oldest first (N11, R11's N4, A9).
     pub(super) for_the_window: VecDeque<Kept>,
     /// The standing notice (N1–N3, N8, N10) the user dismissed: not brought back until the window
     /// is next shown, or a new trouble is heard.
     pub(super) standing_dismissed: bool,
     /// The standing notice last told to the stream, so that bringing it back is not a new event.
-    pub(super) standing_said: Option<String>,
+    pub(super) standing_said: Option<Words>,
     /// R11's judgement in this run.
     pub(super) r11: Option<R11>,
     /// N11's toast went out in this run: N6's never replaces it (pb16).
@@ -392,18 +421,18 @@ impl App {
                 self.driver.aside_names.clone_from(&names);
             }
         }
-        let (text, link) = trouble.notice(names.as_ref());
+        let (words, link) = trouble_words(trouble, names);
         // A new trouble stands again, whatever was dismissed before.
         self.driver.standing_dismissed = false;
-        self.driver.standing_said = Some(text.clone());
+        self.driver.standing_said = Some(words.clone());
         // "Try again" is the user's to click; N9 asks nothing of them.
         if link.is_some() {
             self.alert(
-                &text,
+                &words,
                 Cause::Stopped(direction.unwrap_or(DeviceDirection::Output)),
             );
         }
-        self.raise_notice(text);
+        self.raise_notice(words);
         self.state.notice_link = link;
         self.tray_stale = true;
         self.note_audio_mode();
@@ -461,9 +490,9 @@ impl App {
         let Some(said) = self.driver.standing_said.clone() else {
             return;
         };
-        if self.standing_notice().map(|(text, _)| text) != Some(said.clone()) {
+        if self.standing_notice().map(|(words, _)| words).as_ref() != Some(&said) {
             self.driver.standing_said = None;
-            if self.state.notification.as_deref() == Some(said.as_str()) {
+            if self.is_up(&said) {
                 self.state.dismiss_notification();
             }
         }
@@ -481,8 +510,8 @@ impl App {
     }
 
     /// The user took the notice up down (✕ or a click on it). A standing notice (pb2, pb8) then
-    /// stays down: N10 is answered "no" (its program is not stood aside for, and the engine hints
-    /// it only once a run), and a latched lane's notice stays down until the window is next shown
+    /// stays down: N10 is answered "no" (its program is not stood aside for, nor asked about again in
+    /// this run), and a latched lane's notice stays down until the window is next shown
     /// or a new trouble is heard — the tray and the selector still say what stops the lane.
     pub(super) fn dismiss_notice(&mut self) {
         let up = self.state.notification.clone();
@@ -493,21 +522,24 @@ impl App {
         if self.silent_notice_dismissed(&up) {
             return;
         }
-        if self
-            .driver
-            .processor
-            .as_ref()
-            .is_some_and(|(_, text)| *text == up)
+        let asked = self.driver.processors.iter();
+        if let Some(at) = asked
+            .enumerate()
+            .find_map(|(at, processor)| (processor.words().text() == up).then_some(at))
         {
-            self.driver.processor = None;
-        } else if self.standing_notice().is_some_and(|(text, _)| text == up) {
+            let answered = self.driver.processors.remove(at);
+            self.driver.processors_answered.push(answered.name);
+        } else if self
+            .standing_notice()
+            .is_some_and(|(words, _)| words.text() == up)
+        {
             self.driver.standing_dismissed = true;
         }
     }
 
     /// The notice that stands while the window is in sight (pb2, pb8): a latched lane's (N1–N3,
     /// N8, with "Try again"), else N10 until answered.
-    fn standing_notice(&self) -> Option<(String, Option<NoticeLink>)> {
+    fn standing_notice(&self) -> Option<(Words, Option<NoticeLink>)> {
         let output = self.driver.exclusive[slot(DeviceDirection::Output)].map(|hold| {
             LaneTrouble::Exclusive {
                 direction: DeviceDirection::Output,
@@ -531,12 +563,13 @@ impl App {
         output
             .or(aside)
             .or(input)
-            .map(|trouble| trouble.notice(names(&trouble)))
+            .map(|trouble| trouble_words(trouble, names(&trouble).cloned()))
             .or_else(|| {
-                self.driver
-                    .processor
-                    .as_ref()
-                    .map(|(name, text)| (text.clone(), Some(NoticeLink::StepAside(name.clone()))))
+                let processor = self.driver.processors.last()?;
+                Some((
+                    processor.words(),
+                    Some(NoticeLink::StepAside(processor.name.clone())),
+                ))
             })
     }
 
@@ -557,9 +590,9 @@ impl App {
         }
         if let Some(kept) = self.driver.for_the_window.pop_front() {
             if kept.told {
-                self.state.notify(kept.text);
+                self.put_up(kept.words);
             } else {
-                self.raise_notice(kept.text);
+                self.raise_notice(kept.words);
             }
             self.state.notice_link = kept.link;
             if let Some(on_shown) = kept.on_shown {
@@ -570,13 +603,13 @@ impl App {
         if self.put_up_the_silent_notice() || self.driver.standing_dismissed {
             return;
         }
-        if let Some((text, link)) = self.standing_notice() {
-            if self.driver.standing_said.as_deref() == Some(text.as_str()) {
+        if let Some((words, link)) = self.standing_notice() {
+            if self.driver.standing_said.as_ref() == Some(&words) {
                 // Brought back: the stream was told when it was first raised.
-                self.state.notify(text);
+                self.put_up(words);
             } else {
-                self.driver.standing_said = Some(text.clone());
-                self.raise_notice(text);
+                self.driver.standing_said = Some(words.clone());
+                self.raise_notice(words);
             }
             self.state.notice_link = link;
         }
@@ -619,24 +652,61 @@ impl App {
             .as_ref()
             .filter(|resolution| !resolution.facts.crossfx_driver.arm64)
             .map(|_| modes::e3_driver_link(edition));
-        let text = DriverNotice::NotStartedAfterRestart.text(edition);
+        let words = Words::new(move || DriverNotice::NotStartedAfterRestart.text(edition));
         log::info!("the FxSound driver did not start after the restart: notice N4 (exit 30)");
-        self.notify(Message::alert(text.clone()));
-        self.raise_for_the_window(text, link, Some(OnShown::RestartSeen(mark)));
+        self.notify(Message::alert(words.text()));
+        self.raise_for_the_window(words, link, Some(OnShown::RestartSeen(mark)));
         self.tray_stale = true;
     }
 
     /// The engine's hint of a probable other processor of the FxSound device `device` (N10):
-    /// the notice with "Step aside", nothing done on the hint alone. It stands until answered.
-    pub(super) fn probable_processor(&mut self, name: String, device: &str) {
+    /// the notice with "Step aside", nothing done on the hint alone. It stands until it is answered
+    /// or the program has gone; one answered in this run is not asked about again.
+    pub(super) fn probable_processor(&mut self, name: String, device: String) {
+        let answered = &self.driver.processors_answered;
+        if answered
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(&name))
+        {
+            return;
+        }
         log::info!("{name} may also process the sound of {device}: notice N10");
-        let text = modes::n10(&name, device);
-        self.driver.processor = Some((name.clone(), text.clone()));
+        self.driver
+            .processors
+            .retain(|processor| !processor.name.eq_ignore_ascii_case(&name));
+        let processor = Processor { name, device };
+        let (words, link) = (
+            processor.words(),
+            NoticeLink::StepAside(processor.name.clone()),
+        );
+        self.driver.processors.push(processor);
         self.driver.standing_dismissed = false;
         if self.in_sight() {
-            self.driver.standing_said = Some(text.clone());
-            self.raise_notice(text);
-            self.state.notice_link = Some(NoticeLink::StepAside(name));
+            self.driver.standing_said = Some(words.clone());
+            self.raise_notice(words);
+            self.state.notice_link = Some(link);
+        }
+    }
+
+    /// The program `name` ended, or no longer plays to both devices: its notice goes by itself, and
+    /// one that was not shown yet is forgotten.
+    pub(super) fn processor_gone(&mut self, name: &str) {
+        let Some(at) = self
+            .driver
+            .processors
+            .iter()
+            .position(|processor| processor.name.eq_ignore_ascii_case(name))
+        else {
+            return;
+        };
+        log::info!("{name} no longer plays to both devices: notice N10 goes");
+        let words = self.driver.processors.remove(at).words();
+        if self.driver.standing_said.as_ref() == Some(&words) {
+            // Named again, it is news again.
+            self.driver.standing_said = None;
+        }
+        if self.is_up(&words) {
+            self.state.dismiss_notification();
         }
     }
 
@@ -645,15 +715,14 @@ impl App {
     /// while that notice is unanswered: a button of a notice answered already does nothing.
     pub(super) fn step_aside_for_the_processor(&mut self, name: String) {
         self.state.dismiss_notification();
-        let pending = self
-            .driver
-            .processor
-            .as_ref()
-            .is_some_and(|(pending, _)| pending.eq_ignore_ascii_case(&name));
-        if !pending {
+        let before = self.driver.processors.len();
+        self.driver
+            .processors
+            .retain(|processor| !processor.name.eq_ignore_ascii_case(&name));
+        if self.driver.processors.len() == before {
             return;
         }
-        self.driver.processor = None;
+        self.driver.processors_answered.push(name.clone());
         if !self
             .settings
             .known_processors
@@ -671,14 +740,14 @@ impl App {
     /// The engine's warning that the original FxSound runs (N6): its sentence and the hint about
     /// the original's start with Windows as one text (pb1), and a toast the first time ever —
     /// never in a run whose N11 toast went out first, which it would replace (pb16).
-    pub(super) fn original_fxsound_notice(&mut self, message: String) {
-        let text = modes::n6(&message);
+    pub(super) fn original_fxsound_notice(&mut self) {
+        let words = Words::new(|| modes::n6(&tr(crossfx_audio::ORIGINAL_FXSOUND_RUNNING)));
         if !self.settings.original_fxsound_toasted && !self.driver.crash_toasted {
             self.settings.original_fxsound_toasted = true;
             self.persist_settings();
-            self.notify(Message::alert(text.clone()));
+            self.notify(Message::alert(words.text()));
         }
-        self.raise_notice(text);
+        self.raise_notice(words);
         self.tray_stale = true;
     }
 
@@ -733,12 +802,13 @@ impl App {
             return false;
         };
         log::info!("the FxSound driver is lost for this lane: {notice:?}");
-        let text = notice.text(edition);
+        let offers_the_setup = notice.offers_the_setup();
+        let words = Words::new(move || notice.text(edition));
         if notice != DriverNotice::OtherSession {
-            self.alert(&text, Cause::NoMode);
+            self.alert(&words, Cause::NoMode);
         }
-        self.raise_notice(text);
-        if notice.offers_the_setup() {
+        self.raise_notice(words);
+        if offers_the_setup {
             self.state.notice_link = link;
         }
         self.tray_stale = true;
@@ -749,7 +819,7 @@ impl App {
     /// as a toast now, in the window the first time it is in sight (the start is hidden), and a
     /// line in the guard's log, beside the guard's own decision (T-C15, T-M8a).
     pub fn restarted_after_a_crash(&mut self) {
-        let text = tr(N11);
+        let words = Words::new(|| tr(N11));
         log::info!("notice N11: {}", N11);
         #[cfg(windows)]
         if let Some(dir) = self
@@ -762,28 +832,28 @@ impl App {
             let _ = log_n11(&mut log, std::process::id());
         }
         self.driver.crash_toasted = true;
-        self.notify(Message::alert(text.clone()));
-        self.raise_for_the_window(text, None, None);
+        self.notify(Message::alert(words.text()));
+        self.raise_for_the_window(words, None, None);
     }
 
-    /// Raise `text` with `link` now if the window is in sight, else the first time it is: a
+    /// Raise `words` with `link` now if the window is in sight, else the first time it is: a
     /// notice lives four seconds, and one raised in the tray alone, or behind a minimised window,
     /// would be gone unseen. `on_shown` is recorded once it has been in sight (pb3).
     pub(super) fn raise_for_the_window(
         &mut self,
-        text: String,
+        words: Words,
         link: Option<NoticeLink>,
         on_shown: Option<OnShown>,
     ) {
         if self.in_sight() {
-            self.raise_notice(text);
+            self.raise_notice(words);
             self.state.notice_link = link;
             if let Some(on_shown) = on_shown {
                 self.record_shown(on_shown);
             }
         } else {
             self.driver.for_the_window.push_back(Kept {
-                text,
+                words,
                 link,
                 on_shown,
                 told: false,
@@ -791,20 +861,20 @@ impl App {
         }
     }
 
-    /// Keep `text` for the first time the window is in sight, the stream being told now
+    /// Keep `words` for the first time the window is in sight, the stream being told now
     /// ([`super::alerts`]).
-    pub(super) fn keep_for_the_window_told(&mut self, text: String) {
+    pub(super) fn keep_for_the_window_told(&mut self, words: Words) {
         self.events.push(AppEvent::Notice {
-            message: text.clone(),
+            message: words.text(),
         });
         if !self
             .driver
             .for_the_window
             .iter()
-            .any(|kept| kept.text == text)
+            .any(|kept| kept.words == words)
         {
             self.driver.for_the_window.push_back(Kept {
-                text,
+                words,
                 link: None,
                 on_shown: None,
                 told: true,

@@ -59,6 +59,7 @@ mod per_app;
 mod speed;
 mod updates;
 mod wireplumber;
+mod words;
 
 pub use driver::{Aside, Hold, LaneTrouble, LossDecision, loss_notice};
 pub use per_app::{
@@ -69,6 +70,7 @@ pub use speed::{
     WATCH_INTERVAL, is_browser_binary,
 };
 pub use updates::UPDATE_QUESTION;
+pub use words::Words;
 
 /// The characters `PresetNameInputFilter` strips from a typed preset name
 /// (`FxPresetNameEditor.cpp:6-33`): the Windows reserved-filename set, kept on Linux so a preset
@@ -637,6 +639,8 @@ pub struct App {
     refused_saves: Vec<PathBuf>,
     /// The notices the desktop hears while the window is out of sight ([`alerts`]).
     alerts: alerts::Alerts,
+    /// The notice last put up: its text then, and its words ([`words`]).
+    notice_up: Option<(String, Words)>,
     /// Where Export Presets writes. A field rather than a constant so the tests can point it at
     /// a scratch directory instead of the user's documents.
     export_dir: PathBuf,
@@ -767,10 +771,11 @@ impl App {
             crossfx_core::AppRules::config_path(),
         ] {
             if crossfx_core::held::is_left_unread(&path) {
-                app.raise_about_a_file(tr_args(
+                let name = shown_name(&path);
+                app.raise_about_a_file(Words::new(move || tr_args(
                     "%s was in use by another program: CrossFX started on the defaults and will save your changes into it",
-                    &[&shown_name(&path)],
-                ));
+                    &[&name],
+                )));
             }
         }
         app
@@ -837,6 +842,7 @@ impl App {
             settings_file: None,
             refused_saves: Vec::new(),
             alerts: alerts::Alerts::default(),
+            notice_up: None,
             export_dir: if persist {
                 default_export_dir()
             } else {
@@ -1208,7 +1214,7 @@ impl App {
                 // error or a restart), so it goes to the log and the window says only what
                 // happened, in the user's language — as for an `AudioToUi::Error`.
                 log::info!("audio disconnected, shown to the user: {reason}");
-                self.raise_notice(tr("Audio disconnected"));
+                self.raise_notice(Words::new(|| tr("Audio disconnected")));
                 // `"Output Disconnected"` (`FxController.cpp:1170`).
                 self.notify(Message::output_disconnected());
             }
@@ -1241,13 +1247,16 @@ impl App {
                 // No mode at all where the FxSound driver CrossFX's setup installs can be offered:
                 // notice E3's driver variant, with CrossFX's releases (the selector design §7.9).
                 if let Some(link) = self.e3_driver_link(&message) {
-                    let text = tr(E3_DRIVER);
+                    let text = Words::new(|| tr(E3_DRIVER));
                     self.alert(&text, alerts::Cause::NoMode);
                     self.raise_notice(text);
                     self.state.notice_link = Some(link);
                     return;
                 }
-                let text = engine_error_notice(&message);
+                let text = {
+                    let message = message.clone();
+                    Words::new(move || engine_error_notice(&message))
+                };
                 if message == crossfx_audio::AudioError::NoVirtualDevice.to_string() {
                     self.alert(&text, alerts::Cause::NoMode);
                 } else if message == crossfx_audio::AudioError::NoVirtualInputDevice.to_string() {
@@ -1268,7 +1277,7 @@ impl App {
             AudioToUi::Warning { message, .. } => {
                 // N6: the original FxSound runs; its hint and its one toast (the driver design §4.9).
                 if speed::is_original_fxsound_warning(&message) {
-                    self.original_fxsound_notice(message);
+                    self.original_fxsound_notice();
                 } else {
                     self.raise_notice(message);
                 }
@@ -1352,8 +1361,9 @@ impl App {
             // notice N10 with its "Step aside" button, which sends `UiToAudio::StepAsideFor` and
             // keeps the name in the settings; nothing is done on the hint alone.
             AudioToUi::ProbableProcessor { name, device } => {
-                self.probable_processor(name, &device);
+                self.probable_processor(name, device);
             }
+            AudioToUi::ProcessorGone { name } => self.processor_gone(&name),
             // The devices the lane's next error names (N1–N3, N9; the driver design rev 2 §4.9).
             AudioToUi::TroubleDevices {
                 direction,
@@ -3364,6 +3374,7 @@ impl App {
             settings_file: None,
             refused_saves: Vec::new(),
             alerts: alerts::Alerts::default(),
+            notice_up: None,
             export_dir: std::env::temp_dir().join("crossfx-test-export"),
             announced_device: [None, None],
             notifier: Notifier::new(true),
@@ -3540,19 +3551,23 @@ impl App {
             && !self.refused_saves.iter().any(|known| known == path)
         {
             self.refused_saves.push(path.to_path_buf());
-            self.raise_about_a_file(tr_args(
-                "Your changes are not saved: CrossFX cannot read %s",
-                &[&shown_name(path)],
-            ));
+            let name = shown_name(path);
+            self.raise_about_a_file(Words::new(move || {
+                tr_args(
+                    "Your changes are not saved: CrossFX cannot read %s",
+                    &[&name],
+                )
+            }));
         }
     }
 
     /// Put up a notice in the window and tell the stream: the one way the application raises
     /// one. The same text raised twice is two notices, each with its own four seconds.
-    pub fn raise_notice(&mut self, text: impl Into<String>) {
-        let text = text.into();
-        self.state.notify(text.clone());
-        self.events.push(AppEvent::Notice { message: text });
+    ///
+    /// A finished text goes when the language changes; [`Words::new`] follows it.
+    pub fn raise_notice(&mut self, words: impl Into<Words>) {
+        let message = self.put_up(words);
+        self.events.push(AppEvent::Notice { message });
     }
 
     /// Keep what the calibration wizard applied — the voice preset it wrote, the microphone and
@@ -5266,8 +5281,7 @@ impl App {
         };
         self.settings.choose_language(choice);
         i18n::set_language(self.settings.effective_language());
-        // The tray's labels are built in the language in force.
-        self.tray_stale = true;
+        self.language_changed();
         self.persist_settings();
     }
 
@@ -5604,7 +5618,9 @@ impl App {
                 // in — rebuilding both nodes for a caption would drop the audio for a moment.
                 self.settings.choose_language(choice.as_deref());
                 i18n::set_language(self.settings.effective_language());
-                self.tray_stale = true;
+                self.language_changed();
+                // A line of a few seconds, made in the language before.
+                state.set_browser_message(None, Instant::now());
                 state.settings.language.clone_from(&self.settings.language);
                 state.settings.language_follows_system = self.settings.language_follows_system;
                 self.persist_settings();
@@ -7819,13 +7835,20 @@ mod tests {
 
     #[test]
     fn every_notice_the_application_raises_reaches_the_event_stream() {
-        // `App::raise_notice` is the one caller of `UiState::notify` outside the tests: a notice
-        // raised around it is drawn but never reaches `--watch` or the D-Bus `Notice` signal.
+        // `App::put_up`, behind `App::raise_notice`, is the one caller of `UiState::notify` outside
+        // the tests: a notice raised around it is drawn but never reaches `--watch` or the D-Bus `Notice` signal.
         let direct = concat!(".state", ".notify(");
         let mut callers = Vec::new();
         for (file, source) in [
             ("app.rs", include_str!("app.rs")),
             ("app/per_app.rs", include_str!("app/per_app.rs")),
+            ("app/driver.rs", include_str!("app/driver.rs")),
+            (
+                "app/device_notices.rs",
+                include_str!("app/device_notices.rs"),
+            ),
+            ("app/speed.rs", include_str!("app/speed.rs")),
+            ("app/words.rs", include_str!("app/words.rs")),
             ("main.rs", include_str!("main.rs")),
             ("commands.rs", include_str!("commands.rs")),
             ("dbus.rs", include_str!("dbus.rs")),
@@ -7838,8 +7861,8 @@ mod tests {
         }
         assert_eq!(
             callers,
-            ["app.rs"],
-            "only App::raise_notice calls UiState::notify; raise a notice through it"
+            ["app/words.rs"],
+            "only App::put_up calls UiState::notify; raise a notice through it"
         );
     }
 

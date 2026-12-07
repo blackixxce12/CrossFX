@@ -18,6 +18,7 @@
 
 use super::App;
 use super::driver::R11_GRACE;
+use super::words::Words;
 use crate::notify::Message;
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::Entry;
@@ -45,7 +46,7 @@ pub(super) enum Cause {
 
 #[derive(Debug)]
 struct Alert {
-    text: String,
+    words: Words,
     cause: Cause,
     due: Instant,
 }
@@ -57,7 +58,7 @@ pub(super) struct Alerts {
     /// be about to say it all.
     settled: bool,
     waiting: Vec<Alert>,
-    said: Vec<String>,
+    said: Vec<Words>,
 }
 
 impl App {
@@ -69,21 +70,21 @@ impl App {
 
     /// Raise a notice about one of CrossFX's files: now with the window in sight, else on the
     /// desktop, and in the window the first time it is in sight. The stream is told now.
-    pub(super) fn raise_about_a_file(&mut self, text: String) {
+    pub(super) fn raise_about_a_file(&mut self, words: Words) {
         if self.in_sight() {
-            self.raise_notice(text);
+            self.raise_notice(words);
             return;
         }
-        self.alert(&text, Cause::File);
-        self.keep_for_the_window_told(text);
+        self.alert(&words, Cause::File);
+        self.keep_for_the_window_told(words);
     }
 
-    /// `text`, a notice just raised, asks the user to act: the desktop hears it too if the window
-    /// is out of sight.
-    pub(super) fn alert(&mut self, text: &str, cause: Cause) {
+    /// `words`, a notice just raised, asks the user to act: the desktop hears it too if the window
+    /// is out of sight, in the language in force when it goes out.
+    pub(super) fn alert(&mut self, words: &Words, cause: Cause) {
         let alerts = &mut self.alerts;
-        if (cause != Cause::Silent && alerts.said.iter().any(|said| said == text))
-            || alerts.waiting.iter().any(|alert| alert.text == text)
+        if (cause != Cause::Silent && alerts.said.contains(words))
+            || alerts.waiting.iter().any(|alert| alert.words == *words)
             || (self.window_shown && !self.window_minimised)
         {
             return;
@@ -97,7 +98,7 @@ impl App {
         }
         let now = Instant::now();
         alerts.waiting.push(Alert {
-            text: text.to_owned(),
+            words: words.clone(),
             cause,
             due: match cause {
                 Cause::File | Cause::Silent => now,
@@ -131,16 +132,19 @@ impl App {
             .into_iter()
             .partition(|alert| alert.due <= now);
         self.alerts.waiting = waiting;
-        let due: Vec<String> = due
+        let due: Vec<Words> = due
             .into_iter()
             .filter(|alert| self.still_so(alert.cause))
-            .map(|alert| alert.text)
+            .map(|alert| alert.words)
             .collect();
         if due.is_empty() {
             return;
         }
         let crash = (self.driver.crash_toasted && self.alerts.said.is_empty()).then(|| tr(N11));
-        let lines: Vec<String> = crash.into_iter().chain(due.iter().cloned()).collect();
+        let lines: Vec<String> = crash
+            .into_iter()
+            .chain(due.iter().map(Words::text))
+            .collect();
         self.alerts.said.extend(due);
         // Not through `App::notify`, which keeps quiet while a preset is being adopted.
         let _ = self.notifier.notify(Message::alert(lines.join("\n")));
@@ -217,13 +221,13 @@ mod tests {
     #[test]
     fn a_notice_about_a_file_waits_for_the_start_and_goes_out_once_from_the_tray() {
         let (mut app, sent) = starting();
-        app.raise_about_a_file("held".to_owned());
-        app.raise_about_a_file("not saved".to_owned());
+        app.raise_about_a_file("held".into());
+        app.raise_about_a_file("not saved".into());
         app.poll_audio();
         assert!(sent(&app).is_empty(), "a window may be coming up");
         app.runs_in_the_tray();
         assert_eq!(sent(&app), ["held\nnot saved"]);
-        app.raise_about_a_file("held".to_owned());
+        app.raise_about_a_file("held".into());
         app.poll_audio();
         assert!(sent(&app).is_empty(), "once");
         // The window says it too, the first time it is in sight.
@@ -234,7 +238,7 @@ mod tests {
     #[test]
     fn a_start_with_its_window_says_it_there_alone() {
         let (mut app, sent) = starting();
-        app.raise_about_a_file("held".to_owned());
+        app.raise_about_a_file("held".into());
         app.set_window_shown(true);
         assert_eq!(app.state.notification.as_deref(), Some("held"));
         app.poll_audio();
@@ -243,7 +247,7 @@ mod tests {
         assert!(sent(&app).is_empty());
         // In sight, a notice of any kind is the window's alone.
         app.set_window_shown(true);
-        app.raise_about_a_file("not saved".to_owned());
+        app.raise_about_a_file("not saved".into());
         error(
             &mut app,
             DeviceDirection::Output,
@@ -257,7 +261,7 @@ mod tests {
     fn after_a_crash_the_first_alert_carries_its_sentence() {
         let (mut app, sent) = starting();
         app.restarted_after_a_crash();
-        app.raise_about_a_file("held".to_owned());
+        app.raise_about_a_file("held".into());
         app.runs_in_the_tray();
         let n11 = tr(N11);
         assert_eq!(sent(&app), [n11.clone(), format!("{n11}\nheld")]);

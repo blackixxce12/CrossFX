@@ -1725,7 +1725,10 @@ pub(crate) struct Engine<S: System> {
     /// The known-processors list: the output lane stands aside for these at once
     /// ([`coexist`], `StartOptions::known_processors`, [`UiToAudio::StepAsideFor`]).
     known_processors: Vec<String>,
-    /// The probable processors the GUI has been told of in this run, by name.
+    /// Who plays to both of the output lane's devices now ([`coexist`], N10).
+    suspects: Vec<coexist::Suspect>,
+    /// The probable processors the GUI has been told of in this run, by name, each as often as it
+    /// was.
     hinted: Vec<String>,
     /// When the probable processors are looked at next while the output lane is on an FxSound
     /// endpoint.
@@ -1843,6 +1846,7 @@ impl<S: System> Engine<S> {
             one_shot: first_defaults::OneShot::Open,
             record_seeded: false,
             known_processors: options.known_processors.clone(),
+            suspects: Vec::new(),
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
             next_console_look: Instant::now(),
@@ -2557,7 +2561,7 @@ impl<S: System> Engine<S> {
             // own, or the default.
             UiToAudio::SetAppRoutes(_) => {}
             UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
-            UiToAudio::StepAsideFor(name) => self.step_aside_for(name),
+            UiToAudio::StepAsideFor(name) => self.step_aside_for(name, now),
             UiToAudio::ReadDeviceEffects(request) => self.effects.asked(request, now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
@@ -3085,7 +3089,7 @@ impl<S: System> Engine<S> {
                 {
                     // A session on the FxSound device the output lane captures: a probable other
                     // processor of it, perhaps (§4.7).
-                    self.look_for_processors();
+                    self.look_for_processors(now);
                 }
                 if self.recorders_watched.as_deref() == Some(endpoint.as_str()) {
                     // A recorder on the input lane's cable opened a session, or started or stopped
@@ -3897,12 +3901,14 @@ impl<S: System> Engine<S> {
             }
         }
         let known = !self.known_processors.is_empty()
+            || !self.suspects.is_empty()
             || matches!(self.lanes.output.aside, Some(coexist::Aside::Processor(_)));
         if known && now >= self.next_processor_look {
-            // Whether a known processor is still there, or has come (§4.7, `coexist`); a new one
-            // shows by its session on the FxSound device (`Event::Session`).
+            // Whether a known processor is still there, or has come, and whether a probable one
+            // goes on (§4.7, `coexist`); a new one shows by its session on the FxSound device
+            // (`Event::Session`).
             self.next_processor_look = now + ORIGINAL_EVERY;
-            self.look_for_processors();
+            self.look_for_processors(now);
         }
         // Who records from the input lane's cable: asked on every tick where its changes are not
         // heard, and otherwise every `RECORDERS_CHECK` — and a microphone kept open for a recorder

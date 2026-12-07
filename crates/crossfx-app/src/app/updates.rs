@@ -12,7 +12,7 @@ use crossfx_core::i18n::{tr, tr_args};
 use crossfx_ui::dialogs::settings::{DiagnosticsPane, SAVE_DIAGNOSTICS, UpdatesPane};
 use crossfx_ui::state::{CROSSFX_RELEASES_LINK, NoticeLink};
 
-use super::{App, shown_name};
+use super::{App, Words, shown_name};
 use crate::diagnostics::{Redaction, Sources};
 use crate::notify::Message;
 use crate::updates::{self, Due, Failure, Kept, Release, Transport};
@@ -70,7 +70,7 @@ struct Check {
 #[derive(Default)]
 struct Diagnostics {
     running: Option<Receiver<DiagnosticsNews>>,
-    line: Option<String>,
+    line: Option<Words>,
 }
 
 enum DiagnosticsNews {
@@ -324,18 +324,19 @@ impl App {
     /// seconds would go unread. Whether it was said; with notifications hidden it waits for the
     /// window's focus.
     fn tell_of(&mut self, release: &Release) -> bool {
-        let text = tr_args(AVAILABLE, &[&release.version()]);
+        let version = release.version();
+        let words = Words::new(move || tr_args(AVAILABLE, &[&version]));
         if self.in_sight() && self.window_focused {
             if self.state.notification.is_some() {
                 return false;
             }
-            self.raise_notice(text);
+            self.raise_notice(words);
             self.state.notice_link = Some(NoticeLink::NewRelease);
             return true;
         }
         self.notifications_armed
             && self.notifier.notify(Message::with_link(
-                text,
+                words.text(),
                 tr(CROSSFX_RELEASES_LINK),
                 release.page(),
             ))
@@ -358,7 +359,7 @@ impl App {
         let diagnostics = &self.help_tools.diagnostics;
         DiagnosticsPane {
             busy: diagnostics.running.is_some(),
-            line: diagnostics.line.clone(),
+            line: diagnostics.line.as_ref().map(Words::text),
         }
     }
 
@@ -482,12 +483,14 @@ impl App {
         let diagnostics = &mut self.help_tools.diagnostics;
         while let Some(running) = &diagnostics.running {
             match running.try_recv() {
-                Ok(DiagnosticsNews::Collecting) => diagnostics.line = Some(tr(COLLECTING)),
+                Ok(DiagnosticsNews::Collecting) => {
+                    diagnostics.line = Some(Words::new(|| tr(COLLECTING)));
+                }
                 Ok(DiagnosticsNews::Done(done)) => {
-                    diagnostics.line = Some(match done {
-                        Ok(name) => tr_args(DIAGNOSTICS_SAVED, &[&name]),
-                        Err(name) => tr_args(COULD_NOT_SAVE, &[&name]),
-                    });
+                    diagnostics.line = Some(Words::new(move || match &done {
+                        Ok(name) => tr_args(DIAGNOSTICS_SAVED, &[name]),
+                        Err(name) => tr_args(COULD_NOT_SAVE, &[name]),
+                    }));
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => return,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => diagnostics.running = None,

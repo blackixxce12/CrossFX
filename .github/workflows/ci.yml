@@ -311,7 +311,8 @@ jobs:
   # Windows packages are built in. None of them changes the machine's default device or plays a
   # sound: the checks against its own audio (crossfx-audio's wasapi::live) only read, or render a
   # moment of digital silence, and on a runner, which has no audio endpoints and may have no audio
-  # service, they say what they could not look at and pass. The one that changes the default and
+  # service, they say what they could not look at and pass. Those that open a stream run only with
+  # CROSSFX_LIVE_TESTS=1, set here: a runner is nobody's working machine. The one that changes the default and
   # plays through CrossFX, end_to_end_on_this_machine, is #[ignore]d and run by hand; a test that
   # needs a device is written as those are, or ignored. packages.yml's windows job runs the
   # packaged binary.
@@ -357,12 +358,15 @@ jobs:
         run: cargo test --workspace --no-fail-fast
         env:
           CROSSFX_CHECK_NOTICES: "1"
+          CROSSFX_LIVE_TESTS: "1"
           CROSSFX_REQUIRE_GIT: "1"
 
       # Release as well, as the `check` job does: the DSP's arithmetic rounds differently between
       # opt-levels, and the binary build-windows.ps1 packs is built in this profile.
       - name: Tests, release profile
         run: cargo test --release --workspace --no-fail-fast
+        env:
+          CROSSFX_LIVE_TESTS: "1"
 
   # The workflows themselves: actionlint checks their syntax, expressions, runner labels and job
   # dependencies, and hands every `run:` script to shellcheck. Shellcheck's warnings and errors

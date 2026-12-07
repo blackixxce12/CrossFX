@@ -6,6 +6,11 @@
 //! child process's session heard opening, starting and stopping as it renders a moment of silence
 //! — and the probe. None of them changes a default, starts the engine or plays a sound.
 //!
+//! **Those that open a stream run only with `CROSSFX_LIVE_TESTS=1` in the environment**, as in CI,
+//! and otherwise say that they were skipped ([`may_open_streams`]): silence is a stream like any
+//! other to whatever runs on the machine, and the CrossFX its owner works with once took this test
+//! binary for another processor of its sound.
+//!
 //! A machine with nothing to check against — a CI runner has no audio endpoints, and may have no
 //! audio service — passes each check, saying what it could not look at.
 //!
@@ -22,6 +27,15 @@ use super::endpoints::{self, Endpoint};
 use super::format::StreamFormat;
 use super::original;
 use super::stream::{Outcome, Stream, StreamPlan};
+
+/// Whether the tests that open a stream may: `CROSSFX_LIVE_TESTS=1`. Said aloud where they may not.
+fn may_open_streams() -> bool {
+    let may = std::env::var_os("CROSSFX_LIVE_TESTS").is_some_and(|value| value == "1");
+    if !may {
+        eprintln!("skipped: it opens a stream, and CROSSFX_LIVE_TESTS=1 is not set");
+    }
+    may
+}
 
 /// The MTA for the test's thread, the enumerator, and every active endpoint; `None`, said aloud,
 /// on a machine without an audio service.
@@ -130,6 +144,9 @@ fn the_driver_s_devnodes_are_found_through_the_configuration_manager() {
 
 #[test]
 fn a_loopback_capture_on_the_virtual_device_opens_reads_and_closes() {
+    if !may_open_streams() {
+        return;
+    }
     let Some((_apartment, enumerator, all)) = system() else {
         return;
     };
@@ -179,6 +196,9 @@ fn real_output(all: &[Endpoint]) -> Option<&Endpoint> {
 
 #[test]
 fn digital_silence_renders_on_a_real_device_for_a_moment() {
+    if !may_open_streams() {
+        return;
+    }
     let Some((_apartment, enumerator, all)) = system() else {
         return;
     };
@@ -222,6 +242,9 @@ fn digital_silence_renders_on_a_real_device_for_a_moment() {
 
 #[test]
 fn a_lane_s_stream_runs_from_the_virtual_device_to_a_real_one_in_silence_and_stops() {
+    if !may_open_streams() {
+        return;
+    }
     let Some((_apartment, _enumerator, all)) = system() else {
         return;
     };
@@ -430,6 +453,9 @@ const CHILD_ENDPOINT: &str = "CROSSFX_LIVE_CHILD_ENDPOINT";
 /// who plays there. Nothing is heard, and no default changes.
 #[test]
 fn another_process_s_session_starting_and_stopping_is_heard() {
+    if !may_open_streams() {
+        return;
+    }
     let Some((_apartment, enumerator, all)) = system() else {
         return;
     };

@@ -819,6 +819,7 @@ fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
         .expect("on the FxSound device");
     h.event(Event::Session(fxsound().id));
     h.event(Event::Session(fxsound().id));
+    beats(&mut h, 14);
     let hints: Vec<AudioToUi> = h
         .messages()
         .into_iter()
@@ -832,6 +833,12 @@ fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
         }],
         "once, and only for the one on both devices"
     );
+    beats(&mut h, 60);
+    assert_eq!(
+        processor_news(&h),
+        Vec::<String>::new(),
+        "it goes on, and nothing is new"
+    );
     assert!(output_stream(&h).is_some(), "the hint alone moves nothing");
     h.send(UiToAudio::StepAsideFor("sonar.EXE".to_owned()));
     assert_eq!(output_stream(&h), None);
@@ -840,6 +847,111 @@ fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
     h.tick(ORIGINAL_EVERY);
     h.tick(SUPERVISOR_PERIOD);
     assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+}
+
+/// `seconds` of the engine's beat.
+fn beats(h: &mut Harness, seconds: u64) {
+    for _ in 0..seconds {
+        h.tick(Duration::from_secs(1));
+    }
+}
+
+/// What the application was told of probable processors: `+name`, `-name`.
+fn processor_news(h: &Harness) -> Vec<String> {
+    h.messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AudioToUi::ProbableProcessor { name, .. } => Some(format!("+{name}")),
+            AudioToUi::ProcessorGone { name } => Some(format!("-{name}")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One program starts or stops playing both to the FxSound device and to the speakers.
+fn plays_to_both(h: &mut Harness, plays: bool) {
+    let pids = if plays { vec![42] } else { Vec::new() };
+    h.fake().playing.insert(fxsound().id, pids.clone());
+    h.fake().playing.insert(speakers().id, pids);
+    h.fake().names.insert(42, "Sonar.exe".to_owned());
+    h.event(Event::Session(fxsound().id));
+}
+
+/// A program is named only once it has played to both devices for ten seconds (finding o1): not for
+/// a sound of a moment, nor for nine seconds, however many sessions it opens meanwhile.
+#[test]
+fn a_program_that_plays_to_both_devices_for_a_moment_is_not_named() {
+    let mut h = harness();
+    h.start();
+    h.forget();
+    plays_to_both(&mut h, true);
+    h.tick(Duration::from_millis(200));
+    plays_to_both(&mut h, false);
+    beats(&mut h, 30);
+    assert_eq!(processor_news(&h), Vec::<String>::new(), "0.2 s");
+
+    plays_to_both(&mut h, true);
+    beats(&mut h, 9);
+    for _ in 0..5 {
+        h.event(Event::Session(fxsound().id));
+    }
+    plays_to_both(&mut h, false);
+    beats(&mut h, 30);
+    assert_eq!(processor_news(&h), Vec::<String>::new(), "9 s");
+    // Nothing is left over from before: the count begins anew.
+    plays_to_both(&mut h, true);
+    beats(&mut h, 9);
+    assert_eq!(processor_news(&h), Vec::<String>::new());
+    beats(&mut h, 3);
+    assert_eq!(processor_news(&h), ["+Sonar.exe"], "12 s");
+}
+
+/// Its end is said, and it is named once more when it comes back, and not a third time. A stream it
+/// opens anew is no end.
+#[test]
+fn a_named_program_that_ends_is_said_to_be_gone_and_named_once_more() {
+    let mut h = harness();
+    h.start();
+    h.forget();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    assert_eq!(processor_news(&h), ["+Sonar.exe"]);
+    plays_to_both(&mut h, false);
+    h.tick(Duration::from_millis(400));
+    plays_to_both(&mut h, true);
+    beats(&mut h, 30);
+    assert_eq!(
+        processor_news(&h),
+        Vec::<String>::new(),
+        "missing for a moment"
+    );
+    plays_to_both(&mut h, false);
+    beats(&mut h, 6);
+    assert_eq!(processor_news(&h), ["-Sonar.exe"]);
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    assert_eq!(processor_news(&h), ["+Sonar.exe"]);
+    // It plays to one of them only.
+    h.fake().playing.insert(speakers().id, Vec::new());
+    beats(&mut h, 6);
+    assert_eq!(processor_news(&h), ["-Sonar.exe"]);
+    plays_to_both(&mut h, true);
+    beats(&mut h, 60);
+    assert_eq!(processor_news(&h), Vec::<String>::new(), "twice in a run");
+}
+
+/// With the power off, or the lane on a cable, nobody processes the sound in CrossFX's stead.
+#[test]
+fn a_named_program_is_gone_once_the_lane_leaves_the_fxsound_device() {
+    let mut h = harness();
+    h.start();
+    h.forget();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    assert_eq!(processor_news(&h), ["+Sonar.exe"]);
+    h.send(UiToAudio::DetachLane(OUT));
+    beats(&mut h, 3);
+    assert_eq!(processor_news(&h), ["-Sonar.exe"]);
 }
 
 /// A name on the known-processors list has the lane stand aside at once.

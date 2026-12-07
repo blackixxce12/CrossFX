@@ -33,6 +33,7 @@ use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::{DeviceDirection, ModeReverb, SpeedMode};
 
 use super::App;
+use super::words::Words;
 use crate::browser::secrets::{BrowserFile, Origin};
 use crate::browser::{
     self, BrowserEvent, BrowserStatus, NonceKind, ReverbParams, Server, ServerConfig, Snapshot,
@@ -741,8 +742,10 @@ impl App {
     fn say_script_needed(&mut self) {
         let browser = &self.state.browser;
         let busy = browser.ports_busy;
-        let line = crossfx_ui::speed::script_needed_line_in(&crossfx_core::i18n::tr, browser);
-        self.raise_notice(line);
+        let browser = browser.clone();
+        self.raise_notice(Words::new(move || {
+            crossfx_ui::speed::script_needed_line_in(&crossfx_core::i18n::tr, &browser)
+        }));
         if !busy {
             self.state.notice_link = Some(NoticeLink::BrowserScript);
         }
@@ -985,7 +988,7 @@ impl App {
                 .is_some_and(|oldest| oldest < browser.script)
         {
             self.browser.update_notice_said = true;
-            self.raise_notice(crossfx_core::i18n::tr(SCRIPT_UPDATE_NOTICE));
+            self.raise_notice(Words::new(|| crossfx_core::i18n::tr(SCRIPT_UPDATE_NOTICE)));
             self.state.notice_link = Some(NoticeLink::BrowserScriptUpdate);
         }
     }
@@ -1234,7 +1237,7 @@ impl App {
                 if origin == Origin::Regenerated && !self.browser.reinstall_said {
                     self.browser.reinstall_said = true;
                     self.browser.key_lost = true;
-                    self.raise_notice(crossfx_core::i18n::tr(REINSTALL_NOTICE));
+                    self.raise_notice(Words::new(|| crossfx_core::i18n::tr(REINSTALL_NOTICE)));
                 }
             }
             Err(err) => self.browser_start_failed(&err),

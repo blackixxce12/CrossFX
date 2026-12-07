@@ -32,9 +32,12 @@
 //!   ranking, mode change or "Try again", or a wake, ends it (`Engine::clear_latch`).
 //! - **The probable-processor hint** (N10): a process other than CrossFX that plays to the FxSound
 //!   endpoint the lane captures and also to the lane's real device may be processing that
-//!   endpoint's sound itself. CrossFX only says so, once per process name in a run
-//!   ([`AudioToUi::ProbableProcessor`]): an ordinary application with one stream on the default and
-//!   another on the real device matches too. It stands aside only on the user's word
+//!   endpoint's sound itself. CrossFX only says so ([`AudioToUi::ProbableProcessor`]), and only once
+//!   the process has played to both through [`HINT_LOOKS`] looks over [`HINT_AFTER`]: an ordinary
+//!   application with one stream on the default and another on the real device matches too, and a
+//!   sound of a moment is no processor. When that process no longer plays to both, that is said as
+//!   well ([`AudioToUi::ProcessorGone`]), and one that comes back after it may be named
+//!   [`HINTS`] times in a run. CrossFX stands aside only on the user's word
 //!   ([`UiToAudio::StepAsideFor`], the notice's "Step aside for `<name>`") or for a name on the
 //!   **known-processors list** (`StartOptions::known_processors`, the user's earlier answers), and
 //!   only for as long as that process is still there.
@@ -55,6 +58,28 @@ pub(crate) const HAND_OVER_WAIT: Duration = Duration::from_secs(2);
 /// The fight guard's window, and how many moves within it are a fight.
 pub(crate) const FIGHT_WINDOW: Duration = Duration::from_secs(10);
 pub(crate) const FIGHT_MOVES: usize = 3;
+
+/// How long, and through how many looks, a program plays to both devices before it is named as a
+/// probable processor (N10).
+pub(crate) const HINT_AFTER: Duration = Duration::from_secs(10);
+pub(crate) const HINT_LOOKS: u32 = 3;
+
+/// How often one program is named in a run: the second time only after it had gone.
+pub(crate) const HINTS: usize = 2;
+
+/// A program seen playing both to the FxSound endpoint and to the lane's real device.
+#[derive(Debug)]
+pub(crate) struct Suspect {
+    name: String,
+    /// Since when it has done so, through how many looks.
+    since: Instant,
+    looks: u32,
+    /// The application was told ([`AudioToUi::ProbableProcessor`]).
+    told: bool,
+    /// The first look that no longer found it. One told is gone a beat later: a stream opened anew
+    /// is missing for a moment.
+    missed: Option<Instant>,
+}
 
 /// A hand-over mutex held: released when dropped.
 pub(crate) trait LaneLock {}
@@ -309,19 +334,25 @@ impl<S: System> Engine<S> {
 
     /// Look at who plays both to the FxSound endpoint the output lane captures and to its real
     /// device (module docs, the probable-processor hint): stand aside for one on the
-    /// known-processors list, take back a stand-aside whose process is gone, and say once per name
-    /// of the rest that it may be processing the sound.
-    pub(super) fn look_for_processors(&mut self) {
+    /// known-processors list, take back a stand-aside whose process is gone, and say of the rest
+    /// that they may be processing the sound, or no longer do.
+    pub(super) fn look_for_processors(&mut self, now: Instant) {
         let lane = &self.lanes.output;
-        let (Some(device), Some(target)) = (lane.virtual_device.as_ref(), lane.target.clone())
-        else {
+        let (Some(device), Some(target)) = (
+            lane.virtual_device
+                .as_ref()
+                .filter(|device| device.kind == VirtualKind::FxSound && lane.enabled),
+            lane.target.clone(),
+        ) else {
+            // The lane is not on the FxSound device: nobody processes it in CrossFX's stead.
+            for suspect in std::mem::take(&mut self.suspects) {
+                self.processor_gone(suspect);
+            }
             return;
         };
         let standing = matches!(lane.aside, Some(Aside::Processor(_)));
-        if device.kind != VirtualKind::FxSound
-            || !lane.enabled
-            || (lane.stream.is_none() && !standing)
-        {
+        let runs = lane.stream.is_some();
+        if !runs && !standing && self.suspects.is_empty() {
             return;
         }
         let (render, device_name) = (device.render.clone(), device.name.clone());
@@ -336,6 +367,18 @@ impl<S: System> Engine<S> {
         names.sort();
         names.dedup();
         let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        for mut suspect in std::mem::take(&mut self.suspects) {
+            if names.iter().any(|name| same(name, &suspect.name)) {
+                suspect.missed = None;
+            } else {
+                let missed = *suspect.missed.get_or_insert(now);
+                if !suspect.told || now.saturating_duration_since(missed) >= super::ORIGINAL_EVERY {
+                    self.processor_gone(suspect);
+                    continue;
+                }
+            }
+            self.suspects.push(suspect);
+        }
         if let Some(Aside::Processor(name)) = self.lanes.output.aside.clone() {
             if !names.iter().any(|seen| same(seen, &name)) {
                 log::info!(
@@ -347,6 +390,9 @@ impl<S: System> Engine<S> {
             }
             return;
         }
+        if !runs {
+            return;
+        }
         if let Some(known) = names
             .iter()
             .find(|name| self.known_processors.iter().any(|known| same(known, name)))
@@ -355,15 +401,47 @@ impl<S: System> Engine<S> {
                 "output lane: {known}, a known processor, plays to {device_name} and to the real \
                  device: CrossFX stands aside for it"
             );
+            self.suspects.retain(|suspect| !same(&suspect.name, known));
             let lane = &mut self.lanes.output;
             lane.aside = Some(Aside::Processor(known.clone()));
             lane.needs_rules = lane.enabled;
             return;
         }
+        let mut named = Vec::new();
         for name in names {
-            if self.hinted.iter().any(|hinted| same(hinted, &name)) {
+            let Some(suspect) = self
+                .suspects
+                .iter_mut()
+                .find(|suspect| same(&suspect.name, &name))
+            else {
+                self.suspects.push(Suspect {
+                    name,
+                    since: now,
+                    looks: 1,
+                    told: false,
+                    missed: None,
+                });
+                continue;
+            };
+            suspect.looks = suspect.looks.saturating_add(1);
+            if suspect.told
+                || suspect.looks < HINT_LOOKS
+                || now.saturating_duration_since(suspect.since) < HINT_AFTER
+            {
                 continue;
             }
+            let hinted = self
+                .hinted
+                .iter()
+                .filter(|hinted| same(hinted, &name))
+                .count();
+            if hinted >= HINTS {
+                continue;
+            }
+            suspect.told = true;
+            named.push(name);
+        }
+        for name in named {
             log::info!(
                 "output lane: {name} plays to {device_name} and to the real device too, and may be \
                  processing its sound"
@@ -376,10 +454,21 @@ impl<S: System> Engine<S> {
         }
     }
 
+    /// `suspect` no longer plays to both devices: the application hears it if it was told of it.
+    fn processor_gone(&mut self, suspect: Suspect) {
+        if suspect.told {
+            log::info!(
+                "output lane: {} no longer plays to both devices",
+                suspect.name
+            );
+            self.notify(AudioToUi::ProcessorGone { name: suspect.name });
+        }
+    }
+
     /// The user's word on a probable processor: step aside for `name` (the notice's button). It
     /// joins the known-processors list for this run — the app keeps it in the settings — and the
     /// lane stands aside for it while it is there.
-    pub(super) fn step_aside_for(&mut self, name: String) {
+    pub(super) fn step_aside_for(&mut self, name: String, now: Instant) {
         let name = name.trim().to_owned();
         if name.is_empty() {
             return;
@@ -392,6 +481,6 @@ impl<S: System> Engine<S> {
             log::info!("{name} is a known processor now");
             self.known_processors.push(name);
         }
-        self.look_for_processors();
+        self.look_for_processors(now);
     }
 }
