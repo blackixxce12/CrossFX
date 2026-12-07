@@ -111,6 +111,31 @@ Test-Case 'every .ps1 of the kit parses in Windows PowerShell 5.1' {
     }
 }
 
+# Windows PowerShell 5.1 finds no AppendAllLines or WriteAllLines for an Object[], and arrays joined
+# with + are one, casts on their parts or not: gate-kit.ps1's last lines failed on that after the
+# kit was made (CI run 47730909182, the first kit build). So the lines are one [string[]] value.
+Test-Case 'every AppendAllLines and WriteAllLines of packagingwindows gets one [string[]]' {
+    $calls = 0
+    foreach ($file in @(Get-ChildItem -LiteralPath $here -Recurse -File -Filter '*.ps1')) {
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors)
+        $found = $ast.FindAll({
+                param($n)
+                $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                @('AppendAllLines', 'WriteAllLines') -contains [string]$n.Member.Value
+            }, $true)
+        foreach ($call in $found) {
+            $calls++
+            $lines = $call.Arguments[1]
+            if ($lines -isnot [System.Management.Automation.Language.ConvertExpressionAst] -or $lines.Type.TypeName.FullName -ne 'string[]') {
+                throw "$($file.Name), line $($call.Extent.StartLineNumber): $($lines.Extent.Text)"
+            }
+        }
+    }
+    if ($calls -lt 8) { throw "only $calls calls found" }
+}
+
 # ---- files another process holds open (CI run 47718871379, T-C15: tc15-shared-read) ----
 
 # Starts a Windows PowerShell that opens $path for appending as CrossFX's crash guard opens

@@ -220,8 +220,7 @@ Write-Host ''
 Write-Host "The kit is in $OutDir."
 Write-Host "SHA-256 of ${KitHashListName}: $listSha"
 if ($env:GITHUB_STEP_SUMMARY) {
-    [System.IO.File]::AppendAllLines($env:GITHUB_STEP_SUMMARY, [string[]]@(
-            '### The driver gate''s kit', '',
-            "SHA-256 of ``$KitHashListName``: ``$listSha``", '',
-            '```') + [string[]][System.IO.File]::ReadAllLines((Join-Path $OutDir $KitHashListName)) + [string[]]@('```'))
+    $summary = @('### The driver gate''s kit', '', "SHA-256 of ``$KitHashListName``: ``$listSha``", '', '```') +
+        @([System.IO.File]::ReadAllLines((Join-Path $OutDir $KitHashListName))) + @('```')
+    [System.IO.File]::AppendAllLines($env:GITHUB_STEP_SUMMARY, [string[]]$summary)
 }
