@@ -281,8 +281,8 @@ impl Textures {
             .flat_map(|(id, changes)| changes.iter().map(move |change| (id, change)))
         {
             let egui::ImageData::Color(image) = &change.image;
-            let [width, height] = image.size;
-            let texels: Vec<[f32; 4]> = image.pixels.iter().map(|&c| unit(c)).collect();
+            let [width, height] = image.resolution();
+            let texels: Vec<[f32; 4]> = image.pixels().iter().map(|&c| unit(c)).collect();
             match change.pos {
                 None => {
                     self.images.insert(

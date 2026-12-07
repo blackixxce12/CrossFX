@@ -11,7 +11,7 @@
 # WHY VENDORED DEPENDENCIES, AND WHY THE rust-packaging MACROS
 #
 # A Fedora reviewer will ask both questions, so: the dependency tree this application links is
-# not available as packaged crates. eframe/egui 0.36, pipewire 0.10, ksni, rfd and resvg have
+# not available as packaged crates. eframe/egui 0.38, pipewire 0.10, ksni, rfd and resvg have
 # no rust-*-devel packages in Fedora, so %%cargo_generate_buildrequires against
 # %%{cargo_registry} cannot resolve and the package simply would not build. The guidelines
 # allow an *application* to bundle its Rust dependencies, so this spec does that: `cargo vendor`

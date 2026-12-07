@@ -409,7 +409,7 @@ pub(crate) fn encode_path(path: &Path) -> String {
 /// `DeletionDate=`: now, in the user's local time, `YYYY-MM-DDThh:mm:ss`, as the specification
 /// asks (UTC when the local zone cannot be read).
 fn deletion_date() -> String {
-    let now = jiff::Zoned::now();
+    let now = jiff::ZonedDateTime::now();
     now.strftime("%Y-%m-%dT%H:%M:%S").to_string()
 }
 

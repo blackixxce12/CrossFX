@@ -6294,9 +6294,9 @@ mod tests {
         ] {
             let raster = rasterise(icon.svg_bytes(), 20, 20)
                 .unwrap_or_else(|| panic!("{icon:?} failed to render"));
-            assert_eq!(raster.size, [20, 20]);
+            assert_eq!(raster.resolution(), [20, 20]);
             assert!(
-                raster.pixels.iter().any(|p| p.a() > 0),
+                raster.pixels().iter().any(|p| p.a() > 0),
                 "{icon:?} rendered blank"
             );
         }
@@ -6314,7 +6314,7 @@ mod tests {
         ] {
             let raster = rasterise(icon.svg_bytes(), 48, 48).expect("renders");
             let mut inked = 0;
-            for pixel in &raster.pixels {
+            for pixel in raster.pixels() {
                 let [r, g, b, a] = pixel.to_srgba_unmultiplied();
                 if a > 64 {
                     inked += 1;
@@ -6328,7 +6328,7 @@ mod tests {
             }
             // A capsule, a cradle and a stand; a window and its title bar: a real share of the
             // square, but far from all of it.
-            let share = inked as f32 / raster.pixels.len() as f32;
+            let share = inked as f32 / raster.pixels().len() as f32;
             assert!(
                 (0.1..0.5).contains(&share),
                 "{icon:?}: {share} of the square is inked"
@@ -6341,7 +6341,7 @@ mod tests {
         // Rendered at 24, one pixel per unit of the grid: the bar across the top is solid, the
         // window's inside is empty, and its frame is there on both sides.
         let raster = rasterise(NavIcon::Applications.svg_bytes(), 24, 24).expect("renders");
-        let alpha = |x: usize, y: usize| raster.pixels[y * 24 + x].a();
+        let alpha = |x: usize, y: usize| raster.pixels()[y * 24 + x].a();
         assert!(alpha(12, 6) > 200, "the title bar is filled");
         assert!(alpha(12, 14) == 0, "the window is empty inside");
         assert!(

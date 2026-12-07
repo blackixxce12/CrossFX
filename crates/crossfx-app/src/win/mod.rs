@@ -61,7 +61,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetSystemMetrics, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
     PM_REMOVE, PeekMessageW, QS_ALLINPUT, SM_CXICON, TranslateMessage, WM_QUIT,
 };
-use windows::core::HRESULT;
 
 /// `s` as a NUL-terminated UTF-16 string, for a `PCWSTR`.
 pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -70,15 +69,14 @@ pub(crate) fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
 
 /// Whether `error` is the Win32 error `code`, which the `windows` crate carries as an `HRESULT`.
 pub(crate) fn is(error: &windows::core::Error, code: WIN32_ERROR) -> bool {
-    error.code() == HRESULT::from_win32(code.0)
+    error.code() == code.to_hresult()
 }
 
 /// `error` as the `io::Error` the rest of the crate reads its kind from.
 ///
-/// The `windows` crate's own conversion keeps the whole `HRESULT` as the OS error, which
-/// `io::ErrorKind` does not decode — a broken pipe would come out `Uncategorized` and the control
-/// pipe's callers would not see that the other end has gone. A Win32 error is handed over as its
-/// own code instead.
+/// A Win32 error is handed over as its own code, which `io::ErrorKind` decodes: the control pipe's
+/// callers see from it that the other end has gone. Anything else stays the `windows` crate's error,
+/// whose text says more than the OS error the crate's own conversion would make of its `HRESULT`.
 pub(crate) fn io_error(error: &windows::core::Error) -> io::Error {
     // `HRESULT_FROM_WIN32`: severity, `FACILITY_WIN32`, then the code.
     let code = error.code().0.cast_unsigned();
@@ -259,7 +257,7 @@ mod tests {
 
     #[test]
     fn a_win32_error_keeps_its_own_code_and_so_its_kind() {
-        let broken = windows::core::Error::from_hresult(HRESULT::from_win32(109));
+        let broken = windows::core::Error::from(windows::Win32::Foundation::ERROR_BROKEN_PIPE);
         let io = io_error(&broken);
         assert_eq!(io.raw_os_error(), Some(109));
         assert_eq!(io.kind(), io::ErrorKind::BrokenPipe);

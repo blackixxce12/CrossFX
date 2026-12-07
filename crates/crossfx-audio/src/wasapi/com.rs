@@ -96,6 +96,10 @@ const PKEY_RAW_PROCESSING_SUPPORTED: PROPERTYKEY = PROPERTYKEY {
 /// `GetDefaultAudioEndpoint` answer for an endpoint that is not there.
 pub(crate) const E_NOTFOUND: HRESULT = HRESULT(0x8007_0490_u32 as i32);
 
+/// The endpoints' property values are freed by `PROPVARIANT`'s own `Drop` (`Device::describe`), which the
+/// `windows` crate has only with two of its features on: without it every listing would leak them.
+const _: () = assert!(std::mem::needs_drop::<PROPVARIANT>());
+
 /// A NUL-terminated UTF-16 copy of `text`, for a `PCWSTR` parameter.
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()

@@ -1465,3 +1465,48 @@ fn every_language_keeps_crossfx_1_2_as_written_in_entry_ones_values_and_dialog()
         found
     });
 }
+
+/// The boxes are measured by the line, and a Noto face behind Manrope draws out of it: egui sets
+/// the two on one baseline, and Manrope's line has less room above it than a Chinese character
+/// needs (`crossfx_ui::typeface`'s `NOTO`). So the ink is measured too, as a share of the size.
+#[test]
+fn the_noto_faces_draw_inside_the_line_or_no_higher_than_they_did() {
+    const SIZE: f32 = 100.0;
+    // A pixel of the glyph's own margin in the atlas, and one of rounding.
+    const MARGIN: f32 = 2.0 / SIZE;
+    for (code, above) in [
+        // Inside the line, but for the brackets of Manrope itself, which stand a little out of it.
+        ("ja", 0.03),
+        ("ko", 0.03),
+        ("zh-CN", 0.03),
+        ("zh-TW", 0.03),
+        // Letters with their marks stacked, at the place CrossFX 1.1.0 had them.
+        ("th", 0.12),
+        ("ar", 0.32),
+        ("fa", 0.18),
+    ] {
+        let language = i18n::language(code).expect("a language of CrossFX's");
+        let table = i18n::Catalogue::for_language(language);
+        let high: Vec<String> = with_fonts(|ctx| {
+            table
+                .keys()
+                .filter_map(|key| table.get(key))
+                .flat_map(str::lines)
+                .filter_map(|line| {
+                    let font = egui::FontId::proportional(SIZE);
+                    let galley = ctx.fonts_mut(|fonts| {
+                        fonts.layout_no_wrap(line.to_owned(), font, egui::Color32::WHITE)
+                    });
+                    let over = -galley.mesh_bounds.top() / SIZE;
+                    (over > above + MARGIN).then(|| format!("{over:.2}: {line}"))
+                })
+                .collect()
+        });
+        assert!(
+            high.is_empty(),
+            "{code}: {} texts above their line, {:?}",
+            high.len(),
+            &high[..high.len().min(5)]
+        );
+    }
+}

@@ -220,7 +220,7 @@ fn rasterise_area(svg: &[u8], width_px: u32, height_px: u32, ink: bool) -> Optio
 #[must_use]
 pub fn tinted(image: &ColorImage, colour: Color32) -> ColorImage {
     let pixels = image
-        .pixels
+        .pixels()
         .iter()
         .map(|p| {
             Color32::from_rgba_premultiplied(
@@ -231,7 +231,7 @@ pub fn tinted(image: &ColorImage, colour: Color32) -> ColorImage {
             )
         })
         .collect();
-    ColorImage::new(image.size, pixels)
+    ColorImage::new(image.resolution(), pixels)
 }
 
 /// Key for one rasterised variant: the image, the theme and the physical size it was drawn at.
@@ -366,16 +366,16 @@ mod tests {
                 let raster = rasterise(svg_bytes(image, theme), 32, 32);
                 let raster =
                     raster.unwrap_or_else(|| panic!("{image:?} {theme:?} failed to render"));
-                assert_eq!(raster.size, [32, 32]);
-                assert_eq!(raster.pixels.len(), 32 * 32);
+                assert_eq!(raster.resolution(), [32, 32]);
+                assert_eq!(raster.pixels().len(), 32 * 32);
             }
         }
     }
 
     /// The share of `image`'s pixels at least half opaque.
     fn coverage(image: &ColorImage) -> f32 {
-        let opaque = image.pixels.iter().filter(|p| p.a() >= 128).count();
-        opaque as f32 / image.pixels.len() as f32
+        let opaque = image.pixels().iter().filter(|p| p.a() >= 128).count();
+        opaque as f32 / image.pixels().len() as f32
     }
 
     #[test]
@@ -401,12 +401,12 @@ mod tests {
     #[test]
     fn the_lit_thumbs_circle_touches_all_four_sides_of_its_box() {
         let lit = rasterise_image(FxImage::SliderThumb, ThemeMode::Dark, 64, 64).expect("lit");
-        let alpha = |x: usize, y: usize| lit.pixels[y * 64 + x].a();
+        let alpha = |x: usize, y: usize| lit.pixels()[y * 64 + x].a();
         for (x, y) in [(32, 1), (32, 62), (1, 32), (62, 32)] {
             assert!(alpha(x, y) >= 200, "({x}, {y}) is {}", alpha(x, y));
         }
         // The dark dot at its centre, r = 3 of 8.
-        let centre = lit.pixels[32 * 64 + 32];
+        let centre = lit.pixels()[32 * 64 + 32];
         assert!(centre.r() < 40 && centre.a() > 200, "{centre:?}");
     }
 
@@ -438,7 +438,7 @@ mod tests {
         let raster =
             rasterise(svg_bytes(FxImage::PowerOnButton, ThemeMode::Dark), 48, 48).expect("render");
         assert!(
-            raster.pixels.iter().any(|p| p.a() > 0),
+            raster.pixels().iter().any(|p| p.a() > 0),
             "the rendered icon was entirely transparent"
         );
     }
@@ -485,13 +485,13 @@ mod tests {
             rasterise(svg_bytes(FxImage::PowerOnButton, ThemeMode::Dark), 24, 24).expect("render");
         let tint = Color32::from_rgb(255, 0, 0);
         let tinted = tinted(&raster, tint);
-        assert_eq!(tinted.size, raster.size);
-        for (before, after) in raster.pixels.iter().zip(&tinted.pixels) {
+        assert_eq!(tinted.resolution(), raster.resolution());
+        for (before, after) in raster.pixels().iter().zip(tinted.pixels()) {
             assert_eq!(before.a(), after.a(), "alpha must survive a tint");
         }
         assert!(
             tinted
-                .pixels
+                .pixels()
                 .iter()
                 .any(|p| p.r() > 0 && p.g() == 0 && p.b() == 0),
             "the tint colour never appeared"

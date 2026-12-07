@@ -155,7 +155,7 @@ Copyright: 2011 Canonical Ltd.
 License: Ubuntu-font-1.0
 Comment:
  The notice of Ubuntu Light, one of the three faces of egui's
- epaint_default_fonts 0.37.0 that eframe's default_fonts feature compiles into
+ epaint_default_fonts 0.38.0 that eframe's default_fonts feature compiles into
  the binary. The face itself is in that crate, not in this tree. The package
  installs the file beside the other notices as UFL.ubuntu in the other formats.
 

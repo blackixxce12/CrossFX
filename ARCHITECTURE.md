@@ -52,7 +52,7 @@ CrossFX is an independent community project, not affiliated with FxSound LLC.
 
 | The original FxSound for Windows | Why it cannot come across | What replaces it |
 |---|---|---|
-| JUCE 6.1.6 GUI | AGPL framework built around its own event loop, `LookAndFeel` painting and HWND-backed windows | egui 0.37 with custom painters, one per JUCE `LookAndFeel` override |
+| JUCE 6.1.6 GUI | AGPL framework built around its own event loop, `LookAndFeel` painting and HWND-backed windows | egui 0.38 with custom painters, one per JUCE `LookAndFeel` override |
 | FxSound Audio Enhancer virtual driver | A signed Windows kernel driver, not in this source tree, and a driver of CrossFX's own would need Microsoft's signing; not buildable for Linux | Linux: a PipeWire virtual sink the application owns, plus a capture/render pair. Windows: a virtual playback device, which CrossFX captures from and plays on to the real device: FxSound LLC's driver itself, unmodified, which CrossFX's installers can install ([the driver](#the-fxsound-driver)); a virtual cable such as VB-CABLE that the user installs; or the driver of an original FxSound that is installed |
 | WASAPI + COM endpoint enumeration | Windows-only API surface | Linux: the PipeWire registry. Windows: WASAPI and COM again, from Rust |
 | `RegisterHotKey` global shortcuts | A Wayland client cannot grab global shortcuts, by design | Linux: compositor keybinds that call the CLI, forwarded over a control socket. Windows: the same commands, forwarded over a named pipe, for any tool that binds a key (a shortcut's Shortcut key, PowerToys, AutoHotkey) |
@@ -1812,7 +1812,7 @@ nodes, rather than trusting a monitor capture.
 
 ### Known limitation: no second window
 
-`eframe` 0.36's glow multi-viewport path (found on 0.36; not re-tested on 0.37) creates a child toplevel and its GL surface on Wayland and
+`eframe` 0.36's glow multi-viewport path (found on 0.36; not re-tested since) creates a child toplevel and its GL surface on Wayland and
 then never composites anything into it — confirmed here on Hyprland 0.56 with the NVIDIA driver,
 where the Settings window appeared in `hyprctl clients` at the right size while even a solid fill
 over its whole area stayed invisible. Settings is therefore drawn inside the main window over a
@@ -1863,7 +1863,7 @@ the original's own later releases; and the per-application presets.
 `docs/spec/` holds the reverse-engineering specification CrossFX was written against — roughly
 20,000 lines covering every subsystem of the original, with citations down to the source line. It is
 worth reading before changing any DSP code. `docs/api/` holds verified API cheatsheets for
-egui/eframe 0.36 (CrossFX now builds on 0.37) and pipewire-rs 0.10, quoted from the vendored crate sources. The voice chain has
+egui/eframe 0.36 (CrossFX now builds on 0.38) and pipewire-rs 0.10, quoted from the vendored crate sources. The voice chain has
 its own reasoning in `docs/voice-presets-research.md`, `docs/input-presets-decision.md` and
 `docs/preset-evaluation.md`. [`CHANGELOG.md`](CHANGELOG.md) is what changed and when.
 
@@ -1897,7 +1897,7 @@ file is not what `Cargo.lock` produces, which CI runs, and
 after a change to `Cargo.lock`. Without
 either variable the test makes no comparison, so a package build's check, offline and with its own
 target's crates only, passes it. One of the crates brings faces rather than
-code: egui's `epaint_default_fonts` 0.37.0. The window starts from egui's own set of faces and puts
+code: egui's `epaint_default_fonts` 0.38.0. The window starts from egui's own set of faces and puts
 its own before them, so three of that crate's faces are compiled into the binary as well: Ubuntu
 Light (Ubuntu Font Licence 1.0, copyright Canonical Ltd.), Hack (MIT, and the Bitstream Vera
 licence of the face it grew from) and egui's icons, a subset of emoji-icon-font (MIT). Their

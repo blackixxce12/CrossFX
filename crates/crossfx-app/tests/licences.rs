@@ -341,7 +341,7 @@ fn the_architecture_doc_counts_and_names_the_notice_of_every_part_of_the_tree_un
 /// compiles in and the window keeps behind its own (`crossfx_ui::typeface::definitions` starts
 /// from egui's `FontDefinitions::default()`). The section names the crate at the version
 /// `Cargo.lock` resolves, so that an egui which brings other faces has the section read again,
-/// and the three faces 0.37.0 compiles in, each with its licence. With no such crate, it names
+/// and the three faces 0.38.0 compiles in, each with its licence. With no such crate, it names
 /// none.
 #[test]
 fn the_architecture_doc_names_the_faces_egui_compiles_into_the_binary() {

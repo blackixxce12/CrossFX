@@ -236,7 +236,7 @@ impl Palette {
         v.window_fill = self.window_background();
         v.extreme_bg_color = fill;
         v.faint_bg_color = self.color(FxColor::ControlBackground);
-        v.code_bg_color = self.color(FxColor::ControlBackground);
+        v.code.bg_color = self.color(FxColor::ControlBackground);
         v.hyperlink_color = highlighted_text;
         v.warn_fg_color = self.color(FxColor::InvalidTextBorder);
         v.error_fg_color = self.color(FxColor::InvalidTextBorder);

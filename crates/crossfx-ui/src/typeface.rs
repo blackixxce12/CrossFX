@@ -31,8 +31,10 @@
 //! user supplies is never rewritten: what its licence allows is the user's business, and the
 //! file is drawn as it is.
 //!
-//! The Noto faces behind either — Chinese, Korean, Arabic, Thai — keep their own size and line,
-//! as they did beside Gilroy.
+//! The Noto faces behind either — Chinese, Korean, Arabic, Thai — keep their own size. egui sets
+//! them on the baseline of the face in front, whose line leaves 0.78 of the size above it: less
+//! than a Chinese character or a Thai letter with its marks is tall. Each is therefore drawn a
+//! little lower (the last column of `NOTO`): see there.
 //!
 //! ## Gilroy, when the user has it
 //!
@@ -197,23 +199,34 @@ const MANROPE_FILES: [&[u8]; 3] = [
 ];
 
 /// Script fallbacks, so a Chinese, Korean, Arabic or Thai interface still renders: each behind
-/// both faces, at its own size and with its own line.
-const NOTO: [(&str, &[u8]); 4] = [
+/// both faces, at its own size, and drawn lower than the baseline by the share of the size that
+/// stands last (egui's [`FontTweak::y_offset_factor`]).
+///
+/// Up to egui 0.37 a fallback face was centred on the line instead, which put Chinese and Korean
+/// 0.26 of the size, Arabic 0.14 and Thai 0.12 under where the baseline has them now. On the
+/// baseline itself a Korean label lost its top to the button it fills. Arabic and Thai, whose
+/// marks stand highest, stay where they were. Chinese and Korean go down by half of it: no
+/// character rises out of the line, and beside Latin letters they no longer hang under them.
+const NOTO: [(&str, &[u8], f32); 4] = [
     (
         "NotoSansSC",
         include_bytes!("../../../assets/fonts/NotoSansSC-Regular.otf"),
+        0.12,
     ),
     (
         "NotoSansKR",
         include_bytes!("../../../assets/fonts/NotoSansKR-Regular.otf"),
+        0.12,
     ),
     (
         "NotoSansArabic",
         include_bytes!("../../../assets/fonts/NotoSansArabic-Regular.ttf"),
+        0.14,
     ),
     (
         "NotoSansThai",
         include_bytes!("../../../assets/fonts/NotoSansThai-Regular.ttf"),
+        0.12,
     ),
 ];
 
@@ -227,7 +240,14 @@ fn manrope() -> &'static [Arc<FontData>; 3] {
 /// The Noto faces, built once.
 fn noto() -> &'static [Arc<FontData>; 4] {
     static FACES: OnceLock<[Arc<FontData>; 4]> = OnceLock::new();
-    FACES.get_or_init(|| NOTO.map(|(_, file)| Arc::new(FontData::from_static(file))))
+    FACES.get_or_init(|| {
+        NOTO.map(|(_, file, lower)| {
+            Arc::new(FontData::from_static(file).tweak(FontTweak {
+                y_offset_factor: lower,
+                ..FontTweak::default()
+            }))
+        })
+    })
 }
 
 /// The ligatures Manrope's standard set (`liga`) makes of `--`, `---`, `->`, `<-` and `<->`:
@@ -711,7 +731,7 @@ pub fn definitions(gilroy: Option<&GilroyFaces>) -> FontDefinitions {
             );
         }
     }
-    for ((name, _), data) in NOTO.iter().zip(noto()) {
+    for ((name, ..), data) in NOTO.iter().zip(noto()) {
         defs.font_data.insert((*name).to_owned(), Arc::clone(data));
     }
 
@@ -725,7 +745,7 @@ pub fn definitions(gilroy: Option<&GilroyFaces>) -> FontDefinitions {
             chain.push(weight.gilroy_key().to_owned());
         }
         chain.push(weight.manrope_key().to_owned());
-        chain.extend(NOTO.iter().map(|(name, _)| (*name).to_owned()));
+        chain.extend(NOTO.iter().map(|(name, ..)| (*name).to_owned()));
         if weight == Weight::Regular {
             chain.extend(stock.iter().cloned());
         }
@@ -1276,7 +1296,7 @@ pub(crate) mod tests {
         let lock =
             std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock"))
                 .expect("the workspace's Cargo.lock");
-        // The skrifa a package of the lock file depends on: `skrifa`, or `skrifa 0.44.0` while
+        // The skrifa a package of the lock file depends on: `skrifa`, or `skrifa 0.49.0` while
         // the tree holds more than one.
         let skrifa_of = |package: &str| -> Vec<String> {
             let name = format!("name = \"{package}\"");

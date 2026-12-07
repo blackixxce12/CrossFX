@@ -368,8 +368,8 @@ mod tests {
         for _ in 0..3 {
             let next = document(&xml).expect("a document after the other thread left");
             assert_eq!(
-                next.GetXml().expect("its XML").to_string(),
-                first.GetXml().expect("its XML").to_string()
+                next.GetXml().expect("its XML").to_string_lossy(),
+                first.GetXml().expect("its XML").to_string_lossy()
             );
         }
         drop(first);

@@ -46,12 +46,12 @@ crossfx-ui = { path = "crates/crossfx-ui" }
 crossfx-hardening = { path = "crates/crossfx-hardening" }
 crossfx-policy = { path = "crates/crossfx-policy" }
 
-egui = "=0.37.0"
+egui = "=0.38.0"
 # `clipboard` is the system clipboard, a feature of its own since eframe 0.37: without it what is
 # copied stays inside the program (`crates/crossfx-app/tests/window_features.rs`).
 # `wayland` and `x11` are winit's Linux backends and do nothing on Windows, where winit always
 # drives a Win32 window; `glow` is OpenGL on both.
-eframe = { version = "=0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "=0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 
 pipewire = "0.10.1"
 libspa = "0.10.1"
@@ -68,23 +68,23 @@ tiny-skia = "0.12.0"
 # (epaint's own dependency, its features a subset of epaint's): a file read here is then a file
 # egui loads, where a file egui could not parse would be a panic at every start. A test in
 # `typeface` fails when egui moves to another.
-skrifa = { version = "0.44.0", default-features = false, features = ["std"] }
+skrifa = { version = "0.49.0", default-features = false, features = ["std"] }
 
-ksni = "0.3.7"
+ksni = "0.3.8"
 notify-rust = "4.19.0"
 rfd = "0.18.0"
 # `ksni` is not runtime-agnostic: its `default = ["tokio"]` feature is a hard requirement
-# (`ksni-0.3.6/src/compat.rs:1-5` is a `compile_error!` when neither runtime is on), and its
+# (`ksni-0.3.8/src/compat.rs:1-5` is a `compile_error!` when neither runtime is on), and its
 # `blocking` facade — the one CrossFX uses, so that the tray handle can be driven straight from
 # the egui thread — builds a private current-thread runtime on top of it
-# (`ksni-0.3.6/src/compat.rs:24-35`). Pin the flavour here instead of inheriting whatever ksni's
+# (`ksni-0.3.8/src/compat.rs:24-35`). Pin the flavour here instead of inheriting whatever ksni's
 # own transitive `features = ["rt", "macros"]` happens to resolve to.
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
 # The zbus the D-Bus service, the desktop notifications and the suspend watcher speak through: the
 # major version notify-rust 4.19 is built on, which `crates/crossfx-app/src/notify.rs` relies on to
-# send notify-rust's own encoding of its hints. ksni 0.3.7 keeps zbus 5 to itself, and no type
+# send notify-rust's own encoding of its hints. ksni 0.3.8 keeps zbus 5 to itself, and no type
 # crosses between the two. The features are the app's to choose (`crates/crossfx-app/Cargo.toml`).
-zbus = { version = "6.3.0", default-features = false }
+zbus = { version = "6.6.0", default-features = false }
 
 crossbeam-channel = "0.5.17"
 # A Wayland client gets no close request from `kill`, `systemctl --user stop` or a logout hook;
@@ -95,32 +95,34 @@ arc-swap = "1.9.5"
 realfft = "3.5.1"
 
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-toml = "1.2.1"
+serde_json = "1.0.157"
+toml = "1.2.3"
 dirs = "7.0.0"
 # The browser script's secrets (`crossfx-app/src/browser/secrets.rs`, item 3.10): the system's own
 # random source. Already in the tree through ahash; made a direct dependency at the version the lock
 # file has.
-getrandom = "0.3.4"
+getrandom = "0.4.4"
 thiserror = "2.0.21"
 log = "0.4.35"
 # The local time a deleted preset's `.trashinfo` records (the FreeDesktop.org Trash specification
 # asks for local time). Already in the tree through env_logger; `tz-system` and `tzdb-zoneinfo`
 # read the system's zone from `/etc/localtime` and `/usr/share/zoneinfo` and bring no crate in.
-jiff = { version = "0.2.43", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
-env_logger = "0.11.11"
-clap = { version = "4.6.7", features = ["derive"] }
+jiff = { version = "1.1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+env_logger = "0.11.12"
+clap = { version = "4.6.10", features = ["derive"] }
 tempfile = "3.27.0"
 
-# Windows only. The Recycle Bin a deleted preset goes to (`crossfx-preset`'s `trash`).
-trash = { version = "5.3.0", default-features = false, features = ["coinit_apartmentthreaded"] }
+# Windows only. The Recycle Bin a deleted preset goes to (`crossfx-preset`'s `trash`). The one crate
+# still built on `windows` 0.62, its newest version included: the Windows build compiles that version
+# beside the 0.101 of CrossFX's own code until trash moves, and no type crosses between the two.
+trash = { version = "5.4.0", default-features = false, features = ["coinit_apartmentthreaded"] }
 # Windows only. Microsoft's bindings: WASAPI, the MMDevice API and the endpoint policy in
 # `crossfx-audio`, the control pipe, the registry and the shell in `crossfx-app`. No features here:
 # each crate names the API families it uses, so that its build compiles only those.
-windows = "0.62.2"
-windows-core = "0.62.2"
+windows = "0.101.0"
+windows-core = "0.101.0"
 # Windows only. The notification-area icon and its menu, in place of the StatusNotifierItem tray.
-tray-icon = { version = "0.26.1", default-features = false }
+tray-icon = { version = "0.28.0", default-features = false }
 # Windows only, a build-dependency of crossfx-app: compiles crossfx.exe's icon, version
 # information and manifest with the SDK's rc.exe (crates/crossfx-app/build.rs). Without its
 # default `toml` feature, which reads the strings from [package.metadata]: build.rs sets them.
