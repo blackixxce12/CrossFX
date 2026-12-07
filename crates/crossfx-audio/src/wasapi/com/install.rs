@@ -41,18 +41,18 @@ use super::cfgmgr;
 use crate::wasapi::driver::InstallFacts;
 use crate::wasapi::likely;
 
-/// Where Windows keeps every audio endpoint, under `HKLM`: only ever read, and only here
-/// ([`last_default`]).
-const ENDPOINTS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio";
+/// Where Windows keeps every audio endpoint, under `HKLM`: only ever read
+/// ([`last_default`], `super::effects`).
+pub(super) const ENDPOINTS_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio";
 
 /// `text` as a NUL-terminated wide string.
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// Value `name` of `HKLM\<key>` in the 64-bit view, as [`RegValue`]; `None` when it is not there
 /// or of a type the record does not use.
-fn value(key: &str, name: &str) -> Option<RegValue> {
+pub(super) fn value(key: &str, name: &str) -> Option<RegValue> {
     let (kind, bytes) = raw(key, name)?;
     decode(kind, &bytes)
 }

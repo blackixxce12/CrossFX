@@ -2876,6 +2876,8 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         UiToAudio::SetAudioMode(_) => {}
         // Nor an FxSound device to share with another processor.
         UiToAudio::StepAsideFor(_) => {}
+        // Nor effects of Windows' to read.
+        UiToAudio::ReadDeviceEffects => {}
         UiToAudio::Shutdown => unreachable!("handled by handle_control"),
     }
     // A detached microphone lane, another microphone or other speakers: whatever the message

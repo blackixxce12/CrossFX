@@ -917,6 +917,10 @@ impl AppRoute {
 /// Control-thread requests. These may allocate and may block; they never reach the RT thread.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiToAudio {
+    /// Read the devices' effects again ([`AudioToUi::DeviceEffects`]): the "Device effects" dialog
+    /// opened, or the window came back to the front with it open. Reads are at least 5 s apart, and
+    /// one asked for sooner is made then. Windows only; ignored on Linux.
+    ReadDeviceEffects,
     /// Attach the lane of `direction` to this device (`node.name`) and enable it: in front of an
     /// output as a virtual sink, or behind an input as a virtual source. Never touches the other
     /// lane — picking a microphone while the speakers are being processed leaves the speakers
@@ -1159,6 +1163,13 @@ pub enum AudioToUi {
         device: Option<String>,
         given_back_to: Option<String>,
     },
+    /// The real device the output lane plays to from its virtual device: its mute and slider, and
+    /// the silence to tell of ([`crate::silent_output`]; Windows only). Sent whenever it changes;
+    /// `None` once the lane no longer plays there.
+    RealOutput(Option<crate::silent_output::RealOutput>),
+    /// What is known of the effects Windows and the devices' makers apply, and which devices the
+    /// lanes stand on ([`crate::enhancers`]; Windows only). Sent whenever either changes.
+    DeviceEffects(crate::enhancers::DeviceEffects),
 }
 
 /// What the Windows microphone lane's echo canceller found ([`AudioToUi::EchoCancelStats`]).

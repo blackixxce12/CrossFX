@@ -23,6 +23,7 @@
 // and provenance (the driver design §4.2, §4.3): `unsafe` for the same reason as the COM calls
 // here, and so in this module too.
 pub(crate) mod cfgmgr;
+pub(crate) mod effects;
 pub(crate) mod install;
 // The console rule's session reads and the hand-over mutex (the driver design §4.7, K7).
 pub(crate) mod session;
@@ -31,6 +32,7 @@ use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use crossfx_core::DeviceDirection;
+use crossfx_core::silent_output::Levels;
 use windows::Win32::Devices::FunctionDiscovery::{
     PKEY_Device_ContainerId, PKEY_Device_DeviceDesc, PKEY_Device_EnumeratorName,
     PKEY_Device_FriendlyName, PKEY_DeviceInterface_FriendlyName,
@@ -736,7 +738,7 @@ impl Device {
     }
 
     /// The endpoint's own volume, watched: every change sent to `events` as
-    /// [`Event::Volume`] for `direction`, until the returned value is dropped.
+    /// `event`, until the returned value is dropped: which device's it is, the event says.
     ///
     /// # Errors
     /// When the endpoint has no volume control, or refuses the registration.
@@ -744,11 +746,11 @@ impl Device {
     pub(crate) fn volume(
         &self,
         events: Sender<Event>,
-        direction: DeviceDirection,
+        event: Event,
     ) -> windows_core::Result<EndpointVolume> {
         // SAFETY: the device is alive; no activation parameters.
         let volume = unsafe { self.0.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }?;
-        let callback: IAudioEndpointVolumeCallback = VolumeNotifier { events, direction }.into();
+        let callback: IAudioEndpointVolumeCallback = VolumeNotifier { events, event }.into();
         // SAFETY: both are alive; the endpoint keeps a reference to the callback until it is
         // unregistered, which `EndpointVolume::drop` does first.
         unsafe { volume.RegisterControlChangeNotify(&callback) }?;
@@ -834,6 +836,22 @@ impl EndpointVolume {
         };
         Ok(gain_of(muted, scalar, decibels))
     }
+
+    /// The endpoint's mute and its slider's position, as Windows shows them.
+    ///
+    /// # Errors
+    /// When the endpoint will not say.
+    #[allow(unsafe_code)]
+    pub(crate) fn levels(&self) -> windows_core::Result<Option<Levels>> {
+        // SAFETY: the control is alive (owned by `self`); each call returns a value.
+        let (muted, scalar) = unsafe {
+            (
+                self.volume.GetMute()?.as_bool(),
+                self.volume.GetMasterVolumeLevelScalar()?,
+            )
+        };
+        Ok(Levels::new(muted, scalar))
+    }
 }
 
 impl Drop for EndpointVolume {
@@ -867,12 +885,13 @@ pub(crate) fn gain_of(muted: bool, scalar: f32, decibels: f32) -> f32 {
 #[windows_core::implement(IAudioEndpointVolumeCallback)]
 struct VolumeNotifier {
     events: Sender<Event>,
-    direction: DeviceDirection,
+    /// [`Event::Volume`] or [`Event::RealVolume`].
+    event: Event,
 }
 
 impl IAudioEndpointVolumeCallback_Impl for VolumeNotifier_Impl {
     fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows_core::Result<()> {
-        let _ = self.events.send(Event::Volume(self.direction));
+        let _ = self.events.send(self.event.clone());
         Ok(())
     }
 }

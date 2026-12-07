@@ -238,9 +238,6 @@ pub use locale::{node_description, sink_description, source_description};
 /// (`wasapi::probe::ModeProbe`).
 #[cfg(windows)]
 pub use wasapi::ModeProbe;
-/// Every endpoint Windows remembers, with its state and roles, for "Save diagnostics…". Read only.
-#[cfg(windows)]
-pub use wasapi::endpoint_list;
 /// What the crash guard (`crossfx.exe --guard <pid>`) asks of the audio side: whether a run left a
 /// claim in the record, whether the original FxSound runs, and the start-up repair of the defaults
 /// run once (`wasapi::guard`; the driver design §4.8).
@@ -251,6 +248,9 @@ pub use wasapi::guard as wasapi_guard;
 /// original FxSound. Read only: nothing is changed (`wasapi::probe`).
 #[cfg(windows)]
 pub use wasapi::probe as wasapi_probe;
+/// Every endpoint Windows remembers, with its state and roles, for "Save diagnostics…". Read only.
+#[cfg(windows)]
+pub use wasapi::{OutputLevels, device_effects, endpoint_list, output_levels};
 
 /// The virtual devices installed on Windows, as the engine tells them apart (`wasapi`'s
 /// endpoints): what the window reads to offer VB-Audio's page on a machine with no cable for

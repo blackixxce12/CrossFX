@@ -245,6 +245,7 @@ mod defaults;
 mod driver;
 mod echo;
 mod endpoints;
+mod enhancers;
 mod far_end;
 mod first_defaults;
 mod format;
@@ -259,6 +260,7 @@ mod raw;
 mod record;
 mod returns;
 mod ring;
+mod silent;
 mod stream;
 
 #[cfg(test)]
@@ -272,7 +274,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{self, Resolution};
+use crossfx_core::enhancers::EffectFacts;
 use crossfx_core::messages::{AudioToUi, DspEvent, DspParams, InputDspParams, Meters, UiToAudio};
+use crossfx_core::silent_output::{Levels, RealOutput};
 use crossfx_core::{AudioDevice, AudioMode, AudioStatus};
 use crossfx_dsp::{ChainSpec, InputEngine};
 use triple_buffer::TripleBuffer;
@@ -285,8 +289,9 @@ use crate::{
     ONE_HEADSET_ON_BOTH_LANES, ORIGINAL_FXSOUND_RUNNING, START_TIMEOUT, StartOptions,
 };
 
-pub use probe::{ModeProbe, endpoint_list, probe};
+pub use probe::{ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe};
 
+use deadline::Waited;
 use defaults::{Claim, Defaults, Echoes, Placed, Placements, Role};
 use endpoints::{Endpoint, VirtualDevice, VirtualKind};
 use stream::{
@@ -471,6 +476,8 @@ pub(crate) enum Event {
     },
     /// The virtual device's own volume or mute changed.
     Volume(DeviceDirection),
+    /// The volume or mute of the real device the output lane plays to changed ([`silent`]).
+    RealVolume,
     /// Another process opened an audio session on the endpoint of this ID, one whose sessions the
     /// engine watches ([`System::watch_sessions`], [`System::watch_recorders`]) — or, on one
     /// whose recorders it follows, one of its sessions there started, stopped or went.
@@ -724,6 +731,10 @@ pub(crate) trait System {
         id: &str,
         direction: DeviceDirection,
     ) -> Option<Box<dyn VolumeWatch>>;
+    /// Watch the mute and the slider of the real playback endpoint `id`, each change an
+    /// [`Event::RealVolume`]: `None` when it has no volume control. Only read: a real device's
+    /// volume is never written.
+    fn watch_real_volume(&mut self, id: &str) -> Option<Box<dyn VolumeWatch>>;
     /// Watch the audio sessions of exactly the endpoints `ids` — each session another process
     /// opens on one an [`Event::Session`] — every watch made anew, the ones of other endpoints
     /// dropped; the IDs watched, which leaves out an endpoint that refused.
@@ -789,6 +800,11 @@ pub(crate) trait System {
     fn fxsound_levels(&mut self) -> level::Levels;
     /// Keep `levels`, replacing what the file held.
     fn keep_fxsound_levels(&mut self, levels: &level::Levels);
+    /// Start reading the effects of `wanted` on a thread of its own ([`enhancers`]); whether it
+    /// started. Never called while one is out.
+    fn start_effects_read(&mut self, wanted: Vec<enhancers::Wanted>) -> bool;
+    /// Where the read started last stands at `now`.
+    fn effects_read(&mut self, now: Instant) -> Waited<EffectFacts>;
 }
 
 /// Why a far device's loopback could not be opened ([`System::probe_far_end`]).
@@ -817,6 +833,8 @@ pub(crate) trait LaneStream {
 pub(crate) trait VolumeWatch {
     /// The gain it asks for, as an amplitude; `None` when it cannot be read.
     fn gain(&self) -> Option<f32>;
+    /// Its mute and its slider, as Windows shows them; `None` when they cannot be read.
+    fn levels(&self) -> Option<Levels>;
 }
 
 impl LaneStream for stream::Stream {
@@ -851,6 +869,13 @@ impl VolumeWatch for com::EndpointVolume {
             .map_err(|error| log::debug!("the virtual device's volume: {error}"))
             .ok()
     }
+
+    fn levels(&self) -> Option<Levels> {
+        com::EndpointVolume::levels(self)
+            .map_err(|error| log::debug!("an output's mute and volume: {error}"))
+            .ok()
+            .flatten()
+    }
 }
 
 /// Windows itself.
@@ -874,6 +899,8 @@ struct Windows {
     /// A probe of a far device's loopback that did not come back in time
     /// ([`System::probe_far_end`]): none other is started while it is under way.
     far_probe: Option<deadline::Deadlined<Result<(), FarRefused>>>,
+    /// The read of the devices' effects that is out ([`enhancers`]).
+    effects_read: Option<deadline::Deadlined<EffectFacts>>,
     /// The engine's one session handler (K7): every session change an [`Event::Console`].
     _console: Option<com::session::ConsoleWatch>,
     /// This process's user, read once.
@@ -909,6 +936,7 @@ impl Windows {
             sessions: HashMap::new(),
             recorders: None,
             far_probe: None,
+            effects_read: None,
             _console: console,
             user_sid: com::session::own_user_sid(),
             done_mark: first_defaults::DoneMark::of_user(),
@@ -1073,13 +1101,22 @@ impl System for Windows {
         direction: DeviceDirection,
     ) -> Option<Box<dyn VolumeWatch>> {
         let device = self.enumerator.device(id).ok()?;
-        match device.volume(self.events.clone(), direction) {
+        match device.volume(self.events.clone(), Event::Volume(direction)) {
             Ok(volume) => Some(Box::new(volume)),
             Err(error) => {
                 log::info!("{id}: no volume to follow ({error}); the lane plays at unity");
                 None
             }
         }
+    }
+
+    fn watch_real_volume(&mut self, id: &str) -> Option<Box<dyn VolumeWatch>> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.volume(self.events.clone(), Event::RealVolume))
+            .map(|volume| Box::new(volume) as Box<dyn VolumeWatch>)
+            .map_err(|error| log::debug!("{id}: its mute and volume are not known ({error})"))
+            .ok()
     }
 
     /// Made anew, each one: the engine asks after every read of the endpoints, and a watch made
@@ -1269,6 +1306,24 @@ impl System for Windows {
 
     fn keep_fxsound_levels(&mut self, levels: &level::Levels) {
         self.level_file.write(levels);
+    }
+
+    fn start_effects_read(&mut self, wanted: Vec<enhancers::Wanted>) -> bool {
+        self.effects_read =
+            deadline::spawn("crossfx-effects", enhancers::READ_TIMEOUT, move |sender| {
+                if let Some(facts) = enhancers::read_windows(&wanted) {
+                    let _ = sender.send(facts);
+                }
+            })
+            .map_err(|error| log::warn!("no thread to read the devices' effects on: {error}"))
+            .ok();
+        self.effects_read.is_some()
+    }
+
+    fn effects_read(&mut self, now: Instant) -> Waited<EffectFacts> {
+        self.effects_read
+            .as_ref()
+            .map_or(Waited::Lost, |read| read.poll(now))
     }
 }
 
@@ -1684,6 +1739,12 @@ pub(crate) struct Engine<S: System> {
     /// The driver entry and the FxSound endpoint the output lane's running stream captures, when
     /// 18.3's rule looked at it as the stream started: whose level is kept when the stream stops.
     level_lane: Option<(audio_mode::Entry, String)>,
+    /// The real device the output lane's running stream plays to ([`silent`]).
+    real_output: Option<silent::RealDevice>,
+    /// What the GUI was last told of it ([`AudioToUi::RealOutput`]).
+    real_output_told: Option<RealOutput>,
+    /// The devices' effects ([`enhancers`]).
+    effects: enhancers::Reads,
 }
 
 impl<S: System> Engine<S> {
@@ -1785,6 +1846,9 @@ impl<S: System> Engine<S> {
             next_console_look: Instant::now(),
             levels,
             level_lane: None,
+            real_output: None,
+            real_output_told: None,
+            effects: enhancers::Reads::default(),
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -1899,6 +1963,9 @@ impl<S: System> Engine<S> {
                 let before = std::mem::replace(&mut self.endpoints, endpoints);
                 self.clear_latches_on_change(&before);
                 self.note_missing(&before, now);
+                if before != self.endpoints {
+                    self.effects.devices_changed(now);
+                }
                 // The driver's devnodes and the install, read on every device change (§4.2).
                 self.scan = self.system.driver_scan(&self.endpoints);
                 self.fxsound_listed.extend(
@@ -2488,6 +2555,7 @@ impl<S: System> Engine<S> {
             UiToAudio::SetAppRoutes(_) => {}
             UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
             UiToAudio::StepAsideFor(name) => self.step_aside_for(name),
+            UiToAudio::ReadDeviceEffects => self.effects.asked(now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
         // item 9, [`first_defaults`]).
@@ -2978,7 +3046,11 @@ impl<S: System> Engine<S> {
                 role,
                 id,
             } => self.default_changed(direction, role, id, now),
-            Event::Volume(direction) => self.follow_volume(direction),
+            Event::Volume(direction) => {
+                self.follow_volume(direction);
+                self.virtual_levels_changed(now);
+            }
+            Event::RealVolume => self.real_levels_changed(now),
             Event::Session(endpoint) => {
                 if self.original.is_none() && self.is_driver(&endpoint) {
                     // Another process opened a session on FxSound's driver: an application
@@ -3528,6 +3600,7 @@ impl<S: System> Engine<S> {
             return;
         };
         self.lanes.get_mut(direction).volume = None;
+        self.forget_real_output(direction);
         let plan = stream.plan().clone();
         let ended = stream.collect();
         let outcome = ended.outcome.clone();
@@ -3668,6 +3741,8 @@ impl<S: System> Engine<S> {
         self.publish_devices();
         self.watch_recorders(false);
         self.tell_echo(now);
+        self.publish_real_output();
+        self.publish_effects();
     }
 
     /// Watch the sessions of the playback endpoints of FxSound's driver: the original FxSound
@@ -3857,6 +3932,8 @@ impl<S: System> Engine<S> {
         }
         self.reconcile_input_chain();
         self.apply_idle_events();
+        self.listen_to_real_output(now);
+        self.read_effects(now);
         self.settle(now);
         for direction in DeviceDirection::ALL {
             self.publish_lane(direction, now);
@@ -4787,7 +4864,7 @@ impl<S: System> Engine<S> {
             .and_then(|volume| volume.gain())
             .unwrap_or(1.0);
         let system_mute = self.lanes.get(direction).system_mute;
-        let capture = plan.capture.clone();
+        let (capture, real) = (plan.capture.clone(), plan.render.clone());
         let started = self.system.start_stream(plan, dsp, system_mute, gain);
         match started {
             Ok(stream) => {
@@ -4812,6 +4889,10 @@ impl<S: System> Engine<S> {
                 lane.last_cycles = 0;
                 lane.last_format = Some((opened.format.rate, opened.format.channels));
                 lane.built_at = Some(now);
+                self.effects.devices_changed(now);
+                if direction == DeviceDirection::Output {
+                    self.watch_real_output(&real, now);
+                }
                 Ok(())
             }
             Err((ended, error)) => {
@@ -4961,6 +5042,7 @@ impl<S: System> Engine<S> {
                 }
             }
         }
+        self.forget_real_output(direction);
         let lane = self.lanes.get_mut(direction);
         lane.volume = None;
         if how != Stop::Keep {

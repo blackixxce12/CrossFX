@@ -14,6 +14,8 @@
 pub mod apps;
 pub mod atomic;
 pub mod audio_mode;
+pub mod device_notices;
+pub mod enhancers;
 pub mod fonts;
 pub mod fxvad;
 pub mod held;
@@ -25,6 +27,7 @@ pub mod parity;
 pub mod platform;
 pub mod reverb;
 pub mod settings;
+pub mod silent_output;
 pub mod speed;
 #[cfg(feature = "test-support")]
 pub mod test_support;

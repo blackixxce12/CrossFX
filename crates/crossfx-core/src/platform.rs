@@ -65,6 +65,10 @@ pub struct Platform {
     /// Windows, where CrossFX can reach what applications play in more than one way; on Linux
     /// PipeWire gives every stream to CrossFX directly and the key is kept and ignored.
     pub audio_modes: bool,
+    /// Windows' spatial sound, the effects of the devices and Voice Clarity can be read and told of:
+    /// "Device effects…" in Settings ▸ Audio, its dialog and its notices ([`crate::enhancers`]).
+    /// Windows only.
+    pub device_effects: bool,
 }
 
 impl Platform {
@@ -80,6 +84,7 @@ impl Platform {
         app_presets: true,
         compositor_shortcuts: true,
         audio_modes: false,
+        device_effects: false,
     };
 
     /// CrossFX on Windows: none of the Linux plumbing, and an echo canceller of its own in the
@@ -95,6 +100,7 @@ impl Platform {
         app_presets: false,
         compositor_shortcuts: false,
         audio_modes: true,
+        device_effects: true,
     };
 }
 
@@ -131,10 +137,11 @@ mod tests {
             app_presets,
             compositor_shortcuts,
             audio_modes,
+            device_effects,
         } = Platform::LINUX;
         assert!(dbus && echo_cancel && wireplumber && app_presets && compositor_shortcuts);
         assert!(
-            !audio_modes,
+            !audio_modes && !device_effects,
             "PipeWire gives CrossFX every stream: no sound modes"
         );
         // Linux as it was: the microphone shown, echo cancellation the user's to tick, the far end
@@ -153,9 +160,11 @@ mod tests {
             app_presets,
             compositor_shortcuts,
             audio_modes,
+            device_effects,
         } = Platform::WINDOWS;
         assert!(!(dbus || wireplumber || app_presets || compositor_shortcuts));
         assert!(audio_modes, "the sound-mode selector (item 3.5)");
+        assert!(device_effects);
         // Windows' own echo canceller (1.1.0), and with it the microphone as an ordinary feature,
         // whose lane input_enabled alone brings up; 1.0 kept it behind a switch, whose key 1.1 still
         // records for a downgrade.

@@ -1,0 +1,117 @@
+//! The real device the output lane plays to, watched for being muted or at 0 %.
+//!
+//! What decides is [`crossfx_core::silent_output::Watch`]; here is what it is fed with. The device's
+//! volume control is registered on the control thread as the lane's stream starts, and dropped there
+//! with it, so that it follows every change of the lane's target: nothing is polled. The loudest
+//! sample the stream wrote comes through one atomic ([`StreamShared::take_peak`]), read on the
+//! engine's beat. A device with no volume control, or one that will not say, is unknown, and nothing
+//! is said of it. Nothing here writes a volume or a mute.
+//!
+//! [`StreamShared::take_peak`]: super::stream::StreamShared::take_peak
+
+use std::time::Instant;
+
+use crossfx_core::DeviceDirection;
+use crossfx_core::messages::AudioToUi;
+use crossfx_core::silent_output::{RealOutput, Watch};
+
+use super::{Engine, System, VolumeWatch};
+
+/// The real device of the output lane's running stream.
+pub(super) struct RealDevice {
+    id: String,
+    label: String,
+    volume: Option<Box<dyn VolumeWatch>>,
+    watch: Watch,
+}
+
+impl<S: System> Engine<S> {
+    /// The output lane's stream has started to the real endpoint `id`. A virtual device picked as
+    /// the lane's target is not watched: its sound goes on from there, and its level is somebody
+    /// else's to set.
+    pub(super) fn watch_real_output(&mut self, id: &str, now: Instant) {
+        self.real_output = None;
+        if !self
+            .endpoints
+            .iter()
+            .any(|endpoint| endpoint.id == id && endpoint.virtual_kind().is_none())
+        {
+            return;
+        }
+        let volume = self.system.watch_real_volume(id);
+        let real = volume.as_ref().and_then(|volume| volume.levels());
+        self.real_output = Some(RealDevice {
+            id: id.to_owned(),
+            label: self.label_of(id),
+            watch: Watch::new(now, real, self.virtual_levels()),
+            volume,
+        });
+    }
+
+    /// The stream of `direction`'s lane is no more.
+    pub(super) fn forget_real_output(&mut self, direction: DeviceDirection) {
+        if direction == DeviceDirection::Output {
+            self.real_output = None;
+        }
+    }
+
+    pub(super) fn real_levels_changed(&mut self, now: Instant) {
+        if let Some(real) = self.real_output.as_mut() {
+            let levels = real.volume.as_ref().and_then(|volume| volume.levels());
+            real.watch.real(now, levels);
+        }
+    }
+
+    pub(super) fn virtual_levels_changed(&mut self, now: Instant) {
+        let levels = self.virtual_levels();
+        if let Some(real) = self.real_output.as_mut() {
+            real.watch.virtual_device(now, levels);
+        }
+    }
+
+    fn virtual_levels(&self) -> Option<crossfx_core::silent_output::Levels> {
+        let volume = self.lanes.output.volume.as_ref();
+        volume.and_then(|volume| volume.levels())
+    }
+
+    /// The engine's beat: what the lane wrote since the last one.
+    pub(super) fn listen_to_real_output(&mut self, now: Instant) {
+        if let (Some(real), Some(stream)) =
+            (self.real_output.as_mut(), self.lanes.output.stream.as_ref())
+        {
+            real.watch.beat(now, stream.shared().take_peak());
+        }
+    }
+
+    /// [`AudioToUi::RealOutput`], when it reads otherwise than the GUI was last told.
+    pub(super) fn publish_real_output(&mut self) {
+        let now = self.real_output.as_ref().map(|real| RealOutput {
+            device: real.id.clone(),
+            label: real.label.clone(),
+            levels: real.watch.levels(),
+            silence: real.watch.silence(),
+            audible: real.watch.audible(),
+        });
+        if now == self.real_output_told {
+            return;
+        }
+        if let Some((real, silence)) = now
+            .as_ref()
+            .and_then(|real| Some((real, real.silence?)))
+            .filter(|(_, silence)| {
+                self.real_output_told
+                    .as_ref()
+                    .and_then(|told| told.silence)
+                    .is_none_or(|told| told.why != silence.why)
+            })
+        {
+            log::info!(
+                "output lane: sound plays to {}, which is silent in Windows ({:?})",
+                real.label,
+                silence.why
+            );
+        }
+        self.real_output_told.clone_from(&now);
+        self.notify(AudioToUi::RealOutput(now));
+    }
+}

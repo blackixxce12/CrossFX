@@ -227,7 +227,7 @@ pub fn merged(path: &Path, ours: &str) {
 /// `ours` changed in it, in its place, and keeps its others; one `ours` dropped goes, and every
 /// other entry is `theirs`'s. An entry only `ours` has, and changed, goes in after the one before it in `ours` (first when there is none), and
 /// when `ours` reordered the entries `base` had, those of `ours` take `ours`'s order in the
-/// places they hold. So a ranked list such as the remembered devices keeps one entry per device,
+/// places they hold. A list `ours` no longer has at all is one whose entries all went. So a ranked list such as the remembered devices keeps one entry per device,
 /// and the user's ranking, beside what this session changed.
 ///
 /// Any other array `ours` changed is `ours`'s elements followed by those only `theirs` has (in
@@ -242,10 +242,24 @@ pub fn merge(base: &str, ours: &str, theirs: &str, keyed: &[Keyed]) -> Option<St
 }
 
 fn merge_tables(base: &toml::Table, ours: &toml::Table, theirs: &mut toml::Table, keyed: &[Keyed]) {
-    for key in base.keys() {
-        if !ours.contains_key(key) {
-            theirs.remove(key);
+    for (key, was) in base {
+        if ours.contains_key(key) {
+            continue;
         }
+        // A list written only when it has entries, now empty: the entries this session dropped go,
+        // and the user's others stay.
+        if let (Some(keyed), toml::Value::Array(was), Some(toml::Value::Array(other))) = (
+            keyed.iter().find(|keyed| keyed.array == key),
+            was,
+            theirs.get(key),
+        ) {
+            let left = merge_entries(was, &[], other, keyed.key);
+            if !left.is_empty() {
+                theirs.insert(key.clone(), toml::Value::Array(left));
+                continue;
+            }
+        }
+        theirs.remove(key);
     }
     for (key, mine) in ours {
         let was = base.get(key);
@@ -588,6 +602,35 @@ window = \"F15\"
             .map(|entry| (entry.device_id.as_str(), entry.preset.as_str()))
             .collect();
         assert_eq!(ranking, [("A", "Rock"), ("X", "Music"), ("B", "")]);
+        read_after_all(&path);
+    }
+
+    #[test]
+    fn what_a_held_session_told_of_its_devices_joins_the_users_list_and_never_replaces_it() {
+        use crate::{Settings, device_notices};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.toml");
+        let users = Settings {
+            device_notices: vec!["silent:A".to_owned(), "voice_twice:M".to_owned()],
+            ..Settings::default()
+        };
+        users.save_to(&path).unwrap();
+        let defaults = Settings::load_from(&tmp.path().join("missing.toml"));
+        left_unread(&path, &toml::to_string_pretty(&defaults).unwrap());
+        let in_file =
+            || -> Settings { toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+
+        let mut session = defaults;
+        device_notices::add(&mut session.device_notices, "silent", "B");
+        session.save_to(&path).unwrap();
+        assert_eq!(
+            in_file().device_notices,
+            ["silent:B", "silent:A", "voice_twice:M"]
+        );
+        // B is heard: the session's list is empty, and its key no longer written.
+        device_notices::remove(&mut session.device_notices, "silent", "B");
+        session.save_to(&path).unwrap();
+        assert_eq!(in_file().device_notices, users.device_notices);
         read_after_all(&path);
     }
 

@@ -10,12 +10,17 @@
 //! default written, nothing registered.
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use crossfx_core::DeviceDirection;
+use crossfx_core::enhancers::EffectFacts;
+use crossfx_core::silent_output::Levels;
 
 use super::com;
+use super::deadline::{self, Waited};
 use super::defaults::{Defaults, Role};
 use super::endpoints::{self, Endpoint};
+use super::enhancers;
 use super::format::{MixFormat, StreamFormat};
 use super::original;
 use crate::AudioError;
@@ -67,6 +72,101 @@ pub fn endpoint_list() -> Result<String, AudioError> {
         .unwrap_or_else(|_| {
             Err(AudioError::WindowsAudioUnavailable(
                 "the endpoints' thread panicked".to_owned(),
+            ))
+        })
+}
+
+/// The effects Windows and the devices' makers apply, read once for the self-test, on a thread of
+/// its own and for no longer than the engine would wait (`enhancers`). Read only, with no stream
+/// and no administrator rights.
+///
+/// # Errors
+/// [`AudioError::WindowsAudioUnavailable`] when the endpoints cannot be listed, or Windows does
+/// not answer in time.
+pub fn device_effects() -> Result<EffectFacts, AudioError> {
+    let unavailable = |what: &str| AudioError::WindowsAudioUnavailable(what.to_owned());
+    let read = deadline::spawn("crossfx-effects", enhancers::READ_TIMEOUT, |sender| {
+        let Ok(_apartment) = com::Apartment::join() else {
+            return;
+        };
+        let endpoints: Vec<Endpoint> = com::Enumerator::new()
+            .map(|enumerator| {
+                DeviceDirection::ALL
+                    .into_iter()
+                    .filter_map(|direction| enumerator.endpoints(direction).ok())
+                    .flatten()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(facts) = enhancers::read_windows(&enhancers::Wanted::all(&endpoints)) {
+            let _ = sender.send(facts);
+        }
+    })
+    .map_err(|error| unavailable(&error.to_string()))?;
+    match read.wait(Instant::now() + enhancers::READ_TIMEOUT) {
+        Waited::Done(facts) => Ok(facts),
+        Waited::Lost => Err(unavailable("the devices' effects could not be read")),
+        Waited::Pending | Waited::Overdue => Err(unavailable(
+            "Windows did not answer for the devices' effects",
+        )),
+    }
+}
+
+/// An active output's mute and slider ([`output_levels`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputLevels {
+    /// The endpoint's ID, which is the device's name among the devices.
+    pub id: String,
+    /// The name it is shown by.
+    pub label: String,
+    /// FxSound's device or a cable: nothing the user listens to.
+    pub is_virtual: bool,
+    /// The default for music and films.
+    pub is_default: bool,
+    /// Its mute and slider; `None` when they cannot be read.
+    pub levels: Option<Levels>,
+}
+
+/// Every active output's mute and slider, for the self-test: read only, on a thread of its own as
+/// [`probe`] is.
+///
+/// # Errors
+/// [`AudioError::WindowsAudioUnavailable`] when COM or the MMDevice API cannot be reached.
+pub fn output_levels() -> Result<Vec<OutputLevels>, AudioError> {
+    let unavailable =
+        |error: windows_core::Error| AudioError::WindowsAudioUnavailable(error.message());
+    std::thread::Builder::new()
+        .name("crossfx-levels".to_owned())
+        .spawn(move || {
+            let _apartment = com::Apartment::join().map_err(unavailable)?;
+            let enumerator = com::Enumerator::new().map_err(unavailable)?;
+            let default = enumerator
+                .defaults(DeviceDirection::Output)
+                .get(Role::Multimedia)
+                .map(str::to_owned);
+            let outputs = enumerator
+                .endpoints(DeviceDirection::Output)
+                .map_err(unavailable)?;
+            Ok(outputs
+                .into_iter()
+                .map(|endpoint| OutputLevels {
+                    label: endpoint.label().to_owned(),
+                    is_virtual: endpoint.virtual_kind().is_some(),
+                    is_default: default.as_deref() == Some(endpoint.id.as_str()),
+                    levels: enumerator
+                        .device(&endpoint.id)
+                        .and_then(|device| device.volume_levels())
+                        .ok()
+                        .and_then(|(scalar, _, muted, _)| Levels::new(muted, scalar)),
+                    id: endpoint.id,
+                })
+                .collect())
+        })
+        .map_err(|error| AudioError::WindowsAudioUnavailable(error.to_string()))?
+        .join()
+        .unwrap_or_else(|_| {
+            Err(AudioError::WindowsAudioUnavailable(
+                "the levels' thread panicked".to_owned(),
             ))
         })
 }

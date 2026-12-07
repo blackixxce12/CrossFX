@@ -668,6 +668,17 @@ pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_check: Option<bool>,
 
+    /// What CrossFX already told of a device, or the user chose to keep, and does not say again:
+    /// `<id>:<device label>`, at most [`crate::device_notices::MOST`], the oldest dropped. That a
+    /// real device is silent ([`crate::silent_output`]) and the findings about the devices'
+    /// effects ([`crate::enhancers`]), Windows only. Read without ever failing, written only when
+    /// there are any; 1.1.0 and 1.0 keep it as a key they do not know.
+    #[serde(
+        deserialize_with = "crate::device_notices::read",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub device_notices: Vec<String>,
+
     /// Every key of the file this version does not know, kept and written back as it was read.
     /// This is the file's top level; a key inside an entry of `device_configs` or
     /// `device_volumes`, or inside `[calibration]`, is kept by that entry's own `extra`.
@@ -740,6 +751,7 @@ impl Default for Settings {
             speed_reverb_strength: crate::reverb::STRENGTH_DEFAULT,
             hotkeys: crate::HotkeySettings::default(),
             update_check: None,
+            device_notices: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -1006,8 +1018,8 @@ impl Settings {
     }
 
     /// The lists of the file whose entries a merge into a held file ([`crate::held::merge`])
-    /// tells apart by what they are for: a device and lane, and a lane, device and port.
-    const KEYED: [crate::held::Keyed; 2] = [
+    /// tells apart by what they are for: a device and lane, a lane, device and port, and a notice.
+    const KEYED: [crate::held::Keyed; 3] = [
         crate::held::Keyed {
             array: "device_configs",
             key: |value| {
@@ -1024,6 +1036,10 @@ impl Settings {
                     entry.direction, entry.target, entry.port
                 ))
             },
+        },
+        crate::held::Keyed {
+            array: "device_notices",
+            key: |value| value.as_str().map(str::to_owned),
         },
     ];
 
@@ -1120,6 +1136,8 @@ impl Settings {
         if !self.speed_mode_remember {
             self.speed_mode = crate::SpeedMode::Original;
         }
+
+        crate::device_notices::tidy(&mut self.device_notices);
 
         self.settle_for(PLATFORM);
     }
@@ -3137,6 +3155,33 @@ noise_floor_db = -48.0
             Some(&toml::Value::from(2)),
             "a new level for the device is not a reason to forget the rest of its entry"
         );
+    }
+
+    #[test]
+    fn what_was_told_of_the_devices_is_written_only_when_there_is_any_and_read_without_failing() {
+        let written = |settings: &Settings| toml::to_string_pretty(settings).expect("serialise");
+        assert!(!written(&Settings::default()).contains("device_notices"));
+        // A file of 1.0 or 1.1.0 has no such key.
+        let old: Settings = toml::from_str("power = false\n").expect("parse");
+        assert!(old.device_notices.is_empty());
+        // An id of a later version is kept, and so is a label that ends in a blank.
+        let mut settings = Settings {
+            device_notices: vec!["later:Speakers ".to_owned(), "silent:\u{441}".to_owned()],
+            ..Settings::default()
+        };
+        let read: Settings = toml::from_str(&written(&settings)).expect("parse");
+        assert_eq!(read.device_notices, settings.device_notices);
+        for (value, left) in [("3", 0), ("[1, \"silent:A\", [2]]", 1), ("{ a = 1 }", 0)] {
+            let read: Settings =
+                toml::from_str(&format!("power = false\ndevice_notices = {value}\n"))
+                    .expect("never the file");
+            assert_eq!(read.device_notices.len(), left, "{value}");
+            assert!(!read.power);
+        }
+        settings.device_notices = (0..100).map(|at| format!("silent:{at}")).collect();
+        settings.sanitise();
+        assert_eq!(settings.device_notices.len(), crate::device_notices::MOST);
+        assert_eq!(settings.device_notices[0], "silent:36", "the oldest go");
     }
 
     #[test]

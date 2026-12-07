@@ -548,6 +548,11 @@ pub struct App {
     /// What the running echo canceller last reported finding (Windows: the microphone lane's
     /// own, `AudioToUi::EchoCancelStats`); `None` while it does not run.
     echo_cancel_stats: Option<crossfx_core::messages::EchoCancelStats>,
+    /// The real device the output lane plays to, its mute and slider (Windows,
+    /// `AudioToUi::RealOutput`); `None` while the lane does not play.
+    real_output: Option<crossfx_core::silent_output::RealOutput>,
+    /// What is known of the devices' effects (Windows, `AudioToUi::DeviceEffects`).
+    device_effects: crossfx_core::enhancers::DeviceEffects,
     /// The stage ordering the selected voice preset names, as last told to the audio thread.
     /// Not part of the snapshot, because the audio thread cannot act on it in place: a chain is
     /// built, not set, and the building happens on its main loop.
@@ -795,6 +800,8 @@ impl App {
             input_voicing: PresetVoicing::of(&unvoiced_input_params()),
             echo_cancel_detail: String::new(),
             echo_cancel_stats: None,
+            real_output: None,
+            device_effects: crossfx_core::enhancers::DeviceEffects::default(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
             voice_presets,
             devices_seen: false,
@@ -1342,6 +1349,8 @@ impl App {
                 device,
                 given_back_to,
             } => self.trouble_devices(direction, device, given_back_to),
+            AudioToUi::RealOutput(output) => self.real_output = output,
+            AudioToUi::DeviceEffects(effects) => self.device_effects = effects,
         }
     }
 
@@ -3304,6 +3313,8 @@ impl App {
             input_voicing: PresetVoicing::of(&unvoiced_input_params()),
             echo_cancel_detail: String::new(),
             echo_cancel_stats: None,
+            real_output: None,
+            device_effects: crossfx_core::enhancers::DeviceEffects::default(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
             voice_presets: InputPresetStore::with_dirs(
                 Vec::new(),

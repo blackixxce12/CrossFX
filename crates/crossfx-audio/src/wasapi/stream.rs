@@ -554,6 +554,10 @@ pub(crate) struct StreamShared {
     /// The virtual device's own volume as an amplitude (`f32` bits): the output lane plays at it,
     /// after the chain, as the Linux lanes play at their node's volume.
     gain: AtomicU32,
+    /// The loudest sample handed to the render side since the control thread last asked
+    /// ([`Self::take_peak`]), as the bits of an `f32` that is never negative, whose order is the
+    /// numbers' own.
+    peak: AtomicU32,
     /// Blocks with something in them run through the chain: what the control thread reads as
     /// `AudioStatus::processing`.
     pub(crate) cycles: AtomicU64,
@@ -591,6 +595,7 @@ impl StreamShared {
             tail_ms: AtomicU32::new(0),
             system_mute: AtomicBool::new(system_mute),
             gain: AtomicU32::new(gain.to_bits()),
+            peak: AtomicU32::new(0),
             cycles: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -652,6 +657,21 @@ impl StreamShared {
 
     pub(crate) fn set_system_mute(&self, muted: bool) {
         self.system_mute.store(muted, Ordering::Relaxed);
+    }
+
+    /// `samples` go to the render side: the stream thread's, with no lock and no allocation, and
+    /// only read.
+    pub(crate) fn heard(&self, samples: &[f32]) {
+        // `f32::max` leaves out what is not a number.
+        let peak = samples
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        self.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The loudest sample since the last call.
+    pub(crate) fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
     }
 
     pub(crate) fn set_gain(&self, gain: f32) {
@@ -1701,8 +1721,10 @@ impl Pump {
                     lane.push(samples)
                 });
         }
-        self.chain
-            .run(dsp, packet, muted, |samples| lane.push(samples));
+        self.chain.run(dsp, packet, muted, |samples| {
+            shared.heard(samples);
+            lane.push(samples);
+        });
         shared.cycles.fetch_add(1, Ordering::Relaxed);
         shared.frames.fetch_add(frames as u64, Ordering::Relaxed);
     }
@@ -1872,5 +1894,16 @@ mod tests {
         assert_eq!(shared.gain(), 1.0);
         shared.set_gain(f32::NAN);
         assert_eq!(shared.gain(), 0.0);
+    }
+
+    #[test]
+    fn the_peak_is_the_loudest_sample_since_it_was_last_taken() {
+        let shared = StreamShared::new(false, 1.0);
+        assert_eq!(shared.take_peak(), 0.0);
+        shared.heard(&[0.1, -0.5, f32::NAN, 0.2]);
+        shared.heard(&[-0.0, 0.3]);
+        shared.heard(&[]);
+        assert_eq!(shared.take_peak(), 0.5);
+        assert_eq!(shared.take_peak(), 0.0, "taken once");
     }
 }

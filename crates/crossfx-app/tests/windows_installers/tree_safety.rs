@@ -289,10 +289,18 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
         "tests of the hardware-id parser (cfg(test)), FxSound's and the DFX drivers' ids",
     ),
     (
+        "crates/crossfx-audio/src/wasapi/com/effects.rs",
+        Rule::Forbidden,
+        1,
+        "where Windows lists its effects packs, read to find Voice Clarity's: the module opens \
+         keys for reading only",
+    ),
+    (
         "crates/crossfx-audio/src/wasapi/com/install.rs",
         Rule::Forbidden,
         1,
-        "the one key read, never written: when Windows last used an endpoint as a default",
+        "the endpoints' key, read and never written: when Windows last used one as a default, and \
+         its effects",
     ),
     (
         "crates/crossfx-audio/src/wasapi/driver/tests.rs",

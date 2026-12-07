@@ -51,6 +51,9 @@ mod original_runs;
 // A device that vanishes, at sleep or with its monitor, and comes back; the first start's guess.
 mod returns;
 
+/// A real device that is muted or at 0 %, and the devices' effects.
+mod silent;
+
 /// The system the tests describe.
 struct Fake {
     endpoints: Vec<Endpoint>,
@@ -134,6 +137,15 @@ struct Fake {
     levels_kept: usize,
     /// When Windows last used an endpoint as a default ([`System::last_default`]).
     last_defaults: HashMap<String, u64>,
+    /// The outputs' mutes and sliders as Windows shows them, for the watched volumes; a device
+    /// without an entry has no volume control.
+    shown: Arc<std::sync::Mutex<HashMap<String, Levels>>>,
+    /// The real devices whose volume is watched now ([`System::watch_real_volume`]).
+    real_watched: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The reads of the devices' effects started, in order.
+    effects_wanted: Vec<Vec<enhancers::Wanted>>,
+    /// What the next look at the read that is out finds.
+    effects_answer: Waited<EffectFacts>,
 }
 
 /// What a fake hand-over mutex does when taken.
@@ -170,6 +182,21 @@ impl Drop for FakeMutex {
 }
 
 impl Fake {
+    /// A watch of `id`'s mute and slider, entered in `watched`, where the fake shows any.
+    fn live_volume(
+        &self,
+        id: &str,
+        watched: &Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Option<Box<dyn VolumeWatch>> {
+        self.shown.lock().ok()?.get(id)?;
+        watched.lock().ok()?.push(id.to_owned());
+        Some(Box::new(LiveVolume {
+            id: id.to_owned(),
+            shown: Arc::clone(&self.shown),
+            watched: Arc::clone(watched),
+        }))
+    }
+
     fn did(&self, what: Did) {
         if let Ok(mut log) = self.log.lock() {
             log.push(what);
@@ -243,6 +270,35 @@ struct Volume(f32);
 impl VolumeWatch for Volume {
     fn gain(&self) -> Option<f32> {
         Some(self.0)
+    }
+
+    fn levels(&self) -> Option<Levels> {
+        None
+    }
+}
+
+/// A watched volume whose mute and slider are the fake's, as they stand when asked.
+struct LiveVolume {
+    id: String,
+    shown: Arc<std::sync::Mutex<HashMap<String, Levels>>>,
+    watched: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl VolumeWatch for LiveVolume {
+    fn gain(&self) -> Option<f32> {
+        Some(1.0)
+    }
+
+    fn levels(&self) -> Option<Levels> {
+        self.shown.lock().ok()?.get(&self.id).copied()
+    }
+}
+
+impl Drop for LiveVolume {
+    fn drop(&mut self) {
+        if let Ok(mut watched) = self.watched.lock() {
+            watched.retain(|id| *id != self.id);
+        }
     }
 }
 
@@ -370,9 +426,25 @@ impl System for Fake {
         }))
     }
 
-    fn watch_volume(&mut self, _: &str, _: DeviceDirection) -> Option<Box<dyn VolumeWatch>> {
-        self.gain
-            .map(|gain| Box::new(Volume(gain)) as Box<dyn VolumeWatch>)
+    fn watch_volume(&mut self, id: &str, _: DeviceDirection) -> Option<Box<dyn VolumeWatch>> {
+        match self.gain {
+            Some(gain) => Some(Box::new(Volume(gain))),
+            None => self.live_volume(id, &Arc::default()),
+        }
+    }
+
+    fn watch_real_volume(&mut self, id: &str) -> Option<Box<dyn VolumeWatch>> {
+        let watched = Arc::clone(&self.real_watched);
+        self.live_volume(id, &watched)
+    }
+
+    fn start_effects_read(&mut self, wanted: Vec<enhancers::Wanted>) -> bool {
+        self.effects_wanted.push(wanted);
+        true
+    }
+
+    fn effects_read(&mut self, _: Instant) -> Waited<EffectFacts> {
+        std::mem::replace(&mut self.effects_answer, Waited::Pending)
     }
 
     fn watch_sessions(&mut self, ids: &[String]) -> Vec<String> {
@@ -610,6 +682,10 @@ fn harness_kept(
         levels: level::Levels::default(),
         levels_kept: 0,
         last_defaults: HashMap::new(),
+        shown: Arc::default(),
+        real_watched: Arc::default(),
+        effects_wanted: Vec::new(),
+        effects_answer: Waited::Pending,
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();
