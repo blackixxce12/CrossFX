@@ -65,6 +65,18 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.1.0" date="2026-12-07">
+      <description>
+        <p>
+          Speed modes for web players: Normal, Slowed, Speed and Slowed + Reverb, through a
+          small script for Tampermonkey or Violentmonkey, with the pitch moving along. The
+          status document reports each lane's ring. On Windows, CrossFX's installers can install
+          FxSound LLC's driver, a selector chooses the sound mode, the microphone has echo
+          cancellation, and CrossFX restarts itself after a crash.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.0.0" date="2026-11-17">
       <description>
         <p>

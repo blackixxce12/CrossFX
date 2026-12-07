@@ -1,3 +1,14 @@
+crossfx (1.1.0-1) unstable; urgency=medium
+
+  * New upstream release: speed modes for web players, the status
+    document's per-lane ring counters, and for Windows FxSound LLC's
+    driver in the installers, a sound-mode selector, echo cancellation
+    for the microphone and a restart after a crash. See the CHANGELOG.
+  * Install ARCHITECTURE.md and the new NOTICE file (credits, components)
+    beside the README. Needs rustc >= 1.100.0 to build.
+
+ -- CrossFX contributors <blackixxce12@users.noreply.github.com>  Mon, 07 Dec 2026 12:00:00 +0400
+
 crossfx (1.0.0-1) unstable; urgency=medium
 
   * First release as CrossFX, for Linux and Windows. Renamed from

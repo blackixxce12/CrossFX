@@ -49,7 +49,7 @@
 # into CrossFX-<version>: that is srcname, which %%prep gives %%autosetup.
 %global srcname CrossFX
 Name:           crossfx
-Version:        1.0.0
+Version:        1.1.0
 Release:        1%{?dist}
 Summary:        System-wide audio enhancement: EQ, ambience, surround, bass and dynamic boost
 
@@ -406,6 +406,12 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Mon Dec 07 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.0-1
+- Update to 1.1.0: speed modes for web players, per-lane ring counters in the status document;
+  for Windows, FxSound LLC's driver in the installers, a sound-mode selector, echo cancellation for
+  the microphone and a restart after a crash
+- Install ARCHITECTURE.md and the NOTICE file beside the README
+
 * Tue Nov 17 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.0.0-1
 - First release as CrossFX, for Linux and Windows; renamed from fxsound-linux, with no migration from 0.x
 - Own icon; the Gilroy font is no longer shipped; the notices of RNNoise, of the built-in fonts and

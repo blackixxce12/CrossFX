@@ -5,7 +5,7 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.0] — 2026-12-07
 
 CrossFX 1.1 brings FxSound LLC's FxSound Audio Enhancer driver into CrossFX's Windows installers,
 so that the speakers no longer need a virtual cable or the original FxSound (the microphone still

@@ -19,7 +19,7 @@
 #
 #   2. Cargo.toml says rust-version = "1.100.0". Cargo enforces that one itself,
 #      with any rustc, and refuses the build outright: "package `crossfx-app
-#      v1.0.0` cannot be built because it requires rustc 1.100.0 or newer".
+#      v1.1.0` cannot be built because it requires rustc 1.100.0 or newer".
 #      Exporting RUSTUP_TOOLCHAIN does nothing about it. Neither does removing
 #      rust-toolchain.toml.
 #
