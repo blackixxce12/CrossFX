@@ -690,6 +690,10 @@ fn the_notices_are_the_same_on_every_machine_and_name_the_crates_that_ship_no_li
         "sonora-fft 0.3.0 (bundled: Ooura's FFT)",
         "Julien Pommier",
         "Copyright Takuya OOURA, 1996-2001",
+        // The system clipboard: eframe's `clipboard` feature, on Windows and on Linux.
+        "  arboard ",
+        "  clipboard-win ",
+        "  smithay-clipboard ",
     ] {
         assert!(text.contains(needed), "the file does not have {needed}");
     }
@@ -725,13 +729,7 @@ fn the_notices_are_the_same_on_every_machine_and_name_the_crates_that_ship_no_li
             "the file has {path}"
         );
     }
-    for absent in [
-        "  wgpu ",
-        "  naga ",
-        "  arboard ",
-        "  tempfile ",
-        "  zlib-rs ",
-    ] {
+    for absent in ["  wgpu ", "  naga ", "  tempfile ", "  zlib-rs "] {
         assert!(!text.contains(absent), "the file has {absent}");
     }
     assert!(
