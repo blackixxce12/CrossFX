@@ -10,9 +10,10 @@ whose entries keep the names of their time. The format follows
 CrossFX 1.1.1 is a release of fixes and comforts. It adds global keyboard shortcuts, an update check
 that runs only if you allow it, a diagnostics file you can save for a bug report and a double-click
 that resets a slider, and it gives the sound back to a monitor, a dock or a headset that went to
-sleep and returned. It is built with Rust 1.100.1 and the newest versions of its libraries. It reads
-the settings and files of 1.0 and 1.1.0 as they are, and what it writes stays readable by 1.1.0:
-every new key is written only when it is set.
+sleep and returned. On Windows it also tells you when the speakers you hear are muted or at 0 % and
+where to switch spatial sound on. It is built with Rust 1.100.1 and the newest versions of its
+libraries. It reads the settings and files of 1.0 and 1.1.0 as they are, and what it writes stays
+readable by 1.1.0: every new key is written only when it is set.
 
 ### Added
 - **Global keyboard shortcuts.** Settings > General > Keyboard shortcuts runs six commands: "Turn
@@ -55,8 +56,44 @@ every new key is written only when it is set.
   stopped now also come as a notification, once a run each; the two about files also show in the
   window the first time it is in sight. 1.1.0 raised them in the window alone, which a notice leaves
   after four seconds.
+- **Windows: "No sound: … is muted in Windows" and "… is at 0% in Windows", with the button
+  "Open Windows settings".** While CrossFX plays from FxSound LLC's driver or from a virtual cable
+  to your speakers or headphones, the volume slider of Windows and the volume keys move the virtual
+  device, so a real device that is muted or at 0 % stays silent whatever you do with them; the
+  original FxSound could leave a device so. CrossFX now says so once its sound has gone to the
+  device for about eight seconds and nothing could be heard. The notice stands in the window like
+  the driver's, until the device can be heard or you close it, and its button opens the device's
+  page in Windows settings (the Sound control panel before Windows 11 build 22000). With the window
+  hidden the desktop is told at once, if the device was already silent when the sound started; a
+  mute you made while the sound played waits for the window. Each silence is told once: the settings
+  file gains a `device_notices` list that remembers it, written only when it has an entry. CrossFX
+  never changes a device's volume or mute.
+- **Windows: Settings > Audio > "Device effects…" says where to switch spatial sound on.** The
+  window gives the rule with your devices' names ("Switch spatial sound on at … and leave it off
+  at …": on the speakers you hear, off at the device CrossFX takes the sound from) and says what
+  it costs: games and films in 5.1 or 7.1 then reach you as stereo. Under it, for each playback
+  device, whether spatial sound is on and in which format, which effects work there now (equaliser,
+  volume levelling, bass boost, virtual surround) and whose effects are installed (Dolby, Realtek
+  and so on), and for each microphone whether Voice Clarity is on. CrossFX reads all of this without
+  administrator rights and without opening a sound stream, and changes none of it: Windows does not
+  let a program. Where Windows says nothing, as before Windows 10 1809, nothing is claimed.
+- **Two notices about effects that work twice, once a run, with "Device effects…" and "Keep".**
+  One says that spatial sound is on at both devices of the output; the other that Voice Clarity
+  already cleans the microphone CrossFX's noise reduction cleans too. Each comes with the window in
+  front, once CrossFX has played for ten seconds, and opens the dialog, where "Keep" leaves things
+  as they are, remembered in `device_notices`, and "Open Windows settings" goes to the device's
+  page. The Details of the driver and cable modes say: "Switch spatial sound on at one device only."
+- **`--status --json` and `--self-test` have them too.** `real_output` (`name`, `id`, `muted`,
+  `percent`; `null` on Linux and while the sound does not play) and `device_effects` (`outputs`,
+  `microphones` and `findings`) are new in the status document. The text status gives
+  `real_output: … is muted in Windows` (or `is at 0 %`) while the device is silent and one
+  `device_effects:` line per notice. `--self-test` has `output_levels` and `device_effects`, neither
+  of which can fail: they say what Windows did not answer.
 
 ### Changed
+- **Windows: `crossfx.exe` loads its libraries from Windows' System32 folder alone.** A library
+  placed beside it, or in the folder it is started from, is no longer taken in place of Windows'
+  own; the link flag `/DEPENDENTLOADFLAG:0x800` does it, and a test reads it from the built file.
 - **A device that goes by itself gets its sound back when it returns,** however low it ranks in the
   priority list: a monitor that sleeps, a dock, a USB or Bluetooth headset switched off. It does
   not, if you picked another device meanwhile or one that ranks higher was connected. On Windows a

@@ -310,6 +310,18 @@ remembers none (or a deleted one), and sets that microphone's preset (`SetDevice
 input direction); set on the microphone the input lane is on, it applies at once, as on the Audio
 pane. Its 28-point box sets the text in the combo's small face. No row is selected.
 
+**Port addition (1.1.1, Windows).** A button, "Device effects…", stands at the right end of the
+Audio pane's title row (`device_effects_button_rect`): 24 points high like the title, as wide as
+its label plus 24 points of padding, at most half the row, its right edge on the group backdrop's.
+The rows under the title are full in every language (the reset button takes two lines in some), so
+the button takes no row of its own. It opens the dialog "Device effects" over the window; nothing
+of Windows is changed by it. The dialog gives the rule for spatial sound with the user's devices'
+names, a line for each playback device and microphone (spatial sound, the effects that run, whose
+effects are installed, Voice Clarity), the findings with the buttons "Open Windows settings" and
+"Keep", and a note when nothing is known yet; the notices of the two findings that raise one
+(spatial sound on at both devices, Voice Clarity beside CrossFX's noise reduction) carry the same
+button. The page is described in `docs/1.1.0-windows-audio.md`.
+
 #### Settings exposed by the Audio pane
 
 | Control | String id | Type | Default | Range | Persistence key | Source |

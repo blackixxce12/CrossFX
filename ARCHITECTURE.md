@@ -31,6 +31,9 @@ CrossFX is an independent community project, not affiliated with FxSound LLC.
   - [Windows installers](#windows-installers)
   - [The release gate and CI](#the-release-gate-and-ci)
   - [The FxSound device's level after the original](#the-fxsound-devices-level-after-the-original)
+  - [A real device that plays nothing](#a-real-device-that-plays-nothing)
+  - [What Windows and the devices apply beside CrossFX](#what-windows-and-the-devices-apply-beside-crossfx)
+  - [Where crossfx.exe finds its libraries](#where-crossfxexe-finds-its-libraries)
   - [The crash guard and the one restart](#the-crash-guard-and-the-one-restart)
   - [Settings, files and the command line](#settings-files-and-the-command-line)
 - [Fonts](#fonts)
@@ -806,6 +809,75 @@ as CrossFX's own, in `%LOCALAPPDATA%\CrossFX\fxsound-level.toml` (one table per 
 by an endpoint id; a 1.0 install has no such file). CrossFX never writes the real device's volume
 or mute, never saves a level for putting back later, and writes nothing while the original runs.
 In the cable mode the rule never runs.
+
+### A real device that plays nothing
+
+While a lane plays from a virtual device to a real one, the virtual device is Windows' default, and
+the volume keys and Windows' slider move that one. A real device left muted or at 0 % (the original
+may leave it so) stays silent whatever the user does, and CrossFX, which never writes a real
+device's volume or mute, says so. Two pure state machines in `crossfx_core::silent_output` carry the
+rule, each given its time and its facts, so that the tests need no device:
+
+- **`Watch`** runs on the engine's control thread (`wasapi/silent.rs`, with the lane's stream). It
+  hears the levels (`Levels`: muted, slider in whole per cent) of the real and the virtual device as
+  Windows reports them, and on every beat the loudest sample the lane wrote since the last one. A
+  silence is there once the real device is known to be silent, the virtual one is known not to be (a
+  muted virtual device is the user's own choice), and 3 of the last 10 seconds held something above
+  -60 dBFS. Nothing counts in the first 5 seconds of a lane on a device, because drivers and other
+  programs set levels back then, and "unknown" is never "silent". A virtual device picked as the
+  output is not watched.
+- **`Telling`** lives in the application and says it once per silence: as the window's notice, which
+  stands like the driver's notices N1 to N3 (`app/device_notices.rs`) until the device is heard
+  (also counted after the first 5 seconds) or the lane stops or moves, and as a desktop notification
+  only when the lane found the device so; a mute made while the sound played waits for the window. A
+  told silence is an entry `silent:<device label>` in `Settings::device_notices`, so that a user who
+  keeps a device muted on purpose hears of it once. A lane restart does not bring the notice back.
+  The list is written only when it has an entry, 1.1.0 ignores it, and an ordinary save merges it
+  entry by entry into a file another program held.
+
+The engine sends `AudioToUi::RealOutput` with the device's ID, label and levels; the notice's text
+is built from those facts each time it is put up, in the language in force then. The button opens
+the device's page: `ms-settings:sound-properties?endpointId=<id>` from Windows 11 build 22000,
+otherwise (or when that fails) System32's `control.exe mmsys.cpl` (`mmsys.cpl,,1` for a microphone).
+Only an ID made of braces, hexadecimal digits, dots and hyphens goes into the address, and the test
+applications record the request and open nothing. `--status` gives the device as `real_output`.
+
+### What Windows and the devices apply beside CrossFX
+
+Spatial sound (Windows Sonic, Dolby Atmos, DTS), the effects a device's maker installs and Voice
+Clarity on a microphone work beside CrossFX, and CrossFX changes none of them: Windows does not let
+a program. It reads them (`crossfx_audio::device_effects()`, `wasapi/enhancers.rs` and
+`wasapi/com/effects.rs`) without administrator rights and without opening a stream: spatial sound
+and its formats through `SpatialAudioDeviceConfiguration`, Voice Clarity through
+`IAudioEffectsManager`, and the effects the maker declares and registers (their kinds and whose they
+are) from the device's properties. Before a `Windows.Media` class is used the code asks Windows
+whether it has the class, since the `windows` crate would otherwise look for
+`Windows.Media.Audio.dll` in CrossFX's own folder on an older Windows 10. A read that comes back
+late is taken, and no second one starts meanwhile. The facts are
+`crossfx_core::enhancers::EffectFacts`, every one an `Option`: **unknown is not "off"**, and a
+finding needs known facts on both sides.
+
+`enhancers::findings` is a pure function of the facts and of what CrossFX itself does (the power,
+the noise reduction): `SpatialTwice` (spatial sound at both devices of the output lane) and
+`VoiceTwice` (Voice Clarity and CrossFX's noise reduction on the same microphone) raise a notice;
+`SpatialOtherPlace`, `VoiceCable` and `DeviceEffects` are said in the dialog only. The one rule the
+user is given, "switch spatial sound on at X and leave it off at Y", has its place in
+`enhancers::SPATIAL_PLACE`: at the real device, where it is applied after CrossFX, always heard and
+never twice, at the price that games and films in 5.1 or 7.1 reach the user as stereo (the dialog
+says so). The notice comes once a run, with the window in front, nothing over it and the lane having
+run for 10 seconds; its button opens the dialog (`dialogs/device_effects.rs`), which reads the
+effects again when it opens and when the window regains focus (`UiToAudio::ReadDeviceEffects`). A
+finding shown is an entry `<finding id>:<device label>` in `Settings::device_notices`, and "Keep"
+adds `<finding id>_kept:<device label>`, since a finding that was only shown keeps its buttons.
+`--status --json` gives `device_effects`, and `--self-test` the checks `output_levels` and
+`device_effects`, which cannot fail.
+
+### Where crossfx.exe finds its libraries
+
+`crossfx.exe` is linked with `/DEPENDENTLOADFLAG:0x800` (`crates/crossfx-app/build.rs`), so that the
+libraries it imports are searched in Windows' System32 folder alone, not beside the program or in
+the folder it is started from; Common Controls 6 still comes from WinSxS through the manifest.
+`crates/crossfx-app/tests/dll_search.rs` reads the flag and the imports from the built file.
 
 ### The crash guard and the one restart
 

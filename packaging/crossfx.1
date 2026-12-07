@@ -768,6 +768,15 @@ and while a lane waits for another application's exclusive use
 .B exclusive_hold
 (the lane and what is held:
 .IR "exclusive_hold: output device" ),
+while the real device the sound is played to is muted or at 0 % in Windows
+.B real_output
+(1.1.1;
+.IR "real_output: Speakers (Realtek(R) Audio) is muted in Windows" ),
+one
+.B device_effects
+line for each notice about an effect of Windows that works twice
+(1.1.1;
+.IR "device_effects: spatial_twice Speakers" ),
 the effects, the gain stage, the equalizer, the format and the ring, each
 lane's ring as
 .BR output_ring " and " input_ring ,
@@ -1374,6 +1383,68 @@ Windows (1.1): whether the original FxSound runs, so that the lanes stand
 aside.
 .B null
 on Linux.
+.TP
+.B real_output
+Windows (1.1.1): the real device the output lane plays to from its virtual
+device, with its state in Windows:
+.BR name ,
+.BR id " (the endpoint ID)",
+.B muted
+and
+.B percent
+(the volume slider's position in whole per cent; each
+.B null
+when not known).
+While the device is muted or at 0 % nothing can be heard of it, and CrossFX
+says so, as in
+.BR "No sound" .
+.B null
+on Linux and while the lane does not play.
+.TP
+.B device_effects
+Windows (1.1.1): what Windows and the devices' makers apply beside CrossFX,
+read without administrator rights and without a sound stream.
+.B outputs
+lists every active playback device with its
+.B role
+.RB ( real ", " virtual " or " other :
+what the output lane uses it as),
+.B spatial
+(the format's name,
+.BR off ,
+.BR unknown_format " or " null ),
+.B kinds
+(the effects that run there, as the maker declares them:
+.BR equalizer ", " loudness_equalizer ", " bass_boost ", " virtual_surround
+and others),
+.B products
+(whose effects are installed),
+.B enhancements_disabled
+and
+.B program
+(the program whose virtual device it is, where known).
+.B microphones
+lists every active microphone with its
+.B role
+.RB ( chosen ", " cable " or " other ),
+.B voice_clarity
+.RB ( enabled ", " not_enabled ", " not_supported " or " null ),
+.B raw
+(whether CrossFX takes it without Windows' processing) and
+.BR program .
+.B findings
+lists what is worth telling, each with
+.BR id
+.RB ( spatial_twice ", " voice_twice ,
+which raise a notice,
+.BR spatial_other_place ", " voice_cable " or " device_effects ),
+.B device
+and
+.B asked
+(its notice was shown before).
+CrossFX only reads all of this.
+.B null
+on Linux and until the effects have first been read.
 .TP
 .B speed_mode
 The speed modes (1.1):
@@ -2233,7 +2304,12 @@ broken;
 and
 .BR third_party_notices ,
 the licences and notices an installed copy carries, the FxSound driver's too
-where its installer carried it; read only). There is no D-Bus
+where its installer carried it; and, after it,
+.B output_levels
+(1.1.1: which real playback devices are muted or at 0 % in Windows) and
+.B device_effects
+(1.1.1: the spatial sound, effects and Voice Clarity of the devices), which
+cannot fail: they say what Windows did not answer; read only). There is no D-Bus
 interface, no per-application preset
 .RB ( \-\-app\-preset
 and the other application options are accepted, but nothing is routed), no

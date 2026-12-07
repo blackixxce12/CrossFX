@@ -244,6 +244,10 @@ the choice stays saved and comes back when its entry does.
 - **Some sound is not processed** in any mode: calls keep the device you chose for them, an
   application you point at another device plays there, and an application that takes a device in
   exclusive mode bypasses CrossFX.
+- **Spatial sound goes on one device.** Settings > Audio > Device effects… says where to switch
+  Windows Sonic, Dolby Atmos or another spatial sound on: at the speakers you hear, and off at the
+  device CrossFX takes the sound from. It tells you when spatial sound, or Voice Clarity on a
+  microphone, would work twice. CrossFX reads these settings and never changes them.
 
 ## The microphone
 
@@ -375,9 +379,12 @@ on there and install `curl`.
 **There is no sound.** When CrossFX is not processing, it says why: in the window and, on Windows,
 in the tray's tooltip, and `crossfx --status` prints it. The usual causes have an entry of their
 own below: no virtual playback device, the original FxSound running, a device in exclusive use.
-If CrossFX says nothing is wrong, check that the output device picked in its window is the one you
-listen on. If the sound went silent after CrossFX was ended abnormally, choose your speakers again
-in Settings > System > Sound.
+On Windows it also says when the speakers you hear are muted or at 0 % in Windows: while CrossFX
+plays, Windows' slider moves the virtual device, so it cannot unmute them, and the notice's button
+**Open Windows settings** goes to their page (CrossFX never changes a device's volume). If CrossFX
+says nothing is wrong, check that the output device picked in its window is the one you listen on.
+If the sound went silent after CrossFX was ended abnormally, choose your speakers again in
+Settings > System > Sound.
 
 **A monitor, a dock or a headset went away and came back.** While it is away CrossFX plays on the
 next device; when it returns, CrossFX gives the sound back to it, however low it ranks, unless you
