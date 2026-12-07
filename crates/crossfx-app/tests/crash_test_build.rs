@@ -152,6 +152,7 @@ fn the_marker_is_written_only_behind_the_feature() {
 fn no_file_a_build_ships_or_compiles_in_holds_the_marker() {
     let mut files = vec![
         repo().join("CHANGELOG.md"),
+        repo().join("NOTICE"),
         repo().join("LICENSE"),
         repo().join("THIRD-PARTY-NOTICES.txt"),
         repo().join("packaging/windows/README.txt"),

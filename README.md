@@ -100,9 +100,9 @@ through Microsoft; what SmartScreen and Smart App Control react to are CrossFX's
 
 **Your default devices.** When the setup installs the driver, Windows makes the new FxSound device
 your default for everything. The setup program puts your previous defaults back; the `.msi` leaves
-that to CrossFX's first start, which does the same, as it does at its first start after a restart
-that the install needed. CrossFX then uses the FxSound device for music and system sounds while it
-runs. Calls keep your own device.
+that to CrossFX's first start, which does the same. If the install needs a restart, CrossFX does the
+same at its first start after it. CrossFX then uses the FxSound device for music and system sounds
+while it runs. Calls keep your own device.
 
 ### Arch Linux and derivatives
 

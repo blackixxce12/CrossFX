@@ -199,7 +199,7 @@ on Debian 12's glibc so the binary runs on anything newer, and it carries the sa
 archive is a prefix in miniature: `bin/crossfx`, `lib/systemd/user/crossfx.service`,
 `share/dbus-1/services/` (D-Bus activation), `share/applications/`, `share/icons/hicolor/` (the
 app icon and the tray's three status icons), `share/crossfx/presets/`, `share/man/man1/crossfx.1`,
-`share/metainfo/` and `share/doc/crossfx/` (README, CHANGELOG, LICENSE, the licences of
+`share/metainfo/` and `share/doc/crossfx/` (README, CHANGELOG, `NOTICE`, LICENSE, the licences of
 the bundled RNNoise code, the Noto and Manrope faces and egui's Ubuntu Light, Hack and icon faces,
 `THIRD-PARTY-NOTICES.txt`, the Hyprland rules and the autostart
 entry).
@@ -234,7 +234,7 @@ On an older distribution than Debian 12, build from source instead.
 | `/usr/share/icons/hicolor/scalable/status/` | the tray's three status icons |
 | `/usr/share/man/man1/crossfx.1` | the manual page: every option, the status document and the D-Bus interface |
 | `/usr/share/metainfo/io.github.blackixxce12.CrossFX.metainfo.xml` | what GNOME Software and Discover show |
-| `/usr/share/doc/crossfx/` | the Hyprland rules and the autostart entry |
+| `/usr/share/doc/crossfx/` | the README and the CHANGELOG, `NOTICE` (the credits and the third-party components in one document; the `.deb` gzips it), the Hyprland rules and the autostart entry |
 | `/usr/share/licenses/crossfx/` | the AGPL, and the licences of the RNNoise code, the Noto and Manrope faces and egui's Ubuntu Light, Hack and icon faces built into the binary, and `THIRD-PARTY-NOTICES.txt`, the notices of the Rust crates it is built from (the `.deb` carries the licences in `/usr/share/doc/crossfx/copyright` and the crates' notices gzipped beside it); the Fedora package adds `LICENSE.dependencies`, the licence of each crate the binary is built from, and `cargo-vendor.txt`, the list of those crates |
 
 CrossFX started by the user unit — enabled, or by a D-Bus call such as a status bar's — runs in the

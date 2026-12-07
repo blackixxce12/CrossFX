@@ -272,7 +272,8 @@ fn holders<'a>(stanzas: &'a [Stanza], path: &str) -> &'a str {
 /// their own and names the notice of each, and its lists of what the archive's
 /// `share/doc/crossfx` and the packages' `/usr/share/licenses/crossfx` hold name each such part.
 #[test]
-fn the_architecture_doc_counts_and_names_the_notice_of_every_part_of_the_tree_under_a_licence_of_its_own() {
+fn the_architecture_doc_counts_and_names_the_notice_of_every_part_of_the_tree_under_a_licence_of_its_own()
+ {
     let all = notices();
     for expected in EGUI_FACE_NOTICES {
         assert!(

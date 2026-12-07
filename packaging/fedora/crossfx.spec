@@ -373,6 +373,7 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 %license cargo-vendor.txt
 %doc README.md
 %doc CHANGELOG.md
+%doc NOTICE
 # A Wayland client cannot grab global shortcuts, so the keybindings live in the compositor
 # configuration and call back into the running instance; these two are the worked examples.
 %doc packaging/hyprland.conf.example

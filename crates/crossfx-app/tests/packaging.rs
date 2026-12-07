@@ -117,6 +117,7 @@ impl Tree {
             "crates",
             "README.md",
             "CHANGELOG.md",
+            "NOTICE",
             "LICENSE",
             "THIRD-PARTY-NOTICES.txt",
         ] {
@@ -285,6 +286,11 @@ fn assert_notices_in(dir: &Path, package: &str) {
     }
 }
 
+/// `NOTICE`, the credits and the third-party components in one document, is documentation that
+/// every package carries beside the README, byte for byte the tree's (the Debian packages gzip it,
+/// as policy has what is over 4 KiB there).
+const NOTICE: &str = "NOTICE";
+
 /// An Arch recipe names in license=() the licences of what the binary carries besides the code of
 /// the Rust crates, whose texts it installs: BSD, OFL, the Ubuntu Font Licence, MIT and Bitstream
 /// Vera.
@@ -382,6 +388,88 @@ fn the_tarball_and_the_bin_package_made_from_it_carry_the_notices_of_rnnoise_and
     );
     assert_notices_in(&pkgdir.join("usr/share/licenses/crossfx"), "crossfx-bin");
     assert_declares_the_notices(&declared, "crossfx-bin");
+}
+
+/// `dir` holds `NOTICE` as the tree has it.
+fn assert_notice_in(dir: &Path, package: &str) {
+    let installed = dir.join(NOTICE);
+    assert!(
+        installed.is_file(),
+        "{package} does not install NOTICE into {}",
+        dir.display()
+    );
+    assert_eq!(
+        read(&installed),
+        read(repo().join(NOTICE)),
+        "{package}: {} is not the tree's NOTICE",
+        installed.display()
+    );
+}
+
+#[test]
+fn the_tarball_and_the_arch_packages_carry_the_notice_file_beside_the_readme() {
+    let tree = Tree::new("notice-file");
+    let run = tree.build_tarball(Some(TREE_VERSION), None);
+    assert!(run.status.success(), "{}", transcript(&run));
+    let unpacked = tree.scratch.join("unpacked");
+    tree.unpack_tarball(&unpacked);
+    assert_notice_in(&unpacked.join("share/doc/crossfx"), "the tarball");
+
+    // crossfx-bin copies everything the tarball keeps in share/doc/crossfx into the package's
+    // documentation folder.
+    let srcdir = tree.scratch.join("src");
+    let (pkgdir, _) = tree.run_package(
+        &repo().join("packaging/aur/crossfx-bin/PKGBUILD"),
+        &srcdir,
+        &srcdir,
+        (
+            "mkdir -p \"$srcdir/${_pkgname}-${pkgver}-x86_64\"\n\
+             cp -a \"$UNPACKED\"/. \"$srcdir/${_pkgname}-${pkgver}-x86_64\"/",
+            &unpacked,
+        ),
+    );
+    assert_notice_in(&pkgdir.join("usr/share/doc/crossfx"), "crossfx-bin");
+
+    // The Arch package built from the tree.
+    let tree = Tree::new("notice-file-arch");
+    tree.leave_binary(TREE_VERSION, "built from this tree");
+    let startdir = tree.root().join("packaging");
+    let (pkgdir, _) = tree.run_package(
+        &startdir.join("PKGBUILD"),
+        &tree.scratch.join("src"),
+        &startdir,
+        ("", Path::new("")),
+    );
+    assert_notice_in(&pkgdir.join("usr/share/doc/crossfx"), "packaging/PKGBUILD");
+}
+
+#[test]
+fn the_fedora_and_debian_packages_carry_the_notice_file_beside_the_readme() {
+    let spec = text(repo().join("packaging/fedora/crossfx.spec"));
+    let files = spec_section(&spec, "%files");
+    assert!(
+        files
+            .iter()
+            .any(|line| line.split_whitespace().collect::<Vec<_>>() == ["%doc", NOTICE]),
+        "the spec's %files has no `%doc NOTICE`"
+    );
+    let docs = text(repo().join("packaging/debian/crossfx.docs"));
+    assert!(
+        docs.lines().any(|line| line.trim() == NOTICE),
+        "debian/crossfx.docs does not install NOTICE"
+    );
+    let script = text(repo().join("packaging/build-deb.sh"));
+    assert!(
+        script.contains("gzip -9nc \"$REPO/NOTICE\" > \"$DOCDIR/NOTICE.gz\""),
+        "packaging/build-deb.sh does not gzip NOTICE into the package's doc folder"
+    );
+    let copyright = text(repo().join("packaging/debian/copyright"));
+    assert!(
+        words(&copyright)
+            .join(" ")
+            .contains("/usr/share/doc/crossfx/NOTICE.gz"),
+        "debian/copyright does not say where NOTICE is installed"
+    );
 }
 
 #[test]

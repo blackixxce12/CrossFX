@@ -38,6 +38,12 @@ Comment:
  crate ships them, which is what those licences make the condition of
  shipping the binary.
  .
+ NOTICE, which the package installs as /usr/share/doc/crossfx/NOTICE.gz, gives
+ the same account to a reader of the package in one document: CrossFX's
+ copyright and licence, the credit to FxSound LLC and Theremino, the components
+ above and, for the Windows installers only, FxSound LLC's FxSound Audio
+ Enhancer driver, which this package does not carry.
+ .
  Anyone preparing this for an archive that requires the full dependency tree to
  be auditable should run `cargo vendor` and regenerate this file from the
  result; see README.Debian.
