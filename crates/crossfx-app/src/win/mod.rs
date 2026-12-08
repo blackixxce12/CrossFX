@@ -46,6 +46,7 @@ pub mod language;
 pub mod peer;
 pub mod pipe;
 pub mod power;
+pub mod pointer;
 pub mod session;
 pub mod shell;
 pub mod system;

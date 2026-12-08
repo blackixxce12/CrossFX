@@ -1185,11 +1185,15 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
             ..Default::default()
         },
         // Read once, for the one event loop every window runs on: while a row of Settings ▸
-        // General records a shortcut, the keys of the window's messages are the row's.
+        // General records a shortcut, the keys of the window's messages are the row's. A press
+        // that egui would not hear of gets its place first.
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::windows::EventLoopBuilderExtWindows as _;
-            builder.with_msg_hook(crossfx_app::win::hotkeys::message);
+            builder.with_msg_hook(|msg| {
+                crossfx_app::win::pointer::message(msg);
+                crossfx_app::win::hotkeys::message(msg)
+            });
         })),
         ..Default::default()
     }
