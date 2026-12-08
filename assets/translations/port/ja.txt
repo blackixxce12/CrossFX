@@ -478,3 +478,4 @@ countries: ja
 "%s is a virtual device: there is nothing to level." = "「%s」は仮想デバイスのため、揃えるものはありません。"
 "%s sets its volume itself." = "「%s」は自身で音量を管理しています。"
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX でマイクを処理するには、VB-CABLE などの仮想ケーブルが必要です。"
+"Heard with the neighbouring bands: %s dB" = "隣の帯域と合わせて聞こえる音量: %s dB"

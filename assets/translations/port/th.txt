@@ -478,3 +478,4 @@ countries: th
 "%s is a virtual device: there is nothing to level." = "“%s” เป็นอุปกรณ์เสมือน จึงไม่มีอะไรให้ปรับให้เท่ากัน"
 "%s sets its volume itself." = "“%s” ควบคุมระดับเสียงด้วยตัวเอง"
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX ต้องใช้สายเคเบิลเสมือน เช่น VB-CABLE เพื่อประมวลผลไมโครโฟน"
+"Heard with the neighbouring bands: %s dB" = "ที่ได้ยินรวมกับย่านข้างเคียง: %s dB"

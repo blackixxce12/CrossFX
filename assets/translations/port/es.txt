@@ -478,3 +478,4 @@ countries: ar co es mx
 "%s is a virtual device: there is nothing to level." = "«%s» es un dispositivo virtual: no hay nada que igualar."
 "%s sets its volume itself." = "«%s» controla su propio volumen."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Para procesar el micrófono, CrossFX necesita un cable virtual, como VB-CABLE."
+"Heard with the neighbouring bands: %s dB" = "Se oye con las bandas vecinas: %s dB"

@@ -318,8 +318,8 @@ pub enum WindowsLook {
     /// With the power off the preset list, the menu's preset items and the tray's preset
     /// submenus are not offered (R7). The command line and D-Bus still pick presets.
     PresetsNeedPower,
-    /// The equalizer's curve is the straight line through the bands' gains, not the response
-    /// that plays (R8).
+    /// The equalizer's curve joins the bands' gains with straight lines, without the shape the
+    /// filters have between them (R8).
     CurveThroughBands,
     /// The language switch runs in the original's order (#28): the order only, never its wrong
     /// names.

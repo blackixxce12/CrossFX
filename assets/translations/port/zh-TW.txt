@@ -479,3 +479,4 @@ countries: Taiwan
 "%s is a virtual device: there is nothing to level." = "「%s」是虛擬裝置：無需統一音量。"
 "%s sets its volume itself." = "「%s」自行控制音量。"
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX 要處理麥克風，需要虛擬纜線，例如 VB-CABLE。"
+"Heard with the neighbouring bands: %s dB" = "與相鄰頻段疊加後聽到的增益：%s dB"

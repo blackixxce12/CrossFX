@@ -1572,9 +1572,10 @@ or 1), and **Shift** with the arrow keys, the wheel or a drag steps one stored v
 loading a preset and saving it changes nothing. Ambience's positions 1 to 10 run over the values it
 can be heard at; in the original positions 1 to 3 were all but silent.
 
-The equalizer's curve is the response the equalizer really has, filter width and all, where the
-original joins the band values with straight lines: bands boosted side by side add up, and a
-narrower filter width draws a narrower peak. The first and last band's wheels on five and ten bands
+The equalizer's curve goes through every band's point, and the real filters give it its shape
+between them, so a narrower filter width draws narrower peaks; the original joins the points with
+straight lines. In the sound, bands boosted side by side add up, and a band's tooltip says what is
+heard there together with its neighbours. The first and last band's wheels on five and ten bands
 turn both ways, reaching half a band past the ladder (on ten bands 46 Hz and 20 kHz); a preset
 exported for the original has such a band put back at 62.5 Hz or 16 kHz, where its wheels stop,
 unless, at «Like the original FxSound LLC» = Interface and sound, "Keep the end bands where they

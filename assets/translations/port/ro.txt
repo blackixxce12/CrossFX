@@ -480,3 +480,4 @@ countries: ro
 "%s is a virtual device: there is nothing to level." = "„%s” este un dispozitiv virtual: nu e nimic de nivelat."
 "%s sets its volume itself." = "Dispozitivul „%s” își reglează singur volumul."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Pentru a procesa microfonul, CrossFX are nevoie de un cablu virtual, de exemplu VB-CABLE."
+"Heard with the neighbouring bands: %s dB" = "Se aude împreună cu benzile vecine: %s dB"

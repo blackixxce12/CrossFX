@@ -481,3 +481,4 @@ countries: HR
 "%s is a virtual device: there is nothing to level." = "„%s” je virtualni uređaj: nema što izjednačavati."
 "%s sets its volume itself." = "Uređaj „%s” sam upravlja svojom glasnoćom."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Za obradu mikrofona CrossFX-u je potreban virtualni kabel, na primjer VB-CABLE."
+"Heard with the neighbouring bands: %s dB" = "Čuje se sa susjednim pojasima: %s dB"

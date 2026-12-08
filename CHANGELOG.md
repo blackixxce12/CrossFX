@@ -34,6 +34,11 @@ writes stays readable by 1.1.2: every new key is written only when it is set.
   faded already; that fade stays, and the new stage starts afresh after it.
 
 ### Changed
+- **The equalizer's curve goes through its points.** Since 0.4.0 it had been the response that
+  plays, and because neighbouring bands add up it passed by the points, which looked like a fault.
+  Now it goes through every one of them. Between them the filters still give it its shape, so the
+  filter width changes the picture as before, and a band's tooltip says what is heard there together
+  with its neighbours. The sound is the same.
 - **Windows: Settings > Audio always has the row about the volume, and says why its button is
   grey.** Under the list of devices there is now always the row with the real device's state in up
   to three lines, and one button at its side. "Level" works whenever more than 1 dB is left to raise
