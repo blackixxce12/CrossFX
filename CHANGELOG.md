@@ -5,6 +5,78 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+CrossFX 1.1.2 is a release of fixes. On Windows a steady tone keeps its pitch, the beginning of a
+sound is no longer lost on a device that has been asleep, and CrossFX tells you when the speakers
+it plays to are much quieter than Windows' slider shows and offers to level the two. On both
+systems the reverb of Slowed + Reverb now ends with the sound that fed it, instead of ringing on
+under the next one. It reads the settings and files of 1.0, 1.1.0 and 1.1.1 as they are, and what
+it writes stays readable by 1.1.1: every new key is written only when it is set.
+
+### Added
+- **Windows: "It is quieter than Windows shows", with the buttons "Level" and "Leave it".**
+  Windows' slider moves the virtual device, and the real device's own volume applies on top of it:
+  with the slider at 100 % and the speakers at 20 %, everything you hear is at 20 %, whatever
+  Windows shows. When the real device is below 50 % (a muted device, or one at 0 %, has had its
+  own notice since 1.1.1), CrossFX says "It is quieter than Windows shows: Speakers is at 20 %."
+  in the window, as a desktop notification, under the device list in Settings > Audio and in
+  `--status` (a text line, and `real_output.quiet` in the JSON). It looks at every device the
+  sound goes to: a device the sound has just moved to after a second, the one found at the start
+  once a sound has lasted three seconds, and a device you turn down while CrossFX plays there at
+  the first sound that starts a minute or more later. "Level" lowers the virtual device by what
+  the real one gains, lets the sound made at the old volume play out and sets the real device to
+  its full level, so that what you hear stays as loud as it is, after a short dip, and Windows'
+  slider sets the whole volume from then on. "Leave it" keeps that device as it is until its
+  volume is 50 % or more. The real device stays at its full level when CrossFX is closed: turn
+  the volume down then. "Level" is the only thing CrossFX ever does to a real device's volume, and
+  only when you press it; it does nothing while the original FxSound runs or while another program
+  plays straight to that device, and then it says why. The settings file gains `quiet_devices`
+  (endpoint IDs, at most 64), written only when a device is left as it is. Linux has no such
+  notice: CrossFX there does not follow the real device's volume.
+
+### Changed
+- **Windows: a steady tone keeps a steady pitch.** In the comparison with FxSound a steady tone
+  through CrossFX 1.1.1 showed two "smooth skips" in 180 seconds: for about two seconds the speed
+  changed by up to 0.14 % (2.4 cents). No sound was lost. The loopback of FxSound LLC's driver
+  stamps its packets with the moment the device will play them and now and then hands the second of
+  two packets over early; CrossFX threw the stamps away and took the early packet for the one on
+  time, so the fill its drift control watched jumped, and the pitch followed. The output lane now
+  reads the stamps, takes a step of the fill for no drift, starts its control slowly and hurries
+  only when the fill runs away. In replays of packet traces recorded on the same computer, the
+  comparison's detector counts no change of speed. The microphone's lane and the echo canceller
+  keep the control they had.
+- **Windows: the output lane's resampler needs about a third of the processor time:** 480 stereo
+  frames take about 17 microseconds instead of 58.
+
+### Fixed
+- **Windows: the beginning of a sound after a long silence is no longer cut off.** A sound card
+  that has been asleep takes nothing for a while after a stream starts (0.29 s on one laptop), then
+  several periods at once, and CrossFX took the empty buffer for a late thread and jumped over the
+  first 0.26 s of the sound. The output lane now gives the buffer all the ring holds until the
+  device has settled, then works the delay off with cuts of 10 to 30 ms, each where the sound goes
+  on as it does, at most a sixth faster than real time. A source that stops or goes silent plays to
+  its end first, and a sound that ended before the device started is kept for up to three seconds,
+  so a notification on a slow headset plays late instead of not at all. The lane also no longer
+  cuts up to 2 ms off the beginning of every sound. A device more than about 0.4 s late still
+  loses what a long sound brings beyond the first 0.1 s.
+- **Slowed + Reverb: the reverb ends with the sound that fed it.** After a pause or the end of a
+  track it rang on for about 2.7 seconds at the default strength, and into the next track; CrossFX's
+  own reverb, which plays where the tab cannot add one (Spotify, plain files), could stop in the
+  middle on Windows and then play on under the next sound. Now a pause, the end of a track or a
+  mute fades the reverb in the tab away in 0.4 s, a seek or a new source in 60 ms, and the next
+  sound gets a new, empty room; CrossFX's own reverb fades away in 0.3 s after a stop and in 60 ms
+  after a move, and a closed tab ends it within about two seconds. A quiet passage, a stall, a
+  new strength or another mode ends nothing. The browser script is now revision 5: CrossFX offers
+  to update it, as before; until you do, the reverb in the tab ends as it did, while CrossFX's own
+  reverb ends with any revision.
+- **The comparison with FxSound states the processor load from the processor's cycle counter.**
+  Its figures had come from Windows' processor-time count, which moves in steps of about 16 ms and
+  is too coarse for loads this small. CrossFX 1.1.1 needs less of the processor than FxSound in all
+  four states (3.0 % against 4.4 % with the window closed and sound playing, 0.3 % against 4.1 %
+  without sound), not about as much; the audio engine's 9.2 % beside CrossFX is what the same noise
+  costs on the real and the virtual device together, and the page says so.
+
 ## [1.1.1] — 2026-12-08
 
 CrossFX 1.1.1 is a release of fixes and comforts. It adds global keyboard shortcuts, an update check

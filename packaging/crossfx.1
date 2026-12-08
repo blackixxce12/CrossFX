@@ -670,6 +670,10 @@ is there from an earlier run;
 nothing is reachable from the network. Slowed + Reverb's reverb is added in the
 browser's tab where it can be, and otherwise by CrossFX's output chain while a
 slowed track needs it.
+(1.1.2) It ends with the sound that fed it: a pause, the end of a track or a
+mute fades it away in a fraction of a second (the script's revision 5 does it
+in the tab; the output chain does it for any revision, told by what the script
+reports), and the next sound starts in an empty room.
 The browser script is answered only on 127.0.0.1 and only for programs of the
 same user: connections from other accounts are dropped unread
 .RB ( speed_mode.browser.other_users ).
@@ -1067,7 +1071,9 @@ then
 (times the device the lane plays to was found with nothing left to play when the lane came to
 write: the lane's thread came late),
 .B overflow_jumps
-(times the ring dropped its oldest frames to jump back to its fill; the frames are in
+(times the ring dropped its oldest frames to jump back to its fill, and, since 1.1.2,
+once for the cuts that work off the delay of a device that started late; the frames
+are in
 .BR dropped_frames ;
 the silence made up for a pause in the sound, part of which the ring may cut out when the sound
 comes back, is counted in neither),
@@ -1914,6 +1920,10 @@ and
 on Linux
 .BR "portal = true" ,
 once the desktop's portal has set the shortcuts up.
+.B quiet_devices
+(1.1.2) lists, as endpoint IDs and at most 64, the real output devices whose low
+volume the user kept with \(lqLeave it\(rq; it is written only when it is not empty,
+and a device leaves it when its volume is 50 % or more.
 .B update_check
 is there once the user has said whether CrossFX may ask GitHub, at most once a
 day, for its newest version (Settings \(-> Help); without it CrossFX does not ask.

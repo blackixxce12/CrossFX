@@ -1249,6 +1249,16 @@ which is the user's. The microphone lane writes into a cable of its own, a secon
 speakers' lane stands on a cable. [The sound modes](#the-sound-modes-and-the-resolver) say which one
 is used and why.
 
+The virtual device and the real one run on two clocks. The output lane reads the loopback through a
+ring and follows the difference between the clocks with a resampler whose speed a slow control loop
+sets, by up to a few hundred millionths, so that a steady tone keeps its pitch. Since 1.1.2 the
+lane reads the time stamps of the loopback's packets, which lie ahead of the moment the packet
+arrives, against the lead most packets come with, takes a step of the fill for no drift, and begins
+the first sound on a device that has been asleep with all the ring holds, working the delay off
+afterwards with short cuts where the sound goes on as it does. [The Windows audio
+notes](docs/1.1.0-windows-audio.md#the-output-lanes-pitch-and-the-beginning-of-a-sound-112) have the
+rules and what was measured.
+
 CrossFX makes the virtual device the default of the playback roles while the lane runs, remembers
 what each role was first, and gives each back before the streams stop — on Exit, at the end of the
 Windows session, and when the power goes off. The volume the lane plays at is the virtual device's
@@ -1635,6 +1645,15 @@ the speakers' lane plays while such a slowed track is heard (on Windows until pe
 presets arrive there). On Windows, if the browser is set to play to an output device that CrossFX
 does not process, a tab may get no reverb while another player in the browser has CrossFX's reverb
 on. This goes away with per-application presets.
+
+**The reverb's end.** The reverb ends with the sound that fed it. In the tab, script revision 5
+fades the convolver away in 0.4 s on a pause, the end or a mute and in 60 ms on a seek or a new
+source, and the next sound gets a new, empty one with the same impulse; a quiet passage, a stall,
+a new strength or another mode ends nothing. CrossFX's own reverb (the Hall) is told by
+`DspEvent::ReverbTail` when a frame reports that nothing plays any more, when the script's counter
+`z` of such ends moves or when the frames fall silent: it fades the wet away in 0.3 s after a stop
+and 60 ms after a move and empties its tank, and a lane that stood still for 250 ms drops the tail
+it stopped in. [The speed modes notes](docs/1.1.0-speed-modes.md) have the details.
 
 **When the script does not connect.** Settings > Browser says what CrossFX sees: connected (with
 the script's revision), no player playing, not connected yet, silent for some days, or all ports

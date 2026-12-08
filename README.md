@@ -325,7 +325,9 @@ chosen with `--speed-mode` or remembered from the last run is shown as chosen al
   and Gecko browsers should work. CrossFX's CI runs the script by itself, without a manager, in the
   Chromium and Firefox builds that Playwright ships.
 - **The reverb** is added in the tab itself where the browser allows it. Where it does not, CrossFX
-  adds it to everything it plays, for as long as such a slowed track is heard.
+  adds it to everything it plays, for as long as such a slowed track is heard. It ends with the
+  sound that fed it: a pause, the end of a track or a mute fades it away in a fraction of a second,
+  and the next sound starts in an empty room.
 - **Whose speed is left alone:** games, calls and web messengers (Telegram, WhatsApp, Discord,
   Slack: the script skips them), native players, live streams, and web players that play through Web
   Audio. To keep a site at normal speed, turn the script off for it in the manager's menu.
@@ -390,12 +392,23 @@ in the tray's tooltip, and `crossfx --status` prints it. The usual causes have a
 own below: no virtual playback device, the original FxSound running, a device in exclusive use.
 On Windows it also says when the speakers or headphones it plays to are muted or at 0 % in Windows:
 while CrossFX plays, Windows' slider moves the virtual device, so it cannot unmute them, and the
-notice's button **Open Windows settings** goes to their page (CrossFX never changes their volume
-itself). Turn Windows' usual volume down first, then switch the mute off or raise the volume there a
-little at a time. CrossFX says this once; after that, look at the device's own volume and mute in
-Windows' sound settings, or run `crossfx --status`. If nothing is wrong there, check that the output
-device picked in CrossFX's window is the one you listen on. If the sound went silent after CrossFX
-was ended abnormally, choose your speakers again in Settings > System > Sound.
+notice's button **Open Windows settings** goes to their page (CrossFX never unmutes them or turns
+them up from 0 % itself). Turn Windows' usual volume down first, then switch the mute off or raise
+the volume there a little at a time. CrossFX says this once; after that, look at the device's own
+volume and mute in Windows' sound settings, or run `crossfx --status`. If nothing is wrong there,
+check that the output device picked in CrossFX's window is the one you listen on. If the sound went
+silent after CrossFX was ended abnormally, choose your speakers again in Settings > System > Sound.
+
+**The sound is quieter than Windows shows.** On Windows, while CrossFX plays, Windows' slider moves
+the virtual device and the real device's own volume applies on top of it: the slider at 100 % over
+speakers at 20 % is 20 %, whatever Windows shows. Below 50 % CrossFX says "It is quieter than
+Windows shows: …" with two buttons, and Settings > Audio has **Level** too. **Level** sets the real
+device to its full level and lowers Windows' slider by as much, so that what you hear stays as loud
+as it is and the slider tells the truth from then on; it is the only time CrossFX writes a real
+device's volume, and only when you press it. **Leave it** keeps the device as it is until its
+volume is 50 % or more. The real device stays at its full level when CrossFX is closed, so turn the
+volume down then, before you play anything. Level does nothing while the original FxSound runs or
+while another program plays straight to that device, and says so. Linux has no such notice.
 
 **A monitor, a dock or a headset went away and came back.** While it is away CrossFX plays on the
 next device; when it returns, CrossFX gives the sound back to it, however low it ranks, unless you
