@@ -66,8 +66,8 @@ use crate::modes::ModesPane;
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
-    LEVEL_BUTTON, LEVEL_NOTE, NO_CABLE, OPEN_WINDOWS_SETTINGS, SCRIPT_FETCHED_NOTICE,
-    STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
+    LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE, OPEN_WINDOWS_SETTINGS,
+    SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -1496,6 +1496,8 @@ pub enum SettingsAction {
     /// "Open Windows settings": the page of the device with this endpoint ID there.
     OpenWindowsSettings(String, DeviceDirection),
 
+    /// A click on a greyed microphone, with no virtual cable installed.
+    MicrophoneNeedsCable,
     /// Settings ▸ Audio ▸ "Level", for the real output with this endpoint ID
     /// ([`SettingsState::quiet_output`]).
     LevelOutput(String),
@@ -2044,10 +2046,10 @@ fn draw_lines(ui: &Ui, text: &str, lines: usize, colour: Color32, rect: Rect) {
         .galley(pos2(rect.left(), top.round()), galley, colour);
 }
 
-/// "Device effects…" (Windows): at the right of the pane's title row, as wide as its `label` needs.
-/// The rows under it are full in every language.
+/// "Device effects…", and "Get VB-CABLE…" on the Microphone pane (Windows): at the right of the pane's
+/// title row, as wide as its `label` needs. The rows under it are full in every language.
 #[must_use]
-pub fn device_effects_button_rect(ctx: &Context, pane: Rect, label: &str) -> Rect {
+pub fn title_row_button_rect(ctx: &Context, pane: Rect, label: &str) -> Rect {
     let row = pane_title_rect(pane);
     let text = ctx.fonts_mut(|fonts| {
         fonts
@@ -2119,7 +2121,7 @@ fn audio_pane(
 ) {
     if state.platform.device_effects {
         let label = tr(DEVICE_EFFECTS_BUTTON);
-        let rect = device_effects_button_rect(ui.ctx(), pane, &label);
+        let rect = title_row_button_rect(ui.ctx(), pane, &label);
         if TextButton::new(&label)
             .show(ui, rect, palette, id.with("device-effects-button"))
             .clicked()
@@ -3873,6 +3875,15 @@ fn microphone_pane(
     id: Id,
     response: &mut DialogResponse<SettingsAction>,
 ) {
+    let needs_cable = state.cable_missing && state.platform == Platform::WINDOWS;
+    if needs_cable {
+        let label = tr(GET_VB_CABLE);
+        let rect = title_row_button_rect(ui.ctx(), pane, &label);
+        let hit = TextButton::new(&label).show(ui, rect, palette, id.with("vb-cable"));
+        if hit.on_hover_text(tr(VB_CABLE_EXPLAINED)).clicked() {
+            response.push(SettingsAction::GetVbCable);
+        }
+    }
     for (index, (caption, value, [back, forward])) in
         microphone_rows(&state.settings).into_iter().enumerate()
     {
@@ -3929,7 +3940,7 @@ fn microphone_pane(
     let (label, size) = calibrate_button_size(ui);
     let button = calibrate_button_rect_on(pane, size, state.platform);
     if TextButton::new(&label)
-        .enabled(state.has_microphone)
+        .enabled(state.has_microphone && !needs_cable)
         .show(ui, button, palette, id.with("calibrate"))
         .clicked()
     {
@@ -4041,6 +4052,7 @@ fn input_preference(
         palette.color(FxColor::WidgetBackground),
     );
     let rows = rect.shrink(microphone::PREFERENCE_INSET);
+    let needs_cable = state.cable_missing && state.platform == Platform::WINDOWS;
     let list = RowList {
         direction: DeviceDirection::Input,
         count: state.microphones.len(),
@@ -4058,9 +4070,23 @@ fn input_preference(
                         vec2(ui.available_width(), microphone::PREFERENCE_ROW_HEIGHT),
                         Sense::hover(),
                     );
-                    device_row(
-                        ui, row, index, device, false, list, palette, assets, response,
-                    );
+                    if !needs_cable {
+                        device_row(
+                            ui, row, index, device, false, list, palette, assets, response,
+                        );
+                        continue;
+                    }
+                    // Grey and out of use: the order of the list picks a microphone too.
+                    ui.scope(|ui| {
+                        ui.disable();
+                        device_row(
+                            ui, row, index, device, false, list, palette, assets, response,
+                        );
+                    });
+                    let over = ui.interact(row, id.with(("needs-cable", index)), Sense::click());
+                    if over.on_hover_text(tr(MICROPHONE_NEEDS_CABLE)).clicked() {
+                        response.push(SettingsAction::MicrophoneNeedsCable);
+                    }
                 }
             });
     });
@@ -7895,6 +7921,59 @@ mod tests {
             click_settings(&state, at).is_empty(),
             "a disabled button clicked"
         );
+    }
+
+    #[test]
+    fn without_a_cable_the_microphone_pane_is_out_of_use_and_offers_one() {
+        use crate::views::testing::texts;
+        let mut state = microphone_state();
+        state.platform = Platform::WINDOWS;
+        state.microphones = vec![
+            DevicePriority {
+                id: "a".to_owned(),
+                name: "Webcam".to_owned(),
+                preset: None,
+                connected: true,
+                present: true,
+            };
+            2
+        ];
+        state.microphones[1].id = "b".to_owned();
+        state.settings.hide_help_tooltips = true;
+        for (platform, missing) in [
+            (Platform::WINDOWS, true),
+            (Platform::WINDOWS, false),
+            (Platform::LINUX, true),
+        ] {
+            state.platform = platform;
+            state.cable_missing = missing;
+            let grey = missing && platform == Platform::WINDOWS;
+            let mut window = Window::new(ThemeMode::Dark);
+            window.frame(&state, Vec::new());
+            let drawn = texts(&window.frame(&state, Vec::new()).1);
+            let at = |label: &str| drawn.iter().find(|(text, ..)| text == label).map(|t| t.1);
+            assert_eq!(at(GET_VB_CABLE).is_some(), grey);
+            if let Some(button) = at(GET_VB_CABLE) {
+                assert_eq!(
+                    window.click(&state, button.center()),
+                    [SettingsAction::GetVbCable]
+                );
+            }
+            let name = at("1. Webcam").expect("listed");
+            // The name, the arrow before it and the preset list after it.
+            let arrow = pos2(name.left() - 20.0, name.center().y);
+            for spot in [name.center(), arrow] {
+                let asked = window.click(&state, spot);
+                assert_eq!(
+                    asked == [SettingsAction::MicrophoneNeedsCable],
+                    grey,
+                    "{asked:?}"
+                );
+            }
+            let calibrate = at(CALIBRATE_MICROPHONE).expect("there");
+            let asked = window.click(&state, calibrate.center());
+            assert_eq!(asked.is_empty(), grey, "{asked:?}");
+        }
     }
 
     #[test]

@@ -29,7 +29,7 @@ pub mod titlebar;
 
 use crate::assets::{AssetCache, FxImage};
 use crate::layout;
-use crate::state::{PresetEntry, UiAction, UiResponse, UiState};
+use crate::state::{MICROPHONE_NEEDS_CABLE, PresetEntry, UiAction, UiResponse, UiState};
 use crate::theme::Palette;
 use crate::widgets::combo::SectionHeader;
 use crate::widgets::{EqInteraction, FxComboBox, IconButton, VisualizerAnimation, combo};
@@ -328,6 +328,10 @@ pub fn is_bluetooth_microphone(device: &AudioDevice) -> bool {
 /// any other device, and while "Hide help tips" is ticked, as for every tip in the window.
 #[must_use]
 pub fn device_tip(state: &UiState, direction: DeviceDirection) -> Option<String> {
+    // Why the list is greyed is said whatever the tips are set to.
+    if direction == DeviceDirection::Input && state.microphone_needs_cable {
+        return Some(tr(MICROPHONE_NEEDS_CABLE));
+    }
     if state.hide_tooltips {
         return None;
     }
@@ -369,6 +373,9 @@ pub struct DeviceMenu {
     /// With no row selected, the device the lane is on while the list does not carry it
     /// ([`UiState::unlisted`]): the closed box shows its name, not `Off`.
     pub unlisted: Option<String>,
+    /// The rows drawn grey: the microphones, with no virtual cable for them
+    /// ([`UiState::microphone_needs_cable`]).
+    pub greyed: Vec<bool>,
 }
 
 impl DeviceMenu {
@@ -422,6 +429,7 @@ impl DeviceMenu {
     fn push_off(&mut self, direction: DeviceDirection) {
         self.rows.push(DeviceRow::Off(direction));
         self.labels.push(tr("Off"));
+        self.greyed.push(false);
     }
 
     fn push_devices(&mut self, state: &UiState, direction: DeviceDirection) {
@@ -429,6 +437,8 @@ impl DeviceMenu {
             if device.direction == direction {
                 self.rows.push(DeviceRow::Device(index));
                 self.labels.push(device.description.clone());
+                self.greyed
+                    .push(direction == DeviceDirection::Input && state.microphone_needs_cable);
             }
         }
     }
@@ -455,6 +465,10 @@ impl DeviceMenu {
                 let Some(direction) = state.devices.get(*index).map(|d| d.direction) else {
                     return Vec::new();
                 };
+                if self.greyed.get(row) == Some(&true) {
+                    // Nothing changes, the edit direction neither: the application says why.
+                    return vec![UiAction::select(direction, *index)];
+                }
                 let mut actions = Vec::with_capacity(2);
                 if direction != state.direction {
                     actions.push(UiAction::SetEditDirection(direction));
@@ -491,11 +505,13 @@ impl DeviceMenu {
             .map(|((row, _), title)| SectionHeader::new(*row, title))
             .collect();
         let placeholder = tr("Off");
+        let needs_cable = tr(MICROPHONE_NEEDS_CABLE);
         let (box_response, picked) = FxComboBox::new(&self.labels, self.selected)
             .placeholder(&placeholder)
             .current(self.unlisted.as_deref())
             .separator_before(self.separator)
             .headers(&headers)
+            .greyed(&self.greyed, &needs_cable)
             .accent(accent)
             .show(ui, rect, palette, assets, id_salt);
         if let Some(row) = picked {
@@ -1143,6 +1159,61 @@ mod tests {
         assert_eq!(menu.titles, vec![(0, DeviceDirection::Output)]);
         assert_eq!(menu.separator, None);
         assert_eq!(DeviceMenu::both(&UiState::default()), DeviceMenu::default());
+    }
+
+    #[test]
+    fn without_a_cable_the_microphones_are_grey_and_say_why_in_both_views() {
+        use crate::state::MICROPHONE_NEEDS_CABLE;
+        use crossfx_core::ViewMode;
+        let grey = crate::widgets::equalizer::gain_label_colour(
+            crate::Palette::new(crossfx_core::ThemeMode::Dark),
+            false,
+        );
+        for (view, hide_tooltips) in [
+            (ViewMode::Pro, false),
+            (ViewMode::Pro, true),
+            (ViewMode::Lite, true),
+        ] {
+            for missing in [true, false] {
+                let state = UiState {
+                    view,
+                    hide_tooltips,
+                    microphone_needs_cable: missing,
+                    ..lanes()
+                };
+                let mut harness = testing::Harness::new(crossfx_core::ThemeMode::Dark);
+                harness.screen = Some(egui::vec2(1000.0, 900.0));
+                harness.settle(&state);
+                let at = match view {
+                    ViewMode::Pro => crate::layout::pro::input_combo().center(),
+                    ViewMode::Lite => {
+                        let drawn = testing::texts(&harness.settle(&state));
+                        let shown = drawn.iter().find(|(text, ..)| text == "Headphones");
+                        shown.expect("the list").1.center()
+                    }
+                };
+                harness.click(&state, at);
+                let open = testing::texts(&harness.settle(&state));
+                let row = |name: &str| {
+                    let row = open.iter().rfind(|(text, ..)| text == name);
+                    row.unwrap_or_else(|| panic!("{name}: {open:?}")).clone()
+                };
+                let (_, webcam, colour) = row("Webcam");
+                assert_eq!(colour == grey, missing, "{view:?}");
+                if view == ViewMode::Lite {
+                    assert_ne!(row("Speakers").2, grey);
+                }
+                let tips = harness.rest(&state, webcam.center());
+                let told = tips.iter().any(|text| text == MICROPHONE_NEEDS_CABLE);
+                assert_eq!(told, missing, "{view:?}, tips hidden {hide_tooltips}");
+                // The click only asks the application, which says why; nothing else changes.
+                let actions = harness.click(&state, webcam.center());
+                let switched =
+                    actions.contains(&UiAction::SetEditDirection(DeviceDirection::Input));
+                assert!(actions.contains(&UiAction::SelectInput(3)), "{actions:?}");
+                assert_eq!(switched, !missing, "{view:?}: {actions:?}");
+            }
+        }
     }
 
     #[test]

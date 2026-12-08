@@ -566,6 +566,20 @@ fn device_rows(state: &TrayState, direction: DeviceDirection) -> Option<Row> {
         return None;
     }
     let off = lane.device.is_none() && lane.unlisted.is_none();
+    if direction == DeviceDirection::Input && state.microphone_needs_cable {
+        let mut rows = vec![Row::Check(tr("Off"), off, TrayCommand::Detach(direction))];
+        rows.extend(
+            devices
+                .iter()
+                .map(|(_, device)| Row::Greyed(device_row_label(state, direction, &device.name))),
+        );
+        rows.push(Row::Separator);
+        rows.push(Row::Item(
+            tr(crossfx_ui::state::GET_VB_CABLE),
+            TrayCommand::GetVbCable,
+        ));
+        return Some(Row::Submenu(device_menu_label(direction), rows));
+    }
     let rows = std::iter::once(Row::Check(tr("Off"), off, TrayCommand::Detach(direction)))
         .chain(devices.into_iter().map(|(index, device)| {
             Row::Check(
@@ -1284,6 +1298,24 @@ mod tests {
             false,
             TrayCommand::SetSpeedRate(crossfx_core::SpeedMode::Slowed, 75)
         )));
+        // No virtual cable: the microphones disabled, and the way to one.
+        let mut without = populated();
+        without.microphone_needs_cable = true;
+        let rows = menu_rows(&without);
+        assert_eq!(
+            submenu(&rows, &device_menu_label(IN)),
+            [
+                Row::Check("Off".to_owned(), true, TrayCommand::Detach(IN)),
+                Row::Greyed("Microphone Array".to_owned()),
+                Row::Separator,
+                Row::Item("Get VB-CABLE…".to_owned(), TrayCommand::GetVbCable),
+            ]
+        );
+        assert!(
+            !submenu(&rows, &device_menu_label(OUT))
+                .iter()
+                .any(|row| matches!(row, Row::Greyed(_)))
+        );
         // No script ever connected: the other rate modes disabled, and the way to install it.
         let mut without = speeding(false);
         without.speed.script_missing = true;

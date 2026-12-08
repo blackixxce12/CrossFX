@@ -23,7 +23,7 @@
 //! chosen and not found.
 //!
 //! The files are named `<window>-<lang>-<face>.png`: `pro`, `lite` and `settings-<tab>` for each
-//! tab, `settings-audio-no-cable`, and `settings-general-gilroy-missing` for the explanation the General pane gives then. For
+//! tab, `settings-audio-no-cable`, `settings-microphone-no-cable`, and `settings-general-gilroy-missing` for the explanation the General pane gives then. For
 //! Windows also `device-effects` and `device-effects-findings`, the dialog without and with both of
 //! its notices, and each notice about the devices in `pro-` and `lite-`.
 
@@ -195,6 +195,10 @@ impl Shots<'_> {
                     by_hand: false,
                 });
                 written += self.settings("settings-audio-no-cable", &settings);
+            }
+            if tab == SettingsTab::Microphone && platform == Platform::WINDOWS {
+                settings.cable_missing = true;
+                written += self.settings("settings-microphone-no-cable", &settings);
             }
             if tab == SettingsTab::General && !in_gilroy {
                 settings.settings.interface_font = InterfaceFont::Gilroy;

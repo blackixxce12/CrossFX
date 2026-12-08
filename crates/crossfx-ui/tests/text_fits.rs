@@ -1644,6 +1644,51 @@ fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devic
     });
 }
 
+/// With no virtual cable: the notice of a click on a grey microphone, and the Microphone pane's button
+/// beside its title.
+#[test]
+fn every_language_fits_what_a_grey_microphone_says() {
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        let text = i18n::tr(crossfx_ui::state::MICROPHONE_NEEDS_CABLE);
+        let link = NoticeLink::VbCable;
+        for view in [ViewMode::Pro, ViewMode::Lite] {
+            let state = UiState {
+                view,
+                notification: Some(text.clone()),
+                notice_link: Some(link.clone()),
+                ..UiState::default()
+            };
+            let painted = main_window(&state, None);
+            let screen = Rect::from_min_size(Pos2::ZERO, views::window_size(view));
+            let whole = |text: &str| {
+                painted
+                    .iter()
+                    .any(|p| p.text == text && !p.elided && screen.contains_rect(p.rect))
+            };
+            // The Lite strip may cut the text, which its tooltip has whole.
+            if !whole(&link.label()) || (view == ViewMode::Pro && !whole(&text)) {
+                found.push(format!("{code} {view:?}: {text:?} is cut"));
+            }
+        }
+        let painted = settings_window(&SettingsState {
+            tab: SettingsTab::Microphone,
+            platform: Platform::WINDOWS,
+            cable_missing: true,
+            ..SettingsState::default()
+        });
+        let at = |text: &str| painted.iter().find(|p| p.text == text && !p.elided);
+        let title = at(&i18n::tr(SettingsTab::Microphone.pane_title()));
+        match (title, at(&link.label())) {
+            (Some(title), Some(button)) if title.rect.right() < button.rect.left() - 10.0 => {}
+            _ => found.push(format!(
+                "{code}: the button and the pane's title do not fit"
+            )),
+        }
+        found
+    });
+}
+
 /// Finding o3 of 1.1.1: where no script ever connected, and where one does not answer.
 #[test]
 fn every_language_fits_what_a_greyed_speed_mode_says_in_its_tip_and_in_the_notice() {

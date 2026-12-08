@@ -759,6 +759,12 @@ impl Runtime {
                         request.ask_to_show();
                     }
                 }
+                // The same.
+                TrayCommand::GetVbCable => {
+                    if !self.app.open_vb_cable_page() {
+                        request.ask_to_show();
+                    }
+                }
                 other => self.app.handle_tray(other),
             }
         }

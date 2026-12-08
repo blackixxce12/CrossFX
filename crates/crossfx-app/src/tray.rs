@@ -606,6 +606,9 @@ pub struct TrayState {
     /// the tray no microphone, no voice presets and an empty input lane, and the tooltip has no
     /// `Input:` line.
     pub microphone_hidden: bool,
+    /// On Windows, no virtual cable is installed for the microphone: its devices are greyed, with a
+    /// row that opens VB-CABLE's page under them, as the speed modes have their install row.
+    pub microphone_needs_cable: bool,
     /// The speed modes ([`TraySpeed`]).
     pub speed: TraySpeed,
     /// Why the sound is not processed although CrossFX is on, in the selector's status words
@@ -628,6 +631,7 @@ impl Default for TrayState {
             language: String::new(),
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,
+            microphone_needs_cable: false,
             speed: TraySpeed::default(),
             trouble: None,
         }
@@ -773,6 +777,8 @@ pub enum TrayCommand {
     /// Menu ▸ Speed mode ▸ Install the browser script…: the page that installs it, opened in the
     /// browser. Offered while no script has ever connected.
     InstallBrowserScript,
+    /// Get VB-CABLE…, under the greyed microphones (Windows): VB-Audio's page, in the browser.
+    GetVbCable,
     /// Menu ▸ Exit. The only way to quit from the UI in the original (`:285-287`).
     Exit,
 }

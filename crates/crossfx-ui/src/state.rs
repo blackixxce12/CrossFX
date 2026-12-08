@@ -24,6 +24,10 @@ pub const NOTICE_LIFETIME: Duration = Duration::from_secs(4);
 pub const VB_CABLE_PAGE: &str = "https://vb-audio.com/Cable/";
 /// The button that opens [`VB_CABLE_PAGE`].
 pub const GET_VB_CABLE: &str = "Get VB-CABLE…";
+/// Why no microphone can be picked ([`UiState::microphone_needs_cable`]): the notice of a click on a
+/// greyed one, with [`GET_VB_CABLE`], its tooltip, and the command line's answer.
+pub const MICROPHONE_NEEDS_CABLE: &str =
+    "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE.";
 /// Beside it in Settings > Audio.
 pub const NO_CABLE: &str = "No virtual cable installed";
 /// Its tooltip: whose VB-CABLE is, and what
@@ -658,6 +662,10 @@ pub struct UiState {
     /// Experimental ▸ "Microphone processing" allows it (Windows in 1.0). Set by the application; the
     /// window then lists no microphone, offers no lane of it, and never edits it.
     pub microphone_hidden: bool,
+    /// On Windows, no virtual cable is installed for the microphone's lane to play to: the
+    /// microphones are greyed, and a click on one brings the notice that says so. Set by the
+    /// application; never on Linux.
+    pub microphone_needs_cable: bool,
 
     // ---- per-application presets -------------------------------------------------------------
     /// Every application the engine has moved onto a route of its own, both lanes, in the order
@@ -738,6 +746,7 @@ impl Default for UiState {
             hide_tooltips: false,
             windows_parity: WindowsParity::Off,
             microphone_hidden: false,
+            microphone_needs_cable: false,
             routed_apps: Vec::new(),
             speed_mode: SpeedMode::Original,
             speed_effective: SpeedMode::Original,

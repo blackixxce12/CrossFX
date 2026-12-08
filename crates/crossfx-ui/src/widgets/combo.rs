@@ -416,6 +416,13 @@ impl<'a> SectionHeader<'a> {
     }
 }
 
+/// [`FxComboBox::greyed`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Greyed<'a> {
+    rows: &'a [bool],
+    tip: &'a str,
+}
+
 /// A drop-down drawn like the original's.
 pub struct FxComboBox<'a> {
     items: &'a [String],
@@ -426,6 +433,7 @@ pub struct FxComboBox<'a> {
     error: Option<bool>,
     separator_before: Option<usize>,
     headers: &'a [SectionHeader<'a>],
+    greyed: Greyed<'a>,
     row_height: Option<f32>,
     accent: bool,
     keep: &'a str,
@@ -448,6 +456,7 @@ impl<'a> FxComboBox<'a> {
             error: None,
             separator_before: None,
             headers: &[],
+            greyed: Greyed::default(),
             row_height: None,
             accent: false,
             keep: "",
@@ -551,6 +560,14 @@ impl<'a> FxComboBox<'a> {
         self
     }
 
+    /// Draw the items `rows` says so of as greyed ones, with `tip` over them **(CrossFX addition)**.
+    /// As the grey speed modes they take a click, and the caller says why nothing came of it.
+    #[must_use]
+    pub const fn greyed(mut self, rows: &'a [bool], tip: &'a str) -> Self {
+        self.greyed = Greyed { rows, tip };
+        self
+    }
+
     /// Draws the closed box and, when open, the popup. Returns the index the user picked.
     pub fn show(
         self,
@@ -569,6 +586,7 @@ impl<'a> FxComboBox<'a> {
             error,
             separator_before,
             headers,
+            greyed,
             row_height,
             accent,
             keep,
@@ -623,7 +641,7 @@ impl<'a> FxComboBox<'a> {
             selected,
             separator_before,
             headers,
-            (row_h, keep),
+            (row_h, keep, greyed),
             &response,
         );
         (response, picked)
@@ -746,7 +764,7 @@ fn popup(
     selected: Option<usize>,
     separator_before: Option<usize>,
     headers: &[SectionHeader<'_>],
-    (row_height, keep): (f32, &str),
+    (row_height, keep, greyed): (f32, &str, Greyed<'_>),
     response: &Response,
 ) -> Option<usize> {
     let opening = is_open(ui.ctx(), response) || response.clicked();
@@ -827,7 +845,8 @@ fn popup(
                         }
                         let ticked = selected == Some(index);
                         let text = (item.as_str(), keep);
-                        if row(ui, palette, text, &font, width, row_height, ticked) {
+                        let tip = (greyed.rows.get(index) == Some(&true)).then_some(greyed.tip);
+                        if row(ui, palette, text, &font, (width, row_height), ticked, tip) {
                             picked = Some(index);
                             ui.close();
                         }
@@ -837,20 +856,20 @@ fn popup(
     picked
 }
 
-/// One menu item. Returns whether it was clicked.
+/// One menu item, greyed with a `grey_tip`. Returns whether it was clicked.
 fn row(
     ui: &mut Ui,
     palette: Palette,
     text: (&str, &str),
     font: &FontId,
-    width: f32,
-    height: f32,
+    (width, height): (f32, f32),
     ticked: bool,
+    grey_tip: Option<&str>,
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     // `drawPopupMenuItem` passes `isHighlighted || isTicked` down as the highlight flag, so the
     // selected row is painted hovered even when the pointer is elsewhere (`FxTheme.cpp:358-359`).
-    let highlighted = ticked || response.hovered();
+    let highlighted = ticked || (response.hovered() && grey_tip.is_none());
     let painter = ui.painter();
 
     if highlighted {
@@ -872,6 +891,8 @@ fn row(
 
     let colour = if highlighted {
         palette.color(FxColor::HighlightedText)
+    } else if grey_tip.is_some() {
+        super::equalizer::gain_label_colour(palette, false)
     } else {
         palette.color(FxColor::MenuText)
     };
@@ -887,6 +908,9 @@ fn row(
         rect.center().y,
     );
 
+    if let Some(tip) = grey_tip {
+        return response.on_hover_text(tip).clicked();
+    }
     if response.hovered() {
         // `preparePopupMenuWindow` gives every child of the menu the pointing hand
         // (`FxTheme.cpp:372-380`).

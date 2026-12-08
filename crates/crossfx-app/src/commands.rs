@@ -107,6 +107,12 @@ pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
     if app.microphone_hidden() && commands.iter().any(targets_the_microphone) {
         return Outcome::refused(MICROPHONE_HIDDEN);
     }
+    // Whole, for the same reason: a preset after `--input=NAME` would go to the speakers.
+    if commands.iter().any(picks_a_microphone) && app.microphone_needs_cable_now() {
+        return Outcome::refused(crossfx_core::i18n::tr(
+            crossfx_ui::state::MICROPHONE_NEEDS_CABLE,
+        ));
+    }
     let mut outcome = Outcome::default();
     for command in commands {
         let one = run_one(app, command);
@@ -187,6 +193,14 @@ fn targets_the_microphone(command: &Command) -> bool {
         Command::Input(_)
             | Command::NoiseSuppression(_)
             | Command::EditDirection(DeviceDirection::Input)
+    )
+}
+
+/// Whether `command` picks a microphone, which takes a virtual cable on Windows.
+const fn picks_a_microphone(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Input(DeviceCommand::Select(_) | DeviceCommand::Next)
     )
 }
 

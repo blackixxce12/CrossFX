@@ -1015,7 +1015,7 @@ impl App {
     }
 
     /// The notice just raised stays up for [`LONG_NOTICE`].
-    fn keep_the_notice_longer(&mut self) {
+    pub(super) fn keep_the_notice_longer(&mut self) {
         if let Some((_, since)) = &mut self.state.notice_clock {
             *since += LONG_NOTICE - NOTICE_LIFETIME;
         }
@@ -1026,7 +1026,7 @@ impl App {
         self.take_down_the_notice(&Words::new(move || crossfx_core::i18n::tr(key)));
     }
 
-    fn take_down_the_notice(&mut self, words: &Words) {
+    pub(super) fn take_down_the_notice(&mut self, words: &Words) {
         if self.is_up(words) {
             self.state.dismiss_notification();
         }

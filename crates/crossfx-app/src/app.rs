@@ -33,7 +33,7 @@ use crossfx_ui::{
         OverwriteChoice, PresetsAction,
     },
     modes::E3_DRIVER,
-    state::{EqSolo, NoticeLink, PresetEntry, VB_CABLE_PAGE},
+    state::{EqSolo, MICROPHONE_NEEDS_CABLE, NoticeLink, PresetEntry, VB_CABLE_PAGE},
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -791,6 +791,13 @@ impl App {
         notifier: Notifier,
         persist: bool,
     ) -> Self {
+        // A test's engine goes with a test's answer, not with what this machine has installed.
+        let read_cable_missing = if matches!(engine, Some(AudioLink::Fake(_))) {
+            || false
+        } else {
+            crate::platform::cable_missing
+        };
+        let cable_missing = read_cable_missing();
         let mut app = Self {
             state: UiState {
                 power: settings.power,
@@ -803,6 +810,7 @@ impl App {
                 hide_tooltips: settings.hide_help_tooltips,
                 windows_parity: settings.windows_parity.offered_or_below(),
                 microphone_hidden: settings.microphone_hidden(crossfx_core::PLATFORM),
+                microphone_needs_cable: cable_missing,
                 ..UiState::default()
             },
             params: DspParams::default(),
@@ -879,8 +887,8 @@ impl App {
             } else {
                 wireplumber::WirePlumberHost::none()
             },
-            cable_missing: crate::platform::cable_missing(),
-            read_cable_missing: crate::platform::cable_missing,
+            cable_missing,
+            read_cable_missing,
             browser: speed::BrowserLink::default(),
             hotkeys: hotkeys::HotkeyLink::default(),
             help_tools: updates::HelpTools::default(),
@@ -1144,7 +1152,7 @@ impl App {
             AudioToUi::Devices(devices) => {
                 // A cable installed or taken away changes the list: Settings ▸ Audio offers VB-CABLE's
                 // page only while there is none.
-                self.cable_missing = (self.read_cable_missing)();
+                self.read_cables();
                 for message in self.adopt_device_list(devices) {
                     self.send(message);
                 }
@@ -1254,23 +1262,28 @@ impl App {
                     self.state.notice_link = Some(link);
                     return;
                 }
-                let text = {
+                // Looked at now, not at start: the user may have installed a cable since.
+                let needs_cable = needs_a_virtual_cable(&message);
+                if needs_cable {
+                    self.read_cables();
+                }
+                let no_input = crossfx_audio::AudioError::NoVirtualInputDevice.to_string();
+                let text = if self.cable_missing && message == no_input {
+                    Words::new(|| tr(MICROPHONE_NEEDS_CABLE))
+                } else {
                     let message = message.clone();
                     Words::new(move || engine_error_notice(&message))
                 };
                 if message == crossfx_audio::AudioError::NoVirtualDevice.to_string() {
                     self.alert(&text, alerts::Cause::NoMode);
-                } else if message == crossfx_audio::AudioError::NoVirtualInputDevice.to_string() {
+                } else if message == no_input {
                     self.alert(&text, alerts::Cause::NoMicrophoneCable);
                 }
                 self.raise_notice(text);
                 // Nothing to work through, and no cable to stand on: the notice links to VB-CABLE's
-                // page. Looked at now, not at start: the user may have installed one since.
-                if needs_a_virtual_cable(&message) {
-                    self.cable_missing = (self.read_cable_missing)();
-                    if self.cable_missing {
-                        self.state.notice_link = Some(NoticeLink::VbCable);
-                    }
+                // page.
+                if needs_cable && self.cable_missing {
+                    self.state.notice_link = Some(NoticeLink::VbCable);
                 }
             }
             // Something that works but that the user should know — one Bluetooth headset on both
@@ -1483,6 +1496,7 @@ impl App {
             || self.settings.follow_system_default
             || self.attached(lane) == Some(newcomer)
             || cable
+            || (lane == DeviceDirection::Input && self.cable_missing)
         {
             return None;
         }
@@ -1515,13 +1529,51 @@ impl App {
                 self.attached[lane_index(direction)].as_deref(),
                 self.requested_device[lane_index(direction)].as_deref(),
             );
+            // Without a cable no microphone can be on: the list says Off, and the saved choice is
+            // left for when there is one.
+            let off = direction == DeviceDirection::Input && self.cable_missing;
+            let selection = selection.filter(|_| !off);
             self.state.set_selection(direction, selection);
-            let unlisted = selection
-                .is_none()
+            let unlisted = (selection.is_none() && !off)
                 .then(|| self.unlisted_device(direction))
                 .flatten();
             self.state.set_unlisted(direction, unlisted);
         }
+    }
+
+    /// Look whether a virtual cable is installed, for what depends on it: the microphones are greyed
+    /// while none is ([`UiState::microphone_needs_cable`]).
+    fn read_cables(&mut self) {
+        let missing = (self.read_cable_missing)();
+        if missing == self.cable_missing {
+            return;
+        }
+        self.cable_missing = missing;
+        self.state.microphone_needs_cable = missing;
+        self.tray_stale = true;
+        self.show_lane_selections();
+        if !missing {
+            self.take_down_the_notice(&Words::new(|| tr(MICROPHONE_NEEDS_CABLE)));
+        }
+    }
+
+    /// Whether no microphone can be picked for want of a virtual cable, looked at now: one may have
+    /// been installed a moment ago.
+    pub fn microphone_needs_cable_now(&mut self) -> bool {
+        self.read_cables();
+        self.cable_missing
+    }
+
+    /// Say why no microphone can be picked, with the way to a cable.
+    fn say_microphone_needs_cable(&mut self) {
+        self.raise_notice(Words::new(|| tr(MICROPHONE_NEEDS_CABLE)));
+        self.state.notice_link = Some(NoticeLink::VbCable);
+        self.keep_the_notice_longer();
+    }
+
+    /// The tray's "Get VB-CABLE…". Whether the page was opened.
+    pub fn open_vb_cable_page(&mut self) -> bool {
+        self.open_link(VB_CABLE_PAGE)
     }
 
     /// The name to show for `direction`'s lane when it is on and the list does not carry its
@@ -1760,7 +1812,9 @@ impl App {
                 self.state.dismiss_notification();
             }
             UiAction::OpenNoticeLink(link) => match link.url() {
-                Some(url) => self.open_link(url),
+                Some(url) => {
+                    self.open_link(url);
+                }
                 // The browser script's page is CrossFX's own, made for this click (design §5.2).
                 None => {
                     self.install_browser_script_or_say();
@@ -2740,6 +2794,10 @@ impl App {
             log::info!("the microphone is hidden; no microphone selected");
             return;
         }
+        if lane == DeviceDirection::Input && self.microphone_needs_cable_now() {
+            self.say_microphone_needs_cable();
+            return;
+        }
         // Everything needed from the device is taken before anything borrows `self` mutably,
         // because restoring the remembered preset calls back into `select_preset`.
         let Some((name, description, direction)) = self
@@ -3521,11 +3579,13 @@ impl App {
     }
 
     /// Open `url` in the user's browser; a notice says so when there is none to open it in.
-    fn open_link(&mut self, url: &str) {
-        if let Err(err) = crate::platform::open_url(url) {
+    fn open_link(&mut self, url: &str) -> bool {
+        let opened = crate::platform::open_url(url);
+        if let Err(err) = &opened {
             log::warn!("could not open {url}: {err}");
             self.raise_notice(tr("Could not open the link"));
         }
+        opened.is_ok()
     }
 
     /// Settings > Help > Third-party notices: show the folder that holds the licences of what
@@ -3893,6 +3953,7 @@ impl App {
             language: i18n::current(),
             windows_parity: self.windows_parity(),
             microphone_hidden: hidden,
+            microphone_needs_cable: self.cable_missing,
             speed: self.tray_speed(),
             trouble: self.tray_trouble(),
         }
@@ -3989,6 +4050,10 @@ impl App {
             // The shell asks for this itself, to show the window when it fails.
             TrayCommand::InstallBrowserScript => {
                 self.install_browser_script_or_say();
+            }
+            // The same.
+            TrayCommand::GetVbCable => {
+                self.open_vb_cable_page();
             }
             // Handled by the shell.
             TrayCommand::ToggleWindow | TrayCommand::Open | TrayCommand::Exit => {}
@@ -5775,8 +5840,17 @@ impl App {
                 self.notify(message);
             }
 
-            A::OpenUrl(url) => self.open_link(url),
-            A::GetVbCable => self.open_link(VB_CABLE_PAGE),
+            A::OpenUrl(url) => {
+                self.open_link(url);
+            }
+            A::GetVbCable => {
+                self.open_vb_cable_page();
+            }
+            A::MicrophoneNeedsCable => {
+                if self.microphone_needs_cable_now() {
+                    self.say_microphone_needs_cable();
+                }
+            }
             A::ShowThirdPartyNotices => self.show_third_party_notices(),
             A::SetUpdateCheck(on) => {
                 self.set_update_check(*on);
@@ -6138,6 +6212,9 @@ impl App {
     #[must_use]
     pub fn microphone_description(&self) -> Option<&str> {
         let attached = self.attached(DeviceDirection::Input)?;
+        if self.cable_missing {
+            return None;
+        }
         self.state
             .devices
             .iter()
@@ -15911,6 +15988,90 @@ mod tests {
 
     fn tray_names(lane: &crate::tray::TrayLane) -> Vec<&str> {
         lane.presets.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    #[test]
+    fn without_a_cable_no_microphone_can_be_picked_and_the_saved_one_comes_back_with_it() {
+        use crate::cli::{Command, DeviceCommand, PresetCommand};
+        let (mut app, engine, _dir) = both_lanes_attached();
+        let chosen = app.state.selection(IN).expect("on a microphone");
+        let voice = app.state.devices[chosen].name.clone();
+        assert_eq!((voice.as_str(), app.settings.input_enabled), (MIC, true));
+        assert!(app.microphone_description().is_some());
+        let devices = app.state.devices.clone();
+        let saved = app.settings.clone();
+
+        // The cable goes, or was never there.
+        app.read_cable_missing = || true;
+        engine.feed(AudioToUi::Devices(devices.clone()));
+        engine.feed(attached(IN, None));
+        app.poll_audio();
+        assert!(app.take_tray_refresh() && app.tray_state().microphone_needs_cable);
+        assert!(app.state.microphone_needs_cable);
+        assert_eq!(app.state.selection(IN), None, "the list says Off");
+        assert_eq!(app.state.unlisted(IN), None);
+        assert!(app.tray_state().input.device.is_none());
+        assert_eq!(app.microphone_description(), None, "nothing to calibrate");
+        assert!(app.state.selection(OUT).is_some());
+
+        let sentence = crossfx_ui::state::MICROPHONE_NEEDS_CABLE;
+        let _ = engine.take_sent();
+        let pick = crate::tray::TrayCommand::SelectDevice {
+            direction: IN,
+            node_name: MIC.to_owned(),
+        };
+        for way in 0..4 {
+            app.state.dismiss_notification();
+            match way {
+                0 => app.handle(&[UiAction::SelectInput(chosen)]),
+                1 => app.handle(&[UiAction::SelectDevice(chosen)]),
+                2 => app.handle_tray(pick.clone()),
+                _ => {
+                    let mut pane = app.settings_state();
+                    app.handle_settings(&SettingsAction::MicrophoneNeedsCable, &mut pane);
+                }
+            }
+            assert_eq!(app.state.notification.as_deref(), Some(sentence), "{way}");
+            assert_eq!(app.state.notice_link, Some(NoticeLink::VbCable), "{way}");
+        }
+        // The command line answers, and runs nothing else of its line.
+        app.state.dismiss_notification();
+        let preset = app.state.preset().map(|preset| preset.name.clone());
+        for command in [
+            DeviceCommand::Select(MIC.to_owned()),
+            DeviceCommand::Select("nothing of this name".to_owned()),
+            DeviceCommand::Next,
+        ] {
+            let line = [
+                Command::Input(command),
+                Command::Preset(PresetCommand::Select("Beta".to_owned())),
+            ];
+            let outcome = crate::commands::run(&mut app, &line);
+            assert!(outcome.failed);
+            assert_eq!(outcome.stderr, sentence);
+        }
+        assert_eq!(app.state.preset().map(|preset| preset.name.clone()), preset);
+        assert_eq!(app.state.direction, OUT);
+        assert!(engine.take_sent().is_empty(), "nothing was asked for");
+        assert_eq!(app.settings, saved, "the saved choice stands");
+
+        // A cable is installed: the notice goes, and the microphone is on again without a click.
+        app.handle(&[UiAction::SelectInput(chosen)]);
+        assert!(app.state.notification.is_some());
+        app.read_cable_missing = || false;
+        engine.feed(AudioToUi::Devices(devices));
+        engine.feed(attached(IN, Some(MIC)));
+        app.poll_audio();
+        assert_eq!(app.state.notification, None);
+        assert!(!app.state.microphone_needs_cable && !app.tray_state().microphone_needs_cable);
+        assert_eq!(app.state.selection(IN), Some(chosen));
+        assert!(app.microphone_description().is_some());
+
+        // "Off" is the user's to choose without one, too.
+        app.read_cable_missing = || true;
+        let off = [Command::Input(DeviceCommand::Detach)];
+        assert!(!crate::commands::run(&mut app, &off).failed);
+        assert!(!app.settings.input_enabled);
     }
 
     #[test]
