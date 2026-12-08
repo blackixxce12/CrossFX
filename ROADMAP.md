@@ -75,6 +75,12 @@ The driver stays the first choice where it is installed. The effect steps in whe
 and you can choose it yourself in Settings > Experimental. First tests on one PC went well; the mode
 itself is still to be built.
 
+### Your PC's sound along with the microphone
+
+Some programs share your screen without its sound: Telegram Desktop does in one-to-one calls on
+Windows. CrossFX will be able to add what your programs play to the processed microphone, so that
+the other side hears the game or the video as well as your voice, and never themselves.
+
 ### A newer driver
 
 A newer build of FxSound LLC's driver once there is a signed one, with what was reported in
