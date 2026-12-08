@@ -97,6 +97,10 @@ pub(crate) struct Slider {
     /// The ones listened to at a lower position, which a levelled device had left the slider at.
     /// 1.1.2 reads past them.
     pub(crate) heard: Vec<(String, f32)>,
+    /// CrossFX lowered the slider for the device it plays to, or last played to: from where, and to
+    /// where. A device that had it higher gets it back, as long as it still stands there. 1.1.2 reads
+    /// past it.
+    pub(crate) lowered: Option<(f32, f32)>,
 }
 
 /// One of them. The levels are its loudest channel's, in decibels from its full level
@@ -321,6 +325,7 @@ pub(crate) fn parse(text: &str) -> Levels {
                     level: level("level")?,
                     stopped,
                     heard: pairs("heard", "heard_levels"),
+                    lowered: level("lowered_from").zip(level("lowered_to")),
                 })
             })
             .collect();
@@ -383,6 +388,10 @@ pub(crate) fn render(levels: &Levels) -> String {
                 table.insert("stopped".to_owned(), toml::Value::String(id.clone()));
                 table.insert("stopped_level".to_owned(), float(level));
                 before = rest;
+            }
+            if let Some((from, to)) = &slider.lowered {
+                table.insert("lowered_from".to_owned(), float(from));
+                table.insert("lowered_to".to_owned(), float(to));
             }
             for (key, pairs) in [("stopped_before", before), ("heard", &slider.heard)] {
                 if pairs.is_empty() {
@@ -460,12 +469,14 @@ mod tests {
                         level: -23.97,
                         stopped: Vec::new(),
                         heard: vec![("b".to_owned(), -13.0), ("c".to_owned(), -20.5)],
+                        lowered: None,
                     },
                     Slider {
                         id: "w".to_owned(),
                         level: -6.0,
                         stopped: vec![("d".to_owned(), 0.0), ("a".to_owned(), -0.5)],
                         heard: Vec::new(),
+                        lowered: Some((0.0, -6.0)),
                     },
                 ],
             }),

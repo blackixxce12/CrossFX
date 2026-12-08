@@ -330,8 +330,9 @@ impl Desk {
         }
     }
 
-    /// This run starts with the lane on `device`, which plays there for `seconds`.
-    fn pass_by(&mut self, device: &Endpoint, seconds: f32) {
+    /// This run starts with the lane on `device`, which plays there for `seconds`, and goes on from
+    /// there. Where the slider stood for it.
+    fn pass_by(&mut self, device: &Endpoint, seconds: f32) -> f32 {
         let there = self.h.fake().endpoints.clone();
         let real = |endpoint: &Endpoint| endpoint.virtual_kind().is_none();
         self.h.fake().endpoints = there
@@ -345,8 +346,10 @@ impl Desk {
         let stream = self.h.engine.lanes.output.stream.as_ref().expect("plays");
         assert_eq!(stream.plan().render, device.id);
         self.play(seconds, 0.3);
+        let slider = self.level(&fxsound().id).master;
         self.h.fake().endpoints = there;
         self.h.event(Event::Devices);
+        slider
     }
 
     fn quit(&mut self) {
@@ -1464,7 +1467,20 @@ fn stop_leaves_the_slider_up_for_its_own_device_only() {
     assert!(near(desk.music(), loud), "{}", desk.music());
     desk.select(&headphones());
     assert!(near(desk.music(), -23.97), "{}", desk.music());
+    // What CrossFX lowered it by for the headphones, the speakers get back.
+    desk.select(&speakers());
+    assert!(near(desk.music(), loud), "{}", desk.music());
+    desk.select(&headphones());
+    assert!(near(desk.music(), -23.97), "{}", desk.music());
+    // Moved by hand, it is the slider of all of them.
+    desk.slide(30.0);
+    desk.play(1.2, 0.3);
     assert!(desk.h.fake().levels.levelled.is_none(), "nothing left");
+    desk.select(&speakers());
+    assert!(near(
+        desk.level(&fxsound().id).master,
+        at(30.0, -96.0, 0.0).master
+    ));
 }
 
 #[test]
@@ -1862,6 +1878,150 @@ fn the_slider_of_the_other_devices_outlives_a_start_that_passes_by_them() {
             assert!(near(desk.music(), headphones_at), "{}", desk.music());
             assert!(desk.h.fake().levels.levelled.is_none(), "nothing left");
         }
+    }
+}
+
+/// A third device that is not levelled, beside the speakers and the headphones.
+fn with_a_third(desk: &mut Desk) -> Endpoint {
+    let mut third = headphones();
+    "{0.0.0.00000000}.{third}".clone_into(&mut third.id);
+    desk.set(&third.id, at(50.0, -65.0, 0.0));
+    desk.h.fake().endpoints = vec![
+        speakers(),
+        headphones(),
+        third.clone(),
+        fxsound(),
+        microphone(),
+    ];
+    desk.h.event(Event::Devices);
+    desk.select(&speakers());
+    third
+}
+
+/// After "Stop" for the speakers, the slider is at 100 % for them. A start that passes by the
+/// headphones, or a while spent there, lowers it for those, and it comes back for the speakers. So it
+/// does for a device that never had it lower, and nothing is ever louder than it was.
+#[test]
+fn the_slider_comes_back_from_where_crossfx_lowered_it_for_another_device() {
+    for (percent, listened) in [(50.0, false), (100.0, true), (50.0, true)] {
+        let case = format!("{percent} %, listened to: {listened}");
+        let mut desk = Desk::new(percent, 42.0);
+        let third = with_a_third(&mut desk);
+        let heard = desk.music();
+        let others = desk.level(&fxsound().id).master;
+        desk.click();
+        desk.play(1.0, 0.3);
+        if listened {
+            desk.select(&headphones());
+            desk.play(5.0, 0.3);
+            desk.select(&speakers());
+        }
+        let quiet = if listened { heard } else { others };
+        desk.h.send(UiToAudio::StopLevelling(speakers().id));
+        assert_eq!(desk.outcomes().last(), Some(&Levelled::Stopped));
+        for seconds in [0.4, 5.0, 0.4] {
+            desk.quit();
+            desk = desk.next(&StartOptions::default());
+            let slider = desk.pass_by(&headphones(), seconds);
+            assert!(near(slider, quiet), "{case}: {slider}");
+            desk.loudest();
+            desk.select(&speakers());
+            assert!(near(desk.music(), heard), "{case}: {}", desk.music());
+            assert!(near(desk.level(&fxsound().id).master, 0.0), "{case}");
+            let most = heard.max(quiet + desk.level(&headphones().id).master);
+            assert!(desk.loudest() <= most + TOLERANCE, "{case}");
+        }
+        for device in [headphones(), third, headphones(), speakers()] {
+            desk.select(&device);
+            let slider = desk.level(&fxsound().id).master;
+            let own = match &device {
+                it if it.id == speakers().id => 0.0,
+                it if it.id == headphones().id => quiet,
+                _ => others,
+            };
+            assert!(near(slider, own), "{case}: {slider} for {own}");
+        }
+        // Moved by somebody while CrossFX was not there: it stays where it is.
+        desk.select(&headphones());
+        desk.quit();
+        desk.set(&fxsound().id, at(10.0, -96.0, 0.0));
+        let mut desk = desk.next(&StartOptions::default());
+        desk.h.start();
+        desk.select(&speakers());
+        let slider = desk.level(&fxsound().id).master;
+        assert!(
+            near(slider, at(10.0, -96.0, 0.0).master),
+            "{case}: {slider}"
+        );
+    }
+}
+
+/// A start that only passes by a levelled device leaves the slider of the one it goes to; one that
+/// was listened to there does not turn the other up.
+#[test]
+fn a_levelled_device_that_a_start_passes_by_takes_no_slider_down() {
+    for (seconds, slid) in [(0.4, false), (0.4, true), (5.0, false)] {
+        let mut desk = Desk::new(100.0, 20.0);
+        let third = with_a_third(&mut desk);
+        desk.click();
+        desk.play(1.0, 0.3);
+        let quiet = desk.level(&fxsound().id).master;
+        desk.select(&third);
+        desk.slide(90.0);
+        desk.play(1.2, 0.3);
+        let ninety = desk.level(&fxsound().id).master;
+        for _ in 0..2 {
+            desk.quit();
+            desk = desk.next(&StartOptions::default());
+            let mut left = desk.pass_by(&speakers(), seconds);
+            assert!(near(left, quiet));
+            if slid {
+                desk.select(&speakers());
+                desk.slide(10.0);
+                left = desk.level(&fxsound().id).master;
+            }
+            desk.select(&third);
+            let slider = desk.level(&fxsound().id).master;
+            let own = if slid || seconds > 3.0 { left } else { ninety };
+            assert!(near(slider, own), "{seconds} {slid}: {slider} for {own}");
+            if slid || seconds > 3.0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Turned down on the speakers after their "Stop", the slider is as low there again, whatever the
+/// other devices had it at meanwhile.
+#[test]
+fn a_stopped_device_turned_down_by_hand_never_comes_back_louder() {
+    for stops_both in [false, true] {
+        let mut desk = Desk::new(100.0, 42.0);
+        let third = with_a_third(&mut desk);
+        desk.click();
+        desk.play(1.0, 0.3);
+        desk.select(&headphones());
+        desk.h.send(UiToAudio::LevelOutput(headphones().id));
+        desk.play(1.0, 0.3);
+        desk.slide(100.0);
+        desk.play(1.2, 0.3);
+        desk.select(&speakers());
+        desk.h.send(UiToAudio::StopLevelling(speakers().id));
+        desk.slide(20.0);
+        desk.play(1.2, 0.3);
+        let night = desk.music();
+        desk.select(&headphones());
+        if stops_both {
+            desk.h.send(UiToAudio::StopLevelling(headphones().id));
+            assert_eq!(desk.outcomes().last(), Some(&Levelled::Stopped));
+        }
+        desk.select(&third);
+        assert!(near(desk.level(&fxsound().id).master, 0.0));
+        desk.quit();
+        desk = desk.next(&StartOptions::default());
+        desk.pass_by(&third, 0.4);
+        desk.select(&speakers());
+        assert!(near(desk.music(), night), "{} for {night}", desk.music());
     }
 }
 

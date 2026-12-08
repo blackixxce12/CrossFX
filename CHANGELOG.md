@@ -74,12 +74,14 @@ writes stays readable by 1.1.2: every new key is written only when it is set.
   other speakers, the slider could fall on its own (from 100 % to 42 % in a check): a start begins
   on the device the ranking names and only then goes to the device the settings name, and CrossFX
   took the slider's lower position at the first for the choice you had made for all the devices that
-  are not levelled. The level it kept now stays until you move the slider yourself on such a
-  device; and a device that has been listened to for 3 seconds at the lower position keeps that as
-  its own, so that a later "Stop" does not make it louder. CrossFX still never raises the slider of
-  a device that is not levelled. `fxsound-level.toml` gains, in the entries of `sliders`, the keys
-  `heard`, `heard_levels`, `stopped_before` and `stopped_before_levels`, written only when set;
-  1.1.2 reads past them.
+  are not levelled. The level it kept now stays until you move the slider yourself on such a device;
+  and a device that has been listened to for 3 seconds at the lower position keeps that as its own,
+  so that a later "Stop" does not make it louder. The slider of a device that is not levelled goes
+  up by itself in one case only: CrossFX had lowered it for the device before, and nobody has moved
+  it since. Then the device gets back what it had, and no more; so speakers you pressed "Stop" for
+  stay as loud after a restart or a while on the headset. `fxsound-level.toml` gains, in the entries
+  of `sliders`, the keys `heard`, `heard_levels`, `stopped_before`, `stopped_before_levels`,
+  `lowered_from` and `lowered_to`, written only when set; 1.1.2 reads past them.
 - **Windows: "Stop" for a second device no longer takes the first one's 100 %.** With two levelled
   devices, the second "Stop" gave the slider back the place that the first had left; each device
   now gets back where the slider stood for it.

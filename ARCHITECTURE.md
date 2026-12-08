@@ -926,16 +926,19 @@ device to what is heard, sets the virtual one to 100 % and forgets the device.
 The devices that are not levelled share one level of the virtual device. Before a levelled device
 moves that slider to its own level, the file keeps where it stood (`sliders` in the same table), and
 a lane that comes to a device that is not levelled, after a "Stop" for another device or a failed
-start too, lowers the slider to that again if it stands higher. It never raises it. If the virtual
-device refuses, the lane is held to that level. A start begins on the device the ranking names, and
-the device the settings save follows after the device list, so the slider may stand lower for a
-moment on a device that only passes by: what was kept stays kept until the user moves the slider on
-a device that is not levelled (1.1.3; before, `give_the_slider_back` forgot it, and the slider fell
-from 100 % to 42 % in a check). A device that has been listened to for 3 seconds (`LISTENED`, 15
-beats) at the lower position keeps that as its own, in `heard` and `heard_levels`, so that a later
-"Stop" does not make it louder; "Stop" for a second device found the first's 100 % as the slider's
-place, and `stopped` is a list now (`stopped_before` and `stopped_before_levels`). The four keys
-stand in the entries of `sliders`, only when set, and 1.1.2 reads past them.
+start too, lowers the slider to that again if it stands higher. It raises it only to undo its own
+lowering for the device before (`lowered_from`, `lowered_to`): up to what this device had, never
+past where the slider stood, and not once anybody has moved it, or has listened for 3 seconds to a
+levelled device it was lowered for. If the virtual device refuses, the lane is held to that level. A
+start begins on the device the ranking names, and the device the settings save follows after the
+device list, so the slider may stand lower for a moment on a device that only passes by: what was
+kept stays kept until the user moves the slider on a device that is not levelled (1.1.3; before,
+`give_the_slider_back` forgot it, and the slider fell from 100 % to 42 % in a check). A device that
+has been listened to for 3 seconds (`LISTENED`, 15 beats) at the lower position keeps that as its
+own, in `heard` and `heard_levels`, so that a later "Stop" does not make it louder; "Stop" for a
+second device found the first's 100 % as the slider's place, and `stopped` is a list now
+(`stopped_before` and `stopped_before_levels`). The six keys stand in the entries of `sliders`, only
+when set, and 1.1.2 reads past them.
 
 Settings > Audio has the row about all this always (1.1.3), under the list of devices: the text in
 up to three lines of the small font, 396 points wide, and one button under it (`Quiet::room`,
