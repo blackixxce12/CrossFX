@@ -262,13 +262,16 @@ its recording side.
 
 - **Switching it on.** On Windows, install a virtual cable first, such as
   [VB-CABLE](https://vb-audio.com/Cable/); if the speakers already use a cable, the microphone needs
-  a second, different one. Then pick a microphone in the window's device list or under Settings >
-  Microphone. Microphone processing stays **Off** until you do: CrossFX captures nothing and takes
-  no cable before that. A voice preset is remembered for each microphone; **Calibrate microphone…**
-  listens to your room and your voice and proposes one. Pause any music or video first. The room is
-  judged as it would stand under your voice, so it gets the same answer at any input level of the
-  microphone; and when the microphone itself is too quiet or too loud, the result says so and, on
-  Windows, offers *Open Windows settings*. CrossFX never changes a microphone's level.
+  a second, different one. Until a cable is installed, the microphones are grey in the window, the
+  tray and Settings > Microphone, and a click on one only says that CrossFX needs a virtual cable,
+  with the button **Get VB-CABLE…**; the greying ends by itself once one is installed. Then pick a
+  microphone in the window's device list or under Settings > Microphone. Microphone processing stays
+  **Off** until you do: CrossFX captures nothing and takes no cable before that. A voice preset is
+  remembered for each microphone; **Calibrate microphone…** listens to your room and your voice and
+  proposes one. Pause any music or video first. The room is judged as it would stand under your
+  voice, so it gets the same answer at any input level of the microphone; and when the microphone
+  itself is too quiet or too loud, the result says so and, on Windows, offers *Open Windows
+  settings*. CrossFX never changes a microphone's level.
 - **In your call application.** While the processing runs, the processed microphone is the default
   one. In an application with a microphone setting of its own, choose `CrossFX (Input)` on Linux, or
   the cable's recording side on Windows (with VB-CABLE, "CABLE Output").
@@ -407,19 +410,22 @@ silent after CrossFX was ended abnormally, choose your speakers again in Setting
 **The sound is quieter than Windows shows.** On Windows, while CrossFX plays, Windows' slider moves
 the virtual device and the real device's own volume applies on top of it: the slider at 100 % over
 speakers at 20 % is 20 %, whatever Windows shows. Below 50 % CrossFX says "It is quieter than
-Windows shows: …" with two buttons, and Settings > Audio has **Level** too. **Level** sets the real
-device to its full level and lowers Windows' slider by as much, so that what you hear stays as loud
-as it is and the slider tells the truth from then on. CrossFX then keeps that device's volume, and no
-other device's, in line with Windows' slider: when you close CrossFX, turn its processing off or move
-the sound to another device, and after a crash, the device first gets the volume you hear, and at the
-next start CrossFX takes over the volume it finds there. While CrossFX plays to it, the device itself
-is at its full level, so a program that plays straight to it is louder. **Stop** in Settings > Audio
-ends this: the device gets the volume you hear, and Windows' slider goes to 100 %. **Leave it** keeps
-the device as it is until its volume is 50 % or more.
-Level does nothing while another program plays straight to that device, and says so, nor while the
-original FxSound runs. A Bluetooth headset that sets its volume itself gets **Open Windows settings**
-in place of Level, because Windows does not know how loud such a headset really plays. Linux has no
-such notice.
+Windows shows: …" with two buttons. Settings > Audio always has a row about it under the list of
+devices, with **Level** at any volume where the device has more than 1 dB to go; where there is
+nothing to level, the button is grey and the row says why: the device is at its full volume, its
+volume cannot be read, it is muted or at 0 %, it is a virtual device, or the sound does not go
+through CrossFX now. **Level** sets the real device to its full level and lowers Windows' slider by
+as much, so that what you hear stays as loud as it is and the slider tells the truth from then on.
+CrossFX then keeps that device's volume, and no other device's, in line with Windows' slider: when
+you close CrossFX, turn its processing off or move the sound to another device, and after a crash,
+the device first gets the volume you hear, and at the next start CrossFX takes over the volume it
+finds there. While CrossFX plays to it, the device itself is at its full level, so a program that
+plays straight to it is louder. **Stop** in Settings > Audio ends this: the device gets the volume
+you hear, and Windows' slider goes to 100 %. **Leave it** keeps the device as it is until its volume
+is 50 % or more. Level does nothing while another program plays straight to that device, and says
+so, nor while the original FxSound runs. A Bluetooth headset that sets its volume itself gets **Open
+Windows settings** in place of Level, because Windows does not know how loud such a headset really
+plays. Linux has no such notice.
 
 **A monitor, a dock or a headset went away and came back.** While it is away CrossFX plays on the
 next device; when it returns, CrossFX gives the sound back to it, however low it ranks, unless you
@@ -493,8 +499,19 @@ the browser closed completely and opened again. *Check* opens a page that tests 
 browser. On Windows, a browser started as administrator beside a CrossFX that is not may get no
 answer and play at normal speed: start both the same way.
 
+**The microphones are grey (Windows).** No virtual cable is installed, and the microphone's lane
+has nothing to play to. A click on one says so; **Get VB-CABLE…** opens VB-Audio's page. They are
+ordinary again as soon as a cable is installed, with no restart. `crossfx --input=NAME` and
+`--next-input` are refused with the same sentence while there is none.
+
 **The microphone is quiet, or echo is heard.** See [the microphone](#the-microphone): calibrate
 again, raise the makeup gain, or choose the echo reference.
+
+**A click when a page is paused, sought or reloaded.** A browser that does this ends its sound in
+the middle of a wave, which is heard as a click. While the power is on, CrossFX lets such a sound
+die away within 8 milliseconds and starts the next one without the step; it does not find a cut
+while another program plays at the same time, and with "Like the original FxSound LLC" set to
+"Interface and sound" it leaves the sound as the original has it.
 
 ## Uninstalling
 

@@ -420,7 +420,8 @@ runs. The lane then uses the FxSound device for music and system sounds while it
 
 With no virtual device on the machine CrossFX processes nothing and says so in the window, which
 offers a **Get VB-CABLE…** button; Settings > Audio offers it too for as long as no virtual cable is
-installed, and so does the cable's entry under Settings > Experimental > Audio mode. It opens
+installed (one row, with "No virtual cable installed" beside the button and the rest in its
+tooltip), and so does the cable's entry under Settings > Experimental > Audio mode. It opens
 VB-Audio's own page, <https://vb-audio.com/Cable/>, in the browser. The user downloads and installs
 VB-CABLE there, under VB-Audio's terms: CrossFX does not bundle, download or install it, and never
 will. When it is installed, CrossFX picks it up without a restart.
@@ -442,6 +443,25 @@ microphone's own: applications recording from that cable would hear the micropho
 everything the speakers' lane plays into it. 1.0 let the microphone lane take that twin; 1.1 does
 not (the shared-twin guard), and with one cable for both the microphone has none until a second is
 installed. With the speakers' lane off, one cable can process the microphone.
+
+**With no virtual cable, no microphone can be picked (1.1.3).** The lane plays to a cable, so
+without one a microphone could only fail later. `App::read_cables` looks whether a cable is
+installed (at the start, on the engine's device list and whenever a pick is asked for, so one
+installed a moment ago counts), and sets `UiState::microphone_needs_cable` and
+`TrayState::microphone_needs_cable`; never on Linux. While it stands, the microphones are grey in
+the Pro and the Lite view, in Settings > Microphone (the whole list: its order picks a microphone
+too) and in the tray, the lists say Off, and every way to pick one, `App::select_device` included,
+ends in `App::say_microphone_needs_cable`: the notice for 12 seconds, with the button "Get
+VB-CABLE…" (`NoticeLink::VbCable`). The tray menu cannot take a click on a grey row, so
+`TrayCommand::GetVbCable` is a row of its own under the microphones, as the speed modes have theirs;
+Settings > Microphone has the button beside its title, since the notice is behind that window.
+`--input=NAME` and `--next-input` are refused whole, with exit code 1
+(`commands::picks_a_microphone`), so that a `--preset` after them does not go to the speakers;
+`--input=off` is not refused, and no keyboard shortcut picks a microphone. The saved choice is not
+written by a refused pick, and a saved microphone stays saved: at the start the notice comes with
+the same sentence, and `--status` still has `input.enabled = true` (it is the setting). The greying
+ends when a cable appears. 1.1.2 let the pick through and the lane failed with "No virtual playback
+device: install VB-CABLE".
 
 
 **The microphone and echo cancellation.** Since 1.1 the microphone lane is an ordinary part of
@@ -907,7 +927,29 @@ The devices that are not levelled share one level of the virtual device. Before 
 moves that slider to its own level, the file keeps where it stood (`sliders` in the same table), and
 a lane that comes to a device that is not levelled, after a "Stop" for another device or a failed
 start too, lowers the slider to that again if it stands higher. It never raises it. If the virtual
-device refuses, the lane is held to that level.
+device refuses, the lane is held to that level. A start begins on the device the ranking names, and
+the device the settings save follows after the device list, so the slider may stand lower for a
+moment on a device that only passes by: what was kept stays kept until the user moves the slider on
+a device that is not levelled (1.1.3; before, `give_the_slider_back` forgot it, and the slider fell
+from 100 % to 42 % in a check). A device that has been listened to for 3 seconds (`LISTENED`, 15
+beats) at the lower position keeps that as its own, in `heard` and `heard_levels`, so that a later
+"Stop" does not make it louder; "Stop" for a second device found the first's 100 % as the slider's
+place, and `stopped` is a list now (`stopped_before` and `stopped_before_levels`). The four keys
+stand in the entries of `sliders`, only when set, and 1.1.2 reads past them.
+
+Settings > Audio has the row about all this always (1.1.3), under the list of devices: the text in
+up to three lines of the small font, 396 points wide, and one button at its side (`Quiet::room`,
+`Quiet::bypassed`, `level_row` in `app/device_notices.rs`). "Level" is offered when more than 1 dB
+is left to raise the device by (`FULL_WITHIN`), whatever the slider's position; the notice that
+comes by itself keeps its 50 %. Otherwise the button is grey and the text says why, in this order:
+CrossFX keeps the device ("Stop"); the sound does not go through CrossFX now (the power is off, no
+lane runs, the original FxSound stands in front, or Windows' default is elsewhere, `bypassed`); the
+volume cannot be read; the device is muted or at 0 %; a Bluetooth device that sets its volume itself
+(`by_hand`, with "Open Windows settings"); the device is at its full volume. A virtual device the
+user picked as the output has its own sentence. A device's name in the row is cut at 40 characters.
+What came of a click is kept for 20 seconds at most, and goes when the row says something else. The
+list above it shows four whole rows of devices (three beside the offer of VB-CABLE) and a scrolled
+list stops on a whole row.
 
 A program that plays straight to a levelled device while the lane plays there is louder by all it was
 raised. A stream that starts while its virtual device's level cannot be read plays at the last level
@@ -1334,6 +1376,29 @@ Surround Sound, Bass Boost and Dynamic Boost.
 | Dynamic Boost | ~1.6 s RMS auto-gain plus a 0.75 ms look-ahead brick-wall limiter, linked across the channels, that holds its gain 20 ms before letting go |
 
 Total added latency is the limiter's look-ahead: 0.75 ms.
+
+**Soft stops (1.1.3).** In front of all this, the music lanes, which is the output lane and, on
+Linux, the routes of single applications, soften a sound that its program cut off in the middle of a
+wave (`crossfx_audio::soft_stop`, called from `lane_dsp::OutputDsp::process_bytes`). A browser whose
+page is paused, sought or reloaded stops like that: the lane is handed the wave and then digital
+silence, and the step between them is a click that the chain makes louder. Where sound goes over
+into digital silence (every channel exactly zero, inside a block, at its edge, or as silence the
+lane makes up), the first 8 ms of that silence carry the sound on by linear prediction (Burg's
+method, order 32, from the last 10 ms) under a falling half cosine; a sound that comes back sooner
+is cross-faded over 4 ms. The next sound after a stop it found has its step, which its first three
+samples tell, subtracted and dying away over 5 ms. The stage sits in front of everything that has a
+memory, so it adds no delay. It counts a stop as a cut after 60 ms of sound without a run of more
+than an eighth of a millisecond of zeros (six frames at 48 kHz), and only if the last 2 ms went over
+-60 dBFS; so a wave that crosses zero, a train of clicks of 20 Hz or more, gated noise with short
+bursts and a sound that died away stay bit for bit. It does nothing while the power is off or where
+"Like the original FxSound LLC" asks for the original's sound (`DspCompat::Windows`). It leaves
+alone a cut while another program plays (the mix has no digital silence), a sound cut less than 60
+ms after it began, and a source that dithers its silence. On Linux a cut between two blocks over -40
+dBFS is faded in the ring already (`CutWatch`), and it resets this stage, so the two never act
+together. A lane that wakes from idle starts its next sound with a fade of 30 ms of its own; its
+first block, where it begins with digital silence, is faded from the first sound in it, and not from
+the packet's first frame. A block takes 1.9 µs for stereo at 48 kHz, and 62 µs for the block with a
+stop (release build).
 
 Every stage follows the channel layout the device reports rather than assuming the first two
 channels are the front pair.

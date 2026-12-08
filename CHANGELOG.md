@@ -5,6 +5,86 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+CrossFX 1.1.3 is not out yet. So far: a sound that a program cuts off in the middle of a wave no
+longer clicks, Settings > Audio on Windows always shows the row about the volume of the speakers and
+says why a button is grey, and no microphone can be picked there while no virtual cable is
+installed. It reads the settings and files of 1.0, 1.1.0, 1.1.1 and 1.1.2 as they are, and what it
+writes stays readable by 1.1.2: every new key is written only when it is set.
+
+### Added
+- **A sound that a program cuts off in the middle of a wave no longer clicks.** A browser that is
+  paused, sought or reloaded ends its sound at once, wherever the wave happens to be, and the step
+  that leaves is heard as a click, which a boost makes louder. In front of the boost and the
+  chain, CrossFX now carries the sound on for the first 8 milliseconds of the silence that follows,
+  along the wave it was drawing, under a falling half cosine, and takes the step out of the start of
+  the next sound, which it lets die away over 5 milliseconds. A sound that comes back within those 8
+  milliseconds is cross-faded over 4. CrossFX takes a stop for a cut only after 60 milliseconds of
+  sound without a gap of more than six frames (at 48 kHz) and only if the last 2 milliseconds were
+  louder than -60 dBFS, so a sound that dies away by itself is left as it is, and an attack from
+  zero stays bit for bit. In tests, what a cut puts above 4 kHz falls by 20 dB or more, or to what
+  the sound itself has up there, through Volume Boost too, and the largest step between two samples
+  is no more than 1.2 times the sound's own. It adds no delay and has no setting. It acts in the
+  output lane on Windows and Linux, and on Linux in the routes of single applications, while the
+  power is on, and not where "Like the original FxSound LLC" is set to "Interface and sound", whose
+  sound stays the original's. The microphone is left as it is. What it cannot find: a cut while
+  another program plays at the same time, a source that dithers its silence, and a sound cut less
+  than 60 milliseconds after it began. On Linux, a cut between two blocks louder than -40 dBFS was
+  faded already; that fade stays, and the new stage starts afresh after it.
+
+### Changed
+- **Windows: Settings > Audio always has the row about the volume, and says why its button is
+  grey.** Under the list of devices there is now always the row with the real device's state in up
+  to three lines, and one button at its side. "Level" works whenever more than 1 dB is left to raise
+  the device by, at any volume (the notice "It is quieter than Windows shows" still comes below
+  50 % only). Where there is nothing to do, the button is grey and the row says why: "Speakers is
+  at its full volume.", "The volume of Speakers cannot be read.", the device is muted or at 0 %, it
+  is a virtual device you picked as the output ("... is a virtual device: there is nothing to
+  level."), or "The sound does not go through CrossFX now." (the power is off, no output runs, the
+  original FxSound plays, or Windows' default stands on another device). A Bluetooth headset that
+  sets its volume itself keeps "Open Windows settings", now with the sentence "... sets its volume
+  itself." A device that CrossFX keeps shows "Stop", as before. What came of a click on "Level" or
+  "Stop" stays in the row for 20 seconds at most and gives way as soon as the device stands
+  otherwise. A device name of more than 40 characters is cut short with an ellipsis in that row. The
+  list shows four whole rows of devices, three where the offer of VB-CABLE stands under it, and one
+  that is scrolled comes to rest on a whole row. That offer, when no virtual cable is installed, is
+  one row now: "Get VB-CABLE…", "No virtual cable installed", and the rest in its tooltip.
+- **Windows: with no virtual cable installed, no microphone can be picked.** The microphone's lane
+  plays to a virtual cable and nothing can come of it without one, and a microphone picked
+  anyway used to fail later, with a message of its own. Now the microphones are grey in the Pro and
+  the Lite view, in Settings > Microphone and in the tray, the list says Off, and a click on one
+  does not pick it: CrossFX says "CrossFX needs a virtual cable to process the microphone, such as
+  VB-CABLE." for 12 seconds, with the button "Get VB-CABLE…". The Windows tray menu cannot take a
+  click on a grey row, so it has "Get VB-CABLE…" under the microphones, as the speed modes have
+  their install row; in Settings > Microphone the whole list is out of use and the button stands
+  beside the title of the page. `--input=DEVICE` and `--next-input` are refused, the whole line,
+  with the same sentence and exit code 1, so that a `--preset` after them does not go to the
+  speakers; `--input=off` still works. No keyboard shortcut picks a microphone. When a cable is
+  installed, the greying ends by itself. A microphone saved earlier stays saved: `--status` still
+  reports `input.enabled` for it, as it is the setting, and at the start the notice comes as before,
+  with the new sentence. Linux has no such rule.
+
+### Fixed
+- **Windows: Windows' slider no longer goes down by itself.** After "Level", "Stop" and a move to
+  other speakers, the slider could fall on its own (from 100 % to 42 % in a check): a start begins
+  on the device the ranking names and only then goes to the device the settings name, and CrossFX
+  took the slider's lower position at the first for the choice you had made for all the devices that
+  are not levelled. The level it kept now stays until you move the slider yourself on such a
+  device; and a device that has been listened to for 3 seconds at the lower position keeps that as
+  its own, so that a later "Stop" does not make it louder. CrossFX still never raises the slider of
+  a device that is not levelled. `fxsound-level.toml` gains, in the entries of `sliders`, the keys
+  `heard`, `heard_levels`, `stopped_before` and `stopped_before_levels`, written only when set;
+  1.1.2 reads past them.
+- **Windows: "Stop" for a second device no longer takes the first one's 100 %.** With two levelled
+  devices, the second "Stop" gave the slider back the place that the first had left; each device
+  now gets back where the slider stood for it.
+- **A sound that wakes a sleeping lane in the middle of a packet no longer starts halfway up a
+  fade.** A lane that wakes from idle fades in over 30 milliseconds from the first frame of the
+  packet; a sound that set in later in that packet started part-way up the fade, with a step of up
+  to 8 times the sound's own (in a simulation of 2 seconds of silence). The fade now waits for the
+  sound in that packet, with the power on and CrossFX's own sound.
+
 ## [1.1.2] — 2026-12-08
 
 CrossFX 1.1.2 is a release of fixes. On Windows a steady tone keeps its pitch, the beginning of a

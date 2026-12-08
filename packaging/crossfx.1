@@ -368,7 +368,14 @@ replaces a held name.
 The same for the microphone lane: select the capture device the voice chain
 reads from, or detach the lane with
 .BR off .
-A playback device named here is an error rather than a guess.
+A playback device named here is an error rather than a guess. On Windows, while
+no virtual cable is installed (1.1.3), no microphone can be picked: the whole
+command line is refused with exit status 1 and the sentence \(lqCrossFX needs a
+virtual cable to process the microphone, such as VB\-CABLE.\(rq, so that a
+.B \-\-preset
+after it does not go to the speakers.
+.B \-\-input=off
+is not refused.
 .TP
 .BI \-\-forget\-device= DEVICE
 Forget a device that is not connected: drop it from its lane's device priority
@@ -727,7 +734,9 @@ devices, and steps then.
 .B \-\-next\-input
 Cycle the microphone lane to the next usable capture device, wrapping, in the
 order of the microphones' priority list (Settings \(-> Microphone). Capture
-devices only. With no CrossFX running it is refused as
+devices only. On Windows it is refused, as
+.BI \-\-input= DEVICE
+is, while no virtual cable is installed. With no CrossFX running it is refused as
 .B \-\-next\-output
 is, and a CrossFX that has only just started waits for the device list as
 .B \-\-next\-output
@@ -2145,6 +2154,16 @@ one card apart stays; at \(lqLike the original FxSound LLC\(rq = interface and
 above a playback device's name is cut after 30 characters, as the original
 cuts it, and with the power off the preset submenus are left out, as there.
 .PP
+A program that cuts its sound off in the middle of a wave, as a browser does
+when a page is paused, sought or reloaded, would leave a click. While the power
+is on, and not at \(lqLike the original FxSound LLC\(rq = interface and sound,
+the output lane carries such a sound on for 8 milliseconds under a falling
+half cosine, by a prediction of the wave, and takes the step out of the start of
+the next one (1.1.3). It has no setting and adds no delay. It finds a cut by the
+digital silence after it, so a cut while another program plays at the same time
+is left as it is, and so is a sound cut less than 60 milliseconds after it
+began.
+.PP
 The systemd user unit is installed but deliberately not enabled. The desktop
 entry already starts CrossFX when you launch it, and an enabled user unit on
 top of that puts two processes in a race for the control socket; the loser
@@ -2213,6 +2232,15 @@ the lane processes nothing and the window says so, and offers
 .UR https://vb-audio.com/Cable/
 VB-Audio's page
 .UE .
+Until a virtual cable is installed (1.1.3) the microphones are greyed in the
+window, in the Lite view's menu, in Settings \(-> Microphone and in the tray, the
+lists say Off, and picking one in any way is refused with the sentence that says
+the microphone needs a virtual cable, and the button \(lqGet VB-CABLE\(el\(rq. The
+tray has that button as a row of its own under the microphones. The greying
+ends by itself when a cable is installed. A microphone saved earlier stays
+saved, and
+.B input.enabled
+of the status document still reports it.
 .PP
 Which of them CrossFX uses is the sound mode, Settings \(-> Experimental \(->
 Audio mode, or

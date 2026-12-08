@@ -123,23 +123,26 @@ only with ADDLOCAL=ALL.
 THE MICROPHONE
 
 The microphone has a lane of its own, which needs a virtual cable: CrossFX writes the processed
-voice to its playback side, and call and recording applications record from its recording side
-(with VB-CABLE, "CABLE Output"), which is the default microphone while the lane runs. The FxSound
-driver has no recording side, so the microphone needs a cable in every mode; with the speakers on a
-cable, it needs a second one. The lane is off until you pick a microphone. In front of its voice
-chain an echo canceller takes the sound you hear out of the microphone, so that the other side of a
-call does not hear themselves, even with headphones. It is on until you switch it off in Settings >
-Microphone > Echo cancellation, and it takes the echo from the playback device you hear, which
-CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under Echo reference on
-the same page. Where the microphone supports it, CrossFX captures it in RAW mode, without Windows'
-own processing such as Voice Clarity. The voice may then sound quieter than in 1.0: raise the voice
-preset's makeup gain, or run Settings > Microphone > Calibrate microphone... again. If you
-calibrated the microphone in 1.0, calibrate it again: that calibration was measured on the sound
-Windows had already processed. Calibrate microphone... asks you to pause any music or video first
-and judges the room as it would stand under your voice, so a room gets the same answer at any input
-level of the microphone; if the microphone itself is too quiet or too loud, the result says so and
-offers "Open Windows settings": CrossFX never changes a microphone's level. Settings from 1.0 that
-had the microphone lane switched on bring it up at the first start of 1.1, without asking again.
+voice to its playback side, and call and recording applications record from its recording side (with
+VB-CABLE, "CABLE Output"), which is the default microphone while the lane runs. The FxSound driver
+has no recording side, so the microphone needs a cable in every mode; with the speakers on a cable,
+it needs a second one. The lane is off until you pick a microphone. Until a cable is installed the
+microphones are grey: a click on one says that CrossFX needs a virtual cable and offers "Get
+VB-CABLE…", and they are ordinary again as soon as one is installed. In front of its voice chain an
+echo canceller takes the sound you hear out of the microphone, so that the other side of a call does
+not hear themselves, even with headphones. It is on until you switch it off in
+Settings > Microphone > Echo cancellation, and it takes the echo from the playback device you hear,
+which CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under Echo
+reference on the same page. Where the microphone supports it, CrossFX captures it in RAW mode,
+without Windows' own processing such as Voice Clarity. The voice may then sound quieter than in 1.0:
+raise the voice preset's makeup gain, or run Settings > Microphone > Calibrate microphone... again.
+If you calibrated the microphone in 1.0, calibrate it again: that calibration was measured on the
+sound Windows had already processed. Calibrate microphone... asks you to pause any music or video
+first and judges the room as it would stand under your voice, so a room gets the same answer at any
+input level of the microphone; if the microphone itself is too quiet or too loud, the result says so
+and offers "Open Windows settings": CrossFX never changes a microphone's level. Settings from 1.0
+that had the microphone lane switched on bring it up at the first start of 1.1, without asking
+again.
 
 SPEED MODES IN THE BROWSER
 
@@ -239,11 +242,22 @@ its processing off or move the sound to another device, and after a crash, the d
 volume you hear, and at the next start CrossFX takes over the volume it finds there. While CrossFX
 plays to it, the device itself is at its full level, so a program that plays straight to it is
 louder. "Stop" in Settings > Audio ends this: the device gets the volume you hear, and the slider of
-Windows goes to 100 %. "Leave it" keeps a device as it is until its volume is 50 % or more. Settings >
-Audio has "Level" too. It does nothing while another program plays straight to that device or while
-the original FxSound runs.
-A Bluetooth headset that sets its volume itself gets "Open Windows settings" in place of "Level":
+Windows goes to 100 %. "Leave it" keeps a device as it is until its volume is 50 % or more.
+Settings > Audio always has a row about it under the list of devices: "Level" there works at any
+volume, as long as the device has more than 1 dB to go; where there is nothing to level, the button
+is grey and the row says why (the device is at its full volume, its volume cannot be read, it is
+muted or at 0 %, it is a virtual device, or the sound does not go through CrossFX now). "Level" does
+nothing while another program plays straight to that device or while the original FxSound runs. A
+Bluetooth headset that sets its volume itself gets "Open Windows settings" in place of "Level":
 Windows does not know how loud such a headset really plays.
+
+A CLICK WHEN A PAGE IS PAUSED?
+
+A browser that is paused, sought or reloaded ends its sound in the middle of a wave, which is heard
+as a click. While processing is on, CrossFX lets such a sound die away within 8 milliseconds and
+starts the next one without the step. It cannot find a cut while another program plays at the same
+time, and with "Like the original FxSound LLC" set to "Interface and sound" it leaves the sound as
+the original has it.
 
 SPATIAL SOUND
 
@@ -449,21 +463,24 @@ Windows» > «Управление приложениями и браузеро�
 сторону воспроизведения, а программы для звонков и записи берут звук с его стороны записи (у
 VB-CABLE это «CABLE Output»); пока тракт работает, эта сторона служит микрофоном по умолчанию. У
 драйвера FxSound нет стороны записи, поэтому в любом режиме микрофону нужен кабель, а если динамики
-работают через кабель, то второй. Тракт выключен, пока вы не выберете микрофон. Перед голосовой
-цепочкой стоит эхоподавление: оно убирает из сигнала микрофона звук, который вы слышите, чтобы
-собеседник не слышал самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы не
-выключите его в разделе «Настройки > Микрофон > Эхоподавление», и берёт эхо с того устройства
-воспроизведения, которое вы слышите: CrossFX находит его сам. Если CrossFX выбрал не то устройство
-или не нашёл никакого, укажите нужное там же, в пункте «Источник эха». Если микрофон поддерживает
-режим RAW, CrossFX записывает его без обработки Windows (например, без Voice Clarity). Голос тогда
-может звучать тише, чем в 1.0; громкость можно вернуть калибровкой микрофона («Настройки > Микрофон
-> Калибровать микрофон...») или компенсирующим усилением шаблона голоса. Если вы калибровали
-микрофон в 1.0, откалибруйте его заново: та калибровка сделана по звуку, уже обработанному Windows.
-Перед измерением CrossFX просит поставить музыку и видео на паузу. Шум комнаты он сравнивает с
-громкостью вашего голоса, поэтому результат не зависит от того, какой уровень выставлен у микрофона.
-Если сам микрофон слишком тихий или перегружен, CrossFX скажет об этом и предложит кнопку «Открыть
-параметры Windows». Громкость микрофона CrossFX никогда не меняет. Если в настройках 1.0 тракт
-микрофона был включён, при первом запуске 1.1 он заработает сразу, без нового вопроса.
+работают через кабель, то второй. Тракт выключен, пока вы не выберете микрофон. Пока кабель не
+установлен, микрофоны серые: щелчок по одному из них сообщает, что CrossFX нужен виртуальный кабель,
+и предлагает кнопку «Получить VB-CABLE…»; как только кабель появится, микрофоны снова станут
+обычными. Перед голосовой цепочкой стоит эхоподавление: оно убирает из сигнала микрофона звук,
+который вы слышите, чтобы собеседник не слышал самого себя, даже если вы в наушниках. Эхоподавление
+включено, пока вы не выключите его в разделе «Настройки > Микрофон > Эхоподавление», и берёт эхо с
+того устройства воспроизведения, которое вы слышите: CrossFX находит его сам. Если CrossFX выбрал не
+то устройство или не нашёл никакого, укажите нужное там же, в пункте «Источник эха». Если микрофон
+поддерживает режим RAW, CrossFX записывает его без обработки Windows (например, без Voice Clarity).
+Голос тогда может звучать тише, чем в 1.0; громкость можно вернуть калибровкой микрофона
+(«Настройки > Микрофон > Калибровать микрофон...») или компенсирующим усилением шаблона голоса. Если
+вы калибровали микрофон в 1.0, откалибруйте его заново: та калибровка сделана по звуку, уже
+обработанному Windows. Перед измерением CrossFX просит поставить музыку и видео на паузу. Шум
+комнаты он сравнивает с громкостью вашего голоса, поэтому результат не зависит от того, какой
+уровень выставлен у микрофона. Если сам микрофон слишком тихий или перегружен, CrossFX скажет об
+этом и предложит кнопку «Открыть параметры Windows». Громкость микрофона CrossFX никогда не меняет.
+Если в настройках 1.0 тракт микрофона был включён, при первом запуске 1.1 он заработает сразу, без
+нового вопроса.
 
 РЕЖИМЫ СКОРОСТИ В БРАУЗЕРЕ
 
@@ -567,17 +584,30 @@ CrossFX выбрано то устройство вывода, на которо
 ползунок Windows. Если она ниже 50 %, CrossFX пишет «Звук тише, чем показывает Windows: …» и
 показывает две кнопки. «Выровнять» оставляет громкость на слух прежней (на мгновение звук станет
 тише), ставит настоящее устройство на полную громкость и на столько же опускает ползунок Windows:
-дальше он показывает правду. После этого CrossFX сам согласует громкость этого устройства с ползунком:
-когда вы закрываете CrossFX, выключаете в нём обработку или переводите звук на другое устройство, а
-также после сбоя устройство сначала получает ту громкость, которую вы слышите, а при следующем запуске
-CrossFX подхватывает громкость, которая на нём стоит. Пока CrossFX играет на это устройство, его
-собственная громкость полная, поэтому программы, которые играют прямо на нём, звучат громче. Кнопка
-«Прекратить управление» в «Настройки > Аудио» это отменяет: устройство получает громкость, которую вы
-слышите, а ползунок Windows встаёт на 100 %. «Оставить так» оставляет устройство как есть, пока его
-громкость не станет 50 % или больше. Кнопка «Выровнять» есть и в «Настройки > Аудио». Она ничего не
-меняет, пока другая программа играет прямо на этом устройстве или работает оригинальный FxSound. Для
-Bluetooth-наушников, которые регулируют громкость сами, вместо «Выровнять» показывается «Открыть
-параметры Windows»: Windows не знает, насколько громко такие наушники играют на самом деле.
+дальше он показывает правду. После этого CrossFX сам согласует громкость этого устройства с
+ползунком: когда вы закрываете CrossFX, выключаете в нём обработку или переводите звук на другое
+устройство, а также после сбоя устройство сначала получает ту громкость, которую вы слышите, а при
+следующем запуске CrossFX подхватывает громкость, которая на нём стоит. Пока CrossFX играет на это
+устройство, его собственная громкость полная, поэтому программы, которые играют прямо на нём, звучат
+громче. Кнопка «Прекратить управление» в «Настройки > Аудио» это отменяет: устройство получает
+громкость, которую вы слышите, а ползунок Windows встаёт на 100 %. «Оставить так» оставляет
+устройство как есть, пока его громкость не станет 50 % или больше. В «Настройки > Аудио» под списком
+устройств всегда есть строка об этом: «Выровнять» там работает при любой громкости, пока у
+устройства остаётся запас больше 1 дБ; если выравнивать нечего, кнопка серая, а строка объясняет
+почему (устройство уже на полной громкости, громкость не удаётся узнать, в Windows у устройства
+выключен звук или стоит 0 %, это виртуальное устройство или сейчас звук идёт не через CrossFX).
+«Выровнять» ничего не меняет, пока другая программа играет прямо на этом устройстве или работает
+оригинальный FxSound. Для Bluetooth-наушников, которые регулируют громкость сами, вместо «Выровнять»
+показывается «Открыть параметры Windows»: Windows не знает, насколько громко такие наушники играют
+на самом деле.
+
+ЩЕЛЧОК, КОГДА СТРАНИЦУ СТАВЯТ НА ПАУЗУ?
+
+Если браузер ставит страницу на паузу, перематывает или перезагружает её, он обрывает звук на
+середине волны, и это слышно как щелчок. Пока обработка включена, CrossFX даёт такому звуку
+затихнуть за 8 миллисекунд, а следующий начинает без скачка. Если в это время играет ещё какая-то
+программа, обрыв найти нельзя, а при «Как в оригинальном FxSound LLC» = «Интерфейс и звук» звук
+остаётся таким же, как в оригинале.
 
 ПРОСТРАНСТВЕННЫЙ ЗВУК
 
