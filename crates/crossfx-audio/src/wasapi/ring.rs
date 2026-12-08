@@ -166,13 +166,23 @@ const MAX_OFFSET: f64 = MAX_PPM * 1e-6;
 /// How many frames a jump cross-fades over: 5.3 ms at 48 kHz.
 pub(crate) const JUMP_FADE_FRAMES: usize = 256;
 
-/// The loop's natural frequency at the stream's start, in radians a second.
+/// The loop's natural frequency while the fill runs away from its set point ([`HURRY_FROM`]), in
+/// radians a second.
 pub(crate) const OMEGA_FAST: f64 = 1.0;
+
+/// The loop's natural frequency at the stream's start, in radians a second.
+pub(crate) const OMEGA_START: f64 = 0.2;
 
 /// The loop's natural frequency once the clocks' difference is known, in radians a second.
 pub(crate) const OMEGA_SLOW: f64 = 0.03;
 
-/// How long the natural frequency takes to fall from [`OMEGA_FAST`] most of the way to
+/// The low-passed fill's distance from its set point, in seconds of audio, from which on the loop
+/// hurries, and the span over which it reaches [`OMEGA_FAST`]: clocks hundreds of ppm apart
+/// never get that far, and those that do must be caught before the ring runs dry.
+pub(crate) const HURRY_FROM: f64 = 0.001_5;
+pub(crate) const HURRY_SPAN: f64 = 0.004;
+
+/// How long the natural frequency takes to fall from [`OMEGA_START`] most of the way to
 /// [`OMEGA_SLOW`]: the time constant of that fall, in seconds of playing with the fill held within
 /// [`LOCKED_SECONDS`] of its set point and the offset short of the clamp.
 pub(crate) const ACQUIRE_SECONDS: f64 = 8.0;
@@ -184,8 +194,31 @@ pub(crate) const LOCKED_SECONDS: f64 = 0.001;
 /// The low-pass's time constant times the loop's natural frequency.
 pub(crate) const FILTER_SPAN: f64 = 0.2;
 
-/// The fastest the set point walks to the goal, as a rate offset in ppm.
+/// The fastest the set point walks up to the lift, as a rate offset in ppm: short of it the ring
+/// runs dry.
 pub(crate) const SLEW_PPM: f64 = 1_000.0;
+
+/// The fastest the set point walks otherwise, as a rate offset in ppm: a little latency too much
+/// or too little is no hurry, and the pitch is not to move for it.
+pub(crate) const STROLL_PPM: f64 = 100.0;
+
+/// The time constant the walk's share of the offset comes and goes with, in seconds.
+pub(crate) const FEED_SECONDS: f64 = 0.5;
+
+/// How far the fill must stand off where it stood, in seconds of audio, to have stepped rather
+/// than drifted, and for how long (module docs, "Steps"). Clocks [`MAX_PPM`] apart move it by a
+/// quarter of that in that time.
+pub(crate) const STEP_SECONDS: f64 = 0.002;
+pub(crate) const STEP_HOLD_SECONDS: f64 = 0.1;
+
+/// How many times the fill's usual distance from where it stood, over the last
+/// [`JITTER_SECONDS`] or so, a step must be too: a fill read with a jitter of milliseconds — long
+/// bursts without stamps — now and then stands off by chance, and the loop averages it instead.
+pub(crate) const STEP_JITTERS: f64 = 5.0;
+pub(crate) const JITTER_SECONDS: f64 = 2.0;
+
+/// The time constant of the low-pass that says where the fill stood, in seconds.
+pub(crate) const NEAR_SECONDS: f64 = 0.1;
 
 /// The time constant the set point walks into its region with, in seconds: what a start primed
 /// with a band to spare or a lift has to make up is spread over seconds, at no more than
@@ -545,6 +578,20 @@ impl PacketClock {
             .map_or(0.0, |due| ((at - due) * f64::from(rate)).clamp(-most, most))
     }
 
+    /// The packets are taken to be due `by` seconds later than so far, the ones before too: the
+    /// capture side's stamps are read against another lead ([`Lead`]).
+    pub(crate) fn shift(&mut self, by: f64) {
+        self.due = self.due.map(|due| due + by);
+        self.chain += by;
+        self.started += by;
+        for (on, _) in &mut self.late {
+            *on += by;
+        }
+        if let Some(pause) = self.pause.as_mut() {
+            pause.first += by;
+        }
+    }
+
     /// When the latest packet was due, once one has come.
     pub(crate) const fn due(&self) -> Option<f64> {
         self.due
@@ -574,6 +621,64 @@ impl PacketClock {
         self.due = None;
         self.count = 0;
         self.pause = None;
+    }
+}
+
+/// How far ahead of its packets a loopback's time stamps run (module docs, "Stamps ahead of their
+/// packets"): the lead most of them come with.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Lead {
+    /// The lead the packets are read against, in seconds, once a stamp has been ahead.
+    of: Option<f64>,
+    /// The last packets' leads.
+    last: [f64; Self::WINDOW],
+    /// How many of `last` are since the lead was last set, and where the next goes.
+    count: usize,
+    next: usize,
+}
+
+impl Lead {
+    /// The packets the lead is told by.
+    const WINDOW: usize = 16;
+
+    /// How many of them must have come with another lead, all on one side, for it to have moved:
+    /// fewer are packets that came early with the one before, or late.
+    const MOVED: usize = 12;
+
+    /// How far another lead is off, in seconds: the stamps move in milliseconds.
+    pub(crate) const OFF: f64 = 0.001_5;
+
+    /// The lead the packets are read against; `None` for a capture side whose stamps have not been
+    /// ahead of their packets.
+    pub(crate) const fn of(&self) -> Option<f64> {
+        self.of
+    }
+
+    /// A packet came `lead` seconds before its stamp's time. Returns by how much later than so far
+    /// the packets are due from now on, in seconds: 0 unless the lead has moved.
+    pub(crate) fn came(&mut self, lead: f64) -> f64 {
+        let Some(of) = self.of else {
+            if lead > Self::OFF {
+                (self.of, self.count, self.next) = (Some(lead), 0, 0);
+            }
+            return 0.0;
+        };
+        self.last[self.next] = lead;
+        self.next = (self.next + 1) % Self::WINDOW;
+        self.count = (self.count + 1).min(Self::WINDOW);
+        let last = &mut self.last[..self.count];
+        let (mut longer, mut shorter) = (0, 0);
+        for lead in last.iter() {
+            longer += usize::from(lead - of > Self::OFF);
+            shorter += usize::from(of - lead > Self::OFF);
+        }
+        if longer.max(shorter) < Self::MOVED {
+            return 0.0;
+        }
+        last.sort_unstable_by(f64::total_cmp);
+        let moved = last[last.len() / 2];
+        (self.of, self.count, self.next) = (Some(moved), 0, 0);
+        of - moved
     }
 }
 
@@ -1159,6 +1264,8 @@ impl FrameRing {
 #[derive(Debug, Clone)]
 pub(crate) struct DriftControl {
     rate: f64,
+    /// The pitch is what counts ([`Self::calm`]), not how soon the fill is back where it was.
+    calm: bool,
     /// [`Targets::goal`].
     goal: f64,
     /// [`Targets::tolerance`]: how far from the goal a set point may stay.
@@ -1170,6 +1277,15 @@ pub(crate) struct DriftControl {
     far: f64,
     /// The fill, low-passed; `None` until the first observation since the ring was primed.
     filtered: Option<f64>,
+    /// Where the fill stands, by a quicker low-pass ([`NEAR_SECONDS`]).
+    near: f64,
+    /// The observations in a row that stood off it by [`STEP_SECONDS`] on one side: how long they
+    /// last, their sum and their number.
+    away: (f64, f64, f64),
+    /// The fill's usual distance from `near`, either way ([`STEP_JITTERS`]).
+    jitter: f64,
+    /// The walk's share of the offset.
+    fed: f64,
     /// What the fill is held at: where it was found, inside the region about the goal it may
     /// stay in ([`Self::region`]), or on the way there.
     set_point: f64,
@@ -1208,12 +1324,18 @@ impl DriftControl {
     pub(crate) fn new(targets: &Targets, rate: u32) -> Self {
         Self {
             rate: f64::from(rate.max(1)),
+            calm: false,
             goal: targets.goal() as f64,
             tolerance: targets.tolerance() as f64,
             targets: *targets,
             most: PacketClock::most_packets(targets.packet, rate),
             far: targets.far as f64,
             filtered: None,
+            near: 0.0,
+            away: (0.0, 0.0, 0.0),
+            // Twice as much as a step must be at least, until the fill has shown its own.
+            jitter: 2.0 * STEP_SECONDS * f64::from(rate.max(1)) / STEP_JITTERS,
+            fed: 0.0,
             set_point: targets.goal() as f64,
             lift: 0.0,
             window: (0, 0.0),
@@ -1226,6 +1348,14 @@ impl DriftControl {
             jump: false,
             land: false,
             resumed: false,
+        }
+    }
+
+    /// The control of a lane people listen to (module docs, "Holding the pitch").
+    pub(crate) fn calm(targets: &Targets, rate: u32) -> Self {
+        Self {
+            calm: true,
+            ..Self::new(targets, rate)
         }
     }
 
@@ -1242,6 +1372,8 @@ impl DriftControl {
     /// [`SLEW_PPM`] for seconds (module docs, "Jumps").
     pub(crate) fn reset(&mut self) {
         self.filtered = None;
+        self.away = (0.0, 0.0, 0.0);
+        self.fed = 0.0;
         self.far_for = 0.0;
         self.jump = false;
         self.offset = self.integral;
@@ -1271,17 +1403,65 @@ impl DriftControl {
         self.resumed = true;
     }
 
-    /// The loop's natural frequency now.
-    fn omega(&self) -> f64 {
-        OMEGA_SLOW + (OMEGA_FAST - OMEGA_SLOW) * (-self.age / ACQUIRE_SECONDS).exp()
+    /// The loop's natural frequency with the low-passed fill `error` seconds off its set point.
+    fn omega(&self, error: f64) -> f64 {
+        let start = if self.calm { OMEGA_START } else { OMEGA_FAST };
+        let omega = OMEGA_SLOW + (start - OMEGA_SLOW) * (-self.age / ACQUIRE_SECONDS).exp();
+        if !self.calm {
+            return omega;
+        }
+        let hurry = ((error.abs() - HURRY_FROM) / HURRY_SPAN).clamp(0.0, 1.0);
+        omega + (OMEGA_FAST - omega) * hurry
+    }
+
+    /// Whether `fill`, `dt` seconds after the last, stands off where the fill stood, for the loop
+    /// to hold still on. Once it has for [`STEP_HOLD_SECONDS`] on one side the fill has stepped:
+    /// the low-pass and the set point move with it (module docs, "Steps").
+    fn stands_off(&mut self, fill: f64, dt: f64) -> bool {
+        let off = fill - self.near;
+        let least = (STEP_SECONDS * self.rate).max(STEP_JITTERS * self.jitter);
+        self.jitter += (off.abs() - self.jitter) * (1.0 - (-dt / JITTER_SECONDS).exp());
+        if off.abs() <= least {
+            self.away = (0.0, 0.0, 0.0);
+            self.near += (1.0 - (-dt / NEAR_SECONDS).exp()) * off;
+            return false;
+        }
+        let (mut lasted, mut sum, mut seen) = self.away;
+        if sum * off < 0.0 {
+            (lasted, sum, seen) = (0.0, 0.0, 0.0);
+        }
+        self.away = (lasted + dt, sum + off, seen + 1.0);
+        if self.away.0 < STEP_HOLD_SECONDS {
+            return true;
+        }
+        self.stepped(self.away.1 / self.away.2);
+        false
+    }
+
+    /// The fill stepped by `by` frames, or is read that much higher from now on: where the loop
+    /// holds it moves with it (module docs, "Steps").
+    pub(crate) fn stepped(&mut self, by: f64) {
+        self.away = (0.0, 0.0, 0.0);
+        if let Some(filtered) = self.filtered.as_mut() {
+            *filtered += by;
+            self.near += by;
+            self.set_point += by;
+        }
     }
 
     /// Where the set point may stay: within [`Targets::tolerance`] of the goal, and never below
     /// the lift.
     fn region(&self) -> (f64, f64) {
+        let above = if self.calm {
+            // As high as the start of a sound is primed, and a wake's lateness more.
+            self.tolerance
+                .max((self.targets.band + self.targets.packet / 8) as f64)
+        } else {
+            self.tolerance
+        };
         (
             (self.goal - self.tolerance).max(self.lift),
-            (self.goal + self.tolerance).max(self.lift),
+            (self.goal + above).max(self.lift),
         )
     }
 
@@ -1322,7 +1502,8 @@ impl DriftControl {
         self.last = fill;
         self.lift_by(dt);
         let (low, high) = self.region();
-        if self.filtered.is_none() && std::mem::take(&mut self.land) && fill > high {
+        let small = if self.calm { self.tolerance } else { 0.0 };
+        if self.filtered.is_none() && std::mem::take(&mut self.land) && fill > high + small {
             // What a pause's silence or a starvation's backlog left above the region (see
             // [`Self::reset`]): one jump back to where the loop holds the fill, at once, and the
             // loop starts from there.
@@ -1336,7 +1517,7 @@ impl DriftControl {
             return;
         }
         self.far_for = 0.0;
-        let Some(filtered) = self.filtered else {
+        if self.filtered.is_none() {
             // A ring primed, landed or come back from a quiet spell is held where it is found
             // when that is inside the region: half a packet's phase either way is no reason to
             // move the pitch. A ring cut back after a pause is held where it is found too, but
@@ -1347,37 +1528,53 @@ impl DriftControl {
                 fill
             };
             self.filtered = Some(self.set_point);
+            self.near = self.set_point;
             return;
-        };
-        let omega = self.omega();
-        let filtered = filtered + (1.0 - (-dt * omega / FILTER_SPAN).exp()) * (fill - filtered);
-        self.filtered = Some(filtered);
-        // The set point walks into the region — a tenth of the way a second, never faster than the
-        // slew — and the walk is fed forward.
-        let before = self.set_point;
-        let most = SLEW_PPM * 1e-6 * self.rate * dt;
+        }
+        if self.calm && self.stands_off(fill, dt) {
+            return;
+        }
+        // The set point walks into the region — a quarter of the way a second — and the walk is fed
+        // forward. A calm one walks no faster than a stroll, except up to the lift, comes and goes
+        // smoothly, and takes the low-pass along, which need not learn what is known.
         let wanted = self.set_point.clamp(low, high);
+        let urgent = !self.calm || (wanted > self.set_point && wanted <= self.lift);
+        let pace = if urgent { SLEW_PPM } else { STROLL_PPM };
+        let most = pace * 1e-6 * self.rate * dt;
         let step = (wanted - self.set_point) * (1.0 - (-dt / WALK_SECONDS).exp());
-        self.set_point += step.clamp(-most, most);
-        let fed = if dt > 0.0 {
-            (before - self.set_point) / dt / self.rate
+        let step = step.clamp(-most, most);
+        let walk = if dt > 0.0 {
+            -step / dt / self.rate
         } else {
             0.0
         };
+        let (mut filtered, mut step) = (self.filtered.unwrap_or(fill), step);
+        if self.calm {
+            self.fed += (walk - self.fed) * (1.0 - (-dt / FEED_SECONDS).exp());
+            step = -self.fed * self.rate * dt;
+            filtered += step;
+        } else {
+            self.fed = walk;
+        }
+        let omega = self.omega((filtered - self.set_point - step) / self.rate);
+        filtered += (1.0 - (-dt * omega / FILTER_SPAN).exp()) * (fill - filtered);
+        self.filtered = Some(filtered);
+        self.set_point += step;
         // In seconds of audio: the loop's gains are then the same at every rate.
         let error = (filtered - self.set_point) / self.rate;
         let (proportional, integral) = (2.0 * omega, omega * omega);
-        let wanted = proportional * error + self.integral + fed;
+        let wanted = proportional * error + self.integral + self.fed;
         let held = wanted.abs() >= MAX_OFFSET && wanted.signum() == error.signum();
         if !held {
             self.integral = (self.integral + integral * error * dt).clamp(-MAX_OFFSET, MAX_OFFSET);
         }
-        // The loop narrows only while it holds the fill: one still pulling a start or a
-        // mismatch in keeps the speed to finish.
+        // The loop narrows only while it holds the fill: one still pulling a mismatch in keeps
+        // the speed to finish.
         if !held && error.abs() < LOCKED_SECONDS {
             self.age += dt;
         }
-        self.offset = (proportional * error + self.integral + fed).clamp(-MAX_OFFSET, MAX_OFFSET);
+        self.offset =
+            (proportional * error + self.integral + self.fed).clamp(-MAX_OFFSET, MAX_OFFSET);
     }
 
     /// The input frames the ring is to be read at per frame played.
@@ -1447,6 +1644,11 @@ impl DriftControl {
     /// and the set point is held where the next observation finds the fill only inside the region.
     pub(crate) fn resume_fill(&self) -> f64 {
         let (low, high) = self.region();
+        if self.calm {
+            // A loopback's engine may lose a packet's lead right after its start: with half a
+            // packet above the goal the fill is inside the region even then.
+            return (self.goal + (self.targets.packet / 2) as f64).clamp(low, high);
+        }
         f64::midpoint(low, high)
     }
 

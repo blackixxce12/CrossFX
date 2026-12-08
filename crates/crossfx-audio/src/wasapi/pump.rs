@@ -15,7 +15,7 @@
 
 use super::com::RenderStream;
 use super::ring::{
-    DriftControl, FrameRing, HALF_TAPS, PacketClock, Targets, device_starved, quiet_after,
+    DriftControl, FrameRing, HALF_TAPS, Lead, PacketClock, Targets, device_starved, quiet_after,
     silence_lacking,
 };
 use super::stream::{IDLE_AFTER, StreamShared};
@@ -108,6 +108,8 @@ pub(crate) struct LaneRing {
     last_observed: f64,
     /// When the capture side's packets were due ([`PacketClock`]).
     packets: PacketClock,
+    /// How far the capture side's stamps run ahead of its packets ([`Lead`]).
+    lead: Lead,
     /// When the render device's passes were, from the wakes that found it had taken a period:
     /// the lower envelope of those wakes, as [`PacketClock`] makes it of the packets
     /// (`super::ring`, "What the fill is read as").
@@ -174,7 +176,10 @@ impl LaneRing {
     ) -> Self {
         Self {
             ring: FrameRing::new(channels, capacity).landing_at(targets.prime()),
-            drift: DriftControl::new(&targets, rate),
+            drift: match direction {
+                DeviceDirection::Output => DriftControl::calm(&targets, rate),
+                DeviceDirection::Input => DriftControl::new(&targets, rate),
+            },
             targets,
             rate,
             primed: false,
@@ -185,6 +190,7 @@ impl LaneRing {
             last_packet: 0.0,
             last_observed: 0.0,
             packets: PacketClock::default(),
+            lead: Lead::default(),
             passes: PacketClock::default(),
             left: 0,
             quiet_after: quiet_after(direction, targets.packet, rate)
@@ -248,10 +254,23 @@ impl LaneRing {
         self.last_packet = now;
         self.quiet_spell = false;
         self.lost = 0;
-        let stamp = recorded
-            .filter(|&at| at.is_finite() && at >= 0.0 && at <= now && now - at <= OLDEST_STAMP);
+        let stamp =
+            recorded.filter(|&at| at.is_finite() && at >= 0.0 && (now - at).abs() <= OLDEST_STAMP);
+        // A loopback's stamps may run ahead of its packets: read against the lead most of them
+        // have. A microphone's never do.
+        if let Some(stamp) = stamp.filter(|_| self.quiet_after.is_some()) {
+            let later = self.lead.came(stamp - now);
+            if later != 0.0 {
+                self.packets.shift(later);
+                self.drift.stepped(-later * f64::from(self.rate));
+            }
+        }
+        let (stamp, ahead) = match (stamp, self.lead.of()) {
+            (Some(stamp), Some(lead)) => (Some(stamp - lead), true),
+            (stamp, _) => (stamp.filter(|&at| at <= now), false),
+        };
         let at = stamp.unwrap_or(now);
-        if stamp.is_some() && self.quiet_after.is_some() {
+        if stamp.is_some() && self.quiet_after.is_some() && !ahead {
             let lost = self
                 .packets
                 .fill_in(at, frames, self.rate, self.drift.ratio());
@@ -276,7 +295,8 @@ impl LaneRing {
                 self.awaiting = 1;
             }
         }
-        self.drained += 1;
+        // One that came before it was due makes no burst: the ring need not last on it.
+        self.drained += usize::from(at <= now + Lead::OFF);
         let mut fade_in = false;
         if sound {
             if self.idle {
@@ -667,6 +687,8 @@ mod tests {
 
     use super::super::ring::{HALF_TAPS, HISTORY_FRAMES, MAX_PPM, quantum_frames};
     use super::*;
+
+    mod replay;
 
     /// A deterministic number in `0.0..1.0` for `n` and `salt`: the simulations' jitter.
     fn noise(n: u64, salt: u64) -> f64 {
