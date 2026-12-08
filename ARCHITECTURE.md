@@ -1372,12 +1372,36 @@ de-esser mode and de-reverb, which can ask for more than a preset does but never
 cancellation; the calibration; and the microphones' priority list, each with its own voice preset.
 `--noise-suppression` sets the level from a script.
 
-**Calibrate microphone…** on that page listens to the microphone before the chain touches it:
-three seconds of the room, five of normal speech and two of loud speech. From the floor, the level
-and the peaks it proposes a high-pass, a gate, a compressor, makeup, a ceiling and a
-noise-suppression level, and *Apply* saves them as a voice preset of the microphone's own, named
-after it. A Bluetooth headset is woken into its headset profile first, and the room is timed only
-once it sends sound.
+**Calibrate microphone…** on that page listens to the microphone before the chain touches it (all
+but the rumble that picks the high-pass, which is read from the spectrum after the running preset's
+chain): three seconds of the room, five of normal speech and two of loud speech, after a line asking
+you to pause any music or video. From the floor, the level and the peaks it proposes a high-pass, a
+gate, a compressor, makeup, a ceiling and a noise-suppression level, and *Apply* saves them as a
+voice preset of the microphone's own, named after it. Every microphone is held open and timed from
+its first sound that is not digital zeros: a headset is woken into its headset profile first, and on
+Windows nothing says which microphone is a Bluetooth one. After five seconds only one known to be a
+Bluetooth headset fails for lack of sound; any other may have a hardware gate and is measured.
+
+The room is judged as it would stand under speech at −28 dBFS, a desk microphone at a normal level:
+the floor is shifted by the distance of the measured speech from that level before the limits of
+the noise-suppression level and of Laptop Mic apply, so a room gets the same answer at every input
+gain. The de-esser's threshold, an absolute level before the makeup, moves with the voice by the
+base preset's makeup less the makeup wanted before its limit, held to −60…0 dB; the high-pass is the
+larger of the base preset's and the measured one, and the result page shows the number that *Apply*
+writes. The voice gate is on whenever the noise suppression proposed is not *Off*.
+
+What no preset can put right has a sentence of its own, in one place over the buttons, and CrossFX
+never writes a microphone's level to carry it out: *The microphone is too quiet…* when the largest
+makeup leaves speech 6 dB or more under the target, *Loud speech is distorted…* when the loud
+phase clipped over its limit (this goes first, since a microphone that clips is not to be turned
+up), and, under *No speech was heard*, *If you did speak, raise the microphone's level…* when that
+phase stood at −38 dBFS or lower, since in a loud room more level does not help. On Windows the
+button *Open Windows settings* under it opens the microphone's own page, or the list of recording
+devices before Windows 11. *Apply* selects and remembers the new preset only while the input lane
+is on the measured microphone, or on one of the same name once the measured ID has left the list; a
+lane that already runs a calibrated preset of that name reloads it, whatever its microphone, so that
+it does not run numbers the file no longer has. Settings > Microphone shows the last calibration
+for that microphone, and *Not calibrated yet* for another.
 
 ### Voice presets
 
@@ -1570,10 +1594,17 @@ browser allows it, and by CrossFX otherwise.
 - **Before a script has connected,** while `script_seen` in `browser.toml` is 0 and no script polls,
   Slowed, Speed and Slowed + Reverb are greyed in the title bar, the Lite view's menu and both
   trays. A click on one in the window or the Lite menu does not choose it: the window says at once,
-  every time, that the browser script is to be installed, with the button for it (with every port
-  busy, the line that says so instead); the trays disable the items and add *Install the browser
-  script…*. From the first connection on they are ordinary, with no restart. Once the script has
-  been asked for, CrossFX listens for it in this run and, `browser.toml` being there, in later ones.
+  every time, that the browser script is to be installed, with the way to its button on a line of
+  its own, "Menu (the three lines next to the CrossFX name) > Settings > Browser > Install the
+  browser script…", each step called what the window calls it, and the button for it (with every
+  port busy, the line that says so instead, with no way); the notice stays up for twelve seconds.
+  The grey button's tip says the same and is drawn also with the help tips hidden and in the "Like
+  the original FxSound LLC" looks that draw the selector, where no other tip is, since a grey button
+  with no word on it is a dead end (`crossfx_ui::speed::install_path_in`, the way built from the
+  keys `Menu`, `Settings`, `Browser` and the button's own label). The Lite view's menu has *Install
+  the browser script…* as its first row under *Speed mode*; the trays disable the items and add it
+  too. From the first connection on they are ordinary, with no restart. Once the script has been
+  asked for, CrossFX listens for it in this run and, `browser.toml` being there, in later ones.
   `--speed-mode`, D-Bus and a mode remembered from the last run still choose a mode, which is then
   shown as chosen.
 - **When the script no longer answers.** The script asks only on a page with a player: twice a
@@ -1584,14 +1615,15 @@ browser allows it, and by CrossFX otherwise.
   runs. A browser that records from a microphone is in a call and does not count. Fifteen seconds of
   such sound within thirty, with no question meanwhile, make `browser.script_silent` true: the modes
   are greyed as above, and a click says to reload the page (F5), to restart the browser or to
-  install the script again. With a rate mode in effect the same is said once after five seconds, and
-  not again until a mode is chosen again: in the window for twelve seconds, and on the desktop too
-  unless the window has the focus. The first question of any script ends it and takes the notice
-  down. The sites the script leaves alone (web messengers, games) and web players on Web Audio
-  cannot be told from a script that is gone: there the modes turn grey, and the notice may come
-  once, although the script works; the next page with a player it handles makes them ordinary.
-  Nothing is judged in the server's first twenty seconds, when a script may still be looking for it.
-  Only who plays, how loud, and who records is read; nothing of it is kept or logged
+  install the script again (the tip has the way to the install button under that sentence; the
+  notice has no room for it and keeps its button). With a rate mode in effect the same is said once
+  after five seconds, and not again until a mode is chosen again: in the window for twelve seconds,
+  and on the desktop too unless the window has the focus. The first question of any script ends it
+  and takes the notice down. The sites the script leaves alone (web messengers, games) and web
+  players on Web Audio cannot be told from a script that is gone: there the modes turn grey, and the
+  notice may come once, although the script works; the next page with a player it handles makes them
+  ordinary. Nothing is judged in the server's first twenty seconds, when a script may still be
+  looking for it. Only who plays, how loud, and who records is read; nothing of it is kept or logged
   (`crates/crossfx-app/src/app/speed/watch.rs`, `crates/crossfx-audio/src/wasapi/browsers.rs`).
 - **What it needs:** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
   profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow

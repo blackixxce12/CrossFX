@@ -8,11 +8,13 @@ whose entries keep the names of their time. The format follows
 ## [Unreleased]
 
 CrossFX 1.1.2 is a release of fixes. On Windows a steady tone keeps its pitch, the beginning of a
-sound is no longer lost on a device that has been asleep, and CrossFX tells you when the speakers
-it plays to are much quieter than Windows' slider shows and offers to level the two. On both
-systems the reverb of Slowed + Reverb now ends with the sound that fed it, instead of ringing on
-under the next one. It reads the settings and files of 1.0, 1.1.0 and 1.1.1 as they are, and what
-it writes stays readable by 1.1.1: every new key is written only when it is set.
+sound is no longer lost on a device that has been asleep, and CrossFX tells you when the speakers it
+plays to are much quieter than Windows' slider shows and offers to level the two. On both systems
+the reverb of Slowed + Reverb now ends with the sound that fed it, instead of ringing on under the
+next one. The microphone calibration now judges the room as it would stand under your voice and says
+when the microphone itself is too quiet or too loud, and a grey speed button tells you where to
+install the browser script. It reads the settings and files of 1.0, 1.1.0 and 1.1.1 as they are, and
+what it writes stays readable by 1.1.1: every new key is written only when it is set.
 
 ### Added
 - **Windows: "It is quieter than Windows shows", with the buttons "Level" and "Leave it".**
@@ -59,28 +61,64 @@ it writes stays readable by 1.1.1: every new key is written only when it is set.
   keep the control they had.
 - **Windows: the output lane's resampler needs about a third of the processor time:** 480 stereo
   frames take about 17 microseconds instead of 58.
+- **Calibrate microphone…: the room is judged as it would stand under your voice, and the microphone
+  itself gets advice.** The wizard now asks you to pause any music or video first, and then, as
+  before, to stay quiet, speak normally and speak loudly. It used to judge the noise floor as it was
+  measured, so the same room could get another noise-suppression level, or Laptop Mic or not, at
+  another input level of the microphone. It now judges the floor as it would stand with speech at a
+  normal desk level (-28 dBFS), with the same limits: a room gets the same answer at every level,
+  and a quiet room still gets Light noise suppression and Clean Voice. The de-esser's threshold
+  moves with your voice instead of staying where the preset put it, the high-pass is never lower
+  than the preset's own (Headset keeps its guard against plosives), the page shows the very number
+  that Apply writes, and the voice gate is on whenever noise suppression is recommended. Every
+  microphone is now timed from its first sound that is not digital silence, so a headset that is
+  slow to wake, which Windows does not label as Bluetooth, no longer has its silent first seconds
+  taken for the room; after five seconds of silence only a known Bluetooth headset fails, and any
+  other microphone is measured, since some have a hardware gate. When the microphone itself is the
+  trouble, the result says so in one sentence, whatever the preset: "The microphone is too quiet.
+  Raise its level in the sound settings or speak closer to it, then measure again." when the
+  preset's largest makeup would still leave your voice 6 dB or more under its target, and "Loud
+  speech is distorted. Turn down the gain on the microphone or its level in the sound settings, then
+  measure again." when the loud phase clipped (this one goes first: a microphone that clips is not
+  to be turned up). A run that heard no speech at -38 dBFS or lower adds "If you did speak, raise
+  the microphone's level in the sound settings and try again." On Windows the button "Open Windows
+  settings" opens the microphone's page in the settings (the list of recording devices on Windows
+  10); CrossFX never changes a microphone's level. Apply saves the preset, and selects and remembers
+  it only while CrossFX still uses the microphone that was measured (one plugged in again under
+  another ID counts by its name). Settings > Microphone shows the numbers of the last calibration
+  for the microphone it was made on, and "Not calibrated yet" while another one is in use.
+- **A grey speed button says how to switch it on.** Until the browser script has connected, Slowed,
+  Speed and Slowed + Reverb are grey. The tip of such a button, and the notice that a click on it
+  raises, now give the way as well as the reason: "Menu (the three lines next to the CrossFX name) >
+  Settings > Browser > Install the browser script…", each step called what the window calls it in
+  your language. Where the script was seen before and no longer answers, its own sentence stays and
+  the tip has the way under it. The tip is shown also with "Hide help tips for audio controls"
+  ticked and in the "Like the original FxSound LLC" looks that draw the selector, since a grey
+  button with no word on it is a dead end, and the notice stays up for 12 seconds instead of 4. The
+  Lite view's menu has the row "Install the browser script…" first under "Speed mode", in sight
+  without scrolling, and the notice that the keyboard shortcut raises on the desktop gives the way
+  too.
 
 ### Fixed
-- **Windows: the beginning of a sound after a long silence is no longer cut off.** A sound card
-  that has been asleep takes nothing for a while after a stream starts (0.29 s on one laptop), then
+- **Windows: the beginning of a sound after a long silence is no longer cut off.** A sound card that
+  has been asleep takes nothing for a while after a stream starts (0.29 s on one laptop), then
   several periods at once, and CrossFX took the empty buffer for a late thread and jumped over the
   first 0.26 s of the sound. The output lane now gives the buffer all the ring holds until the
   device has settled, then works the delay off with cuts of 10 to 30 ms, each where the sound goes
   on as it does and never in place of a drum hit or a click, at most a sixth faster than real time.
-  A source that stops or goes silent plays to
-  its end first, and a sound that ended before the device started is kept for up to three seconds,
-  so a notification on a slow headset plays late instead of not at all. The lane also no longer
-  cuts up to 2 ms off the beginning of every sound. A device more than about 0.4 s late still
-  loses what a long sound brings beyond the first 0.1 s.
+  A source that stops or goes silent plays to its end first, and a sound that ended before the
+  device started is kept for up to three seconds, so a notification on a slow headset plays late
+  instead of not at all. The lane also no longer cuts up to 2 ms off the beginning of every sound. A
+  device more than about 0.4 s late still loses what a long sound brings beyond the first 0.1 s.
 - **Slowed + Reverb: the reverb ends with the sound that fed it.** After a pause or the end of a
   track it rang on for about 2.7 seconds at the default strength, and into the next track; CrossFX's
   own reverb, which plays where the tab cannot add one (Spotify, plain files), could stop in the
-  middle on Windows and then play on under the next sound. Now a pause, the end of a track or a
-  mute fades the reverb in the tab away in 0.4 s, a seek or a new source in 60 ms, and the next
-  sound starts without the old reverb; CrossFX's own reverb fades away in 0.3 s after a stop and in 60 ms
-  after a move, and a closed tab ends it within about two seconds. A quiet passage, a stall, a
-  new strength or another mode ends nothing. The browser script is now revision 5: CrossFX offers
-  to update it, as before; until you do, the reverb in the tab ends as it did, while CrossFX's own
+  middle on Windows and then play on under the next sound. Now a pause, the end of a track or a mute
+  fades the reverb in the tab away in 0.4 s, a seek or a new source in 60 ms, and the next sound
+  starts without the old reverb; CrossFX's own reverb fades away in 0.3 s after a stop and in 60 ms
+  after a move, and a closed tab ends it within about two seconds. A quiet passage, a stall, a new
+  strength or another mode ends nothing. The browser script is now revision 5: CrossFX offers to
+  update it, as before; until you do, the reverb in the tab ends as it did, while CrossFX's own
   reverb ends with any revision.
 - **The comparison with FxSound states the processor load from the processor's cycle counter.**
   Its figures had come from Windows' processor-time count, which moves in steps of about 16 ms and

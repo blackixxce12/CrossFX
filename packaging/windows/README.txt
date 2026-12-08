@@ -125,18 +125,21 @@ THE MICROPHONE
 The microphone has a lane of its own, which needs a virtual cable: CrossFX writes the processed
 voice to its playback side, and call and recording applications record from its recording side
 (with VB-CABLE, "CABLE Output"), which is the default microphone while the lane runs. The FxSound
-driver has no recording side, so the microphone needs a cable in every mode; with the speakers on
-a cable, it needs a second one. The lane is off until you pick a microphone. In front of its voice
-chain an echo canceller takes the sound you hear out of the microphone, so that the other side of
-a call does not hear themselves, even with headphones. It is on until you switch it off in
-Settings > Microphone > Echo cancellation, and it takes the echo from the playback device you
-hear, which CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under
-Echo reference on the same page. Where the microphone supports it, CrossFX captures it in RAW
-mode, without Windows' own processing such as Voice Clarity. The voice may then sound quieter than
-in 1.0: raise the voice preset's makeup gain, or run Settings > Microphone > Calibrate
-microphone... again. If you calibrated the microphone in 1.0, calibrate it again: that calibration
-was measured on the sound Windows had already processed. Settings from 1.0 that had the microphone
-lane switched on bring it up at the first start of 1.1, without asking again.
+driver has no recording side, so the microphone needs a cable in every mode; with the speakers on a
+cable, it needs a second one. The lane is off until you pick a microphone. In front of its voice
+chain an echo canceller takes the sound you hear out of the microphone, so that the other side of a
+call does not hear themselves, even with headphones. It is on until you switch it off in Settings >
+Microphone > Echo cancellation, and it takes the echo from the playback device you hear, which
+CrossFX finds by itself; if it picks the wrong one, or finds none, choose it under Echo reference on
+the same page. Where the microphone supports it, CrossFX captures it in RAW mode, without Windows'
+own processing such as Voice Clarity. The voice may then sound quieter than in 1.0: raise the voice
+preset's makeup gain, or run Settings > Microphone > Calibrate microphone... again. If you
+calibrated the microphone in 1.0, calibrate it again: that calibration was measured on the sound
+Windows had already processed. Calibrate microphone... asks you to pause any music or video first
+and judges the room as it would stand under your voice, so a room gets the same answer at any input
+level of the microphone; if the microphone itself is too quiet or too loud, the result says so and
+offers "Open Windows settings": CrossFX never changes a microphone's level. Settings from 1.0 that
+had the microphone lane switched on bring it up at the first start of 1.1, without asking again.
 
 SPEED MODES IN THE BROWSER
 
@@ -154,22 +157,24 @@ in about:addons > ScriptCat > Permissions. Checked in December 2026 in Brave, Mi
 Firefox Nightly with all three managers; other Chromium and Gecko browsers should work. Until the
 script has connected for the first time, Slowed, Speed and Slowed + Reverb are grey in the title
 bar, the Lite view's menu and the tray: a click on one does not choose it but says that the script
-is to be installed and offers the button for it (the tray has an "Install the browser script..."
-item), and the script connects the first time a page with a player is open in a browser that has it.
-From then on the buttons are ordinary, with no restart, and they turn grey again if a browser plays
-through CrossFX for a while and the script does not answer (CrossFX looks at whether a browser plays
-sound, never at what it plays). The same happens on sites the script leaves alone (web messengers,
-games, web players on Web Audio), until a page with another player is open. A mode set with
---speed-mode, or remembered from the last run, is shown as chosen all the same. Settings > Browser
-also sets each mode's speed, the reverb strength, whether the mode is remembered after a restart,
-and whether the speed modes are shown at all. With speed modes in use CrossFX listens on 127.0.0.1
-(port 27463, 21463, 23463 or 25463) for its browser script; nothing is reachable from the network
-and nothing leaves the computer. In Tampermonkey, Violentmonkey and ScriptCat the script never
-updates itself from that port. Greasemonkey is not supported. CrossFX answers only programs of your
-own account: a browser started as administrator while CrossFX is not may get no answer and play at
-normal speed, so start both the same way. To remove the script, delete "CrossFX speed modes" in the
-manager: uninstalling CrossFX does not remove it (players then play at normal speed). The script's
-key, browser.toml in %LOCALAPPDATA%\CrossFX, stays behind on purpose, like the settings.
+is to be installed, gives the way (Menu, the three lines next to the CrossFX name > Settings >
+Browser > Install the browser script...) and offers the button for it (the tray and the Lite view's
+menu have an "Install the browser script..." item), and the script connects the first time a page
+with a player is open in a browser that has it. From then on the buttons are ordinary, with no
+restart, and they turn grey again if a browser plays through CrossFX for a while and the script does
+not answer (CrossFX looks at whether a browser plays sound, never at what it plays). The same
+happens on sites the script leaves alone (web messengers, games, web players on Web Audio), until a
+page with another player is open. A mode set with --speed-mode, or remembered from the last run, is
+shown as chosen all the same. Settings > Browser also sets each mode's speed, the reverb strength,
+whether the mode is remembered after a restart, and whether the speed modes are shown at all. With
+speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or 25463) for its browser
+script; nothing is reachable from the network and nothing leaves the computer. In Tampermonkey,
+Violentmonkey and ScriptCat the script never updates itself from that port. Greasemonkey is not
+supported. CrossFX answers only programs of your own account: a browser started as administrator
+while CrossFX is not may get no answer and play at normal speed, so start both the same way. To
+remove the script, delete "CrossFX speed modes" in the manager: uninstalling CrossFX does not remove
+it (players then play at normal speed). The script's key, browser.toml in %LOCALAPPDATA%\CrossFX,
+stays behind on purpose, like the settings.
 
 KEYBOARD SHORTCUTS
 
@@ -443,19 +448,22 @@ Windows» > «Управление приложениями и браузеро�
 У микрофона свой тракт, и ему нужен виртуальный кабель: CrossFX выводит обработанный голос на его
 сторону воспроизведения, а программы для звонков и записи берут звук с его стороны записи (у
 VB-CABLE это «CABLE Output»); пока тракт работает, эта сторона служит микрофоном по умолчанию. У
-драйвера FxSound нет стороны записи, поэтому в любом режиме микрофону нужен кабель, а если
-динамики работают через кабель, то второй. Тракт выключен, пока вы не выберете микрофон. Перед
-голосовой цепочкой стоит эхоподавление: оно убирает из сигнала микрофона звук, который вы слышите,
-чтобы собеседник не слышал самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы
-не выключите его в разделе «Настройки > Микрофон > Эхоподавление», и берёт эхо с того устройства
+драйвера FxSound нет стороны записи, поэтому в любом режиме микрофону нужен кабель, а если динамики
+работают через кабель, то второй. Тракт выключен, пока вы не выберете микрофон. Перед голосовой
+цепочкой стоит эхоподавление: оно убирает из сигнала микрофона звук, который вы слышите, чтобы
+собеседник не слышал самого себя, даже если вы в наушниках. Эхоподавление включено, пока вы не
+выключите его в разделе «Настройки > Микрофон > Эхоподавление», и берёт эхо с того устройства
 воспроизведения, которое вы слышите: CrossFX находит его сам. Если CrossFX выбрал не то устройство
 или не нашёл никакого, укажите нужное там же, в пункте «Источник эха». Если микрофон поддерживает
 режим RAW, CrossFX записывает его без обработки Windows (например, без Voice Clarity). Голос тогда
-может звучать тише, чем в 1.0; громкость можно вернуть калибровкой микрофона («Настройки >
-Микрофон > Калибровать микрофон...») или компенсирующим усилением шаблона голоса. Если вы
-калибровали микрофон в 1.0, откалибруйте его заново: та калибровка сделана по звуку, уже
-обработанному Windows. Если в настройках 1.0 тракт микрофона был включён, при первом запуске 1.1
-он заработает сразу, без нового вопроса.
+может звучать тише, чем в 1.0; громкость можно вернуть калибровкой микрофона («Настройки > Микрофон
+> Калибровка микрофона...») или компенсирующим усилением шаблона голоса. Если вы калибровали
+микрофон в 1.0, откалибруйте его заново: та калибровка сделана по звуку, уже обработанному Windows.
+Калибровка микрофона сначала просит поставить музыку и видео на паузу и оценивает комнату так, как
+она звучала бы под вашим голосом, поэтому при любом уровне входа комната получает один и тот же
+ответ; если слишком тих или громок сам микрофон, результат говорит об этом и предлагает «Открыть
+параметры Windows». CrossFX никогда не меняет громкость микрофона. Если в настройках 1.0 тракт
+микрофона был включён, при первом запуске 1.1 он заработает сразу, без нового вопроса.
 
 РЕЖИМЫ СКОРОСТИ В БРАУЗЕРЕ
 
@@ -463,36 +471,38 @@ VB-CABLE это «CABLE Output»); пока тракт работает, эта 
 ускоряют треки в веб-плеерах, а высота звука меняется вместе со скоростью; «Замедленный + реверб»
 добавляет ещё и реверберацию. Она затихает вместе со звуком: после паузы, конца трека или отключения
 звука быстро гаснет и не накладывается на то, что играет дальше (в самой вкладке для этого нужен
-скрипт из CrossFX 1.1.2: «Настройки > Браузер > Обновить скрипт для браузера…»). Режимы
-работают через небольшой скрипт, который CrossFX передаёт браузеру. Нужен Tampermonkey,
-Violentmonkey или ScriptCat (один менеджер на профиль браузера). Установите скрипт один раз кнопкой
-«Настройки > Браузер > Установить скрипт для браузера...» и нажмите «Установить» в менеджере, затем
-обновите вкладки с плеерами (F5); если скорость не меняется, полностью закройте браузер и откройте
-его снова. В Chrome, Edge, Brave и других браузерах на Chromium один раз включите ещё у менеджера
-переключатель «Allow User Scripts» («Разрешить пользовательские скрипты»), а в Firefox один раз
-разрешите ScriptCat пользовательские скрипты: about:addons > ScriptCat > «Разрешения». Работа
-проверена в декабре 2026 года в Brave, Microsoft Edge и Firefox Nightly со всеми тремя менеджерами;
-другие браузеры на Chromium и Gecko тоже должны работать. Пока скрипт ни разу не подключился, режимы
+скрипт из CrossFX 1.1.2: «Настройки > Браузер > Обновить скрипт для браузера…»). Режимы работают
+через небольшой скрипт, который CrossFX передаёт браузеру. Нужен Tampermonkey, Violentmonkey или
+ScriptCat (один менеджер на профиль браузера). Установите скрипт один раз кнопкой «Настройки >
+Браузер > Установить скрипт для браузера...» и нажмите «Установить» в менеджере, затем обновите
+вкладки с плеерами (F5); если скорость не меняется, полностью закройте браузер и откройте его снова.
+В Chrome, Edge, Brave и других браузерах на Chromium один раз включите ещё у менеджера переключатель
+«Allow User Scripts» («Разрешить пользовательские скрипты»), а в Firefox один раз разрешите
+ScriptCat пользовательские скрипты: about:addons > ScriptCat > «Разрешения». Работа проверена в
+декабре 2026 года в Brave, Microsoft Edge и Firefox Nightly со всеми тремя менеджерами; другие
+браузеры на Chromium и Gecko тоже должны работать. Пока скрипт ни разу не подключился, режимы
 «Замедленный», «Ускоренный» и «Замедленный + реверб» серые в заголовке окна, в меню вида Lite и в
-трее: щелчок по такому режиму не включает его, а сообщает, что нужно установить скрипт, и предлагает
-кнопку установки (в трее для этого есть пункт «Установить скрипт для браузера…»). Скрипт
-подключается, когда в браузере, где он установлен, открыта страница с плеером. С первого подключения
-кнопки работают как обычные, перезапускать CrossFX не нужно. Они снова станут серыми, если браузер
-какое-то время играет через CrossFX, а скрипт не отвечает (CrossFX смотрит только на то, идёт ли из
-браузера звук, но не на то, что именно играет). То же бывает на сайтах, которые скрипт не трогает
-(веб-мессенджеры, игры, веб-плееры на Web Audio), пока не открыта страница с другим плеером. Режим,
-заданный параметром --speed-mode или сохранённый с прошлого запуска, показывается как выбранный и в
-этом случае. В разделе «Настройки > Браузер» также настраиваются скорость каждого режима, сила
-реверберации, запоминание режима после перезапуска и то, показывать ли режимы скорости вообще. Когда
-режимы скорости используются, CrossFX слушает адрес 127.0.0.1 (порт 27463, 21463, 23463 или 25463)
-для своего скрипта для браузера; из сети к нему не подключиться, и ничего не уходит с компьютера. В
-Tampermonkey, Violentmonkey и ScriptCat скрипт никогда не обновляется с этого порта. Greasemonkey не
-поддерживается. CrossFX отвечает только программам вашей учётной записи: браузер, запущенный от
-имени администратора, когда CrossFX запущен без этих прав, может не получить ответа и будет играть с
-обычной скоростью, поэтому запускайте их одинаково. Чтобы удалить скрипт, удалите в менеджере
-«Режимы скорости CrossFX» (в браузере на английском — «CrossFX speed modes»): удаление CrossFX его
-не убирает (плееры тогда играют с обычной скоростью). Ключ скрипта, файл browser.toml в
-%LOCALAPPDATA%\CrossFX, намеренно остаётся, как и настройки.
+трее: щелчок по такому режиму не включает его, а сообщает, что нужно установить скрипт, называет
+путь («Меню» (три полоски рядом с названием CrossFX) > «Настройки» > «Браузер» > «Установить скрипт
+для браузера…») и предлагает кнопку установки (такой же пункт «Установить скрипт для браузера…» есть
+в трее и в меню вида Lite). Скрипт подключается, когда в браузере, где он установлен, открыта
+страница с плеером. С первого подключения кнопки работают как обычные, перезапускать CrossFX не
+нужно. Они снова станут серыми, если браузер какое-то время играет через CrossFX, а скрипт не
+отвечает (CrossFX смотрит только на то, идёт ли из браузера звук, но не на то, что именно играет).
+То же бывает на сайтах, которые скрипт не трогает (веб-мессенджеры, игры, веб-плееры на Web Audio),
+пока не открыта страница с другим плеером. Режим, заданный параметром --speed-mode или сохранённый с
+прошлого запуска, показывается как выбранный и в этом случае. В разделе «Настройки > Браузер» также
+настраиваются скорость каждого режима, сила реверберации, запоминание режима после перезапуска и то,
+показывать ли режимы скорости вообще. Когда режимы скорости используются, CrossFX слушает адрес
+127.0.0.1 (порт 27463, 21463, 23463 или 25463) для своего скрипта для браузера; из сети к нему не
+подключиться, и ничего не уходит с компьютера. В Tampermonkey, Violentmonkey и ScriptCat скрипт
+никогда не обновляется с этого порта. Greasemonkey не поддерживается. CrossFX отвечает только
+программам вашей учётной записи: браузер, запущенный от имени администратора, когда CrossFX запущен
+без этих прав, может не получить ответа и будет играть с обычной скоростью, поэтому запускайте их
+одинаково. Чтобы удалить скрипт, удалите в менеджере «Режимы скорости CrossFX» (в браузере на
+английском — «CrossFX speed modes»): удаление CrossFX его не убирает (плееры тогда играют с обычной
+скоростью). Ключ скрипта, файл browser.toml в %LOCALAPPDATA%\CrossFX, намеренно остаётся, как и
+настройки.
 
 ГОРЯЧИЕ КЛАВИШИ
 

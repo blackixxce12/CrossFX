@@ -265,7 +265,10 @@ its recording side.
   a second, different one. Then pick a microphone in the window's device list or under Settings >
   Microphone. Microphone processing stays **Off** until you do: CrossFX captures nothing and takes
   no cable before that. A voice preset is remembered for each microphone; **Calibrate microphone…**
-  listens to your room and your voice and proposes one.
+  listens to your room and your voice and proposes one. Pause any music or video first. The room is
+  judged as it would stand under your voice, so it gets the same answer at any input level of the
+  microphone; and when the microphone itself is too quiet or too loud, the result says so and, on
+  Windows, offers *Open Windows settings*. CrossFX never changes a microphone's level.
 - **In your call application.** While the processing runs, the processed microphone is the default
   one. In an application with a microphone setting of its own, choose `CrossFX (Input)` on Linux, or
   the cable's recording side on Windows (with VB-CABLE, "CABLE Output").
@@ -300,8 +303,10 @@ whether the mode is remembered after a restart.
 
 **Until the script has connected for the first time, Slowed, Speed and Slowed + Reverb are grey** in
 the title bar, the Lite view's menu and the tray. A click on one does not choose it: CrossFX says
-that the browser script is to be installed and offers the button for it (the tray offers *Install
-the browser script…*). The script connects the first time a page with a player is open in a browser
+that the browser script is to be installed, gives the way (Menu, the three lines next to the
+CrossFX name > Settings > Browser > *Install the browser script…*, which a tip on the grey button
+repeats) and offers the button for it (the tray and the Lite view's menu offer *Install the browser
+script…* themselves). The script connects the first time a page with a player is open in a browser
 that has it; from then on the buttons are ordinary, with no restart. They turn grey again if a
 browser plays through CrossFX for a while and the script does not answer: reload the page with the
 player (F5), restart the browser, or install the script again if it was removed. The same happens on
@@ -472,8 +477,9 @@ does not retry on a timer, but it also tries again by itself when the device cha
 makes CrossFX leave the device to it, so that nothing is processed twice. The notice goes by itself
 when that program ends.
 
-**The speed modes are grey.** No browser script has connected yet: install it with Settings >
-Browser > *Install the browser script…* (or the button that a click on a grey mode offers), press
+**The speed modes are grey.** No browser script has connected yet: install it with Menu (the three
+lines next to the CrossFX name) > Settings > Browser > *Install the browser script…* (or the button
+that a click on a grey mode offers; the tip on a grey mode names the same way), press
 *Install* in the manager, and open a page with a player. They are ordinary buttons as soon as the
 script has connected once. If they were ordinary before, the script no longer answers: reload the
 page with the player (F5), close the browser completely and open it again, or install the script
