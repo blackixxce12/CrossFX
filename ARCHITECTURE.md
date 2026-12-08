@@ -1857,7 +1857,16 @@ point says otherwise; what is different on Windows is in
   the rest by name, then the user's own presets by name; a user's copy of a factory preset keeps
   the factory one's place.
 - **Frame-rate-independent visualizer decay.** The original decays its bars once per timer tick;
-  CrossFX decays by elapsed time, so the animation looks the same at 60 and 165 Hz.
+  CrossFX decays by elapsed time, so the animation looks the same at 60 and 165 Hz. Its steps lie
+  on a clock of their own (`crossfx-ui`'s `widgets/cadence.rs`), thirty a second as in the
+  original (`FxVisualizer.cpp:58`): an even grid that a late wake or a frame painted for something
+  else does not move, and the window paints a frame when a step is due and not in between. Up to
+  1.1.2 it painted sixty and let every second one step, and a frame that found the meters unchanged
+  waited a thirtieth instead of a sixtieth, so twice a second a step came 50 to 60 ms late. On
+  Windows the grid is the whole number of the display's refreshes nearest to a thirtieth of a
+  second (2 at 60 Hz, 3 at 75 Hz, 5 at 144 Hz), each step a quarter into its own, from
+  `DwmGetCompositionTimingInfo`; with two displays DWM speaks of the main one. With the strip at
+  rest the window asks for no frame.
 - **Q multiplier no longer resets the band layout.** Changing the filter width in the original
   silently discards preset-supplied band frequencies and resets the sample rate to 44100 until the
   next buffer. That is a bug; CrossFX only redesigns the coefficients.

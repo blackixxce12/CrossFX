@@ -141,6 +141,16 @@ level of the microphone; if the microphone itself is too quiet or too loud, the 
 offers "Open Windows settings": CrossFX never changes a microphone's level. Settings from 1.0 that
 had the microphone lane switched on bring it up at the first start of 1.1, without asking again.
 
+Settings > Microphone says "The microphone's signal has changed: calibrate again" in place of the
+numbers of the last calibration when the microphone is captured otherwise than it was then (RAW
+now, and Windows' processing then, as with a calibration of 1.0), or when its level in Windows has
+moved by more than 3 dB since; CrossFX only reads that level. The calibration sees the rumble and
+the clipping before CrossFX's own chain touches the sound, so a second calibration does not undo
+the first; it sets the gate for the room as the noise suppression leaves it; it knows a headset,
+and on Windows the array in a laptop, by the device, and waits for a Bluetooth microphone to wake;
+and if the computer played sound during the measurement, the result says so: pause the music and
+the video, and measure again.
+
 SPEED MODES IN THE BROWSER
 
 The speed modes Normal, Slowed, Speed and Slowed + Reverb play tracks in web players slower or
@@ -464,6 +474,16 @@ VB-CABLE это «CABLE Output»); пока тракт работает, эта 
 Если сам микрофон слишком тихий или перегружен, CrossFX скажет об этом и предложит кнопку «Открыть
 параметры Windows». Громкость микрофона CrossFX никогда не меняет. Если в настройках 1.0 тракт
 микрофона был включён, при первом запуске 1.1 он заработает сразу, без нового вопроса.
+
+Если микрофон захватывается не так, как при калибровке (сейчас RAW, а тогда звук обрабатывал
+Windows, как в калибровке 1.0), или его уровень в Windows с тех пор изменился больше чем на 3 дБ,
+«Настройки > Микрофон» вместо цифр последней калибровки пишет «Сигнал микрофона изменился:
+повторите калибровку»; уровень CrossFX только читает. Калибровка видит гул и перегрузку до того, как
+звук пройдёт через цепочку самого CrossFX, поэтому вторая калибровка не отменяет первую; гейт она
+настраивает по шуму комнаты, каким его оставляет подавление шума; гарнитуру, а в Windows и
+микрофон в ноутбуке узнаёт по устройству и дожидается, пока проснётся микрофон Bluetooth; а если
+во время измерения на компьютере что-то играло, результат скажет об этом: поставьте музыку и
+видео на паузу и повторите измерение.
 
 РЕЖИМЫ СКОРОСТИ В БРАУЗЕРЕ
 

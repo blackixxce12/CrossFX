@@ -5,6 +5,86 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+CrossFX 1.1.3 is not out yet. So far: the language is picked from a list, the visualizer moves
+evenly on half the frames, a click where the mouse already stood counts after Alt+Tab, and the
+microphone calibration judges rumble, clipping, noisy rooms and sound played meanwhile better and
+asks to be run again when the microphone has changed. It reads the settings and files of 1.0,
+1.1.0, 1.1.1 and 1.1.2 as they are, and what it writes stays readable by 1.1.2: every new key is
+written only when it is set.
+
+### Changed
+- **Settings > General: the language is picked from a list.** In place of the two arrows that went
+  through the 31 entries one by one, the same box opens a drop-down with every language under its
+  own name and "System language" first, at every level of "Like the original FxSound LLC". It opens
+  with the current language in view and works without the mouse: Enter, Space, Up or Down opens it,
+  the arrows, Page Up, Page Down, Home and End go through it, Enter or Space picks, and Esc closes
+  the list and not Settings with it.
+- **The microphone calibration measures the rumble before the voice chain.** The share of the sound
+  between 42 and 133 Hz is taken from the microphone as the device delivers it, so the preset that
+  is running no longer hides it from the next calibration. On Windows, CrossFX's echo canceller
+  still takes part of the rumble first.
+- **The microphone calibration counts clipping before everything else.** Clipped samples are
+  counted right after the device's block is decoded, in front of the echo canceller and the volume:
+  those at full scale, and the flat tops of a wave that was cut off below it (five samples or more
+  exactly equal at the top, from -12 dBFS up). A voice cut off behind a microphone volume under
+  100 % now shows "Loud speech is distorted".
+- **The microphone calibration says when sound played on the computer meanwhile.** If the
+  computer's own sound was louder than -50 dBFS for 0.7 seconds during the silence or the speech,
+  the result says "Sound was playing on the computer during the measurement. Pause it and measure
+  again." It stops nothing; Apply and Retry stay. It does not count while the output is headphones
+  or a headset, or the device is muted or at 0 %.
+- **The microphone calibration sets the gate for the room as the gate hears it.** The lowest the
+  gate may open is 4 dB over the room's noise after the noise suppression has taken what it takes
+  (the room less 3, 5 or 8 dB at Mild, Medium or Strong). Only rooms less than 16 dB under your
+  voice change; a quiet room such as a home office keeps what it had. When you have pinned a
+  noise suppression level in Settings, the result shows "Noise suppression: Strong (set in
+  Settings)", and the gate fits the weaker of that level and the proposed one.
+- **The microphone calibration knows a headset and, on Windows, a laptop's own microphone by the
+  device.** A device that is a headset gets the Headset preset and a microphone array on the sound
+  card's own bus gets Laptop Mic, before the measurement says anything. A Bluetooth microphone on
+  Windows gets the five seconds to wake that it already had on Linux, and "no signal" after them.
+  On Linux only the headset is known by the device.
+- **Settings > Microphone asks for a new calibration when the microphone has changed.** The
+  calibration record now keeps whether the capture was RAW and the microphone's level in Windows
+  (`capture_raw` and `device_level_db`, written only when known; 1.1.2 keeps them as keys it does
+  not know). When the capture is the other way, or the level is more than 3 dB off, Settings shows
+  "The microphone's signal has changed: calibrate again" in place of the last calibration's
+  numbers. A calibration made before 1.1.0 stands for a capture with Windows' processing, so it
+  asks for a new one as soon as the microphone is captured RAW; one made by 1.1.0 to 1.1.2, which
+  has neither key, is left alone, and so is any while the capture is not yet known. CrossFX only
+  reads the microphone's level, and never writes it.
+
+### Fixed
+- **The visualizer's steps came unevenly, and with twice the frames they needed.** The strip steps
+  thirty times a second, but the window painted sixty frames a second and every second one was a
+  step; a frame that found the engine's meters unchanged was followed by a wait of a thirtieth
+  instead of a sixtieth, so twice a second a step came 50 to 60 ms after the one before, and in the
+  comparison with FxSound 1 % of the pictures were 56 ms or more apart where 33 is meant. The steps
+  now lie on a grid of their own that a late wake or a frame painted for something else does not
+  move, and the window paints a frame when a step is due and not in between: thirty frames a
+  second instead of sixty. On Windows the grid is the nearest whole number of the display's
+  refreshes (2 at 60 Hz, 3 at 75 Hz, 5 at 144 Hz), each step a quarter into its own. With the
+  strip at rest the window still asks for no frame.
+- **Windows: after Alt+Tab a click where the mouse already stood did nothing.** With the mouse at
+  rest, every click was lost until the mouse had moved: Windows sends the window a "mouse left"
+  message when it is switched away, the toolkit under CrossFX forgets the pointer's place on it
+  and drops a button it has no place for, and the move that Windows makes up on the return is
+  taken for no change. CrossFX now sends the window a move by one pixel and back before such a
+  press. A press made while another button is held, by touch or by pen, or the press that itself
+  makes the window active (the first click on an inactive window) is left as it was.
+- **A second microphone calibration could bring the rumble back.** The high-pass it proposed
+  followed the rumble the running preset left, so a calibration made with the first one's preset
+  found less to cut and undid it.
+- **The calibration's gate cut word endings in noisy rooms.** It was set 4 dB over the room's noise
+  as measured before the noise suppression, and the voice chain leaves the noise lower than that, so
+  the gate stayed shut over the quiet ends of words.
+- **Clipping behind a microphone volume under 100 % was not seen by the calibration.**
+- **Windows: a Bluetooth microphone was measured before it was awake.** The calibration went on
+  after 2.5 seconds with whatever the microphone had sent by then, which may be nothing. It now
+  waits five seconds for a signal, as on Linux, and says "no signal" if none comes.
+
 ## [1.1.2] — 2026-12-08
 
 CrossFX 1.1.2 is a release of fixes. On Windows a steady tone keeps its pitch, the beginning of a

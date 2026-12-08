@@ -53,7 +53,8 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
   chat's microphone on Headset, all at the same time.
 - **Stays out of the way.** Closing the window leaves CrossFX processing from the tray; it starts
   with your session if you ask, it has global keyboard shortcuts for the commands you use most if
-  you set them, and it speaks 30 languages, the interface following your system's.
+  you set them, and it speaks 30 languages, the interface following your system's until you pick
+  another from the list under Settings > General.
 - **Private.** No telemetry. CrossFX contacts nothing on the network, except GitHub to look for a
   newer version, if you allow it, and then it sends nothing about you or your computer.
 
@@ -282,8 +283,18 @@ its recording side.
   Windows' own processing such as Voice Clarity, so that the voice preset does the work. The voice
   may be quieter than in 1.0 and the room's noise louder: raise the preset's makeup gain, or run the
   calibration again. **If you calibrated the microphone in 1.0, calibrate it again**: that
-  calibration was measured with Windows' processing. Applications that record the microphone
-  themselves still get Windows' processing.
+  calibration was measured with Windows' processing, and Settings > Microphone says "The
+  microphone's signal has changed: calibrate again" in place of its numbers until you do. It says
+  the same when the microphone's level in Windows has moved by more than 3 dB since. CrossFX only
+  reads that level. Applications that record the microphone themselves still get Windows'
+  processing.
+- **What the calibration reads for itself.** It sees the rumble and the clipping before CrossFX's
+  own chain touches the sound, so a second calibration does not undo the first, and a voice cut
+  off behind a microphone volume under 100 % is found. It sets the gate for the room as the noise
+  suppression leaves it, and shows the suppression level you pinned in Settings. It knows a
+  headset, and on Windows the array in a laptop, by the device, and waits for a Bluetooth
+  microphone to wake. If the computer played sound meanwhile, the result says so: pause the music
+  and the video, and measure again.
 - **From a 1.0 settings file** in which a microphone was switched on once and "Microphone
   processing" turned off later, the processing starts at once at the first start of 1.1, on the
   microphone it remembers, with echo cancellation. Pick **Off** under Settings > Microphone to stop
