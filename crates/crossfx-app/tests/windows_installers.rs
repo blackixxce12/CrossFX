@@ -1611,9 +1611,9 @@ const LOCAL_SCRATCH: [(&str, &str, &str); 5] = [
         "with_extension(\"toml.tmp\")",
     ),
     (
-        "fxsound-level.toml.tmp",
-        "crates/crossfx-audio/src/wasapi/level.rs",
-        "with_extension(\"toml.tmp\")",
+        ".fxsound-level.toml.4242.0.tmp",
+        "crates/crossfx-core/src/atomic.rs",
+        "\".{stem}.{}.{}.tmp\"",
     ),
     (
         "claimed-defaults.toml.tmp",

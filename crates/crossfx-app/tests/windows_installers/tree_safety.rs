@@ -309,12 +309,6 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
         "test devnodes in FxSound's and CrossFX's spellings",
     ),
     (
-        "crates/crossfx-audio/src/wasapi/level.rs",
-        Rule::Place,
-        1,
-        "a test of CrossFX's own state file fxsound-level.toml in local_dir(), not the original's",
-    ),
-    (
         "crates/crossfx-audio/src/wasapi/original.rs",
         Rule::Place,
         2,

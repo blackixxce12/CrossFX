@@ -61,7 +61,7 @@ pub const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long after Start a microphone not known to be a Bluetooth one is waited for while it sends
 /// digital zeros. Less than the three seconds the page asks the user to be quiet for: from one with
 /// a gate the first sound is the user's own, and is not to be taken for the room.
-const ZEROS_WAIT: Duration = Duration::from_millis(2500);
+pub const ZEROS_WAIT: Duration = Duration::from_millis(2500);
 
 /// How long "Analysing…" stays up. The arithmetic takes microseconds; a page that flashed past
 /// in one frame would read as a glitch between the last measurement and the result.

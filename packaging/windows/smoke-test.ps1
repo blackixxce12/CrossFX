@@ -406,7 +406,7 @@ $localKept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.tom
 # CrossFX's scratch files (<name>.toml.tmp, and .<name>.<pid>.<n>.tmp from crossfx_core::atomic), left
 # when CrossFX is killed between a write and its rename: its own, whatever file they were for, so
 # a real uninstall removes them (*.tmp) and an upgrade keeps them as it keeps everything.
-$localScratch = @('guard-restart.toml.tmp', 'fxsound-level.toml.tmp', 'claimed-defaults.toml.tmp', 'fxvad-defaults-done.toml.tmp', '.browser.toml.4242.0.tmp')
+$localScratch = @('guard-restart.toml.tmp', '.fxsound-level.toml.4242.0.tmp', 'claimed-defaults.toml.tmp', 'fxvad-defaults-done.toml.tmp', '.browser.toml.4242.0.tmp')
 $localRemoved += $localScratch
 $localMarker = "written by the smoke test`n"
 
