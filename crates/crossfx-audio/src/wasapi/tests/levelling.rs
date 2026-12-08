@@ -1483,6 +1483,135 @@ fn the_default_on_the_levelled_device_itself_is_no_louder() {
     }
 }
 
+/// The levelled speakers, down and waiting for a silence: picked in Windows with a ranking that
+/// leaves the default there, or after a start with another program playing to them.
+fn waiting(picked: bool) -> Desk {
+    let (mut desk, _) = levelled();
+    if picked {
+        desk.h.send(UiToAudio::SetDevicePriority {
+            direction: OUT,
+            names: vec![speakers().id],
+            new_devices_first: false,
+        });
+        desk.pick_in_windows(&speakers());
+    } else {
+        desk.quit();
+        desk = desk.next(&StartOptions::default());
+        desk.h.fake().playing.insert(speakers().id, vec![77]);
+        desk.h.start();
+    }
+    desk.play(1.0, 0.3);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+    desk
+}
+
+#[test]
+fn a_device_turned_to_100_percent_and_down_by_hand_stays_down() {
+    for picked in [true, false] {
+        let mut desk = waiting(picked);
+        desk.move_real(100.0);
+        desk.play(4.0, 0.0);
+        assert_eq!(desk.level(&speakers().id).master, 0.0);
+        desk.move_real(20.0);
+        desk.h.fake().playing.clear();
+        for peak in [0.0, 0.3, 0.0] {
+            desk.play(5.0, peak);
+            let real = desk.level(&speakers().id).master;
+            assert!(near(real, -23.97), "{picked}: {real}");
+            assert!(near(desk.heard(), -23.97), "{picked}: {}", desk.heard());
+        }
+        desk.quit();
+        assert!(near(desk.music(), -23.97), "{picked}");
+    }
+}
+
+#[test]
+fn a_device_moved_just_before_the_beat_is_not_put_back() {
+    for percents in [[10.0, 5.0], [100.0, 10.0], [50.0, 20.0]] {
+        let mut desk = waiting(true);
+        for percent in percents {
+            // Windows' notification is not here yet.
+            desk.set(&speakers().id, at(percent, -65.0, 0.0));
+            desk.play(5.0, 0.0);
+            let real = desk.level(&speakers().id).master;
+            assert!(near(real, at(percent, -65.0, 0.0).master), "{real}");
+            desk.h.event(Event::RealVolume);
+            assert!(near(desk.heard(), real), "{}", desk.heard());
+        }
+    }
+}
+
+#[test]
+fn a_device_back_from_0_percent_is_as_loud_as_it_stands() {
+    let half = at(50.0, -65.0, 0.0).master;
+    for picked in [true, false] {
+        // The slider too is turned down by some, which is kept.
+        for lane in [0.0, -10.0] {
+            let mut desk = waiting(picked);
+            let mut slider = at(20.0, -96.0, 0.0);
+            slider.master += lane;
+            slider.channels = vec![slider.master; 2];
+            slider.scalar = self::slider(slider.master, -96.0, 0.0);
+            desk.set(&fxsound().id, slider);
+            desk.h.event(Event::Volume(OUT));
+            for _ in 0..2 {
+                desk.move_real(0.0);
+                desk.play(5.0, 0.0);
+                assert_eq!(desk.heard(), f32::NEG_INFINITY);
+                desk.move_real(50.0);
+                assert!(near(desk.heard(), half + lane), "{}", desk.heard());
+                assert!(near(desk.level(&fxsound().id).master, half + lane));
+            }
+            desk.play(2.0, 0.3);
+            desk.quit();
+            assert!(near(desk.music(), half + lane), "{}", desk.music());
+        }
+    }
+}
+
+#[test]
+fn a_device_lowered_to_0_percent_by_crossfx_is_as_loud_as_it_is_turned_up_to() {
+    let half = at(50.0, -65.0, 0.0).master;
+    for anew in [false, true] {
+        // Windows' slider is at 0 % as the speakers are picked, or as CrossFX quits.
+        let (mut desk, _) = levelled();
+        desk.slide(0.0);
+        desk.play(1.2, 0.3);
+        if anew {
+            desk.quit();
+            desk = desk.next(&StartOptions::default());
+            desk.h.fake().playing.insert(speakers().id, vec![77]);
+            desk.h.start();
+        } else {
+            desk.h.send(UiToAudio::SetDevicePriority {
+                direction: OUT,
+                names: vec![speakers().id],
+                new_devices_first: false,
+            });
+            desk.pick_in_windows(&speakers());
+        }
+        desk.play(5.0, 0.0);
+        assert_eq!(desk.level(&speakers().id).scalar, 0.0);
+        assert_eq!(desk.heard(), f32::NEG_INFINITY);
+        desk.move_real(50.0);
+        desk.play(2.0, 0.3);
+        assert!(near(desk.heard(), half), "{anew}: {}", desk.heard());
+        desk.quit();
+        assert!(near(desk.music(), half), "{anew}: {}", desk.music());
+    }
+}
+
+#[test]
+fn a_slider_at_0_percent_stays_silent_as_the_device_is_moved() {
+    let mut desk = waiting(false);
+    desk.slide(0.0);
+    for percent in [50.0, 0.0, 80.0, 100.0] {
+        desk.move_real(percent);
+        desk.play(5.0, 0.0);
+        assert!(desk.heard() < -60.0, "{percent}: {}", desk.heard());
+    }
+}
+
 #[test]
 fn a_virtual_device_that_goes_leaves_the_levelled_one_down() {
     for told in [true, false] {

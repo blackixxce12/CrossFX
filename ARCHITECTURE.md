@@ -898,8 +898,9 @@ virtual device is set to that and read back. The real device goes up before the 
 Windows' default is on the virtual device already and nobody plays to the real one. Otherwise it
 stays down, the lane plays louder than the slider by the difference, which sounds the same, and the
 device goes up in the first silence. Until then the slider turned up further raises the real device,
-and the real device moved by hand moves the slider. If the virtual device does not take its level,
-the real one stays down. "Stop" in Settings > Audio (`UiToAudio::StopLevelling`) lowers the real
+and the real device moved by hand moves the slider; turned to its full level and down again by hand,
+it stays down. If the virtual device does not take its level, the real one stays down.
+"Stop" in Settings > Audio (`UiToAudio::StopLevelling`) lowers the real
 device to what is heard, sets the virtual one to 100 % and forgets the device.
 
 The devices that are not levelled share one level of the virtual device. Before a levelled device

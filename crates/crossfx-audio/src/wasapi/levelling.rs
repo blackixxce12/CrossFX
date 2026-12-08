@@ -62,7 +62,8 @@
 //! makes up for the difference ([`LaneGain::make_up`]), which sounds the same. It goes up in the
 //! first silence in which nobody else plays there, with the lane's gain down first as in the click's
 //! steps 2 and 3. Until then, the slider turned up further than the lane can make up for raises the
-//! real device by the rest, and a real device moved by hand moves the slider along.
+//! real device by the rest, and a real device moved by hand moves the slider along. Moved by hand to
+//! its full level it is up, and turned down after that it stays there.
 //!
 //! A virtual device that does not take its level, or cannot be read, has the real one stay down: the
 //! two then are as before "Level". Only if that one cannot be lowered either is the lane not
@@ -172,6 +173,10 @@ pub(super) struct LaneGain {
     on: Option<(String, String)>,
     /// Where that real device stood last, in decibels from its full level.
     stood: f32,
+    /// What the lane itself takes off the sound, in decibels, and the virtual device's level CrossFX
+    /// left with it. The two devices at the bottom of their ranges do not tell it any more. It holds
+    /// while the virtual device stands there.
+    part: Option<(f32, f32)>,
     /// The running stream's real device has been left: what it plays at says nothing any more.
     left: bool,
     /// The beats the lane has been silent for.
@@ -230,12 +235,20 @@ impl LaneGain {
     /// The lane is on no levelled device.
     fn leave(&mut self) {
         (self.on, self.make_up, self.raising) = (None, None, Raising::No);
+        self.part = None;
     }
 
     /// The real device stands `stood` decibels from its full level, and the lane makes up for it.
+    /// One that is up has nothing to wait for: turned down after that, it stays there.
     fn make_up_for(&mut self, stood: f32) {
+        if (stood - self.stood).abs() > SAME {
+            self.part = None;
+        }
         self.stood = stood;
         self.make_up = (stood < -SAME).then_some(-stood);
+        if self.make_up.is_none() {
+            self.raising = Raising::No;
+        }
     }
 }
 
@@ -911,11 +924,7 @@ impl<S: System> Engine<S> {
         }
         // A device moved by hand while it was up is heard below the slider: that goes along.
         if self.set_virtual_device(capture, device.level.min(0.0)) {
-            self.make_up_as_it_stands(render);
-            self.lane_gain.raising = match self.lane_gain.make_up {
-                Some(_) => Raising::InSilence,
-                None => Raising::No,
-            };
+            self.wait_for_a_silence(capture, render);
         } else if let Some(now) = self.level_of(capture) {
             self.lane_gain.make_up_for(device.stands);
             self.lane_gain.make_up = Some(lane - full(now.master)).filter(|by| *by > SAME);
@@ -1113,9 +1122,23 @@ impl<S: System> Engine<S> {
             return;
         }
         self.lower(render);
+        self.wait_for_a_silence(capture, render);
+    }
+
+    /// The real device `render` has been lowered to what is heard, and `capture` set to that: the
+    /// lane makes up for it, and it goes up in a silence.
+    fn wait_for_a_silence(&mut self, capture: &str, render: &str) {
         self.make_up_as_it_stands(render);
-        if self.lane_gain.make_up.is_some() {
-            self.lane_gain.raising = Raising::InSilence;
+        if self.lane_gain.make_up.is_none() {
+            return;
+        }
+        self.lane_gain.raising = Raising::InSilence;
+        // Both at the bottom: whoever turns the real device up from there says how loud it is.
+        if let (Some(slider), Some(real)) = (self.level_of(capture), self.level_of(render))
+            && slider.slider() <= INAUDIBLE
+            && real.is_lowest()
+        {
+            self.lane_gain.part = Some((full(slider.master), 0.0));
         }
     }
 
@@ -1178,8 +1201,18 @@ impl<S: System> Engine<S> {
 
     /// The real device stays where it is for some more seconds.
     fn not_now(&mut self, render: &str) {
-        self.make_up_as_it_stands(render);
         self.lane_gain.raising = Raising::InSilence;
+        if self.level_of(render).is_some() {
+            if self.lane_gain.make_up.is_none() {
+                self.lane_gain.make_up_for(self.lane_gain.stood);
+            }
+            // One moved a moment ago, before Windows' notification is here, is not put back.
+            self.real_device_moved();
+            self.make_up_as_it_stands(render);
+        } else {
+            // It may be up.
+            self.lane_gain.make_up = None;
+        }
         self.lane_gain.silent = NOT_NOW;
         self.follow_volume(DeviceDirection::Output);
     }
@@ -1256,9 +1289,6 @@ impl<S: System> Engine<S> {
             log::warn!("output lane: {render} does not follow the slider ({written:?})");
         }
         self.lane_gain.make_up_for(now.below());
-        if self.lane_gain.make_up.is_none() {
-            self.lane_gain.raising = Raising::No;
-        }
     }
 
     /// The real device's volume has changed. One the lane makes up for, moved by somebody else, has
@@ -1277,7 +1307,9 @@ impl<S: System> Engine<S> {
         if (stands - self.lane_gain.stood).abs() <= SAME {
             return;
         }
-        let lane = (full(level.master) + make_up).min(0.0);
+        let part = self.lane_gain.part.take();
+        let part = part.filter(|(left, _)| (full(level.master) - left).abs() <= SAME);
+        let lane = part.map_or((full(level.master) + make_up).min(0.0), |(_, lane)| lane);
         let heard = if real.scalar <= 0.0 {
             BOTTOM
         } else {
@@ -1286,6 +1318,8 @@ impl<S: System> Engine<S> {
         self.lane_gain.stood = stands;
         if self.set_virtual_device(&capture, heard) {
             self.lane_gain.make_up_for(stands);
+            let left = self.level_of(&capture);
+            self.lane_gain.part = left.map(|left| (full(left.master), lane));
             self.follow_volume(DeviceDirection::Output);
         }
     }
