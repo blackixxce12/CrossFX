@@ -2,13 +2,34 @@
 //! the packets taken into the ring ([`LaneRing::arrived`], [`LaneRing::push`]) and the render step
 //! ([`LaneRing::render`]) — the overflow settled, the device's starvation counted, the silence for
 //! a loopback source that stopped, the priming, the jumps, the write and the drift control's
-//! observation of the fill.
+//! observation of the fill; and, when the device starts late, the way back to the source.
 //!
 //! The stream thread (`super::stream`) runs this between the capture stream and the render stream;
 //! the render stream is reached through [`RenderSide`], so that the simulations in this module's
 //! tests drive the very same render step against simulated clocks, and the lane's chain through
 //! the closure [`LaneRing::render`] is given for the silence it makes up. Everything here runs on
 //! the stream thread under MMCSS, and nothing allocates, locks or panics.
+//!
+//! # A device that starts late
+//!
+//! A device that has slept — a laptop's codec after hours of silence, a Bluetooth headset — may
+//! take nothing for a while after its stream was started, and then several periods in quick
+//! succession. The sound recorded meanwhile is the beginning of what the user started, and it is
+//! played, not jumped over:
+//!
+//! * From [`LATE_PERIODS`] without a pass on, and until [`START_SECONDS`] after the first, the
+//!   device's buffer is given all the ring holds beyond its target, up to the buffer's room, so
+//!   that the quick passes find enough. A buffer found empty in that time is no reason to jump.
+//! * The latency this leaves is worked off afterwards ([`CatchUp`]) by cuts of [`SHORTEST_CUT`] to
+//!   [`LONGEST_CUT`], each where the sound goes on as it did (`FrameRing::shorten`), no faster than
+//!   one part in [`CUT_EVERY`]: 300 ms are gone in about two seconds, without a change of pitch and
+//!   without a hole. The drift control waits meanwhile. The cuts are counted as dropped frames, and
+//!   all of them as one jump.
+//! * A source that has stopped, or delivers silence, plays to its end first, and the silence after
+//!   it takes the rest: none is made up before the ring is down to its fill, and silent packets
+//!   ([`SILENT_SECONDS`] after the last sound) are left out until then. The lane does not go idle on
+//!   a sound nobody has heard yet, for up to [`LATEST_START`].
+//! * What the ring and the buffer cannot hold is dropped, the oldest first, as ever.
 //!
 //! The lane's time line is in seconds from the stream's start (`f64`): the stream thread reads its
 //! clock once a wake and hands the time in.
@@ -155,6 +176,12 @@ pub(crate) struct LaneRing {
     /// Frames of silence to go into the ring before the packet that just came: the length of the
     /// loopback packets its stamp says were lost right before it ([`Self::take_lost`]).
     lost: usize,
+    /// The render stream has just been started.
+    start: Option<Start>,
+    /// The lane is catching up.
+    behind: Option<CatchUp>,
+    /// When a device that started late did: the second without a sound runs from then.
+    began: f64,
 }
 
 /// The oldest a capture packet's time stamp is believed to be, in seconds: older than the capture
@@ -164,6 +191,53 @@ const OLDEST_STAMP: f64 = 1.0;
 /// The most device passes one wake counts: a thread that was away for longer finds the pass
 /// clock's gap rule starting it again anyway (`PacketClock`).
 const MOST_PASSES: usize = 8;
+
+/// How many of its periods after the stream's start a device that has taken none is late: one that
+/// starts at once takes its first within one.
+const LATE_PERIODS: f64 = 2.0;
+
+/// How long after its first pass a device is taken to have started, in seconds.
+const START_SECONDS: f64 = 0.1;
+
+/// The longest the lane keeps a sound that has ended for a device that has not started, in seconds.
+const LATEST_START: f64 = 3.0;
+
+/// The shortest and the longest cut of a catch-up, in seconds.
+const SHORTEST_CUT: f64 = 0.01;
+const LONGEST_CUT: f64 = 0.03;
+
+/// The sound played from one cut on before the next, in lengths of that cut.
+const CUT_EVERY: f64 = 6.0;
+
+/// How alike a cut's two sides are to be (`FrameRing::shorten`), and how long one that is not is put
+/// off at most, in seconds: noise is never alike.
+const ALIKE: f32 = 0.7;
+const PUT_OFF: f64 = 0.03;
+
+/// How long after the last sound the source's silent packets are its pause, not its rhythm, in
+/// seconds.
+const SILENT_SECONDS: f64 = 0.1;
+
+/// A render stream's start, until its device has settled into its pace (module docs, "A device that
+/// starts late").
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    at: f64,
+    /// When the device was first seen to have taken something.
+    first: Option<f64>,
+    /// It took nothing for [`LATE_PERIODS`].
+    late: bool,
+}
+
+/// The lane plays behind its source, by what a device that started late left (module docs, "A
+/// device that starts late").
+#[derive(Debug, Clone, Copy, Default)]
+struct CatchUp {
+    /// When the next cut may be made.
+    next: f64,
+    /// One has been: the catch-up is counted as a jump.
+    counted: bool,
+}
 
 impl LaneRing {
     /// The ring of a `direction` lane whose streams run at `rate` with `channels` channels, held
@@ -206,6 +280,9 @@ impl LaneRing {
             awaiting: 0,
             awaiting_since: 0.0,
             lost: 0,
+            start: None,
+            behind: None,
+            began: 0.0,
         }
     }
 
@@ -319,10 +396,15 @@ impl LaneRing {
             }
             self.last_sound = now;
         }
-        if self.idle {
+        // A pause of the source's while the lane is behind it: what it lasts is caught up.
+        let left_out = self.behind.is_some()
+            && now - self.last_sound > SILENT_SECONDS
+            && self.drift.backlog((self.ring.len() + frames) as f64) > 0.0;
+        if self.idle || left_out {
             self.lost = 0;
+            return None;
         }
-        (!self.idle).then_some(fade_in)
+        Some(fade_in)
     }
 
     /// The frames of silence to run through the chain into the ring ([`Self::push`]) before the
@@ -346,7 +428,11 @@ impl LaneRing {
     /// Go idle a second without a sound, whether silent packets came meanwhile or none did
     /// (`super::stream`, "Idle"), and say whether the lane is idle.
     pub(crate) fn settle_idle(&mut self, now: f64) -> bool {
-        if !self.idle && now - self.last_sound >= IDLE_AFTER.as_secs_f64() {
+        let unheard = self.start.is_some_and(|start| {
+            start.late && start.first.is_none() && now - start.at < LATEST_START
+        });
+        let since = now - self.last_sound.max(self.began);
+        if !self.idle && !unheard && since >= IDLE_AFTER.as_secs_f64() {
             self.idle = true;
         }
         self.idle
@@ -437,6 +523,85 @@ impl LaneRing {
         }
     }
 
+    /// Follow the render stream's start, with the device seen to have `taken` something since the last
+    /// write or not, and say whether it is still starting (module docs, "A device that starts
+    /// late").
+    fn starting(&mut self, taken: bool, now: f64) -> bool {
+        let late = LATE_PERIODS * self.targets.period as f64 / f64::from(self.rate.max(1));
+        let Some(start) = self.start.as_mut() else {
+            return false;
+        };
+        if start.first.is_none() {
+            // Whether it took nothing, or the thread was kept in the stream's start meanwhile.
+            start.late |= now - start.at >= late;
+            if taken {
+                start.first = Some(now);
+                if start.late {
+                    self.began = now;
+                }
+            }
+        }
+        if start.late {
+            self.behind.get_or_insert_default();
+        }
+        if start
+            .first
+            .is_some_and(|first| now - first >= START_SECONDS)
+        {
+            self.start = None;
+        }
+        self.start.is_some()
+    }
+
+    /// Catch up with the source, after a write that left `held` frames in the device's buffer (module
+    /// docs, "A device that starts late").
+    fn catch_up(&mut self, shared: &StreamShared, now: f64, held: usize, quiet: bool) {
+        if self.start.is_some() || !self.primed {
+            return;
+        }
+        let Some(behind) = self.behind.as_mut() else {
+            return;
+        };
+        let rate = f64::from(self.rate.max(1));
+        let in_flight = self.packets.in_flight(
+            self.passes.due().map_or(now, |pass| pass.min(now)),
+            self.targets.packet,
+            self.rate,
+        );
+        let over = held.saturating_sub(self.targets.padding);
+        let backlog = self
+            .drift
+            .backlog((self.ring.len() + over) as f64 + in_flight);
+        if backlog <= 0.0 {
+            self.behind = None;
+            if !quiet && !self.paused {
+                self.drift.reset_where_put();
+                (self.awaiting, self.awaiting_since) = (self.resume_after(), now);
+            }
+            return;
+        }
+        // A source that has stopped, or delivers silence, plays to its end.
+        let silent = now - self.last_sound > 1.5 * self.targets.packet as f64 / rate;
+        if quiet || self.paused || silent || now < behind.next {
+            return;
+        }
+        let longest = (LONGEST_CUT * rate).min(backlog) as usize;
+        let shortest = ((SHORTEST_CUT * rate) as usize).min(longest);
+        let least = if now < behind.next + PUT_OFF {
+            ALIKE
+        } else {
+            -1.0
+        };
+        let cut = self.ring.shorten(shortest, longest, least);
+        if cut > 0 {
+            behind.next = now + CUT_EVERY * cut as f64 / rate;
+            shared.dropped.fetch_add(cut as u64, Ordering::Relaxed);
+            if !std::mem::replace(&mut behind.counted, true) {
+                shared.jumps.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// When the render device last took a period, as far as the wakes say; `now` before it has
     /// taken one.
     fn last_pass(&self, now: f64) -> f64 {
@@ -465,7 +630,9 @@ impl LaneRing {
                 self.playing = false;
                 self.passes.forget();
                 self.left = 0;
+                self.start = None;
             }
+            self.behind = None;
             self.ring.clear();
             self.primed = false;
             self.packets.forget();
@@ -477,18 +644,26 @@ impl LaneRing {
             return Ok(());
         }
         let padding = render.padding()?;
+        let taken = self.left > padding;
         self.count_passes(padding, now);
+        let starting = self.starting(taken, now);
         // The device played all it was given before the thread came back to it
         // (`super::ring::device_starved`): counted apart from the ring's own underruns.
         let starved = device_starved(self.playing, self.primed, padding);
         if starved {
             shared.starved.fetch_add(1, Ordering::Relaxed);
+            if starting {
+                // What it left in the ring is the beginning of the sound.
+                self.behind.get_or_insert_default();
+            }
         }
+        let starved = starved && !starting;
+        let late = self.start.is_some_and(|start| start.late);
         let free = render.buffer().saturating_sub(padding);
         let want = self.targets.padding.saturating_sub(padding).min(free);
         // The packets this wake brought at once, towards the lift (`DriftControl::delivered`).
         let drained = if self.gapped { 0 } else { self.drained };
-        if drained > 0 && !starved {
+        if drained > 0 && !starved && !late {
             self.drift.delivered(drained);
         }
         (self.drained, self.gapped) = (0, false);
@@ -593,7 +768,7 @@ impl LaneRing {
                 self.told(shared, told);
                 self.paused = false;
                 (self.silence, self.newest) = (0, 0);
-                if excess <= present + self.targets.packet / 8 {
+                if excess <= present + self.targets.packet / 8 && self.behind.is_none() {
                     self.drift.reset_resumed();
                 }
                 // A jump at this write lands by the frames in flight as the clock now reads them.
@@ -632,7 +807,11 @@ impl LaneRing {
             // The start of a sound keeps what the ring holds, up to the band, so that the device
             // starts at the first frame of the chain's fade in rather than part-way up it; a ring
             // primed again after it ran dry is set to its target (`FrameRing::prime`).
-            let slack = if self.fading_in { self.targets.band } else { 0 };
+            let slack = match (self.fading_in, self.is_loopback()) {
+                (true, true) => self.targets.whole_start(),
+                (true, false) => self.targets.band,
+                (false, _) => 0,
+            };
             if !self.ring.prime(keep, slack) {
                 shared.publish_ring(
                     self.drift.ppm(),
@@ -649,6 +828,11 @@ impl LaneRing {
             }
         }
         let mut landed = None;
+        let want = if late {
+            want.max(self.ring.len().saturating_sub(ahead as usize).min(free))
+        } else {
+            want
+        };
         if want > 0 {
             let short = render.write_from(&mut self.ring, want, self.drift.ratio())?;
             self.left += want;
@@ -656,7 +840,12 @@ impl LaneRing {
                 shared.underruns.fetch_add(short as u64, Ordering::Relaxed);
                 shared.resyncs.fetch_add(1, Ordering::Relaxed);
                 self.primed = false;
-            } else if !quiet && !starved && !self.paused && self.awaiting == 0 {
+            } else if !quiet
+                && !starved
+                && !self.paused
+                && self.awaiting == 0
+                && self.behind.is_none()
+            {
                 // The fill with the frames in flight (`super::ring`, "What the fill is read as"),
                 // read at the device's last pass: the wake's own lateness is no fill. A ring kept
                 // at its target with silence says nothing of the clocks: the offset is held while
@@ -679,7 +868,8 @@ impl LaneRing {
                 }
             }
         }
-        let fill = if quiet || !self.primed {
+        self.catch_up(shared, now, padding + want, quiet);
+        let fill = if quiet || !self.primed || self.behind.is_some() {
             self.ring.len() as f64
         } else {
             landed.unwrap_or_else(|| self.drift.fill())
@@ -688,6 +878,12 @@ impl LaneRing {
         if !self.playing {
             render.start()?;
             self.playing = true;
+            // A microphone's words are not kept for a cable that starts late.
+            self.start = self.is_loopback().then_some(Start {
+                at: now,
+                first: None,
+                late: false,
+            });
         }
         Ok(())
     }
@@ -700,8 +896,6 @@ mod tests {
 
     use super::super::ring::{HALF_TAPS, HISTORY_FRAMES, MAX_PPM, STROLL_PPM, quantum_frames};
     use super::*;
-
-    mod replay;
 
     /// A deterministic number in `0.0..1.0` for `n` and `salt`: the simulations' jitter.
     fn noise(n: u64, salt: u64) -> f64 {
@@ -725,6 +919,8 @@ mod tests {
         last: Cell<Option<f32>>,
         /// The steepest step between two samples played.
         steepest: Cell<f32>,
+        /// Every sample written, in its order.
+        played: RefCell<Vec<f32>>,
         /// Before every write, the frames written so far and how far into the source the lane
         /// had read for them, by the ratios alone.
         line: RefCell<Vec<(f64, f64)>>,
@@ -755,6 +951,7 @@ mod tests {
                 let short = ring.pop_into(bytes, frames, ratio);
                 for word in bytes.as_chunks::<4>().0 {
                     let sample = f32::from_le_bytes(*word);
+                    self.played.borrow_mut().push(sample);
                     if let Some(previous) = self.last.get() {
                         self.steepest
                             .set(self.steepest.get().max((sample - previous).abs()));
@@ -827,8 +1024,15 @@ mod tests {
         shifts: Vec<(f64, f64)>,
         /// (at, by): the device's passes from then on come `by` seconds later.
         slips: Vec<(f64, f64)>,
-        /// Run real samples (a 1 kHz sine) through the interpolator, rather than only count.
+        /// The device makes its first pass so many seconds after its stream was started, and
+        /// then so many more half a millisecond apart.
+        late: (f64, usize),
+        /// The render buffer, in periods.
+        buffer: usize,
+        /// Run real samples (`source`) through the interpolator, rather than only count.
         audio: bool,
+        /// The source's sound at a time, in seconds.
+        source: fn(f64) -> f64,
     }
 
     impl Scenario {
@@ -852,7 +1056,10 @@ mod tests {
                 early_every: 0,
                 shifts: Vec::new(),
                 slips: Vec::new(),
+                late: (0.0, 0),
+                buffer: 4,
                 audio: false,
+                source: |t| (2.0 * PI * 1000.0 * t).sin(),
             }
         }
 
@@ -898,9 +1105,23 @@ mod tests {
         steepest: f32,
         /// [`Device::line`].
         line: Vec<(f64, f64)>,
+        played: Vec<f32>,
+        /// What each step found: its time, and the source's frames recorded by then and not yet
+        /// played, in the ring, the device's buffer and in flight.
+        behind: Vec<(f64, f64)>,
     }
 
     impl Run {
+        /// The lane's latency from `from` until `to`, in frames, on average.
+        fn latency(&self, from: f64, to: f64) -> f64 {
+            let seen = self
+                .behind
+                .iter()
+                .filter(|seen| (from..to).contains(&seen.0));
+            let (count, sum) = seen.fold((0.0, 0.0), |(n, sum), seen| (n + 1.0, sum + seen.1));
+            sum / count
+        }
+
         /// The changes of speed the benchmark's skip detector would count (a tone of 3137 Hz, 8
         /// degrees), from `from` seconds of sound on, and the largest change, in frames: the line
         /// through 50 ms of the sound, carried 75 ms on, misses where the sound then is by more
@@ -1017,7 +1238,10 @@ mod tests {
             early_every,
             shifts,
             slips,
+            late,
+            buffer,
             audio,
+            source,
         } = scenario.clone();
         let targets = Targets::new(quantum_frames(RATE), packet, period);
         let mut lane = LaneRing::new(
@@ -1030,14 +1254,16 @@ mod tests {
         let shared = StreamShared::new(false, 1.0);
         let device = Device {
             padding: Cell::new(0),
-            buffer: 4 * period,
+            buffer: buffer * period,
             playing: Cell::new(false),
             audio,
-            out: RefCell::new(vec![0; 4 * 4 * period]),
+            out: RefCell::new(vec![0; 4 * buffer * period]),
+            played: RefCell::default(),
             last: Cell::new(None),
             steepest: Cell::new(0.0),
             line: RefCell::new(vec![(0.0, 0.0)]),
         };
+        let mut quick = late.1;
         let mut slips = slips.into_iter().peekable();
         let capture_every = packet as f64 / (fs * (1.0 + ppm * 1e-6));
         let render_every = period as f64 / fs;
@@ -1121,7 +1347,9 @@ mod tests {
                 let at = render_wakes.partition_point(|&queued| queued <= wake);
                 render_wakes.insert(at, wake);
                 let slip = slips.next_if(|&(at, _)| at <= t).map_or(0.0, |(_, by)| by);
-                next_pass = Some(t + render_every + slip);
+                let every = if quick > 0 { 0.000_5 } else { render_every };
+                quick = quick.saturating_sub(1);
+                next_pass = Some(t + every + slip);
                 continue;
             }
             if t == render_wake {
@@ -1148,7 +1376,7 @@ mod tests {
                 }
                 for (offset, sample) in block.iter_mut().enumerate() {
                     *sample = if audio {
-                        (2.0 * PI * 1000.0 * (produced + offset) as f64 / fs).sin() as f32
+                        source((produced + offset) as f64 / fs) as f32
                     } else {
                         // Anything but silence: a sound.
                         1e-3
@@ -1159,7 +1387,8 @@ mod tests {
                 let recorded = stamps
                     .map(|jitter| (n + 1) as f64 * capture_every + jitter * noise(n, 4) + lead)
                     .map(|at| if lead > 0.0 { at } else { at.min(now) });
-                if lane.arrived(now, recorded, packet, true).is_some() {
+                let sound = block.iter().any(|&sample| sample != 0.0);
+                if lane.arrived(now, recorded, packet, sound).is_some() {
                     // What the chain makes of the silence for packets lost before it, as
                     // `super::super::stream` runs it (`LaneRing::take_lost`).
                     let lost = lane.take_lost();
@@ -1178,10 +1407,13 @@ mod tests {
             })
             .expect("the device takes every write");
             if device.playing.get() {
-                next_pass.get_or_insert(now + render_every);
+                next_pass.get_or_insert(now + late.0.max(render_every));
             } else {
                 next_pass = None;
             }
+            let held = (lane.ring.len() + device.padding.get()) as f64;
+            run.behind
+                .push((now, held + lane.packets.in_flight(now, packet, RATE)));
             let (jumps_now, dropped_now, underruns_now) = (
                 shared.jumps.load(Ordering::Relaxed),
                 shared.dropped.load(Ordering::Relaxed),
@@ -1218,6 +1450,7 @@ mod tests {
         run.dropped = shared.dropped.load(Ordering::Relaxed);
         run.steepest = device.steepest.get();
         run.line = device.line.take();
+        run.played = device.played.take();
         run
     }
 
@@ -1511,14 +1744,16 @@ mod tests {
         // 10 to 30 times the base's, and with bursts of three the offset near the clamp. The
         // output lane's loop learns a difference of 1000 ppm within a quarter of a minute, not
         // within seconds, and every such packet starts it afresh: the packets of 20 ms, whose one
-        // in 37 comes every 0.74 s, leave it a fiftieth of that to learn for longer.
+        // in 37 comes every 0.74 s, leave it a fiftieth of that to learn for longer. And with
+        // bursts of three the silence made up now and then leaves it above its region, from where
+        // it strolls back ([`STROLL_PPM`]): up to 100 ppm off, where it was pulled back before.
         for (burst, packet, period, jitter, ppm, mean_off, spread, worst) in [
             (1, 480, 480, 0.002, 100.0, 15.0, 15.0, 50.0),
             (1, 480, 480, 0.002, -1000.0, 15.0, 15.0, 50.0),
             (1, 960, 144, 0.002, -1000.0, 30.0, 25.0, 100.0),
             (2, 480, 480, 0.003, -1000.0, 15.0, 15.0, 75.0),
-            (3, 480, 480, 0.003, 100.0, 100.0, 25.0, 200.0),
-            (3, 480, 480, 0.003, -1000.0, 100.0, 25.0, 200.0),
+            (3, 480, 480, 0.003, 100.0, 100.0, 45.0, 200.0),
+            (3, 480, 480, 0.003, -1000.0, 100.0, 45.0, 200.0),
         ] {
             let case = format!("{burst} x {packet}/{period} at {ppm} ppm, not stamped");
             let mut scenario = Scenario::new(ppm, packet, period, 150.0);
@@ -1966,6 +2201,166 @@ mod tests {
                     assert!(lowest > 240, "{case}: the ring fell to {lowest}");
                 }
             }
+        }
+    }
+
+    /// The output lane, its device's first pass `late` seconds after the stream's start and six more
+    /// right after it, as a codec that has slept wakes.
+    fn slept(late: f64, buffer: usize, source: fn(f64) -> f64, seconds: f64) -> Scenario {
+        let mut scenario = paired(0.0, true, seconds);
+        scenario.late = (late, if late > 0.0 { 6 } else { 0 });
+        (scenario.buffer, scenario.audio, scenario.source) = (buffer, true, source);
+        scenario
+    }
+
+    /// Noise of the same power everywhere, the louder the lower, as music is.
+    fn music(t: f64) -> f64 {
+        (0..40_u64)
+            .map(|n| {
+                let hz = 60.0 * 1.15_f64.powi(n as i32) * (1.0 + 0.1 * noise(n, 5));
+                let beat = 2.0 * PI * (1.0 + 4.0 * noise(n, 6)) * t;
+                (2.0 * PI * (hz * t + noise(n, 7)) + 3.0 * beat.sin()).sin() / hz.powf(0.3)
+            })
+            .sum::<f64>()
+            * 0.2
+    }
+
+    #[test]
+    fn a_device_that_starts_late_plays_the_beginning_of_the_sound() {
+        // A chirp, each moment of it like no other; its first 100 ms against what is played.
+        let chirp = |t: f64| (2.0 * PI * (300.0 * t + 2000.0 * t * t)).sin() * 0.5;
+        for buffer in [4, 10] {
+            for late in [0.0, 0.05, 0.29, 0.7, 2.0] {
+                let case = format!("{late} s late, a buffer of {buffer} periods");
+                let run = simulate(&slept(late, buffer, chirp, 6.0));
+                // What neither the buffer nor the ring could hold is gone: the buffer has the
+                // first of it.
+                let kept = if late < 0.3 { 4800 } else { 480 * buffer };
+                let off = (0..kept)
+                    .map(|n| (f64::from(run.played[n]) - chirp(n as f64 / 48_000.0)).abs())
+                    .fold(0.0, f64::max);
+                println!(
+                    "{case}: {off:.4} off; starved {}, dropped {}, jumps {:?}, dry {:?}",
+                    run.starved, run.dropped, run.jumped_at, run.dry_at
+                );
+                assert!(off < 0.01, "{case}: {off:.3} off the beginning");
+                assert_eq!(run.underruns, 0, "{case}: dry at {:?}", run.dry_at);
+                if late == 0.0 {
+                    assert_eq!((run.starved, run.jumps, run.dropped), (0, 0, 0), "{case}");
+                }
+                if late < 0.3 {
+                    assert!(run.jumps <= 1, "{case}: {:?}", run.jumped_at);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_sound_is_played_whole_by_a_device_that_starts_late() {
+        // 200 ms; then the source stops, or goes on delivering silence.
+        let sound = |t: f64| {
+            if t < 0.2 {
+                (2.0 * PI * (300.0 * t + 2000.0 * t * t)).sin() * 0.5
+            } else {
+                0.0
+            }
+        };
+        for stops in [true, false] {
+            for late in [0.0, 0.05, 0.29, 0.7, 2.0] {
+                let case = format!("{late} s late, the source stops: {stops}");
+                let mut scenario = slept(late, 10, sound, 6.0);
+                if stops {
+                    scenario.gap = Some((0.201, 9.0));
+                }
+                let run = simulate(&scenario);
+                let off = (0..9600)
+                    .map(|n| (f64::from(run.played[n]) - sound(n as f64 / 48_000.0)).abs())
+                    .fold(0.0, f64::max);
+                println!(
+                    "{case}: {off:.4} off; dropped {}, starved {}",
+                    run.dropped, run.starved
+                );
+                assert!(off < 0.01, "{case}: {off:.3} off");
+                assert_eq!(run.underruns, 0, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_that_pauses_while_the_lane_catches_up_loses_nothing_at_once() {
+        // Back before the ring has played out, and after.
+        for (from, to) in [(0.6, 0.7), (0.6, 1.3)] {
+            let mut scenario = slept(0.29, 10, music, 6.0);
+            scenario.gap = Some((from, to));
+            let usual = simulate(&slept(0.0, 10, music, 6.0));
+            let run = simulate(&scenario);
+            let case = format!("quiet from {from} to {to} s");
+            println!("{case}: jumps {:?}, dropped {}", run.jumped_at, run.dropped);
+            assert_eq!((run.underruns, run.starved), (0, 0), "{case}");
+            // The catch-up's cuts alone, counted as one.
+            assert_eq!(run.jumps, 1, "{case}: {:?}", run.jumped_at);
+            let off = run.latency(5.0, 6.0) - usual.latency(5.0, 6.0);
+            assert!(off.abs() < 600.0, "{case}: {off:.0} frames behind");
+        }
+    }
+
+    #[test]
+    fn a_microphone_is_not_kept_for_a_cable_that_starts_late() {
+        let mut scenario = slept(0.29, 10, music, 3.0).on(DeviceDirection::Input);
+        (scenario.lead, scenario.early_every) = (0.0, 0);
+        let run = simulate(&scenario);
+        // One jump back, at the first writes after the cable has started.
+        assert!((1..=2).contains(&run.jumps), "{:?}", run.jumped_at);
+        assert!(run.dropped > 9600, "{} frames dropped", run.dropped);
+    }
+
+    #[test]
+    fn a_catch_up_is_heard_neither_as_a_step_nor_as_a_hole_and_is_soon_over() {
+        let tone: fn(f64) -> f64 = |t| (2.0 * PI * 440.0 * t).sin() * 0.5;
+        let high: fn(f64) -> f64 = |t| (2.0 * PI * 3137.0 * t).sin() * 0.5;
+        for (name, source) in [("440 Hz", tone), ("3137 Hz", high), ("music", music)] {
+            let usual = simulate(&slept(0.0, 10, source, 8.0));
+            let run = simulate(&slept(0.29, 10, source, 8.0));
+            let power = |played: &[f32]| {
+                let sum: f32 = played.iter().map(|sample| sample * sample).sum();
+                10.0 * (sum / played.len() as f32).log10()
+            };
+            // Over 10 ms, the cross-fade's own length: no quieter or louder than the sound is.
+            let levels = |run: &Run| {
+                run.played[4800..4 * 48_000]
+                    .chunks(480)
+                    .map(power)
+                    .fold((f32::MAX, f32::MIN), |(low, high), level| {
+                        (low.min(level), high.max(level))
+                    })
+            };
+            let ((low, high), (lowest, highest)) = (levels(&usual), levels(&run));
+            let (over, _) = run
+                .behind
+                .iter()
+                .rfind(|seen| seen.1 > usual.latency(6.0, 8.0) + 480.0)
+                .expect("behind at first");
+            println!(
+                "{name}: steepest {:.4} against {:.4}; {lowest:.1}..{highest:.1} dB against \
+                 {low:.1}..{high:.1}; dropped {}; over at {over:.2} s; latency {:.0} against {:.0}",
+                run.steepest,
+                usual.steepest,
+                run.dropped,
+                run.latency(6.0, 8.0),
+                usual.latency(6.0, 8.0)
+            );
+            assert!(run.steepest <= usual.steepest * 1.02, "{name}: a step");
+            assert!(
+                lowest > low - 3.0 && highest < high + 3.0,
+                "{name}: the level"
+            );
+            assert_eq!((run.underruns, run.starved, run.jumps), (0, 0, 1), "{name}");
+            assert!((1.5..3.4).contains(over), "{name}: over at {over:.2} s");
+            assert!(
+                (run.latency(6.0, 8.0) - usual.latency(6.0, 8.0)).abs() < 480.0,
+                "{name}: {:.0} frames behind",
+                run.latency(6.0, 8.0)
+            );
         }
     }
 

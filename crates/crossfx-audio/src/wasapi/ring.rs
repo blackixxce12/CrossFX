@@ -18,8 +18,7 @@
 //! position that moves `1 + offset` input frames for every frame it plays, through a polyphase
 //! windowed-sinc interpolator ([`FrameRing::pop_into`]). [`DriftControl`] sets the offset: a PI
 //! controller on the ring's fill, low-passed, against a set point near [`Targets::goal`]. In
-//! steady state the
-//! offset is the two clocks' difference itself — nearly constant, a few ppm of jitter — so the
+//! steady state the offset is the two clocks' difference itself — nearly constant, a few ppm of jitter — so the
 //! fill stands still and nothing is ever skipped or repeated. The offset is held to
 //! ±[`MAX_PPM`]; integration stops while it is held there in the direction of the error (no
 //! wind-up).
@@ -29,8 +28,8 @@
 //! apart than that drifted on until the ring ran dry or overflowed, and every slip was a small
 //! seam in the wave.
 //!
-//! The loop is critically damped (ζ = 1) and its natural frequency starts at
-//! [`OMEGA_FAST`] — a clock mismatch of 5000 ppm moves the fill by under two milliseconds before
+//! The loop is critically damped (ζ = 1). On the microphone's lane and the echo canceller's far end
+//! ([`DriftControl::new`]) its natural frequency starts at [`OMEGA_FAST`] — a clock mismatch of 5000 ppm moves the fill by under two milliseconds before
 //! the integrator has caught it — and settles towards [`OMEGA_SLOW`] over [`ACQUIRE_SECONDS`], so
 //! that once the mismatch is known, wake-up jitter barely moves the offset. The low-pass ahead of
 //! it has a time constant of [`FILTER_SPAN`] over the natural frequency: far enough above the
@@ -42,6 +41,32 @@
 //! the pitch. Found further off — the start of a sound primed with a band to spare — the set point
 //! walks into that region over [`WALK_SECONDS`], never faster than [`SLEW_PPM`], with the walk
 //! fed forward: the pitch never moves by more than that for it.
+//!
+//! # Holding the pitch
+//!
+//! People listen to the output lane, and a change of speed of 100 ppm within a tenth of a second
+//! can be measured in what it plays. So its loop is a calm one ([`DriftControl::calm`]): the
+//! pitch counts, not how soon the fill is back where it was.
+//!
+//! * Its natural frequency starts at [`OMEGA_START`]. Clocks tens of ppm apart move the fill by a
+//!   few frames until the loop has learned them; only when the fill runs away from its set point
+//!   ([`HURRY_FROM`]) does the loop hurry, up to [`OMEGA_FAST`], before the ring runs dry.
+//! * As it narrows, and when it starts afresh, the integral takes over what the error's share of
+//!   the offset was: the offset stays, and what is known of the clocks is not learned twice.
+//! * The region its set point may stay in reaches as high as the start of a sound is primed
+//!   ([`Targets::whole_start`]), and from outside it the set point strolls in, at no more than
+//!   [`STROLL_PPM`] — except from below the lift, where the ring could run dry.
+//! * A step of the fill is no drift: next section.
+//!
+//! # Steps
+//!
+//! Clocks drift; a fill that moves by milliseconds at once was moved by something else: the
+//! capture side's engine hands its packets over a packet earlier or later from now on, or the
+//! device's passes shifted at a hiccup of the engine's. The sound's latency is as it was before, or
+//! changed for good, and pulling the fill back would only bend the pitch for a minute. So a calm
+//! loop holds still while the fill stands off where it stood by [`STEP_SECONDS`] or more — and by
+//! [`STEP_JITTERS`] times its usual jitter — and once it has for [`STEP_HOLD_SECONDS`], the set point
+//! and the low-pass move along ([`DriftControl::stepped`]).
 //!
 //! # What the fill is read as
 //!
@@ -59,6 +84,22 @@
 //! either — the frames in flight are fewer than none when a packet came between the two. The
 //! goal is the ring's target and half a packet, so that the ring itself still swings about its
 //! target.
+//!
+//! # Stamps ahead of their packets
+//!
+//! A packet cannot come before it has been recorded, unless the device is a virtual one: its
+//! engine hands a loopback's packets over before the device plays them, 20 to 36 ms before on the
+//! FxSound device, and now and then two at once, the second a packet early. Their stamps say when
+//! the device plays them, on a straight line within half a millisecond, while the arrivals' lower
+//! envelope jumps by a packet whenever an early one enters or leaves its window. So the output
+//! lane reads a stamp ahead of now against the lead most packets come with ([`Lead`]): a packet is
+//! due at its stamp less the lead. A single packet that comes early or late does not change that.
+//! When the engine moves all of them, which 12 of 16 packets tell, the packets are due that much
+//! earlier or later from then on ([`PacketClock::shift`]) and the set point moves with them: the
+//! offset does not. After a tenth of a second without a packet the engine may have started again,
+//! and the next packet alone gives the lead.
+//!
+//! The microphone's lane and the far end are given no stamp ahead of now (`super::stream`).
 //!
 //! # Packets that come in bursts
 //!
@@ -88,7 +129,12 @@
 //! the fill is that far up the controller holds still, so that it does not wind up on a backlog
 //! the jump takes away. A ring found above that region when the controller starts afresh after a
 //! starvation — or after a pause, above what the silence cut out took ("A source that stops") —
-//! jumps at once ([`DriftControl::reset`]). Every jump is counted.
+//! jumps at once ([`DriftControl::reset`]); a calm loop's, only from [`Targets::tolerance`] above it.
+//! Every jump is counted.
+//!
+//! What a device that started late left in the ring is the beginning of a sound, and is not jumped
+//! over: short cuts where the sound goes on as it does ([`FrameRing::shorten`]) take it back
+//! (`super::pump`, "A device that starts late").
 //!
 //! # A source that stops
 //!
@@ -117,8 +163,8 @@
 //! The silence made up for such a late packet that played is what a ring run dry would have
 //! played, and is counted as an underrun. A gap too short to be taken for a pause — shorter than
 //! the quiet wait, or over before a wake sees it — has no silence made up: the frames it lost are
-//! lost from the ring, and the drift control fills it back, moving the pitch by up to about a
-//! thousand ppm (under two cents) for a few seconds.
+//! lost from the ring unless the stamps tell ([`PacketClock::fill_in`]); the calm loop takes that for
+//! a step, and strolls back if it left the region.
 //!
 //! That is the loopback's rule alone. A microphone never goes quiet that way: it delivers a packet
 //! every period, silent or not, for as long as it runs, and a gap between two of them is late
@@ -165,6 +211,19 @@ const MAX_OFFSET: f64 = MAX_PPM * 1e-6;
 
 /// How many frames a jump cross-fades over: 5.3 ms at 48 kHz.
 pub(crate) const JUMP_FADE_FRAMES: usize = 256;
+
+/// How many frames a cut that catches up cross-fades over ([`FrameRing::shorten`]), and is matched
+/// over: 10.7 ms at 48 kHz.
+pub(crate) const CUT_FADE_FRAMES: usize = 2 * JUMP_FADE_FRAMES;
+
+/// The most frames such a cut is looked for in, its cross-fade included: 85 ms at 48 kHz.
+const MATCH_FRAMES: usize = 4096;
+
+/// How many frames are summed into one for the first look at where a cut fits.
+const COARSE: usize = 4;
+
+/// How much more alike a shorter cut must be than a longer one to be taken for it.
+const ALIKE_MORE: f32 = 0.01;
 
 /// The loop's natural frequency while the fill runs away from its set point ([`HURRY_FROM`]), in
 /// radians a second.
@@ -301,7 +360,8 @@ pub(crate) fn silence_lacking(
 /// arrivals (module docs, "What the fill is read as").
 ///
 /// A packet can come late — the thread woke late, the endpoint held it back to deliver it with
-/// the next — but never early: it is not there before it has been recorded. So the packets are
+/// the next — but never early: it is not there before it has been recorded (a virtual device's may
+/// be, and its stamps say so: [`Lead`]). So the packets are
 /// laid on a chain of their lengths, at the capture side's rate as the drift control knows it,
 /// from the first one on, and each is taken to be as late against it as the least late of the
 /// last [`Self::WINDOW`]: what comes out is when the packets were due, give or take the least
@@ -768,6 +828,12 @@ impl Targets {
         self.ring + self.padding
     }
 
+    /// How far beyond the target the output lane primes the start of a sound: [`Self::band`], or the
+    /// packet that brought it there, so that none of the start is dropped.
+    pub(crate) fn whole_start(&self) -> usize {
+        self.band.max(self.packet)
+    }
+
     /// What the drift control holds the fill and the frames in flight at
     /// ([`PacketClock::in_flight`]) when nothing says otherwise: the ring's target and half a
     /// packet, so that the ring itself swings about its target.
@@ -880,6 +946,80 @@ fn table() -> &'static [f32] {
     })
 }
 
+/// The table's row that starts at `at`.
+fn row_at(table: &[f32], at: usize) -> Option<&[f32; TAPS]> {
+    table.get(at..)?.first_chunk()
+}
+
+/// Two interleaved channels' taps under the coefficients, summed four frames abreast: the compiler
+/// makes vectors of it.
+fn stereo(taps: &[f32; 2 * TAPS], coefficients: &[f32; TAPS]) -> [f32; 2] {
+    let mut sums = [0.0_f32; 8];
+    let (taps, coefficients) = (taps.as_chunks::<8>().0, coefficients.as_chunks::<4>().0);
+    for (taps, &[a, b, c, d]) in taps.iter().zip(coefficients) {
+        let both = [a, a, b, b, c, c, d, d];
+        for ((sum, tap), coefficient) in sums.iter_mut().zip(taps).zip(both) {
+            *sum += tap * coefficient;
+        }
+    }
+    let [a, b, c, d, e, f, g, h] = sums;
+    [(a + c) + (e + g), (b + d) + (f + h)]
+}
+
+/// The sum of two signals' products, eight frames abreast, the rest beyond them left out.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = [0.0_f32; 8];
+    for (a, b) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        for ((sum, a), b) in sums.iter_mut().zip(a).zip(b) {
+            *sum += a * b;
+        }
+    }
+    sums.iter().sum()
+}
+
+/// How alike the first `over` frames of `signal` and the `over` frames `lag` later are: 1 for the same
+/// frames, or silence both; 0 for unrelated ones, and for a sound against silence. Their
+/// correlation, over their mean power rather than each its own: a step of the level is not alike.
+fn alike(signal: &[f32], lag: usize, over: usize) -> f32 {
+    let (Some(here), Some(there)) = (signal.get(..over), signal.get(lag..lag + over)) else {
+        return 0.0;
+    };
+    let power = dot(here, here) + dot(there, there);
+    if power > 1e-9 {
+        2.0 * dot(here, there) / power
+    } else {
+        1.0
+    }
+}
+
+/// Where `signal` goes on as it does now, `shortest` frames on or more, and how [`alike`] the two are
+/// over `over` frames: the longest such cut among those as good, looked for on a coarse signal first
+/// and then frame by frame around what that found.
+fn best_cut(signal: &[f32], shortest: usize, over: usize) -> (usize, f32) {
+    let longest = signal.len().saturating_sub(over);
+    let mut coarse = [0.0_f32; MATCH_FRAMES / COARSE];
+    for (sum, frames) in coarse.iter_mut().zip(signal.as_chunks::<COARSE>().0) {
+        *sum = frames.iter().sum();
+    }
+    let coarse = coarse.get(..signal.len() / COARSE).unwrap_or_default();
+    let mut best = (longest, f32::NEG_INFINITY);
+    for lag in (shortest.div_ceil(COARSE)..=longest / COARSE).rev() {
+        let found = alike(coarse, lag, over / COARSE);
+        if found > best.1 + ALIKE_MORE {
+            best = (lag * COARSE, found);
+        }
+    }
+    let around = best.0;
+    best.1 = alike(signal, around, over);
+    for lag in around.saturating_sub(COARSE).max(shortest)..=(around + COARSE).min(longest) {
+        let found = alike(signal, lag, over);
+        if found > best.1 {
+            best = (lag, found);
+        }
+    }
+    best
+}
+
 /// The frames a position needs past its frame before it can be played: none beyond the frame
 /// itself on the sample grid, where every other tap is zero, and the interpolator's look-ahead
 /// anywhere between.
@@ -936,6 +1076,10 @@ pub(crate) struct FrameRing {
     fade: usize,
     /// Frames of the tail the jump made.
     fade_len: usize,
+    /// How [`alike`] the tail and what it fades into are: 0 for a jump's, which are unrelated.
+    alike: f32,
+    /// The channels' sum, where a cut is looked for ([`Self::shorten`]).
+    mono: Box<[f32]>,
     table: &'static [f32],
 }
 
@@ -959,9 +1103,11 @@ impl FrameRing {
             landing: capacity / 2,
             frame: vec![0.0; channels].into_boxed_slice(),
             coefficients: [0.0; TAPS],
-            tail: vec![0.0; JUMP_FADE_FRAMES * channels].into_boxed_slice(),
+            tail: vec![0.0; CUT_FADE_FRAMES * channels].into_boxed_slice(),
             fade: 0,
             fade_len: 0,
+            alike: 0.0,
+            mono: vec![0.0; MATCH_FRAMES].into_boxed_slice(),
             table: table(),
         }
     }
@@ -984,6 +1130,40 @@ impl FrameRing {
         let excess = self.len().saturating_sub(fill);
         self.jump(excess);
         excess
+    }
+
+    /// Drop `shortest` to `longest` of the oldest frames where the sound after them goes on as it does
+    /// now, at least as [`alike`] as `least`, and say how many: none if it nowhere does, or the ring
+    /// does not hold the frames to look at, or a jump is still fading. Cross-faded over
+    /// [`CUT_FADE_FRAMES`], which what is alike crosses at its own level: a listener hears the
+    /// sound go on, a few periods short (`super::pump`, "A device that starts late").
+    pub(crate) fn shorten(&mut self, shortest: usize, longest: usize, least: f32) -> usize {
+        let over = CUT_FADE_FRAMES;
+        let longest = longest.min(MATCH_FRAMES - over);
+        if self.fade > 0
+            || shortest == 0
+            || shortest > longest
+            || self.len() < longest + over + HALF_TAPS + 1
+        {
+            return 0;
+        }
+        let (mask, channels) = (self.slots - 1, self.channels);
+        let Some(mono) = self.mono.get_mut(..longest + over) else {
+            return 0;
+        };
+        for (offset, sum) in mono.iter_mut().enumerate() {
+            let at = (self.read.wrapping_add(offset) & mask) * channels;
+            *sum = self
+                .samples
+                .get(at..at + channels)
+                .map_or(0.0, |frame| frame.iter().sum());
+        }
+        let (frames, found) = best_cut(mono, shortest, over);
+        if found < least {
+            return 0;
+        }
+        self.skip(frames, over, found.clamp(0.0, 1.0));
+        frames
     }
 
     /// Take out up to `frames` frames from right before the `newest` frames, and say how many: the
@@ -1132,16 +1312,22 @@ impl FrameRing {
     /// made before anything was played since the last one only drops more: the tail kept then is
     /// still what was playing, and the two are one jump to the ear.
     fn jump(&mut self, frames: usize) {
+        self.skip(frames, JUMP_FADE_FRAMES, 0.0);
+    }
+
+    /// [`Self::jump`], cross-fading over `over` frames into what is as [`alike`] as `alike`.
+    fn skip(&mut self, frames: usize, over: usize, alike: f32) {
         if frames == 0 {
             return;
         }
+        self.alike = alike;
         if self.fade > 0 && self.fade == self.fade_len {
             self.read = self.read.wrapping_add(frames.min(self.len()));
             return;
         }
         let (mut read, mut phase) = (self.read, self.phase);
         let mut made = 0;
-        while made < JUMP_FADE_FRAMES && self.write.wrapping_sub(read) >= needs(phase) {
+        while made < over && self.write.wrapping_sub(read) >= needs(phase) {
             self.render_frame(read, phase);
             let at = made * self.channels;
             if let Some(slot) = self.tail.get_mut(at..at + self.channels) {
@@ -1171,15 +1357,41 @@ impl FrameRing {
         let along = (position - row as f64) as f32;
         let table = self.table;
         let (here, next) = (row * TAPS, (row + 1) * TAPS);
-        if let (Some(here), Some(next)) =
-            (table.get(here..here + TAPS), table.get(next..next + TAPS))
-        {
+        if let (Some(here), Some(next)) = (row_at(table, here), row_at(table, next)) {
             for ((coefficient, &a), &b) in self.coefficients.iter_mut().zip(here).zip(next) {
                 *coefficient = a + (b - a) * along;
             }
         }
-        self.frame.fill(0.0);
         let first = read.wrapping_sub(HALF_TAPS - 1);
+        if channels == 2 {
+            self.render_stereo(first & mask);
+        } else {
+            self.render_any(first);
+        }
+    }
+
+    /// The taps from slot `first` on under the coefficients, into `self.frame`, for two channels: what
+    /// [`Self::render_any`] makes of them but for the rounding. A lane renders every frame it
+    /// plays this way.
+    fn render_stereo(&mut self, first: usize) {
+        let from = self.samples.get(first * 2..).unwrap_or_default();
+        let frame = if let Some(taps) = from.first_chunk() {
+            stereo(taps, &self.coefficients)
+        } else {
+            // The taps go round the end of the ring.
+            let mut taps = [0.0; 2 * TAPS];
+            for (tap, &sample) in taps.iter_mut().zip(from.iter().chain(&self.samples)) {
+                *tap = sample;
+            }
+            stereo(&taps, &self.coefficients)
+        };
+        self.frame.copy_from_slice(&frame);
+    }
+
+    /// The taps from frame `first` on under the coefficients, into `self.frame`.
+    fn render_any(&mut self, first: usize) {
+        let (mask, channels) = (self.slots - 1, self.channels);
+        self.frame.fill(0.0);
         for (tap, &coefficient) in self.coefficients.iter().enumerate() {
             let at = (first.wrapping_add(tap) & mask) * channels;
             if let Some(input) = self.samples.get(at..at + channels) {
@@ -1234,7 +1446,12 @@ impl FrameRing {
             if self.fade > 0 {
                 let done = self.fade_len - self.fade;
                 let along = (done + 1) as f32 / (self.fade_len + 1) as f32;
-                let (fade_in, fade_out) = (along * std::f32::consts::FRAC_PI_2).sin_cos();
+                let (mut fade_in, mut fade_out) = (along * std::f32::consts::FRAC_PI_2).sin_cos();
+                if self.alike > 0.0 {
+                    // Equal power is for unrelated sounds: alike ones add up by their amplitudes.
+                    let sum = (1.0 + 2.0 * self.alike * fade_in * fade_out).sqrt();
+                    (fade_in, fade_out) = (fade_in / sum, fade_out / sum);
+                }
                 let at = done * channels;
                 if let Some(tail) = self.tail.get(at..at + channels) {
                     for (sample, &old) in self.frame.iter_mut().zip(tail) {
@@ -1488,8 +1705,7 @@ impl DriftControl {
     fn region(&self) -> (f64, f64) {
         let above = if self.calm {
             // As high as the start of a sound is primed, and a wake's lateness more.
-            self.tolerance
-                .max((self.targets.band + self.targets.packet / 8) as f64)
+            (self.targets.whole_start() + self.targets.packet / 8) as f64
         } else {
             self.tolerance
         };
@@ -1705,6 +1921,16 @@ impl DriftControl {
         (set_point - (self.goal - self.tolerance)).max(0.0).ceil() as usize
     }
 
+    /// How far `fill`, the frames in flight included, is above the goal or the lift, once it is above
+    /// the region the set point may stay in; 0 inside it.
+    pub(crate) fn backlog(&self, fill: f64) -> f64 {
+        if fill > self.region().1 {
+            fill - self.goal.max(self.lift)
+        } else {
+            0.0
+        }
+    }
+
     /// Whether the fill has sat far above its region long enough for the ring to jump back
     /// ([`FrameRing::jump_to`], then [`Self::reset`]).
     pub(crate) const fn jump_due(&self) -> bool {
@@ -1739,6 +1965,164 @@ mod tests {
         x = x.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
         x ^= x >> 33;
         (x >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    #[test]
+    fn two_channels_are_rendered_as_any_number_is_round_the_end_of_the_ring_too() {
+        let mut ring = FrameRing::new(2, 100);
+        let noise: Vec<f32> = (0..256_u32)
+            .map(|n| (n.wrapping_mul(2_654_435_761) >> 8) as f32 / 8_388_608.0 - 1.0)
+            .collect();
+        ring.samples.copy_from_slice(&noise);
+        for read in 0..2 * ring.slots {
+            for phase in [0.001, 0.25, 0.5, 0.937] {
+                ring.render_frame(read, phase);
+                let fast = [ring.frame[0], ring.frame[1]];
+                ring.render_any(read.wrapping_sub(HALF_TAPS - 1));
+                for (fast, any) in fast.iter().zip(&ring.frame) {
+                    assert!((fast - any).abs() < 1e-6, "{read} + {phase}: {fast}, {any}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lead_is_what_most_packets_come_with() {
+        // The first packet says it at once; stamps not ahead have none.
+        let mut lead = Lead::default();
+        assert_eq!((lead.came(-0.003), lead.of()), (0.0, 0.0));
+        let mut lead = Lead::default();
+        assert_eq!((lead.came(0.02), lead.of()), (-0.02, 0.02));
+        // A jitter, every other packet early by a packet, or one now and then late: the same lead.
+        for n in 0..500_usize {
+            let jitter = (n * 7 % 11) as f64 * 1e-4 - 5e-4;
+            let off = [0.0, 0.01][n % 2] * f64::from(n < 250) - f64::from(n % 50 == 49) * 0.01;
+            assert_eq!(lead.came(0.02 + jitter + off), 0.0, "packet {n}");
+        }
+        // A packet's lead lost: told within 16 packets, the packets due that much later; and won.
+        for (to, later) in [(0.01, 0.01), (0.02, -0.01)] {
+            let told = (0..16).map(|_| lead.came(to)).find(|&by| by != 0.0);
+            assert!(told.is_some_and(|by| (by - later).abs() < 1e-9), "{told:?}");
+            assert!((lead.of() - to).abs() < 1e-9);
+        }
+        // Leads that come and go around nothing end as none, and one stamp ahead stays alone.
+        let told: f64 = (0..40)
+            .map(|n| lead.came(if n % 2 == 0 { 0.001 } else { -0.001 }))
+            .sum();
+        assert!((told - 0.02).abs() < 1e-9 && lead.of() == 0.0, "{told}");
+        assert_eq!((lead.came(0.03), lead.of()), (0.0, 0.0));
+        // Forgotten, the next packet says it alone, and by how much the packets moved.
+        lead.forget();
+        assert_eq!((lead.came(0.03), lead.of()), (-0.03, 0.03));
+    }
+
+    /// A calm loop at 48 kHz that has held a fill of `at` for ten seconds.
+    fn held(at: f64) -> DriftControl {
+        let mut drift = DriftControl::calm(&Targets::new(512, 480, 480), 48_000);
+        for n in 0..1000 {
+            drift.observe(at + f64::from(n % 3) - 1.0, 0.0, 0.01);
+        }
+        drift
+    }
+
+    #[test]
+    fn a_step_of_the_fill_takes_its_set_point_along_and_moves_no_pitch() {
+        for step in [-280.0, -200.0, 200.0, 440.0] {
+            let mut drift = held(1264.0);
+            let (found, ppm) = (drift.set_point(), drift.ppm());
+            for n in 0..100 {
+                drift.observe(1264.0 + step, 0.0, 0.01);
+                assert!(
+                    (drift.ppm() - ppm).abs() < 20.0,
+                    "{step} at {n}: {}",
+                    drift.ppm()
+                );
+            }
+            let moved = drift.set_point() - found;
+            assert!((moved - step).abs() < 8.0, "{step}: {moved:.0}");
+        }
+        // Shorter than its hold, or to and fro: no step.
+        let mut drift = held(1264.0);
+        for n in 0..400 {
+            let off = [0.0, 0.0, 0.0, 480.0, -480.0, 480.0][n % 6];
+            drift.observe(1264.0 + off, 0.0, 0.01);
+        }
+        assert!(
+            (drift.set_point() - 1264.0).abs() < 8.0,
+            "{}",
+            drift.set_point()
+        );
+        // One observation is none, however long it waited, nor is one with no time between.
+        for dt in [0.0, 0.25, 5.0, f64::NAN] {
+            let mut drift = held(1264.0);
+            drift.observe(1744.0, 0.0, dt);
+            assert!((drift.set_point() - 1264.0).abs() < 4.0, "{dt}");
+            assert!(drift.ppm().abs() < 12.0, "{dt}");
+        }
+        // After a fresh start the first observation is where the fill stands.
+        let mut drift = held(1264.0);
+        drift.reset_where_put();
+        for _ in 0..20 {
+            drift.observe(1500.0, 0.0, 0.01);
+        }
+        assert!(
+            (drift.set_point() - 1500.0).abs() < 1.0,
+            "{}",
+            drift.set_point()
+        );
+        // Clocks as far apart as they are followed are a drift, never a step: the set point stays.
+        let mut drift = held(1264.0);
+        let mut fill = 1264.0;
+        for _ in 0..200 {
+            fill += 480.0 * (4900e-6 - drift.ppm() * 1e-6);
+            drift.observe(fill, 0.0, 0.01);
+            assert!(
+                (drift.set_point() - 1264.0).abs() < 4.0,
+                "{}",
+                drift.set_point()
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_is_made_where_the_sound_goes_on_as_it_does() {
+        let mut ring = FrameRing::new(2, 16_000);
+        // 220.5 Hz and its third: periods of 217.7 frames, of which six fit into 30 ms.
+        let sound = |n: usize| {
+            let t = 2.0 * PI * 220.5 * n as f64 / 48_000.0;
+            (t.sin() * 0.4 + (3.0 * t).sin() * 0.2) as f32
+        };
+        ring.push(
+            &(0..8000)
+                .flat_map(|n| [sound(n), sound(n)])
+                .collect::<Vec<_>>(),
+        );
+        let cut = ring.shorten(480, 1440, 0.9);
+        assert!((1305..=1307).contains(&cut), "{cut}");
+        assert_eq!(ring.len(), 8000 - cut);
+        // Not again while that one fades.
+        assert_eq!(ring.shorten(480, 1440, -1.0), 0);
+        let mut out = vec![0.0; 2 * 1000];
+        assert_eq!(ring.pop_samples(&mut out, 1000, 1.0), 0);
+        for (n, frame) in out.chunks(2).enumerate() {
+            assert!((frame[0] - sound(n)).abs() < 0.01, "{n}: {}", frame[0]);
+        }
+        // Too little left to look at, and nothing alike.
+        assert_eq!(FrameRing::new(2, 16_000).shorten(480, 1440, -1.0), 0);
+        let mut ring = FrameRing::new(1, 16_000);
+        let noise =
+            |n: u32| (n.wrapping_mul(2_654_435_761).rotate_left(11) >> 8) as f32 / 8_388_608.0;
+        ring.push(
+            &(0..8000)
+                .map(|n| noise(n * n + 7) - 1.0)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(ring.shorten(480, 1440, 0.95), 0);
+        assert!((480..=1440).contains(&ring.shorten(480, 1440, -1.0)));
+        // Silence is alike anywhere: the longest.
+        let mut ring = FrameRing::new(2, 16_000);
+        ring.push(&[0.0; 8000]);
+        assert_eq!(ring.shorten(480, 1440, 0.95), 1440);
     }
 
     #[test]

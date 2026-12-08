@@ -25,7 +25,9 @@
 //! keeps running keeps the speakers — a Bluetooth headset's radio, a USB DAC — awake for nothing.
 //! The capture stream keeps running, and the first packet with a sound in it starts the lane again:
 //! the ring primes afresh, the chain fades in from silence, as a new pair's does on Linux, and the
-//! render stream is started once it has something to play.
+//! render stream is started once it has something to play. A device that takes nothing for a while
+//! after that, as one that has slept does, still plays the sound from its beginning, and the lane
+//! does not go idle on a sound nobody has heard (`super::pump`, "A device that starts late").
 //!
 //! Idle, the thread itself rests too. With the render stream stopped, nothing playing into the
 //! virtual device and the capture side event-driven, no event comes, and a 10 ms poll would wake
@@ -48,6 +50,12 @@
 //! stop that way — it delivers a packet every period, silent or not — so its gaps are late data
 //! and are never made up ([`super::ring::pads_silence`]): a ring a late microphone lets run dry is
 //! an underrun, counted.
+//!
+//! # Time stamps
+//!
+//! The capture stream says of every packet how long ago it was recorded — or, on a virtual
+//! device's loopback, how far ahead the device will play it. Only the output lane is given such a
+//! stamp ahead of now ([`recorded_at`]; `super::ring`, "Stamps ahead of their packets").
 //!
 //! # Stopping without a click
 //!
