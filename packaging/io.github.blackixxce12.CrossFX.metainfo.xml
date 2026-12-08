@@ -65,6 +65,18 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.1.2" date="2026-12-08">
+      <description>
+        <p>
+          The reverb of Slowed + Reverb ends with the sound that fed it. The microphone calibration
+          judges the room under your voice and says when the microphone itself is too quiet or too
+          loud, and a grey speed button says where to install the browser script. On Windows, the
+          pitch is steadier, the beginning of a sound is no longer lost on a device that was asleep,
+          and CrossFX offers to level speakers that are quieter than Windows shows.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.1.1" date="2026-12-08">
       <description>
         <p>

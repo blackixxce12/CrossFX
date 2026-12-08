@@ -17,7 +17,7 @@ in the tree, as `crates/crossfx-rnnoise`.)
 produce it once per release, then build:
 
 ```bash
-VER=1.1.1
+VER=1.1.2
 mkdir -p ~/rpmbuild/SOURCES ~/rpmbuild/SPECS
 
 # Source0: the release tarball

@@ -1,3 +1,12 @@
+crossfx (1.1.2-1) unstable; urgency=medium
+
+  * New upstream release: the reverb of Slowed + Reverb ends with the sound
+    that fed it, the microphone calibration judges the room under the voice
+    and says when the microphone itself is the trouble, and a grey speed
+    button says where to install the browser script. See the CHANGELOG.
+
+ -- CrossFX contributors <blackixxce12@users.noreply.github.com>  Tue, 08 Dec 2026 12:00:00 +0400
+
 crossfx (1.1.1-1) unstable; urgency=medium
 
   * New upstream release: global keyboard shortcuts through the desktop's

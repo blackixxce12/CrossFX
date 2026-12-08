@@ -49,7 +49,7 @@
 # into CrossFX-<version>: that is srcname, which %%prep gives %%autosetup.
 %global srcname CrossFX
 Name:           crossfx
-Version:        1.1.1
+Version:        1.1.2
 Release:        1%{?dist}
 Summary:        System-wide audio enhancement: EQ, ambience, surround, bass and dynamic boost
 
@@ -408,6 +408,11 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Tue Dec 08 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.2-1
+- Update to 1.1.2: the reverb of Slowed + Reverb ends with the sound that fed it, the microphone
+  calibration judges the room under the voice and says when the microphone itself is the trouble, and
+  a grey speed button says where to install the browser script
+
 * Tue Dec 08 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.1-1
 - Update to 1.1.1: global keyboard shortcuts through the desktop's portal, an update check that is
   off until it is switched on, a saved diagnostics file, a double-click that resets a slider, and the

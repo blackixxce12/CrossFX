@@ -5,7 +5,7 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.2] — 2026-12-08
 
 CrossFX 1.1.2 is a release of fixes. On Windows a steady tone keeps its pitch, the beginning of a
 sound is no longer lost on a device that has been asleep, and CrossFX tells you when the speakers it
