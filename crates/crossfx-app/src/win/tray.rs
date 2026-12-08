@@ -54,6 +54,7 @@ use std::thread::{self, JoinHandle};
 
 use crossfx_core::i18n::tr;
 use crossfx_core::{DeviceDirection, ThemeMode, WindowsLook};
+use crossfx_ui::state::GET_VB_CABLE;
 use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
 };
@@ -574,10 +575,7 @@ fn device_rows(state: &TrayState, direction: DeviceDirection) -> Option<Row> {
                 .map(|(_, device)| Row::Greyed(device_row_label(state, direction, &device.name))),
         );
         rows.push(Row::Separator);
-        rows.push(Row::Item(
-            tr(crossfx_ui::state::GET_VB_CABLE),
-            TrayCommand::GetVbCable,
-        ));
+        rows.push(Row::Item(tr(GET_VB_CABLE), TrayCommand::GetVbCable));
         return Some(Row::Submenu(device_menu_label(direction), rows));
     }
     let rows = std::iter::once(Row::Check(tr("Off"), off, TrayCommand::Detach(direction)))

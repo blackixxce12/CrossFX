@@ -2081,13 +2081,12 @@ fn quiet_output_row(
         layout.text,
     );
     let (label, note) = if quiet.kept {
-        (STOP_LEVELLING_BUTTON, Some(STOP_LEVELLING_NOTE))
+        (tr(STOP_LEVELLING_BUTTON), Some(tr(STOP_LEVELLING_NOTE)))
     } else if quiet.by_hand {
-        (OPEN_WINDOWS_SETTINGS, None)
+        (tr(OPEN_WINDOWS_SETTINGS), None)
     } else {
-        (LEVEL_BUTTON, Some(LEVEL_NOTE))
+        (tr(LEVEL_BUTTON), Some(tr(LEVEL_NOTE)))
     };
-    let label = tr(label);
     let (button, _) = button_and_words(ui.ctx(), layout.button, &label);
     let mut hit = TextButton::new(&label).enabled(quiet.level.is_some()).show(
         ui,
@@ -2096,7 +2095,7 @@ fn quiet_output_row(
         id.with("level-output"),
     );
     if let Some(note) = note {
-        hit = hit.on_hover_text(tr(note));
+        hit = hit.on_hover_text(note);
     }
     if let Some(device) = quiet.level.clone().filter(|_| hit.clicked()) {
         response.push(if quiet.kept {

@@ -18,11 +18,15 @@ use crate::app::{App, AppRuleRefusal, detach, list_apps, select_on};
 use crate::cli::{
     AppPresetChoice, Command, DeviceCommand, PowerCommand, PresetCommand, WindowCommand,
 };
+use crossfx_core::i18n::tr;
 use crossfx_core::messages::AppStream;
 use crossfx_core::{
     AppRules, AudioDevice, DeviceDirection, Effect, ParityClass, ThemeMode, ViewMode, eq,
 };
-use crossfx_ui::{UiAction, state::UiState};
+use crossfx_ui::{
+    UiAction,
+    state::{MICROPHONE_NEEDS_CABLE, UiState},
+};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -109,9 +113,7 @@ pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
     }
     // Whole, for the same reason: a preset after `--input=NAME` would go to the speakers.
     if commands.iter().any(picks_a_microphone) && app.microphone_needs_cable_now() {
-        return Outcome::refused(crossfx_core::i18n::tr(
-            crossfx_ui::state::MICROPHONE_NEEDS_CABLE,
-        ));
+        return Outcome::refused(tr(MICROPHONE_NEEDS_CABLE));
     }
     let mut outcome = Outcome::default();
     for command in commands {

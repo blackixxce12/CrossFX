@@ -6216,6 +6216,35 @@ fn the_speakers_on_one_way_into_the_cable_leave_the_microphone_none_of_the_other
     assert_ne!(h.defaults(IN), all_roles(&cable_out.id));
 }
 
+#[test]
+fn a_microphone_chosen_before_there_was_a_cable_runs_once_one_is_installed() {
+    let [cable_in, cable_out] = cable();
+    let mut h = harness_with(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    h.start();
+    // The saved choice, as the application sends it at its start.
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id,
+        direction: IN,
+    });
+    assert!(h.messages().contains(&AudioToUi::Error {
+        direction: Some(IN),
+        message: AudioError::NoVirtualInputDevice.to_string(),
+    }));
+    h.forget();
+    h.fake().endpoints.extend([cable_in, cable_out.clone()]);
+    h.event(Event::Devices);
+    for _ in 0..20 {
+        h.tick(Duration::from_millis(200));
+    }
+    // The stream itself starts with the first recorder.
+    assert_eq!(h.defaults(IN), all_roles(&cable_out.id));
+}
+
 // ---- the exclusive-mode back-off (the driver design §4.6, T-U10 to T-U13) ---------------------
 
 /// How many times the lane of `direction` tried to start a stream: started or refused.
