@@ -2006,3 +2006,37 @@ fn stop_for_two_devices_lowers_neither_s_slider() {
     desk.select(&headphones());
     assert!(near(desk.music(), -23.97), "{}", desk.music());
 }
+
+/// What Settings > Audio's row goes by: whether there is something to level, and whether the sound
+/// goes through the lane, told as they change.
+#[test]
+fn the_room_to_level_and_a_bypassed_lane_are_told() {
+    let mut desk = Desk::new(100.0, 70.0);
+    let quiet = |desk: &mut Desk| {
+        let told = desk.last_told().map(|told| told.quiet);
+        told.map(|quiet| (quiet.room, quiet.bypassed, quiet.low))
+    };
+    desk.play(0.4, 0.3);
+    assert_eq!(quiet(&mut desk), Some((Some(true), false, false)));
+    desk.move_real(100.0);
+    assert_eq!(quiet(&mut desk), Some((Some(false), false, false)));
+    desk.move_real(95.0);
+    assert_eq!(
+        quiet(&mut desk),
+        Some((Some(false), false, false)),
+        "0.8 dB"
+    );
+    desk.move_real(90.0);
+    assert_eq!(quiet(&mut desk), Some((Some(true), false, false)));
+    // "Level" works there too, with nobody told of a low device.
+    let heard = desk.music();
+    desk.loudest();
+    desk.click();
+    desk.play(1.0, 0.3);
+    assert_eq!(desk.outcomes(), [Levelled::Done]);
+    assert!(near(desk.music(), heard) && desk.loudest() <= heard + TOLERANCE);
+    desk.pick_in_windows(&headphones());
+    desk.h.engine.publish_real_output();
+    let told = quiet(&mut desk).expect("told");
+    assert!(told.1);
+}

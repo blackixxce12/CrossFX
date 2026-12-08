@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::messages::AudioToUi;
-use crossfx_core::quiet_output::Standing;
+use crossfx_core::quiet_output::{FULL_WITHIN, Standing};
 use crossfx_core::silent_output::{RealOutput, Watch};
 
 use super::{Engine, System, VolumeWatch};
@@ -36,9 +36,13 @@ impl RealDevice {
         self.id == id
     }
 
+    fn room(&self) -> Option<f32> {
+        let room = self.volume.as_ref().and_then(|volume| volume.room());
+        room.filter(|room| room.is_finite())
+    }
+
     fn standing(&self) -> Standing {
-        let volume = self.volume.as_ref();
-        Standing::of(self.watch.levels(), volume.and_then(|volume| volume.room()))
+        Standing::of(self.watch.levels(), self.room())
     }
 }
 
@@ -132,6 +136,14 @@ impl<S: System> Engine<S> {
         }
     }
 
+    fn lane_is_bypassed(&self) -> bool {
+        let stream = self.lanes.output.stream.as_ref();
+        stream.is_some_and(|stream| {
+            self.defaults.get(DeviceDirection::Output).main()
+                != Some(stream.plan().capture.as_str())
+        })
+    }
+
     /// [`AudioToUi::RealOutput`], when it reads otherwise than the GUI was last told.
     pub(super) fn publish_real_output(&mut self) {
         let now = self.real_output.as_ref().map(|real| RealOutput {
@@ -143,6 +155,8 @@ impl<S: System> Engine<S> {
             quiet: crossfx_core::quiet_output::Quiet {
                 by_hand: real.by_hand,
                 kept: self.is_levelled(&real.id),
+                room: real.room().map(|room| room > FULL_WITHIN),
+                bypassed: self.lane_is_bypassed(),
                 ..self.quiet_output.quiet()
             },
         });

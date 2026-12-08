@@ -6049,7 +6049,7 @@ impl App {
             state.wireplumber_hook = hook;
         }
         self.refresh_device_rows(state);
-        state.quiet_output = self.quiet_output_row(Instant::now());
+        state.quiet_output = Some(self.quiet_output_row(Instant::now()));
         state.echo_cancel_running = self.state.echo_cancel_running;
         // The one microphone setting the command line and D-Bus can change under an open pane.
         state.settings.noise_suppression = self.settings.noise_suppression;

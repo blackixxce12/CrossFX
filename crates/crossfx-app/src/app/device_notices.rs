@@ -27,14 +27,15 @@ use super::words::Words;
 use crate::events::AppEvent;
 use crossfx_core::DeviceDirection;
 use crossfx_core::enhancers::{DeviceEffects, Finding, FindingId, Processing, findings};
-use crossfx_core::i18n::tr;
+use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::messages::UiToAudio;
 use crossfx_core::quiet_output::{self, Levelled};
 use crossfx_core::silent_output::{RealOutput, Telling, Why};
 use crossfx_ui::dialogs::device_effects::{DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::settings::QuietOutputRow;
 use crossfx_ui::state::{
-    NOTICE_LIFETIME, NoticeLink, kept_output, levelled_notice, quiet_notice, silent_notice,
+    LEVEL_FULL, LEVEL_NOT_THROUGH, LEVEL_OWN, LEVEL_UNKNOWN, LEVEL_VIRTUAL, NOTICE_LIFETIME,
+    NoticeLink, kept_output, level_row_name, levelled_notice, quiet_notice, silent_notice,
 };
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,27 @@ pub(super) const EFFECT_NOTICE: Duration = Duration::from_secs(12);
 /// How long Settings > Audio says what came of "Level".
 const LEVELLED_ROW: Duration = Duration::from_secs(20);
 
+/// What came of a "Level" or "Stop", for Settings > Audio.
+#[derive(Debug)]
+struct Came {
+    outcome: Levelled,
+    label: String,
+    at: Instant,
+    /// What the row said without it then: once that is something else, it has the say.
+    row: (String, LevelButton),
+}
+
+/// The button of Settings > Audio's row about the real output's volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LevelButton {
+    Level,
+    Stop,
+    /// "Open Windows settings".
+    Windows,
+    /// "Level", which does nothing.
+    Grey,
+}
+
 /// What the notices about the devices keep between the engine's messages.
 #[derive(Debug, Default)]
 pub(super) struct DeviceNotices {
@@ -57,8 +79,8 @@ pub(super) struct DeviceNotices {
     silent: Option<About>,
     /// The one the stream was last told of, so that bringing it back is not a new event.
     silent_said: Option<About>,
-    /// What came of the last "Level", and when.
-    levelled: Option<(Words, Instant)>,
+    /// What came of the last "Level" or "Stop".
+    levelled: Option<Came>,
     /// The device "Stop" was clicked for.
     stopping: Option<String>,
     /// Its words as they were last put up.
@@ -264,34 +286,89 @@ impl App {
             // As low as the user wants it.
             self.leave_quiet(device);
         }
+        self.device_notices.levelled = Some(Came {
+            outcome,
+            label: label.clone(),
+            at: now,
+            row: self.level_row(),
+        });
         let words = Words::new(move || levelled_notice(outcome, &label));
-        self.device_notices.levelled = Some((words.clone(), now));
         self.raise_notice(words);
         let text = self.state.notification.clone().unwrap_or_default();
         self.state.notice_clock = Some((text, now + (EFFECT_NOTICE - NOTICE_LIFETIME)));
     }
 
     /// What Settings > Audio says of the real output's level: what came of "Level" for
-    /// [`LEVELLED_ROW`], else that the device is low, or levelled.
-    pub(super) fn quiet_output_row(&self, now: Instant) -> Option<QuietOutputRow> {
+    /// [`LEVELLED_ROW`], else how the device stands, or why there is nothing to level.
+    pub(super) fn quiet_output_row(&self, now: Instant) -> QuietOutputRow {
         let output = self.real_output.as_ref();
-        let low = output.filter(|output| output.quiet.low);
-        let kept = output.filter(|output| output.quiet.kept && !output.quiet.low);
-        let levelled = self
-            .device_notices
-            .levelled
-            .as_ref()
-            .filter(|(_, at)| now.saturating_duration_since(*at) < LEVELLED_ROW)
-            .map(|(words, _)| words.text());
-        let text = levelled
-            .or_else(|| low.and_then(|low| Some(quiet_notice(&low.label, low.levels?.percent))))
-            .or_else(|| kept.map(|kept| kept_output(&kept.label)))?;
-        Some(QuietOutputRow {
-            text,
-            level: low.or(kept).map(|output| output.device.clone()),
-            kept: kept.is_some(),
-            by_hand: low.is_some_and(|low| low.quiet.by_hand),
-        })
+        let row = self.level_row();
+        let came = self.device_notices.levelled.as_ref().filter(|came| {
+            now.saturating_duration_since(came.at) < LEVELLED_ROW && came.row == row
+        });
+        let came = came.map(|came| levelled_notice(came.outcome, &level_row_name(&came.label)));
+        let (text, button) = row;
+        QuietOutputRow {
+            text: came.unwrap_or(text),
+            level: output
+                .filter(|_| button != LevelButton::Grey)
+                .map(|output| output.device.clone()),
+            kept: button == LevelButton::Stop,
+            by_hand: button == LevelButton::Windows,
+        }
+    }
+
+    /// How the real output stands, and the button for that.
+    fn level_row(&self) -> (String, LevelButton) {
+        let Some(output) = self.real_output.as_ref() else {
+            // A virtual device the lane plays to is not among the real ones.
+            let on = self.attached(DeviceDirection::Output);
+            let on = on.filter(|_| self.state.power);
+            let on = self.state.devices.iter().find(|device| {
+                device.direction == DeviceDirection::Output
+                    && device.is_virtual
+                    && Some(device.name.as_str()) == on
+            });
+            let text = on.map_or_else(
+                || tr(LEVEL_NOT_THROUGH),
+                |device| tr_args(LEVEL_VIRTUAL, &[&level_row_name(&device.description)]),
+            );
+            return (text, LevelButton::Grey);
+        };
+        let quiet = output.quiet;
+        let label = level_row_name(&output.label);
+        if quiet.kept && !quiet.low {
+            return (kept_output(&label), LevelButton::Stop);
+        }
+        if quiet.bypassed {
+            return (tr(LEVEL_NOT_THROUGH), LevelButton::Grey);
+        }
+        let grey = if quiet.by_hand {
+            LevelButton::Windows
+        } else {
+            LevelButton::Grey
+        };
+        let Some(levels) = output.levels else {
+            return (tr_args(LEVEL_UNKNOWN, &[&label]), grey);
+        };
+        if let Some(why) = levels.silent() {
+            return (silent_notice(why, &label), grey);
+        }
+        if quiet.by_hand && !quiet.low {
+            return (tr_args(LEVEL_OWN, &[&label]), grey);
+        }
+        match quiet.room {
+            Some(true) => (
+                quiet_notice(&label, levels.percent),
+                if quiet.by_hand {
+                    grey
+                } else {
+                    LevelButton::Level
+                },
+            ),
+            Some(false) => (tr_args(LEVEL_FULL, &[&label]), grey),
+            None => (tr_args(LEVEL_UNKNOWN, &[&label]), grey),
+        }
     }
 
     /// The silence the notice up speaks of is over, or another: take it down with its button.

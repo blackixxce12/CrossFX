@@ -571,6 +571,8 @@ fn low(label: &str, percent: u8, found: Option<quiet_output::Found>) -> Option<R
             low: percent < quiet_output::LOW_BELOW,
             by_hand: false,
             kept: percent >= quiet_output::LOW_BELOW,
+            room: Some(percent < 100),
+            bypassed: false,
             tell: found,
             enough: percent >= quiet_output::LOW_BELOW,
         },
@@ -637,10 +639,7 @@ fn a_headset_crossfx_cannot_level_has_windows_settings_offered_instead() {
     let link = app.state.notice_link.clone().expect("a button");
     assert_eq!(link, NoticeLink::LevelByHand(id.clone()));
     assert_eq!(link.second(), Some(NoticeLink::LeaveQuiet(id)));
-    assert!(
-        app.quiet_output_row(Instant::now())
-            .is_some_and(|row| row.by_hand)
-    );
+    assert!(app.quiet_output_row(Instant::now()).by_hand);
 }
 
 #[test]
@@ -648,13 +647,13 @@ fn level_is_asked_of_the_engine_and_what_came_of_it_is_said() {
     let mut app = App::headless_for_tests();
     app.engine = Some(AudioLink::Fake(FakeEngine::default()));
     app.set_window_shown(true);
-    assert_eq!(app.quiet_output_row(Instant::now()), None);
+    assert_eq!(app.quiet_output_row(Instant::now()).level, None);
     hear(
         &mut app,
         low(SPEAKERS, 20, Some(quiet_output::Found::ByTheLane)),
     );
     let id = format!("id of {SPEAKERS}");
-    let row = app.quiet_output_row(Instant::now()).expect("a row");
+    let row = app.quiet_output_row(Instant::now());
     assert_eq!((row.text, row.level), (quiet_text(20), Some(id.clone())));
     app.handle(&[UiAction::OpenNoticeLink(NoticeLink::Level(id.clone()))]);
     assert_eq!(up(&app), None);
@@ -687,10 +686,10 @@ fn level_is_asked_of_the_engine_and_what_came_of_it_is_said() {
             up(&app)
         );
         let now = Instant::now();
-        let row = app.quiet_output_row(now).expect("a row");
+        let row = app.quiet_output_row(now);
         assert!(row.text.contains(said) && row.level == Some(id.clone()));
         assert_eq!(row.kept, !offered, "Stop in the place of Level");
-        let later = app.quiet_output_row(now + LEVELLED_ROW).expect("a row");
+        let later = app.quiet_output_row(now + LEVELLED_ROW);
         assert_eq!(later.text == quiet_text(20), offered);
     }
     assert!(told(&app).is_empty(), "levelled: to be told of again");
@@ -721,4 +720,91 @@ fn level_is_asked_of_the_engine_and_what_came_of_it_is_said() {
         low(SPEAKERS, 20, Some(quiet_output::Found::TurnedDown)),
     );
     assert!(!up(&app).is_some_and(|up| up == quiet_text(20)));
+}
+
+#[test]
+fn the_volume_row_is_always_there_and_says_why_there_is_nothing_to_level() {
+    let mut app = App::headless_for_tests();
+    let id = format!("id of {SPEAKERS}");
+    let at = |percent: u8, muted: bool, change: &dyn Fn(&mut quiet_output::Quiet)| {
+        output(SPEAKERS, muted, percent, None).map(|mut output| {
+            output.quiet.low = !muted && (1..quiet_output::LOW_BELOW).contains(&percent);
+            output.quiet.room = Some(percent < 100);
+            change(&mut output.quiet);
+            output
+        })
+    };
+    let not_through = "The sound does not go through CrossFX now.";
+    let quieter = |percent| quiet_text(percent);
+    let own = format!("{SPEAKERS} sets its volume itself.");
+    let unknown = format!("The volume of {SPEAKERS} cannot be read.");
+    let full = format!("{SPEAKERS} is at its full volume.");
+    let muted = format!("No sound: {SPEAKERS} is muted in Windows.");
+    let zero = format!("No sound: {SPEAKERS} is at 0% in Windows.");
+    let kept = format!("CrossFX keeps the volume of {SPEAKERS} in line with Windows' slider.");
+    let no = |_: &mut quiet_output::Quiet| {};
+    let by_hand = |quiet: &mut quiet_output::Quiet| quiet.by_hand = true;
+    for (output, text, button) in [
+        (None, not_through, ""),
+        (at(20, false, &no), quieter(20).as_str(), "level"),
+        (at(70, false, &no), quieter(70).as_str(), "level"),
+        (at(100, false, &no), full.as_str(), ""),
+        (
+            at(70, false, &|quiet| quiet.room = Some(false)),
+            full.as_str(),
+            "",
+        ),
+        (
+            at(70, false, &|quiet| quiet.room = None),
+            unknown.as_str(),
+            "",
+        ),
+        (at(70, true, &no), muted.as_str(), ""),
+        (at(0, false, &no), zero.as_str(), ""),
+        (
+            at(70, false, &|quiet| quiet.bypassed = true),
+            not_through,
+            "",
+        ),
+        (at(20, false, &by_hand), quieter(20).as_str(), "windows"),
+        (at(70, false, &by_hand), own.as_str(), "windows"),
+        (at(0, false, &by_hand), zero.as_str(), "windows"),
+        (
+            at(100, false, &|quiet| quiet.kept = true),
+            kept.as_str(),
+            "stop",
+        ),
+        (
+            at(100, true, &|quiet| quiet.kept = true),
+            kept.as_str(),
+            "stop",
+        ),
+    ] {
+        // What came of an earlier click does not hide that the device stands otherwise now.
+        app.receive(AudioToUi::Levelled {
+            label: "Another".to_owned(),
+            outcome: Levelled::Done,
+        });
+        hear(&mut app, at(33, false, &no));
+        hear(&mut app, output);
+        let row = app.quiet_output_row(Instant::now() + LEVELLED_ROW);
+        assert_eq!(row.text, text);
+        let said = match (row.level, row.kept, row.by_hand) {
+            (None, false, false) => "",
+            (Some(of), kept, by_hand) if of == id => match (kept, by_hand) {
+                (true, false) => "stop",
+                (false, true) => "windows",
+                _ => "level",
+            },
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(said, button, "{text}");
+    }
+    // At once, too.
+    app.receive(AudioToUi::Levelled {
+        label: SPEAKERS.to_owned(),
+        outcome: Levelled::Done,
+    });
+    hear(&mut app, None);
+    assert_eq!(app.quiet_output_row(Instant::now()).text, not_through);
 }

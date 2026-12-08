@@ -24,7 +24,9 @@ pub const NOTICE_LIFETIME: Duration = Duration::from_secs(4);
 pub const VB_CABLE_PAGE: &str = "https://vb-audio.com/Cable/";
 /// The button that opens [`VB_CABLE_PAGE`].
 pub const GET_VB_CABLE: &str = "Get VB-CABLE…";
-/// Beside it, or under it as its tooltip where there is no room: whose VB-CABLE is, and what
+/// Beside it in Settings > Audio.
+pub const NO_CABLE: &str = "No virtual cable installed";
+/// Its tooltip: whose VB-CABLE is, and what
 /// installing it takes.
 pub const VB_CABLE_EXPLAINED: &str = "VB-CABLE is VB-Audio's donationware, which you install \
 yourself (administrator rights; Windows may ask for a restart). It is not part of CrossFX.";
@@ -142,6 +144,26 @@ pub fn kept_output(device: &str) -> String {
     tr_args(KEPT_OUTPUT, &[device])
 }
 
+/// Why there is nothing to level, in Settings > Audio beside the grey [`LEVEL_BUTTON`].
+pub const LEVEL_FULL: &str = "%s is at its full volume.";
+/// The power is off, there is no output, or another program is in front.
+pub const LEVEL_NOT_THROUGH: &str = "The sound does not go through CrossFX now.";
+pub const LEVEL_UNKNOWN: &str = "The volume of %s cannot be read.";
+/// The lane plays to a virtual device the user picked.
+pub const LEVEL_VIRTUAL: &str = "%s is a virtual device: there is nothing to level.";
+/// A device that is not low, with [`OPEN_WINDOWS_SETTINGS`]
+/// ([`crossfx_core::quiet_output::Quiet::by_hand`]).
+pub const LEVEL_OWN: &str = "%s sets its volume itself.";
+
+/// The most characters of a device's name in that row: with them every sentence keeps to its lines.
+pub const LEVEL_ROW_NAME_CHARS: usize = 40;
+
+/// `name` as that row has it.
+#[must_use]
+pub fn level_row_name(name: &str) -> String {
+    elide(name, LEVEL_ROW_NAME_CHARS)
+}
+
 /// What is said of a click on [`LEVEL_BUTTON`] or [`STOP_LEVELLING_BUTTON`] for the device labelled `device`.
 #[must_use]
 pub fn levelled_notice(outcome: Levelled, device: &str) -> String {
@@ -175,10 +197,15 @@ pub const STEP_ASIDE_NAME_CHARS: usize = 12;
 /// all.
 #[must_use]
 pub fn elide_program_name(name: &str) -> String {
-    if name.chars().count() <= STEP_ASIDE_NAME_CHARS {
+    elide(name, STEP_ASIDE_NAME_CHARS)
+}
+
+/// `name` in `most` characters, the last an ellipsis where it is longer.
+fn elide(name: &str, most: usize) -> String {
+    if name.chars().count() <= most {
         return name.to_owned();
     }
-    let mut short: String = name.chars().take(STEP_ASIDE_NAME_CHARS - 1).collect();
+    let mut short: String = name.chars().take(most - 1).collect();
     short.push('…');
     short
 }

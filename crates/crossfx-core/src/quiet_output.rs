@@ -90,6 +90,12 @@ pub struct Quiet {
     pub by_hand: bool,
     /// The user had it levelled: CrossFX keeps its volume in line with Windows' slider.
     pub kept: bool,
+    /// Whether more than [`FULL_WITHIN`] decibels are left to raise it by, at whatever slider:
+    /// there is something to level. `None` when that cannot be read.
+    pub room: Option<bool>,
+    /// Windows' default is not the device the lane plays from: what is heard does not go through
+    /// CrossFX.
+    pub bypassed: bool,
     /// There is something to tell of it, and whether the lane found the device so. One somebody
     /// turned down is never a desktop notification.
     pub tell: Option<Found>,
@@ -216,6 +222,8 @@ impl Watch {
             low,
             by_hand: false,
             kept: false,
+            room: None,
+            bypassed: false,
             tell: self
                 .low
                 .filter(|_| low && self.telling)

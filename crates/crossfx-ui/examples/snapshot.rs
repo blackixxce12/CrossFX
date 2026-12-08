@@ -23,7 +23,7 @@
 //! chosen and not found.
 //!
 //! The files are named `<window>-<lang>-<face>.png`: `pro`, `lite` and `settings-<tab>` for each
-//! tab, and `settings-general-gilroy-missing` for the explanation the General pane gives then. For
+//! tab, `settings-audio-no-cable`, and `settings-general-gilroy-missing` for the explanation the General pane gives then. For
 //! Windows also `device-effects` and `device-effects-findings`, the dialog without and with both of
 //! its notices, and each notice about the devices in `pro-` and `lite-`.
 
@@ -31,6 +31,7 @@ use crossfx_core::enhancers::{
     DeviceEffects, EffectFacts, EffectLanes, Kind, MicrophoneFacts, OutputFacts, Processing,
     Spatial, VoiceClarity, findings,
 };
+use crossfx_core::i18n::tr_args;
 use crossfx_core::silent_output::Why;
 use crossfx_core::{
     AppKey, AudioDevice, DeviceDirection, InterfaceFont, Platform, ThemeMode, ViewMode,
@@ -38,10 +39,10 @@ use crossfx_core::{
 };
 use crossfx_ui::dialogs::device_effects::{DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::settings::{
-    AppLane, AppRow, DevicePriority, FontPane, GilroyFound, NavIcons, SettingsDialog,
-    SettingsState, SettingsTab, WINDOW_SIZE,
+    AppLane, AppRow, DevicePriority, FontPane, GilroyFound, NavIcons, QuietOutputRow,
+    SettingsDialog, SettingsState, SettingsTab, WINDOW_SIZE,
 };
-use crossfx_ui::state::{NoticeLink, PresetEntry, silent_notice};
+use crossfx_ui::state::{LEVEL_FULL, NoticeLink, PresetEntry, kept_output, silent_notice};
 use crossfx_ui::typeface::{self, FaceReading, GilroyFaces};
 use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, views};
 use egui::epaint::{ClippedPrimitive, Primitive};
@@ -185,6 +186,16 @@ impl Shots<'_> {
             }
             let name = format!("settings-{}", tab_name(tab));
             written += self.settings(&name, &settings);
+            if tab == SettingsTab::Audio && platform == Platform::WINDOWS {
+                settings.cable_missing = true;
+                settings.quiet_output = Some(QuietOutputRow {
+                    text: kept_output("Headphones (HECATE G2000 Pro)"),
+                    level: Some("id".to_owned()),
+                    kept: true,
+                    by_hand: false,
+                });
+                written += self.settings("settings-audio-no-cable", &settings);
+            }
             if tab == SettingsTab::General && !in_gilroy {
                 settings.settings.interface_font = InterfaceFont::Gilroy;
                 settings.font = FontPane {
@@ -753,6 +764,12 @@ fn demo_settings(platform: Platform, tab: SettingsTab, parity: WindowsParity) ->
             ),
         ],
         has_microphone: true,
+        quiet_output: Some(QuietOutputRow {
+            text: tr_args(LEVEL_FULL, &["Headphones (HECATE G2000 Pro)"]),
+            level: None,
+            kept: false,
+            by_hand: false,
+        }),
         ..SettingsState::default()
     };
     state.settings.windows_parity = parity;

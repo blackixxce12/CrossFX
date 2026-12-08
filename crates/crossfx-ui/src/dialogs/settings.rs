@@ -66,8 +66,8 @@ use crate::modes::ModesPane;
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
-    LEVEL_BUTTON, LEVEL_NOTE, OPEN_WINDOWS_SETTINGS, SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON,
-    STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
+    LEVEL_BUTTON, LEVEL_NOTE, NO_CABLE, OPEN_WINDOWS_SETTINGS, SCRIPT_FETCHED_NOTICE,
+    STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -1006,8 +1006,8 @@ pub struct SettingsState {
     /// device list. The app layer reads it and fills it in; never set on Linux, and not drawn
     /// there.
     pub cable_missing: bool,
-    /// On Windows, the real output device is low, or "Level" was just clicked for it: Settings ▸
-    /// Audio says so under the device list. The app layer fills it in.
+    /// On Windows, what Settings ▸ Audio says of the real output's volume under the device list. The
+    /// app layer fills it in, whatever there is to say.
     pub quiet_output: Option<QuietOutputRow>,
     /// Settings ▸ Microphone ▸ "Echo reference": the playback devices the echo canceller can take
     /// its far end from, after "Automatic" — the real ones the engine lists, and a pick that is
@@ -1946,82 +1946,102 @@ pub fn reset_button_rect(pane: Rect, size: Vec2) -> Rect {
     )
 }
 
-/// How much of the device list's bottom the VB-CABLE offer takes, on a Windows with no virtual
-/// cable installed ([`SettingsState::cable_missing`]): the button and the note under it.
-pub const VB_CABLE_ROOM: f32 = 100.0;
-
-/// The device list's rect and the VB-CABLE offer's under it, when the offer is shown: the list
-/// gives up its bottom [`VB_CABLE_ROOM`] to it, and the group and the checkboxes stay put.
-#[must_use]
-pub fn vb_cable_split(pane: Rect) -> (Rect, Rect) {
-    let list = output_list_rect(pane);
-    let top = list.bottom() - VB_CABLE_ROOM;
-    (
-        Rect::from_min_max(list.min, pos2(list.right(), top - general::FONT_LINE_GAP)),
-        Rect::from_min_max(pos2(list.left(), top), list.max),
-    )
+/// Where the Audio pane's device list ends on Windows, and what is under it: the row about the real
+/// output's volume ([`SettingsState::quiet_output`]) and, with no virtual cable installed
+/// ([`SettingsState::cable_missing`]), the offer of VB-CABLE. Nothing moves with what they say.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputLayout {
+    /// The list, as tall as a whole number of rows.
+    pub list: Rect,
+    /// What is said of the volume: [`output_layout::TEXT_LINES`] lines.
+    pub text: Rect,
+    /// The row of its button, from the left.
+    pub button: Rect,
+    /// The offer's row: the button, and a few words beside it.
+    pub offer: Option<Rect>,
 }
 
-/// What Settings ▸ Audio says of a real output that is low or levelled ([`crossfx_core::quiet_output`]).
+/// [`OutputLayout`]'s measures.
+pub mod output_layout {
+    /// The rows of devices in view, without the offer and with it.
+    pub const ROWS: f32 = 4.0;
+    pub const ROWS_WITH_OFFER: f32 = 3.0;
+    pub const TEXT_LINES: f32 = 3.0;
+    /// A line of the text, in whichever script.
+    pub const LINE: f32 = 17.0;
+    /// Between the list and the text, and between the text and the button.
+    pub const TEXT_GAP: f32 = 6.0;
+    pub const BUTTON_GAP: f32 = 4.0;
+    /// The offer: two lines of words, and what is over it.
+    pub const OFFER_HEIGHT: f32 = 34.0;
+    pub const OFFER_GAP: f32 = 6.0;
+    /// What all of it takes of the ten points between the original's list and its checkbox.
+    pub const BELOW: f32 = 5.0;
+}
+
+/// The Audio pane between its heading and its checkboxes, on Windows.
+#[must_use]
+pub fn output_layout(pane: Rect, offer: bool) -> OutputLayout {
+    use output_layout as at;
+    let room = output_list_rect(pane);
+    let (left, right) = (room.left(), room.right());
+    let row =
+        |top: f32, height: f32| Rect::from_min_max(pos2(left, top), pos2(right, top + height));
+    let rows = if offer { at::ROWS_WITH_OFFER } else { at::ROWS };
+    let list = row(
+        room.top(),
+        rows * device_row::HEIGHT + 2.0 * device_row::LIST_INSET_Y,
+    );
+    let text = row(list.bottom() + at::TEXT_GAP, at::TEXT_LINES * at::LINE);
+    let button = row(text.bottom() + at::BUTTON_GAP, general::FONT_BUTTON_HEIGHT);
+    OutputLayout {
+        list,
+        text,
+        button,
+        offer: offer.then(|| row(button.bottom() + at::OFFER_GAP, at::OFFER_HEIGHT)),
+    }
+}
+
+/// What Settings ▸ Audio says of the real output's volume ([`crossfx_core::quiet_output`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuietOutputRow {
-    /// That it is low or levelled, or what came of "Level" or "Stop".
+    /// How it stands, why there is nothing to level, or what came of "Level" or "Stop".
     pub text: String,
-    /// The endpoint ID "Level" is offered for, while the device is low, or "Stop", while CrossFX
-    /// keeps its volume.
+    /// The endpoint ID the button is for; without one it is "Level", and grey.
     pub level: Option<String>,
-    /// "Stop" it is.
+    /// "Stop" in "Level"'s place: CrossFX keeps the device's volume.
     pub kept: bool,
     /// CrossFX cannot level it: Windows' settings are offered instead.
     pub by_hand: bool,
 }
 
-/// How much of the device list's bottom [`SettingsState::quiet_output`] takes.
-pub const QUIET_OUTPUT_ROOM: f32 = 86.0;
-
-/// `list` without its bottom, and the row of the low output there: the text, and "Level" at its
-/// right, as wide as its `label` needs.
+/// A button at the left of `row`, as wide as its `label` needs, and the words beside it.
 #[must_use]
-pub fn quiet_output_rects(ctx: &Context, list: Rect, label: &str) -> (Rect, Rect, Rect) {
-    let top = list.bottom() - QUIET_OUTPUT_ROOM;
+pub fn button_and_words(ctx: &Context, row: Rect, label: &str) -> (Rect, Rect) {
     let text = ctx.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
             .size()
             .x
     });
-    let width = (text + general::FONT_BUTTON_HEIGHT).min(list.width() / 2.0);
+    let height = general::FONT_BUTTON_HEIGHT;
     let button = Rect::from_min_size(
-        pos2(list.right() - width, top),
-        vec2(width, general::FONT_BUTTON_HEIGHT),
+        pos2(row.left(), row.center().y - height / 2.0),
+        vec2((text + height).min(row.width()), height),
     );
-    (
-        Rect::from_min_max(list.min, pos2(list.right(), top - general::FONT_LINE_GAP)),
-        Rect::from_min_max(
-            pos2(list.left(), top),
-            pos2(button.left() - general::FONT_LINE_GAP * 2.0, list.bottom()),
-        ),
-        button,
-    )
+    let words = pos2(button.right() + general::FONT_LINE_GAP * 2.0, row.top());
+    (button, Rect::from_min_max(words, row.max))
 }
 
-/// In the VB-CABLE offer's `offer` rect: the "Get VB-CABLE…" button, as wide as its `label`
-/// needs, and the note under it.
-#[must_use]
-pub fn vb_cable_rects(ctx: &Context, offer: Rect, label: &str) -> (Rect, Rect) {
-    let text = ctx.fonts_mut(|fonts| {
-        fonts
-            .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
-            .size()
-            .x
-    });
-    let width = (text + general::FONT_BUTTON_HEIGHT).min(offer.width());
-    let button = Rect::from_min_size(offer.min, vec2(width, general::FONT_BUTTON_HEIGHT));
-    let note = Rect::from_min_max(
-        pos2(offer.left(), button.bottom() + general::FONT_LINE_GAP),
-        offer.max,
-    );
-    (button, note)
+/// `text` in the small font, its lines in the middle of `rect`; what is over `lines` ends in "…".
+fn draw_lines(ui: &Ui, text: &str, lines: usize, colour: Color32, rect: Rect) {
+    let mut job =
+        egui::text::LayoutJob::simple(text.to_owned(), small_font(), colour, rect.width());
+    job.wrap.max_rows = lines;
+    let galley = ui.painter().layout_job(job);
+    let top = rect.center().y - galley.size().y / 2.0;
+    ui.painter()
+        .galley(pos2(rect.left(), top.round()), galley, colour);
 }
 
 /// "Device effects…" (Windows): at the right of the pane's title row, as wide as its `label` needs.
@@ -2040,6 +2060,51 @@ pub fn device_effects_button_rect(ctx: &Context, pane: Rect, label: &str) -> Rec
         pos2(group_rect(pane).right() - width, row.top()),
         pos2(group_rect(pane).right(), row.bottom()),
     )
+}
+
+/// What is said of the real output's volume, and its button.
+fn quiet_output_row(
+    ui: &mut Ui,
+    layout: OutputLayout,
+    quiet: &QuietOutputRow,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<SettingsAction>,
+) {
+    draw_lines(
+        ui,
+        &quiet.text,
+        output_layout::TEXT_LINES as usize,
+        palette.color(FxColor::DefaultText),
+        layout.text,
+    );
+    let (label, note) = if quiet.kept {
+        (STOP_LEVELLING_BUTTON, Some(STOP_LEVELLING_NOTE))
+    } else if quiet.by_hand {
+        (OPEN_WINDOWS_SETTINGS, None)
+    } else {
+        (LEVEL_BUTTON, Some(LEVEL_NOTE))
+    };
+    let label = tr(label);
+    let (button, _) = button_and_words(ui.ctx(), layout.button, &label);
+    let mut hit = TextButton::new(&label).enabled(quiet.level.is_some()).show(
+        ui,
+        button,
+        palette,
+        id.with("level-output"),
+    );
+    if let Some(note) = note {
+        hit = hit.on_hover_text(tr(note));
+    }
+    if let Some(device) = quiet.level.clone().filter(|_| hit.clicked()) {
+        response.push(if quiet.kept {
+            SettingsAction::StopLevelling(device)
+        } else if quiet.by_hand {
+            SettingsAction::OpenWindowsSettings(device, DeviceDirection::Output)
+        } else {
+            SettingsAction::LevelOutput(device)
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2077,80 +2142,31 @@ fn audio_pane(
         Align2::LEFT_CENTER,
     );
 
-    // On a Windows with no virtual cable, the list makes room under it for VB-Audio's page.
-    let offer_vb_cable = state.cable_missing && state.platform == Platform::WINDOWS;
-    let (list, offer) = if offer_vb_cable {
-        let (list, offer) = vb_cable_split(pane);
-        (list, Some(offer))
-    } else {
-        (output_list_rect(pane), None)
-    };
-    let quiet = state
-        .quiet_output
-        .as_ref()
-        .filter(|_| state.platform == Platform::WINDOWS);
-    let list = if let Some(quiet) = quiet {
-        let label = if quiet.kept {
-            tr(STOP_LEVELLING_BUTTON)
-        } else if quiet.by_hand {
-            tr(OPEN_WINDOWS_SETTINGS)
-        } else {
-            tr(LEVEL_BUTTON)
-        };
-        let (list, text, button) = quiet_output_rects(ui.ctx(), list, &label);
-        draw_wrapped(
-            ui.painter(),
-            &quiet.text,
-            small_font(),
-            palette.color(FxColor::DefaultText),
-            text,
-        );
-        if let Some(device) = &quiet.level {
-            let hit = TextButton::new(&label).show(ui, button, palette, id.with("level-output"));
-            if quiet.kept {
-                if hit.on_hover_text(tr(STOP_LEVELLING_NOTE)).clicked() {
-                    response.push(SettingsAction::StopLevelling(device.clone()));
-                }
-            } else if quiet.by_hand {
-                if hit.clicked() {
-                    response.push(SettingsAction::OpenWindowsSettings(
-                        device.clone(),
-                        DeviceDirection::Output,
-                    ));
-                }
-            } else if hit.on_hover_text(tr(LEVEL_NOTE)).clicked() {
-                response.push(SettingsAction::LevelOutput(device.clone()));
-            }
-        }
-        list
-    } else {
-        list
-    };
+    let windows = state.platform == Platform::WINDOWS;
+    let layout = windows.then(|| output_layout(pane, state.cable_missing));
     output_preference(
         ui,
-        list,
+        layout.map_or_else(|| output_list_rect(pane), |layout| layout.list),
         state,
         palette,
         assets,
         id.with("outputs"),
         response,
     );
-    if let Some(offer) = offer {
+    if let Some((layout, quiet)) = layout.zip(state.quiet_output.as_ref()) {
+        quiet_output_row(ui, layout, quiet, palette, id, response);
+    }
+    if let Some(offer) = layout.and_then(|layout| layout.offer) {
         let label = tr(GET_VB_CABLE);
-        let (button, note) = vb_cable_rects(ui.ctx(), offer, &label);
-        if TextButton::new(&label)
-            .show(ui, button, palette, id.with("vb-cable"))
-            .clicked()
-        {
+        let (button, words) = button_and_words(ui.ctx(), offer, &label);
+        let hit = TextButton::new(&label).show(ui, button, palette, id.with("vb-cable"));
+        if hit.on_hover_text(tr(VB_CABLE_EXPLAINED)).clicked() {
             response.push(SettingsAction::GetVbCable);
         }
-        draw_wrapped(
-            ui.painter(),
-            &tr(VB_CABLE_EXPLAINED),
-            small_font(),
-            palette.color(FxColor::HintText),
-            note,
-        );
+        let colour = palette.color(FxColor::HintText);
+        draw_lines(ui, &tr(NO_CABLE), 2, colour, words);
+        ui.interact(words, id.with("vb-cable-words"), Sense::hover())
+            .on_hover_text(tr(VB_CABLE_EXPLAINED));
     }
 
     // While the system's default decides, the list places a new device but no longer picks one,
@@ -2339,30 +2355,37 @@ fn output_preference(
 
     ui.scope_builder(UiBuilder::new().max_rect(list).id_salt(id), |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        egui::ScrollArea::vertical()
+        let mut area = egui::ScrollArea::vertical()
             .id_salt(id)
             .max_height(list.height())
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (index, device) in state.devices.iter().enumerate() {
-                    let (row, click) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), device_row::HEIGHT),
-                        Sense::click(),
-                    );
-                    let selected = state.selected_device == Some(index);
-                    if click.clicked() {
-                        response.push(SettingsAction::SelectDeviceRow(index));
-                    }
-                    let list = RowList {
-                        direction: DeviceDirection::Output,
-                        count,
-                        presets: &state.presets,
-                    };
-                    device_row(
-                        ui, row, index, device, selected, list, palette, assets, response,
-                    );
+            .auto_shrink([false, false]);
+        let next = id.with("next-offset");
+        if let Some(offset) = ui.data_mut(|data| data.remove_temp::<f32>(next)) {
+            area = area.vertical_scroll_offset(offset);
+        }
+        let scrolled = area.show(ui, |ui| {
+            for (index, device) in state.devices.iter().enumerate() {
+                let (row, click) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), device_row::HEIGHT),
+                    Sense::click(),
+                );
+                let selected = state.selected_device == Some(index);
+                if click.clicked() {
+                    response.push(SettingsAction::SelectDeviceRow(index));
                 }
-            });
+                let list = RowList {
+                    direction: DeviceDirection::Output,
+                    count,
+                    presets: &state.presets,
+                };
+                device_row(
+                    ui, row, index, device, selected, list, palette, assets, response,
+                );
+            }
+        });
+        if state.platform == Platform::WINDOWS {
+            rest_on_a_row(ui, &scrolled, next);
+        }
     });
 
     // `keyPressed` moves the selected row while the list has keyboard focus
@@ -2383,6 +2406,26 @@ fn output_preference(
         }
     }
 }
+
+/// Once nobody scrolls the list any more, it comes to rest with whole rows in view.
+/// `next` keeps where it goes with the next frame.
+fn rest_on_a_row(ui: &Ui, scrolled: &egui::scroll_area::ScrollAreaOutput<()>, next: Id) {
+    let busy = ui.input(|input| {
+        input.pointer.any_down() || input.smooth_scroll_delta() != Vec2::ZERO || input.any_touches()
+    });
+    let offset = scrolled.state.clamped_offset().y;
+    let last = (scrolled.content_size.y - scrolled.inner_rect.height()).max(0.0);
+    let rest = ((offset / device_row::HEIGHT).round() * device_row::HEIGHT).min(last);
+    if busy || scrolled.state.velocity().y != 0.0 || (rest - offset).abs() < 0.01 {
+        return;
+    }
+    let step = (rest - offset).clamp(-SETTLE_STEP, SETTLE_STEP);
+    ui.data_mut(|data| data.insert_temp(next, offset + step));
+    ui.ctx().request_repaint();
+}
+
+/// How far that goes in a frame.
+const SETTLE_STEP: f32 = 4.0;
 
 /// Which of the two priority lists a row is drawn in: what its buttons and its combo ask for,
 /// how many rows the list has, and the presets its combo offers — the speakers' `.fac` presets
@@ -10518,19 +10561,15 @@ mod tests {
             }),
             ..SettingsState::default()
         };
-        let full = output_list_rect(pane_rect(content()));
         for missing in [false, true] {
             state.cable_missing = missing;
+            let layout = output_layout(pane_rect(content()), missing);
             let mut window = Window::new(ThemeMode::Dark);
             let (_, shapes) = window.frame(&state, Vec::new());
             let found = crate::views::testing::texts(&shapes);
             let at = |label: &str| found.iter().find(|(text, ..)| text == label).map(|t| t.1);
             let (said, button) = (at(text).expect("said"), at(LEVEL_BUTTON).expect("offered"));
-            assert!(full.contains_rect(said) && full.contains_rect(button));
-            assert!(said.right() < button.left());
-            if let Some(offer) = at(crate::state::GET_VB_CABLE) {
-                assert!(said.bottom() <= offer.top() && button.bottom() <= offer.top());
-            }
+            assert!(layout.text.contains_rect(said) && layout.button.contains_rect(button));
             assert_eq!(
                 window.click(&state, button.center()),
                 [SettingsAction::LevelOutput("id".to_owned())]
@@ -10570,22 +10609,91 @@ mod tests {
             window.click(&state, button.1.center()),
             [SettingsAction::StopLevelling("id".to_owned())]
         );
-        // Without a device: the text alone. Linux has none of it.
+        // Nothing to level: "Level" is grey, and a click on it does nothing. Linux has none of it.
         if let Some(quiet) = state.quiet_output.as_mut() {
             (quiet.level, quiet.kept) = (None, false);
         }
-        for (platform, said) in [(Platform::WINDOWS, true), (Platform::LINUX, false)] {
-            state.platform = platform;
-            let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
-            let texts = painted(&shapes);
-            assert_eq!(texts.iter().any(|drawn| drawn == text), said);
-            assert!(!texts.iter().any(|drawn| drawn == LEVEL_BUTTON));
+        let mut window = Window::new(ThemeMode::Dark);
+        let (_, shapes) = window.frame(&state, Vec::new());
+        let found = crate::views::testing::texts(&shapes);
+        let button = found
+            .iter()
+            .find(|(text, ..)| text == LEVEL_BUTTON)
+            .expect("there");
+        assert!(window.click(&state, button.1.center()).is_empty());
+        assert!(found.iter().any(|(drawn, ..)| drawn == text));
+        state.platform = Platform::LINUX;
+        let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+        let texts = painted(&shapes);
+        assert!(!texts.iter().any(|t| t == text || t == LEVEL_BUTTON));
+    }
+
+    #[test]
+    fn the_device_list_shows_whole_rows_over_the_volume_and_the_offer() {
+        let pane = pane_rect(content());
+        let below = prioritize_toggle_rect(pane).top();
+        for (offer, rows) in [(false, 4.0), (true, 3.0)] {
+            let layout = output_layout(pane, offer);
+            let inner = layout.list.height() - 2.0 * device_row::LIST_INSET_Y;
+            assert_eq!(inner, rows * device_row::HEIGHT);
+            let mut bottom = layout.list.bottom();
+            for next in [Some(layout.text), Some(layout.button), layout.offer] {
+                let Some(next) = next else { continue };
+                assert!(next.top() > bottom, "{next:?}");
+                bottom = next.bottom();
+            }
+            assert!(bottom + output_layout::BELOW <= below + 0.01, "{bottom}");
         }
+        // Scrolled by part of a row, the list comes to rest on a whole one.
+        let state = SettingsState {
+            platform: Platform::WINDOWS,
+            cable_missing: true,
+            devices: (0..7)
+                .map(|at| DevicePriority {
+                    id: format!("id {at}"),
+                    name: "Speakers".to_owned(),
+                    preset: None,
+                    connected: true,
+                    present: true,
+                })
+                .collect(),
+            ..SettingsState::default()
+        };
+        let list = output_layout(pane, true).list;
+        let mut window = Window::new(ThemeMode::Dark);
+        window.frame(&state, vec![egui::Event::PointerMoved(list.center())]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -50.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        window.frame(&state, vec![wheel]);
+        for _ in 0..60 {
+            window.frame(&state, Vec::new());
+        }
+        let (_, shapes) = window.frame(&state, Vec::new());
+        let rows: Vec<_> = crate::views::testing::texts(&shapes)
+            .into_iter()
+            .filter(|(text, ..)| text.starts_with(char::is_numeric))
+            .map(|(text, at, _)| (text, at.center().y - list.top()))
+            .collect();
+        let inner = device_row::LIST_INSET_Y;
+        let whole = rows.iter().filter(|(_, y)| {
+            let row = (y - inner) / device_row::HEIGHT;
+            (0.0..3.0).contains(&row) && (row.fract() - 0.5).abs() < 0.2
+        });
+        assert_eq!(whole.count(), 3, "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|(text, y)| text.starts_with("2.") && *y < 50.0),
+            "{rows:?}"
+        );
     }
 
     #[test]
     fn on_windows_with_no_cable_the_audio_pane_offers_vb_cables_page() {
-        use crate::state::{GET_VB_CABLE, VB_CABLE_EXPLAINED};
         let mut state = SettingsState {
             platform: Platform::WINDOWS,
             cable_missing: true,
@@ -10601,12 +10709,11 @@ mod tests {
                 .map(|(_, rect, _)| *rect)
                 .unwrap_or_else(|| panic!("{label} is not drawn"))
         };
-        let (button, note) = (at(GET_VB_CABLE), at(VB_CABLE_EXPLAINED));
-        let pane = pane_rect(content());
-        let (list, offer) = vb_cable_split(pane);
-        assert!(offer.contains_rect(button) && offer.contains_rect(note));
-        assert!(list.bottom() < offer.top(), "the list gives up its bottom");
-        assert!(note.top() >= button.bottom(), "the note under the button");
+        let (button, words) = (at(GET_VB_CABLE), at(NO_CABLE));
+        let offer = output_layout(pane_rect(content()), true).offer;
+        let offer = offer.expect("an offer");
+        assert!(offer.contains_rect(button) && offer.contains_rect(words));
+        assert!(words.left() > button.right());
         assert_eq!(
             window.click(&state, button.center()),
             [SettingsAction::GetVbCable]
@@ -10625,92 +10732,84 @@ mod tests {
     }
 
     #[test]
-    fn the_vb_cable_offer_fits_its_room_in_every_language() {
-        use crate::dialogs::tests::{every_translation, test_context};
-        use crate::state::{GET_VB_CABLE, VB_CABLE_EXPLAINED};
-        let ctx = test_context();
-        let (_, offer) = vb_cable_split(pane_rect(content()));
-        let labels = every_translation(GET_VB_CABLE);
-        let notes = every_translation(VB_CABLE_EXPLAINED);
-        let mut problems = Vec::new();
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            for ((code, label), (_, note_text)) in labels.iter().zip(&notes) {
-                let (button, note) = vb_cable_rects(ui.ctx(), offer, label);
-                let text = ui
-                    .painter()
-                    .layout_no_wrap(label.clone(), normal_font(), Color32::PLACEHOLDER)
-                    .size()
-                    .x;
-                if text > button.width() {
-                    problems.push(format!("{code}: {label:?} is cut"));
-                }
-                let height = ui
-                    .painter()
-                    .layout(
-                        note_text.clone(),
-                        small_font(),
-                        Color32::PLACEHOLDER,
-                        note.width(),
-                    )
-                    .size()
-                    .y;
-                if height > note.height() {
-                    problems.push(format!("{code}: the note is {height} of {}", note.height()));
-                }
-            }
-        })
-        .drop_without_applying_deltas();
-        assert!(problems.is_empty(), "{}", problems.join("\n"));
-    }
-
-    #[test]
-    fn what_is_said_of_a_low_output_fits_its_room_in_every_language() {
+    fn the_volume_row_and_the_vb_cable_offer_fit_in_every_language() {
         use crate::dialogs::tests::{every_translation, test_context};
         use crate::state::{
-            KEPT_OUTPUT, LEVEL_FAILED, LEVEL_IN_USE, LEVEL_TOO_QUIET, LEVELLING_STOPPED,
-            QUIET_OUTPUT,
+            KEPT_OUTPUT, LEVEL_FAILED, LEVEL_FULL, LEVEL_IN_USE, LEVEL_NOT_THROUGH, LEVEL_OWN,
+            LEVEL_ROW_NAME_CHARS, LEVEL_TOO_QUIET, LEVEL_UNKNOWN, LEVEL_VIRTUAL, LEVELLING_STOPPED,
+            QUIET_OUTPUT, SILENT_MUTED, SILENT_ZERO, level_row_name,
         };
         let ctx = test_context();
-        let list = output_list_rect(pane_rect(content()));
-        let levels = every_translation(LEVEL_BUTTON);
-        let by_hand = every_translation(OPEN_WINDOWS_SETTINGS);
-        let stop = every_translation(STOP_LEVELLING_BUTTON);
+        let layout = output_layout(pane_rect(content()), true);
+        let offer = layout.offer.expect("an offer");
+        let long = level_row_name("Динамики (2- Realtek(R) USB Audio and More Audio)");
+        assert_eq!(long.chars().count(), LEVEL_ROW_NAME_CHARS);
+        let names = ["Speakers (Realtek(R) Audio)", &long];
         let mut problems = Vec::new();
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            for (key, labels) in [
-                (QUIET_OUTPUT, &levels),
-                (QUIET_OUTPUT, &by_hand),
-                (KEPT_OUTPUT, &stop),
-                (LEVELLING_STOPPED, &levels),
-                (LEVEL_FAILED, &stop),
-                (LEVEL_TOO_QUIET, &levels),
-                (LEVEL_IN_USE, &levels),
-                (LEVEL_FAILED, &levels),
+            let mut fits = |what: &str, text: String, width: f32, height: f32| {
+                let laid = ui
+                    .painter()
+                    .layout(text, small_font(), Color32::PLACEHOLDER, width)
+                    .size();
+                if laid.y > height || laid.x > width {
+                    problems.push(format!("{what}: {laid} of {width} x {height}"));
+                }
+            };
+            for key in [
+                QUIET_OUTPUT,
+                KEPT_OUTPUT,
+                LEVELLING_STOPPED,
+                LEVEL_FAILED,
+                LEVEL_TOO_QUIET,
+                LEVEL_IN_USE,
+                LEVEL_FULL,
+                LEVEL_NOT_THROUGH,
+                LEVEL_OWN,
+                LEVEL_UNKNOWN,
+                LEVEL_VIRTUAL,
+                SILENT_MUTED,
+                SILENT_ZERO,
             ] {
-                for ((code, label), (_, text)) in labels.iter().zip(every_translation(key)) {
-                    let (_, room, _) = quiet_output_rects(ui.ctx(), list, label);
-                    let text = text
-                        .replacen("%s", "Speakers (Realtek(R) Audio)", 1)
-                        .replacen("%s", "20 %", 1);
-                    let layout =
-                        ui.painter()
-                            .layout(text, small_font(), Color32::PLACEHOLDER, room.width());
-                    if layout.size().y > room.height() {
-                        let height = layout.size().y;
-                        problems.push(format!("{code}: {key} is {height} of {}", room.height()));
+                for (code, text) in every_translation(key) {
+                    for name in names {
+                        let text = text.replacen("%s", name, 1).replacen("%s", "20 %", 1);
+                        let room = layout.text;
+                        fits(
+                            &format!("{code}: {text}"),
+                            text.clone(),
+                            room.width(),
+                            room.height(),
+                        );
+                    }
+                }
+            }
+            let words = every_translation(NO_CABLE);
+            for ((code, label), (_, text)) in every_translation(GET_VB_CABLE).iter().zip(words) {
+                let (_, room) = button_and_words(ui.ctx(), offer, label);
+                fits(
+                    &format!("{code}: {text}"),
+                    text.clone(),
+                    room.width(),
+                    room.height(),
+                );
+            }
+            for key in [
+                LEVEL_BUTTON,
+                STOP_LEVELLING_BUTTON,
+                OPEN_WINDOWS_SETTINGS,
+                GET_VB_CABLE,
+            ] {
+                for (code, label) in every_translation(key) {
+                    let (button, _) = button_and_words(ui.ctx(), layout.button, &label);
+                    if button.width() >= layout.button.width() {
+                        problems.push(format!("{code}: {label:?} is as wide as the pane"));
                     }
                 }
             }
         })
         .drop_without_applying_deltas();
-        assert!(
-            problems.is_empty(),
-            "{}",
-            problems.join(
-                "
-"
-            )
-        );
+        assert!(problems.is_empty(), "{problems:#?}");
     }
 
     // ---- the browser pane (item 3.10) ------------------------------------------------------
