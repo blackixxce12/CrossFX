@@ -843,6 +843,9 @@ jobs:
             echo "::warning::no Node.js of an LTS line Playwright 1.55.0 supports on this image; the browsers are installed under $("$node" --version)"
           fi
           echo "The browsers are installed under $node $("$node" --version)"
+          # A mirror that stalls is left for the next one after 15 seconds.
+          echo 'Acquire::http::Timeout "15"; Acquire::Retries "2";' |
+            sudo tee /etc/apt/apt.conf.d/99crossfx-e2e > /dev/null
           installed=0
           for attempt in 1 2 3; do
             status=0
@@ -852,6 +855,11 @@ jobs:
               break
             fi
             echo "::warning::Playwright's browsers: attempt $attempt of 3 ended with status $status (124: stopped after six minutes)"
+            # Its apt-get runs as root, outlives the attempt and keeps dpkg's lock: run 48098001648
+            # lost the first attempt to a slow mirror and the other two to that lock.
+            sudo pkill -x apt-get || true
+            sleep 5
+            sudo dpkg --configure -a || true
           done
           if [ "$installed" -ne 1 ]; then
             echo "::error::Playwright's browsers did not install in three attempts of six minutes each; the DEBUG=pw:install lines above show where each one stopped"
