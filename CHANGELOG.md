@@ -17,36 +17,39 @@ install the browser script. It reads the settings and files of 1.0, 1.1.0 and 1.
 what it writes stays readable by 1.1.1: every new key is written only when it is set.
 
 ### Added
-- **Windows: "It is quieter than Windows shows", with the buttons "Level" and "Leave it".**
-  Windows' slider moves the virtual device, and the real device's own volume applies on top of it:
-  with the slider at 100 % and the speakers at 20 %, everything you hear is at 20 %, whatever
-  Windows shows. When the real device is below 50 % (a muted device, or one at 0 %, has had its
-  own notice since 1.1.1), CrossFX says "It is quieter than Windows shows: Speakers is at 20 %."
-  in the window, as a desktop notification, under the device list in Settings > Audio and in
-  `--status` (a text line, and `real_output.quiet` in the JSON). It looks at every device the
-  sound goes to: a device the sound has just moved to after a second, the one found at the start
-  once a sound has lasted three seconds, and a device you turn down while CrossFX plays there at
-  the first sound that starts a minute or more later. "Level" lowers the virtual device by what
-  the real one gains, lets the sound made at the old volume play out and sets the real device to
-  its full level, so that what you hear stays as loud as it is, after a short dip, and Windows'
-  slider sets the whole volume from then on. CrossFX then keeps that device's volume in line with
-  Windows' slider: before it closes, is updated, has its output switched off, moves to another
-  device or makes way for the original FxSound, it sets the device to what you hear, and after a
-  crash the guard process does; at the next start it takes over the volume the device has then,
-  without a jump. While music already plays straight to the device, it stays at that volume and goes
-  to its full level in the next pause; what you hear is the same. A device unplugged while it played
-  is turned down when it is connected again and CrossFX runs. While CrossFX plays to it, the device
-  itself is at its full level, so a program that plays straight to it is louder. Settings > Audio
-  says which device CrossFX keeps, with the button "Stop": the device gets the volume you hear,
-  Windows' slider goes to 100 %, and the device is left alone. CrossFX writes the volume of no other
-  real device, and never a mute. "Leave it" keeps a device as it is until its volume is 50 % or
-  more. "Level" does nothing while another program plays straight to that device, and says
-  so, nor while the original FxSound runs. A Bluetooth headset that sets its volume itself gets
-  "Open Windows settings" in place of "Level": Windows does not know how loud such a headset really
-  plays. A device you turn down while CrossFX plays there is told of in the window only, never as a
-  desktop notification. The settings file gains `quiet_devices` (endpoint IDs, at most 64), written
-  only when a device is left as it is, and `fxsound-level.toml` a table `levelled`, written only
-  after "Level". Linux has no such notice: CrossFX there does not follow the real device's volume.
+- **Windows: "It is quieter than Windows shows", with the buttons "Level" and "Leave it".** Windows'
+  slider moves the virtual device, and the real device's own volume applies on top of it: with the
+  slider at 100 % and the speakers at 20 %, everything you hear is at 20 %, whatever Windows shows.
+  When the real device is below 50 % (a muted device, or one at 0 %, has had its own notice since
+  1.1.1), CrossFX says "It is quieter than Windows shows: Speakers is at 20 %." in the window, as a
+  desktop notification, under the device list in Settings > Audio and in `--status` (a text line,
+  and `real_output.quiet` in the JSON). It looks at every device the sound goes to: a device the
+  sound has just moved to after a second, the one found at the start once a sound has lasted three
+  seconds, and a device you turn down while CrossFX plays there at the first sound that starts a
+  minute or more later. "Level" lowers the virtual device by what the real one gains, lets the sound
+  made at the old volume play out and sets the real device to its full level, so that what you hear
+  stays as loud as it is, after a short dip, and Windows' slider sets the whole volume from then on.
+  CrossFX then keeps that device's volume in line with Windows' slider: before it closes, is
+  updated, has its output switched off, moves to another device or makes way for the original
+  FxSound, it sets the device to what you hear, and after a crash the guard process does; at the
+  next start it takes over the volume the device has then, without a jump. While music already plays
+  straight to the device, it stays at that volume and goes to its full level in the next pause; what
+  you hear is the same. A device unplugged while it played is turned down when it is connected again
+  and CrossFX runs. A device you pick in Windows as the default while CrossFX plays to it is turned
+  down to what you hear, too. When the sound moves on to headphones you have not leveled, Windows'
+  slider goes back down to where it stood for them, and never up. A device that cannot be set as low
+  as what you hear is set to its lowest volume. While CrossFX plays to it, the device itself is at
+  its full level, so a program that plays straight to it is louder. Settings > Audio says which
+  device CrossFX keeps, with the button "Stop": the device gets the volume you hear, Windows' slider
+  goes to 100 %, and the device is left alone. CrossFX writes the volume of no other real device,
+  and never a mute. "Leave it" keeps a device as it is until its volume is 50 % or more. "Level"
+  does nothing while another program plays straight to that device, and says so, nor while the
+  original FxSound runs. A Bluetooth headset that sets its volume itself gets "Open Windows
+  settings" in place of "Level": Windows does not know how loud such a headset really plays. A
+  device you turn down while CrossFX plays there is told of in the window only, never as a desktop
+  notification. The settings file gains `quiet_devices` (endpoint IDs, at most 64), written only
+  when a device is left as it is, and `fxsound-level.toml` a table `levelled`, written only after
+  "Level". Linux has no such notice: CrossFX there does not follow the real device's volume.
 
 ### Changed
 - **Windows: a steady tone keeps a steady pitch.** In the comparison with FxSound a steady tone
@@ -70,23 +73,25 @@ what it writes stays readable by 1.1.1: every new key is written only when it is
   and a quiet room still gets Light noise suppression and Clean Voice. The de-esser's threshold
   moves with your voice instead of staying where the preset put it, the high-pass is never lower
   than the preset's own (Headset keeps its guard against plosives), the page shows the very number
-  that Apply writes, and the voice gate is on whenever noise suppression is recommended. Every
-  microphone is now timed from its first sound that is not digital silence, so a headset that is
-  slow to wake, which Windows does not label as Bluetooth, no longer has its silent first seconds
-  taken for the room; after five seconds of silence only a known Bluetooth headset fails, and any
-  other microphone is measured, since some have a hardware gate. When the microphone itself is the
-  trouble, the result says so in one sentence, whatever the preset: "The microphone is too quiet.
-  Raise its level in the sound settings or speak closer to it, then measure again." when the
-  preset's largest makeup would still leave your voice 6 dB or more under its target, and "Loud
-  speech is distorted. Turn down the gain on the microphone or its level in the sound settings, then
-  measure again." when the loud phase clipped (this one goes first: a microphone that clips is not
-  to be turned up). A run that heard no speech at -38 dBFS or lower adds "If you did speak, raise
-  the microphone's level in the sound settings and try again." On Windows the button "Open Windows
-  settings" opens the microphone's page in the settings (the list of recording devices on Windows
-  10); CrossFX never changes a microphone's level. Apply saves the preset, and selects and remembers
-  it only while CrossFX still uses the microphone that was measured (one plugged in again under
-  another ID counts by its name). Settings > Microphone shows the numbers of the last calibration
-  for the microphone it was made on, and "Not calibrated yet" while another one is in use.
+  that Apply writes, and while noise suppression runs, the voice it detects holds the gate open, so
+  that soft word endings are not cut. Every microphone is now timed from its first sound that is not
+  digital silence, so a headset that is slow to wake, which Windows does not label as Bluetooth, no
+  longer has its silent first seconds taken for the room. A known Bluetooth headset fails after five
+  seconds of digital silence; any other microphone is measured after two and a half, since some have
+  a gate that is silent until you speak. When the microphone itself is the trouble, the result says
+  so in one sentence, whatever the preset: "The microphone is too quiet. Raise its level in the
+  sound settings or speak closer to it, then measure again." when the preset's largest makeup would
+  still leave your voice 6 dB or more under its target, and "Loud speech is distorted. Turn down the
+  gain on the microphone or its level in the sound settings, then measure again." when the loud
+  phase clipped (this one goes first: a microphone that clips is not to be turned up). A run that
+  heard no speech at -38 dBFS or lower adds "If you did speak, raise the microphone's level in the
+  sound settings and try again." On Windows the button "Open Windows settings" opens the
+  microphone's page in the settings (the list of recording devices on Windows 10); CrossFX never
+  changes a microphone's level. Apply saves the preset, and selects and remembers it only while
+  CrossFX still uses the microphone that was measured (one plugged in again under another ID counts
+  by its name). Settings > Microphone shows the numbers of the last calibration for the microphone
+  it was made on. For another microphone it shows the name of the preset an earlier calibration made
+  for it, or "Not calibrated yet".
 - **A grey speed button says how to switch it on.** Until the browser script has connected, Slowed,
   Speed and Slowed + Reverb are grey. The tip of such a button, and the notice that a click on it
   raises, now give the way as well as the reason: "Menu (the three lines next to the CrossFX name) >

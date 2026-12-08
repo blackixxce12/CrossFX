@@ -864,35 +864,49 @@ more later. The notice follows the silent one's rules (`quiet:<device label>` in
 `Settings::quiet_devices` until the device is at 50 % or more.
 
 "Level" (`wasapi/levelling.rs`) has CrossFX keep that device's volume in line with Windows' slider.
-It writes the volume of no other real device, and never a mute. In decibels, the virtual device takes what the real one gains on its way to its
-full level (0 dB, or its highest below that). The virtual device is lowered first and read back, the
-lane's gain follows, what was made at the old gain plays out (a quarter of a second beside the ring's
-fill, 0.35 s more over Bluetooth), and only then is the real device raised, so no moment is more than
-1 dB louder. A failure puts back what was there, the real device first. Nothing is written while the
-original FxSound runs, or while another program plays to the real device itself or that cannot be
-told. A Bluetooth device that applies its volume itself is never levelled: it attenuates by a curve
-of its own, and the notice offers Windows' settings instead. The level left on the FxSound device is
-kept as CrossFX's own at once, for the rule above.
+It writes the volume of no other real device, and never a mute. In decibels, the virtual device
+takes what the real one gains on its way to its full level (0 dB, or its highest below that). The
+virtual device is lowered first and read back, the lane's gain follows, what was made at the old
+gain plays out (a quarter of a second beside the ring's fill, 0.35 s more over Bluetooth), and only
+then is the real device raised, so no moment is more than 1 dB louder. A failure puts back what was
+there, the real device first. Nothing is written while the original FxSound runs, or while another
+program plays to the real device itself, Windows' default is there, or that cannot be told. A
+Bluetooth device that applies its volume itself is never levelled: it attenuates by a curve of its
+own, and the notice offers Windows' settings instead. The level left on the FxSound device is kept
+as CrossFX's own at once, for the rule above.
 
 A levelled device is up only while the lane plays there. Before the default is handed back, or the
 stream ended for another device, the device is lowered to what was heard (the two levels in
 decibels, its channels' distance kept) and read back. One that was unplugged meanwhile is lowered
-once it is listed again. The crash guard does the same before it gives the defaults back.
-`fxsound-level.toml` keeps for each levelled device how loud it was heard, where the device itself
-stands and its channels' distance (table `levelled`, there only after a "Level"), at most once a
-second while a slider moves and at every stop. It is written before a device goes up and after it
-came down, so a crash in between never leaves a device up that is said to be down. Only a device that
-stands where CrossFX left it is lowered; one somebody moved is theirs.
+once it is listed again, wherever its driver set it. The crash guard does the same before it gives
+the defaults back. If Windows' default goes to the device itself while the lane plays there (picked
+by the user or a program, or because the virtual device is gone), the device is lowered as soon as
+Windows tells of it, the lane makes up for it, and it stays down while the default is there. A
+device whose range ends above what was heard, as with some USB headsets that go down by 30 dB only,
+is set to its lowest level and is louder then, which the log says; after "Stop" the slider keeps the
+rest. `fxsound-level.toml` keeps for each levelled device how loud it was heard, where the device
+itself stands and its channels' distance (table `levelled`, there only after a "Level"), at most
+once a second while a slider moves and at every stop. It is written before a device goes up and
+after it came down, so a crash in between never leaves a device up that is said to be down. The file
+is flushed before it replaces the old one, and no device goes up if it cannot be written. Only a
+device that stands where CrossFX left it is lowered; one somebody moved is theirs.
 
-A lane that starts to a levelled device takes the loudness from the device as it stands, or the level
-kept if it stands where CrossFX left it, up or down. The virtual device is set to that and read back.
-The real device goes up before the stream starts if Windows' default is on the virtual device already
-and nobody plays to the real one. Otherwise it stays down, the lane plays louder than the slider by
-the difference, which sounds the same, and the device goes up in the first silence. Until then the
-slider turned up further raises the real device, and the real device moved by hand moves the slider.
-If the virtual device does not take its level, the real one stays down. "Stop" in Settings > Audio
-(`UiToAudio::StopLevelling`) lowers the real device to what is heard, sets the virtual one to 100 %
-and forgets the device.
+A lane that starts to a levelled device takes the loudness from the device as it stands, or the
+level kept if it stands where CrossFX left it, up or down. If nothing played there without CrossFX
+since, it is never taken louder than the level kept, whatever level the device came back at. The
+virtual device is set to that and read back. The real device goes up before the stream starts if
+Windows' default is on the virtual device already and nobody plays to the real one. Otherwise it
+stays down, the lane plays louder than the slider by the difference, which sounds the same, and the
+device goes up in the first silence. Until then the slider turned up further raises the real device,
+and the real device moved by hand moves the slider. If the virtual device does not take its level,
+the real one stays down. "Stop" in Settings > Audio (`UiToAudio::StopLevelling`) lowers the real
+device to what is heard, sets the virtual one to 100 % and forgets the device.
+
+The devices that are not levelled share one level of the virtual device. Before a levelled device
+moves that slider to its own level, the file keeps where it stood (`sliders` in the same table), and
+a lane that comes to a device that is not levelled, after a "Stop" for another device or a failed
+start too, lowers the slider to that again if it stands higher. It never raises it. If the virtual
+device refuses, the lane is held to that level.
 
 A program that plays straight to a levelled device while the lane plays there is louder by all it was
 raised. A stream that starts while its virtual device's level cannot be read plays at the last level
@@ -1379,8 +1393,10 @@ you to pause any music or video. From the floor, the level and the peaks it prop
 gate, a compressor, makeup, a ceiling and a noise-suppression level, and *Apply* saves them as a
 voice preset of the microphone's own, named after it. Every microphone is held open and timed from
 its first sound that is not digital zeros: a headset is woken into its headset profile first, and on
-Windows nothing says which microphone is a Bluetooth one. After five seconds only one known to be a
-Bluetooth headset fails for lack of sound; any other may have a hardware gate and is measured.
+Windows nothing says which microphone is a Bluetooth one. One known to be a Bluetooth headset fails
+after five seconds without sound. Any other may have a gate that sends zeros until somebody speaks:
+it is measured after two and a half, less than the three the page asks the user to be quiet for, so
+that their first words are not taken for the room.
 
 The room is judged as it would stand under speech at −28 dBFS, a desk microphone at a normal level:
 the floor is shifted by the distance of the measured speech from that level before the limits of
@@ -1388,7 +1404,8 @@ the noise-suppression level and of Laptop Mic apply, so a room gets the same ans
 gain. The de-esser's threshold, an absolute level before the makeup, moves with the voice by the
 base preset's makeup less the makeup wanted before its limit, held to −60…0 dB; the high-pass is the
 larger of the base preset's and the measured one, and the result page shows the number that *Apply*
-writes. The voice gate is on whenever the noise suppression proposed is not *Off*.
+writes. The gate is always on; `vad_gate`, with which the denoiser's voice probability holds it open,
+is set whenever the noise suppression proposed is not *Off*.
 
 What no preset can put right has a sentence of its own, in one place over the buttons, and CrossFX
 never writes a microphone's level to carry it out: *The microphone is too quiet…* when the largest
@@ -1401,7 +1418,8 @@ devices before Windows 11. *Apply* selects and remembers the new preset only whi
 is on the measured microphone, or on one of the same name once the measured ID has left the list; a
 lane that already runs a calibrated preset of that name reloads it, whatever its microphone, so that
 it does not run numbers the file no longer has. Settings > Microphone shows the last calibration
-for that microphone, and *Not calibrated yet* for another.
+for that microphone. For another it shows the name of that one's own calibrated preset, or *Not
+calibrated yet* if it has none.
 
 ### Voice presets
 

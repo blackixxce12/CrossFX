@@ -985,6 +985,8 @@ pub struct SettingsState {
     /// The last calibration was of another microphone than the lane's: its numbers are not shown,
     /// and [`SettingsState::settings`] keeps the record.
     pub calibrated_another_microphone: bool,
+    /// The calibrated preset of the lane's microphone, shown in place of another one's numbers.
+    pub own_calibrated_preset: Option<String>,
     /// Settings ▸ Experimental's "Smooth moves in WirePlumber". Not part of [`Settings`], for the
     /// reason [`SettingsState::launch_on_startup`] is not: it is two files in WirePlumber's own
     /// directories, and the app layer reads them and fills this in.
@@ -1177,6 +1179,7 @@ impl SettingsState {
             input_processing: false,
             has_microphone: false,
             calibrated_another_microphone: false,
+            own_calibrated_preset: None,
             wireplumber_hook: WirePlumberHook::default(),
             font: FontPane::default(),
             platform: crossfx_core::PLATFORM,
@@ -1297,7 +1300,15 @@ impl SettingsState {
             .filter(|_| !self.calibrated_another_microphone)
     }
 
-    /// The last calibration, as the pane prints it: `Floor −48 dB · Speech −19 dB · 2026-09-23`.
+    /// The name of the lane's microphone's own preset, when the last calibration was another's.
+    fn earlier_calibration(&self) -> Option<&str> {
+        self.own_calibrated_preset
+            .as_deref()
+            .filter(|_| self.calibrated_another_microphone)
+    }
+
+    /// The last calibration, as the pane prints it: `Floor −48 dB · Speech −19 dB · 2026-09-23`, or
+    /// the name of the preset an earlier one made for this microphone.
     #[must_use]
     pub fn calibration_text(&self) -> String {
         match self.shown_calibration() {
@@ -1309,7 +1320,9 @@ impl SettingsState {
                 super::whole_db(record.speech_rms_db),
                 super::iso_date(record.unix_time),
             ),
-            None => tr(NOT_CALIBRATED),
+            None => self
+                .earlier_calibration()
+                .map_or_else(|| tr(NOT_CALIBRATED), str::to_owned),
         }
     }
 
@@ -3880,7 +3893,7 @@ fn microphone_pane(
         response.push(SettingsAction::OpenCalibration);
     }
 
-    let colour = if state.shown_calibration().is_some() {
+    let colour = if state.shown_calibration().is_some() || state.earlier_calibration().is_some() {
         palette.color(FxColor::DefaultText)
     } else {
         palette.color(FxColor::HintText)

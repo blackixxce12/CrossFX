@@ -6067,6 +6067,7 @@ impl App {
         state.input_processing = self.state.input_active;
         state.has_microphone = self.microphone_description().is_some();
         state.calibrated_another_microphone = self.calibrated_another_microphone();
+        state.own_calibrated_preset = self.own_calibrated_preset();
         // Settings ▸ Browser: the speed settings, which the selector, the menus, the trays, the
         // command line and D-Bus change under an open pane too, and what the browser script does.
         self.copy_speed_settings(state);
@@ -6391,6 +6392,16 @@ impl App {
                 record.device != microphone.name
                     && record.preset != calibration::calibrated_preset_name(&microphone.description)
             })
+    }
+
+    /// The calibrated preset of the lane's microphone, if it has been made: only the last
+    /// calibration's numbers are kept, but every microphone's preset is.
+    fn own_calibrated_preset(&self) -> Option<String> {
+        let name = calibration::calibrated_preset_name(&self.lane_microphone()?.description);
+        self.voice_presets
+            .find(&name)
+            .is_some_and(|entry| entry.source == crossfx_preset::PresetSource::User)
+            .then_some(name)
     }
 
     /// Whether the input lane is still on `measured`, and so is the pick a preset would be
@@ -13398,6 +13409,17 @@ mod tests {
                 "the record itself is kept"
             );
         }
+        // Another microphone that has a calibrated preset of its own was calibrated.
+        microphones(&engine, &[(BUILT_IN, "Built-in Audio"), (MIC, FIFINE)]);
+        app.poll_audio_at(later(t0, 14.0));
+        app.refresh_settings_state(&mut pane);
+        assert_eq!(pane.calibration_text(), "Not calibrated yet");
+        let own = calibration::calibrated_preset_name("Built-in Audio");
+        app.voice_presets
+            .save_as(&InputPreset::default(), &own)
+            .expect("saved");
+        app.refresh_settings_state(&mut pane);
+        assert_eq!(pane.calibration_text(), own);
     }
 
     #[test]

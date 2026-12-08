@@ -463,7 +463,7 @@ countries: pl
 "Windows' slider does not go low enough to level %s. Nothing was changed." = "Suwak Windows nie schodzi dość nisko, by wyrównać urządzenie „%s”. Nic nie zmieniono."
 "Another program plays straight to %s and would become much louder. Nothing was changed." = "Inny program odtwarza dźwięk bezpośrednio na urządzeniu „%s” i byłby znacznie głośniejszy. Nic nie zmieniono."
 "Pause any music or video first." = "Najpierw wstrzymaj całą muzykę i wideo."
-"If you did speak, raise the microphone's level in the sound settings and try again." = "Jeśli mówisz do mikrofonu, zwiększ jego głośność w ustawieniach dźwięku i spróbuj ponownie."
+"If you did speak, raise the microphone's level in the sound settings and try again." = "Jeśli podczas pomiaru padły słowa, zwiększ głośność mikrofonu w ustawieniach dźwięku i spróbuj ponownie."
 "The microphone is too quiet. Raise its level in the sound settings or speak closer to it, then measure again." = "Mikrofon jest zbyt cichy. Zwiększ jego głośność w ustawieniach dźwięku lub mów bliżej niego, a potem zmierz ponownie."
 "Loud speech is distorted. Turn down the gain on the microphone or its level in the sound settings, then measure again." = "Głośna mowa jest zniekształcona. Zmniejsz wzmocnienie na samym mikrofonie lub jego głośność w ustawieniach dźwięku, a potem zmierz ponownie."
 "%s (the three lines next to the CrossFX name) > %s > %s > %s" = "%s (trzy kreski obok nazwy CrossFX) > %s > %s > %s"

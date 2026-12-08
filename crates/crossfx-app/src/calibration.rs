@@ -17,7 +17,8 @@
 //! zeros: a headset carries them until its profile switch has finished, on Windows too, where
 //! nothing here says which microphone is a Bluetooth one. Five seconds without a microphone or
 //! without buffers is a failure that says what was missing. Five seconds of zeros are one for a
-//! microphone known to be a Bluetooth one; any other may have a hardware gate, and is measured.
+//! microphone known to be a Bluetooth one; any other may have a hardware gate, and is measured after
+//! two and a half ([`ZEROS_WAIT`]).
 //!
 //! **Measuring.** Each timed phase zeroes the input lane's capture accumulators on entry
 //! ([`Command::ResetCaptureStats`]) and reads them on exit — frames, sum of squares, peak and
@@ -56,6 +57,11 @@ use crate::app::FORBIDDEN_PRESET_NAME_CHARS;
 /// How long the input lane has, after Start, to be attached to a microphone and processing. A
 /// Bluetooth headset switching to its hands-free profile takes one to two seconds.
 pub const WAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long after Start a microphone not known to be a Bluetooth one is waited for while it sends
+/// digital zeros. Less than the three seconds the page asks the user to be quiet for: from one with
+/// a gate the first sound is the user's own, and is not to be taken for the room.
+const ZEROS_WAIT: Duration = Duration::from_millis(2500);
 
 /// How long "Analysing…" stays up. The arithmetic takes microseconds; a page that flashed past
 /// in one frame would read as a glitch between the last measurement and the result.
@@ -864,13 +870,15 @@ impl CalibrationState {
                     // floor up to eleven decibels low. It begins with the first sound instead,
                     // on every microphone: on Windows nothing here says which is Bluetooth. One
                     // not known to be may have a hardware gate, whose zeros are a silent room:
-                    // it is measured all the same once the wait is over.
+                    // it is measured all the same once its shorter wait is over.
                     let sounding = lane.meters.input_rms_db > DIGITAL_SILENCE_DB;
                     if !sounding {
-                        if elapsed < WAKE_TIMEOUT {
+                        let bluetooth = microphone.is_bluetooth();
+                        let wait = if bluetooth { WAKE_TIMEOUT } else { ZEROS_WAIT };
+                        if elapsed < wait {
                             return Vec::new();
                         }
-                        if microphone.is_bluetooth() {
+                        if bluetooth {
                             return self.fail(Failure::NoSignal);
                         }
                     }
@@ -1376,18 +1384,48 @@ mod tests {
         );
         assert_eq!(wizard.failure(), Some(Failure::NoSignal));
 
-        // Any other microphone waits for its first sound just as long, and its zeros are then a
+        // Any other microphone waits half as long for its first sound, and its zeros are then a
         // silent room: the phase begins with them.
         let mut wired = CalibrationState::open(&lane(Some(MIC), &idle), t0);
         wired.start(t0);
-        assert!(wired.tick(at(t0, 4.9), &lane(Some(MIC), &zeros)).is_empty());
-        assert_eq!(wired.view(at(t0, 4.9)).seconds_left, 3.0);
+        assert!(wired.tick(at(t0, 2.4), &lane(Some(MIC), &zeros)).is_empty());
+        assert_eq!(wired.view(at(t0, 2.4)).seconds_left, 3.0);
         assert_eq!(
-            wired.tick(at(t0, 5.0), &lane(Some(MIC), &zeros)),
+            wired.tick(at(t0, 2.5), &lane(Some(MIC), &zeros)),
             [Command::ResetCaptureStats]
         );
         assert_eq!(wired.phase(), CalibrationPhase::Silence);
         assert!(wired.is_awake());
+    }
+
+    #[test]
+    fn the_first_words_into_a_microphone_with_a_gate_are_not_the_room() {
+        // Exact zeros while nobody speaks, and the user quiet for a little more than the three
+        // seconds the page asks for.
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let zeros = Meters {
+            input_rms_db: DIGITAL_SILENCE_DB,
+            ..counted(3.0, -300.0, -300.0, 0, -100.0)
+        };
+        let mut wizard = CalibrationState::open(&lane(Some(MIC), &idle), t0);
+        wizard.start(t0);
+        for tenths in 1..=40_u8 {
+            let seconds = f32::from(tenths) / 10.0;
+            wizard.tick(at(t0, seconds), &lane(Some(MIC), &zeros));
+        }
+        assert!(
+            wizard.view(at(t0, 4.0)).seconds_left < 2.0,
+            "the countdown runs, and says how long to be quiet"
+        );
+        wizard.tick(at(t0, 5.6), &lane(Some(MIC), &zeros));
+        assert_eq!(wizard.phase(), CalibrationPhase::Speech);
+        for (seconds, meters) in [(10.7, talking()), (12.8, shouting()), (13.4, shouting())] {
+            wizard.tick(at(t0, seconds), &lane(Some(MIC), &meters));
+        }
+        let result = wizard.result().expect("a result");
+        assert_eq!(result.recommendation.denoise, DenoiseLevel::Off);
+        assert_eq!(result.recommendation.preset, "Clean Voice");
     }
 
     #[test]
