@@ -37,7 +37,8 @@
 //!
 //! `name` is for the log only. CrossFX 1.0 has no such file: absent, it is read as nothing left
 //! (no 1.0 file changes); an unreadable or malformed one counts as absent, table by table. Written
-//! whole, to a temporary file renamed over it.
+//! whole, to a temporary file that is flushed and renamed over it: after a power cut it is the old
+//! one or the new one, never an empty one, which would forget that a device stands at its full level.
 
 use std::path::PathBuf;
 
@@ -79,6 +80,19 @@ pub(crate) struct Levels {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Levelled {
     pub(crate) devices: Vec<Device>,
+    /// The virtual devices whose slider is a levelled device's now.
+    pub(crate) sliders: Vec<Slider>,
+}
+
+/// Where a virtual device stood for the real devices that are not levelled, as its slider was given
+/// to a levelled one. The levels are in decibels from its full one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Slider {
+    /// The virtual device's endpoint ID.
+    pub(crate) id: String,
+    pub(crate) level: f32,
+    /// The real device "Stop" was last pressed for, and where the slider stands for that one.
+    pub(crate) stopped: Option<(String, f32)>,
 }
 
 /// One of them. The levels are its loudest channel's, in decibels from its full level
@@ -100,6 +114,14 @@ pub(crate) struct Device {
 impl Levelled {
     pub(crate) fn device(&self, id: &str) -> Option<&Device> {
         self.devices.iter().find(|device| device.id == id)
+    }
+
+    pub(crate) fn slider(&self, id: &str) -> Option<&Slider> {
+        self.sliders.iter().find(|slider| slider.id == id)
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.devices.is_empty() && self.sliders.is_empty()
     }
 
     /// Whether one of them stands louder than it was heard.
@@ -193,20 +215,16 @@ impl LevelFile {
         }
     }
 
-    /// Keep `levels`, replacing the file.
-    pub(crate) fn write(&self, levels: &Levels) {
+    /// Keep `levels`, replacing the file. Whether they are kept.
+    pub(crate) fn write(&self, levels: &Levels) -> bool {
         let Some(path) = self.path.as_ref() else {
-            return;
+            return false;
         };
-        let temporary = path.with_extension("toml.tmp");
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&temporary, render(levels)))
-            .and_then(|()| std::fs::rename(&temporary, path));
-        if let Err(error) = written {
+        let written = crossfx_core::atomic::write(path, render(levels).as_bytes());
+        if let Err(error) = &written {
             log::warn!("{}: {error}", path.display());
         }
+        written.is_ok()
     }
 }
 
@@ -252,8 +270,11 @@ pub(crate) fn parse(text: &str) -> Levels {
             level.is_finite().then_some(level)
         };
         let list = |key: &str, at: usize| entry.get(key)?.as_array()?.get(at);
-        let devices = entry.get("devices")?.as_array()?.iter().enumerate();
-        let devices: Vec<_> = devices
+        let array = |key: &str| entry.get(key).and_then(toml::Value::as_array);
+        let devices: Vec<_> = array("devices")
+            .into_iter()
+            .flatten()
+            .enumerate()
             .filter_map(|(at, id)| {
                 Some(Device {
                     id: id.as_str()?.to_owned(),
@@ -267,7 +288,20 @@ pub(crate) fn parse(text: &str) -> Levels {
                 })
             })
             .collect();
-        (!devices.is_empty()).then_some(Levelled { devices })
+        let sliders = array("sliders").into_iter().flatten();
+        let sliders = sliders
+            .filter_map(|slider| {
+                let text = |key: &str| Some(slider.get(key)?.as_str()?.to_owned());
+                let level = |key: &str| slider.get(key).and_then(decibels);
+                Some(Slider {
+                    id: text("device")?,
+                    level: level("level")?,
+                    stopped: text("stopped").zip(level("stopped_level")),
+                })
+            })
+            .collect();
+        let kept = Levelled { devices, sliders };
+        (!kept.is_empty()).then_some(kept)
     };
     Levels {
         crossfx: left(CROSSFX_TABLE),
@@ -314,6 +348,20 @@ pub(crate) fn render(levels: &Levels) -> String {
             ),
         ] {
             entry.insert(key.to_owned(), values);
+        }
+        let sliders = levelled.sliders.iter().map(|slider| {
+            let mut table = toml::Table::new();
+            let id = toml::Value::String(slider.id.clone());
+            table.insert("device".to_owned(), id);
+            table.insert("level".to_owned(), float(&slider.level));
+            if let Some((id, level)) = &slider.stopped {
+                table.insert("stopped".to_owned(), toml::Value::String(id.clone()));
+                table.insert("stopped_level".to_owned(), float(level));
+            }
+            toml::Value::Table(table)
+        });
+        if !levelled.sliders.is_empty() {
+            entry.insert("sliders".to_owned(), toml::Value::Array(sliders.collect()));
         }
         let mut outer = toml::Table::new();
         outer.insert(LEVELLED_TABLE.to_owned(), toml::Value::Table(entry));
@@ -371,9 +419,27 @@ mod tests {
                         ..Device::default()
                     },
                 ],
+                sliders: vec![
+                    Slider {
+                        id: "{0.0.0.00000000}.{v}".to_owned(),
+                        level: -23.97,
+                        stopped: None,
+                    },
+                    Slider {
+                        id: "w".to_owned(),
+                        level: -6.0,
+                        stopped: Some(("a".to_owned(), -0.5)),
+                    },
+                ],
             }),
         };
         assert_eq!(parse(&render(&levels)), levels);
+        // "Stop" for the last device leaves where the slider stood for the others.
+        let mut stopped = levels.clone();
+        if let Some(levelled) = stopped.levelled.as_mut() {
+            levelled.devices.clear();
+        }
+        assert_eq!(parse(&render(&stopped)), stopped);
         let one = Levels {
             other: Some(left(0.5)),
             ..Levels::default()
@@ -439,10 +505,16 @@ mod tests {
             other: Some(left(1.0)),
             ..Levels::default()
         };
-        file.write(&levels);
+        assert!(file.write(&levels));
         assert_eq!(file.read(), levels);
-        assert!(!dir.join("fxsound-level.toml.tmp").exists());
+        let names = std::fs::read_dir(&dir).expect("the folder");
+        assert_eq!(names.count(), 1, "no temporary file is left");
         let _ = std::fs::remove_dir_all(&dir);
+        // What could not be kept is said: nothing goes up by it.
+        std::fs::write(&dir, "a file where the folder would be").expect("written");
+        assert!(!file.write(&levels));
+        let _ = std::fs::remove_file(&dir);
+        assert!(!LevelFile { path: None }.write(&levels));
     }
 
     #[test]

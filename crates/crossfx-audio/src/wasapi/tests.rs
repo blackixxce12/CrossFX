@@ -640,10 +640,15 @@ impl System for Fake {
         self.levels.clone()
     }
 
-    fn keep_fxsound_levels(&mut self, levels: &level::Levels) {
+    fn keep_fxsound_levels(&mut self, levels: &level::Levels) -> bool {
+        let mut mixer = self.mixer.lock().expect("the mixer");
+        if mixer.full_disk {
+            return false;
+        }
         self.levels = levels.clone();
         self.levels_kept += 1;
-        self.mixer.lock().expect("the mixer").moment(levels);
+        mixer.moment(levels);
+        true
     }
 }
 

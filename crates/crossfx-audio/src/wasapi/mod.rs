@@ -818,8 +818,8 @@ pub(crate) trait System {
     /// The levels CrossFX last left on the FxSound endpoints, per driver entry
     /// ([`level::LevelFile`]).
     fn fxsound_levels(&mut self) -> level::Levels;
-    /// Keep `levels`, replacing what the file held.
-    fn keep_fxsound_levels(&mut self, levels: &level::Levels);
+    /// Keep `levels`, replacing what the file held. Whether they are kept.
+    fn keep_fxsound_levels(&mut self, levels: &level::Levels) -> bool;
     /// Start reading the effects of `wanted` on a thread of its own ([`enhancers`]); whether it
     /// started. Never called while one is out.
     fn start_effects_read(&mut self, wanted: Vec<enhancers::Wanted>) -> bool;
@@ -1379,8 +1379,8 @@ impl System for Windows {
         self.level_file.read()
     }
 
-    fn keep_fxsound_levels(&mut self, levels: &level::Levels) {
-        self.level_file.write(levels);
+    fn keep_fxsound_levels(&mut self, levels: &level::Levels) -> bool {
+        self.level_file.write(levels)
     }
 
     fn start_effects_read(&mut self, wanted: Vec<enhancers::Wanted>) -> bool {
@@ -3251,6 +3251,13 @@ impl<S: System> Engine<S> {
             return;
         }
         if direction == DeviceDirection::Output
+            && role.is_pick()
+            && let Some(id) = id.as_deref()
+        {
+            // At once, whatever is decided on the move later: music is loud there until then.
+            self.default_goes_to(id);
+        }
+        if direction == DeviceDirection::Output
             && self.original.is_none()
             && id.as_deref().is_some_and(|id| self.is_driver(id))
         {
@@ -3709,6 +3716,12 @@ impl<S: System> Engine<S> {
             // driver design §4.13 step 6): the FxSound endpoint's level now is CrossFX's own, the
             // user's volume keys' included, and the next start's mirror test is made against it.
             self.level_at_stop();
+            let stream = self.lanes.output.stream.as_ref();
+            let capture = stream.map(|stream| stream.plan().capture.clone());
+            if capture.is_some_and(|capture| self.system.endpoint_level(&capture).is_none()) {
+                // The virtual device is gone: Windows gives its default to a real one.
+                self.leave_levelled(None);
+            }
         }
         let Some(stream) = self.lanes.get_mut(direction).stream.take() else {
             return;
@@ -5130,7 +5143,7 @@ impl<S: System> Engine<S> {
             return;
         }
         self.levels.set(entry, left);
-        self.system.keep_fxsound_levels(&self.levels);
+        self.write_levels();
     }
 
     /// An endpoint's friendly name, for the log; its ID when it is not listed.
@@ -5158,6 +5171,7 @@ impl<S: System> Engine<S> {
         if direction == DeviceDirection::Output && how != Stop::Keep {
             // First: what plays goes straight to the real device from here on.
             self.leave_levelled(None);
+            self.sound_goes_straight();
         }
         match how {
             Stop::Keep => {}

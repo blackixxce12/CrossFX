@@ -47,6 +47,8 @@ pub(super) struct Mixer {
     pub(super) unreadable: bool,
     /// Who plays to a device cannot be told.
     pub(super) untold: bool,
+    /// CrossFX's record cannot be written.
+    pub(super) full_disk: bool,
     /// How long telling it takes.
     pub(super) slow: Duration,
     /// The output lane's last stream, by its real device.
@@ -264,6 +266,46 @@ impl Desk {
     fn move_real(&mut self, percent: f32) {
         self.set(&speakers().id, at(percent, -65.0, 0.0));
         self.h.event(Event::RealVolume);
+    }
+
+    /// The user, another program or Windows gives the playback defaults to `device`, as Windows
+    /// tells it.
+    fn pick_in_windows(&mut self, device: &Endpoint) {
+        self.mixer().default.clone_from(&device.id);
+        let roles = [Role::Console, Role::Multimedia];
+        for role in roles {
+            let defaults = &mut self.h.fake().defaults.output;
+            defaults.set(role, Some(device.id.clone()));
+        }
+        for role in roles {
+            let changed = Event::DefaultChanged {
+                direction: OUT,
+                role,
+                id: Some(device.id.clone()),
+            };
+            let now = self.h.now;
+            self.h.engine.event(changed, now);
+        }
+    }
+
+    /// The running stream's device, real or virtual, goes: `left` are the endpoints still there.
+    fn goes(&mut self, left: Vec<Endpoint>) {
+        self.h.fake().endpoints = left;
+        let (ended, outcome) = self.h.fake().ended.output.clone().expect("plays");
+        *outcome.lock().expect("the outcome") = Outcome::DeviceGone;
+        ended.store(true, Ordering::Relaxed);
+        self.h.event(Event::Devices);
+    }
+
+    /// The speakers are pulled out, `left` being the endpoints there are then, and come back at
+    /// `percent` after `seconds`.
+    fn replug(&mut self, left: Vec<Endpoint>, seconds: f32, percent: f32) {
+        self.mixer().devices.remove(&speakers().id);
+        self.goes(left);
+        self.play(seconds, 0.3);
+        self.set(&speakers().id, at(percent, -65.0, 0.0));
+        self.h.fake().endpoints = vec![speakers(), headphones(), fxsound(), microphone()];
+        self.h.event(Event::Devices);
     }
 
     fn power(&mut self, want: bool) {
@@ -1301,4 +1343,328 @@ fn a_low_device_is_told_of_and_every_one_the_lane_changes_to() {
     desk.play(6.0, 0.3);
     let told = desk.last_told().expect("the headphones");
     assert!(!told.quiet.low && told.quiet.enough && told.quiet.tell.is_none());
+}
+
+/// Headphones at their full level, not levelled, used with the slider at 20 %, over speakers
+/// levelled and used at 80 %: the lane is on the headphones.
+fn loud_speakers_and_quiet_headphones() -> Desk {
+    let (mut desk, _) = levelled();
+    desk.slide(80.0);
+    desk.play(1.2, 0.3);
+    desk.set(&headphones().id, at(100.0, -65.0, 0.0));
+    desk.select(&headphones());
+    desk.slide(20.0);
+    desk.play(1.2, 0.3);
+    assert!(near(desk.music(), -23.97));
+    desk
+}
+
+#[test]
+fn a_levelled_device_s_slider_is_not_carried_onto_one_that_is_not_levelled() {
+    let loud = at(80.0, -96.0, 0.0).master;
+    let quiet = at(20.0, -96.0, 0.0).master;
+    let mut desk = loud_speakers_and_quiet_headphones();
+    for again in [false, true, true] {
+        desk.select(&speakers());
+        assert!(near(desk.music(), loud), "{}", desk.music());
+        if again {
+            // After a restart of CrossFX the file knows it.
+            desk.quit();
+            desk = desk.next(&StartOptions::default());
+            desk.h.start();
+            desk.play(2.0, 0.0);
+            assert!(near(desk.music(), loud), "{}", desk.music());
+        }
+        desk.loudest();
+        desk.h.send(UiToAudio::SelectDevice {
+            node_name: headphones().id,
+            direction: OUT,
+        });
+        assert!(near(desk.music(), quiet), "{}", desk.music());
+        // What the user does with the slider there is theirs, through a restart of the stream.
+        desk.slide(50.0);
+        desk.play(1.2, 0.3);
+        desk.start_again();
+        assert!(near(desk.music(), at(50.0, -96.0, 0.0).master));
+        desk.slide(20.0);
+    }
+    // A slider turned down on the speakers is not turned up for the headphones.
+    desk.select(&speakers());
+    desk.slide(5.0);
+    desk.select(&headphones());
+    assert!(near(desk.music(), at(5.0, -96.0, 0.0).master));
+}
+
+#[test]
+fn a_levelled_device_that_does_not_start_leaves_the_others_as_loud() {
+    let mut desk = loud_speakers_and_quiet_headphones();
+    desk.loudest();
+    desk.h.fake().refuses = Some(speakers().id);
+    desk.h.send(UiToAudio::SelectDevice {
+        node_name: speakers().id,
+        direction: OUT,
+    });
+    desk.h.fake().refuses = None;
+    desk.play(0.4, 0.3);
+    desk.select(&headphones());
+    assert!(near(desk.music(), -23.97), "{}", desk.music());
+}
+
+#[test]
+fn a_virtual_device_that_stays_up_has_the_lane_held_for_the_other_devices() {
+    let mut desk = loud_speakers_and_quiet_headphones();
+    desk.select(&speakers());
+    // The speakers are lowered, and the slider refuses.
+    let next = desk.written().len() + 1;
+    desk.mixer().refused = (next..next + 50).collect();
+    desk.select(&headphones());
+    assert!(near(desk.level(&fxsound().id).master, -3.3));
+    assert!(near(desk.music(), -23.97), "{}", desk.music());
+    // Followed again once it has been down there, and then it is the user's.
+    desk.slide(10.0);
+    desk.slide(40.0);
+    desk.mixer().refused.clear();
+    desk.start_again();
+    assert!(near(desk.music(), at(40.0, -96.0, 0.0).master));
+}
+
+#[test]
+fn stop_leaves_the_slider_up_for_its_own_device_only() {
+    let mut desk = loud_speakers_and_quiet_headphones();
+    desk.select(&speakers());
+    let loud = desk.music();
+    desk.h.send(UiToAudio::StopLevelling(speakers().id));
+    assert_eq!(desk.outcomes().last(), Some(&Levelled::Stopped));
+    assert!(desk.level(&fxsound().id).master.abs() < 0.01);
+    desk.start_again();
+    assert!(near(desk.music(), loud), "{}", desk.music());
+    desk.quit();
+    desk = desk.next(&StartOptions::default());
+    desk.h.start();
+    desk.play(1.0, 0.3);
+    assert!(near(desk.music(), loud), "{}", desk.music());
+    desk.select(&headphones());
+    assert!(near(desk.music(), -23.97), "{}", desk.music());
+    assert!(desk.h.fake().levels.levelled.is_none(), "nothing left");
+}
+
+#[test]
+fn the_default_on_the_levelled_device_itself_is_no_louder() {
+    for ranked in [true, false] {
+        for (percent, by_hand) in [(20.0, 100.0), (60.0, 100.0), (60.0, 50.0)] {
+            let (mut desk, _) = levelled();
+            if ranked {
+                desk.h.send(UiToAudio::SetDevicePriority {
+                    direction: OUT,
+                    names: vec![speakers().id],
+                    new_devices_first: false,
+                });
+            }
+            desk.slide(percent);
+            desk.move_real(by_hand);
+            desk.play(1.2, 0.3);
+            let before = desk.music();
+            desk.pick_in_windows(&speakers());
+            desk.loudest();
+            assert!(near(desk.music(), before), "heard of: {}", desk.music());
+            assert!(near(desk.heard(), before), "the lane makes up for it");
+            for peak in [0.3, 0.0, 0.3] {
+                desk.play(4.0, peak);
+                assert!(near(desk.music(), before), "{ranked}: {}", desk.music());
+                assert!(near(desk.heard(), before), "{ranked}: {}", desk.heard());
+            }
+            // With a ranking the default stays there, and the device down.
+            let real = desk.level(&speakers().id).master;
+            assert!(near(real, if ranked { before } else { 0.0 }), "{real}");
+            desk.quit();
+            assert!(near(desk.music(), before));
+            assert!(desk.loudest() <= before + TOLERANCE);
+        }
+    }
+}
+
+#[test]
+fn a_virtual_device_that_goes_leaves_the_levelled_one_down() {
+    for told in [true, false] {
+        let (mut desk, _) = levelled();
+        let before = desk.music();
+        desk.mixer().devices.remove(&fxsound().id);
+        if told {
+            desk.pick_in_windows(&speakers());
+            assert!(near(desk.music(), before), "{}", desk.music());
+        } else {
+            // The stream ends first: lowered then, before the endpoints are read.
+            let ended = Event::StreamEnded {
+                direction: OUT,
+                generation: desk.h.engine.lanes.output.generation,
+            };
+            let now = desk.h.now;
+            desk.h.engine.event(ended, now);
+            assert!(near(desk.level(&speakers().id).master, before));
+            continue;
+        }
+        desk.goes(vec![speakers(), headphones(), microphone()]);
+        assert!(near(desk.level(&speakers().id).master, before));
+    }
+}
+
+#[test]
+fn level_does_nothing_while_the_default_is_on_the_device() {
+    for between in [false, true] {
+        let mut desk = Desk::new(100.0, 20.0);
+        desk.h.send(UiToAudio::SetDevicePriority {
+            direction: OUT,
+            names: vec![speakers().id],
+            new_devices_first: false,
+        });
+        if between {
+            desk.click();
+        }
+        desk.pick_in_windows(&speakers());
+        desk.h.event(Event::Devices);
+        if !between {
+            desk.click();
+        }
+        desk.play(2.0, 0.0);
+        assert_eq!(desk.outcomes(), [Levelled::InUse]);
+        assert!(!desk.written().contains(&speakers().id));
+        assert!(near(desk.music(), -23.97) && near(desk.heard(), -23.97));
+    }
+}
+
+#[test]
+fn a_device_back_at_another_level_is_as_loud_as_the_slider_had_it() {
+    // The lane plays elsewhere meanwhile, or has nowhere to go.
+    for elsewhere in [true, false] {
+        for seconds in [0.4, 8.0] {
+            for (by_hand, back) in [(100.0, 80.0), (70.0, 100.0), (100.0, 60.0)] {
+                let (mut desk, _) = levelled();
+                desk.move_real(by_hand);
+                desk.play(1.2, 0.3);
+                let before = desk.heard();
+                let mut left = vec![headphones(), fxsound(), microphone()];
+                if !elsewhere {
+                    left.remove(0);
+                }
+                desk.replug(left, seconds, back);
+                desk.select(&speakers());
+                let (now, case) = (desk.heard(), (elsewhere, seconds, by_hand, back));
+                assert!(near(now, before), "{case:?}: {now} for {before}");
+            }
+        }
+    }
+    // Moved while the lane played elsewhere: no louder, and quieter if it was turned down.
+    for (percent, heard) in [(80.0, -23.97), (10.0, at(10.0, -65.0, 0.0).master)] {
+        let (mut desk, _) = levelled();
+        desk.select(&headphones());
+        desk.set(&speakers().id, at(percent, -65.0, 0.0));
+        desk.select(&speakers());
+        assert!(near(desk.heard(), heard), "{percent}: {}", desk.heard());
+    }
+    // Windows' audio service starts anew, and the driver with it.
+    let (mut desk, _) = levelled();
+    let there = std::mem::take(&mut desk.mixer().devices);
+    desk.h.fake().service_gone = true;
+    desk.goes(vec![speakers(), headphones(), fxsound(), microphone()]);
+    desk.play(1.0, 0.3);
+    desk.mixer().devices = there;
+    desk.set(&speakers().id, at(80.0, -65.0, 0.0));
+    desk.h.fake().service_gone = false;
+    desk.play(10.0, 0.3);
+    assert!(near(desk.heard(), -23.97), "{}", desk.heard());
+    // Back while the power is off: lowered too.
+    let (mut desk, _) = levelled();
+    desk.goes(vec![headphones(), fxsound(), microphone()]);
+    desk.play(5.0, 0.3);
+    desk.power(false);
+    desk.set(&speakers().id, at(80.0, -65.0, 0.0));
+    desk.h.fake().endpoints = vec![speakers(), headphones(), fxsound(), microphone()];
+    desk.h.event(Event::Devices);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+    // Set with the power off, where it plays without CrossFX: the user's, up or down.
+    for percent in [60.0, 10.0] {
+        let (mut desk, _) = levelled();
+        desk.power(false);
+        desk.move_real(percent);
+        desk.power(true);
+        desk.play(1.0, 0.3);
+        assert!(near(desk.heard(), at(percent, -65.0, 0.0).master));
+    }
+}
+
+#[test]
+fn no_device_goes_up_that_the_record_cannot_name() {
+    let mut desk = Desk::new(100.0, 20.0);
+    desk.mixer().full_disk = true;
+    desk.click();
+    desk.play(1.0, 0.3);
+    assert_eq!(desk.outcomes(), [Levelled::Failed]);
+    assert!(!desk.written().contains(&speakers().id));
+    assert!(near(desk.heard(), -23.97));
+    assert!(!desk.h.engine.is_levelled(&speakers().id));
+    // At a start the device stays down, and the lane makes up for it.
+    let (mut desk, _) = levelled();
+    desk.quit();
+    let mut desk = desk.next(&StartOptions::default());
+    desk.mixer().full_disk = true;
+    desk.h.start();
+    desk.play(3.0, 0.0);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+    assert!(near(desk.heard(), -23.97));
+    desk.slide(60.0);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+}
+
+#[test]
+fn a_device_with_a_short_range_goes_as_low_as_it_can() {
+    let short = || {
+        let mut desk = Desk::with(at(100.0, -96.0, 0.0), at(20.0, -30.0, 0.0));
+        desk.click();
+        desk.play(1.0, 0.3);
+        assert_eq!(desk.outcomes(), [Levelled::Done]);
+        desk.slide(4.0);
+        desk.play(1.2, 0.3);
+        desk
+    };
+    let heard = at(4.0, -96.0, 0.0).master;
+    let mut desk = short();
+    assert!(!desk.h.engine.lower(&speakers().id), "not what was heard");
+    assert_eq!(desk.level(&speakers().id).master, -30.0);
+    // The slider keeps what the device cannot go down by.
+    for stops in [false, true] {
+        let mut desk = short();
+        if stops {
+            desk.h.send(UiToAudio::StopLevelling(speakers().id));
+            assert_eq!(desk.outcomes(), [Levelled::Stopped]);
+            assert!(near(desk.level(&fxsound().id).master, heard + 30.0));
+        } else {
+            desk.quit();
+            desk = desk.next(&StartOptions::default());
+            desk.h.start();
+            desk.play(1.0, 0.3);
+        }
+        assert!(near(desk.heard(), heard), "{stops}: {}", desk.heard());
+    }
+}
+
+#[test]
+fn a_channel_turned_off_in_windows_stays_off() {
+    let mut left = at(20.0, -65.0, 0.0);
+    left.channels[1] -= 7.5;
+    let mut desk = Desk::with(at(100.0, -96.0, 0.0), left);
+    desk.click();
+    desk.play(1.0, 0.3);
+    let mut off = desk.level(&speakers().id);
+    off.channels[1] = -65.0;
+    desk.set(&speakers().id, off);
+    desk.h.event(Event::RealVolume);
+    for percent in [20.0, 1.5, 60.0] {
+        desk.slide(percent);
+        desk.quit();
+        assert_eq!(desk.level(&speakers().id).channels[1], -65.0, "{percent}");
+        desk = desk.next(&StartOptions::default());
+        desk.h.start();
+        desk.play(2.0, 0.0);
+        assert_eq!(desk.level(&speakers().id).channels, [0.0, -65.0]);
+    }
 }
