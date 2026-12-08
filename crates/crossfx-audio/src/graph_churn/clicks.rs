@@ -158,8 +158,9 @@
 //!
 //! # Where 0.4.0 stands
 //!
-//! Measured on 28.09.2026, PipeWire 1.6.9 and WirePlumber 0.5.17, on `release/0.5.0` at 7598d79,
-//! whose audio path is 0.4.0's: one test at a time, each switch the median of three clean runs.
+//! Measured on 28.09.2026, PipeWire 1.6.9 and WirePlumber 0.5.17, on `release/0.5.0` as it stood
+//! that day (the hash the measurement named went with the history cleaned for 1.0), whose audio
+//! path is 0.4.0's: one test at a time, each switch the median of three clean runs.
 //! The worst residual in dBFS, the range over passes: two for the switches CrossFX makes itself
 //! that move no stream, three for the route, CrossFX's and the desktop's picks, and nine for
 //! the power switch with following streams (eight here, one a reviewer's). Four switches are given
