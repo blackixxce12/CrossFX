@@ -53,6 +53,8 @@
 //!   bursts, a chip tune's square wave at the end of its note — is carried on for those 8 ms, and the
 //!   next one's first step taken out. An impulse train whose period is longer than that (under about
 //!   16 Hz) is safe only as long as its pulses are shorter.
+//! * On Linux, a cut between two blocks of a sound over −40 dBFS is faded in the ring instead
+//!   (`crate::engine`, "A sound cut off"), and never comes here.
 //! * A sound cut off less than [`SOUND_SECONDS`] after it began still clicks: someone who drags the
 //!   position back and forth hears those.
 //! * A cut within the last `natural` frames of a block, near a crossing of zero, is taken for one:
@@ -100,7 +102,7 @@ const END_SECONDS: f32 = 0.002;
 const QUIET: f32 = 0.001;
 
 /// How far over the loudest sample it was made from a prediction may go: it is stable, but may swell
-/// before it dies.
+/// before it dies. Not over full scale, unless the sound was.
 const MOST_SWELL: f64 = 1.5;
 
 /// How much of a start's first sample its step has to be to be taken out: less, and the sound came
@@ -558,7 +560,7 @@ fn predict(line: &mut [f64], look: usize, ahead: &mut [f64], behind: &mut [f64])
             *tap = reflection;
         }
     }
-    let most = loudest * MOST_SWELL;
+    let most = (loudest * MOST_SWELL).min(loudest.max(1.0));
     for at in look..line.len() {
         let next = line
             .get(..at)

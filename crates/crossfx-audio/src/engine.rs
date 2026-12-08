@@ -279,14 +279,12 @@
 //! on its own, or a stream CrossFX's own handover fades out, ends quieter than `CUT_LEVEL` and is
 //! left as it is.
 //!
-//! Only a cut between two blocks is found: a sound cut off inside a block — a player whose last
-//! buffer ends partway through a cycle and is padded with silence — is left as it is, although
-//! roadmap 0.5.0 §7 names it. Its step is in the block the application hands over, which the
-//! chain plays as it plays every block, not in what the ring holds from before; plain Linux plays
-//! the same step, and CrossFX adds none of its own, its chain playing on into its ring-out. Fading
-//! it would mean rewriting the application's block in front of the chain, at a point found by
-//! looking for exact zeros after loud samples, which a sound may hold on its own; the ring's fade
-//! cannot reach it.
+//! Only a cut between two blocks is found here: the step of a sound cut off inside a block — a player
+//! whose last buffer ends partway through a cycle and is padded with silence — is in the block the
+//! application hands over, not in what the ring holds from before, and the ring's fade cannot reach
+//! it. That one, and one too quiet for `CUT_LEVEL`, the music lanes soften in front of the chain
+//! since 1.1.3 (`crate::soft_stop`), as on Windows. Never both: a cut found here starts that stage
+//! afresh ([`LaneDsp::fade_in`]) before it sees the silence.
 //!
 //! Measured in the click test (`graph_churn::clicks`) on the desktop's picks, the speakers' monitors
 //! read one by one over twelve passes, 144 picks: the speakers CrossFX had played through went from

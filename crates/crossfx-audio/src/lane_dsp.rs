@@ -474,8 +474,8 @@ pub(crate) struct OutputDsp {
     /// When the Slowed + Reverb Hall last played a block; `None` while it is off.
     room_played: Option<Instant>,
     /// Softens a sound that was cut off and the start after it. See the module's "A sound its
-    /// program cut off".
-    soft_stop: SoftStop,
+    /// program cut off". Boxed as the engine is.
+    soft_stop: Box<SoftStop>,
     /// Whether the newest snapshot lets it: the power on, and CrossFX's sound.
     softens: bool,
 }
@@ -509,7 +509,7 @@ impl OutputDsp {
             boost: Boost::new(),
             tail: Tail::new(),
             room_played: None,
-            soft_stop: SoftStop::new(),
+            soft_stop: Box::new(SoftStop::new()),
             softens: false,
         }
     }
