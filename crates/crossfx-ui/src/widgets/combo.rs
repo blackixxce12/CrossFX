@@ -48,6 +48,12 @@
 //! pure decoration for the caller too: item `i` stays item `i`, so `UiAction::SelectDevice(i)`
 //! indexes the state's list unchanged whether or not any header is drawn.
 //!
+//! ## The keyboard **(CrossFX addition)**
+//!
+//! A list with [`FxComboBox::keyboard`], the languages', opens with the current entry in view and
+//! is gone through with the arrows, Page Up, Page Down, Home and End; Enter or Space picks, Esc
+//! closes the list and nothing behind it. On the closed box Enter, Space, Up or Down opens it.
+//!
 //! ## Deviations from the original
 //!
 //! * **The popup opens below the box**, over it when it fits there instead, and over the box
@@ -79,8 +85,8 @@ use crate::theme::{self, FxColor, Palette};
 use crate::widgets::icon_button::{art_size, fitted_rect};
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-    Vec2, pos2, vec2,
+    Color32, CornerRadius, CursorIcon, Event, EventFilter, FontId, Id, Key, Popup, Rect, Response,
+    Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 /// Width of the arrow's box, `Rectangle<float>(width - margin, 0, 12, height)` (`FxTheme.cpp:161`).
@@ -438,6 +444,7 @@ pub struct FxComboBox<'a> {
     accent: bool,
     keep: &'a str,
     button: bool,
+    keyboard: bool,
 }
 
 impl<'a> FxComboBox<'a> {
@@ -461,7 +468,16 @@ impl<'a> FxComboBox<'a> {
             accent: false,
             keep: "",
             button: false,
+            keyboard: false,
         }
+    }
+
+    /// Open the list with the selected item in view, and go through it with the keyboard
+    /// **(CrossFX addition)** — see the module docs.
+    #[must_use]
+    pub const fn keyboard(mut self, keyboard: bool) -> Self {
+        self.keyboard = keyboard;
+        self
     }
 
     /// Keep the closed box's label clear of [`button_box`], where the caller draws a button
@@ -591,9 +607,16 @@ impl<'a> FxComboBox<'a> {
             accent,
             keep,
             button,
+            keyboard,
         } = self;
 
         let id = Id::unique("fx_combo_box").with(id_salt);
+        // Before the box looks at the keys itself: to egui, Enter on it is a click.
+        let keys = if keyboard && enabled {
+            follow_keys(ui, id, items.len())
+        } else {
+            Keys::default()
+        };
         let sense = if enabled {
             Sense::click()
         } else {
@@ -633,6 +656,27 @@ impl<'a> FxComboBox<'a> {
         }
 
         let row_h = row_height.unwrap_or_else(|| popup_row_height(rect.height()));
+        let before = keyboard.then(|| key_row(ui.ctx(), id)).flatten();
+        let mut on = before.map(|row| row.at);
+        if keyboard && before.is_none() && keys.picked.is_none() && !keys.closed {
+            let opens = [Key::ArrowDown, Key::ArrowUp];
+            if response.has_focus()
+                && ui.input_mut(|i| opens.map(|key| i.consume_key(egui::Modifiers::NONE, key)))
+                    != [false; 2]
+            {
+                Popup::open_id(ui.ctx(), Popup::default_response_id(&response));
+            }
+            on =
+                (is_open(ui.ctx(), &response) || response.clicked()).then(|| selected.unwrap_or(0));
+        }
+        let pass = ui.ctx().cumulative_pass_nr();
+        let opened = before.map_or(pass, |row| row.opened);
+        // The first pass only measures the list.
+        let show = match on {
+            Some(_) if pass <= opened + 1 => Show::Middle,
+            Some(_) if keys.moved => Show::Edge,
+            _ => Show::AsIs,
+        };
         let picked = popup(
             ui,
             rect,
@@ -642,10 +686,156 @@ impl<'a> FxComboBox<'a> {
             separator_before,
             headers,
             (row_h, keep, greyed),
+            (&mut on, show),
             &response,
         );
-        (response, picked)
+        if keyboard {
+            let open = is_open(ui.ctx(), &response);
+            let row = on.filter(|_| open).map(|at| KeyRow { at, opened });
+            if row.is_some() && before.is_none() {
+                response.request_focus();
+            }
+            if row != before {
+                ui.ctx().request_repaint();
+            }
+            set_key_row(ui.ctx(), id, row);
+            // The arrows are the box's, and Esc while the list is open.
+            let filter = EventFilter {
+                vertical_arrows: true,
+                escape: open,
+                ..EventFilter::default()
+            };
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(id, filter));
+        }
+        (response, picked.or(keys.picked))
     }
+}
+
+/// Where the keyboard is in an open list ([`FxComboBox::keyboard`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeyRow {
+    at: usize,
+    /// The pass the list opened in.
+    opened: u64,
+}
+
+fn key_row_id(id: Id) -> Id {
+    id.with("key_row")
+}
+
+/// The keyboard's row in the open list of the box `id`.
+fn key_row(ctx: &egui::Context, id: Id) -> Option<KeyRow> {
+    ctx.data(|data| data.get_temp(key_row_id(id)))
+}
+
+fn set_key_row(ctx: &egui::Context, id: Id, row: Option<KeyRow>) {
+    ctx.data_mut(|data| {
+        data.remove::<KeyRow>(key_row_id(id));
+        if let Some(row) = row {
+            data.insert_temp(key_row_id(id), row);
+        }
+    });
+}
+
+/// What the keys of a frame did to an open list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Keys {
+    moved: bool,
+    picked: Option<usize>,
+    closed: bool,
+}
+
+/// Which part of an open list to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Show {
+    /// Where it was scrolled to.
+    AsIs,
+    /// The keyboard's row in the middle.
+    Middle,
+    /// The keyboard's row, scrolled no further than it takes.
+    Edge,
+}
+
+/// How far Page Up and Page Down go.
+const PAGE_ROWS: usize = 10;
+
+/// The row `key` goes to from row `at` of `count`.
+fn row_after(key: Key, at: usize, count: usize) -> Option<usize> {
+    let last = count.saturating_sub(1);
+    let row = match key {
+        Key::ArrowUp => at.saturating_sub(1),
+        Key::ArrowDown => at + 1,
+        Key::PageUp => at.saturating_sub(PAGE_ROWS),
+        Key::PageDown => at + PAGE_ROWS,
+        Key::Home => 0,
+        Key::End => last,
+        _ => return None,
+    };
+    Some(row.min(last))
+}
+
+/// Give the keys of this frame to the open list of the box `id`, if it is open. They are taken
+/// from the window, so that Esc does not close what the list is in; only Tab goes on to the next
+/// control, with the list closed.
+fn follow_keys(ui: &Ui, id: Id, count: usize) -> Keys {
+    let popup = id.with("popup");
+    let mut keys = Keys::default();
+    let Some(mut row) = key_row(ui.ctx(), id).filter(|_| Popup::is_id_open(ui.ctx(), popup)) else {
+        set_key_row(ui.ctx(), id, None);
+        return keys;
+    };
+    ui.input_mut(|input| {
+        input.events.retain(|event| {
+            let Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            else {
+                return true;
+            };
+            if keys.closed || modifiers.command || modifiers.alt {
+                return true;
+            }
+            match key {
+                Key::Enter | Key::Space => {
+                    keys.picked = (row.at < count).then_some(row.at);
+                    keys.closed = true;
+                }
+                Key::Escape => keys.closed = true,
+                Key::Tab => {
+                    keys.closed = true;
+                    return true;
+                }
+                _ => {
+                    let Some(at) = row_after(*key, row.at, count) else {
+                        return true;
+                    };
+                    row.at = at;
+                    keys.moved = true;
+                }
+            }
+            false
+        });
+    });
+    set_key_row(ui.ctx(), id, (!keys.closed).then_some(row));
+    if keys.closed {
+        Popup::close_id(ui.ctx(), popup);
+    }
+    keys
+}
+
+/// How far down an open list row `index` is.
+fn row_top(
+    index: usize,
+    separator_before: Option<usize>,
+    headers: &[SectionHeader<'_>],
+    row_height: f32,
+) -> f32 {
+    let titles = headers.iter().filter(|header| header.before <= index);
+    let ruled = separator_before.is_some_and(|before| before <= index);
+    popup_list_height(index, titles.count(), ruled, row_height) - 2.0
 }
 
 /// What the closed box can show: the selected item, or what is current without being an item,
@@ -765,6 +955,7 @@ fn popup(
     separator_before: Option<usize>,
     headers: &[SectionHeader<'_>],
     (row_height, keep, greyed): (f32, &str, Greyed<'_>),
+    (on, show): (&mut Option<usize>, Show),
     response: &Response,
 ) -> Option<usize> {
     let opening = is_open(ui.ctx(), response) || response.clicked();
@@ -831,45 +1022,72 @@ fn popup(
         .frame(frame)
         .show(|ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            egui::ScrollArea::vertical()
+            let mut area = egui::ScrollArea::vertical()
                 .max_height(scroll)
                 .min_scrolled_height(scroll)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (index, item) in items.iter().enumerate() {
-                        if separator_before == Some(index) {
-                            separator(ui, palette, width, row_height);
-                        }
-                        for section in headers.iter().filter(|header| header.before == index) {
-                            header(ui, palette, section.label, &header_font, width, row_height);
-                        }
-                        let ticked = selected == Some(index);
-                        let text = (item.as_str(), keep);
-                        let tip = (greyed.rows.get(index) == Some(&true)).then_some(greyed.tip);
-                        if row(ui, palette, text, &font, (width, row_height), ticked, tip) {
-                            picked = Some(index);
-                            ui.close();
-                        }
+                .auto_shrink([false, true]);
+            if let (Some(at), Show::Middle) = (*on, show) {
+                let top = row_top(at, separator_before, headers, row_height);
+                let furthest = (list - 2.0 - scroll).max(0.0);
+                let offset = (top - (scroll - row_height) / 2.0).clamp(0.0, furthest);
+                area = area.vertical_scroll_offset(offset);
+            }
+            area.show(ui, |ui| {
+                for (index, item) in items.iter().enumerate() {
+                    if separator_before == Some(index) {
+                        separator(ui, palette, width, row_height);
                     }
-                });
+                    for section in headers.iter().filter(|header| header.before == index) {
+                        header(ui, palette, section.label, &header_font, width, row_height);
+                    }
+                    let ticked = selected == Some(index);
+                    let text = (item.as_str(), keep);
+                    let tip = (greyed.rows.get(index) == Some(&true)).then_some(greyed.tip);
+                    let keyed = on.map(|at| at == index);
+                    let size = (width, row_height);
+                    let response = row(ui, palette, text, &font, size, (ticked, keyed), tip);
+                    if keyed == Some(true) && show == Show::Edge {
+                        let at_once = egui::style::ScrollAnimation::none();
+                        ui.scroll_to_rect_animation(response.rect, None, at_once);
+                    }
+                    // The keyboard goes on from where the pointer points.
+                    if keyed == Some(false) && pointed(ui, &response) {
+                        *on = Some(index);
+                    }
+                    if response.clicked() {
+                        picked = Some(index);
+                        ui.close();
+                    }
+                }
+            });
         });
     picked
 }
 
-/// One menu item, greyed with a `grey_tip`. Returns whether it was clicked.
+/// Whether the pointer has just been moved to the row of `response`, and not the row to the
+/// pointer by the keyboard.
+fn pointed(ui: &Ui, response: &Response) -> bool {
+    response.hovered()
+        && ui.input(|i| i.pointer.delta() != Vec2::ZERO || i.smooth_scroll_delta() != Vec2::ZERO)
+}
+
+/// One menu item, greyed with a `grey_tip`. In a list the keyboard goes through, the second of
+/// `marks` says whether it is on this row, and the pointer marks a row by moving the keyboard there.
 fn row(
     ui: &mut Ui,
     palette: Palette,
     text: (&str, &str),
     font: &FontId,
     (width, height): (f32, f32),
-    ticked: bool,
+    marks: (bool, Option<bool>),
     grey_tip: Option<&str>,
-) -> bool {
+) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     // `drawPopupMenuItem` passes `isHighlighted || isTicked` down as the highlight flag, so the
     // selected row is painted hovered even when the pointer is elsewhere (`FxTheme.cpp:358-359`).
-    let highlighted = ticked || (response.hovered() && grey_tip.is_none());
+    let (ticked, keyed) = marks;
+    let hovered = keyed.unwrap_or_else(|| response.hovered() && grey_tip.is_none());
+    let highlighted = ticked || hovered;
     let painter = ui.painter();
 
     if highlighted {
@@ -909,14 +1127,14 @@ fn row(
     );
 
     if let Some(tip) = grey_tip {
-        return response.on_hover_text(tip).clicked();
+        return response.on_hover_text(tip);
     }
     if response.hovered() {
         // `preparePopupMenuWindow` gives every child of the menu the pointing hand
         // (`FxTheme.cpp:372-380`).
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    response.clicked()
+    response
 }
 
 /// The one-point rule between the factory and user presets **[JUCE semantics]**.
@@ -1963,6 +2181,223 @@ mod tests {
             "the menu is {} points wide but its title wants {wanted}",
             frame.width()
         );
+    }
+
+    /// A long list gone through with the keyboard, in a window of its own size.
+    struct KeyList {
+        ctx: egui::Context,
+        assets: AssetCache,
+        items: Vec<String>,
+        selected: usize,
+        /// The keys the window behind the list still hears of.
+        left: Vec<Key>,
+    }
+
+    impl KeyList {
+        const COMBO: Rect = Rect {
+            min: pos2(20.0, 40.0),
+            max: pos2(320.0, 70.0),
+        };
+
+        fn new(selected: usize) -> Self {
+            let ctx = test_context();
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            Self {
+                ctx,
+                assets: AssetCache::new(),
+                items: (0..31).map(|n| format!("Item {n}")).collect(),
+                selected,
+                left: Vec::new(),
+            }
+        }
+
+        fn id() -> Id {
+            Id::unique("fx_combo_box").with("keys")
+        }
+
+        fn is_open(&self) -> bool {
+            Popup::is_id_open(&self.ctx, Self::id().with("popup"))
+        }
+
+        fn at(&self) -> Option<usize> {
+            key_row(&self.ctx, Self::id()).map(|row| row.at)
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> (Option<usize>, Vec<ClippedShape>) {
+            let Self {
+                ctx,
+                assets,
+                items,
+                selected,
+                left,
+            } = self;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            let mut picked = None;
+            left.clear();
+            let mut output = ctx.run_ui(input, |ui| {
+                let (response, pick) = FxComboBox::new(items, Some(*selected))
+                    .keyboard(true)
+                    .separator_before(Some(1))
+                    .show(
+                        ui,
+                        Self::COMBO,
+                        Palette::new(ThemeMode::Dark),
+                        assets,
+                        "keys",
+                    );
+                assert_eq!(response.id, Self::id());
+                assert_eq!(
+                    Popup::default_response_id(&response),
+                    response.id.with("popup")
+                );
+                picked = picked.or(pick);
+                left.extend(ui.input(|i| {
+                    let keys = i.events.iter().filter_map(|event| match event {
+                        Event::Key {
+                            key, pressed: true, ..
+                        } => Some(*key),
+                        _ => None,
+                    });
+                    keys.collect::<Vec<_>>()
+                }));
+            });
+            let shapes = std::mem::take(&mut output.shapes);
+            output.drop_without_applying_deltas();
+            (picked, shapes)
+        }
+
+        fn key(&mut self, key: Key) -> Option<usize> {
+            let event = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::default(),
+            };
+            self.frame(vec![event(true), event(false)]).0
+        }
+
+        /// Opens the list with a click on the box, and paints it.
+        fn click_open(&mut self) -> Vec<ClippedShape> {
+            let pos = Self::COMBO.center();
+            for events in [
+                vec![Event::PointerMoved(pos)],
+                vec![press(pos, true)],
+                vec![press(pos, false)],
+                Vec::new(),
+            ] {
+                assert_eq!(self.frame(events).0, None);
+            }
+            assert!(self.is_open());
+            self.frame(Vec::new()).1
+        }
+
+        /// Whether the row of `item` is painted whole inside the list.
+        fn sees(shapes: &[ClippedShape], item: usize) -> bool {
+            let name = format!("Item {item}");
+            shapes.iter().any(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == name => {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    rect.top() > Self::COMBO.bottom() && clipped.clip_rect.contains_rect(rect)
+                }
+                _ => false,
+            })
+        }
+    }
+
+    #[test]
+    fn a_list_with_the_keyboard_opens_with_the_selected_item_in_view() {
+        for selected in [0, 5, 17, 30] {
+            let mut list = KeyList::new(selected);
+            let shapes = list.click_open();
+            assert_eq!(list.at(), Some(selected));
+            assert!(KeyList::sees(&shapes, selected), "item {selected}");
+            assert!(list.ctx.memory(|m| m.has_focus(KeyList::id())));
+        }
+    }
+
+    #[test]
+    fn the_arrows_go_through_the_list_and_enter_picks() {
+        let mut list = KeyList::new(17);
+        list.click_open();
+        for (key, at) in [
+            (Key::ArrowDown, 18),
+            (Key::ArrowUp, 17),
+            (Key::PageDown, 27),
+            (Key::PageDown, 30),
+            (Key::ArrowDown, 30),
+            (Key::Home, 0),
+            (Key::ArrowUp, 0),
+            (Key::End, 30),
+            (Key::PageUp, 20),
+        ] {
+            assert_eq!(list.key(key), None);
+            assert_eq!(list.at(), Some(at), "{key:?}");
+            assert_eq!(list.left, [], "{key:?} is the list's");
+            // egui moves to where it was asked to scroll a frame later.
+            list.frame(Vec::new());
+            let (_, shapes) = list.frame(Vec::new());
+            assert!(KeyList::sees(&shapes, at), "{key:?}: item {at} out of view");
+            assert!(list.is_open());
+        }
+        assert_eq!(list.key(Key::Enter), Some(20));
+        assert!(!list.is_open());
+        assert_eq!(list.frame(Vec::new()).0, None);
+        assert!(!list.is_open(), "Enter was no click on the box besides");
+    }
+
+    #[test]
+    fn escape_closes_the_list_and_nothing_behind_it() {
+        let mut list = KeyList::new(3);
+        list.click_open();
+        assert_eq!(list.key(Key::Escape), None);
+        assert!(!list.is_open());
+        assert_eq!(list.left, []);
+        // With the list closed it is the window's again.
+        assert_eq!(list.key(Key::Escape), None);
+        assert_eq!(list.left, [Key::Escape]);
+    }
+
+    #[test]
+    fn the_closed_box_opens_from_the_keyboard_and_tab_goes_on() {
+        for key in [Key::Enter, Key::Space, Key::ArrowDown, Key::ArrowUp] {
+            let mut list = KeyList::new(3);
+            assert_eq!(list.key(Key::ArrowDown), None);
+            assert!(!list.is_open(), "no focus, no list");
+            list.ctx.memory_mut(|m| m.request_focus(KeyList::id()));
+            list.frame(Vec::new());
+            list.frame(Vec::new());
+            assert_eq!(list.key(key), None);
+            list.frame(Vec::new());
+            assert!(list.is_open(), "{key:?}");
+            assert_eq!(list.at(), Some(3), "{key:?}");
+            list.key(Key::Tab);
+            assert!(!list.is_open());
+            assert_eq!(list.left, [Key::Tab]);
+        }
+    }
+
+    #[test]
+    fn the_pointer_takes_the_keyboard_along_and_picks_with_a_click() {
+        let mut list = KeyList::new(0);
+        list.click_open();
+        // The fifth row: items 0 to 3 and the rule above it.
+        let row = popup_row_height(KeyList::COMBO.height());
+        let pos = pos2(
+            60.0,
+            KeyList::COMBO.bottom() + row_top(4, Some(1), &[], row) + 10.0,
+        );
+        list.frame(vec![Event::PointerMoved(pos)]);
+        assert_eq!(list.at(), Some(4));
+        list.key(Key::ArrowDown);
+        assert_eq!(list.at(), Some(5), "a pointer at rest holds nothing back");
+        assert_eq!(list.frame(vec![press(pos, true)]).0, None);
+        assert_eq!(list.frame(vec![press(pos, false)]).0, Some(4));
+        assert!(!list.is_open());
     }
 
     #[test]

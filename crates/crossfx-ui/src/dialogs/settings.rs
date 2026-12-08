@@ -767,10 +767,11 @@ pub const HOTKEY_TITLE: &str = "Keyboard shortcuts";
 // Languages (`docs/spec/06-dialogs.md` §1.8)
 // =============================================================================================
 
-/// One position of the language switch.
+/// One entry of the language list.
 ///
-/// The original's `FxLanguage` cycles through its 30 codes; CrossFX puts the desktop
-/// session's language first — the position a fresh install is in — and then the same languages,
+/// The original's `FxLanguage` cycled through its 30 codes with two arrows up to 1.2.16 and is a
+/// drop-down since 1.2.17, as here since 1.1.3; CrossFX puts the desktop
+/// session's language first — the entry a fresh install is on — and then the same languages,
 /// minus Hungarian, which the original's binary never actually shipped a table for: English, then
 /// the rest in the order of their own names ([`i18n::LANGUAGES`], 0.4.0 audit #28).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -782,13 +783,13 @@ pub enum LanguageChoice {
 }
 
 impl LanguageChoice {
-    /// Every position, in order.
+    /// Every entry, in order.
     #[must_use]
     pub fn all() -> Vec<Self> {
         Self::all_at(WindowsParity::Off)
     }
 
-    /// Every position at a level of «Like the original FxSound LLC»: [`LanguageChoice::all`], or
+    /// Every entry at a level of «Like the original FxSound LLC»: [`LanguageChoice::all`], or
     /// from Interface on the system entry and then the original's order ([`i18n::WINDOWS_ORDER`],
     /// [`WindowsLook::LanguageOrder`]) — the order only; every language keeps its own name.
     #[must_use]
@@ -806,7 +807,7 @@ impl LanguageChoice {
             .collect()
     }
 
-    /// The position the settings are in right now. An explicit code is read as
+    /// The entry the settings are on right now. An explicit code is read as
     /// [`i18n::canonical_code`] reads it (`uk` is Ukrainian's `ua`); one with no table falls back to
     /// the system entry, which is also what [`i18n::resolve`] does with it.
     #[must_use]
@@ -817,7 +818,7 @@ impl LanguageChoice {
         i18n::canonical_code(&settings.language).map_or(Self::System, Self::Code)
     }
 
-    /// What the switch shows: the native name, untranslated, as `getLanguageName` returns it
+    /// What the list shows: the native name, untranslated, as `getLanguageName` returns it
     /// (`FxController.cpp:2471-2594`) — and, for the system entry, which language that is.
     #[must_use]
     pub fn label(self) -> String {
@@ -831,22 +832,7 @@ impl LanguageChoice {
         }
     }
 
-    /// The position `steps` away, wrapping in both directions (`FxLanguage.cpp:80-111`).
-    #[must_use]
-    pub fn step(self, steps: isize) -> Self {
-        self.step_at(steps, WindowsParity::Off)
-    }
-
-    /// [`LanguageChoice::step`] through the order of [`LanguageChoice::all_at`] `level`.
-    #[must_use]
-    pub fn step_at(self, steps: isize, level: WindowsParity) -> Self {
-        let all = Self::all_at(level);
-        let count = all.len() as isize;
-        let current = all.iter().position(|choice| *choice == self).unwrap_or(0) as isize;
-        all[(current + steps).rem_euclid(count) as usize]
-    }
-
-    /// What [`SettingsAction::SetLanguage`] carries for this position: `None` follows the system.
+    /// What [`SettingsAction::SetLanguage`] carries for this entry: `None` follows the system.
     #[must_use]
     pub fn setting(self) -> Option<String> {
         match self {
@@ -3055,7 +3041,7 @@ fn general_contents(
 ) {
     let layout = GeneralLayout::new(pane, lines_height, &state.hotkeys);
     let choice = LanguageChoice::current(&state.settings);
-    if let Some(next) = language_switch(
+    if let Some(next) = language_list(
         ui,
         language_rect(pane),
         choice,
@@ -3401,9 +3387,9 @@ fn hotkey_editor(
     placed.clicked()
 }
 
-/// `FxLanguage` (`FxLanguage.h:29-38`, `.cpp:40-111`): a rounded box with a ‹ and a › either side
-/// of the current language's own name. Returns the code the user moved to.
-fn language_switch(
+/// The languages, each under its own name ([`LanguageChoice::all_at`]), in a drop-down where the
+/// original's `FxLanguage` stands. Returns the entry the user picked, if it is another.
+fn language_list(
     ui: &mut Ui,
     rect: Rect,
     choice: LanguageChoice,
@@ -3412,12 +3398,20 @@ fn language_switch(
     assets: &mut AssetCache,
     id: Id,
 ) -> Option<LanguageChoice> {
-    // Both directions wrap, so neither arrow is ever disabled (`FxLanguage.cpp:80-111`).
-    stepper(ui, rect, &choice.label(), palette, assets, id)
-        .map(|steps| choice.step_at(steps, level))
+    let all = LanguageChoice::all_at(level);
+    let items: Vec<String> = all.iter().map(|entry| entry.label()).collect();
+    let selected = all.iter().position(|entry| *entry == choice);
+    let (_, picked) = FxComboBox::new(&items, selected)
+        .separator_before(Some(1))
+        .keyboard(true)
+        .show(ui, rect, palette, assets, id);
+    picked
+        .filter(|&picked| Some(picked) != selected)
+        .map(|picked| all[picked])
 }
 
-/// The language switch's box, for any short list: ‹ and › either side of the current value.
+/// The box of the original's `FxLanguage` (`FxLanguage.h:29-38`, `.cpp:40-111`), for any short
+/// list: ‹ and › either side of the current value.
 /// Returns `-1` or `+1` when an arrow was pressed; the caller decides what that moves to, and
 /// every caller wraps, so neither arrow is ever disabled.
 fn stepper(
@@ -3473,7 +3467,7 @@ fn stepper(
     }
 }
 
-/// Where a stepper's value is written: between the two arrows, as the language switch writes it.
+/// Where a stepper's value is written: between the two arrows, as `FxLanguage` writes it.
 #[must_use]
 pub fn stepper_label_rect(rect: Rect) -> Rect {
     Rect::from_min_size(
@@ -6761,7 +6755,7 @@ mod tests {
     }
 
     #[test]
-    fn the_language_switch_starts_with_the_system_entry_and_then_the_originals_list() {
+    fn the_language_list_starts_with_the_system_entry_and_then_the_originals_list() {
         let all = LanguageChoice::all();
         assert_eq!(all[0], LanguageChoice::System);
         assert_eq!(all.len(), 1 + i18n::LANGUAGES.len());
@@ -6773,20 +6767,7 @@ mod tests {
     }
 
     #[test]
-    fn the_language_switch_wraps_in_both_directions() {
-        assert_eq!(LanguageChoice::System.step(-1), LanguageChoice::Code("ko"));
-        assert_eq!(LanguageChoice::Code("ko").step(1), LanguageChoice::System);
-        assert_eq!(LanguageChoice::System.step(1), LanguageChoice::Code("en"));
-        assert_eq!(
-            LanguageChoice::Code("en").step(1),
-            LanguageChoice::Code("id")
-        );
-        // Russian, 21 presses away in the original, is 9 back from the system entry.
-        assert_eq!(LanguageChoice::System.step(-9), LanguageChoice::Code("ru"));
-    }
-
-    #[test]
-    fn at_interface_the_language_switch_runs_in_the_windows_order_with_the_same_names() {
+    fn at_interface_the_language_list_runs_in_the_windows_order_with_the_same_names() {
         // 0.4.0 audit #28 set back at «Like the original FxSound LLC» = Interface
         // (`FxLanguage.cpp:25`): the order only; Türkçe, ไทย and Čeština keep their real names.
         let level = WindowsParity::Interface;
@@ -6804,24 +6785,11 @@ mod tests {
             ]
         );
         assert_eq!(all[all.len() - 1], LanguageChoice::Code("zh-TW"));
-        // Russian is twenty-one presses on from English again, as in the original.
-        assert_eq!(
-            LanguageChoice::Code("en").step_at(21, level),
-            LanguageChoice::Code("ru")
-        );
-        assert_eq!(
-            LanguageChoice::System.step_at(-1, level),
-            LanguageChoice::Code("zh-TW")
-        );
         assert_eq!(LanguageChoice::Code("tr").label(), "Türkçe");
         // Off keeps the order of the names.
         assert_eq!(
             LanguageChoice::all_at(WindowsParity::Off),
             LanguageChoice::all()
-        );
-        assert_eq!(
-            LanguageChoice::Code("en").step_at(1, WindowsParity::Off),
-            LanguageChoice::Code("id")
         );
     }
 
@@ -6847,8 +6815,126 @@ mod tests {
         );
     }
 
+    /// A window that draws the language list alone, in CrossFX's faces or the original look's.
+    fn language_window(original_look: bool) -> egui::Context {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::typeface::shown_definitions(original_look));
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
+        ctx
+    }
+
     #[test]
-    fn the_switch_shows_native_names_and_names_the_system_language() {
+    fn every_languages_own_name_has_its_glyphs_in_the_bundled_faces() {
+        let mut missing = Vec::new();
+        for original_look in [false, true] {
+            let ctx = language_window(original_look);
+            ctx.fonts_mut(|fonts| {
+                for language in &i18n::LANGUAGES {
+                    let name = i18n::native_name(language.code);
+                    for c in name.chars().filter(|c| *c != ' ') {
+                        for font in [crate::theme::semibold(14.0), crate::theme::semibold(17.0)] {
+                            if !fonts.has_glyph(&font, c) {
+                                missing.push(format!("{}: {c:?} of {name}", language.code));
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn the_system_entry_is_shown_whole_in_the_closed_box_in_every_language() {
+        let box_rect = language_rect(original_pane());
+        let room = crate::widgets::combo::text_box(box_rect).width();
+        let font = crate::theme::semibold(crate::widgets::combo::font_size(box_rect.height()));
+        let ctx = language_window(false);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for (code, text) in every_translation("System language") {
+                // The session's language is most likely the window's own; the longest name is for
+                // a window set to another.
+                let own = if code == "en" { "pt-br" } else { &*code };
+                let label = format!("{text} · {}", i18n::native_name(own));
+                assert!(
+                    crate::widgets::combo::shows_whole(ui.painter(), &label, font.clone(), room),
+                    "{code}: {label}"
+                );
+            }
+        })
+        .drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_language_is_picked_from_the_list_at_every_level_of_the_original() {
+        for level in WindowsParity::ALL {
+            let ctx = language_window(level != WindowsParity::Off);
+            let mut assets = AssetCache::new();
+            let rect = Rect::from_min_size(pos2(20.0, 50.0), vec2(300.0, 30.0));
+            let mut frame = |events: Vec<egui::Event>| {
+                let mut picked = None;
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    let next = language_list(
+                        ui,
+                        rect,
+                        LanguageChoice::Code("ru"),
+                        level,
+                        Palette::new(crossfx_core::ThemeMode::Dark),
+                        &mut assets,
+                        Id::unique("language"),
+                    );
+                    picked = picked.or(next);
+                })
+                .drop_without_applying_deltas();
+                picked
+            };
+            let button = |pressed| egui::Event::PointerButton {
+                pos: rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            let key = |key| {
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                }]
+            };
+            let open = [
+                vec![egui::Event::PointerMoved(rect.center())],
+                vec![button(true)],
+                vec![button(false)],
+                Vec::new(),
+            ];
+            for events in open.clone() {
+                assert_eq!(frame(events), None);
+            }
+            // The same one again changes nothing.
+            assert_eq!(frame(key(egui::Key::Enter)), None, "{level:?}");
+            for events in open {
+                assert_eq!(frame(events), None);
+            }
+            assert_eq!(frame(key(egui::Key::Home)), None);
+            assert_eq!(frame(key(egui::Key::ArrowDown)), None);
+            assert_eq!(
+                frame(key(egui::Key::Enter)),
+                Some(LanguageChoice::Code("en")),
+                "{level:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_list_shows_native_names_and_names_the_system_language() {
         assert_eq!(LanguageChoice::Code("pt").label(), "Português");
         assert_eq!(LanguageChoice::Code("pt-br").label(), "Português (Brasil)");
         assert_eq!(LanguageChoice::Code("tr").label(), "Türkçe");
