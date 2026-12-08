@@ -84,6 +84,9 @@ impl Standing {
 pub struct Quiet {
     /// The device is low now: what Settings and `--status` say.
     pub low: bool,
+    /// CrossFX cannot level it: a Bluetooth headset sets its volume itself, by a curve Windows does
+    /// not know. Windows' settings are offered instead.
+    pub by_hand: bool,
     /// There is something to tell of it, and whether the lane found the device so. One somebody
     /// turned down is never a desktop notification.
     pub tell: Option<Found>,
@@ -208,6 +211,7 @@ impl Watch {
         let low = self.standing == Standing::Low;
         Quiet {
             low,
+            by_hand: false,
             tell: self
                 .low
                 .filter(|_| low && self.telling)

@@ -32,6 +32,9 @@
 //! name = "Динамики (FxSound Audio Enhancer)"
 //! ```
 //!
+//! A third table, `levelled`, is there once the user has had a real device levelled
+//! ([`super::levelling`], [`Levelled`]); 1.1.1 reads past it.
+//!
 //! `name` is for the log only. CrossFX 1.0 has no such file: absent, it is read as nothing left
 //! (no 1.0 file changes); an unreadable or malformed one counts as absent, table by table. Written
 //! whole, to a temporary file renamed over it.
@@ -69,6 +72,17 @@ pub(crate) struct Levels {
     pub(crate) crossfx: Option<Left>,
     /// Entry 4, `fxsound-other`.
     pub(crate) other: Option<Left>,
+    pub(crate) levelled: Option<Levelled>,
+}
+
+/// The real devices the user had levelled, and where the attenuation they had is now.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Levelled {
+    /// The real devices' endpoint IDs.
+    pub(crate) devices: Vec<String>,
+    /// The virtual endpoint the output lane last played from, and its level then, in decibels.
+    pub(crate) endpoint: String,
+    pub(crate) level: f32,
 }
 
 impl Levels {
@@ -171,6 +185,7 @@ impl LevelFile {
 /// The two tables' names.
 const CROSSFX_TABLE: &str = "fxsound-crossfx";
 const OTHER_TABLE: &str = "fxsound-other";
+const LEVELLED_TABLE: &str = "levelled";
 
 /// The levels a file's `text` keeps. A table that is not there, or has no level in it, is nothing
 /// kept for its entry; a file that is no TOML at all keeps nothing.
@@ -201,9 +216,28 @@ pub(crate) fn parse(text: &str) -> Levels {
                 .to_owned(),
         })
     };
+    let levelled = || -> Option<Levelled> {
+        let entry = table.get(LEVELLED_TABLE)?.as_table()?;
+        #[allow(clippy::cast_possible_truncation)]
+        let level = entry.get("level")?.as_float()? as f32;
+        let devices = entry.get("devices")?.as_array()?.iter();
+        (level.is_finite() && level <= 0.0).then(|| Levelled {
+            devices: devices
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            endpoint: entry
+                .get("endpoint")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            level,
+        })
+    };
     Levels {
         crossfx: left(CROSSFX_TABLE),
         other: left(OTHER_TABLE),
+        levelled: levelled(),
     }
 }
 
@@ -227,6 +261,22 @@ pub(crate) fn render(levels: &Levels) -> String {
         entry.insert("name".to_owned(), toml::Value::String(left.name.clone()));
         let mut outer = toml::Table::new();
         outer.insert(table.to_owned(), toml::Value::Table(entry));
+        text.push_str(&toml::to_string(&outer).unwrap_or_default());
+    }
+    if let Some(levelled) = levels.levelled.as_ref() {
+        let devices = levelled.devices.iter().cloned().map(toml::Value::String);
+        let mut entry = toml::Table::new();
+        entry.insert("devices".to_owned(), toml::Value::Array(devices.collect()));
+        entry.insert(
+            "endpoint".to_owned(),
+            toml::Value::String(levelled.endpoint.clone()),
+        );
+        entry.insert(
+            "level".to_owned(),
+            toml::Value::Float(f64::from(levelled.level)),
+        );
+        let mut outer = toml::Table::new();
+        outer.insert(LEVELLED_TABLE.to_owned(), toml::Value::Table(entry));
         text.push_str(&toml::to_string(&outer).unwrap_or_default());
     }
     text
@@ -268,6 +318,11 @@ mod tests {
                 scalar: 0.35,
                 name: "Динамики (FxSound Audio Enhancer)".to_owned(),
             }),
+            levelled: Some(Levelled {
+                devices: vec!["{0.0.0.00000000}.{a}".to_owned(), "b".to_owned()],
+                endpoint: "{0.0.0.00000000}.{v}".to_owned(),
+                level: -23.97,
+            }),
         };
         assert_eq!(parse(&render(&levels)), levels);
         let one = Levels {
@@ -277,6 +332,7 @@ mod tests {
         let text = render(&one);
         assert!(text.contains("[fxsound-other]"), "{text}");
         assert!(!text.contains("fxsound-crossfx"), "{text}");
+        assert!(!text.contains("levelled"), "{text}");
         assert_eq!(parse(&text), one);
         assert_eq!(one.get(Entry::FxsoundOther), Some(&left(0.5)));
         assert_eq!(one.get(Entry::FxsoundCrossfx), None);
@@ -297,6 +353,7 @@ mod tests {
                     scalar: 1.0,
                     name: String::new(),
                 }),
+                levelled: None,
             }
         );
         assert_eq!(
@@ -305,6 +362,10 @@ mod tests {
             "no level above 100 %"
         );
         assert_eq!(parse("[fxsound-other]\nscalar = nan\n"), Levels::default());
+        assert_eq!(
+            parse("[levelled]\ndevices = [\"a\"]\nlevel = nan\n"),
+            Levels::default()
+        );
         // Keys nobody wrote are left alone, as a later version's might be.
         assert_eq!(
             parse("version = 2\n[fxsound-other]\nscalar = 0.5\nname = \"x\"\nextra = true\n")

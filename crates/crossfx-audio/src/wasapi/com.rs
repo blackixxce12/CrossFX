@@ -52,13 +52,13 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDCLNT_STREAMOPTIONS_RAW,
     AUDIO_VOLUME_NOTIFICATION_DATA, AudioCategory_Other, AudioClientProperties,
     AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
-    AudioSessionStateInactive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
-    IAudioCaptureClient, IAudioClient, IAudioClient2, IAudioRenderClient, IAudioSessionControl,
-    IAudioSessionControl2, IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
-    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
-    PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
-    eConsole, eMultimedia, eRender,
+    AudioSessionStateInactive, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow,
+    ENDPOINT_HARDWARE_SUPPORT_VOLUME, ERole, IAudioCaptureClient, IAudioClient, IAudioClient2,
+    IAudioRenderClient, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
+    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
+    IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantToGUID, PropVariantToStringAlloc, PropVariantToUInt32,
@@ -778,12 +778,13 @@ impl Device {
                     .collect::<windows_core::Result<_>>()?,
                 lowest,
                 highest,
+                own: is_own(&volume),
             })
         }
     }
 
-    /// Set the endpoint's volume, with CrossFX's own event context. Only ever called for the user's
-    /// click on "Level" (`super::levelling`), for a real device too.
+    /// Set the endpoint's volume, with CrossFX's own event context. Only ever called by
+    /// `super::levelling`: for a real device, only for the user's click on "Level".
     ///
     /// # Errors
     /// When the endpoint has no volume control, or refuses a level: some channels may be set then.
@@ -877,8 +878,8 @@ impl Drop for MixFormatPtr {
 // ---------------------------------------------------------------------------------------------
 
 /// The event context CrossFX's volume writes carry (`Device::set_volume_scalar`,
-/// `Device::set_endpoint_level`): what tells its own change notifications from the user's and from the original FxSound's, each of which
-/// arrives with a context of its own.
+/// `Device::set_endpoint_level`): what tells its own change notifications from the user's and from
+/// the original FxSound's, each of which arrives with a context of its own.
 pub(crate) const VOLUME_CONTEXT: GUID = GUID::from_u128(0x6b1f_0c3e_5a2d_4c8e_9f17_3d4a_8b2e_7c61);
 
 /// An endpoint's volume control, watched (`Device::volume`).
@@ -923,6 +924,11 @@ impl EndpointVolume {
         Ok(Levels::new(muted, scalar))
     }
 
+    /// Whether the device applies its volume itself ([`is_own`]).
+    pub(crate) fn own(&self) -> bool {
+        is_own(&self.volume)
+    }
+
     /// By how many decibels it could be raised to its full level (`super::levelling::full`).
     ///
     /// # Errors
@@ -934,6 +940,16 @@ impl EndpointVolume {
         let level = unsafe { self.volume.GetMasterVolumeLevel() }?;
         Ok(super::levelling::full(highest) - level)
     }
+}
+
+/// Whether the device applies its volume itself, rather than Windows: taken so too when it will not
+/// say.
+#[allow(unsafe_code)]
+fn is_own(volume: &IAudioEndpointVolume) -> bool {
+    // SAFETY: the control is alive, and only asked.
+    unsafe { volume.QueryHardwareSupport() }.map_or(true, |support| {
+        support & ENDPOINT_HARDWARE_SUPPORT_VOLUME != 0
+    })
 }
 
 /// The lowest and the highest level `volume` can be set to, in decibels.

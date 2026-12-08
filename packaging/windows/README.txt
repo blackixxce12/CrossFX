@@ -141,9 +141,9 @@ lane switched on bring it up at the first start of 1.1, without asking again.
 SPEED MODES IN THE BROWSER
 
 The speed modes Normal, Slowed, Speed and Slowed + Reverb play tracks in web players slower or
-faster, the pitch moving with the speed; Slowed + Reverb adds a hall reverb, which ends with the
-sound that fed it: a pause, the end of a track or a mute fades it away, and the next sound starts in
-an empty room (in the tab itself that needs the script of CrossFX 1.1.2: Settings > Browser > Update
+faster, the pitch moving with the speed; Slowed + Reverb adds a hall reverb. It ends with the sound:
+after a pause, the end of a track or a mute it fades away quickly and does not ring on under what
+plays next (in the tab itself that needs the script of CrossFX 1.1.2: Settings > Browser > Update
 the browser script...). The modes work through a small script CrossFX gives the browser. Requires
 Tampermonkey, Violentmonkey or ScriptCat (one manager per browser profile). Install the script once
 with Settings > Browser > Install the browser script... and press Install in the manager, then
@@ -229,9 +229,13 @@ For the same reason the sound is quiet when the real device's own volume is low,
 of Windows shows. Below 50 % CrossFX says "It is quieter than Windows shows: …" with two buttons.
 "Level" keeps what you hear as loud as it is (it is quieter for a moment), sets the real device to
 its full level and lowers the slider of Windows by as much; from then on the slider tells the truth.
-The real device stays at its full level when CrossFX is closed: turn the volume down then, before
-you play anything. "Leave it" keeps that device as it is until its volume is 50 % or more. Settings >
-Audio has "Level" too. It does nothing while another program plays straight to that device.
+The real device stays at its full level, so without CrossFX the sound there is much louder. Pause
+what plays BEFORE you close CrossFX, update or uninstall it or turn its processing off, and turn the
+volume down before you play on. After a crash, and from a program that plays straight to that device,
+the sound is that loud at once. "Leave it" keeps that device as it is until its volume is 50 % or
+more. Settings > Audio has "Level" too. It does nothing while another program plays straight to that
+device or while the original FxSound runs. A Bluetooth headset that sets its volume itself gets "Open
+Windows settings" in place of "Level": Windows does not know how loud such a headset really plays.
 
 SPATIAL SOUND
 
@@ -454,9 +458,9 @@ VB-CABLE это «CABLE Output»); пока тракт работает, эта 
 
 Режимы скорости «Обычный», «Замедленный», «Ускоренный» и «Замедленный + реверб» замедляют или
 ускоряют треки в веб-плеерах, а высота звука меняется вместе со скоростью; «Замедленный + реверб»
-добавляет ещё и реверберацию, которая кончается вместе со звуком, породившим её: пауза, конец трека
-или выключенный звук гасят её, и следующий звук начинается в пустом помещении (в самой вкладке для
-этого нужен скрипт из CrossFX 1.1.2: «Настройки > Браузер > Обновить скрипт для браузера…»). Режимы
+добавляет ещё и реверберацию. Она затихает вместе со звуком: после паузы, конца трека или отключения
+звука быстро гаснет и не накладывается на то, что играет дальше (в самой вкладке для этого нужен
+скрипт из CrossFX 1.1.2: «Настройки > Браузер > Обновить скрипт для браузера…»). Режимы
 работают через небольшой скрипт, который CrossFX передаёт браузеру. Нужен Tampermonkey,
 Violentmonkey или ScriptCat (один менеджер на профиль браузера). Установите скрипт один раз кнопкой
 «Настройки > Браузер > Установить скрипт для браузера...» и нажмите «Установить» в менеджере, затем
@@ -550,10 +554,15 @@ CrossFX выбрано то устройство вывода, на которо
 ползунок Windows. Если она ниже 50 %, CrossFX пишет «Звук тише, чем показывает Windows: …» и
 показывает две кнопки. «Выровнять» оставляет громкость на слух прежней (на мгновение звук станет
 тише), ставит настоящее устройство на полную громкость и на столько же опускает ползунок Windows:
-дальше он показывает правду. Когда вы закроете CrossFX, настоящее устройство останется на полной
-громкости: убавьте её, прежде чем что-нибудь включать. «Оставить так» оставляет это устройство как
-есть, пока его громкость не станет 50 % или больше. Кнопка «Выровнять» есть и в «Настройки > Аудио».
-Пока другая программа играет прямо на это устройство, кнопка ничего не меняет.
+дальше он показывает правду. Настоящее устройство останется на полной громкости, поэтому без CrossFX
+звук на нём будет намного громче. Поставьте звук на паузу ДО того, как закрыть, обновить или удалить
+CrossFX либо выключить в нём обработку, и убавьте громкость, прежде чем продолжить. После сбоя CrossFX
+и в программах, которые играют прямо на этом устройстве, звук станет таким громким сразу. «Оставить
+так» оставляет это устройство как есть, пока его громкость не станет 50 % или больше. Кнопка
+«Выровнять» есть и в «Настройки > Аудио». Она ничего не меняет, пока другая программа играет прямо на
+этом устройстве или работает оригинальный FxSound. Для Bluetooth-наушников, которые регулируют
+громкость сами, вместо «Выровнять» показывается «Открыть параметры Windows»: Windows не знает,
+насколько громко такие наушники играют на самом деле.
 
 ПРОСТРАНСТВЕННЫЙ ЗВУК
 

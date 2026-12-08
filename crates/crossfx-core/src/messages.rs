@@ -732,7 +732,8 @@ impl Default for Meters {
 /// WirePlumber restores one volume for it: a level set for headphones was the level the laptop
 /// speakers got after an unplug — the original's #615, and a hearing-safety bug rather than a
 /// preference. Remembering the node's volume *per target* is what lets a new pair come up at the
-/// level the user last chose for that device. The real device's own volume is never touched.
+/// level the user last chose for that device. The real device's own volume is never touched here
+/// (Linux); on Windows it is written only for the user's click, [`UiToAudio::LevelOutput`].
 ///
 /// Travels both ways — reported by the engine as [`AudioToUi::TargetVolume`] when the node's
 /// `Props` change, handed back when the engine starts (`crossfx_audio::StartOptions`) — and is

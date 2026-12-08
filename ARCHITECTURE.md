@@ -869,9 +869,23 @@ full level (0 dB, or its highest below that). The virtual device is lowered firs
 lane's gain follows, what was made at the old gain plays out (a quarter of a second beside the ring's
 fill, 0.35 s more over Bluetooth), and only then is the real device raised, so no moment is more than
 1 dB louder. A failure puts back what was there, the real device first. Nothing is written while the
-original FxSound runs or while another program plays to the real device itself, and nothing is put
-back later: the real device stays at its full level when CrossFX is closed, and the notice says so.
-The level left on the FxSound device is kept as CrossFX's own at once, for the rule above.
+original FxSound runs, or while another program plays to the real device itself or that cannot be
+told. A Bluetooth device that applies its volume itself is never levelled: it attenuates by a curve
+of its own, and the notice offers Windows' settings instead. The level left on the FxSound device is
+kept as CrossFX's own at once, for the rule above.
+
+Nothing is put back on the real device later. Once CrossFX is closed or has crashed, or the lane is
+off, Windows' default is the real device at its full level, and what plays there is louder by all it
+was raised; so is a program that plays straight to it. The button's tooltip, the notice after it and
+the README say so.
+
+While CrossFX runs, the attenuation stands on one virtual device. `fxsound-level.toml` keeps the
+levelled devices and the virtual device's last level (table `levelled`, there only after a "Level").
+A lane that starts to a levelled device from another virtual one (another sound mode, the fallback to
+the cable, an FxSound endpoint made anew) lowers that one to the last level first, and never raises
+it; if it does not take the level, the lane does not follow it above that until its slider has been
+that low. A stream that starts while its virtual device's level cannot be read plays at the last
+level known, and reads again on the engine's beat.
 
 Linux has no such notice: the engine does not follow the real sink's volume.
 

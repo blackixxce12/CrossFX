@@ -28,6 +28,7 @@ fn at(percent: f32, lowest: f32, highest: f32) -> EndpointLevel {
         channels: vec![level; 2],
         lowest,
         highest,
+        own: false,
     }
 }
 
@@ -44,6 +45,8 @@ pub(super) struct Mixer {
     half: bool,
     /// The watches' gains cannot be read.
     pub(super) unreadable: bool,
+    /// Who plays to a device cannot be told.
+    pub(super) untold: bool,
 }
 
 impl Mixer {
@@ -396,6 +399,176 @@ fn a_gain_that_cannot_be_read_never_raises_the_real_device_or_the_lane() {
     desk.click();
     desk.h.event(Event::Volume(OUT));
     assert!((desk.heard() - before).abs() < 0.01);
+    desk.play(1.0, 0.3);
+    assert_eq!(desk.outcomes(), [Levelled::Failed]);
+    assert_eq!(desk.written(), [fxsound().id, fxsound().id]);
+}
+
+#[test]
+fn a_gain_that_comes_down_only_at_the_raise_has_louder_sound_still_to_play() {
+    // The lane's gain was not known to be down: nothing goes on, whenever it can be read again.
+    let mut desk = Desk::new(100.0, 20.0);
+    desk.mixer().unreadable = true;
+    desk.click();
+    assert_eq!(desk.outcomes(), [Levelled::Failed]);
+    desk.mixer().unreadable = false;
+    desk.play(1.0, 0.3);
+    assert!(!desk.written().contains(&speakers().id));
+    assert!(desk.level(&fxsound().id).master.abs() < 0.01);
+    assert!((desk.kept().expect("kept") - 1.0).abs() < 0.01);
+    // Up again in between, and down only as the raise looks.
+    let mut desk = Desk::new(100.0, 20.0);
+    desk.click();
+    if let Some(stream) = desk.h.engine.lanes.output.stream.as_ref() {
+        stream.shared().set_gain(1.0);
+    }
+    desk.play(1.0, 0.3);
+    assert_eq!(desk.outcomes(), [Levelled::Failed]);
+    assert_eq!(desk.written(), [fxsound().id, fxsound().id]);
+}
+
+#[test]
+fn a_bluetooth_headset_with_a_volume_of_its_own_is_never_levelled() {
+    for (bus, own, levelled) in [
+        ("BTHENUM", true, false),
+        ("BTHENUM", false, true),
+        ("HDAUDIO", true, true),
+    ] {
+        let mut desk = Desk::new(100.0, 20.0);
+        let mut headset = headphones();
+        headset.enumerator = bus.to_owned();
+        desk.h.fake().endpoints = vec![speakers(), headset, fxsound(), microphone()];
+        desk.h.event(Event::Devices);
+        desk.h.tick(Duration::from_secs(1));
+        let mut low = at(30.0, -65.0, 0.0);
+        low.own = own;
+        desk.set(&headphones().id, low.clone());
+        desk.h.send(UiToAudio::SelectDevice {
+            node_name: headphones().id,
+            direction: OUT,
+        });
+        desk.play(1.2, 0.0);
+        let told = desk.last_told().expect("the headphones");
+        assert_eq!((told.quiet.low, told.quiet.by_hand), (true, !levelled));
+        assert_eq!(told.quiet.tell, Some(Found::ByTheLane));
+        desk.h.send(UiToAudio::LevelOutput(headphones().id));
+        desk.play(2.0, 0.3);
+        assert_eq!(desk.written().is_empty(), !levelled, "{bus} {own}");
+        assert_eq!(desk.level(&headphones().id) == low, !levelled);
+    }
+}
+
+/// The speakers levelled from 100 % over 20 %, and the lane's device plan then.
+fn levelled() -> (Desk, super::super::stream::StreamPlan) {
+    let mut desk = Desk::new(100.0, 20.0);
+    desk.click();
+    desk.play(1.0, 0.3);
+    assert_eq!(desk.outcomes(), [Levelled::Done]);
+    let stream = desk.h.engine.lanes.output.stream.as_ref().expect("plays");
+    let plan = stream.plan().clone();
+    (desk, plan)
+}
+
+#[test]
+fn another_virtual_device_takes_the_level_over_before_it_plays_to_a_levelled_one() {
+    let (mut desk, mut plan) = levelled();
+    // The user's own slider since, at 10 %: that is the level to carry.
+    desk.set(&fxsound().id, at(10.0, -96.0, 0.0));
+    desk.h.event(Event::Volume(OUT));
+    let before = desk.heard();
+    desk.h.engine.remember_lane_level();
+    // The cable, or the FxSound device made anew, at 100 %.
+    "another".clone_into(&mut plan.capture);
+    desk.set("another", at(100.0, -96.0, 0.0));
+    desk.h.engine.carry_level(&plan);
+    let gain = gain(&desk.level("another"));
+    assert!((desk.h.engine.first_gain(&plan, Some(gain)) - gain).abs() < 1e-6);
+    let heard = 20.0 * gain.log10() + desk.level(&speakers().id).master;
+    assert!((heard - before).abs() < TOLERANCE, "{heard} for {before}");
+    // Its own from now on: the user's slider there is not carried away.
+    desk.set("another", at(60.0, -96.0, 0.0));
+    let writes = desk.written().len();
+    desk.h.engine.carry_level(&plan);
+    assert_eq!(desk.written().len(), writes);
+    // A quieter one is left as it is, and so is one that plays to a device never levelled.
+    "quieter".clone_into(&mut plan.capture);
+    desk.set("quieter", at(5.0, -96.0, 0.0));
+    desk.h.engine.carry_level(&plan);
+    (plan.capture, plan.render) = ("another".to_owned(), headphones().id);
+    desk.set("another", at(100.0, -96.0, 0.0));
+    desk.h.engine.carry_level(&plan);
+    assert_eq!(desk.written().len(), writes);
+}
+
+#[test]
+fn a_virtual_device_that_refuses_the_level_is_not_followed_above_it() {
+    let (mut desk, mut plan) = levelled();
+    let held = gain(&desk.level(&fxsound().id));
+    "another".clone_into(&mut plan.capture);
+    desk.set("another", at(100.0, -96.0, 0.0));
+    let next = desk.written().len();
+    desk.mixer().refused = vec![next];
+    desk.h.engine.carry_level(&plan);
+    let engine = &mut desk.h.engine;
+    assert!((engine.first_gain(&plan, Some(1.0)) - held).abs() < 1e-3);
+    // Whatever the slider does above it, and through a mute, until it has been down there.
+    for (asked, plays) in [
+        (0.8, held),
+        (0.0, 0.0),
+        (1.0, held),
+        (0.01, 0.01),
+        (0.8, 0.8),
+    ] {
+        assert!(
+            (engine.lane_gain.read(asked) - plays).abs() < 1e-3,
+            "{asked}"
+        );
+    }
+    // While the original FxSound runs nothing is written.
+    desk.h.fake().original = Some("FxSound.exe (process 12364)".to_owned());
+    desk.h.engine.carry_level(&plan);
+    assert_eq!(desk.written().len(), next + 1);
+    assert!((desk.h.engine.first_gain(&plan, None) - held).abs() < 1e-3);
+}
+
+#[test]
+fn a_stream_that_starts_with_its_level_unreadable_is_no_louder_than_the_last() {
+    let (mut desk, plan) = levelled();
+    let before = desk.heard();
+    desk.mixer().unreadable = true;
+    desk.h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: false,
+    });
+    desk.h.send(UiToAudio::SetAsDefault {
+        direction: OUT,
+        want: true,
+    });
+    desk.play(0.4, 0.3);
+    assert!((desk.heard() - before).abs() < TOLERANCE);
+    // Read again on the beat, without a notification.
+    desk.set(&fxsound().id, at(50.0, -96.0, 0.0));
+    desk.mixer().unreadable = false;
+    desk.play(0.4, 0.3);
+    assert!((desk.heard() - at(50.0, -96.0, 0.0).master).abs() < 0.1);
+    // After a restart of CrossFX the level kept in the file does.
+    let kept = desk.h.fake().levels.levelled.clone().expect("kept");
+    assert_eq!(kept.devices, [speakers().id]);
+    desk.h.engine.lane_gain = super::super::levelling::LaneGain::default();
+    let gain = desk.h.engine.first_gain(&plan, None);
+    assert!((20.0 * gain.log10() - kept.level).abs() < 0.1 && kept.level < -20.0);
+}
+
+#[test]
+fn who_plays_to_the_real_device_must_be_known() {
+    let mut desk = Desk::new(100.0, 20.0);
+    desk.mixer().untold = true;
+    desk.click();
+    assert_eq!(desk.outcomes(), [Levelled::Failed]);
+    assert!(desk.written().is_empty());
+    let mut desk = Desk::new(100.0, 20.0);
+    desk.click();
+    desk.mixer().untold = true;
     desk.play(1.0, 0.3);
     assert_eq!(desk.outcomes(), [Levelled::Failed]);
     assert_eq!(desk.written(), [fxsound().id, fxsound().id]);

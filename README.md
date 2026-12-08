@@ -327,7 +327,7 @@ chosen with `--speed-mode` or remembered from the last run is shown as chosen al
 - **The reverb** is added in the tab itself where the browser allows it. Where it does not, CrossFX
   adds it to everything it plays, for as long as such a slowed track is heard. It ends with the
   sound that fed it: a pause, the end of a track or a mute fades it away in a fraction of a second,
-  and the next sound starts in an empty room.
+  and it does not ring on under what plays next.
 - **Whose speed is left alone:** games, calls and web messengers (Telegram, WhatsApp, Discord,
   Slack: the script skips them), native players, live streams, and web players that play through Web
   Audio. To keep a site at normal speed, turn the script off for it in the manager's menu.
@@ -406,9 +406,14 @@ Windows shows: …" with two buttons, and Settings > Audio has **Level** too. **
 device to its full level and lowers Windows' slider by as much, so that what you hear stays as loud
 as it is and the slider tells the truth from then on; it is the only time CrossFX writes a real
 device's volume, and only when you press it. **Leave it** keeps the device as it is until its
-volume is 50 % or more. The real device stays at its full level when CrossFX is closed, so turn the
-volume down then, before you play anything. Level does nothing while the original FxSound runs or
-while another program plays straight to that device, and says so. Linux has no such notice.
+volume is 50 % or more. The real device stays at its full level, so without CrossFX the sound there
+is much louder: pause what plays **before** you close CrossFX, update or uninstall it or turn its
+processing off, and turn the volume down before you play on. After a crash, and from a program that
+plays straight to that device, the sound is that loud at once. If that worries you, use **Leave it**.
+Level does nothing while another program plays straight to that device, and says so, nor while the
+original FxSound runs. A Bluetooth headset that sets its volume itself gets **Open Windows settings**
+in place of Level, because Windows does not know how loud such a headset really plays. Linux has no
+such notice.
 
 **A monitor, a dock or a headset went away and came back.** While it is away CrossFX plays on the
 next device; when it returns, CrossFX gives the sound back to it, however low it ranks, unless you

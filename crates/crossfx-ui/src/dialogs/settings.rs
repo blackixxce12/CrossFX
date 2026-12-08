@@ -66,7 +66,7 @@ use crate::modes::ModesPane;
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
-    LEVEL_BUTTON, LEVEL_NOTE, SCRIPT_FETCHED_NOTICE, VB_CABLE_EXPLAINED,
+    LEVEL_BUTTON, LEVEL_NOTE, OPEN_WINDOWS_SETTINGS, SCRIPT_FETCHED_NOTICE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -1941,10 +1941,12 @@ pub struct QuietOutputRow {
     pub text: String,
     /// The endpoint ID "Level" is offered for, while the device is low.
     pub level: Option<String>,
+    /// CrossFX cannot level it: Windows' settings are offered instead.
+    pub by_hand: bool,
 }
 
 /// How much of the device list's bottom [`SettingsState::quiet_output`] takes.
-pub const QUIET_OUTPUT_ROOM: f32 = 72.0;
+pub const QUIET_OUTPUT_ROOM: f32 = 86.0;
 
 /// `list` without its bottom, and the row of the low output there: the text, and "Level" at its
 /// right, as wide as its `label` needs.
@@ -2057,7 +2059,11 @@ fn audio_pane(
         .as_ref()
         .filter(|_| state.platform == Platform::WINDOWS);
     let list = if let Some(quiet) = quiet {
-        let label = tr(LEVEL_BUTTON);
+        let label = if quiet.by_hand {
+            tr(OPEN_WINDOWS_SETTINGS)
+        } else {
+            tr(LEVEL_BUTTON)
+        };
         let (list, text, button) = quiet_output_rects(ui.ctx(), list, &label);
         draw_wrapped(
             ui.painter(),
@@ -2068,7 +2074,14 @@ fn audio_pane(
         );
         if let Some(device) = &quiet.level {
             let hit = TextButton::new(&label).show(ui, button, palette, id.with("level-output"));
-            if hit.on_hover_text(tr(LEVEL_NOTE)).clicked() {
+            if quiet.by_hand {
+                if hit.clicked() {
+                    response.push(SettingsAction::OpenWindowsSettings(
+                        device.clone(),
+                        DeviceDirection::Output,
+                    ));
+                }
+            } else if hit.on_hover_text(tr(LEVEL_NOTE)).clicked() {
                 response.push(SettingsAction::LevelOutput(device.clone()));
             }
         }
@@ -10463,6 +10476,7 @@ mod tests {
             quiet_output: Some(QuietOutputRow {
                 text: text.to_owned(),
                 level: Some("id".to_owned()),
+                by_hand: false,
             }),
             ..SettingsState::default()
         };
@@ -10484,9 +10498,28 @@ mod tests {
                 [SettingsAction::LevelOutput("id".to_owned())]
             );
         }
+        // A device CrossFX cannot level: Windows' settings instead.
+        if let Some(quiet) = state.quiet_output.as_mut() {
+            quiet.by_hand = true;
+        }
+        let mut window = Window::new(ThemeMode::Dark);
+        let (_, shapes) = window.frame(&state, Vec::new());
+        let found = crate::views::testing::texts(&shapes);
+        assert!(!found.iter().any(|(text, ..)| text == LEVEL_BUTTON));
+        let button = found
+            .iter()
+            .find(|(text, ..)| text == OPEN_WINDOWS_SETTINGS)
+            .expect("offered");
+        assert_eq!(
+            window.click(&state, button.1.center()),
+            [SettingsAction::OpenWindowsSettings(
+                "id".to_owned(),
+                DeviceDirection::Output
+            )]
+        );
         // Done: the text alone. Linux has none of it.
         if let Some(quiet) = state.quiet_output.as_mut() {
-            quiet.level = None;
+            (quiet.level, quiet.by_hand) = (None, false);
         }
         for (platform, said) in [(Platform::WINDOWS, true), (Platform::LINUX, false)] {
             state.platform = platform;
@@ -10583,15 +10616,17 @@ mod tests {
         use crate::state::{LEVEL_FAILED, LEVEL_IN_USE, LEVEL_TOO_QUIET, LEVELLED, QUIET_OUTPUT};
         let ctx = test_context();
         let list = output_list_rect(pane_rect(content()));
-        let labels = every_translation(LEVEL_BUTTON);
+        let levels = every_translation(LEVEL_BUTTON);
+        let by_hand = every_translation(OPEN_WINDOWS_SETTINGS);
         let mut problems = Vec::new();
         ctx.run_ui(egui::RawInput::default(), |ui| {
-            for key in [
-                QUIET_OUTPUT,
-                LEVELLED,
-                LEVEL_TOO_QUIET,
-                LEVEL_IN_USE,
-                LEVEL_FAILED,
+            for (key, labels) in [
+                (QUIET_OUTPUT, &levels),
+                (QUIET_OUTPUT, &by_hand),
+                (LEVELLED, &levels),
+                (LEVEL_TOO_QUIET, &levels),
+                (LEVEL_IN_USE, &levels),
+                (LEVEL_FAILED, &levels),
             ] {
                 for ((code, label), (_, text)) in labels.iter().zip(every_translation(key)) {
                     let (_, room, _) = quiet_output_rects(ui.ctx(), list, label);

@@ -1748,7 +1748,9 @@ impl App {
             UiAction::OpenNoticeLink(NoticeLink::NewRelease) => self.open_new_release(),
             UiAction::OpenNoticeLink(NoticeLink::Level(device)) => self.level_output(device),
             UiAction::OpenNoticeLink(NoticeLink::LeaveQuiet(device)) => self.leave_quiet(device),
-            UiAction::OpenNoticeLink(NoticeLink::WindowsSettings(device)) => {
+            UiAction::OpenNoticeLink(
+                NoticeLink::WindowsSettings(device) | NoticeLink::LevelByHand(device),
+            ) => {
                 self.open_windows_settings(&device, DeviceDirection::Output);
             }
             // The window opens the dialog.

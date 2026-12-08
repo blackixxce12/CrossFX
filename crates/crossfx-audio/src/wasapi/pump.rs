@@ -2535,7 +2535,8 @@ mod tests {
         fn drum<const MS: u64>(t: f64) -> f64 {
             (0.002 + 0.5 * (-every(t) * 1000.0 / MS as f64).exp()) * hiss(t)
         }
-        let sources: [(&str, fn(f64) -> f64); 6] = [
+        type Source = fn(f64) -> f64;
+        let sources: [(&str, Source); 6] = [
             ("clicks", click),
             ("clicks over a hum", hum),
             ("2 ms", drum::<2>),

@@ -750,6 +750,8 @@ pub(crate) trait System {
     /// active render session there (the echo canceller's far end, [`endpoints::far_end`], rule
     /// 2). None when that cannot be told.
     fn playing(&mut self, id: &str) -> Vec<u32>;
+    /// Whether [`Self::playing`] finds any; `None` when it cannot be told.
+    fn is_played_to(&mut self, id: &str) -> Option<bool>;
     /// The processes that hold a session on the playback endpoint `id`, and whether it plays.
     fn sessions(&mut self, id: &str) -> Vec<(u32, bool)>;
     /// The processes, other than CrossFX, that play to the playback endpoint `id` now, each with the
@@ -803,8 +805,8 @@ pub(crate) trait System {
     fn set_endpoint_scalar(&mut self, id: &str, scalar: f32) -> Result<(), AudioError>;
     /// The volume of the playback endpoint `id` in full, only read: `None` when it cannot be.
     fn endpoint_level(&mut self, id: &str) -> Option<levelling::EndpointLevel>;
-    /// Set the volume of the playback endpoint `id`, virtual or real, never its mute: only for the
-    /// user's click on "Level" ([`levelling`]).
+    /// Set the volume of the playback endpoint `id`, never its mute: only by [`levelling`], and a real
+    /// one's only for the user's click on "Level".
     ///
     /// # Errors
     /// When the endpoint refuses; some of its channels may have been set.
@@ -856,6 +858,8 @@ pub(crate) trait VolumeWatch {
     /// By how many decibels it could be raised to its full level ([`levelling::full`]); `None` when
     /// that cannot be read.
     fn room(&self) -> Option<f32>;
+    /// Whether the device applies its volume itself, rather than Windows, or will not say.
+    fn own(&self) -> bool;
 }
 
 impl LaneStream for stream::Stream {
@@ -902,6 +906,10 @@ impl VolumeWatch for com::EndpointVolume {
         com::EndpointVolume::room(self)
             .map_err(|error| log::debug!("an output's volume range: {error}"))
             .ok()
+    }
+
+    fn own(&self) -> bool {
+        com::EndpointVolume::own(self)
     }
 }
 
@@ -1212,6 +1220,15 @@ impl System for Windows {
                 Recording::UNKNOWN
             }
         }
+    }
+
+    fn is_played_to(&mut self, id: &str) -> Option<bool> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.playing())
+            .map_err(|error| log::info!("{id}: who plays to it cannot be told ({error})"))
+            .map(|playing| !playing.is_empty())
+            .ok()
     }
 
     fn playing(&mut self, id: &str) -> Vec<u32> {
@@ -1810,6 +1827,8 @@ pub(crate) struct Engine<S: System> {
     quiet_output: crossfx_core::quiet_output::Watch,
     /// A "Level" between its two writes ([`levelling`]).
     levelling: Option<levelling::Pending>,
+    /// What the output lane's gain is held to ([`levelling`], "Another virtual device").
+    lane_gain: levelling::LaneGain,
     /// What the GUI was last told of it ([`AudioToUi::RealOutput`]).
     real_output_told: Option<RealOutput>,
     /// The devices' effects ([`enhancers`]).
@@ -1921,6 +1940,7 @@ impl<S: System> Engine<S> {
             silenced_by_somebody: None,
             quiet_output: crossfx_core::quiet_output::Watch::default(),
             levelling: None,
+            lane_gain: levelling::LaneGain::default(),
             real_output_told: None,
             effects: enhancers::Reads::default(),
         };
@@ -3659,6 +3679,10 @@ impl<S: System> Engine<S> {
         if let (Some(volume), Some(stream)) = (lane.volume.as_ref(), lane.stream.as_ref())
             && let Some(gain) = volume.gain()
         {
+            let gain = match direction {
+                DeviceDirection::Output => self.lane_gain.read(gain),
+                DeviceDirection::Input => gain,
+            };
             stream.shared().set_gain(gain);
         }
     }
@@ -4015,6 +4039,7 @@ impl<S: System> Engine<S> {
         self.reconcile_input_chain();
         self.apply_idle_events();
         self.listen_to_real_output(now);
+        self.read_lane_gain_again();
         self.tend_levelling(now);
         self.read_effects(now);
         self.settle(now);
@@ -4937,15 +4962,19 @@ impl<S: System> Engine<S> {
             // Before the volume is first read: the level the stream starts at is the one 18.3's
             // rule leaves.
             self.level_at_start(&plan);
+            self.carry_level(&plan);
         }
         let volume = match direction {
             DeviceDirection::Output => self.system.watch_volume(&plan.capture, direction),
             DeviceDirection::Input => None,
         };
-        let gain = volume
-            .as_ref()
-            .and_then(|volume| volume.gain())
-            .unwrap_or(1.0);
+        let gain = match direction {
+            DeviceDirection::Output => {
+                let read = volume.as_ref().and_then(|volume| volume.gain());
+                self.first_gain(&plan, read)
+            }
+            DeviceDirection::Input => 1.0,
+        };
         let system_mute = self.lanes.get(direction).system_mute;
         let (capture, real) = (plan.capture.clone(), plan.render.clone());
         let started = self.system.start_stream(plan, dsp, system_mute, gain);
@@ -5055,6 +5084,7 @@ impl<S: System> Engine<S> {
     /// kept, and the next hand-over from the original is set to 100 % again.
     fn level_at_stop(&mut self) {
         self.cut_levelling_short();
+        self.remember_lane_level();
         let Some((entry, endpoint)) = self.level_lane.take() else {
             return;
         };

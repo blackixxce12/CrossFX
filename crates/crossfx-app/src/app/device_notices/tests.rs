@@ -569,6 +569,7 @@ fn low(label: &str, percent: u8, found: Option<quiet_output::Found>) -> Option<R
     output(label, false, percent, None).map(|output| RealOutput {
         quiet: quiet_output::Quiet {
             low: percent < quiet_output::LOW_BELOW,
+            by_hand: false,
             tell: found,
             enough: percent >= quiet_output::LOW_BELOW,
         },
@@ -622,6 +623,26 @@ fn a_low_device_is_told_once_with_its_two_buttons() {
 }
 
 #[test]
+fn a_headset_crossfx_cannot_level_has_windows_settings_offered_instead() {
+    let mut app = App::headless_for_tests();
+    app.set_window_shown(true);
+    let mut headset = low(SPEAKERS, 20, Some(quiet_output::Found::ByTheLane));
+    if let Some(headset) = headset.as_mut() {
+        headset.quiet.by_hand = true;
+    }
+    hear(&mut app, headset);
+    assert_eq!(up(&app), Some(quiet_text(20).as_str()));
+    let id = format!("id of {SPEAKERS}");
+    let link = app.state.notice_link.clone().expect("a button");
+    assert_eq!(link, NoticeLink::LevelByHand(id.clone()));
+    assert_eq!(link.second(), Some(NoticeLink::LeaveQuiet(id)));
+    assert!(
+        app.quiet_output_row(Instant::now())
+            .is_some_and(|row| row.by_hand)
+    );
+}
+
+#[test]
 fn level_is_asked_of_the_engine_and_what_came_of_it_is_said() {
     let mut app = App::headless_for_tests();
     app.engine = Some(AudioLink::Fake(FakeEngine::default()));
@@ -650,7 +671,7 @@ fn level_is_asked_of_the_engine_and_what_came_of_it_is_said() {
         (Levelled::InUse, "Another program plays straight to", true),
         (Levelled::TooQuiet, "does not go low enough", true),
         (Levelled::Failed, "could not be leveled", true),
-        (Levelled::Done, "Done: ", false),
+        (Levelled::Done, "Done. ", false),
     ] {
         if outcome == Levelled::Done {
             hear(&mut app, low(SPEAKERS, 100, None));

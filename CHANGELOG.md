@@ -28,12 +28,19 @@ it writes stays readable by 1.1.1: every new key is written only when it is set.
   the real one gains, lets the sound made at the old volume play out and sets the real device to
   its full level, so that what you hear stays as loud as it is, after a short dip, and Windows'
   slider sets the whole volume from then on. "Leave it" keeps that device as it is until its
-  volume is 50 % or more. The real device stays at its full level when CrossFX is closed: turn
-  the volume down then. "Level" is the only thing CrossFX ever does to a real device's volume, and
-  only when you press it; it does nothing while the original FxSound runs or while another program
-  plays straight to that device, and then it says why. The settings file gains `quiet_devices`
-  (endpoint IDs, at most 64), written only when a device is left as it is. Linux has no such
-  notice: CrossFX there does not follow the real device's volume.
+  volume is 50 % or more. **The real device stays at its full level, so without CrossFX the sound
+  there is much louder:** pause what plays before you close CrossFX, update it or turn its
+  processing off, and turn the volume down before you play on. After a crash, and from a program
+  that plays straight to that device, the sound is that loud at once. If you change the sound mode
+  while CrossFX plays to a leveled device, the new virtual device is lowered to the old one's
+  volume first. "Level" is the only thing CrossFX ever does to a real device's volume, and only
+  when you press it. It does nothing while another program plays straight to that device, and says
+  so, nor while the original FxSound runs. A Bluetooth headset that sets its volume itself gets
+  "Open Windows settings" in place of "Level": Windows does not know how loud such a headset really
+  plays. A device you turn down while CrossFX plays there is told of in the window only, never as a
+  desktop notification. The settings file gains `quiet_devices` (endpoint IDs, at most 64), written
+  only when a device is left as it is, and `fxsound-level.toml` a table `levelled`, written only
+  after "Level". Linux has no such notice: CrossFX there does not follow the real device's volume.
 
 ### Changed
 - **Windows: a steady tone keeps a steady pitch.** In the comparison with FxSound a steady tone
@@ -55,7 +62,8 @@ it writes stays readable by 1.1.1: every new key is written only when it is set.
   several periods at once, and CrossFX took the empty buffer for a late thread and jumped over the
   first 0.26 s of the sound. The output lane now gives the buffer all the ring holds until the
   device has settled, then works the delay off with cuts of 10 to 30 ms, each where the sound goes
-  on as it does, at most a sixth faster than real time. A source that stops or goes silent plays to
+  on as it does and never in place of a drum hit or a click, at most a sixth faster than real time.
+  A source that stops or goes silent plays to
   its end first, and a sound that ended before the device started is kept for up to three seconds,
   so a notification on a slow headset plays late instead of not at all. The lane also no longer
   cuts up to 2 ms off the beginning of every sound. A device more than about 0.4 s late still
@@ -65,7 +73,7 @@ it writes stays readable by 1.1.1: every new key is written only when it is set.
   own reverb, which plays where the tab cannot add one (Spotify, plain files), could stop in the
   middle on Windows and then play on under the next sound. Now a pause, the end of a track or a
   mute fades the reverb in the tab away in 0.4 s, a seek or a new source in 60 ms, and the next
-  sound gets a new, empty room; CrossFX's own reverb fades away in 0.3 s after a stop and in 60 ms
+  sound starts without the old reverb; CrossFX's own reverb fades away in 0.3 s after a stop and in 60 ms
   after a move, and a closed tab ends it within about two seconds. A quiet passage, a stall, a
   new strength or another mode ends nothing. The browser script is now revision 5: CrossFX offers
   to update it, as before; until you do, the reverb in the tab ends as it did, while CrossFX's own

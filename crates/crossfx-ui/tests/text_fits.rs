@@ -1591,6 +1591,10 @@ fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devic
             quiet_notice(REAL_SPEAKERS, 20),
             NoticeLink::Level(String::new()),
         ));
+        notices.push((
+            quiet_notice(REAL_SPEAKERS, 20),
+            NoticeLink::LevelByHand(String::new()),
+        ));
         for outcome in [
             Levelled::Done,
             Levelled::TooQuiet,

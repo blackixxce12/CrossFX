@@ -26,6 +26,8 @@ pub(super) struct RealDevice {
     id: String,
     label: String,
     volume: Option<Box<dyn VolumeWatch>>,
+    /// CrossFX cannot level it ([`super::levelling`], "Bluetooth").
+    by_hand: bool,
     watch: Watch,
 }
 
@@ -61,6 +63,7 @@ impl<S: System> Engine<S> {
             id: id.to_owned(),
             label: self.label_of(id),
             watch: Watch::new(now, real, virtual_device, left.as_deref() == Some(id)),
+            by_hand: self.is_bluetooth(id) && volume.as_ref().is_some_and(|volume| volume.own()),
             volume,
         };
         self.quiet_output
@@ -123,7 +126,10 @@ impl<S: System> Engine<S> {
             levels: real.watch.levels(),
             silence: real.watch.silence(),
             audible: real.watch.audible(),
-            quiet: self.quiet_output.quiet(),
+            quiet: crossfx_core::quiet_output::Quiet {
+                by_hand: real.by_hand,
+                ..self.quiet_output.quiet()
+            },
         });
         if now == self.real_output_told {
             return;

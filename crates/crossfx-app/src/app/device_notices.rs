@@ -12,7 +12,8 @@
 //!   and waits for the window.
 //! - **A low device** has a notice with "Level" and "Leave it" that stands and reaches the desktop
 //!   by the same rules; the two never stand together, since a device is silent or low. What came of
-//!   "Level" is a notice of its own, and Settings > Audio says both under the device list.
+//!   "Level" is a notice of its own, and Settings > Audio says both under the device list. A
+//!   Bluetooth headset that sets its volume itself has "Open Windows settings" in "Level"'s place.
 //! - **An effect that works twice** has one notice with "Device effects…", told once for a device,
 //!   and at most one in a run: with the window in front, nothing over it and no other notice up or
 //!   standing, once the lane has run for [`LANE_RUN`]. Windows does not say when an effect is
@@ -197,7 +198,9 @@ impl App {
         }
         self.state.notice_link = self.real_output.as_ref().map(|output| {
             let device = output.device.clone();
-            if low {
+            if low && output.quiet.by_hand {
+                NoticeLink::LevelByHand(device)
+            } else if low {
                 NoticeLink::Level(device)
             } else {
                 NoticeLink::WindowsSettings(device)
@@ -257,6 +260,7 @@ impl App {
         Some(QuietOutputRow {
             text,
             level: low.map(|low| low.device.clone()),
+            by_hand: low.is_some_and(|low| low.quiet.by_hand),
         })
     }
 

@@ -292,6 +292,10 @@ impl VolumeWatch for Volume {
     fn room(&self) -> Option<f32> {
         None
     }
+
+    fn own(&self) -> bool {
+        false
+    }
 }
 
 /// A watched volume whose mute and slider are the fake's, as they stand when asked.
@@ -321,6 +325,12 @@ impl VolumeWatch for LiveVolume {
         Some(mixer.devices.get(&self.id).map_or(20.0, |level| {
             super::levelling::full(level.highest) - level.master
         }))
+    }
+
+    fn own(&self) -> bool {
+        self.mixer
+            .lock()
+            .is_ok_and(|mixer| mixer.devices.get(&self.id).is_some_and(|level| level.own))
     }
 }
 
@@ -505,6 +515,11 @@ impl System for Fake {
                 Vec::new()
             },
         }
+    }
+
+    fn is_played_to(&mut self, id: &str) -> Option<bool> {
+        let untold = self.mixer.lock().is_ok_and(|mixer| mixer.untold);
+        (!untold).then(|| self.playing.get(id).is_some_and(|pids| !pids.is_empty()))
     }
 
     fn playing(&mut self, id: &str) -> Vec<u32> {

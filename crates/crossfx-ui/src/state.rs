@@ -68,6 +68,9 @@ pub enum NoticeLink {
     /// "Level", with the notice that the real device with this endpoint ID is low
     /// ([`crossfx_core::quiet_output`]). "Leave it" stands beside it ([`NoticeLink::second`]).
     Level(String),
+    /// [`Self::WindowsSettings`] in that notice's "Level"'s place, for a device CrossFX cannot level
+    /// ([`crossfx_core::quiet_output::Quiet::by_hand`]).
+    LevelByHand(String),
     /// "Leave it": that device's low level is the user's choice.
     LeaveQuiet(String),
     /// "Device effects…", with the notice of a finding about the devices' effects: Settings > Audio
@@ -101,12 +104,13 @@ pub const LEVEL_BUTTON: &str = "Level";
 /// What [`LEVEL_BUTTON`] does, on hover.
 pub const LEVEL_NOTE: &str = "What you hear stays as loud as it is, and Windows' slider then sets \
                               the whole volume. The device itself goes to its full level and stays \
-                              there when CrossFX is closed.";
+                              there: without CrossFX, after a crash too, and from programs that \
+                              play straight to it, sound is much louder.";
 /// The button that keeps it as it is.
 pub const LEAVE_QUIET_BUTTON: &str = "Leave it";
 /// [`LEVEL_BUTTON`] did it.
-pub const LEVELLED: &str = "Done: Windows' slider now sets the whole volume. %s is at its full \
-                            level: turn the volume down when you close CrossFX.";
+pub const LEVELLED: &str = "Done. %s is at its full level: pause the sound before you close \
+                            CrossFX, and turn the volume down before you play on.";
 /// It would take a level below what the virtual device has.
 pub const LEVEL_TOO_QUIET: &str =
     "Windows' slider does not go low enough to level %s. Nothing was changed.";
@@ -228,7 +232,7 @@ impl NoticeLink {
             Self::CrossfxReleases | Self::NewRelease => tr(CROSSFX_RELEASES_LINK),
             Self::TryAgain => tr(TRY_AGAIN_LINK),
             Self::StepAside(name) => step_aside_label(name),
-            Self::WindowsSettings(_) => tr(OPEN_WINDOWS_SETTINGS),
+            Self::WindowsSettings(_) | Self::LevelByHand(_) => tr(OPEN_WINDOWS_SETTINGS),
             Self::DeviceEffects => tr(DEVICE_EFFECTS_BUTTON),
             Self::Level(_) => tr(LEVEL_BUTTON),
             Self::LeaveQuiet(_) => tr(LEAVE_QUIET_BUTTON),
@@ -239,7 +243,9 @@ impl NoticeLink {
     #[must_use]
     pub fn second(&self) -> Option<Self> {
         match self {
-            Self::Level(device) => Some(Self::LeaveQuiet(device.clone())),
+            Self::Level(device) | Self::LevelByHand(device) => {
+                Some(Self::LeaveQuiet(device.clone()))
+            }
             _ => None,
         }
     }
@@ -258,7 +264,10 @@ impl NoticeLink {
             Self::TryAgain => tr(TRY_AGAIN_NOTE),
             Self::StepAside(_) => tr(STEP_ASIDE_NOTE),
             Self::Level(_) => tr(LEVEL_NOTE),
-            Self::WindowsSettings(_) | Self::DeviceEffects | Self::LeaveQuiet(_) => return None,
+            Self::WindowsSettings(_)
+            | Self::LevelByHand(_)
+            | Self::DeviceEffects
+            | Self::LeaveQuiet(_) => return None,
         })
     }
 
@@ -278,6 +287,7 @@ impl NoticeLink {
             | Self::StepAside(_)
             | Self::WindowsSettings(_)
             | Self::Level(_)
+            | Self::LevelByHand(_)
             | Self::LeaveQuiet(_)
             | Self::DeviceEffects => None,
         }
