@@ -43,8 +43,8 @@ use crate::events::AppEvent;
 use crossfx_core::messages::{DspEvent, UiToAudio};
 use crossfx_ui::dialogs::settings::SettingsState;
 use crossfx_ui::state::{
-    BrowserSummary, NOTICE_LIFETIME, NoticeLink, SCRIPT_FETCHED_NOTICE, SCRIPT_NEEDED_NOTICE,
-    SCRIPT_SILENT_NOTICE, SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
+    BrowserSummary, NOTICE_LIFETIME, NoticeLink, SCRIPT_FETCHED_NOTICE, SCRIPT_SILENT_NOTICE,
+    SCRIPT_UPDATE_NOTICE, SpeedReverbTrouble,
 };
 use watch::{Facts, ScriptWatch};
 
@@ -249,6 +249,8 @@ pub(super) struct BrowserLink {
     /// When the notice that the browser script is needed is due (design §5.2): 10 s after a mode
     /// other than Normal was chosen while no script had ever connected.
     script_notice_at: Option<Instant>,
+    /// The notice that a script is to be installed, as last said: what takes it down.
+    script_needed: Option<Words>,
     /// That notice was raised this run.
     script_notice_said: bool,
     /// The notice that a newer script is served was raised this run.
@@ -286,6 +288,7 @@ impl Default for BrowserLink {
             reinstall_said: false,
             key_lost: false,
             script_notice_at: None,
+            script_needed: None,
             script_notice_said: false,
             update_notice_said: false,
             watch: ScriptWatch::default(),
@@ -732,7 +735,7 @@ impl App {
         self.set_speed_mode_from_the_window(all[(at + 1) % all.len()])?;
         let mode = self.settings.speed_mode;
         let line = if mode == was {
-            crossfx_ui::speed::script_needed_line_in(&crossfx_core::i18n::tr, &self.state.browser)
+            crossfx_ui::speed::script_needed_text_in(&crossfx_core::i18n::tr, &self.state.browser)
         } else {
             crossfx_core::i18n::tr_args("Speed mode: %s", &[&crossfx_core::i18n::tr(mode.label())])
         };
@@ -740,18 +743,21 @@ impl App {
         Ok(())
     }
 
-    /// The notice that the browser script is to be installed, with its link; with every port
-    /// busy, the line that says so instead: no script could connect, and an install link could
+    /// The notice that the browser script is to be installed, with the way there and its link, up
+    /// long enough to be read; with every port busy, the line that says so instead: no script could connect, and an install link could
     /// not be made (review ua5).
     fn say_script_needed(&mut self) {
         let browser = &self.state.browser;
         let busy = browser.ports_busy;
         let browser = browser.clone();
-        self.raise_notice(Words::new(move || {
-            crossfx_ui::speed::script_needed_line_in(&crossfx_core::i18n::tr, &browser)
-        }));
+        let words = Words::new(move || {
+            crossfx_ui::speed::script_needed_text_in(&crossfx_core::i18n::tr, &browser)
+        });
+        self.raise_notice(words.clone());
         if !busy {
             self.state.notice_link = Some(NoticeLink::BrowserScript);
+            self.keep_the_notice_longer();
+            self.browser.script_needed = Some(words);
         }
     }
 
@@ -1017,7 +1023,11 @@ impl App {
 
     /// Take the notice down if it is the one of `key`: what it asks for is done.
     fn take_down_the_script_notice(&mut self, key: &'static str) {
-        if self.is_up(&Words::new(move || crossfx_core::i18n::tr(key))) {
+        self.take_down_the_notice(&Words::new(move || crossfx_core::i18n::tr(key)));
+    }
+
+    fn take_down_the_notice(&mut self, words: &Words) {
+        if self.is_up(words) {
             self.state.dismiss_notification();
         }
     }
@@ -1057,7 +1067,9 @@ impl App {
         }
         if step.over {
             self.take_down_the_script_notice(SCRIPT_SILENT_NOTICE);
-            self.take_down_the_script_notice(SCRIPT_NEEDED_NOTICE);
+            if let Some(needed) = self.browser.script_needed.take() {
+                self.take_down_the_notice(&needed);
+            }
         }
         if let Some(server) = &self.browser.server {
             let current = server.heard().current;
@@ -1093,8 +1105,8 @@ impl App {
         } else {
             self.raise_notice(Words::new(|| crossfx_core::i18n::tr(SCRIPT_SILENT_NOTICE)));
             self.state.notice_link = Some(NoticeLink::BrowserScript);
+            self.keep_the_notice_longer();
         }
-        self.keep_the_notice_longer();
         if !self.in_sight() || !self.window_focused {
             let line = self.state.notification.clone().unwrap_or_default();
             self.notify(crate::notify::Message::alert(line));

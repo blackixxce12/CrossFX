@@ -2088,7 +2088,7 @@ impl<'a> Shell<'a> {
                     self.rt.app.handle(&[UiAction::ToggleTheme]);
                 }
             }
-            MenuChoice::SpeedMode(_) | MenuChoice::SpeedRate(..) => {
+            MenuChoice::InstallScript | MenuChoice::SpeedMode(_) | MenuChoice::SpeedRate(..) => {
                 if let Some(action) = speed_action(choice) {
                     self.rt.app.handle(&[action]);
                 }
@@ -2845,6 +2845,8 @@ enum MenuChoice {
     Export,
     Import,
     Theme(ThemeMode),
+    /// «Установить скрипт для браузера…», while modes are greyed.
+    InstallScript,
     /// A speed mode (item 3.10).
     SpeedMode(SpeedMode),
     /// A quick value of the selected rate mode, in hundredths ([`crossfx_ui::speed::hundredths`]).
@@ -2855,7 +2857,8 @@ enum MenuChoice {
 /// four modes, the selected one ticked; then, for a rate mode, a separator (`None`) and its quick
 /// values, the current one ticked and a rate that is no quick value one extra ticked row
 /// ([`crossfx_ui::speed::quick_rows`]) — the trays' submenu ([`tray::speed_rows`]), row for row,
-/// but for the install row: here a click on a greyed mode brings the notice with its button.
+/// but for the install row, which comes first: the menu shows about four rows without scrolling,
+/// and it says what the greyed modes need.
 fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<SpeedMenuRow> {
     let speed = tray::TraySpeed {
         hidden: state.speed_modes_hidden,
@@ -2894,9 +2897,18 @@ fn speed_menu_rows(state: &crossfx_ui::UiState) -> Vec<SpeedMenuRow> {
                 greyed: true,
                 choice: choice(command),
             },
-            // Left out, with the separator before it.
-            tray::SpeedRow::Install { .. } => {
+            // Moved up, and the separator before it dropped.
+            tray::SpeedRow::Install { label } => {
                 rows.pop();
+                rows.insert(
+                    0,
+                    SpeedMenuRow {
+                        label,
+                        checked: false,
+                        greyed: false,
+                        choice: Some(MenuChoice::InstallScript),
+                    },
+                );
                 continue;
             }
             tray::SpeedRow::Separator => SpeedMenuRow::default(),
@@ -2920,6 +2932,7 @@ struct SpeedMenuRow {
 /// What a speed row of the Lite menu asks the controller for: the selector's own actions.
 fn speed_action(choice: MenuChoice) -> Option<UiAction> {
     match choice {
+        MenuChoice::InstallScript => Some(UiAction::OpenNoticeLink(NoticeLink::BrowserScript)),
         MenuChoice::SpeedMode(mode) => Some(UiAction::SetSpeedMode(mode)),
         MenuChoice::SpeedRate(mode, hundredths) => Some(UiAction::SetSpeedRate(
             mode,
@@ -5611,29 +5624,45 @@ mod popup_tests {
         // Normal: the modes alone.
         state.speed_mode = SpeedMode::Original;
         assert_eq!(speed_menu_rows(&state).len(), 4);
-        // No script ever connected: the three greyed, each still with its click, and no row for
-        // the installation, which the notice offers.
+        // No script ever connected: the way to one first, in sight without scrolling, then the
+        // three greyed, each still with its click.
         state.browser.script_seen = 0;
+        let mut rows = speed_menu_rows(&state);
+        let install = rows.remove(0);
+        assert_eq!(install.label, "Install the browser script…");
+        assert!(!install.greyed && !install.checked);
+        assert_eq!(install.choice, Some(MenuChoice::InstallScript));
         assert_eq!(
-            speed_menu_rows(&state)
-                .iter()
+            rows.iter()
                 .map(|row| (row.greyed, row.choice))
                 .collect::<Vec<_>>(),
             SpeedMode::ALL
                 .map(|mode| (mode.is_rate_mode(), Some(MenuChoice::SpeedMode(mode))))
                 .to_vec()
         );
+        // One that does not answer is offered the same way.
+        state.browser.script_seen = 1;
+        state.browser.script_silent = true;
+        assert_eq!(
+            speed_menu_rows(&state)[0].choice,
+            Some(MenuChoice::InstallScript)
+        );
+        state.browser = crossfx_ui::state::BrowserSummary::default();
         // A remembered mode is ticked, with its rates after one separator.
         state.speed_mode = SpeedMode::Slowed;
         let rows = speed_menu_rows(&state);
-        assert!(rows[1].checked && !rows[1].greyed && rows[2].greyed);
+        assert!(rows[2].checked && !rows[2].greyed && rows[3].greyed);
         assert_eq!(rows.iter().filter(|row| row.choice.is_none()).count(), 1);
-        assert_eq!(rows.len(), 9);
+        assert_eq!(rows.len(), 10);
         // Hidden: none.
         state.speed_modes_hidden = true;
         assert!(speed_menu_rows(&state).is_empty());
 
         // A row chosen asks for what the selector asks for (the controller's side: the app's tests).
+        assert_eq!(
+            speed_action(MenuChoice::InstallScript),
+            Some(UiAction::OpenNoticeLink(NoticeLink::BrowserScript))
+        );
         assert_eq!(
             speed_action(MenuChoice::SpeedMode(SpeedMode::Speed)),
             Some(UiAction::SetSpeedMode(SpeedMode::Speed))

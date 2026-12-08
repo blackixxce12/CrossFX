@@ -11,7 +11,9 @@
 //! While no browser script has ever connected, the three rate segments are greyed
 //! ([`UiState::speed_mode_greyed`]): no highlight, no pointing hand and no keyboard focus, as the
 //! window's other greyed controls. Unlike those they take a click, of either button: it sends the
-//! same action, for which the application offers the script instead of choosing the mode.
+//! same action, for which the application offers the script instead of choosing the mode. Their
+//! tip, which says how to switch them on, is shown with the help tips hidden and at every «Like
+//! the original FxSound LLC» that draws the selector: a grey button without a word is a dead end.
 //!
 //! The selector's rectangle is no part of the title bar's drag region
 //! ([`crate::views::titlebar::is_draggable`]'s companion check in `titlebar::drag_region`), so a
@@ -153,7 +155,7 @@ pub fn show(
             ui.interact(rect, id, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
         };
-        if state.crossfx_tips_shown() {
+        if greyed || state.crossfx_tips_shown() {
             hit = hit.on_hover_text(icon_button::tooltip_text(
                 &segment_tip(state, mode),
                 palette,
@@ -776,6 +778,79 @@ mod tests {
             pointed_at(&state, SpeedMode::Slowed).0,
             palette.color(FxColor::HighlightedText)
         );
+    }
+
+    /// Whether the tip of `mode`'s segment is drawn with the pointer resting on it.
+    fn tip_is_drawn(state: &UiState, mode: SpeedMode) -> bool {
+        let ctx = context();
+        ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let tip = segment_tip(state, mode);
+        let mut drawn = false;
+        for _ in 0..4 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    crate::views::window_size(ViewMode::Pro),
+                )),
+                events: vec![Event::PointerMoved(segment(mode).center())],
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                show(
+                    ui,
+                    state,
+                    &mut None,
+                    Palette::new(crossfx_core::ThemeMode::Dark),
+                    Pos2::ZERO,
+                    &mut UiResponse::default(),
+                );
+            });
+            drawn = output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == tip)
+            });
+            output.drop_without_applying_deltas();
+        }
+        drawn
+    }
+
+    #[test]
+    fn a_greyed_segment_says_how_to_switch_it_on_with_the_tips_hidden_and_in_the_originals_look() {
+        use crossfx_core::WindowsParity;
+        for hide_tooltips in [false, true] {
+            for windows_parity in [
+                WindowsParity::Off,
+                WindowsParity::Interface,
+                WindowsParity::Sound,
+            ] {
+                let mut state = UiState {
+                    hide_tooltips,
+                    windows_parity,
+                    ..without_script()
+                };
+                let case = format!("hidden {hide_tooltips}, {windows_parity:?}");
+                let others = state.crossfx_tips_shown();
+                assert_eq!(
+                    others,
+                    !hide_tooltips && windows_parity == WindowsParity::Off
+                );
+                for silent in [false, true] {
+                    state.browser.script_seen = u32::from(silent);
+                    state.browser.script_silent = silent;
+                    for mode in [SpeedMode::Slowed, SpeedMode::Speed, SpeedMode::SlowedReverb] {
+                        assert!(tip_is_drawn(&state, mode), "{case}: {mode:?}");
+                    }
+                    // Normal is never greyed: its tip goes with the others.
+                    assert_eq!(tip_is_drawn(&state, SpeedMode::Original), others, "{case}");
+                }
+                // With a script that answers, none of them is.
+                state.browser.script_silent = false;
+                state.browser.script_seen = 1;
+                assert_eq!(tip_is_drawn(&state, SpeedMode::Speed), others, "{case}");
+            }
+        }
     }
 
     #[test]

@@ -1322,7 +1322,7 @@ fn the_window_shows_what_each_speed_action_set() {
 
 #[test]
 fn a_mode_chosen_with_no_script_ever_seen_says_once_after_ten_seconds_that_one_is_needed() {
-    use crossfx_ui::state::{NoticeLink, SCRIPT_NEEDED_NOTICE};
+    use crossfx_ui::state::NoticeLink;
     let (mut app, _engine, _dir) = started();
     let chosen = Instant::now();
     app.set_speed_mode(SpeedMode::Slowed).unwrap();
@@ -1331,14 +1331,11 @@ fn a_mode_chosen_with_no_script_ever_seen_says_once_after_ten_seconds_that_one_i
     app.refresh_speed_at(chosen + SCRIPT_NOTICE_WAIT - Duration::from_secs(1));
     assert_eq!(app.state.notification, None, "not before 10 s");
     app.refresh_speed_at(due);
-    assert_eq!(
-        app.state.notification.as_deref(),
-        Some(SCRIPT_NEEDED_NOTICE)
-    );
+    assert_eq!(app.state.notification.as_deref(), Some(SCRIPT_NEEDED));
     assert_eq!(app.state.notice_link, Some(NoticeLink::BrowserScript));
     assert!(app.drain_events().iter().any(|event| matches!(
         event,
-        AppEvent::Notice { message } if message == SCRIPT_NEEDED_NOTICE
+        AppEvent::Notice { message } if message == SCRIPT_NEEDED
     )));
     // Once a run.
     app.state.dismiss_notification();
@@ -1406,14 +1403,19 @@ fn shown(app: &App) -> (SpeedMode, Option<&str>, Option<&NoticeLink>) {
     )
 }
 
+/// What a click on a greyed mode says where no script ever connected: what it needs, and where
+/// that is (finding o3 of 1.1.1).
+const SCRIPT_NEEDED: &str = "To change the speed of players in the browser, install the browser \
+     script\nMenu (the three lines next to the CrossFX name) > Settings > Browser > Install the \
+     browser script…";
+
 /// The owner's decision of 2026-12-07: without a script a click on a mode offers the script.
 #[test]
 fn a_greyed_mode_is_not_chosen_and_every_click_on_it_offers_the_script_at_once() {
     use crate::tray::TrayCommand;
-    use crossfx_ui::state::SCRIPT_NEEDED_NOTICE;
     let offer = (
         SpeedMode::Original,
-        Some(SCRIPT_NEEDED_NOTICE),
+        Some(SCRIPT_NEEDED),
         Some(&NoticeLink::BrowserScript),
     );
     let (mut app, _engine, _dir, _key) = serving();
@@ -1475,7 +1477,6 @@ fn once_a_script_connects_the_modes_are_ordinary_buttons_without_a_restart() {
 
 #[test]
 fn a_greyed_mode_with_every_port_busy_says_so_and_a_later_click_offers_the_script() {
-    use crossfx_ui::state::SCRIPT_NEEDED_NOTICE;
     let held = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = held.local_addr().unwrap().port();
     let (mut app, _engine, _dir) = started();
@@ -1497,7 +1498,7 @@ fn a_greyed_mode_with_every_port_busy_says_so_and_a_later_click_offers_the_scrip
         shown(&app),
         (
             SpeedMode::Original,
-            Some(SCRIPT_NEEDED_NOTICE),
+            Some(SCRIPT_NEEDED),
             Some(&NoticeLink::BrowserScript)
         )
     );
@@ -1786,7 +1787,6 @@ fn a_lost_key_asks_for_the_script_again_until_a_frame_polls_with_the_new_one() {
 #[test]
 fn the_next_speed_mode_offers_the_script_until_one_connects_and_then_goes_round() {
     use crossfx_core::HotkeyCommand;
-    use crossfx_ui::state::SCRIPT_NEEDED_NOTICE;
     struct Delivered(crossbeam_channel::Sender<String>);
     impl crate::notify::Sink for Delivered {
         fn deliver(&mut self, message: &crate::notify::Message, _: Option<u32>) -> Option<u32> {
@@ -1808,15 +1808,12 @@ fn the_next_speed_mode_offers_the_script_until_one_connects_and_then_goes_round(
         shown(&app),
         (
             SpeedMode::Original,
-            Some(SCRIPT_NEEDED_NOTICE),
+            Some(SCRIPT_NEEDED),
             Some(&NoticeLink::BrowserScript)
         )
     );
     let patience = Duration::from_secs(5);
-    assert_eq!(
-        toasts.recv_timeout(patience).as_deref(),
-        Ok(SCRIPT_NEEDED_NOTICE)
-    );
+    assert_eq!(toasts.recv_timeout(patience).as_deref(), Ok(SCRIPT_NEEDED));
     app.state.dismiss_notification();
     let (_, since) = app.browser_versions().expect("the server listens");
     assert!(matches!(poll(&app, &key, "f1", since, 0), 200 | 204));

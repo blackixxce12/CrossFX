@@ -14,7 +14,8 @@ use crossfx_core::i18n::tr;
 use crossfx_core::{ReverbStrength, SpeedMode, SpeedRates};
 
 use crate::state::{
-    BrowserSummary, SCRIPT_NEEDED_NOTICE, SCRIPT_SILENT_NOTICE, SpeedReverbTrouble, UiState,
+    BrowserSummary, SCRIPT_INSTALL_PATH, SCRIPT_NEEDED_NOTICE, SCRIPT_SILENT_NOTICE,
+    SpeedReverbTrouble, UiState,
 };
 
 /// A translation: [`tr`], or one table's lookup in a test.
@@ -238,7 +239,8 @@ pub fn status_lines_for(
 /// The selector's tooltip on `mode`'s segment (design §5.2): the mode and its rate (and, for
 /// Slowed + Reverb, the strength), the status lines, and on a rate segment the hint that a second
 /// click chooses the speed. On a greyed segment, instead of both, what a click on it says
-/// ([`script_needed_line_in`]).
+/// ([`script_needed_text_in`]), and for a script that does not answer the way to the install
+/// button too, for which the notice has no room.
 #[must_use]
 pub fn segment_tip(state: &UiState, mode: SpeedMode) -> String {
     segment_tip_in(&tr, state, mode)
@@ -258,7 +260,12 @@ pub fn segment_tip_in(tr: Translate<'_>, state: &UiState, mode: SpeedMode) -> St
         );
     }
     if state.speed_mode_greyed(mode) {
-        return format!("{first}\n{}", script_needed_line_in(tr, &state.browser));
+        let browser = &state.browser;
+        let mut tip = format!("{first}\n{}", script_needed_text_in(tr, browser));
+        if browser.script_silent && !browser.ports_busy {
+            tip = format!("{tip}\n{}", install_path_in(tr, browser));
+        }
+        return tip;
     }
     let mut lines = vec![first];
     lines.extend(status_lines_in(tr, state));
@@ -269,14 +276,39 @@ pub fn segment_tip_in(tr: Translate<'_>, state: &UiState, mode: SpeedMode) -> St
 }
 
 /// Why a speed mode is greyed, as its tooltip and a click on it say it: the browser script is to
-/// be installed, or does not answer, or, while every port is busy and none could connect, that.
+/// be installed, with the way to its button on a line of its own, or does not answer, or, while
+/// every port is busy and none could connect, that.
+///
+/// The Lite window's strip shows the first line and has the rest in its tooltip.
 #[must_use]
-pub fn script_needed_line_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
+pub fn script_needed_text_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
     if browser.ports_busy || browser.script_silent {
         status_line_in(tr, browser)
     } else {
-        tr(SCRIPT_NEEDED_NOTICE)
+        format!(
+            "{}\n{}",
+            tr(SCRIPT_NEEDED_NOTICE),
+            install_path_in(tr, browser)
+        )
     }
+}
+
+/// The way to the button that installs the browser script, each step called what the window calls
+/// it: «Меню (три полоски рядом с названием CrossFX) > Настройки > Браузер > Установить скрипт для
+/// браузера…».
+#[must_use]
+pub fn install_path_in(tr: Translate<'_>, browser: &BrowserSummary) -> String {
+    use crate::dialogs::settings::{SettingsTab, install_label};
+    let tab = SettingsTab::Browser;
+    fill(
+        tr(SCRIPT_INSTALL_PATH),
+        &[
+            &tr("Menu"),
+            &tr("Settings"),
+            &tr(tab.nav_label()),
+            &install_label(tr, browser),
+        ],
+    )
 }
 
 /// The tray tooltip's line for the mode in effect (design §3.3), while it is not Normal:
@@ -665,13 +697,24 @@ pub(crate) mod tests {
         let mut state = UiState::default();
         assert_eq!(
             segment_tip_in(&english, &state, SpeedMode::Speed),
-            "Speed, 1.25×\nTo change the speed of players in the browser, install the browser script"
+            "Speed, 1.25×\nTo change the speed of players in the browser, install the browser \
+             script\nMenu (the three lines next to the CrossFX name) > Settings > Browser > \
+             Install the browser script…"
         );
         assert_eq!(
             segment_tip_in(&table("ru"), &state, SpeedMode::Slowed),
             "Замедленный, 0,85×\nЧтобы менять скорость плееров в браузере, установите скрипт для \
-             браузера"
+             браузера\nМеню (три полоски рядом с названием CrossFX) > Настройки > Браузер > \
+             Установить скрипт для браузера…"
         );
+        // The key was lost: Settings ▸ Browser's button is called otherwise, and so is the path's.
+        state.browser.key_lost = true;
+        let tip = segment_tip_in(&english, &state, SpeedMode::Speed);
+        assert!(
+            tip.ends_with("> Settings > Browser > Install again…"),
+            "{tip}"
+        );
+        state.browser.key_lost = false;
         // Normal is no greyed segment.
         assert_eq!(
             segment_tip_in(&english, &state, SpeedMode::Original),
@@ -682,5 +725,53 @@ pub(crate) mod tests {
             segment_tip_in(&english, &state, SpeedMode::Speed),
             "Speed, 1.25×\nThe browser script cannot connect: all of CrossFX's ports are busy"
         );
+        // A script that does not answer: its own sentence, and the way under it.
+        state.browser = BrowserSummary {
+            script_seen: 1,
+            script_silent: true,
+            ..BrowserSummary::default()
+        };
+        assert_eq!(
+            segment_tip_in(&english, &state, SpeedMode::Speed),
+            format!(
+                "Speed, 1.25×\n{SCRIPT_SILENT_NOTICE}\n{}",
+                install_path_in(&english, &state.browser)
+            )
+        );
+        assert_eq!(
+            script_needed_text_in(&english, &state.browser),
+            SCRIPT_SILENT_NOTICE,
+            "the notice has its button, and no room for the way"
+        );
+        // One that answers: no way to anywhere.
+        state.browser = BrowserSummary {
+            script_seen: 1,
+            frames: 1,
+            ..BrowserSummary::default()
+        };
+        assert_eq!(
+            segment_tip_in(&english, &state, SpeedMode::Speed),
+            "Speed, 1.25×\nNo player is playing in the browser\nClick again to choose the speed"
+        );
+    }
+
+    /// The path is made of the window's own names: the menu button's tip, its first row and
+    /// Settings' tab and button, in every table.
+    #[test]
+    fn the_way_to_the_script_names_every_step_as_the_window_does_in_every_language() {
+        for language in &LANGUAGES[1..] {
+            let t = table(language.code);
+            let path = install_path_in(&t, &BrowserSummary::default());
+            let mut rest = path.as_str();
+            for step in ["Menu", "Settings", "Browser", "Install the browser script…"] {
+                let step = t(step);
+                let Some((_, after)) = rest.split_once(step.as_str()) else {
+                    panic!("{}: no {step:?} in its place in {path:?}", language.code);
+                };
+                rest = after;
+            }
+            assert!(!path.contains("%s"), "{}: {path:?}", language.code);
+            assert!(path.contains("CrossFX"), "{}: {path:?}", language.code);
+        }
     }
 }

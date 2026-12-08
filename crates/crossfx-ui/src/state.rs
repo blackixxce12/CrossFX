@@ -196,6 +196,11 @@ pub const UPDATE_SCRIPT_NOTE: &str =
 /// The notice that a speed mode was chosen and no browser script has connected (design §5.2).
 pub const SCRIPT_NEEDED_NOTICE: &str =
     "To change the speed of players in the browser, install the browser script";
+/// The way to the button that installs it, under that sentence ([`crate::speed::install_path_in`];
+/// the owner's finding o3 of 1.1.1): `%s` are the menu button's own name, "Settings", "Browser" and
+/// the button, each as the window shows it.
+pub const SCRIPT_INSTALL_PATH: &str =
+    "%s (the three lines next to the CrossFX name) > %s > %s > %s";
 /// The same where a script was seen before and does not answer (finding o4 of 1.1.0).
 pub const SCRIPT_SILENT_NOTICE: &str = "The browser script does not answer. Reload the page with \
      the player (F5) or restart the browser. If the script was removed, install it again.";

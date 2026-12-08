@@ -226,7 +226,7 @@ countries: bg
 "Reverb unavailable: the original FxSound is running" = "Ревербът е недостъпен: работи оригиналният FxSound"
 "Reverb unavailable: CrossFX has no output device" = "Ревербът е недостъпен: CrossFX няма изходно устройство"
 "Reverb unavailable: the browser does not play through CrossFX" = "Ревербът е недостъпен: браузърът не възпроизвежда звука през CrossFX"
-"To change the speed of players in the browser, install the browser script" = "За да променяте скоростта на плейърите в браузъра, инсталирайте скрипта за браузъра"
+"To change the speed of players in the browser, install the browser script" = "За да променяте скоростта на плейърите, инсталирайте скрипта за браузъра"
 "A new version of the browser script is available" = "Налична е нова версия на скрипта за браузъра"
 "Install the script…" = "Инсталиране на скрипта…"
 "Opens a CrossFX page in the browser that installs the script into your script manager." = "Отваря в браузъра страница на CrossFX, която инсталира скрипта във вашия мениджър на скриптове."

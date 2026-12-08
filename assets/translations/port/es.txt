@@ -226,7 +226,7 @@ countries: ar co es mx
 "Reverb unavailable: the original FxSound is running" = "Reverb no disponible: el FxSound original está en ejecución"
 "Reverb unavailable: CrossFX has no output device" = "Reverb no disponible: CrossFX no tiene dispositivo de salida"
 "Reverb unavailable: the browser does not play through CrossFX" = "Reverb no disponible: el navegador no reproduce a través de CrossFX"
-"To change the speed of players in the browser, install the browser script" = "Para cambiar la velocidad de los reproductores del navegador, instale el script del navegador"
+"To change the speed of players in the browser, install the browser script" = "Para cambiar la velocidad de los reproductores, instale el script del navegador"
 "A new version of the browser script is available" = "Hay una nueva versión del script del navegador"
 "Install the script…" = "Instalar el script…"
 "Opens a CrossFX page in the browser that installs the script into your script manager." = "Abre en el navegador una página de CrossFX que instala el script en su gestor de scripts."

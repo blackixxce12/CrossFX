@@ -226,7 +226,7 @@ countries: ja
 "Reverb unavailable: the original FxSound is running" = "リバーブは使用できません: オリジナルの FxSound が実行中です"
 "Reverb unavailable: CrossFX has no output device" = "リバーブは使用できません: CrossFX に出力デバイスがありません"
 "Reverb unavailable: the browser does not play through CrossFX" = "リバーブは使用できません: ブラウザーの音声が CrossFX を通っていません"
-"To change the speed of players in the browser, install the browser script" = "ブラウザーのプレーヤーの速度を変えるには、ブラウザースクリプトをインストールしてください"
+"To change the speed of players in the browser, install the browser script" = "再生速度を変えるには、ブラウザースクリプトをインストールしてください"
 "A new version of the browser script is available" = "ブラウザースクリプトの新しいバージョンがあります"
 "Install the script…" = "スクリプトをインストール…"
 "Opens a CrossFX page in the browser that installs the script into your script manager." = "スクリプトをスクリプトマネージャーにインストールする CrossFX のページをブラウザーで開きます。"

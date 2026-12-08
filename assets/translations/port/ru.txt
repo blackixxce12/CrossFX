@@ -233,6 +233,7 @@ countries: ru
 "Reverb unavailable: CrossFX has no output device" = "Реверберация недоступна: у CrossFX нет устройства вывода"
 "Reverb unavailable: the browser does not play through CrossFX" = "Реверберация недоступна: браузер играет не через CrossFX"
 "To change the speed of players in the browser, install the browser script" = "Чтобы менять скорость плееров в браузере, установите скрипт для браузера"
+"%s (the three lines next to the CrossFX name) > %s > %s > %s" = "%s (три полоски рядом с названием CrossFX) > %s > %s > %s"
 "A new version of the browser script is available" = "Доступна новая версия скрипта для браузера"
 "Install the script…" = "Установить скрипт…"
 "Opens a CrossFX page in the browser that installs the script into your script manager." = "Открывает в браузере страницу CrossFX, которая установит скрипт в ваш менеджер скриптов."

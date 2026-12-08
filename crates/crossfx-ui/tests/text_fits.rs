@@ -47,7 +47,7 @@ use crossfx_ui::state::{
     BrowserSummary, NoticeLink, PresetEntry, SpeedReverbTrouble, levelled_notice, quiet_notice,
     silent_notice,
 };
-use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, typeface, views};
+use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, speed, typeface, views};
 use egui::epaint::ClippedShape;
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2, pos2};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -1638,6 +1638,83 @@ fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devic
                 if view == ViewMode::Pro && !whole(&text) {
                     found.push(format!("{code}: {text:?} is cut in the Pro window"));
                 }
+            }
+        }
+        found
+    });
+}
+
+/// Finding o3 of 1.1.1: where no script ever connected, and where one does not answer.
+#[test]
+fn every_language_fits_what_a_greyed_speed_mode_says_in_its_tip_and_in_the_notice() {
+    in_every_language(|code| {
+        let mut found = Vec::new();
+        for silent in [false, true] {
+            let state = UiState {
+                browser: BrowserSummary {
+                    script_seen: u32::from(silent),
+                    script_silent: silent,
+                    ..BrowserSummary::default()
+                },
+                ..UiState::default()
+            };
+            let text = speed::script_needed_text_in(&i18n::tr, &state.browser);
+            let link = NoticeLink::BrowserScript;
+            for view in [ViewMode::Pro, ViewMode::Lite] {
+                let state = UiState {
+                    view,
+                    notification: Some(text.clone()),
+                    notice_link: Some(link.clone()),
+                    ..state.clone()
+                };
+                let painted = main_window(&state, None);
+                let screen = Rect::from_min_size(Pos2::ZERO, views::window_size(view));
+                let whole = |text: &str| {
+                    painted
+                        .iter()
+                        .any(|p| p.text == text && !p.elided && screen.contains_rect(p.rect))
+                };
+                // The Lite strip may cut the text, which its tooltip has whole.
+                if !whole(&link.label()) {
+                    found.push(format!("{code} {view:?}: {:?} is cut", link.label()));
+                }
+                if view == ViewMode::Pro && !whole(&text) {
+                    found.push(format!("{code}: {text:?} is cut in the Pro window"));
+                }
+            }
+
+            // Slowed + Reverb has the longest first line, and the segment farthest to the right.
+            let state = UiState {
+                view: ViewMode::Pro,
+                ..state
+            };
+            let mode = SpeedMode::SlowedReverb;
+            let tip = speed::segment_tip(&state, mode);
+            let at = views::speed::segments(views::speed::SELECTOR)
+                .into_iter()
+                .find(|(other, _)| *other == mode)
+                .map(|(_, rect)| rect.center())
+                .expect("its segment");
+            let mut scratch = ViewScratch::new();
+            let mut assets = AssetCache::new();
+            let size = views::window_size(ViewMode::Pro);
+            let hover = [vec![Event::PointerMoved(at)], Vec::new()];
+            let painted = paint(size, &hover, |ui| {
+                ui.ctx().all_styles_mut(|style| {
+                    style.interaction.tooltip_delay = 0.0;
+                    style.interaction.show_tooltips_only_when_still = false;
+                });
+                let palette = Palette::new(ThemeMode::Dark);
+                let _ = views::show(ui, &state, &mut scratch, palette, &mut assets);
+            });
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            match painted.iter().find(|p| p.text == tip) {
+                Some(p) if !p.elided && screen.contains_rect(p.rect) => {}
+                Some(p) => found.push(format!(
+                    "{code}: the tip {tip:?} leaves the window: {:?}",
+                    p.rect
+                )),
+                None => found.push(format!("{code}: no tip {tip:?}")),
             }
         }
         found

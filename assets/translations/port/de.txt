@@ -228,7 +228,7 @@ countries: de at ch
 "Reverb unavailable: the original FxSound is running" = "Hall nicht verfügbar: Das originale FxSound läuft"
 "Reverb unavailable: CrossFX has no output device" = "Hall nicht verfügbar: CrossFX hat kein Ausgabegerät"
 "Reverb unavailable: the browser does not play through CrossFX" = "Hall nicht verfügbar: Der Browser spielt nicht über CrossFX"
-"To change the speed of players in the browser, install the browser script" = "Um die Geschwindigkeit von Playern im Browser zu ändern, installieren Sie das Browser-Skript"
+"To change the speed of players in the browser, install the browser script" = "Um das Player-Tempo im Browser zu ändern, installieren Sie das Browser-Skript"
 "A new version of the browser script is available" = "Eine neue Version des Browser-Skripts ist verfügbar"
 "Install the script…" = "Skript installieren…"
 "Opens a CrossFX page in the browser that installs the script into your script manager." = "Öffnet im Browser eine Seite von CrossFX, die das Skript in Ihrem Skriptmanager installiert."
