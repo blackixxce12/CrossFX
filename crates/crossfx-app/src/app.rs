@@ -915,8 +915,8 @@ impl App {
 
     /// An app started the way [`App::new`] starts one — from `settings`, these presets and these
     /// voice presets — against `engine`, a stand-in that records what it is told. Nothing is
-    /// written to the settings file and nothing reaches the desktop's notifications; the stores
-    /// write where they were pointed.
+    /// written to the settings file, nothing reaches the desktop's notifications and no page of
+    /// Windows' settings is opened; the stores write where they were pointed.
     ///
     /// The same as [`App::start_as_given_for_tests`] since 1.1.0: it used to allow 1.0's
     /// "Microphone processing" first, which no longer decides whether the microphone's lane
@@ -941,14 +941,16 @@ impl App {
         voices: InputPresetStore,
         engine: &FakeEngine,
     ) -> Self {
-        Self::start(
+        let mut app = Self::start(
             settings,
             presets,
             voices,
             Some(AudioLink::Fake(engine.clone())),
             Notifier::new(true),
             false,
-        )
+        );
+        app.device_notices.open_no_pages();
+        app
     }
 
     /// Bring **both** lanes up on the presets the settings file remembers for them.
@@ -6063,6 +6065,7 @@ impl App {
         state.settings.windows_microphone = self.settings.windows_microphone;
         state.input_processing = self.state.input_active;
         state.has_microphone = self.microphone_description().is_some();
+        state.calibrated_another_microphone = self.calibrated_another_microphone();
         // Settings ▸ Browser: the speed settings, which the selector, the menus, the trays, the
         // command line and D-Bus change under an open pane too, and what the browser script does.
         self.copy_speed_settings(state);
@@ -6203,11 +6206,17 @@ impl App {
     }
 
     pub(crate) fn calibration_view_at(&self, now: Instant) -> Option<CalibrationView> {
-        self.calibration.as_ref().map(|wizard| wizard.view(now))
+        self.calibration.as_ref().map(|wizard| CalibrationView {
+            // Windows has a page for the microphone; on Linux the advice stands alone.
+            device_settings: cfg!(windows),
+            ..wizard.view(now)
+        })
     }
 
     /// What the user pressed in the wizard: Start and Retry begin a run, Apply writes the result
-    /// and closes, Cancel and Close let the microphone go and close.
+    /// and closes, Cancel and Close let the microphone go and close, and the button under the
+    /// advice opens the microphone's page in Windows' settings, where the user changes its level:
+    /// CrossFX never does.
     pub fn handle_calibration(&mut self, action: CalibrationAction) {
         self.calibration_action_at(action, Instant::now());
     }
@@ -6221,6 +6230,15 @@ impl App {
                 }
             }
             CalibrationAction::Cancel | CalibrationAction::Close => self.cancel_calibration(),
+            CalibrationAction::OpenDeviceSettings => {
+                let node = self
+                    .calibration
+                    .as_ref()
+                    .map(|wizard| wizard.microphone().node_name.clone());
+                if let Some(node) = node {
+                    self.open_windows_settings(&node, DeviceDirection::Input);
+                }
+            }
             CalibrationAction::Apply => {
                 let Some(result) = self
                     .calibration
@@ -6346,10 +6364,60 @@ impl App {
         }
     }
 
+    /// The microphone the input lane is about: the one the engine says it is on, or the one picked
+    /// while it is on none.
+    fn lane_microphone(&self) -> Option<&AudioDevice> {
+        self.attached(DeviceDirection::Input)
+            .and_then(|attached| {
+                self.state.devices.iter().find(|device| {
+                    device.direction == DeviceDirection::Input && device.name == attached
+                })
+            })
+            .or_else(|| self.state.device_for(DeviceDirection::Input))
+    }
+
+    /// Whether the last calibration was of another microphone than the lane's, so that its numbers
+    /// say nothing about this one. Not while there is no microphone they could be taken for.
+    ///
+    /// By the record's ID or the name of its preset: Windows may give a microphone plugged in again
+    /// another ID.
+    fn calibrated_another_microphone(&self) -> bool {
+        self.settings
+            .calibration
+            .as_ref()
+            .zip(self.lane_microphone())
+            .is_some_and(|(record, microphone)| {
+                record.device != microphone.name
+                    && record.preset != calibration::calibrated_preset_name(&microphone.description)
+            })
+    }
+
+    /// Whether the input lane is still on `measured`, and so is the pick a preset would be
+    /// remembered for. A microphone plugged in again may have another ID: one with the same name
+    /// is taken for it once the measured one is gone from the list.
+    fn input_lane_is_on(&self, measured: &calibration::Microphone) -> bool {
+        let listed = self.state.devices.iter().any(|device| {
+            device.direction == DeviceDirection::Input && device.name == measured.node_name
+        });
+        let is_it = |device: &AudioDevice| {
+            device.name == measured.node_name
+                || (!listed && device.description == measured.description)
+        };
+        self.attached(DeviceDirection::Input).is_some()
+            && self.lane_microphone().is_some_and(is_it)
+            && self
+                .state
+                .device_for(DeviceDirection::Input)
+                .is_none_or(is_it)
+    }
+
     /// Apply: write `calibration` as the user voice preset `Calibrated — <device>` over the
     /// shipped preset it recommends, select it on the microphone's lane whichever lane the window
     /// is editing, and keep the record in the settings file. Returns whether the preset was
     /// written.
+    ///
+    /// A lane that has moved to another microphone since the measurement keeps its preset, and
+    /// nothing is remembered for that microphone: the calibrated preset is only saved.
     ///
     /// A second calibration of the same microphone overwrites the first, keeping a `.bak`, as a
     /// save over a user preset does. A new one is refused at the user-preset cap, as Save New
@@ -6399,9 +6467,15 @@ impl App {
         // A recording application whose rule names the calibrated preset runs the new numbers.
         self.app_presets_changed();
 
+        // A lane already on this preset, whatever its microphone, has to run what the file now
+        // says.
+        let select = self.input_lane_is_on(&calibration.microphone)
+            || self
+                .lane_preset(DeviceDirection::Input)
+                .is_some_and(|(running, _)| running == name);
         self.in_lane(DeviceDirection::Input, |app| {
             app.refresh_preset_list_keeping_selection();
-            if let Some(index) = app.state.presets.iter().position(|p| p.name == name) {
+            if select && let Some(index) = app.state.presets.iter().position(|p| p.name == name) {
                 app.select_preset(index);
             }
         });
@@ -12942,7 +13016,12 @@ mod tests {
         let written = app.voice_presets.load_saved(CALIBRATED).expect("on disk");
         let clean = app.voice_presets.load_saved(CLEAN_VOICE).expect("shipped");
         assert_eq!(written.eq, clean.eq);
-        assert_eq!(written.deesser, clean.deesser);
+        assert!(written.vad_gate, "the suppression is on");
+        // Eight under Clean Voice's, as the makeup is eight over its +6.
+        assert_eq!(
+            written.deesser.as_ref().map(|deesser| deesser.threshold_db),
+            Some(-30.0)
+        );
         assert!(
             written.description.contains(FIFINE),
             "{}",
@@ -13194,6 +13273,156 @@ mod tests {
             "{}",
             pane.calibration_text()
         );
+    }
+
+    const BUILT_IN: &str = "alsa_input.pci-0000_00_1f.3.analog-stereo";
+
+    /// The engine's list with these microphones in it, the lane on the first.
+    fn microphones(engine: &FakeEngine, microphones: &[(&str, &str)]) {
+        let mut devices = vec![device(SPEAKERS, OUT, true), device(HEADPHONES, OUT, false)];
+        devices.extend(
+            microphones
+                .iter()
+                .enumerate()
+                .map(|(at, (node, description))| AudioDevice {
+                    description: (*description).to_owned(),
+                    form_factor: "microphone".to_owned(),
+                    ..device(node, IN, at == 0)
+                }),
+        );
+        engine.feed(AudioToUi::Devices(devices));
+        engine.feed(attached(IN, microphones.first().map(|(node, _)| *node)));
+    }
+
+    /// The voice presets remembered for microphones, by ID.
+    fn remembered_voices(app: &App) -> Vec<(&str, &str)> {
+        app.settings()
+            .device_configs
+            .iter()
+            .filter(|config| config.direction == IN && config.preset == CALIBRATED)
+            .map(|config| (config.device_id.as_str(), config.preset.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn apply_after_the_lane_moved_to_another_microphone_only_saves_the_preset() {
+        // Unplugged while the result is up, with another microphone to move to; and still plugged
+        // in, with the other one picked.
+        for listed in [
+            &[(BUILT_IN, "Built-in Audio")][..],
+            &[(BUILT_IN, "Built-in Audio"), (MIC, FIFINE)],
+            &[],
+        ] {
+            let (mut app, engine, dir, t0) = calibrating(OUT);
+            app.open_calibration();
+            run_wizard(&mut app, &engine, t0, 4);
+            microphones(&engine, listed);
+            app.poll_audio_at(later(t0, 11.0));
+            if !listed.is_empty() {
+                let at = app.state.devices.iter().position(|d| d.name == BUILT_IN);
+                app.handle(&[UiAction::SelectInput(at.expect("listed"))]);
+            }
+            assert_eq!(
+                phase(&app, later(t0, 11.0)),
+                Some(CalibrationPhase::Result),
+                "the result is still about the fifine"
+            );
+            let before = app.lane_preset(IN).map(|(name, _)| name.to_owned());
+
+            app.calibration_action_at(CalibrationAction::Apply, later(t0, 12.0));
+            assert!(!app.calibration_open());
+            assert_eq!(voice_files(&dir, ""), [format!("{CALIBRATED}.toml")]);
+            assert_eq!(
+                app.lane_preset(IN).map(|(name, _)| name.to_owned()),
+                before,
+                "{listed:?}"
+            );
+            assert_ne!(before.as_deref(), Some(CALIBRATED));
+            assert!(remembered_voices(&app).is_empty(), "{listed:?}");
+            assert_eq!(
+                app.settings()
+                    .calibration
+                    .as_ref()
+                    .map(|r| r.device.as_str()),
+                Some(MIC)
+            );
+            assert_eq!(
+                app.state.notification.as_deref(),
+                Some(format!("New preset {CALIBRATED} is saved.").as_str())
+            );
+            assert!(app.unsaid_changes().is_empty());
+        }
+    }
+
+    #[test]
+    fn apply_knows_the_microphone_plugged_in_again_under_another_id() {
+        let (mut app, engine, _dir, t0) = calibrating(OUT);
+        app.open_calibration();
+        run_wizard(&mut app, &engine, t0, 4);
+        microphones(&engine, &[("alsa_input.usb-fifine-2", FIFINE)]);
+        app.poll_audio_at(later(t0, 11.0));
+        app.calibration_action_at(CalibrationAction::Apply, later(t0, 12.0));
+        assert_eq!(app.lane_preset(IN), Some((CALIBRATED, false)));
+    }
+
+    #[test]
+    fn the_pane_shows_the_numbers_only_for_the_calibrated_microphone() {
+        let (mut app, engine, _dir, t0) = calibrating(OUT);
+        app.open_calibration();
+        run_wizard(&mut app, &engine, t0, 4);
+        app.calibration_action_at(CalibrationAction::Apply, later(t0, 12.0));
+        let mut pane = app.settings_state();
+        for (listed, shown) in [
+            (&[(MIC, FIFINE)][..], true),
+            (&[(BUILT_IN, "Built-in Audio"), (MIC, FIFINE)], false),
+            // Plugged in again under another ID: its preset's name says whose numbers they are.
+            (&[("alsa_input.usb-fifine-2", FIFINE)], true),
+            // Renamed by the system, with its ID kept.
+            (&[(MIC, "fifine")], true),
+            // No microphone: nothing the numbers could be taken for.
+            (&[], true),
+        ] {
+            microphones(&engine, listed);
+            app.poll_audio_at(later(t0, 13.0));
+            app.refresh_settings_state(&mut pane);
+            assert_eq!(
+                pane.calibration_text().starts_with("Floor −57 dB"),
+                shown,
+                "{listed:?}: {}",
+                pane.calibration_text()
+            );
+            assert_eq!(
+                pane.settings.calibration,
+                app.settings().calibration,
+                "the record itself is kept"
+            );
+        }
+    }
+
+    #[test]
+    fn the_button_under_the_advice_opens_the_microphones_page_and_the_wizard_stays() {
+        let (mut app, engine, _dir, t0) = calibrating(OUT);
+        app.open_calibration();
+        let quiet = [
+            (3.0, capture(3.0, -70.0, -60.0, -71.0)),
+            (8.0, capture(5.0, -45.0, -25.0, -70.0)),
+            (10.0, capture(2.0, -35.0, -18.0, -70.0)),
+            (10.5, capture(2.0, -35.0, -18.0, -70.0)),
+        ];
+        run_wizard_on(&mut app, &engine, t0, quiet, 4);
+        let view = app.calibration_view_at(later(t0, 11.0)).expect("open");
+        assert!(view.shown_advice().is_some());
+        assert_eq!(view.device_settings, cfg!(windows));
+        let _ = engine.take_sent();
+
+        app.calibration_action_at(CalibrationAction::OpenDeviceSettings, later(t0, 11.0));
+        assert_eq!(
+            app.device_notices.pages_asked_for(),
+            [(MIC.to_owned(), IN)],
+            "the measured microphone's"
+        );
+        assert_eq!(phase(&app, later(t0, 11.0)), Some(CalibrationPhase::Result));
+        assert!(engine.take_sent().is_empty(), "nothing is changed");
     }
 
     #[test]

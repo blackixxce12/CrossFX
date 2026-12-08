@@ -981,6 +981,9 @@ pub struct SettingsState {
     /// Whether a microphone is selected. Calibration measures one, so without it the button is
     /// disabled rather than opening a wizard with nothing to listen to (0.4.0 design §8).
     pub has_microphone: bool,
+    /// The last calibration was of another microphone than the lane's: its numbers are not shown,
+    /// and [`SettingsState::settings`] keeps the record.
+    pub calibrated_another_microphone: bool,
     /// Settings ▸ Experimental's "Smooth moves in WirePlumber". Not part of [`Settings`], for the
     /// reason [`SettingsState::launch_on_startup`] is not: it is two files in WirePlumber's own
     /// directories, and the app layer reads them and fills this in.
@@ -1172,6 +1175,7 @@ impl SettingsState {
             echo_cancel_trouble: None,
             input_processing: false,
             has_microphone: false,
+            calibrated_another_microphone: false,
             wireplumber_hook: WirePlumberHook::default(),
             font: FontPane::default(),
             platform: crossfx_core::PLATFORM,
@@ -1284,10 +1288,18 @@ impl SettingsState {
         }
     }
 
+    /// The last calibration, if it says something about the lane's microphone.
+    fn shown_calibration(&self) -> Option<&crossfx_core::settings::CalibrationRecord> {
+        self.settings
+            .calibration
+            .as_ref()
+            .filter(|_| !self.calibrated_another_microphone)
+    }
+
     /// The last calibration, as the pane prints it: `Floor −48 dB · Speech −19 dB · 2026-09-23`.
     #[must_use]
     pub fn calibration_text(&self) -> String {
-        match &self.settings.calibration {
+        match self.shown_calibration() {
             Some(record) => format!(
                 "{} {} · {} {} · {}",
                 tr("Floor"),
@@ -3856,7 +3868,7 @@ fn microphone_pane(
         response.push(SettingsAction::OpenCalibration);
     }
 
-    let colour = if state.settings.calibration.is_some() {
+    let colour = if state.shown_calibration().is_some() {
         palette.color(FxColor::DefaultText)
     } else {
         palette.color(FxColor::HintText)

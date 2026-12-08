@@ -17,6 +17,13 @@
 //! Every string the result carries (the recommended settings, the reason a run failed) arrives
 //! already translated, because the application is what knows which numbers they hold.
 //!
+//! ## Advice
+//!
+//! A microphone that is too quiet or distorted is put right at the microphone, not by a preset. The
+//! result and the failure have one place for the sentence that says so ([`CalibrationView::advice`]),
+//! over the buttons, with "Open Windows settings" under it where there is such a page. The window
+//! is taller by that much while there is something to say, and as before otherwise.
+//!
 //! ## What the ✕ means
 //!
 //! While the wizard is still running — the introduction, the three measurements, the analysis —
@@ -29,6 +36,7 @@ use super::{
     small_font, whole_db,
 };
 use crate::assets::AssetCache;
+use crate::state::OPEN_WINDOWS_SETTINGS;
 use crate::theme::{FxColor, Palette};
 use crossfx_core::i18n::tr;
 use egui::{Align2, CornerRadius, Id, Key, Mesh, Rect, Shape, Ui, Vec2, pos2, vec2};
@@ -132,6 +140,12 @@ pub struct CalibrationView {
     pub device: String,
     /// Why the run failed, already translated. Shown in the Failed phase only.
     pub failure: String,
+    /// What the user can do at the microphone or in the sound settings, already translated; empty
+    /// when there is nothing to say. Shown in the Result and Failed phases only.
+    pub advice: String,
+    /// Whether the system has a page of settings for the microphone, which a button under the
+    /// advice opens ([`CalibrationAction::OpenDeviceSettings`]).
+    pub device_settings: bool,
     /// Whether the host can take the measurements: the input lane has a microphone and something
     /// times the phases and reads its meters — the host wakes the lane itself if it is idle.
     /// Start and Retry stay disabled without it, so the wizard never counts down over a microphone
@@ -158,19 +172,37 @@ impl CalibrationView {
             result: None,
             device: device.into(),
             failure: String::new(),
+            advice: String::new(),
+            device_settings: false,
             can_measure: false,
         }
     }
 
     /// The outer size the wizard wants in its current phase — the result is taller than the
-    /// rest, so a host has to resize between them, as it does for the Import dialog's summary.
+    /// rest, and advice makes a page taller still, so a host has to resize between them, as it
+    /// does for the Import dialog's summary.
     #[must_use]
     pub fn window_size(&self) -> Vec2 {
-        if self.phase == CalibrationPhase::Result {
+        let size = if self.phase == CalibrationPhase::Result {
             wizard::RESULT_WINDOW_SIZE
         } else {
             wizard::WINDOW_SIZE
+        };
+        if self.shown_advice().is_none() {
+            return size;
         }
+        let spare = if self.phase == CalibrationPhase::Failed {
+            wizard::FAILURE_SPARE
+        } else {
+            0.0
+        };
+        size + vec2(0.0, advice_height(self.device_settings) - spare)
+    }
+
+    /// The advice this phase shows, if any.
+    #[must_use]
+    pub fn shown_advice(&self) -> Option<&str> {
+        (!self.phase.is_running() && !self.advice.is_empty()).then_some(self.advice.as_str())
     }
 
     /// Whether Start — and Retry, which starts again — can do anything: there has to be a
@@ -222,6 +254,8 @@ pub enum CalibrationAction {
     Retry,
     /// Leave a finished or failed wizard without applying — OK on a failure, or the ✕ / Escape.
     Close,
+    /// "Open Windows settings" under the advice: the microphone's own page there.
+    OpenDeviceSettings,
 }
 
 // =============================================================================================
@@ -235,9 +269,9 @@ pub mod wizard {
     use egui::{Vec2, vec2};
 
     /// Every phase but the result.
-    pub const CONTENT_SIZE: Vec2 = vec2(400.0, 170.0);
+    pub const CONTENT_SIZE: Vec2 = vec2(400.0, 190.0);
     /// Outer size, from the shared formula.
-    pub const WINDOW_SIZE: Vec2 = vec2(410.0, 257.0);
+    pub const WINDOW_SIZE: Vec2 = vec2(410.0, 277.0);
     /// The result: the five-row table and up to six lines of recommendation.
     pub const RESULT_CONTENT_SIZE: Vec2 = vec2(400.0, 320.0);
     pub const RESULT_WINDOW_SIZE: Vec2 = vec2(410.0, 407.0);
@@ -249,11 +283,18 @@ pub mod wizard {
     pub const INSTRUCTION_HEIGHT: f32 = 24.0;
     /// The countdown's digits, right-aligned on the instruction's row.
     pub const SECONDS_WIDTH: f32 = 40.0;
-    /// Four lines of the small font: the introduction, which is three in English and needs the
-    /// fourth in the longer translations.
-    pub const INTRO_HEIGHT: f32 = 80.0;
+    /// Five lines of the small font: the introduction's first sentence on a line of its own, and
+    /// the rest, which is three in English and needs a fourth in the longer translations.
+    pub const INTRO_HEIGHT: f32 = 100.0;
     /// Two lines of the small font: why a run failed.
     pub const FAILURE_HEIGHT: f32 = 40.0;
+    /// What the introduction's fifth line leaves empty on a failure's page: advice starts in it.
+    pub const FAILURE_SPARE: f32 = 20.0;
+    /// Three lines of the small font: the advice.
+    pub const ADVICE_HEIGHT: f32 = 60.0;
+    /// Between the advice and its button, and from the last of the two to the buttons.
+    pub const ADVICE_BUTTON_GAP: f32 = 6.0;
+    pub const ADVICE_GAP: f32 = 10.0;
     /// The countdown bar: the export progress bar's colours, twice its height so it reads as a
     /// countdown rather than a rule.
     pub const COUNTDOWN_HEIGHT: f32 = 4.0;
@@ -280,6 +321,8 @@ pub mod wizard {
     pub const MAX_LINES: usize = 6;
 }
 
+/// The introduction's first line: what plays on the speakers would be measured as the room.
+pub const PAUSE_FIRST: &str = "Pause any music or video first.";
 /// The introduction.
 pub const INTRO_TEXT: &str = "Stay quiet, then speak normally, then speak loudly. CrossFX measures \
 your microphone and suggests voice settings for it.";
@@ -389,6 +432,42 @@ pub fn failure_rect(content: Rect) -> Rect {
     )
 }
 
+/// How much taller a page is for its advice, with its button or without.
+#[must_use]
+pub fn advice_height(button: bool) -> f32 {
+    let button = if button {
+        wizard::ADVICE_BUTTON_GAP + wizard::BUTTON_SIZE.y
+    } else {
+        0.0
+    };
+    wizard::ADVICE_HEIGHT + button + wizard::ADVICE_GAP
+}
+
+/// The advice, over the buttons and its own button, where it has one: in both phases that show
+/// it, the page's last text ends above.
+#[must_use]
+pub fn advice_rect(content: Rect, button: bool) -> Rect {
+    let device = device_rect(content);
+    let buttons = primary_button_rect(content, wizard::BUTTON_SIZE.x);
+    Rect::from_min_size(
+        pos2(device.left(), buttons.top() - advice_height(button)),
+        vec2(device.width(), wizard::ADVICE_HEIGHT),
+    )
+}
+
+/// "Open Windows settings" under the advice, for a label `label_width` points wide. It has the row
+/// to itself, so it may be as wide as the advice.
+#[must_use]
+pub fn advice_button_rect(content: Rect, label_width: f32) -> Rect {
+    let advice = advice_rect(content, true);
+    let width =
+        (label_width + wizard::BUTTON_PADDING * 2.0).clamp(wizard::BUTTON_SIZE.x, advice.width());
+    Rect::from_min_size(
+        pos2(advice.left(), advice.bottom() + wizard::ADVICE_BUTTON_GAP),
+        vec2(width, wizard::BUTTON_SIZE.y),
+    )
+}
+
 /// How wide a button is for a label `label_width` points wide: Import's 80, unless the label
 /// needs more.
 #[must_use]
@@ -420,19 +499,20 @@ pub fn secondary_button_rect(content: Rect, primary_width: f32, width: f32) -> R
     )
 }
 
+/// How wide `label` is in a button's font.
+fn label_width(ui: &Ui, label: &str) -> f32 {
+    let font = super::text_button_font(wizard::BUTTON_SIZE.y);
+    ui.painter()
+        .layout_no_wrap(label.to_owned(), font, egui::Color32::PLACEHOLDER)
+        .size()
+        .x
+}
+
 /// The one or two buttons a phase shows, secondary first, as their labels and where they go.
 fn buttons<'a>(ui: &Ui, content: Rect, labels: &[&'a str]) -> Vec<(&'a str, Rect)> {
     let widths: Vec<f32> = labels
         .iter()
-        .map(|label| {
-            let font = super::text_button_font(wizard::BUTTON_SIZE.y);
-            button_width(
-                ui.painter()
-                    .layout_no_wrap((*label).to_owned(), font, egui::Color32::PLACEHOLDER)
-                    .size()
-                    .x,
-            )
-        })
+        .map(|label| button_width(label_width(ui, label)))
         .collect();
     match (labels, widths.as_slice()) {
         ([primary], [width]) => vec![(*primary, primary_button_rect(content, *width))],
@@ -560,7 +640,46 @@ impl<'a> CalibrationDialog<'a> {
             CalibrationPhase::Result => result(ui, content, view, palette, id, &mut response),
             CalibrationPhase::Failed => failed(ui, content, view, palette, id, &mut response),
         }
+        if let Some(text) = view.shown_advice() {
+            advice(ui, content, text, view, palette, id, &mut response);
+        }
         response
+    }
+}
+
+/// The introduction's text: what to do first, on its own line, and what happens then.
+fn intro_text() -> String {
+    format!("{}\n{}", tr(PAUSE_FIRST), tr(INTRO_TEXT))
+}
+
+/// The advice and, where the system has a page for the microphone, the button that opens it.
+fn advice(
+    ui: &mut Ui,
+    content: Rect,
+    text: &str,
+    view: &CalibrationView,
+    palette: Palette,
+    id: Id,
+    response: &mut DialogResponse<CalibrationAction>,
+) {
+    draw_wrapped(
+        ui.painter(),
+        text,
+        small_font(),
+        palette.color(FxColor::HighlightedText),
+        advice_rect(content, view.device_settings),
+    );
+    if view.device_settings {
+        let label = tr(OPEN_WINDOWS_SETTINGS);
+        let rect = advice_button_rect(content, label_width(ui, &label));
+        button_row(
+            ui,
+            &[(label.as_str(), rect)],
+            &[(CalibrationAction::OpenDeviceSettings, true)],
+            palette,
+            id,
+            response,
+        );
     }
 }
 
@@ -574,7 +693,7 @@ fn intro(
 ) {
     draw_wrapped(
         ui.painter(),
-        &tr(INTRO_TEXT),
+        &intro_text(),
         small_font(),
         palette.color(FxColor::DefaultText),
         intro_rect(content),
@@ -859,6 +978,20 @@ mod tests {
         }
     }
 
+    /// The two pages with advice, each with the microphone's page in the settings and without.
+    fn advised() -> Vec<CalibrationView> {
+        [CalibrationPhase::Result, CalibrationPhase::Failed]
+            .into_iter()
+            .flat_map(|phase| {
+                [false, true].map(|device_settings| CalibrationView {
+                    advice: "The microphone is too quiet.".to_owned(),
+                    device_settings,
+                    ..view(phase)
+                })
+            })
+            .collect()
+    }
+
     fn sample_result() -> CalibrationResultView {
         CalibrationResultView {
             floor_db: -48.3,
@@ -915,6 +1048,13 @@ mod tests {
                 ("ok", secondary_button_rect(c, 80.0, 80.0)),
                 ("retry", primary_button_rect(c, 80.0)),
             ]),
+        }
+        if view.shown_advice().is_some() {
+            rects.push(("advice", advice_rect(c, view.device_settings)));
+            if view.device_settings {
+                // As wide as it gets.
+                rects.push(("settings", advice_button_rect(c, 1000.0)));
+            }
         }
         rects
     }
@@ -1013,12 +1153,60 @@ mod tests {
     }
 
     #[test]
+    fn advice_makes_only_the_result_and_the_failure_taller_and_only_while_there_is_some() {
+        for phase in CalibrationPhase::ALL {
+            let plain = view(phase);
+            let with = CalibrationView {
+                advice: "Raise its level.".to_owned(),
+                device_settings: true,
+                ..plain.clone()
+            };
+            let shown = matches!(phase, CalibrationPhase::Result | CalibrationPhase::Failed);
+            assert_eq!(with.shown_advice().is_some(), shown, "{phase:?}");
+            assert_eq!(
+                with.window_size().y > plain.window_size().y,
+                shown,
+                "{phase:?}"
+            );
+            let button_alone = CalibrationView {
+                device_settings: true,
+                ..plain.clone()
+            };
+            assert_eq!(button_alone.window_size(), plain.window_size());
+        }
+    }
+
+    #[test]
+    fn the_button_under_the_advice_opens_the_settings_and_the_others_stay() {
+        for v in advised() {
+            let c = content(&v);
+            let at = advice_button_rect(c, 60.0).center();
+            let expected: &[CalibrationAction] = if v.device_settings {
+                &[CalibrationAction::OpenDeviceSettings]
+            } else {
+                &[]
+            };
+            assert_eq!(click(&v, at), expected, "{:?}", v.phase);
+            let primary = if v.phase == CalibrationPhase::Result {
+                CalibrationAction::Apply
+            } else {
+                CalibrationAction::Retry
+            };
+            assert_eq!(click(&v, primary_button_rect(c, 80.0).center()), [primary]);
+        }
+    }
+
+    #[test]
     fn the_wizard_fits_inside_the_settings_window_it_opens_over() {
         // Drawn over Settings, so neither shape may grow the main window past what Settings
         // already made it — and the Pro window is roomier still in width.
         let settings = super::super::settings::WINDOW_SIZE;
         let pro = crate::layout::pro::WINDOW_SIZE;
-        for size in [wizard::WINDOW_SIZE, wizard::RESULT_WINDOW_SIZE] {
+        let advised = advised().into_iter().map(|view| view.window_size());
+        for size in [wizard::WINDOW_SIZE, wizard::RESULT_WINDOW_SIZE]
+            .into_iter()
+            .chain(advised)
+        {
             assert!(
                 size.x <= settings.x && size.y <= settings.y,
                 "{size:?} > {settings:?}"
@@ -1029,8 +1217,8 @@ mod tests {
 
     #[test]
     fn every_phase_keeps_everything_inside_its_content_and_nothing_overlaps() {
-        for phase in CalibrationPhase::ALL {
-            let view = view(phase);
+        for view in CalibrationPhase::ALL.map(view).into_iter().chain(advised()) {
+            let phase = view.phase;
             let c = content(&view);
             let rects = drawn(&view);
             for (name, rect) in &rects {
@@ -1064,13 +1252,13 @@ mod tests {
         let c = content(&view(CalibrationPhase::Intro));
         let primary = primary_button_rect(c, 80.0).translate(-c.min.to_vec2());
         let secondary = secondary_button_rect(c, 80.0, 80.0).translate(-c.min.to_vec2());
-        // (300, 130, 80, 30) and (210, 130, 80, 30): Import's button and its neighbour.
+        // (300, 150, 80, 30) and (210, 150, 80, 30): Import's button and its neighbour.
         assert!(
-            (primary.min - pos2(300.0, 130.0)).length() < 1e-4,
+            (primary.min - pos2(300.0, 150.0)).length() < 1e-4,
             "{primary:?}"
         );
         assert!(
-            (secondary.min - pos2(210.0, 130.0)).length() < 1e-4,
+            (secondary.min - pos2(210.0, 150.0)).length() < 1e-4,
             "{secondary:?}"
         );
         assert!((primary.size() - vec2(80.0, 30.0)).length() < 1e-4);
@@ -1419,7 +1607,7 @@ mod tests {
             let intro = ui
                 .painter()
                 .layout(
-                    INTRO_TEXT.to_owned(),
+                    format!("{PAUSE_FIRST}\n{INTRO_TEXT}"),
                     small_font(),
                     egui::Color32::PLACEHOLDER,
                     intro_rect(c).width(),
@@ -1482,7 +1670,16 @@ mod tests {
                     }
                 }
             }
-            for (code, text) in every(INTRO_TEXT) {
+            for (code, text) in every(OPEN_WINDOWS_SETTINGS) {
+                let used = width(&text, super::super::text_button_font(30.0));
+                let room = advice_button_rect(c, 1000.0).width() - wizard::BUTTON_PADDING * 2.0;
+                if used > room {
+                    problems.push(format!("{code}: button {text:?} is {used:.0} in {room:.0}"));
+                }
+            }
+            for ((code, first), (_, rest)) in every(PAUSE_FIRST).into_iter().zip(every(INTRO_TEXT))
+            {
+                let text = format!("{first}\n{rest}");
                 let height = ui
                     .painter()
                     .layout(

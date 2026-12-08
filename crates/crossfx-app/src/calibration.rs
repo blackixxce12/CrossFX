@@ -13,9 +13,11 @@
 //! **Waking.** Start asks the engine to hold the microphone open ([`Command::KeepInputAwake`]):
 //! the input lane's capture is passive while nobody records from CrossFX (Input), and a Bluetooth
 //! headset only switches to its microphone profile when something does. Nothing is measured until
-//! the lane is attached to a microphone and processing — and a Bluetooth microphone until it
-//! delivers something other than digital zeros, which its loopback carries until the profile
-//! switch has finished; five seconds without that is a failure that says what was missing.
+//! the lane is attached to a microphone and processing, and delivers something other than digital
+//! zeros: a headset carries them until its profile switch has finished, on Windows too, where
+//! nothing here says which microphone is a Bluetooth one. Five seconds without a microphone or
+//! without buffers is a failure that says what was missing. Five seconds of zeros are one for a
+//! microphone known to be a Bluetooth one; any other may have a hardware gate, and is measured.
 //!
 //! **Measuring.** Each timed phase zeroes the input lane's capture accumulators on entry
 //! ([`Command::ResetCaptureStats`]) and reads them on exit — frames, sum of squares, peak and
@@ -28,6 +30,10 @@
 //! Analysing, on every failure, and on Cancel, whatever the phase. [`CalibrationState`] keeps the
 //! request paired itself — at most one hold outstanding, released exactly once — so a host that
 //! carries out every [`Command`] it is handed cannot leave a microphone held.
+//!
+//! **Advice.** A microphone too quiet for the makeup to reach the target, or distorted in the loud
+//! phase, has a sentence of its own under the result ([`Advice`]): no preset puts that right, and
+//! CrossFX never writes a real device's level.
 //!
 //! **Result.** [`Recommendation`] holds the formulas of design §8. Applying it — writing the user
 //! voice preset `Calibrated — <device>` and selecting it — is the controller's
@@ -42,7 +48,7 @@ use std::time::{Duration, Instant};
 use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::messages::Meters;
 use crossfx_core::{DenoiseLevel, Detection, NUM_SPECTRUM_BARS, limits};
-use crossfx_preset::input::{Compressor, Denoise, Gate, InputPreset};
+use crossfx_preset::input::{Compressor, DeEsser, Denoise, Gate, InputPreset};
 use crossfx_ui::dialogs::{CalibrationPhase, CalibrationResultView, CalibrationView};
 
 use crate::app::FORBIDDEN_PRESET_NAME_CHARS;
@@ -91,6 +97,16 @@ pub const EXPECTED_COMPRESSION_DB: f32 = 4.0;
 /// mixer, and the wizard should not hide it (the original's #505 asked for ±18).
 pub const MAKEUP_LIMIT_DB: f32 = 18.0;
 
+/// How much makeup may be missing at that limit before the wizard calls the microphone too quiet:
+/// from −38 dBFS of speech down. Nearer the limit the voice is only a little under the target, and
+/// many good microphones captured without Windows' processing are there.
+pub const MISSING_MAKEUP_DB: f32 = 6.0;
+
+/// The speaking level the limits for the room are written for, dBFS RMS: a desk microphone at a
+/// normal level. The floor is judged as it would stand under speech at this level, so a room
+/// gets the same answer whatever the microphone's gain.
+pub const REFERENCE_SPEECH_DB: f32 = -28.0;
+
 /// The compressor's ratio in every calibrated preset.
 pub const COMPRESSOR_RATIO: f32 = 3.0;
 
@@ -98,6 +114,16 @@ pub const COMPRESSOR_RATIO: f32 = 3.0;
 pub const HEADSET: &str = "Headset";
 pub const LAPTOP_MIC: &str = "Laptop Mic";
 pub const CLEAN_VOICE: &str = "Clean Voice";
+
+/// The high-pass the shipped preset `name` has: the calibrated one is never under it. Headset's is
+/// the point of that preset, against the proximity effect and plosives.
+fn shipped_highpass_hz(name: &str) -> f32 {
+    match name {
+        HEADSET => 120.0,
+        LAPTOP_MIC => 85.0,
+        _ => 80.0,
+    }
+}
 
 // =============================================================================================
 // What the host tells the machine, and what the machine asks of the host
@@ -323,6 +349,60 @@ pub struct Measurement {
     pub clipped_ratio: f32,
 }
 
+/// What only the user can put right, at the microphone or in the system's sound settings. The
+/// wizard shows one such sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Advice {
+    /// At least [`MISSING_MAKEUP_DB`] of makeup are missing at its limit.
+    TooQuiet,
+    /// More of the loud phase clipped than [`CLIPPING_LIMIT`]: the distortion is in the signal
+    /// before the voice chain, which cannot take it out.
+    Distorted,
+    /// No speech was heard, at a level so low that it may have been there.
+    NothingHeard,
+}
+
+impl Advice {
+    /// The sentence, in the interface's language.
+    #[must_use]
+    pub fn text(self) -> String {
+        tr(match self {
+            Self::TooQuiet => {
+                "The microphone is too quiet. Raise its level in the sound settings or speak \
+                 closer to it, then measure again."
+            }
+            Self::Distorted => {
+                "Loud speech is distorted. Turn down the gain on the microphone or its level in \
+                 the sound settings, then measure again."
+            }
+            Self::NothingHeard => {
+                "If you did speak, raise the microphone's level in the sound settings and try again."
+            }
+        })
+    }
+
+    /// What a finished run calls for. Distortion goes first: a microphone that clips must not be
+    /// turned up, however quiet the normal speech was.
+    fn on_result(m: &Measurement) -> Option<Self> {
+        if m.clipped_ratio > CLIPPING_LIMIT {
+            Some(Self::Distorted)
+        } else {
+            is_too_quiet(m.speech_rms_db).then_some(Self::TooQuiet)
+        }
+    }
+}
+
+/// The makeup that brings speech at `speech_db` to [`TARGET_RMS_DB`] after the compressor, before
+/// it is held to [`MAKEUP_LIMIT_DB`].
+fn wanted_makeup_db(speech_db: f32) -> f32 {
+    TARGET_RMS_DB - (speech_db - EXPECTED_COMPRESSION_DB)
+}
+
+/// Whether speech at `speech_db` needs at least [`MISSING_MAKEUP_DB`] more than the makeup gives.
+fn is_too_quiet(speech_db: f32) -> bool {
+    wanted_makeup_db(speech_db) - MAKEUP_LIMIT_DB >= MISSING_MAKEUP_DB
+}
+
 /// What the wizard suggests, with the formulas of design §8.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recommendation {
@@ -333,6 +413,9 @@ pub struct Recommendation {
     pub compressor_threshold_db: f32,
     pub compressor_ratio: f32,
     pub makeup_db: f32,
+    /// The makeup before its limit, which the de-esser's threshold moves by: the limit is about
+    /// the output, and the de-esser works on what the microphone delivers.
+    pub wanted_makeup_db: f32,
     pub ceiling_db: f32,
     pub denoise: DenoiseLevel,
 }
@@ -347,13 +430,27 @@ impl Recommendation {
     pub fn from_measurement(m: &Measurement) -> Self {
         let floor = m.floor_db;
         let speech = m.speech_rms_db;
+        // The room under the voice, not under full scale: the makeup lifts the two together.
+        let room = floor + (REFERENCE_SPEECH_DB - speech);
 
-        // 120 Hz when the silence is mostly rumble, the 80 Hz every voice gets otherwise.
-        let highpass_hz = if m.low_band_share > LOW_BAND_LIMIT {
+        // A boom a few centimetres from the mouth has a low crest: the proximity effect fills the
+        // pauses and the peaks never get far over the average.
+        let preset = if m.speech_peak_db - speech < 10.0 {
+            HEADSET
+        } else if room > -45.0 {
+            LAPTOP_MIC
+        } else {
+            CLEAN_VOICE
+        };
+
+        // 120 Hz when the silence is mostly rumble, the 80 Hz every voice gets otherwise, and
+        // never under the preset's own.
+        let measured_hz: f32 = if m.low_band_share > LOW_BAND_LIMIT {
             120.0
         } else {
             80.0
         };
+        let highpass_hz = measured_hz.max(shipped_highpass_hz(preset));
 
         // clamp(floor + 8, floor + 4, speech − 12): eight over the floor, backed off to twelve
         // under speech for a quiet talker, but never within four of the floor — a gate that
@@ -366,9 +463,8 @@ impl Recommendation {
             clamp_to((speech - 6.0).round(), &limits::COMPRESSOR_THRESHOLD_DB);
 
         // Speech lands at −18 dBFS RMS after ~4 dB of compression.
-        let makeup_db = (TARGET_RMS_DB - (speech - EXPECTED_COMPRESSION_DB))
-            .round()
-            .clamp(-MAKEUP_LIMIT_DB, MAKEUP_LIMIT_DB);
+        let wanted_makeup_db = wanted_makeup_db(speech).round();
+        let makeup_db = wanted_makeup_db.clamp(-MAKEUP_LIMIT_DB, MAKEUP_LIMIT_DB);
 
         let ceiling_db = if m.clipped_ratio > CLIPPING_LIMIT {
             -6.0
@@ -376,24 +472,14 @@ impl Recommendation {
             -3.0
         };
 
-        let denoise = if floor < -60.0 {
+        let denoise = if room < -60.0 {
             DenoiseLevel::Off
-        } else if floor < -50.0 {
+        } else if room < -50.0 {
             DenoiseLevel::Light
-        } else if floor < -40.0 {
+        } else if room < -40.0 {
             DenoiseLevel::Medium
         } else {
             DenoiseLevel::Strong
-        };
-
-        // A boom a few centimetres from the mouth has a low crest: the proximity effect fills the
-        // pauses and the peaks never get far over the average.
-        let preset = if m.speech_peak_db - speech < 10.0 {
-            HEADSET
-        } else if floor > -45.0 {
-            LAPTOP_MIC
-        } else {
-            CLEAN_VOICE
         };
 
         Self {
@@ -403,6 +489,7 @@ impl Recommendation {
             compressor_threshold_db,
             compressor_ratio: COMPRESSOR_RATIO,
             makeup_db,
+            wanted_makeup_db,
             ceiling_db,
             denoise,
         }
@@ -412,10 +499,12 @@ impl Recommendation {
     /// written over it, as `name`.
     ///
     /// What the wizard does not measure stays the preset's: the high-pass order, the equalizer,
-    /// the de-esser, the chain, the gate's and the compressor's timing. The gate and the
-    /// compressor are switched on whatever the base said, with RMS detection, since that is what
-    /// the thresholds were measured as. A denoiser at the level the base already had keeps the
-    /// base's tuning of it.
+    /// the chain, the gate's and the compressor's timing. The gate and the compressor are switched
+    /// on whatever the base said, with RMS detection, since that is what the thresholds were
+    /// measured as. The high-pass is never under the base's. The de-esser's threshold is an
+    /// absolute level before the makeup, so it moves with the voice: the base's was chosen for the
+    /// level its own makeup suits, and is kept there. A denoiser at the level the base already had
+    /// keeps the base's tuning of it, and while one runs its voice probability holds the gate open.
     #[must_use]
     pub fn preset(&self, base: InputPreset, name: &str, description: String) -> InputPreset {
         let defaults = InputPreset::default();
@@ -423,9 +512,11 @@ impl Recommendation {
         preset.name = name.to_owned();
         preset.description = description;
 
-        preset.highpass_hz = self.highpass_hz;
         if preset.highpass_order == 0 {
             preset.highpass_order = defaults.highpass_order;
+            preset.highpass_hz = self.highpass_hz;
+        } else {
+            preset.highpass_hz = preset.highpass_hz.max(self.highpass_hz);
         }
 
         let gate = preset.gate.take().or(defaults.gate);
@@ -442,6 +533,15 @@ impl Recommendation {
             ..compressor
         });
 
+        let shift_db = preset.makeup_db - self.wanted_makeup_db;
+        preset.deesser = preset.deesser.take().map(|deesser| DeEsser {
+            threshold_db: clamp_to(
+                deesser.threshold_db + shift_db,
+                &limits::DEESSER_THRESHOLD_DB,
+            ),
+            ..deesser
+        });
+
         preset.makeup_db = self.makeup_db;
         preset.ceiling_db = self.ceiling_db;
 
@@ -454,6 +554,7 @@ impl Recommendation {
             });
         }
         preset.rnnoise = self.denoise != DenoiseLevel::Off;
+        preset.vad_gate |= preset.rnnoise;
         preset
     }
 
@@ -529,6 +630,12 @@ pub struct Calibration {
 }
 
 impl Calibration {
+    /// What only the user can put right, if anything.
+    #[must_use]
+    pub fn advice(&self) -> Option<Advice> {
+        Advice::on_result(&self.measurement)
+    }
+
     /// The result table and the recommendation's lines, for the wizard.
     #[must_use]
     pub fn view(&self) -> CalibrationResultView {
@@ -661,6 +768,28 @@ impl CalibrationState {
         self.failure
     }
 
+    /// What to tell the user to do about the microphone itself, on the result or with the failure.
+    ///
+    /// A run that heard no speech says so only where the speech phase was as low as a microphone
+    /// too quiet to calibrate: speech that a loud room drowned is not helped by more level.
+    #[must_use]
+    pub fn advice(&self) -> Option<Advice> {
+        match self.stage {
+            Stage::Result => self.result.as_ref().and_then(Calibration::advice),
+            Stage::Failed if self.failure == Some(Failure::NoSpeech) => self
+                .speech
+                .is_some_and(|speech| is_too_quiet(speech.rms_db))
+                .then_some(Advice::NothingHeard),
+            _ => None,
+        }
+    }
+
+    /// The microphone the wizard is about: the measured one, once there is a result.
+    #[must_use]
+    pub const fn microphone(&self) -> &Microphone {
+        &self.microphone
+    }
+
     /// The finished calibration, in the Result phase.
     #[must_use]
     pub const fn result(&self) -> Option<&Calibration> {
@@ -713,6 +842,10 @@ impl CalibrationState {
                     && (node != self.microphone.node_name
                         || description != self.microphone.description)
                 {
+                    if node != self.microphone.node_name {
+                        // What was heard, and the advice about it, were the other one's.
+                        self.speech = None;
+                    }
                     self.microphone = Microphone {
                         node_name: node.to_owned(),
                         description: description.to_owned(),
@@ -728,14 +861,18 @@ impl CalibrationState {
                     // A Bluetooth headset's loopback runs before the headset has switched to its
                     // hands-free profile, and carries digital zeros until it has: a silence phase
                     // begun then averaged a second or two of them into the room and read the
-                    // floor up to eleven decibels low. It begins with the first sound instead.
+                    // floor up to eleven decibels low. It begins with the first sound instead,
+                    // on every microphone: on Windows nothing here says which is Bluetooth. One
+                    // not known to be may have a hardware gate, whose zeros are a silent room:
+                    // it is measured all the same once the wait is over.
                     let sounding = lane.meters.input_rms_db > DIGITAL_SILENCE_DB;
-                    if microphone.is_bluetooth() && !sounding {
-                        return if elapsed >= WAKE_TIMEOUT {
-                            self.fail(Failure::NoSignal)
-                        } else {
-                            Vec::new()
-                        };
+                    if !sounding {
+                        if elapsed < WAKE_TIMEOUT {
+                            return Vec::new();
+                        }
+                        if microphone.is_bluetooth() {
+                            return self.fail(Failure::NoSignal);
+                        }
                     }
                     self.microphone = microphone;
                     self.enter(Stage::Silence, now);
@@ -794,10 +931,10 @@ impl CalibrationState {
                 if reading.rms_db < DIGITAL_SILENCE_DB {
                     return self.fail(Failure::NoSignal);
                 }
+                self.speech = Some(reading);
                 if reading.rms_db < floor + SPEECH_MARGIN_DB {
                     return self.fail(Failure::NoSpeech);
                 }
-                self.speech = Some(reading);
                 self.enter(Stage::Loud, now);
                 vec![Command::ResetCaptureStats]
             }
@@ -881,6 +1018,9 @@ impl CalibrationState {
             result: self.result.as_ref().map(Calibration::view),
             device: self.microphone.description.clone(),
             failure: self.failure.map(Failure::text).unwrap_or_default(),
+            advice: self.advice().map(Advice::text).unwrap_or_default(),
+            // The host's to say: the machine does not know the platform.
+            device_settings: false,
             can_measure: self.can_measure,
         }
     }
@@ -1021,6 +1161,7 @@ mod tests {
         let shown = view.result.as_ref().expect("the table");
         assert_eq!(shown.preset, CLEAN_VOICE);
         assert_eq!(shown.lines.len(), 6);
+        assert_eq!(view.advice, "", "nothing is wrong with this microphone");
         assert!(view.can_start(), "Retry is live");
         assert!(view.can_apply());
     }
@@ -1235,12 +1376,47 @@ mod tests {
         );
         assert_eq!(wizard.failure(), Some(Failure::NoSignal));
 
-        // A wired microphone's zeros are a silent room, and the phase begins with them.
+        // Any other microphone waits for its first sound just as long, and its zeros are then a
+        // silent room: the phase begins with them.
         let mut wired = CalibrationState::open(&lane(Some(MIC), &idle), t0);
         wired.start(t0);
+        assert!(wired.tick(at(t0, 4.9), &lane(Some(MIC), &zeros)).is_empty());
+        assert_eq!(wired.view(at(t0, 4.9)).seconds_left, 3.0);
         assert_eq!(
-            wired.tick(at(t0, 0.1), &lane(Some(MIC), &zeros)),
+            wired.tick(at(t0, 5.0), &lane(Some(MIC), &zeros)),
             [Command::ResetCaptureStats]
+        );
+        assert_eq!(wired.phase(), CalibrationPhase::Silence);
+        assert!(wired.is_awake());
+    }
+
+    #[test]
+    fn a_windows_headset_is_measured_from_its_first_sound_too() {
+        // An endpoint ID does not say Bluetooth.
+        let headset = (
+            "{0.0.1.00000000}.{11111111-2222-3333-4444-555555555555}",
+            "Headset",
+        );
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let mut wizard = CalibrationState::open(&lane(Some(headset), &idle), t0);
+        wizard.start(t0);
+        let zeros = Meters {
+            input_rms_db: DIGITAL_SILENCE_DB,
+            ..Meters::default()
+        };
+        for seconds in [0.1, 1.0, 1.9] {
+            let commands = wizard.tick(at(t0, seconds), &lane(Some(headset), &zeros));
+            assert!(commands.is_empty(), "at {seconds} s");
+        }
+        assert_eq!(
+            wizard.tick(at(t0, 2.0), &lane(Some(headset), &quiet_room())),
+            [Command::ResetCaptureStats]
+        );
+        assert_eq!(
+            wizard.view(at(t0, 2.0)).seconds_left,
+            3.0,
+            "the three seconds start here"
         );
     }
 
@@ -1283,6 +1459,71 @@ mod tests {
             &lane(Some(MIC), &counted(5.0, -51.0, -30.0, 0, -57.0)),
         );
         assert_eq!(wizard.phase(), CalibrationPhase::Loud);
+    }
+
+    #[test]
+    fn no_speech_at_a_very_low_level_says_to_raise_it_and_in_a_loud_room_does_not() {
+        let t0 = Instant::now();
+        let after = |room: Meters, speech: Meters| {
+            let (mut wizard, _) = measuring(MIC, t0);
+            wizard.tick(at(t0, 3.0), &lane(Some(MIC), &room));
+            wizard.tick(at(t0, 8.0), &lane(Some(MIC), &speech));
+            assert_eq!(wizard.failure(), Some(Failure::NoSpeech));
+            wizard
+        };
+        let mut low = after(quiet_room(), counted(5.0, -52.0, -40.0, 0, -56.0));
+        assert_eq!(low.advice(), Some(Advice::NothingHeard));
+        let view = low.view(t0);
+        assert_eq!(view.failure, Failure::NoSpeech.text());
+        assert_eq!(view.advice, Advice::NothingHeard.text());
+
+        // The page follows the lane to another microphone, about which nothing is known.
+        low.tick(at(t0, 9.0), &lane(Some(MIC), &talking()));
+        assert_eq!(low.advice(), Some(Advice::NothingHeard));
+        low.tick(at(t0, 9.5), &lane(Some(OTHER), &talking()));
+        assert_eq!(low.advice(), None);
+
+        let loud = after(
+            counted(3.0, -20.0, -8.0, 0, -22.0),
+            counted(5.0, -18.0, -6.0, 0, -22.0),
+        );
+        assert_eq!((loud.advice(), loud.view(t0).advice.as_str()), (None, ""));
+    }
+
+    #[test]
+    fn the_advice_is_about_six_missing_decibels_or_a_clipped_loud_phase() {
+        let with = |speech: f32, clipped_ratio: f32| {
+            Advice::on_result(&Measurement {
+                clipped_ratio,
+                ..measured(-70.0, speech, speech + 20.0)
+            })
+        };
+        // −32 needs the whole +18, −37.9 almost six more.
+        for speech in [-10.0, -28.0, -32.0, -37.9] {
+            assert_eq!(with(speech, 0.0), None, "{speech}");
+        }
+        for speech in [-38.0, -45.0, -60.0] {
+            assert_eq!(with(speech, 0.0), Some(Advice::TooQuiet), "{speech}");
+        }
+        assert_eq!(with(-20.0, CLIPPING_LIMIT), None);
+        assert_eq!(with(-20.0, 0.0011), Some(Advice::Distorted));
+        // A microphone that clips is never to be turned up.
+        assert_eq!(with(-45.0, 0.0011), Some(Advice::Distorted));
+    }
+
+    #[test]
+    fn a_microphone_too_low_in_the_system_gets_its_advice_with_the_result() {
+        let (wizard, _) = run(
+            MIC,
+            &counted(3.0, -70.0, -60.0, 0, -71.0),
+            &counted(5.0, -45.0, -25.0, 0, -70.0),
+            &counted(2.0, -35.0, -18.0, 0, -70.0),
+        );
+        assert_eq!(wizard.phase(), CalibrationPhase::Result);
+        assert_eq!(wizard.advice(), Some(Advice::TooQuiet));
+        let view = wizard.view(Instant::now());
+        assert_eq!(view.advice, Advice::TooQuiet.text());
+        assert!(view.can_apply(), "the result is still the user's to take");
     }
 
     #[test]
@@ -1579,7 +1820,8 @@ mod tests {
     }
 
     #[test]
-    fn the_denoiser_follows_the_floor_in_ten_decibel_steps() {
+    fn the_denoiser_follows_the_room_under_the_voice_in_ten_decibel_steps() {
+        // Speech at the reference level, where the room under the voice is the floor itself.
         for (floor, level) in [
             (-75.0, DenoiseLevel::Off),
             (-60.5, DenoiseLevel::Off),
@@ -1591,10 +1833,118 @@ mod tests {
             (-30.0, DenoiseLevel::Strong),
         ] {
             assert_eq!(
-                recommend(&measured(floor, floor + 25.0, floor + 45.0)).denoise,
+                recommend(&measured(floor, REFERENCE_SPEECH_DB, -8.0)).denoise,
                 level,
                 "{floor}"
             );
+        }
+    }
+
+    #[test]
+    fn the_same_room_gets_the_same_answer_at_three_input_gains() {
+        for (floor, speech, crest, denoise, preset) in [
+            // The reference: a quiet home office and a desk microphone.
+            (-57.0, -28.0, 20.0, DenoiseLevel::Light, CLEAN_VOICE),
+            (-65.0, -28.0, 20.0, DenoiseLevel::Off, CLEAN_VOICE),
+            // A fan 20 dB under the voice.
+            (-48.0, -28.0, 20.0, DenoiseLevel::Medium, CLEAN_VOICE),
+            (-43.0, -28.0, 20.0, DenoiseLevel::Medium, LAPTOP_MIC),
+            (-38.0, -28.0, 20.0, DenoiseLevel::Strong, LAPTOP_MIC),
+            (-48.0, -28.0, 8.0, DenoiseLevel::Medium, HEADSET),
+        ] {
+            let mut wanted = Vec::new();
+            for gain in [-20.0, 0.0, 20.0] {
+                let r = recommend(&measured(
+                    floor + gain,
+                    speech + gain,
+                    speech + gain + crest,
+                ));
+                assert_eq!(
+                    (r.denoise, r.preset),
+                    (denoise, preset),
+                    "{floor} under {speech} at {gain:+} dB"
+                );
+                assert!(r.gate_threshold_db >= floor + gain + 4.0);
+                assert!(r.makeup_db.abs() <= MAKEUP_LIMIT_DB);
+                wanted.push(r.wanted_makeup_db);
+            }
+            assert_eq!(wanted, [34.0, 14.0, -6.0]);
+        }
+        // The audit's two: a quiet microphone by a fan used to get no suppression at all, and a
+        // hot one in a quiet room Medium over Laptop Mic.
+        let quiet = recommend(&measured(-62.0, -42.0, -22.0));
+        assert_eq!(
+            (quiet.denoise, quiet.preset),
+            (DenoiseLevel::Medium, CLEAN_VOICE)
+        );
+        let hot = recommend(&measured(-42.0, -10.0, 0.0));
+        assert_eq!(
+            (hot.denoise, hot.preset),
+            (DenoiseLevel::Light, CLEAN_VOICE)
+        );
+    }
+
+    #[test]
+    fn the_de_esser_keeps_its_place_under_the_voice_at_every_input_gain() {
+        let threshold = |base: &str, speech: f32| {
+            recommend(&measured(speech - 30.0, speech, speech + 20.0))
+                .preset(shipped(base), "a", String::new())
+                .deesser
+                .expect("a de-esser")
+                .threshold_db
+        };
+        // Where the recommended makeup is the preset's own, its threshold is too.
+        for (base, speech, at) in [
+            (CLEAN_VOICE, -20.0, -22.0),
+            (HEADSET, -17.0, -26.0),
+            (LAPTOP_MIC, -22.0, -18.0),
+        ] {
+            assert_eq!(threshold(base, speech), at, "{base}");
+            // From there, decibel for decibel: past the makeup's limit as well.
+            for gain in [-20.0, -8.0, 10.0] {
+                assert_eq!(
+                    threshold(base, speech + gain),
+                    at + gain,
+                    "{base} at {gain:+}"
+                );
+            }
+        }
+        // Held to what the de-esser takes.
+        assert_eq!(threshold(CLEAN_VOICE, -70.0), -60.0);
+        assert_eq!(threshold(CLEAN_VOICE, 10.0), 0.0);
+    }
+
+    #[test]
+    fn the_high_pass_is_never_under_the_shipped_presets_own() {
+        for name in [HEADSET, LAPTOP_MIC, CLEAN_VOICE] {
+            let base = shipped(name);
+            assert_eq!(
+                shipped_highpass_hz(name),
+                base.highpass_hz,
+                "{name}: the page shows what Apply writes"
+            );
+            // Rumble can raise it, and no room lowers it.
+            let mut r = recommend(&measured(-57.0, -28.0, -8.0));
+            assert_eq!(r.highpass_hz, 80.0);
+            let quiet = r.preset(base.clone(), "a", String::new());
+            assert_eq!(quiet.highpass_hz, base.highpass_hz, "{name}");
+            r.highpass_hz = 120.0;
+            let rumble = r.preset(base, "a", String::new());
+            assert_eq!(rumble.highpass_hz, 120.0, "{name}");
+        }
+        assert_eq!(recommend(&measured(-57.0, -28.0, -20.0)).highpass_hz, 120.0);
+        assert_eq!(recommend(&measured(-40.0, -28.0, -8.0)).highpass_hz, 85.0);
+    }
+
+    #[test]
+    fn the_denoisers_voice_probability_holds_the_gate_open_while_it_runs() {
+        for name in [HEADSET, LAPTOP_MIC, CLEAN_VOICE] {
+            for (floor, on) in [(-65.0, false), (-57.0, true), (-45.0, true), (-35.0, true)] {
+                let r = recommend(&measured(floor, -28.0, -8.0));
+                assert_eq!(r.denoise != DenoiseLevel::Off, on);
+                let preset = r.preset(shipped(name), "a", String::new());
+                assert_eq!(preset.vad_gate, on, "{name} over {floor}");
+            }
         }
     }
 
@@ -1608,12 +1958,13 @@ mod tests {
     }
 
     #[test]
-    fn a_low_crest_is_a_headset_a_loud_room_a_laptop_and_anything_else_clean_voice() {
+    fn a_low_crest_is_a_headset_a_room_near_the_voice_a_laptop_and_anything_else_clean_voice() {
         // Peaks 9 dB over the RMS: a boom close to the mouth, whatever the room.
         assert_eq!(recommend(&measured(-40.0, -20.0, -11.0)).preset, HEADSET);
-        // A crest of 10 is not low.
-        assert_eq!(recommend(&measured(-44.0, -20.0, -10.0)).preset, LAPTOP_MIC);
-        assert_eq!(recommend(&measured(-45.0, -20.0, -2.0)).preset, CLEAN_VOICE);
+        // A crest of 10 is not low. Sixteen decibels between the room and the voice are a laptop,
+        // seventeen are not.
+        assert_eq!(recommend(&measured(-36.0, -20.0, -10.0)).preset, LAPTOP_MIC);
+        assert_eq!(recommend(&measured(-37.0, -20.0, -2.0)).preset, CLEAN_VOICE);
         assert_eq!(recommend(&measured(-65.0, -25.0, -5.0)).preset, CLEAN_VOICE);
     }
 
@@ -1661,7 +2012,7 @@ mod tests {
     #[test]
     fn the_numbers_go_over_the_shipped_preset_and_everything_else_is_kept() {
         let base = shipped(HEADSET);
-        let mut m = measured(-48.0, -24.0, -16.0);
+        let mut m = measured(-44.0, -24.0, -16.0);
         m.clipped_ratio = 0.01;
         let r = recommend(&m);
         assert_eq!(r.preset, HEADSET);
@@ -1669,13 +2020,13 @@ mod tests {
 
         assert_eq!(preset.name, "Calibrated — Boom");
         assert_eq!(preset.description, "measured");
-        assert_eq!(preset.highpass_hz, 80.0);
+        assert_eq!(preset.highpass_hz, 120.0);
         assert_eq!(
             preset.highpass_order, base.highpass_order,
             "the order is the preset's"
         );
         let gate = preset.gate.clone().expect("a gate");
-        assert_eq!(gate.threshold_db, -40.0);
+        assert_eq!(gate.threshold_db, -36.0);
         assert_eq!(gate.detection, Detection::Rms);
         assert_eq!(
             gate.range_db,
@@ -1689,9 +2040,18 @@ mod tests {
         );
         assert_eq!((preset.makeup_db, preset.ceiling_db), (10.0, -6.0));
         assert_eq!(preset.denoise_level(), DenoiseLevel::Medium);
-        assert!(preset.rnnoise);
+        assert!(preset.rnnoise && preset.vad_gate);
         assert_eq!(preset.eq, base.eq);
-        assert_eq!(preset.deesser, base.deesser);
+        // Seven under the preset's −26, as the makeup is seven over its +3.
+        let deesser = preset.deesser.clone().expect("a de-esser");
+        assert_eq!(
+            Some(DeEsser {
+                threshold_db: -26.0,
+                ..deesser.clone()
+            }),
+            base.deesser
+        );
+        assert_eq!(deesser.threshold_db, -33.0);
         assert_eq!(preset.chain, base.chain);
 
         // What the chain would run, and nothing the engine would have to clamp.
@@ -1699,7 +2059,7 @@ mod tests {
         let mut sanitised = params;
         sanitised.sanitise();
         assert_eq!(params, sanitised);
-        assert_eq!(params.gate_threshold_db, -40.0);
+        assert_eq!(params.gate_threshold_db, -36.0);
         assert!(params.gate_on && params.compressor_on);
     }
 
@@ -1707,7 +2067,7 @@ mod tests {
     fn the_denoiser_table_follows_the_recommendation_and_off_removes_it() {
         let laptop = shipped(LAPTOP_MIC);
         assert_eq!(laptop.denoise_level(), DenoiseLevel::Medium);
-        let mut same = recommend(&measured(-45.0, -20.0, -2.0));
+        let mut same = recommend(&measured(-37.0, -20.0, -2.0));
         assert_eq!(same.denoise, DenoiseLevel::Medium);
         let kept = same.preset(laptop.clone(), "a", String::new());
         assert_eq!(
@@ -1720,7 +2080,7 @@ mod tests {
         assert_eq!((off.denoise.clone(), off.rnnoise), (None, false));
 
         let clean = shipped(CLEAN_VOICE);
-        let strong = recommend(&measured(-30.0, -10.0, 8.0));
+        let strong = recommend(&measured(-30.0, -20.0, -2.0));
         assert_eq!(strong.denoise, DenoiseLevel::Strong);
         let on = strong.preset(clean, "a", String::new());
         assert_eq!(on.denoise_level(), DenoiseLevel::Strong);
@@ -1808,7 +2168,7 @@ mod tests {
     #[test]
     fn every_language_fits_each_reason_in_its_two_lines_and_each_setting_on_its_line() {
         use crossfx_core::i18n::{Catalogue, LANGUAGES};
-        use crossfx_ui::dialogs::calibration::{failure_rect, line_rect, wizard};
+        use crossfx_ui::dialogs::calibration::{advice_rect, failure_rect, line_rect, wizard};
         use crossfx_ui::dialogs::{content_rect, small_font};
         use eframe::egui;
 
@@ -1821,6 +2181,8 @@ mod tests {
             "No speech was heard. Speak closer to the microphone.",
             "The microphone changed during the measurement.",
         ];
+        let advice_keys =
+            [Advice::TooQuiet, Advice::Distorted, Advice::NothingHeard].map(Advice::text);
         let lines: [(&str, &[&str]); 5] = [
             ("High-pass %s", &["120 Hz"]),
             ("Gate %s", &["−90 dB"]),
@@ -1839,6 +2201,19 @@ mod tests {
             egui::Pos2::ZERO,
             wizard::WINDOW_SIZE,
         ));
+        // The advice's own rect, on the page it is the only thing to make taller.
+        let advised = CalibrationView {
+            phase: CalibrationPhase::Result,
+            advice: Advice::TooQuiet.text(),
+            ..CalibrationView::default()
+        };
+        let advice = advice_rect(
+            content_rect(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                advised.window_size(),
+            )),
+            false,
+        );
         let mut problems = Vec::new();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let painter = ui.painter();
@@ -1862,18 +2237,22 @@ mod tests {
                         .unwrap_or(key)
                         .to_owned()
                 };
-                for key in &failure_keys {
+                let sentences = failure_keys
+                    .iter()
+                    .map(|key| (*key, failure_rect(page)))
+                    .chain(advice_keys.iter().map(|key| (key.as_str(), advice)));
+                for (key, room) in sentences {
                     let text = say(key);
                     let height = painter
                         .layout(
                             text.clone(),
                             small_font(),
                             egui::Color32::PLACEHOLDER,
-                            failure_rect(page).width(),
+                            room.width(),
                         )
                         .size()
                         .y;
-                    if height > failure_rect(page).height() {
+                    if height > room.height() {
                         problems.push(format!("{}: {text:?} is {height:.0} tall", language.code));
                     }
                 }

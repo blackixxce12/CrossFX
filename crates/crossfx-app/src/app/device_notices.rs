@@ -86,6 +86,17 @@ impl DeviceNotices {
             ..Self::default()
         }
     }
+
+    /// From here on, remember the pages asked for and open none: a test's application.
+    pub(super) fn open_no_pages(&mut self) {
+        self.pages_for_tests = Some(Vec::new());
+    }
+
+    /// The pages a headless application asked for.
+    #[cfg(test)]
+    pub(super) fn pages_asked_for(&self) -> &[(String, DeviceDirection)] {
+        self.pages_for_tests.as_deref().unwrap_or_default()
+    }
 }
 
 /// What there is to say of the real device with this label.

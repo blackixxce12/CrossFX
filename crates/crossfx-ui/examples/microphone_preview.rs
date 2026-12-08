@@ -185,6 +185,11 @@ fn demo_view(phase: CalibrationPhase, can_measure: bool) -> CalibrationView {
             ],
         }),
         failure: i18n::tr("No speech was heard. Speak closer to the microphone."),
+        advice: i18n::tr(
+            "The microphone is too quiet. Raise its level in the sound settings or speak closer \
+             to it, then measure again.",
+        ),
+        device_settings: cfg!(windows),
         can_measure,
         ..CalibrationView::intro(DEVICE)
     }
@@ -337,6 +342,7 @@ impl eframe::App for Preview {
                         self.wizard = Some(demo_view(CalibrationPhase::Silence, self.can_measure));
                     }
                     CalibrationAction::Apply => self.wizard = None,
+                    CalibrationAction::OpenDeviceSettings => {}
                 }
             }
         }

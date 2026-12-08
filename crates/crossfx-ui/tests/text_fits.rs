@@ -774,6 +774,14 @@ fn every_language_fits_the_preset_windows_the_calibration_and_the_message_boxes(
                 level_db: -30.0,
                 device: "USB Mic".to_owned(),
                 failure: i18n::tr("No speech was heard. Speak closer to the microphone."),
+                advice: i18n::tr(if phase == CalibrationPhase::Failed {
+                    "If you did speak, raise the microphone's level in the sound settings and try \
+                     again."
+                } else {
+                    "Loud speech is distorted. Turn down the gain on the microphone or its level \
+                     in the sound settings, then measure again."
+                }),
+                device_settings: true,
                 can_measure: true,
                 result: (phase == CalibrationPhase::Result).then(|| CalibrationResultView {
                     floor_db: -62.0,
