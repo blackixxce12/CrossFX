@@ -572,6 +572,8 @@ driver as CrossFX installed it here, not to FxSound LLC.
   driver, scripting and status bars, and the differences from the original.
 - `man crossfx` ([`packaging/crossfx.1`](packaging/crossfx.1)) is the reference: every option, the
   `--status --json` document key by key, the `--watch` events, the files CrossFX reads and writes.
+- [docs/1.1.1-comparison.md](docs/1.1.1-comparison.md) measures CrossFX 1.1.1 and FxSound 1.2.18.0
+  side by side: start, load, added delay and sound.
 - [docs/1.1.0-windows-modes.md](docs/1.1.0-windows-modes.md) is what each Windows sound mode is, how
   they rank, and how CrossFX lives beside the original and other users' CrossFX;
   [docs/1.0.0-windows-port.md](docs/1.0.0-windows-port.md) is the porting matrix of Windows against
