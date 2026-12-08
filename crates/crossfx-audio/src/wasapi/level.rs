@@ -18,9 +18,9 @@
 //! scalar then is kept as `L_c`, so a level the user set while CrossFX processed is CrossFX's own
 //! the next time — except at a stop made for the original, or while it may have written the
 //! mirror (the engine decides that). The real device's volume and mute, the FxSound endpoint's
-//! mute, a level saved for putting back later (FxSound's #655): never by this rule. The user's click
-//! on "Level" ([`super::levelling`]) does write the real device's volume, and keeps the level it
-//! leaves on the FxSound endpoint as `L_c` at once, so that it is not taken for the mirror.
+//! mute, a level saved for putting back later (FxSound's #655): never by this rule. [`super::levelling`]
+//! does write the volume of a real device the user had levelled, and keeps the level it leaves on the
+//! FxSound endpoint as `L_c` at once, so that it is not taken for the mirror.
 //!
 //! The file is `%LOCALAPPDATA%\CrossFX\fxsound-level.toml`, one table per entry, keyed by the
 //! entry and never by an endpoint ID (the endpoint is the one the classifier finds for the entry
@@ -75,30 +75,43 @@ pub(crate) struct Levels {
     pub(crate) levelled: Option<Levelled>,
 }
 
-/// The real devices the user had levelled, and where the attenuation they had is now.
+/// The real devices the user had levelled ([`super::levelling`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Levelled {
-    /// The real devices' endpoint IDs, each with the level in decibels the virtual device had when
-    /// the output lane last played there.
-    pub(crate) devices: Vec<(String, f32)>,
-    /// The virtual endpoint the output lane last played from, and the real one it played to,
-    /// levelled or not. Empty when not known.
-    pub(crate) endpoint: String,
-    pub(crate) real: String,
+    pub(crate) devices: Vec<Device>,
+}
+
+/// One of them. The levels are its loudest channel's, in decibels from its full level
+/// ([`super::levelling::full`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Device {
+    /// Its endpoint ID.
+    pub(crate) id: String,
+    /// How loud it was heard when the output lane last played there: where Windows' slider stood.
+    pub(crate) level: f32,
+    /// Where the device itself stands, as CrossFX last set or saw it. While CrossFX raises it this
+    /// is written before the device is, and while it is lowered after: a run that ends in between
+    /// leaves no device up that is said to be down.
+    pub(crate) stands: f32,
+    /// Its channels' distance to the loudest one, which a device at the bottom of its range loses.
+    pub(crate) balance: Vec<f32>,
 }
 
 impl Levelled {
-    /// The virtual device's last level for the real device `id`; `None` for one never levelled.
-    pub(crate) fn level(&self, id: &str) -> Option<f32> {
-        let device = self.devices.iter().find(|(device, _)| device == id);
-        device.map(|(_, level)| *level)
+    pub(crate) fn device(&self, id: &str) -> Option<&Device> {
+        self.devices.iter().find(|device| device.id == id)
     }
 
-    /// Whether the output lane last played from `endpoint` to `real`.
-    pub(crate) fn last_was(&self, endpoint: &str, real: &str) -> bool {
-        self.endpoint == endpoint && self.real == real
+    /// Whether one of them stands louder than it was heard.
+    pub(crate) fn one_is_up(&self) -> bool {
+        self.devices
+            .iter()
+            .any(|device| device.stands > device.level + MOVED)
     }
 }
+
+/// How far a device may stand, in decibels, from where CrossFX left it and still stand there.
+pub(crate) const MOVED: f32 = 0.5;
 
 impl Levels {
     /// What is kept for `entry`; nothing for an entry that is not a driver's.
@@ -236,27 +249,25 @@ pub(crate) fn parse(text: &str) -> Levels {
         #[allow(clippy::cast_possible_truncation)]
         let decibels = |value: &toml::Value| {
             let level = value.as_float()? as f32;
-            (level.is_finite() && level <= 0.0).then_some(level)
+            level.is_finite().then_some(level)
         };
-        // The first builds of 1.1.2 kept one level for all the devices.
-        let one = entry.get("level").and_then(decibels);
-        let levels = entry.get("levels").and_then(toml::Value::as_array);
+        let list = |key: &str, at: usize| entry.get(key)?.as_array()?.get(at);
         let devices = entry.get("devices")?.as_array()?.iter().enumerate();
         let devices: Vec<_> = devices
-            .filter_map(|(at, device)| {
-                let own = levels.and_then(|levels| levels.get(at)).and_then(decibels);
-                Some((device.as_str()?.to_owned(), own.or(one)?))
+            .filter_map(|(at, id)| {
+                Some(Device {
+                    id: id.as_str()?.to_owned(),
+                    level: list("levels", at).and_then(decibels)?,
+                    // Nothing says it was lowered.
+                    stands: list("stands", at).and_then(decibels).unwrap_or(0.0),
+                    balance: list("balances", at)
+                        .and_then(toml::Value::as_array)
+                        .and_then(|balance| balance.iter().map(decibels).collect())
+                        .unwrap_or_default(),
+                })
             })
             .collect();
-        let id = |key: &str| {
-            let id = entry.get(key).and_then(toml::Value::as_str);
-            id.unwrap_or_default().to_owned()
-        };
-        (!devices.is_empty()).then(|| Levelled {
-            devices,
-            endpoint: id("endpoint"),
-            real: id("real"),
-        })
+        (!devices.is_empty()).then_some(Levelled { devices })
     };
     Levels {
         crossfx: left(CROSSFX_TABLE),
@@ -288,21 +299,21 @@ pub(crate) fn render(levels: &Levels) -> String {
         text.push_str(&toml::to_string(&outer).unwrap_or_default());
     }
     if let Some(levelled) = levels.levelled.as_ref() {
-        let (devices, levels) = levelled
-            .devices
-            .iter()
-            .map(|(id, level)| {
-                (
-                    toml::Value::String(id.clone()),
-                    toml::Value::Float(f64::from(*level)),
-                )
-            })
-            .unzip();
+        let float = |level: &f32| toml::Value::Float(f64::from(*level));
+        let list = |value: &dyn Fn(&Device) -> toml::Value| {
+            toml::Value::Array(levelled.devices.iter().map(value).collect())
+        };
         let mut entry = toml::Table::new();
-        entry.insert("devices".to_owned(), toml::Value::Array(devices));
-        entry.insert("levels".to_owned(), toml::Value::Array(levels));
-        for (key, id) in [("endpoint", &levelled.endpoint), ("real", &levelled.real)] {
-            entry.insert(key.to_owned(), toml::Value::String(id.clone()));
+        for (key, values) in [
+            ("devices", list(&|it| toml::Value::String(it.id.clone()))),
+            ("levels", list(&|it| float(&it.level))),
+            ("stands", list(&|it| float(&it.stands))),
+            (
+                "balances",
+                list(&|it| toml::Value::Array(it.balance.iter().map(float).collect())),
+            ),
+        ] {
+            entry.insert(key.to_owned(), values);
         }
         let mut outer = toml::Table::new();
         outer.insert(LEVELLED_TABLE.to_owned(), toml::Value::Table(entry));
@@ -349,11 +360,17 @@ mod tests {
             }),
             levelled: Some(Levelled {
                 devices: vec![
-                    ("{0.0.0.00000000}.{a}".to_owned(), -23.97),
-                    ("b".to_owned(), 0.0),
+                    Device {
+                        id: "{0.0.0.00000000}.{a}".to_owned(),
+                        level: -23.97,
+                        stands: 0.0,
+                        balance: vec![0.0, -7.5],
+                    },
+                    Device {
+                        id: "b".to_owned(),
+                        ..Device::default()
+                    },
                 ],
-                endpoint: "{0.0.0.00000000}.{v}".to_owned(),
-                real: "{0.0.0.00000000}.{s}".to_owned(),
             }),
         };
         assert_eq!(parse(&render(&levels)), levels);
@@ -394,27 +411,15 @@ mod tests {
             "no level above 100 %"
         );
         assert_eq!(parse("[fxsound-other]\nscalar = nan\n"), Levels::default());
-        assert_eq!(
-            parse("[levelled]\ndevices = [\"a\"]\nlevel = nan\n"),
-            Levels::default()
-        );
-        // One device's level out of range is that device's alone; the file of 1.1.2's first builds,
-        // with one level for all, says nothing of the real device last played to.
-        for (text, devices) in [
-            (
-                "devices = [\"a\", \"b\"]\nlevels = [1.0, -6.0]",
-                vec![("b".to_owned(), -6.0)],
-            ),
-            (
-                "devices = [\"a\", \"b\"]\nendpoint = \"v\"\nlevel = -24.0",
-                vec![("a".to_owned(), -24.0), ("b".to_owned(), -24.0)],
-            ),
-        ] {
-            let kept = parse(&format!("[levelled]\n{text}\n")).levelled;
-            let kept = kept.expect(text);
-            assert_eq!(kept.devices, devices);
-            assert!(!kept.last_was("v", "a"));
-        }
+        // A levelled device without a level is none; one nothing says was lowered is up.
+        let text = "[levelled]\ndevices = [\"a\", \"b\", \"c\"]\nlevels = [nan, -6.0]\n";
+        let kept = parse(text).levelled.expect("b");
+        assert_eq!(kept.devices.len(), 1);
+        let b = kept.device("b").expect("b");
+        assert!((b.level + 6.0).abs() < 1e-3 && b.stands == 0.0 && b.balance.is_empty());
+        assert!(kept.one_is_up());
+        let none = parse("[levelled]\ndevices = [\"a\"]\nlevels = []\n");
+        assert_eq!(none, Levels::default());
         // Keys nobody wrote are left alone, as a later version's might be.
         assert_eq!(
             parse("version = 2\n[fxsound-other]\nscalar = 0.5\nname = \"x\"\nextra = true\n")

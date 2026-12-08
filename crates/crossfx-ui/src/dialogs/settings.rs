@@ -66,7 +66,8 @@ use crate::modes::ModesPane;
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
-    LEVEL_BUTTON, LEVEL_NOTE, OPEN_WINDOWS_SETTINGS, SCRIPT_FETCHED_NOTICE, VB_CABLE_EXPLAINED,
+    LEVEL_BUTTON, LEVEL_NOTE, OPEN_WINDOWS_SETTINGS, SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON,
+    STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -1485,6 +1486,8 @@ pub enum SettingsAction {
     /// Settings ▸ Audio ▸ "Level", for the real output with this endpoint ID
     /// ([`SettingsState::quiet_output`]).
     LevelOutput(String),
+    /// "Stop" in its place, for a levelled one.
+    StopLevelling(String),
 
     // ---- browser pane (item 3.10, `speed-modes/design.md` §5.2) -------------------------------
     /// «Показывать режимы скорости» ticked or unticked: `!Settings::speed_modes_off`.
@@ -1946,13 +1949,16 @@ pub fn vb_cable_split(pane: Rect) -> (Rect, Rect) {
     )
 }
 
-/// What Settings ▸ Audio says of a real output that is low ([`crossfx_core::quiet_output`]).
+/// What Settings ▸ Audio says of a real output that is low or levelled ([`crossfx_core::quiet_output`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuietOutputRow {
-    /// That it is low, or what came of "Level".
+    /// That it is low or levelled, or what came of "Level" or "Stop".
     pub text: String,
-    /// The endpoint ID "Level" is offered for, while the device is low.
+    /// The endpoint ID "Level" is offered for, while the device is low, or "Stop", while CrossFX
+    /// keeps its volume.
     pub level: Option<String>,
+    /// "Stop" it is.
+    pub kept: bool,
     /// CrossFX cannot level it: Windows' settings are offered instead.
     pub by_hand: bool,
 }
@@ -2071,7 +2077,9 @@ fn audio_pane(
         .as_ref()
         .filter(|_| state.platform == Platform::WINDOWS);
     let list = if let Some(quiet) = quiet {
-        let label = if quiet.by_hand {
+        let label = if quiet.kept {
+            tr(STOP_LEVELLING_BUTTON)
+        } else if quiet.by_hand {
             tr(OPEN_WINDOWS_SETTINGS)
         } else {
             tr(LEVEL_BUTTON)
@@ -2086,7 +2094,11 @@ fn audio_pane(
         );
         if let Some(device) = &quiet.level {
             let hit = TextButton::new(&label).show(ui, button, palette, id.with("level-output"));
-            if quiet.by_hand {
+            if quiet.kept {
+                if hit.on_hover_text(tr(STOP_LEVELLING_NOTE)).clicked() {
+                    response.push(SettingsAction::StopLevelling(device.clone()));
+                }
+            } else if quiet.by_hand {
                 if hit.clicked() {
                     response.push(SettingsAction::OpenWindowsSettings(
                         device.clone(),
@@ -10488,6 +10500,7 @@ mod tests {
             quiet_output: Some(QuietOutputRow {
                 text: text.to_owned(),
                 level: Some("id".to_owned()),
+                kept: false,
                 by_hand: false,
             }),
             ..SettingsState::default()
@@ -10529,9 +10542,24 @@ mod tests {
                 DeviceDirection::Output
             )]
         );
-        // Done: the text alone. Linux has none of it.
+        // A levelled one: "Stop".
         if let Some(quiet) = state.quiet_output.as_mut() {
-            (quiet.level, quiet.by_hand) = (None, false);
+            (quiet.kept, quiet.by_hand) = (true, false);
+        }
+        let mut window = Window::new(ThemeMode::Dark);
+        let (_, shapes) = window.frame(&state, Vec::new());
+        let found = crate::views::testing::texts(&shapes);
+        let button = found
+            .iter()
+            .find(|(text, ..)| text == STOP_LEVELLING_BUTTON)
+            .expect("offered");
+        assert_eq!(
+            window.click(&state, button.1.center()),
+            [SettingsAction::StopLevelling("id".to_owned())]
+        );
+        // Without a device: the text alone. Linux has none of it.
+        if let Some(quiet) = state.quiet_output.as_mut() {
+            (quiet.level, quiet.kept) = (None, false);
         }
         for (platform, said) in [(Platform::WINDOWS, true), (Platform::LINUX, false)] {
             state.platform = platform;
@@ -10625,17 +10653,23 @@ mod tests {
     #[test]
     fn what_is_said_of_a_low_output_fits_its_room_in_every_language() {
         use crate::dialogs::tests::{every_translation, test_context};
-        use crate::state::{LEVEL_FAILED, LEVEL_IN_USE, LEVEL_TOO_QUIET, LEVELLED, QUIET_OUTPUT};
+        use crate::state::{
+            KEPT_OUTPUT, LEVEL_FAILED, LEVEL_IN_USE, LEVEL_TOO_QUIET, LEVELLING_STOPPED,
+            QUIET_OUTPUT,
+        };
         let ctx = test_context();
         let list = output_list_rect(pane_rect(content()));
         let levels = every_translation(LEVEL_BUTTON);
         let by_hand = every_translation(OPEN_WINDOWS_SETTINGS);
+        let stop = every_translation(STOP_LEVELLING_BUTTON);
         let mut problems = Vec::new();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             for (key, labels) in [
                 (QUIET_OUTPUT, &levels),
                 (QUIET_OUTPUT, &by_hand),
-                (LEVELLED, &levels),
+                (KEPT_OUTPUT, &stop),
+                (LEVELLING_STOPPED, &levels),
+                (LEVEL_FAILED, &stop),
                 (LEVEL_TOO_QUIET, &levels),
                 (LEVEL_IN_USE, &levels),
                 (LEVEL_FAILED, &levels),

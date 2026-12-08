@@ -1,17 +1,18 @@
-//! "Level": the real device's attenuation moved over to the virtual device ([`UiToAudio::LevelOutput`],
-//! [`crossfx_core::quiet_output`]).
+//! "Level": a real device whose volume CrossFX keeps in line with Windows' slider
+//! ([`UiToAudio::LevelOutput`], [`crossfx_core::quiet_output`]).
 //!
 //! What is heard is the virtual device's level, which the lane applies itself
-//! ([`super::com::gain_of`]), and the real device's own, in decibels one added to the other.
-//! Levelling raises the real device to its full level (0 dB, or its highest below that) and lowers
-//! the virtual one by as much, so that Windows' slider tells how loud it is. This is the only place
-//! where CrossFX writes a real device's volume, and only for the user's click; a mute is never
-//! written. Nothing is put back later: on its way out CrossFX leaves the levels as they are. Sound
-//! that goes to the real device without the virtual one then — once CrossFX is closed or has
-//! crashed, or from a program that plays straight there — is louder by all the device was raised,
-//! and the texts warn of it before and after the click.
+//! ([`super::com::gain_of`]), and the real device's own, in decibels one added to the other. The
+//! user's click on "Level" moves the real device's attenuation over to the virtual one: the real
+//! device goes to its full level (0 dB, or its highest below that), and Windows' slider tells how
+//! loud it is. From then on the device is *levelled* ([`level::Device`]), until
+//! [`UiToAudio::StopLevelling`]: it is up only while the lane plays there. These are the only real
+//! devices whose volume CrossFX writes (18.3's one exception, the owner's decision of 2026-12-08). A
+//! mute is never written: a device left while Windows' slider is muted gets the level under the mute.
 //!
-//! No moment may be louder than before by more than [`TOLERANCE`]:
+//! No moment may be louder than before by more than [`TOLERANCE`].
+//!
+//! # The click
 //!
 //! 1. The virtual device is lowered and read back, and the lane's gain set from it at once, without
 //!    waiting for Windows' notification. Every notification, whenever it comes, only has the level
@@ -23,9 +24,48 @@
 //!
 //! A failure puts back what was there, the real device first; the virtual one is raised again only
 //! once the real one is known to be down. A level somebody moved meanwhile is theirs and stays.
-//! Nothing is begun, raised or put back while the original FxSound runs: it mirrors the virtual
-//! device's level onto the real one. Nor is it begun while another program plays to the real device
-//! itself, or while that cannot be told: that would get louder by all the device is raised.
+//! Nothing is begun, raised or put back while the original FxSound runs: it mirrors one device's
+//! level onto the other. Nor is it begun while another program plays to the real device itself, or
+//! while that cannot be told: that would get louder by all the device is raised.
+//!
+//! # Leaving ([`Engine::leave_levelled`])
+//!
+//! Before the default is handed back or the stream ended for another device, the levelled device is
+//! lowered to what was heard and read back, and the lane's gain makes up for it while the stream
+//! plays on. So at every stop but the ones that start again on the same device, for the original
+//! FxSound too. Where the device refuses, the default goes back all the same. A levelled device that
+//! was not there to be lowered, unplugged while it played, is lowered as soon as it is listed again;
+//! so is one a run before this one left up, by the crash guard (`guard`) or at the next start. Only
+//! a device that stands where CrossFX left it is touched: one somebody moved is theirs.
+//!
+//! The record the guard goes by is kept up to date on the engine's beat, once in [`KEEP_EVERY`] at
+//! most, and at every stop.
+//!
+//! # Coming ([`Engine::come_to`])
+//!
+//! A lane that starts to a levelled device takes the loudness from the real device as it stands: what
+//! the user set in Windows meanwhile counts. One that stands where CrossFX left it, up or down, is
+//! taken at the level it was heard at, so that nothing creeps from start to start. The virtual device
+//! is set to that and read back. Then the real device goes up: before the stream starts, if Windows'
+//! default is the virtual device already and no other program plays to the real one. Otherwise what
+//! plays there now would get louder. Then the real device stays where it is for now, and the lane
+//! makes up for the difference ([`LaneGain::make_up`]), which sounds the same. It goes up in the
+//! first silence in which nobody else plays there, with the lane's gain down first as in the click's
+//! steps 2 and 3. Until then, the slider turned up further than the lane can make up for raises the
+//! real device by the rest, and a real device moved by hand moves the slider along.
+//!
+//! A virtual device that does not take its level, or cannot be read, has the real one stay down: the
+//! two then are as before "Level". Only if that one cannot be lowered either is the lane not
+//! followed above the level ([`LaneGain::held`]).
+//!
+//! A stream that starts while its virtual device's level cannot be read plays at the last one known,
+//! and the level is read again on the engine's beat.
+//!
+//! # The original FxSound
+//!
+//! As it starts it may write the full level of the real device onto the virtual one. A jump up of the
+//! slider therefore has the original looked for before the lane follows it, and the device is lowered
+//! by the record, which knows no level from while the original ran.
 //!
 //! # Bluetooth
 //!
@@ -33,25 +73,11 @@
 //! the decibels Windows reports are not what is heard, and levelling by them could leave it many
 //! decibels louder. Such a device is never levelled ([`crossfx_core::quiet_output::Quiet::by_hand`]).
 //!
-//! # Another device, real or virtual
+//! # 18.3
 //!
-//! The attenuation then stands on one virtual device alone. Two ways lead a lane to a levelled device
-//! without it: from another virtual device — another sound mode, the cable the lane fell back to, an
-//! FxSound endpoint Windows made anew —, at 100 % as a rule; and from another real device, for whose
-//! sake the user has turned Windows' slider up since: headphones levelled from 20 %, unplugged and
-//! plugged in again, would play at what the laptop's speakers needed. So the virtual device's last
-//! level is kept for each levelled device ([`level::Levelled`]), from the lanes that played there
-//! alone. A lane that starts to one, unless the last lane had the same two devices, has the virtual
-//! device lowered to that level first; it is never raised. One that does not take it, or cannot be
-//! read, is not followed above that level until its own has been at or below it ([`LaneGain`]), and
-//! until then each start tries again.
-//!
-//! A stream that starts while its virtual device's level cannot be read plays at the last one known,
-//! and the level is read again on the engine's beat.
-//!
-//! The level left on the FxSound device is kept as CrossFX's own from step 1 on, so that 18.3's
-//! rule ([`super::level`]) never takes it for the original's mirror: at 100 % over 20 %, the sum is
-//! the real device's old level.
+//! The level left on the FxSound device is kept as CrossFX's own at once, so that 18.3's rule
+//! ([`super::level`]) never takes it for the original's mirror: at 100 % over 20 %, the sum is the
+//! real device's old level.
 
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -59,7 +85,7 @@ use std::time::{Duration, Instant};
 use crossfx_core::DeviceDirection;
 use crossfx_core::messages::AudioToUi;
 use crossfx_core::quiet_output::{FULL_WITHIN, Levelled};
-use crossfx_core::silent_output::Levels;
+use crossfx_core::silent_output::{LOUD, Levels};
 
 use super::stream::StreamPlan;
 use super::{Engine, System, level};
@@ -80,27 +106,67 @@ const BLUETOOTH_PLAYS_OUT: Duration = Duration::from_millis(350);
 /// The most levelled devices kept ([`level::Levelled::devices`]).
 const MOST_DEVICES: usize = 64;
 
+/// How often the record of a levelled device follows the sliders.
+const KEEP_EVERY: Duration = Duration::from_secs(1);
+
+/// For how many of the engine's beats the lane has to be silent before the real device goes up, and
+/// how many it waits once it could not.
+const SILENT_BEATS: i32 = 3;
+const NOT_NOW: i32 = -15;
+
+/// The level kept for a device at the bottom of its slider.
+const BOTTOM: f32 = -96.0;
+
+/// From here down a virtual device at 0 % will do.
+const INAUDIBLE: f32 = -60.0;
+
 /// How many beats a level that could not be read at a stream's start is read again on: ten seconds.
 /// Windows' notifications have it read after that.
 const READ_AGAIN: u32 = 50;
 
-/// What the output lane's gain is held to, beside its virtual device's level (module docs, "Another
-/// device, real or virtual").
+/// What becomes of a real device the lane makes up for ([`LaneGain::make_up`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Raising {
+    /// It is up, or stays where it is.
+    #[default]
+    No,
+    /// It goes up once the lane is silent.
+    InSilence,
+    /// The lane's gain is down: it goes up once what was made before has played.
+    At(Instant),
+}
+
+/// What the output lane's gain depends on beside its virtual device's level (module docs, "Coming").
 #[derive(Debug, Clone, Default)]
 pub(super) struct LaneGain {
     /// The gain is not to go above this until the device's own has been at or below it.
     held: Option<f32>,
+    /// The levelled real device is not up: the lane plays this many decibels above its virtual
+    /// device's level, and at unity at most.
+    make_up: Option<f32>,
+    raising: Raising,
+    /// The virtual and the levelled real endpoint the lane has come to and not left.
+    on: Option<(String, String)>,
+    /// Where that real device stood last, in decibels from its full level.
+    stood: f32,
+    /// The running stream's real device has been left: what it plays at says nothing any more.
+    left: bool,
+    /// The beats the lane has been silent for.
+    silent: i32,
+    /// A level moved since the record was kept, and when it was.
+    moved: bool,
+    kept_at: Option<Instant>,
     /// The beats left to read the level again on.
     again: u32,
-    /// The virtual and the real endpoint the lane last played from and to, or is about to, and at
-    /// what gain.
-    last: Option<(String, String, f32)>,
+    /// The virtual endpoint the lane last played from, and the gain that one asked for.
+    last: Option<(String, f32)>,
 }
 
 impl LaneGain {
     /// The virtual device's level asks for `gain`: what the lane plays at.
     pub(super) fn read(&mut self, gain: f32) -> f32 {
         self.again = 0;
+        let gain = self.made_up(gain);
         match self.held {
             Some(held) if gain > held => held,
             // A mute says nothing of the level under it.
@@ -109,6 +175,37 @@ impl LaneGain {
                 gain
             }
         }
+    }
+
+    fn made_up(&self, gain: f32) -> f32 {
+        self.make_up
+            .map_or(gain, |by| (gain * 10.0_f32.powf(by / 20.0)).clamp(0.0, 1.0))
+    }
+
+    /// By how many decibels `gain` asks for more than the lane can make up for.
+    fn over(&self, gain: f32) -> Option<f32> {
+        let over = 20.0 * gain.log10() + self.make_up?;
+        (over > SAME).then_some(over)
+    }
+
+    /// The engine's beat: the loudest sample since the last one.
+    pub(super) fn heard(&mut self, peak: f32) {
+        self.silent = if peak > LOUD {
+            self.silent.min(0)
+        } else {
+            self.silent.saturating_add(1)
+        };
+    }
+
+    /// The lane is on no levelled device.
+    fn leave(&mut self) {
+        (self.on, self.make_up, self.raising) = (None, None, Raising::No);
+    }
+
+    /// The real device stands `stood` decibels from its full level, and the lane makes up for it.
+    fn make_up_for(&mut self, stood: f32) {
+        self.stood = stood;
+        self.make_up = (stood < -SAME).then_some(-stood);
     }
 }
 
@@ -152,6 +249,32 @@ impl EndpointLevel {
             .iter()
             .chain([&self.scalar, &self.master, &self.lowest, &self.highest])
             .all(|value| value.is_finite())
+    }
+
+    /// Its level from its full one.
+    fn below(&self) -> f32 {
+        self.loudest() - full(self.highest)
+    }
+
+    /// Its channels' distance to the loudest; the `kept` one where a channel is at the bottom.
+    fn balance(&self, kept: &[f32]) -> Vec<f32> {
+        let bottom = self.lowest + SAME;
+        if kept.len() == self.channels.len() && self.channels.iter().any(|level| *level <= bottom) {
+            return kept.to_vec();
+        }
+        let loudest = self.loudest();
+        self.channels.iter().map(|level| level - loudest).collect()
+    }
+
+    /// What sets its loudest channel to `below` its full level, the others at `balance`.
+    fn at(&self, below: f32, balance: &[f32]) -> LevelWrite {
+        let loudest = (full(self.highest) + below).clamp(self.lowest, self.highest);
+        if balance.iter().any(|distance| *distance < -SAME) {
+            let channel = |distance: &f32| (loudest + distance.min(0.0)).max(self.lowest);
+            LevelWrite::Channels(balance.iter().map(channel).collect())
+        } else {
+            LevelWrite::Master(loudest)
+        }
     }
 
     /// What sets the device back to this level.
@@ -287,13 +410,10 @@ impl<S: System> Engine<S> {
             return Err(Levelled::Failed);
         };
         let virtual_id = stream.plan().capture.clone();
-        let queued = {
-            let rate = stream.opened().format.rate.max(1);
-            let fill = stream.shared().fill.load(Ordering::Relaxed).min(rate);
-            Duration::from_secs_f64(f64::from(fill) / f64::from(rate))
-        };
+        let queued = self.queued();
         if self.lanes.output.volume.is_none()
             || self.lane_gain.held.is_some()
+            || self.lane_gain.make_up.is_some()
             || self.the_original_runs()
         {
             return Err(Levelled::Failed);
@@ -408,6 +528,9 @@ impl<S: System> Engine<S> {
             self.put_the_virtual_device_back(pending);
             return Levelled::Failed;
         }
+        // Kept before the device goes up: after a crash it is known to be.
+        let before = self.levels.levelled.clone();
+        self.keep_levelled(pending);
         let written = self
             .system
             .set_endpoint_level(&pending.real_id, &pending.write);
@@ -416,15 +539,21 @@ impl<S: System> Engine<S> {
         if written.is_ok()
             && read.is_some_and(|read| heard_as_before(&pending.real_before, &read, lowered))
         {
-            self.keep_levelled(pending);
+            self.lane_gain.leave();
+            self.lane_gain.on = Some((pending.virtual_id.clone(), pending.real_id.clone()));
+            self.lane_gain.stood = 0.0;
             return Levelled::Done;
         }
         log::warn!(
             "output lane: {} did not take its full level ({written:?}); put back",
             pending.label
         );
+        // One that stays up is levelled after all: it is to be lowered when the lane leaves it.
         if self.put_back(&pending.real_id, &pending.real_before) {
+            self.keep(before);
             self.put_the_virtual_device_back(pending);
+        } else {
+            self.remember_lane_level();
         }
         Levelled::Failed
     }
@@ -452,106 +581,518 @@ impl<S: System> Engine<S> {
             .any(|endpoint| endpoint.id == id && endpoint.is_bluetooth())
     }
 
-    // ---- another device, real or virtual (module docs) ---------------------------------------
+    // ---- the levelled devices (module docs) --------------------------------------------------
 
-    /// The device of `pending` has been levelled.
+    /// The device of `pending` is levelled.
     fn keep_levelled(&mut self, pending: &Pending) {
-        let mut kept = self.levels.levelled.clone().unwrap_or_default();
-        kept.devices
-            .retain(|(device, _)| *device != pending.real_id);
-        let level = full(pending.virtual_now.master);
-        kept.devices.push((pending.real_id.clone(), level));
-        let over = kept.devices.len().saturating_sub(MOST_DEVICES);
-        kept.devices.drain(..over);
-        kept.endpoint.clone_from(&pending.virtual_id);
-        kept.real.clone_from(&pending.real_id);
-        self.keep(kept);
+        self.store(level::Device {
+            id: pending.real_id.clone(),
+            level: full(pending.virtual_now.master),
+            stands: 0.0,
+            balance: pending.real_before.balance(&[]),
+        });
     }
 
-    fn keep(&mut self, kept: level::Levelled) {
-        if self.levels.levelled.as_ref() != Some(&kept) {
-            self.levels.levelled = Some(kept);
+    fn levelled_device(&self, id: &str) -> Option<level::Device> {
+        self.levels.levelled.as_ref()?.device(id).cloned()
+    }
+
+    /// Whether the lane makes up for a levelled device that is not up.
+    pub(super) const fn lane_makes_up(&self) -> bool {
+        self.lane_gain.make_up.is_some()
+    }
+
+    /// Whether CrossFX keeps the volume of the real device `id`.
+    pub(super) fn is_levelled(&self, id: &str) -> bool {
+        let kept = self.levels.levelled.as_ref();
+        kept.is_some_and(|kept| kept.device(id).is_some())
+    }
+
+    fn store(&mut self, device: level::Device) {
+        let mut kept = self.levels.levelled.clone().unwrap_or_default();
+        if let Some(old) = kept.devices.iter_mut().find(|old| old.id == device.id) {
+            *old = device;
+        } else {
+            kept.devices.push(device);
+            let over = kept.devices.len().saturating_sub(MOST_DEVICES);
+            kept.devices.drain(..over);
+        }
+        self.keep(Some(kept));
+    }
+
+    fn keep(&mut self, kept: Option<level::Levelled>) {
+        if self.levels.levelled != kept {
+            self.levels.levelled = kept;
             self.system.keep_fxsound_levels(&self.levels);
         }
     }
 
-    /// The output lane's stream stops: the level of its virtual device is the one its real device is
-    /// to be played at again, if that has been levelled. Not while the lane is held below it, nor
-    /// while the original FxSound runs, which may have written it.
+    fn level_of(&mut self, id: &str) -> Option<EndpointLevel> {
+        let level = self.system.endpoint_level(id);
+        level.filter(EndpointLevel::is_known)
+    }
+
+    /// The output lane's stream stops, or a slider has moved: what is heard of its levelled device
+    /// is what that is to be lowered to. Not while the lane is held below it, nor while the original
+    /// FxSound runs, which may have written either device.
     pub(super) fn remember_lane_level(&mut self) {
-        let Some(stream) = self.lanes.output.stream.as_ref() else {
+        let stream = self.lanes.output.stream.as_ref();
+        let Some(stream) = stream.filter(|_| !self.lane_gain.left) else {
             return;
         };
         let plan = stream.plan();
         let (endpoint, real) = (plan.capture.clone(), plan.render.clone());
         let gain = stream.shared().gain();
-        self.lane_gain.last = Some((endpoint.clone(), real.clone(), gain));
-        let Some(mut kept) = self.levels.levelled.clone() else {
-            return;
-        };
-        if self.lane_gain.held.is_some() || self.the_original_runs() {
+        let made_up = gain_at(-self.lane_gain.make_up.unwrap_or(0.0));
+        self.lane_gain.last = Some((endpoint.clone(), gain * made_up));
+        self.lane_gain.moved = false;
+        if self.lane_gain.held.is_some() {
             return;
         }
-        let Some(at) = kept.devices.iter().position(|(device, _)| *device == real) else {
+        let Some(mut device) = self.levelled_device(&real) else {
             return;
         };
-        let level = self
-            .system
-            .endpoint_level(&endpoint)
-            .map(|level| level.master)
+        let virtual_now = self.level_of(&endpoint);
+        let real_now = self.level_of(&real);
+        // Looked at after the levels: what it wrote is not among them.
+        if self.the_original_runs() {
+            return;
+        }
+        let make_up = match (self.lane_gain.raising, &real_now) {
+            // On its way up: heard a moment ago, and in a moment again.
+            (Raising::At(_), Some(real)) => -real.below(),
+            _ => self.lane_gain.make_up.unwrap_or(0.0),
+        };
+        let lane = match virtual_now {
+            Some(level) if level.scalar <= 0.0 => BOTTOM,
+            Some(level) => (full(level.master) + make_up).min(0.0),
             // A device that is gone: what the lane played at, unless it was muted.
-            .or_else(|| (gain > 0.0).then(|| 20.0 * gain.log10()))
-            .filter(|level| level.is_finite());
-        if let Some(level) = level {
-            kept.devices[at].1 = full(level);
-            // A hold let go of since the start.
-            (kept.endpoint, kept.real) = (endpoint, real);
-            self.keep(kept);
+            None if gain > 0.0 => 20.0 * gain.log10(),
+            None => return,
+        };
+        if let Some(real_now) = real_now {
+            device.stands = real_now.below();
+            device.balance = real_now.balance(&device.balance);
+        }
+        device.level = (lane + device.stands).max(BOTTOM);
+        self.store(device);
+    }
+
+    /// The sound no longer goes to the levelled devices through CrossFX, but to `staying`: each is
+    /// lowered to what was heard, where it stands as CrossFX left it.
+    pub(super) fn leave_levelled(&mut self, staying: Option<&str>) {
+        let kept = self.levels.levelled.clone().unwrap_or_default();
+        for device in kept.devices {
+            if Some(device.id.as_str()) == staying
+                || !self.is_listed(DeviceDirection::Output, &device.id)
+                || !self.stands_as_left(&device)
+            {
+                continue;
+            }
+            self.lower(&device.id);
+            let stands = self.levelled_device(&device.id).map(|now| now.stands);
+            if let (Some(stands), Some(stream)) = (stands, self.lanes.output.stream.as_ref())
+                && stream.plan().render == device.id
+                && !self.lane_gain.left
+            {
+                // The default is still on the virtual device: what plays until it has moved is as
+                // loud as it was.
+                if stream.shared().gain() > 0.0 && self.lane_gain.held.is_none() {
+                    stream.shared().set_gain(gain_at(device.level - stands));
+                }
+            }
+        }
+        let stream = self.lanes.output.stream.as_ref();
+        self.lane_gain.left |=
+            stream.is_some_and(|stream| Some(stream.plan().render.as_str()) != staying);
+        let on = self.lane_gain.on.as_ref();
+        if on.is_some_and(|(_, real)| Some(real.as_str()) != staying) {
+            self.lane_gain.leave();
         }
     }
 
-    /// The output lane is about to start on `plan`'s devices.
-    pub(super) fn carry_level(&mut self, plan: &StreamPlan) {
+    /// The real device the output lane plays to, or is about to play to again.
+    pub(super) fn lane_stays_on(&self) -> Option<String> {
+        let stream = self.lanes.output.stream.as_ref();
+        stream
+            .map(|stream| stream.plan().render.clone())
+            .or_else(|| self.lane_gain.on.as_ref().map(|(_, real)| real.clone()))
+    }
+
+    fn stands_as_left(&mut self, device: &level::Device) -> bool {
+        self.level_of(&device.id)
+            .is_some_and(|now| (now.below() - device.stands).abs() <= level::MOVED)
+    }
+
+    /// Lower the levelled device `id` to its level, if it stands above that. Whether it is there
+    /// then.
+    fn lower(&mut self, id: &str) -> bool {
+        let (Some(mut device), Some(mut now)) = (self.levelled_device(id), self.level_of(id))
+        else {
+            return false;
+        };
+        let wanted = (full(now.highest) + device.level).max(now.lowest);
+        device.balance = now.balance(&device.balance);
+        if now.loudest() > wanted + SAME {
+            let written = self
+                .system
+                .set_endpoint_level(id, &now.at(device.level, &device.balance));
+            let Some(read) = self.level_of(id) else {
+                return false;
+            };
+            let label = self.label_of(id);
+            if read.loudest() <= wanted + TOLERANCE {
+                log::info!("output lane: {label} lowered to what was heard, {wanted:.1} dB");
+            } else {
+                log::warn!("output lane: {label} could not be lowered ({written:?})");
+            }
+            now = read;
+        }
+        device.stands = now.below();
+        self.store(device);
+        now.loudest() <= wanted + TOLERANCE
+    }
+
+    /// Raise the levelled device `id` to its full level. Whether it is there then.
+    fn raise(&mut self, id: &str) -> bool {
+        let (Some(mut device), Some(before)) = (self.levelled_device(id), self.level_of(id)) else {
+            return false;
+        };
+        if self.the_original_runs() {
+            return false;
+        }
+        device.balance = before.balance(&device.balance);
+        device.stands = 0.0;
+        let write = before.at(0.0, &device.balance);
+        self.store(device.clone());
+        let written = self.system.set_endpoint_level(id, &write);
+        let up = self
+            .level_of(id)
+            .filter(|now| written.is_ok() && now.below().abs() <= TOLERANCE);
+        if let Some(now) = up {
+            device.stands = now.below();
+            self.store(device);
+            return true;
+        }
+        log::warn!("output lane: {id} did not take its full level ({written:?}); put back");
+        self.put_back(id, &before);
+        if let Some(now) = self.level_of(id) {
+            device.stands = now.below();
+            self.store(device);
+        }
+        false
+    }
+
+    /// Whether the real device `render` may go up: what is played goes to `capture`, and nobody
+    /// plays to the real device itself.
+    fn may_raise(&mut self, capture: &str, render: &str) -> bool {
+        self.system.defaults(DeviceDirection::Output).main() == Some(capture)
+            && self.system.is_played_to(render) == Some(false)
+    }
+
+    /// Set the virtual device `id` to `level` decibels. Whether it is there then; if not, it is put
+    /// back.
+    fn set_virtual_device(&mut self, id: &str, level: f32) -> bool {
+        let Some(before) = self.level_of(id) else {
+            return false;
+        };
+        if self.the_original_runs() {
+            return false;
+        }
+        let level = level.min(full(before.highest));
+        if (full(before.master) - level).abs() <= SAME {
+            return true;
+        }
+        let write = LevelWrite::Master(level.clamp(before.lowest, before.highest));
+        let written = self.system.set_endpoint_level(id, &write);
+        let there = self.level_of(id).filter(|now| {
+            if now.scalar <= 0.0 {
+                level <= INAUDIBLE
+            } else {
+                (full(now.master) - level).abs() <= TOLERANCE
+            }
+        });
+        log::info!(
+            "output lane: the virtual device's level {:.1} -> {level:.1} dB ({written:?})",
+            before.master
+        );
+        if let Some(now) = there {
+            self.keep_the_lane_s_level(id, now.scalar);
+            return true;
+        }
+        self.put_back(id, &before);
+        false
+    }
+
+    /// The output lane is about to start on `plan`'s devices (module docs, "Coming").
+    pub(super) fn come_to(&mut self, plan: &StreamPlan) {
+        let (capture, render) = (plan.capture.as_str(), plan.render.as_str());
+        let pair = (plan.capture.clone(), plan.render.clone());
         self.lane_gain.held = None;
-        let Some(mut kept) = self.levels.levelled.clone() else {
+        self.lane_gain.left = false;
+        let Some(mut device) = self.levelled_device(render) else {
+            self.lane_gain.leave();
             return;
         };
-        if kept.last_was(&plan.capture, &plan.render) {
+        let real = self.level_of(render);
+        let moved = real
+            .as_ref()
+            .filter(|real| (real.below() - device.stands).abs() > level::MOVED);
+        if moved.is_none() && self.lane_gain.on.as_ref() == Some(&pair) {
+            // The same stream over again: both sliders are the user's, as they stand.
             return;
         }
-        // Kept as the stream starts, not as it stops: after a crash the next start is to know of it.
-        let last = kept.level(&plan.render);
-        kept.endpoint.clone_from(&plan.capture);
-        kept.real.clone_from(&plan.render);
-        let Some(last) = last else {
-            self.keep(kept);
+        self.lane_gain.leave();
+        if real.as_ref().is_some_and(|real| real.own) && self.is_bluetooth(render) {
+            return;
+        }
+        if let Some(moved) = moved {
+            device.level = if moved.scalar <= 0.0 {
+                BOTTOM
+            } else {
+                moved.below()
+            };
+            device.stands = moved.below();
+            self.store(device.clone());
+        }
+        if !self.set_virtual_device(capture, device.level.min(0.0)) {
+            let low = self
+                .level_of(capture)
+                .is_some_and(|now| now.master <= device.level + TOLERANCE);
+            if !self.lower(render) && !low {
+                self.lane_gain.held = Some(gain_at(device.level));
+            }
+            return;
+        }
+        self.lane_gain.on = Some(pair);
+        self.lane_gain.silent = 0;
+        let Some(real) = real else {
+            // Taken to be up.
+            self.lane_gain.make_up_for(0.0);
             return;
         };
-        let low = |level: &EndpointLevel| level.master <= last + TOLERANCE;
-        let mut now = self.system.endpoint_level(&plan.capture);
-        if let Some(level) = now.as_ref().filter(|level| !low(level))
-            && !self.the_original_runs()
+        if self.may_raise(capture, render) && (real.below() >= -SAME || self.raise(render)) {
+            self.lane_gain.make_up_for(real.below().max(0.0));
+            return;
+        }
+        self.lower(render);
+        self.make_up_as_it_stands(render);
+        if self.lane_gain.make_up.is_some() {
+            self.lane_gain.raising = Raising::InSilence;
+        }
+    }
+
+    /// The engine's beat: the record follows the sliders, and a levelled device that is not up goes
+    /// up in a silence.
+    pub(super) fn tend_levelled(&mut self, now: Instant) {
+        let due = self
+            .lane_gain
+            .kept_at
+            .is_none_or(|at| now >= at + KEEP_EVERY);
+        if self.lane_gain.moved && due {
+            self.lane_gain.kept_at = Some(now);
+            self.remember_lane_level();
+        }
+        let Some((capture, render)) = self.lane_gain.on.clone() else {
+            return;
+        };
+        if self.lanes.output.stream.is_none() {
+            return;
+        }
+        match self.lane_gain.raising {
+            Raising::InSilence if self.lane_gain.silent >= SILENT_BEATS => {
+                let up_to_it = self.may_raise(&capture, &render) && !self.the_original_runs();
+                if up_to_it {
+                    self.lane_gain.make_up = None;
+                    self.follow_volume(DeviceDirection::Output);
+                }
+                if up_to_it && self.lane_is_at(&capture) {
+                    let beside = if self.is_bluetooth(&render) {
+                        BLUETOOTH_PLAYS_OUT
+                    } else {
+                        Duration::ZERO
+                    };
+                    self.lane_gain.raising = Raising::At(now + self.queued() + PLAYS_OUT + beside);
+                } else {
+                    self.not_now(&render);
+                }
+            }
+            Raising::At(due) if now >= due => {
+                if self.lane_is_at(&capture) && self.may_raise(&capture, &render) {
+                    self.lane_gain.raising = Raising::No;
+                    self.raise(&render);
+                    // One that did not take it stays as it is until the lane comes again.
+                    self.make_up_as_it_stands(&render);
+                    self.follow_volume(DeviceDirection::Output);
+                } else {
+                    self.not_now(&render);
+                }
+                self.real_levels_changed(now);
+            }
+            _ => {}
+        }
+    }
+
+    /// The lane makes up for the real device `render` as it stands; one not to be read may be up.
+    fn make_up_as_it_stands(&mut self, render: &str) {
+        let stands = self.level_of(render).map_or(0.0, |now| now.below());
+        self.lane_gain.make_up_for(stands);
+    }
+
+    /// The real device stays where it is for some more seconds.
+    fn not_now(&mut self, render: &str) {
+        self.make_up_as_it_stands(render);
+        self.lane_gain.raising = Raising::InSilence;
+        self.lane_gain.silent = NOT_NOW;
+        self.follow_volume(DeviceDirection::Output);
+    }
+
+    /// Whether the lane plays no louder than its virtual device `capture` has it.
+    fn lane_is_at(&mut self, capture: &str) -> bool {
+        self.level_of(capture)
+            .is_some_and(|level| self.lane_has_followed(&level))
+    }
+
+    /// How long what the lane's ring holds plays.
+    fn queued(&self) -> Duration {
+        self.lanes
+            .output
+            .stream
+            .as_ref()
+            .map_or(Duration::ZERO, |stream| {
+                let rate = stream.opened().format.rate.max(1);
+                let fill = stream.shared().fill.load(Ordering::Relaxed).min(rate);
+                Duration::from_secs_f64(f64::from(fill) / f64::from(rate))
+            })
+    }
+
+    /// Whether the slider went up by much at once on a levelled device: the original FxSound may have
+    /// started (module docs).
+    pub(super) fn slider_jumped(&self) -> bool {
+        let lane = &self.lanes.output;
+        let asked = lane.volume.as_ref().and_then(|volume| volume.gain());
+        let (Some(asked), Some(stream)) = (asked, lane.stream.as_ref()) else {
+            return false;
+        };
+        self.lane_gain.on.is_some()
+            && self.is_driver(&stream.plan().capture)
+            && self.lane_gain.made_up(asked) > stream.shared().gain() * 1.5
+    }
+
+    /// The virtual device asks for `gain`, and the lane plays at `now`: what it is to play at, if it
+    /// follows.
+    pub(super) fn gain_for(&mut self, gain: f32, now: f32) -> Option<f32> {
+        if self.original.is_some()
+            && self.lane_gain.on.is_some()
+            && self.lane_gain.made_up(gain) > now
         {
-            let write = LevelWrite::Master(last.max(level.lowest));
-            let written = self.system.set_endpoint_level(&plan.capture, &write);
-            log::info!(
-                "output lane: the virtual device's level carried over, {:.1} -> {:.1} dB \
-                 ({written:?})",
-                level.master,
-                last
-            );
-            now = self.system.endpoint_level(&plan.capture);
-            if let Some(level) = now.as_ref().filter(|level| low(level)) {
-                self.keep_the_lane_s_level(&plan.capture, level.scalar);
+            return None;
+        }
+        self.raise_by_the_rest(gain);
+        Some(self.lane_gain.read(gain))
+    }
+
+    /// Where `gain` is more than the lane can make up for, the real device goes up by the rest.
+    fn raise_by_the_rest(&mut self, gain: f32) {
+        self.lane_gain.moved = true;
+        let (Some(over), Some((_, render))) =
+            (self.lane_gain.over(gain), self.lane_gain.on.clone())
+        else {
+            return;
+        };
+        let (Some(device), Some(real)) = (self.levelled_device(&render), self.level_of(&render))
+        else {
+            return;
+        };
+        let write = real.at(
+            (real.below() + over).min(0.0),
+            &real.balance(&device.balance),
+        );
+        let written = self.system.set_endpoint_level(&render, &write);
+        let Some(now) = self.level_of(&render) else {
+            return;
+        };
+        if written.is_err() {
+            log::warn!("output lane: {render} does not follow the slider ({written:?})");
+        }
+        self.lane_gain.make_up_for(now.below());
+        if self.lane_gain.make_up.is_none() {
+            self.lane_gain.raising = Raising::No;
+        }
+    }
+
+    /// The real device's volume has changed. One the lane makes up for, moved by somebody else, has
+    /// the slider move along.
+    pub(super) fn real_device_moved(&mut self) {
+        self.lane_gain.moved = true;
+        let (Some(make_up), Some((capture, render))) =
+            (self.lane_gain.make_up, self.lane_gain.on.clone())
+        else {
+            return;
+        };
+        let (Some(real), Some(level)) = (self.level_of(&render), self.level_of(&capture)) else {
+            return;
+        };
+        let stands = real.below();
+        if (stands - self.lane_gain.stood).abs() <= SAME {
+            return;
+        }
+        let lane = (full(level.master) + make_up).min(0.0);
+        let heard = if real.scalar <= 0.0 {
+            BOTTOM
+        } else {
+            (stands + lane).clamp(BOTTOM, 0.0)
+        };
+        self.lane_gain.stood = stands;
+        if self.set_virtual_device(&capture, heard) {
+            self.lane_gain.make_up_for(stands);
+            self.follow_volume(DeviceDirection::Output);
+        }
+    }
+
+    /// The user ends it for the real device `id` ([`UiToAudio::StopLevelling`]).
+    pub(super) fn stop_levelling(&mut self, id: &str, now: Instant) {
+        let outcome = self.end_levelling(id);
+        log::info!("output lane: {id} no longer to be levelled: {outcome:?}");
+        self.follow_volume(DeviceDirection::Output);
+        self.real_levels_changed(now);
+        self.virtual_levels_changed(now);
+        let label = self.label_of(id);
+        self.notify(AudioToUi::Levelled { label, outcome });
+    }
+
+    /// The real device goes down to what is heard, and only then the virtual one to 100 %.
+    fn end_levelling(&mut self, id: &str) -> Levelled {
+        let running = self.lanes.output.stream.as_ref().filter(|stream| {
+            stream.plan().render == id && !stream.has_ended() && self.is_levelled(id)
+        });
+        let Some(capture) = running.map(|stream| stream.plan().capture.clone()) else {
+            return Levelled::NotStopped;
+        };
+        if self.levelling.is_some() || self.the_original_runs() {
+            return Levelled::NotStopped;
+        }
+        if self.lane_gain.held.is_some() {
+            return Levelled::NotStopped;
+        }
+        // Without a pair, the two devices are as before "Level" already.
+        if self.lane_gain.on.is_some() {
+            self.remember_lane_level();
+            if !self.lower(id) {
+                return Levelled::NotStopped;
+            }
+            self.make_up_as_it_stands(id);
+            if !self.set_virtual_device(&capture, 0.0) {
+                // Down, and the lane makes up for it: as loud as it was.
+                self.lane_gain.raising = Raising::InSilence;
+                return Levelled::NotStopped;
             }
         }
-        if let Some(level) = now.filter(low) {
-            let gain = super::com::gain_of(level.muted, level.scalar, level.master);
-            self.lane_gain.last = Some((plan.capture.clone(), plan.render.clone(), gain));
-            self.keep(kept);
-        } else {
-            self.lane_gain.held = Some(gain_at(last));
-        }
+        self.lane_gain.leave();
+        let mut kept = self.levels.levelled.clone().unwrap_or_default();
+        kept.devices.retain(|device| device.id != id);
+        self.keep((!kept.devices.is_empty()).then_some(kept));
+        Levelled::Stopped
     }
 
     /// The gain the output lane starts at on `plan`'s devices, its virtual device's level asking for
@@ -561,17 +1102,16 @@ impl<S: System> Engine<S> {
             return self.lane_gain.read(gain);
         }
         self.lane_gain.again = READ_AGAIN;
-        let kept = self.levels.levelled.as_ref();
-        let kept = kept.and_then(|kept| kept.level(&plan.render));
+        let kept = self.levelled_device(&plan.render);
+        let kept = kept.map(|device| self.lane_gain.made_up(gain_at(device.level)));
         // What it played at to another real device says nothing for a levelled one.
-        let last = self.lane_gain.last.as_ref().filter(|(endpoint, real, _)| {
-            *endpoint == plan.capture && (kept.is_none() || *real == plan.render)
-        });
+        let last = self.lane_gain.last.as_ref();
+        let last = last.filter(|(endpoint, _)| *endpoint == plan.capture);
         let gain = self
             .lane_gain
             .held
-            .or(last.map(|(_, _, gain)| *gain))
-            .or(kept.map(gain_at))
+            .or(kept)
+            .or(last.map(|(_, gain)| *gain))
             .unwrap_or(1.0);
         log::warn!(
             "output lane: the virtual device's level cannot be read; starting at {:.0} %",

@@ -6,7 +6,7 @@
 //! Once `crossfx_sink` is the session default it *is* the control every desktop slider, the volume
 //! keys and `wpctl` move (`docs/spec/12-audio-io.md` §19.7): they write the node's `Props`. The
 //! real device's volume is never touched by the Linux engine, this module included. (The Windows
-//! engine writes one only for the user's click on "Level": `wasapi/levelling.rs`.)
+//! engine writes that of a device the user had levelled: `wasapi/levelling.rs`.)
 //!
 //! # Per target
 //!

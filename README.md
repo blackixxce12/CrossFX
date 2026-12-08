@@ -404,14 +404,13 @@ the virtual device and the real device's own volume applies on top of it: the sl
 speakers at 20 % is 20 %, whatever Windows shows. Below 50 % CrossFX says "It is quieter than
 Windows shows: …" with two buttons, and Settings > Audio has **Level** too. **Level** sets the real
 device to its full level and lowers Windows' slider by as much, so that what you hear stays as loud
-as it is and the slider tells the truth from then on; it is the only time CrossFX writes a real
-device's volume, and only when you press it. **Leave it** keeps the device as it is until its
-volume is 50 % or more. The real device stays at its full level, so without CrossFX the sound there
-is much louder: pause what plays **before** you close CrossFX, update or uninstall it or turn its
-processing off, and turn the volume down before you play on. After a crash, and from a program that
-plays straight to that device, the sound is that loud at once. If that worries you, use **Leave it**.
-When the sound comes back to a leveled device from another one, Windows' slider goes down to where it
-last stood there, if it stands higher, and never up.
+as it is and the slider tells the truth from then on. CrossFX then keeps that device's volume, and no
+other device's, in line with Windows' slider: when you close CrossFX, turn its processing off or move
+the sound to another device, and after a crash, the device first gets the volume you hear, and at the
+next start CrossFX takes over the volume it finds there. While CrossFX plays to it, the device itself
+is at its full level, so a program that plays straight to it is louder. **Stop** in Settings > Audio
+ends this: the device gets the volume you hear, and Windows' slider goes to 100 %. **Leave it** keeps
+the device as it is until its volume is 50 % or more.
 Level does nothing while another program plays straight to that device, and says so, nor while the
 original FxSound runs. A Bluetooth headset that sets its volume itself gets **Open Windows settings**
 in place of Level, because Windows does not know how loud such a headset really plays. Linux has no

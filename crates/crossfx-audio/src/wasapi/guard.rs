@@ -6,18 +6,19 @@
 //! claimed-defaults record (`record`) still names the endpoint a lane held them on, and the
 //! guard runs the start-up repair once, here: every default left on a virtual endpoint goes back
 //! to the device the rules remember, the settings' remembered defaults among them, as the next
-//! start of CrossFX would have done (`Engine::repair_once`). Nothing else of the engine
+//! start of CrossFX would have done (`Engine::repair_once`). A real device the user had levelled, still
+//! at the full level CrossFX gave it, is first lowered to what was heard (`levelling`). Nothing else of the engine
 //! runs: no lane is attached, no stream opened, no default claimed.
 //!
 //! A clean exit hands every claim back and strikes it from the record, so a record with a claim
 //! in it is what tells the guard there is something to repair; the user's own cable defaults the
 //! record keeps besides are no claim.
 
-use super::{AudioError, StartOptions, com, original, record};
+use super::{AudioError, StartOptions, com, level, original, record};
 use crate::per_direction::PerDirection;
 
-/// Whether CrossFX's record of the defaults it holds names an endpoint for either lane: what a
-/// run that ended without handing back leaves. Read only.
+/// Whether a run ended without handing back: CrossFX's record of the defaults it holds names an
+/// endpoint for either lane, or a real device the user had levelled is up (`levelling`). Read only.
 #[must_use]
 pub fn record_holds_claims() -> bool {
     record::Record::of_user()
@@ -25,6 +26,10 @@ pub fn record_holds_claims() -> bool {
         .claimed
         .iter()
         .any(|(_, endpoint)| endpoint.is_some())
+        || level::LevelFile::of_user()
+            .read()
+            .levelled
+            .is_some_and(|levelled| levelled.one_is_up())
 }
 
 /// Whether the original FxSound runs now: a process called `FxSound.exe`, in any case and any

@@ -27,15 +27,18 @@ it writes stays readable by 1.1.1: every new key is written only when it is set.
   the first sound that starts a minute or more later. "Level" lowers the virtual device by what
   the real one gains, lets the sound made at the old volume play out and sets the real device to
   its full level, so that what you hear stays as loud as it is, after a short dip, and Windows'
-  slider sets the whole volume from then on. "Leave it" keeps that device as it is until its
-  volume is 50 % or more. **The real device stays at its full level, so without CrossFX the sound
-  there is much louder:** pause what plays before you close CrossFX, update it or turn its
-  processing off, and turn the volume down before you play on. After a crash, and from a program
-  that plays straight to that device, the sound is that loud at once. CrossFX remembers where
-  Windows' slider stood for each leveled device: when the sound comes back to it from another
-  device, or in another sound mode, the slider goes down to that place first if it stands higher,
-  and never up. "Level" is the only thing CrossFX ever does to a real device's volume, and only
-  when you press it. It does nothing while another program plays straight to that device, and says
+  slider sets the whole volume from then on. CrossFX then keeps that device's volume in line with
+  Windows' slider: before it closes, is updated, has its output switched off, moves to another
+  device or makes way for the original FxSound, it sets the device to what you hear, and after a
+  crash the guard process does; at the next start it takes over the volume the device has then,
+  without a jump. While music already plays straight to the device, it stays at that volume and goes
+  to its full level in the next pause; what you hear is the same. A device unplugged while it played
+  is turned down when it is connected again and CrossFX runs. While CrossFX plays to it, the device
+  itself is at its full level, so a program that plays straight to it is louder. Settings > Audio
+  says which device CrossFX keeps, with the button "Stop": the device gets the volume you hear,
+  Windows' slider goes to 100 %, and the device is left alone. CrossFX writes the volume of no other
+  real device, and never a mute. "Leave it" keeps a device as it is until its volume is 50 % or
+  more. "Level" does nothing while another program plays straight to that device, and says
   so, nor while the original FxSound runs. A Bluetooth headset that sets its volume itself gets
   "Open Windows settings" in place of "Level": Windows does not know how loud such a headset really
   plays. A device you turn down while CrossFX plays there is told of in the window only, never as a

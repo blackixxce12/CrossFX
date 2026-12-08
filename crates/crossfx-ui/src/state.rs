@@ -103,14 +103,21 @@ pub const QUIET_OUTPUT: &str = "It is quieter than Windows shows: %s is at %s.";
 pub const LEVEL_BUTTON: &str = "Level";
 /// What [`LEVEL_BUTTON`] does, on hover.
 pub const LEVEL_NOTE: &str = "What you hear stays as loud as it is, and Windows' slider then sets \
-                              the whole volume. The device itself goes to its full level and stays \
-                              there: without CrossFX, after a crash too, and from programs that \
-                              play straight to it, sound is much louder.";
+                              the whole volume. While CrossFX plays to the device, the device \
+                              itself is at its full level, and programs that play straight to it \
+                              are louder; when CrossFX closes, the device gets the volume you hear.";
 /// The button that keeps it as it is.
 pub const LEAVE_QUIET_BUTTON: &str = "Leave it";
-/// [`LEVEL_BUTTON`] did it.
-pub const LEVELLED: &str = "Done. %s is at its full level: pause the sound before you close \
-                            CrossFX, and turn the volume down before you play on.";
+/// [`LEVEL_BUTTON`] did it; Settings > Audio says so of the device from then on.
+pub const KEPT_OUTPUT: &str = "CrossFX keeps the volume of %s in line with Windows' slider.";
+/// The button beside it that ends it.
+pub const STOP_LEVELLING_BUTTON: &str = "Stop";
+/// What [`STOP_LEVELLING_BUTTON`] does, on hover.
+pub const STOP_LEVELLING_NOTE: &str = "The device gets the volume you hear now, and Windows' \
+                                       slider goes to 100%. After that CrossFX leaves the \
+                                       device's volume alone.";
+/// [`STOP_LEVELLING_BUTTON`] did it.
+pub const LEVELLING_STOPPED: &str = "CrossFX no longer changes the volume of %s.";
 /// It would take a level below what the virtual device has.
 pub const LEVEL_TOO_QUIET: &str =
     "Windows' slider does not go low enough to level %s. Nothing was changed.";
@@ -118,7 +125,7 @@ pub const LEVEL_TOO_QUIET: &str =
 pub const LEVEL_IN_USE: &str =
     "Another program plays straight to %s and would become much louder. Nothing was changed.";
 /// A device refused, or somebody moved a level meanwhile.
-pub const LEVEL_FAILED: &str = "The volume could not be leveled.";
+pub const LEVEL_FAILED: &str = "The volume could not be changed.";
 
 /// The notice that the real device labelled `device` is low, at `percent`.
 #[must_use]
@@ -129,14 +136,21 @@ pub fn quiet_notice(device: &str, percent: u8) -> String {
     )
 }
 
-/// What is said of a click on [`LEVEL_BUTTON`] for the device labelled `device`.
+/// What Settings > Audio says of the levelled device labelled `device`.
+#[must_use]
+pub fn kept_output(device: &str) -> String {
+    tr_args(KEPT_OUTPUT, &[device])
+}
+
+/// What is said of a click on [`LEVEL_BUTTON`] or [`STOP_LEVELLING_BUTTON`] for the device labelled `device`.
 #[must_use]
 pub fn levelled_notice(outcome: Levelled, device: &str) -> String {
     match outcome {
-        Levelled::Done => tr_args(LEVELLED, &[device]),
+        Levelled::Done => kept_output(device),
+        Levelled::Stopped => tr_args(LEVELLING_STOPPED, &[device]),
         Levelled::TooQuiet => tr_args(LEVEL_TOO_QUIET, &[device]),
         Levelled::InUse => tr_args(LEVEL_IN_USE, &[device]),
-        Levelled::Failed => tr(LEVEL_FAILED),
+        Levelled::Failed | Levelled::NotStopped => tr(LEVEL_FAILED),
     }
 }
 

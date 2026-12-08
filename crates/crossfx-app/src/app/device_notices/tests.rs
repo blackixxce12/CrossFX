@@ -570,6 +570,7 @@ fn low(label: &str, percent: u8, found: Option<quiet_output::Found>) -> Option<R
         quiet: quiet_output::Quiet {
             low: percent < quiet_output::LOW_BELOW,
             by_hand: false,
+            kept: percent >= quiet_output::LOW_BELOW,
             tell: found,
             enough: percent >= quiet_output::LOW_BELOW,
         },
@@ -670,8 +671,8 @@ fn level_is_asked_of_the_engine_and_what_came_of_it_is_said() {
     for (outcome, said, offered) in [
         (Levelled::InUse, "Another program plays straight to", true),
         (Levelled::TooQuiet, "does not go low enough", true),
-        (Levelled::Failed, "could not be leveled", true),
-        (Levelled::Done, "Done. ", false),
+        (Levelled::Failed, "could not be changed", true),
+        (Levelled::Done, "CrossFX keeps the volume of", false),
     ] {
         if outcome == Levelled::Done {
             hear(&mut app, low(SPEAKERS, 100, None));
@@ -687,8 +688,37 @@ fn level_is_asked_of_the_engine_and_what_came_of_it_is_said() {
         );
         let now = Instant::now();
         let row = app.quiet_output_row(now).expect("a row");
-        assert!(row.text.contains(said) && row.level.is_some() == offered);
-        assert_eq!(app.quiet_output_row(now + LEVELLED_ROW).is_some(), offered);
+        assert!(row.text.contains(said) && row.level == Some(id.clone()));
+        assert_eq!(row.kept, !offered, "Stop in the place of Level");
+        let later = app.quiet_output_row(now + LEVELLED_ROW).expect("a row");
+        assert_eq!(later.text == quiet_text(20), offered);
     }
     assert!(told(&app).is_empty(), "levelled: to be told of again");
+
+    // "Stop" counts as "Leave it" once it is done, and only then.
+    for (outcome, said) in [
+        (Levelled::NotStopped, "could not be changed"),
+        (Levelled::Stopped, "no longer changes the volume of"),
+    ] {
+        app.stop_levelling(id.clone());
+        if let Some(AudioLink::Fake(engine)) = &app.engine {
+            assert!(
+                engine
+                    .take_sent()
+                    .contains(&UiToAudio::StopLevelling(id.clone()))
+            );
+        }
+        app.receive(AudioToUi::Levelled {
+            label: SPEAKERS.to_owned(),
+            outcome,
+        });
+        assert!(up(&app).is_some_and(|up| up.contains(said)));
+        let left = app.settings.quiet_devices.contains(&id);
+        assert_eq!(left, outcome == Levelled::Stopped);
+    }
+    hear(
+        &mut app,
+        low(SPEAKERS, 20, Some(quiet_output::Found::TurnedDown)),
+    );
+    assert!(!up(&app).is_some_and(|up| up == quiet_text(20)));
 }

@@ -5,7 +5,8 @@
 //! tells why). With the slider at 100 % and the speakers at 20 % everything is quiet, and only
 //! Windows' sound settings say why. CrossFX says so, and offers to level the two: the user's click
 //! moves the real device's attenuation over to the virtual device (the Windows engine's
-//! `levelling`), the one time CrossFX writes a real device's volume.
+//! `levelling`). From then on CrossFX keeps that device's volume in line with the slider, until the
+//! user stops it. It never writes another real device's.
 //!
 //! [`Watch`] decides, on the engine's control thread. Low is a slider below [`LOW_BELOW`] with more
 //! than [`FULL_WITHIN`] decibels left to raise it by; a device that is muted or at 0 % is the other
@@ -87,6 +88,8 @@ pub struct Quiet {
     /// CrossFX cannot level it: a Bluetooth headset sets its volume itself, by a curve Windows does
     /// not know. Windows' settings are offered instead.
     pub by_hand: bool,
+    /// The user had it levelled: CrossFX keeps its volume in line with Windows' slider.
+    pub kept: bool,
     /// There is something to tell of it, and whether the lane found the device so. One somebody
     /// turned down is never a desktop notification.
     pub tell: Option<Found>,
@@ -212,6 +215,7 @@ impl Watch {
         Quiet {
             low,
             by_hand: false,
+            kept: false,
             tell: self
                 .low
                 .filter(|_| low && self.telling)
@@ -296,7 +300,7 @@ impl Telling {
     }
 }
 
-/// How "Level" ended ([`crate::messages::AudioToUi::Levelled`]).
+/// How "Level", or "Stop" for a levelled device, ended ([`crate::messages::AudioToUi::Levelled`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Levelled {
     /// What is heard is as it was, and the real device is at its full level.
@@ -307,6 +311,10 @@ pub enum Levelled {
     InUse,
     /// A device refused or somebody moved a level meanwhile.
     Failed,
+    /// The real device is at what is heard, the virtual one at 100 %, and CrossFX writes neither.
+    Stopped,
+    /// A device refused. What is heard is as it was, and the device is still levelled.
+    NotStopped,
 }
 
 #[cfg(test)]

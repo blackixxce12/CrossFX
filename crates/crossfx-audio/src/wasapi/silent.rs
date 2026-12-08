@@ -66,8 +66,8 @@ impl<S: System> Engine<S> {
             by_hand: self.is_bluetooth(id) && volume.as_ref().is_some_and(|volume| volume.own()),
             volume,
         };
-        self.quiet_output
-            .lane(now, id, real.standing(), virtual_device);
+        let standing = self.standing(&real);
+        self.quiet_output.lane(now, id, standing, virtual_device);
         self.real_output = Some(real);
     }
 
@@ -87,10 +87,23 @@ impl<S: System> Engine<S> {
     }
 
     pub(super) fn real_levels_changed(&mut self, now: Instant) {
+        self.real_device_moved();
         if let Some(real) = self.real_output.as_mut() {
             let levels = real.volume.as_ref().and_then(|volume| volume.levels());
             real.watch.real(now, levels);
-            self.quiet_output.real(now, real.standing());
+        }
+        if let Some(real) = self.real_output.as_ref() {
+            let standing = self.standing(real);
+            self.quiet_output.real(now, standing);
+        }
+    }
+
+    /// A levelled device the lane makes up for is not low: what is heard is what the slider says.
+    fn standing(&self, real: &RealDevice) -> Standing {
+        if self.lane_makes_up() {
+            Standing::Enough
+        } else {
+            real.standing()
         }
     }
 
@@ -113,6 +126,7 @@ impl<S: System> Engine<S> {
             (self.real_output.as_mut(), self.lanes.output.stream.as_ref())
         {
             let peak = stream.shared().take_peak();
+            self.lane_gain.heard(peak);
             real.watch.beat(now, peak);
             self.quiet_output.beat(now, peak);
         }
@@ -128,6 +142,7 @@ impl<S: System> Engine<S> {
             audible: real.watch.audible(),
             quiet: crossfx_core::quiet_output::Quiet {
                 by_hand: real.by_hand,
+                kept: self.is_levelled(&real.id),
                 ..self.quiet_output.quiet()
             },
         });

@@ -369,6 +369,9 @@ impl System for Fake {
         self.defaults
             .get_mut(direction)
             .set(role, Some(id.to_owned()));
+        if direction == OUT && role == Role::Multimedia {
+            self.mixer.lock().expect("the mixer").default_is(id);
+        }
         self.did(Did::SetDefault(direction, id.to_owned(), role));
         Ok(())
     }
@@ -436,6 +439,10 @@ impl System for Fake {
         let outcome = Arc::new(std::sync::Mutex::new(Outcome::Stopped));
         *self.ended.get_mut(plan.direction) = Some((Arc::clone(&ended), Arc::clone(&outcome)));
         let shared = Arc::new(StreamShared::new(system_mute, gain));
+        if plan.direction == OUT {
+            let lane = (plan.render.clone(), Arc::downgrade(&shared));
+            self.mixer.lock().expect("the mixer").lane = Some(lane);
+        }
         if plan.echo.is_some() {
             shared.far.set_state(self.far_state);
         }
@@ -622,7 +629,11 @@ impl System for Fake {
         id: &str,
         write: &super::levelling::LevelWrite,
     ) -> Result<(), AudioError> {
-        self.mixer.lock().expect("the mixer").write(id, write)
+        let mut mixer = self.mixer.lock().expect("the mixer");
+        mixer.moment(&self.levels);
+        let written = mixer.write(id, write);
+        mixer.moment(&self.levels);
+        written
     }
 
     fn fxsound_levels(&mut self) -> level::Levels {
@@ -632,6 +643,7 @@ impl System for Fake {
     fn keep_fxsound_levels(&mut self, levels: &level::Levels) {
         self.levels = levels.clone();
         self.levels_kept += 1;
+        self.mixer.lock().expect("the mixer").moment(levels);
     }
 }
 

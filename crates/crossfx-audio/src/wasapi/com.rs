@@ -784,7 +784,7 @@ impl Device {
     }
 
     /// Set the endpoint's volume, with CrossFX's own event context. Only ever called by
-    /// `super::levelling`: for a real device, only for the user's click on "Level".
+    /// `super::levelling`: of the real devices, for those the user had levelled.
     ///
     /// # Errors
     /// When the endpoint has no volume control, or refuses a level: some channels may be set then.

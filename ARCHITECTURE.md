@@ -863,8 +863,8 @@ more later. The notice follows the silent one's rules (`quiet:<device label>` in
 `Settings::device_notices`) and has two buttons. "Leave it" puts the endpoint ID into
 `Settings::quiet_devices` until the device is at 50 % or more.
 
-"Level" (`wasapi/levelling.rs`) is the only place where CrossFX writes a real device's volume, and
-only on that click. In decibels, the virtual device takes what the real one gains on its way to its
+"Level" (`wasapi/levelling.rs`) has CrossFX keep that device's volume in line with Windows' slider.
+It writes the volume of no other real device, and never a mute. In decibels, the virtual device takes what the real one gains on its way to its
 full level (0 dB, or its highest below that). The virtual device is lowered first and read back, the
 lane's gain follows, what was made at the old gain plays out (a quarter of a second beside the ring's
 fill, 0.35 s more over Bluetooth), and only then is the real device raised, so no moment is more than
@@ -874,21 +874,29 @@ told. A Bluetooth device that applies its volume itself is never levelled: it at
 of its own, and the notice offers Windows' settings instead. The level left on the FxSound device is
 kept as CrossFX's own at once, for the rule above.
 
-Nothing is put back on the real device later. Once CrossFX is closed or has crashed, or the lane is
-off, Windows' default is the real device at its full level, and what plays there is louder by all it
-was raised; so is a program that plays straight to it. The button's tooltip, the notice after it and
-the README say so.
+A levelled device is up only while the lane plays there. Before the default is handed back, or the
+stream ended for another device, the device is lowered to what was heard (the two levels in
+decibels, its channels' distance kept) and read back. One that was unplugged meanwhile is lowered
+once it is listed again. The crash guard does the same before it gives the defaults back.
+`fxsound-level.toml` keeps for each levelled device how loud it was heard, where the device itself
+stands and its channels' distance (table `levelled`, there only after a "Level"), at most once a
+second while a slider moves and at every stop. It is written before a device goes up and after it
+came down, so a crash in between never leaves a device up that is said to be down. Only a device that
+stands where CrossFX left it is lowered; one somebody moved is theirs.
 
-While CrossFX runs, the attenuation stands on one virtual device. `fxsound-level.toml` keeps, for
-each levelled device, the level the virtual device had when the lane last played there, and the two
-devices the lane last played from and to (table `levelled`, there only after a "Level"). A lane that
-starts to a levelled device lowers the virtual one to that device's level first, and never raises it,
-unless the last lane had the same two devices: after another real device, for which Windows' slider
-may have been turned up, and after another virtual one (another sound mode, the fallback to the cable,
-an FxSound endpoint made anew). If the virtual device does not take the level or cannot be read, the
-lane does not follow it above that until its slider has been that low, and each start tries again. A
-stream that starts while its virtual device's level cannot be read plays at the last
-level known, and reads again on the engine's beat.
+A lane that starts to a levelled device takes the loudness from the device as it stands, or the level
+kept if it stands where CrossFX left it, up or down. The virtual device is set to that and read back.
+The real device goes up before the stream starts if Windows' default is on the virtual device already
+and nobody plays to the real one. Otherwise it stays down, the lane plays louder than the slider by
+the difference, which sounds the same, and the device goes up in the first silence. Until then the
+slider turned up further raises the real device, and the real device moved by hand moves the slider.
+If the virtual device does not take its level, the real one stays down. "Stop" in Settings > Audio
+(`UiToAudio::StopLevelling`) lowers the real device to what is heard, sets the virtual one to 100 %
+and forgets the device.
+
+A program that plays straight to a levelled device while the lane plays there is louder by all it was
+raised. A stream that starts while its virtual device's level cannot be read plays at the last level
+known, and reads again on the engine's beat.
 
 Linux has no such notice: the engine does not follow the real sink's volume.
 

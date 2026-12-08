@@ -220,8 +220,8 @@ when the sound started, and none while "Hide notifications" is on. It tells of e
 it says nothing, look at the device's own mute and volume in Windows' sound settings, or run
 "C:\Program Files\CrossFX\crossfx.exe" --status in a Command Prompt: it has a real_output line while
 the device is muted or at 0 %. Check also that the output device picked in CrossFX's window is the
-one you listen on. CrossFX never unmutes a real device, and changes its volume only when you press
-"Level" (below).
+one you listen on. CrossFX never unmutes a real device, and changes the volume only of a device you
+had leveled (below).
 
 QUIETER THAN WINDOWS SHOWS?
 
@@ -229,13 +229,14 @@ For the same reason the sound is quiet when the real device's own volume is low,
 of Windows shows. Below 50 % CrossFX says "It is quieter than Windows shows: …" with two buttons.
 "Level" keeps what you hear as loud as it is (it is quieter for a moment), sets the real device to
 its full level and lowers the slider of Windows by as much; from then on the slider tells the truth.
-The real device stays at its full level, so without CrossFX the sound there is much louder. Pause
-what plays BEFORE you close CrossFX, update or uninstall it or turn its processing off, and turn the
-volume down before you play on. After a crash, and from a program that plays straight to that device,
-the sound is that loud at once. When the sound comes back to a leveled device from another one, the
-slider of Windows goes down to where it last stood there, if it stands higher, and never up. "Leave
-it" keeps that device as it is until its volume is 50 % or more. Settings > Audio has "Level" too. It
-does nothing while another program plays straight to that device or while the original FxSound runs.
+CrossFX then keeps the volume of that device in line with the slider: when you close CrossFX, turn
+its processing off or move the sound to another device, and after a crash, the device first gets the
+volume you hear, and at the next start CrossFX takes over the volume it finds there. While CrossFX
+plays to it, the device itself is at its full level, so a program that plays straight to it is
+louder. "Stop" in Settings > Audio ends this: the device gets the volume you hear, and the slider of
+Windows goes to 100 %. "Leave it" keeps a device as it is until its volume is 50 % or more. Settings >
+Audio has "Level" too. It does nothing while another program plays straight to that device or while
+the original FxSound runs.
 A Bluetooth headset that sets its volume itself gets "Open Windows settings" in place of "Level":
 Windows does not know how loud such a headset really plays.
 
@@ -547,8 +548,8 @@ CrossFX сам не обновляется. Когда его окно появ�
 выполните в командной строке "C:\Program Files\CrossFX\crossfx.exe" --status: пока у устройства
 выключен звук или громкость 0 %, в ответе есть строка real_output. Проверьте также, что в окне
 CrossFX выбрано то устройство вывода, на котором вы слушаете. CrossFX никогда не
-включает и не выключает звук настоящего устройства, а его громкость меняет только по кнопке
-«Выровнять» (см. ниже).
+включает и не выключает звук настоящего устройства, а громкость меняет только у того, которое
+вы выровняли (см. ниже).
 
 ЗВУК ТИШЕ, ЧЕМ ПОКАЗЫВАЕТ WINDOWS?
 
@@ -556,15 +557,16 @@ CrossFX выбрано то устройство вывода, на которо
 ползунок Windows. Если она ниже 50 %, CrossFX пишет «Звук тише, чем показывает Windows: …» и
 показывает две кнопки. «Выровнять» оставляет громкость на слух прежней (на мгновение звук станет
 тише), ставит настоящее устройство на полную громкость и на столько же опускает ползунок Windows:
-дальше он показывает правду. Настоящее устройство останется на полной громкости, поэтому без CrossFX
-звук на нём будет намного громче. Поставьте звук на паузу ДО того, как закрыть, обновить или удалить
-CrossFX либо выключить в нём обработку, и убавьте громкость, прежде чем продолжить. После сбоя CrossFX
-и в программах, которые играют прямо на этом устройстве, звук станет таким громким сразу. Когда
-звук возвращается на выровненное устройство с другого, ползунок Windows опускается туда, где он стоял
-для этого устройства в последний раз, если сейчас он выше; вверх CrossFX его не двигает. «Оставить
-так» оставляет это устройство как есть, пока его громкость не станет 50 % или больше. Кнопка
-«Выровнять» есть и в «Настройки > Аудио». Она ничего не меняет, пока другая программа играет прямо на
-этом устройстве или работает оригинальный FxSound. Для Bluetooth-наушников, которые регулируют
+дальше он показывает правду. После этого CrossFX сам согласует громкость этого устройства с ползунком:
+когда вы закрываете CrossFX, выключаете в нём обработку или переводите звук на другое устройство, а
+также после сбоя устройство сначала получает ту громкость, которую вы слышите, а при следующем запуске
+CrossFX подхватывает громкость, которая на нём стоит. Пока CrossFX играет на это устройство, его
+собственная громкость полная, поэтому программы, которые играют прямо на нём, звучат громче. Кнопка
+«Прекратить» в «Настройки > Аудио» это отменяет: устройство получает громкость, которую вы слышите, а
+ползунок Windows встаёт на 100 %. «Оставить так» оставляет устройство как есть, пока его громкость не
+станет 50 % или больше. Кнопка «Выровнять» есть и в «Настройки > Аудио». Она ничего не меняет, пока
+другая программа играет прямо на этом устройстве или работает оригинальный FxSound. Для
+Bluetooth-наушников, которые регулируют
 громкость сами, вместо «Выровнять» показывается «Открыть параметры Windows»: Windows не знает,
 насколько громко такие наушники играют на самом деле.
 

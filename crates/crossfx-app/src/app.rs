@@ -5906,6 +5906,7 @@ impl App {
                 state.device_effects = self.device_effects_pane();
             }
             A::LevelOutput(device) => self.level_output(device.clone()),
+            A::StopLevelling(device) => self.stop_levelling(device.clone()),
             A::OpenWindowsSettings(device, direction) => {
                 self.open_windows_settings(device, *direction);
             }

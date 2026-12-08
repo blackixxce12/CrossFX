@@ -733,7 +733,7 @@ impl Default for Meters {
 /// speakers got after an unplug — the original's #615, and a hearing-safety bug rather than a
 /// preference. Remembering the node's volume *per target* is what lets a new pair come up at the
 /// level the user last chose for that device. The real device's own volume is never touched here
-/// (Linux); on Windows it is written only for the user's click, [`UiToAudio::LevelOutput`].
+/// (Linux); on Windows only that of a device the user had levelled, [`UiToAudio::LevelOutput`].
 ///
 /// Travels both ways — reported by the engine as [`AudioToUi::TargetVolume`] when the node's
 /// `Props` change, handed back when the engine starts (`crossfx_audio::StartOptions`) — and is
@@ -939,10 +939,13 @@ pub enum UiToAudio {
     ReadDeviceEffects(u64),
     /// "Level", for the real output device with this name: move its attenuation over to the
     /// virtual device, so that it is heard as loud as before and Windows' slider tells how loud
-    /// that is ([`crate::quiet_output`]). Sent only for the user's click: nothing else has a real
-    /// device's volume written. Answered by [`AudioToUi::Levelled`]. Windows only; ignored on
-    /// Linux.
+    /// that is ([`crate::quiet_output`]). From then on the engine keeps that device's volume in line
+    /// with the slider, and no other's. Sent only for the user's click. Answered by
+    /// [`AudioToUi::Levelled`]. Windows only; ignored on Linux.
     LevelOutput(String),
+    /// End that for the real output device with this name: it gets what is heard, and the virtual
+    /// device goes to 100 %. Answered by [`AudioToUi::Levelled`]. Windows only; ignored on Linux.
+    StopLevelling(String),
     /// Attach the lane of `direction` to this device (`node.name`) and enable it: in front of an
     /// output as a virtual sink, or behind an input as a virtual source. Never touches the other
     /// lane — picking a microphone while the speakers are being processed leaves the speakers
@@ -1202,7 +1205,7 @@ pub enum AudioToUi {
     /// ([`crate::quiet_output`]). Windows only. Sent whenever it changes;
     /// `None` once the lane no longer plays there.
     RealOutput(Option<crate::silent_output::RealOutput>),
-    /// How a [`UiToAudio::LevelOutput`] ended, and the real device's label (Windows only).
+    /// How a [`UiToAudio::LevelOutput`] or [`UiToAudio::StopLevelling`] ended, and the real device's label (Windows only).
     Levelled {
         label: String,
         outcome: crate::quiet_output::Levelled,

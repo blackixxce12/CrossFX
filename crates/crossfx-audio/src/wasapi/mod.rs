@@ -806,7 +806,7 @@ pub(crate) trait System {
     /// The volume of the playback endpoint `id` in full, only read: `None` when it cannot be.
     fn endpoint_level(&mut self, id: &str) -> Option<levelling::EndpointLevel>;
     /// Set the volume of the playback endpoint `id`, never its mute: only by [`levelling`], and a real
-    /// one's only for the user's click on "Level".
+    /// one's only where the user had it levelled.
     ///
     /// # Errors
     /// When the endpoint refuses; some of its channels may have been set.
@@ -1827,7 +1827,7 @@ pub(crate) struct Engine<S: System> {
     quiet_output: crossfx_core::quiet_output::Watch,
     /// A "Level" between its two writes ([`levelling`]).
     levelling: Option<levelling::Pending>,
-    /// What the output lane's gain is held to ([`levelling`], "Another virtual device").
+    /// What the output lane's gain is held to ([`levelling`], "Coming").
     lane_gain: levelling::LaneGain,
     /// What the GUI was last told of it ([`AudioToUi::RealOutput`]).
     real_output_told: Option<RealOutput>,
@@ -2072,6 +2072,10 @@ impl<S: System> Engine<S> {
                 );
                 self.connection_error = None;
                 self.endpoint_retry = None;
+                // One that is back, or that a run before this one left up: before anything plays
+                // there ([`levelling`], "Leaving").
+                let staying = self.lane_stays_on();
+                self.leave_levelled(staying.as_deref());
             }
             Err(error) => {
                 let attempts = self.endpoint_retry.map_or(0, |(attempts, _)| attempts);
@@ -2652,6 +2656,7 @@ impl<S: System> Engine<S> {
             UiToAudio::WatchBrowsers(watch) => self.watch_browsers(watch, now),
             UiToAudio::ReadDeviceEffects(request) => self.effects.asked(request, now),
             UiToAudio::LevelOutput(device) => self.level_output(&device, now),
+            UiToAudio::StopLevelling(device) => self.stop_levelling(&device, now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
         // item 9, [`first_defaults`]).
@@ -3143,6 +3148,9 @@ impl<S: System> Engine<S> {
                 id,
             } => self.default_changed(direction, role, id, now),
             Event::Volume(direction) => {
+                if direction == DeviceDirection::Output && self.slider_jumped() {
+                    self.check_original(now);
+                }
                 self.follow_volume(direction);
                 self.virtual_levels_changed(now);
             }
@@ -3679,11 +3687,14 @@ impl<S: System> Engine<S> {
         if let (Some(volume), Some(stream)) = (lane.volume.as_ref(), lane.stream.as_ref())
             && let Some(gain) = volume.gain()
         {
+            let playing = stream.shared().gain();
             let gain = match direction {
-                DeviceDirection::Output => self.lane_gain.read(gain),
-                DeviceDirection::Input => gain,
+                DeviceDirection::Output => self.gain_for(gain, playing),
+                DeviceDirection::Input => Some(gain),
             };
-            stream.shared().set_gain(gain);
+            if let (Some(gain), Some(stream)) = (gain, self.lanes.get(direction).stream.as_ref()) {
+                stream.shared().set_gain(gain);
+            }
         }
     }
 
@@ -4041,6 +4052,7 @@ impl<S: System> Engine<S> {
         self.listen_to_real_output(now);
         self.read_lane_gain_again();
         self.tend_levelling(now);
+        self.tend_levelled(now);
         self.read_effects(now);
         self.settle(now);
         for direction in DeviceDirection::ALL {
@@ -4404,6 +4416,11 @@ impl<S: System> Engine<S> {
             return;
         }
 
+        if direction == DeviceDirection::Output {
+            self.cut_levelling_short();
+            self.remember_lane_level();
+            self.leave_levelled(Some(&plan.render));
+        }
         // Another device: the old stream fades out, the default stays where it is.
         self.stop_lane(direction, Stop::Keep);
         let lane = self.lanes.get(direction);
@@ -4962,7 +4979,7 @@ impl<S: System> Engine<S> {
             // Before the volume is first read: the level the stream starts at is the one 18.3's
             // rule leaves.
             self.level_at_start(&plan);
-            self.carry_level(&plan);
+            self.come_to(&plan);
         }
         let volume = match direction {
             DeviceDirection::Output => self.system.watch_volume(&plan.capture, direction),
@@ -5011,6 +5028,7 @@ impl<S: System> Engine<S> {
                 if direction == DeviceDirection::Output {
                     // No stream ran: nothing of its level to keep when it stops.
                     self.level_lane = None;
+                    self.leave_levelled(None);
                 }
                 self.take_back(direction, *ended);
                 Err(error)
@@ -5136,6 +5154,10 @@ impl<S: System> Engine<S> {
         let playing = self.lanes.get(direction).stream.is_some();
         if direction == DeviceDirection::Output && playing {
             self.level_at_stop();
+        }
+        if direction == DeviceDirection::Output && how != Stop::Keep {
+            // First: what plays goes straight to the real device from here on.
+            self.leave_levelled(None);
         }
         match how {
             Stop::Keep => {}

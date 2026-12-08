@@ -12,7 +12,8 @@
 //!   and waits for the window.
 //! - **A low device** has a notice with "Level" and "Leave it" that stands and reaches the desktop
 //!   by the same rules; the two never stand together, since a device is silent or low. What came of
-//!   "Level" is a notice of its own, and Settings > Audio says both under the device list. A
+//!   "Level" is a notice of its own, and Settings > Audio says both under the device list,
+//!   and of a levelled device that CrossFX keeps its volume, with "Stop", which counts as "Leave it". A
 //!   Bluetooth headset that sets its volume itself has "Open Windows settings" in "Level"'s place.
 //! - **An effect that works twice** has one notice with "Device effects…", told once for a device,
 //!   and at most one in a run: with the window in front, nothing over it and no other notice up or
@@ -33,7 +34,7 @@ use crossfx_core::silent_output::{RealOutput, Telling, Why};
 use crossfx_ui::dialogs::device_effects::{DeviceEffectsPane, ShownFinding, finding_text};
 use crossfx_ui::dialogs::settings::QuietOutputRow;
 use crossfx_ui::state::{
-    NOTICE_LIFETIME, NoticeLink, levelled_notice, quiet_notice, silent_notice,
+    NOTICE_LIFETIME, NoticeLink, kept_output, levelled_notice, quiet_notice, silent_notice,
 };
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,8 @@ pub(super) struct DeviceNotices {
     silent_said: Option<About>,
     /// What came of the last "Level", and when.
     levelled: Option<(Words, Instant)>,
+    /// The device "Stop" was clicked for.
+    stopping: Option<String>,
     /// Its words as they were last put up.
     silent_up: Option<Words>,
     /// A notice about the devices' effects was shown in this run.
@@ -227,6 +230,13 @@ impl App {
         self.send(UiToAudio::LevelOutput(device));
     }
 
+    /// "Stop", in Settings, for the levelled real output `device`.
+    pub(super) fn stop_levelling(&mut self, device: String) {
+        self.device_notices.levelled = None;
+        self.device_notices.stopping = Some(device.clone());
+        self.send(UiToAudio::StopLevelling(device));
+    }
+
     /// "Leave it": the real output `device` is low on purpose, until its level is 50 % or more.
     pub(super) fn leave_quiet(&mut self, device: String) {
         self.answer_the_low_device();
@@ -247,8 +257,13 @@ impl App {
         }
     }
 
-    /// What came of "Level": up for long enough to read two sentences.
+    /// What came of "Level" or "Stop": up for long enough to read two sentences.
     pub(super) fn levelled(&mut self, label: String, outcome: Levelled, now: Instant) {
+        let stopping = self.device_notices.stopping.take();
+        if let Some(device) = stopping.filter(|_| outcome == Levelled::Stopped) {
+            // As low as the user wants it.
+            self.leave_quiet(device);
+        }
         let words = Words::new(move || levelled_notice(outcome, &label));
         self.device_notices.levelled = Some((words.clone(), now));
         self.raise_notice(words);
@@ -257,9 +272,11 @@ impl App {
     }
 
     /// What Settings > Audio says of the real output's level: what came of "Level" for
-    /// [`LEVELLED_ROW`], else that the device is low.
+    /// [`LEVELLED_ROW`], else that the device is low, or levelled.
     pub(super) fn quiet_output_row(&self, now: Instant) -> Option<QuietOutputRow> {
-        let low = self.real_output.as_ref().filter(|output| output.quiet.low);
+        let output = self.real_output.as_ref();
+        let low = output.filter(|output| output.quiet.low);
+        let kept = output.filter(|output| output.quiet.kept && !output.quiet.low);
         let levelled = self
             .device_notices
             .levelled
@@ -267,10 +284,12 @@ impl App {
             .filter(|(_, at)| now.saturating_duration_since(*at) < LEVELLED_ROW)
             .map(|(words, _)| words.text());
         let text = levelled
-            .or_else(|| low.and_then(|low| Some(quiet_notice(&low.label, low.levels?.percent))))?;
+            .or_else(|| low.and_then(|low| Some(quiet_notice(&low.label, low.levels?.percent))))
+            .or_else(|| kept.map(|kept| kept_output(&kept.label)))?;
         Some(QuietOutputRow {
             text,
-            level: low.map(|low| low.device.clone()),
+            level: low.or(kept).map(|output| output.device.clone()),
+            kept: kept.is_some(),
             by_hand: low.is_some_and(|low| low.quiet.by_hand),
         })
     }
