@@ -1738,6 +1738,8 @@ pub(crate) struct Engine<S: System> {
     woke: Option<Instant>,
     headset_warned: Option<(String, String)>,
     last_devices: Option<Vec<AudioDevice>>,
+    /// The virtual cables' endpoints as that list was told.
+    last_cables: Vec<String>,
     devices_dirty: bool,
     list_dirty: bool,
     /// When the repair of a default left on a virtual device is due — at the start, and once the
@@ -1906,6 +1908,7 @@ impl<S: System> Engine<S> {
             woke: None,
             headset_warned: None,
             last_devices: None,
+            last_cables: Vec::new(),
             devices_dirty: true,
             list_dirty: true,
             repair_due: None,
@@ -3959,14 +3962,28 @@ impl<S: System> Engine<S> {
     }
 
     /// The device list, when something it is made of changed and it reads otherwise than the GUI
-    /// was last told.
+    /// was last told, or a virtual cable came or went: the list leaves out the one CrossFX would
+    /// play through, and the GUI looks for a cable when it is told the list.
     fn publish_devices(&mut self) {
         if !self.list_dirty {
             return;
         }
         self.list_dirty = false;
         let devices = self.devices();
-        if self.last_devices.as_ref() != Some(&devices) {
+        let is_cable = |endpoint: &&endpoints::Endpoint| {
+            endpoint
+                .virtual_kind()
+                .is_some_and(endpoints::VirtualKind::is_cable)
+        };
+        let mut cables: Vec<String> = self
+            .endpoints
+            .iter()
+            .filter(is_cable)
+            .map(|endpoint| endpoint.id.clone())
+            .collect();
+        cables.sort_unstable();
+        if self.last_devices.as_ref() != Some(&devices) || self.last_cables != cables {
+            self.last_cables = cables;
             self.last_devices = Some(devices.clone());
             self.notify(AudioToUi::Devices(devices));
         }

@@ -6245,6 +6245,48 @@ fn a_microphone_chosen_before_there_was_a_cable_runs_once_one_is_installed() {
     assert_eq!(h.defaults(IN), all_roles(&cable_out.id));
 }
 
+/// The GUI greys the microphones until it is told the device list after a cable came, whatever the
+/// output lane does, and whether or not the list shows the cable.
+#[test]
+fn a_cable_that_comes_or_goes_is_told_whatever_the_lanes_do() {
+    for has_driver in [false, true] {
+        for off in [None, Some("the output"), Some("the power")] {
+            let mut there = vec![speakers(), microphone()];
+            there.extend(has_driver.then(fxsound));
+            let mut h = harness_with(
+                there.clone(),
+                all_roles(&speakers().id),
+                all_roles(&microphone().id),
+                &StartOptions::default(),
+            );
+            h.start();
+            match off {
+                Some("the output") => h.send(UiToAudio::DetachLane(OUT)),
+                Some(_) => h.send(UiToAudio::SetAsDefault {
+                    direction: OUT,
+                    want: false,
+                }),
+                None => {}
+            }
+            let mut with_cable = there.clone();
+            with_cable.extend(cable());
+            for endpoints in [with_cable, there] {
+                h.fake().endpoints = endpoints;
+                for comes in [true, false] {
+                    h.forget();
+                    h.event(Event::Devices);
+                    for _ in 0..5 {
+                        h.tick(Duration::from_millis(200));
+                    }
+                    let told = h.messages();
+                    let told = told.iter().any(|it| matches!(it, AudioToUi::Devices(_)));
+                    assert_eq!(told, comes, "driver: {has_driver}, off: {off:?}");
+                }
+            }
+        }
+    }
+}
+
 // ---- the exclusive-mode back-off (the driver design §4.6, T-U10 to T-U13) ---------------------
 
 /// How many times the lane of `direction` tried to start a stream: started or refused.
