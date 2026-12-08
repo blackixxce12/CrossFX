@@ -261,6 +261,9 @@ function createCrossfx(env) {
     'play', 'playing', 'pause', 'ended', 'ratechange', 'loadstart', 'loadedmetadata',
     'durationchange', 'volumechange', 'waiting', 'seeking', 'emptied', 'timeupdate',
   ]);
+  // What starts, ends or moves an element's sound, heard on the element itself (hearSound): an
+  // element out of the document has no path to the window.
+  const SOUND_EVENTS = ObjectFreeze(['play', 'playing', 'pause', 'ended', 'emptied', 'seeking', 'seeked', 'volumechange']);
   const CAPTURE_PASSIVE = ObjectFreeze({ capture: true, passive: true });
   // Composed gestures that leave shadow trees: their path names the open roots (§2.1.2).
   const GESTURE_EVENTS = ObjectFreeze(['pointerdown', 'keydown']);
@@ -295,6 +298,13 @@ function createCrossfx(env) {
   // A 2nd-order Butterworth: Q 1/sqrt(2). The high-pass's Q is in dB in Web Audio (spec:
   // alpha = sin(w0) / (2 * 10^(Q / 20))), so it is 20 log10(1/sqrt(2)), about -3.01 (fix sc3).
   const HP_Q_DB = 20 * Math.log(Math.SQRT1_2) / Math.LN10;
+  // The room ends with the sound that fed it (o1, 1.1.2): after a pause, the end or a mute the wet
+  // fades away; after a seek or a new source it only cross-fades. Either way the next sound gets
+  // a new convolver, an empty room. A silence inside a playing track is no end.
+  const TAIL_STOP_S = 0.4;
+  const TAIL_MOVE_S = 0.06;
+  const FADE_LEAD_S = 0.01;              // in both: a ramp never starts before the render's clock
+  const GATE_OPEN_S = 0.01;              // a new room's input opens once the pre-delay is clear
   const ROUTE_SETTLE_MS = 300;           // [A; R0] playing this long before it is routed (sb3)
   const SUSPEND_AFTER_MS = 8000;         // [A; R0] no routed element played: suspend (sa8)
   const DETACH_AFTER_MS = 30000;         // [A] paused and out of the document this long (sc5)
@@ -509,6 +519,10 @@ function createCrossfx(env) {
     lastBuildAt: -Infinity,
     rebuildTimer: null,
     removeTimer: null,
+    roomTimer: null,             // a new room waits for its turn (openRoom)
+    impulse: null,               // the latest impulse, for a new room of the same sound
+    rooms: 0,                    // rooms opened after a closed one
+    ends: 0,                     // z: ends of the sound CrossFX's reverb plays for, modulo 1000
     pendingTimer: null,
   };
   // Talking to CrossFX (§2.1.6).
@@ -527,6 +541,7 @@ function createCrossfx(env) {
   };
   // The guarded listeners (fix sb5): one function each, so that a removal finds it again.
   const mediaListener = guard(onMediaEvent);
+  const soundListener = guard(onSoundEvent);
   const gestureListener = guard(onGesture);
   const visibilityListener = guard(onVisibility);
   const contextStateListener = guard(onContextState);
@@ -1200,6 +1215,8 @@ function createCrossfx(env) {
       reverbNever: false,        // createMediaElementSource threw: the site has its own source
       needKey: '',               // instance.mode_since of the current pending window
       needSince: 0,
+      sounding: false,           // playing, not muted, not seeking, as last seen
+      soundHeard: false,         // SOUND_EVENTS are listened to on the element
     };
   }
   function register(el) {
@@ -1713,7 +1730,8 @@ function createCrossfx(env) {
     query += pair('v', applied !== null ? '' + applied.version : '0');
     if (applied !== null && !whole) query += pair('i', applied.instance);
     query += pair('m', countValue(c.m)) + pair('p', countValue(c.p)) + pair('r', countValue(r))
-      + pair('q', countValue(q)) + pair('x', countValue(c.x)) + commonQuery() + pair('k', '' + sites.rev);
+      + pair('q', countValue(q)) + pair('x', countValue(c.x)) + commonQuery() + pair('k', '' + sites.rev)
+      + pair('z', '' + fx.ends);
     return query;
   }
   // The last line of defence of §2.1.6: the URL as a whole must match
@@ -1791,7 +1809,7 @@ function createCrossfx(env) {
   // The reverb's own timers, for a fault (sb5) and the quiet state. A creation or resume() in
   // flight just settles.
   function stopAudioTimers() {
-    const names = ['attemptTimer', 'rebuildTimer', 'removeTimer', 'pendingTimer', 'idleTimer', 'watchTimer'];
+    const names = ['attemptTimer', 'rebuildTimer', 'removeTimer', 'roomTimer', 'pendingTimer', 'idleTimer', 'watchTimer'];
     for (let i = 0; i < names.length; i++) {
       if (fx[names[i]] !== null && fx[names[i]] !== undefined) clearTimer(fx[names[i]]);
       fx[names[i]] = null;
@@ -1939,8 +1957,8 @@ function createCrossfx(env) {
     });
     if (fx.selfSuspended && fx.ctx !== null && !contextRunning()) resumeContext();
   }
-  // The context is suspended once no routed element has played for SUSPEND_AFTER_MS, which
-  // also lets the wet tail ring out (fix sa8); it resumes when a routed element plays.
+  // The context is suspended once no routed element has played for SUSPEND_AFTER_MS, long after
+  // the wet tail is gone (fix sa8); it resumes when a routed element plays.
   function armIdle(idle) {
     if (!idle || !contextRunning() || quiet || inert) {
       if (fx.idleTimer !== null) clearTimer(fx.idleTimer);
@@ -2341,13 +2359,21 @@ function createCrossfx(env) {
   // A new convolver. One that replaces another (`fadeIn`) is fed at gain 0 for a warm-up of
   // rt60 / 6 first, about 90 % of its steady energy, and only then crossfades in: a convolver
   // starts with no history, so a fade-in at once would dip the wet by about 4 dB (fix sc6).
-  // Returns the warm-up in seconds.
-  function addConvolver(rt60, damp, fadeIn) {
+  // `empty`: what the pre-delay still holds is the last sound's, so the input stays shut until it
+  // is clear. An impulse for nearly the same tail is used again. Returns the warm-up in seconds.
+  function addConvolver(rt60, damp, fadeIn, empty) {
     const ctx = fx.ctx;
     const bus = fx.bus;
     const rate = safeRead(ctx, 'sampleRate');
     if (typeof rate !== 'number' || !NumberIsFinite(rate) || rate <= 0) throw new Error('rate');
-    const impulse = makeImpulse(ctx, rate, rt60, damp);
+    let impulse = fx.impulse;
+    if (impulse === null || impulse.rate !== rate || impulse.damp !== damp
+      || MathAbs(impulse.rt60 - rt60) >= RT60_REBUILD_S) {
+      const made = makeImpulse(ctx, rate, rt60, damp);
+      impulse = { buffer: made.buffer, pole: made.pole, bands: made.bands, rate: rate, rt60: rt60, damp: damp };
+      fx.impulse = impulse;
+      fx.builds++;
+    }
     const node = ctx.createConvolver();
     node.normalize = false;              // before the buffer: the impulse applies as given
     node.buffer = impulse.buffer;
@@ -2355,18 +2381,186 @@ function createCrossfx(env) {
     const gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, impulse.bands));
     const warm = fadeIn ? rt60 * WARM_PER_RT60 : 0;
     out.gain.value = fadeIn ? 0 : gain;
-    bus.pre.connect(node);
+    let input = node;
+    if (empty) {
+      input = ctx.createGain();
+      input.gain.value = 0;
+      input.connect(node);
+      fade(input.gain, 0, 1, GATE_OPEN_S, preDelayS(bus.preMs, rate) + FADE_LEAD_S);
+    }
+    bus.pre.connect(input);
     node.connect(out);
     out.connect(bus.wet);
-    if (fadeIn) fade(out.gain, 0, gain, XFADE_S, warm);
     const entry = {
-      node: node, out: out, rt60: rt60, damp: damp, pole: impulse.pole, bands: impulse.bands, gain: gain,
-      fading: false,
+      node: node, input: input, out: out, rt60: impulse.rt60, damp: damp, pole: impulse.pole, bands: impulse.bands,
+      gain: gain,
+      fading: false,             // on its way out: at 0 at endS (the context's clock), then taken
+      endS: 0,                   // out of the graph at goneAt
+      goneAt: 0,
+      ramp: null,                // the latest ramp of its gain, for levelOf
     };
     bus.convolvers[bus.convolvers.length] = entry;
+    if (fadeIn) rampOut(entry, 0, gain, XFADE_S, warm);
     fx.lastBuildAt = now();
-    fx.builds++;
     return warm;
+  }
+  function contextTime() {
+    const t = safeRead(fx.ctx, 'currentTime');
+    return typeof t === 'number' ? t : 0;
+  }
+  // A linear ramp of a convolver's output gain, remembered: no engine-independent way reads a
+  // ramping AudioParam (Firefox's `value` is the last one set).
+  function rampOut(entry, from, to, seconds, delay) {
+    entry.ramp = { from: from, to: to, start: contextTime() + delay, seconds: seconds };
+    fade(entry.out.gain, from, to, seconds, delay);
+  }
+  function levelOf(entry) {
+    const ramp = entry.ramp;
+    if (ramp === null) return entry.gain;
+    const along = clamp((contextTime() - ramp.start) / ramp.seconds, 0, 1);
+    return ramp.from + (ramp.to - ramp.from) * along;
+  }
+  // Out within `seconds` from wherever it is, or sooner if it already goes sooner.
+  function endConvolver(entry, seconds) {
+    const end = contextTime() + seconds;
+    if (entry.fading && entry.endS <= end) return;
+    const level = levelOf(entry);
+    entry.fading = true;
+    entry.endS = end;
+    entry.goneAt = now() + seconds * 1000 + XFADE_DONE_MS - XFADE_S * 1000;
+    rampOut(entry, level, 0, seconds - FADE_LEAD_S, FADE_LEAD_S);
+  }
+  // Every convolver that has faded out goes out of the graph; a timer for the next one.
+  function sweepConvolvers() {
+    const bus = fx.bus;
+    if (fx.removeTimer !== null) clearTimer(fx.removeTimer);
+    fx.removeTimer = null;
+    if (bus === null) return;
+    const at = now();
+    const kept = [];
+    let next = Infinity;
+    for (let i = 0; i < bus.convolvers.length; i++) {
+      const entry = bus.convolvers[i];
+      if (!entry.fading || entry.goneAt > at) {
+        kept[kept.length] = entry;
+        if (entry.fading && entry.goneAt < next) next = entry.goneAt;
+        continue;
+      }
+      try {
+        entry.out.disconnect();
+        entry.node.disconnect();
+        bus.pre.disconnect(entry.input);
+        if (entry.input !== entry.node) entry.input.disconnect();
+      } catch (e) { /* already apart */ }
+    }
+    bus.convolvers = kept;
+    if (next !== Infinity) {
+      fx.removeTimer = later(function () {
+        fx.removeTimer = null;
+        sweepConvolvers();
+      }, MathCeil(next - at));
+    }
+  }
+
+  // The room (o1, 1.1.2): the convolver in use, open while the sound that feeds it goes on. A
+  // convolver cannot be emptied, so an ended one fades out and the next sound gets a new one.
+  // Going back to the direct path while the sound goes on (another mode, CrossFX's own reverb)
+  // ends nothing: that tail rings out under the music.
+  function openRoomEntry() {
+    const bus = fx.bus;
+    const newest = bus !== null && bus.convolvers.length > 0 ? bus.convolvers[bus.convolvers.length - 1] : null;
+    return newest !== null && !newest.fading ? newest : null;
+  }
+  function feeds(rec) {
+    return rec.route !== null && rec.route.attached && rec.route.state === 'reverb' && rec.sounding;
+  }
+  function anyFeeding(except) {
+    let found = false;
+    forEachRecord(function (rec) {
+      if (!found && rec !== except && feeds(rec)) found = true;
+    });
+    return found;
+  }
+  function closeRoom(seconds) {
+    if (fx.bus === null) return;
+    for (let i = 0; i < fx.bus.convolvers.length; i++) endConvolver(fx.bus.convolvers[i], seconds);
+    fx.bus.stale = false;
+    sweepConvolvers();
+  }
+  // A new, empty room for a sound that feeds it, if the last one is closed: at most four a second
+  // (a drag along the seek bar) and never a third convolver.
+  function tendRoom() {
+    if (quiet || inert || fx.bus === null || fx.roomTimer !== null || openRoomEntry() !== null
+      || !anyFeeding(null)) return;
+    const bus = fx.bus;
+    for (let i = 0; i < bus.convolvers.length; i++) endConvolver(bus.convolvers[i], TAIL_MOVE_S);
+    sweepConvolvers();
+    const wait = fx.lastBuildAt + REBUILD_GAP_MS - now();
+    if (wait > 0 || bus.convolvers.length >= 2) {
+      fx.roomTimer = later(function () {
+        fx.roomTimer = null;
+        tendRoom();
+      }, wait > 0 ? wait : XFADE_DONE_MS);
+      return;
+    }
+    try {
+      addConvolver(bus.wantRt60, bus.wantDamp, false, true);
+      fx.rooms++;
+    } catch (e) { /* dry until the next sound */ }
+  }
+  function isSounding(el) {
+    if (!isPlaying(el) || safeRead(el, 'muted') || safeRead(el, 'seeking') === true) return false;
+    const volume = safeRead(el, 'volume');
+    return typeof volume === 'number' && volume > 0;
+  }
+  // An element's sound started, ended, or (`moved`) jumped to another place or source.
+  function noteSound(rec, moved) {
+    const was = rec.sounding;
+    const is = isSounding(rec.el);
+    rec.sounding = is;
+    const ended = (was && !is) || (moved && (was || is));
+    if (rec.route !== null) {
+      if (ended || moved) {
+        // Another element feeds the same room: its reverb stays, so the room is replaced as for
+        // a new strength, warmed up by that element alone, instead of closed.
+        if (!anyFeeding(rec)) {
+          closeRoom(moved ? TAIL_MOVE_S : TAIL_STOP_S);
+        } else if (ended && rec.route.state === 'reverb') {
+          fx.bus.stale = true;
+          considerRebuild();
+        }
+      }
+      return;
+    }
+    if (!ended || !rec.ours || !reverbMode()) return;
+    // CrossFX's reverb plays for it: told by the counter, unless another such element goes on.
+    let others = false;
+    forEachRecord(function (other) {
+      if (other !== rec && other.route === null && other.ours && other.sounding) others = true;
+    });
+    if (others) return;
+    fx.ends = (fx.ends + 1) % 1000;
+    kick('end');
+  }
+  function onSoundEvent(event) {
+    if (quiet || inert || dormant) return;
+    const el = safeRead(event, 'target');
+    const rec = isMedia(el) ? weakMapGet(records, el) : undefined;
+    if (!rec) return;
+    const type = safeRead(event, 'type');
+    noteSound(rec, type === 'seeking' || type === 'emptied');
+    tendRoom();
+  }
+  function hearSound(rec) {
+    if (rec.soundHeard) return;
+    rec.soundHeard = true;
+    try {
+      const add = safeRead(rec.el, 'addEventListener');
+      if (typeof add !== 'function') return;
+      for (let i = 0; i < SOUND_EVENTS.length; i++) {
+        ReflectApply(add, rec.el, [SOUND_EVENTS[i], soundListener, CAPTURE_PASSIVE]);
+      }
+    } catch (e) { /* the polls still see it stop */ }
   }
   function buildBus(params) {
     const ctx = fx.ctx;
@@ -2397,8 +2591,9 @@ function createCrossfx(env) {
         wetIn: wetIn, hp: hp, pre: pre, wet: wet, sum: sum, limiter: limiter, trim: trim, ceiling: ceiling,
         convolvers: [], hpHz: params.hpHz, preMs: params.preMs, wetDb: params.wetDb,
         wantRt60: params.rt60S, wantDamp: params.dampHz,
+        stale: false,            // the room holds the tail of an element that ended (noteSound)
       };
-      addConvolver(params.rt60S, params.dampHz, false);
+      addConvolver(params.rt60S, params.dampHz, false, false);
       return true;
     } catch (e) {
       fx.bus = null;
@@ -2420,6 +2615,7 @@ function createCrossfx(env) {
         const entry = bus.convolvers[i];
         if (entry.fading) continue;
         entry.gain = dbToGain(bandCorrectionDb(bus.hp, bus.hpHz, entry.bands));
+        entry.ramp = null;
         glide(entry.out.gain, entry.gain, RAMP_WET_S);
       }
     }
@@ -2437,9 +2633,10 @@ function createCrossfx(env) {
   }
   function considerRebuild() {
     const bus = fx.bus;
-    if (bus === null || fx.rebuildTimer !== null || bus.convolvers.length === 0) return;
-    const newest = bus.convolvers[bus.convolvers.length - 1];
-    if (MathAbs(bus.wantRt60 - newest.rt60) < RT60_REBUILD_S && bus.wantDamp === newest.damp) return;
+    // A closed room takes the new values when it opens.
+    const newest = openRoomEntry();
+    if (newest === null || fx.rebuildTimer !== null) return;
+    if (!bus.stale && MathAbs(bus.wantRt60 - newest.rt60) < RT60_REBUILD_S && bus.wantDamp === newest.damp) return;
     const wait = fx.lastBuildAt + REBUILD_GAP_MS - now();
     if (wait > 0 || bus.convolvers.length >= 2) {
       fx.rebuildTimer = later(function () {
@@ -2450,33 +2647,20 @@ function createCrossfx(env) {
     }
     let warm;
     try {
-      warm = addConvolver(bus.wantRt60, bus.wantDamp, true);
+      warm = addConvolver(bus.wantRt60, bus.wantDamp, true, bus.stale);
     } catch (e) {
       return;   // the impulse in use stays
     }
+    bus.stale = false;
     for (let i = 0; i < bus.convolvers.length - 1; i++) {
       const old = bus.convolvers[i];
+      const level = levelOf(old);
       old.fading = true;
-      fade(old.out.gain, old.gain, 0, XFADE_S, warm);
+      old.endS = contextTime() + warm + XFADE_S;
+      old.goneAt = now() + warm * 1000 + XFADE_DONE_MS;
+      rampOut(old, level, 0, XFADE_S, warm);
     }
-    if (fx.removeTimer !== null) clearTimer(fx.removeTimer);
-    fx.removeTimer = later(function () {
-      fx.removeTimer = null;
-      const kept = [];
-      for (let i = 0; i < bus.convolvers.length; i++) {
-        const entry = bus.convolvers[i];
-        if (!entry.fading) {
-          kept[kept.length] = entry;
-          continue;
-        }
-        try {
-          entry.out.disconnect();
-          entry.node.disconnect();
-          bus.pre.disconnect(entry.node);
-        } catch (e) { /* already apart */ }
-      }
-      bus.convolvers = kept;
-    }, warm * 1000 + XFADE_DONE_MS);
+    sweepConvolvers();
   }
 
   // Routing an element: its three gains first, then the source node, which takes the element's
@@ -2624,6 +2808,9 @@ function createCrossfx(env) {
     forEachRecord(function (rec) {
       const before = flagsOf(rec);
       const playing = isPlaying(rec.el);
+      if (playing && mode && rec.ours) hearSound(rec);
+      // An end its events did not tell; a routed element's is dealt with the same way.
+      noteSound(rec, false);
       if (rec.route !== null) {
         // A later source of a routed element that the lasting conditions would refuse: if Web
         // Audio cannot hear it (cross-origin without CORS, a redirect, EME), it plays silence
@@ -2674,6 +2861,7 @@ function createCrossfx(env) {
       refreshFlags(rec, at);
       if (flagsOf(rec) !== before) pass.changed = true;
     });
+    tendRoom();
   }
   // When the next pending window ends, or the next element settles: re-evaluate and report, so
   // q clears within 1 s and a settled element is routed then.
@@ -3211,6 +3399,9 @@ function createCrossfx(env) {
         selfSuspended: fx.selfSuspended,
         suspends: fx.suspends,
         unsafeSources: fx.unsafeSources,
+        rooms: fx.rooms,
+        roomOpen: openRoomEntry() !== null,
+        ends: fx.ends,
       },
     };
   }

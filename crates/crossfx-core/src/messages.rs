@@ -588,6 +588,10 @@ pub enum DspEvent {
     /// device that is back at once keeps its pair, so no format change resets the chain. In
     /// process only: no file, pipe or D-Bus message carries a `DspEvent`.
     ResetAfterWake,
+    /// The sound that fed the Slowed + Reverb Hall ended: its tail fades away instead of ringing
+    /// for seconds, and what plays next starts with an empty room. The app sends it to the output
+    /// lane on what the browser script reports; no other stage is touched.
+    ReverbTail(TailEnd),
     /// Zero the spectrum analyser so the visualizer restarts from silence.
     ResetSpectrum,
     /// Zero the processed-audio-time accumulator.
@@ -599,6 +603,15 @@ pub enum DspEvent {
     /// Events are routed to one lane by the engine handle rather than tagged here, so the enum
     /// stays direction-free and an engine never has to check whether an event was meant for it.
     ResetCaptureStats,
+}
+
+/// How the sound that fed the Slowed + Reverb Hall ended ([`DspEvent::ReverbTail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailEnd {
+    /// Paused, muted, at its end, or its tab closed: the tail fades away.
+    Stopped,
+    /// It goes on from another place (a seek, the next track): a short cross-fade.
+    Moved,
 }
 
 /// What the audio thread publishes for the GUI, once per process callback.

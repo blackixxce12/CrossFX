@@ -448,6 +448,41 @@ fn the_gate_engages_the_hall_on_the_speakers_and_power_off_takes_it_away() {
 }
 
 #[test]
+fn a_paused_track_takes_the_hall_away_at_once_and_ends_its_tail() {
+    let (mut app, engine, _dir, key) = serving();
+    app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();
+    let (_, since) = app.browser_versions().unwrap();
+    poll(&app, &key, "f1", since, 1);
+    app.poll_audio();
+    assert_ne!(hall(&engine), ModeReverb::Off);
+    let tails = |engine: &FakeEngine| -> Vec<_> {
+        engine
+            .take_events()
+            .into_iter()
+            .filter(|(_, event)| matches!(event, DspEvent::ReverbTail(_)))
+            .collect()
+    };
+    assert_eq!(tails(&engine), []);
+    poll(&app, &key, "f1", since + 1, 0);
+    app.poll_audio();
+    assert_eq!(hall(&engine), ModeReverb::Off);
+    assert_eq!(
+        tails(&engine),
+        [(OUT, DspEvent::ReverbTail(crossfx_core::TailEnd::Stopped))]
+    );
+    // Another mode is no end of the sound: the tail rings out under the music as before.
+    poll(&app, &key, "f1", since + 2, 1);
+    app.poll_audio();
+    assert_ne!(hall(&engine), ModeReverb::Off);
+    let _ = tails(&engine);
+    app.set_speed_mode(SpeedMode::Slowed).unwrap();
+    app.poll_audio();
+    assert_eq!(hall(&engine), ModeReverb::Off);
+    assert_eq!(tails(&engine), []);
+    app.stop_the_browser_server();
+}
+
+#[test]
 fn the_original_fxsound_makes_the_reverb_unavailable_until_the_lane_processes() {
     let (mut app, engine, _dir, key) = serving();
     app.set_speed_mode(SpeedMode::SlowedReverb).unwrap();

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::Serialize;
 
-use crossfx_core::SpeedMode;
+use crossfx_core::{SpeedMode, TailEnd};
 
 use super::NonceKind;
 use super::http::{Request, Response};
@@ -38,6 +38,11 @@ pub const MAX_NONCES: usize = 32;
 /// How long a report keeps the reverb gate up (design §2.3: the falling edge 1.5 s after the
 /// last report that needed it).
 pub const GATE_HOLD_MS: u64 = 1500;
+/// How old a frame's last request for the reverb may be, beyond the hold, when the gate falls and
+/// the frame is asked whether it still plays ([`Client::plays_on`]): housekeeping's slack.
+const FALL_SLACK_MS: u64 = 1000;
+/// A reverb engaged again this soon after its sound stopped may find the last tail still fading.
+const REPLAY_MS: u64 = 1000;
 /// The shortest spacing of version bumps for a rate, strength or reverb-state change (a slider
 /// drag): at most four a second, and the last value once the drag stops (design §2.2).
 pub const COALESCE_MS: u64 = 250;
@@ -152,6 +157,9 @@ impl Snapshot {
 /// once, counts at most once a second).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserEvent {
+    /// The sound that fed CrossFX's Hall ended: its tail fades away. Never while another frame's
+    /// track still needs the Hall, whose one room both share.
+    Tail(TailEnd),
     /// Open the install script in a second tab, once per `install` nonce: the landing page has
     /// loaded (its `page.js` or `seen` was asked for), or 10 s passed without it (design §5.2).
     OpenScript {
@@ -205,6 +213,9 @@ struct Client {
     /// The time and version of this frame's last report that asked for CrossFX's reverb: the gate
     /// holds 1.5 s past it, whatever the frame reports since (design §2.3, §4.6).
     need: Option<(u64, u64)>,
+    /// How many times the sound CrossFX's reverb plays for has ended or moved in this frame, as a
+    /// counter modulo 1000 (`z`; a script before revision 5 sends none).
+    z: Option<u16>,
     /// Its players went out of the status's counts when the frame fell silent
     /// ([`PLAYERS_LIFE_MS`]), and the app was told: told again if it comes back.
     lapsed: bool,
@@ -236,15 +247,28 @@ impl Client {
         })
     }
 
+    /// Whether this frame, which held the gate until it fell, still plays: the page took the
+    /// reverb over or plays the track at its own speed, and the Hall's tail rings out under it. A
+    /// frame that fell silent (a closed tab) does not.
+    fn plays_on(&self, now_ms: u64) -> bool {
+        self.need.is_some_and(|(at, _)| {
+            now_ms.saturating_sub(at) < GATE_HOLD_MS + FALL_SLACK_MS
+                && now_ms.saturating_sub(self.seen_ms) < GATE_HOLD_MS
+                && self.has_players()
+        })
+    }
+
     /// The same report without its time, to tell a change from a repeat.
     fn same_counts(&self, other: &Self) -> bool {
         Self {
             seen_ms: 0,
             need: None,
+            z: None,
             ..self.clone()
         } == Self {
             seen_ms: 0,
             need: None,
+            z: None,
             ..other.clone()
         }
     }
@@ -495,6 +519,8 @@ pub struct Core {
     pending: Option<Snapshot>,
     last_bump_ms: Option<u64>,
     engaged: bool,
+    /// When a stopped sound last ended the Hall's tail ([`REPLAY_MS`]).
+    tail_stopped_ms: Option<u64>,
     clients: HashMap<String, Client>,
     nonces: Vec<Nonce>,
     stale_install_fetches: u64,
@@ -567,6 +593,7 @@ impl Core {
             pending: None,
             last_bump_ms: None,
             engaged: false,
+            tail_stopped_ms: None,
             clients: HashMap::new(),
             nonces: Vec::new(),
             stale_install_fetches: 0,
@@ -679,6 +706,22 @@ impl Core {
         if engaged != self.engaged {
             self.engaged = engaged;
             self.version += 1;
+            if engaged {
+                // Played on at once: the app may read both edges together, and the Hall none.
+                if self
+                    .tail_stopped_ms
+                    .take()
+                    .is_some_and(|at| now_ms.saturating_sub(at) < REPLAY_MS)
+                {
+                    self.events.push(BrowserEvent::Tail(TailEnd::Moved));
+                }
+            } else if self.served.mode == SpeedMode::SlowedReverb
+                && self.served.crossfx_available
+                && !self.clients.values().any(|client| client.plays_on(now_ms))
+            {
+                self.tail_stopped_ms = Some(now_ms);
+                self.events.push(BrowserEvent::Tail(TailEnd::Stopped));
+            }
             self.events.push(BrowserEvent::Engaged(engaged));
         }
     }
@@ -991,6 +1034,7 @@ impl Core {
                 k: number(request, "k").unwrap_or(0),
                 v: number(request, "v").unwrap_or(0),
                 need: None,
+                z: request.param("z").map(|_| count(request, "z")),
                 lapsed: false,
             };
             // A version means something only from this instance: a frame still on the last
@@ -1001,6 +1045,26 @@ impl Core {
             } else {
                 self.clients.get(id).and_then(|old| old.need)
             };
+            // The sound this frame's track fed the Hall with: over (nothing plays here any more,
+            // or the script counted an end and asks for no reverb since), or moved to another
+            // place (it counted one and asks on). The hold is for reports that stay away, so a
+            // sound that is over gives the gate up at once.
+            let ended = report.z.is_some()
+                && self
+                    .clients
+                    .get(id)
+                    .is_some_and(|old| old.z.is_some() && old.z != report.z);
+            let over = !report.has_players() || (ended && !report.asks_reverb());
+            if over {
+                report.need = None;
+            }
+            let moved = ended
+                && !over
+                && self.engaged
+                && !self
+                    .clients
+                    .iter()
+                    .any(|(other, client)| other != id && client.holds_gate(now, self.mode_since));
             self.note_script(report.s, cx);
             match self.clients.get(id) {
                 Some(old) if old.same_counts(&report) => {}
@@ -1017,6 +1081,9 @@ impl Core {
                 }
             }
             self.clients.insert(id.to_owned(), report);
+            if moved {
+                self.events.push(BrowserEvent::Tail(TailEnd::Moved));
+            }
             // A rising edge reaches this very answer.
             self.follow_gate(now);
         }

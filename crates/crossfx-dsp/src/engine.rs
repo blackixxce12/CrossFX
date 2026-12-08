@@ -542,11 +542,19 @@ impl Engine {
                 // tail from before the sleep is dropped where nobody hears it go.
                 self.chain.reset();
             }
+            DspEvent::ReverbTail(end) => self.chain.end_reverb_tail(end),
             DspEvent::ResetSpectrum => self.spectrum.reset(),
             DspEvent::ResetProcessedTime => self.processed_samples = 0,
             // The music chain keeps no capture statistics; the event is the microphone's.
             DspEvent::ResetCaptureStats => {}
         }
+    }
+
+    /// Drop what the Slowed + Reverb Hall's tank holds: nothing ran the chain for a while, and the
+    /// tail that stopped in the middle must not go on under the next sound. No other stage is
+    /// touched.
+    pub fn drop_reverb_tail(&mut self) {
+        self.chain.drop_reverb_tail();
     }
 
     /// Clear every filter's history. A glide under way lands, and until audio goes through again

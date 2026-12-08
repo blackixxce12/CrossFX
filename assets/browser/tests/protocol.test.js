@@ -401,7 +401,7 @@ test('reports: the query carries the frame\'s values, all within the token rule'
   assert.equal(q.l, undefined, 'l and n on the landing page only');
   assert.equal(q.n, undefined);
   var names = Object.keys(q).join('');
-  assert.equal(names, 'cvimprqxthejwosdk');
+  assert.equal(names, 'cvimprqxthejwosdkz');
   var top = makePage();
   var frame = boot({ top: top.win, navigator: {} });
   playingMedia(frame);

@@ -38,7 +38,8 @@ pub use apps::{AppKey, AppPreset, AppRule, AppRules, MAX_ROUTES_PER_LANE};
 pub use audio_mode::AudioMode;
 pub use hotkeys::{HotkeyCommand, HotkeySettings};
 pub use messages::{
-    AppRoute, AppStream, AudioToUi, DspCompat, ModeReverb, RouteParams, TargetVolume, UiToAudio,
+    AppRoute, AppStream, AudioToUi, DspCompat, ModeReverb, RouteParams, TailEnd, TargetVolume,
+    UiToAudio,
 };
 pub use parity::{LaterFeature, ParityClass, WindowsLook, WindowsParity};
 pub use platform::{PLATFORM, Platform};

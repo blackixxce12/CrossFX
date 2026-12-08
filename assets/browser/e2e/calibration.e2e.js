@@ -11,6 +11,9 @@
 // - full scale: no sample above 1.0 at 100 % on a 0 dBFS sine and a 0 dBFS-peak pink noise;
 // - the makeup gain undone: a −20 dBFS tone through the dry path and the limiter alone comes out at
 //   −21 ± 0.2 dBFS;
+// - the room's end: the wet 60 dB down within 0.42 s of a pause or the track's end (0.1 s of a seek
+//   or a new source, 0.18 s of a pause played on after 0.1 s), over 2 s in a silence that a playing
+//   track has; a new room plays at the old one's level;
 // - the limiter's added delay: 6 ± 1 ms.
 'use strict';
 
@@ -74,6 +77,32 @@ module.exports = [
           h.note(rate + ' Hz, ' + kind + ' (input peak ' + r.inputPeak.toFixed(4) + '): output peak ' + r.peak.toFixed(4));
           if (!(r.peak <= 1)) misses.push(rate + ' Hz ' + kind + ': peak ' + r.peak.toFixed(4));
         }
+      }
+      h.assert(misses.length === 0, misses.join('; '));
+    },
+  },
+  {
+    name: 'room: the tail ends with the sound that fed it, and a silence inside a track keeps it',
+    timeoutMs: 600000,
+    async run(h) {
+      const page = await calibrationPage(h);
+      const misses = [];
+      const limits = { quiet: [2, 4], pause: [0.3, 0.42], end: [0.3, 0.42], seek: [0, 0.1], source: [0, 0.1], replay: [0.1, 0.18] };
+      for (const rate of [44100, 48000]) {
+        for (const kind of Object.keys(limits)) {
+          const r = await page.evaluate(([sampleRate, reverb, what]) => window.crossfxCalibration.roomEnd(sampleRate, reverb,
+            what, false), [rate, served(50), kind]);
+          const [low, high] = limits[kind];
+          h.note(rate + ' Hz, ' + kind + ': 60 dB down after ' + r.goneS.toFixed(2) + ' s in [' + low + ', ' + high + ']; '
+            + fixed(r.firstTenthDb) + ' dB at 0.1 s; rooms opened ' + r.rooms);
+          if (!(r.goneS >= low && r.goneS <= high)) misses.push(rate + ' Hz ' + kind + ': ' + r.goneS.toFixed(2) + ' s');
+        }
+      }
+      for (const kind of ['quiet', 'pause', 'seek']) {
+        const r = await page.evaluate(([reverb, what]) => window.crossfxCalibration.roomEnd(48000, reverb, what, true),
+          [served(50), kind]);
+        h.note(kind + ', then the same noise again: ' + fixed(r.againDb) + ' dB against the first time');
+        if (!(Math.abs(r.againDb) <= 0.5)) misses.push(kind + ' again: ' + r.againDb.toFixed(2) + ' dB');
       }
       h.assert(misses.length === 0, misses.join('; '));
     },

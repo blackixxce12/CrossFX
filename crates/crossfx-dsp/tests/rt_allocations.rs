@@ -17,7 +17,7 @@
 //! a state is built, and each test here builds on its own thread and processes on another, as the
 //! main loop and the data thread do, so a first-use cost of any kind shows up as a count.
 
-use crossfx_core::messages::{DspEvent, DspParams, InputDspParams, ModeReverb};
+use crossfx_core::messages::{DspEvent, DspParams, InputDspParams, ModeReverb, TailEnd};
 use crossfx_core::{DenoiseChannelMode, DenoiseLevel, DereverbLevel, Effect, EqBand};
 use crossfx_dsp::input::dereverb::Dereverb;
 use crossfx_dsp::input::{Denoiser, InputChain};
@@ -839,6 +839,17 @@ fn the_hall_allocates_nothing_from_engaging_to_ringing_out() {
         for chunk in block.chunks_mut(1_024 * channels) {
             engine.process(chunk, channels);
         }
+        // The sound moved on, stopped, and the lane stood still: the tail fades or is dropped.
+        for end in [TailEnd::Moved, TailEnd::Stopped] {
+            engine.handle_event(DspEvent::ReverbTail(end));
+            for _ in 0..4 {
+                block.copy_from_slice(&input);
+                for chunk in block.chunks_mut(1_024 * channels) {
+                    engine.process(chunk, channels);
+                }
+            }
+        }
+        engine.drop_reverb_tail();
         // Silence long enough for the tail gate (engaged) or the ring-out (disengaged) to act.
         engine.apply(&snapshots[0]);
         for _ in 0..400 {

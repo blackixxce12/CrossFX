@@ -284,7 +284,100 @@
     });
   }
 
+  // The room's end (o1, 1.1.2): 3 s of pink noise at −20 dBFS RMS, then silence, while the element
+  // pauses, ends, seeks, changes its source, plays on 100 ms after a pause, or (`quiet`) simply
+  // goes on playing that silence. The script runs through it before the render: the context's
+  // clock is the fake one, so its ramps land where they would, and its nodes keep their
+  // connections, so a convolver it takes out after its fade is still in the render, at 0. The
+  // wet path alone; its level in 10 ms windows, and the seconds after the noise until it is
+  // 60 dB under its level before for good. `again`: 3 s more noise from 1 s after the event
+  // on, and the wet's level over its last second against the first noise's.
+  function roomEnd(rate, reverb, kind, again) {
+    var at = 3;
+    var frames = (again ? 8 : 9) * rate;
+    var noise = pinkNoise(rate, 3, NOISE_SEED);
+    var level = 0.1 / rmsOf(noise);
+    var input = new Float32Array(frames);
+    var i;
+    for (i = 0; i < at * rate; i++) input[i] = noise[i] * level;
+    if (again) for (i = 0; i < 3 * rate; i++) input[4 * rate + i] = noise[i] * level;
+    var audio = offlineAudio(rate, frames, input);
+    var clock = new FakeClock();
+    var started = 0;
+    function Ctor() {
+      var ctx = new audio.Ctor();
+      started = clock.t;
+      Object.defineProperty(ctx, 'currentTime', {
+        get: function () {
+          return (clock.t - started) / 1000;
+        },
+      });
+      ['createGain', 'createDelay', 'createConvolver'].forEach(function (name) {
+        var make = ctx[name];
+        ctx[name] = function () {
+          var node = make.apply(ctx, arguments);
+          node.disconnect = function () {};
+          return node;
+        };
+      });
+      return ctx;
+    }
+    var t = boot({ clock: clock, audio: { Ctor: Ctor, Compressor: audio.Compressor }, navigator: { userAgentData: {} },
+      server: new FakeServer({ mode: 'slowed_reverb', rate: 0.85, reverb: reverb }) });
+    var el = playBlob(t);
+    clock.advance(1000);
+    clock.advance(started + at * 1000 - clock.t);
+    if (kind === 'pause') {
+      el.pause();
+    } else if (kind === 'end') {
+      el.paused = true;
+      el.ended = true;
+      el.fire('pause');
+      el.fire('ended');
+    } else if (kind === 'seek') {
+      el.seeking = true;
+      el.fire('seeking');
+      clock.advance(40);
+      el.seeking = false;
+      el.fire('seeked');
+    } else if (kind === 'source') {
+      el.paused = true;
+      el.fire('emptied');
+      el.fire('loadstart');
+      clock.advance(40);
+      el.play();
+    } else if (kind === 'replay') {
+      el.pause();
+      clock.advance(100);
+      el.play();
+    }
+    if (again && kind !== 'quiet') {
+      clock.advance(400);
+      el.ended = false;
+      if (el.paused) el.play();
+    }
+    clock.advance(started + frames / rate * 1000 - clock.t);
+    var d = t.cf.debug();
+    var graph = { ctx: d.audio.context, bus: d.audio.bus, route: d.record(el).route };
+    paths(graph, 0, 0, 1);
+    return render(graph).then(function (out) {
+      function power(from, to) {
+        var sum = 0;
+        for (var c = 0; c < 2; c++) for (var k = Math.round(from * rate); k < Math.round(to * rate); k++) sum += out[c][k] * out[c][k];
+        return sum / (2 * (Math.round(to * rate) - Math.round(from * rate)));
+      }
+      var before = power(at - 1, at);
+      var gone = 0;
+      for (var w = 0; w < Math.round((again ? 0.9 : 5.5) * 100); w++) {
+        if (power(at + w / 100, at + (w + 1) / 100) > before * 1e-6) gone = (w + 1) / 100;
+      }
+      return { beforeDb: dB(before), goneS: gone, firstTenthDb: dB(power(at + 0.09, at + 0.1) / before),
+        againDb: again ? dB(power(6, 7) / before) : null, rooms: d.audio.rooms };
+    });
+  }
+
   window.crossfxCalibration = {
+    roomEnd: roomEnd,
     calibrate: calibrate,
     fullScale: fullScale,
     makeup: makeup,

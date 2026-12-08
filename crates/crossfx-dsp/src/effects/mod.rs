@@ -40,7 +40,7 @@ use crate::biquad::Real;
 use crossfx_core::reverb::HallTuning;
 use crossfx_core::{
     Effect as EffectId,
-    messages::{DspParams, ModeReverb},
+    messages::{DspParams, ModeReverb, TailEnd},
 };
 
 pub use ambience::Ambience;
@@ -336,6 +336,16 @@ impl Chain {
         self.clear_filter_history();
         self.hall.reset();
         self.hall_heard = false;
+    }
+
+    /// The sound that fed the Hall ended ([`Hall::end_tail`]).
+    pub fn end_reverb_tail(&mut self, end: TailEnd) {
+        self.hall.end_tail(end);
+    }
+
+    /// The chain stood still: the Hall drops the tail it stopped in ([`Hall::drop_tail`]).
+    pub fn drop_reverb_tail(&mut self) {
+        self.hall.drop_tail();
     }
 
     /// Clear the five effects' history and leave the Hall's tank alone: what

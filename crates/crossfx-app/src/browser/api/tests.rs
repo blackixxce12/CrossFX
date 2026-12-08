@@ -537,8 +537,9 @@ fn the_gate_rises_at_once_and_falls_1_5_s_after_the_last_report_that_needed_it()
     // The frame keeps playing at the new version: 204s, still engaged.
     let version = rig.core.version();
     assert_eq!(rig.poll(600, "f1", version, 1, 0, 0).status, 204);
-    // It pauses: its reports stop needing the reverb. 1.5 s after the last one that did, down.
-    rig.poll(1100, "f1", version, 0, 0, 0);
+    // The page takes the reverb over: its reports stop needing CrossFX's. 1.5 s after the last
+    // one that did, down.
+    rig.poll(1100, "f1", version, 1, 1, 0);
     rig.core.housekeep(1400);
     assert!(rig.core.engaged());
     rig.core.housekeep(2000);
@@ -552,6 +553,8 @@ fn the_gate_rises_at_once_and_falls_1_5_s_after_the_last_report_that_needed_it()
         events.contains(&BrowserEvent::Engaged(false))
             && !events.contains(&BrowserEvent::Engaged(true))
     );
+    // The track plays on, so the Hall's tail rings out under it.
+    assert_eq!(tails(&events), []);
     // A frame that stops polling altogether (a closed tab) falls the same way.
     rig.poll(3000, "f2", rig.core.version(), 2, 0, 0);
     assert!(rig.core.engaged());
@@ -559,6 +562,92 @@ fn the_gate_rises_at_once_and_falls_1_5_s_after_the_last_report_that_needed_it()
     assert!(rig.core.engaged());
     rig.core.housekeep(4500);
     assert!(!rig.core.engaged());
+    // Nothing plays there any more: its tail goes too.
+    assert_eq!(tails(&rig.core.take_events()), [TailEnd::Stopped]);
+}
+
+fn tails(events: &[BrowserEvent]) -> Vec<TailEnd> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            BrowserEvent::Tail(end) => Some(*end),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_paused_track_gives_the_hall_up_at_once_whatever_the_scripts_revision() {
+    let mut rig = rig();
+    rig.slowed_reverb(0, true);
+    rig.poll(100, "f1", rig.core.version(), 1, 0, 0);
+    let _ = rig.core.take_events();
+    // A report of a script before revision 5 (no `z`): nothing plays in the frame.
+    rig.poll(600, "f1", rig.core.version(), 0, 0, 0);
+    assert!(!rig.core.engaged());
+    assert_eq!(
+        rig.core.take_events(),
+        [
+            BrowserEvent::Tail(TailEnd::Stopped),
+            BrowserEvent::Engaged(false)
+        ]
+    );
+    // Played on soon after: what is left of the tail goes quickly, whichever edge the app saw.
+    rig.poll(900, "f1", rig.core.version(), 1, 0, 0);
+    let events = rig.core.take_events();
+    assert_eq!(tails(&events), [TailEnd::Moved]);
+    assert!(events.contains(&BrowserEvent::Engaged(true)));
+    // And later than that the tail is long gone.
+    rig.poll(1400, "f1", rig.core.version(), 0, 0, 0);
+    let _ = rig.core.take_events();
+    rig.poll(3000, "f1", rig.core.version(), 1, 0, 0);
+    assert_eq!(tails(&rig.core.take_events()), []);
+    // While another frame's track needs the Hall, its room is left alone.
+    rig.poll(3100, "f2", rig.core.version(), 1, 0, 0);
+    let _ = rig.core.take_events();
+    rig.poll(3200, "f1", rig.core.version(), 0, 0, 0);
+    assert!(rig.core.engaged());
+    assert_eq!(tails(&rig.core.take_events()), []);
+    // A frame with a reverb of its own in the page does not keep the Hall's tail.
+    rig.poll(3300, "page", rig.core.version(), 1, 1, 0);
+    rig.poll(3300, "f2", rig.core.version(), 0, 0, 0);
+    assert_eq!(tails(&rig.core.take_events()), [TailEnd::Stopped]);
+}
+
+#[test]
+fn a_counted_end_empties_the_room_under_a_track_that_plays_on() {
+    let mut rig = rig();
+    rig.slowed_reverb(0, true);
+    let report = |rig: &mut Rig, now: u64, frame: &str, p: u16, x: u16, z: u16| {
+        let target = format!(
+            "/v1/state?c={frame}&v={v}&i={i}&m=2&p={p}&r=0&q=0&x={x}&s=5&k=1&z={z}",
+            v = rig.core.version(),
+            i = rig.core.instance()
+        );
+        rig.api(now, &target);
+        tails(&rig.core.take_events())
+    };
+    assert_eq!(report(&mut rig, 100, "f1", 1, 0, 7), []);
+    assert_eq!(report(&mut rig, 600, "f1", 1, 0, 7), [], "playing on");
+    // A seek: the same track, another place.
+    assert_eq!(report(&mut rig, 700, "f1", 1, 0, 8), [TailEnd::Moved]);
+    assert!(rig.core.engaged());
+    // The counter comes round.
+    assert_eq!(report(&mut rig, 900, "f1", 1, 0, 0), [TailEnd::Moved]);
+    // Paused while a live stream the script leaves alone plays in the same frame.
+    assert_eq!(report(&mut rig, 1000, "f1", 0, 1, 1), [TailEnd::Stopped]);
+    assert!(!rig.core.engaged());
+    // Two frames on the one room: neither empties it under the other.
+    report(&mut rig, 3000, "f1", 1, 0, 1);
+    report(&mut rig, 3100, "f2", 1, 0, 0);
+    assert_eq!(report(&mut rig, 3200, "f2", 1, 0, 1), []);
+    assert_eq!(report(&mut rig, 3300, "f1", 0, 0, 2), []);
+    assert!(rig.core.engaged());
+    // The counter alone is no change worth telling the window of.
+    let changes = rig.core.counts_dirty;
+    rig.core.counts_dirty = false;
+    report(&mut rig, 3400, "f2", 1, 0, 2);
+    assert!(!rig.core.counts_dirty, "{changes}");
 }
 
 #[test]

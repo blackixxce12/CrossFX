@@ -32,6 +32,16 @@
 //!   inactive — and the chain stops running it — once a whole block of the tail is under
 //!   −120 dBFS, or after 1.5 × the RT60 of its decay ([`crossfx_core::reverb::rt60_from_decay`]),
 //!   whichever comes first.
+//! - **The sound that fed it ended** ([`Hall::end_tail`]): the wet fades to nothing in a straight
+//!   line, over [`STOPPED_SECONDS`] after a pause or the track's end and over [`MOVED_SECONDS`]
+//!   where the sound goes on from another place (a seek, the next track), and the tank is emptied.
+//!   Engaged, the stage starts again from rest on the empty tank; ringing out, it goes idle.
+//!   Engaged again before a fade after a pause is over, the rest of it takes no longer than
+//!   [`MOVED_SECONDS`]. The app says it ([`crossfx_core::messages::DspEvent::ReverbTail`]), never
+//!   the sound itself: a silence inside a playing track keeps its whole tail. A plain disengage
+//!   without it (the mode switched off, the page taking the reverb over) still rings out.
+//! - **The lane stood still** ([`Hall::drop_tail`]): nothing ran the stage for a while, so its tank
+//!   holds a tail that stopped in the middle. It is dropped before the next sound.
 //! - **A fast stop** ([`Hall::reset`], [`Hall::set_sample_rate`]): the tail is dropped at once.
 //!   It comes only where the sound is broken or silent anyway: CrossFX switched off or on (the
 //!   engine's dip), a new rate or channel count or a new stream (a format change or a stream
@@ -81,7 +91,7 @@
 use super::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE, pair_mut};
 use crate::biquad::{Real, Section, calc_butterworth_highpass};
 use crate::smooth::{Ramp, glide_frames};
-use crossfx_core::messages::ModeReverb;
+use crossfx_core::messages::{ModeReverb, TailEnd};
 use crossfx_core::reverb::{self, HallTuning};
 use std::fmt;
 
@@ -97,6 +107,12 @@ pub const SILENCE: Real = 1.0e-6;
 pub const DRY_GAIN: Real = 0.891_250_9;
 /// A tail rings for at most this many times its RT60 once the reverb is disengaged.
 pub const RING_OUT_RT60S: f64 = 1.5;
+/// How long the wet takes to fade away once the sound that fed it was paused or ended. With the
+/// browser script's report on its way for about a tenth of a second, the tail is gone about 0.4 s
+/// after the pause.
+pub const STOPPED_SECONDS: Real = 0.300;
+/// The same where the sound goes on from another place: a short cross-fade.
+pub const MOVED_SECONDS: Real = 0.060;
 /// `DSP_DENORM_BIAS`, the value [`super::Ambience`] adds to its tank's input for the same reason.
 pub const DENORM_BIAS: Real = 1.0e-36;
 
@@ -394,6 +410,9 @@ pub struct Hall {
     wet_target: Real,
     strength: Option<u8>,
     phase: Phase,
+    /// The wet is fading away because the sound that fed the tank ended ([`Hall::end_tail`]).
+    /// Once it has, the tank is emptied.
+    ending: bool,
     /// The tank still holds a previous engagement's audio and is to be emptied before it runs.
     clear_pending: bool,
     /// How much of the arena, from its start, may hold anything but zeros: the most the lines
@@ -405,6 +424,8 @@ pub struct Hall {
 
     glide_frames: u32,
     engage_frames: u32,
+    stopped_frames: u32,
+    moved_frames: u32,
     decay_glide_frames: u32,
     gate_frames: u64,
 
@@ -463,12 +484,15 @@ impl Hall {
             wet_target: 0.0,
             strength: None,
             phase: Phase::Idle,
+            ending: false,
             clear_pending: false,
             dirty_len: 0,
             parked: false,
             quiet_frames: 0,
             glide_frames: 1,
             engage_frames: 1,
+            stopped_frames: 1,
+            moved_frames: 1,
             decay_glide_frames: 1,
             gate_frames: 1,
             front_pair: None,
@@ -559,6 +583,8 @@ impl Hall {
         let fs = self.sample_rate;
         self.glide_frames = glide_frames(fs);
         self.engage_frames = frames_for(ENGAGE_SECONDS, fs);
+        self.stopped_frames = frames_for(STOPPED_SECONDS, fs);
+        self.moved_frames = frames_for(MOVED_SECONDS, fs);
         self.decay_glide_frames = frames_for(DECAY_GLIDE_SECONDS, fs);
         self.gate_frames = u64::from(frames_for(TAIL_GATE_SECONDS, fs));
 
@@ -609,17 +635,19 @@ impl Hall {
         let frames = self.glide_frames;
         match self.phase {
             Phase::Idle => {
-                // From rest: an empty tank, the wet fading in from nothing.
-                self.clear_pending = true;
-                self.decay = decay;
+                self.decay_target = decay;
+                self.start_from_rest();
+                self.gains.dry.glide_to(DRY_GAIN, frames);
+            }
+            Phase::Engaged | Phase::Ringing(_) if self.ending => {
+                // The old sound's tail is still fading away: the music that plays on gets an
+                // empty room as soon as it is gone ([`Hall::end_block`]), and only a short
+                // cross-fade of it.
                 self.decay_target = decay;
                 self.decay_frames_left = 0;
-                self.gains.wet = Ramp::new(0.0);
-                self.gains.wet.glide_to(self.wet_target, self.engage_frames);
-                // The feed fades in too: music switched into an empty tank mid-waveform is a
-                // step, and its transient would reach the output through the fading wet.
-                self.gains.feed = Ramp::new(0.0);
-                self.gains.feed.glide_to(1.0, frames);
+                if self.phase != Phase::Engaged {
+                    self.fade_wet_out(self.moved_frames);
+                }
                 self.gains.dry.glide_to(DRY_GAIN, frames);
             }
             Phase::Engaged | Phase::Ringing(_) => {
@@ -652,6 +680,56 @@ impl Hall {
         }
     }
 
+    /// Engaged on an empty tank, whatever it held: the wet and the feed fade in from nothing.
+    fn start_from_rest(&mut self) {
+        self.ending = false;
+        self.clear_pending = true;
+        self.decay = self.decay_target;
+        self.decay_frames_left = 0;
+        self.gains.wet = Ramp::new(0.0);
+        self.gains.wet.glide_to(self.wet_target, self.engage_frames);
+        // The feed fades in too: music switched into an empty tank mid-waveform is a step, and
+        // its transient would reach the output through the fading wet.
+        self.gains.feed = Ramp::new(0.0);
+        self.gains.feed.glide_to(1.0, self.glide_frames);
+    }
+
+    /// The sound that fed the tank ended: fade its tail away, then empty the tank (see the module
+    /// documentation). Said again while it fades, it never takes longer than it would have.
+    pub fn end_tail(&mut self, end: TailEnd) {
+        // Nothing rings in a stage that is idle, parked, or about to be emptied anyway.
+        if self.phase == Phase::Idle || self.parked || self.clear_pending {
+            return;
+        }
+        self.fade_wet_out(match end {
+            TailEnd::Stopped => self.stopped_frames,
+            TailEnd::Moved => self.moved_frames,
+        });
+    }
+
+    fn fade_wet_out(&mut self, frames: u32) {
+        if self.ending && self.gains.wet.frames_left() <= frames {
+            return;
+        }
+        self.ending = true;
+        // From where it is: a ramp already heading for nothing would keep its own pace.
+        self.gains.wet = Ramp::new(self.gains.wet.value());
+        self.gains.wet.glide_to(0.0, frames);
+    }
+
+    /// The lane stood still and starts again with a sound: what the tank holds stopped ringing in
+    /// the middle, a while ago. Engaged, the stage starts from rest; ringing out, it goes idle.
+    pub fn drop_tail(&mut self) {
+        match self.phase {
+            Phase::Idle => {}
+            Phase::Engaged => {
+                self.parked = false;
+                self.start_from_rest();
+            }
+            Phase::Ringing(_) => self.go_idle(),
+        }
+    }
+
     fn glide_decay_to(&mut self, decay: Real) {
         if decay == self.decay_target {
             return;
@@ -663,12 +741,21 @@ impl Hall {
     /// Finish every glide at once: for a stage nobody has heard yet, where there is nothing to
     /// glide from. The chain calls it until audio has gone through.
     pub fn settle(&mut self) {
-        self.gains.settle();
-        self.decay = self.decay_target;
-        self.decay_frames_left = 0;
+        self.land();
         if matches!(self.phase, Phase::Ringing(_)) {
             self.go_idle();
         }
+    }
+
+    /// Every glide landed, and a tail fading away gone: an engaged stage is then at its wet level,
+    /// on an empty tank.
+    fn land(&mut self) {
+        if self.ending {
+            self.start_from_rest();
+        }
+        self.gains.settle();
+        self.decay = self.decay_target;
+        self.decay_frames_left = 0;
     }
 
     /// Clear all history — a fast stop. A tail ringing out is dropped and the stage goes idle; an
@@ -679,9 +766,7 @@ impl Hall {
     /// every lane, and a stage idle since its last clear has nothing to write.
     pub fn reset(&mut self) {
         self.clear_state();
-        self.gains.settle();
-        self.decay = self.decay_target;
-        self.decay_frames_left = 0;
+        self.land();
         if self.phase != Phase::Engaged {
             self.go_idle();
         }
@@ -719,6 +804,7 @@ impl Hall {
     fn go_idle(&mut self) {
         self.phase = Phase::Idle;
         self.strength = None;
+        self.ending = false;
         self.gains = Gains::idle();
         self.parked = false;
         self.quiet_frames = 0;
@@ -937,6 +1023,12 @@ impl Hall {
         let quiet = wet_peak < SILENCE;
         match self.phase {
             Phase::Idle => {}
+            // The old tail has faded away: an empty room for what plays now.
+            Phase::Engaged if self.ending => {
+                if !self.gains.wet.is_gliding() {
+                    self.start_from_rest();
+                }
+            }
             Phase::Engaged => {
                 if quiet && !loud_input {
                     self.quiet_frames = self.quiet_frames.saturating_add(frames);

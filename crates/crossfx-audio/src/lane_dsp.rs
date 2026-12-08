@@ -83,6 +83,8 @@
 //! scratch is sized once for the worst case and never resized. The methods that build or drop
 //! heap — [`InputDsp::set_spec`] above all — are main-loop only and say so.
 
+use std::time::{Duration, Instant};
+
 use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::DeviceDirection;
 use crossfx_core::messages::{DspEvent, DspParams, InputDspParams, Meters, RouteParams};
@@ -456,6 +458,8 @@ pub(crate) struct OutputDsp {
     boost: Boost,
     /// The node's volume up to unity and a new pair's fade in. See the module's "After the chain".
     tail: Tail,
+    /// When the Slowed + Reverb Hall last played a block; `None` while it is off.
+    room_played: Option<Instant>,
 }
 
 impl OutputDsp {
@@ -486,6 +490,7 @@ impl OutputDsp {
             system_muted: false,
             boost: Boost::new(),
             tail: Tail::new(),
+            room_played: None,
         }
     }
 
@@ -522,12 +527,31 @@ impl OutputDsp {
         }
     }
 
+    /// The Slowed + Reverb Hall's room, about to play a block: if nothing ran the chain for
+    /// [`ROOM_KEEPS`], the lane stood still in between (it goes idle after a second without a
+    /// sound on Windows, and at once on PipeWire), and the tail that stopped with it is dropped
+    /// rather than played on under the next sound. Silent blocks count as running, so a silence
+    /// inside a playing track keeps its tail. With the Hall off this reads no clock.
+    #[inline]
+    fn tend_the_room(&mut self) {
+        if !self.engine.hall().is_active() {
+            self.room_played = None;
+            return;
+        }
+        let now = Instant::now();
+        if room_is_stale(self.room_played, now) {
+            self.engine.drop_reverb_tail();
+        }
+        self.room_played = Some(now);
+    }
+
     /// See [`LaneDsp::process_bytes`]. The conversion lives in the holder rather than in the
     /// callback because it writes into `self.scratch`: a caller holding that slice and calling a
     /// `&mut self` method would be borrowing the whole struct twice. Inside one method the
     /// compiler sees the fields for what they are — disjoint.
     #[inline]
     fn process_bytes(&mut self, block: &[u8], channels: usize) -> Option<&[f32]> {
+        self.tend_the_room();
         let scratch = decode(&mut self.scratch, block, channels)?;
         self.boost.apply(scratch, channels);
         self.engine.process(scratch, channels);
@@ -536,6 +560,16 @@ impl OutputDsp {
         self.tail.apply(scratch, channels);
         Some(scratch)
     }
+}
+
+/// How long the output lane may stand still with a tail in the Slowed + Reverb Hall before that
+/// tail is old: well past the longest block a server runs at (171 ms), as the engine's
+/// `STOOD_STILL`.
+const ROOM_KEEPS: Duration = Duration::from_millis(250);
+
+/// Whether the Hall last ran too long ago for its tail to go on now.
+fn room_is_stale(played: Option<Instant>, now: Instant) -> bool {
+    played.is_some_and(|at| now.saturating_duration_since(at) > ROOM_KEEPS)
 }
 
 /// The input lane's DSP: the voice chain, the paths that address it, and the audio thread's ends
@@ -2436,6 +2470,82 @@ pub(crate) mod tests {
             LaneDsp::Output(output) => &output.engine,
             LaneDsp::Input(_) => panic!("not an output chain"),
         }
+    }
+
+    #[test]
+    fn a_lane_that_stood_still_starts_with_an_empty_room() {
+        // The lane stops in the middle of a tail (idle on Windows, the graph paused on PipeWire)
+        // and starts again later: the rest of that tail must not play under the next sound.
+        let now = Instant::now() + Duration::from_secs(10);
+        assert!(!room_is_stale(None, now), "nothing played yet");
+        assert!(!room_is_stale(Some(now), now));
+        assert!(!room_is_stale(Some(now - Duration::from_millis(171)), now));
+        assert!(room_is_stale(Some(now - Duration::from_millis(251)), now));
+
+        let after = |stood_still: bool| {
+            let mut w = wired();
+            w.params.write(DspParams {
+                mode_reverb: crossfx_core::ModeReverb::Hall { strength: 100 },
+                ..DspParams::default()
+            });
+            let lane = &mut w.lanes.output;
+            lane.refresh();
+            lane.set_format(48_000.0, 2);
+            for index in 0..100 {
+                run_block(lane, index);
+            }
+            if stood_still && let LaneDsp::Output(dsp) = lane {
+                dsp.room_played = Instant::now().checked_sub(Duration::from_secs(1));
+                assert!(
+                    dsp.room_played.is_some(),
+                    "this machine runs for over a second"
+                );
+            }
+            assert!(music_engine(lane).hall().is_engaged());
+            let silence = vec![0_u8; 480 * 2 * 4];
+            let mut peak = 0.0_f32;
+            for block in 0..20 {
+                let out = lane.process_bytes(&silence, 2).unwrap();
+                // The limiter's look-ahead still hands out the last block's end.
+                if block >= 5 {
+                    peak = out.iter().fold(peak, |peak, x| peak.max(x.abs()));
+                }
+            }
+            peak
+        };
+        let kept = after(false);
+        assert!(
+            kept > 1e-2,
+            "a silence while the lane runs keeps the tail: {kept}"
+        );
+        let dropped = after(true);
+        assert!(dropped < 1e-6, "{dropped} of the old tail is left");
+    }
+
+    #[test]
+    fn the_tails_end_reaches_the_lanes_hall() {
+        let mut w = wired();
+        w.params.write(DspParams {
+            mode_reverb: crossfx_core::ModeReverb::Hall { strength: 100 },
+            ..DspParams::default()
+        });
+        let lane = &mut w.lanes.output;
+        lane.refresh();
+        for index in 0..100 {
+            run_block(lane, index);
+        }
+        let LaneDsp::Output(dsp) = lane else {
+            panic!("the output lane's");
+        };
+        dsp.engine
+            .handle_event(DspEvent::ReverbTail(crossfx_core::TailEnd::Stopped));
+        let silence = vec![0_u8; 480 * 2 * 4];
+        let mut last = 0.0_f32;
+        for _ in 0..40 {
+            let out = lane.process_bytes(&silence, 2).unwrap();
+            last = out.iter().fold(0.0, |peak: f32, x| peak.max(x.abs()));
+        }
+        assert!(last < 1e-6, "{last} is left 0.4 s after the end");
     }
 
     #[test]

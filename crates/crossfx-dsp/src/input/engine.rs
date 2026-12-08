@@ -276,6 +276,8 @@ impl InputEngine {
             DspEvent::ResetSpectrum => self.spectrum.reset(),
             DspEvent::ResetProcessedTime => self.processed_samples = 0,
             DspEvent::ResetCaptureStats => self.reset_capture_stats(),
+            // The output lane's: the voice chain has no Hall.
+            DspEvent::ReverbTail(_) => {}
         }
     }
 

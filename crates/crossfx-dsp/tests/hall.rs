@@ -8,7 +8,7 @@
 //! of an impulse's energy.
 
 use crossfx_core::Effect;
-use crossfx_core::messages::{DspParams, ModeReverb};
+use crossfx_core::messages::{DspParams, ModeReverb, TailEnd};
 use crossfx_core::reverb::{self, HallTuning};
 use crossfx_dsp::biquad::{Section, calc_butterworth_highpass, calc_butterworth_lowpass};
 use crossfx_dsp::effects::dynamic_boost::MAX_OUTPUT;
@@ -660,6 +660,149 @@ fn engaged_again_after_it_stopped_the_tank_starts_empty() {
         peak(&silence) < 1e-20,
         "the old engagement's tail came back"
     );
+}
+
+// ---- the end of the sound that feeds it -------------------------------------------------------
+
+/// Pink noise for two seconds, then silence, with `act` called as it begins; the silence's
+/// largest sample in each 10 ms.
+fn tail_after(strength: u8, seconds: usize, act: impl FnOnce(&mut Hall)) -> (Vec<f32>, Hall) {
+    let mut hall = engaged(48_000.0, strength, HallTuning::DEFAULT);
+    let mut music = interleave(&pink(96_000, 48_000.0, 0.2, 5), 2);
+    run(&mut hall, &mut music, 2, 480);
+    act(&mut hall);
+    let mut silence = vec![0.0; 2 * 48_000 * seconds];
+    run(&mut hall, &mut silence, 2, 480);
+    (silence.chunks(960).map(peak).collect(), hall)
+}
+
+/// The last 10 ms block at or above `db` dBFS, in seconds from the end of the sound.
+fn heard_until(peaks: &[f32], db: f32) -> f32 {
+    let level = 10.0_f32.powf(db / 20.0);
+    let last = peaks.iter().rposition(|&peak| peak >= level);
+    last.map_or(0.0, |block| (block + 1) as f32 * 0.01)
+}
+
+#[test]
+fn a_stopped_sounds_tail_fades_away_in_three_tenths_of_a_second() {
+    for strength in [10, 50, 100] {
+        let (natural, _) = tail_after(strength, 6, |_| {});
+        for disengaged in [false, true] {
+            let (ended, hall) = tail_after(strength, 6, |hall| {
+                hall.end_tail(TailEnd::Stopped);
+                if disengaged {
+                    hall.set_mode(ModeReverb::Off);
+                }
+            });
+            println!(
+                "{strength} %: heard over -70 dBFS for {:.2} s, {:.2} s once ended",
+                heard_until(&natural, -70.0),
+                heard_until(&ended, -70.0)
+            );
+            assert!(
+                heard_until(&natural, -70.0) > 1.5,
+                "a silence keeps its tail"
+            );
+            assert!(heard_until(&ended, -120.0) <= 0.31);
+            // Smoothly: nothing is cut at once, and the first tenth is most of the tail.
+            assert!(ended[9] > natural[9] * 0.5, "{} {}", ended[9], natural[9]);
+            assert_eq!(hall.is_engaged(), !disengaged);
+            assert_eq!(hall.is_active(), !disengaged);
+        }
+    }
+    // The order of the two on the audio thread does not matter.
+    let (ended, hall) = tail_after(50, 2, |hall| {
+        hall.set_mode(ModeReverb::Off);
+        hall.end_tail(TailEnd::Stopped);
+    });
+    assert!(heard_until(&ended, -120.0) <= 0.31);
+    assert!(!hall.is_active());
+}
+
+#[test]
+fn a_moved_sound_starts_with_an_empty_room_after_a_short_cross_fade() {
+    let (moved, hall) = tail_after(100, 2, |hall| hall.end_tail(TailEnd::Moved));
+    assert!(heard_until(&moved, -120.0) <= 0.07);
+    assert!(hall.is_engaged());
+    // Said again, and as a stop: neither makes it longer.
+    let (moved, _) = tail_after(100, 2, |hall| {
+        hall.end_tail(TailEnd::Moved);
+        hall.end_tail(TailEnd::Stopped);
+        hall.end_tail(TailEnd::Moved);
+    });
+    assert!(heard_until(&moved, -120.0) <= 0.07);
+    // A pause, and playing on 100 ms later: the rest of the old tail is gone 60 ms after that.
+    let mut hall = engaged(48_000.0, 100, HallTuning::DEFAULT);
+    let mut music = interleave(&pink(96_000, 48_000.0, 0.2, 5), 2);
+    run(&mut hall, &mut music, 2, 480);
+    hall.end_tail(TailEnd::Stopped);
+    hall.set_mode(ModeReverb::Off);
+    let mut silence = vec![0.0; 2 * 4_800];
+    run(&mut hall, &mut silence, 2, 480);
+    assert!(peak(&silence[2 * 4_320..]) > 1e-2, "still fading");
+    hall.set_mode(ModeReverb::Hall { strength: 100 });
+    assert!(hall.is_engaged());
+    let mut on = vec![0.0; 2 * 48_000];
+    run(&mut hall, &mut on, 2, 480);
+    assert!(peak(&on[2 * 3_360..]) < 1e-20, "the old tail came back");
+    // And the reverb is at its level again: the music after it has the tail it always had.
+    let mut again = interleave(&pink(96_000, 48_000.0, 0.2, 5), 2);
+    run(&mut hall, &mut again, 2, 480);
+    let mut silence = vec![0.0; 2 * 48_000];
+    run(&mut hall, &mut silence, 2, 480);
+    let (natural, _) = tail_after(100, 1, |_| {});
+    let ratio = peak(&silence[..960]) / natural[0];
+    assert!((0.5..2.0).contains(&ratio), "{ratio}");
+}
+
+#[test]
+fn ending_a_tail_under_music_never_clicks() {
+    for end in [TailEnd::Stopped, TailEnd::Moved] {
+        let mut hall = engaged(48_000.0, 100, HallTuning::DEFAULT);
+        let out = tone_through(&mut hall, 5.0, |hall, block| {
+            if block == 200 {
+                hall.end_tail(end);
+            }
+        });
+        let bound = step_bound(&out[48_000..48_000 * 2]).max(step_bound(&out[48_000 * 4..]));
+        let transition = largest_step(&out[48_000 * 2 - 1..48_000 * 3]);
+        assert!(transition <= bound, "{end:?}: {transition} against {bound}");
+        assert!(hall.is_engaged());
+    }
+}
+
+#[test]
+fn a_reset_or_a_settle_while_a_tail_fades_away_keeps_the_reverbs_level() {
+    for settle in [false, true] {
+        let mut hall = engaged(48_000.0, 50, HallTuning::DEFAULT);
+        let mut music = interleave(&pink(48_000, 48_000.0, 0.2, 5), 2);
+        run(&mut hall, &mut music, 2, 480);
+        hall.end_tail(TailEnd::Stopped);
+        if settle {
+            hall.settle();
+        } else {
+            hall.reset();
+        }
+        let mut fresh = engaged(48_000.0, 50, HallTuning::DEFAULT);
+        let mut a = interleave(&pink(24_000, 48_000.0, 0.2, 9), 2);
+        let mut b = a.clone();
+        run(&mut hall, &mut a, 2, 480);
+        run(&mut fresh, &mut b, 2, 480);
+        assert_eq!(a, b, "settled {settle}: as a stage just engaged");
+    }
+}
+
+#[test]
+fn a_dropped_tail_is_gone_at_once() {
+    let (dropped, hall) = tail_after(100, 1, Hall::drop_tail);
+    assert!(heard_until(&dropped, -200.0) == 0.0);
+    assert!(hall.is_engaged());
+    let (dropped, hall) = tail_after(100, 1, |hall| {
+        hall.set_mode(ModeReverb::Off);
+        hall.drop_tail();
+    });
+    assert!(heard_until(&dropped, -200.0) == 0.0);
+    assert!(!hall.is_active());
 }
 
 // ---- the tail gate and silence ---------------------------------------------------------------

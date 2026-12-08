@@ -40,7 +40,7 @@ use crate::browser::{
     StartError, managers,
 };
 use crate::events::AppEvent;
-use crossfx_core::messages::UiToAudio;
+use crossfx_core::messages::{DspEvent, UiToAudio};
 use crossfx_ui::dialogs::settings::SettingsState;
 use crossfx_ui::state::{
     BrowserSummary, NOTICE_LIFETIME, NoticeLink, SCRIPT_FETCHED_NOTICE, SCRIPT_NEEDED_NOTICE,
@@ -1150,6 +1150,11 @@ impl App {
         for event in events {
             match event {
                 BrowserEvent::Engaged(engaged) => self.browser.engaged = engaged,
+                BrowserEvent::Tail(end) => {
+                    if let Some(engine) = self.engine.as_ref() {
+                        engine.send_event(DeviceDirection::Output, DspEvent::ReverbTail(end));
+                    }
+                }
                 BrowserEvent::OpenScript { url } => {
                     if self
                         .browser
