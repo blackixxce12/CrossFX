@@ -57,8 +57,9 @@ use windows::Win32::Media::Audio::{
     IAudioRenderClient, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
     IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
     IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor, WAVEFORMATEX,
-    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor,
+    PKEY_AudioEndpoint_JackSubType, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
+    eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantToGUID, PropVariantToStringAlloc, PropVariantToUInt32,
@@ -656,6 +657,7 @@ impl Device {
             enumerator: text(&PKEY_Device_EnumeratorName),
             container,
             form_factor,
+            jack_subtype: text(&PKEY_AudioEndpoint_JackSubType),
             parent,
         })
     }

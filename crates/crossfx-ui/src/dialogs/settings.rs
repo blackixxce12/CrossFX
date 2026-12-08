@@ -971,6 +971,9 @@ pub struct SettingsState {
     /// The last calibration was of another microphone than the lane's: its numbers are not shown,
     /// and [`SettingsState::settings`] keeps the record.
     pub calibrated_another_microphone: bool,
+    /// The microphone is captured otherwise than when it was calibrated
+    /// ([`crossfx_core::settings::CalibrationRecord::capture_changed`]).
+    pub capture_changed: bool,
     /// The calibrated preset of the lane's microphone, shown in place of another one's numbers.
     pub own_calibrated_preset: Option<String>,
     /// Settings ▸ Experimental's "Smooth moves in WirePlumber". Not part of [`Settings`], for the
@@ -1165,6 +1168,7 @@ impl SettingsState {
             input_processing: false,
             has_microphone: false,
             calibrated_another_microphone: false,
+            capture_changed: false,
             own_calibrated_preset: None,
             wireplumber_hook: WirePlumberHook::default(),
             font: FontPane::default(),
@@ -1294,10 +1298,11 @@ impl SettingsState {
     }
 
     /// The last calibration, as the pane prints it: `Floor −48 dB · Speech −19 dB · 2026-09-23`, or
-    /// the name of the preset an earlier one made for this microphone.
+    /// the name of the preset an earlier one made for this microphone, or that it no longer fits.
     #[must_use]
     pub fn calibration_text(&self) -> String {
         match self.shown_calibration() {
+            Some(_) if self.capture_changed => tr(CALIBRATE_AGAIN),
             Some(record) => format!(
                 "{} {} · {} {} · {}",
                 tr("Floor"),
@@ -3562,6 +3567,8 @@ pub const CALIBRATE_MICROPHONE: &str = "Calibrate microphone…";
 pub const INPUT_PREFERENCE_TITLE: &str = "Input Device Preference";
 /// What the last-calibration line says before the wizard has ever run.
 pub const NOT_CALIBRATED: &str = "Not calibrated yet";
+/// What it says once the calibrated numbers no longer fit the microphone.
+pub const CALIBRATE_AGAIN: &str = "The microphone's signal has changed: calibrate again";
 
 /// The ten-point gap of the Microphone pane's grid on `platform` — between the steppers, above
 /// the checkbox, the button and the last-calibration line, and above the list's heading — or
@@ -7891,6 +7898,8 @@ mod tests {
             unix_time: 1_790_121_600,
             preset: "Calibrated — fifine".to_owned(),
             device: "alsa_input.usb-fifine".to_owned(),
+            capture_raw: None,
+            device_level_db: None,
             extra: Default::default(),
         });
         assert_eq!(
@@ -8120,11 +8129,11 @@ mod tests {
             .collect();
         let mut problems = Vec::new();
         frame(&ctx, |ui| {
-            let mut check = |key: &str, room: f32| {
+            let mut check_in = |key: &str, room: f32, font: egui::FontId| {
                 for (code, text) in every_translation(key) {
                     let used = ui
                         .painter()
-                        .layout_no_wrap(text.clone(), normal_font(), Color32::PLACEHOLDER)
+                        .layout_no_wrap(text.clone(), font.clone(), Color32::PLACEHOLDER)
                         .size()
                         .x;
                     if used > room {
@@ -8132,6 +8141,10 @@ mod tests {
                     }
                 }
             };
+            for line in [NOT_CALIBRATED, CALIBRATE_AGAIN] {
+                check_in(line, pane.width() - X_MARGIN * 2.0, small_font());
+            }
+            let mut check = |key: &str, room: f32| check_in(key, room, normal_font());
             for caption in [NOISE_SUPPRESSION, DENOISER_CHANNELS, DE_ESSER, DE_REVERB] {
                 check(caption, caption_room);
             }

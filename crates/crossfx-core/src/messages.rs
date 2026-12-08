@@ -1213,6 +1213,9 @@ pub enum AudioToUi {
     /// ([`crate::quiet_output`]). Windows only. Sent whenever it changes;
     /// `None` once the lane no longer plays there.
     RealOutput(Option<crate::silent_output::RealOutput>),
+    /// What is known of the microphone the input lane is attached to, whenever it changes; `None`
+    /// without one. Windows only.
+    Microphone(Option<MicrophoneFacts>),
     /// How a [`UiToAudio::LevelOutput`] or [`UiToAudio::StopLevelling`] ended, and the real device's label (Windows only).
     Levelled {
         label: String,
@@ -1222,6 +1225,21 @@ pub enum AudioToUi {
     /// lanes stand on ([`crate::enhancers`]; Windows only). Sent whenever either changes, and when a
     /// read that was asked for is back.
     DeviceEffects(crate::enhancers::DeviceEffects),
+}
+
+/// What the endpoint of the input lane's microphone says ([`AudioToUi::Microphone`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MicrophoneFacts {
+    /// Its name among the devices ([`crate::AudioDevice::name`]).
+    pub node_name: String,
+    /// On a Bluetooth link.
+    pub bluetooth: bool,
+    /// The array in a laptop's lid or a tablet.
+    pub built_in: bool,
+    /// Whether its last stream was captured RAW; `None` before the first.
+    pub raw: Option<bool>,
+    /// Its level in Windows, in whole decibels; `None` when it cannot be read.
+    pub level_db: Option<f32>,
 }
 
 /// What the Windows microphone lane's echo canceller found ([`AudioToUi::EchoCancelStats`]).

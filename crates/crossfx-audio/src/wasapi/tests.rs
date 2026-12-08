@@ -152,6 +152,8 @@ struct Fake {
     mixer: Arc<std::sync::Mutex<levelling::Mixer>>,
     /// The real devices whose volume is watched now ([`System::watch_real_volume`]).
     real_watched: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The microphones whose level is ([`System::watch_microphone_volume`]).
+    microphone_watched: Arc<std::sync::Mutex<Vec<String>>>,
     /// The reads of the devices' effects started, in order.
     effects_wanted: Vec<Vec<enhancers::Wanted>>,
     /// What the next look at the read that is out finds.
@@ -485,6 +487,11 @@ impl System for Fake {
         self.live_volume(id, &watched)
     }
 
+    fn watch_microphone_volume(&mut self, id: &str) -> Option<Box<dyn VolumeWatch>> {
+        let watched = Arc::clone(&self.microphone_watched);
+        self.live_volume(id, &watched)
+    }
+
     fn start_effects_read(&mut self, wanted: Vec<enhancers::Wanted>) -> bool {
         self.effects_wanted.push(wanted);
         true
@@ -779,6 +786,7 @@ fn harness_kept(
         shown: Arc::default(),
         mixer: Arc::default(),
         real_watched: Arc::default(),
+        microphone_watched: Arc::default(),
         effects_wanted: Vec::new(),
         effects_answer: Waited::Pending,
     };
@@ -4969,6 +4977,91 @@ fn last_status_of(h: &Harness, direction: DeviceDirection) -> Option<AudioStatus
             _ => None,
         })
         .next()
+}
+
+#[test]
+fn the_gui_is_told_what_the_microphone_s_endpoint_says_and_when_its_level_moves() {
+    use crossfx_core::messages::MicrophoneFacts;
+
+    let [cable_in, cable_out] = cable();
+    let array = Endpoint {
+        jack_subtype: "{DFF21BE5-F70F-11D0-B917-00A0C9223196}".to_owned(),
+        ..microphone()
+    };
+    let mut h = harness_with(
+        vec![speakers(), fxsound(), array, cable_in, cable_out.clone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions::default(),
+    );
+    let id = microphone().id;
+    let set = |h: &mut Harness, master: f32| {
+        let level = super::levelling::EndpointLevel {
+            muted: false,
+            scalar: 0.5,
+            master,
+            channels: vec![master],
+            lowest: -96.0,
+            highest: 30.0,
+            own: true,
+        };
+        let mixer = Arc::clone(&h.fake().mixer);
+        mixer
+            .lock()
+            .expect("the mixer")
+            .devices
+            .insert(microphone().id, level);
+    };
+    let told = |h: &Harness| -> Vec<Option<MicrophoneFacts>> {
+        h.messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                AudioToUi::Microphone(facts) => Some(facts),
+                _ => None,
+            })
+            .collect()
+    };
+    set(&mut h, -6.2);
+    h.fake().mic_raw = Some(true);
+    h.start();
+    h.fake().recorders.push(cable_out.id);
+    h.send(UiToAudio::SelectDevice {
+        node_name: id.clone(),
+        direction: IN,
+    });
+    h.tick(SUPERVISOR_PERIOD);
+    let mut facts = MicrophoneFacts {
+        node_name: id.clone(),
+        bluetooth: false,
+        built_in: true,
+        raw: Some(true),
+        level_db: Some(-6.0),
+    };
+    assert_eq!(told(&h).last(), Some(&Some(facts.clone())));
+    let watched = Arc::clone(&h.fake().microphone_watched);
+    assert_eq!(*watched.lock().expect("watched"), [id]);
+
+    // A level that moved is read once, with the next beat; a hair's breadth is not told.
+    h.forget();
+    for master in [-8.0, -11.0] {
+        set(&mut h, master);
+        let now = h.now;
+        h.engine.event(Event::MicrophoneVolume, now);
+    }
+    h.tick(SUPERVISOR_PERIOD);
+    facts.level_db = Some(-11.0);
+    assert_eq!(told(&h), [Some(facts)]);
+    h.forget();
+    set(&mut h, -11.1);
+    let now = h.now;
+    h.engine.event(Event::MicrophoneVolume, now);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(told(&h), []);
+
+    h.send(UiToAudio::DetachLane(IN));
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(told(&h), [None]);
+    assert!(watched.lock().expect("watched").is_empty());
 }
 
 #[test]

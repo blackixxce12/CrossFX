@@ -254,6 +254,7 @@ pub mod guard;
 mod level;
 mod levelling;
 mod likely;
+mod microphone;
 mod original;
 pub(crate) mod presence;
 mod probe;
@@ -480,6 +481,8 @@ pub(crate) enum Event {
     Volume(DeviceDirection),
     /// The volume or mute of the real device the output lane plays to changed ([`silent`]).
     RealVolume,
+    /// The level or mute of the input lane's microphone changed ([`microphone`]).
+    MicrophoneVolume,
     /// Another process opened an audio session on the endpoint of this ID, one whose sessions the
     /// engine watches ([`System::watch_sessions`], [`System::watch_recorders`]) — or, on one
     /// whose recorders it follows, one of its sessions there started, stopped or went.
@@ -736,6 +739,9 @@ pub(crate) trait System {
     /// Watch the mute and the slider of the real playback endpoint `id`, each change an
     /// [`Event::RealVolume`]: `None` when it has no volume control. Only read.
     fn watch_real_volume(&mut self, id: &str) -> Option<Box<dyn VolumeWatch>>;
+    /// Watch the level and mute of the recording endpoint `id`, each change an
+    /// [`Event::MicrophoneVolume`]: `None` when it has no volume control. Only read.
+    fn watch_microphone_volume(&mut self, id: &str) -> Option<Box<dyn VolumeWatch>>;
     /// Watch the audio sessions of exactly the endpoints `ids` — each session another process
     /// opens on one an [`Event::Session`] — every watch made anew, the ones of other endpoints
     /// dropped; the IDs watched, which leaves out an endpoint that refused.
@@ -803,7 +809,7 @@ pub(crate) trait System {
     /// # Errors
     /// When the endpoint refuses.
     fn set_endpoint_scalar(&mut self, id: &str, scalar: f32) -> Result<(), AudioError>;
-    /// The volume of the playback endpoint `id` in full, only read: `None` when it cannot be.
+    /// The volume of the endpoint `id` in full, only read: `None` when it cannot be.
     fn endpoint_level(&mut self, id: &str) -> Option<levelling::EndpointLevel>;
     /// Set the volume of the playback endpoint `id`, never its mute: only by [`levelling`], and a real
     /// one's only where the user had it levelled.
@@ -1151,6 +1157,15 @@ impl System for Windows {
             .and_then(|device| device.volume(self.events.clone(), Event::RealVolume))
             .map(|volume| Box::new(volume) as Box<dyn VolumeWatch>)
             .map_err(|error| log::debug!("{id}: its mute and volume are not known ({error})"))
+            .ok()
+    }
+
+    fn watch_microphone_volume(&mut self, id: &str) -> Option<Box<dyn VolumeWatch>> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.volume(self.events.clone(), Event::MicrophoneVolume))
+            .map(|volume| Box::new(volume) as Box<dyn VolumeWatch>)
+            .map_err(|error| log::debug!("{id}: its level is not known ({error})"))
             .ok()
     }
 
@@ -1831,6 +1846,9 @@ pub(crate) struct Engine<S: System> {
     lane_gain: levelling::LaneGain,
     /// What the GUI was last told of it ([`AudioToUi::RealOutput`]).
     real_output_told: Option<RealOutput>,
+    /// The microphone the input lane is attached to ([`microphone`]).
+    microphone: Option<microphone::Microphone>,
+    microphone_level_stale: bool,
     /// The devices' effects ([`enhancers`]).
     effects: enhancers::Reads,
 }
@@ -1942,6 +1960,8 @@ impl<S: System> Engine<S> {
             levelling: None,
             lane_gain: levelling::LaneGain::default(),
             real_output_told: None,
+            microphone: None,
+            microphone_level_stale: false,
             effects: enhancers::Reads::default(),
         };
         for (direction, priority) in [
@@ -3155,6 +3175,7 @@ impl<S: System> Engine<S> {
                 self.virtual_levels_changed(now);
             }
             Event::RealVolume => self.real_levels_changed(now),
+            Event::MicrophoneVolume => self.microphone_level_moved(),
             Event::Session(endpoint) => {
                 if self.original.is_none() && self.is_driver(&endpoint) {
                     // Another process opened a session on FxSound's driver: an application
@@ -4071,6 +4092,7 @@ impl<S: System> Engine<S> {
         for direction in DeviceDirection::ALL {
             self.publish_lane(direction, now);
         }
+        self.tend_microphone();
         self.publish_echo_findings(now);
         self.warn_of_one_headset_on_both_lanes();
     }

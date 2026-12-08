@@ -369,6 +369,12 @@ pub struct CalibrationRecord {
     pub preset: String,
     /// `node.name` of the microphone it was run on.
     pub device: String,
+    /// Whether it was captured RAW, without Windows' own processing (1.1.3; Windows only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_raw: Option<bool>,
+    /// The device's level in Windows then, dB (1.1.3; `None` where it is not known).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_level_db: Option<f32>,
     /// Every key of the record this version does not know, kept and written back with it, as
     /// [`Settings::extra`] keeps the file's. They describe the same run as the rest of the record,
     /// so they go with it: when the wizard runs again, and when the record is dropped as corrupt.
@@ -376,7 +382,31 @@ pub struct CalibrationRecord {
     pub extra: toml::Table,
 }
 
+/// 2026-12-07, when 1.1.0 came out: the first version to capture the microphone RAW.
+const FIRST_RAW_CAPTURE: u64 = 1_796_601_600;
+
+/// A microphone's level may move this far before its calibration no longer fits: a third of the way
+/// the gate stands over the room.
+const LEVEL_MOVED_DB: f32 = 3.0;
+
 impl CalibrationRecord {
+    /// Whether the microphone is captured otherwise than when it was calibrated, so that the
+    /// numbers no longer fit: `raw` is how it is captured now, `level_db` its level in Windows.
+    /// What is not known of either time has not changed. A record of 1.0's days, which says
+    /// nothing, was made with Windows' processing.
+    #[must_use]
+    pub fn capture_changed(&self, raw: Option<bool>, level_db: Option<f32>) -> bool {
+        let then = self
+            .capture_raw
+            .or((self.unix_time < FIRST_RAW_CAPTURE).then_some(false));
+        let raw_changed = then.zip(raw).is_some_and(|(then, now)| then != now);
+        let level_moved = self
+            .device_level_db
+            .zip(level_db)
+            .is_some_and(|(then, now)| (then - now).abs() > LEVEL_MOVED_DB);
+        raw_changed || level_moved
+    }
+
     /// Whether every measurement in the record is a number.
     #[must_use]
     fn is_finite(&self) -> bool {
@@ -1083,6 +1113,7 @@ impl Settings {
         if let Some(record) = &mut self.calibration {
             if record.is_finite() {
                 record.clipped_ratio = record.clipped_ratio.clamp(0.0, 1.0);
+                record.device_level_db = record.device_level_db.filter(|level| level.is_finite());
             } else {
                 self.calibration = None;
             }
@@ -2386,6 +2417,8 @@ num_bands = 4000000
                 unix_time: 1_760_000_000,
                 preset: "Calibrated — Fifine K669".to_owned(),
                 device: "alsa_input.usb-fifine".to_owned(),
+                capture_raw: Some(true),
+                device_level_db: Some(-6.0),
                 extra: toml::Table::new(),
             }),
             device_configs: vec![DeviceConfig {
@@ -2463,6 +2496,35 @@ device = \"mic\"
                 ..CalibrationRecord::default()
             })
         );
+    }
+
+    #[test]
+    fn a_calibration_no_longer_fits_once_the_microphone_is_captured_otherwise() {
+        let record = CalibrationRecord {
+            capture_raw: Some(true),
+            device_level_db: Some(-6.0),
+            unix_time: 1_800_000_000,
+            ..CalibrationRecord::default()
+        };
+        assert!(!record.capture_changed(Some(true), Some(-6.0)));
+        assert!(!record.capture_changed(None, None), "nothing is known now");
+        assert!(record.capture_changed(Some(false), Some(-6.0)));
+        assert!(!record.capture_changed(None, Some(-9.0)));
+        assert!(record.capture_changed(None, Some(-10.0)));
+        assert!(record.capture_changed(None, Some(0.0)));
+
+        // A record without the keys, as 1.0 to 1.1.2 write it: changed only if it is from 1.0's
+        // days and the microphone is RAW now.
+        let old = |unix_time| CalibrationRecord {
+            unix_time,
+            ..CalibrationRecord::default()
+        };
+        assert!(old(1_790_000_000).capture_changed(Some(true), Some(-6.0)));
+        assert!(!old(1_790_000_000).capture_changed(Some(false), Some(-6.0)));
+        assert!(!old(1_790_000_000).capture_changed(None, None), "Linux");
+        assert!(!old(1_800_000_000).capture_changed(Some(true), Some(-6.0)));
+        let written = toml::to_string(&old(5)).expect("written");
+        assert!(!written.contains("raw") && !written.contains("level"));
     }
 
     #[test]

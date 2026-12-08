@@ -332,6 +332,9 @@ impl AppEvent {
                     unix_time: _,
                     preset,
                     device,
+                    // How it was captured: for Settings, which compares it with now.
+                    capture_raw: _,
+                    device_level_db: _,
                     extra: _,
                 } = record;
                 vec![
@@ -1030,6 +1033,8 @@ mod tests {
             unix_time: 1_790_000_000,
             preset: "Calibrated — Blue Yeti".to_owned(),
             device: "alsa_input.usb-Blue_Yeti".to_owned(),
+            capture_raw: None,
+            device_level_db: None,
             extra: toml::Table::new(),
         });
         let json = parse(&event.to_json(0));
@@ -1651,6 +1656,8 @@ mod tests {
             unix_time: 1_790_000_000,
             preset: "Calibrated — Microphone".to_owned(),
             device: MIC.to_owned(),
+            capture_raw: Some(true),
+            device_level_db: Some(-6.0),
             extra: toml::Table::new(),
         };
         app.record_calibration(record.clone());
