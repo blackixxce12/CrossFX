@@ -29,10 +29,10 @@ VOTES_CSV="$WORK/votes.csv"
 NEW_PRESET_DIR="${FXSV_NEW_PRESETS:-$REPO_ROOT/assets/presets/BonusPresets}"
 
 # The presets as they were before "Fix, revoice and extend the shipped presets"
-# (10b3d14) landed on 0.3.0-dev. render.sh pulls them out of git at this ref;
+# (7a70840) landed on 0.3.0-dev. render.sh pulls them out of git at this ref;
 # override it, or drop .fac files into $OLD_PRESET_DIR by hand, to compare against
 # something else.
-OLD_REF="${FXSV_OLD_REF:-10b3d14^}"
+OLD_REF="${FXSV_OLD_REF:-7a70840^}"
 
 PROCESS_WAV="${FXSV_PROCESS_WAV:-$REPO_ROOT/target/release/examples/process_wav}"
 # The renderer for the "old" variant. The same one by default, which compares two

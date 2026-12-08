@@ -88,7 +88,7 @@ ones you have material for — a partial answer is a real answer.
 ```
 
 `render.sh` pulls the pre-revoicing presets straight out of git (the parent of
-`10b3d14`, "Fix, revoice and extend the shipped presets"); set `FXSV_OLD_REF` to
+`7a70840`, "Fix, revoice and extend the shipped presets"); set `FXSV_OLD_REF` to
 compare against a different commit, or put `.fac` files in
 `target/voicing/presets-old/` to compare against something not in history.
 
@@ -147,7 +147,7 @@ Jazz,new,h,sure,2,old|new|dry,2026-09-21T02:50:16+04:00
 
 - **`winner = new`** — the revoicing is an improvement. Nothing to do.
 - **`winner = old`** — the revoicing is a regression. Diff the two `.fac` files
-  (`git diff 10b3d14^ 10b3d14 -- "assets/presets/BonusPresets/<name>.fac"`) and
+  (`git diff 7a70840^ 7a70840 -- "assets/presets/BonusPresets/<name>.fac"`) and
   put back what it took away.
 - **`winner = dry`** — the preset loses to doing nothing at all. That is the
   finding worth having. Pull the voicing back toward flat rather than tuning it
@@ -281,7 +281,7 @@ Everything the harness assumes can be moved from the environment:
 | --- | --- | --- |
 | `FXSV_WORK` | `target/voicing` | where everything is written |
 | `FXSV_MATERIAL` | `$FXSV_WORK/material` | where the source tracks live |
-| `FXSV_OLD_REF` | `10b3d14^` | the commit the "old" presets come from |
+| `FXSV_OLD_REF` | `7a70840^` | the commit the "old" presets come from |
 | `FXSV_NEW_PRESETS` | `assets/presets/BonusPresets` | the "new" presets |
 | `FXSV_START` / `FXSV_DURATION` | `60` / `45` | default excerpt window, in seconds |
 | `FXSV_ALIGN_DRY` | `0` | pad the dry track by the engine's 0.75 ms latency |
