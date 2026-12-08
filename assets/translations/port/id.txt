@@ -479,3 +479,6 @@ countries: id
 "%s is a virtual device: there is nothing to level." = "“%s” adalah perangkat virtual: tidak ada yang perlu disamakan."
 "%s sets its volume itself." = "“%s” mengatur volumenya sendiri."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Untuk memproses mikrofon, CrossFX memerlukan kabel virtual, misalnya VB-CABLE."
+"The microphone's signal has changed: calibrate again" = "Sinyal mikrofon berubah: kalibrasi ulang"
+"Noise suppression: %s (set in Settings)" = "Peredaman derau: %s (diatur di Pengaturan)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Ada suara yang diputar di komputer selama pengukuran. Jeda musik dan video, lalu ukur lagi."

@@ -480,3 +480,6 @@ countries: sl
 "%s is a virtual device: there is nothing to level." = "«%s» je navidezna naprava: ničesar ni treba izenačiti."
 "%s sets its volume itself." = "Naprava «%s» sama uravnava svojo glasnost."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Za obdelavo mikrofona CrossFX potrebuje navidezni kabel, na primer VB-CABLE."
+"The microphone's signal has changed: calibrate again" = "Signal mikrofona se je spremenil: znova ga umerite"
+"Noise suppression: %s (set in Settings)" = "Dušenje šuma: %s (nastavljeno v Nastavitvah)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Med merjenjem se je v računalniku predvajal zvok. Začasno ustavite glasbo in videoposnetke ter znova izmerite."

@@ -478,3 +478,6 @@ countries: th
 "%s is a virtual device: there is nothing to level." = "“%s” เป็นอุปกรณ์เสมือน จึงไม่มีอะไรให้ปรับให้เท่ากัน"
 "%s sets its volume itself." = "“%s” ควบคุมระดับเสียงด้วยตัวเอง"
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX ต้องใช้สายเคเบิลเสมือน เช่น VB-CABLE เพื่อประมวลผลไมโครโฟน"
+"The microphone's signal has changed: calibrate again" = "สัญญาณของไมโครโฟนเปลี่ยนไป: โปรดปรับเทียบอีกครั้ง"
+"Noise suppression: %s (set in Settings)" = "การระงับเสียงรบกวน: %s (ตั้งค่าไว้ในการตั้งค่า)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "มีเสียงเล่นอยู่บนคอมพิวเตอร์ระหว่างการวัด โปรดหยุดเพลงและวิดีโอชั่วคราว แล้ววัดอีกครั้ง"

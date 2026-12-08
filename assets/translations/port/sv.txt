@@ -479,3 +479,6 @@ countries: se
 "%s is a virtual device: there is nothing to level." = "”%s” är en virtuell enhet: det finns inget att jämna ut."
 "%s sets its volume itself." = "”%s” styr sin volym själv."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "För att bearbeta mikrofonen behöver CrossFX en virtuell kabel, till exempel VB-CABLE."
+"The microphone's signal has changed: calibrate again" = "Mikrofonens signal har ändrats: kalibrera igen"
+"Noise suppression: %s (set in Settings)" = "Brusdämpning: %s (inställt i Inställningar)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Ljud spelades upp på datorn under mätningen. Pausa musik och video och mät sedan igen."

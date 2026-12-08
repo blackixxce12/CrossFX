@@ -479,3 +479,6 @@ countries: vn
 "%s is a virtual device: there is nothing to level." = "“%s” là thiết bị ảo: không có gì để cân bằng."
 "%s sets its volume itself." = "“%s” tự điều chỉnh âm lượng."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Để xử lý micrô, CrossFX cần một cáp ảo, chẳng hạn VB-CABLE."
+"The microphone's signal has changed: calibrate again" = "Tín hiệu micrô đã thay đổi: hãy hiệu chỉnh lại"
+"Noise suppression: %s (set in Settings)" = "Triệt tiêu nhiễu: %s (đã đặt trong Cài đặt)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Máy tính đang phát âm thanh trong lúc đo. Hãy tạm dừng nhạc và video, rồi đo lại."

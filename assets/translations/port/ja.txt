@@ -478,3 +478,6 @@ countries: ja
 "%s is a virtual device: there is nothing to level." = "「%s」は仮想デバイスのため、揃えるものはありません。"
 "%s sets its volume itself." = "「%s」は自身で音量を管理しています。"
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX でマイクを処理するには、VB-CABLE などの仮想ケーブルが必要です。"
+"The microphone's signal has changed: calibrate again" = "マイクの信号が変わりました。もう一度キャリブレーションしてください"
+"Noise suppression: %s (set in Settings)" = "ノイズ抑制: %s（設定で指定済み）"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "測定中にコンピューターで音が再生されていました。音楽や動画を一時停止して、もう一度測定してください。"

@@ -478,3 +478,6 @@ countries: fi
 "%s is a virtual device: there is nothing to level." = "”%s” on virtuaalilaite: tasattavaa ei ole."
 "%s sets its volume itself." = "Laite ”%s” säätää äänenvoimakkuutensa itse."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Mikrofonin käsittelyyn CrossFX tarvitsee virtuaalikaapelin, kuten VB-CABLE-kaapelin."
+"The microphone's signal has changed: calibrate again" = "Mikrofonin signaali on muuttunut: kalibroi uudelleen"
+"Noise suppression: %s (set in Settings)" = "Kohinanvaimennus: %s (asetettu Asetuksissa)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Mittauksen aikana tietokoneella toistettiin ääntä. Keskeytä musiikki ja videot ja mittaa uudelleen."

@@ -478,3 +478,6 @@ countries: bg
 "%s is a virtual device: there is nothing to level." = "„%s“ е виртуално устройство: няма какво да се изравнява."
 "%s sets its volume itself." = "Устройството „%s“ само управлява силата на звука си."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "За обработка на микрофона CrossFX се нуждае от виртуален кабел, например VB-CABLE."
+"The microphone's signal has changed: calibrate again" = "Сигналът на микрофона се промени: калибрирайте отново"
+"Noise suppression: %s (set in Settings)" = "Потискане на шума: %s (зададено в Настройки)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "По време на измерването на компютъра се възпроизвеждаше звук. Поставете го на пауза и измерете отново."

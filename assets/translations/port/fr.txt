@@ -481,3 +481,6 @@ countries: fr
 "%s is a virtual device: there is nothing to level." = "« %s » est un périphérique virtuel : il n'y a rien à aligner."
 "%s sets its volume itself." = "« %s » règle lui-même son volume."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Pour traiter le microphone, CrossFX a besoin d'un câble virtuel, par exemple VB-CABLE."
+"The microphone's signal has changed: calibrate again" = "Le signal du microphone a changé : calibrez-le à nouveau"
+"Noise suppression: %s (set in Settings)" = "Suppression du bruit : %s (définie dans Paramètres)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Du son était lu sur l'ordinateur pendant la mesure. Mettez en pause la musique et les vidéos, puis mesurez à nouveau."

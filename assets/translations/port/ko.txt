@@ -478,3 +478,6 @@ countries: kr
 "%s is a virtual device: there is nothing to level." = "가상 장치인 “%s”에는 맞출 것이 없습니다."
 "%s sets its volume itself." = "“%s” 장치는 볼륨을 스스로 조절합니다."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX에서 마이크를 처리하려면 VB-CABLE 같은 가상 케이블이 필요합니다."
+"The microphone's signal has changed: calibrate again" = "마이크 신호가 바뀌었습니다. 다시 보정하세요"
+"Noise suppression: %s (set in Settings)" = "노이즈 억제: %s (설정에서 지정됨)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "측정 중에 컴퓨터에서 소리가 재생되고 있었습니다. 음악과 동영상을 일시 중지한 다음 다시 측정하세요."
