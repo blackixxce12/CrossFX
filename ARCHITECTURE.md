@@ -1033,7 +1033,7 @@ sees on a device, is no change of the user's and cannot replace the user's entry
 **Language.** The interface language is the first language in the list of preferred languages
 (Windows Settings > Time & language) that CrossFX has a translation table for, the rule Windows
 itself uses for an application, and not merely the display language: if the list starts with a
-language CrossFX lacks, the next one is tried. `--language=` and the language switch in Settings >
+language CrossFX lacks, the next one is tried. `--language=` and the language list in Settings >
 General choose another one; its "System" entry follows the rule above.
 
 **Notifications** are toasts, one slot, registered under CrossFX's AppUserModelID. They use Windows
@@ -2056,7 +2056,7 @@ the equalizer's curve joins the band values with straight lines, the first and l
 and ten bands turn one way from 62.5 Hz and 16 kHz (a band a preset already put further out stays
 there and can only come back in), the tooltips are the original's own and no more (none on the title
 bar, the flip button or the level sliders, none of the reset and solo lines), the Audio, General
-and Help captions are set in the normal font and cut where their button ends, the language switch
+and Help captions are set in the normal font and cut where their button ends, the language list
 runs in the original's order (with the right names), and with the power off the preset list, the
 menu's preset items and the tray's preset menu go grey or away — the command line and D-Bus still
 pick presets. CrossFX's own features, the microphone lane, the applications' presets and the other

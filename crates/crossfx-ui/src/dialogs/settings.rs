@@ -6856,7 +6856,7 @@ mod tests {
             for (code, text) in every_translation("System language") {
                 // The session's language is most likely the window's own; the longest name is for
                 // a window set to another.
-                let own = if code == "en" { "pt-br" } else { &*code };
+                let own = if code == "en" { "pt-br" } else { code };
                 let label = format!("{text} · {}", i18n::native_name(own));
                 assert!(
                     crate::widgets::combo::shows_whole(ui.painter(), &label, font.clone(), room),

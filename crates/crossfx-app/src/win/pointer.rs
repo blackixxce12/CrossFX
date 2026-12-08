@@ -226,9 +226,9 @@ mod tests {
             [false, false, false, false, true]
         );
         // The same move made up again and again proves nothing more.
-        assert_eq!(run(&[Q, Seen::Left, Q, Q, Q, Seen::Pressed])[5], true);
+        assert!(run(&[Q, Seen::Left, Q, Q, Q, Seen::Pressed])[5]);
         // Nor does it take any move at all.
-        assert_eq!(run(&[P, Q, Seen::Left, Seen::Pressed])[3], true);
+        assert!(run(&[P, Q, Seen::Left, Seen::Pressed])[3]);
     }
 
     #[test]
