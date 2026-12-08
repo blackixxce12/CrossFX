@@ -460,8 +460,8 @@ Settings > Microphone has the button beside its title, since the notice is behin
 `--input=off` is not refused, and no keyboard shortcut picks a microphone. The saved choice is not
 written by a refused pick, and a saved microphone stays saved: at the start the notice comes with
 the same sentence, and `--status` still has `input.enabled = true` (it is the setting). The greying
-ends when a cable appears. 1.1.2 let the pick through and the lane failed with "No virtual playback
-device: install VB-CABLE".
+ends when a cable appears. 1.1.2 let the pick through and the lane failed with "No virtual cable
+left for the microphone: install one".
 
 
 **The microphone and echo cancellation.** Since 1.1 the microphone lane is an ordinary part of
@@ -938,7 +938,7 @@ place, and `stopped` is a list now (`stopped_before` and `stopped_before_levels`
 stand in the entries of `sliders`, only when set, and 1.1.2 reads past them.
 
 Settings > Audio has the row about all this always (1.1.3), under the list of devices: the text in
-up to three lines of the small font, 396 points wide, and one button at its side (`Quiet::room`,
+up to three lines of the small font, 396 points wide, and one button under it (`Quiet::room`,
 `Quiet::bypassed`, `level_row` in `app/device_notices.rs`). "Level" is offered when more than 1 dB
 is left to raise the device by (`FULL_WITHIN`), whatever the slider's position; the notice that
 comes by itself keeps its 50 %. Otherwise the button is grey and the text says why, in this order:
@@ -1384,21 +1384,23 @@ page is paused, sought or reloaded stops like that: the lane is handed the wave 
 silence, and the step between them is a click that the chain makes louder. Where sound goes over
 into digital silence (every channel exactly zero, inside a block, at its edge, or as silence the
 lane makes up), the first 8 ms of that silence carry the sound on by linear prediction (Burg's
-method, order 32, from the last 10 ms) under a falling half cosine; a sound that comes back sooner
-is cross-faded over 4 ms. The next sound after a stop it found has its step, which its first three
-samples tell, subtracted and dying away over 5 ms. The stage sits in front of everything that has a
-memory, so it adds no delay. It counts a stop as a cut after 60 ms of sound without a run of more
-than an eighth of a millisecond of zeros (six frames at 48 kHz), and only if the last 2 ms went over
--60 dBFS; so a wave that crosses zero, a train of clicks of 20 Hz or more, gated noise with short
-bursts and a sound that died away stay bit for bit. It does nothing while the power is off or where
-"Like the original FxSound LLC" asks for the original's sound (`DspCompat::Windows`). It leaves
-alone a cut while another program plays (the mix has no digital silence), a sound cut less than 60
-ms after it began, and a source that dithers its silence. On Linux a cut between two blocks over -40
-dBFS is faded in the ring already (`CutWatch`), and it resets this stage, so the two never act
-together. A lane that wakes from idle starts its next sound with a fade of 30 ms of its own; its
-first block, where it begins with digital silence, is faded from the first sound in it, and not from
-the packet's first frame. A block takes 1.9 µs for stereo at 48 kHz, and 62 µs for the block with a
-stop (release build).
+method, order 32, from the last 10 ms) under a falling half cosine, or a shorter one where the
+prediction would get more than 1.5 times as loud as the sound, or rougher than it; a sound that
+comes back sooner is cross-faded over 4 ms, and a new one that comes from zero is added as it is.
+The next sound after a stop it found has its step, which its first three samples tell, subtracted
+and dying away over 5 ms, or sooner where that would make it louder. The stage sits in front of
+everything that has a memory, so it adds no delay. It counts a stop as a cut after 60 ms of sound
+without a run of more than an eighth of a millisecond of zeros (six frames at 48 kHz), and only if
+the last 2 ms went over -60 dBFS; so a wave that crosses zero, a train of clicks of 20 Hz or more,
+gated noise with short bursts and a sound that died away stay bit for bit. It does nothing while the
+power is off or where "Like the original FxSound LLC" asks for the original's sound
+(`DspCompat::Windows`). It leaves alone a cut while another program plays (the mix has no digital
+silence), a sound cut less than 60 ms after it began, and a source that dithers its silence. On
+Linux a cut between two blocks over -40 dBFS is faded in the ring already (`CutWatch`), and it
+resets this stage, so the two never act together. A lane that wakes from idle starts its next sound
+with a fade of 30 ms of its own; its first block, where it begins with digital silence, is faded
+from the first sound in it, and not from the packet's first frame. A block of 10 ms takes about 3 µs
+for stereo at 48 kHz, and about 100 µs if it holds a stop (release build).
 
 Every stage follows the channel layout the device reports rather than assuming the first two
 channels are the front pair.

@@ -67,8 +67,12 @@ fn silenced(sound: &[f32], from: usize, to: usize) -> Vec<f32> {
 
 /// Stereo at 48 kHz through the stage, `packet` frames at a time.
 fn softened(sound: &[f32], packet: usize) -> Vec<f32> {
+    softened_at(RATE, sound, packet)
+}
+
+fn softened_at(rate: f64, sound: &[f32], packet: usize) -> Vec<f32> {
     let mut soft = SoftStop::new();
-    soft.set_format(RATE as f32, 2);
+    soft.set_format(rate as f32, 2);
     let mut out = sound.to_vec();
     for block in out.chunks_mut(packet * 2) {
         soft.process(block, 2);
@@ -136,6 +140,18 @@ fn steepest(out: &[f32], from: usize, to: usize) -> f32 {
         .fold(0.0, f32::max)
 }
 
+/// The loudest sample between two frames.
+fn loudest(out: &[f32], from: usize, to: usize) -> f32 {
+    out[from * 2..to * 2]
+        .iter()
+        .fold(0.0, |most, sample| most.max(sample.abs()))
+}
+
+/// As a 16-bit file has it.
+fn in_16_bits(sample: f64) -> f64 {
+    (sample * 32768.0).round() / 32768.0
+}
+
 fn db(ratio: f64) -> f64 {
     20.0 * ratio.max(1e-12).log10()
 }
@@ -153,7 +169,7 @@ fn sounds(length: usize) -> Vec<Sound> {
         // As a file has it: 16 bits, and some noise of its own.
         (
             "16-bit music",
-            of(&|n| ((music(n) + 1e-4 * noise(n)) * 32768.0).round() / 32768.0),
+            of(&|n| in_16_bits(music(n) + 1e-4 * noise(n))),
         ),
         ("rumble", stereo(rumble(length).into_iter())),
         ("noise", of(&|n| 0.2 * noise(n))),
@@ -218,6 +234,95 @@ fn a_sound_cut_off_ends_without_a_click() {
     }
 }
 
+/// A sound whose past does not tell how it goes on, by the cut's number, the seconds since it began
+/// and the seconds to the cut.
+type Moving = (&'static str, fn(usize, f64, f64) -> f64);
+
+#[test]
+fn what_a_moving_or_a_clipped_sound_goes_on_with_never_rings() {
+    // From 40 Hz to 4 kHz over the 100 cuts.
+    fn hz(k: usize) -> f64 {
+        40.0 * 1.047_f64.powf(k as f64)
+    }
+    fn music_at(t: f64) -> f64 {
+        [
+            (55.0, 0.12),
+            (110.3, 0.05),
+            (277.2, 0.11),
+            (659.9, 0.05),
+            (1760.4, 0.012),
+        ]
+        .iter()
+        .map(|&(hz, level): &(f64, f64)| level * (TAU * hz * t + hz).sin())
+        .sum()
+    }
+    let moving: [Moving; 7] = [
+        ("a swell", |k, t, left| {
+            0.5 * (-left / (0.003 * (1 + k % 10) as f64)).exp() * (TAU * hz(k) * t).sin()
+        }),
+        ("a bass swelling over music", |k, t, left| {
+            0.8 * (-left / 0.005).exp() * (TAU * 50.0 * t + k as f64).sin() + 0.2 * music_at(t)
+        }),
+        ("a note in its attack over music", |k, t, left| {
+            let since = 0.002 + 0.0005 * (k % 37) as f64 - left;
+            let level = 0.5 * (since / 0.02).clamp(0.0, 1.0);
+            in_16_bits(level * (TAU * 110.0 * since).sin() + 0.1 * music_at(t))
+        }),
+        ("clipped music", |_, t, _| {
+            in_16_bits((4.5 * music_at(t)).clamp(-0.98, 0.98))
+        }),
+        ("a sweep up", |k, t, _| {
+            0.4 * (TAU * (200.0 * t + 5.0 * hz(k) * t * t)).sin()
+        }),
+        ("a sweep down", |k, t, _| {
+            let fall = (5.0 * hz(k)).min(18_000.0);
+            0.4 * (TAU * (8000.0 * t - fall * t * t)).sin()
+        }),
+        ("a modulated tone", |k, t, _| {
+            0.4 * (TAU * hz(k) * t + 4.0 * (TAU * 1.41 * hz(k) * t).sin()).sin()
+        }),
+    ];
+    for (name, sound) in moving {
+        for rate in [48_000.0, 96_000.0, 192_000.0] {
+            let ms = |time: f64| (time * rate / 1000.0) as usize;
+            for k in 0..100 {
+                let case = format!("{name} at {rate} Hz, cut {k}");
+                let stop = ms(100.0) + 29 * k;
+                let hard = stereo((0..stop + ms(12.0)).map(|n| {
+                    let left = stop as f64 - n as f64;
+                    if left > 0.0 {
+                        sound(k, n as f64 / rate, left / rate)
+                    } else {
+                        0.0
+                    }
+                }));
+                let soft = softened_at(rate, &hard, ms(10.0));
+                assert_eq!(
+                    hard[..stop * 2],
+                    soft[..stop * 2],
+                    "{case}: nothing before it"
+                );
+                let own = steepest(&hard, stop - ms(5.0), stop);
+                // Or than it takes to let go of the sound within 2 ms.
+                let before = loudest(&hard, stop - ms(5.0), stop);
+                let most =
+                    1.25 * own.max(steepest(&hard, stop, stop + 1)) + 1.6 * before / ms(2.0) as f32;
+                let step = steepest(&soft, stop, soft.len() / 2);
+                assert!(step < most, "{case}: a step of {step:.4}, {own:.4} its own");
+                let peak = loudest(&soft, stop, soft.len() / 2) / before.max(1e-3);
+                assert!(peak < 1.51, "{case}: {peak:.2} times as loud");
+                if rate == RATE && k % 10 == 0 {
+                    let up = |out: &[f32], from, to| above_4k(out, from, to);
+                    let own = up(&hard, stop - 900, stop - 300);
+                    let cut = up(&hard, stop - 10, stop + 500).max(own);
+                    let left = up(&soft, stop - 10, stop + 500);
+                    assert!(left < 1.25 * cut + 1e-4, "{case}: {cut:.1e} to {left:.1e}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_cut_taken_for_a_crossing_of_zero_steps_no_further_than_the_sound_does() {
     const LENGTH: usize = 8400;
@@ -250,7 +355,13 @@ fn the_sound_after_a_cut_starts_without_a_step() {
                     assert_eq!(hard[over * 2..], soft[over * 2..], "{case}: the rest of it");
                     let step =
                         steepest(&soft, start - 48, over) / steepest(&sound, over, over + 2000);
-                    assert!(step < 1.2, "{case}: a step {step:.2} times the sound's");
+                    // On a block's last frame the first sample waits for the next two: two steps in one.
+                    let most = if (start + 1).is_multiple_of(packet) {
+                        2.1
+                    } else {
+                        1.2
+                    };
+                    assert!(step < most, "{case}: a step {step:.2} times the sound's");
                     let own = above_4k(&sound, over, over + 300);
                     let (from, to) = (start - 300, start + 300);
                     hardest = hardest.max(above_4k(&hard, from, to));
@@ -324,6 +435,23 @@ fn what_is_no_cut_goes_through_bit_for_bit() {
         let steps = f64::from(1 << (bits - 1));
         (sample * steps).round() / steps
     };
+    // One exact zero where they cross it, and never more; squares hold it between their two sides.
+    // With the first phases one of them is among the last frames of a packet, again and again.
+    for hz in [50.0, 60.0, 100.0, 125.0, 200.0, 250.0] {
+        for phase in 0..12 {
+            let sine =
+                move |n: usize| in_16_bits(0.9 * (TAU * hz * (n + phase) as f64 / RATE).sin());
+            let square = move |n: usize| match sine(n) {
+                0.0 => 0.0,
+                side => 0.4 * side.signum(),
+            };
+            cases.push((format!("{hz} Hz from {phase}"), of(second / 2, &sine)));
+            cases.push((
+                format!("a square of {hz} Hz from {phase}"),
+                of(second / 2, &square),
+            ));
+        }
+    }
     for steps in [1.0, 2.0] {
         cases.push((
             format!("16 bits, {steps} of them used"),
@@ -396,21 +524,103 @@ fn an_attack_after_a_cut_is_as_hard_as_it_was() {
         }),
     ];
     for (name, attack) in attacks {
-        for gap in [2400, 2403, 4790] {
+        let places = (2400..2880)
+            .map(|gap| (gap, 480))
+            .chain((2400..2464).map(|gap| (gap, 64)));
+        for (gap, packet) in places {
             let sound = stereo((0..12_000).map(|n| match n {
                 0..STOP => music(n),
                 _ if n < STOP + gap => 0.0,
                 _ => attack((n - STOP - gap) as f64),
             }));
-            let soft = softened(&sound, 480);
+            let soft = softened(&sound, packet);
             assert_ne!(sound, soft, "the cut is found");
-            let from = (STOP + gap) * 2;
-            assert_eq!(
-                sound[from..],
-                soft[from..],
-                "{name}, {gap} frames after the cut"
+            // Nobody can tell by a sample alone: the first one is left out if it is a block's last.
+            let first = (STOP + gap..).find(|n| sound[n * 2] != 0.0).expect("sound");
+            let from = first + usize::from((first + 1).is_multiple_of(packet));
+            assert!(
+                sound[from * 2..] == soft[from * 2..],
+                "{name}, {gap} frames after the cut, packets of {packet}"
             );
+            assert!(loudest(&soft, first, from) <= loudest(&sound, first, from));
         }
+    }
+}
+
+#[test]
+fn a_start_without_its_step_goes_hardly_further_than_the_sound_does() {
+    const STOP: usize = 5003;
+    for hz in [60.0, 100.0, 200.0, 500.0, 1000.0, 2000.0] {
+        for is_square in [false, true] {
+            for phase in 0..24 {
+                let wave = |n: usize| {
+                    let sine =
+                        (TAU * (hz * n as f64 / RATE + f64::from(phase) / 24.0 + 0.01)).sin();
+                    0.95 * if is_square { sine.signum() } else { sine }
+                };
+                for start in [STOP + 2400, STOP + 2640, 7630, 7678] {
+                    let sound = stereo((0..9600).map(|n| match n {
+                        0..STOP => music(n),
+                        _ if n < start => 0.0,
+                        _ => wave(n - start),
+                    }));
+                    let soft = softened(&sound, 480);
+                    let peak = loudest(&soft, start, 9600) / loudest(&sound, start, 9600);
+                    assert!(
+                        peak < 1.2,
+                        "{hz} Hz, square: {is_square}, phase {phase}, from {start}: {peak:.2}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_very_short_sound_after_a_cut_is_no_thump() {
+    const STOP: usize = 5003;
+    for length in [1, 2, 3, 5, 10, 24, 48, 96, 200] {
+        for start in [STOP + 2400, STOP + 2640, 7675, 7678, 7679] {
+            let sound = stereo((0..9600).map(|n| match n {
+                0..STOP => music(n),
+                _ if (start..start + length).contains(&n) => 0.5,
+                _ => 0.0,
+            }));
+            let soft = softened(&sound, 480);
+            let case = format!("{length} frames from {start}");
+            if start + length + 7 < 7680 {
+                assert!(sound[start * 2..] == soft[start * 2..], "{case}");
+            }
+            // Where the block ends before it does, it may get weaker, and leaves nothing behind.
+            assert!(loudest(&soft, start, start + length) <= 0.5, "{case}");
+            assert_eq!(loudest(&soft, start + length, 9600), 0.0, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_hit_right_after_a_cut_keeps_its_attack() {
+    const STOP: usize = 9600;
+    for gap in [30, 40, 100, 200, 300, 380, 390] {
+        let start = STOP + gap;
+        let hit = |n: usize| {
+            let n = n as f64;
+            0.8 * (-n / 60.0).exp() * (TAU * 3000.0 * n / RATE).sin()
+        };
+        let sound = stereo((0..12_000).map(|n| match n {
+            0..STOP => 0.4 * (TAU * 100.0 * n as f64 / RATE + 1.0).sin(),
+            _ if n < start => 0.0,
+            _ => hit(n - start),
+        }));
+        let soft = softened(&sound, 480);
+        let kept = above_4k(&soft, start, start + 200) / above_4k(&sound, start, start + 200);
+        assert!(
+            (0.9..1.1).contains(&kept),
+            "{gap} frames on: {kept:.2} of it"
+        );
+        // The old sound is gone 4 ms after it.
+        let over = (start + 4 * 48 + 2) * 2;
+        assert!(sound[over..] == soft[over..], "{gap} frames on");
     }
 }
 
