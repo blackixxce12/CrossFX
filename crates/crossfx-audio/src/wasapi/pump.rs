@@ -974,6 +974,8 @@ mod tests {
 
     use super::super::ring::{HALF_TAPS, HISTORY_FRAMES, MAX_PPM, STROLL_PPM, quantum_frames};
     use super::*;
+    use crate::lane_dsp::FADE_IN_SECONDS;
+    use crate::soft_stop::SoftStop;
 
     /// A deterministic number in `0.0..1.0` for `n` and `salt`: the simulations' jitter.
     fn noise(n: u64, salt: u64) -> f64 {
@@ -1115,6 +1117,9 @@ mod tests {
         audio: bool,
         /// The source's sound at a time, in seconds.
         source: fn(f64) -> f64,
+        /// Run what goes into the ring through the lane's soft stops first, and through its fade
+        /// in when the lane wakes: what `crate::lane_dsp` does before and after the chain.
+        softens: bool,
     }
 
     impl Scenario {
@@ -1144,6 +1149,7 @@ mod tests {
                 buffer: 4,
                 audio: false,
                 source: |t| (2.0 * PI * 1000.0 * t).sin(),
+                softens: false,
             }
         }
 
@@ -1328,7 +1334,27 @@ mod tests {
             buffer,
             audio,
             source,
+            softens,
         } = scenario.clone();
+        let mut soft = SoftStop::new();
+        soft.set_format(RATE as f32, 1);
+        let mut fade = 1.0_f32;
+        let mut chain = |block: &mut [f32], wakes: bool| {
+            if !softens {
+                return;
+            }
+            let mut wait = 0;
+            if wakes {
+                soft.forget();
+                fade = 0.0;
+                wait = block.iter().take_while(|&&sample| sample == 0.0).count();
+            }
+            soft.process(block, 1);
+            for sample in block.iter_mut().skip(wait) {
+                *sample *= fade;
+                fade = (fade + 1.0 / (FADE_IN_SECONDS * RATE as f32)).min(1.0);
+            }
+        };
         let targets = Targets::new(quantum_frames(RATE), packet, period);
         let mut lane = LaneRing::new(
             direction,
@@ -1393,7 +1419,7 @@ mod tests {
             _ => t,
         };
         let mut run = Run::default();
-        let silence = vec![0.0_f32; crate::RING_CAPACITY_FRAMES];
+        let mut silence = vec![0.0_f32; crate::RING_CAPACITY_FRAMES];
         let mut block = vec![0.0_f32; packet];
         let mut produced = 0_usize;
         // The next packet to be drained, and the next whose event wakes the thread.
@@ -1476,14 +1502,17 @@ mod tests {
                     // As `super::super::stream::recorded_at` has it.
                     .map(|at| if lane.is_loopback() { at } else { at.min(now) });
                 let sound = block.iter().any(|&sample| sample != 0.0);
-                if lane.arrived(now, recorded, packet, sound).is_some() {
+                if let Some(wakes) = lane.arrived(now, recorded, packet, sound) {
                     // What the chain makes of the silence for packets lost before it, as
                     // `super::super::stream` runs it (`LaneRing::take_lost`).
                     let lost = lane.take_lost();
                     if lost > 0 {
                         run.synthesized += lost;
+                        silence.fill(0.0);
+                        chain(&mut silence[..lost], wakes);
                         lane.push(&silence[..lost]);
                     }
+                    chain(&mut block, wakes && lost == 0);
                     lane.push(&block);
                 }
             }
@@ -1491,6 +1520,8 @@ mod tests {
             let synthesized = &mut run.synthesized;
             lane.render(&device, &shared, now, |ring, frames| {
                 *synthesized += frames;
+                silence.fill(0.0);
+                chain(&mut silence[..frames], false);
                 ring.push(&silence[..frames])
             })
             .expect("the device takes every write");
@@ -2682,6 +2713,72 @@ mod tests {
                     .all(|&fill| fill.abs_diff(targets.quiet() as u32) <= targets.packet as u32),
                 "{case}: {quiet:?}"
             );
+        }
+    }
+
+    /// The sound the soft stops are tried on: a bass and a tone, at no round number of cycles a packet.
+    fn played(t: f64) -> f64 {
+        0.3 * (2.0 * PI * 97.0 * t).sin() + 0.15 * (2.0 * PI * 443.0 * t).cos()
+    }
+
+    /// [`played`], with digital silence for `MS` milliseconds from 2.0037 s on.
+    fn halts<const MS: u64>(t: f64) -> f64 {
+        let since = t - 2.0037;
+        if (0.0..MS as f64 / 1000.0).contains(&since) {
+            0.0
+        } else {
+            played(t)
+        }
+    }
+
+    /// [`played`] from 1 s on as a browser seeks in it: 300 ms of sound, then 30 to 300 ms of nothing.
+    fn seeks(t: f64) -> f64 {
+        let spell = ((t - 1.0) / 0.61).floor().max(0.0);
+        let at = t - 1.0 - spell * 0.61;
+        let nothing = 0.03 + 0.27 * (spell * 0.37).fract();
+        if t < 1.0 || at >= nothing {
+            played(t + spell * 0.0013)
+        } else {
+            0.0
+        }
+    }
+
+    #[test]
+    fn a_source_that_stops_and_comes_back_makes_no_step() {
+        type Halt = (f64, fn(f64) -> f64);
+        const HALTS: [Halt; 5] = [
+            (0.005, halts::<5>),
+            (0.012, halts::<12>),
+            (0.05, halts::<50>),
+            (0.3, halts::<300>),
+            (2.0, halts::<2000>),
+        ];
+        let usual = (0.3 * 97.0 + 0.15 * 443.0) * 2.0 * PI / 48_000.0;
+        for (packet, period) in [(441, 480), (480, 480), (1024, 480), (1056, 1056)] {
+            let mut cases = vec![("seeks".to_owned(), None, seeks as fn(f64) -> f64)];
+            for (length, halts) in HALTS {
+                cases.push((format!("{length} s of silence"), None, halts));
+                // The loopback delivers nothing meanwhile.
+                let gap = Some((2.0, 2.0 + length.max(0.01)));
+                cases.push((format!("{length} s without packets"), gap, played));
+            }
+            for (case, gap, source) in cases {
+                let case = format!("{case}, packets of {packet}, periods of {period}");
+                let mut scenario = Scenario::new(40.0, packet, period, 6.0);
+                (scenario.audio, scenario.gap, scenario.source) = (true, gap, source);
+                let hard = simulate(&scenario);
+                scenario.softens = true;
+                let soft = simulate(&scenario);
+                assert_eq!(soft.underruns, hard.underruns, "{case}");
+                assert_eq!(soft.jumps, hard.jumps, "{case}");
+                let (hard, soft) = (f64::from(hard.steepest), f64::from(soft.steepest));
+                assert!(
+                    hard > 4.0 * usual,
+                    "{case}: {:.2} as it comes",
+                    hard / usual
+                );
+                assert!(soft < 1.2 * usual, "{case}: {:.2}", soft / usual);
+            }
         }
     }
 

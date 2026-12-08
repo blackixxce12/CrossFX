@@ -202,6 +202,7 @@ pub mod locale;
 mod per_direction;
 #[cfg(target_os = "linux")]
 mod routes;
+mod soft_stop;
 mod spa_channels;
 #[cfg(target_os = "linux")]
 mod stranded;

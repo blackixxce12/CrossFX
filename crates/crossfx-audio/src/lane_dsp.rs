@@ -75,6 +75,15 @@
 //! own statistics — the calibration's, measured at the chain's input — see the boost too, as they
 //! did when the adapter applied it.
 //!
+//! # A sound its program cut off
+//!
+//! In front of the boost and the chain, the music lanes soften the end of a sound that stops in the
+//! middle of its wave, and the start of the next one ([`crate::soft_stop`]): while the power is on,
+//! and not while «Like the original FxSound LLC» asks for the original's sound
+//! ([`DspCompat::Windows`]). Otherwise the block goes on as it came. A pair that fades in from
+//! silence starts that stage afresh, so a start is softened once; and where its first block begins
+//! with digital silence, the fade waits for the sound in it, which would otherwise start part-way up.
+//!
 //! # Real-time rules
 //!
 //! Everything reached from [`LaneDsp::refresh`], [`LaneDsp::process_bytes`] and
@@ -87,13 +96,14 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::DeviceDirection;
-use crossfx_core::messages::{DspEvent, DspParams, InputDspParams, Meters, RouteParams};
+use crossfx_core::messages::{DspCompat, DspEvent, DspParams, InputDspParams, Meters, RouteParams};
 use crossfx_dsp::Engine as DspEngine;
 use crossfx_dsp::{ChainSpec, InputEngine};
 use triple_buffer::{Input, Output, TripleBuffer};
 
 use crate::LANE_CHANNELS as CHANNELS;
 use crate::per_direction::PerDirection;
+use crate::soft_stop::SoftStop;
 use crate::{DEFAULT_SAMPLE_RATE, MAX_CHANNELS, MAX_QUANTUM_FRAMES, MIN_CHANNELS};
 
 /// How long a new pair takes to rise from silence to its volume: inside the 20–50 ms the review
@@ -186,6 +196,9 @@ impl LaneDsp {
     pub(crate) fn begin_pair(&mut self) {
         self.boost_mut().begin_pair();
         self.tail_mut().begin_pair();
+        if let Self::Output(dsp) = self {
+            dsp.soft_stop.forget();
+        }
     }
 
     /// Fade the running pair in again from silence, at its volume as it now stands: the device's
@@ -460,6 +473,11 @@ pub(crate) struct OutputDsp {
     tail: Tail,
     /// When the Slowed + Reverb Hall last played a block; `None` while it is off.
     room_played: Option<Instant>,
+    /// Softens a sound that was cut off and the start after it. See the module's "A sound its
+    /// program cut off".
+    soft_stop: SoftStop,
+    /// Whether the newest snapshot lets it: the power on, and CrossFX's sound.
+    softens: bool,
 }
 
 impl OutputDsp {
@@ -491,11 +509,14 @@ impl OutputDsp {
             boost: Boost::new(),
             tail: Tail::new(),
             room_played: None,
+            soft_stop: SoftStop::new(),
+            softens: false,
         }
     }
 
     fn set_format(&mut self, sample_rate: f32, channels: usize) {
         self.engine.set_format(sample_rate, channels);
+        self.soft_stop.set_format(sample_rate, channels);
     }
 
     /// Where the subwoofer and the front pair sit in the negotiated layout, and the side of every
@@ -517,6 +538,7 @@ impl OutputDsp {
         let params = self.params.read();
         self.engine.apply(params);
         self.muted = params.mute;
+        self.softens = params.power && params.compat != DspCompat::Windows;
         self.drain_events();
     }
 
@@ -553,11 +575,24 @@ impl OutputDsp {
     fn process_bytes(&mut self, block: &[u8], channels: usize) -> Option<&[f32]> {
         self.tend_the_room();
         let scratch = decode(&mut self.scratch, block, channels)?;
+        let mut wait = 0;
+        if self.softens {
+            if self.tail.fading() && self.tail.fade_done == 0 {
+                let sound = scratch.iter().position(|&sample| sample != 0.0);
+                wait = sound.unwrap_or(0) / channels * channels;
+            }
+            self.soft_stop.process(scratch, channels);
+        } else {
+            self.soft_stop.forget();
+        }
         self.boost.apply(scratch, channels);
         self.engine.process(scratch, channels);
         self.tail
             .fade_mute(self.muted || self.system_muted, scratch, channels);
-        self.tail.apply(scratch, channels);
+        if let Some((before, faded)) = scratch.split_at_mut_checked(wait) {
+            before.fill(0.0);
+            self.tail.apply(faded, channels);
+        }
         Some(scratch)
     }
 }
@@ -2500,6 +2535,8 @@ pub(crate) mod tests {
                     dsp.room_played.is_some(),
                     "this machine runs for over a second"
                 );
+                // As the engines wake such a lane.
+                lane.fade_in();
             }
             assert!(music_engine(lane).hall().is_engaged());
             let silence = vec![0_u8; 480 * 2 * 4];
@@ -2520,6 +2557,114 @@ pub(crate) mod tests {
         );
         let dropped = after(true);
         assert!(dropped < 1e-6, "{dropped} of the old tail is left");
+    }
+
+    /// A sound cut off after 0.3 s, 50 ms of nothing, and the sound again, as the lane is handed it.
+    fn cut_off(frames: usize) -> Vec<u8> {
+        (0..frames)
+            .map(|n| match n {
+                14_403..=16_802 => 0.0,
+                _ => 0.3 * (n as f32 * 0.041).cos(),
+            })
+            .flat_map(|sample: f32| [sample, sample])
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn a_cut_off_sound_is_softened_by_crossfxs_sound_with_the_power_on_alone() {
+        let sound = cut_off(24_000);
+        // Whether the lane plays something else than the chain makes of the sound as it is.
+        let softened = |params: DspParams| {
+            let mut w = wired();
+            w.params.write(params);
+            let mut chain = DspEngine::new(48_000.0, MAX_QUANTUM_FRAMES, 2);
+            let mut other = false;
+            for block in sound.chunks(480 * 8) {
+                w.lanes.output.refresh();
+                let out = w.lanes.output.process_bytes(block, 2).expect("it fits");
+                let mut hard: Vec<f32> = block
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| f32::from_le_bytes(*word))
+                    .collect();
+                chain.apply(&params);
+                chain.process(&mut hard, 2);
+                other |= out
+                    .iter()
+                    .zip(&hard)
+                    .any(|(a, b)| a.to_bits() != b.to_bits());
+            }
+            other
+        };
+        let on = DspParams {
+            power: true,
+            ..busy_output_params(false)
+        };
+        assert!(softened(on));
+        assert!(!softened(DspParams { power: false, ..on }), "power off");
+        assert!(
+            !softened(DspParams {
+                compat: DspCompat::Windows,
+                ..on
+            }),
+            "the original's sound"
+        );
+    }
+
+    #[test]
+    fn a_fade_in_waits_for_the_sound_in_its_first_block() {
+        let play = |silent: usize, power: bool| {
+            let mut w = wired();
+            w.params.write(DspParams {
+                power,
+                ..DspParams::default()
+            });
+            let lane = &mut w.lanes.output;
+            lane.refresh();
+            lane.begin_pair();
+            let block: Vec<u8> = (0..480 * 2)
+                .map(|at| if at / 2 < silent { 0.0 } else { 0.5_f32 })
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let out = lane.process_bytes(&block, 2).expect("it fits");
+            out.iter().position(|&sample| sample != 0.0).map(|at| {
+                let first = out.get(at..at + 2).map_or(0.0, peak);
+                (at / 2 >= silent, first)
+            })
+        };
+        // The limiter's look-ahead holds the sound back by a millisecond of the fade.
+        for silent in [0, 1, 400] {
+            let (after, first) = play(silent, true).expect("a sound");
+            assert!(after && first < 0.02, "{silent}: starts at {first}");
+        }
+        let (_, first) = play(400, false).expect("a sound");
+        assert!(first > 0.1, "as ever with the power off: {first}");
+    }
+
+    #[test]
+    fn a_lane_that_fades_in_again_softens_no_start() {
+        let sound = cut_off(24_000);
+        let (cut, next) = sound.split_at(16_803 * 8);
+        let play = |before: &[u8]| {
+            let mut w = wired();
+            w.params.write(DspParams {
+                power: true,
+                ..DspParams::default()
+            });
+            let lane = &mut w.lanes.output;
+            lane.refresh();
+            for block in before.chunks(480 * 8) {
+                lane.process_bytes(block, 2).expect("it fits");
+            }
+            lane.reset();
+            lane.fade_in();
+            lane.process_bytes(&next[..480 * 8], 2)
+                .expect("it fits")
+                .to_vec()
+        };
+        assert_eq!(play(cut), play(&vec![0; cut.len()]));
     }
 
     #[test]
