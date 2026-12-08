@@ -1,9 +1,27 @@
 # Roadmap
 
-What is planned for CrossFX 1.2, and what may come after it. It is a plan, not a promise: there are
-no dates, and something that turns out not to work well is changed or left out. What has already
-changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
+What is planned for CrossFX 1.1.3 and 1.2, and what may come after them. It is a plan, not a
+promise: there are no dates, and something that turns out not to work well is changed or left out.
+What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
+
+## CrossFX 1.1.3
+
+### Soft stops
+
+When you seek, pause or reload a page, a browser may cut the sound off in the middle of a wave, and
+that is heard as a click. CrossFX will fade the last milliseconds out and the new sound in.
+
+### Small faults of 1.1.2 on Windows
+
+- Settings > Audio: while no virtual cable is installed and a device is quiet or leveled, the list
+  of devices is too short, and its second row lies over the text about the volume.
+- After "Level" and then "Stop" for one device, Windows' slider can go down by itself when the sound
+  moves on to another one, for example from 100 % to 42 %. It never goes up. Until this is fixed,
+  set the slider again once; it stays where you put it.
+- A microphone can be picked while no virtual cable is installed. CrossFX then records nothing and
+  says that a cable is missing, but the list shows the microphone as if it were in use. It will stay
+  at Off until there is a cable.
 
 ## CrossFX 1.2
 
