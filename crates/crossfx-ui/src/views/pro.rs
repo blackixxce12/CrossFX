@@ -339,6 +339,9 @@ pub fn notice_rect(max: Rect, text_width: f32, rows: usize) -> Rect {
     Rect::from_min_size(pos2(max.right() - width, max.top()), vec2(width, height))
 }
 
+/// The room between two links of one notice.
+const BUBBLE_LINK_GAP: f32 = 24.0;
+
 /// The notice, drawn the way the original draws its in-window notification: a `DefaultFill`
 /// rounded rectangle over a soft shadow, the message centred in `DefaultText`, wrapped to at most
 /// three lines. A click takes it down; otherwise the application does, four seconds after it went
@@ -385,22 +388,29 @@ fn notice_bubble(
         galley.size().x
     };
     let link_colour = palette.color(FxColor::HighlightedText);
-    let link_galley = link.map(|link| {
-        ui.painter().layout_no_wrap(
-            link.label(),
-            theme::semibold(notice::FONT_PX / icon_button::JUCE_HEIGHT_PER_EM),
-            link_colour,
-        )
-    });
-    let text_width = link_galley
-        .as_ref()
-        .map_or(text_width, |label| text_width.max(label.size().x));
+    let links: Vec<_> = super::lite::notice_links(link)
+        .into_iter()
+        .map(|link| {
+            let label = ui.painter().layout_no_wrap(
+                link.label(),
+                theme::semibold(notice::FONT_PX / icon_button::JUCE_HEIGHT_PER_EM),
+                link_colour,
+            );
+            (link, label)
+        })
+        .collect();
+    let links_width = links
+        .iter()
+        .map(|(_, label)| label.size().x)
+        .reduce(|all, width| all + BUBBLE_LINK_GAP + width)
+        .unwrap_or_default();
+    let text_width = text_width.max(links_width);
     let mut bubble = notice_rect(max, text_width, galley.rows.len());
     // The link's row, under the text's.
-    let link_row = if link_galley.is_some() {
-        notice::LINE_PITCH
-    } else {
+    let link_row = if links.is_empty() {
         0.0
+    } else {
+        notice::LINE_PITCH
     };
     bubble.max.y = (bubble.max.y + link_row).min(max.bottom());
 
@@ -433,22 +443,25 @@ fn notice_bubble(
     if hit.clicked() {
         response.push(UiAction::DismissNotice);
     }
-    if let (Some(link), Some(label)) = (link, link_galley) {
+    let mut left = bubble.center().x - links_width / 2.0;
+    for (at, (link, label)) in links.into_iter().enumerate() {
         let size = label.size();
         let button = Rect::from_min_size(
-            pos2(
-                bubble.center().x - size.x / 2.0,
-                text_bottom + (notice::LINE_PITCH - size.y) / 2.0,
-            ),
+            pos2(left, text_bottom + (notice::LINE_PITCH - size.y) / 2.0),
             size,
         );
+        left = button.right() + BUBBLE_LINK_GAP;
         ui.painter().galley(button.min, label, link_colour);
         ui.painter().hline(
             button.x_range(),
             button.bottom() - 1.0,
             egui::Stroke::new(1.0, link_colour),
         );
-        let hit = ui.interact(button, Id::unique("fx_notice_bubble_link"), Sense::click());
+        let hit = ui.interact(
+            button,
+            Id::unique("fx_notice_bubble_link").with(at),
+            Sense::click(),
+        );
         if hit.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             response.push(UiAction::HoldNotice);

@@ -61,6 +61,7 @@ impl Lane {
             levels: self.watch.levels(),
             silence: self.watch.silence(),
             audible: self.watch.audible(),
+            quiet: crate::quiet_output::Quiet::default(),
         }
     }
 }

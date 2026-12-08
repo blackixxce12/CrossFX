@@ -1148,6 +1148,8 @@ pub struct RealOutputStatus {
     /// Whether Windows has it muted, and its slider in per cent; `null` when not known.
     pub muted: Option<bool>,
     pub percent: Option<u8>,
+    /// Its level is low, so that everything is quieter than Windows' slider shows (1.1.2).
+    pub quiet: bool,
 }
 
 impl RealOutputStatus {
@@ -1157,14 +1159,19 @@ impl RealOutputStatus {
             id: output.device.clone(),
             muted: output.levels.map(|levels| levels.muted),
             percent: output.levels.map(|levels| levels.percent),
+            quiet: output.quiet.low,
         }
     }
 
-    /// The text `--status` line's value, while nothing can be heard of the device.
+    /// The text `--status` line's value, while nothing can be heard of the device or it is low.
     fn silent_line(&self) -> Option<String> {
         match (self.muted?, self.percent?) {
             (true, _) => Some(format!("{} is muted in Windows", self.name)),
             (false, 0) => Some(format!("{} is at 0 % in Windows", self.name)),
+            (false, percent) if self.quiet => Some(format!(
+                "{} is at {percent} %: it is quieter than Windows shows",
+                self.name
+            )),
             (false, _) => None,
         }
     }

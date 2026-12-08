@@ -7,12 +7,16 @@
 //! engine's beat. A device with no volume control, or one that will not say, is unknown, and nothing
 //! is said of it. Nothing here writes a volume or a mute.
 //!
+//! [`crossfx_core::quiet_output::Watch`] is fed with the same, for a device whose own level is low;
+//! what the user may have done about that is in [`super::levelling`].
+//!
 //! [`StreamShared::take_peak`]: super::stream::StreamShared::take_peak
 
 use std::time::Instant;
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::messages::AudioToUi;
+use crossfx_core::quiet_output::Standing;
 use crossfx_core::silent_output::{RealOutput, Watch};
 
 use super::{Engine, System, VolumeWatch};
@@ -23,6 +27,17 @@ pub(super) struct RealDevice {
     label: String,
     volume: Option<Box<dyn VolumeWatch>>,
     watch: Watch,
+}
+
+impl RealDevice {
+    pub(super) fn is(&self, id: &str) -> bool {
+        self.id == id
+    }
+
+    fn standing(&self) -> Standing {
+        let volume = self.volume.as_ref();
+        Standing::of(self.watch.levels(), volume.and_then(|volume| volume.room()))
+    }
 }
 
 impl<S: System> Engine<S> {
@@ -41,17 +56,16 @@ impl<S: System> Engine<S> {
         }
         let volume = self.system.watch_real_volume(id);
         let real = volume.as_ref().and_then(|volume| volume.levels());
-        self.real_output = Some(RealDevice {
+        let virtual_device = self.virtual_levels();
+        let real = RealDevice {
             id: id.to_owned(),
             label: self.label_of(id),
-            watch: Watch::new(
-                now,
-                real,
-                self.virtual_levels(),
-                left.as_deref() == Some(id),
-            ),
+            watch: Watch::new(now, real, virtual_device, left.as_deref() == Some(id)),
             volume,
-        });
+        };
+        self.quiet_output
+            .lane(now, id, real.standing(), virtual_device);
+        self.real_output = Some(real);
     }
 
     /// The stream of `direction`'s lane is no more.
@@ -73,6 +87,7 @@ impl<S: System> Engine<S> {
         if let Some(real) = self.real_output.as_mut() {
             let levels = real.volume.as_ref().and_then(|volume| volume.levels());
             real.watch.real(now, levels);
+            self.quiet_output.real(now, real.standing());
         }
     }
 
@@ -80,6 +95,7 @@ impl<S: System> Engine<S> {
         let levels = self.virtual_levels();
         if let Some(real) = self.real_output.as_mut() {
             real.watch.virtual_device(now, levels);
+            self.quiet_output.virtual_device(levels);
         }
     }
 
@@ -93,7 +109,9 @@ impl<S: System> Engine<S> {
         if let (Some(real), Some(stream)) =
             (self.real_output.as_mut(), self.lanes.output.stream.as_ref())
         {
-            real.watch.beat(now, stream.shared().take_peak());
+            let peak = stream.shared().take_peak();
+            real.watch.beat(now, peak);
+            self.quiet_output.beat(now, peak);
         }
     }
 
@@ -105,6 +123,7 @@ impl<S: System> Engine<S> {
             levels: real.watch.levels(),
             silence: real.watch.silence(),
             audible: real.watch.audible(),
+            quiet: self.quiet_output.quiet(),
         });
         if now == self.real_output_told {
             return;

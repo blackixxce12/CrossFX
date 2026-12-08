@@ -252,6 +252,7 @@ mod first_defaults;
 mod format;
 pub mod guard;
 mod level;
+mod levelling;
 mod likely;
 mod original;
 pub(crate) mod presence;
@@ -733,8 +734,7 @@ pub(crate) trait System {
         direction: DeviceDirection,
     ) -> Option<Box<dyn VolumeWatch>>;
     /// Watch the mute and the slider of the real playback endpoint `id`, each change an
-    /// [`Event::RealVolume`]: `None` when it has no volume control. Only read: a real device's
-    /// volume is never written.
+    /// [`Event::RealVolume`]: `None` when it has no volume control. Only read.
     fn watch_real_volume(&mut self, id: &str) -> Option<Box<dyn VolumeWatch>>;
     /// Watch the audio sessions of exactly the endpoints `ids` — each session another process
     /// opens on one an [`Event::Session`] — every watch made anew, the ones of other endpoints
@@ -796,11 +796,23 @@ pub(crate) trait System {
     /// `None` when it cannot be (18.3's rule, [`level`]).
     fn endpoint_scalar(&mut self, id: &str) -> Option<f32>;
     /// Set the master volume scalar of the FxSound endpoint `id`, with CrossFX's own event context:
-    /// the one volume CrossFX ever writes, and only by 18.3's rule ([`level`]).
+    /// only by 18.3's rule ([`level`]).
     ///
     /// # Errors
     /// When the endpoint refuses.
     fn set_endpoint_scalar(&mut self, id: &str, scalar: f32) -> Result<(), AudioError>;
+    /// The volume of the playback endpoint `id` in full, only read: `None` when it cannot be.
+    fn endpoint_level(&mut self, id: &str) -> Option<levelling::EndpointLevel>;
+    /// Set the volume of the playback endpoint `id`, virtual or real, never its mute: only for the
+    /// user's click on "Level" ([`levelling`]).
+    ///
+    /// # Errors
+    /// When the endpoint refuses; some of its channels may have been set.
+    fn set_endpoint_level(
+        &mut self,
+        id: &str,
+        write: &levelling::LevelWrite,
+    ) -> Result<(), AudioError>;
     /// The levels CrossFX last left on the FxSound endpoints, per driver entry
     /// ([`level::LevelFile`]).
     fn fxsound_levels(&mut self) -> level::Levels;
@@ -841,6 +853,9 @@ pub(crate) trait VolumeWatch {
     fn gain(&self) -> Option<f32>;
     /// Its mute and its slider, as Windows shows them; `None` when they cannot be read.
     fn levels(&self) -> Option<Levels>;
+    /// By how many decibels it could be raised to its full level ([`levelling::full`]); `None` when
+    /// that cannot be read.
+    fn room(&self) -> Option<f32>;
 }
 
 impl LaneStream for stream::Stream {
@@ -881,6 +896,12 @@ impl VolumeWatch for com::EndpointVolume {
             .map_err(|error| log::debug!("an output's mute and volume: {error}"))
             .ok()
             .flatten()
+    }
+
+    fn room(&self) -> Option<f32> {
+        com::EndpointVolume::room(self)
+            .map_err(|error| log::debug!("an output's volume range: {error}"))
+            .ok()
     }
 }
 
@@ -1315,6 +1336,25 @@ impl System for Windows {
         self.enumerator
             .device(id)
             .and_then(|device| device.set_volume_scalar(scalar))
+            .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))
+    }
+
+    fn endpoint_level(&mut self, id: &str) -> Option<levelling::EndpointLevel> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.endpoint_level())
+            .map_err(|error| log::debug!("{id}: its volume cannot be read ({error})"))
+            .ok()
+    }
+
+    fn set_endpoint_level(
+        &mut self,
+        id: &str,
+        write: &levelling::LevelWrite,
+    ) -> Result<(), AudioError> {
+        self.enumerator
+            .device(id)
+            .and_then(|device| device.set_endpoint_level(write))
             .map_err(|error| AudioError::WindowsAudioUnavailable(error.message()))
     }
 
@@ -1766,6 +1806,10 @@ pub(crate) struct Engine<S: System> {
     real_output: Option<silent::RealDevice>,
     /// The real device the output lane's last stream left, if somebody had silenced it by then.
     silenced_by_somebody: Option<String>,
+    /// Whether that device's own level is low, over the lane's streams.
+    quiet_output: crossfx_core::quiet_output::Watch,
+    /// A "Level" between its two writes ([`levelling`]).
+    levelling: Option<levelling::Pending>,
     /// What the GUI was last told of it ([`AudioToUi::RealOutput`]).
     real_output_told: Option<RealOutput>,
     /// The devices' effects ([`enhancers`]).
@@ -1875,6 +1919,8 @@ impl<S: System> Engine<S> {
             level_lane: None,
             real_output: None,
             silenced_by_somebody: None,
+            quiet_output: crossfx_core::quiet_output::Watch::default(),
+            levelling: None,
             real_output_told: None,
             effects: enhancers::Reads::default(),
         };
@@ -2585,6 +2631,7 @@ impl<S: System> Engine<S> {
             UiToAudio::StepAsideFor(name) => self.step_aside_for(name, now),
             UiToAudio::WatchBrowsers(watch) => self.watch_browsers(watch, now),
             UiToAudio::ReadDeviceEffects(request) => self.effects.asked(request, now),
+            UiToAudio::LevelOutput(device) => self.level_output(&device, now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
         // item 9, [`first_defaults`]).
@@ -3605,11 +3652,14 @@ impl<S: System> Engine<S> {
     }
 
     /// The output lane's virtual device changed its volume: the stream plays at it from its next
-    /// block.
+    /// block. One that cannot be read now changes nothing: the real device may be at 100 %
+    /// ([`levelling`]), and unity there is loud.
     fn follow_volume(&mut self, direction: DeviceDirection) {
         let lane = self.lanes.get(direction);
-        if let (Some(volume), Some(stream)) = (lane.volume.as_ref(), lane.stream.as_ref()) {
-            stream.shared().set_gain(volume.gain().unwrap_or(1.0));
+        if let (Some(volume), Some(stream)) = (lane.volume.as_ref(), lane.stream.as_ref())
+            && let Some(gain) = volume.gain()
+        {
+            stream.shared().set_gain(gain);
         }
     }
 
@@ -3965,6 +4015,7 @@ impl<S: System> Engine<S> {
         self.reconcile_input_chain();
         self.apply_idle_events();
         self.listen_to_real_output(now);
+        self.tend_levelling(now);
         self.read_effects(now);
         self.settle(now);
         for direction in DeviceDirection::ALL {
@@ -4943,7 +4994,7 @@ impl<S: System> Engine<S> {
     /// 18.3's rule as the output lane starts rendering (the driver design §4.13, D29; [`level`]):
     /// in a driver mode, while the original FxSound does not run, an FxSound endpoint whose level
     /// is the original's mirror of the real device's — not the one CrossFX last left there, and
-    /// within a step of the real device's — is set to 100 % once. Nothing else is ever written: not
+    /// within a step of the real device's — is set to 100 % once. The rule writes nothing else: not
     /// the real device's volume or mute, not the FxSound endpoint's mute; in the cable mode,
     /// nothing at all. The entry and the endpoint are kept for the stop's record
     /// ([`Self::level_at_stop`]); the endpoint is the one the plan captures, the classifier's for
@@ -5003,6 +5054,7 @@ impl<S: System> Engine<S> {
     /// process list shows it running just before the write. Then the last level CrossFX left stays
     /// kept, and the next hand-over from the original is set to 100 % again.
     fn level_at_stop(&mut self) {
+        self.cut_levelling_short();
         let Some((entry, endpoint)) = self.level_lane.take() else {
             return;
         };

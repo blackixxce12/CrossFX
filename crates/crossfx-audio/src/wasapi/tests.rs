@@ -40,6 +40,9 @@ const OTHER_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
 mod browsers;
 mod coexistence;
 
+// The low real device, and "Level".
+mod levelling;
+
 // 18.3's level rule: the FxSound endpoint after the original (the driver design §4.13).
 mod fxsound_level;
 
@@ -145,6 +148,8 @@ struct Fake {
     /// The outputs' mutes and sliders as Windows shows them, for the watched volumes; a device
     /// without an entry has no volume control.
     shown: Arc<std::sync::Mutex<HashMap<String, Levels>>>,
+    /// The volumes in full, for the tests of "Level": a device in it has them from here.
+    mixer: Arc<std::sync::Mutex<levelling::Mixer>>,
     /// The real devices whose volume is watched now ([`System::watch_real_volume`]).
     real_watched: Arc<std::sync::Mutex<Vec<String>>>,
     /// The reads of the devices' effects started, in order.
@@ -193,11 +198,14 @@ impl Fake {
         id: &str,
         watched: &Arc<std::sync::Mutex<Vec<String>>>,
     ) -> Option<Box<dyn VolumeWatch>> {
-        self.shown.lock().ok()?.get(id)?;
+        if !self.mixer.lock().ok()?.devices.contains_key(id) {
+            self.shown.lock().ok()?.get(id)?;
+        }
         watched.lock().ok()?.push(id.to_owned());
         Some(Box::new(LiveVolume {
             id: id.to_owned(),
             shown: Arc::clone(&self.shown),
+            mixer: Arc::clone(&self.mixer),
             watched: Arc::clone(watched),
         }))
     }
@@ -280,22 +288,39 @@ impl VolumeWatch for Volume {
     fn levels(&self) -> Option<Levels> {
         None
     }
+
+    fn room(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// A watched volume whose mute and slider are the fake's, as they stand when asked.
 struct LiveVolume {
     id: String,
     shown: Arc<std::sync::Mutex<HashMap<String, Levels>>>,
+    mixer: Arc<std::sync::Mutex<levelling::Mixer>>,
     watched: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl VolumeWatch for LiveVolume {
     fn gain(&self) -> Option<f32> {
-        Some(1.0)
+        let mixer = self.mixer.lock().ok()?;
+        (!mixer.unreadable).then(|| mixer.devices.get(&self.id).map_or(1.0, levelling::gain))
     }
 
     fn levels(&self) -> Option<Levels> {
+        if let Some(level) = self.mixer.lock().ok()?.devices.get(&self.id) {
+            return Levels::new(level.muted, level.scalar);
+        }
         self.shown.lock().ok()?.get(&self.id).copied()
+    }
+
+    /// 20 dB for a device the mixer does not have.
+    fn room(&self) -> Option<f32> {
+        let mixer = self.mixer.lock().ok()?;
+        Some(mixer.devices.get(&self.id).map_or(20.0, |level| {
+            super::levelling::full(level.highest) - level.master
+        }))
     }
 }
 
@@ -568,6 +593,18 @@ impl System for Fake {
         Ok(())
     }
 
+    fn endpoint_level(&mut self, id: &str) -> Option<super::levelling::EndpointLevel> {
+        self.mixer.lock().ok()?.devices.get(id).cloned()
+    }
+
+    fn set_endpoint_level(
+        &mut self,
+        id: &str,
+        write: &super::levelling::LevelWrite,
+    ) -> Result<(), AudioError> {
+        self.mixer.lock().expect("the mixer").write(id, write)
+    }
+
     fn fxsound_levels(&mut self) -> level::Levels {
         self.levels.clone()
     }
@@ -703,6 +740,7 @@ fn harness_kept(
         levels_kept: 0,
         last_defaults: HashMap::new(),
         shown: Arc::default(),
+        mixer: Arc::default(),
         real_watched: Arc::default(),
         effects_wanted: Vec::new(),
         effects_answer: Waited::Pending,

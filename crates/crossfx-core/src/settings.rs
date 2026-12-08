@@ -679,6 +679,17 @@ pub struct Settings {
     )]
     pub device_notices: Vec<String>,
 
+    /// "Leave it": the real outputs whose low level the user keeps ([`crate::quiet_output`]), by
+    /// [`crate::AudioDevice::name`], Windows' endpoint ID; at most
+    /// [`crate::device_notices::MOST`]. One is forgotten when its level is 50 % or more. Windows
+    /// only. Read without ever failing and written only when there are any; 1.1.1 and older keep
+    /// it as a key they do not know.
+    #[serde(
+        deserialize_with = "crate::device_notices::read",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub quiet_devices: Vec<String>,
+
     /// Every key of the file this version does not know, kept and written back as it was read.
     /// This is the file's top level; a key inside an entry of `device_configs` or
     /// `device_volumes`, or inside `[calibration]`, is kept by that entry's own `extra`.
@@ -752,6 +763,7 @@ impl Default for Settings {
             hotkeys: crate::HotkeySettings::default(),
             update_check: None,
             device_notices: Vec::new(),
+            quiet_devices: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -1019,7 +1031,7 @@ impl Settings {
 
     /// The lists of the file whose entries a merge into a held file ([`crate::held::merge`])
     /// tells apart by what they are for: a device and lane, a lane, device and port, and a notice.
-    const KEYED: [crate::held::Keyed; 3] = [
+    const KEYED: [crate::held::Keyed; 4] = [
         crate::held::Keyed {
             array: "device_configs",
             key: |value| {
@@ -1039,6 +1051,10 @@ impl Settings {
         },
         crate::held::Keyed {
             array: "device_notices",
+            key: |value| value.as_str().map(str::to_owned),
+        },
+        crate::held::Keyed {
+            array: "quiet_devices",
             key: |value| value.as_str().map(str::to_owned),
         },
     ];
@@ -1138,6 +1154,7 @@ impl Settings {
         }
 
         crate::device_notices::tidy(&mut self.device_notices);
+        crate::device_notices::tidy(&mut self.quiet_devices);
 
         self.settle_for(PLATFORM);
     }
@@ -3182,6 +3199,28 @@ noise_floor_db = -48.0
         settings.sanitise();
         assert_eq!(settings.device_notices.len(), crate::device_notices::MOST);
         assert_eq!(settings.device_notices[0], "silent:36", "the oldest go");
+    }
+
+    #[test]
+    fn the_devices_left_quiet_are_written_only_when_there_are_any_and_read_without_failing() {
+        let written = |settings: &Settings| toml::to_string_pretty(settings).expect("serialise");
+        // As 1.1.1 writes its file, and a file with the list empty again.
+        let old = "power = false\ndevice_notices = [\"silent:Speakers\"]\n";
+        let mut settings: Settings = toml::from_str(old).expect("parse");
+        assert!(settings.quiet_devices.is_empty());
+        assert!(!written(&settings).contains("quiet_devices"));
+        settings.quiet_devices = vec!["{0.0.0.00000000}.{a}".to_owned()];
+        let mut read: Settings = toml::from_str(&written(&settings)).expect("parse");
+        assert_eq!(read, settings);
+        assert!(read.extra.is_empty());
+        read.quiet_devices.clear();
+        assert!(!written(&read).contains("quiet_devices"));
+        for value in ["3", "[1, [2]]", "{ a = 1 }"] {
+            let read: Settings =
+                toml::from_str(&format!("power = false\nquiet_devices = {value}\n"))
+                    .expect("never the file");
+            assert!(read.quiet_devices.is_empty() && !read.power, "{value}");
+        }
     }
 
     #[test]

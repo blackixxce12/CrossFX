@@ -2885,6 +2885,8 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         }
         // Nor effects of Windows' to read.
         UiToAudio::ReadDeviceEffects(_) => {}
+        // The real sink's volume is the desktop's, and not followed here (`crate::volume`).
+        UiToAudio::LevelOutput(_) => {}
         UiToAudio::Shutdown => unreachable!("handled by handle_control"),
     }
     // A detached microphone lane, another microphone or other speakers: whatever the message

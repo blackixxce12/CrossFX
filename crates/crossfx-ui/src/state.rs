@@ -7,6 +7,7 @@
 //! the whole UI crate stays free of audio and file-system dependencies and can be tested headless.
 
 use crossfx_core::i18n::{tr, tr_args};
+use crossfx_core::quiet_output::Levelled;
 use crossfx_core::silent_output::Why;
 use crossfx_core::{
     AudioDevice, DenoiseLevel, DeviceDirection, DspCompat, Effect, EqBand, ReverbStrength,
@@ -64,6 +65,11 @@ pub enum NoticeLink {
     /// "Open Windows settings", with the notice that a real device is muted or at 0 %: the page of
     /// the output with this endpoint ID in Windows' settings.
     WindowsSettings(String),
+    /// "Level", with the notice that the real device with this endpoint ID is low
+    /// ([`crossfx_core::quiet_output`]). "Leave it" stands beside it ([`NoticeLink::second`]).
+    Level(String),
+    /// "Leave it": that device's low level is the user's choice.
+    LeaveQuiet(String),
     /// "Device effects…", with the notice of a finding about the devices' effects: Settings > Audio
     /// with that dialog open.
     DeviceEffects,
@@ -85,6 +91,48 @@ pub fn silent_notice(why: Why, device: &str) -> String {
     match why {
         Why::Muted => tr_args(SILENT_MUTED, &[device]),
         Why::Zero => tr_args(SILENT_ZERO, &[device]),
+    }
+}
+
+/// The notice that a real device is low: its name and its level.
+pub const QUIET_OUTPUT: &str = "It is quieter than Windows shows: %s is at %s.";
+/// The button that levels it.
+pub const LEVEL_BUTTON: &str = "Level";
+/// What [`LEVEL_BUTTON`] does, on hover.
+pub const LEVEL_NOTE: &str = "What you hear stays as loud as it is, and Windows' slider then sets \
+                              the whole volume. The device itself goes to its full level and stays \
+                              there when CrossFX is closed.";
+/// The button that keeps it as it is.
+pub const LEAVE_QUIET_BUTTON: &str = "Leave it";
+/// [`LEVEL_BUTTON`] did it.
+pub const LEVELLED: &str = "Done: Windows' slider now sets the whole volume. %s is at its full \
+                            level: turn the volume down when you close CrossFX.";
+/// It would take a level below what the virtual device has.
+pub const LEVEL_TOO_QUIET: &str =
+    "Windows' slider does not go low enough to level %s. Nothing was changed.";
+/// Another program plays to the real device itself.
+pub const LEVEL_IN_USE: &str =
+    "Another program plays straight to %s and would become much louder. Nothing was changed.";
+/// A device refused, or somebody moved a level meanwhile.
+pub const LEVEL_FAILED: &str = "The volume could not be leveled.";
+
+/// The notice that the real device labelled `device` is low, at `percent`.
+#[must_use]
+pub fn quiet_notice(device: &str, percent: u8) -> String {
+    tr_args(
+        QUIET_OUTPUT,
+        &[device, &crate::speed::percent_text(percent)],
+    )
+}
+
+/// What is said of a click on [`LEVEL_BUTTON`] for the device labelled `device`.
+#[must_use]
+pub fn levelled_notice(outcome: Levelled, device: &str) -> String {
+    match outcome {
+        Levelled::Done => tr_args(LEVELLED, &[device]),
+        Levelled::TooQuiet => tr_args(LEVEL_TOO_QUIET, &[device]),
+        Levelled::InUse => tr_args(LEVEL_IN_USE, &[device]),
+        Levelled::Failed => tr(LEVEL_FAILED),
     }
 }
 
@@ -182,6 +230,17 @@ impl NoticeLink {
             Self::StepAside(name) => step_aside_label(name),
             Self::WindowsSettings(_) => tr(OPEN_WINDOWS_SETTINGS),
             Self::DeviceEffects => tr(DEVICE_EFFECTS_BUTTON),
+            Self::Level(_) => tr(LEVEL_BUTTON),
+            Self::LeaveQuiet(_) => tr(LEAVE_QUIET_BUTTON),
+        }
+    }
+
+    /// The button that stands after this one in the same notice.
+    #[must_use]
+    pub fn second(&self) -> Option<Self> {
+        match self {
+            Self::Level(device) => Some(Self::LeaveQuiet(device.clone())),
+            _ => None,
         }
     }
 
@@ -198,7 +257,8 @@ impl NoticeLink {
             }
             Self::TryAgain => tr(TRY_AGAIN_NOTE),
             Self::StepAside(_) => tr(STEP_ASIDE_NOTE),
-            Self::WindowsSettings(_) | Self::DeviceEffects => return None,
+            Self::Level(_) => tr(LEVEL_NOTE),
+            Self::WindowsSettings(_) | Self::DeviceEffects | Self::LeaveQuiet(_) => return None,
         })
     }
 
@@ -217,6 +277,8 @@ impl NoticeLink {
             | Self::TryAgain
             | Self::StepAside(_)
             | Self::WindowsSettings(_)
+            | Self::Level(_)
+            | Self::LeaveQuiet(_)
             | Self::DeviceEffects => None,
         }
     }

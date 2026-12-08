@@ -1,5 +1,6 @@
 //! What the user is told about their devices on Windows: that the real one is muted or at 0 %
-//! ([`crossfx_core::silent_output`]), and that an effect of Windows works twice
+//! ([`crossfx_core::silent_output`]), that its own level is low
+//! ([`crossfx_core::quiet_output`]), and that an effect of Windows works twice
 //! ([`crossfx_core::enhancers`]). Each is told once and kept in
 //! [`crossfx_core::Settings::device_notices`].
 //!
@@ -9,6 +10,9 @@
 //!   out of sight the desktop hears of it, at once, if the lane found the device so and
 //!   notifications are not hidden; a mute made while the lane played there is somebody's own act
 //!   and waits for the window.
+//! - **A low device** has a notice with "Level" and "Leave it" that stands and reaches the desktop
+//!   by the same rules; the two never stand together, since a device is silent or low. What came of
+//!   "Level" is a notice of its own, and Settings > Audio says both under the device list.
 //! - **An effect that works twice** has one notice with "Device effects…", told once for a device,
 //!   and at most one in a run: with the window in front, nothing over it and no other notice up or
 //!   standing, once the lane has run for [`LANE_RUN`]. Windows does not say when an effect is
@@ -23,9 +27,13 @@ use crossfx_core::DeviceDirection;
 use crossfx_core::enhancers::{DeviceEffects, Finding, FindingId, Processing, findings};
 use crossfx_core::i18n::tr;
 use crossfx_core::messages::UiToAudio;
+use crossfx_core::quiet_output::{self, Levelled};
 use crossfx_core::silent_output::{RealOutput, Telling, Why};
 use crossfx_ui::dialogs::device_effects::{DeviceEffectsPane, ShownFinding, finding_text};
-use crossfx_ui::state::{NOTICE_LIFETIME, NoticeLink, silent_notice};
+use crossfx_ui::dialogs::settings::QuietOutputRow;
+use crossfx_ui::state::{
+    NOTICE_LIFETIME, NoticeLink, levelled_notice, quiet_notice, silent_notice,
+};
 use std::time::{Duration, Instant};
 
 /// How long a lane has to run before something is said of its devices' effects.
@@ -35,14 +43,20 @@ pub(super) const LANE_RUN: Duration = Duration::from_secs(10);
 /// the others.
 pub(super) const EFFECT_NOTICE: Duration = Duration::from_secs(12);
 
+/// How long Settings > Audio says what came of "Level".
+const LEVELLED_ROW: Duration = Duration::from_secs(20);
+
 /// What the notices about the devices keep between the engine's messages.
 #[derive(Debug, Default)]
 pub(super) struct DeviceNotices {
     telling: Telling,
-    /// The silence the window's notice stands for, and the device's label.
-    silent: Option<(Why, String)>,
+    quiet_telling: quiet_output::Telling,
+    /// What the window's notice about the real device says.
+    silent: Option<About>,
     /// The one the stream was last told of, so that bringing it back is not a new event.
-    silent_said: Option<(Why, String)>,
+    silent_said: Option<About>,
+    /// What came of the last "Level", and when.
+    levelled: Option<(Words, Instant)>,
     /// Its words as they were last put up.
     silent_up: Option<Words>,
     /// A notice about the devices' effects was shown in this run.
@@ -73,14 +87,26 @@ impl DeviceNotices {
     }
 }
 
-/// What is said of the silent device `label`.
-fn silent_words(why: Why, label: &str) -> Words {
-    let label = label.to_owned();
-    Words::new(move || silent_notice(why, &label))
+/// What there is to say of the real device with this label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum About {
+    Silent(Why, String),
+    /// Low, at so many per cent.
+    Quiet(String, u8),
+}
+
+impl About {
+    fn words(&self) -> Words {
+        let about = self.clone();
+        Words::new(move || match &about {
+            Self::Silent(why, label) => silent_notice(*why, label),
+            Self::Quiet(label, percent) => quiet_notice(label, *percent),
+        })
+    }
 }
 
 impl App {
-    // ---- a silent device -----------------------------------------------------------------------
+    // ---- a silent or a low device ----------------------------------------------------------------
 
     /// The engine's word on the real device.
     pub(super) fn real_output_heard(&mut self, output: Option<RealOutput>) {
@@ -94,32 +120,54 @@ impl App {
         self.real_output.as_ref()
     }
 
-    /// Judge the silence again: the engine spoke, or the window came into sight.
+    /// Judge the silence, and the low level, again: the engine spoke, or the window came into sight.
     pub(super) fn tell_of_a_silence(&mut self) {
         let in_sight = self.in_sight();
-        let tell = self.device_notices.telling.next(
-            self.real_output.as_ref(),
+        let desktop = self.notifier.reaches_the_desktop();
+        let output = self.real_output.as_ref();
+        let silent = self.device_notices.telling.next(
+            output,
             in_sight,
-            self.notifier.reaches_the_desktop(),
+            desktop,
             &mut self.settings.device_notices,
         );
-        if tell.save {
+        let quiet = self.device_notices.quiet_telling.next(
+            output,
+            in_sight,
+            desktop,
+            &mut self.settings.device_notices,
+            &mut self.settings.quiet_devices,
+        );
+        if silent.save || quiet.save {
             self.persist_settings();
         }
-        if tell.notice.is_none() {
-            // The next one is another silence, and an event of its own.
-            self.device_notices.silent_said = None;
+        let notice = silent
+            .notice
+            .map(|(why, label)| About::Silent(why, label))
+            .or_else(|| {
+                quiet
+                    .notice
+                    .map(|(label, percent)| About::Quiet(label, percent))
+            });
+        // A low device's level moves as the user turns it: the same event still.
+        let same = match (&notice, &self.device_notices.silent_said) {
+            (Some(About::Quiet(label, _)), Some(About::Quiet(said, _))) => label == said,
+            _ => false,
+        };
+        if same || notice.is_none() {
+            // The next one after none is another silence, and an event of its own.
+            self.device_notices.silent_said.clone_from(&notice);
         }
-        if self.device_notices.silent != tell.notice {
-            self.device_notices.silent = tell.notice;
+        if self.device_notices.silent != notice {
+            self.device_notices.silent = notice;
             self.take_down_the_silent_notice();
         }
-        if tell.desktop
-            && let Some((why, label)) = self.device_notices.silent.clone()
+        if (silent.desktop || quiet.desktop)
+            && let Some(about) = self.device_notices.silent.clone()
         {
-            log::info!("{label} is silent in Windows ({why:?}): told on the desktop");
-            let words = silent_words(why, &label);
-            self.device_notices.silent_said = Some((why, label));
+            log::info!("told on the desktop: {about:?}");
+            let words = about.words();
+            self.device_notices.silent_said = Some(about);
             self.alert(&words, Cause::Silent);
             self.events.push(AppEvent::Notice {
                 message: words.text(),
@@ -128,29 +176,88 @@ impl App {
         self.keep_driver_notices_up();
     }
 
-    /// Whether a silent device's notice stands.
+    /// Whether a silent or a low device's notice stands.
     pub(super) const fn silence_stands(&self) -> bool {
         self.device_notices.silent.is_some()
     }
 
-    /// Put the silent device's notice up. Whether there is one.
+    /// Put the silent or low device's notice up. Whether there is one.
     pub(super) fn put_up_the_silent_notice(&mut self) -> bool {
-        let Some((why, label)) = self.device_notices.silent.clone() else {
+        let Some(about) = self.device_notices.silent.clone() else {
             return false;
         };
-        let words = silent_words(why, &label);
+        let words = about.words();
+        let low = matches!(about, About::Quiet(..));
         self.device_notices.silent_up = Some(words.clone());
         if self.device_notices.silent_said == self.device_notices.silent {
             self.put_up(words);
         } else {
-            self.device_notices.silent_said = Some((why, label));
+            self.device_notices.silent_said = Some(about);
             self.raise_notice(words);
         }
-        self.state.notice_link = self
-            .real_output
-            .as_ref()
-            .map(|output| NoticeLink::WindowsSettings(output.device.clone()));
+        self.state.notice_link = self.real_output.as_ref().map(|output| {
+            let device = output.device.clone();
+            if low {
+                NoticeLink::Level(device)
+            } else {
+                NoticeLink::WindowsSettings(device)
+            }
+        });
         true
+    }
+
+    /// "Level", in the notice or in Settings, for the real output `device`.
+    pub(super) fn level_output(&mut self, device: String) {
+        self.answer_the_low_device();
+        self.device_notices.levelled = None;
+        self.send(UiToAudio::LevelOutput(device));
+    }
+
+    /// "Leave it": the real output `device` is low on purpose, until its level is 50 % or more.
+    pub(super) fn leave_quiet(&mut self, device: String) {
+        self.answer_the_low_device();
+        let left = &mut self.settings.quiet_devices;
+        if !left.contains(&device) {
+            left.push(device);
+            crossfx_core::device_notices::tidy(left);
+            self.persist_settings();
+        }
+    }
+
+    /// The low device's notice has its answer, and goes.
+    fn answer_the_low_device(&mut self) {
+        self.device_notices.quiet_telling.dismissed();
+        if matches!(self.device_notices.silent, Some(About::Quiet(..))) {
+            self.device_notices.silent = None;
+            self.take_down_the_silent_notice();
+        }
+    }
+
+    /// What came of "Level": up for long enough to read two sentences.
+    pub(super) fn levelled(&mut self, label: String, outcome: Levelled, now: Instant) {
+        let words = Words::new(move || levelled_notice(outcome, &label));
+        self.device_notices.levelled = Some((words.clone(), now));
+        self.raise_notice(words);
+        let text = self.state.notification.clone().unwrap_or_default();
+        self.state.notice_clock = Some((text, now + (EFFECT_NOTICE - NOTICE_LIFETIME)));
+    }
+
+    /// What Settings > Audio says of the real output's level: what came of "Level" for
+    /// [`LEVELLED_ROW`], else that the device is low.
+    pub(super) fn quiet_output_row(&self, now: Instant) -> Option<QuietOutputRow> {
+        let low = self.real_output.as_ref().filter(|output| output.quiet.low);
+        let levelled = self
+            .device_notices
+            .levelled
+            .as_ref()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < LEVELLED_ROW)
+            .map(|(words, _)| words.text());
+        let text = levelled
+            .or_else(|| low.and_then(|low| Some(quiet_notice(&low.label, low.levels?.percent))))?;
+        Some(QuietOutputRow {
+            text,
+            level: low.map(|low| low.device.clone()),
+        })
     }
 
     /// The silence the notice up speaks of is over, or another: take it down with its button.
@@ -172,6 +279,7 @@ impl App {
             .is_some_and(|words| words.text() == up);
         if silent {
             self.device_notices.telling.dismissed();
+            self.device_notices.quiet_telling.dismissed();
             self.device_notices.silent = None;
             self.device_notices.silent_up = None;
         }

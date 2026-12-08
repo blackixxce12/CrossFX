@@ -18,7 +18,9 @@
 //! scalar then is kept as `L_c`, so a level the user set while CrossFX processed is CrossFX's own
 //! the next time — except at a stop made for the original, or while it may have written the
 //! mirror (the engine decides that). The real device's volume and mute, the FxSound endpoint's
-//! mute, a level saved for putting back later (FxSound's #655): never.
+//! mute, a level saved for putting back later (FxSound's #655): never by this rule. The user's click
+//! on "Level" ([`super::levelling`]) does write the real device's volume, and keeps the level it
+//! leaves on the FxSound endpoint as `L_c` at once, so that it is not taken for the mirror.
 //!
 //! The file is `%LOCALAPPDATA%\CrossFX\fxsound-level.toml`, one table per entry, keyed by the
 //! entry and never by an endpoint ID (the endpoint is the one the classifier finds for the entry

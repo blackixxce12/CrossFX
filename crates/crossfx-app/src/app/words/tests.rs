@@ -114,6 +114,7 @@ fn silent(label: &str) -> AudioToUi {
             found: true,
         }),
         audible: false,
+        quiet: crossfx_core::quiet_output::Quiet::default(),
     }))
 }
 

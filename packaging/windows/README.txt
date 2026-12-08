@@ -218,7 +218,18 @@ when the sound started, and none while "Hide notifications" is on. It tells of e
 it says nothing, look at the device's own mute and volume in Windows' sound settings, or run
 "C:\Program Files\CrossFX\crossfx.exe" --status in a Command Prompt: it has a real_output line while
 the device is muted or at 0 %. Check also that the output device picked in CrossFX's window is the
-one you listen on. CrossFX never changes a real device's volume or mute itself.
+one you listen on. CrossFX never unmutes a real device, and changes its volume only when you press
+"Level" (below).
+
+QUIETER THAN WINDOWS SHOWS?
+
+For the same reason the sound is quiet when the real device's own volume is low, whatever the slider
+of Windows shows. Below 50 % CrossFX says "It is quieter than Windows shows: …" with two buttons.
+"Level" keeps what you hear as loud as it is (it is quieter for a moment), sets the real device to
+its full level and lowers the slider of Windows by as much; from then on the slider tells the truth.
+The real device stays at its full level when CrossFX is closed: turn the volume down then, before
+you play anything. "Leave it" keeps that device as it is until its volume is 50 % or more. Settings >
+Audio has "Level" too. It does nothing while another program plays straight to that device.
 
 SPATIAL SOUND
 
@@ -525,8 +536,20 @@ CrossFX сам не обновляется. Когда его окно появ�
 параметрах звука Windows, не выключен ли звук у самого устройства и какая у него громкость, или
 выполните в командной строке "C:\Program Files\CrossFX\crossfx.exe" --status: пока у устройства
 выключен звук или громкость 0 %, в ответе есть строка real_output. Проверьте также, что в окне
-CrossFX выбрано то устройство вывода, на котором вы слушаете. Сам CrossFX никогда не меняет
-громкость настоящего устройства и не включает и не выключает его звук.
+CrossFX выбрано то устройство вывода, на котором вы слушаете. CrossFX никогда не
+включает и не выключает звук настоящего устройства, а его громкость меняет только по кнопке
+«Выровнять» (см. ниже).
+
+ЗВУК ТИШЕ, ЧЕМ ПОКАЗЫВАЕТ WINDOWS?
+
+По той же причине звук тихий, если мала громкость самого настоящего устройства, что бы ни показывал
+ползунок Windows. Если она ниже 50 %, CrossFX пишет «Звук тише, чем показывает Windows: …» и
+показывает две кнопки. «Выровнять» оставляет громкость на слух прежней (на мгновение звук станет
+тише), ставит настоящее устройство на полную громкость и на столько же опускает ползунок Windows:
+дальше он показывает правду. Когда вы закроете CrossFX, настоящее устройство останется на полной
+громкости: убавьте её, прежде чем что-нибудь включать. «Оставить так» оставляет это устройство как
+есть, пока его громкость не станет 50 % или больше. Кнопка «Выровнять» есть и в «Настройки > Аудио».
+Пока другая программа играет прямо на это устройство, кнопка ничего не меняет.
 
 ПРОСТРАНСТВЕННЫЙ ЗВУК
 

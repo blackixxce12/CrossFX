@@ -591,7 +591,7 @@ fn e3s_driver_variant_and_its_links_fit_the_lite_strip_in_every_language() {
             let line = table.get(E3_DRIVER).unwrap_or(E3_DRIVER).to_owned();
             for key in [DOWNLOAD_SETUP_LINK, CROSSFX_RELEASES_LINK] {
                 let label = table.get(key).unwrap_or(key).to_owned();
-                let font = notice_strip_font(ui.ctx(), &line, Some(label.as_str()), room);
+                let font = notice_strip_font(ui.ctx(), &line, std::slice::from_ref(&label), room);
                 let width = |text: &str| {
                     ui.painter()
                         .layout_no_wrap(

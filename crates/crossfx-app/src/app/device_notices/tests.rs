@@ -52,6 +52,7 @@ fn output(label: &str, muted: bool, percent: u8, found: Option<bool>) -> Option<
             })
         }),
         audible: levels.silent().is_none(),
+        quiet: quiet_output::Quiet::default(),
     })
 }
 
@@ -507,7 +508,8 @@ fn the_status_gives_the_real_outputs_levels_and_the_devices_effects() {
     assert_eq!(
         json["real_output"],
         serde_json::json!({
-            "name": SPEAKERS, "id": format!("id of {SPEAKERS}"), "muted": true, "percent": 0
+            "name": SPEAKERS, "id": format!("id of {SPEAKERS}"), "muted": true, "percent": 0,
+            "quiet": false
         })
     );
     let effects = &json["device_effects"];
@@ -553,7 +555,119 @@ fn the_status_gives_the_real_outputs_levels_and_the_devices_effects() {
         assert_eq!(status(&app)["real_output"]["muted"], muted);
         assert!(!crate::commands::status_report(&app).contains("real_output:"));
     }
+    hear(&mut app, low(SPEAKERS, 20, None));
+    assert_eq!(status(&app)["real_output"]["quiet"], true);
+    let line = format!("real_output: {SPEAKERS} is at 20 %: it is quieter than Windows shows");
+    assert!(crate::commands::status_report(&app).contains(&line));
     let nothing = App::headless_for_tests();
     let json = status(&nothing);
     assert!(json["real_output"].is_null() && json["device_effects"].is_null());
+}
+
+/// `label` at `percent`, low, as the lane `found` it or somebody made it.
+fn low(label: &str, percent: u8, found: Option<quiet_output::Found>) -> Option<RealOutput> {
+    output(label, false, percent, None).map(|output| RealOutput {
+        quiet: quiet_output::Quiet {
+            low: percent < quiet_output::LOW_BELOW,
+            tell: found,
+            enough: percent >= quiet_output::LOW_BELOW,
+        },
+        ..output
+    })
+}
+
+fn quiet_text(percent: u8) -> String {
+    format!("It is quieter than Windows shows: {SPEAKERS} is at {percent}%.")
+}
+
+#[test]
+fn a_low_device_is_told_once_with_its_two_buttons() {
+    use quiet_output::Found;
+    let (mut app, sent) = in_the_tray();
+    let id = format!("id of {SPEAKERS}");
+    hear(&mut app, low(SPEAKERS, 20, None));
+    assert!(sent(&app).is_empty());
+    hear(&mut app, low(SPEAKERS, 20, Some(Found::ByTheLane)));
+    assert_eq!(sent(&app), [quiet_text(20)]);
+    assert_eq!(told(&app), [format!("quiet:{SPEAKERS}")]);
+    app.set_window_shown(true);
+    assert_eq!(up(&app), Some(quiet_text(20).as_str()));
+    let link = app.state.notice_link.clone().expect("a button");
+    assert_eq!(link, NoticeLink::Level(id.clone()));
+    let second = link.second().expect("and another");
+    // Turned up a little: the notice says so, and it is no new event.
+    app.drain_events();
+    hear(&mut app, low(SPEAKERS, 30, Some(Found::ByTheLane)));
+    assert_eq!(up(&app), Some(quiet_text(30).as_str()));
+    assert!(app.drain_events().is_empty());
+
+    // "Leave it": gone, and remembered for the device.
+    app.handle(&[UiAction::OpenNoticeLink(second)]);
+    assert_eq!(up(&app), None);
+    assert_eq!(app.settings.quiet_devices, [id]);
+    app.settings.device_notices.clear();
+    hear(&mut app, None);
+    hear(&mut app, low(SPEAKERS, 30, Some(Found::ByTheLane)));
+    assert_eq!(up(&app), None);
+    // Until its level is 50 % or more.
+    hear(&mut app, low(SPEAKERS, 50, None));
+    assert!(app.settings.quiet_devices.is_empty());
+    hear(&mut app, low(SPEAKERS, 20, Some(Found::TurnedDown)));
+    assert_eq!(up(&app), Some(quiet_text(20).as_str()));
+    // Closed: it stays away.
+    app.handle(&[UiAction::DismissNotice]);
+    hear(&mut app, low(SPEAKERS, 21, Some(Found::TurnedDown)));
+    assert_eq!(up(&app), None);
+    assert!(sent(&app).is_empty());
+}
+
+#[test]
+fn level_is_asked_of_the_engine_and_what_came_of_it_is_said() {
+    let mut app = App::headless_for_tests();
+    app.engine = Some(AudioLink::Fake(FakeEngine::default()));
+    app.set_window_shown(true);
+    assert_eq!(app.quiet_output_row(Instant::now()), None);
+    hear(
+        &mut app,
+        low(SPEAKERS, 20, Some(quiet_output::Found::ByTheLane)),
+    );
+    let id = format!("id of {SPEAKERS}");
+    let row = app.quiet_output_row(Instant::now()).expect("a row");
+    assert_eq!((row.text, row.level), (quiet_text(20), Some(id.clone())));
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::Level(id.clone()))]);
+    assert_eq!(up(&app), None);
+    let asked = |app: &App| match &app.engine {
+        Some(AudioLink::Fake(engine)) => engine
+            .take_sent()
+            .iter()
+            .filter(|message| **message == UiToAudio::LevelOutput(id.clone()))
+            .count(),
+        _ => 0,
+    };
+    assert_eq!(asked(&app), 1);
+
+    for (outcome, said, offered) in [
+        (Levelled::InUse, "Another program plays straight to", true),
+        (Levelled::TooQuiet, "does not go low enough", true),
+        (Levelled::Failed, "could not be leveled", true),
+        (Levelled::Done, "Done: ", false),
+    ] {
+        if outcome == Levelled::Done {
+            hear(&mut app, low(SPEAKERS, 100, None));
+        }
+        app.receive(AudioToUi::Levelled {
+            label: SPEAKERS.to_owned(),
+            outcome,
+        });
+        assert!(
+            up(&app).is_some_and(|up| up.contains(said)),
+            "{:?}",
+            up(&app)
+        );
+        let now = Instant::now();
+        let row = app.quiet_output_row(now).expect("a row");
+        assert!(row.text.contains(said) && row.level.is_some() == offered);
+        assert_eq!(app.quiet_output_row(now + LEVELLED_ROW).is_some(), offered);
+    }
+    assert!(told(&app).is_empty(), "levelled: to be told of again");
 }

@@ -1371,6 +1371,9 @@ impl App {
                 given_back_to,
             } => self.trouble_devices(direction, device, given_back_to),
             AudioToUi::RealOutput(output) => self.real_output_heard(output),
+            AudioToUi::Levelled { label, outcome } => {
+                self.levelled(label, outcome, Instant::now());
+            }
             AudioToUi::DeviceEffects(effects) => self.device_effects_heard(effects, Instant::now()),
         }
     }
@@ -1743,6 +1746,8 @@ impl App {
                 self.step_aside_for_the_processor(name);
             }
             UiAction::OpenNoticeLink(NoticeLink::NewRelease) => self.open_new_release(),
+            UiAction::OpenNoticeLink(NoticeLink::Level(device)) => self.level_output(device),
+            UiAction::OpenNoticeLink(NoticeLink::LeaveQuiet(device)) => self.leave_quiet(device),
             UiAction::OpenNoticeLink(NoticeLink::WindowsSettings(device)) => {
                 self.open_windows_settings(&device, DeviceDirection::Output);
             }
@@ -5896,6 +5901,7 @@ impl App {
                 self.keep_device_effect(finding);
                 state.device_effects = self.device_effects_pane();
             }
+            A::LevelOutput(device) => self.level_output(device.clone()),
             A::OpenWindowsSettings(device, direction) => {
                 self.open_windows_settings(device, *direction);
             }
@@ -6038,6 +6044,7 @@ impl App {
             state.wireplumber_hook = hook;
         }
         self.refresh_device_rows(state);
+        state.quiet_output = self.quiet_output_row(Instant::now());
         state.echo_cancel_running = self.state.echo_cancel_running;
         // The one microphone setting the command line and D-Bus can change under an open pane.
         state.settings.noise_suppression = self.settings.noise_suppression;
@@ -8819,8 +8826,12 @@ mod tests {
                 for (key, linked) in english.iter().flat_map(|key| [(key, true), (key, false)]) {
                     let line = table.get(key).unwrap_or(key).to_owned();
                     let label = if linked { label.clone() } else { String::new() };
-                    let font =
-                        notice_strip_font(ui.ctx(), &line, linked.then_some(label.as_str()), room);
+                    let font = notice_strip_font(
+                        ui.ctx(),
+                        &line,
+                        linked.then_some(label.clone()).as_slice(),
+                        room,
+                    );
                     let width = |text: &str| {
                         ui.painter()
                             .layout_no_wrap(

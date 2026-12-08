@@ -1,7 +1,7 @@
 //! What CrossFX already told of a device, once: [`crate::Settings::device_notices`].
 //!
-//! One list for every such notice: that a real device is silent ([`crate::silent_output`]) and
-//! the findings about the devices' effects ([`crate::enhancers`]). An entry is
+//! One list for every such notice: that a real device is silent ([`crate::silent_output`]) or
+//! low ([`crate::quiet_output`]), and the findings about the devices' effects ([`crate::enhancers`]). An entry is
 //! `<id>:<device label>`. The label and not the endpoint's ID: Windows gives a device a new ID
 //! when its driver is installed again. Entries of ids this version does not know are kept.
 
@@ -44,7 +44,7 @@ pub fn tidy(notices: &mut Vec<String>) {
     notices.drain(..over);
 }
 
-/// `device_notices` as the settings file gives it, read without ever failing: the strings of an
+/// `device_notices` or `quiet_devices` as the settings file gives it, read without ever failing: the strings of an
 /// array as they are written; anything else costs that value, never the file.
 pub(crate) fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     use serde::Deserialize as _;
@@ -56,7 +56,7 @@ pub(crate) fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>
             .map(str::to_owned)
             .collect(),
         other => {
-            log::warn!("settings.toml: device_notices = {other} is not a list");
+            log::warn!("settings.toml: {other} stands where a list of texts belongs");
             Vec::new()
         }
     })

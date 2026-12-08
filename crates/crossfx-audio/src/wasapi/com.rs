@@ -84,6 +84,7 @@ use super::Event;
 use super::defaults::{Defaults, Role};
 use super::endpoints::Endpoint;
 use super::format::{MixFormat, StreamFormat, WAVE_FORMAT_EXTENSIBLE};
+use super::levelling::{EndpointLevel, LevelWrite};
 use super::original::{self, Process};
 use super::raw::{self, PropertyValue, RawRefusal, RawSupport};
 
@@ -742,8 +743,7 @@ impl Device {
 
     /// Set the endpoint's master volume scalar to `scalar`, with CrossFX's own event context
     /// ([`VOLUME_CONTEXT`]), so that the change notification it makes is known for CrossFX's. Only
-    /// ever called on the FxSound endpoint by 18.3's rule (`super::level`): the real device's
-    /// volume is never written.
+    /// ever called on the FxSound endpoint by 18.3's rule (`super::level`).
     ///
     /// # Errors
     /// When the endpoint has no volume control, or refuses the level.
@@ -755,6 +755,55 @@ impl Device {
         unsafe {
             let volume = self.0.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?;
             volume.SetMasterVolumeLevelScalar(scalar.clamp(0.0, 1.0), &raw const context)
+        }
+    }
+
+    /// The endpoint's volume in full. Read, and nothing registered.
+    ///
+    /// # Errors
+    /// When the endpoint has no volume control, or will not say.
+    #[allow(unsafe_code)]
+    pub(crate) fn endpoint_level(&self) -> windows_core::Result<EndpointLevel> {
+        // SAFETY: the device is alive; the control is owned by this frame and only read; the range
+        // is written into three locals that outlive the call.
+        unsafe {
+            let volume = self.0.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?;
+            let (lowest, highest) = volume_range(&volume)?;
+            Ok(EndpointLevel {
+                muted: volume.GetMute()?.as_bool(),
+                scalar: volume.GetMasterVolumeLevelScalar()?,
+                master: volume.GetMasterVolumeLevel()?,
+                channels: (0..volume.GetChannelCount()?)
+                    .map(|channel| volume.GetChannelVolumeLevel(channel))
+                    .collect::<windows_core::Result<_>>()?,
+                lowest,
+                highest,
+            })
+        }
+    }
+
+    /// Set the endpoint's volume, with CrossFX's own event context. Only ever called for the user's
+    /// click on "Level" (`super::levelling`), for a real device too.
+    ///
+    /// # Errors
+    /// When the endpoint has no volume control, or refuses a level: some channels may be set then.
+    #[allow(unsafe_code)]
+    pub(crate) fn set_endpoint_level(&self, write: &LevelWrite) -> windows_core::Result<()> {
+        let context = VOLUME_CONTEXT;
+        // SAFETY: the device is alive; the control is owned by this frame; the context GUID
+        // outlives the calls.
+        unsafe {
+            let volume = self.0.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?;
+            match write {
+                LevelWrite::Master(level) => {
+                    volume.SetMasterVolumeLevel(*level, &raw const context)
+                }
+                LevelWrite::Channels(levels) => {
+                    (0_u32..).zip(levels).try_for_each(|(channel, level)| {
+                        volume.SetChannelVolumeLevel(channel, *level, &raw const context)
+                    })
+                }
+            }
         }
     }
 
@@ -827,8 +876,8 @@ impl Drop for MixFormatPtr {
 // The endpoint volume
 // ---------------------------------------------------------------------------------------------
 
-/// The event context CrossFX's one volume write carries (`Device::set_volume_scalar`): what tells
-/// its own change notification from the user's and from the original FxSound's, each of which
+/// The event context CrossFX's volume writes carry (`Device::set_volume_scalar`,
+/// `Device::set_endpoint_level`): what tells its own change notifications from the user's and from the original FxSound's, each of which
 /// arrives with a context of its own.
 pub(crate) const VOLUME_CONTEXT: GUID = GUID::from_u128(0x6b1f_0c3e_5a2d_4c8e_9f17_3d4a_8b2e_7c61);
 
@@ -873,6 +922,27 @@ impl EndpointVolume {
         };
         Ok(Levels::new(muted, scalar))
     }
+
+    /// By how many decibels it could be raised to its full level (`super::levelling::full`).
+    ///
+    /// # Errors
+    /// When the endpoint will not say.
+    #[allow(unsafe_code)]
+    pub(crate) fn room(&self) -> windows_core::Result<f32> {
+        let (_, highest) = volume_range(&self.volume)?;
+        // SAFETY: the control is alive (owned by `self`).
+        let level = unsafe { self.volume.GetMasterVolumeLevel() }?;
+        Ok(super::levelling::full(highest) - level)
+    }
+}
+
+/// The lowest and the highest level `volume` can be set to, in decibels.
+#[allow(unsafe_code)]
+fn volume_range(volume: &IAudioEndpointVolume) -> windows_core::Result<(f32, f32)> {
+    let (mut lowest, mut highest, mut step) = (0.0, 0.0, 0.0);
+    // SAFETY: the control is alive; each value is written into a local that outlives the call.
+    unsafe { volume.GetVolumeRange(&raw mut lowest, &raw mut highest, &raw mut step) }?;
+    Ok((lowest, highest))
 }
 
 impl Drop for EndpointVolume {

@@ -30,6 +30,7 @@ use crossfx_core::enhancers::{
     Spatial, VoiceClarity, findings,
 };
 use crossfx_core::i18n::{self, LANGUAGES};
+use crossfx_core::quiet_output::Levelled;
 use crossfx_core::silent_output::Why;
 use crossfx_core::{
     AppKey, AudioDevice, AudioMode, DeviceDirection, InterfaceFont, Platform, Settings, SpeedMode,
@@ -43,7 +44,8 @@ use crossfx_ui::dialogs::settings::{
 };
 use crossfx_ui::modes::{self, Halt, Line, ModesPane};
 use crossfx_ui::state::{
-    BrowserSummary, NoticeLink, PresetEntry, SpeedReverbTrouble, silent_notice,
+    BrowserSummary, NoticeLink, PresetEntry, SpeedReverbTrouble, levelled_notice, quiet_notice,
+    silent_notice,
 };
 use crossfx_ui::{AssetCache, Palette, UiState, ViewScratch, layout, typeface, views};
 use egui::epaint::ClippedShape;
@@ -1585,6 +1587,22 @@ fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devic
                 NoticeLink::WindowsSettings(String::new()),
             ));
         }
+        notices.push((
+            quiet_notice(REAL_SPEAKERS, 20),
+            NoticeLink::Level(String::new()),
+        ));
+        for outcome in [
+            Levelled::Done,
+            Levelled::TooQuiet,
+            Levelled::InUse,
+            Levelled::Failed,
+        ] {
+            // Drawn without a button: the widest case is the one with two.
+            notices.push((
+                levelled_notice(outcome, REAL_SPEAKERS),
+                NoticeLink::LeaveQuiet(String::new()),
+            ));
+        }
         for (text, link) in notices {
             for view in [ViewMode::Pro, ViewMode::Lite] {
                 let state = UiState {
@@ -1600,8 +1618,10 @@ fn every_language_fits_the_device_effects_dialog_and_the_notices_about_the_devic
                         .iter()
                         .any(|p| p.text == text && !p.elided && screen.contains_rect(p.rect))
                 };
-                if !whole(&link.label()) {
-                    found.push(format!("{code} {view:?}: {:?} is cut", link.label()));
+                for link in [Some(link.clone()), link.second()].into_iter().flatten() {
+                    if !whole(&link.label()) {
+                        found.push(format!("{code} {view:?}: {:?} is cut", link.label()));
+                    }
                 }
                 if view == ViewMode::Pro && !whole(&text) {
                     found.push(format!("{code}: {text:?} is cut in the Pro window"));

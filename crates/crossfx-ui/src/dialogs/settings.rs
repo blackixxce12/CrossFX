@@ -66,7 +66,7 @@ use crate::modes::ModesPane;
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
-    SCRIPT_FETCHED_NOTICE, VB_CABLE_EXPLAINED,
+    LEVEL_BUTTON, LEVEL_NOTE, SCRIPT_FETCHED_NOTICE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -1000,6 +1000,9 @@ pub struct SettingsState {
     /// device list. The app layer reads it and fills it in; never set on Linux, and not drawn
     /// there.
     pub cable_missing: bool,
+    /// On Windows, the real output device is low, or "Level" was just clicked for it: Settings ▸
+    /// Audio says so under the device list. The app layer fills it in.
+    pub quiet_output: Option<QuietOutputRow>,
     /// Settings ▸ Microphone ▸ "Echo reference": the playback devices the echo canceller can take
     /// its far end from, after "Automatic" — the real ones the engine lists, and a pick that is
     /// not listed now ([`Platform::echo_reference`]: Windows). The app layer fills it in.
@@ -1173,6 +1176,7 @@ impl SettingsState {
             font: FontPane::default(),
             platform: crossfx_core::PLATFORM,
             cable_missing: false,
+            quiet_output: None,
             echo_references: Vec::new(),
             browser: BrowserSummary::default(),
             speed_pick: None,
@@ -1465,6 +1469,10 @@ pub enum SettingsAction {
     KeepDeviceEffect(Finding),
     /// "Open Windows settings": the page of the device with this endpoint ID there.
     OpenWindowsSettings(String, DeviceDirection),
+
+    /// Settings ▸ Audio ▸ "Level", for the real output with this endpoint ID
+    /// ([`SettingsState::quiet_output`]).
+    LevelOutput(String),
 
     // ---- browser pane (item 3.10, `speed-modes/design.md` §5.2) -------------------------------
     /// «Показывать режимы скорости» ticked or unticked: `!Settings::speed_modes_off`.
@@ -1926,6 +1934,44 @@ pub fn vb_cable_split(pane: Rect) -> (Rect, Rect) {
     )
 }
 
+/// What Settings ▸ Audio says of a real output that is low ([`crossfx_core::quiet_output`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuietOutputRow {
+    /// That it is low, or what came of "Level".
+    pub text: String,
+    /// The endpoint ID "Level" is offered for, while the device is low.
+    pub level: Option<String>,
+}
+
+/// How much of the device list's bottom [`SettingsState::quiet_output`] takes.
+pub const QUIET_OUTPUT_ROOM: f32 = 72.0;
+
+/// `list` without its bottom, and the row of the low output there: the text, and "Level" at its
+/// right, as wide as its `label` needs.
+#[must_use]
+pub fn quiet_output_rects(ctx: &Context, list: Rect, label: &str) -> (Rect, Rect, Rect) {
+    let top = list.bottom() - QUIET_OUTPUT_ROOM;
+    let text = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
+            .size()
+            .x
+    });
+    let width = (text + general::FONT_BUTTON_HEIGHT).min(list.width() / 2.0);
+    let button = Rect::from_min_size(
+        pos2(list.right() - width, top),
+        vec2(width, general::FONT_BUTTON_HEIGHT),
+    );
+    (
+        Rect::from_min_max(list.min, pos2(list.right(), top - general::FONT_LINE_GAP)),
+        Rect::from_min_max(
+            pos2(list.left(), top),
+            pos2(button.left() - general::FONT_LINE_GAP * 2.0, list.bottom()),
+        ),
+        button,
+    )
+}
+
 /// In the VB-CABLE offer's `offer` rect: the "Get VB-CABLE…" button, as wide as its `label`
 /// needs, and the note under it.
 #[must_use]
@@ -2005,6 +2051,30 @@ fn audio_pane(
         (list, Some(offer))
     } else {
         (output_list_rect(pane), None)
+    };
+    let quiet = state
+        .quiet_output
+        .as_ref()
+        .filter(|_| state.platform == Platform::WINDOWS);
+    let list = if let Some(quiet) = quiet {
+        let label = tr(LEVEL_BUTTON);
+        let (list, text, button) = quiet_output_rects(ui.ctx(), list, &label);
+        draw_wrapped(
+            ui.painter(),
+            &quiet.text,
+            small_font(),
+            palette.color(FxColor::DefaultText),
+            text,
+        );
+        if let Some(device) = &quiet.level {
+            let hit = TextButton::new(&label).show(ui, button, palette, id.with("level-output"));
+            if hit.on_hover_text(tr(LEVEL_NOTE)).clicked() {
+                response.push(SettingsAction::LevelOutput(device.clone()));
+            }
+        }
+        list
+    } else {
+        list
     };
     output_preference(
         ui,
@@ -10386,6 +10456,48 @@ mod tests {
     }
 
     #[test]
+    fn a_low_output_is_said_under_the_device_list_with_level_beside_it() {
+        let text = "It is quieter than Windows shows: Speakers is at 20%.";
+        let mut state = SettingsState {
+            platform: Platform::WINDOWS,
+            quiet_output: Some(QuietOutputRow {
+                text: text.to_owned(),
+                level: Some("id".to_owned()),
+            }),
+            ..SettingsState::default()
+        };
+        let full = output_list_rect(pane_rect(content()));
+        for missing in [false, true] {
+            state.cable_missing = missing;
+            let mut window = Window::new(ThemeMode::Dark);
+            let (_, shapes) = window.frame(&state, Vec::new());
+            let found = crate::views::testing::texts(&shapes);
+            let at = |label: &str| found.iter().find(|(text, ..)| text == label).map(|t| t.1);
+            let (said, button) = (at(text).expect("said"), at(LEVEL_BUTTON).expect("offered"));
+            assert!(full.contains_rect(said) && full.contains_rect(button));
+            assert!(said.right() < button.left());
+            if let Some(offer) = at(crate::state::GET_VB_CABLE) {
+                assert!(said.bottom() <= offer.top() && button.bottom() <= offer.top());
+            }
+            assert_eq!(
+                window.click(&state, button.center()),
+                [SettingsAction::LevelOutput("id".to_owned())]
+            );
+        }
+        // Done: the text alone. Linux has none of it.
+        if let Some(quiet) = state.quiet_output.as_mut() {
+            quiet.level = None;
+        }
+        for (platform, said) in [(Platform::WINDOWS, true), (Platform::LINUX, false)] {
+            state.platform = platform;
+            let (_, shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+            let texts = painted(&shapes);
+            assert_eq!(texts.iter().any(|drawn| drawn == text), said);
+            assert!(!texts.iter().any(|drawn| drawn == LEVEL_BUTTON));
+        }
+    }
+
+    #[test]
     fn on_windows_with_no_cable_the_audio_pane_offers_vb_cables_page() {
         use crate::state::{GET_VB_CABLE, VB_CABLE_EXPLAINED};
         let mut state = SettingsState {
@@ -10463,6 +10575,48 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn what_is_said_of_a_low_output_fits_its_room_in_every_language() {
+        use crate::dialogs::tests::{every_translation, test_context};
+        use crate::state::{LEVEL_FAILED, LEVEL_IN_USE, LEVEL_TOO_QUIET, LEVELLED, QUIET_OUTPUT};
+        let ctx = test_context();
+        let list = output_list_rect(pane_rect(content()));
+        let labels = every_translation(LEVEL_BUTTON);
+        let mut problems = Vec::new();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            for key in [
+                QUIET_OUTPUT,
+                LEVELLED,
+                LEVEL_TOO_QUIET,
+                LEVEL_IN_USE,
+                LEVEL_FAILED,
+            ] {
+                for ((code, label), (_, text)) in labels.iter().zip(every_translation(key)) {
+                    let (_, room, _) = quiet_output_rects(ui.ctx(), list, label);
+                    let text = text
+                        .replacen("%s", "Speakers (Realtek(R) Audio)", 1)
+                        .replacen("%s", "20 %", 1);
+                    let layout =
+                        ui.painter()
+                            .layout(text, small_font(), Color32::PLACEHOLDER, room.width());
+                    if layout.size().y > room.height() {
+                        let height = layout.size().y;
+                        problems.push(format!("{code}: {key} is {height} of {}", room.height()));
+                    }
+                }
+            }
+        })
+        .drop_without_applying_deltas();
+        assert!(
+            problems.is_empty(),
+            "{}",
+            problems.join(
+                "
+"
+            )
+        );
     }
 
     // ---- the browser pane (item 3.10) ------------------------------------------------------

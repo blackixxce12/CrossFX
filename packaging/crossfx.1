@@ -771,7 +771,8 @@ and while a lane waits for another application's exclusive use
 while the real device the sound is played to is muted or at 0 % in Windows
 .B real_output
 (1.1.1;
-.IR "real_output: Speakers (Realtek(R) Audio) is muted in Windows" ),
+.IR "real_output: Speakers (Realtek(R) Audio) is muted in Windows" ;
+1.1.2 also while that device's own volume is low),
 one
 .B device_effects
 line for each notice about an effect of Windows that works twice
@@ -1395,7 +1396,10 @@ and
 .B percent
 (the volume slider's position in whole per cent; each
 .B null
-when not known).
+when not known), and
+.B quiet
+(1.1.2): whether that volume is low, so that everything is quieter than
+Windows' slider shows.
 While the device is muted or at 0 % nothing can be heard of it, and CrossFX
 says so once, in its window or as a notification.
 .B null

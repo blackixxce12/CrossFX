@@ -3,8 +3,9 @@
 //! While CrossFX plays from a virtual device (FxSound LLC's driver or a cable) to a real one, the
 //! virtual device is Windows' default, and Windows' slider and the volume keys move that one. A
 //! real device left muted or at 0 %, as the original FxSound may leave it, then stays silent
-//! whatever the user does with the usual slider. CrossFX says so and never writes a real device's
-//! volume or mute (the driver design §4.13).
+//! whatever the user does with the usual slider. CrossFX says so, and changes nothing: it never
+//! writes a real device's mute, and its volume only when the user has a low one levelled
+//! ([`crate::quiet_output`]).
 //!
 //! Two pure state machines, each given its time and its facts:
 //!
@@ -109,6 +110,8 @@ pub struct RealOutput {
     /// The device is neither muted nor at 0 %, and the lane's first [`SETTLE`] there is over: what
     /// ends a silence told of earlier, in this run or before it.
     pub audible: bool,
+    /// Whether its own level is low.
+    pub quiet: crate::quiet_output::Quiet,
 }
 
 /// The seconds counted since both devices stand as a silence needs them.

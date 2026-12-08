@@ -815,7 +815,7 @@ one CrossFX last left there and equals the real device's within one volume step 
 FxSound endpoint, never the real device, is set to 100 % once, and the heard level becomes the
 real device's own. Otherwise nothing is written. When the lane stops the endpoint's level is kept
 as CrossFX's own, in `%LOCALAPPDATA%\CrossFX\fxsound-level.toml` (one table per entry, never keyed
-by an endpoint id; a 1.0 install has no such file). CrossFX never writes the real device's volume
+by an endpoint id; a 1.0 install has no such file). The rule never writes the real device's volume
 or mute, never saves a level for putting back later, and writes nothing while the original runs.
 In the cable mode the rule never runs.
 
@@ -823,8 +823,8 @@ In the cable mode the rule never runs.
 
 While a lane plays from a virtual device to a real one, the virtual device is Windows' default, and
 the volume keys and Windows' slider move that one. A real device left muted or at 0 % (the original
-may leave it so) stays silent whatever the user does, and CrossFX, which never writes a real
-device's volume or mute, says so. Two pure state machines in `crossfx_core::silent_output` carry the
+may leave it so) stays silent whatever the user does, and CrossFX says so; it never unmutes a real
+device or turns one up from 0 %. Two pure state machines in `crossfx_core::silent_output` carry the
 rule, each given its time and its facts, so that the tests need no device:
 
 - **`Watch`** runs on the engine's control thread (`wasapi/silent.rs`, with the lane's stream). It
@@ -851,6 +851,29 @@ the device's page: `ms-settings:sound-properties?endpointId=<id>` from Windows 1
 otherwise (or when that fails) System32's `control.exe mmsys.cpl` (`mmsys.cpl,,1` for a microphone).
 Only an ID made of braces, hexadecimal digits, dots and hyphens goes into the address, and the test
 applications record the request and open nothing. `--status` gives the device as `real_output`.
+
+### A real device that is low
+
+The same two levels make everything quieter than Windows shows when the real device's own is low:
+the slider at 100 % over speakers at 20 % is 20 %. `crossfx_core::quiet_output` decides, fed with
+the same facts as the silence. Low is a slider below 50 % with more than 1 dB left to raise; a device
+the lane changes to is told of after one second, one found so at the start once a sound has lasted 3
+seconds, and one turned down while the lane played there at the first sound that starts a minute or
+more later. The notice follows the silent one's rules (`quiet:<device label>` in
+`Settings::device_notices`) and has two buttons. "Leave it" puts the endpoint ID into
+`Settings::quiet_devices` until the device is at 50 % or more.
+
+"Level" (`wasapi/levelling.rs`) is the only place where CrossFX writes a real device's volume, and
+only on that click. In decibels, the virtual device takes what the real one gains on its way to its
+full level (0 dB, or its highest below that). The virtual device is lowered first and read back, the
+lane's gain follows, what was made at the old gain plays out (a quarter of a second beside the ring's
+fill, 0.35 s more over Bluetooth), and only then is the real device raised, so no moment is more than
+1 dB louder. A failure puts back what was there, the real device first. Nothing is written while the
+original FxSound runs or while another program plays to the real device itself, and nothing is put
+back later: the real device stays at its full level when CrossFX is closed, and the notice says so.
+The level left on the FxSound device is kept as CrossFX's own at once, for the rule above.
+
+Linux has no such notice: the engine does not follow the real sink's volume.
 
 ### What Windows and the devices apply beside CrossFX
 

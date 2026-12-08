@@ -163,21 +163,24 @@ fn notice_strip(
     response: &mut UiResponse,
 ) -> Rect {
     let colour = palette.color(FxColor::DefaultText);
-    let label = link.map(NoticeLink::label);
+    let links = notice_links(link);
+    let labels: Vec<String> = links.iter().map(NoticeLink::label).collect();
     let line = text.lines().next().unwrap_or_default();
     // A point short of the strip: a line elided at a fitted size can overshoot by a fraction.
     let room = strip.width() - 1.0;
-    let font = notice_strip_font(ui.ctx(), line, label.as_deref(), room);
-    let label_galley = label.as_ref().map(|label| {
-        ui.painter().layout_no_wrap(
-            label.clone(),
-            font.clone(),
-            palette.color(FxColor::HighlightedText),
-        )
-    });
-    let label_room = label_galley
-        .as_ref()
-        .map_or(0.0, |galley| galley.size().x + NOTICE_LINK_GAP);
+    let font = notice_strip_font(ui.ctx(), line, &labels, room);
+    let link_colour = palette.color(FxColor::HighlightedText);
+    let label_galleys: Vec<_> = labels
+        .into_iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap(label, font.clone(), link_colour)
+        })
+        .collect();
+    let label_room: f32 = label_galleys
+        .iter()
+        .map(|galley| galley.size().x + NOTICE_LINK_GAP)
+        .sum();
     // One line only: the first line of a multi-line message, and that elided to what is left.
     let mut job =
         LayoutJob::single_section(line.to_owned(), egui::TextFormat::simple(font, colour));
@@ -209,23 +212,25 @@ fn notice_strip(
     }
     let _ = hit.on_hover_text(whole);
 
-    if let (Some(link), Some(label_galley)) = (link, label_galley) {
+    let mut end = placed.right();
+    for (at, (link, label_galley)) in links.iter().zip(label_galleys).enumerate() {
         let size = label_galley.size();
         let button = Rect::from_min_size(
-            pos2(
-                placed.right() + NOTICE_LINK_GAP,
-                strip.center().y - size.y / 2.0,
-            ),
+            pos2(end + NOTICE_LINK_GAP, strip.center().y - size.y / 2.0),
             size,
         );
-        let link_colour = palette.color(FxColor::HighlightedText);
+        end = button.right();
         ui.painter().galley(button.min, label_galley, link_colour);
         ui.painter().hline(
             button.x_range(),
             button.bottom() - 1.0,
             egui::Stroke::new(1.0, link_colour),
         );
-        let hit = ui.interact(button, Id::unique("fx_notice_link"), Sense::click());
+        let hit = ui.interact(
+            button,
+            Id::unique("fx_notice_link").with(at),
+            Sense::click(),
+        );
         if hit.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             response.push(UiAction::HoldNotice);
@@ -241,34 +246,40 @@ fn notice_strip(
     placed
 }
 
+/// The buttons of a notice that offers `link`.
+pub(super) fn notice_links(link: Option<&NoticeLink>) -> Vec<NoticeLink> {
+    link.into_iter()
+        .flat_map(|link| [Some(link.clone()), link.second()])
+        .flatten()
+        .collect()
+}
+
 /// The font the strip's line is set in: [`NOTICE_FONT_PX`]'s caption font, or the size down to
 /// [`crate::dialogs::MIN_FIT_SCALE`] of it at which `line` fits `room` — side by side with the
-/// link's `label`, when there is one.
+/// links' `labels`, when there are any.
 #[must_use]
 pub fn notice_strip_font(
     ctx: &egui::Context,
     line: &str,
-    label: Option<&str>,
+    labels: &[String],
     room: f32,
 ) -> egui::FontId {
     let font = views::pro::caption_font(NOTICE_FONT_PX);
-    let Some(label) = label else {
+    if labels.is_empty() {
         return crate::dialogs::fitted_font(ctx, line, font, room);
+    }
+    let labels_width = |font: &egui::FontId| -> f32 {
+        labels
+            .iter()
+            .map(|label| notice_line_width(ctx, label, font) + NOTICE_LINK_GAP)
+            .sum()
     };
-    let label_width = |font: &egui::FontId| {
-        ctx.fonts_mut(|fonts| {
-            fonts
-                .layout_no_wrap(label.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
-                .size()
-                .x
-        })
-    };
-    // The label shrinks with the line: fit the two as one, then check the label's own share.
-    let joined = format!("{line}{label}");
-    let mut fitted =
-        crate::dialogs::fitted_font(ctx, &joined, font.clone(), room - NOTICE_LINK_GAP);
+    // The labels shrink with the line: fit them as one, then check the labels' own share.
+    let joined = format!("{line}{}", labels.concat());
+    let gaps = NOTICE_LINK_GAP * labels.len() as f32;
+    let mut fitted = crate::dialogs::fitted_font(ctx, &joined, font.clone(), room - gaps);
     while fitted.size > font.size * crate::dialogs::MIN_FIT_SCALE
-        && notice_line_width(ctx, line, &fitted) + label_width(&fitted) + NOTICE_LINK_GAP > room
+        && notice_line_width(ctx, line, &fitted) + labels_width(&fitted) > room
     {
         fitted.size -= 0.5;
     }

@@ -923,6 +923,12 @@ pub enum UiToAudio {
     /// each higher than the one before, comes back with the facts
     /// ([`crate::enhancers::DeviceEffects::answers`]). Windows only; ignored on Linux.
     ReadDeviceEffects(u64),
+    /// "Level", for the real output device with this name: move its attenuation over to the
+    /// virtual device, so that it is heard as loud as before and Windows' slider tells how loud
+    /// that is ([`crate::quiet_output`]). Sent only for the user's click: nothing else has a real
+    /// device's volume written. Answered by [`AudioToUi::Levelled`]. Windows only; ignored on
+    /// Linux.
+    LevelOutput(String),
     /// Attach the lane of `direction` to this device (`node.name`) and enable it: in front of an
     /// output as a virtual sink, or behind an input as a virtual source. Never touches the other
     /// lane — picking a microphone while the speakers are being processed leaves the speakers
@@ -1177,10 +1183,16 @@ pub enum AudioToUi {
         device: Option<String>,
         given_back_to: Option<String>,
     },
-    /// The real device the output lane plays to from its virtual device: its mute and slider, and
-    /// the silence to tell of ([`crate::silent_output`]; Windows only). Sent whenever it changes;
+    /// The real device the output lane plays to from its virtual device: its mute and slider, the
+    /// silence to tell of ([`crate::silent_output`]) and whether its level is low
+    /// ([`crate::quiet_output`]). Windows only. Sent whenever it changes;
     /// `None` once the lane no longer plays there.
     RealOutput(Option<crate::silent_output::RealOutput>),
+    /// How a [`UiToAudio::LevelOutput`] ended, and the real device's label (Windows only).
+    Levelled {
+        label: String,
+        outcome: crate::quiet_output::Levelled,
+    },
     /// What is known of the effects Windows and the devices' makers apply, and which devices the
     /// lanes stand on ([`crate::enhancers`]; Windows only). Sent whenever either changes, and when a
     /// read that was asked for is back.

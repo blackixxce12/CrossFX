@@ -10,7 +10,7 @@
 //!   cable for the microphone; a lane stopped by another program (N1–N3, N8): when it is still so
 //!   after [`GRACE`], since CrossFX starts with Windows, often before the devices are there, and a
 //!   program holds a device for a moment without harm;
-//! - a real device the lane found muted or at 0 % ([`super::device_notices`]): at once, since the
+//! - a real device the lane found muted, at 0 % or low ([`super::device_notices`]): at once, since the
 //!   engine has waited already, and once a silence rather than once a run.
 //!
 //! The desktop shows one notification of CrossFX's at a time ([`crate::notify`]), so what is due
@@ -40,7 +40,7 @@ pub(super) enum Cause {
     NoMicrophoneCable,
     /// Another program holds the lane (N1–N3), or processes its device (N8).
     Stopped(DeviceDirection),
-    /// The real device is muted or at 0 %.
+    /// The real device is muted, at 0 % or low.
     Silent,
 }
 
