@@ -330,6 +330,25 @@ impl Desk {
         }
     }
 
+    /// This run starts with the lane on `device`, which plays there for `seconds`.
+    fn pass_by(&mut self, device: &Endpoint, seconds: f32) {
+        let there = self.h.fake().endpoints.clone();
+        let real = |endpoint: &Endpoint| endpoint.virtual_kind().is_none();
+        self.h.fake().endpoints = there
+            .iter()
+            .filter(|endpoint| {
+                endpoint.direction != OUT || !real(endpoint) || endpoint.id == device.id
+            })
+            .cloned()
+            .collect();
+        self.h.start();
+        let stream = self.h.engine.lanes.output.stream.as_ref().expect("plays");
+        assert_eq!(stream.plan().render, device.id);
+        self.play(seconds, 0.3);
+        self.h.fake().endpoints = there;
+        self.h.event(Event::Devices);
+    }
+
     fn quit(&mut self) {
         self.h.engine.shutdown();
         self.mixer().listen();
@@ -1796,4 +1815,194 @@ fn a_channel_turned_off_in_windows_stays_off() {
         desk.play(2.0, 0.0);
         assert_eq!(desk.level(&speakers().id).channels, [0.0, -65.0]);
     }
+}
+
+/// The sequence of 1.1.2's live check (lc2): the slider at 100 %, the speakers at 42 % levelled, quit,
+/// start, killed, start, "Stop", quit, start on the headphones, which are not levelled. A start may
+/// come to the device saved in the settings by way of another one: the engine starts by the ranking.
+#[test]
+fn the_slider_of_the_other_devices_outlives_a_start_that_passes_by_them() {
+    let headphones_at = at(30.0, -65.0, 0.0).master;
+    for passes in [false, true] {
+        for slid in [None, Some(30.0)] {
+            let mut desk = Desk::new(100.0, 42.0);
+            let heard = desk.music();
+            desk.click();
+            desk.play(1.0, 0.3);
+            assert_eq!(desk.outcomes(), [Levelled::Done]);
+            for killed in [false, true] {
+                if !killed {
+                    desk.quit();
+                }
+                desk = desk.next(&StartOptions::default());
+                if passes {
+                    desk.pass_by(&headphones(), 0.4);
+                } else {
+                    desk.h.start();
+                }
+                desk.select(&speakers());
+                assert!(near(desk.music(), heard), "{passes}: {}", desk.music());
+            }
+            if let Some(percent) = slid {
+                desk.slide(percent);
+                desk.play(1.2, 0.3);
+            }
+            let heard = desk.music();
+            desk.loudest();
+            desk.h.send(UiToAudio::StopLevelling(speakers().id));
+            assert_eq!(desk.outcomes().last(), Some(&Levelled::Stopped));
+            assert!(near(desk.music(), heard));
+            assert!(desk.loudest() <= heard + TOLERANCE);
+            desk.quit();
+            desk = desk.next(&StartOptions::default());
+            desk.pass_by(&headphones(), 1.0);
+            desk.select(&headphones());
+            let slider = desk.level(&fxsound().id).master;
+            assert!(near(slider, 0.0), "{passes} {slid:?}: {slider}");
+            assert!(near(desk.music(), headphones_at), "{}", desk.music());
+            assert!(desk.h.fake().levels.levelled.is_none(), "nothing left");
+        }
+    }
+}
+
+/// What was listened to on a device that is not levelled is how loud that device is, and nothing
+/// later makes it louder; the others keep theirs.
+#[test]
+fn a_device_listened_to_at_a_levelled_one_s_slider_stays_as_quiet() {
+    for (killed, slid) in [(false, None), (true, None), (false, Some(60.0))] {
+        let (mut desk, _) = levelled();
+        let quiet = desk.level(&fxsound().id).master;
+        desk.select(&headphones());
+        assert!(
+            near(desk.level(&fxsound().id).master, quiet),
+            "never raised"
+        );
+        desk.play(5.0, 0.3);
+        if let Some(percent) = slid {
+            // By hand: the slider of all of them.
+            desk.slide(percent);
+            desk.play(0.2, 0.3);
+        }
+        let left = desk.level(&fxsound().id).master;
+        if killed {
+            desk = desk.next(&StartOptions::default());
+            desk.h.start();
+            desk.play(0.4, 0.0);
+        }
+        desk.select(&speakers());
+        desk.h.send(UiToAudio::StopLevelling(speakers().id));
+        assert_eq!(desk.outcomes().last(), Some(&Levelled::Stopped));
+        let before = desk.level(&fxsound().id).master;
+        assert!(near(before, 0.0));
+        desk.select(&headphones());
+        let slider = desk.level(&fxsound().id).master;
+        assert!(near(slider, left), "{killed} {slid:?}: {slider} for {left}");
+        desk.start_again();
+        assert!(near(desk.level(&fxsound().id).master, left));
+        // Theirs to turn up, for good.
+        desk.slide(90.0);
+        desk.play(1.2, 0.3);
+        desk.select(&speakers());
+        desk.select(&headphones());
+        let ninety = at(90.0, -96.0, 0.0).master;
+        assert!(near(desk.level(&fxsound().id).master, ninety));
+        assert!(desk.h.fake().levels.levelled.is_none(), "nothing left");
+    }
+}
+
+/// Two levelled devices and a third, at 100 % of the slider, which a start only passes by.
+#[test]
+fn two_levelled_devices_leave_the_third_s_slider_alone() {
+    let mut third = headphones();
+    "{0.0.0.00000000}.{third}".clone_into(&mut third.id);
+    let all = || {
+        vec![
+            speakers(),
+            headphones(),
+            third.clone(),
+            fxsound(),
+            microphone(),
+        ]
+    };
+    let mut desk = Desk::new(100.0, 42.0);
+    desk.set(&third.id, at(50.0, -65.0, 0.0));
+    desk.h.fake().endpoints = all();
+    desk.h.event(Event::Devices);
+    desk.select(&speakers());
+    desk.click();
+    desk.play(1.0, 0.3);
+    desk.select(&headphones());
+    // Not listened to there: the click takes the slider as it stands, and the third keeps its own.
+    desk.h.send(UiToAudio::LevelOutput(headphones().id));
+    desk.play(1.0, 0.3);
+    assert_eq!(desk.outcomes(), [Levelled::Done; 2]);
+    for _ in 0..3 {
+        desk.quit();
+        desk = desk.next(&StartOptions::default());
+        desk.pass_by(&third, 0.4);
+        for device in [speakers(), headphones()] {
+            desk.select(&device);
+        }
+    }
+    for device in [headphones(), speakers()] {
+        desk.select(&device);
+        desk.loudest();
+        let heard = desk.music();
+        desk.h.send(UiToAudio::StopLevelling(device.id));
+        assert_eq!(desk.outcomes().last(), Some(&Levelled::Stopped));
+        assert!(desk.loudest() <= heard + TOLERANCE);
+    }
+    desk.select(&third);
+    assert!(near(desk.level(&fxsound().id).master, 0.0));
+}
+
+/// A "Level" that does not come about leaves the kept slider as it was.
+#[test]
+fn a_failed_level_on_another_device_forgets_no_slider() {
+    let (mut desk, _) = levelled();
+    desk.select(&headphones());
+    let writes = desk.written().len();
+    desk.mixer().refused = vec![writes + 1];
+    desk.h.send(UiToAudio::LevelOutput(headphones().id));
+    desk.play(1.4, 0.0);
+    assert_eq!(desk.outcomes().last(), Some(&Levelled::Failed));
+    desk.select(&speakers());
+    desk.h.send(UiToAudio::StopLevelling(speakers().id));
+    desk.select(&headphones());
+    assert!(near(desk.level(&fxsound().id).master, 0.0));
+}
+
+/// "Stop" for a second device leaves the first its slider too.
+#[test]
+fn stop_for_two_devices_lowers_neither_s_slider() {
+    let mut desk = loud_speakers_and_quiet_headphones();
+    let mut third = headphones();
+    "{0.0.0.00000000}.{third}".clone_into(&mut third.id);
+    desk.set(&third.id, at(42.0, -65.0, 0.0));
+    desk.h.fake().endpoints = vec![
+        speakers(),
+        headphones(),
+        third.clone(),
+        fxsound(),
+        microphone(),
+    ];
+    desk.h.event(Event::Devices);
+    desk.select(&third);
+    desk.h.send(UiToAudio::LevelOutput(third.id.clone()));
+    desk.play(1.0, 0.3);
+    assert_eq!(desk.outcomes().last(), Some(&Levelled::Done));
+    let mut heard = Vec::new();
+    for device in [speakers(), third] {
+        desk.select(&device);
+        heard.push((device.clone(), desk.music()));
+        desk.h.send(UiToAudio::StopLevelling(device.id));
+        assert_eq!(desk.outcomes().last(), Some(&Levelled::Stopped));
+    }
+    for (device, heard) in &heard {
+        desk.select(device);
+        assert!(near(desk.level(&fxsound().id).master, 0.0));
+        assert!(near(desk.music(), *heard), "{}", desk.music());
+    }
+    desk.select(&headphones());
+    assert!(near(desk.music(), -23.97), "{}", desk.music());
 }

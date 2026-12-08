@@ -91,8 +91,12 @@ pub(crate) struct Slider {
     /// The virtual device's endpoint ID.
     pub(crate) id: String,
     pub(crate) level: f32,
-    /// The real device "Stop" was last pressed for, and where the slider stands for that one.
-    pub(crate) stopped: Option<(String, f32)>,
+    /// The real devices "Stop" was pressed for, the last one last, and where the slider stands for
+    /// each. 1.1.2 knows the last.
+    pub(crate) stopped: Vec<(String, f32)>,
+    /// The ones listened to at a lower position, which a levelled device had left the slider at.
+    /// 1.1.2 reads past them.
+    pub(crate) heard: Vec<(String, f32)>,
 }
 
 /// One of them. The levels are its loudest channel's, in decibels from its full level
@@ -109,6 +113,14 @@ pub(crate) struct Device {
     pub(crate) stands: f32,
     /// Its channels' distance to the loudest one, which a device at the bottom of its range loses.
     pub(crate) balance: Vec<f32>,
+}
+
+impl Slider {
+    /// Where the slider stands for the real device `id`, where that is kept apart from the others.
+    pub(crate) fn own(&self, id: &str) -> Option<f32> {
+        let mut own = self.stopped.iter().chain(&self.heard);
+        own.find(|(own, _)| own == id).map(|(_, level)| *level)
+    }
 }
 
 impl Levelled {
@@ -293,10 +305,22 @@ pub(crate) fn parse(text: &str) -> Levels {
             .filter_map(|slider| {
                 let text = |key: &str| Some(slider.get(key)?.as_str()?.to_owned());
                 let level = |key: &str| slider.get(key).and_then(decibels);
+                let pairs = |ids: &str, levels: &str| -> Vec<(String, f32)> {
+                    let array = |key: &str| slider.get(key)?.as_array();
+                    let (ids, levels) = (array(ids), array(levels));
+                    ids.zip(levels)
+                        .into_iter()
+                        .flat_map(|(ids, levels)| ids.iter().zip(levels))
+                        .filter_map(|(id, level)| Some((id.as_str()?.to_owned(), decibels(level)?)))
+                        .collect()
+                };
+                let mut stopped = pairs("stopped_before", "stopped_before_levels");
+                stopped.extend(text("stopped").zip(level("stopped_level")));
                 Some(Slider {
                     id: text("device")?,
                     level: level("level")?,
-                    stopped: text("stopped").zip(level("stopped_level")),
+                    stopped,
+                    heard: pairs("heard", "heard_levels"),
                 })
             })
             .collect();
@@ -354,9 +378,20 @@ pub(crate) fn render(levels: &Levels) -> String {
             let id = toml::Value::String(slider.id.clone());
             table.insert("device".to_owned(), id);
             table.insert("level".to_owned(), float(&slider.level));
-            if let Some((id, level)) = &slider.stopped {
+            let mut before = slider.stopped.as_slice();
+            if let Some(((id, level), rest)) = before.split_last() {
                 table.insert("stopped".to_owned(), toml::Value::String(id.clone()));
                 table.insert("stopped_level".to_owned(), float(level));
+                before = rest;
+            }
+            for (key, pairs) in [("stopped_before", before), ("heard", &slider.heard)] {
+                if pairs.is_empty() {
+                    continue;
+                }
+                let ids = pairs.iter().map(|(id, _)| toml::Value::String(id.clone()));
+                table.insert(key.to_owned(), toml::Value::Array(ids.collect()));
+                let levels = pairs.iter().map(|(_, level)| float(level)).collect();
+                table.insert(format!("{key}_levels"), toml::Value::Array(levels));
             }
             toml::Value::Table(table)
         });
@@ -423,12 +458,14 @@ mod tests {
                     Slider {
                         id: "{0.0.0.00000000}.{v}".to_owned(),
                         level: -23.97,
-                        stopped: None,
+                        stopped: Vec::new(),
+                        heard: vec![("b".to_owned(), -13.0), ("c".to_owned(), -20.5)],
                     },
                     Slider {
                         id: "w".to_owned(),
                         level: -6.0,
-                        stopped: Some(("a".to_owned(), -0.5)),
+                        stopped: vec![("d".to_owned(), 0.0), ("a".to_owned(), -0.5)],
+                        heard: Vec::new(),
                     },
                 ],
             }),
