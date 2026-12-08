@@ -20,4 +20,4 @@ pub use assets::{AssetCache, FxImage};
 pub use state::{UiAction, UiResponse, UiState};
 pub use theme::{FxColor, Palette};
 pub use views::{ViewScratch, window_size};
-pub use widgets::{FxSlider, VisualizerAnimation, VisualizerWidget};
+pub use widgets::{FrameStart, FxSlider, Refresh, VisualizerAnimation, VisualizerWidget};

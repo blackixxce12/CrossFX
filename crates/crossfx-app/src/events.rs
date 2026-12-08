@@ -2145,10 +2145,6 @@ mod tests {
         app.poll_audio();
         fan_out(&mut app, &[], Some(&tray));
         assert!(!app.state.audio_active);
-        assert!(
-            !app.meters_moved(),
-            "and the window has nothing to paint for them"
-        );
         assert_eq!(tray.redrawn(), 0);
     }
 }

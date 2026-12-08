@@ -23,9 +23,9 @@
 //!    history once per vblank callback that clears a fixed `1.0 / 30.0` gate
 //!    (`FxVisualizer.cpp:58-70`), with a process-wide `static` holding the last timestamp, so the
 //!    ripple speed follows whatever rate the callback happens to fire at. Here
-//!    [`VisualizerAnimation::advance`] accumulates `Ui::input(|i| i.stable_dt)` and steps the
-//!    history whenever [`FRAME_INTERVAL_SECS`] has passed, so a 60 Hz, 144 Hz or
-//!    fractional-refresh Wayland output all show the same 30 Hz ripple and the same decay rate.
+//!    [`VisualizerAnimation::advance`] steps the history on an even grid of its own
+//!    (`super::cadence`), a thirtieth of a second apart or, where the display's refresh is known,
+//!    the whole number of refreshes nearest to it; the decay goes by the clock.
 //! 2. **Idle fades instead of snapping.** `pause()` calls `reset()`, which zeroes all hundred
 //!    entries in one frame (`FxVisualizer.cpp:82-105`) — the meter collapses to a flat line
 //!    between two frames. Here the level envelope releases with [`RELEASE_TAU_SECS`], so the bars
@@ -50,7 +50,7 @@
 //! grey is one that can be seen, where the original's is white on a light grey panel
 //! ([`crate::theme::Palette::greyed`], 0.4.0 audit #24).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use egui::{Color32, CornerRadius, Mesh, Pos2, Rect, Shape, Ui, pos2, vec2};
 
@@ -59,6 +59,7 @@ use crossfx_core::{NUM_SPECTRUM_BARS, SpectrumFrame};
 use crate::layout::visualizer as geometry;
 use crate::state::UiState;
 use crate::theme::{FxColor, Palette};
+use crate::widgets::cadence::{Cadence, Refresh};
 
 /// Spectrum bands the DSP reports (`FxController::NUM_SPECTRUM_BANDS`, `FxController.h:45`).
 ///
@@ -110,9 +111,6 @@ pub const ALPHA_ACTIVE: f32 = 1.0;
 /// Gradient alpha while it is not (`FxVisualizer.cpp:179`).
 pub const ALPHA_IDLE: f32 = 0.75;
 
-/// How often the history ripples, in seconds (`FxVisualizer.cpp:58`: `1.0 / 30.0`).
-pub const FRAME_INTERVAL_SECS: f32 = 1.0 / 30.0;
-
 /// Release time constant of the level envelope, in seconds.
 ///
 /// `SPECTRUM_DEFAULT_TIME_CONSTANT = 10.0` (`dsp/ptutil/include/spectrum.h:47`, used at
@@ -142,10 +140,13 @@ const MAX_CATCHUP_STEPS: usize = NUM_BARS;
 /// backlog into the accumulator.
 const MAX_DELTA_SECS: f32 = 1.0;
 
+/// The soonest the strip asks for a frame, for a step that fell due while this one was painted.
+const SOONEST: Duration = Duration::from_micros(100);
+
 /// Peak-hold and history state, kept across frames.
 ///
 /// This is the whole of the widget's memory: a released level per band, the mirrored history per
-/// band, and the time owed to the next 30 Hz step. It is pure data with no egui dependency, so the
+/// band, and when the next 30 Hz step is due. It is pure data with no egui dependency, so the
 /// ripple and the envelope can be — and are — tested without a rendering context.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VisualizerAnimation {
@@ -153,8 +154,21 @@ pub struct VisualizerAnimation {
     level: [f32; NUM_BANDS],
     /// Each band's ten history bars, newest in the middle (`FxVisualizer::band_graph_`).
     graph: [[f32; NUM_BARS]; NUM_BANDS],
-    /// Seconds accumulated towards the next ripple step.
-    since_step: f32,
+    /// The ripple's steps.
+    cadence: Cadence,
+    /// When the last frame was, on egui's clock.
+    last: f64,
+    /// What the window says of the frame being painted.
+    frame: Option<FrameStart>,
+}
+
+/// What the window knows of the frame it is painting and egui does not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameStart {
+    /// When it began: egui's time of the frame, on the system's clock.
+    pub at: Instant,
+    /// The display's refresh, where the system tells it.
+    pub refresh: Option<Refresh>,
 }
 
 impl Default for VisualizerAnimation {
@@ -169,8 +183,16 @@ impl VisualizerAnimation {
         Self {
             level: [0.0; NUM_BANDS],
             graph: [[0.0; NUM_BARS]; NUM_BANDS],
-            since_step: 0.0,
+            cadence: Cadence::new(),
+            last: 0.0,
+            frame: None,
         }
+    }
+
+    /// What the window knows of the frame it is about to paint. Without it the strip goes by
+    /// egui's time alone.
+    pub const fn set_frame(&mut self, frame: FrameStart) {
+        self.frame = Some(frame);
     }
 
     /// Clear every bar, as `FxVisualizer::reset` does (`FxVisualizer.cpp:99-105`).
@@ -191,8 +213,9 @@ impl VisualizerAnimation {
         self.level.iter().all(|&l| l == 0.0) && self.bars().iter().all(|&b| b == 0.0)
     }
 
-    /// When the strip wants its next frame: [`FRAME_INTERVAL_SECS`] while anything in it is still
-    /// moving — the original's 30 fps (`FxVisualizer.cpp:78`) — and never once it has settled.
+    /// How long after the last [`Self::advance`] the strip wants its next frame: at the next step
+    /// while anything in it is still moving — the original's 30 fps (`FxVisualizer.cpp:78`) — and
+    /// never once it has settled.
     ///
     /// The original keeps a 10 fps timer running while idle (`:95`), which redraws a flat line
     /// ten times a second for as long as nothing plays. Nothing here needs it: sound coming back
@@ -201,20 +224,22 @@ impl VisualizerAnimation {
     /// unsettles the strip again.
     #[must_use]
     pub fn repaint_interval(&self) -> Option<Duration> {
-        (!self.is_settled()).then(|| Duration::from_secs_f32(FRAME_INTERVAL_SECS))
+        let due = self.cadence.due()?;
+        Some(Duration::try_from_secs_f64(due - self.last).unwrap_or_default())
     }
 
-    /// Fold one frame of elapsed time into the animation.
+    /// Bring the animation to the frame at `now`, in seconds on egui's clock.
     ///
-    /// `spectrum` is the latest band levels, `active` is [`UiState::audio_active`] (and the power
-    /// state — see [`VisualizerWidget::show`]), and `dt` is the frame's duration in seconds. The
-    /// envelope is updated every call from the real `dt`, which is what makes the decay
-    /// frame-rate independent; the history ripples on the original's fixed 30 Hz grid.
+    /// `spectrum` is the latest band levels and `active` is [`UiState::audio_active`] (and the
+    /// power state — see [`VisualizerWidget::show`]). The envelope is updated every call from the
+    /// time since the last one, which is what makes the decay frame-rate independent; the history
+    /// ripples on its own even grid of 30 Hz (`super::cadence`).
     ///
     /// When `active` is false the bands are fed zero, which is how the original's
     /// `FxController::getSpectrumBandValues` behaves too — it substitutes a constant for every
     /// band while audio is off (`FxController.cpp:2896-2903`) and the component is reset anyway.
-    pub fn advance(&mut self, spectrum: &SpectrumFrame, active: bool, dt: f32) {
+    pub fn advance(&mut self, spectrum: &SpectrumFrame, active: bool, now: f64) {
+        let dt = (now - std::mem::replace(&mut self.last, now)) as f32;
         let dt = if dt.is_finite() {
             dt.clamp(0.0, MAX_DELTA_SECS)
         } else {
@@ -227,14 +252,15 @@ impl VisualizerAnimation {
             *level = hold_release(*level, incoming, decay);
         }
 
-        self.since_step += dt;
-        let (steps, remainder) = steps_due(self.since_step, FRAME_INTERVAL_SECS, MAX_CATCHUP_STEPS);
-        self.since_step = remainder;
-
-        for _ in 0..steps {
+        let refresh = self.frame.and_then(|frame| frame.refresh);
+        let steps = self.cadence.steps(now, refresh);
+        for _ in 0..steps.min(MAX_CATCHUP_STEPS) {
             for (bars, &level) in self.graph.iter_mut().zip(self.level.iter()) {
                 ripple(bars, level);
             }
+        }
+        if self.is_settled() {
+            self.cadence.rest();
         }
     }
 }
@@ -270,10 +296,10 @@ impl<'a> VisualizerWidget<'a> {
     pub fn show(self, ui: &mut Ui, rect: Rect, palette: Palette) {
         let enabled = self.state.controls_enabled();
         let audio_active = self.state.audio_active;
-        let dt = ui.input(|i| i.stable_dt);
+        let now = ui.input(|i| i.time);
 
         self.animation
-            .advance(&self.state.spectrum, audio_active && enabled, dt);
+            .advance(&self.state.spectrum, audio_active && enabled, now);
 
         paint(
             ui,
@@ -284,10 +310,16 @@ impl<'a> VisualizerWidget<'a> {
             self.animation.bars(),
         );
 
-        // 33.3 ms while anything is still moving, as a deadline instead of a timer; nothing once
-        // it has settled (see `repaint_interval`).
+        // At the next step while anything is still moving; nothing once it has settled (see
+        // `repaint_interval`). egui counts from now, the step is due counted from the frame's
+        // beginning. Never zero, which egui takes for two frames at once.
         if let Some(interval) = self.animation.repaint_interval() {
-            ui.ctx().request_repaint_after(interval);
+            let spent = self
+                .animation
+                .frame
+                .map_or(Duration::ZERO, |f| f.at.elapsed());
+            ui.ctx()
+                .request_repaint_after(interval.saturating_sub(spent).max(SOONEST));
         }
     }
 }
@@ -333,24 +365,6 @@ pub fn hold_release(previous: f32, incoming: f32, decay: f32) -> f32 {
     };
     let held = incoming.max(released);
     if held < SETTLE_FLOOR { 0.0 } else { held }
-}
-
-/// How many ripple steps `elapsed` seconds has earned, and what is left over afterwards.
-///
-/// A backlog of `max` steps or more is dropped rather than replayed: `max` steps already replace
-/// every bar in the history, so replaying more would cost time and change nothing.
-#[must_use]
-pub fn steps_due(elapsed: f32, interval: f32, max: usize) -> (usize, f32) {
-    if !elapsed.is_finite() || elapsed <= 0.0 || interval <= 0.0 {
-        return (0, 0.0);
-    }
-    let steps = (elapsed / interval).floor();
-    if steps >= max as f32 {
-        return (max, 0.0);
-    }
-    // `steps` is finite, non-negative and below `max`, so the cast cannot saturate.
-    let steps = steps as usize;
-    (steps, elapsed - steps as f32 * interval)
 }
 
 /// Shift one band's ten-bar history and drop `value` into the middle.
@@ -567,6 +581,15 @@ mod tests {
         [value; NUM_BANDS]
     }
 
+    /// The time from one of the strip's frames to the next.
+    const FRAME_INTERVAL_SECS: f32 = 1.0 / 30.0;
+
+    /// A frame `dt` seconds after the one before.
+    fn after(animation: &mut VisualizerAnimation, level: f32, active: bool, dt: f32) {
+        let now = animation.last + f64::from(dt);
+        animation.advance(&frame(level), active, now);
+    }
+
     #[test]
     fn the_strip_holds_one_hundred_bars() {
         assert_eq!(BAR_COUNT, 100);
@@ -750,45 +773,9 @@ mod tests {
     }
 
     #[test]
-    fn the_history_steps_on_the_originals_thirty_hertz_grid() {
-        assert_eq!(steps_due(0.0, FRAME_INTERVAL_SECS, MAX_CATCHUP_STEPS).0, 0);
-        assert_eq!(steps_due(0.02, FRAME_INTERVAL_SECS, MAX_CATCHUP_STEPS).0, 0);
-        assert_eq!(steps_due(0.05, FRAME_INTERVAL_SECS, MAX_CATCHUP_STEPS).0, 1);
-        assert_eq!(steps_due(0.09, FRAME_INTERVAL_SECS, MAX_CATCHUP_STEPS).0, 2);
-        assert_eq!(steps_due(0.21, FRAME_INTERVAL_SECS, MAX_CATCHUP_STEPS).0, 6);
-
-        // The leftover is carried, so sixty 60 Hz frames still produce thirty steps.
-        let mut carried = 0.0;
-        let mut total = 0;
-        for _ in 0..60 {
-            let (steps, remainder) =
-                steps_due(carried + 1.0 / 60.0, FRAME_INTERVAL_SECS, MAX_CATCHUP_STEPS);
-            total += steps;
-            carried = remainder;
-        }
-        assert_eq!(total, 30);
-    }
-
-    #[test]
-    fn a_long_stall_drops_the_backlog_instead_of_replaying_it() {
-        let (steps, remainder) = steps_due(5.0, FRAME_INTERVAL_SECS, MAX_CATCHUP_STEPS);
-        assert_eq!(steps, MAX_CATCHUP_STEPS);
-        assert_eq!(remainder, 0.0);
-        // Ten steps is exactly the depth of the history, so nothing older survives anyway.
-        assert_eq!(MAX_CATCHUP_STEPS, NUM_BARS);
-    }
-
-    #[test]
-    fn steps_due_ignores_nonsense_input() {
-        assert_eq!(steps_due(f32::NAN, FRAME_INTERVAL_SECS, 10), (0, 0.0));
-        assert_eq!(steps_due(-1.0, FRAME_INTERVAL_SECS, 10), (0, 0.0));
-        assert_eq!(steps_due(1.0, 0.0, 10), (0, 0.0));
-    }
-
-    #[test]
     fn a_live_frame_reaches_the_middle_bar_of_every_band() {
         let mut animation = VisualizerAnimation::new();
-        animation.advance(&frame(0.5), true, FRAME_INTERVAL_SECS);
+        after(&mut animation, 0.5, true, FRAME_INTERVAL_SECS);
         for band in 0..NUM_BANDS {
             let bars = &animation.bars()[band * NUM_BARS..(band + 1) * NUM_BARS];
             assert_eq!(bars[5], 0.5, "band {band}");
@@ -798,31 +785,46 @@ mod tests {
     }
 
     #[test]
-    fn the_animation_only_steps_once_a_full_thirtieth_of_a_second_has_passed() {
+    fn sound_after_silence_shows_at_once_and_the_next_step_a_thirtieth_of_a_second_later() {
         let mut animation = VisualizerAnimation::new();
-        animation.advance(&frame(1.0), true, 0.008);
-        assert!(
-            animation.bars().iter().all(|&b| b == 0.0),
-            "too early to step"
+        after(&mut animation, 0.0, true, 5.0);
+        after(&mut animation, 1.0, true, 0.008);
+        assert_eq!(animation.bars()[5], 1.0);
+        assert_eq!(
+            animation.bars()[4],
+            0.0,
+            "one step, however long the rest was"
         );
         // Four 8 ms frames are 32 ms; the fifth crosses 33.3 ms.
         for _ in 0..4 {
-            animation.advance(&frame(1.0), true, 0.008);
+            after(&mut animation, 1.0, true, 0.008);
         }
-        assert_eq!(animation.bars()[5], 1.0);
+        assert_eq!(animation.bars()[4], 0.0, "too early to step");
+        after(&mut animation, 1.0, true, 0.008);
+        assert_eq!(animation.bars()[4], 1.0);
+    }
+
+    #[test]
+    fn a_long_stall_costs_no_more_steps_than_the_history_is_deep() {
+        let mut animation = VisualizerAnimation::new();
+        after(&mut animation, 0.5, true, 1.0);
+        after(&mut animation, 0.9, true, 3600.0);
+        assert!(animation.bars().iter().all(|&b| b == 0.9));
+        assert_eq!(MAX_CATCHUP_STEPS, NUM_BARS);
+        assert!(animation.repaint_interval().expect("moving").as_secs_f32() < 0.04);
     }
 
     #[test]
     fn silence_settles_the_meter_to_the_flat_line_the_original_resets_to() {
         let mut animation = VisualizerAnimation::new();
         for _ in 0..20 {
-            animation.advance(&frame(1.0), true, FRAME_INTERVAL_SECS);
+            after(&mut animation, 1.0, true, FRAME_INTERVAL_SECS);
         }
         assert!(animation.bars().iter().all(|&b| b == 1.0));
 
         // Two seconds of silence: the envelope releases and ten ripple steps flush the history.
         for _ in 0..60 {
-            animation.advance(&frame(0.0), false, FRAME_INTERVAL_SECS);
+            after(&mut animation, 0.0, false, FRAME_INTERVAL_SECS);
         }
         assert!(animation.is_settled());
         assert!(animation.bars().iter().all(|&b| b == 0.0));
@@ -837,15 +839,17 @@ mod tests {
             None,
             "a flat line is not redrawn ten times a second, as the original's idle timer did"
         );
-        animation.advance(&frame(0.6), true, FRAME_INTERVAL_SECS);
-        assert_eq!(
-            animation.repaint_interval(),
-            Some(Duration::from_secs_f32(FRAME_INTERVAL_SECS))
-        );
+        after(&mut animation, 0.6, true, FRAME_INTERVAL_SECS);
+        let asked = animation.repaint_interval().expect("moving").as_secs_f32();
+        assert!((asked - FRAME_INTERVAL_SECS).abs() < 1e-6, "{asked}");
+        // A frame painted for something else asks for what is left.
+        after(&mut animation, 0.6, true, 0.01);
+        let asked = animation.repaint_interval().expect("moving").as_secs_f32();
+        assert!((asked - FRAME_INTERVAL_SECS + 0.01).abs() < 1e-6, "{asked}");
         // The sound stops: the bars fall away at the same pace, and then nothing more is asked.
         let mut frames = 0;
         while animation.repaint_interval().is_some() {
-            animation.advance(&frame(0.0), false, FRAME_INTERVAL_SECS);
+            after(&mut animation, 0.0, false, FRAME_INTERVAL_SECS);
             frames += 1;
             assert!(frames < 90, "the strip never settled");
         }
@@ -856,7 +860,7 @@ mod tests {
     fn an_inactive_frame_is_fed_zero_whatever_the_dsp_reports() {
         let mut animation = VisualizerAnimation::new();
         for _ in 0..20 {
-            animation.advance(&frame(1.0), false, FRAME_INTERVAL_SECS);
+            after(&mut animation, 1.0, false, FRAME_INTERVAL_SECS);
         }
         assert!(animation.is_settled());
     }
@@ -865,7 +869,7 @@ mod tests {
     fn reset_clears_every_bar() {
         let mut animation = VisualizerAnimation::new();
         for _ in 0..20 {
-            animation.advance(&frame(0.9), true, FRAME_INTERVAL_SECS);
+            after(&mut animation, 0.9, true, FRAME_INTERVAL_SECS);
         }
         assert!(!animation.is_settled());
         animation.reset();
@@ -884,7 +888,7 @@ mod tests {
             let dt = 1.0 / rate;
             let mut animation = VisualizerAnimation::new();
             for _ in 0..(rate as usize / 2) {
-                animation.advance(&frame(1.0), true, dt);
+                after(&mut animation, 1.0, true, dt);
             }
             assert_eq!(
                 animation.bars()[5],
@@ -894,7 +898,7 @@ mod tests {
 
             let frames = (release_secs / dt).round() as usize;
             for _ in 0..frames {
-                animation.advance(&frame(0.0), true, dt);
+                after(&mut animation, 0.0, true, dt);
             }
 
             let elapsed = frames as f32 * dt;

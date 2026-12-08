@@ -39,14 +39,15 @@ pub mod audio;
 pub mod autostart;
 #[cfg(test)]
 mod crash_report;
+pub mod display;
 pub mod guard;
 pub mod hotkeys;
 pub mod http;
 pub mod language;
 pub mod peer;
 pub mod pipe;
-pub mod power;
 pub mod pointer;
+pub mod power;
 pub mod session;
 pub mod shell;
 pub mod system;

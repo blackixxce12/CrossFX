@@ -106,6 +106,9 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
+    # The display's refresh, for the visualizer's pace (`win::display`).
+    "Win32_Graphics_Dwm",
+    "Win32_System_Performance",
     # "Run at startup": `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
     "Win32_System_Registry",
     # The user's preferred and display languages, for the interface's "the system's language"

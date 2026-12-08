@@ -687,11 +687,6 @@ pub struct App {
     /// `false` since (U13, [`App::system_sleeping`]). Only so that the same word is said to the
     /// engine once: the silence while the system sleeps is the engine's, not the snapshots'.
     sleeping: bool,
-    /// The shown lane's meters as the last poll read them, and whether they differed from the
-    /// poll's before: the window paints at sixty a second only while they move (0.4.0 design
-    /// §12, [`App::meters_moved`]).
-    shown_meters: Meters,
-    meters_moved: bool,
     /// Per-application presets (`docs/0.4.0-apps.md`): the store of what the user chose for each
     /// application, the applications playing and recording now, and the routes the engine was
     /// last given for them (see [`per_app`]).
@@ -866,8 +861,6 @@ impl App {
             calibration: None,
             priority_sent: [None, None],
             sleeping: false,
-            shown_meters: Meters::default(),
-            meters_moved: false,
             // `apps.toml`, beside the settings file. A run that must not write the user's files
             // keeps its choices in memory, as it keeps its settings.
             apps: if persist {
@@ -995,14 +988,6 @@ impl App {
         self.engine.is_some()
     }
 
-    /// Whether the last poll found the shown lane's meters different from the poll before it:
-    /// sound moving through the visualizer. The window paints at sixty a second only while they
-    /// move and the visualizer has something to show (0.4.0 design §12).
-    #[must_use]
-    pub const fn meters_moved(&self) -> bool {
-        self.meters_moved
-    }
-
     /// When the controller next has something to do that nothing will wake it for: the notice to
     /// take down after its four seconds, the per-device volumes to write, the store of
     /// per-application presets to write, a cold start's wait for the streams to end
@@ -1076,7 +1061,6 @@ impl App {
         self.tend_effect_notice(now);
         self.tend_alerts(now);
 
-        self.meters_moved = false;
         let Some(engine) = self.engine.as_mut() else {
             // Nothing will ever flow: a run that was started waits out its wake-up and says so.
             self.drive_calibration(now, &Meters::default());
@@ -1089,8 +1073,6 @@ impl App {
         let microphone = engine.meters(DeviceDirection::Input);
         let was_playing = self.state.audio_active;
         show_meters(&mut self.state, &shown, &microphone);
-        self.meters_moved = shown != self.shown_meters;
-        self.shown_meters = shown;
 
         // Drained first and acted on after, in arrival order, once the engine is no longer
         // borrowed: a device list and a pick call back into the whole controller.
@@ -3454,8 +3436,6 @@ impl App {
             calibration: None,
             priority_sent: [None, None],
             sleeping: false,
-            shown_meters: Meters::default(),
-            meters_moved: false,
             apps: per_app::AppPresets::default(),
             window_shown: false,
             window_minimised: false,
@@ -16275,34 +16255,11 @@ mod tests {
     }
 
     #[test]
-    fn meters_moved_says_whether_the_shown_lane_s_meters_changed_since_the_last_poll() {
-        let (mut app, engine, _dir) = both_lanes_attached();
-        let playing = |level: f32| Meters {
-            active: true,
-            spectrum: [level; crossfx_core::NUM_SPECTRUM_BARS],
-            sample_rate: 48_000,
-            ..Meters::default()
-        };
-        engine.set_meters(OUT, playing(0.4));
-        app.poll_audio();
-        assert!(app.meters_moved());
-        app.poll_audio();
-        assert!(!app.meters_moved(), "the same meters again");
-        engine.set_meters(OUT, playing(0.5));
-        app.poll_audio();
-        assert!(app.meters_moved());
-        // The microphone off screen is not what the visualizer shows.
-        engine.set_meters(IN, playing(0.9));
-        app.poll_audio();
-        assert!(!app.meters_moved());
-    }
-
-    #[test]
-    fn a_controller_with_no_engine_has_no_notifications_to_wait_on_and_no_meters_moving() {
+    fn a_controller_with_no_engine_has_no_notifications_to_wait_on() {
         let mut app = headless();
         assert!(app.audio_notifications().is_none());
         app.poll_audio();
-        assert!(!app.meters_moved());
+        assert!(!app.state.audio_active);
     }
 
     // ---- what the review of the window and the controller found (C15) -----------------------
