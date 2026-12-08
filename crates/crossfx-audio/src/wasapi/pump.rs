@@ -23,8 +23,9 @@
 //! * The latency this leaves is worked off afterwards ([`CatchUp`]) by cuts of [`SHORTEST_CUT`] to
 //!   [`LONGEST_CUT`], each where the sound goes on as it did (`FrameRing::shorten`), no faster than
 //!   one part in [`CUT_EVERY`]: 300 ms are gone in about two seconds, without a change of pitch and
-//!   without a hole. The drift control waits meanwhile. The cuts are counted as dropped frames, and
-//!   all of them as one jump.
+//!   without a hole. A hit that stands out of the sound is not cut out: the cut waits until it has
+//!   passed, for up to [`HIT_PUT_OFF`]. The drift control waits meanwhile. The cuts are counted as
+//!   dropped frames, and all of them as one jump.
 //! * A source that has stopped, or delivers silence, plays to its end first, and the silence after
 //!   it takes the rest: none is made up before the ring is down to its fill, and silent packets
 //!   ([`SILENT_SECONDS`] after the last sound) are left out until then. The lane does not go idle on
@@ -132,6 +133,13 @@ pub(crate) struct LaneRing {
     packets: PacketClock,
     /// How far the capture side's stamps run ahead of its packets ([`Lead`]).
     lead: Lead,
+    /// The last packet's stamp, as it was given.
+    stamped: f64,
+    /// How far the last packet's stamp, read against the lead, lies after what the packet clock was
+    /// given for it ([`Self::due_by`]): 0 for one it was given as it is.
+    skew: f64,
+    /// The packets in a row whose stamps stood off the packet clock's line.
+    off_line: usize,
     /// When the render device's passes were, from the wakes that found it had taken a period:
     /// the lower envelope of those wakes, as [`PacketClock`] makes it of the packets
     /// (`super::ring`, "What the fill is read as").
@@ -214,6 +222,10 @@ const CUT_EVERY: f64 = 6.0;
 const ALIKE: f32 = 0.7;
 const PUT_OFF: f64 = 0.03;
 
+/// How long one that would leave out a hit is put off at most, in seconds: hits a rhythm apart leave
+/// room between them, and in a crackle without any nobody counts.
+const HIT_PUT_OFF: f64 = 0.5;
+
 /// How long after the last sound the source's silent packets are its pause, not its rhythm, in
 /// seconds.
 const SILENT_SECONDS: f64 = 0.1;
@@ -237,6 +249,12 @@ struct CatchUp {
     next: f64,
     /// One has been: the catch-up is counted as a jump.
     counted: bool,
+}
+
+/// How far off a loopback's time stamp must lie to be an odd one, for packets of `length` seconds:
+/// half of one, and more than the stamps of a virtual device wander.
+const fn off_by(length: f64) -> f64 {
+    (length / 2.0).max(0.003)
 }
 
 impl LaneRing {
@@ -266,6 +284,9 @@ impl LaneRing {
             last_observed: 0.0,
             packets: PacketClock::default(),
             lead: Lead::default(),
+            stamped: 0.0,
+            skew: 0.0,
+            off_line: 0,
             passes: PacketClock::default(),
             left: 0,
             quiet_after: quiet_after(direction, targets.packet, rate)
@@ -315,9 +336,11 @@ impl LaneRing {
     /// does, and the ring is primed with the start of that fade in it.
     ///
     /// The packet clock is given the time stamp when there is a believable one — after the
-    /// stream's start, no later than now and no older than [`OLDEST_STAMP`] — and the arrival
-    /// otherwise: a capture side read by polling delivers its packets at the render side's wakes,
-    /// whatever their phase, and only the stamp says when they were recorded.
+    /// stream's start and within [`OLDEST_STAMP`] of now — and the arrival otherwise: a capture side
+    /// read by polling delivers its packets at the render side's wakes, whatever their phase, and
+    /// only the stamp says when they were recorded. A microphone's stamp is never later than now. A
+    /// loopback's may be, and is read against the lead its packets come with ([`Lead`]); one that
+    /// stands alone off the line of the others is left out ([`Self::due_by`]).
     ///
     /// Lost packets: a loopback's packet whose stamp says it was recorded packets later than due
     /// came after packets that never will — the source stopped for less than the quiet wait, or
@@ -343,24 +366,28 @@ impl LaneRing {
         // A loopback's stamps may run ahead of its packets: they are read against the lead most
         // packets have. A microphone's never do.
         if let Some(stamp) = stamp.filter(|_| self.is_loopback()) {
-            if since > PacketClock::BURST_SECONDS {
+            // Nothing came because there was nothing. Where the stamps run on, the thread was away.
+            let between = stamp - std::mem::replace(&mut self.stamped, stamp);
+            if since.min(between) > PacketClock::BURST_SECONDS {
                 self.lead.forget();
             }
-            let later = self.lead.came(stamp - now);
+            let later = self.lead.came(stamp - now, now);
             if later != 0.0 {
+                // The stamps' line moves by that against the clock's; where the clock was not
+                // given the stamps, it stood off the clock's already.
+                let later = later + std::mem::take(&mut self.skew);
                 self.packets.shift(later);
                 self.drift.stepped(-later * f64::from(self.rate));
             }
         }
-        let lead = self.lead.of();
-        let stamp = stamp
-            .map(|stamp| stamp - lead)
-            .filter(|&at| lead > 0.0 || at <= now);
-        let at = stamp.unwrap_or(now);
-        // One that came early, with the one before, is no reason to miss the next any sooner.
         let length = frames as f64 / f64::from(self.rate.max(1));
+        let stamp = stamp.map(|stamp| stamp - self.lead.of());
+        let at = self.due_by(stamp, now, length);
+        // One that came early, with the one before, is no reason to miss the next any sooner.
         self.last_packet = at.clamp(now, now + length);
-        if stamp.is_some() && self.is_loopback() {
+        // After lost packets one comes as late as its stamp says. One that came sooner came early,
+        // and the next tells of the loss.
+        if stamp == Some(at) && self.is_loopback() && at <= now + off_by(length) {
             let lost = self
                 .packets
                 .fill_in(at, frames, self.rate, self.drift.ratio());
@@ -374,6 +401,10 @@ impl LaneRing {
         {
             self.gapped = true;
         }
+        self.skew = match (stamp, self.packets.due()) {
+            (Some(stamp), Some(due)) if stamp != at => stamp - due,
+            _ => 0.0,
+        };
         if self.awaiting > 0 {
             // Counted down, and held at the last until the packet clock has settled, or for as
             // long as it takes one that is going to.
@@ -405,6 +436,41 @@ impl LaneRing {
             return None;
         }
         Some(fade_in)
+    }
+
+    /// When the packet of `length` seconds that came at `now` was due, for the packet clock: at
+    /// `stamp`, its time stamp read against the lead, unless there is none or it cannot be.
+    ///
+    /// A loopback's stamps lie on a straight line. One off the clock's line by [`off_by`], and not
+    /// because packets before it were lost — it would have come as much later then — is an odd one:
+    /// taken for what it says, it would have the lane make up silence for packets that came. The
+    /// packet is taken to have been due where the line has it, or when it came if that is later.
+    /// Stamps that stay off are another lead, which [`Lead`] tells of within its window; those that
+    /// are not by then are taken for what they say.
+    fn due_by(&mut self, stamp: Option<f64>, now: f64, length: f64) -> f64 {
+        let lead = self.lead.of();
+        let Some(at) = stamp.filter(|&at| lead > 0.0 || at <= now) else {
+            return now;
+        };
+        if !self.is_loopback() {
+            return at;
+        }
+        let line = self
+            .packets
+            .settled_line()
+            .map(|due| due + length / self.drift.ratio())
+            .filter(|line| {
+                let off = at - line;
+                off < -off_by(length) || (off > off_by(length) && at > now + off_by(length))
+            });
+        let Some(line) = line.filter(|_| self.off_line < Lead::WINDOW) else {
+            if line.is_none() {
+                self.off_line = 0;
+            }
+            return at;
+        };
+        self.off_line += 1;
+        now.max(line)
     }
 
     /// The frames of silence to run through the chain into the ring ([`Self::push`]) before the
@@ -592,7 +658,8 @@ impl LaneRing {
         } else {
             -1.0
         };
-        let cut = self.ring.shorten(shortest, longest, least);
+        let hits = now >= behind.next + HIT_PUT_OFF;
+        let cut = self.ring.shorten(shortest, longest, least, hits);
         if cut > 0 {
             behind.next = now + CUT_EVERY * cut as f64 / rate;
             shared.dropped.fetch_add(cut as u64, Ordering::Relaxed);
@@ -669,6 +736,9 @@ impl LaneRing {
         (self.drained, self.gapped) = (0, false);
         if !self.primed {
             self.drift.adopt_lately();
+            if self.fading_in {
+                self.drift.start_anew();
+            }
         }
         // What the ring holds before this write for the fill to be at the drift control's target
         // after it, with the frames in flight (`DriftControl::target_fill`): what a priming, a jump
@@ -804,7 +874,7 @@ impl LaneRing {
             (self.silence, self.newest) = (0, 0);
         }
         if !self.primed {
-            // The start of a sound keeps what the ring holds, up to the band, so that the device
+            // The start of a sound keeps what the ring holds, up to the slack, so that the device
             // starts at the first frame of the chain's fade in rather than part-way up it; a ring
             // primed again after it ran dry is set to its target (`FrameRing::prime`).
             let slack = match (self.fading_in, self.is_loopback()) {
@@ -1027,6 +1097,10 @@ mod tests {
         /// The device makes its first pass so many seconds after its stream was started, and
         /// then so many more half a millisecond apart.
         late: (f64, usize),
+        /// (packet, by): that packet's stamp is off by so many seconds.
+        odd: Option<(u64, f64)>,
+        /// How long the capture stream holds a packet nobody reads, in seconds.
+        holds: f64,
         /// The render buffer, in periods.
         buffer: usize,
         /// Run real samples (`source`) through the interpolator, rather than only count.
@@ -1057,6 +1131,8 @@ mod tests {
                 shifts: Vec::new(),
                 slips: Vec::new(),
                 late: (0.0, 0),
+                odd: None,
+                holds: f64::INFINITY,
                 buffer: 4,
                 audio: false,
                 source: |t| (2.0 * PI * 1000.0 * t).sin(),
@@ -1239,6 +1315,8 @@ mod tests {
             shifts,
             slips,
             late,
+            odd,
+            holds,
             buffer,
             audio,
             source,
@@ -1371,7 +1449,7 @@ mod tests {
             while ready(next_ready) <= now {
                 let n = next_ready;
                 next_ready += 1;
-                if lost(nominal(n)) {
+                if lost(nominal(n)) || now - ready(n) > holds {
                     continue;
                 }
                 for (offset, sample) in block.iter_mut().enumerate() {
@@ -1386,6 +1464,7 @@ mod tests {
                 // Its last frame was recorded a packet after its first, whenever it came.
                 let recorded = stamps
                     .map(|jitter| (n + 1) as f64 * capture_every + jitter * noise(n, 4) + lead)
+                    .map(|at| at + odd.filter(|odd| odd.0 == n).map_or(0.0, |odd| odd.1))
                     .map(|at| if lead > 0.0 { at } else { at.min(now) });
                 let sound = block.iter().any(|&sample| sample != 0.0);
                 if lane.arrived(now, recorded, packet, sound).is_some() {
@@ -2176,6 +2255,81 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_that_was_away_costs_no_second_hole_whatever_the_lead() {
+        for lead in [0.0, 0.004, 0.012, 0.021, 0.03, 0.036] {
+            // Away at the stream's start, before the first packet is read, or in the middle.
+            for (from, length) in [
+                (0.0, 0.04),
+                (0.0, 0.08),
+                (0.0, 0.127),
+                (5.0, 0.05),
+                (5.0, 0.09),
+                (5.0, 0.12),
+                (5.0, 0.15),
+                (5.0, 0.3),
+                (5.0, 0.45),
+            ] {
+                let mut scenario = paired(0.0, true, 15.0);
+                (scenario.early_every, scenario.lead) = (0, lead);
+                (scenario.stall, scenario.holds) = (Some((from, length)), 0.2);
+                let run = simulate(&scenario);
+                scenario.stall = None;
+                let usual = simulate(&scenario).latency(10.0, 15.0);
+                let off = run.latency(10.0, 15.0) - usual;
+                let case = format!("a lead of {lead} s, away for {length} s at {from} s");
+                println!(
+                    "{case}: {} made up, {off:.0} frames later, jumps {:?}",
+                    run.synthesized, run.jumped_at
+                );
+                assert_eq!((run.synthesized, run.underruns), (0, 0), "{case}");
+                assert!(run.jumps <= 1, "{case}: {:?}", run.jumped_at);
+                assert!(off < 500.0, "{case}: {off:.0} frames later than usual");
+            }
+        }
+    }
+
+    #[test]
+    fn one_odd_stamp_puts_no_hole_into_the_sound() {
+        for lead in [0.0, 0.02] {
+            for by in [
+                0.004, 0.006, 0.008, 0.02, 0.045, 0.09, 0.2, -0.004, -0.006, -0.008, -0.02, -0.045,
+                -0.2,
+            ] {
+                let mut scenario = paired(0.0, true, 15.0);
+                (scenario.lead, scenario.odd) = (lead, Some((500, by)));
+                scenario.early_every = if lead > 0.0 { 10 } else { 0 };
+                let run = simulate(&scenario);
+                let (changes, worst) = run.speed_changes(1.0);
+                let case = format!("a lead of {lead} s, one stamp {by} s off");
+                println!("{case}: {} made up, {worst:.3} frames", run.synthesized);
+                assert_eq!(
+                    (run.synthesized, run.jumps, run.underruns),
+                    (0, 0, 0),
+                    "{case}"
+                );
+                assert_eq!(changes, 0, "{case}: up to {worst:.2} frames");
+            }
+        }
+    }
+
+    #[test]
+    fn sounds_that_follow_one_another_are_all_played_as_soon_as_the_first() {
+        for late in [0.01, 0.013, 0.016, 0.019] {
+            let mut scenario = paired(0.0, true, 40.0);
+            // Two seconds of sound in every four: the lane goes idle in between.
+            (scenario.pauses, scenario.late) = (Some((2.0, 4.0, 2.0)), (late, 0));
+            let run = simulate(&scenario);
+            let each: Vec<f64> = (0..10)
+                .map(|n| run.latency(f64::from(n) * 4.0 + 0.5, f64::from(n) * 4.0 + 1.9))
+                .collect();
+            println!("the first pass after {late} s: {each:.0?}");
+            let most = each.iter().copied().fold(0.0, f64::max);
+            assert!(most < each[0] + 300.0, "{late} s: {each:.0?}");
+            assert_eq!((run.underruns, run.jumps), (0, 0), "{late}");
+        }
+    }
+
+    #[test]
     fn a_slow_start_of_the_loop_catches_clocks_far_apart_before_the_ring_runs_dry() {
         for stamped in [true, false] {
             for (ppm, furthest) in [
@@ -2361,6 +2515,71 @@ mod tests {
                 "{name}: {:.0} frames behind",
                 run.latency(6.0, 8.0)
             );
+        }
+    }
+
+    #[test]
+    fn a_catch_up_leaves_out_no_hit_of_a_rhythm() {
+        fn every(t: f64) -> f64 {
+            (t + 0.065) % 0.125
+        }
+        fn hiss(t: f64) -> f64 {
+            2.0 * noise((t * 48_000.0).round() as u64, 8) - 1.0
+        }
+        fn click(t: f64) -> f64 {
+            0.002 * hiss(t) + f64::from(every(t) < 0.002) * 0.5 * (2.0 * PI * 2000.0 * t).sin()
+        }
+        fn hum(t: f64) -> f64 {
+            0.05 * (2.0 * PI * 100.0 * t).sin() + click(t)
+        }
+        fn drum<const MS: u64>(t: f64) -> f64 {
+            (0.002 + 0.5 * (-every(t) * 1000.0 / MS as f64).exp()) * hiss(t)
+        }
+        let sources: [(&str, fn(f64) -> f64); 6] = [
+            ("clicks", click),
+            ("clicks over a hum", hum),
+            ("2 ms", drum::<2>),
+            ("4 ms", drum::<4>),
+            ("8 ms", drum::<8>),
+            ("15 ms", drum::<15>),
+        ];
+        // Where a hit starts: 2 ms much louder than the 10 ms before them.
+        let hits = |run: &Run| {
+            let peaks: Vec<f32> = run
+                .played
+                .chunks(96)
+                .map(|chunk| chunk.iter().fold(0.0, |peak, frame| frame.abs().max(peak)))
+                .collect();
+            let mut at: Vec<usize> = Vec::new();
+            for n in 5..peaks.len() {
+                let before = peaks[n - 5..n].iter().copied().fold(0.0, f32::max);
+                if peaks[n] > 0.2 && peaks[n] > before && at.last().is_none_or(|last| n - last > 25)
+                {
+                    at.push(n);
+                }
+            }
+            at
+        };
+        for (name, source) in sources {
+            for late in [0.2, 0.25, 0.29, 0.33, 0.36] {
+                let run = simulate(&slept(late, 10, source, 8.0));
+                let at = hits(&run);
+                let gaps: Vec<usize> = at.windows(2).map(|two| 2 * (two[1] - two[0])).collect();
+                let (over, _) = run
+                    .behind
+                    .iter()
+                    .rfind(|seen| seen.1 > run.latency(7.0, 8.0) + 480.0)
+                    .expect("behind at first");
+                println!(
+                    "{name}, {late} s late: {:?}; over at {over:.2} s",
+                    &gaps[..24]
+                );
+                assert!(
+                    gaps.iter().all(|gap| (60..=140).contains(gap)),
+                    "{name}, {late} s late: {gaps:?}"
+                );
+                assert!(*over < 4.5, "{name}, {late} s late: over at {over:.2} s");
+            }
         }
     }
 

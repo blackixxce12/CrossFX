@@ -96,8 +96,10 @@
 //! due at its stamp less the lead. A single packet that comes early or late does not change that.
 //! When the engine moves all of them, which 12 of 16 packets tell, the packets are due that much
 //! earlier or later from then on ([`PacketClock::shift`]) and the set point moves with them: the
-//! offset does not. After a tenth of a second without a packet the engine may have started again,
-//! and the next packet alone gives the lead.
+//! offset does not. After a tenth of a second without a packet, by the arrivals and the stamps both,
+//! the engine may have started again, and the next packet alone gives the lead — the newest, if
+//! several waited. A single stamp off the line of the others is left out
+//! (`super::pump`, `LaneRing::due_by`).
 //!
 //! The microphone's lane and the far end are given no stamp ahead of now (`super::stream`).
 //!
@@ -224,6 +226,11 @@ const COARSE: usize = 4;
 
 /// How much more alike a shorter cut must be than a longer one to be taken for it.
 const ALIKE_MORE: f32 = 0.01;
+
+/// The blocks whose peaks tell a hit from the sound around it, in frames, and how many times that
+/// sound a hit is.
+const HIT_FRAMES: usize = 64;
+const HIT: f32 = 2.0;
 
 /// The loop's natural frequency while the fill runs away from its set point ([`HURRY_FROM`]), in
 /// radians a second.
@@ -661,6 +668,12 @@ impl PacketClock {
         self.due
     }
 
+    /// When the latest packet was due, once the clock has settled ([`Self::settled`]) and unless its
+    /// source has gone quiet: what the next packet's stamp is to be in line with.
+    pub(crate) fn settled_line(&self) -> Option<f64> {
+        self.due.filter(|_| self.pause.is_none() && self.settled())
+    }
+
     /// Whether the packets since the clock last started again span half its window: before
     /// that, the least lateness is taken over a few of them only, and may lie a jitter late.
     pub(crate) fn settled(&self) -> bool {
@@ -696,6 +709,10 @@ pub(crate) struct Lead {
     of: f64,
     /// A stamp has come since the lead was last forgotten.
     known: bool,
+    /// When the last packet came.
+    last_at: f64,
+    /// Packets still to come that may show at once that those before them waited.
+    doubted: usize,
     /// The last packets' leads.
     last: [f64; Self::WINDOW],
     /// How many of `last` are since the lead was last set, and where the next goes.
@@ -705,7 +722,7 @@ pub(crate) struct Lead {
 
 impl Lead {
     /// The packets the lead is told by.
-    const WINDOW: usize = 16;
+    pub(crate) const WINDOW: usize = 16;
 
     /// How many of them must have come with another lead, all on one side, for it to have moved:
     /// fewer are packets that came early with the one before, or late.
@@ -727,12 +744,26 @@ impl Lead {
         self.known = false;
     }
 
-    /// A packet came `lead` seconds before its stamp's time. Returns by how much later than so far
-    /// the packets are due from now on, in seconds: 0 unless the lead has moved.
-    pub(crate) fn came(&mut self, lead: f64) -> f64 {
+    /// A packet came at `now`, `lead` seconds before its stamp's time. Returns by how much later than
+    /// so far the packets are due from now on, in seconds: 0 unless the lead has moved.
+    ///
+    /// Of the packets found together when the lead is not known, the newest tells it: the ones
+    /// before it waited for the thread, and their leads are shorter by as much. So may its own be,
+    /// by less than a packet: of the packets after, the first at a wake to show a longer one is
+    /// believed too. One that came early came with the one before.
+    pub(crate) fn came(&mut self, lead: f64, now: f64) -> f64 {
         // One that came after its stamp's time is late, or the stamps have no lead.
         let lead = lead.max(0.0);
         if !std::mem::replace(&mut self.known, true) {
+            (self.last_at, self.doubted) = (now, Self::WINDOW);
+            return self.set(lead);
+        }
+        let together = std::mem::replace(&mut self.last_at, now) == now;
+        if self.doubted == Self::WINDOW && together {
+            return self.set(lead.max(self.of));
+        }
+        self.doubted = self.doubted.saturating_sub(1);
+        if self.doubted > 0 && !together && lead > self.of + Self::OFF {
             return self.set(lead);
         }
         self.last[self.next] = lead;
@@ -992,10 +1023,42 @@ fn alike(signal: &[f32], lag: usize, over: usize) -> f32 {
     }
 }
 
+/// Whether a cut of `lag` frames, cross-faded over `over`, would leave out a hit: a drum, a click, a
+/// key. `peaks` are the blocks' ([`HIT_FRAMES`]). What lies between the two sides is not played at
+/// all, the second half of the first side and the first half of the second hardly: none of it may
+/// stand out by [`HIT`] from what is played there instead.
+fn drops_a_hit(peaks: &[f32], lag: usize, over: usize) -> bool {
+    let (over, lag) = (over / HIT_FRAMES, lag / HIT_FRAMES);
+    let (Some(here), Some(there)) = (peaks.get(..over), peaks.get(lag..lag + over)) else {
+        return false;
+    };
+    let mean = |side: &[f32]| side.iter().sum::<f32>() / over.max(1) as f32;
+    let (around_here, around_there) = (mean(here), mean(there));
+    let between = peaks.get(over..lag).unwrap_or_default();
+    let around = around_here.max(around_there);
+    between.iter().any(|&peak| peak > HIT * around)
+        || here
+            .iter()
+            .zip(there)
+            .enumerate()
+            .any(|(block, (&here, &there))| {
+                if block < over / 2 {
+                    there > HIT * here.max(around_here)
+                } else {
+                    here > HIT * there.max(around_there)
+                }
+            })
+}
+
 /// Where `signal` goes on as it does now, `shortest` frames on or more, and how [`alike`] the two are
 /// over `over` frames: the longest such cut among those as good, looked for on a coarse signal first
-/// and then frame by frame around what that found.
-fn best_cut(signal: &[f32], shortest: usize, over: usize) -> (usize, f32) {
+/// and then frame by frame around what that found. `hits`: one that leaves out a hit
+/// ([`drops_a_hit`]) will do too; without, there may be none, which is less alike than anything.
+fn best_cut(signal: &[f32], shortest: usize, over: usize, hits: bool) -> (usize, f32) {
+    let mut peaks = [0.0_f32; MATCH_FRAMES / HIT_FRAMES];
+    for (peak, frames) in peaks.iter_mut().zip(signal.chunks(HIT_FRAMES)) {
+        *peak = frames.iter().fold(0.0, |peak, frame| frame.abs().max(peak));
+    }
     let longest = signal.len().saturating_sub(over);
     let mut coarse = [0.0_f32; MATCH_FRAMES / COARSE];
     for (sum, frames) in coarse.iter_mut().zip(signal.as_chunks::<COARSE>().0) {
@@ -1004,10 +1067,16 @@ fn best_cut(signal: &[f32], shortest: usize, over: usize) -> (usize, f32) {
     let coarse = coarse.get(..signal.len() / COARSE).unwrap_or_default();
     let mut best = (longest, f32::NEG_INFINITY);
     for lag in (shortest.div_ceil(COARSE)..=longest / COARSE).rev() {
+        if !hits && drops_a_hit(&peaks, lag * COARSE, over) {
+            continue;
+        }
         let found = alike(coarse, lag, over / COARSE);
         if found > best.1 + ALIKE_MORE {
             best = (lag * COARSE, found);
         }
+    }
+    if best.1 == f32::NEG_INFINITY {
+        return best;
     }
     let around = best.0;
     best.1 = alike(signal, around, over);
@@ -1133,11 +1202,18 @@ impl FrameRing {
     }
 
     /// Drop `shortest` to `longest` of the oldest frames where the sound after them goes on as it does
-    /// now, at least as [`alike`] as `least`, and say how many: none if it nowhere does, or the ring
-    /// does not hold the frames to look at, or a jump is still fading. Cross-faded over
-    /// [`CUT_FADE_FRAMES`], which what is alike crosses at its own level: a listener hears the
-    /// sound go on, a few periods short (`super::pump`, "A device that starts late").
-    pub(crate) fn shorten(&mut self, shortest: usize, longest: usize, least: f32) -> usize {
+    /// now, at least as [`alike`] as `least` and without leaving out a hit ([`drops_a_hit`]) unless
+    /// `hits`, and say how many: none if it nowhere does, or the ring does not hold the frames to
+    /// look at, or a jump is still fading. Cross-faded over [`CUT_FADE_FRAMES`], which what is alike
+    /// crosses at its own level: a listener hears the sound go on, a few periods short
+    /// (`super::pump`, "A device that starts late").
+    pub(crate) fn shorten(
+        &mut self,
+        shortest: usize,
+        longest: usize,
+        least: f32,
+        hits: bool,
+    ) -> usize {
         let over = CUT_FADE_FRAMES;
         let longest = longest.min(MATCH_FRAMES - over);
         if self.fade > 0
@@ -1158,7 +1234,7 @@ impl FrameRing {
                 .get(at..at + channels)
                 .map_or(0.0, |frame| frame.iter().sum());
         }
-        let (frames, found) = best_cut(mono, shortest, over);
+        let (frames, found) = best_cut(mono, shortest, over, hits);
         if found < least {
             return 0;
         }
@@ -1261,9 +1337,11 @@ impl FrameRing {
     /// frame of its first packet on, and the oldest frames are that fade's beginning: dropped, the
     /// device's first sample after the silence would come from part-way up it — a step of about
     /// −18 dB at 48 kHz with 10 ms periods, on every stream start and every sound after an idle
-    /// second. So it keeps what it has up to the band (`slack` = [`Targets::band`]): a packet's
+    /// second. So the microphone's lane keeps what it has up to the band (`slack` = [`Targets::band`]): a packet's
     /// worth over the target, at most, with the thread woken on time, which the drift control's
-    /// set point walks back at no more than [`SLEW_PPM`].
+    /// set point walks back at no more than [`SLEW_PPM`]. The output lane keeps all of the packet
+    /// that reached the target ([`Targets::whole_start`]), and its calm loop holds the fill there:
+    /// only what lies above its region is walked back, at no more than [`STROLL_PPM`].
     pub(crate) fn prime(&mut self, target: usize, slack: usize) -> bool {
         let Some(excess) = self.len().checked_sub(target) else {
             return false;
@@ -1894,6 +1972,17 @@ impl DriftControl {
         self.lift = self.lift.max(self.targets.lift(at_once) as f64);
     }
 
+    /// The start of a sound is about to be primed. A calm loop aims at the goal, or the lift above it,
+    /// and not at where the last sound was held: a start keeps up to a packet more than it aims at,
+    /// and one aimed at what the last start kept would add its own to that.
+    pub(crate) fn start_anew(&mut self) {
+        if self.calm {
+            // What the last sound told of the clocks is kept first.
+            self.reset();
+            self.set_point = self.goal.max(self.lift);
+        }
+    }
+
     /// The fill a ring primed or landing from a jump now is set to, with the frames in flight:
     /// the set point, inside its region.
     pub(crate) fn target_fill(&self) -> f64 {
@@ -1988,32 +2077,49 @@ mod tests {
 
     #[test]
     fn a_lead_is_what_most_packets_come_with() {
+        // Each packet in a wake of its own.
+        let mut wake = 0.0;
+        let mut came = |lead: &mut Lead, by: f64| {
+            wake += 0.01;
+            lead.came(by, wake)
+        };
         // The first packet says it at once; stamps not ahead have none.
         let mut lead = Lead::default();
-        assert_eq!((lead.came(-0.003), lead.of()), (0.0, 0.0));
+        assert_eq!((came(&mut lead, -0.003), lead.of()), (0.0, 0.0));
         let mut lead = Lead::default();
-        assert_eq!((lead.came(0.02), lead.of()), (-0.02, 0.02));
+        assert_eq!((came(&mut lead, 0.02), lead.of()), (-0.02, 0.02));
+        // No packet before it waited, as the next ones show.
+        assert!((0..16).all(|_| came(&mut lead, 0.02) == 0.0));
         // A jitter, every other packet early by a packet, or one now and then late: the same lead.
         for n in 0..500_usize {
             let jitter = (n * 7 % 11) as f64 * 1e-4 - 5e-4;
             let off = [0.0, 0.01][n % 2] * f64::from(n < 250) - f64::from(n % 50 == 49) * 0.01;
-            assert_eq!(lead.came(0.02 + jitter + off), 0.0, "packet {n}");
+            assert_eq!(came(&mut lead, 0.02 + jitter + off), 0.0, "packet {n}");
         }
         // A packet's lead lost: told within 16 packets, the packets due that much later; and won.
         for (to, later) in [(0.01, 0.01), (0.02, -0.01)] {
-            let told = (0..16).map(|_| lead.came(to)).find(|&by| by != 0.0);
+            let told = (0..16).map(|_| came(&mut lead, to)).find(|&by| by != 0.0);
             assert!(told.is_some_and(|by| (by - later).abs() < 1e-9), "{told:?}");
             assert!((lead.of() - to).abs() < 1e-9);
         }
         // Leads that come and go around nothing end as none, and one stamp ahead stays alone.
         let told: f64 = (0..40)
-            .map(|n| lead.came(if n % 2 == 0 { 0.001 } else { -0.001 }))
+            .map(|n| came(&mut lead, if n % 2 == 0 { 0.001 } else { -0.001 }))
             .sum();
         assert!((told - 0.02).abs() < 1e-9 && lead.of() == 0.0, "{told}");
-        assert_eq!((lead.came(0.03), lead.of()), (0.0, 0.0));
+        assert_eq!((came(&mut lead, 0.03), lead.of()), (0.0, 0.0));
         // Forgotten, the next packet says it alone, and by how much the packets moved.
         lead.forget();
-        assert_eq!((lead.came(0.03), lead.of()), (-0.03, 0.03));
+        assert_eq!((came(&mut lead, 0.03), lead.of()), (-0.03, 0.03));
+        // Found with others that waited for the thread, the newest says it.
+        lead.forget();
+        for waited in [-0.015, -0.005, 0.005, 0.015] {
+            lead.came(waited, 9.0);
+        }
+        assert!((lead.of() - 0.015).abs() < 1e-9);
+        // It had waited too, as the next shows; the one that came with that one is early.
+        assert!((lead.came(0.02, 9.01) + 0.005).abs() < 1e-9);
+        assert_eq!((lead.came(0.03, 9.01), lead.of()), (0.0, 0.02));
     }
 
     /// A calm loop at 48 kHz that has held a fill of `at` for ten seconds.
@@ -2097,18 +2203,18 @@ mod tests {
                 .flat_map(|n| [sound(n), sound(n)])
                 .collect::<Vec<_>>(),
         );
-        let cut = ring.shorten(480, 1440, 0.9);
+        let cut = ring.shorten(480, 1440, 0.9, false);
         assert!((1305..=1307).contains(&cut), "{cut}");
         assert_eq!(ring.len(), 8000 - cut);
         // Not again while that one fades.
-        assert_eq!(ring.shorten(480, 1440, -1.0), 0);
+        assert_eq!(ring.shorten(480, 1440, -1.0, true), 0);
         let mut out = vec![0.0; 2 * 1000];
         assert_eq!(ring.pop_samples(&mut out, 1000, 1.0), 0);
         for (n, frame) in out.chunks(2).enumerate() {
             assert!((frame[0] - sound(n)).abs() < 0.01, "{n}: {}", frame[0]);
         }
         // Too little left to look at, and nothing alike.
-        assert_eq!(FrameRing::new(2, 16_000).shorten(480, 1440, -1.0), 0);
+        assert_eq!(FrameRing::new(2, 16_000).shorten(480, 1440, -1.0, true), 0);
         let mut ring = FrameRing::new(1, 16_000);
         let noise =
             |n: u32| (n.wrapping_mul(2_654_435_761).rotate_left(11) >> 8) as f32 / 8_388_608.0;
@@ -2117,12 +2223,21 @@ mod tests {
                 .map(|n| noise(n * n + 7) - 1.0)
                 .collect::<Vec<_>>(),
         );
-        assert_eq!(ring.shorten(480, 1440, 0.95), 0);
-        assert!((480..=1440).contains(&ring.shorten(480, 1440, -1.0)));
+        assert_eq!(ring.shorten(480, 1440, 0.95, false), 0);
+        assert!((480..=1440).contains(&ring.shorten(480, 1440, -1.0, false)));
         // Silence is alike anywhere: the longest.
         let mut ring = FrameRing::new(2, 16_000);
         ring.push(&[0.0; 8000]);
-        assert_eq!(ring.shorten(480, 1440, 0.95), 1440);
+        assert_eq!(ring.shorten(480, 1440, 0.95, false), 1440);
+        // A click in it is not cut out: the cut ends before it, or there is none.
+        for (at, cuts) in [(1000, 480..=700), (700, 0..=0), (300, 0..=0)] {
+            let mut ring = FrameRing::new(1, 16_000);
+            let mut click = [0.0; 4000];
+            click[at..at + 96].fill(0.5);
+            ring.push(&click);
+            let cut = ring.shorten(480, 1440, 0.95, false);
+            assert!(cuts.contains(&cut), "a click at {at}: {cut}");
+        }
     }
 
     #[test]
