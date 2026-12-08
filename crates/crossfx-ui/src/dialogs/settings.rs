@@ -2408,25 +2408,67 @@ fn output_preference(
     }
 }
 
-/// Once nobody scrolls the list any more, it comes to rest with whole rows in view.
-/// `next` keeps where it goes with the next frame.
-fn rest_on_a_row(ui: &Ui, scrolled: &egui::scroll_area::ScrollAreaOutput<()>, next: Id) {
-    let busy = ui.input(|input| {
-        input.pointer.any_down() || input.smooth_scroll_delta() != Vec2::ZERO || input.any_touches()
-    });
-    let offset = scrolled.state.clamped_offset().y;
-    let last = (scrolled.content_size.y - scrolled.inner_rect.height()).max(0.0);
-    let rest = ((offset / device_row::HEIGHT).round() * device_row::HEIGHT).min(last);
-    if busy || scrolled.state.velocity().y != 0.0 || (rest - offset).abs() < 0.01 {
-        return;
-    }
-    let step = (rest - offset).clamp(-SETTLE_STEP, SETTLE_STEP);
-    ui.data_mut(|data| data.insert_temp(next, offset + step));
-    ui.ctx().request_repaint();
+/// Where the list of outputs stands while somebody scrolls it and until it has come to rest.
+#[derive(Debug, Clone, Copy)]
+struct Scrolling {
+    /// Where it rested before.
+    from: f32,
+    /// Where it stood in the last frame, or was put for this one.
+    offset: f32,
+    /// When it was last scrolled, by [`egui::InputState::time`].
+    at: f64,
 }
 
-/// How far that goes in a frame.
-const SETTLE_STEP: f32 = 4.0;
+/// Once nobody has scrolled the list for [`SETTLE_AFTER`], it comes to rest with whole rows in view:
+/// on the nearest one, but never back where it came from, so that the smallest turn of a smooth wheel
+/// gets somewhere. `next` keeps where it goes with the next frame.
+///
+/// That somebody scrolls is seen by the list itself: it has used up the wheel's turn by now.
+fn rest_on_a_row(ui: &Ui, scrolled: &egui::scroll_area::ScrollAreaOutput<()>, next: Id) {
+    let id = next.with("scrolling");
+    let (now, held) =
+        ui.input(|input| (input.time, input.pointer.any_down() || input.any_touches()));
+    let offset = scrolled.state.clamped_offset().y;
+    let mut list = ui
+        .data(|data| data.get_temp::<Scrolling>(id))
+        .unwrap_or(Scrolling {
+            from: offset,
+            offset,
+            at: f64::NEG_INFINITY,
+        });
+    if held || scrolled.state.velocity().y != 0.0 || (offset - list.offset).abs() > 0.01 {
+        list.at = now;
+    }
+    list.offset = offset;
+    let last = (scrolled.content_size.y - scrolled.inner_rect.height()).max(0.0);
+    let row = device_row::HEIGHT;
+    let mut rest = (offset / row).round() * row;
+    if (rest - list.from).abs() < 0.01 && (offset - rest).abs() > 1.0 {
+        rest += row.copysign(offset - rest);
+    }
+    let rest = rest.clamp(0.0, last);
+    if (rest - offset).abs() < 0.01 {
+        if now - list.at >= SETTLE_AFTER {
+            list.from = offset;
+        }
+    } else if now - list.at < SETTLE_AFTER {
+        let wait = std::time::Duration::from_secs_f64(SETTLE_AFTER);
+        ui.ctx().request_repaint_after(wait);
+    } else {
+        let step = SETTLE_SPEED * ui.input(|input| input.stable_dt).min(0.05);
+        list.offset += (rest - offset).clamp(-step, step);
+        ui.data_mut(|data| data.insert_temp(next, list.offset));
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|data| data.insert_temp(id, list));
+}
+
+/// How long nobody has scrolled the list before it comes to rest, in seconds: more than a notch of the
+/// wheel takes to play out.
+const SETTLE_AFTER: f64 = 0.15;
+
+/// How fast it goes then, in points a second.
+const SETTLE_SPEED: f32 = 300.0;
 
 /// Which of the two priority lists a row is drawn in: what its buttons and its combo ask for,
 /// how many rows the list has, and the presets its combo offers — the speakers' `.fac` presets
@@ -8440,6 +8482,8 @@ mod tests {
         assets: AssetCache,
         icons: NavIcons,
         mode: ThemeMode,
+        /// The frames a second.
+        rate: f32,
     }
 
     impl Window {
@@ -8452,6 +8496,7 @@ mod tests {
                 assets: AssetCache::new(),
                 icons: NavIcons::new(),
                 mode,
+                rate: 60.0,
             }
         }
 
@@ -8464,6 +8509,7 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(outer),
                 events,
+                predicted_dt: 1.0 / self.rate,
                 ..Default::default()
             };
             let mut actions = Vec::new();
@@ -8472,6 +8518,7 @@ mod tests {
                 assets,
                 icons,
                 mode,
+                ..
             } = self;
             let mut output = ctx.run_ui(input, |ui| {
                 actions = SettingsDialog::new(state)
@@ -10738,36 +10785,60 @@ mod tests {
             ..SettingsState::default()
         };
         let list = output_layout(pane, true).list;
-        let mut window = Window::new(ThemeMode::Dark);
-        window.frame(&state, vec![egui::Event::PointerMoved(list.center())]);
-        let wheel = egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, -50.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
-            modifiers: egui::Modifiers::NONE,
-        };
-        window.frame(&state, vec![wheel]);
-        for _ in 0..60 {
-            window.frame(&state, Vec::new());
+        // What is turned at once, how often, how many seconds apart, and the row that is first then. A
+        // notch of the wheel is a line, and that a row; a smooth wheel and a touch pad send less.
+        use egui::MouseWheelUnit::{Line, Point};
+        for (unit, turn, times, apart, first) in [
+            (Point, -50.0, 1, 0.0, 2),
+            (Line, -1.0, 1, 0.0, 2),
+            (Line, -1.0, 2, 0.1, 3),
+            (Line, -1.0, 3, 0.5, 4),
+            (Line, -1.0, 9, 0.5, 5),
+            (Line, -0.25, 1, 0.0, 2),
+            (Line, -0.25, 4, 0.05, 2),
+            (Line, -0.25, 2, 0.5, 3),
+            (Point, -3.0, 20, 0.0, 3),
+        ] {
+            for rate in [30.0, 60.0, 144.0] {
+                let case = format!("{times} times {turn} {unit:?}, {apart} s apart, at {rate} Hz");
+                let mut window = Window::new(ThemeMode::Dark);
+                window.rate = rate;
+                window.frame(&state, vec![egui::Event::PointerMoved(list.center())]);
+                let mut turns = |delta: f32, times: usize| {
+                    for _ in 0..times {
+                        let wheel = egui::Event::MouseWheel {
+                            unit,
+                            delta: vec2(0.0, delta),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                            modifiers: egui::Modifiers::NONE,
+                        };
+                        window.frame(&state, vec![wheel]);
+                        for _ in 0..(apart * rate) as usize {
+                            window.frame(&state, Vec::new());
+                        }
+                    }
+                    for _ in 0..rate as usize {
+                        window.frame(&state, Vec::new());
+                    }
+                    let (_, shapes) = window.frame(&state, Vec::new());
+                    // The rows in view whole, by their numbers.
+                    crate::views::testing::texts(&shapes)
+                        .into_iter()
+                        .filter(|(text, ..)| text.starts_with(char::is_numeric))
+                        .filter(|(_, at, _)| {
+                            let y = at.center().y - list.top() - device_row::LIST_INSET_Y;
+                            let row = y / device_row::HEIGHT;
+                            (0.0..3.0).contains(&row) && (row.fract() - 0.5).abs() < 0.2
+                        })
+                        .map(|(text, ..)| text.chars().take_while(char::is_ascii_digit).collect())
+                        .collect::<Vec<String>>()
+                };
+                let rows = [first, first + 1, first + 2].map(|row| row.to_string());
+                assert_eq!(turns(turn, times), rows, "{case}");
+                assert_eq!(turns(-100.0 * turn, 1), ["1", "2", "3"], "{case}, and back");
+            }
         }
-        let (_, shapes) = window.frame(&state, Vec::new());
-        let rows: Vec<_> = crate::views::testing::texts(&shapes)
-            .into_iter()
-            .filter(|(text, ..)| text.starts_with(char::is_numeric))
-            .map(|(text, at, _)| (text, at.center().y - list.top()))
-            .collect();
-        let inner = device_row::LIST_INSET_Y;
-        let whole = rows.iter().filter(|(_, y)| {
-            let row = (y - inner) / device_row::HEIGHT;
-            (0.0..3.0).contains(&row) && (row.fract() - 0.5).abs() < 0.2
-        });
-        assert_eq!(whole.count(), 3, "{rows:?}");
-        assert!(
-            rows.iter()
-                .any(|(text, y)| text.starts_with("2.") && *y < 50.0),
-            "{rows:?}"
-        );
     }
 
     #[test]
