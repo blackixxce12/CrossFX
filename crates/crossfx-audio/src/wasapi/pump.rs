@@ -102,7 +102,8 @@ pub(crate) struct LaneRing {
     idle: bool,
     /// When the capture side last delivered a packet that held a sound.
     last_sound: f64,
-    /// When the capture side last delivered a packet at all, sound or silence.
+    /// When the capture side last delivered a packet at all, sound or silence — or when that
+    /// packet was due, if it came early.
     last_packet: f64,
     /// When the drift control last observed the fill.
     last_observed: f64,
@@ -218,6 +219,12 @@ impl LaneRing {
         self.playing
     }
 
+    /// Whether its capture side is a loopback, which may stop delivering and whose time stamps
+    /// may run ahead of its packets: the output lane's.
+    pub(crate) const fn is_loopback(&self) -> bool {
+        self.quiet_after.is_some()
+    }
+
     /// The lane's rate.
     pub(crate) const fn rate(&self) -> u32 {
         self.rate
@@ -251,26 +258,32 @@ impl LaneRing {
         frames: usize,
         sound: bool,
     ) -> Option<bool> {
-        self.last_packet = now;
+        let since = now - std::mem::replace(&mut self.last_packet, now);
         self.quiet_spell = false;
         self.lost = 0;
         let stamp =
             recorded.filter(|&at| at.is_finite() && at >= 0.0 && (now - at).abs() <= OLDEST_STAMP);
-        // A loopback's stamps may run ahead of its packets: read against the lead most of them
-        // have. A microphone's never do.
-        if let Some(stamp) = stamp.filter(|_| self.quiet_after.is_some()) {
+        // A loopback's stamps may run ahead of its packets: they are read against the lead most
+        // packets have. A microphone's never do.
+        if let Some(stamp) = stamp.filter(|_| self.is_loopback()) {
+            if since > PacketClock::BURST_SECONDS {
+                self.lead.forget();
+            }
             let later = self.lead.came(stamp - now);
             if later != 0.0 {
                 self.packets.shift(later);
                 self.drift.stepped(-later * f64::from(self.rate));
             }
         }
-        let (stamp, ahead) = match (stamp, self.lead.of()) {
-            (Some(stamp), Some(lead)) => (Some(stamp - lead), true),
-            (stamp, _) => (stamp.filter(|&at| at <= now), false),
-        };
+        let lead = self.lead.of();
+        let stamp = stamp
+            .map(|stamp| stamp - lead)
+            .filter(|&at| lead > 0.0 || at <= now);
         let at = stamp.unwrap_or(now);
-        if stamp.is_some() && self.quiet_after.is_some() && !ahead {
+        // One that came early, with the one before, is no reason to miss the next any sooner.
+        let length = frames as f64 / f64::from(self.rate.max(1));
+        self.last_packet = at.clamp(now, now + length);
+        if stamp.is_some() && self.is_loopback() {
             let lost = self
                 .packets
                 .fill_in(at, frames, self.rate, self.drift.ratio());
@@ -685,7 +698,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::f64::consts::PI;
 
-    use super::super::ring::{HALF_TAPS, HISTORY_FRAMES, MAX_PPM, quantum_frames};
+    use super::super::ring::{HALF_TAPS, HISTORY_FRAMES, MAX_PPM, STROLL_PPM, quantum_frames};
     use super::*;
 
     mod replay;
@@ -712,6 +725,9 @@ mod tests {
         last: Cell<Option<f32>>,
         /// The steepest step between two samples played.
         steepest: Cell<f32>,
+        /// Before every write, the frames written so far and how far into the source the lane
+        /// had read for them, by the ratios alone.
+        line: RefCell<Vec<(f64, f64)>>,
     }
 
     impl RenderSide for Device {
@@ -753,6 +769,9 @@ mod tests {
                 ring.discard(frames, ratio)
             };
             self.padding.set(self.padding.get() + frames);
+            let mut line = self.line.borrow_mut();
+            let (written, read) = line.last().copied().unwrap_or_default();
+            line.push((written + frames as f64, read + frames as f64 * ratio));
             Ok(short)
         }
 
@@ -798,6 +817,16 @@ mod tests {
         /// out of every `every` — its application stops its sound now and then, for less than the
         /// quiet wait.
         pauses: Option<(f64, f64, f64)>,
+        /// The stamps run this far ahead of when their packets were recorded, in seconds: a
+        /// virtual device's engine hands a packet over before the device plays it.
+        lead: f64,
+        /// Every so many packets, one comes with the one before, a packet early — for 12 seconds
+        /// out of every 20.
+        early_every: u64,
+        /// (from, by): from then on the packets come `by` seconds later, their stamps unmoved.
+        shifts: Vec<(f64, f64)>,
+        /// (at, by): the device's passes from then on come `by` seconds later.
+        slips: Vec<(f64, f64)>,
         /// Run real samples (a 1 kHz sine) through the interpolator, rather than only count.
         audio: bool,
     }
@@ -819,6 +848,10 @@ mod tests {
                 stall: None,
                 gap: None,
                 pauses: None,
+                lead: 0.0,
+                early_every: 0,
+                shifts: Vec::new(),
+                slips: Vec::new(),
                 audio: false,
             }
         }
@@ -863,9 +896,45 @@ mod tests {
         /// What every step published: its time, the offset, the fill and the target.
         published: Vec<(f64, f32, u32, u32)>,
         steepest: f32,
+        /// [`Device::line`].
+        line: Vec<(f64, f64)>,
     }
 
     impl Run {
+        /// The changes of speed the benchmark's skip detector would count (a tone of 3137 Hz, 8
+        /// degrees), from `from` seconds of sound on, and the largest change, in frames: the line
+        /// through 50 ms of the sound, carried 75 ms on, misses where the sound then is by more
+        /// than 0.34 frames. Changes within half a second of one another are one.
+        fn speed_changes(&self, from: f64) -> (usize, f64) {
+            let at = |out: f64| {
+                let next = self.line.partition_point(|&(written, _)| written < out);
+                let (a, b) = (self.line[next.max(1) - 1], self.line[next.max(1)]);
+                a.1 + (b.1 - a.1) * (out - a.0) / (b.0 - a.0)
+            };
+            let end = self.line.last().map_or(0.0, |last| last.0);
+            let (mut count, mut worst, mut last) = (0, 0.0_f64, f64::MIN);
+            let mut out = from * 48_000.0 + 2400.0;
+            while out + 3600.0 < end {
+                let slope = (at(out) - at(out - 2400.0)) / 2400.0;
+                let off = (at(out + 3600.0) - at(out) - slope * 3600.0).abs();
+                worst = worst.max(off);
+                if off > 0.34 {
+                    count += usize::from(out - last > 24_000.0);
+                    last = out;
+                }
+                out += 240.0;
+            }
+            (count, worst)
+        }
+
+        /// How far the fill moved from where it was first held, from `from` on, in frames.
+        fn moved(&self, from: f64) -> f64 {
+            let found = self.seen.first().map_or(0.0, |seen| seen.set_point);
+            self.after(from)
+                .map(|seen| (seen.error + seen.set_point - found).abs())
+                .fold(0.0, f64::max)
+        }
+
         /// The observations from `from` on.
         fn after(&self, from: f64) -> impl Iterator<Item = &Seen> {
             self.seen.iter().filter(move |seen| seen.t >= from)
@@ -944,6 +1013,10 @@ mod tests {
             stall,
             gap,
             pauses,
+            lead,
+            early_every,
+            shifts,
+            slips,
             audio,
         } = scenario.clone();
         let targets = Targets::new(quantum_frames(RATE), packet, period);
@@ -963,7 +1036,9 @@ mod tests {
             out: RefCell::new(vec![0; 4 * 4 * period]),
             last: Cell::new(None),
             steepest: Cell::new(0.0),
+            line: RefCell::new(vec![(0.0, 0.0)]),
         };
+        let mut slips = slips.into_iter().peekable();
         let capture_every = packet as f64 / (fs * (1.0 + ppm * 1e-6));
         let render_every = period as f64 / fs;
         let burst_size = burst_size.max(1);
@@ -975,7 +1050,11 @@ mod tests {
             if burst_every > 0 && n.is_multiple_of(burst_every) {
                 at += capture_every;
             }
-            at
+            if early_every > 0 && n % early_every == early_every / 2 && at % 20.0 < 12.0 {
+                at -= capture_every;
+            }
+            let shift = |&&(from, _): &&(f64, f64)| last as f64 * capture_every >= from;
+            at + shifts.iter().filter(shift).map(|&(_, by)| by).sum::<f64>()
         };
         // A loopback's packets in the gap never come; a microphone's come at its end.
         let lost = |at: f64| {
@@ -1041,7 +1120,8 @@ mod tests {
                 let wake = t + wake_jitter * noise(t.to_bits(), 3);
                 let at = render_wakes.partition_point(|&queued| queued <= wake);
                 render_wakes.insert(at, wake);
-                next_pass = Some(t + render_every);
+                let slip = slips.next_if(|&(at, _)| at <= t).map_or(0.0, |(_, by)| by);
+                next_pass = Some(t + render_every + slip);
                 continue;
             }
             if t == render_wake {
@@ -1077,8 +1157,8 @@ mod tests {
                 produced += packet;
                 // Its last frame was recorded a packet after its first, whenever it came.
                 let recorded = stamps
-                    .map(|jitter| (n + 1) as f64 * capture_every + jitter * noise(n, 4))
-                    .map(|at| at.min(now));
+                    .map(|jitter| (n + 1) as f64 * capture_every + jitter * noise(n, 4) + lead)
+                    .map(|at| if lead > 0.0 { at } else { at.min(now) });
                 if lane.arrived(now, recorded, packet, true).is_some() {
                     // What the chain makes of the silence for packets lost before it, as
                     // `super::super::stream` runs it (`LaneRing::take_lost`).
@@ -1137,18 +1217,22 @@ mod tests {
         run.jumps = shared.jumps.load(Ordering::Relaxed);
         run.dropped = shared.dropped.load(Ordering::Relaxed);
         run.steepest = device.steepest.get();
+        run.line = device.line.take();
         run
     }
 
     /// What every run should show once its loop has locked: the fill within a sixth of a packet
-    /// of its set point and the offset within 30 ppm of the clocks' difference before `limit`,
-    /// and from then on the ring well clear of empty, the offset nearly constant. Returns when it
+    /// of its set point and the offset within 30 ppm of the clocks' difference before `limit` —
+    /// or, on the output lane with bursts, within a stroll of that: its set point goes down to
+    /// the lift at no more than [`STROLL_PPM`], which takes a minute — and from then on the ring well clear of empty, the offset nearly constant. Returns when it
     /// locked and the offset's spread from 110 s on.
     fn assert_locks(run: &Run, scenario: &Scenario, limit: f64, case: &str) -> (f64, f64) {
         let (ppm, packet) = (scenario.ppm, scenario.packet);
         let targets = Targets::new(512, packet, scenario.period);
+        let strolls = scenario.direction == DeviceDirection::Output && scenario.burst_size > 1;
+        let off = if strolls { 30.0 + STROLL_PPM } else { 30.0 };
         let converged = run
-            .converged(packet as f64 / 6.0 + 16.0, ppm, 30.0)
+            .converged(packet as f64 / 6.0 + 16.0, ppm, off)
             .unwrap_or(f64::MAX);
         let worst = run
             .after(limit)
@@ -1424,12 +1508,15 @@ mod tests {
         // A packet a period late, with the next, looks like a pause to the quiet rule; the packets
         // after it tell the packet clock that none was lost (`PacketClock::resume`), and it goes
         // on as before. Verify round 3 found the clock started again at each: a standard deviation
-        // 10 to 30 times the base's, and with bursts of three the offset near the clamp.
+        // 10 to 30 times the base's, and with bursts of three the offset near the clamp. The
+        // output lane's loop learns a difference of 1000 ppm within a quarter of a minute, not
+        // within seconds, and every such packet starts it afresh: the packets of 20 ms, whose one
+        // in 37 comes every 0.74 s, leave it a fiftieth of that to learn for longer.
         for (burst, packet, period, jitter, ppm, mean_off, spread, worst) in [
             (1, 480, 480, 0.002, 100.0, 15.0, 15.0, 50.0),
             (1, 480, 480, 0.002, -1000.0, 15.0, 15.0, 50.0),
-            (1, 960, 144, 0.002, -1000.0, 15.0, 15.0, 50.0),
-            (2, 480, 480, 0.003, -1000.0, 15.0, 15.0, 50.0),
+            (1, 960, 144, 0.002, -1000.0, 30.0, 25.0, 100.0),
+            (2, 480, 480, 0.003, -1000.0, 15.0, 15.0, 75.0),
             (3, 480, 480, 0.003, 100.0, 100.0, 25.0, 200.0),
             (3, 480, 480, 0.003, -1000.0, 100.0, 25.0, 200.0),
         ] {
@@ -1780,6 +1867,105 @@ mod tests {
                 "{case}"
             );
             assert_locks(&run, &scenario, limit, &case);
+        }
+    }
+
+    /// The output lane as the owner's virtual device feeds it: every tenth packet or so comes with
+    /// the one before, in spells, and the stamps run 20 ms ahead — or there are none.
+    fn paired(ppm: f64, stamped: bool, seconds: f64) -> Scenario {
+        let mut scenario = Scenario::new(ppm, 480, 480, seconds);
+        (scenario.early_every, scenario.lead, scenario.jitter) = (10, 0.02, 0.001);
+        scenario.stamps = stamped.then_some(0.000_6);
+        scenario
+    }
+
+    #[test]
+    fn packets_that_come_early_by_spells_do_not_move_the_pitch() {
+        for ppm in [0.0, 30.0, -30.0] {
+            let run = simulate(&paired(ppm, true, 120.0));
+            let (changes, worst) = run.speed_changes(1.0);
+            let off = run.worst_ppm(10.0, ppm);
+            println!("{ppm} ppm, stamped: {changes} changes, {worst:.3} frames, {off:.1} ppm off");
+            assert_eq!((run.underruns, run.glitches, run.jumps), (0, 0, 0));
+            assert_eq!(changes, 0, "{ppm} ppm: up to {worst:.2} frames");
+            assert!(off < 15.0, "{ppm} ppm: {off:.1} ppm off");
+
+            let run = simulate(&paired(ppm, false, 120.0));
+            let (changes, worst) = run.speed_changes(1.0);
+            let off = run.worst_ppm(10.0, ppm);
+            println!("{ppm} ppm, not stamped: {changes} changes, {worst:.3} frames, {off:.1} off");
+            assert_eq!((run.underruns, run.glitches, run.jumps), (0, 0, 0));
+            assert_eq!(changes, 0, "{ppm} ppm: up to {worst:.2} frames");
+            // The arrivals alone: a spell of pairs moves the fill the loop reads by a packet, which
+            // it takes for a step once it has lasted; what it follows until then, and the jitter of
+            // the arrivals, stays below the least change of speed the detector counts at once.
+            assert!(off < 100.0, "{ppm} ppm: {off:.1} ppm off");
+        }
+    }
+
+    #[test]
+    fn a_lead_or_a_device_that_steps_does_not_move_the_pitch() {
+        for stamped in [true, false] {
+            for (case, gap, shifts, slips) in [
+                (
+                    "a packet's lead lost 50 ms after a pause, and won back",
+                    Some((40.0, 40.42)),
+                    vec![(40.47, 0.01), (60.0, -0.01)],
+                    vec![],
+                ),
+                (
+                    "the device 5 ms early, then 4 ms late",
+                    None,
+                    vec![],
+                    vec![(40.0, -0.005), (60.0, 0.004)],
+                ),
+            ] {
+                let mut scenario = paired(0.0, stamped, 90.0);
+                scenario.early_every = 0;
+                (scenario.gap, scenario.shifts, scenario.slips) = (gap, shifts, slips);
+                let run = simulate(&scenario);
+                let (changes, worst) = run.speed_changes(1.0);
+                let off = run.worst_ppm(10.0, 0.0);
+                let case = format!("{case}, stamped: {stamped}");
+                println!("{case}: {changes} changes, {worst:.3} frames, {off:.1} ppm off");
+                assert_eq!(
+                    (run.underruns, run.glitches, run.jumps),
+                    (0, 0, 0),
+                    "{case}: dry at {:?}",
+                    run.dry_at
+                );
+                assert_eq!(changes, 0, "{case}: up to {worst:.2} frames");
+                assert!(off < 30.0 + STROLL_PPM, "{case}: {off:.1} ppm off");
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_start_of_the_loop_catches_clocks_far_apart_before_the_ring_runs_dry() {
+        for stamped in [true, false] {
+            for (ppm, furthest) in [
+                (0.0, 24.0),
+                (30.0, 24.0),
+                (300.0, 96.0),
+                (1000.0, 200.0),
+                (4900.0, 400.0),
+            ] {
+                for ppm in [ppm, -ppm] {
+                    let run = simulate(&paired(ppm, stamped, 60.0));
+                    let (moved, lowest) = (run.moved(0.0), run.lowest(0.0));
+                    // Without stamps a spell of pairs is read as a packet more.
+                    let furthest = furthest + if stamped { 0.0 } else { 480.0 };
+                    let case = format!("{ppm} ppm, stamped: {stamped}");
+                    println!("{case}: the fill moved by {moved:.0}, the ring at least {lowest}");
+                    assert_eq!(
+                        (run.underruns, run.glitches, run.jumps),
+                        (0, 0, 0),
+                        "{case}"
+                    );
+                    assert!(moved < furthest, "{case}: the fill moved by {moved:.0}");
+                    assert!(lowest > 240, "{case}: the ring fell to {lowest}");
+                }
+            }
         }
     }
 

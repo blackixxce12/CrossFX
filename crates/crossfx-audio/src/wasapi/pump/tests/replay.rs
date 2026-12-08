@@ -74,6 +74,7 @@ fn one(dir: &str, from: f64, every: f64) {
         out: RefCell::new(Vec::new()),
         last: Cell::new(None),
         steepest: Cell::new(0.0),
+        line: RefCell::new(vec![(0.0, 0.0)]),
     };
     let silence = vec![0.0_f32; crate::RING_CAPACITY_FRAMES];
     let block = vec![1e-3_f32; 480];
@@ -210,10 +211,10 @@ fn one_burst_case() {
     if std::env::var("BURST").is_err() {
         return;
     }
-    let mut s = Scenario::new(0.0, 480, 480, 40.0);
-    s.burst_size = 6;
+    let mut s = Scenario::new(100.0, 144, 480, 60.0);
+    s.burst_size = 10;
     s.stamps = None;
-    s.gap = Some((20.0, 20.3));
+    s.gap = Some((40.0, 40.5));
     let run = simulate(&s);
     println!(
         "underruns {} jumps {:?} dry {:?}",
@@ -222,8 +223,8 @@ fn one_burst_case() {
     let mut last = 0.0;
     for seen in &run.seen {
         if seen.t - last
-            >= if (19.5..24.0).contains(&seen.t) {
-                0.1
+            > if (39.8..42.5).contains(&seen.t) {
+                0.05
             } else {
                 2.0
             }

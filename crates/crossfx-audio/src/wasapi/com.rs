@@ -1844,11 +1844,11 @@ impl CaptureStream {
     }
 
     /// Hand every packet waiting to `take`, oldest first, releasing each once it has been taken,
-    /// with how long ago its first frame was recorded when the stream says: `GetBuffer`'s
-    /// performance-counter position, against the counter read once before the first packet.
-    /// `None` for a packet whose stamp the stream marks wrong (`AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`)
-    /// or gives as nothing, and for one stamped later than now or more than a second ago: not
-    /// the packet's.
+    /// with how long ago its first frame was recorded when the stream says, in seconds
+    /// ([`stamp_age`]): `GetBuffer`'s performance-counter position, against the counter read once
+    /// before the first packet. Less than nothing for a stamp ahead of now, as a virtual device's
+    /// loopback gives them: when the device will play the packet. `None` for a packet whose stamp
+    /// the stream marks wrong (`AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR`) or gives as nothing.
     ///
     /// Real-time safe: a read of the counter, two calls into WASAPI per packet and the closure,
     /// no allocation.
@@ -1857,7 +1857,7 @@ impl CaptureStream {
     /// The `HRESULT` of a stream that has failed — `AUDCLNT_E_DEVICE_INVALIDATED` above all.
     pub(crate) fn drain(
         &self,
-        mut take: impl FnMut(Packet<'_>, Option<Duration>),
+        mut take: impl FnMut(Packet<'_>, Option<f64>),
     ) -> windows_core::Result<()> {
         self.drain_flagged(|packet, age, _| take(packet, age))
     }
@@ -1874,7 +1874,7 @@ impl CaptureStream {
     #[allow(unsafe_code)]
     pub(crate) fn drain_flagged(
         &self,
-        mut take: impl FnMut(Packet<'_>, Option<Duration>, bool),
+        mut take: impl FnMut(Packet<'_>, Option<f64>, bool),
     ) -> windows_core::Result<()> {
         let block_align = self.format.block_align();
         // The counter now, in the 100-nanosecond units the stamps come in.
@@ -1911,11 +1911,8 @@ impl CaptureStream {
                 return Ok(());
             }
             let age = now
-                .filter(|_| stamp > 0 && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
-                .map(|now| now - i128::from(stamp))
-                .filter(|age| (0..=10_000_000).contains(age))
-                .and_then(|age| u64::try_from(age * 100).ok())
-                .map(Duration::from_nanos);
+                .filter(|_| flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0)
+                .and_then(|now| stamp_age(now, stamp));
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
             let gap = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
             if silent || data.is_null() {
@@ -1931,6 +1928,14 @@ impl CaptureStream {
             unsafe { self.capture.ReleaseBuffer(frames) }?;
         }
     }
+}
+
+/// How long before `now` a packet stamped `stamp` was recorded, in seconds, both on the performance
+/// counter in 100-nanosecond units: less than nothing for a stamp ahead of now. `None` for a stamp
+/// of nothing, and for one more than a second off either way: not the packet's.
+fn stamp_age(now: i128, stamp: u64) -> Option<f64> {
+    let age = i32::try_from(now - i128::from(stamp)).ok()?;
+    (stamp > 0 && age.unsigned_abs() <= 10_000_000).then(|| f64::from(age) * 1e-7)
 }
 
 /// A shared-mode, event-driven render stream.
@@ -2265,6 +2270,21 @@ fn polls_after(error: &windows_core::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stamp_says_how_long_ago_or_how_far_ahead_and_never_by_more_than_a_second() {
+        let now = 1_812_125_007_427_i128;
+        let age = |stamp: i128| stamp_age(now, u64::try_from(stamp).expect("a stamp"));
+        assert_eq!(age(now), Some(0.0));
+        assert!(age(now - 100_000).is_some_and(|age| (age - 0.01).abs() < 1e-12));
+        assert!(age(now + 359_000).is_some_and(|age| (age + 0.035_9).abs() < 1e-12));
+        assert!(age(now - 10_000_000).is_some() && age(now + 10_000_000).is_some());
+        assert_eq!(age(now - 10_000_001), None);
+        assert_eq!(age(now + 10_000_001), None);
+        assert_eq!(age(0), None);
+        assert_eq!(stamp_age(5, 0), None);
+        assert_eq!(stamp_age(5, u64::MAX), None);
+    }
 
     #[test]
     fn a_volume_is_its_level_as_an_amplitude_and_nothing_when_muted_or_at_the_bottom() {

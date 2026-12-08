@@ -1148,8 +1148,8 @@ impl FarSide {
                     Packet::Samples(bytes) => (bytes.len() / align.max(1), Some(bytes)),
                     Packet::Silence(frames) => (frames, None),
                 };
-                // When its last frame was recorded, as the microphone's packets are read.
-                let recorded = age.map(|age| at - age.as_secs_f64() + frames as f64 / rate);
+                // As the microphone's packets are read.
+                let recorded = recorded_at(at, age, frames, rate, false);
                 fifo.arrived(at, recorded, frames, samples, gap);
             });
             if let Err(error) = taken {
@@ -1515,6 +1515,16 @@ fn holds_sound(bytes: &[u8]) -> bool {
         .any(|word| f32::from_le_bytes(*word) != 0.0)
 }
 
+/// When the last frame of a packet of `frames` frames at `rate` was recorded, on the lane's time line,
+/// from how long before `at` its first one was (`CaptureStream::drain`). A stamp ahead of now is the
+/// output lane's loopback's alone (`ahead`; `super::ring`, "Stamps ahead of their packets"): the
+/// microphone's lane and the echo canceller's far end pair two devices' frames by when they were
+/// recorded, and a frame that is here already was not recorded later.
+fn recorded_at(at: f64, age: Option<f64>, frames: usize, rate: f64, ahead: bool) -> Option<f64> {
+    age.filter(|&age| ahead || age >= 0.0)
+        .map(|age| at - age + frames as f64 / rate)
+}
+
 /// The loop's state: everything the stream thread keeps between two wakes.
 struct Pump {
     /// The ring and the render step (`super::pump`).
@@ -1684,7 +1694,7 @@ impl Pump {
         dsp: &mut LaneDsp,
         shared: &StreamShared,
         packet: Packet<'_>,
-        age: Option<Duration>,
+        age: Option<f64>,
         at: f64,
         muted: bool,
     ) {
@@ -1692,10 +1702,8 @@ impl Pump {
             Packet::Samples(bytes) => (bytes.len() / self.chain.block_align, holds_sound(bytes)),
             Packet::Silence(frames) => (frames, false),
         };
-        // When its last frame was recorded, from the stream's time stamp of its first
-        // (`CaptureStream::drain`).
-        let recorded = age
-            .map(|age| at - age.as_secs_f64() + frames as f64 / f64::from(self.lane.rate().max(1)));
+        let rate = f64::from(self.lane.rate().max(1));
+        let recorded = recorded_at(at, age, frames, rate, self.lane.is_loopback());
         let Some(fade_in) = self.lane.arrived(at, recorded, frames, sound) else {
             // Not run through the chain: its far end is taken all the same, so that the FIFO keeps
             // time, but not given to the canceller, whose two sides' counts stay equal.
@@ -1789,6 +1797,28 @@ struct Fade {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stamp_ahead_of_now_reaches_the_output_lane_alone() {
+        let near = |got: Option<f64>, want: f64| got.is_some_and(|got| (got - want).abs() < 1e-9);
+        for ahead in [true, false] {
+            // Recorded 10 ms ago, its last frame just now; and one half a packet ahead of that.
+            assert!(near(
+                recorded_at(5.0, Some(0.01), 480, 48_000.0, ahead),
+                5.0
+            ));
+            assert!(near(
+                recorded_at(5.0, Some(0.0), 480, 48_000.0, ahead),
+                5.01
+            ));
+            assert_eq!(recorded_at(5.0, None, 480, 48_000.0, ahead), None);
+        }
+        assert!(near(
+            recorded_at(5.0, Some(-0.02), 480, 48_000.0, true),
+            5.03
+        ));
+        assert_eq!(recorded_at(5.0, Some(-0.02), 480, 48_000.0, false), None);
+    }
 
     #[test]
     fn silence_is_told_from_sound_by_its_samples() {

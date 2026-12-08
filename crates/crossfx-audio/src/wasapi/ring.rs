@@ -217,6 +217,10 @@ pub(crate) const STEP_HOLD_SECONDS: f64 = 0.1;
 pub(crate) const STEP_JITTERS: f64 = 5.0;
 pub(crate) const JITTER_SECONDS: f64 = 2.0;
 
+/// How near where it was held a calm loop must find the fill after a pause to hold it there again,
+/// in seconds of audio.
+pub(crate) const RESUME_SECONDS: f64 = 0.000_5;
+
 /// The time constant of the low-pass that says where the fill stood, in seconds.
 pub(crate) const NEAR_SECONDS: f64 = 0.1;
 
@@ -628,8 +632,10 @@ impl PacketClock {
 /// packets"): the lead most of them come with.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Lead {
-    /// The lead the packets are read against, in seconds, once a stamp has been ahead.
-    of: Option<f64>,
+    /// The lead the packets are read against, in seconds: 0 for stamps that are not ahead.
+    of: f64,
+    /// A stamp has come since the lead was last forgotten.
+    known: bool,
     /// The last packets' leads.
     last: [f64; Self::WINDOW],
     /// How many of `last` are since the lead was last set, and where the next goes.
@@ -645,40 +651,53 @@ impl Lead {
     /// fewer are packets that came early with the one before, or late.
     const MOVED: usize = 12;
 
-    /// How far another lead is off, in seconds: the stamps move in milliseconds.
+    /// How far another lead is off, in seconds, and how far ahead a stamp is for there to be a
+    /// lead at all: a lead moves in milliseconds.
     pub(crate) const OFF: f64 = 0.001_5;
 
-    /// The lead the packets are read against; `None` for a capture side whose stamps have not been
-    /// ahead of their packets.
-    pub(crate) const fn of(&self) -> Option<f64> {
+    /// The lead the packets are read against; 0 for a capture side whose stamps are not ahead of
+    /// its packets.
+    pub(crate) const fn of(&self) -> f64 {
         self.of
+    }
+
+    /// Nothing has come for a while, and what delivers the packets may have started again with
+    /// another lead: the next packet alone says which.
+    pub(crate) const fn forget(&mut self) {
+        self.known = false;
     }
 
     /// A packet came `lead` seconds before its stamp's time. Returns by how much later than so far
     /// the packets are due from now on, in seconds: 0 unless the lead has moved.
     pub(crate) fn came(&mut self, lead: f64) -> f64 {
-        let Some(of) = self.of else {
-            if lead > Self::OFF {
-                (self.of, self.count, self.next) = (Some(lead), 0, 0);
-            }
-            return 0.0;
-        };
+        // One that came after its stamp's time is late, or the stamps have no lead.
+        let lead = lead.max(0.0);
+        if !std::mem::replace(&mut self.known, true) {
+            return self.set(lead);
+        }
         self.last[self.next] = lead;
         self.next = (self.next + 1) % Self::WINDOW;
         self.count = (self.count + 1).min(Self::WINDOW);
         let last = &mut self.last[..self.count];
         let (mut longer, mut shorter) = (0, 0);
         for lead in last.iter() {
-            longer += usize::from(lead - of > Self::OFF);
-            shorter += usize::from(of - lead > Self::OFF);
+            longer += usize::from(lead - self.of > Self::OFF);
+            shorter += usize::from(self.of - lead > Self::OFF);
         }
         if longer.max(shorter) < Self::MOVED {
             return 0.0;
         }
         last.sort_unstable_by(f64::total_cmp);
-        let moved = last[last.len() / 2];
-        (self.of, self.count, self.next) = (Some(moved), 0, 0);
-        of - moved
+        let median = last[last.len() / 2];
+        self.set(median)
+    }
+
+    /// Read the packets against `lead` from now on.
+    fn set(&mut self, lead: f64) -> f64 {
+        let before = self.of;
+        self.of = if lead > Self::OFF { lead } else { 0.0 };
+        (self.count, self.next) = (0, 0);
+        before - self.of
     }
 }
 
@@ -1371,7 +1390,15 @@ impl DriftControl {
     /// for one jump back ([`Self::jump_due`]), counted — a walk down would move the pitch by up to
     /// [`SLEW_PPM`] for seconds (module docs, "Jumps").
     pub(crate) fn reset(&mut self) {
-        self.filtered = None;
+        if let Some(filtered) = self.filtered.take()
+            && self.calm
+            && (filtered - self.set_point).abs() < LOCKED_SECONDS * self.rate
+        {
+            // A loop still learning the clocks' difference holds the fill by the error's share of
+            // the offset: it is what is known of the clocks too, and pauses that follow one
+            // another would otherwise have it learned again after each.
+            self.integral = (self.offset - self.fed).clamp(-MAX_OFFSET, MAX_OFFSET);
+        }
         self.away = (0.0, 0.0, 0.0);
         self.fed = 0.0;
         self.far_for = 0.0;
@@ -1403,10 +1430,15 @@ impl DriftControl {
         self.resumed = true;
     }
 
+    /// The loop's natural frequency at its age, with the fill near its set point.
+    fn settled_omega(&self) -> f64 {
+        let start = if self.calm { OMEGA_START } else { OMEGA_FAST };
+        OMEGA_SLOW + (start - OMEGA_SLOW) * (-self.age / ACQUIRE_SECONDS).exp()
+    }
+
     /// The loop's natural frequency with the low-passed fill `error` seconds off its set point.
     fn omega(&self, error: f64) -> f64 {
-        let start = if self.calm { OMEGA_START } else { OMEGA_FAST };
-        let omega = OMEGA_SLOW + (start - OMEGA_SLOW) * (-self.age / ACQUIRE_SECONDS).exp();
+        let omega = self.settled_omega();
         if !self.calm {
             return omega;
         }
@@ -1430,6 +1462,8 @@ impl DriftControl {
         if sum * off < 0.0 {
             (lasted, sum, seen) = (0.0, 0.0, 0.0);
         }
+        // Three observations at least, however far apart.
+        let dt = dt.min(STEP_HOLD_SECONDS / 2.5);
         self.away = (lasted + dt, sum + off, seen + 1.0);
         if self.away.0 < STEP_HOLD_SECONDS {
             return true;
@@ -1521,11 +1555,17 @@ impl DriftControl {
             // A ring primed, landed or come back from a quiet spell is held where it is found
             // when that is inside the region: half a packet's phase either way is no reason to
             // move the pitch. A ring cut back after a pause is held where it is found too, but
-            // inside the region, and so is its low-pass at first ([`Self::reset_resumed`]).
-            self.set_point = if std::mem::take(&mut self.resumed) {
-                fill.clamp(low, high)
-            } else {
-                fill
+            // inside the region, and so is its low-pass at first ([`Self::reset_resumed`]). A calm
+            // loop strolls there instead, from above the lift, and holds the fill where it did
+            // before when it is found near that: pauses that follow one another would otherwise
+            // hide a drift from it.
+            self.set_point = match (std::mem::take(&mut self.resumed), self.calm) {
+                (true, false) => fill.clamp(low, high),
+                (true, true) if (fill - self.set_point).abs() < RESUME_SECONDS * self.rate => {
+                    self.set_point
+                }
+                (true, true) => fill.max(self.lift),
+                (false, _) => fill,
             };
             self.filtered = Some(self.set_point);
             self.near = self.set_point;
@@ -1538,7 +1578,7 @@ impl DriftControl {
         // forward. A calm one walks no faster than a stroll, except up to the lift, comes and goes
         // smoothly, and takes the low-pass along, which need not learn what is known.
         let wanted = self.set_point.clamp(low, high);
-        let urgent = !self.calm || (wanted > self.set_point && wanted <= self.lift);
+        let urgent = !self.calm || self.set_point < self.lift;
         let pace = if urgent { SLEW_PPM } else { STROLL_PPM };
         let most = pace * 1e-6 * self.rate * dt;
         let step = (wanted - self.set_point) * (1.0 - (-dt / WALK_SECONDS).exp());
@@ -1571,7 +1611,15 @@ impl DriftControl {
         // The loop narrows only while it holds the fill: one still pulling a mismatch in keeps
         // the speed to finish.
         if !held && error.abs() < LOCKED_SECONDS {
+            let before = self.settled_omega();
             self.age += dt;
+            if self.calm {
+                // What the error's share of the offset loses as the loop narrows, the integral
+                // takes over: the offset stays what it is, rather than being learned again at
+                // the narrow loop's pace.
+                let lost = 2.0 * (before - self.settled_omega()) * error;
+                self.integral = (self.integral + lost).clamp(-MAX_OFFSET, MAX_OFFSET);
+            }
         }
         self.offset =
             (proportional * error + self.integral + self.fed).clamp(-MAX_OFFSET, MAX_OFFSET);
