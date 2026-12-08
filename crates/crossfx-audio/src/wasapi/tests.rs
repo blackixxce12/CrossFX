@@ -518,7 +518,12 @@ impl System for Fake {
     }
 
     fn is_played_to(&mut self, id: &str) -> Option<bool> {
-        let untold = self.mixer.lock().is_ok_and(|mixer| mixer.untold);
+        let mixer = self.mixer.lock().expect("the mixer");
+        let (untold, slow) = (mixer.untold, mixer.slow);
+        drop(mixer);
+        if slow > Duration::ZERO {
+            std::thread::sleep(slow);
+        }
         (!untold).then(|| self.playing.get(id).is_some_and(|pids| !pids.is_empty()))
     }
 

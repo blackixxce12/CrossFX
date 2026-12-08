@@ -232,10 +232,12 @@ its full level and lowers the slider of Windows by as much; from then on the sli
 The real device stays at its full level, so without CrossFX the sound there is much louder. Pause
 what plays BEFORE you close CrossFX, update or uninstall it or turn its processing off, and turn the
 volume down before you play on. After a crash, and from a program that plays straight to that device,
-the sound is that loud at once. "Leave it" keeps that device as it is until its volume is 50 % or
-more. Settings > Audio has "Level" too. It does nothing while another program plays straight to that
-device or while the original FxSound runs. A Bluetooth headset that sets its volume itself gets "Open
-Windows settings" in place of "Level": Windows does not know how loud such a headset really plays.
+the sound is that loud at once. When the sound comes back to a leveled device from another one, the
+slider of Windows goes down to where it last stood there, if it stands higher, and never up. "Leave
+it" keeps that device as it is until its volume is 50 % or more. Settings > Audio has "Level" too. It
+does nothing while another program plays straight to that device or while the original FxSound runs.
+A Bluetooth headset that sets its volume itself gets "Open Windows settings" in place of "Level":
+Windows does not know how loud such a headset really plays.
 
 SPATIAL SOUND
 
@@ -557,7 +559,9 @@ CrossFX выбрано то устройство вывода, на которо
 дальше он показывает правду. Настоящее устройство останется на полной громкости, поэтому без CrossFX
 звук на нём будет намного громче. Поставьте звук на паузу ДО того, как закрыть, обновить или удалить
 CrossFX либо выключить в нём обработку, и убавьте громкость, прежде чем продолжить. После сбоя CrossFX
-и в программах, которые играют прямо на этом устройстве, звук станет таким громким сразу. «Оставить
+и в программах, которые играют прямо на этом устройстве, звук станет таким громким сразу. Когда
+звук возвращается на выровненное устройство с другого, ползунок Windows опускается туда, где он стоял
+для этого устройства в последний раз, если сейчас он выше; вверх CrossFX его не двигает. «Оставить
 так» оставляет это устройство как есть, пока его громкость не станет 50 % или больше. Кнопка
 «Выровнять» есть и в «Настройки > Аудио». Она ничего не меняет, пока другая программа играет прямо на
 этом устройстве или работает оригинальный FxSound. Для Bluetooth-наушников, которые регулируют

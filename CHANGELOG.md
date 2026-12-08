@@ -31,9 +31,10 @@ it writes stays readable by 1.1.1: every new key is written only when it is set.
   volume is 50 % or more. **The real device stays at its full level, so without CrossFX the sound
   there is much louder:** pause what plays before you close CrossFX, update it or turn its
   processing off, and turn the volume down before you play on. After a crash, and from a program
-  that plays straight to that device, the sound is that loud at once. If you change the sound mode
-  while CrossFX plays to a leveled device, the new virtual device is lowered to the old one's
-  volume first. "Level" is the only thing CrossFX ever does to a real device's volume, and only
+  that plays straight to that device, the sound is that loud at once. CrossFX remembers where
+  Windows' slider stood for each leveled device: when the sound comes back to it from another
+  device, or in another sound mode, the slider goes down to that place first if it stands higher,
+  and never up. "Level" is the only thing CrossFX ever does to a real device's volume, and only
   when you press it. It does nothing while another program plays straight to that device, and says
   so, nor while the original FxSound runs. A Bluetooth headset that sets its volume itself gets
   "Open Windows settings" in place of "Level": Windows does not know how loud such a headset really

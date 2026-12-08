@@ -78,11 +78,26 @@ pub(crate) struct Levels {
 /// The real devices the user had levelled, and where the attenuation they had is now.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Levelled {
-    /// The real devices' endpoint IDs.
-    pub(crate) devices: Vec<String>,
-    /// The virtual endpoint the output lane last played from, and its level then, in decibels.
+    /// The real devices' endpoint IDs, each with the level in decibels the virtual device had when
+    /// the output lane last played there.
+    pub(crate) devices: Vec<(String, f32)>,
+    /// The virtual endpoint the output lane last played from, and the real one it played to,
+    /// levelled or not. Empty when not known.
     pub(crate) endpoint: String,
-    pub(crate) level: f32,
+    pub(crate) real: String,
+}
+
+impl Levelled {
+    /// The virtual device's last level for the real device `id`; `None` for one never levelled.
+    pub(crate) fn level(&self, id: &str) -> Option<f32> {
+        let device = self.devices.iter().find(|(device, _)| device == id);
+        device.map(|(_, level)| *level)
+    }
+
+    /// Whether the output lane last played from `endpoint` to `real`.
+    pub(crate) fn last_was(&self, endpoint: &str, real: &str) -> bool {
+        self.endpoint == endpoint && self.real == real
+    }
 }
 
 impl Levels {
@@ -219,19 +234,28 @@ pub(crate) fn parse(text: &str) -> Levels {
     let levelled = || -> Option<Levelled> {
         let entry = table.get(LEVELLED_TABLE)?.as_table()?;
         #[allow(clippy::cast_possible_truncation)]
-        let level = entry.get("level")?.as_float()? as f32;
-        let devices = entry.get("devices")?.as_array()?.iter();
-        (level.is_finite() && level <= 0.0).then(|| Levelled {
-            devices: devices
-                .filter_map(toml::Value::as_str)
-                .map(str::to_owned)
-                .collect(),
-            endpoint: entry
-                .get("endpoint")
-                .and_then(toml::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
-            level,
+        let decibels = |value: &toml::Value| {
+            let level = value.as_float()? as f32;
+            (level.is_finite() && level <= 0.0).then_some(level)
+        };
+        // The first builds of 1.1.2 kept one level for all the devices.
+        let one = entry.get("level").and_then(decibels);
+        let levels = entry.get("levels").and_then(toml::Value::as_array);
+        let devices = entry.get("devices")?.as_array()?.iter().enumerate();
+        let devices: Vec<_> = devices
+            .filter_map(|(at, device)| {
+                let own = levels.and_then(|levels| levels.get(at)).and_then(decibels);
+                Some((device.as_str()?.to_owned(), own.or(one)?))
+            })
+            .collect();
+        let id = |key: &str| {
+            let id = entry.get(key).and_then(toml::Value::as_str);
+            id.unwrap_or_default().to_owned()
+        };
+        (!devices.is_empty()).then(|| Levelled {
+            devices,
+            endpoint: id("endpoint"),
+            real: id("real"),
         })
     };
     Levels {
@@ -264,17 +288,22 @@ pub(crate) fn render(levels: &Levels) -> String {
         text.push_str(&toml::to_string(&outer).unwrap_or_default());
     }
     if let Some(levelled) = levels.levelled.as_ref() {
-        let devices = levelled.devices.iter().cloned().map(toml::Value::String);
+        let (devices, levels) = levelled
+            .devices
+            .iter()
+            .map(|(id, level)| {
+                (
+                    toml::Value::String(id.clone()),
+                    toml::Value::Float(f64::from(*level)),
+                )
+            })
+            .unzip();
         let mut entry = toml::Table::new();
-        entry.insert("devices".to_owned(), toml::Value::Array(devices.collect()));
-        entry.insert(
-            "endpoint".to_owned(),
-            toml::Value::String(levelled.endpoint.clone()),
-        );
-        entry.insert(
-            "level".to_owned(),
-            toml::Value::Float(f64::from(levelled.level)),
-        );
+        entry.insert("devices".to_owned(), toml::Value::Array(devices));
+        entry.insert("levels".to_owned(), toml::Value::Array(levels));
+        for (key, id) in [("endpoint", &levelled.endpoint), ("real", &levelled.real)] {
+            entry.insert(key.to_owned(), toml::Value::String(id.clone()));
+        }
         let mut outer = toml::Table::new();
         outer.insert(LEVELLED_TABLE.to_owned(), toml::Value::Table(entry));
         text.push_str(&toml::to_string(&outer).unwrap_or_default());
@@ -319,9 +348,12 @@ mod tests {
                 name: "Динамики (FxSound Audio Enhancer)".to_owned(),
             }),
             levelled: Some(Levelled {
-                devices: vec!["{0.0.0.00000000}.{a}".to_owned(), "b".to_owned()],
+                devices: vec![
+                    ("{0.0.0.00000000}.{a}".to_owned(), -23.97),
+                    ("b".to_owned(), 0.0),
+                ],
                 endpoint: "{0.0.0.00000000}.{v}".to_owned(),
-                level: -23.97,
+                real: "{0.0.0.00000000}.{s}".to_owned(),
             }),
         };
         assert_eq!(parse(&render(&levels)), levels);
@@ -366,6 +398,23 @@ mod tests {
             parse("[levelled]\ndevices = [\"a\"]\nlevel = nan\n"),
             Levels::default()
         );
+        // One device's level out of range is that device's alone; the file of 1.1.2's first builds,
+        // with one level for all, says nothing of the real device last played to.
+        for (text, devices) in [
+            (
+                "devices = [\"a\", \"b\"]\nlevels = [1.0, -6.0]",
+                vec![("b".to_owned(), -6.0)],
+            ),
+            (
+                "devices = [\"a\", \"b\"]\nendpoint = \"v\"\nlevel = -24.0",
+                vec![("a".to_owned(), -24.0), ("b".to_owned(), -24.0)],
+            ),
+        ] {
+            let kept = parse(&format!("[levelled]\n{text}\n")).levelled;
+            let kept = kept.expect(text);
+            assert_eq!(kept.devices, devices);
+            assert!(!kept.last_was("v", "a"));
+        }
         // Keys nobody wrote are left alone, as a later version's might be.
         assert_eq!(
             parse("version = 2\n[fxsound-other]\nscalar = 0.5\nname = \"x\"\nextra = true\n")

@@ -879,12 +879,15 @@ off, Windows' default is the real device at its full level, and what plays there
 was raised; so is a program that plays straight to it. The button's tooltip, the notice after it and
 the README say so.
 
-While CrossFX runs, the attenuation stands on one virtual device. `fxsound-level.toml` keeps the
-levelled devices and the virtual device's last level (table `levelled`, there only after a "Level").
-A lane that starts to a levelled device from another virtual one (another sound mode, the fallback to
-the cable, an FxSound endpoint made anew) lowers that one to the last level first, and never raises
-it; if it does not take the level, the lane does not follow it above that until its slider has been
-that low. A stream that starts while its virtual device's level cannot be read plays at the last
+While CrossFX runs, the attenuation stands on one virtual device. `fxsound-level.toml` keeps, for
+each levelled device, the level the virtual device had when the lane last played there, and the two
+devices the lane last played from and to (table `levelled`, there only after a "Level"). A lane that
+starts to a levelled device lowers the virtual one to that device's level first, and never raises it,
+unless the last lane had the same two devices: after another real device, for which Windows' slider
+may have been turned up, and after another virtual one (another sound mode, the fallback to the cable,
+an FxSound endpoint made anew). If the virtual device does not take the level or cannot be read, the
+lane does not follow it above that until its slider has been that low, and each start tries again. A
+stream that starts while its virtual device's level cannot be read plays at the last
 level known, and reads again on the engine's beat.
 
 Linux has no such notice: the engine does not follow the real sink's volume.

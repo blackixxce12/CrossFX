@@ -410,6 +410,8 @@ volume is 50 % or more. The real device stays at its full level, so without Cros
 is much louder: pause what plays **before** you close CrossFX, update or uninstall it or turn its
 processing off, and turn the volume down before you play on. After a crash, and from a program that
 plays straight to that device, the sound is that loud at once. If that worries you, use **Leave it**.
+When the sound comes back to a leveled device from another one, Windows' slider goes down to where it
+last stood there, if it stands higher, and never up.
 Level does nothing while another program plays straight to that device, and says so, nor while the
 original FxSound runs. A Bluetooth headset that sets its volume itself gets **Open Windows settings**
 in place of Level, because Windows does not know how loud such a headset really plays. Linux has no
