@@ -1387,14 +1387,13 @@ de-esser mode and de-reverb, which can ask for more than a preset does but never
 cancellation; the calibration; and the microphones' priority list, each with its own voice preset.
 `--noise-suppression` sets the level from a script.
 
-**Calibrate microphone…** on that page listens to the microphone before the chain touches it (all
-but the rumble that picks the high-pass, which is read from the spectrum after the running preset's
-chain): three seconds of the room, five of normal speech and two of loud speech, after a line asking
+**Calibrate microphone…** on that page listens to the microphone before the chain touches it: three
+seconds of the room, five of normal speech and two of loud speech, after a line asking
 you to pause any music or video. From the floor, the level and the peaks it proposes a high-pass, a
 gate, a compressor, makeup, a ceiling and a noise-suppression level, and *Apply* saves them as a
 voice preset of the microphone's own, named after it. Every microphone is held open and timed from
-its first sound that is not digital zeros: a headset is woken into its headset profile first, and on
-Windows nothing says which microphone is a Bluetooth one. One known to be a Bluetooth headset fails
+its first sound that is not digital zeros: a headset is woken into its headset profile first. A
+Bluetooth headset, known by its endpoint's bus on Windows and by its node's name on Linux, fails
 after five seconds without sound. Any other may have a gate that sends zeros until somebody speaks:
 it is measured after two and a half, less than the three the page asks the user to be quiet for, so
 that their first words are not taken for the room.
@@ -1406,12 +1405,28 @@ gain. The de-esser's threshold, an absolute level before the makeup, moves with 
 base preset's makeup less the makeup wanted before its limit, held to −60…0 dB; the high-pass is the
 larger of the base preset's and the measured one, and the result page shows the number that *Apply*
 writes. The gate is always on; `vad_gate`, with which the denoiser's voice probability holds it open,
-is set whenever the noise suppression proposed is not *Off*.
+is set whenever the noise suppression proposed, or the one pinned in Settings, is not *Off*. The
+gate stands 8 dB over the room, or 12 dB under the speech if that is lower, and never nearer than
+4 dB to the room as the gate hears it, behind the noise suppression: 3, 5 and 8 dB lower at *Mild*,
+*Medium* and *Strong*, the least they were measured to take off a steady noise. With a level pinned
+in Settings the weaker of the two counts, and the result page shows the pinned one.
+
+A microphone whose device says it is a headset's starts from Headset. The array in a laptop, on
+Windows an endpoint of that kind on the sound card's own bus, starts from Laptop Mic. Only where
+neither is known do the crest of the speech and the room choose. The high-pass goes to 120 Hz when
+more than a quarter of the silence's energy lies between 42 and 133 Hz. Clipping is counted on the
+samples as the device delivered them, before the echo canceller and the volume: those at full scale,
+and runs of five or more equal samples at the very top of the wave, which is how a converter that
+ran out looks behind a volume under 100 %.
 
 What no preset can put right has a sentence of its own, in one place over the buttons, and CrossFX
-never writes a microphone's level to carry it out: *The microphone is too quiet…* when the largest
+never writes a microphone's level to carry it out. *Sound was playing on the computer…* goes first,
+since the other numbers may be that sound's: something over −50 dBFS for 0.7 s of the silence or of
+the speech, in the output lane's meter or in what Windows' echo canceller hears, and neither on
+headphones nor on a device that is muted or at 0 %. It stops nothing: *Apply* and *Retry* are both
+there. The others are *The microphone is too quiet…* when the largest
 makeup leaves speech 6 dB or more under the target, *Loud speech is distorted…* when the loud
-phase clipped over its limit (this goes first, since a microphone that clips is not to be turned
+phase clipped over its limit (this goes before it, since a microphone that clips is not to be turned
 up), and, under *No speech was heard*, *If you did speak, raise the microphone's level…* when that
 phase stood at −38 dBFS or lower, since in a loud room more level does not help. On Windows the
 button *Open Windows settings* under it opens the microphone's own page, or the list of recording
@@ -1420,7 +1435,10 @@ is on the measured microphone, or on one of the same name once the measured ID h
 lane that already runs a calibrated preset of that name reloads it, whatever its microphone, so that
 it does not run numbers the file no longer has. Settings > Microphone shows the last calibration
 for that microphone. For another it shows the name of that one's own calibrated preset, or *Not
-calibrated yet* if it has none.
+calibrated yet* if it has none. The record keeps whether the capture was RAW (`capture_raw`) and the
+microphone's level in Windows (`device_level_db`). Once the capture is the other way, or the level
+more than 3 dB off, the line asks to calibrate again. A record without the keys is an older
+version's: one from before 1.1.0 was made with Windows' processing.
 
 ### Voice presets
 

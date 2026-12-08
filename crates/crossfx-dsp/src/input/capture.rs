@@ -231,7 +231,7 @@ mod tests {
         let mut engine = InputEngine::new(FS, 480, 1);
         engine.apply(params);
         let mut quiet: Vec<f32> = signal.iter().map(|x| x * 0.003 + offset).collect();
-        for (index, block) in quiet.chunks_exact_mut(480).enumerate() {
+        for (index, block) in quiet.chunks_mut(480).enumerate() {
             if index == 50 {
                 engine.reset_capture_stats();
             }
