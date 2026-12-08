@@ -7,10 +7,14 @@ What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas ar
 
 ## CrossFX 1.1.3
 
+If APO, the main thing in 1.2, is ready by the time all this is, there will be no 1.1.3: everything
+comes out together as 1.2.
+
 ### Soft stops
 
 When you seek, pause or reload a page, a browser may cut the sound off in the middle of a wave, and
-that is heard as a click. CrossFX will fade the last milliseconds out and the new sound in.
+that is heard as a click. CrossFX will let the sound die away in a few milliseconds and begin the
+next one without a jump.
 
 ### Small faults of 1.1.2 on Windows
 
@@ -22,6 +26,33 @@ that is heard as a click. CrossFX will fade the last milliseconds out and the ne
 - A microphone can be picked while no virtual cable is installed. CrossFX then records nothing and
   says that a cable is missing, but the list shows the microphone as if it were in use. It will stay
   at Off until there is a cable.
+
+### "Level" always in its place
+
+Settings > Audio on Windows will always have the row with the button "Level". Where there is nothing
+to level, the button is grey and the row says why.
+
+### Presets for applications on Windows
+
+On Linux a game, a browser and a player can each have a preset of their own at the same time.
+Windows gives CrossFX one sound for all programs, so there it starts with one preset at a time that
+follows the program you are listening to.
+
+### Calibration for speakers and headphones
+
+- A check of every channel with a test tone, and its level and balance set for each device.
+- Correction profiles for headphones from a public collection of measurements, if its licence allows
+  it.
+- With a microphone: the level and delay of each speaker, and the room's boom in the bass.
+
+### Smaller things
+
+- The rest of the improvements to the microphone calibration that 1.1.2 began.
+- A smoother visualizer. In our [comparison](docs/1.1.1-comparison.md) its slowest frames took
+  longer than the original's.
+- The language chosen from a list.
+- A review of the whole code, not only of what a version changes, and the small faults that have
+  been waiting in our lists.
 
 ## CrossFX 1.2
 
@@ -44,26 +75,11 @@ The driver stays the first choice where it is installed. The effect steps in whe
 and you can choose it yourself in Settings > Experimental. First tests on one PC went well; the mode
 itself is still to be built.
 
-### Calibration for speakers and headphones
+### A newer driver
 
-- A check of every channel with a test tone, and its level and balance set for each device.
-- Correction profiles for headphones from a public collection of measurements, if its licence allows
-  it.
-- With a microphone: the level and delay of each speaker, and the room's boom in the bass.
-
-### Presets for applications on Windows
-
-On Linux a game, a browser and a player can each have a preset of their own at the same time. We are
-looking for a safe way to do the same on Windows. The first step may be one preset at a time that
-follows the program you are listening to.
-
-### Under the hood
-
-- A review of the whole code, not only of what a version changes.
-- A newer build of FxSound LLC's driver once there is a signed one, with what was reported in
-  [#10](https://github.com/fxsound2/fxsound-driver/issues/10) and
-  [#12](https://github.com/fxsound2/fxsound-driver/issues/12).
-- The rest of the improvements to the microphone calibration that 1.1.2 begins.
+A newer build of FxSound LLC's driver once there is a signed one, with what was reported in
+[#10](https://github.com/fxsound2/fxsound-driver/issues/10) and
+[#12](https://github.com/fxsound2/fxsound-driver/issues/12).
 
 ## A driver of our own: wanted most, and in need of a signature
 
