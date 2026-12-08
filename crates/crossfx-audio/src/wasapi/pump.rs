@@ -447,11 +447,19 @@ impl LaneRing {
     /// packet is taken to have been due where the line has it, or when it came if that is later.
     /// Stamps that stay off are another lead, which [`Lead`] tells of within its window; those that
     /// are not by then are taken for what they say.
+    ///
+    /// Without a lead, a stamp ahead of now by up to about a packet is one of a packet that came early,
+    /// with the one before, and is taken for what it says: taken to be due now, the packet would pull
+    /// the line ahead, and the next would look like one after a lost packet.
     fn due_by(&mut self, stamp: Option<f64>, now: f64, length: f64) -> f64 {
-        let lead = self.lead.of();
-        let Some(at) = stamp.filter(|&at| lead > 0.0 || at <= now) else {
+        let Some(at) = stamp else {
             return now;
         };
+        if self.lead.of() <= 0.0 && at > now {
+            let early = off_by(length)..=length + 2.0 * Lead::OFF;
+            let came_early = self.is_loopback() && early.contains(&(at - now));
+            return if came_early { at } else { now };
+        }
         if !self.is_loopback() {
             return at;
         }
@@ -1465,7 +1473,8 @@ mod tests {
                 let recorded = stamps
                     .map(|jitter| (n + 1) as f64 * capture_every + jitter * noise(n, 4) + lead)
                     .map(|at| at + odd.filter(|odd| odd.0 == n).map_or(0.0, |odd| odd.1))
-                    .map(|at| if lead > 0.0 { at } else { at.min(now) });
+                    // As `super::super::stream::recorded_at` has it.
+                    .map(|at| if lane.is_loopback() { at } else { at.min(now) });
                 let sound = block.iter().any(|&sample| sample != 0.0);
                 if lane.arrived(now, recorded, packet, sound).is_some() {
                     // What the chain makes of the silence for packets lost before it, as
@@ -2218,6 +2227,29 @@ mod tests {
     }
 
     #[test]
+    fn packets_that_come_early_without_a_lead_have_no_silence_made_up() {
+        for lead in [0.0, 0.000_5, 0.001, 0.001_4] {
+            for ppm in [0.0, 30.0, -30.0] {
+                let mut scenario = paired(ppm, true, 60.0);
+                scenario.lead = lead;
+                let run = simulate(&scenario);
+                let (changes, worst) = run.speed_changes(1.0);
+                let off = run.worst_ppm(10.0, ppm);
+                let case = format!("a lead of {lead} s, {ppm} ppm");
+                println!("{case}: {} made up, {off:.1} ppm off", run.synthesized);
+                assert_eq!(
+                    (run.synthesized, run.underruns, run.glitches, run.jumps),
+                    (0, 0, 0, 0),
+                    "{case}"
+                );
+                assert_eq!(changes, 0, "{case}: up to {worst:.2} frames");
+                // Stamps a little ahead of now are read as the arrival, with its jitter: as above.
+                assert!(off < 100.0, "{case}: {off:.1} ppm off");
+            }
+        }
+    }
+
+    #[test]
     fn a_lead_or_a_device_that_steps_does_not_move_the_pitch() {
         for stamped in [true, false] {
             for (case, gap, shifts, slips) in [
@@ -2297,7 +2329,6 @@ mod tests {
             ] {
                 let mut scenario = paired(0.0, true, 15.0);
                 (scenario.lead, scenario.odd) = (lead, Some((500, by)));
-                scenario.early_every = if lead > 0.0 { 10 } else { 0 };
                 let run = simulate(&scenario);
                 let (changes, worst) = run.speed_changes(1.0);
                 let case = format!("a lead of {lead} s, one stamp {by} s off");
