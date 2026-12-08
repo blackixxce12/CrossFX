@@ -290,7 +290,7 @@ impl LaneDsp {
     pub(crate) fn meters(&self) -> Meters {
         match self {
             Self::Output(dsp) => dsp.engine.meters(),
-            Self::Input(dsp) => dsp.engine.meters(),
+            Self::Input(dsp) => dsp.current_meters(),
         }
     }
 
@@ -644,6 +644,38 @@ pub(crate) struct InputDsp {
     /// (`crate::wasapi`'s far end feeds it). See [`Echo`].
     #[cfg(windows)]
     echo: Option<Box<Echo>>,
+    /// What the canceller heard the computer play ([`Meters::far_end_peak`]).
+    #[cfg(windows)]
+    far_peak: FarPeak,
+}
+
+/// The far end's peak, held and decaying by the microphone's blocks: it falls too while no far end
+/// arrives.
+#[cfg(windows)]
+#[derive(Debug, Default)]
+struct FarPeak {
+    /// Since the microphone's last block.
+    new: f32,
+    held: f32,
+}
+
+#[cfg(windows)]
+impl FarPeak {
+    /// By one block of the microphone, usually ten milliseconds.
+    const DECAY: f32 = 0.85;
+    /// 180 dB under full scale, and out of the subnormals' way.
+    const NOTHING: f32 = 1.0e-9;
+
+    #[inline]
+    fn hear(&mut self, far: &[f32]) {
+        self.new = far.iter().fold(self.new, |peak, x| peak.max(x.abs()));
+    }
+
+    #[inline]
+    fn step(&mut self) {
+        let held = std::mem::take(&mut self.new).max(self.held * Self::DECAY);
+        self.held = if held < Self::NOTHING { 0.0 } else { held };
+    }
 }
 
 /// The Windows microphone lane's echo canceller, with the two endpoints it was built for.
@@ -712,6 +744,8 @@ impl InputDsp {
             tail: Tail::new(),
             #[cfg(windows)]
             echo: None,
+            #[cfg(windows)]
+            far_peak: FarPeak::default(),
         }
     }
 
@@ -719,6 +753,7 @@ impl InputDsp {
     /// the caller to drop where dropping is allowed: the stream thread before or after its loop.
     #[cfg(windows)]
     pub(crate) fn install_echo(&mut self, echo: Option<Box<Echo>>) -> Option<Box<Echo>> {
+        self.far_peak = FarPeak::default();
         std::mem::replace(&mut self.echo, echo)
     }
 
@@ -735,6 +770,7 @@ impl InputDsp {
     #[inline]
     pub(crate) fn analyze_far_end(&mut self, far: &[f32]) {
         if let Some(echo) = self.echo.as_mut() {
+            self.far_peak.hear(far);
             echo.presence.far(far);
             echo.canceller.analyze_render(far);
         }
@@ -755,6 +791,18 @@ impl InputDsp {
         let stats = echo.canceller.stats();
         echo.presence.set_lag(stats.delay_ms);
         Some((stats, echo.presence.verdict(), echo.caps_gain()))
+    }
+
+    /// The engine's meters, and what only the lane knows.
+    #[inline]
+    fn current_meters(&self) -> Meters {
+        let meters = self.engine.meters();
+        #[cfg(windows)]
+        let meters = Meters {
+            far_end_peak: self.far_peak.held,
+            ..meters
+        };
+        meters
     }
 
     /// What the echo canceller adds to the lane's latency, in frames: none without one.
@@ -865,11 +913,14 @@ impl InputDsp {
         }
     }
 
-    /// See [`OutputDsp::process_bytes`]. The echo canceller, when there is one, takes the block
-    /// first, as the microphone gave it ([`Echo`]).
+    /// See [`OutputDsp::process_bytes`]. Clipping is counted and the echo canceller, when there is
+    /// one, takes the block first, as the microphone gave it ([`Echo`]).
     #[inline]
     fn process_bytes(&mut self, block: &[u8], channels: usize) -> Option<&[f32]> {
         let scratch = decode(&mut self.scratch, block, channels)?;
+        self.engine.watch_capture(scratch, channels);
+        #[cfg(windows)]
+        self.far_peak.step();
         #[cfg(windows)]
         if let Some(echo) = self.echo.as_mut() {
             echo.presence.capture_in(scratch);
@@ -3038,5 +3089,69 @@ pub(crate) mod tests {
                 .and_then(|input| input.install_echo(None)),
         );
         assert_eq!(makeup(dsp), Some(12.0), "the preset's own without it");
+    }
+
+    #[test]
+    fn clipping_is_counted_on_what_the_microphone_gave_and_not_on_what_the_volume_made_of_it() {
+        let mut w = wired();
+        let dsp = &mut w.lanes.input;
+        dsp.set_volume(&[4.0; CHANNELS]);
+        for index in 0..20 {
+            run_block(dsp, index);
+        }
+        let meters = dsp.meters();
+        assert!(meters.capture_peak > 1.0, "{}", meters.capture_peak);
+        assert_eq!(meters.capture_clipped, 0);
+
+        dsp.set_volume(&[0.25; CHANNELS]);
+        dsp.refresh();
+        dsp.process_bytes(&full_scale_block(0), 2);
+        assert!(dsp.meters().capture_clipped > 0);
+    }
+
+    /// cal-3, cal-8: with a canceller in front, the clipped samples are still the microphone's, and
+    /// the meters carry what the computer plays, until it stops or the canceller goes.
+    #[cfg(windows)]
+    #[test]
+    fn the_meters_carry_the_far_end_and_the_clipping_in_front_of_the_canceller() {
+        use crossfx_aec::{AecConfig, EchoCanceller};
+
+        let mut w = wired();
+        let dsp = &mut w.lanes.input;
+        let input = dsp.as_input_mut().expect("the input lane");
+        let aec = EchoCanceller::new(AecConfig::new(48_000, 2, 1)).expect("a canceller");
+        drop(input.install_echo(Some(Box::new(Echo {
+            canceller: aec,
+            microphone: "mic".to_owned(),
+            far: "speakers".to_owned(),
+            formats: [(48_000, 2), (48_000, 1)],
+            presence: crate::wasapi::presence::Presence::new(48_000, 2, 48_000, 1, 910, 10),
+        }))));
+        let block: Vec<u8> = [1.0_f32; 960]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut far_end = |far: Option<f32>, blocks: usize| {
+            for _ in 0..blocks {
+                if let (Some(level), Some(input)) = (far, dsp.as_input_mut()) {
+                    input.analyze_far_end(&[-level; 480]);
+                }
+                dsp.refresh();
+                dsp.process_bytes(&block, 2);
+            }
+            dsp.meters()
+        };
+        let first = far_end(Some(0.2), 1);
+        assert_eq!(first.far_end_peak, 0.2);
+        assert_eq!(first.capture_clipped, 960);
+        assert!(far_end(Some(0.0), 10).far_end_peak < 0.05, "it stopped");
+        assert_eq!(far_end(Some(0.2), 1).far_end_peak, 0.2);
+        assert_eq!(far_end(None, 200).far_end_peak, 0.0, "nothing arrives");
+        far_end(Some(0.2), 1);
+        drop(
+            dsp.as_input_mut()
+                .and_then(|input| input.install_echo(None)),
+        );
+        assert_eq!(dsp.meters().far_end_peak, 0.0);
     }
 }

@@ -19,6 +19,7 @@
 //! latency while they run — 960 and 480 frames — and report it; nothing else delays the signal
 //! beyond the limiter's millisecond of look-ahead.
 
+mod capture;
 pub mod chain;
 pub mod compressor;
 pub mod deesser;

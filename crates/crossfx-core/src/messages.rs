@@ -684,8 +684,14 @@ pub struct Meters {
     pub capture_sum_squares: f64,
     /// Largest `|x|` since the reset.
     pub capture_peak: f32,
-    /// Samples with `|x| >= 0.999` since the reset.
+    /// Clipped samples since the reset, on the signal as the device delivered it: those with
+    /// `|x| >= 0.999`, and those in the flat tops of a wave cut off below that.
     pub capture_clipped: u64,
+    /// The share of the energy since the reset that is rumble, 42 to 133 Hz, `0.0..=1.0`.
+    pub capture_low_share: f32,
+    /// The peak of what the echo canceller hears the computer play, held and decaying, linear;
+    /// zero where the lane has none of its own in front of the chain. Not since the reset.
+    pub far_end_peak: f32,
     /// The quietest ten-millisecond block since the reset, RMS in dBFS, blocks of digital zeros
     /// left out; −100 until a block with anything in it has closed. The calibration wizard's
     /// floor: unlike `noise_floor_db` it starts afresh with the phase, so a room is not read
@@ -721,6 +727,8 @@ impl Default for Meters {
             capture_sum_squares: 0.0,
             capture_peak: 0.0,
             capture_clipped: 0,
+            capture_low_share: 0.0,
+            far_end_peak: 0.0,
             capture_floor_db: 0.0,
         }
     }
