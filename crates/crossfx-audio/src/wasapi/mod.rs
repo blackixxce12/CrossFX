@@ -640,8 +640,16 @@ fn run(config: Config) {
     let started = Instant::now();
     engine.start(started);
     let mut next_tick = started + SUPERVISOR_PERIOD;
+    // Only while a levelled device stands raised: a look between two beats, for a call that plays
+    // straight to it (`Engine::looks_straight`). Otherwise the loop wakes as often as ever.
+    let mut next_look = started + levelling::STRAIGHT_LOOK;
     loop {
-        let timeout = next_tick.saturating_duration_since(Instant::now());
+        let due = if engine.looks_straight() {
+            next_tick.min(next_look)
+        } else {
+            next_tick
+        };
+        let timeout = due.saturating_duration_since(Instant::now());
         let mut shutdown = false;
         crossbeam_channel::select! {
             recv(control) -> message => match message {
@@ -663,6 +671,13 @@ fn run(config: Config) {
             engine.event(event, Instant::now());
         }
         let now = Instant::now();
+        if now >= next_look {
+            // The beat below asks the same itself.
+            if now < next_tick && engine.looks_straight() {
+                engine.look_straight(now);
+            }
+            next_look = now + levelling::STRAIGHT_LOOK;
+        }
         engine.settle(now);
         if now >= next_tick {
             engine.tick(now);
@@ -3198,6 +3213,8 @@ impl<S: System> Engine<S> {
                     self.ask_recorders(now);
                     self.follow_recorders(now);
                 }
+                // Another process opened a session on the levelled device CrossFX has raised.
+                self.session_opened_on(&endpoint, now);
             }
             Event::StreamEnded {
                 direction,
@@ -3850,6 +3867,10 @@ impl<S: System> Engine<S> {
             }
             self.mark_enabled_lanes();
         }
+        if self.straight_watch_stale() {
+            // A levelled device raised, lowered or left: its sessions watched, or no longer.
+            self.watch_sessions();
+        }
         self.publish_devices();
         // The echo canceller's far device, against the endpoints as just read: a microphone
         // stream running with another is restarted by the input lane's rules below.
@@ -3890,7 +3911,14 @@ impl<S: System> Engine<S> {
             })
             .map(|endpoint| endpoint.id.clone())
             .collect();
+        // And the levelled device CrossFX has raised: a call program that opens a session there
+        // has it go down before it plays (`session_opened_on`).
+        let raised = self.raised_levelled();
+        let mut ids = ids;
+        ids.extend(raised.clone().filter(|id| !ids.contains(id)));
         self.sessions_watched = self.system.watch_sessions(&ids);
+        // Asked for, watched or refused: asked again only when it changes, or the endpoints do.
+        self.straight_watched(raised);
     }
 
     /// Watch who records from the input lane's cable ([`System::watch_recorders`]; module docs,

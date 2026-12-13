@@ -153,6 +153,11 @@ const NOT_NOW: i32 = -15;
 /// least: a call that pauses its stream a moment does not have it go up and down.
 const STRAIGHT_HOLD: Duration = Duration::from_secs(30);
 
+/// How often, between two beats, the loop asks whether another program plays straight to a
+/// levelled device CrossFX has raised ([`Engine::looks_straight`]): a call is heard too loud for no
+/// longer than this.
+pub(super) const STRAIGHT_LOOK: Duration = Duration::from_millis(50);
+
 /// For how many beats sound has to be heard of a device before its slider is what the user is used to
 /// there: three seconds, as [`crossfx_core::quiet_output::SOUND`].
 const LISTENED: u32 = 15;
@@ -223,6 +228,8 @@ pub(super) struct LaneGain {
     straight: Option<Instant>,
     /// CrossFX raised the levelled device the lane is on, and has not lowered it since.
     raised: bool,
+    /// The raised levelled device whose sessions are watched ([`Engine::raised_levelled`]).
+    watched: Option<String>,
 }
 
 impl LaneGain {
@@ -1315,7 +1322,7 @@ impl<S: System> Engine<S> {
             return;
         };
         if self.lanes.output.stream.is_none()
-            || self.played_straight_while_up(&capture, &render, now)
+            || self.played_straight_while_up(&capture, &render, now, false)
         {
             return;
         }
@@ -1363,8 +1370,15 @@ impl<S: System> Engine<S> {
     /// leaves on the real device — and it has been given back for that: lowered first, then the lane
     /// makes up, as when a playback default goes there ([`Self::default_goes_to`]). Asked on every
     /// beat, so heard a beat late at most. It goes up again only in a silence nobody plays to it in,
-    /// and not within [`STRAIGHT_HOLD`].
-    fn played_straight_while_up(&mut self, capture: &str, render: &str, now: Instant) -> bool {
+    /// and not within [`STRAIGHT_HOLD`]. `opened`: another process has just opened a session there
+    /// ([`Self::session_opened_on`]), which goes down at once, before that session plays.
+    fn played_straight_while_up(
+        &mut self,
+        capture: &str,
+        render: &str,
+        now: Instant,
+        opened: bool,
+    ) -> bool {
         let up = self
             .levelled_device(render)
             .is_some_and(|device| device.stands > device.level + SAME);
@@ -1378,18 +1392,74 @@ impl<S: System> Engine<S> {
             || tried
             || self.lane_gain.held.is_some()
             || self.lane_gain.left
-            || self.system.is_played_to(render) != Some(true)
+            || (!opened && self.system.is_played_to(render) != Some(true))
         {
             return false;
         }
         let label = self.label_of(render);
-        log::info!("output lane: another program plays straight to {label}: it goes down");
+        let what = if opened {
+            "opens a session on"
+        } else {
+            "plays straight to"
+        };
+        log::info!("output lane: another program {what} {label}: it goes down");
         self.lane_gain.straight = Some(now);
         self.remember_lane_level();
         self.lower(render);
         self.make_up_with_the_slider(capture, render);
         self.follow_volume(DeviceDirection::Output);
         true
+    }
+
+    /// The levelled device CrossFX has raised and the lane plays to, while
+    /// [`Self::played_straight_while_up`] may lower it: its sessions are watched, and the loop looks
+    /// at it between two beats ([`Self::looks_straight`]).
+    pub(super) fn raised_levelled(&self) -> Option<String> {
+        let (_, render) = self.lane_gain.on.as_ref()?;
+        let up = self
+            .levelled_device(render)
+            .is_some_and(|device| device.stands > device.level + SAME);
+        (up && self.lane_gain.raised
+            && self.lane_gain.make_up.is_none()
+            && self.lanes.output.stream.is_some())
+        .then(|| render.clone())
+    }
+
+    /// Whether the loop wakes every [`STRAIGHT_LOOK`] between two beats too, for
+    /// [`Self::look_straight`] alone: only while a levelled device stands raised.
+    pub(crate) fn looks_straight(&self) -> bool {
+        self.raised_levelled().is_some()
+    }
+
+    /// Between two beats: whether another program plays straight to the raised levelled device, and
+    /// nothing else ([`Self::played_straight_while_up`]).
+    pub(crate) fn look_straight(&mut self, now: Instant) {
+        if let Some((capture, render)) = self.lane_gain.on.clone()
+            && self.lanes.output.stream.is_some()
+        {
+            self.played_straight_while_up(&capture, &render, now, false);
+        }
+    }
+
+    /// Whether the sessions watched are not those [`Self::raised_levelled`] asks for.
+    pub(super) fn straight_watch_stale(&self) -> bool {
+        self.raised_levelled() != self.lane_gain.watched
+    }
+
+    /// The raised levelled device whose sessions are now watched, if any.
+    pub(super) fn straight_watched(&mut self, id: Option<String>) {
+        self.lane_gain.watched = id;
+    }
+
+    /// Another process opened a session on `endpoint` ([`Event::Session`](super::Event::Session)):
+    /// the raised levelled device goes down at once, before that session plays.
+    pub(super) fn session_opened_on(&mut self, endpoint: &str, now: Instant) {
+        if let Some((capture, render)) = self.lane_gain.on.clone()
+            && render == endpoint
+            && self.lanes.output.stream.is_some()
+        {
+            self.played_straight_while_up(&capture, &render, now, true);
+        }
     }
 
     /// The lane makes up for the real device `render` as it stands; one not to be read may be up.

@@ -3,7 +3,7 @@
 
 use crossfx_core::quiet_output::{Found, Levelled};
 
-use super::super::levelling::{EndpointLevel, LevelWrite, TOLERANCE, plan};
+use super::super::levelling::{EndpointLevel, LevelWrite, STRAIGHT_LOOK, TOLERANCE, plan};
 use super::*;
 
 const BEAT: Duration = Duration::from_millis(200);
@@ -1139,6 +1139,108 @@ fn a_call_outlives_a_kill_and_a_click_during_it_does_nothing() {
     desk.play(1.0, 0.3);
     assert_eq!(desk.outcomes(), [Levelled::InUse]);
     assert!(desk.written().is_empty());
+}
+
+/// Review C, au5-1c: while the levelled device stands raised, the loop also looks every
+/// [`STRAIGHT_LOOK`] between two beats, and only for that: a call that starts between two beats is
+/// lowered at the next look, the lane making up. Nothing looks between beats without a raised
+/// levelled device.
+#[test]
+fn a_call_that_starts_between_two_beats_is_lowered_at_the_next_look() {
+    let mut h = harness();
+    h.start();
+    assert!(
+        !h.engine.looks_straight(),
+        "nothing levelled: no look between beats"
+    );
+    let mut desk = Desk::new(100.0, 20.0);
+    desk.play(2.0, 0.3);
+    assert!(!desk.h.engine.looks_straight(), "not levelled yet");
+    let (mut desk, _) = levelled();
+    let heard = desk.heard();
+    assert!(
+        desk.h.engine.looks_straight(),
+        "raised: looked at between beats"
+    );
+    desk.play(2.0, 0.3);
+    desk.loudest();
+    // The call starts just after a beat: the next look, not the next beat, has the device down.
+    desk.h.fake().playing.insert(speakers().id, vec![77]);
+    desk.h.now += STRAIGHT_LOOK;
+    desk.h.engine.look_straight(desk.h.now);
+    desk.h.engine.settle(desk.h.now);
+    desk.mixer().listen();
+    assert!(
+        near(desk.level(&speakers().id).master, -23.97),
+        "within a look"
+    );
+    assert!(near(desk.heard(), heard));
+    assert!(desk.loudest() <= heard + TOLERANCE);
+    assert!(
+        !desk.h.engine.looks_straight(),
+        "down: no look between beats"
+    );
+    // Held through the call and the hold, as when a beat saw it.
+    desk.play(20.0, 0.0);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+    desk.h.fake().playing.clear();
+    desk.play(15.0, 0.0);
+    assert_eq!(desk.level(&speakers().id).master, 0.0, "up after the hold");
+    assert!(near(desk.heard(), heard));
+    assert!(
+        desk.h.engine.looks_straight(),
+        "raised again: looked at again"
+    );
+}
+
+/// Review C, au5-1c: the raised levelled device's sessions are watched, and one another program
+/// opens there has it lowered at once, before that session plays. One opened that never plays keeps
+/// it down only for the hold; the watch goes with the device's being raised, and with its levelling.
+#[test]
+fn a_session_opened_on_the_raised_device_has_it_lowered_before_it_plays() {
+    let (mut desk, _) = levelled();
+    let heard = desk.heard();
+    assert!(
+        desk.h.fake().watched.contains(&speakers().id),
+        "watched while raised"
+    );
+    desk.play(2.0, 0.3);
+    desk.loudest();
+    // A session opened there, nothing played yet.
+    desk.h.event(Event::Session(speakers().id));
+    desk.mixer().listen();
+    assert!(
+        near(desk.level(&speakers().id).master, -23.97),
+        "down before it plays"
+    );
+    assert!(near(desk.heard(), heard));
+    assert!(desk.loudest() <= heard + TOLERANCE);
+    assert!(
+        !desk.h.fake().watched.contains(&speakers().id),
+        "down: not watched"
+    );
+    // It never plays: down through the hold, up in a silence after it.
+    desk.play(20.0, 0.0);
+    assert!(near(desk.level(&speakers().id).master, -23.97), "held");
+    desk.play(15.0, 0.0);
+    assert_eq!(desk.level(&speakers().id).master, 0.0, "up after the hold");
+    assert!(near(desk.heard(), heard));
+    assert!(desk.loudest() <= heard + TOLERANCE);
+    assert!(
+        desk.h.fake().watched.contains(&speakers().id),
+        "raised: watched again"
+    );
+    // A session on another endpoint changes nothing.
+    desk.h.event(Event::Session(headphones().id));
+    assert_eq!(desk.level(&speakers().id).master, 0.0);
+    // Its levelling stopped: no longer watched, nor looked at between beats.
+    desk.h.send(UiToAudio::StopLevelling(speakers().id));
+    desk.play(1.0, 0.3);
+    assert!(
+        !desk.h.fake().watched.contains(&speakers().id),
+        "left: not watched"
+    );
+    assert!(!desk.h.engine.looks_straight());
 }
 
 #[test]
