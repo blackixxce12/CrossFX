@@ -1458,7 +1458,7 @@ mod tests {
                     ("the footer's pair", vec![BACK, NEXT]),
                 ];
                 for (what, keys) in &button_rows {
-                    let used: f32 = keys.iter().map(|key| button(*key)).sum::<f32>()
+                    let used: f32 = keys.iter().map(|key| button(key)).sum::<f32>()
                         + layout::GAP * (keys.len() as f32 - 1.0);
                     if used > across {
                         problems.push(format!("{code}: {what} need {used:.0} in {across:.0}"));
