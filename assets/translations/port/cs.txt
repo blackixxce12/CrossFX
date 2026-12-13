@@ -478,3 +478,4 @@ countries: cz
 "%s is a virtual device: there is nothing to level." = "„%s“ je virtuální zařízení: není co vyrovnávat."
 "%s sets its volume itself." = "Zařízení „%s“ si hlasitost řídí samo."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Ke zpracování mikrofonu potřebuje CrossFX virtuální kabel, například VB-CABLE."
+"Heard with the neighbouring bands: %s dB" = "Slyšet je spolu se sousedními pásmy: %s dB"

@@ -20,8 +20,8 @@
 //!
 //! Behind them the parent paints the response curve: a per-segment polyline through the band
 //! values plus a closed polygon filled with a vertical `EqStart → EqEnd` gradient
-//! (`FxEqualizer.cpp:350-393`). Here the same stroke and fill draw the equalizer's real frequency
-//! response instead (see below).
+//! (`FxEqualizer.cpp:350-393`). Here the same stroke and fill draw a curve through the same values
+//! that has the filters' own shape between them (see below).
 //!
 //! ## Why the geometry looks arbitrary
 //!
@@ -39,14 +39,17 @@
 //!   JUCE 8 px of every boundary belongs to two sliders and the later child wins. Here the
 //!   interactive width is clamped to the column (`docs/spec/04-equalizer-visualizer.md`, open
 //!   question 4), so a click always lands on the band it looks like it lands on.
-//! * **The curve is the response the equalizer runs** (0.4.0 audit R8). The original joins the
-//!   band values with straight lines, so the filter width changed what you heard and not what you
-//!   saw, and neighbouring boosts that add up drew as if they did not. Here the curve is the
+//! * **The curve goes through every thumb, and the filters shape it in between.** The original
+//!   joins the band values with straight lines, so the filter width changed what you heard and not
+//!   what you saw (0.4.0 audit R8). From 0.4.0 to 1.1.2 the curve was the response itself; since
+//!   neighbouring bands add up it passed by the thumbs, which read as a fault. Now it is the
 //!   magnitude response of the very filter designs the audio thread installs
 //!   ([`crossfx_dsp::eq::GraphicEq::response_db`]), at the device's rate and the filter width in
-//!   force, sampled about [`RESPONSE_POINTS`] times across the panel. Each fader still stands at
-//!   its band's centre frequency; between two faders the frequency runs geometrically. The points
-//!   are worked out only when the bands, the width, the band count or the rate change
+//!   force, less what the neighbours add at each band ([`through_the_bands`]), so a narrower width
+//!   still draws narrower peaks. What is heard at a band, its tooltip says ([`HEARD_TIP`]). The
+//!   curve is sampled about [`RESPONSE_POINTS`] times across the panel. Each fader stands at its
+//!   band's centre frequency; between two faders the frequency runs geometrically. The points are
+//!   worked out only when the bands, the width, the band count or the rate change
 //!   ([`ResponseCache`]), never per frame.
 //! * **Solo on Ctrl+Alt+drag** (`docs/spec/00-architecture.md` D-19). `FxEqualizer.cpp:123-210`
 //!   walks every other band down to −10 dB while you Alt+drag one. Alt+drag moves windows on
@@ -80,7 +83,7 @@ use crate::assets::{AssetCache, FxImage};
 use crate::state::{EqSolo, UiAction, UiResponse, UiState};
 use crate::theme::{self, FxColor, Palette};
 use crate::widgets::slider;
-use crossfx_core::i18n::tr;
+use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::{ThemeMode, WindowsLook};
 use egui::{
     Align2, Color32, CornerRadius, Id, Mesh, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2, pos2, vec2,
@@ -160,6 +163,11 @@ pub const SOLO_FLOOR_DB: f32 = -(MAX_GAIN_DB - 2.0);
 pub const SOLO_STEPS_PER_SECOND: f64 = 30.0;
 /// What every band's tooltip adds about the solo, under the reset line.
 pub const SOLO_TIP: &str = "Ctrl+Alt+drag to hear this band alone";
+/// What a band's tooltip adds when its neighbours change what is heard there: the gain they come to
+/// together.
+pub const HEARD_TIP: &str = "Heard with the neighbouring bands: %s dB";
+/// The least the neighbours must add for [`HEARD_TIP`] to be worth a line, in dB.
+const HEARD_FROM_DB: f32 = 0.5;
 /// About how many points the response curve is drawn through; the exact count puts a point on
 /// every band's centre (0.4.0 audit R8).
 pub const RESPONSE_POINTS: usize = 200;
@@ -541,12 +549,12 @@ fn axis_hz(centres_hz: &[f32]) -> Vec<f32> {
     }
 }
 
-/// The equalizer's frequency response as the window draws it (0.4.0 audit R8).
+/// The equalizer's frequency response, sampled where the window draws its curve (0.4.0 audit R8).
 ///
 /// The curve is built from what the audio thread would be sent — the bands and the filter width
 /// through `DspParams::sanitise`, the same clamps and fallbacks — and designed by the audio
 /// thread's own [`crossfx_dsp::eq::GraphicEq`] at `sample_rate` (the device's; `0` leaves it at
-/// 48 kHz, as a fresh engine does), so what is drawn is the magnitude of the very sections that
+/// 48 kHz, as a fresh engine does), so this is the magnitude of the very sections that
 /// run: the Q the band count gives, the filter width, the design's own limits on Q at low
 /// frequencies and small gains, a band at 0 dB or past Nyquist left out.
 ///
@@ -647,7 +655,70 @@ pub fn band_polyline(
         .collect()
 }
 
-/// The response curve, worked out only when what it is drawn from changes.
+/// `response` ([`response_curve`]) bent to go through every band's gain, and what was taken out of
+/// it at each band: what the other bands add there, in dB.
+///
+/// Between two bands that amount runs along a monotone cubic, which has no bump of its own, so the
+/// curve keeps the shape the filters give it.
+#[must_use]
+pub fn through_the_bands(
+    mut response: Vec<ResponsePoint>,
+    gains_db: &[f32],
+    num_bands: usize,
+) -> (Vec<ResponsePoint>, Vec<f32>) {
+    let count = num_bands.min(gains_db.len());
+    let per_band = response.len().saturating_sub(1) / count.saturating_sub(1).max(1);
+    let added: Vec<f32> = gains_db
+        .iter()
+        .take(count)
+        .enumerate()
+        .filter_map(|(band, &gain)| {
+            let heard = response.get(band * per_band)?.db;
+            Some(if gain.is_finite() { heard - gain } else { 0.0 })
+        })
+        .collect();
+    let rise = |band: usize| added[band + 1] - added[band];
+    let slopes: Vec<f32> = (0..added.len())
+        .map(|band| {
+            let before = band.checked_sub(1).map(rise);
+            let after = (band + 1 < added.len()).then(|| rise(band));
+            match (before, after) {
+                (Some(a), Some(b)) if a * b > 0.0 => 2.0 * a * b / (a + b),
+                (Some(only), None) | (None, Some(only)) => only,
+                _ => 0.0,
+            }
+        })
+        .collect();
+    for (at, point) in response.iter_mut().enumerate() {
+        let band = at.checked_div(per_band).unwrap_or(0);
+        let t = (at - band * per_band) as f32 / per_band.max(1) as f32;
+        let here = added.get(band).copied().unwrap_or(0.0);
+        point.db -= match added.get(band + 1) {
+            Some(&next) if t > 0.0 => {
+                let rest = 1.0 - t;
+                rest * rest * ((1.0 + 2.0 * t) * here + t * slopes[band])
+                    + t * t * ((3.0 - 2.0 * t) * next - rest * slopes[band + 1])
+            }
+            _ => here,
+        };
+    }
+    (response, added)
+}
+
+/// What `gain_db` comes to at its band once the others have added `added_db`, for the band's
+/// tooltip; nothing while they hardly add anything.
+#[must_use]
+pub fn heard_tip(gain_db: f32, added_db: f32) -> Option<String> {
+    let heard = ((gain_db + added_db) * 10.0).round() / 10.0;
+    let heard = if heard == 0.0 {
+        "0.0".to_owned()
+    } else {
+        format!("{heard:+.1}")
+    };
+    (added_db.abs() >= HEARD_FROM_DB).then(|| tr_args(HEARD_TIP, &[&heard]))
+}
+
+/// The curve, worked out only when what it is drawn from changes.
 ///
 /// A frame compares the band count, the rate, the width and every centre and gain with what the
 /// points were worked out from — a few dozen integers, no allocation — and only a difference
@@ -659,6 +730,8 @@ pub struct ResponseCache {
     /// every centre and every gain.
     key: Vec<u32>,
     points: Vec<ResponsePoint>,
+    /// What the other bands add at each band, in dB ([`through_the_bands`]).
+    added: Vec<f32>,
     computations: u64,
 }
 
@@ -684,11 +757,18 @@ impl ResponseCache {
                 .chain(gains_db.iter().map(|db| db.to_bits()))
         };
         if self.computations == 0 || !self.key.iter().copied().eq(key()) {
-            self.points = response_curve(layout, centres_hz, gains_db, filter_q, sample_rate);
+            let response = response_curve(layout, centres_hz, gains_db, filter_q, sample_rate);
+            (self.points, self.added) = through_the_bands(response, gains_db, layout.num_bands);
             self.key = key().collect();
             self.computations += 1;
         }
         &self.points
+    }
+
+    /// What the other bands add at `band` in the curve last worked out, in dB.
+    #[must_use]
+    pub fn added(&self, band: usize) -> f32 {
+        self.added.get(band).copied().unwrap_or(0.0)
     }
 
     /// How many times the curve has been worked out.
@@ -1185,6 +1265,19 @@ impl<'a> EqualizerWidget<'a> {
                     can_solo,
                 )
             {
+                // What is heard there with the neighbours, which the curve no longer shows: while
+                // the equalizer plays, and each band stands at the frequency it is drawn at.
+                let heard = (powered
+                    && state.eq_on
+                    && state.lane_tips_shown()
+                    && !state.windows_look(WindowsLook::CurveThroughBands)
+                    && state
+                        .eq_bands
+                        .windows(2)
+                        .all(|pair| pair[0].center_hz < pair[1].center_hz))
+                .then(|| heard_tip(*gain, interaction.response.added(band)))
+                .flatten();
+                let tip = heard.map_or_else(|| tip.clone(), |heard| format!("{tip}\n{heard}"));
                 let _ = band_response.on_hover_text(tip);
             }
         }
@@ -1202,8 +1295,8 @@ impl<'a> EqualizerWidget<'a> {
         };
 
         let centres: Vec<f32> = state.eq_bands.iter().map(|band| band.center_hz).collect();
-        // At «Like the original FxSound LLC» = Interface and above the original's straight line
-        // through the bands, not the response that plays ([`WindowsLook::CurveThroughBands`], R8).
+        // At «Like the original FxSound LLC» = Interface and above the original's straight lines
+        // from band to band, without the filters' shape ([`WindowsLook::CurveThroughBands`], R8).
         let curve = if state.windows_look(WindowsLook::CurveThroughBands) {
             curve_points(&layout, &band_polyline(&layout, &centres, &gains))
         } else {
@@ -2604,12 +2697,97 @@ mod tests {
             .curve(&five, &centres(5), &gains[..5], 2.0, 44_100)
             .to_vec();
         assert_eq!(cache.computations(), 6, "the band count");
-        assert_eq!(
-            curve,
-            response_curve(&five, &centres(5), &gains[..5], 2.0, 44_100)
-        );
+        let response = response_curve(&five, &centres(5), &gains[..5], 2.0, 44_100);
+        assert_eq!(curve, through_the_bands(response, &gains[..5], 5).0);
         let _ = cache.curve(&five, &centres(5), &gains[..5], 2.0, 44_100);
         assert_eq!(cache.computations(), 6);
+    }
+
+    /// The curve drawn for `gains` at `hz`, and what the neighbours add at each band.
+    fn drawn(hz: &[f32], gains: &[f32], filter_q: f32) -> (Vec<ResponsePoint>, Vec<f32>) {
+        let layout = EqLayout::new(gains.len());
+        let response = response_curve(&layout, hz, gains, filter_q, 48_000);
+        through_the_bands(response, gains, gains.len())
+    }
+
+    /// A shipped preset with every kind of neighbour: Competitive FPS.
+    const FPS_HZ: [f32; 10] = [
+        60.0, 120.0, 220.0, 400.0, 700.0, 1400.0, 2500.0, 4000.0, 6500.0, 12_000.0,
+    ];
+    const FPS_DB: [f32; 10] = [-8.0, -6.0, -3.0, 0.0, 0.0, 2.0, 4.0, 3.0, 0.0, -2.0];
+
+    #[test]
+    fn the_curve_goes_through_every_thumb_whatever_the_bands() {
+        // A curve that passes by its thumbs reads as a fault (1.1.3).
+        let check = |hz: &[f32], gains: &[f32], filter_q: f32| {
+            let layout = EqLayout::new(gains.len());
+            let (curve, _) = drawn(hz, gains, filter_q);
+            for (band, gain) in gains.iter().enumerate() {
+                let x = layout.center_x(band);
+                let point = curve.iter().find(|point| point.x == x);
+                let db = point.expect("a point on every band").db;
+                assert!((db - gain).abs() < 1e-3, "{gains:?} band {band}: {db}");
+            }
+            assert!(curve.iter().all(|point| point.db.is_finite()));
+        };
+        for count in BAND_COUNTS {
+            for filter_q in [0.5, 1.0, 3.0] {
+                for seed in 0..20_usize {
+                    let gains: Vec<f32> = (0..count)
+                        .map(|band| ((band * 7 + seed * 5 + band * band * seed) % 25) as f32 - 12.0)
+                        .collect();
+                    check(&centres(count), &gains, filter_q);
+                }
+            }
+        }
+        check(&FPS_HZ, &FPS_DB, 1.0);
+        // Bass - ambience (Quizal): two bands at all but the same frequency, 6 dB apart.
+        check(
+            &[
+                62.5, 157.0, 292.0, 540.0, 1000.0, 1010.0, 1862.0, 3439.0, 6360.0, 11_768.0,
+            ],
+            &[10.0, 6.0, -3.0, 6.0, -6.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            1.0,
+        );
+        check(&[1000.0], &[3.0], 1.0);
+        assert!(through_the_bands(Vec::new(), &[], 0).0.is_empty());
+    }
+
+    #[test]
+    fn the_filter_width_still_shapes_the_curve_between_the_thumbs() {
+        let between = |filter_q: f32| {
+            let (curve, _) = drawn(&centres(10), &[6.0; 10], filter_q);
+            let per_band = (curve.len() - 1) / 9;
+            curve[4 * per_band + per_band / 2].db
+        };
+        let (wide, narrow) = (between(1.0), between(3.0));
+        assert!(wide - narrow > 1.0, "{wide} and {narrow}");
+        // A lone band stays a bell: the line beside it neither swings nor sinks below the others.
+        let mut gains = [0.0; 10];
+        gains[4] = 12.0;
+        let (curve, _) = drawn(&centres(10), &gains, 1.0);
+        let per_band = (curve.len() - 1) / 9;
+        for (at, point) in curve.iter().enumerate() {
+            if !(3 * per_band..=5 * per_band).contains(&at) {
+                assert!(point.db.abs() < 1.0, "{} dB at {} Hz", point.db, point.hz);
+            }
+        }
+    }
+
+    #[test]
+    fn a_bands_tooltip_says_what_its_neighbours_make_of_it() {
+        assert_eq!(heard_tip(3.0, 0.4), None);
+        assert_eq!(
+            heard_tip(-6.0, -2.46).as_deref(),
+            Some("Heard with the neighbouring bands: -8.5 dB")
+        );
+        assert_eq!(
+            heard_tip(-1.0, 1.02).as_deref(),
+            Some("Heard with the neighbouring bands: 0.0 dB")
+        );
+        // 120 Hz of Competitive FPS stands at -6 dB, between -8 and -3 dB.
+        let (_, added) = drawn(&FPS_HZ, &FPS_DB, 1.0);
+        assert!((-3.5..-1.5).contains(&added[1]), "{added:?}");
     }
 
     #[test]
@@ -3547,23 +3725,15 @@ mod tests {
         }
 
         #[test]
-        fn the_drawn_curve_is_the_response_in_the_originals_colour_and_weight() {
+        fn the_drawn_curve_goes_through_the_bands_in_the_originals_colour_and_weight() {
             let mut state = UiState::default();
             state.eq_bands[4].boost_db = 9.0;
             let mut harness = Harness::new(ThemeMode::Dark);
             let shapes = harness.settle(&state);
             let palette = Palette::new(ThemeMode::Dark);
             let layout = EqLayout::new(10);
-            let expected = curve_points(
-                &layout,
-                &response_curve(
-                    &layout,
-                    &centres(10),
-                    &[0.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-                    1.0,
-                    48_000,
-                ),
-            );
+            let gains = [0.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            let expected = curve_points(&layout, &drawn(&centres(10), &gains, 1.0).0);
             let drawn: Vec<&egui::epaint::PathShape> = shapes
                 .iter()
                 .filter_map(|clipped| match &clipped.shape {
@@ -3655,7 +3825,7 @@ mod tests {
         #[test]
         fn at_interface_the_drawn_curve_is_the_line_through_the_bands_as_on_windows() {
             // 0.4.0 audit R8 set back: one vertex a band, at its gain, in the same colour and
-            // weight as the response Off draws.
+            // weight as the curve Off draws.
             let mut state = UiState {
                 windows_parity: crossfx_core::WindowsParity::Interface,
                 ..UiState::default()
@@ -3692,6 +3862,26 @@ mod tests {
             let mut harness = Harness::new(ThemeMode::Dark);
             harness.settle(state);
             harness.rest(state, wheel)
+        }
+
+        #[test]
+        fn a_band_says_what_is_heard_there_only_while_the_equalizer_plays() {
+            let mut state = UiState {
+                eq_bands: FPS_HZ
+                    .into_iter()
+                    .zip(FPS_DB)
+                    .map(|(hz, db)| crossfx_core::EqBand::new(hz, db))
+                    .collect(),
+                ..UiState::default()
+            };
+            let heard = "Heard with the neighbouring bands: -9";
+            let says = |state: &UiState| over_band(state).join("\n").contains(heard);
+            assert!(says(&state), "{:?}", over_band(&state));
+            state.eq_on = false;
+            assert!(!says(&state), "a bypassed equalizer is not heard");
+            state.eq_on = true;
+            state.windows_parity = crossfx_core::WindowsParity::Interface;
+            assert!(!says(&state), "the original's tooltips alone");
         }
 
         /// What the window shows with the pointer at rest over the first band's gain slider.

@@ -479,3 +479,4 @@ countries: ru
 "%s is a virtual device: there is nothing to level." = "«%s» — виртуальное устройство: выравнивать нечего."
 "%s sets its volume itself." = "Устройство «%s» само управляет своей громкостью."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Для обработки микрофона CrossFX нужен виртуальный кабель, например VB-CABLE."
+"Heard with the neighbouring bands: %s dB" = "Вместе с соседними полосами слышно: %s дБ"

@@ -482,3 +482,4 @@ countries: it
 "%s is a virtual device: there is nothing to level." = "«%s» è un dispositivo virtuale: non c'è nulla da allineare."
 "%s sets its volume itself." = "«%s» regola da solo il proprio volume."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Per elaborare il microfono, CrossFX ha bisogno di un cavo virtuale, per esempio VB-CABLE."
+"Heard with the neighbouring bands: %s dB" = "Si sente, con le bande vicine: %s dB"

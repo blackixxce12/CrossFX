@@ -479,3 +479,4 @@ countries: vn
 "%s is a virtual device: there is nothing to level." = "“%s” là thiết bị ảo: không có gì để cân bằng."
 "%s sets its volume itself." = "“%s” tự điều chỉnh âm lượng."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Để xử lý micrô, CrossFX cần một cáp ảo, chẳng hạn VB-CABLE."
+"Heard with the neighbouring bands: %s dB" = "Nghe được cùng các dải bên cạnh: %s dB"

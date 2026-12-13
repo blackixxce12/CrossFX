@@ -479,3 +479,4 @@ countries: tr
 "%s is a virtual device: there is nothing to level." = "“%s” sanal bir aygıt: eşitlenecek bir şey yok."
 "%s sets its volume itself." = "“%s” aygıtı ses düzeyini kendisi ayarlıyor."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX'in mikrofonu işleyebilmesi için VB-CABLE gibi bir sanal kablo gerekir."
+"Heard with the neighbouring bands: %s dB" = "Komşu bantlarla birlikte duyulan: %s dB"
