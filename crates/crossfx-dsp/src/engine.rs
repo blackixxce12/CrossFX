@@ -1194,6 +1194,53 @@ mod tests {
 
     /// A profile plays from the first sample of a fresh engine, and the subwoofer and the balance
     /// stage behind it are untouched by its filters.
+    /// Sample peaks can grow through a profile's phase (a −6 dB shelf on a full-scale square wave:
+    /// +3.5 dB); the chain's limiter behind it catches them, so nothing leaves above full scale
+    /// (design §3.2, §7), with square waves and clipped noise.
+    #[test]
+    fn sample_peaks_a_profile_makes_are_caught_by_the_chain_behind_it() {
+        use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};
+        let shelf = |kind, fc| ProfileFilter {
+            kind,
+            fc,
+            gain_db: -6.0,
+            q: 0.7,
+        };
+        let profile = ProfileSpec::new(
+            &[
+                shelf(FilterKind::LowShelf, 200.0),
+                shelf(FilterKind::HighShelf, 4000.0),
+            ],
+            0.0,
+        )
+        .expect("valid");
+        let square: Vec<f32> = (0..48_000)
+            .flat_map(|n| {
+                let value = if (n / 60) % 2 == 0 { 1.0 } else { -1.0 };
+                [value, value]
+            })
+            .collect();
+        let mut state = 0x1234_5678_u32;
+        let clipped: Vec<f32> = (0..96_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                ((state as f32 / u32::MAX as f32) * 6.0 - 3.0).clamp(-1.0, 1.0)
+            })
+            .collect();
+        for input in [square, clipped] {
+            let mut engine = Engine::new(48_000.0, 1024, 2);
+            engine.set_profile(Some(&profile), false);
+            let mut block = input;
+            for chunk in block.chunks_mut(1024 * 2) {
+                engine.process(chunk, 2);
+            }
+            let peak = block.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+            assert!(peak <= 1.0, "{peak}");
+        }
+    }
+
     #[test]
     fn a_profile_given_before_any_sound_plays_from_the_first_sample() {
         use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};

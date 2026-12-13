@@ -1006,6 +1006,37 @@ mod tests {
         assert!((f64::from(block[3 * 63 + 2]) - 0.5 * preamp).abs() < 1e-6);
     }
 
+    /// Another device without a profile, and the original's sound: the new sound starts at the
+    /// old loudness; `extra` survives the pair's reset and the new format.
+    #[test]
+    fn another_device_or_the_original_sound_starts_at_the_old_loudness() {
+        for way in 0..3 {
+            let mut stage = Correction::new(48_000.0);
+            stage.set_profile(Some(&typical()), false);
+            let loudness = stage.design().unwrap().loudness_db;
+            let mut block = pink(4800, 2, 5);
+            stage.process(&mut block, 2);
+            match way {
+                0 => {
+                    // A new pair on another device: the engine resets, then the feed says none.
+                    stage.reset();
+                    stage.set_profile(None, false);
+                }
+                1 => {
+                    stage.set_rate(96_000.0);
+                    stage.set_profile(None, false);
+                }
+                _ => stage.set_original(true),
+            }
+            assert!(
+                (stage.extra_db() - loudness).abs() < 1e-6,
+                "{way}: {} {loudness}",
+                stage.extra_db()
+            );
+            assert!(!stage.is_transparent());
+        }
+    }
+
     #[test]
     fn a_recovery_fades_back_in() {
         let mut stage = Correction::new(48_000.0);
