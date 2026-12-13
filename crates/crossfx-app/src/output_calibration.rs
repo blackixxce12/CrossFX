@@ -27,8 +27,10 @@ use crossfx_core::calibration::{
 };
 use crossfx_core::i18n::{tr, tr_args};
 use crossfx_ui::dialogs::output_calibration::{
-    self as words, ChannelRow, Heard, Listener, OcAction, OcPage, OutputCalibrationView, Pick,
-    channel_label, decibels,
+    ABOVE_FULL, BALANCE_OFF_CENTRE, CHANNEL_CHECK, COULD_NOT_PLAY, ChannelRow, DO_NOT_MATCH,
+    HEADPHONE_PROFILE, Heard, LARGE_DIFFERENCE, Listener, NO_SUBWOOFER, NOTHING_SAVED,
+    ORIGINAL_SOUND, OcAction, OcPage, OutputCalibrationView, PROCESSED_BY, Pick, SEEMS_SILENT,
+    SOUND_MUTED, SWAP_SIDES, SWAPPED, TOO_MANY, TURN_UP, USE_CORRECTION, channel_label, decibels,
 };
 
 /// How many pairs of sounds the phase page plays before it offers the correction: all of them
@@ -802,13 +804,13 @@ impl Wizard {
     fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
         if self.context.original_sound {
-            notes.push(tr(words::ORIGINAL_SOUND));
+            notes.push(tr(ORIGINAL_SOUND));
         }
         if let Some(product) = &self.context.processed_by {
-            notes.push(tr_args(words::PROCESSED_BY, &[product]));
+            notes.push(tr_args(PROCESSED_BY, &[product]));
         }
         if self.context.balance_off_centre {
-            notes.push(tr(words::BALANCE_OFF_CENTRE));
+            notes.push(tr(BALANCE_OFF_CENTRE));
         }
         notes
     }
@@ -817,10 +819,10 @@ impl Wizard {
     fn draft_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.draft.swap_front {
-            parts.push(tr(words::SWAP_SIDES));
+            parts.push(tr(SWAP_SIDES));
         }
         if !self.draft.invert.is_empty() {
-            parts.push(tr(words::USE_CORRECTION));
+            parts.push(tr(USE_CORRECTION));
         }
         for (key, db) in &self.draft.levels_db {
             let index = Position::parse(key).and_then(|position| self.layout.index_of(position));
@@ -851,13 +853,13 @@ fn fresh_draft(
 fn summary(entry: &OutputCalibration) -> Option<String> {
     let mut parts = Vec::new();
     if entry.speakers_on && entry.speaker_spec().ok().flatten().is_some() && has_speakers(entry) {
-        parts.push(tr(words::CHANNEL_CHECK));
+        parts.push(tr(CHANNEL_CHECK));
     }
     if entry.profile_on && !entry.filters.is_empty() {
         let profile = if entry.profile.is_empty() {
-            tr(words::HEADPHONE_PROFILE)
+            tr(HEADPHONE_PROFILE)
         } else {
-            format!("{}: {}", tr(words::HEADPHONE_PROFILE), entry.profile)
+            format!("{}: {}", tr(HEADPHONE_PROFILE), entry.profile)
         };
         parts.push(profile);
     }
@@ -873,7 +875,7 @@ fn has_speakers(entry: &OutputCalibration) -> bool {
 pub(crate) fn tooltip(table: &[OutputCalibration], device: &str, port: &str) -> String {
     crossfx_core::calibration::find(table, device, port)
         .and_then(summary)
-        .unwrap_or_else(|| tr(words::NOTHING_SAVED))
+        .unwrap_or_else(|| tr(NOTHING_SAVED))
 }
 
 /// The listener a device's own type suggests: an outline, never a choice (design §5.2).
@@ -884,18 +886,18 @@ fn suggested(form_factor: &str) -> Option<Listener> {
 
 fn message_text(message: Message) -> String {
     match message {
-        Message::TurnUp => tr(words::TURN_UP),
-        Message::Silent { subwoofer: false } => tr(words::SEEMS_SILENT),
+        Message::TurnUp => tr(TURN_UP),
+        Message::Silent { subwoofer: false } => tr(SEEMS_SILENT),
         Message::Silent { subwoofer: true } => {
-            format!("{} {}", tr(words::SEEMS_SILENT), tr(words::NO_SUBWOOFER))
+            format!("{} {}", tr(SEEMS_SILENT), tr(NO_SUBWOOFER))
         }
-        Message::Swapped => tr(words::SWAPPED),
-        Message::DoNotMatch => tr(words::DO_NOT_MATCH),
-        Message::Muted => tr(words::MUTED),
-        Message::AboveFull => tr(words::ABOVE_FULL),
-        Message::CouldNotPlay => tr(words::COULD_NOT_PLAY),
-        Message::TooMany => tr(words::TOO_MANY),
-        Message::LargeDifference => tr(words::LARGE_DIFFERENCE),
+        Message::Swapped => tr(SWAPPED),
+        Message::DoNotMatch => tr(DO_NOT_MATCH),
+        Message::Muted => tr(SOUND_MUTED),
+        Message::AboveFull => tr(ABOVE_FULL),
+        Message::CouldNotPlay => tr(COULD_NOT_PLAY),
+        Message::TooMany => tr(TOO_MANY),
+        Message::LargeDifference => tr(LARGE_DIFFERENCE),
     }
 }
 

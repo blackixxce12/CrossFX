@@ -118,7 +118,7 @@ fn i_hear_nothing_plays_the_same_channel_a_step_louder_up_to_the_last_step_only(
     assert_eq!(wizard.step(), last);
     assert_eq!(
         wizard.view().message.as_deref(),
-        Some(words::SEEMS_SILENT),
+        Some(SEEMS_SILENT),
         "English while no table is loaded"
     );
     assert!(!wizard.view().can_louder);
@@ -150,7 +150,7 @@ fn the_slider_as_the_limit_greys_louder_and_asks_to_turn_the_volume_up() {
         requests(&commands).is_empty(),
         "louder would change nothing"
     );
-    assert_eq!(wizard.view().message.as_deref(), Some(words::TURN_UP));
+    assert_eq!(wizard.view().message.as_deref(), Some(TURN_UP));
     assert!(requests(&wizard.act(OcAction::Louder, now)).is_empty());
 }
 
@@ -206,7 +206,7 @@ fn swapped_sides_are_offered_back_contradictions_are_asked_again_and_one_speaker
     wizard.act(OcAction::Answer(Heard::Left), now);
     play_to_end(&mut wizard, 1, now);
     wizard.act(OcAction::Answer(Heard::Left), now);
-    assert_eq!(wizard.view().message.as_deref(), Some(words::DO_NOT_MATCH));
+    assert_eq!(wizard.view().message.as_deref(), Some(DO_NOT_MATCH));
     assert!(!wizard.draft().swap_front);
     assert!(wizard.view().channels.iter().all(|row| row.heard.is_none()));
 
@@ -352,16 +352,13 @@ fn a_sound_not_started_within_three_seconds_is_given_up_and_said_so() {
     let commands = wizard.tick(waiting, now + Duration::from_millis(3_100));
     assert_eq!(commands, [Command::Stop]);
     assert!(!wizard.is_live());
-    assert_eq!(
-        wizard.view().message.as_deref(),
-        Some(words::COULD_NOT_PLAY)
-    );
+    assert_eq!(wizard.view().message.as_deref(), Some(COULD_NOT_PLAY));
     // A refusal for the device above 100 % says so.
     let request = requests(&wizard.act(OcAction::Play(0), now))
         .pop()
         .expect("asked");
     wizard.refused(request.generation, ProbeRefusal::AboveFull);
-    assert_eq!(wizard.view().message.as_deref(), Some(words::ABOVE_FULL));
+    assert_eq!(wizard.view().message.as_deref(), Some(ABOVE_FULL));
     // Muted: said so.
     let request = requests(&wizard.act(OcAction::Play(0), now))
         .pop()
@@ -374,7 +371,7 @@ fn a_sound_not_started_within_three_seconds_is_given_up_and_said_so() {
         },
         now,
     );
-    assert_eq!(wizard.view().message.as_deref(), Some(words::MUTED));
+    assert_eq!(wizard.view().message.as_deref(), Some(SOUND_MUTED));
 }
 
 #[test]
@@ -414,10 +411,7 @@ fn the_middle_cuts_one_side_only_and_the_others_are_cut_in_their_ranges() {
     wizard.act(OcAction::Centre(9.0), now);
     assert_eq!(wizard.draft().levels_db.get("FL"), None);
     assert_eq!(wizard.draft().levels_db.get("FR"), Some(&-6.0));
-    assert_eq!(
-        wizard.view().message.as_deref(),
-        Some(words::LARGE_DIFFERENCE)
-    );
+    assert_eq!(wizard.view().message.as_deref(), Some(LARGE_DIFFERENCE));
     // The subwoofer: cuts only, to −12 dB.
     wizard.act(OcAction::Level(3, 4.0), now);
     assert_eq!(wizard.draft().levels_db.get("LFE"), None);
@@ -556,7 +550,7 @@ fn the_start_page_switches_and_removes_what_is_saved_and_refuses_a_sixty_fifth_d
     wizard.act(OcAction::Next, now);
     let commands = wizard.act(OcAction::Save, now);
     assert!(!commands.iter().any(|c| matches!(c, Command::Save(_))));
-    assert_eq!(wizard.view().message.as_deref(), Some(words::TOO_MANY));
+    assert_eq!(wizard.view().message.as_deref(), Some(TOO_MANY));
 }
 
 #[test]
@@ -569,7 +563,7 @@ fn the_original_sound_mode_offers_no_check_and_says_why() {
     let mut wizard = Wizard::open(DEVICE, "", stereo(), original, now);
     let view = wizard.view();
     assert!(!view.can_next);
-    assert_eq!(view.notes, [words::ORIGINAL_SOUND]);
+    assert_eq!(view.notes, [ORIGINAL_SOUND]);
     wizard.act(OcAction::Begin, now);
     assert_eq!(wizard.page(), OcPage::Start);
 }

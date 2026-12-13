@@ -44,7 +44,7 @@ pub const HEADPHONE_PROFILE: &str = "Headphone profile";
 pub const REMOVE_CALIBRATION: &str = "Remove calibration";
 pub const OTHER_DEVICES: &str = "Other devices";
 pub const LISTENING_WITH: &str = "What are you listening with?";
-pub const HEADPHONES: &str = "Headphones";
+pub const LISTEN_HEADPHONES: &str = "Headphones";
 pub const SEPARATE_SPEAKERS: &str = "Separate speakers";
 pub const BUILT_IN_SPEAKERS: &str = "Speakers in a laptop or monitor";
 pub const PAUSE_OTHER: &str = "Pause other sound. The test starts quietly.";
@@ -57,7 +57,6 @@ pub const ON_THE_RIGHT: &str = "On the right";
 pub const IN_THE_MIDDLE: &str = "In the middle";
 pub const HEAR_NOTHING: &str = "I hear nothing";
 pub const TURN_UP: &str = "Turn the volume up and try again.";
-pub const DEVICE_SET_TO: &str = "The device itself is set to %s.";
 pub const SEEMS_SILENT: &str = "This channel seems to be silent. Check the cable.";
 pub const NO_SUBWOOFER: &str = "Without a subwoofer this is normal.";
 pub const SWAPPED: &str = "Left and right are swapped. CrossFX can swap them back.";
@@ -84,7 +83,7 @@ pub const PROCESSED_BY: &str = "%s is processing the sound of this device. Switc
 pub const NO_HEADPHONES_HERE: &str = "I do not plug headphones into this device.";
 pub const SAME_FOR_HEADPHONES: &str =
     "Headphones plugged into this device may get the same calibration.";
-pub const MUTED: &str = "The sound is muted. Turn it on and try again.";
+pub const SOUND_MUTED: &str = "The sound is muted. Turn it on and try again.";
 pub const ABOVE_FULL: &str = "Set the device's volume to 100 % or less and try again.";
 pub const COULD_NOT_PLAY: &str = "CrossFX could not play the test sound.";
 pub const TOO_MANY: &str = "Too many saved devices. Remove one first.";
@@ -268,9 +267,9 @@ pub enum OcAction {
 pub mod layout {
     use egui::{Vec2, vec2};
 
-    pub const CONTENT_SIZE: Vec2 = vec2(500.0, 390.0);
+    pub const CONTENT_SIZE: Vec2 = vec2(560.0, 480.0);
     /// Outer size: the content and the chrome around it.
-    pub const WINDOW_SIZE: Vec2 = vec2(510.0, 477.0);
+    pub const WINDOW_SIZE: Vec2 = vec2(570.0, 567.0);
     pub const MARGIN: f32 = 20.0;
     pub const DEVICE_HEIGHT: f32 = 20.0;
     pub const HEADING_HEIGHT: f32 = 26.0;
@@ -337,6 +336,15 @@ impl<'a> OutputCalibrationDialog<'a> {
             OcPage::Middle => middle(&mut page, view),
             OcPage::Done => done(&mut page, view),
         }
+        // What a page draws keeps above its message and buttons, eight channels and all.
+        #[cfg(test)]
+        assert!(
+            page.y <= page.buttons_top() - layout::MESSAGE_HEIGHT + 0.5,
+            "{:?} runs into its message: {} > {}",
+            view.page,
+            page.y,
+            page.buttons_top() - layout::MESSAGE_HEIGHT
+        );
         if let Some(message) = &view.message {
             page.message(message);
         }
@@ -646,7 +654,7 @@ fn listening(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     page.heading(&tr(LISTENING_WITH));
     page.words(&tr(PAUSE_OTHER), 1.0);
     for (listener, label) in [
-        (Listener::Headphones, tr(HEADPHONES)),
+        (Listener::Headphones, tr(LISTEN_HEADPHONES)),
         (Listener::SeparateSpeakers, tr(SEPARATE_SPEAKERS)),
         (Listener::BuiltIn, tr(BUILT_IN_SPEAKERS)),
     ] {
@@ -955,6 +963,102 @@ mod tests {
         }
         assert_eq!(channel_label(None, 2), "Channel 3");
         assert_eq!(channel_label(Some("FL"), 0), "Front left");
+    }
+
+    fn sample(page: OcPage) -> OutputCalibrationView {
+        let names = ["FL", "FR", "FC", "LFE", "SL", "SR", "RL", "RR"];
+        OutputCalibrationView {
+            device: "Speakers (Realtek(R) Audio)".to_owned(),
+            page,
+            saved: Some("Channel check".to_owned()),
+            channel_check: Some(true),
+            profile: Some(false),
+            others: vec!["Headphones (USB)".to_owned(), "HDMI".to_owned()],
+            notes: vec![ORIGINAL_SOUND.to_owned()],
+            suggested: Some(Listener::Headphones),
+            channels: names
+                .iter()
+                .enumerate()
+                .map(|(index, key)| ChannelRow {
+                    label: channel_label(Some(key), index),
+                    heard: (index < 2).then_some(Heard::Left),
+                    level_db: -1.5,
+                    lowest_db: if index < 2 { -6.0 } else { -12.0 },
+                    front: index < 2,
+                })
+                .collect(),
+            current: Some(1),
+            playing: false,
+            can_louder: true,
+            message: Some(DO_NOT_MATCH.to_owned()),
+            offer_swap: true,
+            phase_answerable: true,
+            phase_offer: page == OcPage::Phase,
+            centre_db: -2.0,
+            mono: false,
+            speakers: true,
+            socket_tick: Some(false),
+            can_next: true,
+        }
+    }
+
+    const PAGES: [OcPage; 6] = [
+        OcPage::Start,
+        OcPage::Listening,
+        OcPage::Sides,
+        OcPage::Phase,
+        OcPage::Middle,
+        OcPage::Done,
+    ];
+
+    #[test]
+    fn every_page_draws_with_eight_channels_in_both_palettes_and_escape_is_reported() {
+        use crate::assets::AssetCache;
+        use crossfx_core::ThemeMode;
+        let ctx = super::super::tests::test_context();
+        let mut assets = AssetCache::new();
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for page in PAGES {
+                let view = sample(page);
+                super::super::tests::frame(&ctx, |ui| {
+                    let outer = Rect::from_min_size(pos2(0.0, 0.0), view.window_size());
+                    let response = OutputCalibrationDialog::new(&view).show(
+                        ui,
+                        outer,
+                        Palette::new(mode),
+                        &mut assets,
+                        "test",
+                    );
+                    assert!(response.actions.is_empty(), "{page:?}");
+                });
+            }
+        }
+        let view = sample(OcPage::Sides);
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        ctx.run_ui(input, |ui| {
+            let outer = Rect::from_min_size(pos2(0.0, 0.0), view.window_size());
+            actions = OutputCalibrationDialog::new(&view)
+                .show(
+                    ui,
+                    outer,
+                    Palette::new(ThemeMode::Dark),
+                    &mut assets,
+                    "test",
+                )
+                .actions;
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(actions, [OcAction::Escape]);
     }
 
     #[test]

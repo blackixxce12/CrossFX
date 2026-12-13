@@ -6019,7 +6019,11 @@ impl App {
             // own.
             A::RecordHotkey(command) => self.record_hotkey(*command),
             A::SetUpHotkeys => self.set_up_hotkeys(),
-            A::ShowHotkeyExample | A::ShowChangelog | A::OpenCalibration | A::Close => {}
+            A::ShowHotkeyExample
+            | A::ShowChangelog
+            | A::OpenCalibration
+            | A::OpenOutputCalibration
+            | A::Close => {}
         }
     }
 
@@ -6153,6 +6157,7 @@ impl App {
         }
         self.refresh_device_rows(state);
         state.quiet_output = Some(self.quiet_output_row(Instant::now()));
+        state.output_calibration = self.output_calibration_tip();
         state.echo_cancel_running = self.state.echo_cancel_running;
         // The one microphone setting the command line and D-Bus can change under an open pane.
         state.settings.noise_suppression = self.settings.noise_suppression;
@@ -6426,6 +6431,8 @@ impl App {
     pub fn set_window_minimised(&mut self, minimised: bool) {
         self.window_minimised = minimised;
         if minimised {
+            // A test sound of the calibration window stops with the window out of sight.
+            self.interrupt_output_calibration();
             self.poll_hotkeys(false);
             self.forget_the_notices_read();
         }

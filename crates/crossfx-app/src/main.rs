@@ -870,6 +870,7 @@ impl Runtime {
         // The wizard is a pane of the window that just went: a run it was in the middle of stops,
         // and the microphone is let go rather than held for a window that is not there.
         self.app.cancel_calibration();
+        self.app.cancel_output_calibration();
         if self.exit == WindowExit::Hidden {
             self.app.notify_hidden_to_tray(tray_visible);
             self.app.remember_window_hidden(tray_visible);
@@ -927,6 +928,7 @@ impl Runtime {
             "the window could not be run: {err}; CrossFX keeps running in the notification area"
         );
         self.app.cancel_calibration();
+        self.app.cancel_output_calibration();
         self.announce(&AppEvent::Window { visible: false });
         self.app.window_unavailable();
         // Nothing asks for the window again on its own: a Settings item chosen in the tray would
@@ -1292,6 +1294,9 @@ struct Shell<'a> {
     /// of every frame, after the tick has driven it, so the window is sized for the phase it is
     /// about to draw.
     calibration: Option<CalibrationView>,
+    /// The calibration of speakers and headphones over Settings ▸ Audio, while it is open
+    /// (AGENTS.md 3.13): a copy of what the controller's state machine draws.
+    output_calibration: Option<crossfx_ui::dialogs::output_calibration::OutputCalibrationView>,
     /// Where the design-size content starts this frame: the viewport's origin, or the centred
     /// offset when the surface is larger than the design (see [`fit_zoom`]).
     content_origin: egui::Pos2,
@@ -1482,6 +1487,7 @@ impl<'a> Shell<'a> {
             folder_picker,
             changelog,
             calibration: None,
+            output_calibration: None,
             content_origin: egui::Pos2::ZERO,
             resized_at: None,
             compositor_sized: false,
@@ -1658,6 +1664,9 @@ impl<'a> Shell<'a> {
         if let Some(calibration) = &self.calibration {
             size = grown(size, calibration.window_size());
         }
+        if let Some(calibration) = &self.output_calibration {
+            size = grown(size, calibration.window_size());
+        }
         if self.confirm.is_some() {
             size = grown(size, dialogs::message::WINDOW_SIZE);
         }
@@ -1677,6 +1686,7 @@ impl<'a> Shell<'a> {
             || self.export.is_some()
             || self.changelog
             || self.calibration.is_some()
+            || self.output_calibration.is_some()
             || self.confirm.is_some()
     }
 
@@ -1713,6 +1723,14 @@ impl<'a> Shell<'a> {
     fn open_calibration(&mut self) {
         if self.rt.app.open_calibration() {
             self.calibration = self.rt.app.calibration_view();
+        }
+    }
+
+    /// Settings ▸ Audio ▸ "Calibrate…": the window for the device the output lane plays on, asked
+    /// for again here because the lane can move between the frame that drew the button and this one.
+    fn open_output_calibration(&mut self) {
+        if self.rt.app.open_output_calibration() {
+            self.output_calibration = self.rt.app.output_calibration_view();
         }
     }
 
@@ -2133,6 +2151,7 @@ impl<'a> Shell<'a> {
         let in_sight = state.tab == dialogs::SettingsTab::General
             && !self.changelog
             && self.calibration.is_none()
+            && self.output_calibration.is_none()
             && self.confirm.is_none()
             && focused;
         if self.rt.app.poll_hotkeys(in_sight) {
@@ -2158,7 +2177,7 @@ impl<'a> Shell<'a> {
 
         // A wizard open on top owns the input: Settings is drawn under it and nothing it reports
         // counts — its Escape and its clicks belong to the wizard.
-        if self.calibration.is_some() {
+        if self.calibration.is_some() || self.output_calibration.is_some() {
             self.settings = Some(state);
             return;
         }
@@ -2191,6 +2210,7 @@ impl<'a> Shell<'a> {
                 SettingsAction::Close => closed = true,
                 SettingsAction::ShowChangelog => self.changelog = true,
                 SettingsAction::OpenCalibration => self.open_calibration(),
+                SettingsAction::OpenOutputCalibration => self.open_output_calibration(),
                 // Asked first (0.4.0 audit #21); `show_confirmation` resets on Yes.
                 SettingsAction::ResetPresets => {
                     self.confirm = Some(Confirm::ResetPresets);
@@ -2315,6 +2335,26 @@ impl<'a> Shell<'a> {
             self.rt.app.handle_calibration(*action);
         }
         self.calibration = self.rt.app.calibration_view();
+    }
+
+    /// Draw the calibration of speakers and headphones over Settings, if it is open (AGENTS.md
+    /// 3.13). What the user presses goes to the controller; the next frame draws what it made of it.
+    fn show_output_calibration(&mut self, ui: &mut egui::Ui, palette: Palette) {
+        let window = self.window_rect();
+        let Some(view) = self.output_calibration.take() else {
+            return;
+        };
+        dim_backdrop(ui, window, "output-calibration");
+        let outer = egui::Rect::from_center_size(window.center(), view.window_size());
+        let response = crossfx_ui::dialogs::output_calibration::OutputCalibrationDialog::new(&view)
+            .show(ui, outer, palette, &mut self.rt.app.assets, "main");
+        for action in &response.actions {
+            self.rt.app.handle_output_calibration(*action);
+        }
+        if !response.actions.is_empty() {
+            ui.ctx().request_repaint();
+        }
+        self.output_calibration = self.rt.app.output_calibration_view();
     }
 
     /// Draw the Import Presets pane, if it is open — the chooser, then the summary
@@ -2456,7 +2496,7 @@ impl eframe::App for Shell<'_> {
         // docs), and this is for what nothing announces — a notice due to go, sound starting on a
         // device that was running already. Once a second, sooner when something is due.
         let mut interval = self.rt.pump_interval(Instant::now());
-        if self.rt.app.calibration_is_live() {
+        if self.rt.app.calibration_is_live() || self.rt.app.output_calibration_is_live() {
             // Measured behind a minimised window too, which has no frames.
             interval = interval.min(FRAME_INTERVAL);
         }
@@ -2467,6 +2507,7 @@ impl eframe::App for Shell<'_> {
         let ctx = ui.ctx().clone();
         // The wizard as the tick left it, before anything sizes the window for it.
         self.calibration = self.rt.app.calibration_view();
+        self.output_calibration = self.rt.app.output_calibration_view();
         self.sync_theme(&ctx);
 
         let palette = self.rt.app.palette();
@@ -2562,6 +2603,7 @@ impl eframe::App for Shell<'_> {
         self.show_settings(&ctx, ui, palette);
         self.show_changelog(ui, palette);
         self.show_calibration(ui, palette);
+        self.show_output_calibration(ui, palette);
         self.show_import(ui, palette);
         self.show_export(ui, palette);
         self.show_menu(&ctx, palette);
@@ -2573,7 +2615,8 @@ impl eframe::App for Shell<'_> {
             pro: self.rt.app.state.view == ViewMode::Pro,
             visualizer_settled: self.scratch.visualizer.is_settled(),
             meters_moved: self.rt.app.meters_moved(),
-            calibrating: self.rt.app.calibration_is_live(),
+            calibrating: self.rt.app.calibration_is_live()
+                || self.rt.app.output_calibration_is_live(),
             out_of_sight: (minimised == Some(true) || self.minimised) && focused != Some(true),
         };
         if let Some(interval) = frame_interval(&pacing) {
