@@ -38,12 +38,10 @@ On Linux a game, a browser and a player can each have a preset of their own at t
 Windows gives CrossFX one sound for all programs, so there it starts with one preset at a time that
 follows the program you are listening to.
 
-### Calibration for speakers and headphones
+### More calibration
 
-- A check of every channel with a quiet test sound, and its level, balance and polarity kept for
-  each device.
-- A correction profile for your headphones from a file you download at autoeq.app.
-- Later, with a microphone: the level and delay of each speaker, and the room's boom in the bass.
+- With a microphone: the level and delay of each speaker, and the room's boom in the bass.
+- The delay of each speaker typed in by hand, for those who know their distances.
 
 ### A newer driver
 

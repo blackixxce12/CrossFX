@@ -1,3 +1,10 @@
+crossfx (1.1.4-1) unstable; urgency=medium
+
+  * New upstream release: the speakers' channels can be checked with a quiet
+    test sound, and headphone profiles from AutoEq imported. See the CHANGELOG.
+
+ -- CrossFX contributors <blackixxce12@users.noreply.github.com>  Sun, 13 Dec 2026 21:00:00 +0400
+
 crossfx (1.1.3-1) unstable; urgency=medium
 
   * New upstream release: a sound a program cuts off no longer clicks, the

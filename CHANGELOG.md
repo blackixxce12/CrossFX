@@ -5,6 +5,36 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.4] — 2026-12-13
+
+CrossFX 1.1.4 brings a calibration of speakers and headphones: Settings > Audio > Calibrate…
+checks the channels with a quiet test sound and can apply a headphone profile from AutoEq. Nothing
+else changes from 1.1.3. It reads the settings and files of 1.0, 1.1.0, 1.1.1, 1.1.2 and 1.1.3 as
+they are, and what it writes stays readable by 1.1.2 and 1.1.3: the calibration is written only
+when something is saved.
+
+### Added
+- **Settings > Audio > Calibrate… checks the channels of your speakers or headphones.** A short,
+  quiet test sound plays on one channel at a time, and you say where you heard it: left and right
+  swapped are put back, a channel that is quieter is evened out with the others, and the two front
+  speakers are balanced so that a sound from both comes from the middle. For separate speakers a
+  short listening test finds one that is connected the wrong way round, and CrossFX corrects it
+  only when you press the button. The sound starts below the level of ordinary music, louder only
+  when you ask for it, and quieter still in headphones until you say you are listening to speakers;
+  it ends by itself after a second and a half, and no device's volume is changed. What you save is
+  kept per device (on Linux per port) and played in front of the sound card, after the volume; with
+  nothing saved the sound is bit for bit as before. It is kept in `settings.toml` as
+  `output_calibrations`, written only when something is saved, so that 1.1.2 and 1.1.3 still read
+  the file and keep the list. On Windows the button is at the right of the "Level" row, on Linux at
+  the right of the pane's title. The window is in every language CrossFX speaks.
+- **A headphone profile evens out how your headphones sound.** Calibrate… > Headphone profile… opens
+  autoeq.app in your browser, where you find your model and download its "EqualizerAPO
+  ParametricEq" file; choose it in CrossFX, drop it on the window or paste its text. CrossFX ships
+  and downloads no profile. A file is read whole or refused whole, with the line it cannot use. The
+  profile plays in front of the presets and makes the sound a few dB quieter, so that loud passages
+  stay clean; "Hold to compare" plays the sound without it at the same loudness, and switched off
+  or removed it gets louder at most 3 dB a second.
+
 ## [1.1.3] — 2026-12-13
 
 CrossFX 1.1.3 is a release of fixes and small improvements. A sound that a program cuts off in the
