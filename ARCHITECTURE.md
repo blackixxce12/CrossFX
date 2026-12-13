@@ -1873,8 +1873,11 @@ point says otherwise; what is different on Windows is in
   display, a step on a 60 Hz one every twelfth is a refresh late), worse than no refresh at all:
   so the rate of the window's own monitor (`EnumDisplaySettingsW`, read again at most every two
   seconds) has to agree within a hertz and a hundredth, or the grid is the plain thirtieth, as on
-  Linux. Two displays at one rate whose refreshes fall apart are not told from one. With the strip
-  at rest the window asks for no frame.
+  Linux. Two displays at one rate whose refreshes fall apart are not told from one. On the main
+  display itself there is nothing to agree: the timing is that display's own, and the rate its
+  settings give is the top of a panel that changes its rate (Windows 11's Dynamic Refresh Rate
+  says 120 Hz in the mode while the compositor runs it at 60), so the window takes the compositor's
+  period as it is (`MONITORINFOF_PRIMARY`). With the strip at rest the window asks for no frame.
 - **Q multiplier no longer resets the band layout.** Changing the filter width in the original
   silently discards preset-supplied band frequencies and resets the sample rate to 44100 until the
   next buffer. That is a bug; CrossFX only redesigns the coefficients.
