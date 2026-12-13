@@ -7,10 +7,11 @@
 //! filter above 0.475 of the rate is left out.
 //!
 //! **Headroom.** The preamp is `min(file's preamp, −peak, 0)`, the peak found on a 384-point grid
-//! from 1 Hz to 0.475 of the rate (a shelf low in the band overshoots below 10 Hz), at every
-//! filter's frequency and at both ends of the band (`band_ends`), where a shelf reaches its full
-//! gain, so no frequency from DC to half the rate
-//! is raised above its input. A profile that needs less than [`LOWEST_NEEDED_PREAMP_DB`] is refused and plays as
+//! from 1 Hz to 0.4999 of the rate ([`SEARCH_TOP_SHARE`]: a shelf low in the band overshoots below
+//! 10 Hz, and a high shelf with a high Q overshoots its gain between its corner and half the rate),
+//! each maximum of the grid refined between its neighbours, at every filter's frequency and at both
+//! ends of the band (`band_ends`), where a shelf reaches its full gain, so no frequency from DC to
+//! half the rate is raised above its input. A profile that needs less than [`LOWEST_NEEDED_PREAMP_DB`] is refused and plays as
 //! none. Sample peaks can still grow through the filters' phase; the limiter behind catches them,
 //! which is why the filters never run in front of the bypass (power off).
 //!
@@ -49,6 +50,11 @@ pub const LOWEST_RUNNING_RATE: f64 = 32_000.0;
 pub const HIGHEST_FC_SHARE: f64 = 0.475;
 /// The points of the grid the peak is searched on.
 pub const PEAK_GRID_POINTS: usize = 384;
+/// The top of the band the peak is searched in, as a share of the rate. A filter's own frequency is
+/// at most [`HIGHEST_FC_SHARE`], but a high shelf with a Q above 0.707 rises above its gain between
+/// its corner and half the rate (its maximum lies at 0.48 of the rate for a corner at 0.475), so the
+/// search goes up to here, the last point that is short of half the rate.
+pub const SEARCH_TOP_SHARE: f64 = 0.4999;
 /// How long the stage fades back in after a non-finite sample silenced the chain.
 pub const RECOVERY_SECONDS: f64 = 0.300;
 
@@ -246,31 +252,36 @@ pub fn design(spec: &ProfileSpec, rate: f64) -> Result<Design, Refused> {
 /// reaches its full gain at DC and a high shelf at half the rate, and both are monotonic beyond
 /// their corner, so their maxima outside the grid lie here.
 fn band_ends(rate: f64) -> [f64; 2] {
-    [0.01, 0.4999 * rate]
+    [0.01, SEARCH_TOP_SHARE * rate]
 }
 
-/// The highest gain of `sections` on the grid, at every filter's frequency and at the ends of the
-/// band (`band_ends`), dB.
+/// The highest gain of `sections` on the grid (1 Hz to [`SEARCH_TOP_SHARE`] of the rate), at every
+/// filter's frequency and at the ends of the band (`band_ends`), dB.
 fn peak_db(sections: &[Coeffs], spec: &ProfileSpec, rate: f64) -> f64 {
-    let (low, high) = (1.0_f64, HIGHEST_FC_SHARE * rate);
+    let (low, high) = (1.0_f64, SEARCH_TOP_SHARE * rate);
     let step = (high / low).ln() / (PEAK_GRID_POINTS - 1) as f64;
     let grid = (0..PEAK_GRID_POINTS).map(|point| low * (step * point as f64).exp());
     let corners = spec
         .filters()
         .iter()
         .map(|filter| f64::from(filter.fc))
-        .filter(|fc| *fc <= high);
+        .filter(|fc| *fc <= HIGHEST_FC_SHARE * rate);
     let at = |frequency: f64| filters_db(sections, frequency, rate);
     let on_grid = |point: usize| at(low * (step * point as f64).exp());
     // Each maximum of the grid is refined between its neighbours (a golden-section search on the
-    // logarithm of the frequency), so a narrow peak between two points is not missed.
+    // logarithm of the frequency), so a narrow peak between two points is not missed; the last
+    // point has only one neighbour, below it.
     let mut refined = f64::NEG_INFINITY;
-    for point in 1..PEAK_GRID_POINTS - 1 {
+    for point in 1..PEAK_GRID_POINTS {
+        let last = point == PEAK_GRID_POINTS - 1;
         let here = on_grid(point);
-        if here < on_grid(point - 1) || here < on_grid(point + 1) {
+        if here < on_grid(point - 1) || (!last && here < on_grid(point + 1)) {
             continue;
         }
-        let (mut a, mut b) = (step * (point - 1) as f64, step * (point + 1) as f64);
+        let (mut a, mut b) = (
+            step * (point - 1) as f64,
+            step * (if last { point } else { point + 1 }) as f64,
+        );
         const RATIO: f64 = 0.618_033_988_749_895;
         for _ in 0..24 {
             let (c, d) = (b - RATIO * (b - a), a + RATIO * (b - a));
@@ -305,13 +316,7 @@ pub fn verify(spec: &ProfileSpec) -> Result<(), String> {
             }
             Refused::Unstable => format!("a filter is not stable at {rate} Hz"),
         })?;
-        const POINTS: usize = 2000;
-        let high = HIGHEST_FC_SHARE * rate;
-        let worst = (0..POINTS)
-            .map(|point| (high / 1.0).powf(point as f64 / (POINTS - 1) as f64))
-            .chain(band_ends(rate))
-            .map(|frequency| design.response_db(frequency, rate))
-            .fold(f64::NEG_INFINITY, f64::max);
+        let worst = highest_response_db(&design, rate);
         if worst > 0.05 {
             return Err(format!(
                 "it raises a frequency by {worst:.2} dB at {rate} Hz"
@@ -319,6 +324,19 @@ pub fn verify(spec: &ProfileSpec) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The highest response of `design` (preamp included), dB, on a fine grid from 1 Hz to
+/// [`SEARCH_TOP_SHARE`] of the rate and at the ends of the band (`band_ends`): what `verify` holds
+/// against the design's own search.
+fn highest_response_db(design: &Design, rate: f64) -> f64 {
+    const POINTS: usize = 2000;
+    let high = SEARCH_TOP_SHARE * rate;
+    (0..POINTS)
+        .map(|point| high.powf(point as f64 / (POINTS - 1) as f64))
+        .chain(band_ends(rate))
+        .map(|frequency| design.response_db(frequency, rate))
+        .fold(f64::NEG_INFINITY, f64::max)
 }
 
 /// `|H|²` of BS.1770's K-weighting at `frequency` (its 48 kHz coefficients).
@@ -925,6 +943,77 @@ mod tests {
             design(&deep, 48_000.0),
             Err(Refused::TooMuchBoost { .. })
         ));
+    }
+
+    /// A high shelf with a Q above 0.707 rises above its gain between its corner and half the
+    /// rate. A corner at the highest allowed frequency puts that maximum (at 0.48 of the rate) into
+    /// the band above 0.475, where the search used to look only at one point.
+    #[test]
+    fn a_high_shelf_with_a_high_q_at_the_top_raises_nothing_between_its_corner_and_half_the_rate() {
+        // (gain, Q, the true maximum of the shelf, dB, found on a grid of a million points)
+        let accepted = [
+            (3.0, 2.0, 4.55),
+            (6.0, 2.0, 8.86),
+            (3.0, 5.0, 8.34),
+            (6.0, 5.0, 14.60),
+        ];
+        for rate in [32_000.0, 44_100.0, 48_000.0] {
+            let fc = (HIGHEST_FC_SHARE * rate) as f32;
+            for (gain, q, highest) in accepted {
+                let profile = spec(&[(FilterKind::HighShelf, fc, gain, q)], 0.0);
+                let design = design(&profile, rate).expect("the preamp it needs is allowed");
+                assert!(
+                    (design.preamp_db + highest).abs() < 0.03,
+                    "{rate} Hz, {gain} dB, Q {q}: preamp {} for a maximum of {highest}",
+                    design.preamp_db
+                );
+                let worst = (0..=100_000)
+                    .map(|point| rate * (0.3 + 0.1999 * f64::from(point) / 100_000.0))
+                    .map(|frequency| design.response_db(frequency, rate))
+                    .fold(f64::NEG_INFINITY, f64::max);
+                assert!(
+                    worst <= 0.01,
+                    "{rate} Hz, {gain} dB, Q {q}: {worst} dB above the input"
+                );
+                assert!(highest_response_db(&design, rate) <= 0.05);
+            }
+            // The preamp it would need is more than the stage allows: refused, not accepted at
+            // the gain alone.
+            for (gain, q, needed) in [(12.0, 2.0, 16.58), (3.0, 20.0, 18.51)] {
+                let profile = spec(&[(FilterKind::HighShelf, fc, gain, q)], 0.0);
+                match design(&profile, rate) {
+                    Err(Refused::TooMuchBoost { needed_db }) => assert!(
+                        (needed_db + needed).abs() < 0.03,
+                        "{rate} Hz, {gain} dB, Q {q}: {needed_db} dB"
+                    ),
+                    other => panic!("{rate} Hz, {gain} dB, Q {q}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// The self-test's own search covers the band up to 0.4999 of the rate, whatever the design
+    /// did: a shelf without its headroom is seen to rise above 0.475.
+    #[test]
+    fn the_self_tests_search_sees_a_shelfs_overshoot_above_the_highest_corner() {
+        let rate = 48_000.0;
+        let mut sections = [Coeffs::IDENTITY; MOST_FILTERS];
+        sections[0] = Coeffs::design(FilterKind::HighShelf, 22_800.0, 6.0, 2.0, rate);
+        let bare = Design {
+            sections,
+            len: 1,
+            preamp_db: 0.0,
+            loudness_db: 0.0,
+        };
+        // The true maximum is 8.86 dB, at 0.4818 of the rate; the grid of 2000 points gets within
+        // a tenth of a dB of it, the old one stopped at 6.
+        let highest = highest_response_db(&bare, rate);
+        assert!(highest > 8.75 && highest <= 8.87, "{highest}");
+        let held = Design {
+            preamp_db: -8.86,
+            ..bare
+        };
+        assert!(highest_response_db(&held, rate) <= 0.01);
     }
 
     #[test]
