@@ -84,6 +84,17 @@
 //! silence starts that stage afresh, so a start is softened once; and where its first block begins
 //! with digital silence, the fade waits for the sound in it, which would otherwise start part-way up.
 //!
+//! # The output calibration
+//!
+//! The output lane plays the calibration of the device it is on (AGENTS.md 3.13): the headphone
+//! profile as the music chain's first stage (`crossfx_dsp::correction`), and behind the volume the
+//! channel check's test sound (`crossfx_dsp::probe`) and the speakers stage
+//! (`crossfx_dsp::speakers`), in that order, so a swap, a polarity and a level apply to the test
+//! sound as they will to music. What it plays comes from the engine's control side through a
+//! triple buffer of its own ([`CalibrationFeed`]), written before a pair is handed its DSP, so a
+//! pair plays the right calibration from its first sample. With nothing calibrated none of these
+//! stages touches a sample. A per-application route plays none of it.
+//!
 //! # Real-time rules
 //!
 //! Everything reached from [`LaneDsp::refresh`], [`LaneDsp::process_bytes`] and
@@ -96,9 +107,12 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::DeviceDirection;
+use crossfx_core::calibration::{CalibrationSpec, OutputCalibration, Position};
 use crossfx_core::messages::{DspCompat, DspEvent, DspParams, InputDspParams, Meters, RouteParams};
 use crossfx_dsp::Engine as DspEngine;
-use crossfx_dsp::{ChainSpec, InputEngine};
+use crossfx_dsp::probe::{Probe, ProbeKind};
+use crossfx_dsp::speakers::Speakers;
+use crossfx_dsp::{ChainSpec, ChannelSide, InputEngine};
 use triple_buffer::{Input, Output, TripleBuffer};
 
 use crate::LANE_CHANNELS as CHANNELS;
@@ -154,6 +168,26 @@ impl LaneDsp {
         self.tail_mut().set_rate(sample_rate);
     }
 
+    /// Read the output calibration from `reader`, whose writing half is the engine's
+    /// [`CalibrationFeed`] (the output lane only; the input lane has none). Main loop or control
+    /// thread, once, when the engine takes the lane: until then the lane reads nothing and plays no
+    /// calibration.
+    pub(crate) fn listen_to_calibration(&mut self, reader: Output<CalibrationSpec>) {
+        if let Self::Output(dsp) = self {
+            dsp.calibration = reader;
+        }
+    }
+
+    // Reached by the calibration window's test sound, whose messages come with the window.
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// The output lane's holder, when this is it.
+    pub(crate) const fn as_output_mut(&mut self) -> Option<&mut OutputDsp> {
+        match self {
+            Self::Output(dsp) => Some(dsp),
+            Self::Input(_) => None,
+        }
+    }
+
     /// This lane's post-chain stage.
     const fn tail_mut(&mut self) -> &mut Tail {
         match self {
@@ -198,6 +232,10 @@ impl LaneDsp {
         self.tail_mut().begin_pair();
         if let Self::Output(dsp) = self {
             dsp.soft_stop.forget();
+            // A new pair, or the port changed under one: a test sound asked for on the device
+            // before is dropped unheard (design §4.4), and the speakers start where they are set.
+            dsp.probe.drop_unheard();
+            dsp.speakers.reset();
         }
     }
 
@@ -423,6 +461,8 @@ pub(crate) fn route(
         RouteParams::Output(params) => {
             let (writer, reader) = TripleBuffer::new(&params).split();
             // A route never plays the Slowed + Reverb Hall (design 3.10, 4.5): built without it.
+            // Nor any calibration: nothing is ever connected to its reading half
+            // ([`LaneDsp::listen_to_calibration`]).
             let dsp = LaneDsp::Output(OutputDsp::new(reader, meters, events, Hall::Absent));
             (dsp, RouteParamsWriter::Output(writer), None, sender)
         }
@@ -478,6 +518,14 @@ pub(crate) struct OutputDsp {
     soft_stop: Box<SoftStop>,
     /// Whether the newest snapshot lets it: the power on, and CrossFX's sound.
     softens: bool,
+    /// The calibration of the device the lane is on, from the engine's control side
+    /// ([`CalibrationFeed`]), and what of it the stages were last given.
+    calibration: Output<CalibrationSpec>,
+    calibrated: Box<CalibrationSpec>,
+    /// The channel check's test sound, after the volume. Boxed as the engine is.
+    probe: Box<Probe>,
+    /// The speakers: swap, polarity, level. The lane's last stage.
+    speakers: Box<Speakers>,
 }
 
 impl OutputDsp {
@@ -511,12 +559,21 @@ impl OutputDsp {
             room_played: None,
             soft_stop: Box::new(SoftStop::new()),
             softens: false,
+            calibration: TripleBuffer::new(&CalibrationSpec::default()).split().1,
+            calibrated: Box::default(),
+            probe: Box::new(Probe::new(f64::from(DEFAULT_SAMPLE_RATE))),
+            speakers: Box::new(Speakers::new(
+                f64::from(DEFAULT_SAMPLE_RATE),
+                MIN_CHANNELS as usize,
+            )),
         }
     }
 
     fn set_format(&mut self, sample_rate: f32, channels: usize) {
         self.engine.set_format(sample_rate, channels);
         self.soft_stop.set_format(sample_rate, channels);
+        self.probe.set_rate(f64::from(sample_rate));
+        self.speakers.set_format(f64::from(sample_rate), channels);
     }
 
     /// Where the subwoofer and the front pair sit in the negotiated layout, and the side of every
@@ -531,6 +588,56 @@ impl OutputDsp {
         self.engine.set_centre_channel(positions.centre_index());
         let (sides, len) = positions.sides();
         self.engine.set_channel_sides(Some(&sides[..len]));
+        // The calibration's stages find a channel by its position, never by its index.
+        let (named, len) = positions.calibration_positions();
+        self.speakers.set_positions(&named[..len]);
+        self.probe
+            .set_layout(positions.lfe_index(), positions.front_pair());
+    }
+
+    // Reached by the calibration window's test sound, whose messages come with the window.
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// Play the channel check's test sound `kind` under the cap `cap_db`
+    /// (`crossfx_dsp::probe::cap_db`): its gain on each channel is worked out here, from the lane's
+    /// own volume and CrossFX's Balance (`crossfx_dsp::probe::channel_gains`), so it is never
+    /// louder than music at the same slider and centred where music is. Muted, it is not played.
+    /// No device's volume is read or written. Real-time safe.
+    pub(crate) fn arm_probe(&mut self, kind: ProbeKind, cap_db: f32) {
+        let params = *self.engine.params();
+        let (left, right) = crossfx_dsp::engine::balance_gains(params.balance);
+        let mut balance = [1.0; CHANNELS];
+        for (gain, side) in balance.iter_mut().zip(self.engine.channel_sides()) {
+            *gain = match side {
+                ChannelSide::Left => left,
+                ChannelSide::Right => right,
+                ChannelSide::Centre => 1.0,
+            };
+        }
+        let muted = self.muted || self.system_muted;
+        let channels = self.engine.channels();
+        let gains = crossfx_dsp::probe::channel_gains(
+            &self.tail.target[..channels],
+            &balance[..channels],
+            cap_db,
+            muted,
+        );
+        if !muted {
+            self.probe.arm(kind, &gains);
+        }
+    }
+
+    // Reached by the calibration window's test sound, whose messages come with the window.
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// Stop the test sound, with a 20 ms fade. Real-time safe.
+    pub(crate) fn stop_probe(&mut self) {
+        self.probe.stop();
+    }
+
+    // Reached by the calibration window's test sound, whose messages come with the window.
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// Whether a test sound is playing, the music's fade around it included.
+    pub(crate) fn probe_playing(&self) -> bool {
+        self.probe.is_playing()
     }
 
     #[inline]
@@ -539,6 +646,17 @@ impl OutputDsp {
         self.engine.apply(params);
         self.muted = params.mute;
         self.softens = params.power && params.compat != DspCompat::Windows;
+        // «Like the original FxSound LLC» with sound plays no calibration (design §3.5).
+        self.speakers
+            .set_original(params.compat == DspCompat::Windows);
+        let calibration = *self.calibration.read();
+        if calibration != *self.calibrated {
+            self.engine
+                .set_profile(calibration.profile.as_ref(), calibration.compare);
+            self.speakers
+                .set_spec(calibration.speakers.as_ref(), calibration.preview);
+            *self.calibrated = calibration;
+        }
         self.drain_events();
     }
 
@@ -576,6 +694,10 @@ impl OutputDsp {
         self.tend_the_room();
         let scratch = decode(&mut self.scratch, block, channels)?;
         let mut wait = 0;
+        // A mute ends a test sound (design §4.4).
+        if self.muted || self.system_muted {
+            self.probe.stop();
+        }
         if self.softens {
             if self.tail.fading() && self.tail.fade_done == 0 {
                 let sound = scratch.iter().position(|&sample| sample != 0.0);
@@ -589,10 +711,16 @@ impl OutputDsp {
         self.engine.process(scratch, channels);
         self.tail
             .fade_mute(self.muted || self.system_muted, scratch, channels);
+        // A test sound armed on an idle lane arrives whole: nothing waits for a first sample.
+        if self.probe.is_playing() {
+            wait = 0;
+        }
         if let Some((before, faded)) = scratch.split_at_mut_checked(wait) {
             before.fill(0.0);
             self.tail.apply(faded, channels);
         }
+        self.probe.process(scratch, channels);
+        self.speakers.process(scratch, channels);
         Some(scratch)
     }
 }
@@ -924,6 +1052,127 @@ impl ChainHandover {
             retired_tx,
         )
     }
+}
+
+/// The engine's control side of the output calibration (AGENTS.md 3.13, design §3.7): the whole
+/// table, as the settings keep it, and the writing half of the output lane's
+/// [`CalibrationSpec`]. The control side says where the lane plays ([`Self::set_place`]) before
+/// it hands a pair its DSP, and the entry for that device and port is written for the lane's next
+/// block — so a pair plays the right calibration from its first sample, and a port that changes
+/// under a pair (Linux) changes the calibration with the volume.
+///
+/// Main loop or control thread only: it allocates.
+pub(crate) struct CalibrationFeed {
+    writer: Input<CalibrationSpec>,
+    table: Vec<OutputCalibration>,
+    /// The device and port the output lane plays on; `None` while it plays on none.
+    place: Option<(String, String)>,
+    /// The calibration window's preview of one entry, in place of the table's, and whether
+    /// "Hold to compare" is held ([`Self::set_preview`]).
+    preview: Option<(OutputCalibration, bool)>,
+    written: CalibrationSpec,
+}
+
+impl CalibrationFeed {
+    /// The control side's half with `table`, and the lane's reading half for [`build`].
+    pub(crate) fn new(table: Vec<OutputCalibration>) -> (Self, Output<CalibrationSpec>) {
+        let (writer, reader) = TripleBuffer::new(&CalibrationSpec::default()).split();
+        let feed = Self {
+            writer,
+            table,
+            place: None,
+            preview: None,
+            written: CalibrationSpec::default(),
+        };
+        (feed, reader)
+    }
+
+    /// A new table (the settings changed, or the calibration window previews an entry): the
+    /// lane's entry is written again.
+    pub(crate) fn set_table(&mut self, table: Vec<OutputCalibration>) {
+        self.table = table;
+        self.publish();
+    }
+
+    /// Where the output lane plays: `(device, port)`, the port empty where there is none.
+    pub(crate) fn set_place(&mut self, place: Option<(&str, &str)>) {
+        self.place = place.map(|(device, port)| (device.to_owned(), port.to_owned()));
+        self.publish();
+    }
+
+    /// The calibration window's preview: `entry` plays in place of the table's entry for its
+    /// device and port, with a speaker's level rising in a 20 ms glide, and with the profile
+    /// resting while `compare` ("Hold to compare"). `None` ends it, and the table plays again.
+    pub(crate) fn set_preview(&mut self, preview: Option<(OutputCalibration, bool)>) {
+        self.preview = preview;
+        self.publish();
+    }
+
+    /// The entry of the device and port the lane plays on, if it has one: the window's preview
+    /// first.
+    pub(crate) fn entry(&self) -> Option<&OutputCalibration> {
+        let (device, port) = self.place.as_ref()?;
+        self.previewed()
+            .map(|(entry, _)| entry)
+            .or_else(|| crossfx_core::calibration::find(&self.table, device, port))
+    }
+
+    /// The preview, when it is for the place the lane plays on.
+    fn previewed(&self) -> Option<&(OutputCalibration, bool)> {
+        let (device, port) = self.place.as_ref()?;
+        self.preview
+            .as_ref()
+            .filter(|(entry, _)| entry.is_for(device, port))
+    }
+
+    // Reached by the calibration window's test sound, whose messages come with the window.
+    #[cfg_attr(not(test), allow(dead_code))]
+    /// What the lane was last given.
+    pub(crate) const fn spec(&self) -> &CalibrationSpec {
+        &self.written
+    }
+
+    fn publish(&mut self) {
+        let mut spec = self
+            .entry()
+            .map_or_else(CalibrationSpec::default, OutputCalibration::spec);
+        if let Some((_, compare)) = self.previewed() {
+            spec.preview = true;
+            spec.compare = *compare;
+        }
+        if spec != self.written {
+            self.written = spec;
+            self.writer.write(spec);
+        }
+    }
+}
+
+impl Default for CalibrationFeed {
+    /// A feed whose lane is not listening: for an engine built without a lane, and the tests.
+    fn default() -> Self {
+        Self::new(Vec::new()).0
+    }
+}
+
+/// The calibration's position of a channel position (`crossfx_core::calibration::Position`).
+pub(crate) fn calibration_position(id: u32) -> Option<Position> {
+    use crate::spa_channels as spa;
+    Some(match id {
+        spa::SPA_AUDIO_CHANNEL_MONO => Position::Mono,
+        spa::SPA_AUDIO_CHANNEL_FL => Position::FrontLeft,
+        spa::SPA_AUDIO_CHANNEL_FR => Position::FrontRight,
+        spa::SPA_AUDIO_CHANNEL_FC => Position::FrontCentre,
+        spa::SPA_AUDIO_CHANNEL_LFE => Position::Lfe,
+        spa::SPA_AUDIO_CHANNEL_SL => Position::SideLeft,
+        spa::SPA_AUDIO_CHANNEL_SR => Position::SideRight,
+        spa::SPA_AUDIO_CHANNEL_RL => Position::RearLeft,
+        spa::SPA_AUDIO_CHANNEL_RR => Position::RearRight,
+        spa::SPA_AUDIO_CHANNEL_RC => Position::RearCentre,
+        spa::SPA_AUDIO_CHANNEL_FLC => Position::FrontLeftCentre,
+        spa::SPA_AUDIO_CHANNEL_FRC => Position::FrontRightCentre,
+        spa::SPA_AUDIO_CHANNEL_TC => Position::TopCentre,
+        _ => return None,
+    })
 }
 
 /// The stage after the chain and the mute: the virtual node's volume up to unity, per channel, and
@@ -1452,6 +1701,119 @@ pub(crate) mod tests {
         }
     }
 
+    /// An entry with the front left speaker 6 dB down, and the front pair swapped when `swap`.
+    fn calibrated(device: &str, port: &str, swap: bool) -> OutputCalibration {
+        let mut entry = OutputCalibration::new(device, port);
+        entry.speakers_on = true;
+        entry.swap_front = swap;
+        entry.levels_db.insert("FL".to_owned(), -6.0);
+        entry
+    }
+
+    /// Left over right at the end of a block.
+    fn left_over_right(block: &[f32]) -> f32 {
+        let last = block.len() - 2;
+        block[last] / block[last + 1]
+    }
+
+    #[test]
+    fn the_output_lane_plays_its_devices_calibration_from_the_first_block_and_follows_the_port() {
+        let mut wired = wired();
+        wired
+            .calibration
+            .set_table(vec![calibrated("card", "headphones", false)]);
+        wired.calibration.set_place(Some(("card", "speakers")));
+        let first = run_block(&mut wired.lanes.output, 0);
+        assert!(
+            (left_over_right(&first) - 1.0).abs() < 1e-6,
+            "not on this port"
+        );
+
+        wired.calibration.set_place(Some(("card", "headphones")));
+        wired.lanes.output.begin_pair();
+        let first = run_block(&mut wired.lanes.output, 1);
+        assert!(
+            (left_over_right(&first) - 0.501).abs() < 0.001,
+            "from the first block: {}",
+            left_over_right(&first)
+        );
+        assert!(wired.calibration.spec().speakers.is_some());
+
+        // Taken away while it plays: the left speaker rises at most 3 dB a second.
+        wired.calibration.set_table(Vec::new());
+        let mut block = Vec::new();
+        for index in 2..102 {
+            block = run_block(&mut wired.lanes.output, index);
+        }
+        let after_a_second = 20.0 * left_over_right(&block).log10();
+        assert!((after_a_second + 3.0).abs() < 0.1, "{after_a_second}");
+    }
+
+    #[test]
+    fn the_windows_preview_plays_in_place_of_the_saved_entry_until_it_ends() {
+        let mut wired = wired();
+        wired.calibration.set_place(Some(("card", "")));
+        wired
+            .calibration
+            .set_table(vec![calibrated("card", "", false)]);
+        let mut preview = calibrated("card", "", false);
+        preview.levels_db.clear();
+        wired
+            .calibration
+            .set_preview(Some((preview.clone(), false)));
+        assert!(wired.calibration.spec().preview);
+        assert_eq!(wired.calibration.spec().speakers, None);
+        // A preview for another device changes nothing here.
+        preview.device = "other".to_owned();
+        wired.calibration.set_preview(Some((preview, false)));
+        assert!(wired.calibration.spec().speakers.is_some());
+        wired.calibration.set_preview(None);
+        assert!(!wired.calibration.spec().preview);
+    }
+
+    #[test]
+    fn the_test_sound_follows_the_lanes_volume_ends_by_itself_and_obeys_the_mute() {
+        let mut wired = wired();
+        wired.lanes.output.set_volume(&[0.5; CHANNELS]);
+        run_block(&mut wired.lanes.output, 0);
+        let Some(dsp) = wired.lanes.output.as_output_mut() else {
+            unreachable!("the output slot holds the output lane's DSP");
+        };
+        dsp.arm_probe(ProbeKind::Channel(0), 0.0);
+        assert!(dsp.probe_playing());
+        let peak = 10_f32.powf(crossfx_dsp::probe::PEAK_DBFS as f32 / 20.0);
+        let mut loudest = [0.0_f32; 2];
+        for index in 1..220 {
+            let block = run_block(&mut wired.lanes.output, index);
+            for frame in block.chunks(2).skip(1) {
+                loudest[0] = loudest[0].max(frame[0].abs());
+                loudest[1] = loudest[1].max(frame[1].abs());
+            }
+        }
+        // The left channel's sound is under the slider (0.5) times its peak; the right one carries
+        // the music returning only, never above its own level.
+        assert!(
+            loudest[0] > 0.01 && loudest[0] <= peak * 0.5 + 1e-6,
+            "{loudest:?}"
+        );
+        let Some(dsp) = wired.lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        assert!(!dsp.probe_playing(), "ended by itself");
+
+        // Muted, nothing is armed.
+        let mut params = busy_output_params(true);
+        params.power = true;
+        wired.params.write(params);
+        run_block(&mut wired.lanes.output, 300);
+        let Some(dsp) = wired.lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        dsp.arm_probe(ProbeKind::Front, 0.0);
+        assert!(!dsp.probe_playing());
+        dsp.stop_probe();
+    }
+
     /// The audio thread never drops an engine. When the return channel is full — the main loop
     /// has not drained it yet — the displaced engine is parked, and no further replacement is
     /// taken until the parked one has gone back.
@@ -1528,6 +1890,8 @@ pub(crate) mod tests {
         params: Input<DspParams>,
         input_params: Input<InputDspParams>,
         _handover: ChainHandover,
+        /// The control side of the output lane's calibration.
+        calibration: CalibrationFeed,
     }
 
     fn wired() -> Wired {
@@ -1536,7 +1900,9 @@ pub(crate) mod tests {
         let meters = PerDirection::from_fn(|_| TripleBuffer::new(&Meters::default()).split().0);
         let events =
             PerDirection::from_fn(|_| crossbeam_channel::bounded(crate::EVENT_QUEUE_LEN).1);
+        let (calibration, reader) = CalibrationFeed::new(Vec::new());
         let (mut lanes, handover) = build(params, input_params, meters, events);
+        lanes.output.listen_to_calibration(reader);
         for (_, dsp) in lanes.iter_mut() {
             dsp.set_format(48_000.0, 2);
         }
@@ -1545,6 +1911,7 @@ pub(crate) mod tests {
             params: params_in,
             input_params: input_params_in,
             _handover: handover,
+            calibration,
         }
     }
 

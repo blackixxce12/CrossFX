@@ -1028,6 +1028,22 @@ pub enum UiToAudio {
     /// engine (`crossfx_audio::StartOptions::target_volumes`). This is for a later replacement; a
     /// pair up already whose volume nothing has moved is then given its target's level.
     SeedTargetVolumes(Vec<TargetVolume>),
+    /// Every device's output calibration (AGENTS.md 3.13, [`crate::calibration`]): the settings'
+    /// `output_calibrations`. The output lane plays the entry for the device and port it is on, and
+    /// nothing on any other.
+    ///
+    /// Like [`Self::SeedTargetVolumes`], not how the table first reaches the engine: it comes with
+    /// it (`crossfx_audio::StartOptions::output_calibrations`), so the first pair plays the right
+    /// calibration from its first sample.
+    SetOutputCalibrations(Vec<crate::calibration::OutputCalibration>),
+    /// The calibration window's preview (design §5.2): `entry` plays in place of the saved entry
+    /// for its device and port until the window ends it with `entry: None`, a speaker's level
+    /// rising in a 20 ms glide rather than at most 3 dB a second; `compare` rests its profile,
+    /// level-matched ("Hold to compare"). Nothing is saved.
+    PreviewOutputCalibration {
+        entry: Option<Box<crate::calibration::OutputCalibration>>,
+        compare: bool,
+    },
     /// logind's `PrepareForSleep`: `true` when the system is about to sleep, `false` when it has
     /// resumed (U13).
     ///

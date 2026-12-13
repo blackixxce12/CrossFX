@@ -4847,6 +4847,8 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
     crossfx_audio::StartOptions {
         language: Some(language.to_owned()),
         target_volumes: settings.device_volumes.clone(),
+        // Every device's output calibration, so the first pair plays its own (AGENTS.md 3.13).
+        output_calibrations: settings.output_calibrations.clone(),
         output_priority: ranking(DeviceDirection::Output),
         input_priority: ranking(DeviceDirection::Input),
         want_default: settings.power,

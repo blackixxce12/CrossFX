@@ -1397,6 +1397,9 @@ pub(crate) struct Config {
     /// The app's remembered per-target volumes ([`crate::StartOptions::target_volumes`]), in place
     /// before the thread connects, so the first pair of either lane already has them.
     pub(crate) target_volumes: Vec<TargetVolume>,
+    /// Every device's output calibration ([`crate::StartOptions::output_calibrations`]), in place
+    /// before the thread connects, so the output lane's first pair plays its device's.
+    pub(crate) output_calibrations: Vec<crossfx_core::calibration::OutputCalibration>,
     /// Each lane's device ranking ([`crate::StartOptions::output_priority`]), in place before the
     /// thread connects, so each lane's first choice of device is already made by rank.
     pub(crate) device_priority: PerDirection<crate::DevicePriority>,
@@ -2220,6 +2223,10 @@ struct Shared {
     /// since, so a device the lane comes back to within a run gets the level it had without a
     /// round trip through the app. Kept across reconnects: it is the user's, not the server's.
     target_volumes: Vec<TargetVolume>,
+    /// The output calibration's table and the output lane's calibration (AGENTS.md 3.13): the
+    /// entry for the target and port the output pair plays on, written before the pair is handed
+    /// its DSP, and again when the port changes under it ([`follow_port`]).
+    calibration: lane_dsp::CalibrationFeed,
     /// The app holds the microphone awake ([`UiToAudio::KeepInputAwake`]): the input pair records
     /// its own source while it has one ([`KeepAwake`], [`reconcile_keep_awake`]). Kept across
     /// pairs and reconnects: it is the app's to change, not the server's.
@@ -2293,6 +2300,7 @@ impl Shared {
             aec: EchoCancel::new(aec::WEBRTC_LIBRARY),
             headset_warned: None,
             target_volumes: Vec::new(),
+            calibration: lane_dsp::CalibrationFeed::default(),
             keep_input_awake: false,
             asleep_since: None,
             lane_events: PerDirection::default(),
@@ -2538,6 +2546,7 @@ pub(crate) fn run(config: Config) {
         ready,
         aec_library,
         target_volumes,
+        output_calibrations,
         device_priority,
         want_default,
         output_enabled,
@@ -2568,7 +2577,10 @@ pub(crate) fn run(config: Config) {
 
     // Both lanes' DSP starts on the main loop; each goes out to a NODE 1 when its lane gets a
     // pair of nodes and comes back through its own recycle channel when the pair goes.
-    let (dsp, handover) = lane_dsp::build(params, input_params, meters, events);
+    let (mut dsp, handover) = lane_dsp::build(params, input_params, meters, events);
+    // The output calibration's table, with the output lane listening to it from its first pair.
+    let (calibration, reader) = lane_dsp::CalibrationFeed::new(output_calibrations);
+    dsp.output.listen_to_calibration(reader);
     let shared = Rc::new(RefCell::new(Shared::new(
         notify,
         remote,
@@ -2590,6 +2602,7 @@ pub(crate) fn run(config: Config) {
         // chosen without what the app remembers, nor choose its first device without the user's
         // ranking, nor be built, or take the default, when the app is about to say it must not.
         state.target_volumes = remembered_volumes(target_volumes);
+        state.calibration = calibration;
         start_ranked(&mut state, device_priority);
         start_lanes(&mut state, output_enabled, want_default);
         state.routes.set_idle(route_idle);
@@ -2869,6 +2882,12 @@ fn control(shared: &mut Shared, message: UiToAudio) {
             set_device_priority(shared, direction, names, new_devices_first);
         }
         UiToAudio::SeedTargetVolumes(volumes) => seed_target_volumes(shared, volumes),
+        UiToAudio::SetOutputCalibrations(table) => shared.calibration.set_table(table),
+        UiToAudio::PreviewOutputCalibration { entry, compare } => {
+            shared
+                .calibration
+                .set_preview(entry.map(|entry| (*entry, compare)));
+        }
         UiToAudio::SystemSleeping(true) => go_to_sleep(shared, Instant::now()),
         UiToAudio::SystemSleeping(false) => wake_up(shared, Instant::now()),
         UiToAudio::KeepInputAwake(awake) => keep_input_awake(shared, awake),
@@ -6217,6 +6236,12 @@ fn switch_device(
     let channels = format.channels as usize;
     let port = target_port(shared, target);
     let pair_volume = volume_for_pair(shared, direction, &target.name, port.as_deref(), channels);
+    // The output calibration of this target and port, for the pair's first block (design §3.7).
+    if direction == DeviceDirection::Output {
+        shared
+            .calibration
+            .set_place(Some((target.name.as_str(), port.as_deref().unwrap_or(""))));
+    }
     let lane = shared.lanes.get(direction);
     let before = lane.volume.snapshot();
     lane.volume.begin_pair(channels, &pair_volume);
@@ -6409,6 +6434,12 @@ fn build_nodes(
     // ([`publish_volume`]).
     let port = target_port(shared, target);
     let pair_volume = volume_for_pair(shared, direction, &target.name, port.as_deref(), channels);
+    // The output calibration of this target and port, for the pair's first block (design §3.7).
+    if direction == DeviceDirection::Output {
+        shared
+            .calibration
+            .set_place(Some((target.name.as_str(), port.as_deref().unwrap_or(""))));
+    }
     let lane_volume = Arc::clone(&shared.lanes.get(direction).volume);
     lane_volume.begin_pair(channels, &pair_volume);
 
@@ -7307,6 +7338,14 @@ fn follow_port(shared: &mut Shared, direction: DeviceDirection) {
         // What the DSP ramps to, it now fades in to from silence, on the next block.
         lane.volume.request_fade();
     }
+    if direction == DeviceDirection::Output {
+        // The calibration follows the port with the volume: the headphones' profile is not the
+        // speakers' (design §3.7). The pair fades in again from silence below.
+        shared
+            .calibration
+            .set_place(Some((target.as_str(), port.as_str())));
+    }
+    let lane = shared.lanes.get_mut(direction);
     let changes = lane.volume.changes();
     if let Some(nodes) = lane.nodes.as_mut() {
         nodes.port = Some(port);

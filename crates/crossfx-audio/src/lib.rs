@@ -651,6 +651,10 @@ pub struct StartOptions {
     pub output_priority: DevicePriority,
     /// The input lane's device ranking, as [`Self::output_priority`] is the output lane's.
     pub input_priority: DevicePriority,
+    /// Every device's output calibration (AGENTS.md 3.13): the settings'
+    /// `output_calibrations`, as [`UiToAudio::SetOutputCalibrations`] would send them. Here so
+    /// that the output lane's first pair plays its device's calibration from its first sample.
+    pub output_calibrations: Vec<crossfx_core::calibration::OutputCalibration>,
     /// Whether both lanes take the session default once their nodes are up, as
     /// [`UiToAudio::SetAsDefault`] would say for each: `false` for an app whose power was left
     /// off, which keeps CrossFX out of the path (U12). Here so that the first pair does not claim
@@ -695,6 +699,7 @@ impl Default for StartOptions {
             target_volumes: Vec::new(),
             output_priority: DevicePriority::default(),
             input_priority: DevicePriority::default(),
+            output_calibrations: Vec::new(),
             want_default: true,
             output_enabled: true,
             audio_mode: crossfx_core::AudioMode::Auto,
@@ -911,6 +916,7 @@ impl AudioEngine {
             target_volumes,
             output_priority,
             input_priority,
+            output_calibrations,
             want_default,
             output_enabled,
             // Linux has no sound modes, no FxSound device to share and no cables to tell apart.
@@ -922,6 +928,7 @@ impl AudioEngine {
         let (mut handle, mut config, ready) = EngineHandle::wire(remote, language.as_deref());
         config.aec_library = aec_library;
         config.target_volumes = target_volumes;
+        config.output_calibrations = output_calibrations;
         config.device_priority = PerDirection {
             output: output_priority,
             input: input_priority,
@@ -1046,6 +1053,7 @@ impl EngineHandle {
             ready: ready_tx,
             aec_library: aec::WEBRTC_LIBRARY,
             target_volumes: Vec::new(),
+            output_calibrations: Vec::new(),
             device_priority: PerDirection::default(),
             want_default: true,
             output_enabled: true,

@@ -960,6 +960,36 @@ fn the_output_lane_plays_the_virtual_device_to_the_speakers_and_takes_the_playba
     );
 }
 
+/// The output calibration (AGENTS.md 3.13, design §3.7): the real device's entry is the lane's
+/// from the stream's start, another device's is not, and a new table reaches the running stream.
+#[test]
+fn the_output_stream_plays_its_real_devices_calibration_from_its_start() {
+    let mut entry = crossfx_core::calibration::OutputCalibration::new(&speakers().id, "");
+    entry.speakers_on = true;
+    entry.swap_front = true;
+    let mut other = crossfx_core::calibration::OutputCalibration::new(&headphones().id, "");
+    other.speakers_on = true;
+    other.levels_db.insert("FL".to_owned(), -3.0);
+    let options = StartOptions {
+        output_calibrations: vec![other.clone(), entry],
+        ..StartOptions::default()
+    };
+    let mut h = harness_with(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &options,
+    );
+    h.start();
+    let speakers_part = h.engine.calibration.spec().speakers;
+    assert!(
+        speakers_part.is_some_and(|part| part.swap_front),
+        "{speakers_part:?}"
+    );
+    h.send(UiToAudio::SetOutputCalibrations(vec![other]));
+    assert_eq!(h.engine.calibration.spec().speakers, None);
+}
+
 #[test]
 fn shutting_down_gives_the_default_back_before_the_stream_stops() {
     let mut h = harness();

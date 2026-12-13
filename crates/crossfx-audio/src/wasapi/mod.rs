@@ -1712,6 +1712,10 @@ pub(crate) struct Engine<S: System> {
     handover: ChainHandover,
     input_spec: ChainSpec,
     input_spec_pending: bool,
+    /// The output calibration's table and the output lane's calibration (AGENTS.md 3.13): the
+    /// entry for the real device the output stream renders to, written before the stream starts
+    /// ([`Self::start_stream`]), so it plays from the stream's first block.
+    calibration: lane_dsp::CalibrationFeed,
     lane_events: PerDirection<Sender<DspEvent>>,
     /// The original FxSound, while it runs.
     original: Option<String>,
@@ -1846,7 +1850,10 @@ impl<S: System> Engine<S> {
         lane_events: PerDirection<Sender<DspEvent>>,
         options: &StartOptions,
     ) -> Self {
-        let PerDirection { output, input } = dsp;
+        let PerDirection { mut output, input } = dsp;
+        let (calibration, reader) =
+            lane_dsp::CalibrationFeed::new(options.output_calibrations.clone());
+        output.listen_to_calibration(reader);
         if !options.output_enabled {
             log::info!("output lane: starts off");
         }
@@ -1895,6 +1902,7 @@ impl<S: System> Engine<S> {
             handover,
             input_spec: ChainSpec::voice(),
             input_spec_pending: false,
+            calibration,
             lane_events,
             original: None,
             next_original_check: Instant::now(),
@@ -2634,6 +2642,11 @@ impl<S: System> Engine<S> {
             // CrossFX's own nodes' volume per real device (U10) is the Linux engine's: a Windows
             // lane plays at its virtual device's own volume, which Windows keeps.
             UiToAudio::SeedTargetVolumes(_) => {}
+            UiToAudio::SetOutputCalibrations(table) => self.calibration.set_table(table),
+            UiToAudio::PreviewOutputCalibration { entry, compare } => {
+                self.calibration
+                    .set_preview(entry.map(|entry| (*entry, compare)));
+            }
             UiToAudio::SystemSleeping(true) => self.go_to_sleep(now),
             UiToAudio::SystemSleeping(false) => self.wake_up(now),
             // The input lane's microphone is open only while something records from its cable, as
@@ -5006,6 +5019,9 @@ impl<S: System> Engine<S> {
         self.generation += 1;
         plan.generation = self.generation;
         if direction == DeviceDirection::Output {
+            // The real device's calibration, for the stream's first block (design §3.7). Windows
+            // has no ports: a card's speakers and headphones are two endpoints, or one.
+            self.calibration.set_place(Some((plan.render.as_str(), "")));
             // Before the volume is first read: the level the stream starts at is the one 18.3's
             // rule leaves.
             self.level_at_start(&plan);
