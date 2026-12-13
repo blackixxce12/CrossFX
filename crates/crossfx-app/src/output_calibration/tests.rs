@@ -567,3 +567,257 @@ fn the_original_sound_mode_offers_no_check_and_says_why() {
     wizard.act(OcAction::Begin, now);
     assert_eq!(wizard.page(), OcPage::Start);
 }
+
+// ---- the headphone profile (K2) ----------------------------------------------------------------
+
+/// A made-up curve: no measured data is in the repository (design §2).
+const MADE_UP: &str = "Preamp: -4.2 dB\n\
+    Filter 1: ON LSC Fc 105 Hz Gain 3.5 dB Q 0.70\n\
+    Filter 2: ON PK Fc 300 Hz Gain -2.0 dB Q 0.90\n\
+    Filter 3: ON PK Fc 3000 Hz Gain 2.5 dB Q 2.00\n\
+    Filter 4: ON HSC Fc 9000 Hz Gain -3.0 dB Q 0.70\n";
+
+fn on_profile_page(table: Vec<OutputCalibration>) -> (Wizard, Instant, Vec<Command>) {
+    let now = Instant::now();
+    let context = Context { table, ..context() };
+    let mut wizard = Wizard::open(DEVICE, "", stereo(), context, now);
+    let commands = wizard.act(OcAction::OpenProfile, now);
+    assert_eq!(wizard.page(), OcPage::Profile);
+    (wizard, now, commands)
+}
+
+fn previewed(commands: &[Command]) -> Option<&OutputCalibration> {
+    commands.iter().find_map(|command| match command {
+        Command::Preview(Some(entry)) => Some(entry),
+        _ => None,
+    })
+}
+
+fn saved_profile() -> OutputCalibration {
+    let mut entry = OutputCalibration::new(DEVICE, "");
+    entry.profile = "Made-up One".to_owned();
+    entry.profile_on = true;
+    entry.preamp_db = -3.0;
+    entry.filters = vec!["PK 1000 -2 1".to_owned(), "HSC 8000 -3 0.7".to_owned()];
+    entry
+}
+
+#[test]
+fn the_profile_page_without_a_profile_shows_the_steps_and_plays_nothing() {
+    let (mut wizard, now, commands) = on_profile_page(Vec::new());
+    assert!(commands.is_empty(), "{commands:?}");
+    let view = wizard.view().profile_page.expect("the profile's page");
+    assert!(view.curve.is_empty() && !view.saved && !view.changed);
+    // autoeq.app opens in the user's browser; CrossFX itself connects to nothing.
+    assert_eq!(
+        wizard.act(OcAction::OpenAutoEq, now),
+        [Command::OpenLink("https://autoeq.app/")]
+    );
+    // Nothing on this page asks for a test sound, and holding compare with nothing does nothing.
+    for action in [
+        OcAction::Compare(true),
+        OcAction::ChooseFile,
+        OcAction::SaveProfile,
+        OcAction::Compare(false),
+    ] {
+        assert!(wizard.act(action, now).is_empty(), "{action:?}");
+    }
+    assert_eq!(wizard.act(OcAction::Back, now), [Command::Preview(None)]);
+    assert_eq!(wizard.page(), OcPage::Start);
+}
+
+#[test]
+fn a_file_read_plays_at_once_compares_and_is_saved_with_its_name() {
+    let (mut wizard, now, _) = on_profile_page(Vec::new());
+    let commands = wizard.import(
+        Some("Made-up Phones ParametricEQ.txt"),
+        Some(MADE_UP.as_bytes()),
+    );
+    let entry = previewed(&commands).expect("a preview").clone();
+    assert!(entry.profile_on && entry.filters.len() == 4);
+    assert_eq!(entry.profile, "Made-up Phones");
+    assert!(entry.profile_spec().unwrap().is_some());
+    let view = wizard.view().profile_page.expect("the profile's page");
+    assert_eq!(view.name, "Made-up Phones");
+    assert!(view.curve.len() > 100 && view.changed && !view.saved);
+    // The profile makes the sound quieter; the page says by how much it gets louder without.
+    assert!(
+        view.louder_db > 0.5 && view.louder_db < 15.0,
+        "{}",
+        view.louder_db
+    );
+    // The curve is the filters' shape: the low shelf lifts the bass, the high shelf lowers the top.
+    let (low, high) = (view.curve[0].1, view.curve.last().unwrap().1);
+    assert!(low > 2.0 && high < -1.0, "{low} {high}");
+    // Hold to compare: the same entry, the profile resting; let go: it plays again.
+    assert_eq!(
+        wizard.act(OcAction::Compare(true), now),
+        [Command::Compared(entry.clone())]
+    );
+    assert!(wizard.view().profile_page.unwrap().comparing);
+    assert_eq!(wizard.act(OcAction::Compare(true), now), []);
+    assert_eq!(
+        wizard.act(OcAction::Compare(false), now),
+        [Command::Preview(Some(entry.clone()))]
+    );
+    let commands = wizard.act(OcAction::SaveProfile, now);
+    let mut expected = entry;
+    expected.name = "Speakers (Realtek)".to_owned();
+    assert_eq!(commands, [Command::Save(expected), Command::Preview(None)]);
+    assert_eq!(wizard.page(), OcPage::Start);
+    let view = wizard.view();
+    assert_eq!(view.profile, Some(true));
+    assert!(view.saved.unwrap().contains("Made-up Phones"));
+}
+
+#[test]
+fn a_file_that_cannot_be_used_is_refused_whole_with_its_sentence_and_changes_nothing() {
+    let (mut wizard, _, _) = on_profile_page(Vec::new());
+    let good = wizard.import(Some("one.txt"), Some(MADE_UP.as_bytes()));
+    assert!(previewed(&good).is_some());
+    for (bytes, sentence) in [
+        (
+            &b"Preamp: -3 dB\nFilter 1: ON PK Fc 100 Hz Gain 2 dB BW Oct 1\n"[..],
+            "CrossFX cannot use this file: line 2 is not supported.",
+        ),
+        (
+            &b"GraphicEQ: 20 -1; 40 -2"[..],
+            "This is a graphic equalizer file. Choose \"EqualizerAPO ParametricEq\" on the site.",
+        ),
+        (
+            &b"\x89PNG\r\n\x1a\n"[..],
+            "CrossFX cannot use this file: line 1 is not supported.",
+        ),
+        (&b""[..], "This file is not a headphone profile."),
+        (
+            &b"Preamp: 0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 20 dB Q 1\n"[..],
+            "This profile lowers the sound too much.",
+        ),
+    ] {
+        let commands = wizard.import(Some("other.txt"), Some(bytes));
+        assert!(commands.is_empty(), "{sentence}: {commands:?}");
+        assert_eq!(wizard.view().message.as_deref(), Some(sentence));
+        // The profile read before is still the one shown and playing.
+        assert_eq!(wizard.view().profile_page.unwrap().name, "one");
+    }
+    let mut many = String::new();
+    for number in 1..=21 {
+        many += &format!(
+            "Filter {number}: ON PK Fc {} Hz Gain -1 dB Q 1\n",
+            100 * number
+        );
+    }
+    assert!(wizard.import(None, Some(many.as_bytes())).is_empty());
+    assert_eq!(
+        wizard.view().message.as_deref(),
+        Some("This profile has more than 20 filters.")
+    );
+    assert!(wizard.import(Some("gone.txt"), None).is_empty());
+    assert_eq!(
+        wizard.view().message.as_deref(),
+        Some("CrossFX could not read this file.")
+    );
+    // Pasted text has no file name: the profile has none either.
+    let pasted = wizard.import(None, Some(MADE_UP.as_bytes()));
+    assert_eq!(previewed(&pasted).unwrap().profile, "");
+    assert_eq!(wizard.view().message, None);
+}
+
+#[test]
+fn a_file_reaches_only_the_profiles_page() {
+    let (mut wizard, now) = open(stereo());
+    assert!(!wizard.takes_profile());
+    assert!(
+        wizard
+            .import(Some("one.txt"), Some(MADE_UP.as_bytes()))
+            .is_empty()
+    );
+    wizard.act(OcAction::OpenProfile, now);
+    assert!(wizard.takes_profile());
+}
+
+#[test]
+fn hold_to_compare_is_let_go_when_the_window_is_hidden_or_the_power_changes() {
+    let (mut wizard, now, _) = on_profile_page(Vec::new());
+    let entry = previewed(&wizard.import(Some("one.txt"), Some(MADE_UP.as_bytes())))
+        .unwrap()
+        .clone();
+    wizard.act(OcAction::Compare(true), now);
+    assert_eq!(wizard.interrupt(), [Command::Preview(Some(entry))]);
+    assert!(!wizard.view().profile_page.unwrap().comparing);
+    assert_eq!(wizard.interrupt(), []);
+}
+
+#[test]
+fn a_saved_profile_is_shown_and_removing_it_keeps_the_speakers_part() {
+    // Only a profile: removing it removes the entry.
+    let (mut wizard, now, commands) = on_profile_page(vec![saved_profile()]);
+    assert!(previewed(&commands).is_some_and(|entry| entry.filters.len() == 2));
+    let view = wizard.view().profile_page.unwrap();
+    assert!(view.saved && !view.changed && view.name == "Made-up One");
+    assert_eq!(
+        wizard.act(OcAction::RemoveProfile, now),
+        [
+            Command::Remove(DEVICE.to_owned(), String::new()),
+            Command::Preview(None)
+        ]
+    );
+    assert_eq!(wizard.page(), OcPage::Start);
+    assert_eq!(wizard.view().profile, None);
+    // A profile beside a channel check: the check stays.
+    let mut both = saved_profile();
+    both.speakers_on = true;
+    both.swap_front = true;
+    let (mut wizard, now, _) = on_profile_page(vec![both]);
+    let commands = wizard.act(OcAction::RemoveProfile, now);
+    assert!(
+        matches!(commands.as_slice(), [Command::Save(entry), Command::Preview(None)]
+            if entry.swap_front && entry.speakers_on && entry.filters.is_empty()
+                && !entry.profile_on && entry.profile.is_empty()),
+        "{commands:?}"
+    );
+}
+
+#[test]
+fn a_profile_switched_off_shows_and_plays_on_its_page_and_save_turns_it_on() {
+    let mut off = saved_profile();
+    off.profile_on = false;
+    let (mut wizard, now, commands) = on_profile_page(vec![off]);
+    assert!(previewed(&commands).is_some_and(|entry| entry.profile_on));
+    assert!(wizard.view().profile_page.unwrap().changed);
+    // Cancel: what was saved plays again.
+    assert_eq!(wizard.act(OcAction::Back, now), [Command::Preview(None)]);
+}
+
+#[test]
+fn the_channel_check_keeps_the_profile_saved_or_switched_off_meanwhile() {
+    let (mut wizard, now, _) = on_profile_page(Vec::new());
+    wizard.import(Some("one.txt"), Some(MADE_UP.as_bytes()));
+    wizard.act(OcAction::SaveProfile, now);
+    assert_eq!(wizard.draft().filters.len(), 4);
+    wizard.act(OcAction::Profile(false), now);
+    assert!(!wizard.draft().profile_on);
+    wizard.act(OcAction::OpenProfile, now);
+    wizard.act(OcAction::Back, now);
+    assert!(!wizard.draft().profile_on && wizard.draft().filters.len() == 4);
+}
+
+#[test]
+fn a_new_profile_is_not_saved_when_the_table_is_full() {
+    let table = (0..crossfx_core::calibration::MOST_ENTRIES)
+        .map(|index| {
+            let mut entry = OutputCalibration::new(&format!("other {index}"), "");
+            entry.swap_front = true;
+            entry
+        })
+        .collect();
+    let (mut wizard, now, _) = on_profile_page(table);
+    wizard.import(Some("one.txt"), Some(MADE_UP.as_bytes()));
+    let commands = wizard.act(OcAction::SaveProfile, now);
+    assert!(!commands.iter().any(|c| matches!(c, Command::Save(_))));
+    assert_eq!(
+        wizard.view().message.as_deref(),
+        Some("Too many saved devices. Remove one first.")
+    );
+    assert_eq!(wizard.page(), OcPage::Profile);
+}

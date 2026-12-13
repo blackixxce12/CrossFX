@@ -96,6 +96,37 @@ pub const BACK: &str = "Back";
 /// A channel at a position the calibration does not name.
 pub const CHANNEL_N: &str = "Channel %s";
 
+// The headphone profile (K2, design §2 and §5.2).
+/// The start page's way to the profile's page.
+pub const OPEN_PROFILE: &str = "Headphone profile…";
+pub const PROFILE_INTRO: &str =
+    "Evens out the sound of your headphones. Presets work on top of it.";
+pub const PROFILE_STEP_1: &str = "1. Open autoeq.app and find your headphones. If there are \
+                                  several entries, take the first one with exactly your model's name.";
+pub const PROFILE_STEP_2: &str = "2. In \"Select equalizer app\" choose \"EqualizerAPO \
+                                  ParametricEq\" and press the download arrow. You do not need to \
+                                  install Equalizer APO.";
+pub const PROFILE_STEP_3: &str = "3. Choose the downloaded file here.";
+pub const OPEN_AUTOEQ: &str = "Open autoeq.app";
+pub const CHOOSE_FILE: &str = "Choose the file…";
+pub const DROP_OR_PASTE: &str = "You can also drop the file on this window or paste its text.";
+pub const NOT_EVERY_MODEL: &str =
+    "Not every model is listed. A profile for another model will not fit.";
+pub const PROFILE_QUIETER: &str = "The sound is quieter with the profile: this headroom keeps \
+                                   loud passages clean. Turn the volume up if you need to.";
+pub const LOUDER_WITHOUT: &str = "Without the profile the sound will be louder by about %s dB.";
+pub const HOLD_TO_COMPARE: &str = "Hold to compare";
+pub const REMOVE_PROFILE: &str = "Remove the profile";
+pub const SPEAKERS_TOO: &str =
+    "If speakers play through this device too, they get the profile as well.";
+pub const LINE_NOT_SUPPORTED: &str = "CrossFX cannot use this file: line %s is not supported.";
+pub const GRAPHIC_EQ: &str =
+    "This is a graphic equalizer file. Choose \"EqualizerAPO ParametricEq\" on the site.";
+pub const LOWERS_TOO_MUCH: &str = "This profile lowers the sound too much.";
+pub const TOO_MANY_FILTERS: &str = "This profile has more than %s filters.";
+pub const NOT_A_PROFILE: &str = "This file is not a headphone profile.";
+pub const COULD_NOT_READ: &str = "CrossFX could not read this file.";
+
 /// What each channel is called, by its position's settings key (`crossfx_core::calibration::
 /// Position::name`); `None` for a position without a name of its own.
 #[must_use]
@@ -131,6 +162,8 @@ pub enum OcPage {
     Phase,
     Middle,
     Done,
+    /// The headphone profile (K2), opened from the start page.
+    Profile,
 }
 
 /// Who listens, by the user's answer on the second page.
@@ -215,6 +248,29 @@ pub struct OutputCalibrationView {
     pub socket_tick: Option<bool>,
     /// "Next" (or "Save" on the last page) can be pressed.
     pub can_next: bool,
+    /// The headphone profile's page; `None` on the other pages.
+    pub profile_page: Option<ProfileView>,
+}
+
+/// The headphone profile's page (K2).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ProfileView {
+    /// The profile shown: its name (empty for one without) and its curve, `(Hz, dB)` from low to
+    /// high. An empty curve: no profile yet, the page shows the three steps.
+    pub name: String,
+    pub curve: Vec<(f32, f32)>,
+    /// How much louder the sound gets without it, dB (positive).
+    pub louder_db: f32,
+    /// "Hold to compare" is held.
+    pub comparing: bool,
+    /// A profile is saved for the device: it can be removed.
+    pub saved: bool,
+    /// The profile shown is not the saved one: Save can be pressed.
+    pub changed: bool,
+    /// The device may also play through speakers (design §5.2).
+    pub speakers_too: bool,
+    /// A warning, translated: the calibration is off in «Like the original FxSound LLC».
+    pub note: Option<String>,
 }
 
 impl OutputCalibrationView {
@@ -261,6 +317,18 @@ pub enum OcAction {
     Next,
     Back,
     Save,
+    /// The start page's way to the headphone profile.
+    OpenProfile,
+    /// Open autoeq.app in the user's browser.
+    OpenAutoEq,
+    /// The file picker (the shell runs it and hands the file to the application).
+    ChooseFile,
+    /// "Hold to compare" pressed (`true`) or let go.
+    Compare(bool),
+    /// Keep the profile shown for the device.
+    SaveProfile,
+    /// Drop the device's profile.
+    RemoveProfile,
 }
 
 /// Where things are, in points.
@@ -335,6 +403,7 @@ impl<'a> OutputCalibrationDialog<'a> {
             OcPage::Phase => phase(&mut page, view),
             OcPage::Middle => middle(&mut page, view),
             OcPage::Done => done(&mut page, view),
+            OcPage::Profile => profile(&mut page, view),
         }
         // What a page draws keeps above its message and buttons, eight channels and all.
         #[cfg(test)]
@@ -614,13 +683,18 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     if let Some(on) = view.profile {
         page.tick(&tr(HEADPHONE_PROFILE), on, OcAction::Profile);
     }
+    let open_profile = tr(OPEN_PROFILE);
+    page.button_row(&[(open_profile.as_str(), OcAction::OpenProfile, true)]);
     for note in &view.notes {
         page.words(note, 2.0);
     }
-    if !view.others.is_empty() {
+    // As many of the other devices as there is room for above the message, at most four.
+    let room = page.buttons_top() - layout::MESSAGE_HEIGHT - page.y - 18.0 - layout::GAP;
+    let fit = ((room / (26.0 + layout::GAP)).floor().max(0.0) as usize).min(4);
+    if !view.others.is_empty() && fit > 0 {
         page.small_line(&tr(OTHER_DEVICES), FxColor::HighlightedText, 18.0);
         let remove = tr(REMOVE_CALIBRATION);
-        for (index, name) in view.others.iter().enumerate().take(4) {
+        for (index, name) in view.others.iter().enumerate().take(fit) {
             let row = page.row(26.0);
             let width = page.label_width(&remove);
             let button = Rect::from_min_max(pos2(row.right() - width, row.top()), row.max);
@@ -903,6 +977,135 @@ fn done(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     );
 }
 
+/// The headphone profile's page (K2): the three steps to a file while there is no profile; the
+/// profile's name, its curve and "Hold to compare" once there is one.
+fn profile(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
+    let shown = view.profile_page.clone().unwrap_or_default();
+    page.heading(&tr(HEADPHONE_PROFILE));
+    let (open, choose) = (tr(OPEN_AUTOEQ), tr(CHOOSE_FILE));
+    if shown.curve.is_empty() {
+        page.words(&tr(PROFILE_INTRO), 2.0);
+        page.words(&tr(PROFILE_STEP_1), 3.0);
+        page.words(&tr(PROFILE_STEP_2), 3.0);
+        page.words(&tr(PROFILE_STEP_3), 1.0);
+        page.button_row(&[
+            (open.as_str(), OcAction::OpenAutoEq, true),
+            (choose.as_str(), OcAction::ChooseFile, true),
+        ]);
+        page.words(&tr(DROP_OR_PASTE), 2.0);
+        page.words(&tr(NOT_EVERY_MODEL), 2.0);
+        let back = tr(BACK);
+        page.footer(&[(back.as_str(), OcAction::Back, true)], &[]);
+        return;
+    }
+    let name = if shown.name.is_empty() {
+        tr(HEADPHONE_PROFILE)
+    } else {
+        shown.name.clone()
+    };
+    page.small_line(&name, FxColor::HighlightedText, 20.0);
+    let rect = page.row(120.0);
+    curve(page, rect, &shown.curve);
+    page.words(&tr(PROFILE_QUIETER), 2.0);
+    // "About" a whole decibel: no decimal sign to get wrong in any language.
+    if shown.louder_db >= 0.5 {
+        let louder = format!("{:.0}", shown.louder_db.round());
+        page.words(&tr_args(LOUDER_WITHOUT, &[&louder]), 1.0);
+    }
+    if shown.speakers_too {
+        page.words(&tr(SPEAKERS_TOO), 2.0);
+    }
+    if let Some(note) = &shown.note {
+        page.words(note, 2.0);
+    }
+    // "Hold to compare": the profile rests, level-matched, for as long as it is held — by the
+    // pointer, or by Space or Enter while it has the focus.
+    let row = page.row(layout::BUTTON_HEIGHT);
+    let hold = tr(HOLD_TO_COMPARE);
+    let width = page.label_width(&hold).min(row.width());
+    let rect = Rect::from_min_size(row.min, vec2(width, row.height()));
+    let response = TextButton::new(&hold).show(page.ui, rect, page.palette, page.id.with("hold"));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, shown.comparing, &hold));
+    let keys = response.has_focus()
+        && page
+            .ui
+            .input(|i| i.key_down(Key::Space) || i.key_down(Key::Enter));
+    let held = response.is_pointer_button_down_on() || keys;
+    if held != shown.comparing {
+        page.response.push(OcAction::Compare(held));
+    }
+    let mut x = rect.right() + layout::GAP;
+    for (label, action) in [
+        (&choose, OcAction::ChooseFile),
+        (&open, OcAction::OpenAutoEq),
+    ] {
+        let width = page.label_width(label).min(row.right() - x);
+        if width < layout::BUTTON_MIN / 2.0 {
+            break;
+        }
+        let rect = Rect::from_min_size(pos2(x, row.top()), vec2(width, row.height()));
+        page.button(rect, label, action, true);
+        x += width + layout::GAP;
+    }
+    let (remove, cancel, save) = (tr(REMOVE_PROFILE), tr("Cancel"), tr("Save"));
+    let left: &[(&str, OcAction, bool)] = if shown.saved {
+        &[(remove.as_str(), OcAction::RemoveProfile, true)]
+    } else {
+        &[]
+    };
+    page.footer(
+        left,
+        &[
+            (cancel.as_str(), OcAction::Back, true),
+            (save.as_str(), OcAction::SaveProfile, shown.changed),
+        ],
+    );
+}
+
+/// The profile's curve in `rect`: 20 Hz to 20 kHz on a logarithmic scale, ±12 dB, a line at 0 dB
+/// and faint ones at 100 Hz, 1 kHz and 10 kHz.
+fn curve(page: &mut Page<'_, '_>, rect: Rect, points: &[(f32, f32)]) {
+    const LOWEST_HZ: f32 = 20.0;
+    const HIGHEST_HZ: f32 = 20_000.0;
+    const RANGE_DB: f32 = 12.0;
+    let colour = page.palette.color(FxColor::HighlightedText);
+    let painter = page.ui.painter();
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, colour.gamma_multiply(0.3)),
+        StrokeKind::Inside,
+    );
+    let span = (HIGHEST_HZ / LOWEST_HZ).log10();
+    let to_x = |hz: f32| {
+        let share = ((hz.max(LOWEST_HZ) / LOWEST_HZ).log10() / span).clamp(0.0, 1.0);
+        rect.left() + share * rect.width()
+    };
+    let to_y = |db: f32| {
+        let share = 0.5 - db.clamp(-RANGE_DB, RANGE_DB) / (2.0 * RANGE_DB);
+        rect.top() + 4.0 + share * (rect.height() - 8.0)
+    };
+    for hz in [100.0, 1_000.0, 10_000.0] {
+        let x = to_x(hz);
+        painter.line_segment(
+            [pos2(x, rect.top()), pos2(x, rect.bottom())],
+            Stroke::new(1.0, colour.gamma_multiply(0.15)),
+        );
+    }
+    painter.line_segment(
+        [pos2(rect.left(), to_y(0.0)), pos2(rect.right(), to_y(0.0))],
+        Stroke::new(1.0, colour.gamma_multiply(0.4)),
+    );
+    let line: Vec<_> = points
+        .iter()
+        .filter(|(hz, db)| hz.is_finite() && db.is_finite())
+        .map(|&(hz, db)| pos2(to_x(hz), to_y(db)))
+        .collect();
+    if line.len() > 1 {
+        painter.line(line, Stroke::new(2.0, colour));
+    }
+}
+
 /// "−1.5 dB", with a true minus sign; 0 without one.
 #[must_use]
 pub fn decibels(db: f32) -> String {
@@ -999,17 +1202,74 @@ mod tests {
             speakers: true,
             socket_tick: Some(false),
             can_next: true,
+            profile_page: (page == OcPage::Profile).then(|| ProfileView {
+                name: "Made-up Headphones".to_owned(),
+                curve: (0..200)
+                    .map(|point| {
+                        let hz = 20.0 * 1000.0_f32.powf(point as f32 / 199.0);
+                        (hz, -6.0 + 4.0 * (hz / 100.0).ln().sin())
+                    })
+                    .collect(),
+                louder_db: 5.4,
+                comparing: false,
+                saved: true,
+                changed: true,
+                speakers_too: true,
+                note: Some(ORIGINAL_SOUND.to_owned()),
+            }),
         }
     }
 
-    const PAGES: [OcPage; 6] = [
+    const PAGES: [OcPage; 7] = [
         OcPage::Start,
         OcPage::Listening,
         OcPage::Sides,
         OcPage::Phase,
         OcPage::Middle,
         OcPage::Done,
+        OcPage::Profile,
     ];
+
+    #[test]
+    fn the_profile_page_draws_its_steps_without_a_profile_and_reports_compare() {
+        use crate::assets::AssetCache;
+        use crossfx_core::ThemeMode;
+        let ctx = super::super::tests::test_context();
+        let mut assets = AssetCache::new();
+        let mut view = sample(OcPage::Profile);
+        view.profile_page = Some(ProfileView::default());
+        view.message = Some(LINE_NOT_SUPPORTED.to_owned());
+        super::super::tests::frame(&ctx, |ui| {
+            let outer = Rect::from_min_size(pos2(0.0, 0.0), view.window_size());
+            let response = OutputCalibrationDialog::new(&view).show(
+                ui,
+                outer,
+                Palette::new(ThemeMode::Dark),
+                &mut assets,
+                "test",
+            );
+            assert!(response.actions.is_empty());
+        });
+        // "Hold to compare" shown as held while nothing holds it: it is let go.
+        let mut view = sample(OcPage::Profile);
+        if let Some(profile) = view.profile_page.as_mut() {
+            profile.comparing = true;
+        }
+        let mut actions = Vec::new();
+        super::super::tests::frame(&ctx, |ui| {
+            let outer = Rect::from_min_size(pos2(0.0, 0.0), view.window_size());
+            actions = OutputCalibrationDialog::new(&view)
+                .show(
+                    ui,
+                    outer,
+                    Palette::new(ThemeMode::Light),
+                    &mut assets,
+                    "test",
+                )
+                .actions;
+        });
+        assert_eq!(actions, [OcAction::Compare(false)]);
+    }
 
     #[test]
     fn every_page_draws_with_eight_channels_in_both_palettes_and_escape_is_reported() {

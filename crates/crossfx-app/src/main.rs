@@ -1314,6 +1314,9 @@ struct Shell<'a> {
     minimised: bool,
     /// Whether the window had the focus at the last frame, to see it come back.
     was_focused: Option<bool>,
+    /// The headphone profile's file is being chosen or read on a thread of its own; its name and
+    /// bytes arrive here (`None` for a cancelled picker).
+    profile_reader: Option<crossbeam_channel::Receiver<Option<ProfileRead>>>,
     /// When the window was last asked to minimise.
     minimise_asked: Option<Instant>,
 }
@@ -1495,6 +1498,7 @@ impl<'a> Shell<'a> {
             minimised: false,
             minimise_asked: None,
             was_focused: None,
+            profile_reader: None,
         }
     }
 
@@ -2340,21 +2344,109 @@ impl<'a> Shell<'a> {
     /// Draw the calibration of speakers and headphones over Settings, if it is open (AGENTS.md
     /// 3.13). What the user presses goes to the controller; the next frame draws what it made of it.
     fn show_output_calibration(&mut self, ui: &mut egui::Ui, palette: Palette) {
+        self.poll_profile_reader();
         let window = self.window_rect();
         let Some(view) = self.output_calibration.take() else {
             return;
         };
+        if self.rt.app.output_calibration_takes_profile() {
+            // A file dropped on the window, or text pasted into it, is the profile's (K2).
+            let (dropped, pasted) = ui.ctx().input(|i| {
+                (
+                    i.raw
+                        .dropped_files
+                        .first()
+                        .map(|file| file.path().to_path_buf()),
+                    i.events.iter().find_map(|event| match event {
+                        egui::Event::Paste(text) => Some(text.clone()),
+                        _ => None,
+                    }),
+                )
+            });
+            if let Some(path) = dropped {
+                self.read_profile(move || Some(read_profile_file(&path)));
+            } else if let Some(text) = pasted {
+                self.rt
+                    .app
+                    .import_headphone_profile(None, Some(text.as_bytes()));
+            }
+        }
         dim_backdrop(ui, window, "output-calibration");
         let outer = egui::Rect::from_center_size(window.center(), view.window_size());
         let response = crossfx_ui::dialogs::output_calibration::OutputCalibrationDialog::new(&view)
             .show(ui, outer, palette, &mut self.rt.app.assets, "main");
         for action in &response.actions {
-            self.rt.app.handle_output_calibration(*action);
+            if *action == crossfx_ui::dialogs::output_calibration::OcAction::ChooseFile {
+                self.choose_profile_file();
+            } else {
+                self.rt.app.handle_output_calibration(*action);
+            }
         }
         if !response.actions.is_empty() {
             ui.ctx().request_repaint();
         }
         self.output_calibration = self.rt.app.output_calibration_view();
+    }
+
+    /// "Choose the file…" for the headphone profile: the picker opens in Downloads, filtered to
+    /// `.txt` (design §2), on a thread of its own as the folder picker does.
+    fn choose_profile_file(&mut self) {
+        let title = tr(crossfx_ui::dialogs::output_calibration::HEADPHONE_PROFILE);
+        let start = dirs::download_dir().or_else(dirs::home_dir);
+        self.read_profile(move || {
+            let mut dialog = rfd::FileDialog::new()
+                .set_title(title)
+                .add_filter("*.txt", &["txt", "TXT"]);
+            if let Some(start) = start {
+                dialog = dialog.set_directory(start);
+            }
+            dialog.pick_file().map(|path| read_profile_file(&path))
+        });
+    }
+
+    /// Run `job` — the picker, or the reading of a dropped file — on a thread of its own; its
+    /// answer wakes the window. One at a time.
+    fn read_profile(&mut self, job: impl FnOnce() -> Option<ProfileRead> + Send + 'static) {
+        if self.profile_reader.is_some() {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let waker = self.rt.waker.clone();
+        let spawned = std::thread::Builder::new()
+            .name("crossfx-profile-file".into())
+            .spawn(move || {
+                if tx.send(job()).is_ok() {
+                    waker.wake();
+                }
+            });
+        match spawned {
+            Ok(_) => self.profile_reader = Some(rx),
+            Err(err) => {
+                log::warn!("could not start the file picker: {err}");
+                self.rt
+                    .app
+                    .raise_notice(tr("Could not open the file picker"));
+            }
+        }
+    }
+
+    /// The profile's file, when it has arrived.
+    fn poll_profile_reader(&mut self) {
+        let Some(rx) = &self.profile_reader else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(read) => {
+                self.profile_reader = None;
+                if let Some((name, bytes)) = read {
+                    self.rt
+                        .app
+                        .import_headphone_profile(Some(&name), bytes.as_deref());
+                }
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => self.profile_reader = None,
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+        }
     }
 
     /// Draw the Import Presets pane, if it is open — the chooser, then the summary
@@ -2640,6 +2732,26 @@ impl Drop for Shell<'_> {
             changelog: self.changelog,
         };
     }
+}
+
+/// A headphone profile's file: its name, and what it holds (`None` when it could not be read).
+type ProfileRead = (String, Option<Vec<u8>>);
+
+/// Read the file at `path` for the headphone profile: at most one byte more than a profile may
+/// have, so a large file is refused without being read whole.
+fn read_profile_file(path: &std::path::Path) -> ProfileRead {
+    use std::io::Read as _;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let limit = crossfx_core::profile_file::MOST_BYTES as u64 + 1;
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| file.take(limit).read_to_end(&mut bytes));
+    if let Err(err) = &read {
+        log::warn!("could not read the headphone profile: {err}");
+    }
+    (name, read.ok().map(|_| bytes))
 }
 
 /// What the title bar's minimise button does ([`minimise_action`]).

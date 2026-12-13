@@ -23,14 +23,18 @@ use std::time::Instant;
 
 use crossfx_core::calibration::{
     Layout, Listening, OutputCalibration, PROBE_START_LIMIT, Position, ProbePhase, ProbeRefusal,
-    ProbeReport, ProbeRequest, ProbeSound,
+    ProbeReport, ProbeRequest, ProbeSound, ProfileFilter, ProfileSpec,
 };
 use crossfx_core::i18n::{tr, tr_args};
+use crossfx_core::profile_file::{self, Refusal};
+use crossfx_dsp::correction;
 use crossfx_ui::dialogs::output_calibration::{
-    ABOVE_FULL, BALANCE_OFF_CENTRE, CHANNEL_CHECK, COULD_NOT_PLAY, ChannelRow, DO_NOT_MATCH,
-    HEADPHONE_PROFILE, Heard, LARGE_DIFFERENCE, Listener, NO_SUBWOOFER, NOTHING_SAVED,
-    ORIGINAL_SOUND, OcAction, OcPage, OutputCalibrationView, PROCESSED_BY, Pick, SEEMS_SILENT,
-    SOUND_MUTED, SWAP_SIDES, SWAPPED, TOO_MANY, TURN_UP, USE_CORRECTION, channel_label, decibels,
+    ABOVE_FULL, BALANCE_OFF_CENTRE, CHANNEL_CHECK, COULD_NOT_PLAY, COULD_NOT_READ, ChannelRow,
+    DO_NOT_MATCH, GRAPHIC_EQ, HEADPHONE_PROFILE, Heard, LARGE_DIFFERENCE, LINE_NOT_SUPPORTED,
+    LOWERS_TOO_MUCH, Listener, NO_SUBWOOFER, NOT_A_PROFILE, NOTHING_SAVED, ORIGINAL_SOUND,
+    OcAction, OcPage, OutputCalibrationView, PROCESSED_BY, Pick, ProfileView, SEEMS_SILENT,
+    SOUND_MUTED, SWAP_SIDES, SWAPPED, TOO_MANY, TOO_MANY_FILTERS, TURN_UP, USE_CORRECTION,
+    channel_label, decibels,
 };
 
 /// How many pairs of sounds the phase page plays before it offers the correction: all of them
@@ -54,6 +58,119 @@ pub(crate) enum Command {
     Remove(String, String),
     /// The window is done.
     Close,
+    /// Play this entry in place of the saved one with its profile resting, level-matched ("Hold
+    /// to compare").
+    Compared(OutputCalibration),
+    /// Open this address in the user's browser.
+    OpenLink(&'static str),
+}
+
+/// Where a headphone profile is found (design §2): opened in the user's browser, never fetched by
+/// CrossFX.
+pub(crate) const AUTOEQ: &str = "https://autoeq.app/";
+
+/// Why a chosen, dropped or pasted file gives no profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProfileProblem {
+    File(Refusal),
+    /// It would need less preamp than −15 dB at some rate (design §3.2).
+    LowersTooMuch,
+    /// The file could not be read at all.
+    Unreadable,
+}
+
+/// The profile the profile's page shows: the saved one, or one just read.
+#[derive(Debug, Clone, PartialEq)]
+struct ProfileDraft {
+    name: String,
+    preamp_db: f32,
+    /// In the settings' form ([`ProfileFilter::text`]).
+    filters: Vec<String>,
+    /// The filters' curve at 48 kHz, `(Hz, dB)`.
+    curve: Vec<(f32, f32)>,
+    /// How much quieter the profile makes the sound, dB (positive).
+    quieter_db: f32,
+}
+
+impl ProfileDraft {
+    /// The draft of a profile, or why it cannot play: it is designed at every rate the self-test
+    /// checks, so one that plays nowhere is refused here, not silently later.
+    fn new(
+        name: String,
+        preamp_db: f32,
+        filters: &[ProfileFilter],
+    ) -> Result<Self, ProfileProblem> {
+        let spec = ProfileSpec::new(filters, preamp_db)
+            .ok_or(ProfileProblem::File(Refusal::NotAProfile))?;
+        for rate in correction::CHECKED_RATES {
+            match correction::design(&spec, rate) {
+                Ok(_) => {}
+                Err(correction::Refused::TooMuchBoost { .. }) => {
+                    return Err(ProfileProblem::LowersTooMuch);
+                }
+                Err(correction::Refused::Unstable) => {
+                    return Err(ProfileProblem::File(Refusal::NotAProfile));
+                }
+            }
+        }
+        correction::verify(&spec).map_err(|_| ProfileProblem::File(Refusal::NotAProfile))?;
+        let rate = 48_000.0;
+        let design = correction::design(&spec, rate)
+            .map_err(|_| ProfileProblem::File(Refusal::NotAProfile))?;
+        const POINTS: usize = 160;
+        let curve = (0..POINTS)
+            .map(|point| {
+                let hz = 20.0 * 1000.0_f64.powf(point as f64 / (POINTS - 1) as f64);
+                (
+                    hz as f32,
+                    (design.response_db(hz, rate) - design.preamp_db) as f32,
+                )
+            })
+            .collect();
+        Ok(Self {
+            name,
+            preamp_db,
+            filters: filters.iter().map(ProfileFilter::text).collect(),
+            curve,
+            quieter_db: (-design.loudness_db).max(0.0) as f32,
+        })
+    }
+
+    /// The saved entry's profile, if it has one that reads.
+    fn of(entry: &OutputCalibration) -> Option<Self> {
+        if entry.filters.is_empty() {
+            return None;
+        }
+        let filters = entry
+            .filters
+            .iter()
+            .map(|text| ProfileFilter::parse(text))
+            .collect::<Option<Vec<_>>>()?;
+        Self::new(entry.profile.clone(), entry.preamp_db, &filters).ok()
+    }
+
+    /// `entry` with this profile, switched on.
+    fn put_into(&self, entry: &mut OutputCalibration) {
+        entry.profile.clone_from(&self.name);
+        entry.preamp_db = self.preamp_db;
+        entry.filters.clone_from(&self.filters);
+        entry.profile_on = true;
+    }
+
+    fn is_in(&self, entry: &OutputCalibration) -> bool {
+        entry.profile_on
+            && entry.profile == self.name
+            && entry.preamp_db.to_bits() == self.preamp_db.to_bits()
+            && entry.filters == self.filters
+    }
+}
+
+/// `entry` without its profile.
+fn without_profile(entry: &mut OutputCalibration) {
+    entry.profile.clear();
+    entry.preamp_db = 0.0;
+    entry.filters.clear();
+    entry.profile_on = false;
 }
 
 /// What the window needs to know of the app at a moment.
@@ -100,6 +217,7 @@ enum Message {
     CouldNotPlay,
     TooMany,
     LargeDifference,
+    Profile(ProfileProblem),
 }
 
 /// The phase page's rounds.
@@ -140,6 +258,10 @@ pub(crate) struct Wizard {
     slider_limits: bool,
     random: u64,
     context: Context,
+    /// The profile the profile's page shows and previews.
+    profile: Option<ProfileDraft>,
+    /// "Hold to compare" is held.
+    comparing: bool,
 }
 
 impl Wizard {
@@ -175,6 +297,8 @@ impl Wizard {
             slider_limits: false,
             random: seed(now),
             context,
+            profile: None,
+            comparing: false,
         }
     }
 
@@ -252,9 +376,120 @@ impl Wizard {
         }
     }
 
-    /// The power, the sound mode, the system's sleep or the window's going: a sound stops.
+    /// The power, the sound mode, the system's sleep or the window's going: a sound stops, and
+    /// "Hold to compare" is let go (its release may never arrive).
     pub(crate) fn interrupt(&mut self) -> Vec<Command> {
-        self.stop_sound()
+        let mut commands = self.stop_sound();
+        if self.comparing {
+            self.comparing = false;
+            commands.extend(self.profile_preview());
+        }
+        commands
+    }
+
+    /// Whether a file dropped on the window, or text pasted into it, is a profile for it: the
+    /// profile's page is open.
+    pub(crate) fn takes_profile(&self) -> bool {
+        self.page == OcPage::Profile
+    }
+
+    /// A file chosen, dropped or pasted on the profile's page: `name` is the file's (`None` for
+    /// pasted text), `bytes` what it holds. It is read whole or refused whole (design §5.4), and a
+    /// profile read plays at once as a preview.
+    pub(crate) fn import(&mut self, name: Option<&str>, bytes: Option<&[u8]>) -> Vec<Command> {
+        if self.page != OcPage::Profile {
+            return Vec::new();
+        }
+        let read = bytes
+            .ok_or(ProfileProblem::Unreadable)
+            .and_then(|bytes| profile_file::parse(bytes).map_err(ProfileProblem::File))
+            .and_then(|parsed| {
+                let name = name.map(profile_file::profile_name).unwrap_or_default();
+                ProfileDraft::new(name, parsed.preamp_db, &parsed.filters)
+            });
+        match read {
+            Ok(draft) => {
+                self.profile = Some(draft);
+                self.message = None;
+                self.comparing = false;
+                self.profile_preview()
+            }
+            Err(problem) => {
+                // What played stays: a refused file changes nothing.
+                self.message = Some(Message::Profile(problem));
+                Vec::new()
+            }
+        }
+    }
+
+    /// The entry the profile's page previews: the saved one, or a new one, with the shown
+    /// profile switched on.
+    fn profile_entry(&self) -> Option<OutputCalibration> {
+        let draft = self.profile.as_ref()?;
+        let mut entry = self
+            .saved
+            .clone()
+            .unwrap_or_else(|| fresh_draft(&self.device, &self.port, None, &self.context.name));
+        draft.put_into(&mut entry);
+        Some(entry)
+    }
+
+    fn profile_preview(&self) -> Vec<Command> {
+        match self.profile_entry() {
+            Some(entry) if self.comparing => vec![Command::Compared(entry)],
+            Some(entry) => vec![Command::Preview(Some(entry))],
+            None => Vec::new(),
+        }
+    }
+
+    /// Onto the profile's page: the saved profile, if any, is shown and plays (also when it was
+    /// switched off, so that comparing means the same thing either way).
+    fn open_profile(&mut self, commands: &mut Vec<Command>) {
+        self.go(OcPage::Profile, commands);
+        self.comparing = false;
+        self.profile = self.saved.as_ref().and_then(ProfileDraft::of);
+        commands.extend(self.profile_preview());
+    }
+
+    /// Off the profile's page to the start, keeping what is saved and playing it again.
+    fn leave_profile(&mut self, commands: &mut Vec<Command>) {
+        self.comparing = false;
+        self.profile = None;
+        commands.push(Command::Preview(None));
+        self.go(OcPage::Start, commands);
+    }
+
+    fn save_profile(&mut self, commands: &mut Vec<Command>) {
+        let Some(mut entry) = self.profile_entry() else {
+            return;
+        };
+        if self.saved.is_none() && self.others().len() >= crossfx_core::calibration::MOST_ENTRIES {
+            self.message = Some(Message::TooMany);
+            return;
+        }
+        if let Some(draft) = &self.profile {
+            // The channel check's draft keeps the profile too, so its Save does not drop it.
+            draft.put_into(&mut self.draft);
+        }
+        if entry.name.is_empty() {
+            self.context.name.clone_into(&mut entry.name);
+        }
+        commands.extend(self.store(entry));
+        self.leave_profile(commands);
+    }
+
+    fn remove_profile(&mut self, commands: &mut Vec<Command>) {
+        if let Some(mut entry) = self.saved.clone() {
+            without_profile(&mut entry);
+            without_profile(&mut self.draft);
+            if entry.is_empty() {
+                self.saved = None;
+                commands.push(Command::Remove(self.device.clone(), self.port.clone()));
+            } else {
+                commands.extend(self.store(entry));
+            }
+        }
+        self.leave_profile(commands);
     }
 
     /// Leave: a sound stops, the preview ends, nothing more is saved.
@@ -288,6 +523,8 @@ impl Wizard {
             OcAction::Profile(on) => {
                 if let Some(mut entry) = self.saved.clone() {
                     entry.profile_on = on;
+                    // The channel check saves its draft whole: it keeps the switch too.
+                    self.draft.profile_on = on;
                     commands.extend(self.store(entry));
                 }
             }
@@ -382,8 +619,34 @@ impl Wizard {
             }
             OcAction::SocketTick(ticked) => self.socket_ticked = ticked,
             OcAction::Next => self.next(&mut commands),
+            OcAction::Back if self.page == OcPage::Profile => self.leave_profile(&mut commands),
             OcAction::Back => self.back(&mut commands),
             OcAction::Save => commands.extend(self.save()),
+            OcAction::OpenProfile => {
+                if self.page == OcPage::Start {
+                    self.open_profile(&mut commands);
+                }
+            }
+            OcAction::OpenAutoEq => commands.push(Command::OpenLink(AUTOEQ)),
+            // The shell runs the file picker and hands the file to [`Self::import`].
+            OcAction::ChooseFile => {}
+            OcAction::Compare(held) => {
+                if self.page == OcPage::Profile && self.profile.is_some() && held != self.comparing
+                {
+                    self.comparing = held;
+                    commands.extend(self.profile_preview());
+                }
+            }
+            OcAction::SaveProfile => {
+                if self.page == OcPage::Profile {
+                    self.save_profile(&mut commands);
+                }
+            }
+            OcAction::RemoveProfile => {
+                if self.page == OcPage::Profile {
+                    self.remove_profile(&mut commands);
+                }
+            }
         }
         commands
     }
@@ -405,6 +668,7 @@ impl Wizard {
             OcPage::Sides if self.phase_applies() => OcPage::Phase,
             OcPage::Sides | OcPage::Phase => OcPage::Middle,
             OcPage::Middle | OcPage::Done => OcPage::Done,
+            OcPage::Profile => return,
         };
         self.leave_phase(page);
         self.go(page, commands);
@@ -412,7 +676,7 @@ impl Wizard {
 
     fn back(&mut self, commands: &mut Vec<Command>) {
         let page = match self.page {
-            OcPage::Start | OcPage::Listening => OcPage::Start,
+            OcPage::Start | OcPage::Listening | OcPage::Profile => OcPage::Start,
             OcPage::Sides => OcPage::Listening,
             OcPage::Phase => OcPage::Sides,
             OcPage::Middle if self.phase_applies() => OcPage::Phase,
@@ -790,7 +1054,29 @@ impl Wizard {
                 && self.changes_polarity_or_sides())
             .then_some(self.socket_ticked),
             can_next,
+            profile_page: (self.page == OcPage::Profile).then(|| self.profile_view()),
         }
+    }
+
+    fn profile_view(&self) -> ProfileView {
+        let saved = self
+            .saved
+            .as_ref()
+            .is_some_and(|entry| !entry.filters.is_empty());
+        let mut view = ProfileView {
+            comparing: self.comparing,
+            saved,
+            speakers_too: self.context.ask_socket,
+            note: self.context.original_sound.then(|| tr(ORIGINAL_SOUND)),
+            ..ProfileView::default()
+        };
+        if let Some(draft) = &self.profile {
+            view.name.clone_from(&draft.name);
+            view.curve.clone_from(&draft.curve);
+            view.louder_db = draft.quieter_db;
+            view.changed = !self.saved.as_ref().is_some_and(|entry| draft.is_in(entry));
+        }
+        view
     }
 
     fn level(&self, position: Position) -> f32 {
@@ -898,6 +1184,19 @@ fn message_text(message: Message) -> String {
         Message::CouldNotPlay => tr(COULD_NOT_PLAY),
         Message::TooMany => tr(TOO_MANY),
         Message::LargeDifference => tr(LARGE_DIFFERENCE),
+        Message::Profile(problem) => match problem {
+            ProfileProblem::File(Refusal::Line(line)) => {
+                tr_args(LINE_NOT_SUPPORTED, &[&line.to_string()])
+            }
+            ProfileProblem::File(Refusal::GraphicEq) => tr(GRAPHIC_EQ),
+            ProfileProblem::File(Refusal::TooManyFilters) => tr_args(
+                TOO_MANY_FILTERS,
+                &[&crossfx_core::calibration::MOST_FILTERS.to_string()],
+            ),
+            ProfileProblem::File(Refusal::NotAProfile) => tr(NOT_A_PROFILE),
+            ProfileProblem::LowersTooMuch => tr(LOWERS_TOO_MUCH),
+            ProfileProblem::Unreadable => tr(COULD_NOT_READ),
+        },
     }
 }
 

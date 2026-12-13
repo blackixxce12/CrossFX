@@ -94,6 +94,24 @@ impl App {
         }
     }
 
+    /// Whether a file dropped on the window, or text pasted into it, goes to the headphone
+    /// profile: its page is open.
+    #[must_use]
+    pub fn output_calibration_takes_profile(&self) -> bool {
+        self.output_calibration
+            .as_ref()
+            .is_some_and(Wizard::takes_profile)
+    }
+
+    /// A file chosen, dropped or pasted for the headphone profile: `name` is the file's
+    /// (`None` for pasted text), `bytes` what it holds, `None` when it could not be read.
+    pub fn import_headphone_profile(&mut self, name: Option<&str>, bytes: Option<&[u8]>) {
+        if let Some(wizard) = self.output_calibration.as_mut() {
+            let commands = wizard.import(name, bytes);
+            self.carry_out_output_calibration(commands);
+        }
+    }
+
     /// The engine would not play a test sound.
     pub(crate) fn output_calibration_refused(&mut self, generation: u32, reason: ProbeRefusal) {
         if let Some(wizard) = self.output_calibration.as_mut() {
@@ -232,6 +250,13 @@ impl App {
                     self.output_calibrations_changed();
                 }
                 Command::Close => self.output_calibration = None,
+                Command::Compared(entry) => self.send(UiToAudio::PreviewOutputCalibration {
+                    entry: Some(Box::new(entry)),
+                    compare: true,
+                }),
+                Command::OpenLink(url) => {
+                    self.open_link(url);
+                }
             }
         }
     }
