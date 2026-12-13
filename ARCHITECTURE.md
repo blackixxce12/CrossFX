@@ -1456,6 +1456,27 @@ Cost, measured (release build, 10 ms blocks): a profile of 10 filters in stereo 
 block at 48 kHz and 0.6 % at 192 kHz; 20 filters on 8 channels at 192 kHz, the worst case, 5.5 %.
 The speakers stage takes about 0.01 %.
 
+**The channel check** (Settings > Audio > *Calibrate…*; `crossfx-app/src/output_calibration.rs`,
+drawn by `crossfx-ui/src/dialogs/output_calibration.rs`) asks for each test sound with
+`UiToAudio::PlayProbe`, naming the device and port it was asked for; the engine refuses one for any
+other (`AudioToUi::ProbeRefused`) and hands the rest to the output lane as `DspEvent::Probe`. The
+lane starts it once packets have flowed for 300 ms (a device that slept must not swallow it), drops
+it unheard when it is older than 3 s by then, or on a new pair, and reports it in its meters
+(`Meters::probe`): waiting, playing, ended, dropped, muted, and whether the volume rather than the
+cap set its level. The window gives up on a sound not started within 3 s and says so.
+
+A lane that stands still is run the way any player runs it: the engine plays a stream of silence
+into the lane's own virtual device for the request and a second after it, 7.6 s at most. On Windows
+it is a hidden shared-mode render stream on a thread of its own (`wasapi/test_sound.rs`), and the
+pump counts a request as sound, so an idle lane starts and does not go idle under it; the pump's
+silence path is untouched. On Linux it is `crossfx_probe`, a playback stream targeted at
+`crossfx_sink` (`engine/test_sound.rs`), one of CrossFX's own nodes, in no list of devices or
+applications; a request is refused while the real device's port stands above 100 % and a sound is
+stopped when it rises there. The window asks under the headphones' cap until the user answers
+"speakers"; "Louder" and "I hear nothing" take one step at a time, and a volume leveller behind
+CrossFX keeps headphones at the first two. The phase page offers the polarity correction only after
+five picks of the inverted sound out of five, which a guesser makes once in 32 runs.
+
 ## The microphone chain
 
 A microphone does not get the music chain pointed at a different input. Music processing exists to

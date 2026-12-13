@@ -14,6 +14,17 @@ installed. It reads the settings and files of 1.0, 1.1.0, 1.1.1 and 1.1.2 as the
 writes stays readable by 1.1.2: every new key is written only when it is set.
 
 ### Added
+- **Settings > Audio > Calibrate… checks the channels of your speakers or headphones.** A short,
+  quiet test sound plays on one channel at a time, and you say where you heard it: left and right
+  swapped are put back, a channel that is quieter is evened out with the others, and the two front
+  speakers are balanced so that a sound from both comes from the middle. For separate speakers a
+  short listening test finds one that is connected the wrong way round, and CrossFX corrects it
+  only when you press the button. The sound starts below the level of ordinary music, louder only
+  when you ask for it, and quieter still in headphones until you say you are listening to speakers;
+  it ends by itself after a second and a half, and no device's volume is changed. What you save is
+  kept per device (on Linux per port) and played in front of the sound card, after the volume; with
+  nothing saved the sound is bit for bit as before. On Windows the button is at the right of the
+  "Level" row, on Linux at the right of the pane's title.
 - **A sound that a program cuts off in the middle of a wave no longer clicks.** A browser that is
   paused, sought or reloaded ends its sound at once, wherever the wave happens to be, and the step
   that leaves is heard as a click, which a boost makes louder. In front of the boost and the chain,

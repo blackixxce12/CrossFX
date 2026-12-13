@@ -705,6 +705,30 @@ mod tests {
         assert!(!probe.is_playing());
     }
 
+    /// Design §4.1 and §7, "Audibility, in numbers": with the device itself at -20 dB and the
+    /// slider full, the highest step reaches 45 dB SPL on laptop speakers (about 90 dB SPL at full
+    /// scale) and 40 dB in ordinary headphones (about 105 dB SPL at full scale); and the first
+    /// sound in the most sensitive earphones (about 132 dB SPL at full scale) stays near 72 dB,
+    /// the top near 90.
+    #[test]
+    fn the_highest_step_is_audible_and_the_first_sound_in_sensitive_earphones_is_moderate() {
+        let spl = |full_scale_spl: f64, device_db: f64, cap: f32| {
+            let level = channel_gains(&[1.0], &[1.0], cap, false)[0];
+            full_scale_spl + device_db + 20.0 * f64::from(level).log10() + LEVEL_DBFS
+        };
+        let speakers = Listening::Speakers;
+        let headphones = Listening::Headphones;
+        let top = |listening: Listening| cap_db(listening, listening.last_step());
+        assert!(spl(90.0, -20.0, top(speakers)) >= 45.0);
+        assert!(spl(105.0, -20.0, top(headphones)) >= 40.0);
+        let first = spl(132.0, 0.0, cap_db(headphones, 0));
+        assert!((first - 72.0).abs() <= 1.0, "{first}");
+        assert!(spl(132.0, 0.0, top(headphones)) <= 90.5);
+        // And a slider below the cap is what sets the level: never louder than music there.
+        let quiet = channel_gains(&[0.01], &[1.0], top(speakers), false)[0];
+        assert!((quiet - 0.01).abs() < 1e-6);
+    }
+
     #[test]
     fn the_gains_keep_the_sliders_ratio_and_the_balance_and_obey_the_mute() {
         let gains = channel_gains(&[1.0, 0.5], &[0.5, 1.0], -20.0, false);
