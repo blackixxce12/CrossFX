@@ -1389,8 +1389,9 @@ into digital silence (every channel exactly zero, inside a block, at its edge, o
 lane makes up), the first 8 ms of that silence carry the sound on by linear prediction (Burg's
 method, order 32, from the last 10 ms) under a falling half cosine, or a shorter one where the
 prediction would get more than 1.5 times as loud as the sound, or rougher than it; a sound that
-comes back sooner is cross-faded over 4 ms, and a new one that comes from zero is added as it is.
-The next sound after a stop it found has its step, which its first three samples tell, subtracted
+comes back sooner is cross-faded over 4 ms, and a new one that comes from zero is added as it is,
+though never to more than the louder of the two: where they would add up past that, the old one is
+turned down, for good, as far as that takes. The next sound after a stop it found has its step, which its first three samples tell, subtracted
 and dying away over 5 ms, or sooner where that would make it louder. The stage sits in front of
 everything that has a memory, so it adds no delay. It counts a stop as a cut after 60 ms of sound
 without a run of more than an eighth of a millisecond of zeros (six frames at 48 kHz), and only if

@@ -614,13 +614,71 @@ fn a_hit_right_after_a_cut_keeps_its_attack() {
         }));
         let soft = softened(&sound, 480);
         let kept = above_4k(&soft, start, start + 200) / above_4k(&sound, start, start + 200);
+        // Where the old sound is still loud, the hit's first wave rides on it only up to the louder
+        // of the two (0.8 here): what it has above 4 kHz is up to 3 dB weaker (0.73 measured).
+        let least = if gap < 150 { 0.7 } else { 0.9 };
         assert!(
-            (0.9..1.1).contains(&kept),
+            (least..1.1).contains(&kept),
             "{gap} frames on: {kept:.2} of it"
         );
         // The old sound is gone 4 ms after it.
         let over = (start + 4 * 48 + 2) * 2;
         assert!(sound[over..] == soft[over..], "{gap} frames on");
+    }
+}
+
+/// A tone of `old` that stops at frame `STOP`, and `gap` frames of silence later a hit of `new` that
+/// comes from zero.
+fn tone_then_hit(old: f64, new: f64, phase: f64, gap: usize) -> Vec<f32> {
+    const STOP: usize = 9600;
+    stereo((0..12_000).map(|n| match n {
+        0..STOP => old * (TAU * 100.0 * n as f64 / RATE + phase).sin(),
+        _ if n < STOP + gap => 0.0,
+        _ => {
+            let m = (n - STOP - gap) as f64;
+            new * (-m / 200.0).exp() * (TAU * 3000.0 * m / RATE).sin()
+        }
+    }))
+}
+
+#[test]
+fn a_hit_over_the_sound_carried_on_is_no_louder_than_the_louder_of_the_two() {
+    const STOP: usize = 9600;
+    // Added whole to a loud tone, a hit that was not much softer went to 1.8 times as loud as either,
+    // and the limiter in the chain ducked it and what came after.
+    for (old, new) in [(0.9, 0.75), (0.9, 0.3), (0.5, 0.9), (0.6, 0.6), (0.9, 0.05)] {
+        for phase in [0.0, 1.0, 2.0, 3.5, 5.0] {
+            for gap in [30, 40, 100, 200, 300] {
+                let start = STOP + gap;
+                let sound = tone_then_hit(old, new, phase, gap);
+                for packet in [64, 480, 1024] {
+                    let soft = softened(&sound, packet);
+                    let case = format!(
+                        "{old} then {new}, phase {phase}, {gap} frames on, {packet} a packet"
+                    );
+                    let peak = loudest(&soft, start, start + 400);
+                    // Once the old sound is almost gone, what is left of it is not limited.
+                    let left = if gap > 250 { 0.2 * old } else { 0.0 };
+                    let most = old.max(new) * 1.01 + left;
+                    assert!(peak <= most as f32, "{case}: {peak:.2}");
+                    // The old sound is gone 4 ms after the hit comes, and the hit is as it was.
+                    let over = (start + 5 * 48) * 2;
+                    assert!(sound[over..] == soft[over..], "{case}");
+                }
+                // Making room for a hit that is not a whisper is no rougher than the hit is: turning the
+                // old sound down once for each new peak of the hit, and not just where they add up,
+                // doubled its steps.
+                if new >= 0.3 {
+                    let soft = softened(&sound, 480);
+                    let rough =
+                        steepest(&soft, start, start + 200) / steepest(&sound, start, start + 200);
+                    assert!(
+                        rough < 1.15,
+                        "{old} then {new}, phase {phase}, {gap} frames on: x{rough:.2}"
+                    );
+                }
+            }
+        }
     }
 }
 

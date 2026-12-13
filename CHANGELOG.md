@@ -21,21 +21,22 @@ writes stays readable by 1.1.2: every new key is written only when it is set.
   the wave it was drawing, under a falling half cosine, and takes the step out of the start of the
   next sound, which it lets die away over up to 5 milliseconds. Where a sound swells or glides, so
   that its wave cannot be told in advance, it is let go sooner. A sound that comes back within those
-  8 milliseconds is cross-faded over 4; a new one that comes from zero keeps its attack. CrossFX
-  takes a stop for a cut only after 60 milliseconds of sound without a gap of more than six frames
-  (at 48 kHz) and only if the last 2 milliseconds were louder than -60 dBFS, so a sound that dies
-  away by itself is left as it is, and an attack from zero stays bit for bit (but for its first
-  sample where that is the last one of a packet). In tests with steady sounds, what a cut puts above
-  4 kHz falls by 20 dB or more, or to what the sound itself has up there, through Volume Boost too,
-  and the largest step between two samples is no more than 1.2 times the sound's own; swelling,
-  gliding and clipped sounds come out no rougher than the cut or the sound. It adds no delay and has
-  no setting. It acts in the output lane on Windows and Linux, and on Linux in the routes of single
-  applications, while the power is on, and not where "Like the original FxSound LLC" is set to
-  "Interface and sound", whose sound stays the original's. The microphone is left as it is. What it
-  cannot find: a cut while another program plays at the same time, a source that dithers its
-  silence, and a sound cut less than 60 milliseconds after it began. On Linux, a cut between two
-  blocks louder than -40 dBFS was faded already; that fade stays, and the new stage starts afresh
-  after it.
+  8 milliseconds is cross-faded over 4; a new one that comes from zero keeps its attack, but does not
+  add up with what is carried on to more than the louder of the two (a hit that lands on a loud
+  tone has its first wave held to that level). CrossFX takes a stop for a cut only after 60
+  milliseconds of sound without a gap of more than six frames (at 48 kHz) and only if the last 2
+  milliseconds were louder than -60 dBFS, so a sound that dies away by itself is left as it is,
+  and an attack from zero stays bit for bit (but for its first sample where that is the last one
+  of a packet). In tests with steady sounds, what a cut puts above 4 kHz falls by 20 dB or more,
+  or to what the sound itself has up there, through Volume Boost too, and the largest step between
+  two samples is no more than 1.2 times the sound's own; swelling, gliding and clipped sounds come
+  out no rougher than the cut or the sound. It adds no delay and has no setting. It acts in the
+  output lane on Windows and Linux, and on Linux in the routes of single applications, while the
+  power is on, and not where "Like the original FxSound LLC" is set to "Interface and sound",
+  whose sound stays the original's. The microphone is left as it is. What it cannot find: a cut
+  while another program plays at the same time, a source that dithers its silence, and a sound
+  cut less than 60 milliseconds after it began. On Linux, a cut between two blocks louder than
+  -40 dBFS was faded already; that fade stays, and the new stage starts afresh after it.
 
 ### Changed
 - **Windows: Settings > Audio always has the row about the volume, and says why its button is

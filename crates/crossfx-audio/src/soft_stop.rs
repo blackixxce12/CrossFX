@@ -26,8 +26,12 @@
 //!
 //! Sound that comes back before that is over is cross-faded from it over [`BACK_SECONDS`]. A new
 //! sound that comes from zero meanwhile, and is not the old one going on ([`ALIKE`]), is not faded
-//! in: it is added as it is while the old one falls away. So is whatever comes once that one is
-//! [`ALMOST_GONE`], its step taken out as below.
+//! in: it is added as it is while the old one falls away. The two never add up to more than the
+//! louder of them is (the loudest sample the old one has, or the new one has in its first
+//! [`BACK_SECONDS`]): where they would, in any channel, the old one is turned down, in all channels
+//! at once and for good, as far as that takes. Whatever comes once the old one is [`ALMOST_GONE`] is
+//! added as it is too, its step taken out as below; so little is left of the old one then that it
+//! is not turned down (it is no more than [`ALMOST_GONE`] of its peak).
 //!
 //! # A start
 //!
@@ -81,6 +85,14 @@
 //!   gone. One that begins at the end of a block and is over within 5 ms in the next gets weaker.
 //! * An attack that begins with a step, or is like the old sound, within about 6 ms of a cut is faded in
 //!   over 4 ms; so is one with less than a millisecond of its block left.
+//! * A hit that comes from zero while the old sound is still loud (not yet [`ALMOST_GONE`], about 5 ms
+//!   after the cut) rides on it only up to the louder of the two: where they would add up to more,
+//!   as a tone of 0.9 and a hit of 0.75 do (1.6, which the chain's limiter ducks, the hit with it),
+//!   the old one is turned down at that sample, and the hit's first wave is as flat on top as that
+//!   leaves it. That is no rougher than the hit is, but what it has above 4 kHz is up to 10 dB
+//!   weaker where the hit is not the louder, and up to 3 dB where it is. Later it is as it was, and
+//!   4 ms after it nothing is left of the old sound. Once the old sound is almost gone a hit goes as
+//!   high as the louder of the two plus that much of the old one (a fifth of it).
 //! * While another program plays, the mix the lane is given holds no digital silence, and the cut in
 //!   it is not found. The same goes for a source that dithers its silence.
 //! * A sound that starts from zero with a kink — a high tone at its crossing — keeps it: that is an
@@ -131,7 +143,8 @@ const STEEPER: f32 = 1.1;
 const MEMORY_SECONDS: f32 = 1.0;
 
 /// How far over the loudest sample it was made from a prediction may go: it is stable, but may swell
-/// before it dies. Not over full scale, unless the sound was.
+/// before it dies. Not over full scale, unless the sound was. (The sum with a new sound that comes
+/// meanwhile is kept to the louder of the two in `SoftStop::mix`.)
 const MOST_SWELL: f64 = 1.5;
 
 /// How much rougher than the sound the prediction may be, in its steps and in its bends.
@@ -268,6 +281,13 @@ pub(crate) struct SoftStop {
     /// not faded in meanwhile.
     back: usize,
     whole: bool,
+    /// The loudest sample of the sound carried on, of all channels.
+    carried_peak: f32,
+    /// What a new sound that is added to it whole, while it is still loud, may add up to with it: the
+    /// louder of the two, `carried_peak` and the new sound's own, 0 when there is no such sound. And
+    /// how much of the sound carried on has been left of it so far.
+    ceiling: f32,
+    kept: f32,
     /// What is being taken out of a start.
     offsets: [Offset; LANE_CHANNELS],
     /// That is the whole first frame, the last one of its block: what its step is, the next block says.
@@ -299,6 +319,9 @@ impl SoftStop {
             fallen: 0,
             back: 0,
             whole: false,
+            carried_peak: 0.0,
+            ceiling: 0.0,
+            kept: 1.0,
             offsets: [Offset::default(); LANE_CHANNELS],
             held: false,
             curve: vec![0.0; most.fall],
@@ -469,8 +492,15 @@ impl SoftStop {
                 let steps = self.steps(first, block, at + 1);
                 steps.iter().all(|&step| step == 0.0) && self.is_another(block, at)
             };
-            self.whole = almost_gone || (!is_last && is_new());
+            let is_new = !almost_gone && !is_last && is_new();
+            self.whole = almost_gone || is_new;
             self.back = self.lengths.back;
+            self.ceiling = if is_new {
+                self.carried_peak.max(self.loudest_ahead(block, at))
+            } else {
+                0.0
+            };
+            self.kept = 1.0;
             if !self.whole {
                 return;
             }
@@ -560,6 +590,17 @@ impl SoftStop {
             }
         }
         both < ALIKE * (new_power * old_power).sqrt()
+    }
+
+    /// The loudest sample of the sound that comes from zero at frame `at`, in all channels, for as long
+    /// as it is added to the sound carried on, as far as the block tells.
+    fn loudest_ahead(&self, block: &[f32], at: usize) -> f32 {
+        block
+            .chunks_exact(self.channels)
+            .skip(at)
+            .take(self.lengths.back)
+            .flatten()
+            .fold(0.0, |most, sample| most.max(sample.abs()))
     }
 
     /// Whether the sound goes on from frame `at` for as long as its step would be taken out, as far as
@@ -687,7 +728,16 @@ impl SoftStop {
             let (new, old) = if self.back > 0 {
                 let done = (self.lengths.back + 1 - self.back) as f32;
                 let old = half_cosine(done / (self.lengths.back + 1) as f32);
-                (if self.whole { 1.0 } else { 1.0 - old }, old)
+                if self.whole {
+                    if self.ceiling > 0.0 {
+                        for (&new, &carried) in frame.iter().zip(carried.unwrap_or_default()) {
+                            self.kept = self.kept.min(room(new, carried * old, self.ceiling));
+                        }
+                    }
+                    (1.0, old * self.kept)
+                } else {
+                    (1.0 - old, old)
+                }
             } else {
                 (1.0, 1.0)
             };
@@ -785,6 +835,11 @@ impl SoftStop {
                 *slot = if sample.abs() > 1e-15 { sample } else { 0.0 };
             }
         }
+        self.carried_peak = self
+            .fall
+            .iter()
+            .take(fall * channels)
+            .fold(0.0, |most, sample| most.max(sample.abs()));
         self.fallen = 0;
         self.back = 0;
     }
@@ -806,6 +861,16 @@ impl SoftStop {
                 self.newest = 0;
             }
         }
+    }
+}
+
+/// How much of `carried` can be added to `new` for the sum to stay within `ceiling`, 0 to 1. Where the two
+/// have opposite signs, or one is zero, the sum is no louder than the louder of them: all of it.
+fn room(new: f32, carried: f32, ceiling: f32) -> f32 {
+    if new * carried > 0.0 {
+        ((ceiling - new.abs()) / carried.abs()).clamp(0.0, 1.0)
+    } else {
+        1.0
     }
 }
 
