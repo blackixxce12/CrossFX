@@ -25,6 +25,13 @@ writes stays readable by 1.1.2: every new key is written only when it is set.
   kept per device (on Linux per port) and played in front of the sound card, after the volume; with
   nothing saved the sound is bit for bit as before. On Windows the button is at the right of the
   "Level" row, on Linux at the right of the pane's title.
+- **A headphone profile evens out how your headphones sound.** Calibrate… > Headphone profile… opens
+  autoeq.app in your browser, where you find your model and download its "EqualizerAPO
+  ParametricEq" file; choose it in CrossFX, drop it on the window or paste its text. CrossFX ships
+  and downloads no profile. A file is read whole or refused whole, with the line it cannot use. The
+  profile plays in front of the presets and makes the sound a few dB quieter, so that loud passages
+  stay clean; "Hold to compare" plays the sound without it at the same loudness, and switched off
+  or removed it gets louder at most 3 dB a second.
 - **A sound that a program cuts off in the middle of a wave no longer clicks.** A browser that is
   paused, sought or reloaded ends its sound at once, wherever the wave happens to be, and the step
   that leaves is heard as a click, which a boost makes louder. In front of the boost and the chain,

@@ -1477,6 +1477,21 @@ stopped when it rises there. The window asks under the headphones' cap until the
 CrossFX keeps headphones at the first two. The phase page offers the polarity correction only after
 five picks of the inverted sound out of five, which a guesser makes once in 32 runs.
 
+**The headphone profile** is a page of the same window. CrossFX distributes no profile and opens no
+connection for one: the page opens `https://autoeq.app/` in the user's browser, and the file the
+user downloads there ("EqualizerAPO ParametricEq") is chosen with a picker that starts in Downloads,
+dropped on the window or pasted as text; the shell reads it on a thread of its own, at most 64 kB
+and one byte. `crossfx_core::profile_file` reads it all or nothing: `Preamp:` and `Filter n: ON|OFF`
+with peaks and shelves with `Fc`, `Gain` and `Q`, comments, byte-order marks, UTF-16 and a decimal
+comma; every other line is refused with its number, values out of range are refused rather than
+clamped, and a graphic equalizer, more than 20 filters or no filter at all each have a reason of
+their own. The window then designs the profile at 44.1, 48, 96 and 192 kHz and refuses one that
+would need less than -15 dB of preamp at any of them, so a saved profile plays at every rate. A
+profile read plays at once as a preview; "Hold to compare" sends the same entry with
+`compare: true`, which rests the profile at its loudness `L`, and hiding the window or a change of
+the power lets it go. Save keeps the profile in the device's entry beside its channel check;
+"Remove the profile" keeps the check. The tests use made-up curves only.
+
 ## The microphone chain
 
 A microphone does not get the music chain pointed at a different input. Music processing exists to

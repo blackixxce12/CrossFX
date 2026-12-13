@@ -2391,7 +2391,7 @@ impl<'a> Shell<'a> {
     /// "Choose the file…" for the headphone profile: the picker opens in Downloads, filtered to
     /// `.txt` (design §2), on a thread of its own as the folder picker does.
     fn choose_profile_file(&mut self) {
-        let title = tr(crossfx_ui::dialogs::output_calibration::HEADPHONE_PROFILE);
+        let title = tr("Headphone profile");
         let start = dirs::download_dir().or_else(dirs::home_dir);
         self.read_profile(move || {
             let mut dialog = rfd::FileDialog::new()
