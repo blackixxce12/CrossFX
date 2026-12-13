@@ -1580,10 +1580,6 @@ impl<'a> SettingsDialog<'a> {
         let details = self.state.mode_details;
         let effects = self.state.device_effects_open;
         let covered = details.is_some() || effects;
-        response.push_if(
-            !covered && ui.input(|i| i.key_pressed(Key::Escape)),
-            SettingsAction::Close,
-        );
 
         // What is under the dialog takes neither the pointer nor the keyboard focus: drawn
         // disabled, at full strength, since the dialog's own backdrop dims it.
@@ -1596,6 +1592,12 @@ impl<'a> SettingsDialog<'a> {
         } else {
             self.draw_under(ui, content, palette, assets, icons, id, &mut response);
         }
+        // Asked only now that the pane is drawn: an open list in it (the language's) has taken
+        // the Escape that closes it, and the pane stays.
+        response.push_if(
+            !covered && ui.input(|i| i.key_pressed(Key::Escape)),
+            SettingsAction::Close,
+        );
         // A drag cut short by closing the pane chose nothing: its preview goes with the pane,
         // so the next time the pane is drawn it is not taken for a drag let go.
         if response.actions.contains(&SettingsAction::Close) {
@@ -6938,6 +6940,39 @@ mod tests {
                 "{level:?}"
             );
         }
+    }
+
+    /// pb1: Esc in the open language list closes the list, and Settings only at the next Esc.
+    #[test]
+    fn escape_in_the_open_language_list_closes_the_list_and_not_settings() {
+        let state = SettingsState {
+            tab: SettingsTab::General,
+            ..linux()
+        };
+        let mut window = Window::new(ThemeMode::Dark);
+        let painted = |window: &mut Window| {
+            let (actions, shapes) = window.frame(&state, Vec::new());
+            assert_eq!(actions, []);
+            crate::views::testing::texts(&shapes).len()
+        };
+        painted(&mut window);
+        let shut = painted(&mut window);
+        let combo = language_rect(shown_pane());
+        assert_eq!(window.click(&state, combo.center()), []);
+        assert!(painted(&mut window) > shut, "the list is open");
+
+        let escape = || {
+            vec![
+                key_event(egui::Key::Escape, true),
+                key_event(egui::Key::Escape, false),
+            ]
+        };
+        let (actions, _) = window.frame(&state, escape());
+        assert_eq!(actions, [], "Settings stays");
+        assert_eq!(painted(&mut window), shut, "the list is shut");
+
+        let (actions, _) = window.frame(&state, escape());
+        assert_eq!(actions, [SettingsAction::Close]);
     }
 
     #[test]
