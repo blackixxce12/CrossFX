@@ -1868,8 +1868,13 @@ point says otherwise; what is different on Windows is in
   waited a thirtieth instead of a sixtieth, so twice a second a step came 50 to 60 ms late. On
   Windows the grid is the whole number of the display's refreshes nearest to a thirtieth of a
   second (2 at 60 Hz, 3 at 75 Hz, 5 at 144 Hz), each step a quarter into its own, from
-  `DwmGetCompositionTimingInfo`; with two displays DWM speaks of the main one. With the strip at
-  rest the window asks for no frame.
+  `DwmGetCompositionTimingInfo`. With two displays DWM speaks of the main one, and on a second
+  display at another rate that is not occasionally but steadily wrong (beside a 144 Hz main
+  display, a step on a 60 Hz one every twelfth is a refresh late), worse than no refresh at all:
+  so the rate of the window's own monitor (`EnumDisplaySettingsW`, read again at most every two
+  seconds) has to agree within a hertz and a hundredth, or the grid is the plain thirtieth, as on
+  Linux. Two displays at one rate whose refreshes fall apart are not told from one. With the strip
+  at rest the window asks for no frame.
 - **Q multiplier no longer resets the band layout.** Changing the filter width in the original
   silently discards preset-supplied band frequencies and resets the sample rate to 44100 until the
   next buffer. That is a bug; CrossFX only redesigns the coefficients.

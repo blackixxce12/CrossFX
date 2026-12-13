@@ -1602,8 +1602,16 @@ impl<'a> Shell<'a> {
         let refresh = if self.scratch.visualizer.is_settled() {
             None
         } else {
-            let now = ctx.input(|i| i.time) + self.frame_began.elapsed().as_secs_f64();
-            crossfx_app::win::display::refresh(now)
+            let (time, window) = ctx.input(|i| {
+                // The window's middle in desktop pixels, which egui keeps in points.
+                let middle = i.viewport().outer_rect.map(|rect| {
+                    let middle = rect.center() * i.pixels_per_point;
+                    (middle.x.round() as i32, middle.y.round() as i32)
+                });
+                (i.time, middle)
+            });
+            let now = time + self.frame_began.elapsed().as_secs_f64();
+            crossfx_app::win::display::refresh(now, window)
         };
         #[cfg(not(windows))]
         let (refresh, _) = (None, ctx);

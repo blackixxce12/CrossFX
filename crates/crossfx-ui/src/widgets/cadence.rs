@@ -111,6 +111,9 @@ mod tests {
         paint: f64,
         /// Whether the cadence is told of the refresh.
         told: bool,
+        /// The rate it is told, when that is another display's: the main one's, where Windows'
+        /// compositor speaks of no other.
+        told_hz: Option<f64>,
         /// Frames painted for something else, a pointer moving over the window, this far apart.
         others: Option<f64>,
     }
@@ -123,6 +126,7 @@ mod tests {
                 late: vec![0.0003, 0.0009, 0.0001, 0.0006, 0.0015],
                 paint: 0.0015,
                 told: true,
+                told_hz: None,
                 others: None,
             }
         }
@@ -133,7 +137,7 @@ mod tests {
         fn run(&self, steps: usize) -> (Vec<i64>, usize) {
             let period = 1.0 / self.hz;
             let refresh = Refresh {
-                period,
+                period: self.told_hz.map_or(period, |hz| 1.0 / hz),
                 at: self.at,
             };
             let mut cadence = Cadence::new();
@@ -259,6 +263,49 @@ mod tests {
             for n in between {
                 assert!((n as f64 - ideal).abs() <= 1.0, "{hz} Hz: {n}");
             }
+        }
+    }
+
+    /// pb2: told the refresh of a display other than the window's, the steps come out no better
+    /// than told none, and on a slower display worse: a step a refresh late, 50 ms at 60 Hz. So a
+    /// refresh that is not the window's monitor's is not passed on.
+    #[test]
+    fn a_refresh_other_than_the_window_s_display_s_is_no_better_than_none() {
+        for (hz, told, worse) in [
+            (60.0, 144.0, true),
+            (60.0, 75.0, true),
+            (75.0, 60.0, false),
+            (144.0, 60.0, false),
+        ] {
+            // The longest and the shortest time between two pictures, in refreshes.
+            let gaps = |bench: Bench| -> (i64, i64) {
+                let (between, _) = bench.run(600);
+                let between = &between[1..];
+                (
+                    *between.iter().max().expect("steps"),
+                    *between.iter().min().expect("steps"),
+                )
+            };
+            let wrong = gaps(Bench {
+                told_hz: Some(told),
+                ..Bench::new(hz)
+            });
+            let none = gaps(Bench {
+                told: false,
+                ..Bench::new(hz)
+            });
+            let right = gaps(Bench::new(hz));
+            let spread = |(longest, shortest): (i64, i64)| longest - shortest;
+            assert!(
+                none.0 <= wrong.0 && spread(none) <= spread(wrong),
+                "{hz} Hz told {told}: {none:?} against {wrong:?}"
+            );
+            assert_eq!(
+                none.0 < wrong.0,
+                worse,
+                "{hz} Hz told {told}: {none:?} against {wrong:?}"
+            );
+            assert_eq!(spread(right), 0, "{hz} Hz: {right:?}");
         }
     }
 

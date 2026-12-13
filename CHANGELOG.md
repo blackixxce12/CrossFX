@@ -66,8 +66,9 @@ written only when it is set.
   now lie on a grid of their own that a late wake or a frame painted for something else does not
   move, and the window paints a frame when a step is due and not in between: thirty frames a
   second instead of sixty. On Windows the grid is the nearest whole number of the display's
-  refreshes (2 at 60 Hz, 3 at 75 Hz, 5 at 144 Hz), each step a quarter into its own. With the
-  strip at rest the window still asks for no frame.
+  refreshes (2 at 60 Hz, 3 at 75 Hz, 5 at 144 Hz), each step a quarter into its own; on a second
+  display whose rate is not the main one's, the plain thirtieth. With the strip at rest the window
+  still asks for no frame.
 - **Windows: after Alt+Tab a click where the mouse already stood did nothing.** With the mouse at
   rest, every click was lost until the mouse had moved: Windows sends the window a "mouse left"
   message when it is switched away, the toolkit under CrossFX forgets the pointer's place on it

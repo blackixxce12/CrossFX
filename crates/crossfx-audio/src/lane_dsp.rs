@@ -3171,7 +3171,7 @@ pub(crate) mod tests {
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect();
-        let mut phase = |dsp: &mut LaneDsp, blocks: usize| {
+        let phase = |dsp: &mut LaneDsp, blocks: usize| {
             dsp.as_input_mut()
                 .expect("the input lane")
                 .engine
