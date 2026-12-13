@@ -40,7 +40,7 @@ source=("${url}/releases/download/v${pkgver}/${_pkgname}-${pkgver}-x86_64.tar.gz
 # release workflow prints the exact line in its job summary. packaging/check-aur-sum.sh holds both
 # in CI. Never SKIP here — a checksum is the only thing standing between a user and a tampered
 # release asset.
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+sha256sums=('4be4a9f8194f27d76aa2b01cebe4f269a7c2e2872e4b3b61f5d9bf8bb5bf07b4')
 
 package() {
   cd "${srcdir}/${_pkgname}-${pkgver}-x86_64"
