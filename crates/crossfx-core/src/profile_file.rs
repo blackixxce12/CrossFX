@@ -124,10 +124,8 @@ fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> 
 /// sequence replaced (a filter line with one is then refused, a comment with one does no harm).
 fn decode(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
-        let words = rest
-            .chunks_exact(2)
-            .map(|pair| word([pair[0], pair[1]]))
-            .collect::<Vec<_>>();
+        let (pairs, _) = rest.as_chunks::<2>();
+        let words = pairs.iter().map(|pair| word(*pair)).collect::<Vec<_>>();
         String::from_utf16_lossy(&words)
     };
     match bytes {
