@@ -13932,7 +13932,13 @@ mod tests {
             guard.lane_events.output = Some(events);
             guard.probe_live = Some(test_sound::Live::for_tests(UCM_HDMI, None, until));
         }
-        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(false));
+        on_card_route(
+            &shared,
+            UCM_CARD,
+            RouteList::Active,
+            2,
+            route_at_volume(false),
+        );
         (shared, received, messages)
     }
 
@@ -13949,10 +13955,22 @@ mod tests {
         assert!(!stopped(&received), "at 100 % or below it plays on");
         assert!(shared.borrow().probe_live.is_some());
 
-        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(true));
+        on_card_route(
+            &shared,
+            UCM_CARD,
+            RouteList::Active,
+            2,
+            route_at_volume(true),
+        );
         assert!(stopped(&received), "above 100 % on the same port: stopped");
         assert!(shared.borrow().probe_live.is_none());
-        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(true));
+        on_card_route(
+            &shared,
+            UCM_CARD,
+            RouteList::Active,
+            2,
+            route_at_volume(true),
+        );
         assert!(!stopped(&received), "once");
     }
 
@@ -13962,7 +13980,13 @@ mod tests {
             return;
         };
         let (shared, received, _messages) = a_test_sound_on_the_ucm_sink(past);
-        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(true));
+        on_card_route(
+            &shared,
+            UCM_CARD,
+            RouteList::Active,
+            2,
+            route_at_volume(true),
+        );
         assert!(!stopped(&received), "the sound is over");
 
         let (shared, received, _messages) =
@@ -13972,7 +13996,13 @@ mod tests {
             None,
             Instant::now() + Duration::from_secs(5),
         ));
-        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(true));
+        on_card_route(
+            &shared,
+            UCM_CARD,
+            RouteList::Active,
+            2,
+            route_at_volume(true),
+        );
         assert!(!stopped(&received), "the sound plays on another device");
     }
 
@@ -13990,7 +14020,10 @@ mod tests {
             step: 0,
         };
         test_sound::play(&mut shared.borrow_mut(), &request, Instant::now());
-        assert!(received.try_iter().next().is_none(), "nothing reaches the lane");
+        assert!(
+            received.try_iter().next().is_none(),
+            "nothing reaches the lane"
+        );
         assert!(shared.borrow().probe_live.is_none());
         assert!(drained(&messages).iter().any(|message| matches!(
             message,
@@ -15452,10 +15485,16 @@ mod tests {
             take_block(&mut data, Some(&silence));
             node_two_plays(&ring, &mut played);
             blocks += 1;
-            assert!(blocks < 80, "the test sound starts once packets have flowed");
+            assert!(
+                blocks < 80,
+                "the test sound starts once packets have flowed"
+            );
         }
         assert_eq!(phase(&data), ProbePhase::Playing, "not muted: nothing is");
-        assert!(!data.cut.silenced(), "the test sound ended the cut's silence");
+        assert!(
+            !data.cut.silenced(),
+            "the test sound ended the cut's silence"
+        );
         let start = played.len();
         for _ in 0..20 {
             take_block(&mut data, Some(&silence));

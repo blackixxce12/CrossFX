@@ -264,9 +264,10 @@ pub(super) fn tend(shared: &mut Shared, now: Instant) {
 /// A card's port or the volume on it changed: a test sound that may still play is stopped if its
 /// device now stands above 100 % (module docs).
 pub(super) fn stop_above_full(shared: &mut Shared, now: Instant) {
-    let rose = shared.probe_live.as_ref().is_some_and(|live| {
-        now < live.until && above_full(shared, &live.target, live.serial)
-    });
+    let rose = shared
+        .probe_live
+        .as_ref()
+        .is_some_and(|live| now < live.until && above_full(shared, &live.target, live.serial));
     if rose {
         log::info!("calibration: the device rose above 100 %; the test sound stops");
         stop(shared, now);

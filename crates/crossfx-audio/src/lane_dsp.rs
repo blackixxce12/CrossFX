@@ -770,8 +770,7 @@ impl OutputDsp {
                 calibration.designed.as_ref(),
                 spec.compare,
             );
-            self.speakers
-                .set_spec(spec.speakers.as_ref(), spec.preview);
+            self.speakers.set_spec(spec.speakers.as_ref(), spec.preview);
             self.calibrated = calibration.generation;
         }
         self.drain_events();
@@ -1454,13 +1453,16 @@ impl CalibrationFeed {
             // The same profile at the same rate: designed already.
             (Some(profile), Some(rate))
                 if self.written.spec.profile == Some(profile)
-                    && self.written.designed.is_some_and(|designed| designed.rate == rate) =>
+                    && self
+                        .written
+                        .designed
+                        .is_some_and(|designed| designed.rate == rate) =>
             {
                 self.written.designed
             }
-            (Some(profile), Some(rate)) => Some(crossfx_dsp::correction::Designed::for_rate(
-                &profile, rate,
-            )),
+            (Some(profile), Some(rate)) => {
+                Some(crossfx_dsp::correction::Designed::for_rate(&profile, rate))
+            }
             _ => None,
         };
         if spec != self.written.spec || designed != self.written.designed {

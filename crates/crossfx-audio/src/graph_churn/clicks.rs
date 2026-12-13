@@ -856,7 +856,10 @@ enum Switch {
     Parity(WindowsParity, Box<DspParams>),
     /// The output calibrations the app sends ([`UiToAudio::SetOutputCalibrations`]), by a name:
     /// what the speakers' lane plays on its device changes under the tone.
-    Calibration(&'static str, Vec<crossfx_core::calibration::OutputCalibration>),
+    Calibration(
+        &'static str,
+        Vec<crossfx_core::calibration::OutputCalibration>,
+    ),
 }
 
 impl Switch {

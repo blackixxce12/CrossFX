@@ -597,10 +597,7 @@ impl Probe {
             let outgoing = self.outgoing.as_mut().map(|outgoing| {
                 outgoing.left = outgoing.left.saturating_sub(1);
                 let fade = f64::from(outgoing.left) / f64::from(self.frames.music_out);
-                (
-                    outgoing.noise.next() * outgoing.envelope * fade,
-                    *outgoing,
-                )
+                (outgoing.noise.next() * outgoing.envelope * fade, *outgoing)
             });
             if self.outgoing.is_some_and(|outgoing| outgoing.left == 0) {
                 self.outgoing = None;
@@ -639,7 +636,12 @@ impl Probe {
                 }
                 if let Some((noise, outgoing)) = &outgoing {
                     value += noise
-                        * self.channel_gain(outgoing.kind, &outgoing.gains, channel, outgoing.which);
+                        * self.channel_gain(
+                            outgoing.kind,
+                            &outgoing.gains,
+                            channel,
+                            outgoing.which,
+                        );
                 }
                 *sample = value as f32;
             }
@@ -845,7 +847,10 @@ mod tests {
         probe.arm(ProbeKind::Channel(1), &gains);
         let out = run(&mut probe, 2_400, 2, 64, 0.0);
         let left = |from: usize, to: usize| peak(out[2 * from..2 * to].iter().step_by(2).copied());
-        assert!(out[0].abs() > 0.0, "the left sound goes on at the replacement");
+        assert!(
+            out[0].abs() > 0.0,
+            "the left sound goes on at the replacement"
+        );
         assert!(
             left(0, 240) > 2.0 * left(720, 960),
             "and fades: {} then {}",
@@ -853,7 +858,10 @@ mod tests {
             left(720, 960)
         );
         assert!(
-            out[2 * 960..].iter().step_by(2).all(|sample| *sample == 0.0),
+            out[2 * 960..]
+                .iter()
+                .step_by(2)
+                .all(|sample| *sample == 0.0),
             "silent after 20 ms"
         );
         // A request that replaces one in its silence has nothing to fade.

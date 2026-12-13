@@ -892,14 +892,31 @@ mod tests {
         let filters = [
             (FilterKind::LowShelf, 10.0, 12.0, 0.7, 1.0, 48_000.0),
             (FilterKind::LowShelf, 20.0, 12.0, 0.7, 1.0, 48_000.0),
-            (FilterKind::HighShelf, 22_800.0, 12.0, 0.7, 23_990.0, 48_000.0),
-            (FilterKind::HighShelf, 20_900.0, 12.0, 0.7, 22_040.0, 44_100.0),
+            (
+                FilterKind::HighShelf,
+                22_800.0,
+                12.0,
+                0.7,
+                23_990.0,
+                48_000.0,
+            ),
+            (
+                FilterKind::HighShelf,
+                20_900.0,
+                12.0,
+                0.7,
+                22_040.0,
+                44_100.0,
+            ),
         ];
         for (kind, fc, gain, q, end, rate) in filters {
             let profile = spec(&[(kind, fc, gain, q)], 0.0);
             let design = design(&profile, rate).expect("12 dB of preamp is allowed");
             let at_end = design.response_db(end, rate);
-            assert!(at_end <= 0.05, "{kind:?} at {fc} Hz: {at_end} dB at {end} Hz");
+            assert!(
+                at_end <= 0.05,
+                "{kind:?} at {fc} Hz: {at_end} dB at {end} Hz"
+            );
             assert!(verify(&profile).is_ok(), "{kind:?} at {fc} Hz");
         }
         // One that would need 20 dB at DC is refused, not accepted at 10.
