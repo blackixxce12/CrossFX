@@ -23,6 +23,11 @@ pub(super) struct RumbleMeter {
     /// The energy over the lower corner, and the part of it under the upper one.
     total: f64,
     low: f64,
+    /// Whether what comes now has been through the echo canceller's high-pass, and the frames
+    /// counted so far and those of them that had.
+    behind: bool,
+    frames: u64,
+    behind_frames: u64,
 }
 
 impl RumbleMeter {
@@ -32,6 +37,9 @@ impl RumbleMeter {
             lowpass: Section::new(),
             total: 0.0,
             low: 0.0,
+            behind: false,
+            frames: 0,
+            behind_frames: 0,
         };
         meter.set_sample_rate(sample_rate);
         meter
@@ -48,6 +56,19 @@ impl RumbleMeter {
     pub(super) const fn restart(&mut self) {
         self.total = 0.0;
         self.low = 0.0;
+        self.frames = 0;
+        self.behind_frames = 0;
+    }
+
+    /// Whether the frames from now on come through an echo canceller's high-pass (AEC3's, on the
+    /// Windows microphone lane), which has taken most of the band's lower half out first.
+    pub(super) const fn set_behind_canceller(&mut self, behind: bool) {
+        self.behind = behind;
+    }
+
+    /// Whether most of what [`Self::share`] counted came through the canceller's high-pass.
+    pub(super) const fn behind_canceller(&self) -> bool {
+        self.behind_frames > self.frames / 2
     }
 
     /// One frame, its channels averaged.
@@ -57,6 +78,8 @@ impl RumbleMeter {
         let low = self.lowpass.tick_general(0, x);
         self.total += f64::from(x) * f64::from(x);
         self.low += f64::from(low) * f64::from(low);
+        self.frames += 1;
+        self.behind_frames += u64::from(self.behind);
     }
 
     /// `0.0..=1.0`, and zero while nothing has been heard.
@@ -228,35 +251,110 @@ mod tests {
     /// The share an engine running `params` reads of `signal` at about -50 dBFS, once its filters
     /// have settled.
     fn share(signal: &[f32], offset: f32, params: &InputDspParams) -> f32 {
+        let (share, behind) = read(signal, offset, params, false);
+        assert!(!behind);
+        share
+    }
+
+    /// The share, and whether the engine was told it came through a canceller, of `signal`
+    /// (through AEC3's high-pass first when `canceller`, as the Windows microphone lane has it).
+    fn read(signal: &[f32], offset: f32, params: &InputDspParams, canceller: bool) -> (f32, bool) {
         let mut engine = InputEngine::new(FS, 480, 1);
         engine.apply(params);
         let mut quiet: Vec<f32> = signal.iter().map(|x| x * 0.003 + offset).collect();
+        if canceller {
+            quiet = through_aec3_high_pass(&quiet);
+        }
         for (index, block) in quiet.chunks_mut(480).enumerate() {
             if index == 50 {
                 engine.reset_capture_stats();
             }
+            engine.set_behind_canceller(canceller);
             engine.process(block, 1);
         }
-        engine.meters().capture_low_share
+        let meters = engine.meters();
+        (meters.capture_low_share, meters.capture_low_cancelled)
+    }
+
+    /// The high-pass of the Windows lane's echo canceller: AEC3's three sections at 48 kHz, as
+    /// `sonora` 0.3 has them (`high_pass_filter.rs`), `a` without its leading one.
+    fn through_aec3_high_pass(signal: &[f32]) -> Vec<f32> {
+        const SECTIONS: [([f64; 3], [f64; 2]); 3] = [
+            (
+                [
+                    0.921_379_016_356_416_8,
+                    -1.842_755_237_006_405,
+                    0.921_379_016_356_416_8,
+                ],
+                [-1.960_450_006_107_897, 0.961_186_297_907_966_7],
+            ),
+            (
+                [1.0, -1.999_978_907_843_208_2, 1.0],
+                [-1.992_383_416_914_997_2, 0.992_600_111_294_115_7],
+            ),
+            (
+                [1.0, -1.999_963_252_032_581, 1.0],
+                [-1.998_357_034_014_523_6, 0.998_492_849_180_519_8],
+            ),
+        ];
+        let mut out: Vec<f64> = signal.iter().map(|&x| f64::from(x)).collect();
+        for (b, a) in SECTIONS {
+            let (mut x1, mut x2, mut y1, mut y2) = (0.0, 0.0, 0.0, 0.0);
+            for sample in &mut out {
+                let x = *sample;
+                let y = b[0] * x + b[1] * x1 + b[2] * x2 - a[0] * y1 - a[1] * y2;
+                (x2, x1, y2, y1) = (x1, x, y1, y);
+                *sample = y;
+            }
+        }
+        out.into_iter().map(|x| x as f32).collect()
     }
 
     #[test]
     fn rumble_is_told_from_a_room_s_noise() {
-        // The reference cases of the wizard's limit, 0.25.
+        // The reference cases of the wizard's limits (`crossfx-app`'s calibration): 0.25 on the
+        // signal as the microphone gave it, and LIMIT_BEHIND where the Windows lane's echo
+        // canceller stands in front, whose high-pass has taken most of 42 to 80 Hz out first.
+        // The last column is the verdict behind the canceller: a 50 Hz hum is gone by then, and
+        // the voice chain needs no higher corner for it; a fan's 100 Hz is not.
+        const LIMIT_BEHIND: f32 = 0.18;
         let flat = InputDspParams::default();
         let (white, pink) = (white(96_000), pink(96_000));
-        for (name, signal, rumble) in [
-            ("hiss", white.clone(), false),
-            ("a room", pink.clone(), false),
-            ("hiss and a faint hum", humming(&white, 100.0, -9.0), false),
-            ("a room and a hum", humming(&pink, 50.0, -6.0), true),
-            ("a room and a fan", humming(&pink, 100.0, -6.0), true),
-            ("hiss and as much hum", humming(&white, 50.0, 0.0), true),
-            ("a voice's lowest note", humming(&white, 220.0, 6.0), false),
+        for (name, signal, rumble, rumble_behind) in [
+            ("hiss", white.clone(), false, false),
+            ("a room", pink.clone(), false, false),
+            (
+                "hiss and a faint hum",
+                humming(&white, 100.0, -9.0),
+                false,
+                false,
+            ),
+            ("a room and a hum", humming(&pink, 50.0, -6.0), true, false),
+            ("a room and a fan", humming(&pink, 100.0, -6.0), true, true),
+            (
+                "hiss and as much hum",
+                humming(&white, 50.0, 0.0),
+                true,
+                false,
+            ),
+            (
+                "a voice's lowest note",
+                humming(&white, 220.0, 6.0),
+                false,
+                false,
+            ),
         ] {
             let share = share(&signal, 0.0, &flat);
+            let (behind, cancelled) = read(&signal, 0.0, &flat, true);
+            println!("{name}: {share:.3} plain, {behind:.3} behind the canceller");
+            assert!(cancelled, "{name}");
             assert_eq!(share > 0.25, rumble, "{name}: {share}");
             assert!((share - 0.25).abs() > 0.03, "{name} is too near: {share}");
+            assert_eq!(behind > LIMIT_BEHIND, rumble_behind, "{name}: {behind}");
+            assert!(
+                (behind - LIMIT_BEHIND).abs() > 0.03,
+                "{name} is too near behind the canceller: {behind}"
+            );
         }
         // A converter's offset is no rumble.
         let offset = share(&white, 0.02, &flat);

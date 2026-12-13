@@ -1414,10 +1414,13 @@ in Settings the weaker of the two counts, and the result page shows the pinned o
 A microphone whose device says it is a headset's starts from Headset. The array in a laptop, on
 Windows an endpoint of that kind on the sound card's own bus, starts from Laptop Mic. Only where
 neither is known do the crest of the speech and the room choose. The high-pass goes to 120 Hz when
-more than a quarter of the silence's energy lies between 42 and 133 Hz. Clipping is counted on the
-samples as the device delivered them, before the echo canceller and the volume: those at full scale,
-and runs of five or more equal samples at the very top of the wave, which is how a converter that
-ran out looks behind a volume under 100 %.
+more than a quarter of the silence's energy lies between 42 and 133 Hz, or more than 0.18 of it
+where the Windows echo canceller stood in front: its high-pass (AEC3's) has taken most of 42 to
+80 Hz out by then, so a room reads 0.09 there instead of 0.18, and a fan's 100 Hz hum 6 dB over it
+0.27 instead of 0.33 (`crossfx_dsp::input::capture` has the reference cases for both). Clipping
+is counted on the samples as the device delivered them, before the echo canceller and the volume:
+those at full scale, and runs of five or more equal samples at the very top of the wave, which is
+how a converter that ran out looks behind a volume under 100 %.
 
 What no preset can put right has a sentence of its own, in one place over the buttons, and CrossFX
 never writes a microphone's level to carry it out. *Sound was playing on the computer…* goes first,

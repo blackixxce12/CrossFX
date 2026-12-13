@@ -689,6 +689,10 @@ pub struct Meters {
     pub capture_clipped: u64,
     /// The share of the energy since the reset that is rumble, 42 to 133 Hz, `0.0..=1.0`.
     pub capture_low_share: f32,
+    /// Whether most of what `capture_low_share` counted had come through an echo canceller's
+    /// high-pass first (AEC3's, about 80 Hz, on the Windows microphone lane), which leaves less
+    /// of a room's rumble to count: the wizard holds such a share to a lower limit.
+    pub capture_low_cancelled: bool,
     /// The peak of what the echo canceller hears the computer play, held and decaying, linear;
     /// zero where the lane has none of its own in front of the chain. Not since the reset.
     pub far_end_peak: f32,
@@ -728,6 +732,7 @@ impl Default for Meters {
             capture_peak: 0.0,
             capture_clipped: 0,
             capture_low_share: 0.0,
+            capture_low_cancelled: false,
             far_end_peak: 0.0,
             capture_floor_db: 0.0,
         }

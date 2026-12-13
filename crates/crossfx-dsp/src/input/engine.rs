@@ -358,6 +358,15 @@ impl InputEngine {
         self.capture_clipped.push(block, channels);
     }
 
+    /// Whether the blocks from now on reach [`Self::process`] through an echo canceller, whose
+    /// high-pass (AEC3's, about 80 Hz) has taken most of the rumble's lower half before the tap
+    /// counts it ([`Meters::capture_low_cancelled`]). The Windows microphone lane says so with
+    /// each block; nothing else has a canceller in front.
+    #[inline]
+    pub const fn set_behind_canceller(&mut self, behind: bool) {
+        self.capture_rumble.set_behind_canceller(behind);
+    }
+
     /// Process one interleaved block in place.
     ///
     /// Real-time safe: no allocation, no locks, no IO, no panicking paths.
@@ -538,6 +547,7 @@ impl InputEngine {
             capture_peak: self.capture_peak,
             capture_clipped: self.capture_clipped.clipped(),
             capture_low_share: self.capture_rumble.share(),
+            capture_low_cancelled: self.capture_rumble.behind_canceller(),
             far_end_peak: 0.0,
             capture_floor_db: if self.capture_floor_db.is_finite() {
                 self.capture_floor_db

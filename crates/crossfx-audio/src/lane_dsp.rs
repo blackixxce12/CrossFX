@@ -927,6 +927,8 @@ impl InputDsp {
             echo.canceller.process_capture(scratch);
             echo.presence.capture_out(scratch);
         }
+        #[cfg(windows)]
+        self.engine.set_behind_canceller(self.echo.is_some());
         self.boost.apply(scratch, channels);
         self.engine.process(scratch, channels);
         self.tail
@@ -3153,5 +3155,51 @@ pub(crate) mod tests {
                 .and_then(|input| input.install_echo(None)),
         );
         assert_eq!(dsp.meters().far_end_peak, 0.0);
+    }
+
+    /// The rumble the wizard reads behind the canceller has lost most of its lower half to AEC3's
+    /// high-pass, and the meters say so, for the lower limit: from the next phase, once the
+    /// canceller has stood in front of most of it.
+    #[cfg(windows)]
+    #[test]
+    fn the_meters_say_when_the_rumble_was_heard_behind_the_canceller() {
+        use crossfx_aec::{AecConfig, EchoCanceller};
+
+        let mut w = wired();
+        let dsp = &mut w.lanes.input;
+        let block: Vec<u8> = [0.01_f32; 960]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut phase = |dsp: &mut LaneDsp, blocks: usize| {
+            dsp.as_input_mut()
+                .expect("the input lane")
+                .engine
+                .reset_capture_stats();
+            for _ in 0..blocks {
+                dsp.refresh();
+                dsp.process_bytes(&block, 2);
+            }
+            dsp.meters().capture_low_cancelled
+        };
+        assert!(!phase(dsp, 10), "no canceller");
+        let aec = EchoCanceller::new(AecConfig::new(48_000, 2, 1)).expect("a canceller");
+        drop(
+            dsp.as_input_mut()
+                .expect("the input lane")
+                .install_echo(Some(Box::new(Echo {
+                    canceller: aec,
+                    microphone: "mic".to_owned(),
+                    far: "speakers".to_owned(),
+                    formats: [(48_000, 2), (48_000, 1)],
+                    presence: crate::wasapi::presence::Presence::new(48_000, 2, 48_000, 1, 910, 10),
+                }))),
+        );
+        assert!(phase(dsp, 10), "behind the canceller");
+        drop(
+            dsp.as_input_mut()
+                .and_then(|input| input.install_echo(None)),
+        );
+        assert!(!phase(dsp, 10), "the canceller gone");
     }
 }

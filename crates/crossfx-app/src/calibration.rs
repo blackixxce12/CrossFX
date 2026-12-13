@@ -92,10 +92,16 @@ pub const CLIPPING_LIMIT: f32 = 0.001;
 
 /// The share of the silence's energy that may lie between 42 and 133 Hz before the high-pass goes
 /// up to 120 Hz: more than this is rumble — a desk, a fan, traffic — that an 80 Hz corner lets
-/// through. A room's own noise (pink) has a fifth of its energy there, and half that behind the
-/// 80 Hz high-pass of Windows' echo canceller; a hum 8 dB under it brings it here. The reference
-/// cases are `crossfx_dsp`'s (`input::capture`).
+/// through. A room's own noise (pink) has a fifth of its energy there; a hum 8 dB under it brings
+/// it here. Where Windows' echo canceller stands in front, [`LOW_BAND_LIMIT_BEHIND_CANCELLER`]
+/// holds instead. The reference cases are `crossfx_dsp`'s (`input::capture`).
 pub const LOW_BAND_LIMIT: f32 = 0.25;
+
+/// [`LOW_BAND_LIMIT`] for a silence heard behind the echo canceller of the Windows microphone
+/// lane, the default there: its high-pass (AEC3's) has taken most of 42 to 80 Hz out first, so a
+/// room reads half its share (0.09) and a fan's 100 Hz hum 6 dB over it 0.27 instead of 0.33. A
+/// 50 Hz hum is gone by then, and needs no higher corner.
+pub const LOW_BAND_LIMIT_BEHIND_CANCELLER: f32 = 0.18;
 
 /// How long something has to play in the silence or in the speech before the wizard mentions it.
 /// A notification's sound is shorter, and the quietest block is deaf to it.
@@ -286,6 +292,8 @@ pub struct Reading {
     pub clipped: u64,
     /// The share of the energy that is rumble, `0.0..=1.0`.
     pub low_share: f32,
+    /// Whether that share was heard behind the echo canceller's high-pass.
+    pub low_cancelled: bool,
     /// The phase's quietest ten-millisecond block with anything in it, RMS in dBFS; −100 when
     /// every block was digital zeros.
     pub quietest_db: f32,
@@ -306,6 +314,7 @@ impl Reading {
             peak_db: amplitude_db(meters.capture_peak),
             clipped: meters.capture_clipped,
             low_share: meters.capture_low_share,
+            low_cancelled: meters.capture_low_cancelled,
             quietest_db: meters.capture_floor_db,
         }
     }
@@ -355,6 +364,9 @@ pub struct Measurement {
     pub silence_rms_db: f32,
     /// The share of the silence that is rumble ([`LOW_BAND_LIMIT`]).
     pub low_band_share: f32,
+    /// Whether the silence was heard behind the echo canceller's high-pass
+    /// ([`LOW_BAND_LIMIT_BEHIND_CANCELLER`]).
+    pub low_band_cancelled: bool,
     /// The speech phase's RMS, pauses and all, dBFS.
     pub speech_rms_db: f32,
     /// The speech phase's peak, dBFS.
@@ -504,7 +516,12 @@ impl Recommendation {
 
         // 120 Hz when the silence is mostly rumble, the 80 Hz every voice gets otherwise, and
         // never under the preset's own.
-        let measured_hz: f32 = if m.low_band_share > LOW_BAND_LIMIT {
+        let limit = if m.low_band_cancelled {
+            LOW_BAND_LIMIT_BEHIND_CANCELLER
+        } else {
+            LOW_BAND_LIMIT
+        };
+        let measured_hz: f32 = if m.low_band_share > limit {
             120.0
         } else {
             80.0
@@ -1047,6 +1064,7 @@ impl CalibrationState {
             floor_db: floor_db(&silence),
             silence_rms_db: silence.rms_db,
             low_band_share: silence.low_share,
+            low_band_cancelled: silence.low_cancelled,
             speech_rms_db: speech.rms_db,
             speech_peak_db: speech.peak_db,
             clipped_ratio: (loud.clipped as f64 / samples as f64).clamp(0.0, 1.0) as f32,
@@ -1215,6 +1233,7 @@ mod tests {
             floor_db,
             silence_rms_db: floor_db + 2.0,
             low_band_share: 0.1,
+            low_band_cancelled: false,
             speech_rms_db,
             speech_peak_db,
             clipped_ratio: 0.0,
@@ -2088,6 +2107,30 @@ mod tests {
     }
 
     #[test]
+    fn behind_the_echo_canceller_a_lower_share_of_rumble_moves_the_high_pass() {
+        // pa1: a fan's hum on Windows, whose canceller's high-pass has taken part of it first.
+        let mut m = measured(-60.0, -25.0, -5.0);
+        m.low_band_cancelled = true;
+        m.low_band_share = 0.18;
+        assert_eq!(recommend(&m).highpass_hz, 80.0);
+        m.low_band_share = 0.27;
+        assert_eq!(recommend(&m).highpass_hz, 120.0, "the reference fan");
+        m.low_band_cancelled = false;
+        assert_eq!(recommend(&m).highpass_hz, 120.0);
+        m.low_band_share = 0.2;
+        assert_eq!(recommend(&m).highpass_hz, 80.0);
+
+        // The flag travels from the meters to the measurement.
+        let mut room = quiet_room();
+        room.capture_low_share = 0.2;
+        room.capture_low_cancelled = true;
+        let (wizard, _) = run(MIC, &room, &talking(), &shouting());
+        let result = wizard.result().expect("a result");
+        assert!(result.measurement.low_band_cancelled);
+        assert_eq!(result.recommendation.highpass_hz, 120.0);
+    }
+
+    #[test]
     fn a_low_crest_is_a_headset_a_room_near_the_voice_a_laptop_and_anything_else_clean_voice() {
         // Peaks 9 dB over the RMS: a boom close to the mouth, whatever the room.
         assert_eq!(recommend(&measured(-40.0, -20.0, -11.0)).preset, HEADSET);
@@ -2106,6 +2149,7 @@ mod tests {
             peak_db: rms_db,
             clipped: 0,
             low_share: 0.0,
+            low_cancelled: false,
             quietest_db,
         };
         assert_eq!(floor_db(&reading(-50.0, -53.0)), -53.0);

@@ -24,7 +24,8 @@ written only when it is set.
 - **The microphone calibration measures the rumble before the voice chain.** The share of the sound
   between 42 and 133 Hz is taken from the microphone as the device delivers it, so the preset that
   is running no longer hides it from the next calibration. On Windows, CrossFX's echo canceller
-  still takes part of the rumble first.
+  still takes part of the rumble first, and the calibration holds what is left to a lower limit,
+  so a fan's hum is still found there.
 - **The microphone calibration counts clipping before everything else.** Clipped samples are
   counted right after the device's block is decoded, in front of the echo canceller and the volume:
   those at full scale, and the flat tops of a wave that was cut off below it (five samples or more
