@@ -55,6 +55,7 @@ mod device_notices;
 mod driver;
 mod hotkeys;
 mod modes;
+mod output_calibration;
 mod per_app;
 mod speed;
 mod updates;
@@ -679,6 +680,15 @@ pub struct App {
     /// The calibration wizard, while it is open (0.4.0 design §8): driven from
     /// [`App::poll_audio`] with the input lane's meters, drawn through [`App::calibration_view`].
     calibration: Option<CalibrationState>,
+    /// The calibration window for speakers and headphones (AGENTS.md 3.13), while it is open:
+    /// driven from [`App::poll_audio`] with the output lane's meters (`app/output_calibration`).
+    output_calibration: Option<crate::output_calibration::Wizard>,
+    /// The real device and port the output lane plays on, as the engine last said
+    /// (`AudioToUi::CalibrationPlace`): what the window keeps its entry under.
+    calibration_place: Option<(String, String)>,
+    /// The power and «Like the original FxSound LLC»'s sound when the window last looked: a
+    /// change stops a test sound.
+    calibration_sound_state: (bool, bool),
     /// The device ranking each lane's engine was last given ([`UiToAudio::SetDevicePriority`]),
     /// outputs first, so that a ranking goes out when it changes rather than with every device
     /// list (see [`crate::priority`]).
@@ -864,6 +874,9 @@ impl App {
             published: Published::default(),
             tray_stale: false,
             calibration: None,
+            output_calibration: None,
+            calibration_place: None,
+            calibration_sound_state: (false, false),
             priority_sent: [None, None],
             sleeping: false,
             shown_meters: Meters::default(),
@@ -1121,6 +1134,12 @@ impl App {
 
         // Last, so the wizard sees the lane as this poll left it: attached, processing, listed.
         self.drive_calibration(now, &microphone);
+        let probe = self
+            .engine
+            .as_mut()
+            .map(|engine| engine.meters(DeviceDirection::Output).probe)
+            .unwrap_or_default();
+        self.drive_output_calibration(probe, now);
         self.hold_microphone_as_needed();
     }
 
@@ -1147,6 +1166,11 @@ impl App {
 
     fn receive_one(&mut self, message: AudioToUi) {
         match message {
+            // A test sound of the calibration window that was not played: the window says why.
+            AudioToUi::ProbeRefused { generation, reason } => {
+                self.output_calibration_refused(generation, reason);
+            }
+            AudioToUi::CalibrationPlace(place) => self.calibration_place_heard(place),
             // In arrival order, so a device that vanished in one list and came back in the next
             // is announced afresh.
             AudioToUi::Devices(devices) => {
@@ -3452,6 +3476,9 @@ impl App {
             published: Published::default(),
             tray_stale: false,
             calibration: None,
+            output_calibration: None,
+            calibration_place: None,
+            calibration_sound_state: (false, false),
             priority_sent: [None, None],
             sleeping: false,
             shown_meters: Meters::default(),

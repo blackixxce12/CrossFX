@@ -603,6 +603,15 @@ pub enum DspEvent {
     /// Events are routed to one lane by the engine handle rather than tagged here, so the enum
     /// stays direction-free and an engine never has to check whether an event was meant for it.
     ResetCaptureStats,
+    /// The channel check's test sound (AGENTS.md 3.13, design §4.3), for the output lane: the
+    /// engine sends it for [`UiToAudio::PlayProbe`] once it has checked the request's device and
+    /// port. The lane starts it after packets have flowed for
+    /// [`crate::calibration::PROBE_FLOWING`], drops it unheard when it is older than
+    /// [`crate::calibration::PROBE_START_LIMIT`] by then, and reports it in its meters
+    /// ([`Meters::probe`]). The chains ignore it.
+    Probe(crate::calibration::ProbeArm),
+    /// End the test sound with a 20 ms fade, or drop one still waiting.
+    StopProbe,
 }
 
 /// How the sound that fed the Slowed + Reverb Hall ended ([`DspEvent::ReverbTail`]).
@@ -693,6 +702,10 @@ pub struct Meters {
     /// switch, a hardware mute lifted just before Start — that the running floor is still
     /// climbing out of at half a decibel a second.
     pub capture_floor_db: f32,
+
+    /// The output lane's word on the newest test sound of the channel check (AGENTS.md 3.13): the
+    /// calibration window follows it. Always the default on the input lane.
+    pub probe: crate::calibration::ProbeReport,
 }
 
 impl Default for Meters {
@@ -722,6 +735,7 @@ impl Default for Meters {
             capture_peak: 0.0,
             capture_clipped: 0,
             capture_floor_db: 0.0,
+            probe: crate::calibration::ProbeReport::default(),
         }
     }
 }
@@ -1044,6 +1058,15 @@ pub enum UiToAudio {
         entry: Option<Box<crate::calibration::OutputCalibration>>,
         compare: bool,
     },
+    /// The channel check's test sound (design §4.3): played on the output lane if it is on the
+    /// request's device and port, refused with [`AudioToUi::ProbeRefused`] otherwise. The engine
+    /// keeps a stream of silence playing into the lane's own virtual device meanwhile, like any
+    /// player, so that a lane that stood still runs; the lane reports the request in its meters.
+    /// A request replaces the one before it. Never louder than its cap, and over by itself.
+    PlayProbe(crate::calibration::ProbeRequest),
+    /// End the test sound with a 20 ms fade: the window's stop button, Escape, another page, the
+    /// window closed or hidden.
+    StopProbe,
     /// logind's `PrepareForSleep`: `true` when the system is about to sleep, `false` when it has
     /// resumed (U13).
     ///
@@ -1131,6 +1154,16 @@ pub enum AudioToUi {
         direction: DeviceDirection,
         node_name: Option<String>,
     },
+    /// A test sound of the channel check was not played ([`UiToAudio::PlayProbe`]): the window says
+    /// why. `generation` is the request's.
+    ProbeRefused {
+        generation: u32,
+        reason: crate::calibration::ProbeRefusal,
+    },
+    /// The real device and port the output lane plays on, which the calibration window keeps its
+    /// entry under (`(device, port)`, the port empty where there is none); `None` while it plays
+    /// on none. Sent when it changes.
+    CalibrationPlace(Option<(String, String)>),
     /// The PipeWire connection dropped; the control thread is retrying.
     Disconnected { reason: String },
     /// Something the user needs to be told about, in already-translated text. `direction` names

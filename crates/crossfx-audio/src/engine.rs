@@ -2239,6 +2239,9 @@ struct Shared {
     /// engine sends a chain itself: clearing its filter history when the system wakes. `None` in
     /// the tests that build a [`Shared`] without a handle behind it.
     lane_events: PerDirection<Option<Sender<DspEvent>>>,
+    /// The stream of silence that runs the output lane for the calibration window's test sound
+    /// (`test_sound`), while one is asked for and a second after.
+    probe_silence: Option<test_sound::Silence>,
     /// The per-application routes (`docs/0.4.0-apps.md`, `route_pairs`): the rules the app sent,
     /// the routes each lane runs for them, and what the `default` metadata says about where each
     /// application's stream goes. The rules are kept across reconnects; the routes belong to the
@@ -2304,6 +2307,7 @@ impl Shared {
             keep_input_awake: false,
             asleep_since: None,
             lane_events: PerDirection::default(),
+            probe_silence: None,
             routes: route_pairs::Routes::new(crate::app_routes::ROUTE_IDLE),
         }
     }
@@ -2888,6 +2892,8 @@ fn control(shared: &mut Shared, message: UiToAudio) {
                 .calibration
                 .set_preview(entry.map(|entry| (*entry, compare)));
         }
+        UiToAudio::PlayProbe(request) => test_sound::play(shared, &request, Instant::now()),
+        UiToAudio::StopProbe => test_sound::stop(shared, Instant::now()),
         UiToAudio::SystemSleeping(true) => go_to_sleep(shared, Instant::now()),
         UiToAudio::SystemSleeping(false) => wake_up(shared, Instant::now()),
         UiToAudio::KeepInputAwake(awake) => keep_input_awake(shared, awake),
@@ -3655,6 +3661,8 @@ fn volume_connection(
 fn close_session(shared: &mut Shared) {
     // A handover in progress goes with the connection; its move does not ([`fades`]).
     fades::session_closed(shared);
+    // The test sound's stream of silence was this session's.
+    shared.probe_silence = None;
     // The echo canceller first. It is on a connection of its own (`aec`), so nothing here depends
     // on it, but it was loaded for this server and these devices, and it is loaded again for the
     // next ones once the lanes are back. Its source goes from the registry with the rest.
@@ -3825,6 +3833,7 @@ fn supervise(shared: &Rc<RefCell<Shared>>, context: &pw::context::ContextRc) {
         // 3c. A sleep whose wake was never announced is over all the same.
         let now = Instant::now();
         give_up_on_sleep(&mut guard, now);
+        test_sound::tend(&mut guard, now);
 
         // 4. Each lane on its own: its streams' errors, its format check, its rules, its
         //    published delay.
@@ -4847,6 +4856,8 @@ fn on_node_profile_device(
     for direction in DeviceDirection::ALL {
         follow_port(&mut guard, direction);
     }
+    // A test sound stops when its device rises above 100 % (design §4.1).
+    test_sound::stop_above_full(&mut guard, Instant::now());
 }
 
 /// A card reported one of its routes: keep it ([`CardRoutes::learn`]), and tell the rules of any
@@ -6547,6 +6558,10 @@ fn build_first(
     // music chain's business, ignored by the voice chain's lane, which has no stage that mixes one
     // channel into another.
     dsp.set_layout(&positions);
+    if direction == DeviceDirection::Output {
+        // The channels the calibration window lists (design §3.4).
+        shared.calibration.set_layout(&positions);
+    }
     // Read before the engine is handed to the node's user data, where it can no longer be reached
     // from the main loop.
     let dsp_latency_frames = dsp.latency_frames();
@@ -7344,6 +7359,8 @@ fn follow_port(shared: &mut Shared, direction: DeviceDirection) {
         shared
             .calibration
             .set_place(Some((target.as_str(), port.as_str())));
+        // A test sound asked for on the port it left is not played on this one (design §4.4).
+        test_sound::stop(shared, Instant::now());
     }
     let lane = shared.lanes.get_mut(direction);
     let changes = lane.volume.changes();
@@ -8120,6 +8137,11 @@ fn publish_app_streams(shared: &mut Shared) {
 /// arrived before it would describe a device the window does not know the lane is on yet.
 fn publish_lane(shared: &mut Shared, direction: DeviceDirection) {
     publish_attachment(shared, direction);
+    if direction == DeviceDirection::Output
+        && let Some(place) = shared.calibration.take_place_news()
+    {
+        shared.notify(AudioToUi::CalibrationPlace(place));
+    }
     let calibration = match direction {
         DeviceDirection::Output => shared.calibration.playing(),
         DeviceDirection::Input => crossfx_core::calibration::Playing::default(),
@@ -8284,6 +8306,7 @@ fn published_devices(shared: &Shared) -> Vec<AudioDevice> {
 
 mod fades;
 mod route_pairs;
+mod test_sound;
 
 #[cfg(test)]
 mod live_session;
@@ -13587,6 +13610,7 @@ mod tests {
             device: Some(device),
             devices: vec![device],
             available,
+            above_full: None,
         }
     }
 

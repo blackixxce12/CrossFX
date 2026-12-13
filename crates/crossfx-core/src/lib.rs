@@ -1625,6 +1625,7 @@ impl Default for AudioStatus {
                 speakers: false,
                 preview: false,
                 compare: false,
+                layout: crate::calibration::Layout::new(&[]),
             },
         }
     }

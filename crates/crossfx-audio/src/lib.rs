@@ -327,6 +327,11 @@ pub const AEC_SOURCE_NODE_NAME: &str = "crossfx_aec_source";
 /// [`UiToAudio::KeepInputAwake`]: crossfx_core::messages::UiToAudio::KeepInputAwake
 pub const KEEP_AWAKE_NODE_NAME: &str = "crossfx_mic_check";
 
+/// `node.name` of the stream of silence the engine plays into its own sink while the calibration
+/// window's test sound is asked for or plays (AGENTS.md 3.13, design §4.3): like any player, it makes
+/// the output lane run when nothing else plays. Linux only; never a device, never an application.
+pub const PROBE_NODE_NAME: &str = "crossfx_probe";
+
 /// The four nodes of the two lanes' pairs, in lane order: the output lane's, then the input lane's.
 pub const LANE_NODE_NAMES: [&str; 4] = [
     SINK_NODE_NAME,
@@ -343,11 +348,11 @@ pub const AEC_NODE_NAMES: [&str; 3] = [
 ];
 
 /// Every node this crate ever creates, or has PipeWire create for it: [`LANE_NODE_NAMES`], then
-/// [`AEC_NODE_NAMES`], then [`KEEP_AWAKE_NODE_NAME`]. None of them is a device CrossFX could attach
+/// [`AEC_NODE_NAMES`], then [`KEEP_AWAKE_NODE_NAME`] and [`PROBE_NODE_NAME`]. None of them is a device CrossFX could attach
 /// to, so [`DeviceInfo::from_props`] drops them by name whatever their `media.class` says. The
 /// canceller's source is an `Audio/Source` like any microphone, and offered as one it would let the
 /// input lane capture from its own canceller.
-pub const OUR_NODE_NAMES: [&str; 8] = [
+pub const OUR_NODE_NAMES: [&str; 9] = [
     SINK_NODE_NAME,
     OUTPUT_NODE_NAME,
     CAPTURE_NODE_NAME,
@@ -356,6 +361,7 @@ pub const OUR_NODE_NAMES: [&str; 8] = [
     AEC_MONITOR_NODE_NAME,
     AEC_SOURCE_NODE_NAME,
     KEEP_AWAKE_NODE_NAME,
+    PROBE_NODE_NAME,
 ];
 
 /// What the `node.name` of every node of a per-application route starts with
@@ -431,6 +437,10 @@ pub const CAPTURE_STREAM_DESCRIPTION: &str = "CrossFX capture";
 /// desktop lists it among the applications recording, as "CrossFX" with this beside it, for as
 /// long as the calibration wizard or the microphone meters are open.
 pub const KEEP_AWAKE_STREAM_DESCRIPTION: &str = "CrossFX microphone check";
+
+/// `node.description` and `media.name` of the stream of silence behind the calibration window's
+/// test sound ([`PROBE_NODE_NAME`]): a mixer may list it for the few seconds it plays.
+pub const PROBE_STREAM_DESCRIPTION: &str = "CrossFX test sound";
 
 /// What the engine tells the user, translated, when one Bluetooth headset is the target of both
 /// lanes ([`AudioToUi::Warning`], `docs/0.4.0-upstream.md` U9): the headset runs its call profile
@@ -1462,7 +1472,7 @@ mod tests {
             [
                 LANE_NODE_NAMES.as_slice(),
                 AEC_NODE_NAMES.as_slice(),
-                &[KEEP_AWAKE_NODE_NAME]
+                &[KEEP_AWAKE_NODE_NAME, PROBE_NODE_NAME]
             ]
             .concat(),
             "every node of ours is a lane's, the canceller's, or the one that keeps the microphone \
@@ -1487,6 +1497,7 @@ mod tests {
             OUTPUT_STREAM_DESCRIPTION,
             CAPTURE_STREAM_DESCRIPTION,
             KEEP_AWAKE_STREAM_DESCRIPTION,
+            PROBE_STREAM_DESCRIPTION,
         ] {
             assert!(description.starts_with(SINK_DESCRIPTION), "{description}");
         }

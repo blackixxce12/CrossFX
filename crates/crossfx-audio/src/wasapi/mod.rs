@@ -264,6 +264,7 @@ mod returns;
 mod ring;
 mod silent;
 mod stream;
+mod test_sound;
 
 #[cfg(test)]
 mod live;
@@ -825,6 +826,10 @@ pub(crate) trait System {
     fn start_effects_read(&mut self, wanted: Vec<enhancers::Wanted>) -> bool;
     /// Where the read started last stands at `now`.
     fn effects_read(&mut self, now: Instant) -> Waited<EffectFacts>;
+    /// Play silence into the endpoint `id` — the output lane's own virtual device — for `longest`
+    /// at most, until the value returned is dropped: what runs the lane for the calibration
+    /// window's test sound (`test_sound`). `None` when it could not be started.
+    fn play_silence(&mut self, id: &str, longest: Duration) -> Option<Box<dyn std::any::Any>>;
 }
 
 /// Why a far device's loopback could not be opened ([`System::probe_far_end`]).
@@ -1400,6 +1405,11 @@ impl System for Windows {
             .as_ref()
             .map_or(Waited::Lost, |read| read.poll(now))
     }
+
+    fn play_silence(&mut self, id: &str, longest: Duration) -> Option<Box<dyn std::any::Any>> {
+        test_sound::Silence::start(id, longest)
+            .map(|silence| Box::new(silence) as Box<dyn std::any::Any>)
+    }
 }
 
 /// The devnodes: every one the system enumerates and every FxSound endpoint's parent, each
@@ -1716,6 +1726,9 @@ pub(crate) struct Engine<S: System> {
     /// entry for the real device the output stream renders to, written before the stream starts
     /// ([`Self::start_stream`]), so it plays from the stream's first block.
     calibration: lane_dsp::CalibrationFeed,
+    /// The stream of silence that runs the output lane for the calibration window's test sound
+    /// (`test_sound`), and when it goes at the latest.
+    probe_silence: Option<(Box<dyn std::any::Any>, Instant)>,
     lane_events: PerDirection<Sender<DspEvent>>,
     /// The original FxSound, while it runs.
     original: Option<String>,
@@ -1903,6 +1916,7 @@ impl<S: System> Engine<S> {
             input_spec: ChainSpec::voice(),
             input_spec_pending: false,
             calibration,
+            probe_silence: None,
             lane_events,
             original: None,
             next_original_check: Instant::now(),
@@ -2647,6 +2661,8 @@ impl<S: System> Engine<S> {
                 self.calibration
                     .set_preview(entry.map(|entry| (*entry, compare)));
             }
+            UiToAudio::PlayProbe(request) => self.play_probe(&request, now),
+            UiToAudio::StopProbe => self.stop_probe(now),
             UiToAudio::SystemSleeping(true) => self.go_to_sleep(now),
             UiToAudio::SystemSleeping(false) => self.wake_up(now),
             // The input lane's microphone is open only while something records from its cable, as
@@ -4095,6 +4111,7 @@ impl<S: System> Engine<S> {
         self.listen_to_real_output(now);
         self.read_lane_gain_again();
         self.tend_levelling(now);
+        self.tend_probe(now);
         self.tend_levelled(now);
         self.read_effects(now);
         self.settle(now);
@@ -5198,6 +5215,10 @@ impl<S: System> Engine<S> {
     /// original FxSound.
     fn stop_lane(&mut self, direction: DeviceDirection, how: Stop) {
         let playing = self.lanes.get(direction).stream.is_some();
+        if direction == DeviceDirection::Output {
+            // A test sound asked for on this stream is not played on the next (design §4.4).
+            self.forget_probe();
+        }
         if direction == DeviceDirection::Output && playing {
             self.level_at_stop();
         }
@@ -5662,6 +5683,18 @@ impl<S: System> Engine<S> {
     /// waking the GUI at every tick.
     fn publish_lane(&mut self, direction: DeviceDirection, now: Instant) {
         self.publish_attachment(direction);
+        if direction == DeviceDirection::Output
+            && let Some(place) = self.calibration.take_place_news()
+        {
+            self.notify(AudioToUi::CalibrationPlace(place));
+        }
+        if direction == DeviceDirection::Output
+            && let Some(stream) = self.lanes.get(direction).stream.as_ref()
+        {
+            // The channels the calibration window lists (design §3.4).
+            let layout = stream.opened().format.layout();
+            self.calibration.set_layout(&layout);
+        }
         let calibration = match direction {
             DeviceDirection::Output => self.calibration.playing(),
             DeviceDirection::Input => crossfx_core::calibration::Playing::default(),

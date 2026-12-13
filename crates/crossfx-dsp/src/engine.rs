@@ -582,6 +582,8 @@ impl Engine {
             DspEvent::ResetProcessedTime => self.processed_samples = 0,
             // The music chain keeps no capture statistics; the event is the microphone's.
             DspEvent::ResetCaptureStats => {}
+            // The channel check's test sound is the output lane's holder's, after the chain.
+            DspEvent::Probe(_) | DspEvent::StopProbe => {}
         }
     }
 
@@ -932,6 +934,8 @@ impl Engine {
             capture_peak: 0.0,
             capture_clipped: 0,
             capture_floor_db: 0.0,
+            // The output lane's holder fills it in.
+            probe: crossfx_core::calibration::ProbeReport::default(),
         }
     }
 

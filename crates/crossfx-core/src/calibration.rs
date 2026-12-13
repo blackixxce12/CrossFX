@@ -317,6 +317,8 @@ pub struct Playing {
     pub preview: bool,
     /// "Hold to compare" rests the profile.
     pub compare: bool,
+    /// The output lane's channels as the calibration names them: what the channel check lists.
+    pub layout: Layout,
 }
 
 /// One device's calibration, as `settings.toml` keeps it (design §5.5):
@@ -676,6 +678,178 @@ pub fn sanitise(table: &mut Vec<OutputCalibration>) {
         kept.push(entry);
     }
     *table = kept;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The channel check's test sound (design §4.3)
+// ---------------------------------------------------------------------------------------------
+
+/// The most channels the output lane has: the length of a [`Layout`].
+pub const LANE_CHANNELS: usize = 8;
+
+/// How long packets must have flowed through the output lane before a test sound starts: a device
+/// that has slept (a Bluetooth headset, a USB DAC) must not swallow its beginning (design §4.3).
+pub const PROBE_FLOWING: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// A test sound not started this long after it was asked for is dropped, never played later: the
+/// window says that the sound could not be played (design §4.4).
+pub const PROBE_START_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long the engine's stream of silence into the lane's own virtual device runs on after a
+/// test sound, so that the sound's end and the music's return are played (design §4.3).
+pub const PROBE_SILENCE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The output lane's channels in the device's order, as the calibration names them: what the
+/// channel check lists (design §3.4). A channel at a position the calibration does not name is
+/// `None`, and the window calls it "Channel 1", "Channel 2"…
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Layout {
+    positions: [Option<Position>; LANE_CHANNELS],
+    len: u8,
+}
+
+impl Layout {
+    /// The layout of these channels; past [`LANE_CHANNELS`] nothing is kept.
+    #[must_use]
+    pub fn new(positions: &[Option<Position>]) -> Self {
+        let mut layout = Self::default();
+        for (slot, position) in layout.positions.iter_mut().zip(positions) {
+            *slot = *position;
+        }
+        layout.len = positions.len().min(LANE_CHANNELS) as u8;
+        layout
+    }
+
+    /// Every channel's position, in the device's order.
+    #[must_use]
+    pub fn positions(&self) -> &[Option<Position>] {
+        &self.positions[..usize::from(self.len).min(LANE_CHANNELS)]
+    }
+
+    /// How many channels there are.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.positions().len()
+    }
+
+    /// Whether the lane has told of no channel yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The channel at `position`, if the layout has it.
+    #[must_use]
+    pub fn index_of(&self, position: Position) -> Option<usize> {
+        self.positions()
+            .iter()
+            .position(|known| *known == Some(position))
+    }
+
+    /// The front pair's channels, left and right, when both are there.
+    #[must_use]
+    pub fn front_pair(&self) -> Option<(usize, usize)> {
+        self.index_of(Position::FrontLeft)
+            .zip(self.index_of(Position::FrontRight))
+    }
+}
+
+/// Who listens, by the user's answer (design §4.1). The device's type never decides it: a headset
+/// can call itself speakers. Until the user says "speakers", the headphones' low row holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Listening {
+    /// Headphones, or no answer yet.
+    #[default]
+    Headphones,
+    /// Speakers, by the user's answer.
+    Speakers,
+}
+
+/// What a test sound plays (design §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeSound {
+    /// One channel of the lane's [`Layout`] alone.
+    Channel(u8),
+    /// The same sound from both front speakers ("In the middle").
+    Front,
+    /// The phase page's two sounds on the front pair, the channel `invert` inverted in one of
+    /// them: the first when `inverted_first`.
+    Phase { invert: u8, inverted_first: bool },
+}
+
+/// The calibration window's request for a test sound ([`crate::messages::UiToAudio::PlayProbe`]).
+///
+/// It plays only on `device` and `port`: on any other the engine refuses it
+/// ([`ProbeRefusal::Elsewhere`]). `generation` is the window's own count, which the lane's
+/// [`ProbeReport`] names, so the window knows which request a report is of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeRequest {
+    pub generation: u32,
+    pub device: String,
+    pub port: String,
+    pub sound: ProbeSound,
+    pub listening: Listening,
+    /// How often "Louder" was pressed: the cap is the first sound's plus 6 dB a step.
+    pub step: u8,
+}
+
+/// What the engine hands the output lane for a request (`DspEvent::Probe`): the request without
+/// its place, which the engine has checked, and the moment it was asked for, so that a request the
+/// lane reads late — nothing played for a while — is dropped rather than played out of the blue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeArm {
+    pub generation: u32,
+    pub sound: ProbeSound,
+    pub listening: Listening,
+    pub step: u8,
+    pub asked: std::time::Instant,
+}
+
+/// Where a test sound stands, as the output lane reports it in its meters
+/// ([`crate::messages::Meters::probe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ProbePhase {
+    /// No request since the lane started.
+    #[default]
+    Idle,
+    /// Asked for; waiting for packets to have flowed (`PROBE_FLOWING`).
+    Waiting,
+    /// Playing, the music's fade around it included.
+    Playing,
+    /// Played to its end, or stopped.
+    Ended,
+    /// Dropped unheard: a new pair, another port, a request too old, a new request in its place.
+    Dropped,
+    /// Not played: the lane is muted.
+    Muted,
+}
+
+impl ProbePhase {
+    /// Whether the request is over, one way or another.
+    #[must_use]
+    pub const fn is_over(self) -> bool {
+        matches!(self, Self::Ended | Self::Dropped | Self::Muted)
+    }
+}
+
+/// The output lane's word on the newest test sound it was asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct ProbeReport {
+    /// The request's [`ProbeRequest::generation`]; 0 before the first.
+    pub generation: u32,
+    pub phase: ProbePhase,
+    /// The volume, not the cap, set how loud it was: "Louder" would change nothing.
+    pub slider_limits: bool,
+}
+
+/// Why the engine would not play a request ([`crate::messages::AudioToUi::ProbeRefused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeRefusal {
+    /// The output lane is not on the device and port the request names, or on none.
+    Elsewhere,
+    /// Linux: the real device's own volume stands above 100 %, which would raise the test sound
+    /// past its cap (design §4.1).
+    AboveFull,
 }
 
 #[cfg(test)]

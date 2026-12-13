@@ -1,0 +1,912 @@
+//! The calibration window's state machine (AGENTS.md 3.13, design §4 and §5): the channel check
+//! of one output device — its sides, the phase of a pair of separate speakers, its middle — and
+//! what of it is saved.
+//!
+//! [`Wizard`] runs the pages and answers; the app hands it what it needs to know
+//! ([`Context`]) and carries out what it asks for ([`Command`]): a test sound
+//! (`UiToAudio::PlayProbe`), a stop, a preview of the entry being made, the entry saved or removed.
+//! Drawing is `crossfx_ui::dialogs::output_calibration`.
+//!
+//! **The rules of hearing** (design §4.1), which nothing here may loosen:
+//!
+//! * Every test sound is asked for under the headphones' low cap until the user says "speakers"
+//!   on the second page: the device's own type never unlocks the speakers' row.
+//! * "Louder" raises the cap by one step and plays the same channel again; nothing else does. The
+//!   step and the answer are forgotten with each opening of the window and each change of device
+//!   or port. With a volume leveller behind CrossFX, headphones stay at the first two steps.
+//! * A sound ends by itself (the lane counts it); it also ends on Stop, Escape, another page, the
+//!   window closed or hidden, the power or the sound mode changed. One that has not started three
+//!   seconds after it was asked for is given up, and the page says that it could not be played.
+//! * No device's volume is written: the levels set here are the lane's own cuts.
+
+use std::time::Instant;
+
+use crossfx_core::calibration::{
+    Layout, Listening, OutputCalibration, PROBE_START_LIMIT, Position, ProbePhase, ProbeRefusal,
+    ProbeReport, ProbeRequest, ProbeSound,
+};
+use crossfx_core::i18n::{tr, tr_args};
+use crossfx_ui::dialogs::output_calibration::{
+    self as words, ChannelRow, Heard, Listener, OcAction, OcPage, OutputCalibrationView, Pick,
+    channel_label, decibels,
+};
+
+/// How many pairs of sounds the phase page plays before it offers the correction: all of them
+/// picked as the fuller, which a guesser does once in 32 times (design §5.2).
+pub(crate) const PHASE_ROUNDS: u8 = 5;
+
+/// How far the middle page's centre slider goes either way, dB: the front pair's cut.
+const CENTRE_RANGE_DB: f32 = 6.0;
+
+/// What the window asks of the app.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Command {
+    Play(ProbeRequest),
+    Stop,
+    /// Play this entry in place of the saved one (`UiToAudio::PreviewOutputCalibration`); `None`
+    /// ends the preview.
+    Preview(Option<OutputCalibration>),
+    /// Keep this entry in the table, in place of the one for its device and port.
+    Save(OutputCalibration),
+    /// Drop the entry of this device and port.
+    Remove(String, String),
+    /// The window is done.
+    Close,
+}
+
+/// What the window needs to know of the app at a moment.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Context {
+    /// The table of calibrations, as saved.
+    pub table: Vec<OutputCalibration>,
+    /// The device's name, and what kind of device it says it is (`AudioDevice::form_factor`).
+    pub name: String,
+    pub form_factor: String,
+    /// «Like the original FxSound LLC» plays its own sound: the calibration is off.
+    pub original_sound: bool,
+    /// CrossFX's Balance is off the middle.
+    pub balance_off_centre: bool,
+    /// The product whose effects process the device's sound, if one is known to.
+    pub processed_by: Option<String>,
+    /// A volume leveller works behind CrossFX on the device.
+    pub leveller: bool,
+    /// The swap and the polarity need the tick "I do not plug headphones into this device"
+    /// (design §5.2: Windows, a card that may have its socket on the same endpoint).
+    pub ask_socket: bool,
+}
+
+/// The test sound asked for last, and how it went.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Sent {
+    generation: u32,
+    sound: ProbeSound,
+    at: Instant,
+    /// The lane said it plays it, or played it.
+    started: bool,
+    over: bool,
+}
+
+/// What the page says over its buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Message {
+    TurnUp,
+    Silent { subwoofer: bool },
+    Swapped,
+    DoNotMatch,
+    Muted,
+    AboveFull,
+    CouldNotPlay,
+    TooMany,
+    LargeDifference,
+}
+
+/// The phase page's rounds.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct PhaseRounds {
+    inverted_first: bool,
+    /// A pair has been played since the last answer.
+    played: bool,
+    inverted_picks: u8,
+    offer: bool,
+    /// The polarity the page found, which the correction turns the right speaker of.
+    before: Vec<String>,
+    used: bool,
+}
+
+/// The window (module docs).
+#[derive(Debug, Clone)]
+pub(crate) struct Wizard {
+    device: String,
+    port: String,
+    layout: Layout,
+    page: OcPage,
+    /// The entry as it was when the window opened, or as the start page's switches left it.
+    saved: Option<OutputCalibration>,
+    /// What the check makes of the speakers: swap, polarity, levels.
+    draft: OutputCalibration,
+    listener: Option<Listener>,
+    step: u8,
+    heard: Vec<Option<Heard>>,
+    current: Option<usize>,
+    message: Option<Message>,
+    offer_swap: bool,
+    mono: bool,
+    phase: PhaseRounds,
+    socket_ticked: bool,
+    sent: Option<Sent>,
+    generation: u32,
+    slider_limits: bool,
+    random: u64,
+    context: Context,
+}
+
+impl Wizard {
+    /// The window for the output lane's `device` and `port`, its channels `layout`.
+    pub(crate) fn open(
+        device: &str,
+        port: &str,
+        layout: Layout,
+        context: Context,
+        now: Instant,
+    ) -> Self {
+        let saved = crossfx_core::calibration::find(&context.table, device, port).cloned();
+        let draft = fresh_draft(device, port, saved.as_ref(), &context.name);
+        let channels = layout.len();
+        Self {
+            device: device.to_owned(),
+            port: port.to_owned(),
+            layout,
+            page: OcPage::Start,
+            saved,
+            draft,
+            listener: None,
+            step: 0,
+            heard: vec![None; channels],
+            current: None,
+            message: None,
+            offer_swap: false,
+            mono: false,
+            phase: PhaseRounds::default(),
+            socket_ticked: false,
+            sent: None,
+            generation: 0,
+            slider_limits: false,
+            random: seed(now),
+            context,
+        }
+    }
+
+    /// Whether the window is for this place.
+    pub(crate) fn is_for(&self, device: &str, port: &str) -> bool {
+        self.device == device && self.port == port
+    }
+
+    /// New facts from the app: its table, the warnings.
+    pub(crate) fn set_context(&mut self, context: Context) {
+        self.context = context;
+    }
+
+    /// A test sound is asked for or plays: the window redraws at the frame rate.
+    pub(crate) fn is_live(&self) -> bool {
+        self.sent.is_some_and(|sent| !sent.over)
+    }
+
+    // ---- the engine's word ------------------------------------------------------------------
+
+    /// The output lane's meters' report, on every poll; and whether a sound not yet started has
+    /// waited too long (design §4.4).
+    pub(crate) fn tick(&mut self, report: ProbeReport, now: Instant) -> Vec<Command> {
+        let Some(mut sent) = self.sent.filter(|sent| !sent.over) else {
+            return Vec::new();
+        };
+        let mut commands = Vec::new();
+        if report.generation == sent.generation {
+            match report.phase {
+                ProbePhase::Playing => {
+                    sent.started = true;
+                    self.slider_limits = report.slider_limits;
+                }
+                ProbePhase::Ended => {
+                    sent.started = true;
+                    sent.over = true;
+                    self.slider_limits = report.slider_limits;
+                    if matches!(sent.sound, ProbeSound::Phase { .. }) {
+                        self.phase.played = true;
+                    }
+                }
+                ProbePhase::Muted => {
+                    sent.over = true;
+                    self.message = Some(Message::Muted);
+                }
+                ProbePhase::Dropped => {
+                    sent.over = true;
+                    self.message = Some(Message::CouldNotPlay);
+                }
+                ProbePhase::Idle | ProbePhase::Waiting => {}
+            }
+        }
+        if !sent.started && !sent.over && now.saturating_duration_since(sent.at) > PROBE_START_LIMIT
+        {
+            sent.over = true;
+            self.message = Some(Message::CouldNotPlay);
+            commands.push(Command::Stop);
+        }
+        self.sent = Some(sent);
+        commands
+    }
+
+    /// The engine would not play the request `generation`.
+    pub(crate) fn refused(&mut self, generation: u32, reason: ProbeRefusal) {
+        if let Some(sent) = self
+            .sent
+            .as_mut()
+            .filter(|sent| sent.generation == generation)
+        {
+            sent.over = true;
+            self.message = Some(match reason {
+                ProbeRefusal::AboveFull => Message::AboveFull,
+                ProbeRefusal::Elsewhere => Message::CouldNotPlay,
+            });
+        }
+    }
+
+    /// The power, the sound mode, the system's sleep or the window's going: a sound stops.
+    pub(crate) fn interrupt(&mut self) -> Vec<Command> {
+        self.stop_sound()
+    }
+
+    /// Leave: a sound stops, the preview ends, nothing more is saved.
+    pub(crate) fn close(&mut self) -> Vec<Command> {
+        let mut commands = self.stop_sound();
+        commands.push(Command::Preview(None));
+        commands.push(Command::Close);
+        commands
+    }
+
+    // ---- the user's word --------------------------------------------------------------------
+
+    /// What the user pressed.
+    pub(crate) fn act(&mut self, action: OcAction, now: Instant) -> Vec<Command> {
+        let mut commands = Vec::new();
+        match action {
+            OcAction::Close => return self.close(),
+            OcAction::Escape => {
+                if self.is_live() {
+                    return self.stop_sound();
+                }
+                return self.close();
+            }
+            OcAction::Stop => return self.stop_sound(),
+            OcAction::ChannelCheck(on) => {
+                if let Some(mut entry) = self.saved.clone() {
+                    entry.speakers_on = on;
+                    commands.extend(self.store(entry));
+                }
+            }
+            OcAction::Profile(on) => {
+                if let Some(mut entry) = self.saved.clone() {
+                    entry.profile_on = on;
+                    commands.extend(self.store(entry));
+                }
+            }
+            OcAction::Remove => {
+                commands.extend(self.stop_sound());
+                self.saved = None;
+                self.draft = fresh_draft(&self.device, &self.port, None, &self.context.name);
+                commands.push(Command::Preview(None));
+                commands.push(Command::Remove(self.device.clone(), self.port.clone()));
+            }
+            OcAction::RemoveOther(index) => {
+                if let Some(entry) = self.others().get(index) {
+                    commands.push(Command::Remove(entry.device.clone(), entry.port.clone()));
+                }
+            }
+            OcAction::Begin => {
+                if !self.layout.is_empty() && !self.context.original_sound {
+                    self.go(OcPage::Listening, &mut commands);
+                }
+            }
+            OcAction::Listen(listener) => {
+                self.listener = Some(listener);
+                // A new answer is a new start: the step is the first one's again.
+                self.step = 0;
+                self.go(OcPage::Sides, &mut commands);
+                commands.push(self.preview());
+            }
+            OcAction::Play(channel) => {
+                if channel < self.layout.len() {
+                    self.current = Some(channel);
+                    self.message = None;
+                    commands.extend(self.play(ProbeSound::Channel(channel as u8), now));
+                }
+            }
+            OcAction::PlayFront => commands.extend(self.play(ProbeSound::Front, now)),
+            OcAction::Louder => {
+                if self.can_louder() {
+                    self.step += 1;
+                    if let Some(sent) = self.sent {
+                        commands.extend(self.play(sent.sound, now));
+                    }
+                }
+            }
+            OcAction::Answer(heard) => commands.extend(self.answer(heard, now)),
+            OcAction::Swap => {
+                self.draft.swap_front = !self.draft.swap_front;
+                self.offer_swap = false;
+                self.message = None;
+                // The answers were the swapped sides': the user hears the sides again.
+                self.heard.iter_mut().for_each(|heard| *heard = None);
+                commands.push(self.preview());
+            }
+            OcAction::PlayPhase => {
+                if let Some(invert) = self.right_front() {
+                    self.phase.inverted_first = self.coin();
+                    self.phase.played = false;
+                    let sound = ProbeSound::Phase {
+                        invert,
+                        inverted_first: self.phase.inverted_first,
+                    };
+                    commands.extend(self.play(sound, now));
+                }
+            }
+            OcAction::Pick(pick) => commands.extend(self.pick(pick)),
+            OcAction::PlayWithout | OcAction::PlayWith => {
+                let with = action == OcAction::PlayWith;
+                self.set_correction(with);
+                commands.push(self.preview());
+                commands.extend(self.play(ProbeSound::Front, now));
+            }
+            OcAction::UseCorrection => {
+                if self.phase.offer {
+                    self.set_correction(true);
+                    self.phase.used = true;
+                    commands.push(self.preview());
+                    self.go(OcPage::Middle, &mut commands);
+                }
+            }
+            OcAction::Centre(db) => {
+                let db = db.clamp(-CENTRE_RANGE_DB, CENTRE_RANGE_DB);
+                self.set_level(Position::FrontLeft, db.min(0.0));
+                self.set_level(Position::FrontRight, (-db).min(0.0));
+                self.message = (db.abs() >= CENTRE_RANGE_DB).then_some(Message::LargeDifference);
+                commands.push(self.preview());
+            }
+            OcAction::Level(channel, db) => {
+                if let Some(Some(position)) = self.layout.positions().get(channel).copied() {
+                    let range = position.level_range();
+                    self.set_level(position, db.clamp(*range.start(), *range.end()));
+                    commands.push(self.preview());
+                }
+            }
+            OcAction::SocketTick(ticked) => self.socket_ticked = ticked,
+            OcAction::Next => self.next(&mut commands),
+            OcAction::Back => self.back(&mut commands),
+            OcAction::Save => commands.extend(self.save()),
+        }
+        commands
+    }
+
+    fn go(&mut self, page: OcPage, commands: &mut Vec<Command>) {
+        // Another page ends a sound (design §4.4).
+        commands.extend(self.stop_sound());
+        self.page = page;
+        self.message = None;
+        self.current = None;
+    }
+
+    fn next(&mut self, commands: &mut Vec<Command>) {
+        let page = match self.page {
+            OcPage::Start => OcPage::Listening,
+            OcPage::Listening => OcPage::Sides,
+            OcPage::Sides if !self.sides_settled() => return,
+            OcPage::Sides if self.mono => OcPage::Done,
+            OcPage::Sides if self.phase_applies() => OcPage::Phase,
+            OcPage::Sides | OcPage::Phase => OcPage::Middle,
+            OcPage::Middle | OcPage::Done => OcPage::Done,
+        };
+        self.leave_phase(page);
+        self.go(page, commands);
+    }
+
+    fn back(&mut self, commands: &mut Vec<Command>) {
+        let page = match self.page {
+            OcPage::Start | OcPage::Listening => OcPage::Start,
+            OcPage::Sides => OcPage::Listening,
+            OcPage::Phase => OcPage::Sides,
+            OcPage::Middle if self.phase_applies() => OcPage::Phase,
+            OcPage::Middle => OcPage::Sides,
+            OcPage::Done if self.mono => OcPage::Sides,
+            OcPage::Done => OcPage::Middle,
+        };
+        self.leave_phase(page);
+        self.go(page, commands);
+    }
+
+    /// Onto the phase page: its rounds start afresh from the polarity there is. Off it without
+    /// "Use the correction": that polarity again, whatever was played meanwhile.
+    fn leave_phase(&mut self, page: OcPage) {
+        if self.page == OcPage::Phase && !self.phase.used {
+            self.draft.invert.clone_from(&self.phase.before);
+        }
+        if page == OcPage::Phase {
+            self.phase = PhaseRounds {
+                before: self.draft.invert.clone(),
+                ..PhaseRounds::default()
+            };
+        }
+    }
+
+    /// The answer for the channel played last (design §4.2, §5.2).
+    fn answer(&mut self, heard: Heard, now: Instant) -> Vec<Command> {
+        let Some(channel) = self.current else {
+            return Vec::new();
+        };
+        if heard == Heard::Nothing {
+            // One step louder, the same channel, until the last step.
+            if self.slider_limits {
+                self.message = Some(Message::TurnUp);
+            } else if self.can_louder() {
+                self.step += 1;
+                return self.play(ProbeSound::Channel(channel as u8), now);
+            } else {
+                self.message = Some(Message::Silent {
+                    subwoofer: self.position(channel) == Some(Position::Lfe),
+                });
+            }
+            // Nothing is saved from it.
+            if let Some(slot) = self.heard.get_mut(channel) {
+                *slot = Some(Heard::Nothing);
+            }
+            return Vec::new();
+        }
+        if let Some(slot) = self.heard.get_mut(channel) {
+            *slot = Some(heard);
+        }
+        self.message = None;
+        self.offer_swap = false;
+        self.mono = false;
+        if let Some((left, right)) = self.layout.front_pair() {
+            match (self.heard[left], self.heard[right]) {
+                (Some(Heard::Left), Some(Heard::Right)) => {}
+                (Some(Heard::Right), Some(Heard::Left)) => {
+                    self.offer_swap = true;
+                    self.message = Some(Message::Swapped);
+                }
+                (Some(Heard::Middle), Some(Heard::Middle)) => self.mono = true,
+                (Some(a), Some(b)) if a != Heard::Nothing && b != Heard::Nothing => {
+                    // Contradictory: try again, nothing changes.
+                    self.message = Some(Message::DoNotMatch);
+                    self.heard[left] = None;
+                    self.heard[right] = None;
+                }
+                _ => {}
+            }
+        }
+        Vec::new()
+    }
+
+    /// The phase page's answer (design §5.2): a first pick of the normal sound, or "No
+    /// difference", ends the page without a change; only [`PHASE_ROUNDS`] picks of the inverted
+    /// one out of as many lead on to the correction.
+    fn pick(&mut self, pick: Pick) -> Vec<Command> {
+        if !self.phase.played || self.phase.offer {
+            return Vec::new();
+        }
+        self.phase.played = false;
+        let inverted = match pick {
+            Pick::First => self.phase.inverted_first,
+            Pick::Second => !self.phase.inverted_first,
+            Pick::NoDifference => false,
+        };
+        let mut commands = Vec::new();
+        if inverted {
+            self.phase.inverted_picks += 1;
+            if self.phase.inverted_picks >= PHASE_ROUNDS {
+                self.phase.offer = true;
+            }
+        } else {
+            self.leave_phase(OcPage::Middle);
+            self.go(OcPage::Middle, &mut commands);
+        }
+        commands
+    }
+
+    fn save(&mut self) -> Vec<Command> {
+        let mut commands = self.stop_sound();
+        if self.context.ask_socket && self.changes_polarity_or_sides() && !self.socket_ticked {
+            return commands;
+        }
+        let mut entry = self.draft.clone();
+        entry.speakers_on = true;
+        if self.saved.is_none() && !has_speakers(&entry) && entry.filters.is_empty() {
+            // Nothing found and nothing there: no entry.
+            commands.push(Command::Preview(None));
+            commands.push(Command::Close);
+            return commands;
+        }
+        let others = self
+            .context
+            .table
+            .iter()
+            .filter(|known| !known.is_for(&self.device, &self.port))
+            .count();
+        if others >= crossfx_core::calibration::MOST_ENTRIES {
+            self.message = Some(Message::TooMany);
+            return commands;
+        }
+        commands.extend(self.store(entry));
+        commands.push(Command::Preview(None));
+        commands.push(Command::Close);
+        commands
+    }
+
+    /// Keep `entry` for the device: saved at once (the start page's switches, the end's Save).
+    fn store(&mut self, entry: OutputCalibration) -> Vec<Command> {
+        self.saved = Some(entry.clone());
+        vec![Command::Save(entry)]
+    }
+
+    fn play(&mut self, sound: ProbeSound, now: Instant) -> Vec<Command> {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.sent = Some(Sent {
+            generation: self.generation,
+            sound,
+            at: now,
+            started: false,
+            over: false,
+        });
+        let listening = match self.listener {
+            Some(Listener::SeparateSpeakers | Listener::BuiltIn) => Listening::Speakers,
+            Some(Listener::Headphones) | None => Listening::Headphones,
+        };
+        vec![Command::Play(ProbeRequest {
+            generation: self.generation,
+            device: self.device.clone(),
+            port: self.port.clone(),
+            sound,
+            listening,
+            step: self.step.min(self.last_step()),
+        })]
+    }
+
+    fn stop_sound(&mut self) -> Vec<Command> {
+        match self.sent.as_mut() {
+            Some(sent) if !sent.over => {
+                sent.over = true;
+                vec![Command::Stop]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The last step "Louder" may take (design §4.1): fewer for headphones with a leveller.
+    fn last_step(&self) -> u8 {
+        let listening = match self.listener {
+            Some(Listener::SeparateSpeakers | Listener::BuiltIn) => {
+                crossfx_dsp::probe::Listening::Speakers
+            }
+            _ => crossfx_dsp::probe::Listening::Headphones,
+        };
+        let last = listening.last_step();
+        if listening == crossfx_dsp::probe::Listening::Headphones && self.context.leveller {
+            last.min(1)
+        } else {
+            last
+        }
+    }
+
+    fn can_louder(&self) -> bool {
+        self.sent.is_some() && !self.slider_limits && self.step < self.last_step()
+    }
+
+    fn position(&self, channel: usize) -> Option<Position> {
+        self.layout.positions().get(channel).copied().flatten()
+    }
+
+    fn right_front(&self) -> Option<u8> {
+        self.layout
+            .front_pair()
+            .and_then(|(_, right)| u8::try_from(right).ok())
+    }
+
+    /// The front pair's answers agree, or there is none to answer.
+    fn sides_settled(&self) -> bool {
+        match self.layout.front_pair() {
+            Some((left, right)) => {
+                let pair = (self.heard[left], self.heard[right]);
+                matches!(
+                    pair,
+                    (Some(Heard::Left), Some(Heard::Right))
+                        | (Some(Heard::Middle), Some(Heard::Middle))
+                )
+            }
+            None => true,
+        }
+    }
+
+    /// The phase page is for separate stereo speakers only.
+    fn phase_applies(&self) -> bool {
+        self.listener == Some(Listener::SeparateSpeakers)
+            && !self.mono
+            && self.layout.front_pair().is_some()
+    }
+
+    /// The polarity the phase page found, with the right speaker turned when `on`.
+    fn set_correction(&mut self, on: bool) {
+        let name = Position::FrontRight.name();
+        let mut invert = self.phase.before.clone();
+        if on {
+            if invert.iter().any(|known| known == name) {
+                invert.retain(|known| known != name);
+            } else {
+                invert.push(name.to_owned());
+            }
+        }
+        self.draft.invert = invert;
+    }
+
+    fn set_level(&mut self, position: Position, db: f32) {
+        let key = position.name().to_owned();
+        if db.abs() < f32::EPSILON {
+            self.draft.levels_db.remove(&key);
+        } else {
+            self.draft.levels_db.insert(key, db);
+        }
+    }
+
+    fn changes_polarity_or_sides(&self) -> bool {
+        self.draft.swap_front || !self.draft.invert.is_empty()
+    }
+
+    fn preview(&self) -> Command {
+        let mut entry = self.draft.clone();
+        entry.speakers_on = true;
+        Command::Preview(Some(entry))
+    }
+
+    fn others(&self) -> Vec<&OutputCalibration> {
+        self.context
+            .table
+            .iter()
+            .filter(|entry| !entry.is_for(&self.device, &self.port))
+            .collect()
+    }
+
+    /// A fair coin for the phase page's order (xorshift; no crate needed, nothing secret).
+    fn coin(&mut self) -> bool {
+        let mut x = self.random;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.random = x;
+        x & 1 == 1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_seed(&mut self, seed: u64) {
+        self.random = seed.max(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn page(&self) -> OcPage {
+        self.page
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn draft(&self) -> &OutputCalibration {
+        &self.draft
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn step(&self) -> u8 {
+        self.step
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn phase_offered(&self) -> bool {
+        self.phase.offer
+    }
+
+    /// The inverted sound of the pair played last came first.
+    #[cfg(test)]
+    pub(crate) const fn inverted_first(&self) -> bool {
+        self.phase.inverted_first
+    }
+
+    // ---- the view ---------------------------------------------------------------------------
+
+    /// What the window draws.
+    pub(crate) fn view(&self) -> OutputCalibrationView {
+        let channels = self
+            .layout
+            .positions()
+            .iter()
+            .enumerate()
+            .map(|(index, position)| {
+                let level = position
+                    .and_then(|position| self.draft.levels_db.get(position.name()).copied())
+                    .unwrap_or(0.0);
+                ChannelRow {
+                    label: channel_label(position.map(Position::name), index),
+                    heard: self.heard.get(index).copied().flatten(),
+                    level_db: level,
+                    lowest_db: position.map_or(-12.0, |position| *position.level_range().start()),
+                    front: matches!(position, Some(Position::FrontLeft | Position::FrontRight)),
+                }
+            })
+            .collect();
+        let left = self.level(Position::FrontLeft);
+        let right = self.level(Position::FrontRight);
+        let can_next = match self.page {
+            OcPage::Start => !self.layout.is_empty() && !self.context.original_sound,
+            OcPage::Sides => self.sides_settled(),
+            OcPage::Done => {
+                !(self.context.ask_socket && self.changes_polarity_or_sides()) || self.socket_ticked
+            }
+            _ => true,
+        };
+        OutputCalibrationView {
+            device: self.context.name.clone(),
+            page: self.page,
+            saved: match self.page {
+                OcPage::Done => self.draft_summary(),
+                _ => self.saved.as_ref().and_then(summary),
+            },
+            channel_check: self
+                .saved
+                .as_ref()
+                .filter(|entry| has_speakers(entry))
+                .map(|entry| entry.speakers_on),
+            profile: self
+                .saved
+                .as_ref()
+                .filter(|entry| !entry.filters.is_empty())
+                .map(|entry| entry.profile_on),
+            others: self
+                .others()
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect(),
+            notes: self.notes(),
+            suggested: suggested(&self.context.form_factor),
+            channels,
+            current: self.current,
+            playing: self.is_live(),
+            can_louder: self.can_louder(),
+            message: self.message.map(message_text),
+            offer_swap: self.offer_swap,
+            phase_answerable: self.phase.played,
+            phase_offer: self.phase.offer,
+            centre_db: if left < 0.0 { left } else { -right },
+            mono: self.mono || self.layout.front_pair().is_none(),
+            speakers: matches!(
+                self.listener,
+                Some(Listener::SeparateSpeakers | Listener::BuiltIn)
+            ),
+            socket_tick: (self.page == OcPage::Done
+                && self.context.ask_socket
+                && self.changes_polarity_or_sides())
+            .then_some(self.socket_ticked),
+            can_next,
+        }
+    }
+
+    fn level(&self, position: Position) -> f32 {
+        self.draft
+            .levels_db
+            .get(position.name())
+            .copied()
+            .unwrap_or(0.0)
+    }
+
+    fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.context.original_sound {
+            notes.push(tr(words::ORIGINAL_SOUND));
+        }
+        if let Some(product) = &self.context.processed_by {
+            notes.push(tr_args(words::PROCESSED_BY, &[product]));
+        }
+        if self.context.balance_off_centre {
+            notes.push(tr(words::BALANCE_OFF_CENTRE));
+        }
+        notes
+    }
+
+    /// What the check will save, in words; `None` when it changes nothing.
+    fn draft_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.draft.swap_front {
+            parts.push(tr(words::SWAP_SIDES));
+        }
+        if !self.draft.invert.is_empty() {
+            parts.push(tr(words::USE_CORRECTION));
+        }
+        for (key, db) in &self.draft.levels_db {
+            let index = Position::parse(key).and_then(|position| self.layout.index_of(position));
+            let label = channel_label(Some(key), index.unwrap_or(0));
+            parts.push(format!("{label}: {}", decibels(*db)));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// The entry for the device as the window starts it: the saved one's speakers part, or none.
+fn fresh_draft(
+    device: &str,
+    port: &str,
+    saved: Option<&OutputCalibration>,
+    name: &str,
+) -> OutputCalibration {
+    let mut draft = saved
+        .cloned()
+        .unwrap_or_else(|| OutputCalibration::new(device, port));
+    if draft.name.is_empty() {
+        name.clone_into(&mut draft.name);
+    }
+    draft
+}
+
+/// What is saved for a device, in the window's words; `None` for nothing that plays.
+fn summary(entry: &OutputCalibration) -> Option<String> {
+    let mut parts = Vec::new();
+    if entry.speakers_on && entry.speaker_spec().ok().flatten().is_some() && has_speakers(entry) {
+        parts.push(tr(words::CHANNEL_CHECK));
+    }
+    if entry.profile_on && !entry.filters.is_empty() {
+        let profile = if entry.profile.is_empty() {
+            tr(words::HEADPHONE_PROFILE)
+        } else {
+            format!("{}: {}", tr(words::HEADPHONE_PROFILE), entry.profile)
+        };
+        parts.push(profile);
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// Whether `entry` keeps anything of the speakers: a swap, a polarity, a level.
+fn has_speakers(entry: &OutputCalibration) -> bool {
+    entry.swap_front || !entry.invert.is_empty() || !entry.levels_db.is_empty()
+}
+
+/// What Settings ▸ Audio's button says of the device in its tooltip.
+pub(crate) fn tooltip(table: &[OutputCalibration], device: &str, port: &str) -> String {
+    crossfx_core::calibration::find(table, device, port)
+        .and_then(summary)
+        .unwrap_or_else(|| tr(words::NOTHING_SAVED))
+}
+
+/// The listener a device's own type suggests: an outline, never a choice (design §5.2).
+fn suggested(form_factor: &str) -> Option<Listener> {
+    let kind = form_factor.to_ascii_lowercase();
+    (kind.contains("headphone") || kind.contains("headset")).then_some(Listener::Headphones)
+}
+
+fn message_text(message: Message) -> String {
+    match message {
+        Message::TurnUp => tr(words::TURN_UP),
+        Message::Silent { subwoofer: false } => tr(words::SEEMS_SILENT),
+        Message::Silent { subwoofer: true } => {
+            format!("{} {}", tr(words::SEEMS_SILENT), tr(words::NO_SUBWOOFER))
+        }
+        Message::Swapped => tr(words::SWAPPED),
+        Message::DoNotMatch => tr(words::DO_NOT_MATCH),
+        Message::Muted => tr(words::MUTED),
+        Message::AboveFull => tr(words::ABOVE_FULL),
+        Message::CouldNotPlay => tr(words::COULD_NOT_PLAY),
+        Message::TooMany => tr(words::TOO_MANY),
+        Message::LargeDifference => tr(words::LARGE_DIFFERENCE),
+    }
+}
+
+/// A seed for the phase page's coin from the clock: different at each opening.
+fn seed(now: Instant) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.subsec_nanos());
+    let elapsed = now.elapsed().subsec_nanos();
+    (u64::from(nanos) ^ (u64::from(std::process::id()) << 32) ^ u64::from(elapsed)) | 1
+}
+
+#[cfg(test)]
+mod tests;
