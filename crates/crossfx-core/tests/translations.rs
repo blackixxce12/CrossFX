@@ -1034,10 +1034,6 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     // the German and Dutch word too, and "Licences" is spelled so in French.
     "Details…",
     "Licences",
-    // The channel check's channel names (1.1.3): "Subwoofer" is the word nearly every language
-    // uses for the speaker, and "Centre" is spelled so in French.
-    "Subwoofer",
-    "Centre",
 ];
 
 #[test]
@@ -1122,54 +1118,6 @@ const TOLD_APART: &[(&str, &[&str])] = &[
             "Speed mode",
         ],
     ),
-    // The channel check's channel buttons (1.1.3): a mix-up of two channel names would send the
-    // listener to the wrong speaker.
-    (
-        "the channel check's channel names",
-        &[
-            "Front left",
-            "Front right",
-            "Centre",
-            "Subwoofer",
-            "Side left",
-            "Side right",
-            "Rear left",
-            "Rear right",
-            "Rear centre",
-            "Front left of centre",
-            "Front right of centre",
-            "Top centre",
-        ],
-    ),
-    // The answers of the channel check's pages (1.1.3).
-    (
-        "the channel check's answers",
-        &[
-            "On the left",
-            "On the right",
-            "In the middle",
-            "I hear nothing",
-            "First",
-            "Second",
-            "No difference",
-        ],
-    ),
-    (
-        "the channel check's listening choices",
-        &[
-            "Headphones",
-            "Separate speakers",
-            "Speakers in a laptop or monitor",
-        ],
-    ),
-    (
-        "the polarity page's buttons",
-        &[
-            "Without the correction",
-            "With the correction",
-            "Use the correction",
-        ],
-    ),
 ];
 
 #[test]
@@ -1239,12 +1187,9 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 57] = [
+const MEAN_THE_ORIGINAL: [&str; 56] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
-    // The calibration of speakers and headphones is off in that mode (AGENTS.md 3.13,
-    // `crossfx-ui/src/dialogs/output_calibration.rs`).
-    "The calibration is off while \"Like the original FxSound LLC\" includes the sound.",
     // The speed modes' reverb cannot sound beside it (item 3.10, `crossfx-ui/src/speed.rs`).
     "Reverb unavailable: the original FxSound is running",
     "The original FxSound is running and is using the virtual device: quit it so that CrossFX can \

@@ -281,8 +281,6 @@ impl InputEngine {
             DspEvent::ResetCaptureStats => self.reset_capture_stats(),
             // The output lane's: the voice chain has no Hall.
             DspEvent::ReverbTail(_) => {}
-            // The output lane's test sound, which its holder plays: the voice chain has none.
-            DspEvent::Probe(_) | DspEvent::StopProbe => {}
         }
     }
 
@@ -556,8 +554,6 @@ impl InputEngine {
             } else {
                 FLOOR_MIN_DB
             },
-            // The output lane's holder fills it in.
-            probe: crossfx_core::calibration::ProbeReport::default(),
         }
     }
 

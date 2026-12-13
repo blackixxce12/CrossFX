@@ -55,7 +55,6 @@ mod device_notices;
 mod driver;
 mod hotkeys;
 mod modes;
-mod output_calibration;
 mod per_app;
 mod speed;
 mod updates;
@@ -683,15 +682,6 @@ pub struct App {
     /// The calibration wizard, while it is open (0.4.0 design §8): driven from
     /// [`App::poll_audio`] with the input lane's meters, drawn through [`App::calibration_view`].
     calibration: Option<CalibrationState>,
-    /// The calibration window for speakers and headphones (AGENTS.md 3.13), while it is open:
-    /// driven from [`App::poll_audio`] with the output lane's meters (`app/output_calibration`).
-    output_calibration: Option<crate::output_calibration::Wizard>,
-    /// The real device and port the output lane plays on, as the engine last said
-    /// (`AudioToUi::CalibrationPlace`): what the window keeps its entry under.
-    calibration_place: Option<(String, String)>,
-    /// The power and «Like the original FxSound LLC»'s sound when the window last looked: a
-    /// change stops a test sound.
-    calibration_sound_state: (bool, bool),
     /// The device ranking each lane's engine was last given ([`UiToAudio::SetDevicePriority`]),
     /// outputs first, so that a ranking goes out when it changes rather than with every device
     /// list (see [`crate::priority`]).
@@ -873,9 +863,6 @@ impl App {
             published: Published::default(),
             tray_stale: false,
             calibration: None,
-            output_calibration: None,
-            calibration_place: None,
-            calibration_sound_state: (false, false),
             priority_sent: [None, None],
             sleeping: false,
             // `apps.toml`, beside the settings file. A run that must not write the user's files
@@ -1122,12 +1109,6 @@ impl App {
         // Last, so the wizard sees the lane as this poll left it: attached, processing, listed.
         let playing = self.calibration.is_some() && self.computer_is_heard(&played, &microphone);
         self.drive_calibration(now, &microphone, playing);
-        let probe = self
-            .engine
-            .as_mut()
-            .map(|engine| engine.meters(DeviceDirection::Output).probe)
-            .unwrap_or_default();
-        self.drive_output_calibration(probe, now);
         self.hold_microphone_as_needed();
     }
 
@@ -1154,11 +1135,6 @@ impl App {
 
     fn receive_one(&mut self, message: AudioToUi) {
         match message {
-            // A test sound of the calibration window that was not played: the window says why.
-            AudioToUi::ProbeRefused { generation, reason } => {
-                self.output_calibration_refused(generation, reason);
-            }
-            AudioToUi::CalibrationPlace(place) => self.calibration_place_heard(place),
             // In arrival order, so a device that vanished in one list and came back in the next
             // is announced afresh.
             AudioToUi::Devices(devices) => {
@@ -3466,9 +3442,6 @@ impl App {
             published: Published::default(),
             tray_stale: false,
             calibration: None,
-            output_calibration: None,
-            calibration_place: None,
-            calibration_sound_state: (false, false),
             priority_sent: [None, None],
             sleeping: false,
             apps: per_app::AppPresets::default(),
@@ -4862,8 +4835,6 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
     crossfx_audio::StartOptions {
         language: Some(language.to_owned()),
         target_volumes: settings.device_volumes.clone(),
-        // Every device's output calibration, so the first pair plays its own (AGENTS.md 3.13).
-        output_calibrations: settings.output_calibrations.clone(),
         output_priority: ranking(DeviceDirection::Output),
         input_priority: ranking(DeviceDirection::Input),
         want_default: settings.power,
@@ -6007,11 +5978,7 @@ impl App {
             // own.
             A::RecordHotkey(command) => self.record_hotkey(*command),
             A::SetUpHotkeys => self.set_up_hotkeys(),
-            A::ShowHotkeyExample
-            | A::ShowChangelog
-            | A::OpenCalibration
-            | A::OpenOutputCalibration
-            | A::Close => {}
+            A::ShowHotkeyExample | A::ShowChangelog | A::OpenCalibration | A::Close => {}
         }
     }
 
@@ -6145,7 +6112,6 @@ impl App {
         }
         self.refresh_device_rows(state);
         state.quiet_output = Some(self.quiet_output_row(Instant::now()));
-        state.output_calibration = self.output_calibration_tip();
         state.echo_cancel_running = self.state.echo_cancel_running;
         // The one microphone setting the command line and D-Bus can change under an open pane.
         state.settings.noise_suppression = self.settings.noise_suppression;
@@ -6475,8 +6441,6 @@ impl App {
     pub fn set_window_minimised(&mut self, minimised: bool) {
         self.window_minimised = minimised;
         if minimised {
-            // A test sound of the calibration window stops with the window out of sight.
-            self.interrupt_output_calibration();
             self.poll_hotkeys(false);
             self.forget_the_notices_read();
         }

@@ -100,10 +100,6 @@ pub struct Route {
     pub devices: Vec<u32>,
     /// `SPA_PARAM_ROUTE_available`.
     pub available: Availability,
-    /// Whether the port's own volume (`SPA_PARAM_ROUTE_props`, `channelVolumes`) stands above
-    /// 100 % on any channel; `None` when the route does not say. The calibration's test sound is
-    /// refused while it does (AGENTS.md 3.13, design §4.1): it would be raised past its cap.
-    pub above_full: Option<bool>,
 }
 
 impl Route {
@@ -155,32 +151,13 @@ impl Route {
                 _ => Vec::new(),
             })
             .unwrap_or_default();
-        let above_full = prop(libspa::sys::SPA_PARAM_ROUTE_props).and_then(volume_above_full);
         Some(Self {
             index,
             name,
             device,
             devices,
             available,
-            above_full,
         })
-    }
-}
-
-/// Whether a route's `props` object says a channel's volume is above 100 % (linear above one,
-/// with a little room for rounding); `None` when it carries no volumes.
-fn volume_above_full(props: &Pod) -> Option<bool> {
-    let object = props.as_object().ok()?;
-    let volumes = object
-        .find_prop(Id(libspa::sys::SPA_PROP_channelVolumes))?
-        .value();
-    let mut padded = volumes.as_bytes().to_vec();
-    padded.resize(padded.len().next_multiple_of(8), 0);
-    match PodDeserializer::deserialize_any_from(&padded).ok()?.1 {
-        Value::ValueArray(ValueArray::Float(volumes)) if !volumes.is_empty() => {
-            Some(volumes.iter().any(|volume| *volume > 1.001))
-        }
-        _ => None,
     }
 }
 
@@ -269,18 +246,6 @@ impl CardRoutes {
             .iter()
             .find(|route| route.device == Some(profile_device))
             .and_then(|route| route.name.as_deref())
-    }
-
-    /// Whether the active route of the card's device `profile_device` stands above 100 %
-    /// ([`Route::above_full`]); `false` when it does not say.
-    #[must_use]
-    pub fn above_full(&self, profile_device: u32) -> bool {
-        self.active
-            .routes
-            .iter()
-            .find(|route| route.device == Some(profile_device))
-            .and_then(|route| route.above_full)
-            .unwrap_or(false)
     }
 }
 
@@ -471,8 +436,6 @@ pub(crate) mod tests {
             device,
             devices: devices.to_vec(),
             available,
-            // `route_pod` gives an active route volumes of 0.4.
-            above_full: device.map(|_| false),
         }
     }
 

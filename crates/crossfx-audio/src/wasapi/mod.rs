@@ -265,7 +265,6 @@ mod returns;
 mod ring;
 mod silent;
 mod stream;
-mod test_sound;
 
 #[cfg(test)]
 mod live;
@@ -849,10 +848,6 @@ pub(crate) trait System {
     fn start_effects_read(&mut self, wanted: Vec<enhancers::Wanted>) -> bool;
     /// Where the read started last stands at `now`.
     fn effects_read(&mut self, now: Instant) -> Waited<EffectFacts>;
-    /// Play silence into the endpoint `id` — the output lane's own virtual device — for `longest`
-    /// at most, until the value returned is dropped: what runs the lane for the calibration
-    /// window's test sound (`test_sound`). `None` when it could not be started.
-    fn play_silence(&mut self, id: &str, longest: Duration) -> Option<Box<dyn std::any::Any>>;
 }
 
 /// Why a far device's loopback could not be opened ([`System::probe_far_end`]).
@@ -1438,11 +1433,6 @@ impl System for Windows {
             .as_ref()
             .map_or(Waited::Lost, |read| read.poll(now))
     }
-
-    fn play_silence(&mut self, id: &str, longest: Duration) -> Option<Box<dyn std::any::Any>> {
-        test_sound::Silence::start(id, longest)
-            .map(|silence| Box::new(silence) as Box<dyn std::any::Any>)
-    }
 }
 
 /// The devnodes: every one the system enumerates and every FxSound endpoint's parent, each
@@ -1755,13 +1745,6 @@ pub(crate) struct Engine<S: System> {
     handover: ChainHandover,
     input_spec: ChainSpec,
     input_spec_pending: bool,
-    /// The output calibration's table and the output lane's calibration (AGENTS.md 3.13): the
-    /// entry for the real device the output stream renders to, written before the stream starts
-    /// ([`Self::start_stream`]), so it plays from the stream's first block.
-    calibration: lane_dsp::CalibrationFeed,
-    /// The stream of silence that runs the output lane for the calibration window's test sound
-    /// (`test_sound`), and when it goes at the latest.
-    probe_silence: Option<(Box<dyn std::any::Any>, Instant)>,
     lane_events: PerDirection<Sender<DspEvent>>,
     /// The original FxSound, while it runs.
     original: Option<String>,
@@ -1899,10 +1882,7 @@ impl<S: System> Engine<S> {
         lane_events: PerDirection<Sender<DspEvent>>,
         options: &StartOptions,
     ) -> Self {
-        let PerDirection { mut output, input } = dsp;
-        let (calibration, reader) =
-            lane_dsp::CalibrationFeed::new(options.output_calibrations.clone());
-        output.listen_to_calibration(reader);
+        let PerDirection { output, input } = dsp;
         if !options.output_enabled {
             log::info!("output lane: starts off");
         }
@@ -1951,8 +1931,6 @@ impl<S: System> Engine<S> {
             handover,
             input_spec: ChainSpec::voice(),
             input_spec_pending: false,
-            calibration,
-            probe_silence: None,
             lane_events,
             original: None,
             next_original_check: Instant::now(),
@@ -2694,13 +2672,6 @@ impl<S: System> Engine<S> {
             // CrossFX's own nodes' volume per real device (U10) is the Linux engine's: a Windows
             // lane plays at its virtual device's own volume, which Windows keeps.
             UiToAudio::SeedTargetVolumes(_) => {}
-            UiToAudio::SetOutputCalibrations(table) => self.calibration.set_table(table),
-            UiToAudio::PreviewOutputCalibration { entry, compare } => {
-                self.calibration
-                    .set_preview(entry.map(|entry| (*entry, compare)));
-            }
-            UiToAudio::PlayProbe(request) => self.play_probe(&request, now),
-            UiToAudio::StopProbe => self.stop_probe(now),
             UiToAudio::SystemSleeping(true) => self.go_to_sleep(now),
             UiToAudio::SystemSleeping(false) => self.wake_up(now),
             // The input lane's microphone is open only while something records from its cable, as
@@ -4163,7 +4134,6 @@ impl<S: System> Engine<S> {
         self.listen_to_real_output(now);
         self.read_lane_gain_again();
         self.tend_levelling(now);
-        self.tend_probe(now);
         self.tend_levelled(now);
         self.read_effects(now);
         self.settle(now);
@@ -5089,9 +5059,6 @@ impl<S: System> Engine<S> {
         self.generation += 1;
         plan.generation = self.generation;
         if direction == DeviceDirection::Output {
-            // The real device's calibration, for the stream's first block (design §3.7). Windows
-            // has no ports: a card's speakers and headphones are two endpoints, or one.
-            self.calibration.set_place(Some((plan.render.as_str(), "")));
             // Before the volume is first read: the level the stream starts at is the one 18.3's
             // rule leaves.
             self.level_at_start(&plan);
@@ -5268,10 +5235,6 @@ impl<S: System> Engine<S> {
     /// original FxSound.
     fn stop_lane(&mut self, direction: DeviceDirection, how: Stop) {
         let playing = self.lanes.get(direction).stream.is_some();
-        if direction == DeviceDirection::Output {
-            // A test sound asked for on this stream is not played on the next (design §4.4).
-            self.forget_probe();
-        }
         if direction == DeviceDirection::Output && playing {
             self.level_at_stop();
         }
@@ -5736,24 +5699,6 @@ impl<S: System> Engine<S> {
     /// waking the GUI at every tick.
     fn publish_lane(&mut self, direction: DeviceDirection, now: Instant) {
         self.publish_attachment(direction);
-        if direction == DeviceDirection::Output
-            && let Some(place) = self.calibration.take_place_news()
-        {
-            self.notify(AudioToUi::CalibrationPlace(place));
-        }
-        if direction == DeviceDirection::Output
-            && let Some(stream) = self.lanes.get(direction).stream.as_ref()
-        {
-            // The channels the calibration window lists (design §3.4), and the rate the headphone
-            // profile is designed for on this thread rather than the stream's (design §3.2).
-            let format = stream.opened().format;
-            self.calibration.set_layout(&format.layout());
-            self.calibration.set_rate(f64::from(format.rate));
-        }
-        let calibration = match direction {
-            DeviceDirection::Output => self.calibration.playing(),
-            DeviceDirection::Input => crossfx_core::calibration::Playing::default(),
-        };
         let lane = self.lanes.get_mut(direction);
         let (cycles, live, ring, format) = match lane.stream.as_ref() {
             Some(stream) => {
@@ -5796,7 +5741,6 @@ impl<S: System> Engine<S> {
             // How the stream that runs opened its microphone (`raw`): said at once, since it
             // changes the change test below.
             capture_raw: lane.stream.as_ref().and_then(|stream| stream.opened().raw),
-            calibration,
         };
         // A lane that lost its stream says so at once, its ring zeroed with it.
         let live_only = lane.stream.is_some()

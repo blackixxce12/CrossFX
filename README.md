@@ -47,10 +47,6 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
   suppression (RNNoise), de-reverb, gate, equalizer, de-esser, compressor and limiter, and echo
   cancellation so that the other side of a call does not hear themselves. A calibration wizard
   tunes it to your microphone and your room.
-- **Calibration for your speakers and headphones.** A channel check finds swapped sides, a quiet
-  channel and a speaker connected the wrong way round, and a headphone profile from
-  [AutoEq](https://autoeq.app) evens out how your model sounds. See
-  [Calibrating speakers and headphones](#calibrating-speakers-and-headphones).
 - **Speed modes for web players:** Normal, Slowed, Speed and Slowed + Reverb, the "slowed" and
   "sped up" versions of songs, through a small script for your browser.
 - **A preset for each application** on Linux: a game on Gaming, a browser on Volume Boost, a voice
@@ -255,36 +251,6 @@ the choice stays saved and comes back when its entry does.
   Windows Sonic, Dolby Atmos or another spatial sound on: at the speakers you hear, and off at the
   device CrossFX takes the sound from. It tells you when spatial sound, or Voice Clarity on a
   microphone, would work twice. CrossFX reads these settings and never changes them.
-
-## Calibrating speakers and headphones
-
-Settings > Audio > **Calibrate…** opens a window for the device CrossFX plays on (on Linux, for its
-port too). What you save there is kept for that device; with nothing saved the sound is exactly as
-before.
-
-- **Channel check.** A short, quiet test sound on one channel at a time: swapped sides, a channel
-  that is louder than the others and, for separate speakers, one connected the wrong way round are
-  found and corrected. The sound starts below the level of ordinary music and ends by itself.
-- **Headphone profile.** A correction that evens out how your model of headphones sounds, made
-  from measurements collected by [AutoEq](https://autoeq.app). CrossFX ships no profile and
-  downloads none: the window opens autoeq.app in your browser, where you find your model, choose
-  "EqualizerAPO ParametricEq" and download the file; then choose it in CrossFX, drop it on the
-  window or paste its text. You do not need Equalizer APO. Peak and shelf filters with Q, at most
-  20, are read; a file with anything else is refused whole, with the line it is on. The profile
-  plays first, in front of the presets, and makes the sound a few dB quieter so that loud passages
-  stay clean. **Hold to compare** plays the sound without it at the same loudness. Switched off or
-  removed, the sound gets louder slowly, at most 3 dB a second.
-
-Limits: the calibration plays only while CrossFX processes the sound, and goes when CrossFX quits,
-as a preset does. On Windows some sound cards show their speakers and their headphone socket as one
-device, and CrossFX cannot tell which is in use: a profile saved there plays on the speakers too.
-With "Like the original FxSound LLC" set to include the sound, the calibration is off. A profile for
-another model does not fit, and not every model is listed. A USB device plugged into another socket
-may count as a new device. On Linux, a sound that goes to one application's own route (a preset for
-that application) plays without the calibration. On Wayland a file cannot be dropped on the window;
-choose it instead.
-Processing of the sound card or its software behind CrossFX (Settings > Audio > Device effects…)
-can change what a test sound tells you.
 
 ## The microphone
 

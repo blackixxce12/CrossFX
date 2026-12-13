@@ -327,11 +327,6 @@ pub const AEC_SOURCE_NODE_NAME: &str = "crossfx_aec_source";
 /// [`UiToAudio::KeepInputAwake`]: crossfx_core::messages::UiToAudio::KeepInputAwake
 pub const KEEP_AWAKE_NODE_NAME: &str = "crossfx_mic_check";
 
-/// `node.name` of the stream of silence the engine plays into its own sink while the calibration
-/// window's test sound is asked for or plays (AGENTS.md 3.13, design §4.3): like any player, it makes
-/// the output lane run when nothing else plays. Linux only; never a device, never an application.
-pub const PROBE_NODE_NAME: &str = "crossfx_probe";
-
 /// The four nodes of the two lanes' pairs, in lane order: the output lane's, then the input lane's.
 pub const LANE_NODE_NAMES: [&str; 4] = [
     SINK_NODE_NAME,
@@ -348,11 +343,11 @@ pub const AEC_NODE_NAMES: [&str; 3] = [
 ];
 
 /// Every node this crate ever creates, or has PipeWire create for it: [`LANE_NODE_NAMES`], then
-/// [`AEC_NODE_NAMES`], then [`KEEP_AWAKE_NODE_NAME`] and [`PROBE_NODE_NAME`]. None of them is a device CrossFX could attach
+/// [`AEC_NODE_NAMES`], then [`KEEP_AWAKE_NODE_NAME`]. None of them is a device CrossFX could attach
 /// to, so [`DeviceInfo::from_props`] drops them by name whatever their `media.class` says. The
 /// canceller's source is an `Audio/Source` like any microphone, and offered as one it would let the
 /// input lane capture from its own canceller.
-pub const OUR_NODE_NAMES: [&str; 9] = [
+pub const OUR_NODE_NAMES: [&str; 8] = [
     SINK_NODE_NAME,
     OUTPUT_NODE_NAME,
     CAPTURE_NODE_NAME,
@@ -361,7 +356,6 @@ pub const OUR_NODE_NAMES: [&str; 9] = [
     AEC_MONITOR_NODE_NAME,
     AEC_SOURCE_NODE_NAME,
     KEEP_AWAKE_NODE_NAME,
-    PROBE_NODE_NAME,
 ];
 
 /// What the `node.name` of every node of a per-application route starts with
@@ -437,10 +431,6 @@ pub const CAPTURE_STREAM_DESCRIPTION: &str = "CrossFX capture";
 /// desktop lists it among the applications recording, as "CrossFX" with this beside it, for as
 /// long as the calibration wizard or the microphone meters are open.
 pub const KEEP_AWAKE_STREAM_DESCRIPTION: &str = "CrossFX microphone check";
-
-/// `node.description` and `media.name` of the stream of silence behind the calibration window's
-/// test sound ([`PROBE_NODE_NAME`]): a mixer may list it for the few seconds it plays.
-pub const PROBE_STREAM_DESCRIPTION: &str = "CrossFX test sound";
 
 /// What the engine tells the user, translated, when one Bluetooth headset is the target of both
 /// lanes ([`AudioToUi::Warning`], `docs/0.4.0-upstream.md` U9): the headset runs its call profile
@@ -661,10 +651,6 @@ pub struct StartOptions {
     pub output_priority: DevicePriority,
     /// The input lane's device ranking, as [`Self::output_priority`] is the output lane's.
     pub input_priority: DevicePriority,
-    /// Every device's output calibration (AGENTS.md 3.13): the settings'
-    /// `output_calibrations`, as [`UiToAudio::SetOutputCalibrations`] would send them. Here so
-    /// that the output lane's first pair plays its device's calibration from its first sample.
-    pub output_calibrations: Vec<crossfx_core::calibration::OutputCalibration>,
     /// Whether both lanes take the session default once their nodes are up, as
     /// [`UiToAudio::SetAsDefault`] would say for each: `false` for an app whose power was left
     /// off, which keeps CrossFX out of the path (U12). Here so that the first pair does not claim
@@ -709,7 +695,6 @@ impl Default for StartOptions {
             target_volumes: Vec::new(),
             output_priority: DevicePriority::default(),
             input_priority: DevicePriority::default(),
-            output_calibrations: Vec::new(),
             want_default: true,
             output_enabled: true,
             audio_mode: crossfx_core::AudioMode::Auto,
@@ -926,7 +911,6 @@ impl AudioEngine {
             target_volumes,
             output_priority,
             input_priority,
-            output_calibrations,
             want_default,
             output_enabled,
             // Linux has no sound modes, no FxSound device to share and no cables to tell apart.
@@ -938,7 +922,6 @@ impl AudioEngine {
         let (mut handle, mut config, ready) = EngineHandle::wire(remote, language.as_deref());
         config.aec_library = aec_library;
         config.target_volumes = target_volumes;
-        config.output_calibrations = output_calibrations;
         config.device_priority = PerDirection {
             output: output_priority,
             input: input_priority,
@@ -1063,7 +1046,6 @@ impl EngineHandle {
             ready: ready_tx,
             aec_library: aec::WEBRTC_LIBRARY,
             target_volumes: Vec::new(),
-            output_calibrations: Vec::new(),
             device_priority: PerDirection::default(),
             want_default: true,
             output_enabled: true,
@@ -1472,7 +1454,7 @@ mod tests {
             [
                 LANE_NODE_NAMES.as_slice(),
                 AEC_NODE_NAMES.as_slice(),
-                &[KEEP_AWAKE_NODE_NAME, PROBE_NODE_NAME]
+                &[KEEP_AWAKE_NODE_NAME]
             ]
             .concat(),
             "every node of ours is a lane's, the canceller's, or the one that keeps the microphone \
@@ -1497,7 +1479,6 @@ mod tests {
             OUTPUT_STREAM_DESCRIPTION,
             CAPTURE_STREAM_DESCRIPTION,
             KEEP_AWAKE_STREAM_DESCRIPTION,
-            PROBE_STREAM_DESCRIPTION,
         ] {
             assert!(description.starts_with(SINK_DESCRIPTION), "{description}");
         }

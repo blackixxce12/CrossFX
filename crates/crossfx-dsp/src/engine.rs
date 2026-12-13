@@ -4,11 +4,11 @@
 //! `docs/spec/10-dsp-effects.md` §11 draws in full, with one change (audit report R3):
 //!
 //! ```text
-//! in ─► profile ─► master gain · balance ─► graphic EQ ─► volume levelling ─► effect chain ─► spectrum tap ─► out
-//!                                           └─ skipped while the EQ is off ─┘
+//! in ─► master gain · balance ─► graphic EQ ─► volume levelling ─► effect chain ─► spectrum tap ─► out
+//!                                └─ skipped while the EQ is off ─┘
 //!
 //! power off:
-//! in ─► profile, resting ─► master gain · balance ─► spectrum tap ─► out
+//! in ─► master gain · balance ─► spectrum tap ─► out
 //! ```
 //!
 //! **The master gain and the balance play whatever the power and the equalizer's switch say
@@ -32,12 +32,6 @@
 //! equalizer are both linear and per channel, so they commute, and the leveller still hears the
 //! equalized, gained signal it always did. What the equalizer's switch still takes with it is the
 //! curve and the levelling (`dfxpProcessReal.cpp:143-157`); the effects never depended on it.
-//!
-//! **The headphone profile** ([`crate::correction`], AGENTS.md 3.13) is the first stage, on every
-//! path: in front of the presets, so a profile evens out the headphones and the presets play on
-//! top of it, and before the power switch's bypass, where it rests at its loudness with no filter
-//! running. Without a profile it returns before touching a sample, and the chain is bit for bit
-//! what it was; at «Like the original FxSound LLC» with sound it plays nothing.
 //!
 //! The balance works by side, not by index: every left-hand speaker is turned down together and
 //! every right-hand one together, the centre and the subwoofer never (audit report #44). The
@@ -103,7 +97,6 @@
 //! parameter snapshot, and none of them allocate either.
 
 use crate::biquad::Real;
-use crate::correction::Correction;
 use crate::effects::{Chain, MAX_BLOCK_FRAMES};
 use crate::eq::GraphicEq;
 use crate::leveller::VolumeLeveller;
@@ -188,9 +181,6 @@ pub fn default_sides(
 /// The complete processing chain: CrossFX's port of the original FxSound's.
 #[derive(Debug)]
 pub struct Engine {
-    /// The headphone profile, the first stage, in front of everything else here
-    /// ([`crate::correction`]). Plays nothing, and touches no sample, until it is given a profile.
-    correction: Correction,
     eq: GraphicEq,
     leveller: VolumeLeveller,
     chain: Chain,
@@ -283,7 +273,6 @@ impl Engine {
         eq.set_sample_rate(sample_rate);
 
         let mut engine = Self {
-            correction: Correction::new(f64::from(sample_rate)),
             eq,
             leveller: VolumeLeveller::new(sample_rate),
             chain,
@@ -334,7 +323,6 @@ impl Engine {
         }
         self.sample_rate = sample_rate;
         self.channels = channels;
-        self.correction.set_rate(f64::from(sample_rate));
         self.eq.set_sample_rate(sample_rate);
         self.leveller.set_sample_rate(sample_rate);
         self.chain.set_sample_rate(sample_rate);
@@ -352,7 +340,6 @@ impl Engine {
     pub fn set_lfe_channel(&mut self, channel: Option<usize>) {
         self.lfe_channel = channel;
         self.chain.set_lfe_channel(channel);
-        self.correction.set_lfe_channel(channel);
         self.refresh_sides();
     }
 
@@ -467,10 +454,6 @@ impl Engine {
         // The power switch's rising edge. `applied` still holds the snapshot before this one.
         let powering_on = params.power && !self.applied.power;
         self.chain.apply(params);
-        // The profile rests while the power is off, and its switch is made where this one is: in
-        // the closed dip, or before any sound. The original's sound plays without it.
-        self.correction.set_power(params.power);
-        self.correction.set_original(params.compat.windows());
 
         // The equalizer's switch fades the GraphicEq block in or out (see the module
         // documentation); the filters stay on until it has faded out, and come back on from rest
@@ -542,36 +525,6 @@ impl Engine {
         self.applied = *params;
     }
 
-    /// The headphone profile for the device the lane plays on ([`crate::correction`]): `None` for
-    /// none, and whether "Hold to compare" rests it. A change crossfades, and when it makes the
-    /// sound louder the sound rises at most 3 dB a second. Real-time safe: the design is a bounded
-    /// computation on fixed arrays.
-    pub fn set_profile(
-        &mut self,
-        profile: Option<&crossfx_core::calibration::ProfileSpec>,
-        compare: bool,
-    ) {
-        self.correction.set_profile(profile, compare);
-    }
-
-    /// [`Self::set_profile`] with the profile designed ahead for the lane's rate, off the audio
-    /// thread (`crate::correction::Correction::set_profile_designed`): the lane only swaps banks.
-    pub fn set_profile_designed(
-        &mut self,
-        profile: Option<&crossfx_core::calibration::ProfileSpec>,
-        designed: Option<&crate::correction::Designed>,
-        compare: bool,
-    ) {
-        self.correction
-            .set_profile_designed(profile, designed, compare);
-    }
-
-    /// The profile stage, to look at.
-    #[must_use]
-    pub const fn correction(&self) -> &Correction {
-        &self.correction
-    }
-
     /// Act on a one-shot event.
     pub fn handle_event(&mut self, event: DspEvent) {
         match event {
@@ -594,8 +547,6 @@ impl Engine {
             DspEvent::ResetProcessedTime => self.processed_samples = 0,
             // The music chain keeps no capture statistics; the event is the microphone's.
             DspEvent::ResetCaptureStats => {}
-            // The channel check's test sound is the output lane's holder's, after the chain.
-            DspEvent::Probe(_) | DspEvent::StopProbe => {}
         }
     }
 
@@ -614,7 +565,6 @@ impl Engine {
             self.apply_unconditionally(&params);
         }
         self.dip.settle();
-        self.correction.reset();
         self.eq.reset();
         self.leveller.reset();
         self.chain.reset();
@@ -687,9 +637,6 @@ impl Engine {
 
     /// The chain over one stretch of a block, on the settings that apply to all of it.
     fn process_part(&mut self, buffer: &mut [f32], channels: usize) {
-        // The headphone profile first, on every path: resting at its loudness while the power is
-        // off, so the bypass is level-matched and no filter of it runs in front of the bypass.
-        self.correction.process(buffer, channels);
         let block_runs = self.eq_block_runs();
         // The master gain and the balance, on every path: powered or not, equalizer on or off
         // (audit report R3; the module documentation has the original's version and why it is
@@ -728,8 +675,6 @@ impl Engine {
         if buffer.iter().any(|sample| !sample.is_finite()) {
             buffer.fill(0.0);
             self.reset();
-            // A profile comes back over 300 ms rather than at once (design §3.2).
-            self.correction.recover();
         }
     }
 
@@ -949,8 +894,6 @@ impl Engine {
             capture_low_cancelled: false,
             far_end_peak: 0.0,
             capture_floor_db: 0.0,
-            // The output lane's holder fills it in.
-            probe: crossfx_core::calibration::ProbeReport::default(),
         }
     }
 
@@ -1162,133 +1105,6 @@ mod tests {
                 std::iter::repeat_n(s, channels)
             })
             .collect()
-    }
-
-    /// With no profile the engine is bit for bit what it was, on 1 to 8 channels and every rate:
-    /// an engine told "no profile" through every switch plays the same bits as one never told
-    /// anything (design §3.5, §7).
-    #[test]
-    fn without_a_profile_the_chain_is_bit_for_bit_what_it_was() {
-        let params = |power: bool, compat: DspCompat| {
-            let mut params = DspParams {
-                power,
-                compat,
-                master_gain_db: -2.0,
-                balance: 3.0,
-                volume_leveling_db: 2.0,
-                ..DspParams::default()
-            };
-            params.set_effect(EffectId::Bass, 0.6);
-            params.sanitise();
-            params
-        };
-        for rate in [22_050.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0] {
-            for channels in 1..=8 {
-                let mut plain = Engine::new(rate, 512, channels);
-                let mut told = Engine::new(rate, 512, channels);
-                let input = tone(512 * 6, channels, 0.4);
-                let (mut a, mut b) = (input.clone(), input.clone());
-                for (index, (x, y)) in a
-                    .chunks_mut(512 * channels)
-                    .zip(b.chunks_mut(512 * channels))
-                    .enumerate()
-                {
-                    let snapshot = params(index % 3 != 1, DspCompat::Linux);
-                    let snapshot = if index == 4 {
-                        params(true, DspCompat::Windows)
-                    } else {
-                        snapshot
-                    };
-                    plain.apply(&snapshot);
-                    told.apply(&snapshot);
-                    told.set_profile(None, index % 2 == 0);
-                    plain.process(x, channels);
-                    told.process(y, channels);
-                }
-                assert_same_bits(&b, &a, &format!("{rate} Hz, {channels} channels"));
-                assert!(told.correction().is_transparent());
-            }
-        }
-    }
-
-    /// A profile plays from the first sample of a fresh engine, and the subwoofer and the balance
-    /// stage behind it are untouched by its filters.
-    /// Sample peaks can grow through a profile's phase (a −6 dB shelf on a full-scale square wave:
-    /// +3.5 dB); the chain's limiter behind it catches them, so nothing leaves above full scale
-    /// (design §3.2, §7), with square waves and clipped noise.
-    #[test]
-    fn sample_peaks_a_profile_makes_are_caught_by_the_chain_behind_it() {
-        use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};
-        let shelf = |kind, fc| ProfileFilter {
-            kind,
-            fc,
-            gain_db: -6.0,
-            q: 0.7,
-        };
-        let profile = ProfileSpec::new(
-            &[
-                shelf(FilterKind::LowShelf, 200.0),
-                shelf(FilterKind::HighShelf, 4000.0),
-            ],
-            0.0,
-        )
-        .expect("valid");
-        let square: Vec<f32> = (0..48_000)
-            .flat_map(|n| {
-                let value = if (n / 60) % 2 == 0 { 1.0 } else { -1.0 };
-                [value, value]
-            })
-            .collect();
-        let mut state = 0x1234_5678_u32;
-        let clipped: Vec<f32> = (0..96_000)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                ((state as f32 / u32::MAX as f32) * 6.0 - 3.0).clamp(-1.0, 1.0)
-            })
-            .collect();
-        for input in [square, clipped] {
-            let mut engine = Engine::new(48_000.0, 1024, 2);
-            engine.set_profile(Some(&profile), false);
-            let mut block = input;
-            for chunk in block.chunks_mut(1024 * 2) {
-                engine.process(chunk, 2);
-            }
-            let peak = block.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
-            assert!(peak <= 1.0, "{peak}");
-        }
-    }
-
-    #[test]
-    fn a_profile_given_before_any_sound_plays_from_the_first_sample() {
-        use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};
-        let profile = ProfileSpec::new(
-            &[ProfileFilter {
-                kind: FilterKind::Peak,
-                fc: 1000.0,
-                gain_db: -6.0,
-                q: 1.0,
-            }],
-            0.0,
-        )
-        .expect("valid");
-        let mut engine = Engine::new(48_000.0, 1024, 2);
-        engine.apply(&DspParams {
-            power: false,
-            ..DspParams::default()
-        });
-        engine.set_profile(Some(&profile), false);
-        let loudness = engine.correction().design().expect("designed").loudness_db;
-        let mut block = vec![0.5_f32; 2 * 64];
-        engine.process(&mut block, 2);
-        // Resting, with the power off: the gain of its loudness from the first sample.
-        let want = 0.5 * 10_f64.powf(loudness / 20.0);
-        assert!(
-            (f64::from(block[0]) - want).abs() < 1e-6,
-            "{} {want}",
-            block[0]
-        );
     }
 
     #[test]

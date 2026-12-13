@@ -84,18 +84,6 @@
 //! silence starts that stage afresh, so a start is softened once; and where its first block begins
 //! with digital silence, the fade waits for the sound in it, which would otherwise start part-way up.
 //!
-//! # The output calibration
-//!
-//! The output lane plays the calibration of the device it is on (AGENTS.md 3.13): the headphone
-//! profile as the music chain's first stage (`crossfx_dsp::correction`), and behind the volume the
-//! channel check's test sound (`crossfx_dsp::probe`) and the speakers stage
-//! (`crossfx_dsp::speakers`), in that order, so a swap, a polarity and a level apply to the test
-//! sound as they will to music. What it plays comes from the engine's control side through a
-//! triple buffer of its own ([`CalibrationFeed`]), written before a pair is handed its DSP, so a
-//! pair plays the right calibration from its first sample. The profile comes designed for the
-//! lane's rate ([`LaneCalibration`]): the audio thread only swaps banks. With nothing calibrated
-//! none of these stages touches a sample. A per-application route plays none of it.
-//!
 //! # Real-time rules
 //!
 //! Everything reached from [`LaneDsp::refresh`], [`LaneDsp::process_bytes`] and
@@ -108,15 +96,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use crossfx_core::DeviceDirection;
-use crossfx_core::calibration::{
-    CalibrationSpec, Listening, OutputCalibration, PROBE_FLOWING, PROBE_START_LIMIT, Position,
-    ProbeArm, ProbePhase, ProbeReport, ProbeSound,
-};
 use crossfx_core::messages::{DspCompat, DspEvent, DspParams, InputDspParams, Meters, RouteParams};
 use crossfx_dsp::Engine as DspEngine;
-use crossfx_dsp::probe::{Probe, ProbeKind};
-use crossfx_dsp::speakers::Speakers;
-use crossfx_dsp::{ChainSpec, ChannelSide, InputEngine};
+use crossfx_dsp::{ChainSpec, InputEngine};
 use triple_buffer::{Input, Output, TripleBuffer};
 
 use crate::LANE_CHANNELS as CHANNELS;
@@ -172,26 +154,6 @@ impl LaneDsp {
         self.tail_mut().set_rate(sample_rate);
     }
 
-    /// Read the output calibration from `reader`, whose writing half is the engine's
-    /// [`CalibrationFeed`] (the output lane only; the input lane has none). Main loop or control
-    /// thread, once, when the engine takes the lane: until then the lane reads nothing and plays no
-    /// calibration.
-    pub(crate) fn listen_to_calibration(&mut self, reader: Output<LaneCalibration>) {
-        if let Self::Output(dsp) = self {
-            dsp.calibration = reader;
-        }
-    }
-
-    // Reached by the calibration window's test sound, whose messages come with the window.
-    #[cfg_attr(not(test), allow(dead_code))]
-    /// The output lane's holder, when this is it.
-    pub(crate) const fn as_output_mut(&mut self) -> Option<&mut OutputDsp> {
-        match self {
-            Self::Output(dsp) => Some(dsp),
-            Self::Input(_) => None,
-        }
-    }
-
     /// This lane's post-chain stage.
     const fn tail_mut(&mut self) -> &mut Tail {
         match self {
@@ -232,26 +194,10 @@ impl LaneDsp {
     /// the audio thread, when the engine asks for the fade again on a pair it keeps
     /// ([`Self::fade_in`]).
     pub(crate) fn begin_pair(&mut self) {
-        self.begin(true);
-    }
-
-    /// [`Self::begin_pair`] for a `new` pair, or [`Self::fade_in`] for the one kept: the
-    /// speakers start where they are set on a new pair, and on the one kept a level on its way up
-    /// keeps its pace of 3 dB a second (`crossfx_dsp::speakers::Speakers::restart`).
-    fn begin(&mut self, new: bool) {
         self.boost_mut().begin_pair();
         self.tail_mut().begin_pair();
         if let Self::Output(dsp) = self {
             dsp.soft_stop.forget();
-            // A new pair, or the port changed under one: a test sound asked for on the device
-            // before is dropped unheard (design §4.4), and the speakers start where they are set.
-            dsp.probe.drop_unheard();
-            if new {
-                dsp.speakers.reset();
-            } else {
-                dsp.speakers.restart();
-            }
-            dsp.forget_probe();
         }
     }
 
@@ -259,40 +205,9 @@ impl LaneDsp {
     /// port changed under the pair, and the volume changed with it (`crate::volume`, "Per
     /// target"). What the chain made of the moment before is not ramped from — the new level
     /// arrives from silence, as a new pair's does. Real-time safe: array copies and two counters.
-    ///
-    /// A test sound still waiting for packets to flow is kept: on Windows the lane fades in this way
-    /// when it leaves idle, and a request is what wakes it (design §4.3). One that plays is dropped
-    /// unheard, as on a new pair; a port that changes under the pair ends a waiting one through the
-    /// engine's `DspEvent::StopProbe`.
     #[inline]
     pub(crate) fn fade_in(&mut self) {
-        let waiting = match self {
-            Self::Output(dsp) => dsp.waiting.take(),
-            Self::Input(_) => None,
-        };
-        self.begin(false);
-        if let Self::Output(dsp) = self
-            && let Some(arm) = waiting
-        {
-            dsp.waiting = Some(arm);
-            dsp.report = ProbeReport {
-                generation: arm.generation,
-                phase: ProbePhase::Waiting,
-                slider_limits: false,
-            };
-        }
-    }
-
-    /// Whether the output lane has a test sound to play or playing: the Windows pump counts it as
-    /// sound, so that a lane that stood still runs for it (design §4.3), and PipeWire's NODE 1 does
-    /// not hold the lane silent for a sound cut off while it does (`engine`'s "A sound cut off").
-    /// Always `false` for the input lane.
-    #[inline]
-    pub(crate) fn wants_to_run(&self) -> bool {
-        match self {
-            Self::Output(dsp) => dsp.waiting.is_some() || dsp.probe.is_playing(),
-            Self::Input(_) => false,
-        }
+        self.begin_pair();
     }
 
     /// Where the subwoofer and the front pair sit in the negotiated layout, and which side each
@@ -374,10 +289,7 @@ impl LaneDsp {
     #[inline]
     pub(crate) fn meters(&self) -> Meters {
         match self {
-            Self::Output(dsp) => Meters {
-                probe: dsp.report,
-                ..dsp.engine.meters()
-            },
+            Self::Output(dsp) => dsp.engine.meters(),
             Self::Input(dsp) => dsp.current_meters(),
         }
     }
@@ -511,8 +423,6 @@ pub(crate) fn route(
         RouteParams::Output(params) => {
             let (writer, reader) = TripleBuffer::new(&params).split();
             // A route never plays the Slowed + Reverb Hall (design 3.10, 4.5): built without it.
-            // Nor any calibration: nothing is ever connected to its reading half
-            // ([`LaneDsp::listen_to_calibration`]).
             let dsp = LaneDsp::Output(OutputDsp::new(reader, meters, events, Hall::Absent));
             (dsp, RouteParamsWriter::Output(writer), None, sender)
         }
@@ -568,28 +478,6 @@ pub(crate) struct OutputDsp {
     soft_stop: Box<SoftStop>,
     /// Whether the newest snapshot lets it: the power on, and CrossFX's sound.
     softens: bool,
-    /// The calibration of the device the lane is on, from the engine's control side
-    /// ([`CalibrationFeed`]), and what of it the stages were last given.
-    calibration: Output<LaneCalibration>,
-    /// The generation of what the stages were last given ([`LaneCalibration::generation`]).
-    calibrated: u64,
-    /// The channel check's test sound, after the volume. Boxed as the engine is.
-    probe: Box<Probe>,
-    /// What the test sound playing was armed with: its cap, and the volume and gains then.
-    probe_armed: ProbeArmed,
-    /// A test sound asked for and waiting for packets to have flowed ([`PROBE_FLOWING`]).
-    waiting: Option<ProbeArm>,
-    /// What the window is told of the newest request, through the meters.
-    report: ProbeReport,
-    /// Frames run since the lane last stood still, and when the last block ran.
-    flowing: u64,
-    last_block: Option<Instant>,
-    /// The rate, for [`PROBE_FLOWING`] in frames.
-    rate: f32,
-    /// The front pair of the layout, which "In the middle" and the phase page play on.
-    front: Option<(usize, usize)>,
-    /// The speakers: swap, polarity, level. The lane's last stage.
-    speakers: Box<Speakers>,
 }
 
 impl OutputDsp {
@@ -623,29 +511,12 @@ impl OutputDsp {
             room_played: None,
             soft_stop: Box::new(SoftStop::new()),
             softens: false,
-            calibration: TripleBuffer::new(&LaneCalibration::default()).split().1,
-            calibrated: 0,
-            probe: Box::new(Probe::new(f64::from(DEFAULT_SAMPLE_RATE))),
-            probe_armed: ProbeArmed::default(),
-            waiting: None,
-            report: ProbeReport::default(),
-            flowing: 0,
-            last_block: None,
-            rate: DEFAULT_SAMPLE_RATE as f32,
-            front: Some((0, 1)),
-            speakers: Box::new(Speakers::new(
-                f64::from(DEFAULT_SAMPLE_RATE),
-                MIN_CHANNELS as usize,
-            )),
         }
     }
 
     fn set_format(&mut self, sample_rate: f32, channels: usize) {
         self.engine.set_format(sample_rate, channels);
         self.soft_stop.set_format(sample_rate, channels);
-        self.probe.set_rate(f64::from(sample_rate));
-        self.speakers.set_format(f64::from(sample_rate), channels);
-        self.rate = sample_rate;
     }
 
     /// Where the subwoofer and the front pair sit in the negotiated layout, and the side of every
@@ -660,96 +531,6 @@ impl OutputDsp {
         self.engine.set_centre_channel(positions.centre_index());
         let (sides, len) = positions.sides();
         self.engine.set_channel_sides(Some(&sides[..len]));
-        // The calibration's stages find a channel by its position, never by its index.
-        let (named, len) = positions.calibration_positions();
-        self.speakers.set_positions(&named[..len]);
-        self.probe
-            .set_layout(positions.lfe_index(), positions.front_pair());
-        self.front = positions.front_pair();
-    }
-
-    /// Play the channel check's test sound `kind` under the cap `cap_db`
-    /// (`crossfx_dsp::probe::cap_db`): its gain on each channel is worked out here, from the lane's
-    /// own volume and CrossFX's Balance (`crossfx_dsp::probe::channel_gains`), so it is never
-    /// louder than music at the same slider and centred where music is. Muted, it is not played.
-    /// No device's volume is read or written. Real-time safe.
-    ///
-    /// Returns whether it plays, and whether the volume rather than the cap set its level.
-    pub(crate) fn arm_probe(&mut self, kind: ProbeKind, cap_db: f32) -> (bool, bool) {
-        let (gains, muted) = self.probe_gains(cap_db);
-        let channels = self.engine.channels();
-        let sliders = &self.tail.target[..channels];
-        let loudest = sliders
-            .iter()
-            .filter(|slider| slider.is_finite())
-            .fold(0.0_f32, |loudest, slider| {
-                loudest.max(slider.clamp(0.0, 1.0))
-            });
-        let slider_limits = loudest <= 10_f32.powf(cap_db.min(0.0) / 20.0);
-        if !muted {
-            self.probe.arm(kind, &gains);
-            self.probe_armed = ProbeArmed {
-                cap_db,
-                sliders: self.tail.target,
-                gains,
-            };
-        }
-        (!muted, slider_limits)
-    }
-
-    /// The test sound's gain on each channel under `cap_db` at the volume and Balance as they
-    /// stand ([`crossfx_dsp::probe::channel_gains`]), and whether the lane is muted.
-    fn probe_gains(&self, cap_db: f32) -> ([f32; CHANNELS], bool) {
-        let params = *self.engine.params();
-        let (left, right) = crossfx_dsp::engine::balance_gains(params.balance);
-        let mut balance = [1.0; CHANNELS];
-        for (gain, side) in balance.iter_mut().zip(self.engine.channel_sides()) {
-            *gain = match side {
-                ChannelSide::Left => left,
-                ChannelSide::Right => right,
-                ChannelSide::Centre => 1.0,
-            };
-        }
-        let muted = self.muted || self.system_muted;
-        let channels = self.engine.channels();
-        let sliders = &self.tail.target[..channels];
-        let gains = crossfx_dsp::probe::channel_gains(sliders, &balance[..channels], cap_db, muted);
-        (gains, muted)
-    }
-
-    /// A test sound playing follows the volume down (design §4.1): on each channel, what the
-    /// volume and Balance now allow under its cap, and its armed gain scaled by how far the slider
-    /// came down since — whichever is lower. Never above what it was armed with.
-    fn limit_probe(&mut self) {
-        let (mut gains, _) = self.probe_gains(self.probe_armed.cap_db);
-        let armed = &self.probe_armed;
-        for (channel, gain) in gains.iter_mut().enumerate() {
-            let (now, then) = (
-                self.tail.target.get(channel).copied().unwrap_or(0.0),
-                armed.sliders.get(channel).copied().unwrap_or(0.0),
-            );
-            let ratio = if then > 0.0 && now.is_finite() {
-                (now.max(0.0) / then).min(1.0)
-            } else {
-                0.0
-            };
-            *gain = gain.min(armed.gains[channel] * ratio);
-        }
-        self.probe.limit(&gains);
-    }
-
-    /// Stop the test sound, with a 20 ms fade, and drop one still waiting. Real-time safe.
-    pub(crate) fn stop_probe(&mut self) {
-        self.probe.stop();
-        if self.waiting.take().is_some() {
-            self.report.phase = ProbePhase::Dropped;
-        }
-    }
-
-    #[cfg(test)]
-    /// Whether a test sound is playing, the music's fade around it included.
-    pub(crate) fn probe_playing(&self) -> bool {
-        self.probe.is_playing()
     }
 
     #[inline]
@@ -758,129 +539,13 @@ impl OutputDsp {
         self.engine.apply(params);
         self.muted = params.mute;
         self.softens = params.power && params.compat != DspCompat::Windows;
-        // «Like the original FxSound LLC» with sound plays no calibration (design §3.5).
-        self.speakers
-            .set_original(params.compat == DspCompat::Windows);
-        // The profile comes designed for the lane's rate (`CalibrationFeed`): no design runs here.
-        let calibration = self.calibration.read();
-        if calibration.generation != self.calibrated {
-            let spec = &calibration.spec;
-            self.engine.set_profile_designed(
-                spec.profile.as_ref(),
-                calibration.designed.as_ref(),
-                spec.compare,
-            );
-            self.speakers.set_spec(spec.speakers.as_ref(), spec.preview);
-            self.calibrated = calibration.generation;
-        }
         self.drain_events();
     }
 
     #[inline]
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
-            match event {
-                DspEvent::Probe(arm) => self.ask_probe(arm),
-                DspEvent::StopProbe => self.stop_probe(),
-                event => self.engine.handle_event(event),
-            }
-        }
-    }
-
-    /// A request for a test sound: it waits for packets to have flowed ([`Self::tend_probe`]).
-    /// One playing or waiting is replaced: its sound is cut under the music's fade, which is out.
-    pub(crate) fn ask_probe(&mut self, arm: ProbeArm) {
-        if self.report.phase == ProbePhase::Waiting && self.report.generation != arm.generation {
-            self.report.phase = ProbePhase::Dropped;
-        }
-        self.waiting = Some(arm);
-        self.report = ProbeReport {
-            generation: arm.generation,
-            phase: ProbePhase::Waiting,
-            slider_limits: false,
-        };
-    }
-
-    /// A new pair, or the lane's DSP handed to another: a test sound waiting is dropped unheard
-    /// (design §4.4), and the lane has not been running.
-    fn forget_probe(&mut self) {
-        if self.waiting.take().is_some() || self.report.phase == ProbePhase::Playing {
-            self.report.phase = ProbePhase::Dropped;
-        }
-        self.flowing = 0;
-        self.last_block = None;
-    }
-
-    /// Before a block of `frames` frames: count how long packets have flowed, start a waiting test
-    /// sound once they have for [`PROBE_FLOWING`] — or drop it, unheard, once it is older than
-    /// [`PROBE_START_LIMIT`] — and say when one has ended. Real-time safe: a clock read, and
-    /// the probe's bounded arming.
-    fn tend_probe(&mut self, frames: usize) {
-        if self.waiting.is_none() && self.report.phase != ProbePhase::Playing {
-            return;
-        }
-        let now = Instant::now();
-        // A lane that stood still has not been flowing: a device behind it may have slept.
-        if self
-            .last_block
-            .is_none_or(|last| now.saturating_duration_since(last) > ROOM_KEEPS)
-        {
-            self.flowing = 0;
-        }
-        self.last_block = Some(now);
-        self.flowing = self.flowing.saturating_add(frames as u64);
-        if let Some(arm) = self.waiting {
-            let flowed = (PROBE_FLOWING.as_secs_f64() * f64::from(self.rate)).round() as u64;
-            if now.saturating_duration_since(arm.asked) > PROBE_START_LIMIT {
-                self.waiting = None;
-                self.report.phase = ProbePhase::Dropped;
-            } else if self.flowing >= flowed {
-                self.waiting = None;
-                let Some(kind) = self.probe_kind(arm.sound) else {
-                    self.report.phase = ProbePhase::Dropped;
-                    return;
-                };
-                let listening = match arm.listening {
-                    Listening::Headphones => crossfx_dsp::probe::Listening::Headphones,
-                    Listening::Speakers => crossfx_dsp::probe::Listening::Speakers,
-                };
-                let cap = crossfx_dsp::probe::cap_db(listening, arm.step);
-                let (armed, slider_limits) = self.arm_probe(kind, cap);
-                self.report.slider_limits = slider_limits;
-                self.report.phase = if armed {
-                    ProbePhase::Playing
-                } else {
-                    ProbePhase::Muted
-                };
-            }
-        } else if !self.probe.is_playing() {
-            self.report.phase = ProbePhase::Ended;
-        }
-    }
-
-    /// What `sound` plays on the lane's channels; `None` for a channel or a front pair the lane
-    /// does not have.
-    fn probe_kind(&self, sound: ProbeSound) -> Option<ProbeKind> {
-        let channels = self.engine.channels();
-        let front = self.front;
-        match sound {
-            ProbeSound::Channel(channel) => {
-                let channel = usize::from(channel);
-                (channel < channels).then_some(ProbeKind::Channel(channel))
-            }
-            ProbeSound::Front => front.map(|_| ProbeKind::Front),
-            ProbeSound::Phase {
-                invert,
-                inverted_first,
-            } => {
-                let invert = usize::from(invert);
-                front
-                    .filter(|&(left, right)| invert == left || invert == right)
-                    .map(|_| ProbeKind::Phase {
-                        invert,
-                        inverted_first,
-                    })
-            }
+            self.engine.handle_event(event);
         }
     }
 
@@ -909,13 +574,6 @@ impl OutputDsp {
     #[inline]
     fn process_bytes(&mut self, block: &[u8], channels: usize) -> Option<&[f32]> {
         self.tend_the_room();
-        self.tend_probe(block.len() / (size_of::<f32>() * channels.max(1)));
-        // A mute ends a test sound (design §4.4); a slider turned down turns it down.
-        if self.muted || self.system_muted {
-            self.probe.stop();
-        } else if self.probe.is_playing() {
-            self.limit_probe();
-        }
         let scratch = decode(&mut self.scratch, block, channels)?;
         let mut wait = 0;
         if self.softens {
@@ -931,27 +589,12 @@ impl OutputDsp {
         self.engine.process(scratch, channels);
         self.tail
             .fade_mute(self.muted || self.system_muted, scratch, channels);
-        // A test sound armed on an idle lane arrives whole: nothing waits for a first sample.
-        if self.probe.is_playing() {
-            wait = 0;
-        }
         if let Some((before, faded)) = scratch.split_at_mut_checked(wait) {
             before.fill(0.0);
             self.tail.apply(faded, channels);
         }
-        self.probe.process(scratch, channels);
-        self.speakers.process(scratch, channels);
         Some(scratch)
     }
-}
-
-/// What a test sound was armed with ([`OutputDsp::arm_probe`]): its cap, the lane's volume on
-/// each channel, and the gains worked out from them.
-#[derive(Clone, Copy, Debug, Default)]
-struct ProbeArmed {
-    cap_db: f32,
-    sliders: [f32; CHANNELS],
-    gains: [f32; CHANNELS],
 }
 
 /// How long the output lane may stand still with a tail in the Slowed + Reverb Hall before that
@@ -1334,227 +977,6 @@ impl ChainHandover {
             retired_tx,
         )
     }
-}
-
-/// The engine's control side of the output calibration (AGENTS.md 3.13, design §3.7): the whole
-/// table, as the settings keep it, and the writing half of the output lane's
-/// [`CalibrationSpec`]. The control side says where the lane plays ([`Self::set_place`]) before
-/// it hands a pair its DSP, and the entry for that device and port is written for the lane's next
-/// block — so a pair plays the right calibration from its first sample, and a port that changes
-/// under a pair (Linux) changes the calibration with the volume.
-///
-/// Main loop or control thread only: it allocates.
-/// What the output lane reads of its device's calibration ([`CalibrationFeed`]): the spec, and the
-/// profile designed for the lane's rate on the control side (design §3.2), so that the audio
-/// thread only swaps banks. `generation` counts the writes: the lane compares it alone.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LaneCalibration {
-    pub(crate) spec: CalibrationSpec,
-    pub(crate) designed: Option<crossfx_dsp::correction::Designed>,
-    pub(crate) generation: u64,
-}
-
-pub(crate) struct CalibrationFeed {
-    writer: Input<LaneCalibration>,
-    table: Vec<OutputCalibration>,
-    /// The device and port the output lane plays on; `None` while it plays on none.
-    place: Option<(String, String)>,
-    /// The calibration window's preview of one entry, in place of the table's, and whether
-    /// "Hold to compare" is held ([`Self::set_preview`]).
-    preview: Option<(OutputCalibration, bool)>,
-    written: LaneCalibration,
-    /// The rate the output lane runs at, from the pair's format: what the profile is designed for.
-    rate: Option<f64>,
-    /// The lane's channels as the calibration names them, for the status: what the channel
-    /// check lists.
-    layout: crossfx_core::calibration::Layout,
-    /// The place changed since the engine last told the window ([`Self::take_place_news`]).
-    place_news: bool,
-}
-
-impl CalibrationFeed {
-    /// The control side's half with `table`, and the lane's reading half for [`build`].
-    pub(crate) fn new(table: Vec<OutputCalibration>) -> (Self, Output<LaneCalibration>) {
-        let (writer, reader) = TripleBuffer::new(&LaneCalibration::default()).split();
-        let feed = Self {
-            writer,
-            table,
-            place: None,
-            preview: None,
-            written: LaneCalibration::default(),
-            rate: None,
-            layout: crossfx_core::calibration::Layout::default(),
-            place_news: false,
-        };
-        (feed, reader)
-    }
-
-    /// A new table (the settings changed, or the calibration window previews an entry): the
-    /// lane's entry is written again.
-    pub(crate) fn set_table(&mut self, table: Vec<OutputCalibration>) {
-        self.table = table;
-        self.publish();
-    }
-
-    /// Where the output lane plays: `(device, port)`, the port empty where there is none.
-    pub(crate) fn set_place(&mut self, place: Option<(&str, &str)>) {
-        let place = place.map(|(device, port)| (device.to_owned(), port.to_owned()));
-        self.place_news |= place != self.place;
-        self.place = place;
-        self.publish();
-    }
-
-    /// The rate the output lane's pair runs at: the profile is designed for it here, on the control
-    /// side, before the pair plays (design §3.2).
-    pub(crate) fn set_rate(&mut self, rate: f64) {
-        if self.rate != Some(rate) {
-            self.rate = Some(rate);
-            self.publish();
-        }
-    }
-
-    /// The lane's channels, from the layout a pair was built at (`ChannelMap`), for the status.
-    pub(crate) fn set_layout(&mut self, positions: &crate::devices::ChannelMap) {
-        let (named, len) = positions.calibration_positions();
-        self.layout = crossfx_core::calibration::Layout::new(&named[..len]);
-    }
-
-    /// The place the output lane plays on, once after it changed: what the engine tells the
-    /// calibration window (`AudioToUi::CalibrationPlace`).
-    pub(crate) fn take_place_news(&mut self) -> Option<Option<(String, String)>> {
-        std::mem::take(&mut self.place_news).then(|| self.place.clone())
-    }
-
-    /// Whether the output lane plays on `device` and `port`: a test sound asked for another is
-    /// refused (design §4.4).
-    pub(crate) fn is_at(&self, device: &str, port: &str) -> bool {
-        self.place
-            .as_ref()
-            .is_some_and(|(at, on)| at == device && on == port)
-    }
-
-    /// The calibration window's preview: `entry` plays in place of the table's entry for its
-    /// device and port, with a speaker's level rising in a 20 ms glide, and with the profile
-    /// resting while `compare` ("Hold to compare"). `None` ends it, and the table plays again.
-    pub(crate) fn set_preview(&mut self, preview: Option<(OutputCalibration, bool)>) {
-        self.preview = preview;
-        self.publish();
-    }
-
-    /// The entry of the device and port the lane plays on, if it has one: the window's preview
-    /// first.
-    pub(crate) fn entry(&self) -> Option<&OutputCalibration> {
-        let (device, port) = self.place.as_ref()?;
-        self.previewed()
-            .map(|(entry, _)| entry)
-            .or_else(|| crossfx_core::calibration::find(&self.table, device, port))
-    }
-
-    /// The preview, when it is for the place the lane plays on.
-    fn previewed(&self) -> Option<&(OutputCalibration, bool)> {
-        let (device, port) = self.place.as_ref()?;
-        self.preview
-            .as_ref()
-            .filter(|(entry, _)| entry.is_for(device, port))
-    }
-
-    // Reached by the calibration window's test sound, whose messages come with the window.
-    #[cfg_attr(not(test), allow(dead_code))]
-    /// What the lane was last given.
-    pub(crate) const fn spec(&self) -> &CalibrationSpec {
-        &self.written.spec
-    }
-
-    #[cfg(test)]
-    /// What the lane was last handed, the design included.
-    pub(crate) const fn handed(&self) -> &LaneCalibration {
-        &self.written
-    }
-
-    /// What the lane plays, for the engine's status.
-    pub(crate) fn playing(&self) -> crossfx_core::calibration::Playing {
-        let preview = self.previewed().is_some();
-        let entry = if preview {
-            None
-        } else {
-            self.place.as_ref().and_then(|(device, port)| {
-                self.table
-                    .iter()
-                    .position(|entry| entry.is_for(device, port))
-                    .and_then(|index| u16::try_from(index).ok())
-            })
-        };
-        crossfx_core::calibration::Playing {
-            entry,
-            profile: self.written.spec.profile.is_some(),
-            speakers: self.written.spec.speakers.is_some(),
-            preview,
-            compare: self.written.spec.compare,
-            layout: self.layout,
-        }
-    }
-
-    fn publish(&mut self) {
-        let mut spec = self
-            .entry()
-            .map_or_else(CalibrationSpec::default, OutputCalibration::spec);
-        if let Some((_, compare)) = self.previewed() {
-            spec.preview = true;
-            spec.compare = *compare;
-        }
-        let designed = match (spec.profile, self.rate) {
-            // The same profile at the same rate: designed already.
-            (Some(profile), Some(rate))
-                if self.written.spec.profile == Some(profile)
-                    && self
-                        .written
-                        .designed
-                        .is_some_and(|designed| designed.rate == rate) =>
-            {
-                self.written.designed
-            }
-            (Some(profile), Some(rate)) => {
-                Some(crossfx_dsp::correction::Designed::for_rate(&profile, rate))
-            }
-            _ => None,
-        };
-        if spec != self.written.spec || designed != self.written.designed {
-            self.written = LaneCalibration {
-                spec,
-                designed,
-                generation: self.written.generation + 1,
-            };
-            self.writer.write(self.written);
-        }
-    }
-}
-
-impl Default for CalibrationFeed {
-    /// A feed whose lane is not listening: for an engine built without a lane, and the tests.
-    fn default() -> Self {
-        Self::new(Vec::new()).0
-    }
-}
-
-/// The calibration's position of a channel position (`crossfx_core::calibration::Position`).
-pub(crate) fn calibration_position(id: u32) -> Option<Position> {
-    use crate::spa_channels as spa;
-    Some(match id {
-        spa::SPA_AUDIO_CHANNEL_MONO => Position::Mono,
-        spa::SPA_AUDIO_CHANNEL_FL => Position::FrontLeft,
-        spa::SPA_AUDIO_CHANNEL_FR => Position::FrontRight,
-        spa::SPA_AUDIO_CHANNEL_FC => Position::FrontCentre,
-        spa::SPA_AUDIO_CHANNEL_LFE => Position::Lfe,
-        spa::SPA_AUDIO_CHANNEL_SL => Position::SideLeft,
-        spa::SPA_AUDIO_CHANNEL_SR => Position::SideRight,
-        spa::SPA_AUDIO_CHANNEL_RL => Position::RearLeft,
-        spa::SPA_AUDIO_CHANNEL_RR => Position::RearRight,
-        spa::SPA_AUDIO_CHANNEL_RC => Position::RearCentre,
-        spa::SPA_AUDIO_CHANNEL_FLC => Position::FrontLeftCentre,
-        spa::SPA_AUDIO_CHANNEL_FRC => Position::FrontRightCentre,
-        spa::SPA_AUDIO_CHANNEL_TC => Position::TopCentre,
-        _ => return None,
-    })
 }
 
 /// The stage after the chain and the mute: the virtual node's volume up to unity, per channel, and
@@ -2083,379 +1505,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// An entry with the front left speaker 6 dB down, and the front pair swapped when `swap`.
-    fn calibrated(device: &str, port: &str, swap: bool) -> OutputCalibration {
-        let mut entry = OutputCalibration::new(device, port);
-        entry.speakers_on = true;
-        entry.swap_front = swap;
-        entry.levels_db.insert("FL".to_owned(), -6.0);
-        entry
-    }
-
-    /// Left over right at the end of a block.
-    fn left_over_right(block: &[f32]) -> f32 {
-        let last = block.len() - 2;
-        block[last] / block[last + 1]
-    }
-
-    #[test]
-    fn the_output_lane_plays_its_devices_calibration_from_the_first_block_and_follows_the_port() {
-        let mut wired = wired();
-        wired
-            .calibration
-            .set_table(vec![calibrated("card", "headphones", false)]);
-        wired.calibration.set_place(Some(("card", "speakers")));
-        let first = run_block(&mut wired.lanes.output, 0);
-        assert!(
-            (left_over_right(&first) - 1.0).abs() < 1e-6,
-            "not on this port"
-        );
-
-        wired.calibration.set_place(Some(("card", "headphones")));
-        wired.lanes.output.begin_pair();
-        let first = run_block(&mut wired.lanes.output, 1);
-        assert!(
-            (left_over_right(&first) - 0.501).abs() < 0.001,
-            "from the first block: {}",
-            left_over_right(&first)
-        );
-        assert!(wired.calibration.spec().speakers.is_some());
-
-        // Taken away while it plays: the left speaker rises at most 3 dB a second.
-        wired.calibration.set_table(Vec::new());
-        let mut block = Vec::new();
-        for index in 2..102 {
-            block = run_block(&mut wired.lanes.output, index);
-        }
-        let after_a_second = 20.0 * left_over_right(&block).log10();
-        assert!((after_a_second + 3.0).abs() < 0.1, "{after_a_second}");
-
-        // A pause on the same pair: the lane fades in again, and the left speaker goes on rising
-        // from where it was rather than coming back at full level.
-        wired.lanes.output.fade_in();
-        for index in 102..152 {
-            block = run_block(&mut wired.lanes.output, index);
-        }
-        let after_the_pause = 20.0 * left_over_right(&block).log10();
-        assert!(
-            (after_the_pause + 1.5).abs() < 0.1,
-            "half a second later, 1.5 dB more: {after_the_pause}"
-        );
-    }
-
-    /// An entry with a headphone profile of one made-up filter.
-    fn with_profile(device: &str) -> OutputCalibration {
-        let mut entry = OutputCalibration::new(device, "");
-        entry.profile_on = true;
-        entry.preamp_db = -2.0;
-        entry.filters = vec!["PK 1000 3 1.5".to_owned()];
-        entry
-    }
-
-    #[test]
-    fn the_profile_is_designed_on_the_control_side_for_the_lanes_rate_and_handed_over_designed() {
-        let mut wired = wired();
-        wired.calibration.set_table(vec![with_profile("card")]);
-        wired.calibration.set_place(Some(("card", "")));
-        assert!(wired.calibration.spec().profile.is_some());
-        assert!(
-            wired.calibration.handed().designed.is_none(),
-            "no rate yet: nothing designed"
-        );
-        wired.calibration.set_rate(48_000.0);
-        let handed = *wired.calibration.handed();
-        let designed = handed.designed.expect("designed for the lane's rate");
-        assert_eq!(designed.rate, 48_000.0);
-        assert!(designed.design.is_some());
-        // A publish that changes nothing of the profile designs nothing again.
-        wired.calibration.set_place(Some(("card", "")));
-        wired.calibration.set_preview(None);
-        assert_eq!(wired.calibration.handed().generation, handed.generation);
-
-        // The lane takes the design as it is handed: marked, it plays the mark.
-        let mut marked = handed;
-        if let Some(design) = marked.designed.as_mut().and_then(|d| d.design.as_mut()) {
-            design.preamp_db = -7.25;
-        }
-        marked.generation += 1;
-        wired.calibration.writer.write(marked);
-        run_block(&mut wired.lanes.output, 0);
-        let Some(dsp) = wired.lanes.output.as_output_mut() else {
-            unreachable!();
-        };
-        assert_eq!(
-            dsp.engine.correction().design().map(|d| d.preamp_db),
-            Some(-7.25),
-            "not designed again on the audio thread"
-        );
-    }
-
-    #[test]
-    fn the_windows_preview_plays_in_place_of_the_saved_entry_until_it_ends() {
-        let mut wired = wired();
-        wired.calibration.set_place(Some(("card", "")));
-        wired
-            .calibration
-            .set_table(vec![calibrated("card", "", false)]);
-        let mut preview = calibrated("card", "", false);
-        preview.levels_db.clear();
-        wired
-            .calibration
-            .set_preview(Some((preview.clone(), false)));
-        assert!(wired.calibration.spec().preview);
-        assert_eq!(wired.calibration.spec().speakers, None);
-        // A preview for another device changes nothing here.
-        preview.device = "other".to_owned();
-        wired.calibration.set_preview(Some((preview, false)));
-        assert!(wired.calibration.spec().speakers.is_some());
-        wired.calibration.set_preview(None);
-        assert!(!wired.calibration.spec().preview);
-    }
-
-    /// A request of the window's (design §4.3): the lane's phases as the meters tell them.
-    fn ask(wired: &mut Wired, generation: u32, sound: ProbeSound, asked: Instant) {
-        let Some(dsp) = wired.lanes.output.as_output_mut() else {
-            unreachable!("the output slot holds the output lane's DSP");
-        };
-        dsp.ask_probe(ProbeArm {
-            generation,
-            sound,
-            listening: Listening::Headphones,
-            step: 0,
-            asked,
-        });
-    }
-
-    fn probe_report(wired: &Wired) -> ProbeReport {
-        wired.lanes.output.meters().probe
-    }
-
-    #[test]
-    fn a_test_sound_waits_for_packets_to_have_flowed_then_plays_and_ends_by_itself() {
-        let mut wired = wired();
-        wired.lanes.output.set_volume(&[0.5; CHANNELS]);
-        assert_eq!(probe_report(&wired), ProbeReport::default());
-        assert!(!wired.lanes.output.wants_to_run());
-        ask(&mut wired, 7, ProbeSound::Channel(1), Instant::now());
-        assert!(wired.lanes.output.wants_to_run(), "a request runs the lane");
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Waiting);
-        // 300 ms at 48 kHz is 30 blocks of 480 frames: nothing plays before that.
-        for index in 0..29 {
-            run_block(&mut wired.lanes.output, index);
-            assert_eq!(probe_report(&wired).phase, ProbePhase::Waiting, "{index}");
-        }
-        run_block(&mut wired.lanes.output, 29);
-        let report = probe_report(&wired);
-        assert_eq!((report.generation, report.phase), (7, ProbePhase::Playing));
-        assert!(
-            !report.slider_limits,
-            "the headphones' cap is below half volume"
-        );
-        let mut index = 30;
-        while probe_report(&wired).phase == ProbePhase::Playing {
-            run_block(&mut wired.lanes.output, index);
-            index += 1;
-            assert!(index < 30 + 400, "a test sound ends by itself");
-        }
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Ended);
-        assert!(!wired.lanes.output.wants_to_run());
-        // From its arming to its end: never longer than the longest a request may last.
-        let seconds = (index - 30) as f64 * 480.0 / 48_000.0;
-        assert!(seconds <= crossfx_dsp::probe::LONGEST_SECONDS, "{seconds}");
-    }
-
-    #[test]
-    fn a_test_sound_follows_the_volume_down_while_it_plays() {
-        let mut wired = wired();
-        wired.lanes.output.set_volume(&[1.0; CHANNELS]);
-        ask(&mut wired, 2, ProbeSound::Channel(0), Instant::now());
-        let mut index = 0;
-        while probe_report(&wired).phase == ProbePhase::Waiting {
-            run_block(&mut wired.lanes.output, index);
-            index += 1;
-        }
-        // Past the lead and the rise; the tone of the music is faded out under it.
-        for _ in 0..30 {
-            run_block(&mut wired.lanes.output, index);
-            index += 1;
-        }
-        let loud = run_block(&mut wired.lanes.output, index);
-        let level = |block: &[f32]| block.iter().step_by(2).fold(0.0_f32, |p, s| p.max(s.abs()));
-        let before = level(&loud);
-        assert!(before > 0.0);
-        wired.lanes.output.set_volume(&[0.1; CHANNELS]);
-        run_block(&mut wired.lanes.output, index + 1);
-        run_block(&mut wired.lanes.output, index + 2);
-        let quiet = run_block(&mut wired.lanes.output, index + 3);
-        assert!(
-            level(&quiet) < 0.2 * before,
-            "turned down with the slider: {} of {before}",
-            level(&quiet)
-        );
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Playing);
-    }
-
-    #[test]
-    fn a_test_sound_asked_too_long_ago_is_dropped_unheard_never_played_late() {
-        let mut wired = wired();
-        wired.lanes.output.set_volume(&[1.0; CHANNELS]);
-        let Some(long_ago) = Instant::now().checked_sub(PROBE_START_LIMIT + Duration::from_secs(1))
-        else {
-            return;
-        };
-        ask(&mut wired, 3, ProbeSound::Front, long_ago);
-        run_block(&mut wired.lanes.output, 0);
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Dropped);
-        for index in 1..200 {
-            run_block(&mut wired.lanes.output, index);
-            let Some(dsp) = wired.lanes.output.as_output_mut() else {
-                unreachable!();
-            };
-            assert!(!dsp.probe_playing(), "{index}");
-        }
-        assert!(!wired.lanes.output.wants_to_run());
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Dropped);
-    }
-
-    #[test]
-    fn stop_a_new_pair_and_the_mute_end_a_test_sound_and_leaving_idle_keeps_a_waiting_one() {
-        let mut wired = wired();
-        wired.lanes.output.set_volume(&[0.5; CHANNELS]);
-        // Stop, while it waits: dropped.
-        ask(&mut wired, 1, ProbeSound::Channel(0), Instant::now());
-        wired
-            .lanes
-            .output
-            .as_output_mut()
-            .expect("output")
-            .stop_probe();
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Dropped);
-        assert!(!wired.lanes.output.wants_to_run());
-
-        // The lane leaves idle (Windows' fade in): a waiting request is kept.
-        ask(&mut wired, 2, ProbeSound::Channel(0), Instant::now());
-        wired.lanes.output.fade_in();
-        assert!(wired.lanes.output.wants_to_run());
-        assert_eq!(
-            (probe_report(&wired).generation, probe_report(&wired).phase),
-            (2, ProbePhase::Waiting)
-        );
-        // A new pair: dropped unheard.
-        wired.lanes.output.begin_pair();
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Dropped);
-        assert!(!wired.lanes.output.wants_to_run());
-
-        // Playing, then stopped: over within the 20 ms fade (two blocks).
-        ask(&mut wired, 4, ProbeSound::Channel(0), Instant::now());
-        for index in 0..31 {
-            run_block(&mut wired.lanes.output, index);
-        }
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Playing);
-        wired
-            .lanes
-            .output
-            .as_output_mut()
-            .expect("output")
-            .stop_probe();
-        for index in 31..34 {
-            run_block(&mut wired.lanes.output, index);
-        }
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Ended);
-
-        // Muted: not played, and said so.
-        let mut params = busy_output_params(true);
-        params.power = true;
-        wired.params.write(params);
-        run_block(&mut wired.lanes.output, 40);
-        ask(&mut wired, 5, ProbeSound::Channel(0), Instant::now());
-        for index in 41..72 {
-            run_block(&mut wired.lanes.output, index);
-        }
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Muted);
-    }
-
-    #[test]
-    fn a_test_sound_for_a_channel_or_a_front_pair_the_lane_lacks_is_dropped() {
-        let mut wired = wired();
-        wired.lanes.output.set_volume(&[0.5; CHANNELS]);
-        ask(&mut wired, 9, ProbeSound::Channel(5), Instant::now());
-        for index in 0..31 {
-            run_block(&mut wired.lanes.output, index);
-        }
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Dropped);
-        // The phase page inverts one of the front pair, never another channel.
-        ask(
-            &mut wired,
-            10,
-            ProbeSound::Phase {
-                invert: 3,
-                inverted_first: true,
-            },
-            Instant::now(),
-        );
-        for index in 31..62 {
-            run_block(&mut wired.lanes.output, index);
-        }
-        assert_eq!(probe_report(&wired).phase, ProbePhase::Dropped);
-    }
-
-    #[test]
-    fn the_volume_not_the_cap_is_said_to_limit_a_quiet_slider() {
-        let mut wired = wired();
-        // −60 dB: below the headphones' first cap of −46 dB.
-        wired.lanes.output.set_volume(&[0.001; CHANNELS]);
-        ask(&mut wired, 1, ProbeSound::Channel(0), Instant::now());
-        for index in 0..31 {
-            run_block(&mut wired.lanes.output, index);
-        }
-        let report = probe_report(&wired);
-        assert_eq!(report.phase, ProbePhase::Playing);
-        assert!(report.slider_limits, "{report:?}");
-    }
-
-    #[test]
-    fn the_test_sound_follows_the_lanes_volume_ends_by_itself_and_obeys_the_mute() {
-        let mut wired = wired();
-        wired.lanes.output.set_volume(&[0.5; CHANNELS]);
-        run_block(&mut wired.lanes.output, 0);
-        let Some(dsp) = wired.lanes.output.as_output_mut() else {
-            unreachable!("the output slot holds the output lane's DSP");
-        };
-        dsp.arm_probe(ProbeKind::Channel(0), 0.0);
-        assert!(dsp.probe_playing());
-        let peak = 10_f32.powf(crossfx_dsp::probe::PEAK_DBFS as f32 / 20.0);
-        let mut loudest = [0.0_f32; 2];
-        for index in 1..220 {
-            let block = run_block(&mut wired.lanes.output, index);
-            for frame in block.chunks(2).skip(1) {
-                loudest[0] = loudest[0].max(frame[0].abs());
-                loudest[1] = loudest[1].max(frame[1].abs());
-            }
-        }
-        // The left channel's sound is under the slider (0.5) times its peak; the right one carries
-        // the music returning only, never above its own level.
-        assert!(
-            loudest[0] > 0.01 && loudest[0] <= peak * 0.5 + 1e-6,
-            "{loudest:?}"
-        );
-        let Some(dsp) = wired.lanes.output.as_output_mut() else {
-            unreachable!();
-        };
-        assert!(!dsp.probe_playing(), "ended by itself");
-
-        // Muted, nothing is armed.
-        let mut params = busy_output_params(true);
-        params.power = true;
-        wired.params.write(params);
-        run_block(&mut wired.lanes.output, 300);
-        let Some(dsp) = wired.lanes.output.as_output_mut() else {
-            unreachable!();
-        };
-        dsp.arm_probe(ProbeKind::Front, 0.0);
-        assert!(!dsp.probe_playing());
-        dsp.stop_probe();
-    }
-
     /// The audio thread never drops an engine. When the return channel is full — the main loop
     /// has not drained it yet — the displaced engine is parked, and no further replacement is
     /// taken until the parked one has gone back.
@@ -2532,8 +1581,6 @@ pub(crate) mod tests {
         params: Input<DspParams>,
         input_params: Input<InputDspParams>,
         _handover: ChainHandover,
-        /// The control side of the output lane's calibration.
-        calibration: CalibrationFeed,
     }
 
     fn wired() -> Wired {
@@ -2542,9 +1589,7 @@ pub(crate) mod tests {
         let meters = PerDirection::from_fn(|_| TripleBuffer::new(&Meters::default()).split().0);
         let events =
             PerDirection::from_fn(|_| crossbeam_channel::bounded(crate::EVENT_QUEUE_LEN).1);
-        let (calibration, reader) = CalibrationFeed::new(Vec::new());
         let (mut lanes, handover) = build(params, input_params, meters, events);
-        lanes.output.listen_to_calibration(reader);
         for (_, dsp) in lanes.iter_mut() {
             dsp.set_format(48_000.0, 2);
         }
@@ -2553,7 +1598,6 @@ pub(crate) mod tests {
             params: params_in,
             input_params: input_params_in,
             _handover: handover,
-            calibration,
         }
     }
 

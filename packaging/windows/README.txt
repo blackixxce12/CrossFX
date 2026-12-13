@@ -289,37 +289,6 @@ run; "Keep" in the window leaves things as they are, and "Open Windows settings"
 device's page. CrossFX only reads these settings, without administrator rights, and never changes
 them: Windows does not let a program.
 
-CALIBRATING SPEAKERS AND HEADPHONES
-
-Settings > Audio > Calibrate… (the button at the right of the "Level" row) opens a window for the
-device CrossFX plays on. What you save there is kept for that device and plays in front of the sound
-card, after the volume; with nothing saved the sound is exactly as before. CrossFX never changes the
-volume of a device for it.
-
-The channel check plays a short, quiet test sound on one channel at a time (it starts below the
-level of ordinary music, is louder only when you press "Louder", is quieter still in headphones
-until you say you listen to speakers, and ends by itself after a second and a half) and asks where
-you heard it. Left and right swapped are put back, a channel that is quieter is evened out, and the
-two front speakers are balanced so that a sound from both comes from the middle. For separate
-speakers a listening test finds one that is connected the wrong way round (plus and minus swapped);
-CrossFX corrects it only when you press "Use the correction". Pause other sound first.
-
-The headphone profile evens out how your model of headphones sounds. CrossFX ships no profile and
-downloads none: "Open autoeq.app" opens that site in your browser, where you find your model,
-choose "EqualizerAPO ParametricEq" under "Select equalizer app" and press the download arrow (you do
-not need to install Equalizer APO). Choose the file in CrossFX, drop it on the window or paste its
-text. A file is read whole or refused whole, with the line it cannot use. The profile plays in front
-of the presets and makes the sound a few dB quieter, so that loud passages stay clean; "Hold to
-compare" plays the sound without it at the same loudness, and a profile that is switched off or
-removed lets the sound rise slowly, at most 3 dB a second.
-
-Some sound cards show their speakers and their headphone socket as one device, and CrossFX cannot
-tell which is in use: what you save for it plays on both, and the window asks, when it matters,
-whether you plug headphones into this device. Processing of the sound card or its software behind
-CrossFX (Settings > Audio > Device effects…) can change what a test sound tells you. The calibration
-is off while "Like the original FxSound LLC" is set to include the sound, and stops when CrossFX
-quits, as a preset does. "Remove calibration" in the window's first page deletes a device's.
-
 WHAT IS IN THIS FOLDER
 
   crossfx.exe       the program
@@ -687,40 +656,6 @@ CrossFX очищают звук одного и того же микрофона
 устройства и не больше одного раза за запуск; кнопка «Оставить как есть» в окне ничего не меняет, а
 «Открыть параметры Windows» ведёт на страницу устройства. CrossFX эти параметры только читает, без
 прав администратора, и никогда не меняет: Windows не даёт этого программам.
-
-КАЛИБРОВКА КОЛОНОК И НАУШНИКОВ
-
-«Настройки > Аудио > Калибровка…» (кнопка справа от строки «Выровнять») открывает окно для
-устройства, на которое играет CrossFX. Сохранённое там относится к этому устройству и звучит перед
-звуковой картой, после громкости; пока ничего не сохранено, звук точно такой же, как раньше.
-Громкость устройства CrossFX для этого не меняет никогда.
-
-Проверка каналов включает короткий тихий звук по одному каналу и спрашивает, откуда он был слышен.
-Звук начинается тише обычной музыки, громче становится только по кнопке «Громче», в наушниках он ещё
-тише, пока вы не скажете, что слушаете колонки, и сам заканчивается через полторы секунды.
-Перепутанные левый и правый каналы CrossFX ставит на место, более тихий канал выравнивает, а две
-передние колонки балансирует так, чтобы общий звук шёл из середины. У отдельных колонок короткая
-проверка на слух находит колонку, подключённую в обратной полярности (перепутаны плюс и минус);
-CrossFX исправляет её, только когда вы нажмёте «Исправить». Другой звук перед проверкой поставьте на
-паузу.
-
-Профиль наушников выравнивает звучание вашей модели. CrossFX не поставляет профилей и ничего не
-скачивает: «Открыть autoeq.app» открывает этот сайт в браузере, там вы находите свою модель, в поле
-«Select equalizer app» выбираете «EqualizerAPO ParametricEq» и нажимаете стрелку загрузки
-(устанавливать Equalizer APO не нужно). Скачанный файл выберите в CrossFX, перетащите в окно или
-вставьте его текст. Файл читается целиком или отклоняется целиком, с указанием строки, которую
-CrossFX использовать не может. Профиль работает перед шаблонами и делает звук на несколько дБ тише,
-чтобы громкие места не искажались; «Удерживайте для сравнения» включает звук без профиля с той же
-громкостью, а выключенный или удалённый профиль возвращает громкость плавно, не быстрее 3 дБ в
-секунду.
-
-Некоторые звуковые карты показывают колонки и разъём для наушников как одно устройство, и CrossFX не
-знает, что подключено: сохранённое для него звучит и там, и там, а когда это важно, окно спрашивает,
-подключаете ли вы наушники к этому устройству. Обработка в самой звуковой карте или её программе за
-CrossFX («Настройки > Аудио > Эффекты устройств…») может изменить то, что говорит проверочный звук.
-Калибровка не работает, пока в режиме «Как в оригинальном FxSound LLC» включён звук оригинала, и
-перестаёт действовать, когда CrossFX закрыт, как и шаблон. «Удалить калибровку» на первой странице
-окна стирает калибровку устройства.
 
 СОДЕРЖИМОЕ ЭТОЙ ПАПКИ
 

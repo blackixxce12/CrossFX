@@ -1418,92 +1418,6 @@ for stereo at 48 kHz, and about 100 µs if it holds a stop (release build).
 Every stage follows the channel layout the device reports rather than assuming the first two
 channels are the front pair.
 
-### The output calibration (1.1.3)
-
-Each real output device, and on Linux each port of it, can carry a calibration
-(`crossfx_core::calibration`, `output_calibrations` in `settings.toml`): a headphone profile and
-the speakers' sides, polarity and levels. Three stages in `crossfx-dsp` play it, on Linux, on
-Windows and in a later APO alike:
-
-```
-decode ─► soft stop ─► boost ─► [ profile ─► the chain above ] ─► mute ─► volume, fade in
-       ─► test sound ─► speakers ─► ring
-```
-
-- **Profile** (`correction.rs`), the chain's first stage, in front of the presets: up to 20 peak
-  and shelf filters with Q, in the RBJ forms AutoEq and Equalizer APO use, with `f64` coefficients
-  and state; the subwoofer gets the preamp alone. The preamp is `min(file's preamp, -peak, 0)`, the
-  peak searched on a 384-point grid from 1 Hz to 0.4999 of the rate (a high shelf with a high Q
-  rises above its gain between its corner and half the rate), refined between neighbours, at every
-  filter's frequency and just above DC and below half the rate, where shelves reach their full gain;
-  a profile that needs less than -15 dB is refused. Its loudness `L` (pink noise, BS.1770-weighted,
-  from the curve) is the gain of the resting profile, which plays without filters while the power
-  is off, below 32 kHz and while "Hold to compare" is held, so these comparisons are level-matched
-  and no filter runs in front of the bypass. Changes crossfade over 30 ms; the power switch lands in
-  the engine's closed dip. When the sound would get louder (the profile off or another, another
-  device, the original's sound) it starts at the old loudness and rises at most 3 dB a second.
-- **Test sound** (`probe.rs`), behind the volume: band-limited pink noise at -14 dBFS RMS, peaks at
-  -2 dBFS, each channel's gain `slider_ch / max(slider) x min(max(slider), cap) x balance`, the cap
-  -46 to -28 dB for headphones (or no answer) and -32 to 0 dB for speakers by the user's answer, in
-  6 dB steps. A sound lasts 1.5 s and ends by itself; no request outlives 3.6 s. The music fades out
-  for it and back over 300 ms, never up. No device's volume is read or written.
-- **Speakers** (`speakers.rs`), last: front pair swapped, polarity, cuts by position (front pair to
-  -6 dB, the rest to -12), never by index. Swap and polarity change in a 10 ms dip; a level that
-  rises outside the calibration window does so at most 3 dB a second.
-
-With nothing calibrated every stage returns before touching a sample: the chain is bit for bit what
-it was (a unit test on 1 to 8 channels at five rates; the parity script is unchanged). At «Like the
-original FxSound LLC» with sound both stages are off.
-
-The engine's control side holds the table (`lane_dsp::CalibrationFeed`, from
-`StartOptions::output_calibrations` and `UiToAudio::SetOutputCalibrations`) and writes the entry of
-the device and port the output lane plays on through a triple buffer of the lane's own before a
-pair gets its DSP, so a pair plays its calibration from its first block: on Linux when a pair is
-built or switched and when the port changes under it, on Windows before an output stream starts.
-`UiToAudio::PreviewOutputCalibration` plays the calibration window's unsaved entry in its place.
-Per-application routes on Linux play no calibration. `--status` reports it (`output.calibration`),
-`--self-test` checks every profile at 44.1, 48, 96 and 192 kHz.
-
-Cost, measured (release build, 10 ms blocks): a profile of 10 filters in stereo takes 0.14 % of a
-block at 48 kHz and 0.6 % at 192 kHz; 20 filters on 8 channels at 192 kHz, the worst case, 5.5 %.
-The speakers stage takes about 0.01 %.
-
-**The channel check** (Settings > Audio > *Calibrate…*; `crossfx-app/src/output_calibration.rs`,
-drawn by `crossfx-ui/src/dialogs/output_calibration.rs`) asks for each test sound with
-`UiToAudio::PlayProbe`, naming the device and port it was asked for; the engine refuses one for any
-other (`AudioToUi::ProbeRefused`) and hands the rest to the output lane as `DspEvent::Probe`. The
-lane starts it once packets have flowed for 300 ms (a device that slept must not swallow it), drops
-it unheard when it is older than 3 s by then, or on a new pair, and reports it in its meters
-(`Meters::probe`): waiting, playing, ended, dropped, muted, and whether the volume rather than the
-cap set its level. The window gives up on a sound not started within 3 s and says so.
-
-A lane that stands still is run the way any player runs it: the engine plays a stream of silence
-into the lane's own virtual device for the request and a second after it, 7.6 s at most. On Windows
-it is a hidden shared-mode render stream on a thread of its own (`wasapi/test_sound.rs`), and the
-pump counts a request as sound, so an idle lane starts and does not go idle under it; the pump's
-silence path is untouched. On Linux it is `crossfx_probe`, a playback stream targeted at
-`crossfx_sink` (`engine/test_sound.rs`), one of CrossFX's own nodes, in no list of devices or
-applications; a request is refused while the real device's port stands above 100 % and a sound is
-stopped when it rises there. The window asks under the headphones' cap until the user answers
-"speakers"; "Louder" and "I hear nothing" take one step at a time, and a volume leveller behind
-CrossFX keeps headphones at the first two. The phase page offers the polarity correction only after
-five picks of the inverted sound out of five, which a guesser makes once in 32 runs.
-
-**The headphone profile** is a page of the same window. CrossFX distributes no profile and opens no
-connection for one: the page opens `https://autoeq.app/` in the user's browser, and the file the
-user downloads there ("EqualizerAPO ParametricEq") is chosen with a picker that starts in Downloads,
-dropped on the window or pasted as text; the shell reads it on a thread of its own, at most 64 kB
-and one byte. `crossfx_core::profile_file` reads it all or nothing: `Preamp:` and `Filter n: ON|OFF`
-with peaks and shelves with `Fc`, `Gain` and `Q`, comments, byte-order marks, UTF-16 and a decimal
-comma; every other line is refused with its number, values out of range are refused rather than
-clamped, and a graphic equalizer, more than 20 filters or no filter at all each have a reason of
-their own. The window then designs the profile at 44.1, 48, 96 and 192 kHz and refuses one that
-would need less than -15 dB of preamp at any of them, so a saved profile plays at every rate. A
-profile read plays at once as a preview; "Hold to compare" sends the same entry with
-`compare: true`, which rests the profile at its loudness `L`, and hiding the window or a change of
-the power lets it go. Save keeps the profile in the device's entry beside its channel check;
-"Remove the profile" keeps the check. The tests use made-up curves only.
-
 ## The microphone chain
 
 A microphone does not get the music chain pointed at a different input. Music processing exists to
@@ -2109,12 +2023,8 @@ point says otherwise; what is different on Windows is in
   English and then every language by its own name, in alphabetical order, where the original used an
   order of its own and called three of them by the wrong word (Turkish "Türk", Thai "แบบไทย", Czech
   "Česky"). «Like the original FxSound LLC» = Interface brings back the original's order, not the
-  wrong words. Strings CrossFX added are in `assets/translations/port/`, one table for each language,
-  and a test (`crossfx-core/tests/translations.rs`) fails when a key the code passes to `tr` is
-  missing from a table, when a table leaves one in English without the language spelling it so,
-  and when strings shown side by side (the hotkey list, the tray menu, the channel check's channel
-  names and answers) read alike in any language. Right-to-left scripts render left-to-right — egui
-  has no bidi.
+  wrong words. Strings CrossFX added are in `assets/translations/port/`. Right-to-left scripts
+  render left-to-right — egui has no bidi.
 - **Desktop notifications** for preset, output and power changes, the way the original's tray
   balloons announce them, through `org.freedesktop.Notifications`; *Hide notifications* in Settings
   silences them. What has to be seen — where the window went, a lost output, a refused save, the

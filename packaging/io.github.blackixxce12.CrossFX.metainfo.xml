@@ -70,9 +70,8 @@
         <p>
           A sound that a program cuts off in the middle of a wave no longer clicks. The equalizer's
           curve goes through its points, the language is picked from a list, and the visualizer
-          moves evenly. The channels of speakers can be checked with a quiet test sound, and
-          a profile for headphones can be imported. The microphone calibration takes rumble,
-          clipping and noisy rooms better into account. On Windows, Settings &gt; Audio always shows
+          moves evenly. The microphone calibration takes rumble, clipping and noisy rooms better
+          into account. On Windows, Settings &gt; Audio always shows
           the row about the volume, and no microphone can be picked while no virtual cable is
           installed.
         </p>

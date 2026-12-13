@@ -158,8 +158,6 @@ struct Fake {
     effects_wanted: Vec<Vec<enhancers::Wanted>>,
     /// What the next look at the read that is out finds.
     effects_answer: Waited<EffectFacts>,
-    /// The endpoints the engine played silence into, for the calibration's test sound.
-    silences: Vec<String>,
 }
 
 /// What a fake hand-over mutex does when taken.
@@ -503,11 +501,6 @@ impl System for Fake {
         std::mem::replace(&mut self.effects_answer, Waited::Pending)
     }
 
-    fn play_silence(&mut self, id: &str, _: Duration) -> Option<Box<dyn std::any::Any>> {
-        self.silences.push(id.to_owned());
-        Some(Box::new(()))
-    }
-
     fn watch_sessions(&mut self, ids: &[String]) -> Vec<String> {
         self.watched = if self.sessions_refused {
             Vec::new()
@@ -796,7 +789,6 @@ fn harness_kept(
         microphone_watched: Arc::default(),
         effects_wanted: Vec::new(),
         effects_answer: Waited::Pending,
-        silences: Vec::new(),
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
     let (dsp, handover) = lanes_for_tests();
@@ -974,105 +966,6 @@ fn the_output_lane_plays_the_virtual_device_to_the_speakers_and_takes_the_playba
         [speakers().id.as_str(), microphone().id.as_str()],
         "the virtual device is never offered"
     );
-}
-
-/// The output calibration (AGENTS.md 3.13, design §3.7): the real device's entry is the lane's
-/// from the stream's start, another device's is not, and a new table reaches the running stream.
-#[test]
-fn the_output_stream_plays_its_real_devices_calibration_from_its_start() {
-    let mut entry = crossfx_core::calibration::OutputCalibration::new(&speakers().id, "");
-    entry.speakers_on = true;
-    entry.swap_front = true;
-    let mut other = crossfx_core::calibration::OutputCalibration::new(&headphones().id, "");
-    other.speakers_on = true;
-    other.levels_db.insert("FL".to_owned(), -3.0);
-    let options = StartOptions {
-        output_calibrations: vec![other.clone(), entry],
-        ..StartOptions::default()
-    };
-    let mut h = harness_with(
-        vec![speakers(), fxsound(), microphone()],
-        all_roles(&speakers().id),
-        all_roles(&microphone().id),
-        &options,
-    );
-    h.start();
-    let speakers_part = h.engine.calibration.spec().speakers;
-    assert!(
-        speakers_part.is_some_and(|part| part.swap_front),
-        "{speakers_part:?}"
-    );
-    h.send(UiToAudio::SetOutputCalibrations(vec![other]));
-    assert_eq!(h.engine.calibration.spec().speakers, None);
-}
-
-/// The calibration window's test sound (AGENTS.md 3.13, design §4.3, §4.4): handed to the output
-/// lane for the device it plays to, with a stream of silence into the lane's own virtual device to
-/// run it; refused for any other device; the silence goes a second after a stop, and never lasts
-/// longer than a request can.
-#[test]
-fn a_test_sound_goes_to_the_output_lane_with_silence_into_its_virtual_device() {
-    use crossfx_core::calibration::{Listening, ProbeRefusal, ProbeRequest, ProbeSound};
-    let mut h = harness();
-    h.start();
-    let _ = h.messages();
-    let request = |generation: u32, device: &str| ProbeRequest {
-        generation,
-        device: device.to_owned(),
-        port: String::new(),
-        sound: ProbeSound::Channel(0),
-        listening: Listening::Headphones,
-        step: 0,
-    };
-    // Another device than the lane's: refused, nothing played.
-    h.send(UiToAudio::PlayProbe(request(1, &headphones().id)));
-    assert!(h.messages().contains(&AudioToUi::ProbeRefused {
-        generation: 1,
-        reason: ProbeRefusal::Elsewhere,
-    }));
-    assert!(h.events.output.try_recv().is_err());
-    assert!(h.fake().silences.is_empty());
-
-    // The lane's own device: to the lane, with silence into the virtual device, not the speakers.
-    h.send(UiToAudio::PlayProbe(request(2, &speakers().id)));
-    match h.events.output.try_recv() {
-        Ok(DspEvent::Probe(arm)) => {
-            assert_eq!((arm.generation, arm.sound), (2, ProbeSound::Channel(0)));
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(h.fake().silences, [fxsound().id]);
-    assert!(h.engine.probe_silence.is_some());
-    // A second request keeps the one stream of silence.
-    h.send(UiToAudio::PlayProbe(request(3, &speakers().id)));
-    assert_eq!(h.fake().silences.len(), 1);
-
-    // Stopped: the lane is told, and the silence goes a second later.
-    h.send(UiToAudio::StopProbe);
-    assert!(
-        h.events
-            .output
-            .try_iter()
-            .any(|event| event == DspEvent::StopProbe)
-    );
-    h.tick(Duration::from_millis(500));
-    assert!(h.engine.probe_silence.is_some());
-    h.tick(Duration::from_millis(600));
-    assert!(h.engine.probe_silence.is_none());
-
-    // Never stopped: gone after the longest a request lasts.
-    h.send(UiToAudio::PlayProbe(request(4, &speakers().id)));
-    assert!(h.engine.probe_silence.is_some());
-    h.tick(test_sound::SILENCE_LONGEST - Duration::from_millis(100));
-    assert!(h.engine.probe_silence.is_some());
-    h.tick(Duration::from_millis(200));
-    assert!(h.engine.probe_silence.is_none());
-
-    // The output lane stops: the silence goes with it.
-    h.send(UiToAudio::PlayProbe(request(5, &speakers().id)));
-    assert!(h.engine.probe_silence.is_some());
-    h.engine.stop_lane(OUT, Stop::Keep);
-    assert!(h.engine.probe_silence.is_none());
 }
 
 #[test]

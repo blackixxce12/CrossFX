@@ -417,7 +417,6 @@ pub fn run(env: &Environment) -> Report {
         check_factory_presets(&env.factory_preset_dirs),
         check_voice_presets(&env.voice_preset_dirs),
         check_settings(&env.settings_path),
-        check_output_calibrations(&env.settings_path),
         check_output_chain(),
         check_input_chain(),
     ];
@@ -1113,55 +1112,6 @@ fn check_settings(path: &Path) -> Check {
     }
 }
 
-/// The output calibrations of the settings file (AGENTS.md 3.13, design §5.6): every entry's
-/// parts can be read, and every profile switched on is stable and raises no frequency at 44.1, 48,
-/// 96 and 192 kHz. Nothing is played. Skipped when the file cannot be read or does not parse: the
-/// settings check says so.
-fn check_output_calibrations(path: &Path) -> Check {
-    const NAME: &str = "output_calibration";
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Check::ok(NAME, "none"),
-        Err(_) => return Check::skip(NAME, "the settings could not be read"),
-    };
-    let Ok(settings) = toml::from_str::<Settings>(&text) else {
-        return Check::skip(NAME, "the settings could not be read");
-    };
-    output_calibrations_check(&settings.output_calibrations)
-}
-
-fn output_calibrations_check(table: &[crossfx_core::calibration::OutputCalibration]) -> Check {
-    const NAME: &str = "output_calibration";
-    if table.is_empty() {
-        return Check::ok(NAME, "none");
-    }
-    for entry in table {
-        let name = if entry.name.is_empty() {
-            &entry.device
-        } else {
-            &entry.name
-        };
-        if let Err(reason) = entry.speaker_spec() {
-            return Check::fail(NAME, format!("{name}: the speakers part is off: {reason}"));
-        }
-        match entry.profile_spec() {
-            Err(reason) => {
-                return Check::fail(
-                    NAME,
-                    format!("{name}: the headphone profile is off: {reason}"),
-                );
-            }
-            Ok(Some(profile)) => {
-                if let Err(reason) = crossfx_dsp::correction::verify(&profile) {
-                    return Check::fail(NAME, format!("{name}: the headphone profile: {reason}"));
-                }
-            }
-            Ok(None) => {}
-        }
-    }
-    Check::ok(NAME, format!("{} device(s)", table.len()))
-}
-
 /// A deterministic test signal: a 440 Hz and a 3 kHz tone with a little noise, interleaved
 /// stereo, the right channel a little quieter so the two are not identical.
 fn test_signal(frames: usize, start: usize, out: &mut [f32]) {
@@ -1797,7 +1747,6 @@ pub(crate) mod tests {
                 "factory_presets",
                 "voice_presets",
                 "settings",
-                "output_calibration",
                 "output_chain",
                 "input_chain",
                 "desktop_file",
@@ -1933,7 +1882,6 @@ pub(crate) mod tests {
                 "factory_presets",
                 "voice_presets",
                 "settings",
-                "output_calibration",
                 "output_chain",
                 "input_chain",
                 "windows_audio",
@@ -2922,41 +2870,6 @@ pub(crate) mod tests {
             voice.detail,
             format!("{count} parsed from {}", first.display())
         );
-    }
-
-    #[test]
-    fn every_output_calibration_is_read_and_every_profile_raises_no_frequency() {
-        use crossfx_core::calibration::OutputCalibration;
-        assert_eq!(output_calibrations_check(&[]).status, Status::Ok);
-        let mut good = OutputCalibration::new("dev", "");
-        good.profile_on = true;
-        good.preamp_db = -4.0;
-        good.filters = vec!["LSC 105 4 0.7".to_owned(), "PK 3000 -3 2".to_owned()];
-        good.speakers_on = true;
-        good.invert = vec!["FR".to_owned()];
-        assert_eq!(
-            output_calibrations_check(std::slice::from_ref(&good)).status,
-            Status::Ok
-        );
-        let mut damaged = good.clone();
-        damaged.filters.push("PK 3000 -3".to_owned());
-        let check = output_calibrations_check(&[good.clone(), damaged]);
-        assert_eq!(check.status, Status::Fail);
-        assert!(check.detail.contains("dev"), "{}", check.detail);
-        let mut boost = good;
-        boost.filters = vec!["PK 1000 20 1".to_owned()];
-        let check = output_calibrations_check(&[boost]);
-        assert_eq!(check.status, Status::Fail);
-        assert!(check.detail.contains("preamp"), "{}", check.detail);
-
-        let tmp = tempfile::tempdir().expect("tmp");
-        assert_eq!(
-            check_output_calibrations(&tmp.path().join("settings.toml")).status,
-            Status::Ok
-        );
-        let broken = tmp.path().join("broken.toml");
-        std::fs::write(&broken, "power = [").expect("write");
-        assert_eq!(check_output_calibrations(&broken).status, Status::Skip);
     }
 
     #[test]

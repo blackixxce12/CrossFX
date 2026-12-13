@@ -57,7 +57,6 @@
 //! `CrossFX` Run value.
 
 use super::device_effects::DeviceEffectsPane;
-use super::output_calibration::CALIBRATE;
 use super::{
     ChromeResponse, DialogChrome, DialogResponse, TextButton, draw_fitted, draw_truncated,
     draw_wrapped, link, normal_font, small_font, title_font,
@@ -999,10 +998,6 @@ pub struct SettingsState {
     /// On Windows, what Settings ▸ Audio says of the real output's volume under the device list. The
     /// app layer fills it in, whatever there is to say.
     pub quiet_output: Option<QuietOutputRow>,
-    /// Settings ▸ Audio ▸ "Calibrate…" (AGENTS.md 3.13): what is saved for the device the output
-    /// lane plays on, for the button's tooltip; `None` while it plays on none, when the button is
-    /// grey. The app layer fills it in.
-    pub output_calibration: Option<String>,
     /// Settings ▸ Microphone ▸ "Echo reference": the playback devices the echo canceller can take
     /// its far end from, after "Automatic" — the real ones the engine lists, and a pick that is
     /// not listed now ([`Platform::echo_reference`]: Windows). The app layer fills it in.
@@ -1180,7 +1175,6 @@ impl SettingsState {
             platform: crossfx_core::PLATFORM,
             cable_missing: false,
             quiet_output: None,
-            output_calibration: None,
             echo_references: Vec::new(),
             browser: BrowserSummary::default(),
             speed_pick: None,
@@ -1439,9 +1433,6 @@ pub enum SettingsAction {
     SetEchoReference(Option<String>),
     /// Open the calibration wizard. Only emitted while a microphone is selected.
     OpenCalibration,
-    /// Settings ▸ Audio ▸ "Calibrate…": open the calibration of speakers and headphones for the
-    /// device the output lane plays on (AGENTS.md 3.13). Only emitted while it plays on one.
-    OpenOutputCalibration,
     /// Swap this row of the Input Device Preference with the one above.
     MoveMicrophoneUp(usize),
     /// Swap it with the one below.
@@ -2048,27 +2039,6 @@ fn draw_lines(ui: &Ui, text: &str, lines: usize, colour: Color32, rect: Rect) {
         .galley(pos2(rect.left(), top.round()), galley, colour);
 }
 
-/// "Calibrate…" at the right end of `row`, the row of "Level" (Windows), as wide as its `label`
-/// needs — or, beside a left button `left` wide that leaves it less, the rest of the row, where
-/// its label is set smaller ([`super::text_button_label_font`]; "Open Windows settings" in
-/// Bulgarian).
-#[must_use]
-pub fn calibrate_output_rect(ctx: &Context, row: Rect, label: &str, left: f32) -> Rect {
-    let text = ctx.fonts_mut(|fonts| {
-        fonts
-            .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
-            .size()
-            .x
-    });
-    let height = general::FONT_BUTTON_HEIGHT;
-    let room = row.width() - left - 2.0 * general::FONT_LINE_GAP;
-    let width = (text + height).min(room).max(0.0);
-    Rect::from_min_size(
-        pos2(row.right() - width, row.center().y - height / 2.0),
-        vec2(width, height),
-    )
-}
-
 /// "Device effects…", and "Get VB-CABLE…" on the Microphone pane (Windows): at the right of the pane's
 /// title row, as wide as its `label` needs. The rows under it are full in every language.
 #[must_use]
@@ -2087,17 +2057,6 @@ pub fn title_row_button_rect(ctx: &Context, pane: Rect, label: &str) -> Rect {
     )
 }
 
-/// The label of the button under what is said of the real output's volume.
-fn level_label(quiet: &QuietOutputRow) -> String {
-    if quiet.kept {
-        tr(STOP_LEVELLING_BUTTON)
-    } else if quiet.by_hand {
-        tr(OPEN_WINDOWS_SETTINGS)
-    } else {
-        tr(LEVEL_BUTTON)
-    }
-}
-
 /// What is said of the real output's volume, and its button.
 fn quiet_output_row(
     ui: &mut Ui,
@@ -2114,13 +2073,12 @@ fn quiet_output_row(
         palette.color(FxColor::DefaultText),
         layout.text,
     );
-    let label = level_label(quiet);
-    let note = if quiet.kept {
-        Some(tr(STOP_LEVELLING_NOTE))
+    let (label, note) = if quiet.kept {
+        (tr(STOP_LEVELLING_BUTTON), Some(tr(STOP_LEVELLING_NOTE)))
     } else if quiet.by_hand {
-        None
+        (tr(OPEN_WINDOWS_SETTINGS), None)
     } else {
-        Some(tr(LEVEL_NOTE))
+        (tr(LEVEL_BUTTON), Some(tr(LEVEL_NOTE)))
     };
     let (button, _) = button_and_words(ui.ctx(), layout.button, &label);
     let mut hit = TextButton::new(&label).enabled(quiet.level.is_some()).show(
@@ -2191,36 +2149,6 @@ fn audio_pane(
     );
     if let Some((layout, quiet)) = layout.zip(state.quiet_output.as_ref()) {
         quiet_output_row(ui, layout, quiet, palette, id, response);
-    }
-    // "Calibrate…": at the right end of the row only "Level" has (Windows), or of the pane's title
-    // row, which only Windows fills (design §5.1). No row of devices is lost.
-    let calibrate = tr(CALIBRATE);
-    let rect = layout.map_or_else(
-        || title_row_button_rect(ui.ctx(), pane, &calibrate),
-        |layout| {
-            let left = state.quiet_output.as_ref().map_or(0.0, |quiet| {
-                let label = level_label(quiet);
-                button_and_words(ui.ctx(), layout.button, &label).0.width()
-            });
-            calibrate_output_rect(ui.ctx(), layout.button, &calibrate, left)
-        },
-    );
-    let hit = TextButton::new(&calibrate)
-        .enabled(state.output_calibration.is_some())
-        .show(ui, rect, palette, id.with("calibrate-output"));
-    hit.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::Role::Button,
-            state.output_calibration.is_some(),
-            &calibrate,
-        )
-    });
-    let hit = match &state.output_calibration {
-        Some(tip) => hit.on_hover_text(tip),
-        None => hit,
-    };
-    if hit.clicked() && state.output_calibration.is_some() {
-        response.push(SettingsAction::OpenOutputCalibration);
     }
     if let Some(offer) = layout.and_then(|layout| layout.offer) {
         let label = tr(GET_VB_CABLE);
@@ -10213,55 +10141,6 @@ mod tests {
                     problems.push(format!(
                         "{code}: {text:?} is {size:?} in {:?}",
                         warning.size()
-                    ));
-                }
-            }
-        });
-        assert!(problems.is_empty(), "{}", problems.join("\n"));
-    }
-
-    #[test]
-    fn every_language_fits_calibrate_beside_level_and_beside_the_audio_panes_title() {
-        use crossfx_core::i18n::{Catalogue, LANGUAGES};
-        let ctx = test_context();
-        let pane = pane_rect(content());
-        let row = output_layout(pane, false).button;
-        let title = pane_title_rect(pane);
-        let height = general::FONT_BUTTON_HEIGHT;
-        let mut problems = Vec::new();
-        frame(&ctx, |ui| {
-            let width = |text: &str| {
-                ui.painter()
-                    .layout_no_wrap(text.to_owned(), normal_font(), Color32::PLACEHOLDER)
-                    .size()
-                    .x
-            };
-            for language in &LANGUAGES {
-                let table = Catalogue::for_language(language);
-                let say = |key: &str| table.get(key).unwrap_or(key).to_owned();
-                let calibrate = width(&say(CALIBRATE)) + height;
-                // Windows: the widest of what the row's left button can say, and the gap.
-                let level = [LEVEL_BUTTON, STOP_LEVELLING_BUTTON, OPEN_WINDOWS_SETTINGS]
-                    .into_iter()
-                    .map(|key| width(&say(key)) + height)
-                    .fold(0.0_f32, f32::max);
-                // Readable: never squeezed below the smallest a button's label is set at.
-                let room = row.width() - level - 2.0 * general::FONT_LINE_GAP;
-                if room < calibrate * super::super::MIN_BUTTON_FIT_SCALE {
-                    problems.push(format!(
-                        "{}: level {level:.1} and calibrate {calibrate:.1} in {:.1}",
-                        language.code,
-                        row.width()
-                    ));
-                }
-                // Linux: the title row, the pane's heading at its left.
-                let heading = width(&say(OUTPUT_PREFERENCE_TITLE));
-                let button = calibrate.max(width(&say(CALIBRATE)) + TITLE_HEIGHT);
-                if heading + button > title.width() {
-                    problems.push(format!(
-                        "{}: the title {heading:.1} and calibrate {button:.1} in {:.1}",
-                        language.code,
-                        title.width()
                     ));
                 }
             }
