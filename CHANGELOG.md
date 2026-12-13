@@ -90,6 +90,15 @@ writes stays readable by 1.1.2: every new key is written only when it is set.
   packet; a sound that set in later in that packet started part-way up the fade, with a step of up
   to 8 times the sound's own (in a simulation of 2 seconds of silence). The fade now waits for the
   sound in that packet, with the power on and CrossFX's own sound.
+- **Windows: a call no longer stays louder on a device that "Level" has raised.** CrossFX leaves
+  Windows' default for communications on your own device, so call programs play straight to it;
+  once "Level" had put that device to its full volume, a call came out louder by all that had been
+  levelled, for as long as it lasted. Now, while such a device is up, CrossFX looks five times a
+  second whether another program plays straight to it, and when one does, the device goes down to
+  the volume you hear within a fifth of a second, while what you play through CrossFX stays as loud
+  as it was. The device goes up again no sooner than 30 seconds later, and only in a silence in
+  which nobody else plays to it. "Level" itself works as before. A call that begins with a sound
+  can still be heard at the device's full volume for that fifth of a second.
 
 ## [1.1.2] — 2026-12-08
 
