@@ -785,15 +785,17 @@ mod tests {
         ProfileSpec::new(&filters, preamp).unwrap()
     }
 
+    /// A profile of made-up numbers, in the shape of a headphone's: no measured data is in the
+    /// repository (design §2).
     fn typical() -> ProfileSpec {
         spec(
             &[
-                (FilterKind::LowShelf, 105.0, 6.5, 0.7),
-                (FilterKind::Peak, 125.0, -2.7, 0.55),
+                (FilterKind::LowShelf, 80.0, 5.0, 0.7),
+                (FilterKind::Peak, 320.0, -2.0, 0.8),
                 (FilterKind::Peak, 3000.0, 4.0, 2.0),
                 (FilterKind::HighShelf, 10_000.0, -3.0, 0.7),
             ],
-            -6.3,
+            -5.5,
         )
     }
 
@@ -850,7 +852,7 @@ mod tests {
     fn the_preamp_keeps_every_frequency_at_or_below_its_input() {
         let rate = 48_000.0;
         let design = design(&typical(), rate).unwrap();
-        assert!(design.preamp_db <= -6.3);
+        assert!(design.preamp_db <= -5.5);
         let worst = (0..4000)
             .map(|point| 10.0 * (2400.0_f64).powf(f64::from(point) / 3999.0))
             .map(|frequency| design.response_db(frequency, rate))

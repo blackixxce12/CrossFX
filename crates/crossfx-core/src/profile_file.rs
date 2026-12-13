@@ -150,7 +150,7 @@ fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> 
     head.eq_ignore_ascii_case(prefix).then_some(tail)
 }
 
-/// `Preamp: -6.3 dB`.
+/// `Preamp: -5.4 dB`.
 fn preamp(rest: &str) -> Option<f32> {
     let mut words = rest.split_whitespace();
     let value = number(words.next()?)?;
