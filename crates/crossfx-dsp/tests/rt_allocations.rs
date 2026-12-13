@@ -324,6 +324,54 @@ fn the_music_engine_allocates_nothing_whatever_the_power_and_equalizer_switches_
 }
 
 #[test]
+fn a_headphone_profile_designs_switches_and_plays_without_allocating() {
+    use crossfx_core::calibration::{FilterKind, ProfileFilter, ProfileSpec};
+    let filters: Vec<ProfileFilter> = (0..20)
+        .map(|index| ProfileFilter {
+            kind: [
+                FilterKind::Peak,
+                FilterKind::LowShelf,
+                FilterKind::HighShelf,
+            ][index % 3],
+            fc: 40.0 * 1.4_f32.powi(index as i32),
+            gain_db: if index % 2 == 0 { 3.0 } else { -4.0 },
+            q: 0.9,
+        })
+        .collect();
+    let profile = ProfileSpec::new(&filters, -3.0).expect("a valid profile");
+    let other = ProfileSpec::new(&filters[..4], 0.0).expect("a valid profile");
+    let mut engine = Engine::new(FS, 1_024, 2);
+    let input = stereo_fixture(1_024 * 4);
+    let mut block = input.clone();
+    let powered = DspParams::default();
+    let off = DspParams {
+        power: false,
+        ..DspParams::default()
+    };
+
+    let n = allocations_on_a_fresh_thread(|| {
+        for (spec, compare, params) in [
+            (Some(&profile), false, &powered),
+            (Some(&profile), true, &powered),
+            (Some(&other), false, &off),
+            (Some(&other), false, &powered),
+            (None, false, &powered),
+        ] {
+            engine.set_profile(spec, compare);
+            engine.apply(params);
+            block.copy_from_slice(&input);
+            for chunk in block.chunks_mut(1_024 * 2) {
+                engine.process(chunk, 2);
+            }
+        }
+        engine.set_format(96_000.0, 2);
+        engine.set_profile(Some(&profile), false);
+        engine.process(&mut block, 2);
+    });
+    assert_eq!(n, 0, "the profile allocated {n} times on the audio path");
+}
+
+#[test]
 fn crossfading_a_new_band_count_or_the_equalizer_switch_allocates_nothing() {
     // Audit #11: once audio has passed, a new band count plays the old ladder out beside the new
     // one, a second new count in the middle of that moves the new ladder section by section, the

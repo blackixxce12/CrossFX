@@ -8,6 +8,7 @@
 
 pub mod analysis;
 pub mod biquad;
+pub mod correction;
 pub mod effects;
 pub mod engine;
 pub mod eq;
