@@ -1226,7 +1226,8 @@ impl System for Windows {
         self.enumerator
             .device(id)
             .and_then(|device| device.playing())
-            .map_err(|error| log::info!("{id}: who plays to it cannot be told ({error})"))
+            // Debug, as `playing`: asked on every beat while a levelled device is up.
+            .map_err(|error| log::debug!("{id}: who plays to it cannot be told ({error})"))
             .map(|playing| !playing.is_empty())
             .ok()
     }
