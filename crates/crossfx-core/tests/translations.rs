@@ -1034,6 +1034,10 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     // the German and Dutch word too, and "Licences" is spelled so in French.
     "Details…",
     "Licences",
+    // The channel check's channel names (1.1.3): "Subwoofer" is the word nearly every language
+    // uses for the speaker, and "Centre" is spelled so in French.
+    "Subwoofer",
+    "Centre",
 ];
 
 #[test]
@@ -1116,6 +1120,54 @@ const TOLD_APART: &[(&str, &[&str])] = &[
             "Exit",
             // The speed modes' submenu (item 3.10).
             "Speed mode",
+        ],
+    ),
+    // The channel check's channel buttons (1.1.3): a mix-up of two channel names would send the
+    // listener to the wrong speaker.
+    (
+        "the channel check's channel names",
+        &[
+            "Front left",
+            "Front right",
+            "Centre",
+            "Subwoofer",
+            "Side left",
+            "Side right",
+            "Rear left",
+            "Rear right",
+            "Rear centre",
+            "Front left of centre",
+            "Front right of centre",
+            "Top centre",
+        ],
+    ),
+    // The answers of the channel check's pages (1.1.3).
+    (
+        "the channel check's answers",
+        &[
+            "On the left",
+            "On the right",
+            "In the middle",
+            "I hear nothing",
+            "First",
+            "Second",
+            "No difference",
+        ],
+    ),
+    (
+        "the channel check's listening choices",
+        &[
+            "Headphones",
+            "Separate speakers",
+            "Speakers in a laptop or monitor",
+        ],
+    ),
+    (
+        "the polarity page's buttons",
+        &[
+            "Without the correction",
+            "With the correction",
+            "Use the correction",
         ],
     ),
 ];
