@@ -272,9 +272,9 @@ impl LaneDsp {
     }
 
     /// Whether the output lane has a test sound to play or playing: the Windows pump counts it as
-    /// sound, so that a lane that stood still runs for it (design §4.3). Always `false` for the
-    /// input lane.
-    #[cfg(any(windows, test))]
+    /// sound, so that a lane that stood still runs for it (design §4.3), and PipeWire's NODE 1 ends
+    /// the silence of a sound cut off for it (`engine`'s "A sound cut off"). Always `false` for
+    /// the input lane.
     #[inline]
     pub(crate) fn wants_to_run(&self) -> bool {
         match self {
@@ -734,7 +734,7 @@ impl OutputDsp {
 
     /// A request for a test sound: it waits for packets to have flowed ([`Self::tend_probe`]).
     /// One playing or waiting is replaced: its sound is cut under the music's fade, which is out.
-    fn ask_probe(&mut self, arm: ProbeArm) {
+    pub(crate) fn ask_probe(&mut self, arm: ProbeArm) {
         if self.report.phase == ProbePhase::Waiting && self.report.generation != arm.generation {
             self.report.phase = ProbePhase::Dropped;
         }

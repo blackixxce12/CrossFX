@@ -9,8 +9,8 @@
 //!   lane on none, it is refused ([`ProbeRefusal::Elsewhere`]).
 //! * **Above 100 %.** A real device whose own volume stands above 100 % would raise the test sound
 //!   past its cap, so a request is refused while it does ([`ProbeRefusal::AboveFull`]), and a sound
-//!   is stopped when the device rises there ([`stop_above_full`]). The real device's volume is
-//!   only read, never written.
+//!   is stopped when the device rises there ([`stop_above_full`]): its port changes, or its volume
+//!   on the same port does. The real device's volume is only read, never written.
 //! * **A lane that stands still.** NODE 1 runs only while something plays into it. So, like any
 //!   player, the engine plays a stream of silence into its own sink ([`Silence`]) for the request,
 //!   and for [`PROBE_SILENCE_AFTER`] after it is over: the lane runs, the sound is played and the
@@ -142,14 +142,48 @@ fn on_silence_process(stream: &pw::stream::Stream, stride: &mut usize) {
     *chunk.size_mut() = u32::try_from(written).unwrap_or(0);
 }
 
+/// A test sound handed to the output lane, and the real device it plays on: what
+/// [`stop_above_full`] watches, until the sound has surely ended or is stopped.
+pub(super) struct Live {
+    /// The real device's `node.name` and `object.serial` when the sound was asked for.
+    target: String,
+    serial: Option<u64>,
+    /// The latest the sound can still be playing: its wait to start and its longest.
+    until: Instant,
+}
+
+impl Live {
+    /// A test sound on the real device `target`, which may play until `until`.
+    #[cfg(test)]
+    pub(super) fn for_tests(target: &str, serial: Option<u64>, until: Instant) -> Self {
+        Self {
+            target: target.to_owned(),
+            serial,
+            until,
+        }
+    }
+}
+
+/// The longest a test sound can play after it is asked for.
+const SOUND_LONGEST: Duration = Duration::from_millis(
+    PROBE_START_LIMIT.as_millis() as u64 + (crossfx_dsp::probe::LONGEST_SECONDS * 1000.0) as u64,
+);
+
 /// [`UiToAudio::PlayProbe`]: refused, or handed to the output lane with a stream of silence to run
 /// it (module docs).
 pub(super) fn play(shared: &mut Shared, request: &ProbeRequest, now: Instant) {
     let lane = shared.lanes.get(DeviceDirection::Output);
     let format = lane.nodes.as_ref().map(|nodes| nodes.format);
+    let target = lane
+        .nodes
+        .as_ref()
+        .map(|nodes| (nodes.target.clone(), nodes.target_serial));
     let refusal = if format.is_none() || !shared.calibration.is_at(&request.device, &request.port) {
         Some(ProbeRefusal::Elsewhere)
-    } else if output_above_full(shared) {
+    } else if target
+        .as_ref()
+        .is_some_and(|(target, serial)| above_full(shared, target, *serial))
+    {
         Some(ProbeRefusal::AboveFull)
     } else {
         None
@@ -178,6 +212,11 @@ pub(super) fn play(shared: &mut Shared, request: &ProbeRequest, now: Instant) {
         log::warn!("calibration: the output lane's queue is full; the test sound is not played");
         return;
     }
+    shared.probe_live = target.map(|(target, serial)| Live {
+        target,
+        serial,
+        until: now + SOUND_LONGEST,
+    });
     let ends = now + SILENCE_LONGEST;
     if let Some(silence) = shared.probe_silence.as_mut() {
         silence.ends = ends;
@@ -200,6 +239,7 @@ pub(super) fn play(shared: &mut Shared, request: &ProbeRequest, now: Instant) {
 /// [`UiToAudio::StopProbe`]: the lane fades the sound out, and the stream of silence goes a second
 /// later.
 pub(super) fn stop(shared: &mut Shared, now: Instant) {
+    shared.probe_live = None;
     if let Some(events) = shared.lane_events.get(DeviceDirection::Output)
         && events.try_send(DspEvent::StopProbe).is_err()
     {
@@ -221,26 +261,26 @@ pub(super) fn tend(shared: &mut Shared, now: Instant) {
     }
 }
 
-/// A card's ports changed: a test sound is stopped if the output lane's device now stands above
-/// 100 % (module docs).
+/// A card's port or the volume on it changed: a test sound that may still play is stopped if its
+/// device now stands above 100 % (module docs).
 pub(super) fn stop_above_full(shared: &mut Shared, now: Instant) {
-    if shared.probe_silence.is_some() && output_above_full(shared) {
+    let rose = shared.probe_live.as_ref().is_some_and(|live| {
+        now < live.until && above_full(shared, &live.target, live.serial)
+    });
+    if rose {
         log::info!("calibration: the device rose above 100 %; the test sound stops");
         stop(shared, now);
     }
 }
 
-/// Whether the real device the output lane plays to stands above 100 % on its active port.
-fn output_above_full(shared: &Shared) -> bool {
-    let Some(nodes) = shared.lanes.get(DeviceDirection::Output).nodes.as_ref() else {
-        return false;
-    };
+/// Whether the real output device `target` (its `node.name` and `object.serial`) stands above
+/// 100 % on its active port.
+fn above_full(shared: &Shared, target: &str, serial: Option<u64>) -> bool {
     shared
         .devices
         .iter()
         .find(|device| {
-            device.direction == DeviceDirection::Output
-                && is_same_node(&nodes.target, nodes.target_serial, device)
+            device.direction == DeviceDirection::Output && is_same_node(target, serial, device)
         })
         .is_some_and(|device| {
             device

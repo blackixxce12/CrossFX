@@ -2242,6 +2242,9 @@ struct Shared {
     /// The stream of silence that runs the output lane for the calibration window's test sound
     /// (`test_sound`), while one is asked for and a second after.
     probe_silence: Option<test_sound::Silence>,
+    /// The test sound last handed to the output lane, while it may still play: what a device that
+    /// rises above 100 % stops (`test_sound::stop_above_full`).
+    probe_live: Option<test_sound::Live>,
     /// The per-application routes (`docs/0.4.0-apps.md`, `route_pairs`): the rules the app sent,
     /// the routes each lane runs for them, and what the `default` metadata says about where each
     /// application's stream goes. The rules are kept across reconnects; the routes belong to the
@@ -2308,6 +2311,7 @@ impl Shared {
             asleep_since: None,
             lane_events: PerDirection::default(),
             probe_silence: None,
+            probe_live: None,
             routes: route_pairs::Routes::new(crate::app_routes::ROUTE_IDLE),
         }
     }
@@ -3663,6 +3667,7 @@ fn close_session(shared: &mut Shared) {
     fades::session_closed(shared);
     // The test sound's stream of silence was this session's.
     shared.probe_silence = None;
+    shared.probe_live = None;
     // The echo canceller first. It is on a connection of its own (`aec`), so nothing here depends
     // on it, but it was loaded for this server and these devices, and it is loaded again for the
     // next ones once the lanes are back. Its source goes from the registry with the rest.
@@ -4888,6 +4893,8 @@ fn on_card_route(
     for direction in DeviceDirection::ALL {
         follow_port(&mut guard, direction);
     }
+    // A test sound stops when its device rises above 100 % on the same port too (design §4.1).
+    test_sound::stop_above_full(&mut guard, Instant::now());
 }
 
 /// Draw [`DeviceInfo::available`] again for the devices `which` picks, from what their cards have
@@ -7790,6 +7797,13 @@ impl CutWatch {
     const fn silenced(&self) -> bool {
         self.silenced
     }
+
+    /// A test sound is asked for or plays: it counts as sound, as it does to the Windows pump
+    /// (`LaneDsp::wants_to_run`). The calibration's stream of silence carries digital zeros only
+    /// and would never end the silence, and a test sound is not played into a lane held silent.
+    const fn hear_test_sound(&mut self) {
+        self.silenced = false;
+    }
 }
 
 /// Whether a block of interleaved `f32` samples, as the stream hands them over, ends at
@@ -7914,6 +7928,10 @@ fn take_block(data: &mut SinkData, valid: Option<&[u8]>) {
     // not: drain them all. The node's volume is state too, and read the same way: nine loads. So
     // is the silence the engine holds the lane in while the system sleeps: one more.
     dsp.refresh();
+    // A test sound asked for or playing is sound: it ends the silence of a sound cut off.
+    if dsp.wants_to_run() {
+        data.cut.hear_test_sound();
+    }
     // The fade count first: it is written after the gains it fades in to, so a count read here
     // comes with gains at least that new ([`LaneVolume::fades`]).
     let fades = data.volume.fades();
@@ -13885,6 +13903,102 @@ mod tests {
         );
     }
 
+    /// A card's route on port 0 of its device 2, the device's own volume above 100 % or not.
+    fn route_at_volume(above_full: bool) -> Route {
+        Route {
+            above_full: Some(above_full),
+            ..active_route(0, 2, routes::Availability::Unknown)
+        }
+    }
+
+    /// The UCM card with its HDMI sink on device 2, the output lane's event queue held, and a test
+    /// sound on that sink that may play until `until`.
+    fn a_test_sound_on_the_ucm_sink(
+        until: Instant,
+    ) -> (Rc<RefCell<Shared>>, Receiver<DspEvent>, Receiver<AudioToUi>) {
+        let (shared, messages) = with_ucm_card();
+        let (events, received) = crossbeam_channel::unbounded();
+        {
+            let mut guard = shared.borrow_mut();
+            add_device(
+                &mut guard,
+                DeviceInfo {
+                    profile_device: Some(2),
+                    ..on_ucm_card(52, UCM_HDMI, DeviceDirection::Output)
+                },
+            );
+            guard.lane_events.output = Some(events);
+            guard.probe_live = Some(test_sound::Live::for_tests(UCM_HDMI, None, until));
+        }
+        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(false));
+        (shared, received, messages)
+    }
+
+    fn stopped(received: &Receiver<DspEvent>) -> bool {
+        received
+            .try_iter()
+            .any(|event| matches!(event, DspEvent::StopProbe))
+    }
+
+    #[test]
+    fn a_test_sound_stops_when_its_device_rises_above_full_volume_on_the_same_port() {
+        let (shared, received, _messages) =
+            a_test_sound_on_the_ucm_sink(Instant::now() + Duration::from_secs(5));
+        assert!(!stopped(&received), "at 100 % or below it plays on");
+        assert!(shared.borrow().probe_live.is_some());
+
+        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(true));
+        assert!(stopped(&received), "above 100 % on the same port: stopped");
+        assert!(shared.borrow().probe_live.is_none());
+        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(true));
+        assert!(!stopped(&received), "once");
+    }
+
+    #[test]
+    fn a_device_above_full_volume_stops_no_test_sound_that_has_ended_or_plays_elsewhere() {
+        let Some(past) = Instant::now().checked_sub(Duration::from_secs(1)) else {
+            return;
+        };
+        let (shared, received, _messages) = a_test_sound_on_the_ucm_sink(past);
+        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(true));
+        assert!(!stopped(&received), "the sound is over");
+
+        let (shared, received, _messages) =
+            a_test_sound_on_the_ucm_sink(Instant::now() + Duration::from_secs(5));
+        shared.borrow_mut().probe_live = Some(test_sound::Live::for_tests(
+            "another.sink",
+            None,
+            Instant::now() + Duration::from_secs(5),
+        ));
+        on_card_route(&shared, UCM_CARD, RouteList::Active, 2, route_at_volume(true));
+        assert!(!stopped(&received), "the sound plays on another device");
+    }
+
+    #[test]
+    fn a_test_sound_asked_for_with_no_output_pair_is_refused_as_elsewhere() {
+        let (shared, messages) = with_ucm_card();
+        let (events, received) = crossbeam_channel::unbounded();
+        shared.borrow_mut().lane_events.output = Some(events);
+        let request = crossfx_core::calibration::ProbeRequest {
+            generation: 9,
+            device: UCM_HDMI.to_owned(),
+            port: String::new(),
+            sound: crossfx_core::calibration::ProbeSound::Channel(0),
+            listening: crossfx_core::calibration::Listening::Speakers,
+            step: 0,
+        };
+        test_sound::play(&mut shared.borrow_mut(), &request, Instant::now());
+        assert!(received.try_iter().next().is_none(), "nothing reaches the lane");
+        assert!(shared.borrow().probe_live.is_none());
+        assert!(drained(&messages).iter().any(|message| matches!(
+            message,
+            AudioToUi::ProbeRefused {
+                generation: 9,
+                reason: crossfx_core::calibration::ProbeRefusal::Elsewhere,
+            }
+        )));
+    }
+
     #[test]
     fn a_lost_connection_forgets_every_cards_routes() {
         let (shared, _messages) = with_ucm_card();
@@ -15291,6 +15405,67 @@ mod tests {
     fn a_sound_cut_off_by_pipewires_empty_packet_fades_out_leaves_the_chain_silent_and_the_next_sound_fades_in()
      {
         assert_faded_out_held_silent_and_faded_in(&played_around_a_cut(take_empty_packet));
+    }
+
+    /// A sound cut off, then the calibration window's test sound asked for while nothing else
+    /// plays: the stream of silence that runs the lane for it carries digital zeros only, and still
+    /// the test sound plays — it is sound to the cut watch, as it is to the Windows pump — rather
+    /// than being reported muted when nothing is.
+    #[test]
+    fn a_test_sound_asked_for_after_a_sound_was_cut_off_plays_and_is_not_reported_muted() {
+        use crossfx_core::calibration::{Listening, ProbeArm, ProbePhase, ProbeSound};
+
+        let mut shared = shared_with_dsp_for_tests();
+        let mut data = node_one_at_48_khz(&mut shared);
+        let ring = Arc::clone(&data.ring);
+        let silence = vec![0_u8; 2 * CUT_BLOCK * size_of::<f32>()];
+        let mut played = Vec::new();
+        for block in 0..8 {
+            take_block(&mut data, Some(&tone_block(block * CUT_BLOCK)));
+            node_two_plays(&ring, &mut played);
+        }
+        take_block(&mut data, Some(&silence));
+        node_two_plays(&ring, &mut played);
+        assert!(data.cut.silenced(), "the sound was cut off");
+
+        let Some(dsp) = data.dsp.as_mut().and_then(LaneDsp::as_output_mut) else {
+            unreachable!("NODE 1 of the output lane holds the output lane's DSP");
+        };
+        dsp.ask_probe(ProbeArm {
+            generation: 4,
+            sound: ProbeSound::Channel(0),
+            listening: Listening::Headphones,
+            step: 0,
+            asked: Instant::now(),
+        });
+        let phase = |data: &SinkData| {
+            data.dsp
+                .as_ref()
+                .map(|dsp| dsp.meters().probe.phase)
+                .expect("the lane's DSP")
+        };
+        // 300 ms of flowing packets at 48 kHz is 57 blocks of 256 frames; a few more to spare.
+        let mut blocks = 0;
+        while phase(&data) == ProbePhase::Waiting {
+            take_block(&mut data, Some(&silence));
+            node_two_plays(&ring, &mut played);
+            blocks += 1;
+            assert!(blocks < 80, "the test sound starts once packets have flowed");
+        }
+        assert_eq!(phase(&data), ProbePhase::Playing, "not muted: nothing is");
+        assert!(!data.cut.silenced(), "the test sound ended the cut's silence");
+        let start = played.len();
+        for _ in 0..20 {
+            take_block(&mut data, Some(&silence));
+            node_two_plays(&ring, &mut played);
+        }
+        assert!(
+            peak(&played[start..]) > 1.0e-4,
+            "and it is heard: {}",
+            peak(&played[start..])
+        );
+        drop(data);
+        drain_recycled_dsp(&mut shared);
     }
 
     #[test]
