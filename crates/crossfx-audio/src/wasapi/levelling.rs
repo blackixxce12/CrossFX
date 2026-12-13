@@ -149,6 +149,10 @@ const KEEP_EVERY: Duration = Duration::from_secs(1);
 const SILENT_BEATS: i32 = 3;
 const NOT_NOW: i32 = -15;
 
+/// How long a levelled device lowered for another program that played straight to it stays down at
+/// least: a call that pauses its stream a moment does not have it go up and down.
+const STRAIGHT_HOLD: Duration = Duration::from_secs(30);
+
 /// For how many beats sound has to be heard of a device before its slider is what the user is used to
 /// there: three seconds, as [`crossfx_core::quiet_output::SOUND`].
 const LISTENED: u32 = 15;
@@ -214,6 +218,11 @@ pub(super) struct LaneGain {
     gone: HashSet<String>,
     /// The record could not be written the last time.
     unkept: bool,
+    /// When the levelled device was last lowered for another program that played straight to it
+    /// ([`Engine::played_straight_while_up`]).
+    straight: Option<Instant>,
+    /// CrossFX raised the levelled device the lane is on, and has not lowered it since.
+    raised: bool,
 }
 
 impl LaneGain {
@@ -258,6 +267,7 @@ impl LaneGain {
     fn leave(&mut self) {
         (self.on, self.make_up, self.raising) = (None, None, Raising::No);
         self.part = None;
+        self.raised = false;
     }
 
     /// The real device stands `stood` decibels from its full level, and the lane makes up for it.
@@ -632,6 +642,7 @@ impl<S: System> Engine<S> {
             self.lane_gain.leave();
             self.lane_gain.on = Some((pending.virtual_id.clone(), pending.real_id.clone()));
             self.lane_gain.stood = 0.0;
+            self.lane_gain.raised = true;
             return Levelled::Done;
         }
         log::warn!(
@@ -1071,6 +1082,14 @@ impl<S: System> Engine<S> {
         else {
             return false;
         };
+        if self
+            .lane_gain
+            .on
+            .as_ref()
+            .is_some_and(|(_, render)| render == id)
+        {
+            self.lane_gain.raised = false;
+        }
         let wanted = full(now.highest) + device.level;
         let as_low =
             |now: &EndpointLevel| now.loudest() <= wanted + TOLERANCE || now.below() <= INAUDIBLE;
@@ -1125,6 +1144,7 @@ impl<S: System> Engine<S> {
         if let Some(now) = up {
             device.stands = now.below();
             self.store(device);
+            self.lane_gain.raised = true;
             return true;
         }
         log::warn!("output lane: {id} did not take its full level ({written:?}); put back");
@@ -1294,12 +1314,19 @@ impl<S: System> Engine<S> {
         let Some((capture, render)) = self.lane_gain.on.clone() else {
             return;
         };
-        if self.lanes.output.stream.is_none() {
+        if self.lanes.output.stream.is_none()
+            || self.played_straight_while_up(&capture, &render, now)
+        {
             return;
         }
         match self.lane_gain.raising {
             Raising::InSilence if self.lane_gain.silent >= SILENT_BEATS => {
-                let up_to_it = self.may_raise(&capture, &render) && !self.the_original_runs();
+                let held = self
+                    .lane_gain
+                    .straight
+                    .is_some_and(|at| now < at + STRAIGHT_HOLD);
+                let up_to_it =
+                    !held && self.may_raise(&capture, &render) && !self.the_original_runs();
                 if up_to_it {
                     self.lane_gain.make_up = None;
                     self.follow_volume(DeviceDirection::Output);
@@ -1329,6 +1356,40 @@ impl<S: System> Engine<S> {
             }
             _ => {}
         }
+    }
+
+    /// Whether another program plays straight to the levelled device `render` while CrossFX has it
+    /// raised above its level — a call program on Windows' communications default, which the lane
+    /// leaves on the real device — and it has been given back for that: lowered first, then the lane
+    /// makes up, as when a playback default goes there ([`Self::default_goes_to`]). Asked on every
+    /// beat, so heard a beat late at most. It goes up again only in a silence nobody plays to it in,
+    /// and not within [`STRAIGHT_HOLD`].
+    fn played_straight_while_up(&mut self, capture: &str, render: &str, now: Instant) -> bool {
+        let up = self
+            .levelled_device(render)
+            .is_some_and(|device| device.stands > device.level + SAME);
+        let tried = self
+            .lane_gain
+            .straight
+            .is_some_and(|at| now < at + KEEP_EVERY);
+        if !up
+            || !self.lane_gain.raised
+            || self.lane_gain.make_up.is_some()
+            || tried
+            || self.lane_gain.held.is_some()
+            || self.lane_gain.left
+            || self.system.is_played_to(render) != Some(true)
+        {
+            return false;
+        }
+        let label = self.label_of(render);
+        log::info!("output lane: another program plays straight to {label}: it goes down");
+        self.lane_gain.straight = Some(now);
+        self.remember_lane_level();
+        self.lower(render);
+        self.make_up_with_the_slider(capture, render);
+        self.follow_volume(DeviceDirection::Output);
+        true
     }
 
     /// The lane makes up for the real device `render` as it stands; one not to be read may be up.

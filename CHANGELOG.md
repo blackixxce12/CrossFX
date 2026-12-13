@@ -189,6 +189,15 @@ stays readable by 1.1.2: every new key is written only when it is set.
 - **Windows: a Bluetooth microphone was measured before it was awake.** The calibration went on
   after 2.5 seconds with whatever the microphone had sent by then, which may be nothing. It now
   waits five seconds for a signal, as on Linux, and says "no signal" if none comes.
+- **Windows: a call no longer stays louder on a device that "Level" has raised.** CrossFX leaves
+  Windows' default for communications on your own device, so call programs play straight to it;
+  once "Level" had put that device to its full volume, a call came out louder by all that had been
+  levelled, for as long as it lasted. Now, while such a device is up, CrossFX looks five times a
+  second whether another program plays straight to it, and when one does, the device goes down to
+  the volume you hear within a fifth of a second, while what you play through CrossFX stays as loud
+  as it was. The device goes up again no sooner than 30 seconds later, and only in a silence in
+  which nobody else plays to it. "Level" itself works as before. A call that begins with a sound
+  can still be heard at the device's full volume for that fifth of a second.
 
 
 ## [1.1.2] — 2026-12-08

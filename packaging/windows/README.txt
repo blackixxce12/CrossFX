@@ -250,9 +250,14 @@ its full level and lowers the slider of Windows by as much; from then on the sli
 CrossFX then keeps the volume of that device in line with the slider: when you close CrossFX, turn
 its processing off or move the sound to another device, and after a crash, the device first gets the
 volume you hear, and at the next start CrossFX takes over the volume it finds there. While CrossFX
-plays to it, the device itself is at its full level, so a program that plays straight to it is
-louder. "Stop" in Settings > Audio ends this: the device gets the volume you hear, and the slider of
-Windows goes to 100 %. "Leave it" keeps a device as it is until its volume is 50 % or more.
+plays to it, the device itself is at its full level, so a program that plays straight to it would be
+louder; a call does, because CrossFX leaves Windows' default for communications on your own device.
+So CrossFX looks five times a second whether another program plays straight to the device, and when
+one does, the device goes down to the volume you hear within a fifth of a second, while what you
+play through CrossFX stays as loud as it was; it goes up again no sooner than 30 seconds later, in a
+silence in which nobody else plays to it. "Stop" in Settings > Audio ends this: the device gets the
+volume you hear, and the slider of Windows goes to 100 %. "Leave it" keeps a device as it is until
+its volume is 50 % or more.
 Settings > Audio always has a row about it under the list of devices: "Level" there works at any
 volume, as long as the device has more than 1 dB to go; where there is nothing to level, the button
 is grey and the row says why (the device is at its full volume, its volume cannot be read, it is
@@ -639,8 +644,13 @@ CrossFX выбрано то устройство вывода, на которо
 ползунком: когда вы закрываете CrossFX, выключаете в нём обработку или переводите звук на другое
 устройство, а также после сбоя устройство сначала получает ту громкость, которую вы слышите, а при
 следующем запуске CrossFX подхватывает громкость, которая на нём стоит. Пока CrossFX играет на это
-устройство, его собственная громкость полная, поэтому программы, которые играют прямо на нём, звучат
-громче. Кнопка «Прекратить управление» в «Настройки > Аудио» это отменяет: устройство получает
+устройство, его собственная громкость полная, и программа, которая играет прямо на нём, звучала бы
+громче. Так играют звонки: роль устройства связи по умолчанию CrossFX оставляет за вашим
+устройством. Поэтому CrossFX пять раз в секунду смотрит, не играет ли на устройстве другая
+программа, и, как только такая появляется, не позже чем через пятую долю секунды опускает его до
+громкости, которую вы слышите; то, что идёт через CrossFX, звучит по-прежнему. Обратно устройство
+поднимается не раньше чем через 30 секунд и только в тишине, когда на нём больше никто не играет.
+Кнопка «Прекратить управление» в «Настройки > Аудио» это отменяет: устройство получает
 громкость, которую вы слышите, а ползунок Windows встаёт на 100 %. «Оставить так» оставляет
 устройство как есть, пока его громкость не станет 50 % или больше. В «Настройки > Аудио» под списком
 устройств всегда есть строка об этом: «Выровнять» там работает при любой громкости, пока у

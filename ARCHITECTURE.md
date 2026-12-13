@@ -954,9 +954,14 @@ What came of a click is kept for 20 seconds at most, and goes when the row says 
 list above it shows four whole rows of devices (three beside the offer of VB-CABLE) and a scrolled
 list stops on a whole row.
 
-A program that plays straight to a levelled device while the lane plays there is louder by all it was
-raised. A stream that starts while its virtual device's level cannot be read plays at the last level
-known, and reads again on the engine's beat.
+A program that plays straight to a levelled device while the lane plays there would be louder by all
+it was raised; a call does, since the communications default stays on the real device. While the
+lane's levelled device stands raised by CrossFX (`LaneGain::raised`), `played_straight_while_up`
+(`wasapi/levelling.rs`) asks `is_played_to` on every beat of the engine, five times a second, and
+when another process has an active session there the device goes down first and the lane makes up
+(the order `default_goes_to` uses); it is not raised again within `STRAIGHT_HOLD` (30 seconds), and
+then only in a silence in which nobody else plays there. A stream that starts while its virtual
+device's level cannot be read plays at the last level known, and reads again on the engine's beat.
 
 Linux has no such notice: the engine does not follow the real sink's volume.
 

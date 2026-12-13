@@ -465,10 +465,15 @@ CrossFX then keeps that device's volume, and no other device's, in line with Win
 you close CrossFX, turn its processing off or move the sound to another device, and after a crash,
 the device first gets the volume you hear, and at the next start CrossFX takes over the volume it
 finds there. While CrossFX plays to it, the device itself is at its full level, so a program that
-plays straight to it is louder. **Stop** in Settings > Audio ends this: the device gets the volume
-you hear, and Windows' slider goes to 100 %. **Leave it** keeps the device as it is until its volume
-is 50 % or more. Level does nothing while another program plays straight to that device, and says
-so, nor while the original FxSound runs. A Bluetooth headset that sets its volume itself gets **Open
+plays straight to it would be louder; a call does, because CrossFX leaves Windows' default for
+communications on your own device. So CrossFX looks five times a second whether another program
+plays straight to the device, and when one does, the device goes down to the volume you hear within
+a fifth of a second, while what you play through CrossFX stays as loud as it was; it goes up again
+no sooner than 30 seconds later, in a silence in which nobody else plays to it. **Stop** in
+Settings > Audio ends this: the device gets the volume you hear, and Windows' slider goes to 100 %.
+**Leave it** keeps the device as it is until its volume is 50 % or more. Level does nothing while
+another program plays straight to that device, and says so, nor while the original FxSound runs. A
+Bluetooth headset that sets its volume itself gets **Open
 Windows settings** in place of Level, because Windows does not know how loud such a headset really
 plays. Linux has no such notice.
 
