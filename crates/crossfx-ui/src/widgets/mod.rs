@@ -6,6 +6,7 @@
 //! testing through `Ui::interact`, which is also what lets CrossFX keep the original's absolute
 //! pixel layout instead of reflowing it.
 
+mod cadence;
 pub mod combo;
 pub mod equalizer;
 pub mod icon_button;
@@ -14,9 +15,10 @@ pub mod slider;
 pub mod visualizer;
 pub mod wordmark;
 
+pub use cadence::Refresh;
 pub use combo::FxComboBox;
 pub use equalizer::{EqInteraction, EqLayout, EqualizerWidget};
 pub use icon_button::IconButton;
 pub use power_button::PowerButton;
 pub use slider::{Fidelity, FxSlider, Track};
-pub use visualizer::{VisualizerAnimation, VisualizerWidget};
+pub use visualizer::{FrameStart, VisualizerAnimation, VisualizerWidget};

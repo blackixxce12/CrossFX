@@ -479,3 +479,6 @@ countries: ba
 "%s sets its volume itself." = "Uređaj „%s“ sam upravlja svojom glasnoćom."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Za obradu mikrofona CrossFX-u je potreban virtuelni kabl, na primjer VB-CABLE."
 "Heard with the neighbouring bands: %s dB" = "Čuje se sa susjednim opsezima: %s dB"
+"The microphone's signal has changed: calibrate again" = "Signal mikrofona se promijenio: kalibrišite ponovo"
+"Noise suppression: %s (set in Settings)" = "Potiskivanje šuma: %s (zadano u Podešavanjima)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Tokom mjerenja na računaru se reproducirao zvuk. Pauzirajte ga i ponovo izmjerite."

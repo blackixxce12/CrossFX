@@ -684,8 +684,18 @@ pub struct Meters {
     pub capture_sum_squares: f64,
     /// Largest `|x|` since the reset.
     pub capture_peak: f32,
-    /// Samples with `|x| >= 0.999` since the reset.
+    /// Clipped samples since the reset, on the signal as the device delivered it: those with
+    /// `|x| >= 0.999`, and those in the flat tops of a wave cut off below that.
     pub capture_clipped: u64,
+    /// The share of the energy since the reset that is rumble, 42 to 133 Hz, `0.0..=1.0`.
+    pub capture_low_share: f32,
+    /// Whether most of what `capture_low_share` counted had come through an echo canceller's
+    /// high-pass first (AEC3's, about 80 Hz, on the Windows microphone lane), which leaves less
+    /// of a room's rumble to count: the wizard holds such a share to a lower limit.
+    pub capture_low_cancelled: bool,
+    /// The peak of what the echo canceller hears the computer play, held and decaying, linear;
+    /// zero where the lane has none of its own in front of the chain. Not since the reset.
+    pub far_end_peak: f32,
     /// The quietest ten-millisecond block since the reset, RMS in dBFS, blocks of digital zeros
     /// left out; −100 until a block with anything in it has closed. The calibration wizard's
     /// floor: unlike `noise_floor_db` it starts afresh with the phase, so a room is not read
@@ -721,6 +731,9 @@ impl Default for Meters {
             capture_sum_squares: 0.0,
             capture_peak: 0.0,
             capture_clipped: 0,
+            capture_low_share: 0.0,
+            capture_low_cancelled: false,
+            far_end_peak: 0.0,
             capture_floor_db: 0.0,
         }
     }
@@ -1205,6 +1218,9 @@ pub enum AudioToUi {
     /// ([`crate::quiet_output`]). Windows only. Sent whenever it changes;
     /// `None` once the lane no longer plays there.
     RealOutput(Option<crate::silent_output::RealOutput>),
+    /// What is known of the microphone the input lane is attached to, whenever it changes; `None`
+    /// without one. Windows only.
+    Microphone(Option<MicrophoneFacts>),
     /// How a [`UiToAudio::LevelOutput`] or [`UiToAudio::StopLevelling`] ended, and the real device's label (Windows only).
     Levelled {
         label: String,
@@ -1214,6 +1230,21 @@ pub enum AudioToUi {
     /// lanes stand on ([`crate::enhancers`]; Windows only). Sent whenever either changes, and when a
     /// read that was asked for is back.
     DeviceEffects(crate::enhancers::DeviceEffects),
+}
+
+/// What the endpoint of the input lane's microphone says ([`AudioToUi::Microphone`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MicrophoneFacts {
+    /// Its name among the devices ([`crate::AudioDevice::name`]).
+    pub node_name: String,
+    /// On a Bluetooth link.
+    pub bluetooth: bool,
+    /// The array in a laptop's lid or a tablet.
+    pub built_in: bool,
+    /// Whether its last stream was captured RAW; `None` before the first.
+    pub raw: Option<bool>,
+    /// Its level in Windows, in whole decibels; `None` when it cannot be read.
+    pub level_db: Option<f32>,
 }
 
 /// What the Windows microphone lane's echo canceller found ([`AudioToUi::EchoCancelStats`]).

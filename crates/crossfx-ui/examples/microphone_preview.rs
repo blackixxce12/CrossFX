@@ -109,6 +109,8 @@ fn demo_state() -> SettingsState {
             unix_time: 1_790_121_600,
             preset: format!("Calibrated — {DEVICE}"),
             device: "alsa_input.usb-fifine".to_owned(),
+            capture_raw: None,
+            device_level_db: None,
             extra: Default::default(),
         }),
         ..Settings::default()

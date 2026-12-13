@@ -277,6 +277,7 @@ fn process_input(
         .map(|s| f32::from(*s) / 32768.0)
         .collect();
     for block in floats.chunks_mut(BLOCK * channels) {
+        engine.watch_capture(block, channels);
         engine.process(block, channels);
     }
 

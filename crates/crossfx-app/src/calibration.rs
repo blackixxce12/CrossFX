@@ -14,18 +14,20 @@
 //! the input lane's capture is passive while nobody records from CrossFX (Input), and a Bluetooth
 //! headset only switches to its microphone profile when something does. Nothing is measured until
 //! the lane is attached to a microphone and processing, and delivers something other than digital
-//! zeros: a headset carries them until its profile switch has finished, on Windows too, where
-//! nothing here says which microphone is a Bluetooth one. Five seconds without a microphone or
+//! zeros: a headset carries them until its profile switch has finished. Five seconds without a microphone or
 //! without buffers is a failure that says what was missing. Five seconds of zeros are one for a
 //! microphone known to be a Bluetooth one; any other may have a hardware gate, and is measured after
 //! two and a half ([`ZEROS_WAIT`]).
 //!
 //! **Measuring.** Each timed phase zeroes the input lane's capture accumulators on entry
-//! ([`Command::ResetCaptureStats`]) and reads them on exit — frames, sum of squares, peak and
-//! clipped samples, all taken *before* the voice chain, so the preset running now does not colour
-//! the measurement. The silence phase's floor is its quietest ten-millisecond block, digital zeros
-//! left out, which the lane also restarts on each reset; the phase also averages the lane's
-//! spectrum for the high-pass choice.
+//! ([`Command::ResetCaptureStats`]) and reads them on exit — frames, sum of squares, peak, the
+//! share of rumble and clipped samples, all taken *before* the voice chain, so the preset running
+//! now does not colour the measurement. The silence phase's floor is its quietest ten-millisecond
+//! block, digital zeros left out, which the lane also restarts on each reset.
+//!
+//! **Playback.** Sound from the speakers during the silence or the speech is measured as the room or
+//! the voice. The wizard says so when it noticed some ([`Advice::Playing`]), and never stops for it:
+//! the host only knows what the computer plays, not what the microphone hears of it.
 //!
 //! **Release.** The microphone is let go as soon as nothing more is to be measured: on the way to
 //! Analysing, on every failure, and on Cancel, whatever the phase. [`CalibrationState`] keeps the
@@ -48,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use crossfx_core::i18n::{tr, tr_args};
 use crossfx_core::messages::Meters;
-use crossfx_core::{DenoiseLevel, Detection, NUM_SPECTRUM_BARS, limits};
+use crossfx_core::{DenoiseLevel, Detection, limits};
 use crossfx_preset::input::{Compressor, DeEsser, Denoise, Gate, InputPreset};
 use crossfx_ui::dialogs::{CalibrationPhase, CalibrationResultView, CalibrationView};
 
@@ -88,10 +90,25 @@ pub const SPEECH_MARGIN_DB: f32 = 6.0;
 /// The share of the loud phase's samples that may clip before the ceiling comes down (0.1 %).
 pub const CLIPPING_LIMIT: f32 = 0.001;
 
-/// The share of the silence's energy the two lowest spectrum bands (42–133 Hz) may carry before
-/// the high-pass goes up to 120 Hz: more than this is rumble — a desk, a fan, traffic — that an
-/// 80 Hz corner lets through.
-pub const LOW_BAND_LIMIT: f32 = 0.30;
+/// The share of the silence's energy that may lie between 42 and 133 Hz before the high-pass goes
+/// up to 120 Hz: more than this is rumble — a desk, a fan, traffic — that an 80 Hz corner lets
+/// through. A room's own noise (pink) has a fifth of its energy there; a hum 8 dB under it brings
+/// it here. Where Windows' echo canceller stands in front, [`LOW_BAND_LIMIT_BEHIND_CANCELLER`]
+/// holds instead. The reference cases are `crossfx_dsp`'s (`input::capture`).
+pub const LOW_BAND_LIMIT: f32 = 0.25;
+
+/// [`LOW_BAND_LIMIT`] for a silence heard behind the echo canceller of the Windows microphone
+/// lane, the default there: its high-pass (AEC3's) has taken most of 42 to 80 Hz out first, so a
+/// room reads half its share (0.09) and a fan's 100 Hz hum 6 dB over it 0.27 instead of 0.33. A
+/// 50 Hz hum is gone by then, and needs no higher corner.
+pub const LOW_BAND_LIMIT_BEHIND_CANCELLER: f32 = 0.18;
+
+/// How long something has to play in the silence or in the speech before the wizard mentions it.
+/// A notification's sound is shorter, and the quietest block is deaf to it.
+pub const PLAYING_LIMIT: Duration = Duration::from_millis(700);
+
+/// The most one look at the lane counts for of [`PLAYING_LIMIT`]: the window may have stood still.
+const PLAYING_STEP: Duration = Duration::from_millis(100);
 
 /// The speech level a calibrated preset aims for after its compressor, dBFS RMS.
 pub const TARGET_RMS_DB: f32 = -18.0;
@@ -135,6 +152,18 @@ fn shipped_highpass_hz(name: &str) -> f32 {
 // What the host tells the machine, and what the machine asks of the host
 // =============================================================================================
 
+/// What the device says it is, where that decides which shipped preset fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MicrophoneKind {
+    /// A microphone, and no more is known: the measurement decides.
+    #[default]
+    Unknown,
+    /// On a headset, near the mouth.
+    Headset,
+    /// In the computer's own case, an arm's length away.
+    BuiltIn,
+}
+
 /// A microphone as the input lane is attached to it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Microphone {
@@ -142,18 +171,31 @@ pub struct Microphone {
     pub node_name: String,
     /// `node.description`: what the wizard shows and the preset is named after.
     pub description: String,
+    /// Windows' endpoint is on a Bluetooth link. Read [`Self::is_bluetooth`].
+    pub bluetooth: bool,
+    pub kind: MicrophoneKind,
 }
 
 impl Microphone {
-    /// Whether this is a Bluetooth microphone: a node the bluez5 plugin or WirePlumber's loopback
-    /// in front of it made (`bluez_input.<address>…`, and PulseAudio's `bluez_source.…`).
-    ///
-    /// By name, because the device list carries no bus: both generations of WirePlumber name the
-    /// node this way, and the name is the one property every Bluetooth microphone has.
+    /// Whether this is a Bluetooth microphone: on Windows by its endpoint's bus, on Linux by its
+    /// name, a node the bluez5 plugin or WirePlumber's loopback in front of it made
+    /// (`bluez_input.<address>…`, and PulseAudio's `bluez_source.…`). Both generations of
+    /// WirePlumber name the node this way, and the name is the one property every Bluetooth
+    /// microphone has.
     #[must_use]
     pub fn is_bluetooth(&self) -> bool {
-        self.node_name.starts_with("bluez_")
+        self.bluetooth || self.node_name.starts_with("bluez_")
     }
+}
+
+/// How the microphone is captured, for the record: a preset calibrated on one capture does not fit
+/// another (`CalibrationRecord::capture_changed`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Capture {
+    /// Without Windows' own processing; `None` on Linux.
+    pub raw: Option<bool>,
+    /// The device's level in the system, dB; `None` where it is not known.
+    pub level_db: Option<f32>,
 }
 
 /// The input lane as the host sees it at one moment.
@@ -162,12 +204,20 @@ pub struct Lane<'a> {
     /// What the lane is attached to — `node.name` and description — or `None` while it has no
     /// microphone.
     pub microphone: Option<(&'a str, &'a str)>,
+    /// What else is known of that microphone.
+    pub bluetooth: bool,
+    pub kind: MicrophoneKind,
+    pub capture: Capture,
     /// Whether the engine says buffers are flowing through the lane.
     pub processing: bool,
     /// The lane's channel count, for the share of *samples* that clipped.
     pub channels: u16,
     /// The lane's latest meters.
     pub meters: &'a Meters,
+    /// The computer plays something the microphone can hear.
+    pub playing: bool,
+    /// The noise suppression the settings pin, whatever the preset says.
+    pub pinned_denoise: Option<DenoiseLevel>,
 }
 
 impl Lane<'_> {
@@ -180,6 +230,8 @@ impl Lane<'_> {
         self.microphone.map(|(node, description)| Microphone {
             node_name: node.to_owned(),
             description: description.to_owned(),
+            bluetooth: self.bluetooth,
+            kind: self.kind,
         })
     }
 }
@@ -236,8 +288,12 @@ pub struct Reading {
     pub rms_db: f32,
     /// Largest sample, dBFS, never under [`SILENT_DB`].
     pub peak_db: f32,
-    /// Samples (not frames) at full scale.
+    /// Clipped samples (not frames).
     pub clipped: u64,
+    /// The share of the energy that is rumble, `0.0..=1.0`.
+    pub low_share: f32,
+    /// Whether that share was heard behind the echo canceller's high-pass.
+    pub low_cancelled: bool,
     /// The phase's quietest ten-millisecond block with anything in it, RMS in dBFS; −100 when
     /// every block was digital zeros.
     pub quietest_db: f32,
@@ -257,6 +313,8 @@ impl Reading {
             rms_db,
             peak_db: amplitude_db(meters.capture_peak),
             clipped: meters.capture_clipped,
+            low_share: meters.capture_low_share,
+            low_cancelled: meters.capture_low_cancelled,
             quietest_db: meters.capture_floor_db,
         }
     }
@@ -297,47 +355,6 @@ pub fn floor_db(silence: &Reading) -> f32 {
         .min(silence.rms_db)
 }
 
-/// The two lowest spectrum bands' share of the energy, from the lane's spectrum summed over the
-/// silence phase.
-///
-/// The spectrum is the visualizer's: each band's level is warped for the look of the bars
-/// (`crossfx_dsp::spectrum::BAND_WARP`), so the warp is divided out before the bands are
-/// compared. It is also taken after the voice chain, so a high-pass the running preset already
-/// has hides some of the rumble it would measure; what it reports is the rumble still getting
-/// through.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct LowBands {
-    energy: [f64; NUM_SPECTRUM_BARS],
-}
-
-impl LowBands {
-    /// Add one reading of the spectrum.
-    pub fn add(&mut self, spectrum: &[f32; NUM_SPECTRUM_BARS]) {
-        for ((sum, level), warp) in self
-            .energy
-            .iter_mut()
-            .zip(spectrum)
-            .zip(crossfx_dsp::spectrum::BAND_WARP)
-        {
-            if level.is_finite() {
-                let unwarped = f64::from(*level) / f64::from(warp);
-                *sum += unwarped * unwarped;
-            }
-        }
-    }
-
-    /// The share of the two lowest bands, `0.0..=1.0`; zero when nothing was heard at all.
-    #[must_use]
-    pub fn share(&self) -> f32 {
-        let total: f64 = self.energy.iter().sum();
-        if total > 0.0 && total.is_finite() {
-            ((self.energy[0] + self.energy[1]) / total) as f32
-        } else {
-            0.0
-        }
-    }
-}
-
 /// Everything a calibration measured.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Measurement {
@@ -345,8 +362,11 @@ pub struct Measurement {
     pub floor_db: f32,
     /// The silence phase's RMS, dBFS.
     pub silence_rms_db: f32,
-    /// The two lowest bands' share of the silence ([`LowBands::share`]).
+    /// The share of the silence that is rumble ([`LOW_BAND_LIMIT`]).
     pub low_band_share: f32,
+    /// Whether the silence was heard behind the echo canceller's high-pass
+    /// ([`LOW_BAND_LIMIT_BEHIND_CANCELLER`]).
+    pub low_band_cancelled: bool,
     /// The speech phase's RMS, pauses and all, dBFS.
     pub speech_rms_db: f32,
     /// The speech phase's peak, dBFS.
@@ -366,6 +386,8 @@ pub enum Advice {
     Distorted,
     /// No speech was heard, at a level so low that it may have been there.
     NothingHeard,
+    /// The computer played something during the silence or the speech.
+    Playing,
 }
 
 impl Advice {
@@ -384,13 +406,26 @@ impl Advice {
             Self::NothingHeard => {
                 "If you did speak, raise the microphone's level in the sound settings and try again."
             }
+            Self::Playing => {
+                "Sound was playing on the computer during the measurement. Pause it and measure \
+                 again."
+            }
         })
     }
 
-    /// What a finished run calls for. Distortion goes first: a microphone that clips must not be
-    /// turned up, however quiet the normal speech was.
-    fn on_result(m: &Measurement) -> Option<Self> {
-        if m.clipped_ratio > CLIPPING_LIMIT {
+    /// Whether the microphone's page in the system's settings is where it is put right.
+    #[must_use]
+    pub const fn is_about_the_level(self) -> bool {
+        !matches!(self, Self::Playing)
+    }
+
+    /// What a finished run calls for. Playback goes first: the other numbers may be its own. Then
+    /// distortion: a microphone that clips must not be turned up, however quiet the normal speech
+    /// was.
+    fn on_result(m: &Measurement, played: bool) -> Option<Self> {
+        if played {
+            Some(Self::Playing)
+        } else if m.clipped_ratio > CLIPPING_LIMIT {
             Some(Self::Distorted)
         } else {
             is_too_quiet(m.speech_rms_db).then_some(Self::TooQuiet)
@@ -409,6 +444,18 @@ fn is_too_quiet(speech_db: f32) -> bool {
     wanted_makeup_db(speech_db) - MAKEUP_LIMIT_DB >= MISSING_MAKEUP_DB
 }
 
+/// What a noise suppression level surely takes off a steady room before the gate hears it, dB. The
+/// least measured on the voice chain with white, pink and fan noise at −30 to −60 dBFS, its worst
+/// tenth of a second; on most noise it is far more.
+const fn sure_suppression_db(level: DenoiseLevel) -> f32 {
+    match level {
+        DenoiseLevel::Off => 0.0,
+        DenoiseLevel::Light => 3.0,
+        DenoiseLevel::Medium => 5.0,
+        DenoiseLevel::Strong => 8.0,
+    }
+}
+
 /// What the wizard suggests, with the formulas of design §8.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recommendation {
@@ -424,45 +471,72 @@ pub struct Recommendation {
     pub wanted_makeup_db: f32,
     pub ceiling_db: f32,
     pub denoise: DenoiseLevel,
+    /// The level the settings pin: what runs, and what the result shows, in place of
+    /// [`Self::denoise`], which the preset keeps for the day the pin goes.
+    pub pinned_denoise: Option<DenoiseLevel>,
 }
 
 impl Recommendation {
-    /// Work out the recommendation from what was measured.
+    /// Work out the recommendation from what was measured on a microphone of `kind`, with the
+    /// noise suppression `pinned_denoise` pins in the settings.
     ///
     /// Whole decibels, since a person reads the preset file: the gate rounded *up*, so it never
     /// comes nearer the floor than the four decibels the formula promises, the rest to the
     /// nearest. Each number is then held to the range the voice chain accepts.
     #[must_use]
-    pub fn from_measurement(m: &Measurement) -> Self {
+    pub fn from_measurement(
+        m: &Measurement,
+        kind: MicrophoneKind,
+        pinned_denoise: Option<DenoiseLevel>,
+    ) -> Self {
         let floor = m.floor_db;
         let speech = m.speech_rms_db;
         // The room under the voice, not under full scale: the makeup lifts the two together.
         let room = floor + (REFERENCE_SPEECH_DB - speech);
 
-        // A boom a few centimetres from the mouth has a low crest: the proximity effect fills the
-        // pauses and the peaks never get far over the average.
-        let preset = if m.speech_peak_db - speech < 10.0 {
-            HEADSET
-        } else if room > -45.0 {
-            LAPTOP_MIC
+        let preset = match kind {
+            MicrophoneKind::Headset => HEADSET,
+            MicrophoneKind::BuiltIn => LAPTOP_MIC,
+            // A boom a few centimetres from the mouth has a low crest: the proximity effect fills
+            // the pauses and the peaks never get far over the average.
+            MicrophoneKind::Unknown if m.speech_peak_db - speech < 10.0 => HEADSET,
+            MicrophoneKind::Unknown if room > -45.0 => LAPTOP_MIC,
+            MicrophoneKind::Unknown => CLEAN_VOICE,
+        };
+
+        let denoise = if room < -60.0 {
+            DenoiseLevel::Off
+        } else if room < -50.0 {
+            DenoiseLevel::Light
+        } else if room < -40.0 {
+            DenoiseLevel::Medium
         } else {
-            CLEAN_VOICE
+            DenoiseLevel::Strong
         };
 
         // 120 Hz when the silence is mostly rumble, the 80 Hz every voice gets otherwise, and
         // never under the preset's own.
-        let measured_hz: f32 = if m.low_band_share > LOW_BAND_LIMIT {
+        let limit = if m.low_band_cancelled {
+            LOW_BAND_LIMIT_BEHIND_CANCELLER
+        } else {
+            LOW_BAND_LIMIT
+        };
+        let measured_hz: f32 = if m.low_band_share > limit {
             120.0
         } else {
             80.0
         };
         let highpass_hz = measured_hz.max(shipped_highpass_hz(preset));
 
-        // clamp(floor + 8, floor + 4, speech − 12): eight over the floor, backed off to twelve
-        // under speech for a quiet talker, but never within four of the floor — a gate that
-        // opens on the room is worse than one that clips a soft syllable. `f32::clamp` would
-        // panic where the bounds cross, which is exactly the close case; the lower bound wins.
-        let gate = (floor + 8.0).min(speech - 12.0).max(floor + 4.0);
+        // Eight over the floor, backed off to twelve under speech for a quiet talker, but never
+        // within four of the room as the gate hears it, which is behind the noise suppression: a
+        // gate that opens on the room is worse than one that clips a soft syllable. With a pinned
+        // level the weaker of the two counts, so that the gate still fits when the pin goes.
+        let pinned = pinned_denoise.unwrap_or(denoise);
+        let suppressed = sure_suppression_db(denoise).min(sure_suppression_db(pinned));
+        let gate = (floor + 8.0)
+            .min(speech - 12.0)
+            .max(floor - suppressed + 4.0);
         let gate_threshold_db = clamp_to(gate.ceil(), &limits::GATE_THRESHOLD_DB);
 
         let compressor_threshold_db =
@@ -478,16 +552,6 @@ impl Recommendation {
             -3.0
         };
 
-        let denoise = if room < -60.0 {
-            DenoiseLevel::Off
-        } else if room < -50.0 {
-            DenoiseLevel::Light
-        } else if room < -40.0 {
-            DenoiseLevel::Medium
-        } else {
-            DenoiseLevel::Strong
-        };
-
         Self {
             preset,
             highpass_hz,
@@ -498,6 +562,7 @@ impl Recommendation {
             wanted_makeup_db,
             ceiling_db,
             denoise,
+            pinned_denoise,
         }
     }
 
@@ -560,14 +625,23 @@ impl Recommendation {
             });
         }
         preset.rnnoise = self.denoise != DenoiseLevel::Off;
-        preset.vad_gate |= preset.rnnoise;
+        preset.vad_gate |= preset.rnnoise
+            || self
+                .pinned_denoise
+                .is_some_and(|level| level != DenoiseLevel::Off);
         preset
     }
 
     /// The recommendation as the wizard lists it, one translated line per setting.
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
-        let denoise = tr(self.denoise.label());
+        let denoise = match self.pinned_denoise {
+            Some(level) => tr_args(
+                "Noise suppression: %s (set in Settings)",
+                &[&tr(level.label())],
+            ),
+            None => tr_args("Noise suppression: %s", &[&tr(self.denoise.label())]),
+        };
         vec![
             tr_args("High-pass %s", &[&format!("{:.0} Hz", self.highpass_hz)]),
             tr_args("Gate %s", &[&signed_db(self.gate_threshold_db)]),
@@ -580,7 +654,7 @@ impl Recommendation {
             ),
             tr_args("Makeup gain %s", &[&signed_db(self.makeup_db)]),
             tr_args("Ceiling %s", &[&signed_db(self.ceiling_db)]),
-            tr_args("Noise suppression: %s", &[&denoise]),
+            denoise,
         ]
     }
 }
@@ -633,13 +707,17 @@ pub struct Calibration {
     pub microphone: Microphone,
     pub measurement: Measurement,
     pub recommendation: Recommendation,
+    /// How the microphone was captured.
+    pub capture: Capture,
+    /// The computer played something meanwhile.
+    pub played: bool,
 }
 
 impl Calibration {
     /// What only the user can put right, if anything.
     #[must_use]
     pub fn advice(&self) -> Option<Advice> {
-        Advice::on_result(&self.measurement)
+        Advice::on_result(&self.measurement, self.played)
     }
 
     /// The result table and the recommendation's lines, for the wizard.
@@ -710,9 +788,16 @@ pub struct CalibrationState {
     silence: Option<Reading>,
     speech: Option<Reading>,
     loud: Option<Reading>,
-    low_bands: LowBands,
-    /// The lane's channel count during the loud phase.
+    /// How long something has played in this phase, as of the last look at the lane, and whether
+    /// it was long enough to say so in this one or an earlier one.
+    playing_for: Duration,
+    looked_at: Instant,
+    played: bool,
+    /// The lane at the end of the loud phase: its channel count, how it captures, and the noise
+    /// suppression the settings pin.
     channels: u16,
+    capture: Capture,
+    pinned_denoise: Option<DenoiseLevel>,
     result: Option<Calibration>,
     failure: Option<Failure>,
 }
@@ -731,8 +816,12 @@ impl CalibrationState {
             silence: None,
             speech: None,
             loud: None,
-            low_bands: LowBands::default(),
+            playing_for: Duration::ZERO,
+            looked_at: now,
+            played: false,
             channels: 1,
+            capture: Capture::default(),
+            pinned_denoise: None,
             result: None,
             failure: None,
         }
@@ -777,11 +866,15 @@ impl CalibrationState {
     /// What to tell the user to do about the microphone itself, on the result or with the failure.
     ///
     /// A run that heard no speech says so only where the speech phase was as low as a microphone
-    /// too quiet to calibrate: speech that a loud room drowned is not helped by more level.
+    /// too quiet to calibrate: speech that a loud room drowned is not helped by more level, and one
+    /// that the computer's own sound drowned, by silence.
     #[must_use]
     pub fn advice(&self) -> Option<Advice> {
         match self.stage {
             Stage::Result => self.result.as_ref().and_then(Calibration::advice),
+            Stage::Failed if self.failure == Some(Failure::NoSpeech) && self.played => {
+                Some(Advice::Playing)
+            }
             Stage::Failed if self.failure == Some(Failure::NoSpeech) => self
                 .speech
                 .is_some_and(|speech| is_too_quiet(speech.rms_db))
@@ -812,7 +905,7 @@ impl CalibrationState {
         self.silence = None;
         self.speech = None;
         self.loud = None;
-        self.low_bands = LowBands::default();
+        self.played = false;
         self.result = None;
         self.failure = None;
         self.enter(Stage::Waking, now);
@@ -851,11 +944,9 @@ impl CalibrationState {
                     if node != self.microphone.node_name {
                         // What was heard, and the advice about it, were the other one's.
                         self.speech = None;
+                        self.played = false;
                     }
-                    self.microphone = Microphone {
-                        node_name: node.to_owned(),
-                        description: description.to_owned(),
-                    };
+                    self.microphone = lane.microphone().unwrap_or_default();
                 }
                 Vec::new()
             }
@@ -868,9 +959,9 @@ impl CalibrationState {
                     // hands-free profile, and carries digital zeros until it has: a silence phase
                     // begun then averaged a second or two of them into the room and read the
                     // floor up to eleven decibels low. It begins with the first sound instead,
-                    // on every microphone: on Windows nothing here says which is Bluetooth. One
-                    // not known to be may have a hardware gate, whose zeros are a silent room:
-                    // it is measured all the same once its shorter wait is over.
+                    // on every microphone. One that is not a Bluetooth one may have a hardware
+                    // gate, whose zeros are a silent room: it is measured all the same once its
+                    // shorter wait is over.
                     let sounding = lane.meters.input_rms_db > DIGITAL_SILENCE_DB;
                     if !sounding {
                         let bluetooth = microphone.is_bluetooth();
@@ -910,8 +1001,11 @@ impl CalibrationState {
         if !lane.is_on(&self.microphone) {
             return self.fail(Failure::MicrophoneChanged);
         }
-        if self.stage == Stage::Silence && lane.processing {
-            self.low_bands.add(&lane.meters.spectrum);
+        let since_last = now.saturating_duration_since(self.looked_at);
+        self.looked_at = now;
+        if self.stage != Stage::Loud && lane.playing {
+            self.playing_for += since_last.min(PLAYING_STEP);
+            self.played |= self.playing_for >= PLAYING_LIMIT;
         }
         let length = Duration::from_secs_f32(self.phase().seconds());
         if elapsed < length {
@@ -949,6 +1043,8 @@ impl CalibrationState {
             _ => {
                 self.loud = Some(reading);
                 self.channels = lane.channels.max(1);
+                self.capture = lane.capture;
+                self.pinned_denoise = lane.pinned_denoise;
                 self.enter(Stage::Analysing, now);
                 // Nothing more to listen to.
                 self.release()
@@ -967,15 +1063,22 @@ impl CalibrationState {
         let measurement = Measurement {
             floor_db: floor_db(&silence),
             silence_rms_db: silence.rms_db,
-            low_band_share: self.low_bands.share(),
+            low_band_share: silence.low_share,
+            low_band_cancelled: silence.low_cancelled,
             speech_rms_db: speech.rms_db,
             speech_peak_db: speech.peak_db,
             clipped_ratio: (loud.clipped as f64 / samples as f64).clamp(0.0, 1.0) as f32,
         };
         self.result = Some(Calibration {
             microphone: self.microphone.clone(),
-            recommendation: Recommendation::from_measurement(&measurement),
+            recommendation: Recommendation::from_measurement(
+                &measurement,
+                self.microphone.kind,
+                self.pinned_denoise,
+            ),
             measurement,
+            capture: self.capture,
+            played: self.played,
         });
         self.enter(Stage::Result, now);
     }
@@ -983,6 +1086,8 @@ impl CalibrationState {
     fn enter(&mut self, stage: Stage, now: Instant) {
         self.stage = stage;
         self.since = now;
+        self.playing_for = Duration::ZERO;
+        self.looked_at = now;
     }
 
     /// Stop with `failure`, letting go of the microphone.
@@ -1080,9 +1185,14 @@ mod tests {
     fn lane<'a>(microphone: Option<(&'a str, &'a str)>, meters: &'a Meters) -> Lane<'a> {
         Lane {
             microphone,
+            bluetooth: false,
+            kind: MicrophoneKind::Unknown,
+            capture: Capture::default(),
             processing: true,
             channels: 1,
             meters,
+            playing: false,
+            pinned_denoise: None,
         }
     }
 
@@ -1123,6 +1233,7 @@ mod tests {
             floor_db,
             silence_rms_db: floor_db + 2.0,
             low_band_share: 0.1,
+            low_band_cancelled: false,
             speech_rms_db,
             speech_peak_db,
             clipped_ratio: 0.0,
@@ -1130,7 +1241,7 @@ mod tests {
     }
 
     fn recommend(m: &Measurement) -> Recommendation {
-        Recommendation::from_measurement(m)
+        Recommendation::from_measurement(m, MicrophoneKind::Unknown, None)
     }
 
     // ---- the run ----------------------------------------------------------------------------
@@ -1249,10 +1360,8 @@ mod tests {
             let mut wizard = CalibrationState::open(&lane(Some(MIC), &idle), t0);
             assert_eq!(wizard.start(t0), [Command::KeepInputAwake(true)]);
             let asleep = Lane {
-                microphone,
                 processing: false,
-                channels: 1,
-                meters: &idle,
+                ..lane(microphone, &idle)
             };
             assert!(
                 wizard.tick(at(t0, 4.9), &asleep).is_empty(),
@@ -1531,10 +1640,11 @@ mod tests {
     #[test]
     fn the_advice_is_about_six_missing_decibels_or_a_clipped_loud_phase() {
         let with = |speech: f32, clipped_ratio: f32| {
-            Advice::on_result(&Measurement {
+            let m = Measurement {
                 clipped_ratio,
                 ..measured(-70.0, speech, speech + 20.0)
-            })
+            };
+            Advice::on_result(&m, false)
         };
         // −32 needs the whole +18, −37.9 almost six more.
         for speech in [-10.0, -28.0, -32.0, -37.9] {
@@ -1622,10 +1732,8 @@ mod tests {
             Stage::Failed => {
                 commands.extend(wizard.start(t0));
                 let asleep = Lane {
-                    microphone: None,
                     processing: false,
-                    channels: 1,
-                    meters: &idle,
+                    ..lane(None, &idle)
                 };
                 commands.extend(wizard.tick(at(t0, 5.0), &asleep));
                 return (wizard, commands);
@@ -1761,8 +1869,7 @@ mod tests {
     #[test]
     fn rumble_in_the_silence_moves_the_high_pass_to_120_hz() {
         let mut room = quiet_room();
-        // As the visualizer shows it: the two lowest bands, warped down by 0.6, still well up.
-        room.spectrum = [0.3, 0.3, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05, 0.05];
+        room.capture_low_share = 0.35;
         let (wizard, _) = run(MIC, &room, &talking(), &shouting());
         let result = wizard.result().expect("a result");
         assert!(result.measurement.low_band_share > LOW_BAND_LIMIT);
@@ -1809,16 +1916,19 @@ mod tests {
             -55.0
         );
         // Speech close to the floor: never nearer the floor than four, even where the two bounds
-        // cross.
-        assert_eq!(
-            recommend(&measured(-60.0, -52.0, -40.0)).gate_threshold_db,
-            -56.0
-        );
+        // cross. Strong suppression takes eight off the floor first.
+        let close = |floor| {
+            let m = measured(floor, -52.0, -40.0);
+            let pinned = |level| {
+                Recommendation::from_measurement(&m, MicrophoneKind::Unknown, level)
+                    .gate_threshold_db
+            };
+            (pinned(Some(DenoiseLevel::Off)), pinned(None))
+        };
+        assert_eq!(close(-60.0), (-56.0, -64.0));
         // Rounded up to a whole decibel, so the four are kept.
-        assert_eq!(
-            recommend(&measured(-60.4, -52.0, -40.0)).gate_threshold_db,
-            -56.0
-        );
+        assert_eq!(close(-60.4), (-56.0, -64.0));
+        assert_eq!(close(-57.4), (-53.0, -61.0));
         // And held to what the gate accepts.
         assert_eq!(
             recommend(&measured(-120.0, -30.0, -10.0)).gate_threshold_db,
@@ -1902,7 +2012,8 @@ mod tests {
                     (denoise, preset),
                     "{floor} under {speech} at {gain:+} dB"
                 );
-                assert!(r.gate_threshold_db >= floor + gain + 4.0);
+                let heard = floor + gain - sure_suppression_db(denoise);
+                assert!(r.gate_threshold_db >= heard + 4.0);
                 assert!(r.makeup_db.abs() <= MAKEUP_LIMIT_DB);
                 wanted.push(r.wanted_makeup_db);
             }
@@ -1987,12 +2098,36 @@ mod tests {
     }
 
     #[test]
-    fn the_high_pass_goes_to_120_hz_only_past_thirty_percent_of_the_silence_in_the_lowest_bands() {
+    fn the_high_pass_goes_to_120_hz_only_past_a_quarter_of_rumble_in_the_silence() {
         let mut m = measured(-60.0, -25.0, -5.0);
-        m.low_band_share = 0.30;
+        m.low_band_share = 0.25;
         assert_eq!(recommend(&m).highpass_hz, 80.0);
-        m.low_band_share = 0.31;
+        m.low_band_share = 0.26;
         assert_eq!(recommend(&m).highpass_hz, 120.0);
+    }
+
+    #[test]
+    fn behind_the_echo_canceller_a_lower_share_of_rumble_moves_the_high_pass() {
+        // pa1: a fan's hum on Windows, whose canceller's high-pass has taken part of it first.
+        let mut m = measured(-60.0, -25.0, -5.0);
+        m.low_band_cancelled = true;
+        m.low_band_share = 0.18;
+        assert_eq!(recommend(&m).highpass_hz, 80.0);
+        m.low_band_share = 0.27;
+        assert_eq!(recommend(&m).highpass_hz, 120.0, "the reference fan");
+        m.low_band_cancelled = false;
+        assert_eq!(recommend(&m).highpass_hz, 120.0);
+        m.low_band_share = 0.2;
+        assert_eq!(recommend(&m).highpass_hz, 80.0);
+
+        // The flag travels from the meters to the measurement.
+        let mut room = quiet_room();
+        room.capture_low_share = 0.2;
+        room.capture_low_cancelled = true;
+        let (wizard, _) = run(MIC, &room, &talking(), &shouting());
+        let result = wizard.result().expect("a result");
+        assert!(result.measurement.low_band_cancelled);
+        assert_eq!(result.recommendation.highpass_hz, 120.0);
     }
 
     #[test]
@@ -2013,6 +2148,8 @@ mod tests {
             rms_db,
             peak_db: rms_db,
             clipped: 0,
+            low_share: 0.0,
+            low_cancelled: false,
             quietest_db,
         };
         assert_eq!(floor_db(&reading(-50.0, -53.0)), -53.0);
@@ -2026,18 +2163,179 @@ mod tests {
         assert_eq!(floor_db(&reading(-60.0, f32::NAN)), -60.0);
     }
 
+    // ---- 1.1.3: playback, what the device is, a pinned suppression ---------------------------
+
     #[test]
-    fn the_lowest_bands_share_divides_out_the_visualizers_warp() {
-        let mut bands = LowBands::default();
-        assert_eq!(bands.share(), 0.0, "nothing heard is no rumble");
-        // Every band at its own warp: equal energy in all ten once unwarped.
-        let mut even = [0.0; NUM_SPECTRUM_BARS];
-        for (level, warp) in even.iter_mut().zip(crossfx_dsp::spectrum::BAND_WARP) {
-            *level = 0.1 * warp;
+    fn sound_played_in_the_silence_or_the_speech_is_said_and_stops_nothing() {
+        // The phases' looks every 50 ms, with something playing between `from` and `to`.
+        let played = |from: f32, to: f32, speech: &Meters| {
+            let t0 = Instant::now();
+            let (mut wizard, _) = measuring(MIC, t0);
+            let phases = [(3.0, quiet_room()), (8.0, *speech), (10.6, shouting())];
+            for look in 1..=212_u16 {
+                let seconds = f32::from(look) * 0.05;
+                let meters = phases
+                    .iter()
+                    .find(|(end, _)| seconds <= end + 0.01)
+                    .map_or_else(shouting, |(_, meters)| *meters);
+                let lane = Lane {
+                    playing: seconds > from && seconds <= to,
+                    ..lane(Some(MIC), &meters)
+                };
+                wizard.tick(at(t0, seconds), &lane);
+            }
+            wizard
+        };
+        for (from, to, said) in [
+            (0.0, 0.0, false),
+            (1.0, 1.4, false), // A notification.
+            (1.0, 2.0, true),
+            (5.0, 6.0, true),
+            (2.7, 3.4, false),  // Short in each of the two phases.
+            (8.5, 10.0, false), // The loud phase: only its clipping counts.
+        ] {
+            let wizard = played(from, to, &talking());
+            assert_eq!(wizard.phase(), CalibrationPhase::Result, "{from}..{to}");
+            let advice = said.then_some(Advice::Playing);
+            assert_eq!(wizard.advice(), advice, "{from}..{to}");
+            assert!(wizard.view(Instant::now()).can_apply(), "{from}..{to}");
         }
-        bands.add(&even);
-        bands.add(&even);
-        assert!((bands.share() - 0.2).abs() < 1e-6, "{}", bands.share());
+
+        // Music drowned the speech: more level would not help.
+        let drowned = counted(5.0, -54.0, -40.0, 0, -57.0);
+        let mut wizard = played(0.0, 8.0, &drowned);
+        assert_eq!(wizard.failure(), Some(Failure::NoSpeech));
+        assert_eq!(wizard.advice(), Some(Advice::Playing));
+        // The next run starts with a clean slate.
+        wizard.start(Instant::now());
+        assert!(!wizard.played);
+    }
+
+    #[test]
+    fn playback_is_said_before_anything_measured_under_it() {
+        let m = Measurement {
+            clipped_ratio: 0.5,
+            ..measured(-70.0, -50.0, -30.0)
+        };
+        assert_eq!(Advice::on_result(&m, true), Some(Advice::Playing));
+        assert_eq!(Advice::on_result(&m, false), Some(Advice::Distorted));
+        assert!(!Advice::Playing.is_about_the_level());
+        assert!(Advice::Distorted.is_about_the_level());
+    }
+
+    #[test]
+    fn a_microphone_windows_says_is_bluetooth_is_waited_for_like_one() {
+        let t0 = Instant::now();
+        let zeros = counted(0.0, -120.0, -120.0, 0, -100.0);
+        let bluetooth = Lane {
+            bluetooth: true,
+            ..lane(Some(MIC), &zeros)
+        };
+        let mut wizard = CalibrationState::open(&bluetooth, t0);
+        wizard.start(t0);
+        wizard.tick(at(t0, 4.9), &bluetooth);
+        assert_eq!(wizard.stage, Stage::Waking);
+        let commands = wizard.tick(at(t0, 5.0), &bluetooth);
+        assert_eq!(wizard.failure(), Some(Failure::NoSignal));
+        assert_eq!(commands, [Command::KeepInputAwake(false)]);
+    }
+
+    #[test]
+    fn what_the_device_says_it_is_chooses_the_preset_before_the_crest_and_the_room_do() {
+        use MicrophoneKind::{BuiltIn, Headset, Unknown};
+        let quiet = measured(-57.0, -28.0, -8.0);
+        let noisy = measured(-40.0, -28.0, -8.0);
+        let boom = measured(-57.0, -28.0, -20.0);
+        for (m, kind, preset) in [
+            (&quiet, Unknown, CLEAN_VOICE),
+            (&quiet, Headset, HEADSET),
+            (&quiet, BuiltIn, LAPTOP_MIC),
+            (&noisy, Unknown, LAPTOP_MIC),
+            (&noisy, Headset, HEADSET),
+            (&boom, Unknown, HEADSET),
+            (&boom, BuiltIn, LAPTOP_MIC),
+        ] {
+            let r = Recommendation::from_measurement(m, kind, None);
+            assert_eq!(r.preset, preset, "{kind:?} {m:?}");
+            // The room still decides the suppression.
+            assert_eq!(r.denoise, recommend(m).denoise);
+        }
+    }
+
+    #[test]
+    fn the_gate_is_set_for_the_room_the_suppression_leaves() {
+        let gate = |m: &Measurement, pinned| {
+            let r = Recommendation::from_measurement(m, MicrophoneKind::Unknown, pinned);
+            (r.denoise, r.gate_threshold_db)
+        };
+        // A fan eight decibels under the voice: four under it, the gate took word endings.
+        let fan = measured(-38.0, -30.0, -10.0);
+        assert_eq!(gate(&fan, None), (DenoiseLevel::Strong, -42.0));
+        let louder = measured(-45.0, -30.0, -10.0);
+        assert_eq!(gate(&louder, None), (DenoiseLevel::Medium, -42.0));
+        // A room with space under the voice keeps its eight decibels.
+        assert_eq!(
+            gate(&measured(-57.0, -28.0, -8.0), None),
+            (DenoiseLevel::Light, -49.0)
+        );
+        // Pinned off, the gate hears the whole room; pinned higher, the preset's own level counts.
+        for pinned in DenoiseLevel::ALL {
+            let expected = match pinned {
+                DenoiseLevel::Off => -34.0,
+                DenoiseLevel::Light => -37.0,
+                DenoiseLevel::Medium => -39.0,
+                DenoiseLevel::Strong => -42.0,
+            };
+            assert_eq!(
+                gate(&fan, Some(pinned)),
+                (DenoiseLevel::Strong, expected),
+                "{pinned:?}"
+            );
+        }
+        assert_eq!(gate(&louder, Some(DenoiseLevel::Strong)).1, -42.0);
+        // Never within four decibels of what the suppression surely leaves.
+        for floor in -80_i16..-30 {
+            for over in 6_i16..40 {
+                let (floor, speech) = (f32::from(floor), f32::from(floor + over));
+                let (denoise, gate) = gate(&measured(floor, speech, speech + 20.0), None);
+                assert!(gate >= floor - sure_suppression_db(denoise) + 4.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_suppression_pinned_in_the_settings_is_the_one_the_result_shows() {
+        let t0 = Instant::now();
+        let (mut wizard, _) = measuring(MIC, t0);
+        for (seconds, meters) in [
+            (3.0, quiet_room()),
+            (8.0, talking()),
+            (10.0, shouting()),
+            (10.5, shouting()),
+        ] {
+            let lane = Lane {
+                pinned_denoise: Some(DenoiseLevel::Strong),
+                ..lane(Some(MIC), &meters)
+            };
+            wizard.tick(at(t0, seconds), &lane);
+        }
+        let r = &wizard.result().expect("a result").recommendation;
+        assert_eq!(r.denoise, DenoiseLevel::Light);
+        let lines = r.lines();
+        let line = lines.last().expect("six lines");
+        assert_eq!(line, "Noise suppression: Strong (set in Settings)");
+
+        // The preset keeps its own level for the day the pin goes, and the voice probability of
+        // whichever runs holds its gate open.
+        let preset = r.preset(shipped(CLEAN_VOICE), "x", String::new());
+        assert_eq!(preset.denoise_level(), DenoiseLevel::Light);
+        let off = Recommendation::from_measurement(
+            &measured(-75.0, -28.0, -8.0),
+            MicrophoneKind::Unknown,
+            Some(DenoiseLevel::Medium),
+        );
+        let preset = off.preset(shipped(CLEAN_VOICE), "x", String::new());
+        assert_eq!((preset.rnnoise, preset.vad_gate), (false, true));
     }
 
     fn shipped(name: &str) -> InputPreset {
@@ -2195,7 +2493,7 @@ mod tests {
     fn only_a_bluez_node_is_a_bluetooth_microphone() {
         let named = |node_name: &str| Microphone {
             node_name: node_name.to_owned(),
-            description: String::new(),
+            ..Microphone::default()
         };
         assert!(named("bluez_input.00:11:22:33:44:55").is_bluetooth());
         assert!(named("bluez_input.00_11_22_33_44_55.0").is_bluetooth());

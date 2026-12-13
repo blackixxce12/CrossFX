@@ -766,7 +766,8 @@ fn every_language_fits_the_preset_windows_the_calibration_and_the_message_boxes(
                 },
             ));
         }
-        for phase in CalibrationPhase::ALL {
+        let phases = CalibrationPhase::ALL.map(|phase| (phase, false));
+        for (phase, played) in phases.into_iter().chain([(CalibrationPhase::Result, true)]) {
             let view = CalibrationView {
                 phase,
                 seconds_left: 3.0,
@@ -774,14 +775,16 @@ fn every_language_fits_the_preset_windows_the_calibration_and_the_message_boxes(
                 level_db: -30.0,
                 device: "USB Mic".to_owned(),
                 failure: i18n::tr("No speech was heard. Speak closer to the microphone."),
-                advice: i18n::tr(if phase == CalibrationPhase::Failed {
+                advice: i18n::tr(if played {
+                    "Sound was playing on the computer during the measurement. Pause it and \n                     measure again."
+                } else if phase == CalibrationPhase::Failed {
                     "If you did speak, raise the microphone's level in the sound settings and try \
                      again."
                 } else {
                     "Loud speech is distorted. Turn down the gain on the microphone or its level \
                      in the sound settings, then measure again."
                 }),
-                device_settings: true,
+                device_settings: !played,
                 can_measure: true,
                 result: (phase == CalibrationPhase::Result).then(|| CalibrationResultView {
                     floor_db: -62.0,
@@ -795,6 +798,10 @@ fn every_language_fits_the_preset_windows_the_calibration_and_the_message_boxes(
                         i18n::tr_args("Compressor %s, ratio %s", &["−20 dB", "3:1"]),
                         i18n::tr_args("Makeup gain %s", &["4 dB"]),
                         i18n::tr_args("Ceiling %s", &["−1 dB"]),
+                        i18n::tr_args(
+                            "Noise suppression: %s (set in Settings)",
+                            &[&i18n::tr("Medium")],
+                        ),
                     ],
                 }),
             };

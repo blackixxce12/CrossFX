@@ -480,3 +480,6 @@ countries: tr
 "%s sets its volume itself." = "“%s” aygıtı ses düzeyini kendisi ayarlıyor."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX'in mikrofonu işleyebilmesi için VB-CABLE gibi bir sanal kablo gerekir."
 "Heard with the neighbouring bands: %s dB" = "Komşu bantlarla birlikte duyulan: %s dB"
+"The microphone's signal has changed: calibrate again" = "Mikrofonun sinyali değişti: yeniden kalibre edin"
+"Noise suppression: %s (set in Settings)" = "Gürültü bastırma: %s (Tercihler'de ayarlandı)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Ölçüm sırasında bilgisayarda ses çalıyordu. Müziği ve videoları duraklatın, ardından yeniden ölçün."

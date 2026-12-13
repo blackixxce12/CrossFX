@@ -90,6 +90,9 @@ pub(crate) struct Endpoint {
     pub(crate) container: Option<String>,
     /// `PKEY_AudioEndpoint_FormFactor`, an `EndpointFormFactor`.
     pub(crate) form_factor: Option<u32>,
+    /// `PKEY_AudioEndpoint_JackSubType`, the `KSNODETYPE_*` of the pin behind it, as
+    /// "{DFF21BE5-…}"; empty when the store has none.
+    pub(crate) jack_subtype: String,
     /// The endpoint's parent devnode — the driver's — as the configuration manager gives it
     /// (`super::cfgmgr`): what [`Endpoint::fxsound_driver`] classifies it by, service first.
     /// `None` when it could not be read, and the names alone decide, as in 1.0.
@@ -220,6 +223,25 @@ impl Endpoint {
     pub(crate) fn is_bluetooth(&self) -> bool {
         let enumerator = self.enumerator.to_ascii_uppercase();
         enumerator.starts_with("BTH") || enumerator == "BLUETOOTHLEDEVICE"
+    }
+
+    /// Whether this is the microphone array in a laptop's lid or a tablet: an array on the sound
+    /// card's own bus. A jack on that card is a plain microphone, and an array on USB a webcam's or
+    /// a conference speaker's.
+    pub(crate) fn is_built_in_array(&self) -> bool {
+        // KSNODETYPE_MICROPHONE_ARRAY and KSNODETYPE_PROCESSING_MICROPHONE_ARRAY.
+        const ARRAYS: [&str; 2] = [
+            "{DFF21BE5-F70F-11D0-B917-00A0C9223196}",
+            "{DFF21BE6-F70F-11D0-B917-00A0C9223196}",
+        ];
+        let is = |names: &[&str], text: &str| {
+            names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(text.trim()))
+        };
+        self.direction == DeviceDirection::Input
+            && is(&ARRAYS, &self.jack_subtype)
+            && is(&["HDAUDIO", "INTELAUDIO", "ACPI"], &self.enumerator)
     }
 
     /// Whether the endpoint is on a bus physical devices are on ([`HARDWARE_BUSES`], Bluetooth's),
@@ -858,6 +880,7 @@ pub(crate) mod tests {
                 DeviceDirection::Output => 1,
                 DeviceDirection::Input => 4,
             }),
+            jack_subtype: String::new(),
             parent: None,
         }
     }
@@ -1486,6 +1509,28 @@ pub(crate) mod tests {
         };
         assert_eq!(bare.label(), bare.id);
         assert_eq!(bare.to_device_info(1).nick, bare.id);
+    }
+
+    #[test]
+    fn only_an_array_on_the_sound_card_s_own_bus_is_the_computer_s_microphone() {
+        // As this machine's stores have them: the lid's array, the jack, a USB microphone.
+        let with = |jack: &str, bus: &str, direction| Endpoint {
+            jack_subtype: jack.to_owned(),
+            enumerator: bus.to_owned(),
+            direction,
+            ..microphone()
+        };
+        let (array, plain) = (
+            "{DFF21BE5-F70F-11D0-B917-00A0C9223196}",
+            "{DFF21BE1-F70F-11D0-B917-00A0C9223196}",
+        );
+        assert!(with(array, "HDAUDIO", IN).is_built_in_array());
+        assert!(with(&array.to_lowercase(), "INTELAUDIO", IN).is_built_in_array());
+        assert!(!with(plain, "HDAUDIO", IN).is_built_in_array());
+        assert!(!with(plain, "USB", IN).is_built_in_array());
+        assert!(!with(array, "USB", IN).is_built_in_array(), "a webcam");
+        assert!(!with("", "HDAUDIO", IN).is_built_in_array());
+        assert!(!with(array, "HDAUDIO", OUT).is_built_in_array());
     }
 
     #[test]

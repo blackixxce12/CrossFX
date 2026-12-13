@@ -480,3 +480,6 @@ countries: ua
 "%s sets its volume itself." = "Пристрій «%s» сам керує своєю гучністю."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Для обробки мікрофона CrossFX потрібен віртуальний кабель, наприклад VB-CABLE."
 "Heard with the neighbouring bands: %s dB" = "Разом із сусідніми смугами чути: %s дБ"
+"The microphone's signal has changed: calibrate again" = "Сигнал мікрофона змінився: повторіть калібрування"
+"Noise suppression: %s (set in Settings)" = "Придушення шуму: %s (задано в налаштуваннях)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Під час вимірювання на комп'ютері відтворювався звук. Поставте музику й відео на паузу та повторіть вимірювання."

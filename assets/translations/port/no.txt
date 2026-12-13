@@ -484,3 +484,6 @@ countries: no
 "%s sets its volume itself." = "«%s» styrer volumet sitt selv."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "For å behandle mikrofonen trenger CrossFX en virtuell kabel, for eksempel VB-CABLE."
 "Heard with the neighbouring bands: %s dB" = "Høres sammen med nabobåndene: %s dB"
+"The microphone's signal has changed: calibrate again" = "Mikrofonsignalet har endret seg: kalibrer på nytt"
+"Noise suppression: %s (set in Settings)" = "Støydemping: %s (angitt i Innstillinger)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "Det ble spilt av lyd på datamaskinen under målingen. Sett musikk og video på pause og mål på nytt."

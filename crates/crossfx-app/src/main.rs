@@ -43,8 +43,8 @@
 //! controller ([`crossfx_app::wake`]). With a window, a wake-up is a repaint of it; without one,
 //! the pump blocks on those channels ([`Runtime::wait`]). Either way it also looks once a second
 //! ([`KEEPALIVE`]), sooner when a notice is due to go or a `--watch --meters` stream is open, and
-//! the window paints at sixty a second only while the Pro view's visualizer has sound moving
-//! through it ([`frame_interval`]).
+//! the window paints thirty times a second only while the Pro view's visualizer has something
+//! moving in it (`crossfx-ui`'s `widgets/cadence.rs`).
 //!
 //! ## Two states: a window, or the tray alone
 //!
@@ -81,7 +81,7 @@
 //! `eglSwapBuffers` wait for a frame callback, which a Wayland compositor never sends for a
 //! surface it is not showing — so a window parked on another Hyprland workspace stopped
 //! answering `xdg_wm_base` pings and the compositor called the app unresponsive. Without vsync
-//! the loop is paced by [`FRAME_INTERVAL`] instead, and only while something moves. Windows keeps
+//! the loop is paced by the frames asked for with a delay, and only while something moves. Windows keeps
 //! eframe's vsync: a swap there waits for the desktop compositor's next frame and never for a
 //! window it is not showing, and without it every pointer event over the window was a frame of
 //! its own, and the frame after it too — some nine hundred a second for five hundred pointer
@@ -132,7 +132,7 @@ use crossfx_app::{
 };
 use crossfx_core::{SpeedMode, ThemeMode, ViewMode, i18n::tr, identity};
 use crossfx_ui::{
-    FxColor, Palette, UiAction,
+    FrameStart, FxColor, Palette, UiAction,
     dialogs::{
         self, CalibrationDialog, CalibrationView, ConfirmChoice, ExportDialog, ExportState,
         ImportDialog, ImportState, MessageBox, PresetsAction,
@@ -182,8 +182,9 @@ const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 /// every frame would re-lay the fonts out on every frame.
 const ZOOM_TOLERANCE: f32 = 0.01;
 
-/// The repaint cadence while the visualizer is live. Without vsync, on Linux (see the module
-/// docs), this is what keeps the loop at roughly 60 Hz instead of spinning.
+/// The repaint cadence while the calibration wizard runs or a shortcut is recorded. Without vsync,
+/// on Linux (see the module docs), this is what keeps the loop at roughly 60 Hz instead of
+/// spinning.
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 fn main() -> eframe::Result<()> {
@@ -1185,11 +1186,15 @@ fn native_options(view: ViewMode) -> eframe::NativeOptions {
             ..Default::default()
         },
         // Read once, for the one event loop every window runs on: while a row of Settings ▸
-        // General records a shortcut, the keys of the window's messages are the row's.
+        // General records a shortcut, the keys of the window's messages are the row's. A press
+        // that egui would not hear of gets its place first.
         #[cfg(windows)]
         event_loop_builder: Some(Box::new(|builder| {
             use winit::platform::windows::EventLoopBuilderExtWindows as _;
-            builder.with_msg_hook(crossfx_app::win::hotkeys::message);
+            builder.with_msg_hook(|msg| {
+                crossfx_app::win::pointer::message(msg);
+                crossfx_app::win::hotkeys::message(msg)
+            });
         })),
         ..Default::default()
     }
@@ -1309,6 +1314,8 @@ struct Shell<'a> {
     minimised: bool,
     /// Whether the window had the focus at the last frame, to see it come back.
     was_focused: Option<bool>,
+    /// When the frame in hand began.
+    frame_began: Instant,
     /// When the window was last asked to minimise.
     minimise_asked: Option<Instant>,
 }
@@ -1489,6 +1496,7 @@ impl<'a> Shell<'a> {
             minimised: false,
             minimise_asked: None,
             was_focused: None,
+            frame_began: Instant::now(),
         }
     }
 
@@ -1585,6 +1593,32 @@ impl<'a> Shell<'a> {
         self.rt.app.set_window_focused(focused != Some(false));
         let covered = self.pane_open() || self.menu.open;
         self.rt.app.set_view_covered(covered);
+    }
+
+    /// Tell the visualizer when this frame began and, on Windows and while the strip moves, the
+    /// display's refresh, which its steps keep to.
+    fn pace_visualizer(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        let refresh = if self.scratch.visualizer.is_settled() {
+            None
+        } else {
+            let (time, window) = ctx.input(|i| {
+                // The window's middle in desktop pixels, which egui keeps in points.
+                let middle = i.viewport().outer_rect.map(|rect| {
+                    let middle = rect.center() * i.pixels_per_point;
+                    (middle.x.round() as i32, middle.y.round() as i32)
+                });
+                (i.time, middle)
+            });
+            let now = time + self.frame_began.elapsed().as_secs_f64();
+            crossfx_app::win::display::refresh(now, window)
+        };
+        #[cfg(not(windows))]
+        let (refresh, _) = (None, ctx);
+        self.scratch.visualizer.set_frame(FrameStart {
+            at: self.frame_began,
+            refresh,
+        });
     }
 
     /// Resize the viewport when the user flips between Pro and Lite, or opens a pane.
@@ -2435,6 +2469,7 @@ impl eframe::App for Shell<'_> {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_began = Instant::now();
         // A start in the tray that found no tray icon: minimised where the compositor has such a
         // thing, or into the tray after all should an icon have come up since.
         if std::mem::take(&mut self.rt.start_minimised) {
@@ -2465,6 +2500,9 @@ impl eframe::App for Shell<'_> {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.rt.app.state.view == ViewMode::Pro {
+            self.pace_visualizer(&ctx);
+        }
         // The wizard as the tick left it, before anything sizes the window for it.
         self.calibration = self.rt.app.calibration_view();
         self.sync_theme(&ctx);
@@ -2567,17 +2605,9 @@ impl eframe::App for Shell<'_> {
         self.show_menu(&ctx, palette);
         self.show_confirmation(&ctx, palette);
 
-        // Sixty frames a second only while they show something moving (see `frame_interval`).
-        let (minimised, focused) = ctx.input(|i| (i.viewport().minimized, i.viewport().focused));
-        let pacing = Pacing {
-            pro: self.rt.app.state.view == ViewMode::Pro,
-            visualizer_settled: self.scratch.visualizer.is_settled(),
-            meters_moved: self.rt.app.meters_moved(),
-            calibrating: self.rt.app.calibration_is_live(),
-            out_of_sight: (minimised == Some(true) || self.minimised) && focused != Some(true),
-        };
-        if let Some(interval) = frame_interval(&pacing) {
-            ctx.request_repaint_after(interval);
+        // The visualizer asks for its own frames, and no others are needed while sound plays.
+        if self.rt.app.calibration_is_live() {
+            ctx.request_repaint_after(FRAME_INTERVAL);
         }
     }
 }
@@ -2642,38 +2672,6 @@ fn desktop_minimises(desktop: &str) -> bool {
                 | "dde" | "ukui" | "cosmic"
         )
     })
-}
-
-/// What decides the window's frame rate beyond the keepalive, as one frame left it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Pacing {
-    /// The Pro view is showing: the only one with a visualizer.
-    pro: bool,
-    /// The visualizer has come to rest ([`crossfx_ui::VisualizerAnimation::is_settled`]).
-    visualizer_settled: bool,
-    /// The shown lane's meters changed since the poll before ([`App::meters_moved`]).
-    meters_moved: bool,
-    /// The calibration wizard is counting down, measuring or analysing.
-    calibrating: bool,
-    /// Minimised and not focused: by the system's word, or by the shell's own record on Wayland,
-    /// which never tells.
-    out_of_sight: bool,
-}
-
-/// When the window wants its next frame for what it shows moving (0.4.0 design §12), beyond the
-/// keepalive ([`KEEPALIVE`]) and the frames the widgets ask for their own animations — the
-/// visualizer's 30 Hz ripple while it settles, the logo's fade, a pane's progress bar.
-///
-/// [`FRAME_INTERVAL`] while the Pro view's visualizer has sound moving through it — not yet at
-/// rest, and fed meters that changed since the last frame — and while the calibration wizard runs.
-/// Never in the Lite view, which has no visualizer, and never for a window minimised out of
-/// sight: 0.3.0 painted sixty frames a second whenever sound played, wherever the window was.
-fn frame_interval(pacing: &Pacing) -> Option<Duration> {
-    if pacing.calibrating {
-        return Some(FRAME_INTERVAL);
-    }
-    let moving = pacing.pro && !pacing.visualizer_settled && pacing.meters_moved;
-    (moving && !pacing.out_of_sight).then_some(FRAME_INTERVAL)
 }
 
 /// The folder picker's title: the Import pane's heading, in the window's language as `translate`
@@ -4165,71 +4163,6 @@ mod backdrop_tests {
     #[test]
     fn the_pane_s_own_controls_still_answer_the_pointer() {
         assert_eq!(press(PANE_BUTTON.center(), true), (false, false, true));
-    }
-}
-
-#[cfg(test)]
-mod pacing_tests {
-    use super::*;
-
-    const PLAYING: Pacing = Pacing {
-        pro: true,
-        visualizer_settled: false,
-        meters_moved: true,
-        calibrating: false,
-        out_of_sight: false,
-    };
-
-    #[test]
-    fn the_pro_view_paints_sixty_a_second_while_sound_moves_through_its_visualizer() {
-        assert_eq!(frame_interval(&PLAYING), Some(FRAME_INTERVAL));
-        assert_eq!(FRAME_INTERVAL, Duration::from_millis(16));
-    }
-
-    #[test]
-    fn a_settled_visualizer_or_meters_that_stand_still_ask_for_no_frames() {
-        for pacing in [
-            Pacing {
-                visualizer_settled: true,
-                ..PLAYING
-            },
-            Pacing {
-                meters_moved: false,
-                ..PLAYING
-            },
-        ] {
-            assert_eq!(frame_interval(&pacing), None, "{pacing:?}");
-        }
-    }
-
-    #[test]
-    fn the_lite_view_and_a_window_minimised_out_of_sight_never_paint_for_the_meters() {
-        assert_eq!(
-            frame_interval(&Pacing {
-                pro: false,
-                ..PLAYING
-            }),
-            None
-        );
-        assert_eq!(
-            frame_interval(&Pacing {
-                out_of_sight: true,
-                ..PLAYING
-            }),
-            None
-        );
-    }
-
-    #[test]
-    fn the_calibration_wizard_is_painted_while_it_runs_whatever_the_view() {
-        let calibrating = Pacing {
-            pro: false,
-            visualizer_settled: true,
-            meters_moved: false,
-            calibrating: true,
-            out_of_sight: false,
-        };
-        assert_eq!(frame_interval(&calibrating), Some(FRAME_INTERVAL));
     }
 }
 

@@ -890,6 +890,9 @@ impl Engine {
             capture_sum_squares: 0.0,
             capture_peak: 0.0,
             capture_clipped: 0,
+            capture_low_share: 0.0,
+            capture_low_cancelled: false,
+            far_end_peak: 0.0,
             capture_floor_db: 0.0,
         }
     }
@@ -2487,7 +2490,7 @@ mod tests {
 
     // --- Parameter glides (audit report #11) ----------------------------------------------------
     //
-    // Each scenario was measured on the engine as it stood before the glides (0.4.0 up to c4c40fa),
+    // Each scenario was measured on the engine as it stood before the glides (0.4.0 up to 6be4c6e),
     // and the comments quote those numbers beside what the engine does now: 48 kHz stereo, the
     // default snapshot except for what the test moves.
 

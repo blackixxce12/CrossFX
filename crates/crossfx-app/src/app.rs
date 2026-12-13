@@ -553,6 +553,9 @@ pub struct App {
     /// The real device the output lane plays to, its mute and slider (Windows,
     /// `AudioToUi::RealOutput`); `None` while the lane does not play.
     real_output: Option<crossfx_core::silent_output::RealOutput>,
+    /// What the engine knows of the microphone the input lane is attached to (Windows,
+    /// `AudioToUi::Microphone`).
+    microphone_facts: Option<crossfx_core::messages::MicrophoneFacts>,
     /// What is known of the devices' effects (Windows, `AudioToUi::DeviceEffects`).
     device_effects: crossfx_core::enhancers::DeviceEffects,
     /// What the user is told of both ([`device_notices`]).
@@ -687,11 +690,6 @@ pub struct App {
     /// `false` since (U13, [`App::system_sleeping`]). Only so that the same word is said to the
     /// engine once: the silence while the system sleeps is the engine's, not the snapshots'.
     sleeping: bool,
-    /// The shown lane's meters as the last poll read them, and whether they differed from the
-    /// poll's before: the window paints at sixty a second only while they move (0.4.0 design
-    /// §12, [`App::meters_moved`]).
-    shown_meters: Meters,
-    meters_moved: bool,
     /// Per-application presets (`docs/0.4.0-apps.md`): the store of what the user chose for each
     /// application, the applications playing and recording now, and the routes the engine was
     /// last given for them (see [`per_app`]).
@@ -819,6 +817,7 @@ impl App {
             echo_cancel_detail: String::new(),
             echo_cancel_stats: None,
             real_output: None,
+            microphone_facts: None,
             device_effects: crossfx_core::enhancers::DeviceEffects::default(),
             device_notices: device_notices::DeviceNotices::default(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
@@ -866,8 +865,6 @@ impl App {
             calibration: None,
             priority_sent: [None, None],
             sleeping: false,
-            shown_meters: Meters::default(),
-            meters_moved: false,
             // `apps.toml`, beside the settings file. A run that must not write the user's files
             // keeps its choices in memory, as it keeps its settings.
             apps: if persist {
@@ -995,14 +992,6 @@ impl App {
         self.engine.is_some()
     }
 
-    /// Whether the last poll found the shown lane's meters different from the poll before it:
-    /// sound moving through the visualizer. The window paints at sixty a second only while they
-    /// move and the visualizer has something to show (0.4.0 design §12).
-    #[must_use]
-    pub const fn meters_moved(&self) -> bool {
-        self.meters_moved
-    }
-
     /// When the controller next has something to do that nothing will wake it for: the notice to
     /// take down after its four seconds, the per-device volumes to write, the store of
     /// per-application presets to write, a cold start's wait for the streams to end
@@ -1076,10 +1065,9 @@ impl App {
         self.tend_effect_notice(now);
         self.tend_alerts(now);
 
-        self.meters_moved = false;
         let Some(engine) = self.engine.as_mut() else {
             // Nothing will ever flow: a run that was started waits out its wake-up and says so.
-            self.drive_calibration(now, &Meters::default());
+            self.drive_calibration(now, &Meters::default(), false);
             return;
         };
 
@@ -1087,10 +1075,9 @@ impl App {
         // telemetry the input lane's (see [`show_meters`]).
         let shown = engine.meters(self.state.direction);
         let microphone = engine.meters(DeviceDirection::Input);
+        let played = engine.meters(DeviceDirection::Output);
         let was_playing = self.state.audio_active;
         show_meters(&mut self.state, &shown, &microphone);
-        self.meters_moved = shown != self.shown_meters;
-        self.shown_meters = shown;
 
         // Drained first and acted on after, in arrival order, once the engine is no longer
         // borrowed: a device list and a pick call back into the whole controller.
@@ -1120,7 +1107,8 @@ impl App {
         }
 
         // Last, so the wizard sees the lane as this poll left it: attached, processing, listed.
-        self.drive_calibration(now, &microphone);
+        let playing = self.calibration.is_some() && self.computer_is_heard(&played, &microphone);
+        self.drive_calibration(now, &microphone, playing);
         self.hold_microphone_as_needed();
     }
 
@@ -1386,6 +1374,7 @@ impl App {
                 given_back_to,
             } => self.trouble_devices(direction, device, given_back_to),
             AudioToUi::RealOutput(output) => self.real_output_heard(output),
+            AudioToUi::Microphone(facts) => self.microphone_facts = facts,
             AudioToUi::Levelled { label, outcome } => {
                 self.levelled(label, outcome, Instant::now());
             }
@@ -3409,6 +3398,7 @@ impl App {
             echo_cancel_detail: String::new(),
             echo_cancel_stats: None,
             real_output: None,
+            microphone_facts: None,
             device_effects: crossfx_core::enhancers::DeviceEffects::default(),
             device_notices: device_notices::DeviceNotices::for_tests(),
             input_chain: crossfx_preset::input::DEFAULT_CHAIN.to_owned(),
@@ -3454,8 +3444,6 @@ impl App {
             calibration: None,
             priority_sent: [None, None],
             sleeping: false,
-            shown_meters: Meters::default(),
-            meters_moved: false,
             apps: per_app::AppPresets::default(),
             window_shown: false,
             window_minimised: false,
@@ -6141,6 +6129,7 @@ impl App {
         state.input_processing = self.state.input_active;
         state.has_microphone = self.microphone_description().is_some();
         state.calibrated_another_microphone = self.calibrated_another_microphone();
+        state.capture_changed = self.capture_changed();
         state.own_calibrated_preset = self.own_calibrated_preset();
         // Settings ▸ Browser: the speed settings, which the selector, the menus, the trays, the
         // command line and D-Bus change under an open pane too, and what the browser script does.
@@ -6230,21 +6219,73 @@ impl App {
 impl App {
     /// The input lane as the wizard sees it: the microphone the engine says it is attached to, as
     /// the device list describes it, whether it is processing, its channels, and `meters`.
-    fn calibration_lane<'a>(&'a self, meters: &'a Meters) -> Lane<'a> {
-        let microphone = self
-            .attached(DeviceDirection::Input)
-            .and_then(|attached| {
-                self.state.devices.iter().find(|device| {
-                    device.direction == DeviceDirection::Input && device.name == attached
-                })
+    fn calibration_lane<'a>(&'a self, meters: &'a Meters, playing: bool) -> Lane<'a> {
+        use calibration::{Capture, MicrophoneKind};
+        let device = self.attached(DeviceDirection::Input).and_then(|attached| {
+            self.state.devices.iter().find(|device| {
+                device.direction == DeviceDirection::Input && device.name == attached
             })
-            .map(|device| (device.name.as_str(), device.description.as_str()));
+        });
+        let facts = device.and_then(|device| self.facts_of(&device.name));
         Lane {
-            microphone,
+            microphone: device.map(|device| (device.name.as_str(), device.description.as_str())),
+            bluetooth: facts.is_some_and(|facts| facts.bluetooth),
+            kind: if device.is_some_and(|device| device.form_factor == "headset") {
+                MicrophoneKind::Headset
+            } else if facts.is_some_and(|facts| facts.built_in) {
+                MicrophoneKind::BuiltIn
+            } else {
+                MicrophoneKind::Unknown
+            },
+            capture: Capture {
+                raw: facts.and_then(|facts| facts.raw),
+                level_db: facts.and_then(|facts| facts.level_db),
+            },
             processing: self.state.input_active,
             channels: self.audio_status_for(DeviceDirection::Input).channels,
             meters,
+            playing,
+            pinned_denoise: self.settings.noise_suppression.level(),
         }
+    }
+
+    /// What the engine knows of the microphone `name`, if the input lane is on it.
+    fn facts_of(&self, name: &str) -> Option<&crossfx_core::messages::MicrophoneFacts> {
+        self.microphone_facts
+            .as_ref()
+            .filter(|facts| facts.node_name == name)
+    }
+
+    /// Whether the computer plays something now that a microphone in the room may hear, as the
+    /// output lane's meters or the echo canceller's far end have it: not through headphones, and
+    /// not to a device that is muted or at 0 %.
+    fn computer_is_heard(&self, output: &Meters, input: &Meters) -> bool {
+        /// -50 dBFS.
+        const HEARD: f32 = 0.003;
+        // A lane that does not run leaves its last meters standing.
+        let lane = lane_running(&self.state, DeviceDirection::Output)
+            && output.peak_left.max(output.peak_right) > HEARD;
+        let far_end =
+            lane_running(&self.state, DeviceDirection::Input) && input.far_end_peak > HEARD;
+        if !lane && !far_end {
+            return false;
+        }
+        let silent = self
+            .real_output
+            .as_ref()
+            .and_then(|output| output.levels)
+            .is_some_and(|levels| levels.silent().is_some());
+        let attached = self.attached(DeviceDirection::Output);
+        let on_the_ears = self
+            .state
+            .devices
+            .iter()
+            .find(|device| {
+                device.direction == DeviceDirection::Output
+                    && attached.map_or(device.is_default, |attached| device.name == attached)
+            })
+            .is_some_and(|device| matches!(device.form_factor.as_str(), "headphone" | "headset"));
+        !silent && !on_the_ears
     }
 
     /// Settings ▸ Microphone ▸ "Calibrate microphone…": open the wizard on its introduction, for
@@ -6253,7 +6294,7 @@ impl App {
     pub fn open_calibration(&mut self) -> bool {
         if self.calibration.is_none() {
             let meters = Meters::default();
-            let lane = self.calibration_lane(&meters);
+            let lane = self.calibration_lane(&meters, false);
             if lane.microphone.is_none() {
                 return false;
             }
@@ -6287,7 +6328,10 @@ impl App {
     pub(crate) fn calibration_view_at(&self, now: Instant) -> Option<CalibrationView> {
         self.calibration.as_ref().map(|wizard| CalibrationView {
             // Windows has a page for the microphone; on Linux the advice stands alone.
-            device_settings: cfg!(windows),
+            device_settings: cfg!(windows)
+                && wizard
+                    .advice()
+                    .is_none_or(calibration::Advice::is_about_the_level),
             ..wizard.view(now)
         })
     }
@@ -6346,11 +6390,11 @@ impl App {
     }
 
     /// One look at the input lane for an open wizard, from [`App::poll_audio`].
-    fn drive_calibration(&mut self, now: Instant, meters: &Meters) {
+    fn drive_calibration(&mut self, now: Instant, meters: &Meters, playing: bool) {
         let Some(mut wizard) = self.calibration.take() else {
             return;
         };
-        let commands = wizard.tick(now, &self.calibration_lane(meters));
+        let commands = wizard.tick(now, &self.calibration_lane(meters, playing));
         self.calibration = Some(wizard);
         self.carry_out_calibration(commands);
     }
@@ -6471,6 +6515,18 @@ impl App {
             })
     }
 
+    /// Whether the lane's microphone is captured otherwise than when it was calibrated.
+    fn capture_changed(&self) -> bool {
+        let facts = self
+            .lane_microphone()
+            .and_then(|microphone| self.facts_of(&microphone.name));
+        self.settings
+            .calibration
+            .as_ref()
+            .zip(facts)
+            .is_some_and(|(record, facts)| record.capture_changed(facts.raw, facts.level_db))
+    }
+
     /// The calibrated preset of the lane's microphone, if it has been made: only the last
     /// calibration's numbers are kept, but every microphone's preset is.
     fn own_calibrated_preset(&self) -> Option<String> {
@@ -6580,6 +6636,8 @@ impl App {
                 .map_or(0, |since| since.as_secs()),
             preset: name.clone(),
             device: calibration.microphone.node_name.clone(),
+            capture_raw: calibration.capture.raw,
+            device_level_db: calibration.capture.level_db,
             extra: toml::Table::new(),
         });
         let message = if overwrite {
@@ -13500,6 +13558,133 @@ mod tests {
     }
 
     #[test]
+    fn sound_counts_as_playing_only_where_a_microphone_in_the_room_could_hear_it() {
+        use crossfx_core::silent_output::{Levels, RealOutput};
+
+        let (mut app, engine, _dir, t0) = calibrating(OUT);
+        let silent = Meters::default();
+        let playing = Meters {
+            peak_right: 0.1,
+            ..Meters::default()
+        };
+        let far_end = Meters {
+            far_end_peak: 0.1,
+            ..Meters::default()
+        };
+        assert!(
+            !app.computer_is_heard(&playing, &silent),
+            "a lane that does not run leaves its last meters standing"
+        );
+        assert!(app.computer_is_heard(&silent, &far_end));
+        engine.feed(AudioToUi::Status {
+            direction: OUT,
+            status: status(true),
+        });
+        app.poll_audio_at(t0);
+        assert!(app.computer_is_heard(&playing, &silent));
+        assert!(!app.computer_is_heard(&silent, &silent));
+
+        let real = |muted| {
+            AudioToUi::RealOutput(Some(RealOutput {
+                device: HEADPHONES.to_owned(),
+                label: String::new(),
+                levels: Levels::new(muted, 0.5),
+                silence: None,
+                audible: !muted,
+                quiet: crossfx_core::quiet_output::Quiet::default(),
+            }))
+        };
+        app.receive(real(true));
+        assert!(!app.computer_is_heard(&playing, &far_end), "muted");
+        app.receive(real(false));
+        assert!(app.computer_is_heard(&playing, &far_end));
+
+        engine.feed(AudioToUi::Devices(vec![
+            AudioDevice {
+                form_factor: "headphone".to_owned(),
+                ..device(HEADPHONES, OUT, true)
+            },
+            device(MIC, IN, true),
+        ]));
+        app.poll_audio_at(t0);
+        assert!(!app.computer_is_heard(&playing, &far_end), "on the ears");
+    }
+
+    #[test]
+    fn the_wizard_mentions_sound_that_played_without_a_button_for_the_microphone() {
+        let (mut app, engine, _dir, t0) = calibrating(OUT);
+        app.open_calibration();
+        app.calibration_action_at(CalibrationAction::Start, t0);
+        app.poll_audio_at(t0);
+        let [(_, room), rest @ ..] = script();
+        engine.set_meters(
+            IN,
+            Meters {
+                far_end_peak: 0.1,
+                ..room
+            },
+        );
+        for look in 1..=30_u8 {
+            app.poll_audio_at(later(t0, f32::from(look) * 0.1));
+        }
+        for (seconds, meters) in rest {
+            engine.set_meters(IN, meters);
+            app.poll_audio_at(later(t0, seconds + 0.1));
+        }
+        app.poll_audio_at(later(t0, 11.5));
+        let view = app.calibration_view_at(later(t0, 11.5)).expect("open");
+        assert_eq!(view.phase, CalibrationPhase::Result);
+        assert!(
+            view.shown_advice()
+                .is_some_and(|text| text.contains("playing"))
+        );
+        assert!(!view.device_settings);
+        assert!(view.can_apply() && view.can_start());
+    }
+
+    #[test]
+    fn the_record_keeps_how_the_microphone_was_captured_and_settings_says_when_it_changed() {
+        let facts = |raw, level_db| {
+            AudioToUi::Microphone(Some(crossfx_core::messages::MicrophoneFacts {
+                node_name: MIC.to_owned(),
+                built_in: true,
+                raw: Some(raw),
+                level_db: Some(level_db),
+                ..Default::default()
+            }))
+        };
+        let (mut app, engine, _dir, t0) = calibrating(OUT);
+        app.receive(facts(true, -6.0));
+        app.open_calibration();
+        run_wizard(&mut app, &engine, t0, 4);
+        let result = app.calibration.as_ref().and_then(CalibrationState::result);
+        assert_eq!(
+            result.map(|result| result.recommendation.preset),
+            Some(calibration::LAPTOP_MIC)
+        );
+        app.calibration_action_at(CalibrationAction::Apply, later(t0, 11.0));
+        let record = app.settings().calibration.clone().expect("a record");
+        assert_eq!(record.capture_raw, Some(true));
+        assert_eq!(record.device_level_db, Some(-6.0));
+
+        let mut pane = app.settings_state();
+        let mut changed = |app: &App| {
+            app.refresh_settings_state(&mut pane);
+            (pane.capture_changed, pane.calibration_text())
+        };
+        assert!(!changed(&app).0);
+        app.receive(facts(true, -20.0));
+        let (moved, text) = changed(&app);
+        assert!(moved && text.contains("calibrate again"), "{text}");
+        app.receive(facts(true, -7.0));
+        assert!(!changed(&app).0);
+        app.receive(facts(false, -6.0));
+        assert!(changed(&app).0);
+        app.receive(AudioToUi::Microphone(None));
+        assert!(!changed(&app).0, "nothing is known");
+    }
+
+    #[test]
     fn the_button_under_the_advice_opens_the_microphones_page_and_the_wizard_stays() {
         let (mut app, engine, _dir, t0) = calibrating(OUT);
         app.open_calibration();
@@ -16275,34 +16460,11 @@ mod tests {
     }
 
     #[test]
-    fn meters_moved_says_whether_the_shown_lane_s_meters_changed_since_the_last_poll() {
-        let (mut app, engine, _dir) = both_lanes_attached();
-        let playing = |level: f32| Meters {
-            active: true,
-            spectrum: [level; crossfx_core::NUM_SPECTRUM_BARS],
-            sample_rate: 48_000,
-            ..Meters::default()
-        };
-        engine.set_meters(OUT, playing(0.4));
-        app.poll_audio();
-        assert!(app.meters_moved());
-        app.poll_audio();
-        assert!(!app.meters_moved(), "the same meters again");
-        engine.set_meters(OUT, playing(0.5));
-        app.poll_audio();
-        assert!(app.meters_moved());
-        // The microphone off screen is not what the visualizer shows.
-        engine.set_meters(IN, playing(0.9));
-        app.poll_audio();
-        assert!(!app.meters_moved());
-    }
-
-    #[test]
-    fn a_controller_with_no_engine_has_no_notifications_to_wait_on_and_no_meters_moving() {
+    fn a_controller_with_no_engine_has_no_notifications_to_wait_on() {
         let mut app = headless();
         assert!(app.audio_notifications().is_none());
         app.poll_audio();
-        assert!(!app.meters_moved());
+        assert!(!app.state.audio_active);
     }
 
     // ---- what the review of the window and the controller found (C15) -----------------------

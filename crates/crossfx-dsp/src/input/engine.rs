@@ -11,9 +11,11 @@
 //! wrong one.
 //!
 //! **The pre-chain tap.** Before the chain runs, the engine measures the microphone as it
-//! arrives: a peak that holds and decays, a ten-millisecond RMS, a running noise floor, and four
-//! cumulative counters the calibration wizard differences between phases. The tap sits before
-//! the chain because the wizard wants the microphone, not the preset.
+//! arrives: a peak that holds and decays, a ten-millisecond RMS, a running noise floor, and the
+//! cumulative counters the calibration wizard reads at the end of each phase. The tap sits before
+//! the chain because the wizard wants the microphone, not the preset. Clipping is counted earlier
+//! still, on the block as the device delivered it ([`InputEngine::watch_capture`]): the lane has an
+//! echo canceller and a volume in front of the engine, and either can hide it or make some up.
 //!
 //! **Switches dip.** A snapshot that switches a stage in or out — the power, the denoiser and its
 //! level or mode, the de-reverb, the high-pass, the gate, the equalizer, the de-esser, the
@@ -28,6 +30,7 @@
 //! keep landing at once, each stage gliding or smoothing its own ([`crate::smooth`]).
 
 use crate::input::InputChain;
+use crate::input::capture::{ClipCounter, RumbleMeter};
 use crate::input::detector::linear_to_db;
 use crate::input::processor::{ChainSpec, StageKind};
 use crate::smooth::{Dip, dip_frames};
@@ -47,9 +50,6 @@ const PEAK_DECAY: f32 = 0.85;
 /// where `0.85 ·` rounds back to itself — a slow multiplication on every block for as long as the
 /// microphone stays muted.
 const PEAK_FLOOR: f32 = 1.0e-9;
-/// A sample at or above this counts as clipped: full scale less a hair, because a driver that
-/// clips hands over `0.99997` as often as `1.0`.
-const CLIP_LEVEL: f32 = 0.999;
 
 /// The complete microphone chain, with its meters.
 #[derive(Debug)]
@@ -89,7 +89,8 @@ pub struct InputEngine {
     capture_frames: u64,
     capture_sum_squares: f64,
     capture_peak: f32,
-    capture_clipped: u64,
+    capture_clipped: ClipCounter,
+    capture_rumble: RumbleMeter,
     /// The quietest block with anything in it since the reset, dBFS; `+inf` until there is one.
     capture_floor_db: f32,
 }
@@ -134,7 +135,8 @@ impl InputEngine {
             capture_frames: 0,
             capture_sum_squares: 0.0,
             capture_peak: 0.0,
-            capture_clipped: 0,
+            capture_clipped: ClipCounter::default(),
+            capture_rumble: RumbleMeter::new(sample_rate),
             capture_floor_db: f32::INFINITY,
         };
         let params = engine.applied;
@@ -183,6 +185,7 @@ impl InputEngine {
         self.channels = channels;
         self.chain.set_sample_rate(sample_rate);
         self.spectrum.set_sample_rate(sample_rate);
+        self.capture_rumble.set_sample_rate(sample_rate);
         self.dip.set_length(dip_frames(sample_rate));
         self.floor_block_frames = floor_block_frames(sample_rate);
         self.floor_block_sum = 0.0;
@@ -288,7 +291,8 @@ impl InputEngine {
         self.capture_frames = 0;
         self.capture_sum_squares = 0.0;
         self.capture_peak = 0.0;
-        self.capture_clipped = 0;
+        self.capture_clipped.restart();
+        self.capture_rumble.restart();
         self.capture_floor_db = f32::INFINITY;
     }
 
@@ -345,6 +349,22 @@ impl InputEngine {
     #[must_use]
     pub const fn noise_floor_db(&self) -> f32 {
         self.noise_floor_db
+    }
+
+    /// Count what is clipped in `block`, as the capture device delivered it: before whatever the
+    /// lane does to it in front of [`Self::process`]. Only listens, and is real-time safe.
+    #[inline]
+    pub fn watch_capture(&mut self, block: &[f32], channels: usize) {
+        self.capture_clipped.push(block, channels);
+    }
+
+    /// Whether the blocks from now on reach [`Self::process`] through an echo canceller, whose
+    /// high-pass (AEC3's, about 80 Hz) has taken most of the rumble's lower half before the tap
+    /// counts it ([`Meters::capture_low_cancelled`]). The Windows microphone lane says so with
+    /// each block; nothing else has a canceller in front.
+    #[inline]
+    pub const fn set_behind_canceller(&mut self, behind: bool) {
+        self.capture_rumble.set_behind_canceller(behind);
     }
 
     /// Process one interleaved block in place.
@@ -411,22 +431,20 @@ impl InputEngine {
     /// The pre-chain statistics: what the microphone is doing before the preset touches it.
     fn tap(&mut self, buffer: &[f32], channels: usize) {
         let mut peak = 0.0_f32;
-        let mut clipped = 0_u64;
         let mut frames = 0_u64;
         for frame in buffer.chunks_exact(channels) {
             let mut sum_sq = 0.0_f32;
+            let mut sum = 0.0_f32;
             for &x in frame {
-                let magnitude = x.abs();
+                sum += x;
                 sum_sq += x * x;
-                peak = peak.max(magnitude);
-                if magnitude >= CLIP_LEVEL {
-                    clipped += 1;
-                }
+                peak = peak.max(x.abs());
             }
             // The mean square over the channels, so the counters read as a mono signal's whatever
             // the channel count: `sqrt(Δsum / Δframes)` is the RMS.
             let mean_sq = f64::from(sum_sq) / channels as f64;
             self.capture_sum_squares += mean_sq;
+            self.capture_rumble.push(sum / channels as f32);
             frames += 1;
 
             self.floor_block_sum += mean_sq;
@@ -436,7 +454,6 @@ impl InputEngine {
             }
         }
         self.capture_frames = self.capture_frames.saturating_add(frames);
-        self.capture_clipped = self.capture_clipped.saturating_add(clipped);
         self.capture_peak = self.capture_peak.max(peak);
         self.input_peak = held_peak(peak, self.input_peak);
         if !self.capture_sum_squares.is_finite() {
@@ -528,7 +545,10 @@ impl InputEngine {
             capture_frames: self.capture_frames,
             capture_sum_squares: self.capture_sum_squares,
             capture_peak: self.capture_peak,
-            capture_clipped: self.capture_clipped,
+            capture_clipped: self.capture_clipped.clipped(),
+            capture_low_share: self.capture_rumble.share(),
+            capture_low_cancelled: self.capture_rumble.behind_canceller(),
+            far_end_peak: 0.0,
             capture_floor_db: if self.capture_floor_db.is_finite() {
                 self.capture_floor_db
             } else {
@@ -1219,6 +1239,7 @@ mod tests {
         block[11] = -1.0;
         block[500] = 0.999;
         block[501] = 0.998;
+        engine.watch_capture(&block, 2);
         engine.process(&mut block, 2);
         let meters = engine.meters();
         assert_eq!(

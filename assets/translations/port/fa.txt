@@ -481,3 +481,6 @@ countries: ir
 "%s sets its volume itself." = "دستگاه «%s» میزان صدای خود را خودش تنظیم می‌کند."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX برای پردازش میکروفون به یک کابل مجازی مانند VB-CABLE نیاز دارد."
 "Heard with the neighbouring bands: %s dB" = "آنچه با باندهای کناری شنیده می‌شود: %s dB"
+"The microphone's signal has changed: calibrate again" = "سیگنال میکروفون تغییر کرده است: دوباره کالیبره کنید"
+"Noise suppression: %s (set in Settings)" = "کاهش نویز: %s (در تنظیمات تعیین شده است)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "هنگام اندازه‌گیری، صدایی در رایانه پخش می‌شد. موسیقی و ویدیو را موقتاً متوقف کنید و دوباره اندازه‌گیری کنید."

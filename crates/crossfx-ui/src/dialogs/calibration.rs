@@ -1670,6 +1670,19 @@ mod tests {
                     }
                 }
             }
+            // The longest line of the recommendation, with the longest level's name in it.
+            for (code, text) in every("Noise suppression: %s (set in Settings)") {
+                let level = crossfx_core::DenoiseLevel::ALL
+                    .iter()
+                    .flat_map(|level| every(level.label()))
+                    .filter(|(of, _)| *of == code)
+                    .map(|(_, level)| width(&text.replace("%s", &level), small_font()))
+                    .fold(0.0, f32::max);
+                let room = line_rect(c, 0).width();
+                if level > room {
+                    problems.push(format!("{code}: {text:?} is {level:.0} in {room:.0}"));
+                }
+            }
             for (code, text) in every(OPEN_WINDOWS_SETTINGS) {
                 let used = width(&text, super::super::text_button_font(30.0));
                 let room = advice_button_rect(c, 1000.0).width() - wizard::BUTTON_PADDING * 2.0;

@@ -480,3 +480,6 @@ countries: cn sg
 "%s sets its volume itself." = "“%s”自行控制音量。"
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "CrossFX 要处理麦克风，需要虚拟线缆，例如 VB-CABLE。"
 "Heard with the neighbouring bands: %s dB" = "与相邻频段叠加后听到的增益：%s dB"
+"The microphone's signal has changed: calibrate again" = "麦克风信号已变化：请重新校准"
+"Noise suppression: %s (set in Settings)" = "噪声抑制：%s（已在设置中指定）"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "测量期间电脑上正在播放声音。请暂停音乐和视频，然后重新测量。"

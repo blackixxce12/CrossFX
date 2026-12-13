@@ -481,3 +481,6 @@ countries: ro
 "%s sets its volume itself." = "Dispozitivul „%s” își reglează singur volumul."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "Pentru a procesa microfonul, CrossFX are nevoie de un cablu virtual, de exemplu VB-CABLE."
 "Heard with the neighbouring bands: %s dB" = "Se aude împreună cu benzile vecine: %s dB"
+"The microphone's signal has changed: calibrate again" = "Semnalul microfonului s-a schimbat: calibrați din nou"
+"Noise suppression: %s (set in Settings)" = "Suprimarea zgomotului: %s (setată în Setări)"
+"Sound was playing on the computer during the measurement. Pause it and measure again." = "În timpul măsurării s-a redat sunet pe computer. Opriți temporar muzica și videoclipurile, apoi măsurați din nou."
