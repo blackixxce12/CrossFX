@@ -150,6 +150,27 @@ impl Speakers {
         self.heard = false;
     }
 
+    /// The same pair starts again from silence (a pause, a sound cut off, a port that changed under
+    /// it): what is under way lands at once, as [`Self::reset`] does, but a level that rises keeps
+    /// its pace of 3 dB a second. A cut taken away just before a pause does not come back at full
+    /// level with the next sound; outside the calibration window it never rises faster than that.
+    pub fn restart(&mut self) {
+        let (gains, heard) = (self.gains, self.heard);
+        self.reset();
+        self.heard = heard;
+        if self.preview {
+            return;
+        }
+        for (gain, (&was, &target)) in self.gains[..self.channels]
+            .iter_mut()
+            .zip(gains.iter().zip(&self.targets))
+        {
+            if was < target {
+                *gain = was;
+            }
+        }
+    }
+
     /// Whether a block would leave the stage untouched.
     #[must_use]
     pub fn is_transparent(&self) -> bool {
@@ -368,6 +389,45 @@ mod tests {
         let block = run(&mut stage, 960, 2, 1.0);
         assert_eq!(block[2 * 959], 1.0);
         assert!(block[0] < 0.6);
+    }
+
+    #[test]
+    fn a_restart_keeps_a_rising_level_on_its_way_and_lands_the_rest() {
+        let mut stage = Speakers::new(48_000.0, 2);
+        let cut = spec(|spec| {
+            spec.levels_db[Position::FrontLeft.index()] = -6.0;
+            spec.swap_front = true;
+        });
+        stage.set_spec(Some(&cut), false);
+        run(&mut stage, 480, 2, 1.0);
+        // Taken away, the left speaker on its way up; then a pause, and the pair starts again.
+        stage.set_spec(None, false);
+        run(&mut stage, 4_800, 2, 1.0);
+        let before = stage.gains()[0];
+        assert!(before < 0.6, "{before}");
+        stage.restart();
+        assert!(
+            (stage.gains()[0] - before).abs() < 1e-12,
+            "the rising level is where it was: {}",
+            stage.gains()[0]
+        );
+        let block = run(&mut stage, 48_000, 2, 1.0);
+        let gained = 20.0 * (f64::from(block[2 * 47_999]) / before).log10();
+        assert!((gained - 3.0).abs() < 0.01, "3 dB in a second: {gained}");
+        assert_eq!(stage.gains()[1], 1.0, "the right speaker was never cut");
+
+        // A level that falls lands at once, and so does all of it in the calibration window.
+        let mut stage = Speakers::new(48_000.0, 2);
+        run(&mut stage, 480, 2, 1.0);
+        stage.set_spec(Some(&cut), false);
+        stage.restart();
+        assert!((stage.gains()[0] - 0.501).abs() < 0.001);
+        let mut stage = Speakers::new(48_000.0, 2);
+        stage.set_spec(Some(&cut), true);
+        run(&mut stage, 480, 2, 1.0);
+        stage.set_spec(None, true);
+        stage.restart();
+        assert_eq!(stage.gains()[0], 1.0);
     }
 
     #[test]

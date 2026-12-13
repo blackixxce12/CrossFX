@@ -231,6 +231,13 @@ impl LaneDsp {
     /// the audio thread, when the engine asks for the fade again on a pair it keeps
     /// ([`Self::fade_in`]).
     pub(crate) fn begin_pair(&mut self) {
+        self.begin(true);
+    }
+
+    /// [`Self::begin_pair`] for a `new` pair, or [`Self::fade_in`] for the one kept: the
+    /// speakers start where they are set on a new pair, and on the one kept a level on its way up
+    /// keeps its pace of 3 dB a second (`crossfx_dsp::speakers::Speakers::restart`).
+    fn begin(&mut self, new: bool) {
         self.boost_mut().begin_pair();
         self.tail_mut().begin_pair();
         if let Self::Output(dsp) = self {
@@ -238,7 +245,11 @@ impl LaneDsp {
             // A new pair, or the port changed under one: a test sound asked for on the device
             // before is dropped unheard (design §4.4), and the speakers start where they are set.
             dsp.probe.drop_unheard();
-            dsp.speakers.reset();
+            if new {
+                dsp.speakers.reset();
+            } else {
+                dsp.speakers.restart();
+            }
             dsp.forget_probe();
         }
     }
@@ -258,7 +269,7 @@ impl LaneDsp {
             Self::Output(dsp) => dsp.waiting.take(),
             Self::Input(_) => None,
         };
-        self.begin_pair();
+        self.begin(false);
         if let Self::Output(dsp) = self
             && let Some(arm) = waiting
         {
@@ -1962,6 +1973,18 @@ pub(crate) mod tests {
         }
         let after_a_second = 20.0 * left_over_right(&block).log10();
         assert!((after_a_second + 3.0).abs() < 0.1, "{after_a_second}");
+
+        // A pause on the same pair: the lane fades in again, and the left speaker goes on rising
+        // from where it was rather than coming back at full level.
+        wired.lanes.output.fade_in();
+        for index in 102..152 {
+            block = run_block(&mut wired.lanes.output, index);
+        }
+        let after_the_pause = 20.0 * left_over_right(&block).log10();
+        assert!(
+            (after_the_pause + 1.5).abs() < 0.1,
+            "half a second later, 1.5 dB more: {after_the_pause}"
+        );
     }
 
     #[test]
