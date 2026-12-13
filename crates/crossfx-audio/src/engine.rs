@@ -7799,13 +7799,6 @@ impl CutWatch {
     const fn silenced(&self) -> bool {
         self.silenced
     }
-
-    /// A test sound is asked for or plays: it counts as sound, as it does to the Windows pump
-    /// (`LaneDsp::wants_to_run`). The calibration's stream of silence carries digital zeros only
-    /// and would never end the silence, and a test sound is not played into a lane held silent.
-    const fn hear_test_sound(&mut self) {
-        self.silenced = false;
-    }
 }
 
 /// Whether a block of interleaved `f32` samples, as the stream hands them over, ends at
@@ -7930,20 +7923,20 @@ fn take_block(data: &mut SinkData, valid: Option<&[u8]>) {
     // not: drain them all. The node's volume is state too, and read the same way: nine loads. So
     // is the silence the engine holds the lane in while the system sleeps: one more.
     dsp.refresh();
-    // A test sound asked for or playing is sound: it ends the silence of a sound cut off.
-    if dsp.wants_to_run() {
-        data.cut.hear_test_sound();
-    }
     // The fade count first: it is written after the gains it fades in to, so a count read here
     // comes with gains at least that new ([`LaneVolume::fades`]).
     let fades = data.volume.fades();
     dsp.set_volume(&data.volume.gains());
     // Silent too while the lane moves to another device, its virtual node kept: one more load.
-    // And after a sound cut off, until the next one (module docs, "A sound cut off").
+    // And after a sound cut off, until the next one (module docs, "A sound cut off") — but not
+    // while a test sound is asked for or plays: a mute ends a test sound, and the calibration's
+    // stream of silence that runs the lane for it carries digital zeros only. The cut stays
+    // ([`CutWatch::silenced`]), so that the first real sound after it still fades in from silence
+    // ([`Cut::Resumed`]), and holds the chain silent again once the test sound is over.
     dsp.set_system_mute(
         data.system_mute.load(Ordering::Relaxed)
             || data.status.switch_mute.load(Ordering::Acquire)
-            || data.cut.silenced(),
+            || (data.cut.silenced() && !dsp.wants_to_run()),
     );
     // The first sound after a cut: the chain comes back from silence.
     if cut == Cut::Resumed {
@@ -15444,8 +15437,9 @@ mod tests {
 
     /// A sound cut off, then the calibration window's test sound asked for while nothing else
     /// plays: the stream of silence that runs the lane for it carries digital zeros only, and still
-    /// the test sound plays — it is sound to the cut watch, as it is to the Windows pump — rather
-    /// than being reported muted when nothing is.
+    /// the test sound plays — the lane is not held silent for the cut while it is asked for or
+    /// plays, as the Windows pump runs for it — rather than being reported muted when nothing is.
+    /// The cut itself stays, for the first real sound after it.
     #[test]
     fn a_test_sound_asked_for_after_a_sound_was_cut_off_plays_and_is_not_reported_muted() {
         use crossfx_core::calibration::{Listening, ProbeArm, ProbePhase, ProbeSound};
@@ -15492,8 +15486,8 @@ mod tests {
         }
         assert_eq!(phase(&data), ProbePhase::Playing, "not muted: nothing is");
         assert!(
-            !data.cut.silenced(),
-            "the test sound ended the cut's silence"
+            data.cut.silenced(),
+            "the cut stays: the next real sound is still the first after it"
         );
         let start = played.len();
         for _ in 0..20 {
@@ -15504,6 +15498,109 @@ mod tests {
             peak(&played[start..]) > 1.0e-4,
             "and it is heard: {}",
             peak(&played[start..])
+        );
+        drop(data);
+        drain_recycled_dsp(&mut shared);
+    }
+
+    /// A sound cut off, a test sound asked for and played to its end, and the music back while the
+    /// lane still runs on the calibration's stream of silence: the test sound does not end the
+    /// cut, so the first real sound after it still fades in from silence over the 30 ms of a new
+    /// pair, as it does when no test sound came in between (the soft stop's fade-in belongs to it).
+    #[test]
+    fn the_first_sound_after_a_cut_fades_in_though_a_test_sound_played_in_between() {
+        use crossfx_core::calibration::{Listening, ProbeArm, ProbePhase, ProbeSound};
+
+        let mut shared = shared_with_dsp_for_tests();
+        let mut data = node_one_at_48_khz(&mut shared);
+        let ring = Arc::clone(&data.ring);
+        let pushed = |data: &SinkData| {
+            usize::try_from(data.counters.frames_processed.load(Ordering::Relaxed))
+                .expect("a test's frames")
+        };
+        let silence = vec![0_u8; 2 * CUT_BLOCK * size_of::<f32>()];
+        let mut played = Vec::new();
+        for block in 0..8 {
+            take_block(&mut data, Some(&tone_block(block * CUT_BLOCK)));
+            node_two_plays(&ring, &mut played);
+        }
+        take_block(&mut data, Some(&silence));
+        node_two_plays(&ring, &mut played);
+        assert!(data.cut.silenced(), "the sound was cut off");
+
+        let Some(dsp) = data.dsp.as_mut().and_then(LaneDsp::as_output_mut) else {
+            unreachable!("NODE 1 of the output lane holds the output lane's DSP");
+        };
+        dsp.ask_probe(ProbeArm {
+            generation: 5,
+            sound: ProbeSound::Channel(0),
+            listening: Listening::Headphones,
+            step: 0,
+            asked: Instant::now(),
+        });
+        let phase = |data: &SinkData| {
+            data.dsp
+                .as_ref()
+                .map(|dsp| dsp.meters().probe.phase)
+                .expect("the lane's DSP")
+        };
+        let mut blocks = 0;
+        while phase(&data) == ProbePhase::Waiting {
+            take_block(&mut data, Some(&silence));
+            node_two_plays(&ring, &mut played);
+            blocks += 1;
+            assert!(
+                blocks < 80,
+                "the test sound starts once packets have flowed"
+            );
+        }
+        assert_eq!(phase(&data), ProbePhase::Playing);
+        // The longest a test sound lasts is 3.6 s: some 700 blocks.
+        let mut blocks = 0;
+        while phase(&data) == ProbePhase::Playing {
+            take_block(&mut data, Some(&silence));
+            node_two_plays(&ring, &mut played);
+            blocks += 1;
+            assert!(blocks < 3000, "a test sound ends by itself");
+        }
+        assert_eq!(phase(&data), ProbePhase::Ended);
+        for _ in 0..16 {
+            take_block(&mut data, Some(&silence));
+            node_two_plays(&ring, &mut played);
+        }
+        assert!(
+            data.cut.silenced(),
+            "the test sound did not end the cut: the next real sound is the first after it"
+        );
+
+        // The music is back, a fraction of a second after the test sound.
+        let next = pushed(&data);
+        for block in 0..8 {
+            take_block(&mut data, Some(&tone_block((8 + block) * CUT_BLOCK)));
+            node_two_plays(&ring, &mut played);
+        }
+        for _ in 0..4 {
+            node_two_plays(&ring, &mut played);
+        }
+        assert_eq!(played.len(), pushed(&data), "NODE 2 played all of it");
+        assert!(!data.cut.silenced(), "the sound ended the cut's silence");
+        let sound = &played[next..];
+        let steady = peak(&sound[sound.len() - 96..]);
+        assert!(steady > 0.25, "the music is heard: {steady}");
+        assert!(
+            peak(&sound[..48]) < 0.25 * steady,
+            "and fades in from silence: {:?}",
+            &sound[..8]
+        );
+        assert!(
+            peak(&sound[480..528]) < 0.7 * steady,
+            "over 30 ms: {} of {steady}",
+            peak(&sound[480..528])
+        );
+        assert!(
+            peak(&sound[1488..1584]) > 0.95 * steady,
+            "and is at its level after them: {} of {steady}",
+            peak(&sound[1488..1584])
         );
         drop(data);
         drain_recycled_dsp(&mut shared);

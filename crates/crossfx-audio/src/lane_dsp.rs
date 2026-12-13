@@ -284,9 +284,9 @@ impl LaneDsp {
     }
 
     /// Whether the output lane has a test sound to play or playing: the Windows pump counts it as
-    /// sound, so that a lane that stood still runs for it (design §4.3), and PipeWire's NODE 1 ends
-    /// the silence of a sound cut off for it (`engine`'s "A sound cut off"). Always `false` for
-    /// the input lane.
+    /// sound, so that a lane that stood still runs for it (design §4.3), and PipeWire's NODE 1 does
+    /// not hold the lane silent for a sound cut off while it does (`engine`'s "A sound cut off").
+    /// Always `false` for the input lane.
     #[inline]
     pub(crate) fn wants_to_run(&self) -> bool {
         match self {
