@@ -423,8 +423,8 @@ finds there. While CrossFX plays to it, the device itself is at its full level, 
 plays straight to it would be louder; a call does, because CrossFX leaves Windows' default for
 communications on your own device. So CrossFX looks twenty times a second whether another program
 plays straight to the device, and Windows tells it when another program opens a stream there; the
-device then goes down to the volume you hear as soon as the stream is opened, or within a twentieth
-of a second at most, while what you play through CrossFX stays as loud as it was; it goes up again
+device then goes down to the volume you hear as soon as the stream is opened, or within about a
+twentieth of a second, while what you play through CrossFX stays as loud as it was; it goes up again
 no sooner than 30 seconds later, in a silence in which nobody else plays to it. **Stop** in
 Settings > Audio ends this: the device gets the volume you hear, and Windows' slider goes to 100 %.
 **Leave it** keeps the device as it is until its volume is 50 % or more. Level does nothing while

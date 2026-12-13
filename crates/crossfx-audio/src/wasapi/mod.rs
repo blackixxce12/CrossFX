@@ -641,7 +641,9 @@ fn run(config: Config) {
     engine.start(started);
     let mut next_tick = started + SUPERVISOR_PERIOD;
     // Only while a levelled device stands raised: a look between two beats, for a call that plays
-    // straight to it (`Engine::looks_straight`). Otherwise the loop wakes as often as ever.
+    // straight to it (`Engine::looks_straight`). Otherwise the loop wakes as often as ever. The
+    // cost is estimated, not measured: each look reads the device's sessions (com.rs calls that
+    // read a fraction of a millisecond), so a few ms of CPU a second while the device stays raised.
     let mut next_look = started + levelling::STRAIGHT_LOOK;
     loop {
         let due = if engine.looks_straight() {

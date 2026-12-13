@@ -154,8 +154,8 @@ const NOT_NOW: i32 = -15;
 const STRAIGHT_HOLD: Duration = Duration::from_secs(30);
 
 /// How often, between two beats, the loop asks whether another program plays straight to a
-/// levelled device CrossFX has raised ([`Engine::looks_straight`]): a call is heard too loud for no
-/// longer than this.
+/// levelled device CrossFX has raised ([`Engine::looks_straight`]): a call is heard too loud for
+/// about this long (the wait ends on the system timer, so it can be some 15 ms longer).
 pub(super) const STRAIGHT_LOOK: Duration = Duration::from_millis(50);
 
 /// For how many beats sound has to be heard of a device before its slider is what the user is used to
@@ -1371,7 +1371,9 @@ impl<S: System> Engine<S> {
     /// makes up, as when a playback default goes there ([`Self::default_goes_to`]). Asked on every
     /// beat, so heard a beat late at most. It goes up again only in a silence nobody plays to it in,
     /// and not within [`STRAIGHT_HOLD`]. `opened`: another process has just opened a session there
-    /// ([`Self::session_opened_on`]), which goes down at once, before that session plays.
+    /// ([`Self::session_opened_on`]), which goes down at once, before that session plays. Any
+    /// session counts, one that never plays too (a device probe, a loopback capture): the device
+    /// then stays down for the hold, which is quieter, never louder.
     fn played_straight_while_up(
         &mut self,
         capture: &str,
