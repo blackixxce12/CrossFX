@@ -1243,6 +1243,54 @@ fn a_session_opened_on_the_raised_device_has_it_lowered_before_it_plays() {
     assert!(!desk.h.engine.looks_straight());
 }
 
+/// Review C, e02-1: the lane comes back to a levelled device that stands at 100 % already — turned
+/// up by hand while the lane played elsewhere, or brought back so by its driver after a call had
+/// it down — and so up without CrossFX raising it: it is watched as one CrossFX raised, and another
+/// program that opens a session there, or plays there between two beats, has it lowered at once.
+#[test]
+fn a_device_back_at_its_full_level_is_watched_as_a_raised_one() {
+    for (by_hand, opened) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut desk, _) = levelled();
+        let heard = desk.heard();
+        if by_hand {
+            desk.select(&headphones());
+            desk.set(&speakers().id, at(100.0, -65.0, 0.0));
+            desk.select(&speakers());
+        } else {
+            desk.h.fake().playing.insert(speakers().id, vec![77]);
+            desk.play(0.2, 0.3);
+            assert!(near(desk.level(&speakers().id).master, -23.97), "the call");
+            desk.h.fake().playing.clear();
+            desk.replug(vec![fxsound(), microphone()], 0.4, 100.0);
+        }
+        let case = (by_hand, opened);
+        desk.play(2.0, 0.3);
+        assert_eq!(desk.level(&speakers().id).master, 0.0, "back at 100 %");
+        assert!(near(desk.heard(), heard), "{case:?}: {}", desk.heard());
+        assert!(desk.h.engine.looks_straight(), "{case:?}: looked at");
+        assert!(
+            desk.h.fake().watched.contains(&speakers().id),
+            "{case:?}: watched"
+        );
+        desk.loudest();
+        if opened {
+            desk.h.event(Event::Session(speakers().id));
+        } else {
+            desk.h.fake().playing.insert(speakers().id, vec![77]);
+            desk.h.now += STRAIGHT_LOOK;
+            desk.h.engine.look_straight(desk.h.now);
+            desk.h.engine.settle(desk.h.now);
+        }
+        desk.mixer().listen();
+        assert!(
+            near(desk.level(&speakers().id).master, -23.97),
+            "{case:?}: down within a look"
+        );
+        assert!(near(desk.heard(), heard));
+        assert!(desk.loudest() <= heard + TOLERANCE);
+    }
+}
+
 #[test]
 fn a_silence_that_ends_too_soon_or_a_gain_not_read_raises_nothing() {
     let (mut desk, _) = levelled();
