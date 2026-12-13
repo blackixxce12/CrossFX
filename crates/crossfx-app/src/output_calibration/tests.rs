@@ -131,6 +131,58 @@ fn i_hear_nothing_plays_the_same_channel_a_step_louder_up_to_the_last_step_only(
 }
 
 #[test]
+fn no_answer_and_no_louder_step_before_the_sound_has_started_nor_after_one_not_played() {
+    let (mut wizard, now) = open(stereo());
+    to_sides(&mut wizard, Listener::Headphones, now);
+    let commands = wizard.act(OcAction::Play(0), now);
+    let first = requests(&commands).pop().expect("a test sound");
+    // Still waiting, for a headset to wake: "I hear nothing" and "Louder" are grey and do nothing.
+    let view = wizard.view();
+    assert!(!view.can_louder && !view.answerable);
+    for action in [
+        OcAction::Answer(Heard::Nothing),
+        OcAction::Louder,
+        OcAction::Answer(Heard::Nothing),
+        OcAction::Louder,
+        OcAction::Answer(Heard::Left),
+    ] {
+        assert!(requests(&wizard.act(action, now)).is_empty(), "{action:?}");
+    }
+    assert_eq!(wizard.step(), 0, "the first sound heard is the quietest");
+    // It starts: now it can be answered, and "Louder" climbs one step.
+    wizard.tick(
+        ProbeReport {
+            generation: first.generation,
+            phase: ProbePhase::Playing,
+            slider_limits: false,
+        },
+        now,
+    );
+    assert!(wizard.view().can_louder && wizard.view().answerable);
+    let louder = requests(&wizard.act(OcAction::Louder, now))
+        .pop()
+        .expect("one step louder");
+    assert_eq!(louder.step, 1);
+    // That one could not be played: the step stays, and only Play plays it again.
+    wizard.tick(
+        ProbeReport {
+            generation: louder.generation,
+            phase: ProbePhase::Dropped,
+            slider_limits: false,
+        },
+        now,
+    );
+    assert!(!wizard.view().can_louder && !wizard.view().answerable);
+    assert!(requests(&wizard.act(OcAction::Louder, now)).is_empty());
+    assert!(requests(&wizard.act(OcAction::Answer(Heard::Nothing), now)).is_empty());
+    assert_eq!(wizard.step(), 1);
+    let again = requests(&wizard.act(OcAction::Play(0), now))
+        .pop()
+        .expect("played again");
+    assert_eq!(again.step, 1);
+}
+
+#[test]
 fn the_slider_as_the_limit_greys_louder_and_asks_to_turn_the_volume_up() {
     let (mut wizard, now) = open(stereo());
     to_sides(&mut wizard, Listener::Headphones, now);

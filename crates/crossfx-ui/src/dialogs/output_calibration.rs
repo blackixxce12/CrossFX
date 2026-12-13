@@ -229,6 +229,8 @@ pub struct OutputCalibrationView {
     pub playing: bool,
     /// "Louder" can do something.
     pub can_louder: bool,
+    /// The channel played last has been heard playing: its answers can be given.
+    pub answerable: bool,
     /// What the page says over its buttons, translated.
     pub message: Option<String>,
     /// The sides page offers "Swap sides".
@@ -816,7 +818,7 @@ fn sides(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
         ];
         let buttons: Vec<(&str, OcAction, bool)> = answers
             .iter()
-            .map(|(label, heard)| (label.as_str(), OcAction::Answer(*heard), true))
+            .map(|(label, heard)| (label.as_str(), OcAction::Answer(*heard), view.answerable))
             .collect();
         page.button_row(&buttons);
     }
@@ -1193,6 +1195,7 @@ mod tests {
             current: Some(1),
             playing: false,
             can_louder: true,
+            answerable: true,
             message: Some(DO_NOT_MATCH.to_owned()),
             offer_swap: true,
             phase_answerable: true,

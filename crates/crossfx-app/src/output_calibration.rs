@@ -702,9 +702,11 @@ impl Wizard {
         }
     }
 
-    /// The answer for the channel played last (design §4.2, §5.2).
+    /// The answer for the channel played last (design §4.2, §5.2). Only once its sound has started:
+    /// an answer to a sound still waiting for a sleeping device, or one that could not be played,
+    /// is no answer, and "I hear nothing" climbs no step on a sound nobody heard.
     fn answer(&mut self, heard: Heard, now: Instant) -> Vec<Command> {
-        let Some(channel) = self.current else {
+        let Some(channel) = self.current.filter(|_| self.answerable()) else {
             return Vec::new();
         };
         if heard == Heard::Nothing {
@@ -861,8 +863,22 @@ impl Wizard {
         }
     }
 
+    /// "Louder" can do something: the last sound has started (not one still waiting, nor one that
+    /// could not be played or was muted: that one is played again at its step), and neither the
+    /// slider nor the last step is the limit.
     fn can_louder(&self) -> bool {
-        self.sent.is_some() && !self.slider_limits && self.step < self.last_step()
+        self.sent.is_some_and(|sent| sent.started)
+            && !self.slider_limits
+            && self.step < self.last_step()
+    }
+
+    /// The channel played last can be answered: its sound has started.
+    fn answerable(&self) -> bool {
+        self.current.is_some_and(|channel| {
+            self.sent.is_some_and(|sent| {
+                sent.started && sent.sound == ProbeSound::Channel(channel as u8)
+            })
+        })
     }
 
     fn position(&self, channel: usize) -> Option<Position> {
@@ -1039,6 +1055,7 @@ impl Wizard {
             current: self.current,
             playing: self.is_live(),
             can_louder: self.can_louder(),
+            answerable: self.answerable(),
             message: self.message.map(message_text),
             offer_swap: self.offer_swap,
             phase_answerable: self.phase.played,
