@@ -573,6 +573,8 @@ pub(crate) struct OutputDsp {
     calibrated: Box<CalibrationSpec>,
     /// The channel check's test sound, after the volume. Boxed as the engine is.
     probe: Box<Probe>,
+    /// What the test sound playing was armed with: its cap, and the volume and gains then.
+    probe_armed: ProbeArmed,
     /// A test sound asked for and waiting for packets to have flowed ([`PROBE_FLOWING`]).
     waiting: Option<ProbeArm>,
     /// What the window is told of the newest request, through the meters.
@@ -622,6 +624,7 @@ impl OutputDsp {
             calibration: TripleBuffer::new(&CalibrationSpec::default()).split().1,
             calibrated: Box::default(),
             probe: Box::new(Probe::new(f64::from(DEFAULT_SAMPLE_RATE))),
+            probe_armed: ProbeArmed::default(),
             waiting: None,
             report: ProbeReport::default(),
             flowing: 0,
@@ -671,6 +674,30 @@ impl OutputDsp {
     ///
     /// Returns whether it plays, and whether the volume rather than the cap set its level.
     pub(crate) fn arm_probe(&mut self, kind: ProbeKind, cap_db: f32) -> (bool, bool) {
+        let (gains, muted) = self.probe_gains(cap_db);
+        let channels = self.engine.channels();
+        let sliders = &self.tail.target[..channels];
+        let loudest = sliders
+            .iter()
+            .filter(|slider| slider.is_finite())
+            .fold(0.0_f32, |loudest, slider| {
+                loudest.max(slider.clamp(0.0, 1.0))
+            });
+        let slider_limits = loudest <= 10_f32.powf(cap_db.min(0.0) / 20.0);
+        if !muted {
+            self.probe.arm(kind, &gains);
+            self.probe_armed = ProbeArmed {
+                cap_db,
+                sliders: self.tail.target,
+                gains,
+            };
+        }
+        (!muted, slider_limits)
+    }
+
+    /// The test sound's gain on each channel under `cap_db` at the volume and Balance as they
+    /// stand ([`crossfx_dsp::probe::channel_gains`]), and whether the lane is muted.
+    fn probe_gains(&self, cap_db: f32) -> ([f32; CHANNELS], bool) {
         let params = *self.engine.params();
         let (left, right) = crossfx_dsp::engine::balance_gains(params.balance);
         let mut balance = [1.0; CHANNELS];
@@ -685,17 +712,28 @@ impl OutputDsp {
         let channels = self.engine.channels();
         let sliders = &self.tail.target[..channels];
         let gains = crossfx_dsp::probe::channel_gains(sliders, &balance[..channels], cap_db, muted);
-        let loudest = sliders
-            .iter()
-            .filter(|slider| slider.is_finite())
-            .fold(0.0_f32, |loudest, slider| {
-                loudest.max(slider.clamp(0.0, 1.0))
-            });
-        let slider_limits = loudest <= 10_f32.powf(cap_db.min(0.0) / 20.0);
-        if !muted {
-            self.probe.arm(kind, &gains);
+        (gains, muted)
+    }
+
+    /// A test sound playing follows the volume down (design §4.1): on each channel, what the
+    /// volume and Balance now allow under its cap, and its armed gain scaled by how far the slider
+    /// came down since — whichever is lower. Never above what it was armed with.
+    fn limit_probe(&mut self) {
+        let (mut gains, _) = self.probe_gains(self.probe_armed.cap_db);
+        let armed = &self.probe_armed;
+        for (channel, gain) in gains.iter_mut().enumerate() {
+            let (now, then) = (
+                self.tail.target.get(channel).copied().unwrap_or(0.0),
+                armed.sliders.get(channel).copied().unwrap_or(0.0),
+            );
+            let ratio = if then > 0.0 && now.is_finite() {
+                (now.max(0.0) / then).min(1.0)
+            } else {
+                0.0
+            };
+            *gain = gain.min(armed.gains[channel] * ratio);
         }
-        (!muted, slider_limits)
+        self.probe.limit(&gains);
     }
 
     /// Stop the test sound, with a 20 ms fade, and drop one still waiting. Real-time safe.
@@ -866,12 +904,14 @@ impl OutputDsp {
     fn process_bytes(&mut self, block: &[u8], channels: usize) -> Option<&[f32]> {
         self.tend_the_room();
         self.tend_probe(block.len() / (size_of::<f32>() * channels.max(1)));
-        let scratch = decode(&mut self.scratch, block, channels)?;
-        let mut wait = 0;
-        // A mute ends a test sound (design §4.4).
+        // A mute ends a test sound (design §4.4); a slider turned down turns it down.
         if self.muted || self.system_muted {
             self.probe.stop();
+        } else if self.probe.is_playing() {
+            self.limit_probe();
         }
+        let scratch = decode(&mut self.scratch, block, channels)?;
+        let mut wait = 0;
         if self.softens {
             if self.tail.fading() && self.tail.fade_done == 0 {
                 let sound = scratch.iter().position(|&sample| sample != 0.0);
@@ -897,6 +937,15 @@ impl OutputDsp {
         self.speakers.process(scratch, channels);
         Some(scratch)
     }
+}
+
+/// What a test sound was armed with ([`OutputDsp::arm_probe`]): its cap, the lane's volume on
+/// each channel, and the gains worked out from them.
+#[derive(Clone, Copy, Debug, Default)]
+struct ProbeArmed {
+    cap_db: f32,
+    sliders: [f32; CHANNELS],
+    gains: [f32; CHANNELS],
 }
 
 /// How long the output lane may stand still with a tail in the Slowed + Reverb Hall before that
@@ -2059,6 +2108,37 @@ pub(crate) mod tests {
         // From its arming to its end: never longer than the longest a request may last.
         let seconds = (index - 30) as f64 * 480.0 / 48_000.0;
         assert!(seconds <= crossfx_dsp::probe::LONGEST_SECONDS, "{seconds}");
+    }
+
+    #[test]
+    fn a_test_sound_follows_the_volume_down_while_it_plays() {
+        let mut wired = wired();
+        wired.lanes.output.set_volume(&[1.0; CHANNELS]);
+        ask(&mut wired, 2, ProbeSound::Channel(0), Instant::now());
+        let mut index = 0;
+        while probe_report(&wired).phase == ProbePhase::Waiting {
+            run_block(&mut wired.lanes.output, index);
+            index += 1;
+        }
+        // Past the lead and the rise; the tone of the music is faded out under it.
+        for _ in 0..30 {
+            run_block(&mut wired.lanes.output, index);
+            index += 1;
+        }
+        let loud = run_block(&mut wired.lanes.output, index);
+        let level = |block: &[f32]| block.iter().step_by(2).fold(0.0_f32, |p, s| p.max(s.abs()));
+        let before = level(&loud);
+        assert!(before > 0.0);
+        wired.lanes.output.set_volume(&[0.1; CHANNELS]);
+        run_block(&mut wired.lanes.output, index + 1);
+        run_block(&mut wired.lanes.output, index + 2);
+        let quiet = run_block(&mut wired.lanes.output, index + 3);
+        assert!(
+            level(&quiet) < 0.2 * before,
+            "turned down with the slider: {} of {before}",
+            level(&quiet)
+        );
+        assert_eq!(probe_report(&wired).phase, ProbePhase::Playing);
     }
 
     #[test]

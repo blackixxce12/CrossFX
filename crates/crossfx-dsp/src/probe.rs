@@ -10,11 +10,14 @@
 //!   `min(loudest slider, cap)` times CrossFX's Balance on that side. So it is never louder than
 //!   ordinary music at the same slider, and what is centred on the page is centred in music. The
 //!   cap is [`cap_db`]: very low for headphones (or no answer), higher only for speakers by the
-//!   user's answer, in steps of 6 dB that only the user takes.
+//!   user's answer, in steps of 6 dB that only the user takes. A slider turned down while the sound
+//!   plays turns it down too, within 20 ms ([`Probe::limit`]); turned up again, it never goes
+//!   above the gains it was armed with.
 //! * **Every sound ends by itself.** One sound lasts [`SOUND_SECONDS`] including a
 //!   [`FADE_IN_SECONDS`] rise and a [`FADE_OUT_SECONDS`] fall; the phase page's two last
 //!   [`PHASE_GAP_SECONDS`] apart. A request is a count of frames here and never lasts longer than
-//!   [`LONGEST_SECONDS`], whatever comes after it. [`Probe::stop`] ends it with a 20 ms fade.
+//!   [`LONGEST_SECONDS`], whatever comes after it. [`Probe::stop`] ends it with a 20 ms fade, and
+//!   so does a new request that replaces it ([`Probe::arm`]).
 //! * **The music is never moved up for it**: it fades out over 20 ms, 40 ms of silence follow, then
 //!   the probe, then the music comes back over 300 ms. The chain and the volume run on underneath.
 //!
@@ -309,8 +312,16 @@ pub struct Probe {
     scales: [f64; 3],
     stage: Stage,
     kind: ProbeKind,
+    /// The gains the request was armed with: the most it ever plays at.
     gains: [f32; MAX_CHANNELS],
+    /// What the volume allows now ([`Self::limit`]), at most [`Self::gains`]; the gain each
+    /// channel plays at now, moving there; and how far it moves per frame (20 ms for the whole way).
+    ceiling: [f32; MAX_CHANNELS],
+    playing_at: [f64; MAX_CHANNELS],
+    steps: [f64; MAX_CHANNELS],
     noise: Noise,
+    /// A sound a new request replaced: faded out under the new one's lead ([`Outgoing`]).
+    outgoing: Option<Outgoing>,
     /// Frames since the request was armed, and how many it may last in all.
     elapsed: u32,
     longest: u32,
@@ -319,6 +330,20 @@ pub struct Probe {
     /// Frames of the probe's own stop fade left, and its length: `None` while it is not stopping.
     stopping: Option<u32>,
     frames: Frames,
+}
+
+/// A sound that a new request replaced while it sounded: its generator goes on for
+/// [`MUSIC_OUT_SECONDS`], faded out, under the new request's lead, which has no sound of its own.
+/// The same fade as a stop, rather than a step between two samples.
+#[derive(Clone, Copy, Debug)]
+struct Outgoing {
+    noise: Noise,
+    kind: ProbeKind,
+    gains: [f64; MAX_CHANNELS],
+    which: u8,
+    /// Its envelope when it was replaced, and the frames of its fade left.
+    envelope: f64,
+    left: u32,
 }
 
 /// The lengths of the request's parts at the rate, in frames.
@@ -360,7 +385,11 @@ impl Probe {
             stage: Stage::Idle,
             kind: ProbeKind::Front,
             gains: [0.0; MAX_CHANNELS],
+            ceiling: [0.0; MAX_CHANNELS],
+            playing_at: [0.0; MAX_CHANNELS],
+            steps: [0.0; MAX_CHANNELS],
             noise: Noise::new(Band::Speaker, 48_000.0, 1.0),
+            outgoing: None,
             elapsed: 0,
             longest: 1,
             music: 1.0,
@@ -394,8 +423,17 @@ impl Probe {
     }
 
     /// Play `kind` with these gains per channel ([`channel_gains`]). A request under way is
-    /// replaced: its sound is cut where it is, under the music's fade, which is already out.
+    /// replaced: the music's fade is already out, and a sound that sounds fades out over 20 ms
+    /// under the new request's lead ([`Outgoing`]).
     pub fn arm(&mut self, kind: ProbeKind, gains: &[f32; MAX_CHANNELS]) {
+        self.outgoing = self.sounding().map(|(envelope, which)| Outgoing {
+            noise: self.noise,
+            kind: self.kind,
+            gains: self.playing_at,
+            which,
+            envelope,
+            left: self.frames.music_out,
+        });
         let band = match kind {
             ProbeKind::Channel(channel) if Some(channel) == self.lfe => Band::Subwoofer,
             ProbeKind::Channel(_) | ProbeKind::Front => Band::Speaker,
@@ -409,10 +447,41 @@ impl Probe {
                 0.0
             }
         });
+        self.ceiling = self.gains;
+        self.playing_at = self.gains.map(f64::from);
+        let frames = f64::from(self.frames.music_out);
+        self.steps = self.gains.map(|gain| f64::from(gain) / frames);
         self.noise = Noise::new(band, self.rate, self.scales[band.index()]);
         self.elapsed = 0;
         self.stopping = None;
         self.stage = Stage::Playing;
+    }
+
+    /// What the lane's volume allows on each channel now ([`channel_gains`] with the same cap): a
+    /// sound playing moves to it within 20 ms, never above the gains it was armed with. A slider
+    /// turned down while it plays turns it down (design §4.1). Real-time safe.
+    pub fn limit(&mut self, gains: &[f32; MAX_CHANNELS]) {
+        for ((ceiling, &armed), &gain) in self.ceiling.iter_mut().zip(&self.gains).zip(gains) {
+            *ceiling = if gain.is_finite() {
+                gain.clamp(0.0, armed)
+            } else {
+                0.0
+            };
+        }
+    }
+
+    /// The envelope of the sound sounding now, its stop fade included, and which of the phase
+    /// page's sounds it is; `None` when nothing sounds.
+    fn sounding(&self) -> Option<(f64, u8)> {
+        if self.stage != Stage::Playing {
+            return None;
+        }
+        let stop = self.stopping.map_or(1.0, |left| {
+            f64::from(left) / f64::from(self.frames.music_out)
+        });
+        self.envelope(self.elapsed)
+            .map(|(envelope, which)| (envelope * stop, which))
+            .filter(|(envelope, _)| *envelope > 0.0)
     }
 
     /// End the sound with a 20 ms fade; the music then comes back. Nothing when idle.
@@ -426,6 +495,7 @@ impl Probe {
     /// new format.
     pub const fn drop_unheard(&mut self) {
         self.stage = Stage::Idle;
+        self.outgoing = None;
         self.music = 1.0;
         self.stopping = None;
     }
@@ -473,9 +543,16 @@ impl Probe {
         Some((rise.min(fall).min(1.0), which))
     }
 
-    /// The probe's gain on `channel` for the sound `which`, signed: the phase page inverts one.
-    fn channel_gain(&self, channel: usize, which: u8) -> f64 {
-        let on = match self.kind {
+    /// The gain on `channel` of a sound `kind` playing at `gains`, for its sound `which`, signed:
+    /// the phase page inverts one.
+    fn channel_gain(
+        &self,
+        kind: ProbeKind,
+        gains: &[f64; MAX_CHANNELS],
+        channel: usize,
+        which: u8,
+    ) -> f64 {
+        let on = match kind {
             ProbeKind::Channel(wanted) => channel == wanted,
             ProbeKind::Front | ProbeKind::Phase { .. } => self
                 .front
@@ -484,8 +561,8 @@ impl Probe {
         if !on {
             return 0.0;
         }
-        let gain = f64::from(self.gains[channel]);
-        match self.kind {
+        let gain = gains[channel];
+        match kind {
             ProbeKind::Phase {
                 invert,
                 inverted_first,
@@ -506,6 +583,28 @@ impl Probe {
         let back_step = 1.0 / f64::from(self.frames.music_back);
         for frame in buffer.chunks_exact_mut(channels) {
             let mut probe = None;
+            for channel in 0..channels {
+                let (now, ceiling) = (self.playing_at[channel], f64::from(self.ceiling[channel]));
+                if now != ceiling {
+                    let step = self.steps[channel];
+                    self.playing_at[channel] = if now > ceiling {
+                        (now - step).max(ceiling)
+                    } else {
+                        (now + step).min(ceiling)
+                    };
+                }
+            }
+            let outgoing = self.outgoing.as_mut().map(|outgoing| {
+                outgoing.left = outgoing.left.saturating_sub(1);
+                let fade = f64::from(outgoing.left) / f64::from(self.frames.music_out);
+                (
+                    outgoing.noise.next() * outgoing.envelope * fade,
+                    *outgoing,
+                )
+            });
+            if self.outgoing.is_some_and(|outgoing| outgoing.left == 0) {
+                self.outgoing = None;
+            }
             match self.stage {
                 Stage::Playing => {
                     self.music = (self.music - out_step).max(0.0);
@@ -536,7 +635,11 @@ impl Probe {
             for (channel, sample) in frame.iter_mut().enumerate() {
                 let mut value = f64::from(*sample) * self.music;
                 if let Some((noise, which)) = probe {
-                    value += noise * self.channel_gain(channel, which);
+                    value += noise * self.channel_gain(self.kind, &self.playing_at, channel, which);
+                }
+                if let Some((noise, outgoing)) = &outgoing {
+                    value += noise
+                        * self.channel_gain(outgoing.kind, &outgoing.gains, channel, outgoing.which);
                 }
                 *sample = value as f32;
             }
@@ -703,6 +806,63 @@ mod tests {
         assert!(out[..2 * 64].iter().any(|x| x.abs() > 1e-4));
         assert!(out[2 * 961..].iter().all(|x| *x == 0.0));
         assert!(!probe.is_playing());
+    }
+
+    fn peak(samples: impl Iterator<Item = f32>) -> f32 {
+        samples.fold(0.0, |peak, sample| peak.max(sample.abs()))
+    }
+
+    #[test]
+    fn a_sound_follows_the_volume_down_within_20_ms_and_never_above_its_arming() {
+        let full = PEAK_DBFS as f32;
+        let full = 10_f32.powf(full / 20.0);
+        let mut probe = Probe::new(48_000.0);
+        let gains = gains_at(-10.0, &[1.0, 1.0]);
+        probe.arm(ProbeKind::Channel(0), &gains);
+        // Past the lead and the rise: the sound at its level.
+        let out = run(&mut probe, 14_400, 2, 480, 0.0);
+        assert!(peak(out[2 * 13_440..].iter().step_by(2).copied()) > 0.3 * full * gains[0]);
+        // The slider down by 20 dB: 20 ms later the sound is 20 dB down.
+        probe.limit(&gains.map(|gain| gain / 10.0));
+        let out = run(&mut probe, 4_800, 2, 480, 0.0);
+        let after = peak(out[2 * 960..].iter().step_by(2).copied());
+        assert!(after <= full * gains[0] / 10.0 + 1e-6, "{after}");
+        assert!(after > 0.0);
+        // Up again, and far above: no higher than it was armed at.
+        probe.limit(&gains.map(|gain| gain * 10.0));
+        let out = run(&mut probe, 4_800, 2, 480, 0.0);
+        let back = peak(out.iter().step_by(2).copied());
+        assert!(back <= full * gains[0] + 1e-6, "{back}");
+        assert!(back > full * gains[0] / 10.0, "{back}");
+    }
+
+    #[test]
+    fn a_sound_replaced_while_it_sounds_fades_out_in_20_ms_rather_than_stopping_dead() {
+        let mut probe = Probe::new(48_000.0);
+        let gains = gains_at(-10.0, &[1.0, 1.0]);
+        probe.arm(ProbeKind::Channel(0), &gains);
+        run(&mut probe, 24_000, 2, 480, 0.0);
+        probe.arm(ProbeKind::Channel(1), &gains);
+        let out = run(&mut probe, 2_400, 2, 64, 0.0);
+        let left = |from: usize, to: usize| peak(out[2 * from..2 * to].iter().step_by(2).copied());
+        assert!(out[0].abs() > 0.0, "the left sound goes on at the replacement");
+        assert!(
+            left(0, 240) > 2.0 * left(720, 960),
+            "and fades: {} then {}",
+            left(0, 240),
+            left(720, 960)
+        );
+        assert!(
+            out[2 * 960..].iter().step_by(2).all(|sample| *sample == 0.0),
+            "silent after 20 ms"
+        );
+        // A request that replaces one in its silence has nothing to fade.
+        let mut probe = Probe::new(48_000.0);
+        probe.arm(ProbeKind::Channel(0), &gains);
+        run(&mut probe, 960, 2, 480, 0.0);
+        probe.arm(ProbeKind::Channel(1), &gains);
+        let out = run(&mut probe, 960, 2, 64, 0.0);
+        assert!(out.iter().all(|sample| *sample == 0.0));
     }
 
     /// Design §4.1 and §7, "Audibility, in numbers": with the device itself at -20 dB and the
