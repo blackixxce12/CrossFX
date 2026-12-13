@@ -110,7 +110,7 @@ impl ProfileFilter {
         FC_HZ.contains(&self.fc) && GAIN_DB.contains(&self.gain_db) && Q.contains(&self.q)
     }
 
-    /// Read the settings' form, `"PK 125 -2.7 0.55"`: kind, Fc, gain, Q, separated by blanks.
+    /// Read the settings' form, `"PK 250 -1.8 0.6"`: kind, Fc, gain, Q, separated by blanks.
     /// `None` for anything else, a value out of range included: refused, not clamped.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
@@ -328,10 +328,10 @@ pub struct Playing {
 /// device = "{0.0.0.00000000}.{...}"
 /// port = "analog-output-headphones"   # Linux: the card's route; left out when empty
 /// name = "Headphones (USB)"
-/// profile = "Sennheiser HD 600"
+/// profile = "Example Headphones"
 /// profile_on = true
-/// preamp_db = -6.3
-/// filters = ["LSC 105 6.5 0.7", "PK 125 -2.7 0.55"]
+/// preamp_db = -5.2
+/// filters = ["LSC 90 4.5 0.7", "PK 250 -1.8 0.6"]
 /// speakers_on = true
 /// swap_front = false
 /// invert = ["FR"]
@@ -864,10 +864,10 @@ mod tests {
     const FULL: &str = r#"
 device = "{0.0.0.00000000}.{abc}"
 name = "Headphones (USB)"
-profile = "Sennheiser HD 600"
+profile = "Example Headphones"
 profile_on = true
-preamp_db = -6.3
-filters = ["LSC 105 6.5 0.7", "PK 125 -2.7 0.55"]
+preamp_db = -5.2
+filters = ["LSC 90 4.5 0.7", "PK 250 -1.8 0.6"]
 speakers_on = true
 swap_front = false
 invert = ["FR"]
@@ -876,10 +876,10 @@ levels_db = { FL = -1.5 }
 
     #[test]
     fn a_filter_reads_back_to_the_same_values_and_refuses_anything_out_of_range() {
-        let filter = ProfileFilter::parse("PK 125 -2.7 0.55").unwrap();
+        let filter = ProfileFilter::parse("PK 250 -1.8 0.6").unwrap();
         assert_eq!(filter.kind, FilterKind::Peak);
         assert_eq!(ProfileFilter::parse(&filter.text()), Some(filter));
-        assert_eq!(filter.text(), "PK 125 -2.7 0.55");
+        assert_eq!(filter.text(), "PK 250 -1.8 0.6");
         for kind in ["lsc", "LS", "LSQ"] {
             assert_eq!(
                 ProfileFilter::parse(&format!("{kind} 100 3 0.7"))
@@ -913,13 +913,13 @@ levels_db = { FL = -1.5 }
         let spec = entry.spec();
         let profile = spec.profile.unwrap();
         assert_eq!(profile.filters().len(), 2);
-        assert_eq!(profile.preamp_db, -6.3);
+        assert_eq!(profile.preamp_db, -5.2);
         let speakers = spec.speakers.unwrap();
         assert!(speakers.invert[Position::FrontRight.index()]);
         assert_eq!(speakers.levels_db[Position::FrontLeft.index()], -1.5);
         assert_eq!(
             entry.summary().as_deref(),
-            Some("Sennheiser HD 600, channels checked")
+            Some("Example Headphones, channels checked")
         );
     }
 
@@ -943,7 +943,7 @@ levels_db = { FL = -1.5 }
     #[test]
     fn a_key_of_the_wrong_type_is_kept_and_switches_its_part_off_and_only_it() {
         let damaged = entry(&FULL.replace(
-            "filters = [\"LSC 105 6.5 0.7\", \"PK 125 -2.7 0.55\"]",
+            "filters = [\"LSC 90 4.5 0.7\", \"PK 250 -1.8 0.6\"]",
             "filters = 5",
         ));
         assert!(damaged.extra.contains_key("filters"));
@@ -962,7 +962,7 @@ levels_db = { FL = -1.5 }
 
     #[test]
     fn one_bad_filter_or_level_switches_the_whole_part_off() {
-        let bad_filter = entry(&FULL.replace("PK 125 -2.7 0.55", "PK 125 -2.7 BW"));
+        let bad_filter = entry(&FULL.replace("PK 250 -1.8 0.6", "PK 250 -1.8 BW"));
         assert_eq!(bad_filter.spec().profile, None);
         let too_low = entry(&FULL.replace("FL = -1.5", "FL = -7"));
         assert_eq!(too_low.spec().speakers, None);
@@ -973,10 +973,8 @@ levels_db = { FL = -1.5 }
         let unknown = entry(&FULL.replace("[\"FR\"]", "[\"XX\"]"));
         assert_eq!(unknown.spec().speakers, None);
         let many = format!("filters = [{}]", vec!["\"PK 100 1 1\""; 21].join(", "));
-        let many = entry(&FULL.replace(
-            "filters = [\"LSC 105 6.5 0.7\", \"PK 125 -2.7 0.55\"]",
-            &many,
-        ));
+        let many =
+            entry(&FULL.replace("filters = [\"LSC 90 4.5 0.7\", \"PK 250 -1.8 0.6\"]", &many));
         assert_eq!(many.spec().profile, None);
     }
 

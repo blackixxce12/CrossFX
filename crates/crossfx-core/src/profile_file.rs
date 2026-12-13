@@ -93,7 +93,7 @@ pub fn parse(bytes: &[u8]) -> Result<Parsed, Refusal> {
 }
 
 /// The profile's name from the file's: without `.txt` and without the `ParametricEq` ending, any
-/// case — "Sennheiser HD 600 ParametricEQ.txt" is "Sennheiser HD 600". Control characters are
+/// case — "Example Headphones ParametricEQ.txt" is "Example Headphones". Control characters are
 /// dropped and the name is kept short.
 #[must_use]
 pub fn profile_name(file_name: &str) -> String {
@@ -425,8 +425,8 @@ mod tests {
     #[test]
     fn the_profiles_name_is_the_files_without_its_ending() {
         assert_eq!(
-            profile_name("Sennheiser HD 600 ParametricEQ.txt"),
-            "Sennheiser HD 600"
+            profile_name("Example Headphones ParametricEQ.txt"),
+            "Example Headphones"
         );
         assert_eq!(profile_name("Made Up 2.0 parametriceq.TXT"), "Made Up 2.0");
         assert_eq!(profile_name("Made_Up_One_ParametricEq.txt"), "Made_Up_One");
