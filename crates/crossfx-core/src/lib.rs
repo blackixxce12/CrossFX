@@ -15,6 +15,7 @@ pub mod apps;
 pub mod atomic;
 pub mod audio_mode;
 pub mod browsers;
+pub mod calibration;
 pub mod device_notices;
 pub mod enhancers;
 pub mod fonts;
