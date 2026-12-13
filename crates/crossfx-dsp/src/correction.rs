@@ -254,6 +254,38 @@ fn peak_db(sections: &[Coeffs], spec: &ProfileSpec, rate: f64) -> f64 {
     grid.chain(corners).map(at).fold(refined, f64::max)
 }
 
+/// The rates the self-test designs every profile at.
+pub const CHECKED_RATES: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
+
+/// What `--self-test` asks of a profile (design §5.6): at every rate of [`CHECKED_RATES`] it is
+/// designed, every filter is stable, and no frequency on a fine grid is raised above its input by
+/// more than 0.05 dB. Nothing is played.
+///
+/// # Errors
+/// The first rate it fails at, and why.
+pub fn verify(spec: &ProfileSpec) -> Result<(), String> {
+    for rate in CHECKED_RATES {
+        let design = design(spec, rate).map_err(|refused| match refused {
+            Refused::TooMuchBoost { needed_db } => {
+                format!("at {rate} Hz it would need {needed_db:.1} dB of preamp")
+            }
+            Refused::Unstable => format!("a filter is not stable at {rate} Hz"),
+        })?;
+        const POINTS: usize = 2000;
+        let high = HIGHEST_FC_SHARE * rate;
+        let worst = (0..POINTS)
+            .map(|point| 10.0 * (high / 10.0).powf(point as f64 / (POINTS - 1) as f64))
+            .map(|frequency| design.response_db(frequency, rate))
+            .fold(f64::NEG_INFINITY, f64::max);
+        if worst > 0.05 {
+            return Err(format!(
+                "it raises a frequency by {worst:.2} dB at {rate} Hz"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `|H|²` of BS.1770's K-weighting at `frequency` (its 48 kHz coefficients).
 fn k_weight(frequency: f64) -> f64 {
     let shelf = Coeffs {

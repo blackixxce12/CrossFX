@@ -1952,6 +1952,101 @@ pub struct LaneStatus {
     pub processed_secs: u64,
     /// The lane's own ring.
     pub ring: LaneRingStatus,
+    /// The output calibration of the lane's device (AGENTS.md 3.13, design §5.6); the output lane
+    /// only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<CalibrationStatus>,
+}
+
+/// What the output lane's calibration does: `output.calibration` in `--status --json`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CalibrationStatus {
+    /// Whether the settings keep a calibration for the device the lane plays on.
+    pub saved: bool,
+    /// The headphone profile's name, while one is switched on and usable.
+    pub profile: Option<String>,
+    /// Whether the profile really runs: not resting (power off, a rate below 32 kHz, "Hold to
+    /// compare") and not set aside by the original's sound.
+    pub profile_active: bool,
+    /// The preamp the profile runs with at the lane's rate, dB.
+    pub preamp_db: Option<f64>,
+    /// Whether the speakers part plays: swap, polarity or a level.
+    pub speakers_active: bool,
+    /// Why a profile that is switched on does not run: `power_off`, `original_sound`,
+    /// `low_rate`, `compare` or `refused`; `null` otherwise.
+    pub reason: Option<&'static str>,
+}
+
+impl CalibrationStatus {
+    /// From what the engine reports it plays, the table the app gave it, the power, whether the
+    /// original's sound is asked for, and the lane's rate.
+    #[must_use]
+    pub fn of(
+        playing: crossfx_core::calibration::Playing,
+        table: &[crossfx_core::calibration::OutputCalibration],
+        power: bool,
+        original: bool,
+        rate: u32,
+    ) -> Self {
+        let entry = playing
+            .entry
+            .and_then(|index| table.get(usize::from(index)));
+        let spec = entry.and_then(|entry| entry.profile_spec().ok().flatten());
+        let design = spec
+            .and_then(|spec| crossfx_dsp::correction::design(&spec, f64::from(rate.max(1))).ok());
+        let reason = if !playing.profile {
+            None
+        } else if original {
+            Some("original_sound")
+        } else if playing.compare {
+            Some("compare")
+        } else if !power {
+            Some("power_off")
+        } else if f64::from(rate) < crossfx_dsp::correction::LOWEST_RUNNING_RATE {
+            Some("low_rate")
+        } else if spec.is_some() && design.is_none() {
+            Some("refused")
+        } else {
+            None
+        };
+        Self {
+            saved: playing.entry.is_some() || playing.preview,
+            profile: playing
+                .profile
+                .then(|| entry.map(|entry| entry.profile.clone()).unwrap_or_default()),
+            profile_active: playing.profile && reason.is_none(),
+            preamp_db: design
+                .filter(|_| playing.profile)
+                .map(|design| (design.preamp_db * 10.0).round() / 10.0),
+            speakers_active: playing.speakers && !original,
+            reason,
+        }
+    }
+
+    /// The `calibration:` line of the text status.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(profile) = &self.profile {
+            let name = if profile.is_empty() {
+                "headphone profile"
+            } else {
+                profile
+            };
+            parts.push(match self.reason {
+                None => name.to_owned(),
+                Some(reason) => format!("{name} (resting: {reason})"),
+            });
+        }
+        if self.speakers_active {
+            parts.push("channels checked".to_owned());
+        }
+        if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join(", ")
+        }
+    }
 }
 
 /// The input lane: a [`LaneStatus`] and the noise suppression in force.
@@ -2013,6 +2108,16 @@ pub fn status_document(app: &App) -> StatusDocument {
             },
             processed_secs: app.audio_status_for(direction).processed_secs,
             ring: LaneRingStatus::of(app.audio_status_for(direction)),
+            calibration: (direction == DeviceDirection::Output).then(|| {
+                let status = app.audio_status_for(direction);
+                CalibrationStatus::of(
+                    status.calibration,
+                    &app.settings().output_calibrations,
+                    state.power,
+                    app.windows_parity().sound(),
+                    status.sample_rate,
+                )
+            }),
         }
     };
     let effect = |effect: Effect| Level(state.effect(effect));
@@ -2293,6 +2398,9 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
         let _ = writeln!(out, "input: {}", or_none(&doc.input.lane.device));
     }
     let _ = writeln!(out, "output_preset: {}", preset(&doc.output));
+    if let Some(calibration) = &doc.output.calibration {
+        let _ = writeln!(out, "calibration: {}", calibration.line());
+    }
     if microphone {
         let _ = writeln!(out, "input_preset: {}", preset(&doc.input.lane));
     }
@@ -4846,6 +4954,47 @@ mod tests {
         );
     }
 
+    /// `output.calibration` and the `calibration:` line (design §5.6): the profile's name, whether
+    /// it runs and why not, its preamp at the lane's rate, and whether the channels were checked.
+    #[test]
+    fn the_status_says_what_the_output_calibration_does_and_why_a_profile_rests() {
+        use crossfx_core::calibration::{OutputCalibration, Playing};
+        let mut entry = OutputCalibration::new("dev", "");
+        entry.profile = "Some Headphones".to_owned();
+        entry.profile_on = true;
+        entry.filters = vec!["PK 1000 4 1".to_owned()];
+        entry.speakers_on = true;
+        entry.swap_front = true;
+        let table = [entry];
+        let playing = Playing {
+            entry: Some(0),
+            profile: true,
+            speakers: true,
+            ..Playing::default()
+        };
+        let status = CalibrationStatus::of(playing, &table, true, false, 48_000);
+        assert!(status.saved && status.profile_active && status.speakers_active);
+        assert_eq!(status.profile.as_deref(), Some("Some Headphones"));
+        assert!(status.preamp_db.is_some_and(|preamp| preamp <= -3.9));
+        assert_eq!(status.line(), "Some Headphones, channels checked");
+        for (power, original, rate, reason) in [
+            (false, false, 48_000, "power_off"),
+            (true, true, 48_000, "original_sound"),
+            (true, false, 22_050, "low_rate"),
+        ] {
+            let status = CalibrationStatus::of(playing, &table, power, original, rate);
+            assert_eq!(status.reason, Some(reason));
+            assert!(!status.profile_active);
+        }
+        let none = CalibrationStatus::of(Playing::default(), &table, true, false, 48_000);
+        assert!(!none.saved);
+        assert_eq!(none.line(), "none");
+        let resting = CalibrationStatus::of(playing, &table, true, false, 22_050);
+        let json = serde_json::to_value(&resting).expect("JSON");
+        assert_eq!(json["reason"], "low_rate");
+        assert_eq!(resting.line(), "Some Headphones (resting: low_rate), channels checked");
+    }
+
     /// Windows' twin of the two around it: a line per check, and the scratch prefix asks this
     /// machine's audio nothing.
     #[cfg(windows)]
@@ -4875,8 +5024,8 @@ mod tests {
         }
         let report: Value =
             serde_json::from_str(&self_test_outcome(&env, true).stdout).expect("JSON");
-        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 17.
-        assert_eq!(report["checks"].as_array().map(Vec::len), Some(17));
+        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 18.
+        assert_eq!(report["checks"].as_array().map(Vec::len), Some(18));
     }
 
     #[cfg(target_os = "linux")]

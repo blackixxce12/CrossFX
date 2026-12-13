@@ -1595,6 +1595,11 @@ pub struct AudioStatus {
     /// processing, as in 1.0, where the device does not support RAW or refused it; `None` while the
     /// lane has no stream, for the output lane, and on Linux.
     pub capture_raw: Option<bool>,
+
+    // ---- the output calibration (1.1.3) --------------------------------------------------
+    /// What of the output calibration the output lane plays (AGENTS.md 3.13); nothing for the
+    /// input lane.
+    pub calibration: crate::calibration::Playing,
 }
 
 impl Default for AudioStatus {
@@ -1614,6 +1619,13 @@ impl Default for AudioStatus {
             ring_fill_frames: 0,
             ring_target_frames: 0,
             capture_raw: None,
+            calibration: crate::calibration::Playing {
+                entry: None,
+                profile: false,
+                speakers: false,
+                preview: false,
+                compare: false,
+            },
         }
     }
 }

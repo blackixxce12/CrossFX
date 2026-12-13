@@ -1132,6 +1132,28 @@ impl CalibrationFeed {
         &self.written
     }
 
+    /// What the lane plays, for the engine's status.
+    pub(crate) fn playing(&self) -> crossfx_core::calibration::Playing {
+        let preview = self.previewed().is_some();
+        let entry = if preview {
+            None
+        } else {
+            self.place.as_ref().and_then(|(device, port)| {
+                self.table
+                    .iter()
+                    .position(|entry| entry.is_for(device, port))
+                    .and_then(|index| u16::try_from(index).ok())
+            })
+        };
+        crossfx_core::calibration::Playing {
+            entry,
+            profile: self.written.profile.is_some(),
+            speakers: self.written.speakers.is_some(),
+            preview,
+            compare: self.written.compare,
+        }
+    }
+
     fn publish(&mut self) {
         let mut spec = self
             .entry()

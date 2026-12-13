@@ -5662,6 +5662,10 @@ impl<S: System> Engine<S> {
     /// waking the GUI at every tick.
     fn publish_lane(&mut self, direction: DeviceDirection, now: Instant) {
         self.publish_attachment(direction);
+        let calibration = match direction {
+            DeviceDirection::Output => self.calibration.playing(),
+            DeviceDirection::Input => crossfx_core::calibration::Playing::default(),
+        };
         let lane = self.lanes.get_mut(direction);
         let (cycles, live, ring, format) = match lane.stream.as_ref() {
             Some(stream) => {
@@ -5704,6 +5708,7 @@ impl<S: System> Engine<S> {
             // How the stream that runs opened its microphone (`raw`): said at once, since it
             // changes the change test below.
             capture_raw: lane.stream.as_ref().and_then(|stream| stream.opened().raw),
+            calibration,
         };
         // A lane that lost its stream says so at once, its ring zeroed with it.
         let live_only = lane.stream.is_some()

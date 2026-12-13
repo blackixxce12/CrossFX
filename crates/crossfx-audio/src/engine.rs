@@ -8120,6 +8120,10 @@ fn publish_app_streams(shared: &mut Shared) {
 /// arrived before it would describe a device the window does not know the lane is on yet.
 fn publish_lane(shared: &mut Shared, direction: DeviceDirection) {
     publish_attachment(shared, direction);
+    let calibration = match direction {
+        DeviceDirection::Output => shared.calibration.playing(),
+        DeviceDirection::Input => crossfx_core::calibration::Playing::default(),
+    };
 
     let lane = shared.lanes.get_mut(direction);
     let cycles = lane.counters.sink_cycles.load(Ordering::Relaxed);
@@ -8146,6 +8150,7 @@ fn publish_lane(shared: &mut Shared, direction: DeviceDirection) {
         ring_target_frames: 0,
         // PipeWire has no RAW capture mode of its own to report: Windows' alone (1.1).
         capture_raw: None,
+        calibration,
     };
     let status = (status != lane.last_status).then(|| {
         lane.last_status = status;

@@ -302,6 +302,23 @@ pub struct CalibrationSpec {
     pub preview: bool,
 }
 
+/// What of the calibration the output lane plays, as the engine reports it in its status
+/// (`AudioStatus::calibration`), for `--status` (design §5.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Playing {
+    /// The entry's place in the table the engine was last given; `None` for no entry, and while
+    /// the calibration window previews one.
+    pub entry: Option<u16>,
+    /// A profile is switched on and usable.
+    pub profile: bool,
+    /// The speakers part is switched on, usable and changes something.
+    pub speakers: bool,
+    /// The calibration window previews an entry.
+    pub preview: bool,
+    /// "Hold to compare" rests the profile.
+    pub compare: bool,
+}
+
 /// One device's calibration, as `settings.toml` keeps it (design §5.5):
 ///
 /// ```toml
