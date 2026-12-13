@@ -1057,6 +1057,90 @@ fn while_somebody_plays_straight_to_the_device_it_stays_down_and_the_slider_stil
     assert!(desk.loudest() <= heard + TOLERANCE);
 }
 
+/// Review C, au5-1b: a call program follows Windows' communications default, which the lane leaves
+/// on the real device. One that starts while the levelled device is up has it lowered within a
+/// beat, the lane making up; it stays down through the call and a session that flaps, and goes up
+/// again only in a silence after the call and the hold. Nothing is ever louder.
+#[test]
+fn a_call_straight_to_the_raised_device_has_it_lowered_within_a_beat() {
+    let (mut desk, _) = levelled();
+    let heard = desk.heard();
+    // The communications default on the device, and nobody playing there: nothing changes.
+    desk.h
+        .fake()
+        .defaults
+        .output
+        .set(Role::Communications, Some(speakers().id));
+    desk.play(5.0, 0.0);
+    assert_eq!(desk.level(&speakers().id).master, 0.0);
+    desk.play(2.0, 0.3);
+    assert_eq!(desk.level(&speakers().id).master, 0.0);
+    desk.loudest();
+    // The call starts while music plays.
+    desk.h.fake().playing.insert(speakers().id, vec![77]);
+    desk.play(0.2, 0.3);
+    assert!(near(desk.level(&speakers().id).master, -23.97), "one beat");
+    assert!(near(desk.heard(), heard));
+    assert!(desk.loudest() <= heard + TOLERANCE);
+    // Through the call, silences and all, it stays down.
+    desk.play(60.0, 0.0);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+    assert!(near(desk.heard(), heard));
+    // The call ends: up in a silence, as loud as before.
+    desk.h.fake().playing.clear();
+    desk.play(5.0, 0.0);
+    assert_eq!(desk.level(&speakers().id).master, 0.0);
+    assert!(near(desk.heard(), heard));
+    assert!(desk.loudest() <= heard + TOLERANCE);
+    // A session that flaps: down at once, and not up again within the hold however often it stops.
+    desk.h.fake().playing.insert(speakers().id, vec![77]);
+    desk.play(0.2, 0.0);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+    for _ in 0..5 {
+        desk.h.fake().playing.clear();
+        desk.play(4.0, 0.0);
+        assert!(near(desk.level(&speakers().id).master, -23.97), "held");
+        desk.h.fake().playing.insert(speakers().id, vec![77]);
+        desk.play(1.0, 0.0);
+        assert!(near(desk.level(&speakers().id).master, -23.97));
+    }
+    desk.h.fake().playing.clear();
+    desk.play(10.0, 0.0);
+    assert_eq!(desk.level(&speakers().id).master, 0.0, "after the hold");
+    assert!(near(desk.heard(), heard));
+    assert!(desk.loudest() <= heard + TOLERANCE);
+}
+
+/// Killed while a call had the levelled device down: the next start finds it down, keeps it there
+/// while the call goes on, and raises it in a silence after; "Level" clicked during a call does
+/// nothing.
+#[test]
+fn a_call_outlives_a_kill_and_a_click_during_it_does_nothing() {
+    let (mut desk, _) = levelled();
+    let heard = desk.heard();
+    desk.h.fake().playing.insert(speakers().id, vec![77]);
+    desk.play(1.0, 0.0);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+    // Killed: no shutdown.
+    let mut desk = desk.next(&StartOptions::default());
+    desk.h.fake().playing.insert(speakers().id, vec![77]);
+    desk.h.start();
+    desk.play(10.0, 0.0);
+    assert!(near(desk.level(&speakers().id).master, -23.97));
+    assert!(near(desk.heard(), heard));
+    desk.h.fake().playing.clear();
+    desk.play(5.0, 0.0);
+    assert_eq!(desk.level(&speakers().id).master, 0.0);
+    assert!(near(desk.heard(), heard));
+    // A click while a call plays there.
+    let mut desk = Desk::new(100.0, 20.0);
+    desk.h.fake().playing.insert(speakers().id, vec![77]);
+    desk.click();
+    desk.play(1.0, 0.3);
+    assert_eq!(desk.outcomes(), [Levelled::InUse]);
+    assert!(desk.written().is_empty());
+}
+
 #[test]
 fn a_silence_that_ends_too_soon_or_a_gain_not_read_raises_nothing() {
     let (mut desk, _) = levelled();
