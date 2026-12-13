@@ -4992,7 +4992,10 @@ mod tests {
         let resting = CalibrationStatus::of(playing, &table, true, false, 22_050);
         let json = serde_json::to_value(&resting).expect("JSON");
         assert_eq!(json["reason"], "low_rate");
-        assert_eq!(resting.line(), "Some Headphones (resting: low_rate), channels checked");
+        assert_eq!(
+            resting.line(),
+            "Some Headphones (resting: low_rate), channels checked"
+        );
     }
 
     /// Windows' twin of the two around it: a line per check, and the scratch prefix asks this

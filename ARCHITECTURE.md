@@ -1408,6 +1408,54 @@ for stereo at 48 kHz, and about 100 µs if it holds a stop (release build).
 Every stage follows the channel layout the device reports rather than assuming the first two
 channels are the front pair.
 
+### The output calibration (1.1.3)
+
+Each real output device, and on Linux each port of it, can carry a calibration
+(`crossfx_core::calibration`, `output_calibrations` in `settings.toml`): a headphone profile and
+the speakers' sides, polarity and levels. Three stages in `crossfx-dsp` play it, on Linux, on
+Windows and in a later APO alike:
+
+```
+decode ─► soft stop ─► boost ─► [ profile ─► the chain above ] ─► mute ─► volume, fade in
+       ─► test sound ─► speakers ─► ring
+```
+
+- **Profile** (`correction.rs`), the chain's first stage, in front of the presets: up to 20 peak
+  and shelf filters with Q, in the RBJ forms AutoEq and Equalizer APO use, with `f64` coefficients
+  and state; the subwoofer gets the preamp alone. The preamp is `min(file's preamp, -peak, 0)`, the
+  peak searched on a 384-point grid, refined between neighbours, and at every filter's frequency;
+  a profile that needs less than -15 dB is refused. Its loudness `L` (pink noise, BS.1770-weighted,
+  from the curve) is the gain of the resting profile, which plays without filters while the power
+  is off, below 32 kHz and while "Hold to compare" is held, so these comparisons are level-matched
+  and no filter runs in front of the bypass. Changes crossfade over 30 ms; the power switch lands in
+  the engine's closed dip. When the sound would get louder (the profile off or another, another
+  device, the original's sound) it starts at the old loudness and rises at most 3 dB a second.
+- **Test sound** (`probe.rs`), behind the volume: band-limited pink noise at -14 dBFS RMS, peaks at
+  -2 dBFS, each channel's gain `slider_ch / max(slider) x min(max(slider), cap) x balance`, the cap
+  -46 to -28 dB for headphones (or no answer) and -32 to 0 dB for speakers by the user's answer, in
+  6 dB steps. A sound lasts 1.5 s and ends by itself; no request outlives 3.6 s. The music fades out
+  for it and back over 300 ms, never up. No device's volume is read or written.
+- **Speakers** (`speakers.rs`), last: front pair swapped, polarity, cuts by position (front pair to
+  -6 dB, the rest to -12), never by index. Swap and polarity change in a 10 ms dip; a level that
+  rises outside the calibration window does so at most 3 dB a second.
+
+With nothing calibrated every stage returns before touching a sample: the chain is bit for bit what
+it was (a unit test on 1 to 8 channels at five rates; the parity script is unchanged). At «Like the
+original FxSound LLC» with sound both stages are off.
+
+The engine's control side holds the table (`lane_dsp::CalibrationFeed`, from
+`StartOptions::output_calibrations` and `UiToAudio::SetOutputCalibrations`) and writes the entry of
+the device and port the output lane plays on through a triple buffer of the lane's own before a
+pair gets its DSP, so a pair plays its calibration from its first block: on Linux when a pair is
+built or switched and when the port changes under it, on Windows before an output stream starts.
+`UiToAudio::PreviewOutputCalibration` plays the calibration window's unsaved entry in its place.
+Per-application routes on Linux play no calibration. `--status` reports it (`output.calibration`),
+`--self-test` checks every profile at 44.1, 48, 96 and 192 kHz.
+
+Cost, measured (release build, 10 ms blocks): a profile of 10 filters in stereo takes 0.14 % of a
+block at 48 kHz and 0.6 % at 192 kHz; 20 filters on 8 channels at 192 kHz, the worst case, 5.5 %.
+The speakers stage takes about 0.01 %.
+
 ## The microphone chain
 
 A microphone does not get the music chain pointed at a different input. Music processing exists to
