@@ -15,7 +15,9 @@ pub mod eq;
 pub mod input;
 pub mod leveller;
 pub mod preset;
+pub mod probe;
 pub mod smooth;
+pub mod speakers;
 pub mod spectrum;
 
 pub use biquad::{BiquadCoeffs, Real, Section, cascade_db, magnitude};
