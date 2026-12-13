@@ -60,7 +60,10 @@
 //!
 //! and the music equalizer and presets, the voice equalizer and presets, and «Like the original
 //! FxSound LLC» moved between Off and Interface and sound, on the lane and in an application's
-//! route (roadmap 0.5.0 §1 A4). Every stream but the
+//! route (roadmap 0.5.0 §1 A4), and the output calibration (AGENTS.md 3.13): a headphone profile
+//! switched on and off, a swap, a polarity and a level of the speakers. The channel check's test
+//! sound is not among them: it is broadband noise, which this method reads as a click; its fades
+//! are the lane's tests' (`lane_dsp`, `crossfx_dsp::probe`). Every stream but the
 //! pinned ones of the first test follows the default, as most applications' do. Both lanes but in
 //! the preset tests, which play into the lane a preset belongs to. Tests 4 and 5 run as the engine
 //! does until the app ranks its devices, following the system's default device: the mode in which
@@ -852,6 +855,12 @@ enum Switch {
     /// (`App::set_windows_parity`), to the speakers' lane and to the applications' output routes
     /// alike, which play the original's DSP from Interface and sound on.
     Parity(WindowsParity, Box<DspParams>),
+    /// The output calibrations the app sends ([`UiToAudio::SetOutputCalibrations`]), by a name:
+    /// what the speakers' lane plays on its device changes under the tone.
+    Calibration(
+        &'static str,
+        Vec<crossfx_core::calibration::OutputCalibration>,
+    ),
 }
 
 impl Switch {
@@ -866,6 +875,7 @@ impl Switch {
             Self::Device(other) => format!("CrossFX picks {}", lane_devices(*other).join(", ")),
             Self::Desktop(other) => format!("desktop picks {}", lane_devices(*other).join(", ")),
             Self::Parity(level, _) => format!("like the original: {}", level.key()),
+            Self::Calibration(name, _) => format!("calibration: {name}"),
         }
     }
 }
@@ -1153,6 +1163,10 @@ impl Bench {
                 if self.routed {
                     self.send_routes();
                 }
+            }
+            Switch::Calibration(_, table) => {
+                self.engine
+                    .send(UiToAudio::SetOutputCalibrations(table.clone()));
             }
             Switch::Device(other) => {
                 for (direction, node_name) in
@@ -2407,6 +2421,74 @@ fn under_a_steady_tone_moving_like_the_original_fxsound_llc_between_off_and_soun
         off: false,
         both_devices: false,
         before: vec![to_parity(WindowsParity::Off)],
+        budget: None,
+        pulse: false,
+        claims: false,
+        hook: false,
+        ranked: false,
+    });
+}
+
+/// The speakers' device's calibration, as the calibration window saves it: `profile` a made-up
+/// headphone profile (a low shelf, a peak, a high shelf), `speakers` the front pair swapped, the
+/// right speaker's polarity turned and the left one 3 dB down. Neither is an empty table.
+fn calibration(profile: bool, speakers: bool) -> Switch {
+    let mut entry = crossfx_core::calibration::OutputCalibration::new(lane_devices(false)[0], "");
+    if profile {
+        entry.profile = "Made-up profile".to_owned();
+        entry.profile_on = true;
+        entry.preamp_db = -4.0;
+        entry.filters = vec![
+            "LSC 90 4 0.7".to_owned(),
+            "PK 2500 -3 1.2".to_owned(),
+            "HSC 9000 2 0.7".to_owned(),
+        ];
+    }
+    if speakers {
+        entry.speakers_on = true;
+        entry.swap_front = true;
+        entry.invert = vec!["FR".to_owned()];
+        entry.levels_db.insert("FL".to_owned(), -3.0);
+    }
+    let name = match (profile, speakers) {
+        (false, false) => "none",
+        (true, false) => "profile",
+        (false, true) => "speakers",
+        (true, true) => "profile and speakers",
+    };
+    let table = if profile || speakers {
+        vec![entry]
+    } else {
+        Vec::new()
+    };
+    Switch::Calibration(name, table)
+}
+
+/// The output calibration changed under the speakers' tone of an application that follows the
+/// default (AGENTS.md 3.13): a headphone profile on and off, crossfaded over 30 ms; the speakers'
+/// swap and polarity, made in a closed dip, and their level, which glides down in 20 ms and rises
+/// at 3 dB a second; both together, and none again. Nothing moves the stream. CrossFX's own
+/// switch, gated.
+#[test]
+fn under_a_steady_tone_the_output_calibration_switches_without_a_click() {
+    check(&Scenario {
+        tag: "clk-calib",
+        title: "output calibration: profile, speakers",
+        streams: Streams::Following,
+        lanes: &[DeviceDirection::Output],
+        switches: vec![
+            calibration(true, false),
+            calibration(false, false),
+            calibration(false, true),
+            calibration(true, true),
+            calibration(false, false),
+        ],
+        spacing: Duration::from_secs(2),
+        gated: true,
+        note: "",
+        off: false,
+        both_devices: false,
+        before: Vec::new(),
         budget: None,
         pulse: false,
         claims: false,

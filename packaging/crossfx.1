@@ -62,6 +62,21 @@ on, picked in the desktop's sound settings, which CrossFX then follows even
 after a device was picked in CrossFX, and starts on the next time \(en the
 device brings its preset back; a device used for the first time leaves the
 preset alone.
+Settings \(-> Audio also has a \(lqCalibrate\(el\(rq button for the device the
+output lane plays on (on Linux, for its port too): a channel check, which plays
+a short, quiet test sound on one channel at a time and corrects swapped sides,
+a channel that is louder than the rest and, for separate speakers, one
+connected the wrong way round, and a headphone profile, which reads the
+\(lqEqualizerAPO ParametricEq\(rq file that autoeq.app gives for a model of
+headphones.
+CrossFX ships and downloads no profile.
+What is saved is kept for that device and port, plays in front of the sound
+card after the volume (the profile in front of the presets), is off while the
+lane plays the original's sound, and is reported by
+.B \-\-status
+as
+.BR output.calibration ;
+with nothing saved the sound is bit for bit what it was.
 A lane that moves to a device of the same channel count and rate keeps
 CrossFX's own output or input, and replaces only its stream on the device, so
 an application playing or recording through CrossFX is never moved: it hears
@@ -756,7 +771,12 @@ Print the running instance's state on standard output and exit, one
 line per item: the version, whether processing is on, the edit direction's
 lane and preset, then
 .BR output ", " input ", " output_preset ", " input_preset " and " direction
-(the edit direction), the view and the theme,
+(the edit direction),
+.B calibration
+(1.1.4: the output device's headphone profile, with why it rests if it does,
+and whether its channels were checked, or
+.IR none ),
+the view and the theme,
 .BR windows_parity ,
 on Windows
 .B audio_mode
@@ -903,7 +923,11 @@ to know the preset name should not be woken that often.
 Check the installation and exit: the version; that the factory
 .I .fac
 presets and the voice presets are found under the install prefix and parse;
-that the settings file parses; an offline run of both processing chains with
+that the settings file parses; as
+.BR output_calibration ,
+that every device's output calibration can be read and every headphone
+profile is stable and raises no frequency at 44.1, 48, 96 and 192 kHz (nothing
+is played); an offline run of both processing chains with
 RNNoise instantiated; that the desktop entry, the icons (application and
 status), the systemd unit, the D-Bus activation file, this manual page and the
 AppStream metainfo are present, and that the unit and the activation file
@@ -1096,6 +1120,23 @@ and
 .B target_frames
 (the fill it holds the ring at).
 The last five describe a Windows lane, whose two devices run on two clocks, and are 0 on Linux.
+.B output
+adds (1.1.4)
+.BR calibration :
+.B saved
+(the settings keep a calibration for the device and port the lane plays on),
+.B profile
+(the headphone profile's name while one is switched on, else
+.BR null ),
+.B profile_active
+(it really runs),
+.B preamp_db
+(its preamp at the lane's rate),
+.B speakers_active
+(a swap, a polarity or a level plays) and
+.BR reason ,
+why a profile that is switched on rests:
+.BR power_off ", " original_sound ", " low_rate ", " compare " or " refused .
 .B input
 adds
 .BR noise_suppression ", " denoise_level " and " hidden ,
@@ -1933,6 +1974,27 @@ once the desktop's portal has set the shortcuts up.
 (1.1.2) lists, as endpoint IDs and at most 64, the real output devices whose low
 volume the user kept with \(lqLeave it\(rq; it is written only when it is not empty,
 and a device leaves it when its volume is 50 % or more.
+.B output_calibrations
+(1.1.4) is a list of tables,
+.BR [[output_calibrations]] ,
+at most 64, one for each real output device and, on Linux, port the user has
+calibrated:
+.BR device " (Windows' endpoint ID, PipeWire's " node.name ),
+.BR port ,
+.BR name ,
+and, for a headphone profile,
+.BR profile ", " profile_on ", " preamp_db
+and
+.B filters
+(strings such as
+.IR "PK 125 \-2.7 0.55" ),
+and, for the speakers,
+.BR speakers_on ", " swap_front ", " invert
+and
+.BR levels_db .
+Each key is written only when it is set, so that nothing is written for a device
+with nothing saved and 1.1.2 and 1.1.3, which do not know the list, read the file as it
+is and keep it.
 .B update_check
 is there once the user has said whether CrossFX may ask GitHub, at most once a
 day, for its newest version (Settings \(-> Help); without it CrossFX does not ask.

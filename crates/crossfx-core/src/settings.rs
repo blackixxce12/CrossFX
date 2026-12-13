@@ -720,6 +720,16 @@ pub struct Settings {
     )]
     pub quiet_devices: Vec<String>,
 
+    /// The calibration of each real output device and port (AGENTS.md 3.13,
+    /// [`crate::calibration`]): a headphone profile and the speakers' sides, polarity and levels.
+    /// Read without ever failing, at most [`crate::calibration::MOST_ENTRIES`], written only when
+    /// there are any; 1.1.2 and older keep it as a key they do not know.
+    #[serde(
+        deserialize_with = "crate::calibration::read",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub output_calibrations: Vec<crate::calibration::OutputCalibration>,
+
     /// Every key of the file this version does not know, kept and written back as it was read.
     /// This is the file's top level; a key inside an entry of `device_configs` or
     /// `device_volumes`, or inside `[calibration]`, is kept by that entry's own `extra`.
@@ -794,6 +804,7 @@ impl Default for Settings {
             update_check: None,
             device_notices: Vec::new(),
             quiet_devices: Vec::new(),
+            output_calibrations: Vec::new(),
             extra: toml::Table::new(),
         }
     }
@@ -1060,8 +1071,9 @@ impl Settings {
     }
 
     /// The lists of the file whose entries a merge into a held file ([`crate::held::merge`])
-    /// tells apart by what they are for: a device and lane, a lane, device and port, and a notice.
-    const KEYED: [crate::held::Keyed; 4] = [
+    /// tells apart by what they are for: a device and lane, a lane, device and port, a notice, and a
+    /// calibrated device and port.
+    const KEYED: [crate::held::Keyed; 5] = [
         crate::held::Keyed {
             array: "device_configs",
             key: |value| {
@@ -1086,6 +1098,19 @@ impl Settings {
         crate::held::Keyed {
             array: "quiet_devices",
             key: |value| value.as_str().map(str::to_owned),
+        },
+        crate::held::Keyed {
+            array: "output_calibrations",
+            key: |value| {
+                let entry = value.as_table()?;
+                let text = |key: &str| entry.get(key).and_then(toml::Value::as_str).unwrap_or("");
+                Some(format!(
+                    "{}
+{}",
+                    text("device"),
+                    text("port")
+                ))
+            },
         },
     ];
 
@@ -1186,6 +1211,7 @@ impl Settings {
 
         crate::device_notices::tidy(&mut self.device_notices);
         crate::device_notices::tidy(&mut self.quiet_devices);
+        crate::calibration::sanitise(&mut self.output_calibrations);
 
         self.settle_for(PLATFORM);
     }
@@ -3261,6 +3287,48 @@ noise_floor_db = -48.0
         settings.sanitise();
         assert_eq!(settings.device_notices.len(), crate::device_notices::MOST);
         assert_eq!(settings.device_notices[0], "silent:36", "the oldest go");
+    }
+
+    #[test]
+    fn the_calibrations_are_written_only_when_there_are_any_and_a_file_of_1_1_2_keeps_them() {
+        let written = |settings: &Settings| toml::to_string_pretty(settings).expect("serialise");
+        // A file of 1.1.2: no such key, and none written back.
+        let mut settings: Settings = toml::from_str("power = false\n").expect("parse");
+        assert!(settings.output_calibrations.is_empty());
+        assert!(!written(&settings).contains("output_calibrations"));
+        let mut entry = crate::calibration::OutputCalibration::new("{0.0.0.00000000}.{a}", "");
+        entry.speakers_on = true;
+        entry.swap_front = true;
+        entry.levels_db.insert("FL".to_owned(), -1.5);
+        settings.output_calibrations = vec![entry];
+        let text = written(&settings);
+        let read: Settings = toml::from_str(&text).expect("parse");
+        assert_eq!(read, settings);
+        assert!(read.extra.is_empty());
+
+        // 1.1.2's settings keep a key they do not know at the top level (`Settings::extra`), and
+        // write it back as it was: modelled by a file type with only that.
+        #[derive(Deserialize, Serialize)]
+        struct OneOneTwo {
+            power: bool,
+            #[serde(flatten)]
+            extra: toml::Table,
+        }
+        let old: OneOneTwo = toml::from_str(&text).expect("1.1.2 reads it");
+        assert!(old.extra.contains_key("output_calibrations"));
+        let back: Settings =
+            toml::from_str(&toml::to_string_pretty(&old).expect("1.1.2 writes it")).expect("parse");
+        assert_eq!(back.output_calibrations, settings.output_calibrations);
+
+        for value in ["3", "[1, \"x\"]", "{ a = 1 }"] {
+            let read: Settings =
+                toml::from_str(&format!("power = false\noutput_calibrations = {value}\n"))
+                    .expect("never the file");
+            assert!(
+                read.output_calibrations.is_empty() && !read.power,
+                "{value}"
+            );
+        }
     }
 
     #[test]

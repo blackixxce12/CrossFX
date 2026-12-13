@@ -2783,6 +2783,55 @@ mod tests {
     }
 
     #[test]
+    fn a_test_sound_over_silent_packets_wakes_an_idle_lane_which_idles_again_after_it() {
+        // The engine's stream of silence into the virtual device: silent packets every 10 ms.
+        // While the calibration's test sound is asked for or plays, the stream thread counts them
+        // as sound (`LaneDsp::wants_to_run`); before and after, they are silence as ever.
+        let targets = Targets::new(512, 480, 480);
+        let mut lane = LaneRing::new(DeviceDirection::Output, targets, 2, 48_000, 16_384);
+        let packet = 480;
+        let mut now = 0.0;
+        let mut step = |lane: &mut LaneRing, sound: bool| {
+            now += 0.01;
+            let taken = lane.arrived(now, None, packet, sound);
+            lane.settle_idle(now);
+            (now, taken)
+        };
+        for _ in 0..50 {
+            let (_, taken) = step(&mut lane, false);
+            assert_eq!(taken, None, "silence alone leaves an idle lane idle");
+        }
+        assert!(lane.is_idle());
+        // The request: the first packet starts the lane with a fade in, every one after is run.
+        let (_, first) = step(&mut lane, true);
+        assert_eq!(first, Some(true));
+        for _ in 0..250 {
+            let (_, taken) = step(&mut lane, true);
+            assert_eq!(
+                taken,
+                Some(false),
+                "the whole test sound is run through the chain"
+            );
+            assert!(!lane.is_idle());
+        }
+        // Over: the silence plays on for a second, the lane with it, and then it is idle again.
+        let mut idle_at = None;
+        for _ in 0..150 {
+            let (at, _) = step(&mut lane, false);
+            if lane.is_idle() && idle_at.is_none() {
+                idle_at = Some(at);
+            }
+        }
+        let idle_at = idle_at.expect("idle again");
+        // The last packet counted as sound came at 3.01 s.
+        let over = 0.01 * 301.0;
+        assert!(
+            (idle_at - over - IDLE_AFTER.as_secs_f64()).abs() < 0.05,
+            "idle {idle_at} s, a second after the sound"
+        );
+    }
+
+    #[test]
     fn a_lane_gone_idle_reports_an_empty_ring_read_at_no_offset() {
         // The application stops for two and a half seconds: the lane goes idle after one.
         let mut scenario = Scenario::new(200.0, 480, 480, 30.0);
