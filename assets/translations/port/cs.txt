@@ -562,3 +562,7 @@ countries: cz
 "This profile has more than %s filters." = "Tento profil má víc než %s filtrů."
 "This file is not a headphone profile." = "Tento soubor není profil sluchátek."
 "CrossFX could not read this file." = "CrossFX tento soubor nepřečetl."
+"The calibration saved for this device is switched off." = "Kalibrace uložená pro toto zařízení je vypnutá."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX nedokáže určit, který kanál je levý a který pravý."
+"Left and right swapped back" = "Levá a pravá strana prohozeny zpět"
+"Polarity corrected: %s" = "Opravena polarita: %s"

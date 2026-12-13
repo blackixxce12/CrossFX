@@ -563,3 +563,7 @@ countries: Taiwan
 "This profile has more than %s filters." = "此設定檔的濾波器超過 %s 個。"
 "This file is not a headphone profile." = "此檔案不是耳機設定檔。"
 "CrossFX could not read this file." = "CrossFX 無法讀取此檔案。"
+"The calibration saved for this device is switched off." = "為此裝置儲存的校正已關閉。"
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX 無法分辨哪個聲道是左聲道、哪個是右聲道。"
+"Left and right swapped back" = "左右聲道已換回"
+"Polarity corrected: %s" = "已修正極性：%s"

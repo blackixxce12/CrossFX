@@ -32,9 +32,9 @@ use crossfx_ui::dialogs::output_calibration::{
     ABOVE_FULL, BALANCE_OFF_CENTRE, CHANNEL_CHECK, COULD_NOT_PLAY, COULD_NOT_READ, ChannelRow,
     DO_NOT_MATCH, GRAPHIC_EQ, HEADPHONE_PROFILE, Heard, LARGE_DIFFERENCE, LINE_NOT_SUPPORTED,
     LOWERS_TOO_MUCH, Listener, NO_SUBWOOFER, NOT_A_PROFILE, NOTHING_SAVED, ORIGINAL_SOUND,
-    OcAction, OcPage, OutputCalibrationView, PROCESSED_BY, Pick, ProfileView, SEEMS_SILENT,
-    SOUND_MUTED, SWAP_SIDES, SWAPPED, TOO_MANY, TOO_MANY_FILTERS, TURN_UP, USE_CORRECTION,
-    channel_label, decibels,
+    OcAction, OcPage, OutputCalibrationView, POLARITY_CORRECTED, PROCESSED_BY, Pick, ProfileView,
+    SAVED_OFF, SEEMS_SILENT, SIDES_SWAPPED, SOUND_MUTED, SWAPPED, TOO_MANY, TOO_MANY_FILTERS,
+    TURN_UP, channel_label, decibels,
 };
 
 /// How many pairs of sounds the phase page plays before it offers the correction: all of them
@@ -604,9 +604,11 @@ impl Wizard {
                 }
             }
             OcAction::Centre(db) => {
+                // The knob is where the sound goes, as on every balance control: to the right, the
+                // left speaker is lowered, and to the left the right one.
                 let db = db.clamp(-CENTRE_RANGE_DB, CENTRE_RANGE_DB);
-                self.set_level(Position::FrontLeft, db.min(0.0));
-                self.set_level(Position::FrontRight, (-db).min(0.0));
+                self.set_level(Position::FrontLeft, (-db).min(0.0));
+                self.set_level(Position::FrontRight, db.min(0.0));
                 self.message = (db.abs() >= CENTRE_RANGE_DB).then_some(Message::LargeDifference);
                 commands.push(self.preview());
             }
@@ -1014,6 +1016,7 @@ impl Wizard {
                     level_db: level,
                     lowest_db: position.map_or(-12.0, |position| *position.level_range().start()),
                     front: matches!(position, Some(Position::FrontLeft | Position::FrontRight)),
+                    adjustable: position.is_some(),
                 }
             })
             .collect();
@@ -1034,6 +1037,11 @@ impl Wizard {
                 OcPage::Done => self.draft_summary(),
                 _ => self.saved.as_ref().and_then(summary),
             },
+            saved_off: self.page != OcPage::Done
+                && self
+                    .saved
+                    .as_ref()
+                    .is_some_and(|entry| summary(entry).is_none()),
             channel_check: self
                 .saved
                 .as_ref()
@@ -1060,8 +1068,11 @@ impl Wizard {
             offer_swap: self.offer_swap,
             phase_answerable: self.phase.played,
             phase_offer: self.phase.offer,
-            centre_db: if left < 0.0 { left } else { -right },
-            mono: self.mono || self.layout.front_pair().is_none(),
+            centre_db: if left < 0.0 { -left } else { right },
+            // One speaker by the answers, or a device of one channel.
+            mono: self.mono || self.layout.len() == 1,
+            sides_known: self.layout.front_pair().is_some(),
+            socket_shared: self.context.ask_socket,
             speakers: matches!(
                 self.listener,
                 Some(Listener::SeparateSpeakers | Listener::BuiltIn)
@@ -1122,10 +1133,12 @@ impl Wizard {
     fn draft_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.draft.swap_front {
-            parts.push(tr(SWAP_SIDES));
+            parts.push(tr(SIDES_SWAPPED));
         }
-        if !self.draft.invert.is_empty() {
-            parts.push(tr(USE_CORRECTION));
+        for key in &self.draft.invert {
+            let index = Position::parse(key).and_then(|position| self.layout.index_of(position));
+            let label = channel_label(Some(key), index.unwrap_or(0));
+            parts.push(tr_args(POLARITY_CORRECTED, &[&label]));
         }
         for (key, db) in &self.draft.levels_db {
             let index = Position::parse(key).and_then(|position| self.layout.index_of(position));
@@ -1174,11 +1187,13 @@ fn has_speakers(entry: &OutputCalibration) -> bool {
     entry.swap_front || !entry.invert.is_empty() || !entry.levels_db.is_empty()
 }
 
-/// What Settings ▸ Audio's button says of the device in its tooltip.
+/// What Settings ▸ Audio's button says of the device in its tooltip: what plays, that what is
+/// saved is switched off, or that nothing is.
 pub(crate) fn tooltip(table: &[OutputCalibration], device: &str, port: &str) -> String {
-    crossfx_core::calibration::find(table, device, port)
-        .and_then(summary)
-        .unwrap_or_else(|| tr(NOTHING_SAVED))
+    match crossfx_core::calibration::find(table, device, port) {
+        Some(entry) => summary(entry).unwrap_or_else(|| tr(SAVED_OFF)),
+        None => tr(NOTHING_SAVED),
+    }
 }
 
 /// The listener a device's own type suggests: an outline, never a choice (design §5.2).

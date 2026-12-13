@@ -562,3 +562,7 @@ countries: th
 "This profile has more than %s filters." = "โปรไฟล์นี้มีตัวกรองมากกว่า %s ตัว"
 "This file is not a headphone profile." = "ไฟล์นี้ไม่ใช่โปรไฟล์หูฟัง"
 "CrossFX could not read this file." = "CrossFX อ่านไฟล์นี้ไม่ได้"
+"The calibration saved for this device is switched off." = "การปรับเทียบที่บันทึกไว้สำหรับอุปกรณ์นี้ปิดอยู่"
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX ไม่สามารถบอกได้ว่าช่องสัญญาณใดคือซ้ายและช่องใดคือขวา"
+"Left and right swapped back" = "สลับซ้ายและขวากลับแล้ว"
+"Polarity corrected: %s" = "แก้ไขขั้วแล้ว: %s"

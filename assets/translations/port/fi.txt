@@ -562,3 +562,7 @@ countries: fi
 "This profile has more than %s filters." = "Tässä profiilissa on yli %s suodatinta."
 "This file is not a headphone profile." = "Tämä tiedosto ei ole kuulokeprofiili."
 "CrossFX could not read this file." = "CrossFX ei pystynyt lukemaan tätä tiedostoa."
+"The calibration saved for this device is switched off." = "Tälle laitteelle tallennettu kalibrointi on pois päältä."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX ei pysty erottamaan, kumpi kanava on vasen ja kumpi oikea."
+"Left and right swapped back" = "Vasen ja oikea vaihdettu takaisin"
+"Polarity corrected: %s" = "Napaisuus korjattu: %s"

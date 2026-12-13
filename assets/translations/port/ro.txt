@@ -564,3 +564,7 @@ countries: ro
 "This profile has more than %s filters." = "Acest profil are mai mult de %s filtre."
 "This file is not a headphone profile." = "Acest fișier nu este un profil pentru căști."
 "CrossFX could not read this file." = "CrossFX nu a putut citi acest fișier."
+"The calibration saved for this device is switched off." = "Calibrarea salvată pentru acest dispozitiv este dezactivată."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX nu poate stabili care canal este stânga și care dreapta."
+"Left and right swapped back" = "Stânga și dreapta schimbate la loc"
+"Polarity corrected: %s" = "Polaritate corectată: %s"

@@ -564,3 +564,7 @@ countries: EG sa
 "This profile has more than %s filters." = "يحتوي هذا الملف على أكثر من %s مرشّحًا."
 "This file is not a headphone profile." = "هذا الملف ليس ملف سماعات رأس."
 "CrossFX could not read this file." = "تعذّرت على CrossFX قراءة هذا الملف."
+"The calibration saved for this device is switched off." = "المعايرة المحفوظة لهذا الجهاز متوقفة."
+"CrossFX cannot tell which channel is left and which is right." = "لا يستطيع CrossFX تحديد أي قناة هي اليسرى وأيها اليمنى."
+"Left and right swapped back" = "أُعيد اليسار واليمين إلى مكانهما"
+"Polarity corrected: %s" = "صُحّحت القطبية: %s"

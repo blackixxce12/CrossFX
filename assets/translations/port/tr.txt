@@ -563,3 +563,7 @@ countries: tr
 "This profile has more than %s filters." = "Bu profilde %s filtreden fazlası var."
 "This file is not a headphone profile." = "Bu dosya bir kulaklık profili değil."
 "CrossFX could not read this file." = "CrossFX bu dosyayı okuyamadı."
+"The calibration saved for this device is switched off." = "Bu cihaz için kaydedilen kalibrasyon kapalı."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX hangi kanalın sol, hangisinin sağ olduğunu ayırt edemiyor."
+"Left and right swapped back" = "Sol ve sağ geri çevrildi"
+"Polarity corrected: %s" = "Kutuplar düzeltildi: %s"

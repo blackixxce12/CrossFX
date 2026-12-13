@@ -39,6 +39,8 @@ use egui::{
 pub const CALIBRATE: &str = "Calibrate…";
 pub const TITLE: &str = "Speaker and headphone calibration";
 pub const NOTHING_SAVED: &str = "Nothing is saved for this device.";
+/// The start page and Settings > Audio's tooltip, for an entry whose two switches are off.
+pub const SAVED_OFF: &str = "The calibration saved for this device is switched off.";
 pub const CHANNEL_CHECK: &str = "Channel check";
 pub const HEADPHONE_PROFILE: &str = "Headphone profile";
 pub const REMOVE_CALIBRATION: &str = "Remove calibration";
@@ -73,6 +75,12 @@ pub const WRONG_WAY_ROUND: &str = "One speaker seems to be connected the wrong w
 pub const WITHOUT_CORRECTION: &str = "Without the correction";
 pub const WITH_CORRECTION: &str = "With the correction";
 pub const USE_CORRECTION: &str = "Use the correction";
+/// The last page's list of what will be saved: the sides swapped back, a polarity turned (%s is
+/// the speaker's name).
+pub const SIDES_SWAPPED: &str = "Left and right swapped back";
+pub const POLARITY_CORRECTED: &str = "Polarity corrected: %s";
+/// The middle page of a device whose channels are not named left and right.
+pub const NO_SIDES: &str = "CrossFX cannot tell which channel is left and which is right.";
 pub const PLACE_EQUALLY: &str = "Place both speakers equally far from you.";
 pub const MOVE_SLIDER: &str = "Move the slider until the sound is in the middle.";
 pub const LARGE_DIFFERENCE: &str = "The difference is large. Check where the speakers stand.";
@@ -203,6 +211,8 @@ pub struct ChannelRow {
     pub lowest_db: f32,
     /// One of the front pair: the middle page's centre slider sets it, not a slider of its own.
     pub front: bool,
+    /// Its position is known, so it can have a level ("Channel 3" cannot).
+    pub adjustable: bool,
 }
 
 /// What the window shows (module docs).
@@ -213,6 +223,9 @@ pub struct OutputCalibrationView {
     pub page: OcPage,
     /// What is saved for the device, in words; `None` for nothing.
     pub saved: Option<String>,
+    /// An entry is saved for the device, but both its switches are off: the start page says so and
+    /// still offers to remove it.
+    pub saved_off: bool,
     /// The switches of the start page, for what is saved.
     pub channel_check: Option<bool>,
     pub profile: Option<bool>,
@@ -239,10 +252,16 @@ pub struct OutputCalibrationView {
     /// is offered.
     pub phase_answerable: bool,
     pub phase_offer: bool,
-    /// The middle page's centre, dB: below 0 the left side is lowered, above 0 the right.
+    /// The middle page's centre, dB, where the knob and the sound are: below 0 the right side is
+    /// lowered, so the sound moves left; above 0 the left side.
     pub centre_db: f32,
     /// The front pair's sound is one speaker's: nothing to balance.
     pub mono: bool,
+    /// The layout names a front pair: there is a middle to find between left and right.
+    pub sides_known: bool,
+    /// On Windows, a card whose speakers and headphone socket may be one endpoint: the middle page
+    /// says that headphones may get the same levels.
+    pub socket_shared: bool,
     /// The middle page asks for the speakers' placement first.
     pub speakers: bool,
     /// The tick "I do not plug headphones into this device", when it is asked for, and whether it
@@ -416,7 +435,11 @@ impl<'a> OutputCalibrationDialog<'a> {
             page.y,
             page.buttons_top() - layout::MESSAGE_HEIGHT
         );
-        if let Some(message) = &view.message {
+        // The middle page's levels reach headphones on a socket that shares the endpoint: said
+        // where its messages go, which a page of eight channels has room for, until one comes.
+        let socket = (view.page == OcPage::Middle && view.socket_shared && !view.mono)
+            .then(|| tr(SAME_FOR_HEADPHONES));
+        if let Some(message) = view.message.as_ref().or(socket.as_ref()) {
             page.message(message);
         }
         response
@@ -677,6 +700,7 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     page.heading(&tr(TITLE));
     match &view.saved {
         Some(saved) => page.words(saved, 1.0),
+        None if view.saved_off => page.words(&tr(SAVED_OFF), 2.0),
         None => page.words(&tr(NOTHING_SAVED), 1.0),
     }
     if let Some(on) = view.channel_check {
@@ -712,7 +736,7 @@ fn start(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
         }
     }
     let (remove, close, begin) = (tr(REMOVE_CALIBRATION), tr("Close"), tr("Start"));
-    let left: &[(&str, OcAction, bool)] = if view.saved.is_some() {
+    let left: &[(&str, OcAction, bool)] = if view.saved.is_some() || view.saved_off {
         &[(remove.as_str(), OcAction::Remove, true)]
     } else {
         &[]
@@ -872,6 +896,11 @@ fn middle(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
     if view.mono {
         page.heading(&tr(MOVE_SLIDER));
         page.words(&tr(ONE_SPEAKER), 2.0);
+    } else if !view.sides_known {
+        // Channels without names: no middle to find, levels only for those with a position.
+        page.words(&tr(NO_SIDES), 2.0);
+        sound_buttons(page, view, None);
+        level_rows(page, view);
     } else {
         page.heading(&tr(MOVE_SLIDER));
         if view.speakers {
@@ -917,41 +946,45 @@ fn middle(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
             &OcAction::Centre,
         );
         page.small_line(&centre_text(view.centre_db), FxColor::DefaultText, 16.0);
-        // Every other channel: a sound of its own and a level, cuts only.
-        for (index, channel) in view.channels.iter().enumerate() {
-            if channel.front {
-                continue;
-            }
-            let row = page.row(layout::BUTTON_HEIGHT);
-            let button = Rect::from_min_size(row.min, vec2(row.width() * 0.35, row.height()));
-            page.button(button, &channel.label, OcAction::Play(index), !view.playing);
-            let track = Rect::from_min_max(
-                pos2(button.right() + layout::GAP, row.top()),
-                pos2(row.right() - 60.0, row.bottom()),
-            );
-            let level = move |db: f32| OcAction::Level(index, db);
-            page.slider(
-                track,
-                &channel.label,
-                channel.level_db,
-                (channel.lowest_db, 0.0),
-                &level,
-            );
-            draw_truncated(
-                page.ui.painter(),
-                &decibels(channel.level_db),
-                small_font(),
-                page.palette.color(FxColor::DefaultText),
-                Rect::from_min_max(pos2(row.right() - 56.0, row.top()), row.max),
-                Align2::RIGHT_CENTER,
-            );
-        }
+        level_rows(page, view);
     }
     let (back, next) = (tr(BACK), tr(NEXT));
     page.footer(
         &[(back.as_str(), OcAction::Back, true)],
         &[(next.as_str(), OcAction::Next, view.can_next)],
     );
+}
+
+/// Every channel but the front pair that has a position: a sound of its own and a level, cuts only.
+fn level_rows(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
+    for (index, channel) in view.channels.iter().enumerate() {
+        if channel.front || !channel.adjustable {
+            continue;
+        }
+        let row = page.row(layout::BUTTON_HEIGHT);
+        let button = Rect::from_min_size(row.min, vec2(row.width() * 0.35, row.height()));
+        page.button(button, &channel.label, OcAction::Play(index), !view.playing);
+        let track = Rect::from_min_max(
+            pos2(button.right() + layout::GAP, row.top()),
+            pos2(row.right() - 60.0, row.bottom()),
+        );
+        let level = move |db: f32| OcAction::Level(index, db);
+        page.slider(
+            track,
+            &channel.label,
+            channel.level_db,
+            (channel.lowest_db, 0.0),
+            &level,
+        );
+        draw_truncated(
+            page.ui.painter(),
+            &decibels(channel.level_db),
+            small_font(),
+            page.palette.color(FxColor::DefaultText),
+            Rect::from_min_max(pos2(row.right() - 56.0, row.top()), row.max),
+            Align2::RIGHT_CENTER,
+        );
+    }
 }
 
 fn done(page: &mut Page<'_, '_>, view: &OutputCalibrationView) {
@@ -1129,11 +1162,12 @@ fn trim(db: f32) -> String {
     }
 }
 
-/// What the centre slider says: which side is lowered, and by how much.
+/// What the centre slider says: which side is lowered, the arrow towards it, and by how much. The
+/// knob moves the other way, towards where the sound goes.
 fn centre_text(centre_db: f32) -> String {
     match centre_db {
-        db if db < 0.0 => format!("\u{2190} {}", decibels(db)),
-        db if db > 0.0 => format!("{} \u{2192}", decibels(-db)),
+        db if db < 0.0 => format!("{} \u{2192}", decibels(db)),
+        db if db > 0.0 => format!("\u{2190} {}", decibels(-db)),
         _ => decibels(0.0),
     }
 }
@@ -1155,8 +1189,9 @@ mod tests {
         assert_eq!(decibels(-1.5), "\u{2212}1.5 dB");
         assert_eq!(decibels(-6.0), "\u{2212}6 dB");
         assert_eq!(decibels(-0.26), "\u{2212}0.5 dB");
-        assert_eq!(centre_text(-2.0), "\u{2190} \u{2212}2 dB");
-        assert_eq!(centre_text(1.0), "\u{2212}1 dB \u{2192}");
+        // The knob left of the middle: the right side is lowered.
+        assert_eq!(centre_text(-2.0), "\u{2212}2 dB \u{2192}");
+        assert_eq!(centre_text(1.0), "\u{2190} \u{2212}1 dB");
     }
 
     #[test]
@@ -1176,6 +1211,7 @@ mod tests {
             device: "Speakers (Realtek(R) Audio)".to_owned(),
             page,
             saved: Some("Channel check".to_owned()),
+            saved_off: false,
             channel_check: Some(true),
             profile: Some(false),
             others: vec!["Headphones (USB)".to_owned(), "HDMI".to_owned()],
@@ -1190,6 +1226,7 @@ mod tests {
                     level_db: -1.5,
                     lowest_db: if index < 2 { -6.0 } else { -12.0 },
                     front: index < 2,
+                    adjustable: true,
                 })
                 .collect(),
             current: Some(1),
@@ -1202,6 +1239,8 @@ mod tests {
             phase_offer: page == OcPage::Phase,
             centre_db: -2.0,
             mono: false,
+            sides_known: true,
+            socket_shared: true,
             speakers: true,
             socket_tick: Some(false),
             can_next: true,
@@ -1324,6 +1363,41 @@ mod tests {
         assert_eq!(actions, [OcAction::Escape]);
     }
 
+    /// The start page of an entry whose switches are both off offers to remove it, and the middle
+    /// page of channels without names draws without a centre slider and with no slider for a
+    /// channel without a position.
+    #[test]
+    fn an_entry_switched_off_can_be_removed_and_unnamed_channels_get_no_centre() {
+        use crate::assets::AssetCache;
+        use crossfx_core::ThemeMode;
+        let ctx = super::super::tests::test_context();
+        let mut assets = AssetCache::new();
+        let draw = |view: &OutputCalibrationView, assets: &mut AssetCache| {
+            super::super::tests::frame(&ctx, |ui| {
+                let outer = Rect::from_min_size(pos2(0.0, 0.0), view.window_size());
+                let response = OutputCalibrationDialog::new(view).show(
+                    ui,
+                    outer,
+                    Palette::new(ThemeMode::Dark),
+                    assets,
+                    "test",
+                );
+                assert!(response.actions.is_empty());
+            });
+        };
+        let mut start = sample(OcPage::Start);
+        start.saved = None;
+        start.saved_off = true;
+        draw(&start, &mut assets);
+        let mut middle = sample(OcPage::Middle);
+        middle.sides_known = false;
+        for row in &mut middle.channels {
+            row.front = false;
+            row.adjustable = false;
+        }
+        draw(&middle, &mut assets);
+    }
+
     /// Every language's words of the window stay in the room the pages give them: a heading or a
     /// tick on one line, a note over the lines it is given (a longer one is clipped, never
     /// painted over what is below), a message over two, each row of buttons in the row, and a
@@ -1372,8 +1446,17 @@ mod tests {
                     }
                 }
                 // A note over the lines the page gives it.
-                let notes: [(&str, String, usize); 18] = [
+                let polarity = say(POLARITY_CORRECTED).replace("%s", &say("Front right"));
+                let summary = format!(
+                    "{}; {polarity}; {}: \u{2212}1.5 dB",
+                    say(SIDES_SWAPPED),
+                    say("Front left")
+                );
+                let notes: [(&str, String, usize); 21] = [
                     (NOTHING_SAVED, say(NOTHING_SAVED), 1),
+                    (SAVED_OFF, say(SAVED_OFF), 2),
+                    (NO_SIDES, say(NO_SIDES), 2),
+                    (POLARITY_CORRECTED, summary, 2),
                     (PAUSE_OTHER, say(PAUSE_OTHER), 1),
                     (PLACE_EQUALLY, say(PLACE_EQUALLY), 1),
                     (PROFILE_STEP_3, say(PROFILE_STEP_3), 1),

@@ -563,3 +563,7 @@ countries: ru
 "This profile has more than %s filters." = "В этом профиле больше %s фильтров."
 "This file is not a headphone profile." = "В этом файле нет профиля наушников."
 "CrossFX could not read this file." = "CrossFX не смог прочитать этот файл."
+"The calibration saved for this device is switched off." = "Калибровка, сохранённая для этого устройства, выключена."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX не может определить, какой канал левый, а какой правый."
+"Left and right swapped back" = "Левый и правый каналы возвращены на свои места"
+"Polarity corrected: %s" = "Исправлена полярность: %s"

@@ -563,3 +563,7 @@ countries: id
 "This profile has more than %s filters." = "Profil ini memiliki lebih dari %s filter."
 "This file is not a headphone profile." = "File ini bukan profil headphone."
 "CrossFX could not read this file." = "CrossFX tidak dapat membaca file ini."
+"The calibration saved for this device is switched off." = "Kalibrasi yang disimpan untuk perangkat ini dinonaktifkan."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX tidak dapat mengetahui kanal mana yang kiri dan mana yang kanan."
+"Left and right swapped back" = "Kiri dan kanan ditukar kembali"
+"Polarity corrected: %s" = "Polaritas diperbaiki: %s"

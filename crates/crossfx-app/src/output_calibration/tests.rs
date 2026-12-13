@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
+use crossfx_ui::dialogs::output_calibration::{SWAP_SIDES, USE_CORRECTION};
 
 const DEVICE: &str = "{0.0.0.00000000}.{speakers}";
 
@@ -457,12 +458,19 @@ fn the_middle_cuts_one_side_only_and_the_others_are_cut_in_their_ranges() {
     assert_eq!(wizard.page(), OcPage::Phase);
     wizard.act(OcAction::Next, now);
     assert_eq!(wizard.page(), OcPage::Middle);
-    wizard.act(OcAction::Centre(-2.0), now);
+    // The knob follows the sound: to the right, the left speaker is lowered, and back.
+    wizard.act(OcAction::Centre(2.0), now);
     assert_eq!(wizard.draft().levels_db.get("FL"), Some(&-2.0));
     assert_eq!(wizard.draft().levels_db.get("FR"), None);
-    wizard.act(OcAction::Centre(9.0), now);
+    assert_eq!(
+        wizard.view().centre_db,
+        2.0,
+        "the knob stays where it was put"
+    );
+    wizard.act(OcAction::Centre(-9.0), now);
     assert_eq!(wizard.draft().levels_db.get("FL"), None);
     assert_eq!(wizard.draft().levels_db.get("FR"), Some(&-6.0));
+    assert_eq!(wizard.view().centre_db, -6.0);
     assert_eq!(wizard.view().message.as_deref(), Some(LARGE_DIFFERENCE));
     // The subwoofer: cuts only, to −12 dB.
     wizard.act(OcAction::Level(3, 4.0), now);
@@ -551,6 +559,74 @@ fn on_windows_a_swap_on_a_card_that_may_share_its_socket_needs_the_tick() {
 }
 
 #[test]
+fn the_last_page_says_what_will_be_saved_in_words_of_its_own_not_the_buttons() {
+    let (mut wizard, now) = open(stereo());
+    to_sides(&mut wizard, Listener::SeparateSpeakers, now);
+    wizard.draft.swap_front = true;
+    wizard.draft.invert = vec!["FR".to_owned()];
+    wizard.draft.levels_db.insert("FL".to_owned(), -1.5);
+    let summary = wizard.draft_summary().expect("something changes");
+    assert_eq!(
+        summary,
+        "Left and right swapped back; Polarity corrected: Front right; Front left: \u{2212}1.5 dB"
+    );
+    assert!(!summary.contains(SWAP_SIDES) && !summary.contains(USE_CORRECTION));
+}
+
+#[test]
+fn channels_without_names_are_not_one_speaker_and_get_no_centre_nor_a_level_of_their_own() {
+    let now = Instant::now();
+    let unnamed = Layout::new(&[None, None]);
+    let mut wizard = Wizard::open(DEVICE, "", unnamed, context(), now);
+    let view = wizard.view();
+    assert!(!view.mono, "two channels are not one speaker");
+    assert!(!view.sides_known);
+    assert!(
+        view.channels
+            .iter()
+            .all(|row| !row.adjustable && !row.front)
+    );
+    to_sides(&mut wizard, Listener::SeparateSpeakers, now);
+    assert_eq!(wizard.view().channels[1].label, "Channel 2");
+    // One channel, and a front pair answered "In the middle" twice, are one speaker.
+    let mono = Wizard::open(
+        DEVICE,
+        "",
+        Layout::new(&[Some(Position::Mono)]),
+        context(),
+        now,
+    );
+    assert!(mono.view().mono);
+    let (mut wizard, now) = open(stereo());
+    assert!(!wizard.view().mono && wizard.view().sides_known);
+    to_sides(&mut wizard, Listener::SeparateSpeakers, now);
+    for channel in 0..2 {
+        play_to_end(&mut wizard, channel, now);
+        wizard.act(OcAction::Answer(Heard::Middle), now);
+    }
+    assert!(wizard.view().mono);
+}
+
+#[test]
+fn the_middle_page_says_headphones_may_get_the_levels_where_the_socket_may_share_the_endpoint() {
+    let now = Instant::now();
+    let shared = Context {
+        ask_socket: true,
+        ..context()
+    };
+    assert!(
+        Wizard::open(DEVICE, "", stereo(), shared, now)
+            .view()
+            .socket_shared
+    );
+    assert!(
+        !Wizard::open(DEVICE, "", stereo(), context(), now)
+            .view()
+            .socket_shared
+    );
+}
+
+#[test]
 fn the_start_page_switches_and_removes_what_is_saved_and_refuses_a_sixty_fifth_device() {
     let now = Instant::now();
     let mut entry = OutputCalibration::new(DEVICE, "");
@@ -572,6 +648,18 @@ fn the_start_page_switches_and_removes_what_is_saved_and_refuses_a_sixty_fifth_d
     assert!(
         matches!(commands.as_slice(), [Command::Save(entry)] if !entry.speakers_on && entry.swap_front)
     );
+    // Both switches off: the entry is still there, said to be switched off, and can be removed.
+    let view = wizard.view();
+    assert_eq!(view.saved, None);
+    assert!(view.saved_off, "not \"Nothing is saved\"");
+    assert_eq!(view.channel_check, Some(false));
+    let off = {
+        let mut entry = OutputCalibration::new(DEVICE, "");
+        entry.swap_front = true;
+        entry
+    };
+    assert_eq!(tooltip(&[off], DEVICE, ""), SAVED_OFF);
+    assert_eq!(tooltip(&[], DEVICE, ""), NOTHING_SAVED);
     assert_eq!(
         wizard.act(OcAction::RemoveOther(0), now),
         [Command::Remove("other".to_owned(), String::new())]

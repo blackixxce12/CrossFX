@@ -562,3 +562,7 @@ countries: ar co es mx
 "This profile has more than %s filters." = "Este perfil tiene más de %s filtros."
 "This file is not a headphone profile." = "Este archivo no es un perfil de auriculares."
 "CrossFX could not read this file." = "CrossFX no pudo leer este archivo."
+"The calibration saved for this device is switched off." = "La calibración guardada para este dispositivo está desactivada."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX no puede saber qué canal es el izquierdo y cuál el derecho."
+"Left and right swapped back" = "Izquierda y derecha intercambiadas de nuevo"
+"Polarity corrected: %s" = "Polaridad corregida: %s"

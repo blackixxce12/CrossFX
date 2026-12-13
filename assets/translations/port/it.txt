@@ -566,3 +566,7 @@ countries: it
 "This profile has more than %s filters." = "Questo profilo ha più di %s filtri."
 "This file is not a headphone profile." = "Questo file non è un profilo per cuffie."
 "CrossFX could not read this file." = "CrossFX non è riuscito a leggere questo file."
+"The calibration saved for this device is switched off." = "La calibrazione salvata per questo dispositivo è disattivata."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX non riesce a capire quale canale sia il sinistro e quale il destro."
+"Left and right swapped back" = "Sinistra e destra scambiate di nuovo"
+"Polarity corrected: %s" = "Polarità corretta: %s"

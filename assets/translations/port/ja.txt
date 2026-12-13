@@ -562,3 +562,7 @@ countries: ja
 "This profile has more than %s filters." = "このプロファイルには %s 個を超えるフィルターがあります。"
 "This file is not a headphone profile." = "このファイルはヘッドホンプロファイルではありません。"
 "CrossFX could not read this file." = "CrossFX はこのファイルを読み込めませんでした。"
+"The calibration saved for this device is switched off." = "このデバイス用に保存されたキャリブレーションはオフになっています。"
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX はどのチャンネルが左でどれが右かを判別できません。"
+"Left and right swapped back" = "左右を元に戻しました"
+"Polarity corrected: %s" = "極性を補正済み: %s"

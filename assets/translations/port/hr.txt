@@ -565,3 +565,7 @@ countries: HR
 "This profile has more than %s filters." = "Ovaj profil ima više od %s filtara."
 "This file is not a headphone profile." = "Ova datoteka nije profil slušalica."
 "CrossFX could not read this file." = "CrossFX nije mogao pročitati ovu datoteku."
+"The calibration saved for this device is switched off." = "Kalibracija spremljena za ovaj uređaj je isključena."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX ne može odrediti koji je kanal lijevi, a koji desni."
+"Left and right swapped back" = "Lijeva i desna strana vraćene na mjesto"
+"Polarity corrected: %s" = "Ispravljen polaritet: %s"

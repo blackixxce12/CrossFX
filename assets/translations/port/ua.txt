@@ -563,3 +563,7 @@ countries: ua
 "This profile has more than %s filters." = "У цьому профілі більше ніж %s фільтрів."
 "This file is not a headphone profile." = "У цьому файлі немає профілю навушників."
 "CrossFX could not read this file." = "CrossFX не зміг прочитати цей файл."
+"The calibration saved for this device is switched off." = "Калібрування, збережене для цього пристрою, вимкнено."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX не може визначити, який канал лівий, а який правий."
+"Left and right swapped back" = "Лівий і правий канали повернуто на свої місця"
+"Polarity corrected: %s" = "Виправлено полярність: %s"

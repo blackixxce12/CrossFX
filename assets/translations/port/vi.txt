@@ -563,3 +563,7 @@ countries: vn
 "This profile has more than %s filters." = "Hồ sơ này có hơn %s bộ lọc."
 "This file is not a headphone profile." = "Tệp này không phải hồ sơ tai nghe."
 "CrossFX could not read this file." = "CrossFX không đọc được tệp này."
+"The calibration saved for this device is switched off." = "Hiệu chỉnh đã lưu cho thiết bị này đang tắt."
+"CrossFX cannot tell which channel is left and which is right." = "CrossFX không thể biết kênh nào là trái và kênh nào là phải."
+"Left and right swapped back" = "Đã đổi lại trái và phải"
+"Polarity corrected: %s" = "Đã sửa cực tính: %s"
