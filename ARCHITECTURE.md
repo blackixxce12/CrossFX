@@ -2058,8 +2058,12 @@ point says otherwise; what is different on Windows is in
   English and then every language by its own name, in alphabetical order, where the original used an
   order of its own and called three of them by the wrong word (Turkish "Türk", Thai "แบบไทย", Czech
   "Česky"). «Like the original FxSound LLC» = Interface brings back the original's order, not the
-  wrong words. Strings CrossFX added are in `assets/translations/port/`. Right-to-left scripts
-  render left-to-right — egui has no bidi.
+  wrong words. Strings CrossFX added are in `assets/translations/port/`, one table for each language,
+  and a test (`crossfx-core/tests/translations.rs`) fails when a key the code passes to `tr` is
+  missing from a table, when a table leaves one in English without the language spelling it so,
+  and when strings shown side by side (the hotkey list, the tray menu, the channel check's channel
+  names and answers) read alike in any language. Right-to-left scripts render left-to-right — egui
+  has no bidi.
 - **Desktop notifications** for preset, output and power changes, the way the original's tray
   balloons announce them, through `org.freedesktop.Notifications`; *Hide notifications* in Settings
   silences them. What has to be seen — where the window went, a lost output, a refused save, the

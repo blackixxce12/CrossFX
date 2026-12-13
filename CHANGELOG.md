@@ -7,11 +7,13 @@ whose entries keep the names of their time. The format follows
 
 ## [Unreleased]
 
-CrossFX 1.1.3 is not out yet. So far: a sound that a program cuts off in the middle of a wave no
-longer clicks, Settings > Audio on Windows always shows the row about the volume of the speakers and
-says why a button is grey, and no microphone can be picked there while no virtual cable is
-installed. It reads the settings and files of 1.0, 1.1.0, 1.1.1 and 1.1.2 as they are, and what it
-writes stays readable by 1.1.2: every new key is written only when it is set.
+CrossFX 1.1.3 is not out yet. So far: Settings > Audio > Calibrate… checks the channels of your
+speakers or headphones and can apply a headphone profile from AutoEq, a sound that a program cuts
+off in the middle of a wave no longer clicks, Settings > Audio on Windows always shows the row about
+the volume of the speakers and says why a button is grey, and no microphone can be picked there
+while no virtual cable is installed. It reads the settings and files of 1.0, 1.1.0, 1.1.1 and 1.1.2
+as they are, and what it writes stays readable by 1.1.2: every new key is written only when it is
+set.
 
 ### Added
 - **Settings > Audio > Calibrate… checks the channels of your speakers or headphones.** A short,
@@ -23,8 +25,10 @@ writes stays readable by 1.1.2: every new key is written only when it is set.
   when you ask for it, and quieter still in headphones until you say you are listening to speakers;
   it ends by itself after a second and a half, and no device's volume is changed. What you save is
   kept per device (on Linux per port) and played in front of the sound card, after the volume; with
-  nothing saved the sound is bit for bit as before. On Windows the button is at the right of the
-  "Level" row, on Linux at the right of the pane's title.
+  nothing saved the sound is bit for bit as before. It is kept in `settings.toml` as
+  `output_calibrations`, written only when something is saved, so that 1.1.2 still reads the file
+  and keeps the list. On Windows the button is at the right of the "Level" row, on Linux at the
+  right of the pane's title. The window is in every language CrossFX speaks.
 - **A headphone profile evens out how your headphones sound.** Calibrate… > Headphone profile… opens
   autoeq.app in your browser, where you find your model and download its "EqualizerAPO
   ParametricEq" file; choose it in CrossFX, drop it on the window or paste its text. CrossFX ships

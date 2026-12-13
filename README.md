@@ -47,6 +47,10 @@ an icon of its own and ships neither FxSound LLC's logo nor the Gilroy typeface.
   suppression (RNNoise), de-reverb, gate, equalizer, de-esser, compressor and limiter, and echo
   cancellation so that the other side of a call does not hear themselves. A calibration wizard
   tunes it to your microphone and your room.
+- **Calibration for your speakers and headphones.** A channel check finds swapped sides, a quiet
+  channel and a speaker connected the wrong way round, and a headphone profile from
+  [AutoEq](https://autoeq.app) evens out how your model sounds. See
+  [Calibrating speakers and headphones](#calibrating-speakers-and-headphones).
 - **Speed modes for web players:** Normal, Slowed, Speed and Slowed + Reverb, the "slowed" and
   "sped up" versions of songs, through a small script for your browser.
 - **A preset for each application** on Linux: a game on Gaming, a browser on Volume Boost, a voice
@@ -275,7 +279,9 @@ as a preset does. On Windows some sound cards show their speakers and their head
 device, and CrossFX cannot tell which is in use: a profile saved there plays on the speakers too.
 With "Like the original FxSound LLC" set to include the sound, the calibration is off. A profile for
 another model does not fit, and not every model is listed. A USB device plugged into another socket
-may count as a new device. On Wayland a file cannot be dropped on the window; choose it instead.
+may count as a new device. On Linux, a sound that goes to one application's own route (a preset for
+that application) plays without the calibration. On Wayland a file cannot be dropped on the window;
+choose it instead.
 Processing of the sound card or its software behind CrossFX (Settings > Audio > Device effects…)
 can change what a test sound tells you.
 
