@@ -1,9 +1,10 @@
 //! What the output calibration's stages cost a block (AGENTS.md 3.13, design §3.6): measured, the
 //! median of 300 blocks of 10 ms, printed with `--nocapture`. The assertions leave room for a
-//! loaded machine and, in a debug build, for the missing optimiser.
+//! loaded machine and, in a debug build, for the missing optimiser. Designing a profile, which the
+//! control side does, is measured too.
 
 use crossfx_core::calibration::{FilterKind, Position, ProfileFilter, ProfileSpec, SpeakerSpec};
-use crossfx_dsp::correction::Correction;
+use crossfx_dsp::correction::{Correction, Designed};
 use crossfx_dsp::speakers::Speakers;
 
 fn profile(filters: usize) -> ProfileSpec {
@@ -74,4 +75,26 @@ fn the_profile_and_the_speakers_cost_a_small_share_of_a_block() {
     let (ns, share) = measure(48_000.0, 2, |block| speakers.process(block, 2));
     println!("speakers, 2 channels, 48 kHz: {ns:.0} ns a 10 ms block, {share:.3} % of it");
     assert!(share < budget(0.5), "{share:.3} %");
+}
+
+/// Designing a profile (`Designed::for_rate`): what the control side does when a profile, its
+/// device or the lane's rate changes, so that the audio thread never does it (design §3.2).
+/// Printed with `--nocapture`; the assertion only keeps it well under a frame of the window.
+#[test]
+fn designing_a_profile_takes_about_a_millisecond_and_runs_on_the_control_side() {
+    let limit_ms = if cfg!(debug_assertions) { 400.0 } else { 16.0 };
+    for (filters, rate) in [(10, 48_000.0), (20, 48_000.0), (20, 192_000.0)] {
+        let spec = profile(filters);
+        let mut times = Vec::new();
+        for _ in 0..21 {
+            let start = std::time::Instant::now();
+            let designed = Designed::for_rate(&spec, rate);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert!(designed.design.is_some());
+        }
+        times.sort_by(f64::total_cmp);
+        let median = times[times.len() / 2];
+        println!("designing {filters} filters at {rate} Hz: {median:.3} ms");
+        assert!(median < limit_ms, "{median:.3} ms");
+    }
 }

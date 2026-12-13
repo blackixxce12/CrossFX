@@ -554,6 +554,18 @@ impl Engine {
         self.correction.set_profile(profile, compare);
     }
 
+    /// [`Self::set_profile`] with the profile designed ahead for the lane's rate, off the audio
+    /// thread (`crate::correction::Correction::set_profile_designed`): the lane only swaps banks.
+    pub fn set_profile_designed(
+        &mut self,
+        profile: Option<&crossfx_core::calibration::ProfileSpec>,
+        designed: Option<&crate::correction::Designed>,
+        compare: bool,
+    ) {
+        self.correction
+            .set_profile_designed(profile, designed, compare);
+    }
+
     /// The profile stage, to look at.
     #[must_use]
     pub const fn correction(&self) -> &Correction {

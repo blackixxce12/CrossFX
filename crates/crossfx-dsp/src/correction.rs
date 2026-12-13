@@ -180,6 +180,27 @@ pub enum Refused {
     Unstable,
 }
 
+/// A profile designed ahead, off the audio thread, for one rate (design §3.2): what the control side
+/// hands the lane with the profile, so that the lane only swaps banks. `design` is `None` for a
+/// profile refused at that rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Designed {
+    pub rate: f64,
+    pub design: Option<Design>,
+}
+
+impl Designed {
+    /// Design `spec` for `rate` ([`design`]), keeping the rate it is for.
+    #[must_use]
+    pub fn for_rate(spec: &ProfileSpec, rate: f64) -> Self {
+        let rate = rate.max(1.0);
+        Self {
+            rate,
+            design: design(spec, rate).ok(),
+        }
+    }
+}
+
 /// Design `spec` for `rate`. No allocation.
 ///
 /// # Errors
@@ -510,14 +531,30 @@ impl Correction {
         self.lfe = channel;
     }
 
-    /// The profile wanted (`None` for none) and whether "Hold to compare" rests it.
+    /// The profile wanted (`None` for none) and whether "Hold to compare" rests it. The profile is
+    /// designed here; the lane hands it over designed ([`Self::set_profile_designed`]).
     pub fn set_profile(&mut self, spec: Option<&ProfileSpec>, compare: bool) {
+        self.set_profile_designed(spec, None, compare);
+    }
+
+    /// [`Self::set_profile`] with the profile designed ahead, off the audio thread: when
+    /// `designed` is for the stage's rate it is taken as it is, and the stage only swaps banks.
+    /// Otherwise (no design, or one for a rate the stage no longer runs at) it is designed here.
+    pub fn set_profile_designed(
+        &mut self,
+        spec: Option<&ProfileSpec>,
+        designed: Option<&Designed>,
+        compare: bool,
+    ) {
         if spec.copied() == self.spec && compare == self.compare {
             return;
         }
         if spec.copied() != self.spec {
             self.spec = spec.copied();
-            self.redesign();
+            match designed.filter(|designed| designed.rate == self.rate) {
+                Some(designed) if self.spec.is_some() => self.design = designed.design,
+                _ => self.redesign(),
+            }
         }
         self.compare = compare;
         self.change();
@@ -740,6 +777,30 @@ mod tests {
             ],
             -6.3,
         )
+    }
+
+    #[test]
+    fn a_profile_designed_ahead_for_the_stages_rate_is_taken_as_it_is_and_another_rates_is_not() {
+        let mut ahead = Designed::for_rate(&typical(), 48_000.0);
+        assert_eq!(ahead.design, design(&typical(), 48_000.0).ok());
+        let Some(made) = ahead.design.as_mut() else {
+            unreachable!("the typical profile plays");
+        };
+        // Marked, so that it can be told from one designed by the stage.
+        made.preamp_db = -7.25;
+        let mut stage = Correction::new(48_000.0);
+        stage.set_profile_designed(Some(&typical()), Some(&ahead), false);
+        assert_eq!(stage.design().map(|design| design.preamp_db), Some(-7.25));
+
+        let mut stage = Correction::new(96_000.0);
+        stage.set_profile_designed(Some(&typical()), Some(&ahead), false);
+        assert_eq!(
+            stage.design().copied(),
+            design(&typical(), 96_000.0).ok(),
+            "designed by the stage for its own rate"
+        );
+        stage.set_profile_designed(None, Some(&ahead), false);
+        assert!(stage.design().is_none(), "no profile, whatever is handed");
     }
 
     /// The textbook response of an RBJ peak at its centre is its gain.

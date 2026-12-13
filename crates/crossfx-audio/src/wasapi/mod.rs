@@ -5691,9 +5691,11 @@ impl<S: System> Engine<S> {
         if direction == DeviceDirection::Output
             && let Some(stream) = self.lanes.get(direction).stream.as_ref()
         {
-            // The channels the calibration window lists (design §3.4).
-            let layout = stream.opened().format.layout();
-            self.calibration.set_layout(&layout);
+            // The channels the calibration window lists (design §3.4), and the rate the headphone
+            // profile is designed for on this thread rather than the stream's (design §3.2).
+            let format = stream.opened().format;
+            self.calibration.set_layout(&format.layout());
+            self.calibration.set_rate(f64::from(format.rate));
         }
         let calibration = match direction {
             DeviceDirection::Output => self.calibration.playing(),

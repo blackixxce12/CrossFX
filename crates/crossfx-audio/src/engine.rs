@@ -6566,8 +6566,10 @@ fn build_first(
     // channel into another.
     dsp.set_layout(&positions);
     if direction == DeviceDirection::Output {
-        // The channels the calibration window lists (design §3.4).
+        // The channels the calibration window lists (design §3.4), and the rate the headphone
+        // profile is designed for here, before the pair plays (design §3.2).
         shared.calibration.set_layout(&positions);
+        shared.calibration.set_rate(f64::from(rate));
     }
     // Read before the engine is handed to the node's user data, where it can no longer be reached
     // from the main loop.

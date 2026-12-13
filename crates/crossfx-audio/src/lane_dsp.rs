@@ -92,8 +92,9 @@
 //! (`crossfx_dsp::speakers`), in that order, so a swap, a polarity and a level apply to the test
 //! sound as they will to music. What it plays comes from the engine's control side through a
 //! triple buffer of its own ([`CalibrationFeed`]), written before a pair is handed its DSP, so a
-//! pair plays the right calibration from its first sample. With nothing calibrated none of these
-//! stages touches a sample. A per-application route plays none of it.
+//! pair plays the right calibration from its first sample. The profile comes designed for the
+//! lane's rate ([`LaneCalibration`]): the audio thread only swaps banks. With nothing calibrated
+//! none of these stages touches a sample. A per-application route plays none of it.
 //!
 //! # Real-time rules
 //!
@@ -175,7 +176,7 @@ impl LaneDsp {
     /// [`CalibrationFeed`] (the output lane only; the input lane has none). Main loop or control
     /// thread, once, when the engine takes the lane: until then the lane reads nothing and plays no
     /// calibration.
-    pub(crate) fn listen_to_calibration(&mut self, reader: Output<CalibrationSpec>) {
+    pub(crate) fn listen_to_calibration(&mut self, reader: Output<LaneCalibration>) {
         if let Self::Output(dsp) = self {
             dsp.calibration = reader;
         }
@@ -569,8 +570,9 @@ pub(crate) struct OutputDsp {
     softens: bool,
     /// The calibration of the device the lane is on, from the engine's control side
     /// ([`CalibrationFeed`]), and what of it the stages were last given.
-    calibration: Output<CalibrationSpec>,
-    calibrated: Box<CalibrationSpec>,
+    calibration: Output<LaneCalibration>,
+    /// The generation of what the stages were last given ([`LaneCalibration::generation`]).
+    calibrated: u64,
     /// The channel check's test sound, after the volume. Boxed as the engine is.
     probe: Box<Probe>,
     /// What the test sound playing was armed with: its cap, and the volume and gains then.
@@ -621,8 +623,8 @@ impl OutputDsp {
             room_played: None,
             soft_stop: Box::new(SoftStop::new()),
             softens: false,
-            calibration: TripleBuffer::new(&CalibrationSpec::default()).split().1,
-            calibrated: Box::default(),
+            calibration: TripleBuffer::new(&LaneCalibration::default()).split().1,
+            calibrated: 0,
             probe: Box::new(Probe::new(f64::from(DEFAULT_SAMPLE_RATE))),
             probe_armed: ProbeArmed::default(),
             waiting: None,
@@ -759,13 +761,18 @@ impl OutputDsp {
         // «Like the original FxSound LLC» with sound plays no calibration (design §3.5).
         self.speakers
             .set_original(params.compat == DspCompat::Windows);
-        let calibration = *self.calibration.read();
-        if calibration != *self.calibrated {
-            self.engine
-                .set_profile(calibration.profile.as_ref(), calibration.compare);
+        // The profile comes designed for the lane's rate (`CalibrationFeed`): no design runs here.
+        let calibration = self.calibration.read();
+        if calibration.generation != self.calibrated {
+            let spec = &calibration.spec;
+            self.engine.set_profile_designed(
+                spec.profile.as_ref(),
+                calibration.designed.as_ref(),
+                spec.compare,
+            );
             self.speakers
-                .set_spec(calibration.speakers.as_ref(), calibration.preview);
-            *self.calibrated = calibration;
+                .set_spec(spec.speakers.as_ref(), spec.preview);
+            self.calibrated = calibration.generation;
         }
         self.drain_events();
     }
@@ -1285,15 +1292,27 @@ impl ChainHandover {
 /// under a pair (Linux) changes the calibration with the volume.
 ///
 /// Main loop or control thread only: it allocates.
+/// What the output lane reads of its device's calibration ([`CalibrationFeed`]): the spec, and the
+/// profile designed for the lane's rate on the control side (design §3.2), so that the audio
+/// thread only swaps banks. `generation` counts the writes: the lane compares it alone.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LaneCalibration {
+    pub(crate) spec: CalibrationSpec,
+    pub(crate) designed: Option<crossfx_dsp::correction::Designed>,
+    pub(crate) generation: u64,
+}
+
 pub(crate) struct CalibrationFeed {
-    writer: Input<CalibrationSpec>,
+    writer: Input<LaneCalibration>,
     table: Vec<OutputCalibration>,
     /// The device and port the output lane plays on; `None` while it plays on none.
     place: Option<(String, String)>,
     /// The calibration window's preview of one entry, in place of the table's, and whether
     /// "Hold to compare" is held ([`Self::set_preview`]).
     preview: Option<(OutputCalibration, bool)>,
-    written: CalibrationSpec,
+    written: LaneCalibration,
+    /// The rate the output lane runs at, from the pair's format: what the profile is designed for.
+    rate: Option<f64>,
     /// The lane's channels as the calibration names them, for the status: what the channel
     /// check lists.
     layout: crossfx_core::calibration::Layout,
@@ -1303,14 +1322,15 @@ pub(crate) struct CalibrationFeed {
 
 impl CalibrationFeed {
     /// The control side's half with `table`, and the lane's reading half for [`build`].
-    pub(crate) fn new(table: Vec<OutputCalibration>) -> (Self, Output<CalibrationSpec>) {
-        let (writer, reader) = TripleBuffer::new(&CalibrationSpec::default()).split();
+    pub(crate) fn new(table: Vec<OutputCalibration>) -> (Self, Output<LaneCalibration>) {
+        let (writer, reader) = TripleBuffer::new(&LaneCalibration::default()).split();
         let feed = Self {
             writer,
             table,
             place: None,
             preview: None,
-            written: CalibrationSpec::default(),
+            written: LaneCalibration::default(),
+            rate: None,
             layout: crossfx_core::calibration::Layout::default(),
             place_news: false,
         };
@@ -1330,6 +1350,15 @@ impl CalibrationFeed {
         self.place_news |= place != self.place;
         self.place = place;
         self.publish();
+    }
+
+    /// The rate the output lane's pair runs at: the profile is designed for it here, on the control
+    /// side, before the pair plays (design §3.2).
+    pub(crate) fn set_rate(&mut self, rate: f64) {
+        if self.rate != Some(rate) {
+            self.rate = Some(rate);
+            self.publish();
+        }
     }
 
     /// The lane's channels, from the layout a pair was built at (`ChannelMap`), for the status.
@@ -1381,6 +1410,12 @@ impl CalibrationFeed {
     #[cfg_attr(not(test), allow(dead_code))]
     /// What the lane was last given.
     pub(crate) const fn spec(&self) -> &CalibrationSpec {
+        &self.written.spec
+    }
+
+    #[cfg(test)]
+    /// What the lane was last handed, the design included.
+    pub(crate) const fn handed(&self) -> &LaneCalibration {
         &self.written
     }
 
@@ -1399,10 +1434,10 @@ impl CalibrationFeed {
         };
         crossfx_core::calibration::Playing {
             entry,
-            profile: self.written.profile.is_some(),
-            speakers: self.written.speakers.is_some(),
+            profile: self.written.spec.profile.is_some(),
+            speakers: self.written.spec.speakers.is_some(),
             preview,
-            compare: self.written.compare,
+            compare: self.written.spec.compare,
             layout: self.layout,
         }
     }
@@ -1415,9 +1450,26 @@ impl CalibrationFeed {
             spec.preview = true;
             spec.compare = *compare;
         }
-        if spec != self.written {
-            self.written = spec;
-            self.writer.write(spec);
+        let designed = match (spec.profile, self.rate) {
+            // The same profile at the same rate: designed already.
+            (Some(profile), Some(rate))
+                if self.written.spec.profile == Some(profile)
+                    && self.written.designed.is_some_and(|designed| designed.rate == rate) =>
+            {
+                self.written.designed
+            }
+            (Some(profile), Some(rate)) => Some(crossfx_dsp::correction::Designed::for_rate(
+                &profile, rate,
+            )),
+            _ => None,
+        };
+        if spec != self.written.spec || designed != self.written.designed {
+            self.written = LaneCalibration {
+                spec,
+                designed,
+                generation: self.written.generation + 1,
+            };
+            self.writer.write(self.written);
         }
     }
 }
@@ -2033,6 +2085,53 @@ pub(crate) mod tests {
         assert!(
             (after_the_pause + 1.5).abs() < 0.1,
             "half a second later, 1.5 dB more: {after_the_pause}"
+        );
+    }
+
+    /// An entry with a headphone profile of one made-up filter.
+    fn with_profile(device: &str) -> OutputCalibration {
+        let mut entry = OutputCalibration::new(device, "");
+        entry.profile_on = true;
+        entry.preamp_db = -2.0;
+        entry.filters = vec!["PK 1000 3 1.5".to_owned()];
+        entry
+    }
+
+    #[test]
+    fn the_profile_is_designed_on_the_control_side_for_the_lanes_rate_and_handed_over_designed() {
+        let mut wired = wired();
+        wired.calibration.set_table(vec![with_profile("card")]);
+        wired.calibration.set_place(Some(("card", "")));
+        assert!(wired.calibration.spec().profile.is_some());
+        assert!(
+            wired.calibration.handed().designed.is_none(),
+            "no rate yet: nothing designed"
+        );
+        wired.calibration.set_rate(48_000.0);
+        let handed = *wired.calibration.handed();
+        let designed = handed.designed.expect("designed for the lane's rate");
+        assert_eq!(designed.rate, 48_000.0);
+        assert!(designed.design.is_some());
+        // A publish that changes nothing of the profile designs nothing again.
+        wired.calibration.set_place(Some(("card", "")));
+        wired.calibration.set_preview(None);
+        assert_eq!(wired.calibration.handed().generation, handed.generation);
+
+        // The lane takes the design as it is handed: marked, it plays the mark.
+        let mut marked = handed;
+        if let Some(design) = marked.designed.as_mut().and_then(|d| d.design.as_mut()) {
+            design.preamp_db = -7.25;
+        }
+        marked.generation += 1;
+        wired.calibration.writer.write(marked);
+        run_block(&mut wired.lanes.output, 0);
+        let Some(dsp) = wired.lanes.output.as_output_mut() else {
+            unreachable!();
+        };
+        assert_eq!(
+            dsp.engine.correction().design().map(|d| d.preamp_db),
+            Some(-7.25),
+            "not designed again on the audio thread"
         );
     }
 
