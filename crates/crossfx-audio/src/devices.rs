@@ -606,6 +606,23 @@ impl ChannelMap {
             .position(|&id| id == crate::spa_channels::SPA_AUDIO_CHANNEL_FC)
     }
 
+    /// The output calibration's position of every channel, in the device's order
+    /// (`crossfx_core::calibration::Position`; AGENTS.md 3.13): what a speaker's level and polarity
+    /// are kept by. `None` for a position the calibration does not name, which plays at 0 dB.
+    #[must_use]
+    pub fn calibration_positions(
+        &self,
+    ) -> (
+        [Option<crossfx_core::calibration::Position>; MAX_POSITIONS],
+        usize,
+    ) {
+        let mut positions = [None; MAX_POSITIONS];
+        for (slot, &id) in positions.iter_mut().zip(self.ids()) {
+            *slot = crate::lane_dsp::calibration_position(id);
+        }
+        (positions, self.ids().len())
+    }
+
     /// Which side of the listener each channel stands on, for the balance and for Dynamic Boost's
     /// linked limiter (0.4.0 audit #44, R2): every left-hand position — front, side, rear, wide,
     /// high, top — is [`ChannelSide::Left`], every right-hand one [`ChannelSide::Right`], and the

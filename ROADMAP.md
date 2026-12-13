@@ -12,6 +12,11 @@ What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas ar
 When you seek, pause or reload a page, a browser may cut the sound off in the middle of a wave, and
 that is heard as a click. CrossFX will fade the last milliseconds out and the new sound in.
 
+### Calibration for speakers and headphones
+
+Settings > Audio > Calibrate…: a check of every channel with a quiet test sound, and a correction
+profile for your headphones from a file you download at autoeq.app.
+
 ### Small faults of 1.1.2 on Windows
 
 - Settings > Audio: while no virtual cable is installed and a device is quiet or leveled, the list
@@ -44,12 +49,10 @@ The driver stays the first choice where it is installed. The effect steps in whe
 and you can choose it yourself in Settings > Experimental. First tests on one PC went well; the mode
 itself is still to be built.
 
-### Calibration for speakers and headphones
+### Calibration with a microphone
 
-- A check of every channel with a test tone, and its level and balance set for each device.
-- Correction profiles for headphones from a public collection of measurements, if its licence allows
-  it.
-- With a microphone: the level and delay of each speaker, and the room's boom in the bass.
+1.1.3 brings a check of every channel and headphone profiles from a file you choose. Next, with a
+microphone: the level and delay of each speaker, and the room's boom in the bass.
 
 ### Presets for applications on Windows
 

@@ -657,7 +657,7 @@ impl StreamShared {
     }
 
     /// Wake the stream thread out of its wait, after a request has been stored.
-    fn wake(&self) {
+    pub(crate) fn wake(&self) {
         if let Some(wake) = self.wake.as_ref() {
             wake.set();
         }
@@ -1710,6 +1710,10 @@ impl Pump {
             Packet::Samples(bytes) => (bytes.len() / self.chain.block_align, holds_sound(bytes)),
             Packet::Silence(frames) => (frames, false),
         };
+        // A test sound of the calibration window, asked for or playing, counts as sound: the
+        // stream of silence the engine plays for it starts an idle lane, and the lane does not go
+        // idle under it (`super::test_sound`). The silence path itself is untouched.
+        let sound = sound || dsp.wants_to_run();
         let rate = f64::from(self.lane.rate().max(1));
         let recorded = recorded_at(at, age, frames, rate, self.lane.is_loopback());
         let Some(fade_in) = self.lane.arrived(at, recorded, frames, sound) else {

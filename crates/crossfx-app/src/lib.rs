@@ -38,6 +38,7 @@ pub mod hotkeys;
 pub mod icon;
 pub mod ipc;
 pub mod notify;
+pub(crate) mod output_calibration;
 pub mod panic_file;
 pub mod platform;
 #[cfg(target_os = "linux")]
