@@ -1808,6 +1808,30 @@ fn a_microphone_runs_beside_the_speakers_rather_than_instead_of_them() {
     });
     assert!(said.attached(&handle, DeviceDirection::Output, Some("t_71")));
 
+    // The lane comes up on a stereo pair first: with no default in this graph it takes the first
+    // real sink, `t_stereo`, on its own (`choose_device`), and a device picked before its info
+    // said how many channels it has runs the stereo fallback (`PairFormat::for_target`). That
+    // pair's status used to equal the status the engine starts from, field for field (two
+    // channels, 48 kHz, nothing played), and so went unsaid; since the output calibration it
+    // names the pair's channels (`Playing::layout`, AGENTS.md 3.13), and is said. This test is
+    // about what picking a microphone does to a speakers' lane that runs 7.1, so that lane is
+    // waited for rather than assumed, and only what is said from then on has to be 7.1.
+    let at_71 = |message: &AudioToUi| {
+        matches!(
+            message,
+            AudioToUi::Status { direction: DeviceDirection::Output, status } if status.channels == 8
+        )
+    };
+    assert!(
+        said.heard(&handle, "the output lane at 7.1", at_71),
+        "the output lane never ran 7.1"
+    );
+    let from_71 = said
+        .0
+        .iter()
+        .position(at_71)
+        .expect("the 7.1 status was heard just above");
+
     // Now the microphone. In 0.3.0 this tore the speakers' pair down; now it builds a second.
     handle.send(UiToAudio::SelectDevice {
         node_name: "t_mic".to_owned(),
@@ -1869,12 +1893,29 @@ fn a_microphone_runs_beside_the_speakers_rather_than_instead_of_them() {
         !said.attachments(DeviceDirection::Output).contains(&None),
         "the output lane was detached along the way"
     );
+    // From its first 7.1 status on, every status of the output lane says 7.1; before it, only the
+    // stereo pair the lane came up on.
+    let output_channels = |messages: &[AudioToUi]| -> Vec<u16> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                AudioToUi::Status {
+                    direction: DeviceDirection::Output,
+                    status,
+                } => Some(status.channels),
+                _ => None,
+            })
+            .collect()
+    };
+    let before = output_channels(&said.0[..from_71]);
+    let since = output_channels(&said.0[from_71..]);
     assert!(
-        said.0.iter().all(|message| !matches!(
-            message,
-            AudioToUi::Status { direction: DeviceDirection::Output, status } if status.channels != 8
-        )),
-        "the output lane's format changed under it"
+        before.iter().all(|&channels| channels == 2),
+        "the output lane came up on something other than a stereo pair: {before:?}"
+    );
+    assert!(
+        since.iter().all(|&channels| channels == 8),
+        "the output lane's format changed under it: {since:?} (before 7.1: {before:?})"
     );
     handle.shutdown();
 }
