@@ -15573,7 +15573,11 @@ mod tests {
             "the test sound did not end the cut: the next real sound is the first after it"
         );
 
-        // The music is back, a fraction of a second after the test sound.
+        // The music is back, a fraction of a second after the test sound; at once, as far as
+        // the stand-still rule can tell. Its fade-in skips what the ring holds, and on a slow
+        // machine (a CI runner, other tests beside this one) the blocks above can take longer
+        // than `STOOD_STILL`: the fade-in under test has to be the cut's (`Cut::Resumed`).
+        data.last_sound = Some(Instant::now());
         let next = pushed(&data);
         for block in 0..8 {
             take_block(&mut data, Some(&tone_block((8 + block) * CUT_BLOCK)));
