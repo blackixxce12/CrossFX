@@ -424,7 +424,7 @@ impl Probe {
 
     /// Play `kind` with these gains per channel ([`channel_gains`]). A request under way is
     /// replaced: the music's fade is already out, and a sound that sounds fades out over 20 ms
-    /// under the new request's lead ([`Outgoing`]).
+    /// under the new request's lead (`Outgoing`).
     pub fn arm(&mut self, kind: ProbeKind, gains: &[f32; MAX_CHANNELS]) {
         self.outgoing = self.sounding().map(|(envelope, which)| Outgoing {
             noise: self.noise,

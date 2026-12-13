@@ -8,7 +8,7 @@
 //!
 //! **Headroom.** The preamp is `min(file's preamp, −peak, 0)`, the peak found on a 384-point grid
 //! from 1 Hz to 0.475 of the rate (a shelf low in the band overshoots below 10 Hz), at every
-//! filter's frequency and at both ends of the band ([`band_ends`]), where a shelf reaches its full
+//! filter's frequency and at both ends of the band (`band_ends`), where a shelf reaches its full
 //! gain, so no frequency from DC to half the rate
 //! is raised above its input. A profile that needs less than [`LOWEST_NEEDED_PREAMP_DB`] is refused and plays as
 //! none. Sample peaks can still grow through the filters' phase; the limiter behind catches them,
@@ -250,7 +250,7 @@ fn band_ends(rate: f64) -> [f64; 2] {
 }
 
 /// The highest gain of `sections` on the grid, at every filter's frequency and at the ends of the
-/// band ([`band_ends`]), dB.
+/// band (`band_ends`), dB.
 fn peak_db(sections: &[Coeffs], spec: &ProfileSpec, rate: f64) -> f64 {
     let (low, high) = (1.0_f64, HIGHEST_FC_SHARE * rate);
     let step = (high / low).ln() / (PEAK_GRID_POINTS - 1) as f64;
