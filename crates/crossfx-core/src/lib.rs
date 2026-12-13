@@ -27,6 +27,7 @@ pub mod identity;
 pub mod messages;
 pub mod parity;
 pub mod platform;
+pub mod profile_file;
 pub mod quiet_output;
 pub mod reverb;
 pub mod settings;
