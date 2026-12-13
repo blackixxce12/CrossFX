@@ -7,8 +7,10 @@
 //! filter above 0.475 of the rate is left out.
 //!
 //! **Headroom.** The preamp is `min(file's preamp, −peak, 0)`, the peak found on a 384-point grid
-//! from 10 Hz to 0.475 of the rate and at every filter's frequency, so no frequency is raised above
-//! its input. A profile that needs less than [`LOWEST_NEEDED_PREAMP_DB`] is refused and plays as
+//! from 1 Hz to 0.475 of the rate (a shelf low in the band overshoots below 10 Hz), at every
+//! filter's frequency and at both ends of the band ([`band_ends`]), where a shelf reaches its full
+//! gain, so no frequency from DC to half the rate
+//! is raised above its input. A profile that needs less than [`LOWEST_NEEDED_PREAMP_DB`] is refused and plays as
 //! none. Sample peaks can still grow through the filters' phase; the limiter behind catches them,
 //! which is why the filters never run in front of the bypass (power off).
 //!
@@ -219,9 +221,17 @@ pub fn design(spec: &ProfileSpec, rate: f64) -> Result<Design, Refused> {
     Ok(design)
 }
 
-/// The highest gain of `sections` on the grid and at every filter's frequency, dB.
+/// The two ends of the band at `rate`: just above DC and just below half the rate. A low shelf
+/// reaches its full gain at DC and a high shelf at half the rate, and both are monotonic beyond
+/// their corner, so their maxima outside the grid lie here.
+fn band_ends(rate: f64) -> [f64; 2] {
+    [0.01, 0.4999 * rate]
+}
+
+/// The highest gain of `sections` on the grid, at every filter's frequency and at the ends of the
+/// band ([`band_ends`]), dB.
 fn peak_db(sections: &[Coeffs], spec: &ProfileSpec, rate: f64) -> f64 {
-    let (low, high) = (10.0_f64, HIGHEST_FC_SHARE * rate);
+    let (low, high) = (1.0_f64, HIGHEST_FC_SHARE * rate);
     let step = (high / low).ln() / (PEAK_GRID_POINTS - 1) as f64;
     let grid = (0..PEAK_GRID_POINTS).map(|point| low * (step * point as f64).exp());
     let corners = spec
@@ -251,15 +261,18 @@ fn peak_db(sections: &[Coeffs], spec: &ProfileSpec, rate: f64) -> f64 {
         }
         refined = refined.max(at(low * (0.5 * (a + b)).exp()));
     }
-    grid.chain(corners).map(at).fold(refined, f64::max)
+    grid.chain(corners)
+        .chain(band_ends(rate))
+        .map(at)
+        .fold(refined, f64::max)
 }
 
 /// The rates the self-test designs every profile at.
 pub const CHECKED_RATES: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
 
 /// What `--self-test` asks of a profile (design §5.6): at every rate of [`CHECKED_RATES`] it is
-/// designed, every filter is stable, and no frequency on a fine grid is raised above its input by
-/// more than 0.05 dB. Nothing is played.
+/// designed, every filter is stable, and no frequency on a fine grid or at the ends of the band is
+/// raised above its input by more than 0.05 dB. Nothing is played.
 ///
 /// # Errors
 /// The first rate it fails at, and why.
@@ -274,7 +287,8 @@ pub fn verify(spec: &ProfileSpec) -> Result<(), String> {
         const POINTS: usize = 2000;
         let high = HIGHEST_FC_SHARE * rate;
         let worst = (0..POINTS)
-            .map(|point| 10.0 * (high / 10.0).powf(point as f64 / (POINTS - 1) as f64))
+            .map(|point| (high / 1.0).powf(point as f64 / (POINTS - 1) as f64))
+            .chain(band_ends(rate))
             .map(|frequency| design.response_db(frequency, rate))
             .fold(f64::NEG_INFINITY, f64::max);
         if worst > 0.05 {
@@ -800,14 +814,39 @@ mod tests {
                 refused += 1;
                 continue;
             };
+            // From DC to half the rate, not only the band the grid covers.
             let worst = (0..600)
-                .map(|point| 10.0 * (0.475 * rate / 10.0).powf(f64::from(point) / 599.0))
+                .map(|point| 0.01 * (0.5 * rate / 0.01).powf(f64::from(point) / 599.0))
+                .chain([0.0, 0.5 * rate])
                 .map(|frequency| design.response_db(frequency, rate))
                 .fold(f64::NEG_INFINITY, f64::max);
             assert!(worst <= 0.05, "{index}: {worst} dB, {filters:?}");
             assert!(design.loudness_db <= 0.0);
         }
         assert!(refused < 5000, "{refused}");
+    }
+
+    #[test]
+    fn a_shelf_at_either_end_of_the_band_raises_nothing_below_10_hz_or_near_half_the_rate() {
+        let filters = [
+            (FilterKind::LowShelf, 10.0, 12.0, 0.7, 1.0, 48_000.0),
+            (FilterKind::LowShelf, 20.0, 12.0, 0.7, 1.0, 48_000.0),
+            (FilterKind::HighShelf, 22_800.0, 12.0, 0.7, 23_990.0, 48_000.0),
+            (FilterKind::HighShelf, 20_900.0, 12.0, 0.7, 22_040.0, 44_100.0),
+        ];
+        for (kind, fc, gain, q, end, rate) in filters {
+            let profile = spec(&[(kind, fc, gain, q)], 0.0);
+            let design = design(&profile, rate).expect("12 dB of preamp is allowed");
+            let at_end = design.response_db(end, rate);
+            assert!(at_end <= 0.05, "{kind:?} at {fc} Hz: {at_end} dB at {end} Hz");
+            assert!(verify(&profile).is_ok(), "{kind:?} at {fc} Hz");
+        }
+        // One that would need 20 dB at DC is refused, not accepted at 10.
+        let deep = spec(&[(FilterKind::LowShelf, 10.0, 20.0, 0.7)], 0.0);
+        assert!(matches!(
+            design(&deep, 48_000.0),
+            Err(Refused::TooMuchBoost { .. })
+        ));
     }
 
     #[test]

@@ -1423,7 +1423,8 @@ decode ─► soft stop ─► boost ─► [ profile ─► the chain above ] �
 - **Profile** (`correction.rs`), the chain's first stage, in front of the presets: up to 20 peak
   and shelf filters with Q, in the RBJ forms AutoEq and Equalizer APO use, with `f64` coefficients
   and state; the subwoofer gets the preamp alone. The preamp is `min(file's preamp, -peak, 0)`, the
-  peak searched on a 384-point grid, refined between neighbours, and at every filter's frequency;
+  peak searched on a 384-point grid from 1 Hz, refined between neighbours, at every filter's
+  frequency and just above DC and below half the rate, where shelves reach their full gain;
   a profile that needs less than -15 dB is refused. Its loudness `L` (pink noise, BS.1770-weighted,
   from the curve) is the gain of the resting profile, which plays without filters while the power
   is off, below 32 kHz and while "Hold to compare" is held, so these comparisons are level-matched
