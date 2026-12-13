@@ -2058,17 +2058,21 @@ impl App {
         else {
             return;
         };
-        // A solo was walking the old curve's bands; the new curve plays as it is.
-        self.drop_solo_on(self.state.direction);
-        let lane = self.state.direction;
-
+        // Edits whose stash cannot be written would exist nowhere once the new preset loads, while
+        // the list kept the `*` that promises them: the switch is refused, and the edits stay on
+        // screen for the user to save under another name or to drop with Undo.
         if let Some(current) = self.state.preset()
             && current.modified
             && current.name != name
             && let Some(preset) = self.current_preset_snapshot()
+            && !self.autosave_lane_preset(&preset)
         {
-            self.autosave_lane_preset(&preset);
+            self.raise_notice(tr_args("Could not save %s", &[preset.name()]));
+            return;
         }
+        // A solo was walking the old curve's bands; the new curve plays as it is.
+        self.drop_solo_on(self.state.direction);
+        let lane = self.state.direction;
 
         let bands_before = self.state.eq_bands.len();
         let loaded = match lane {
@@ -2337,9 +2341,9 @@ impl App {
     }
 
     /// Stash unsaved edits in their own lane's store, so they survive a preset switch or a
-    /// restart. A failure is logged: only the disk can make one, and nothing else here can hold
-    /// the edits then.
-    fn autosave_lane_preset(&self, preset: &LanePreset) {
+    /// restart. A failure is logged, and reported as `false`: only the disk can make one, and
+    /// nothing else here can hold the edits then, so a preset switch must not go on past it.
+    fn autosave_lane_preset(&self, preset: &LanePreset) -> bool {
         let result = match preset {
             LanePreset::Music(preset) => self.presets.autosave(preset).map_err(|e| e.to_string()),
             LanePreset::Voice(preset) => self
@@ -2347,9 +2351,10 @@ impl App {
                 .autosave(preset)
                 .map_err(|e| e.to_string()),
         };
-        if let Err(err) = result {
+        if let Err(err) = &result {
             log::warn!("could not autosave {}: {err}", preset.name());
         }
+        result.is_ok()
     }
 
     /// Save `preset` as a user preset called `name` in its own lane's store — the overwrite when
@@ -15049,6 +15054,45 @@ mod tests {
             Err(Refusal::LimitReached { max: 10 })
         );
         assert!(!app.preset_menu().save_new);
+    }
+
+    #[test]
+    fn a_switch_whose_stash_cannot_be_written_is_refused_and_keeps_the_edits() {
+        // Review C ap1-1: the switch used to go on past a failed stash, the edits existed nowhere
+        // and the list kept the `*` that promised them.
+        let (mut app, dir) = with_store();
+        add_user_preset(&mut app, "Music");
+        add_user_preset(&mut app, "Other");
+        pick(&mut app, "Music");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 8.0)]);
+        // A file where the autosave folder goes: nothing can be stashed.
+        let blocker = dir.path().join("user/AutoSave");
+        std::fs::write(&blocker, "").expect("block the autosave folder");
+        let _ = app.drain_events();
+
+        pick(&mut app, "Other");
+        let selected = app.state.preset().expect("a selection");
+        assert_eq!(selected.name, "Music", "the switch is refused");
+        assert!(selected.modified, "the edits are still unsaved");
+        let notices: Vec<AppEvent> = app
+            .drain_events()
+            .into_iter()
+            .filter(|event| matches!(event, AppEvent::Notice { .. }))
+            .collect();
+        assert_eq!(
+            notices,
+            [AppEvent::Notice {
+                message: tr_args("Could not save %s", &["Music"])
+            }]
+        );
+
+        // Once the folder can be written, the same pick stashes the edits that were kept.
+        std::fs::remove_file(&blocker).expect("unblock");
+        pick(&mut app, "Other");
+        assert_eq!(app.state.preset().map(|p| p.name.as_str()), Some("Other"));
+        let (stashed, from_autosave) = app.presets.load("Music").expect("load");
+        assert!(from_autosave);
+        assert!(stashed.effect(Effect::Bass) > 0.5, "the edits survived");
     }
 
     #[test]
