@@ -1321,6 +1321,199 @@ mod tests {
         assert_eq!(actions, [OcAction::Escape]);
     }
 
+    /// Every language's words of the window stay in the room the pages give them: a heading or a
+    /// tick on one line, a note over the lines it is given (a longer one is clipped, never
+    /// painted over what is below), a message over two, each row of buttons in the row, and a
+    /// channel's name on its button without being squeezed below the smallest size a label is
+    /// set at.
+    #[test]
+    fn every_language_fits_the_words_of_the_window_in_the_room_the_pages_give_them() {
+        use crossfx_core::i18n::{Catalogue, LANGUAGES};
+        let ctx = super::super::tests::test_context();
+        let across = layout::CONTENT_SIZE.x - 2.0 * layout::MARGIN;
+        let mut problems = Vec::new();
+        super::super::tests::frame(&ctx, |ui| {
+            let painter = ui.painter();
+            let rows = |text: &str, font: egui::FontId, width: f32| {
+                painter
+                    .layout(text.to_owned(), font, egui::Color32::PLACEHOLDER, width)
+                    .rows
+                    .len()
+            };
+            let one_line = |text: &str, font: egui::FontId| {
+                painter
+                    .layout_no_wrap(text.to_owned(), font, egui::Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            };
+            for language in &LANGUAGES {
+                let table = Catalogue::for_language(language);
+                let say = |key: &str| table.get(key).unwrap_or(key).to_owned();
+                let code = language.code;
+                // A heading and a tick: one line.
+                for key in [
+                    TITLE,
+                    LISTENING_WITH,
+                    WHERE_HEARD,
+                    WHICH_FULLER,
+                    MOVE_SLIDER,
+                    CHECK_DONE,
+                    NOTHING_CHANGED,
+                    HEADPHONE_PROFILE,
+                    CHANNEL_CHECK,
+                    NO_HEADPHONES_HERE,
+                ] {
+                    let text = say(key);
+                    if one_line(&text, normal_font()) > across - 30.0 {
+                        problems.push(format!("{code}: {key:?} is wider than its line"));
+                    }
+                }
+                // A note over the lines the page gives it.
+                let notes: [(&str, String, usize); 18] = [
+                    (NOTHING_SAVED, say(NOTHING_SAVED), 1),
+                    (PAUSE_OTHER, say(PAUSE_OTHER), 1),
+                    (PLACE_EQUALLY, say(PLACE_EQUALLY), 1),
+                    (PROFILE_STEP_3, say(PROFILE_STEP_3), 1),
+                    (LOUDER_WITHOUT, say(LOUDER_WITHOUT).replace("%s", "12"), 1),
+                    (BALANCE_OFF_CENTRE, say(BALANCE_OFF_CENTRE), 2),
+                    (
+                        PROCESSED_BY,
+                        say(PROCESSED_BY).replace("%s", "Realtek Audio Console"),
+                        2,
+                    ),
+                    (ORIGINAL_SOUND, say(ORIGINAL_SOUND), 2),
+                    (WRONG_WAY_ROUND, say(WRONG_WAY_ROUND), 2),
+                    (ONE_SPEAKER, say(ONE_SPEAKER), 2),
+                    (SAME_FOR_HEADPHONES, say(SAME_FOR_HEADPHONES), 2),
+                    (PROFILE_INTRO, say(PROFILE_INTRO), 2),
+                    (DROP_OR_PASTE, say(DROP_OR_PASTE), 2),
+                    (NOT_EVERY_MODEL, say(NOT_EVERY_MODEL), 2),
+                    (PROFILE_QUIETER, say(PROFILE_QUIETER), 2),
+                    (SPEAKERS_TOO, say(SPEAKERS_TOO), 2),
+                    (PROFILE_STEP_1, say(PROFILE_STEP_1), 3),
+                    (PROFILE_STEP_2, say(PROFILE_STEP_2), 3),
+                ];
+                for (key, text, lines) in &notes {
+                    if rows(text, small_font(), across) > *lines {
+                        problems.push(format!("{code}: {key:?} needs more than {lines} lines"));
+                    }
+                }
+                // A message: two lines; the silent channel's two sentences share them.
+                let silent = format!("{} {}", say(SEEMS_SILENT), say(NO_SUBWOOFER));
+                let mut messages = vec![
+                    ("the silent channel and the subwoofer".to_owned(), silent),
+                    (TURN_UP.to_owned(), say(TURN_UP)),
+                    (SWAPPED.to_owned(), say(SWAPPED)),
+                    (DO_NOT_MATCH.to_owned(), say(DO_NOT_MATCH)),
+                    (LARGE_DIFFERENCE.to_owned(), say(LARGE_DIFFERENCE)),
+                    (SOUND_MUTED.to_owned(), say(SOUND_MUTED)),
+                    (ABOVE_FULL.to_owned(), say(ABOVE_FULL)),
+                    (COULD_NOT_PLAY.to_owned(), say(COULD_NOT_PLAY)),
+                    (TOO_MANY.to_owned(), say(TOO_MANY)),
+                    (GRAPHIC_EQ.to_owned(), say(GRAPHIC_EQ)),
+                    (LOWERS_TOO_MUCH.to_owned(), say(LOWERS_TOO_MUCH)),
+                    (NOT_A_PROFILE.to_owned(), say(NOT_A_PROFILE)),
+                    (COULD_NOT_READ.to_owned(), say(COULD_NOT_READ)),
+                ];
+                messages.push((
+                    LINE_NOT_SUPPORTED.to_owned(),
+                    say(LINE_NOT_SUPPORTED).replace("%s", "128"),
+                ));
+                messages.push((
+                    TOO_MANY_FILTERS.to_owned(),
+                    say(TOO_MANY_FILTERS).replace("%s", "20"),
+                ));
+                for (key, text) in &messages {
+                    if rows(text, small_font(), across) > 2 {
+                        problems.push(format!("{code}: the message {key:?} needs three lines"));
+                    }
+                }
+                // A row of buttons, each as wide as its label.
+                let font = super::super::text_button_font(layout::BUTTON_HEIGHT);
+                let button = |key: &str| {
+                    (one_line(&say(key), font.clone()) + 2.0 * layout::BUTTON_PADDING)
+                        .max(layout::BUTTON_MIN)
+                };
+                let button_rows: [(&str, Vec<&str>); 9] = [
+                    (
+                        "the sides' answers",
+                        vec![ON_THE_LEFT, ON_THE_RIGHT, IN_THE_MIDDLE, HEAR_NOTHING],
+                    ),
+                    ("the sound's buttons", vec![PLAY, STOP, LOUDER]),
+                    ("the phase answers", vec![FIRST, SECOND, NO_DIFFERENCE]),
+                    (
+                        "the polarity buttons",
+                        vec![WITHOUT_CORRECTION, WITH_CORRECTION],
+                    ),
+                    ("the profile's buttons", vec![OPEN_AUTOEQ, CHOOSE_FILE]),
+                    (
+                        "the first page's footer",
+                        vec![REMOVE_CALIBRATION, "Close", "Start"],
+                    ),
+                    ("the middle page's footer", vec![BACK, "Cancel", "Save"]),
+                    (
+                        "the profile page's footer",
+                        vec![REMOVE_PROFILE, "Cancel", "Save"],
+                    ),
+                    ("the footer's pair", vec![BACK, NEXT]),
+                ];
+                for (what, keys) in &button_rows {
+                    let used: f32 = keys.iter().map(|key| button(*key)).sum::<f32>()
+                        + layout::GAP * (keys.len() as f32 - 1.0);
+                    if used > across {
+                        problems.push(format!("{code}: {what} need {used:.0} in {across:.0}"));
+                    }
+                }
+                // The profile page's row: Hold to compare, then Choose the file in full, then
+                // Open autoeq.app in what is left, squeezed no further than a label may be.
+                let (hold, choose, open) = (
+                    button(HOLD_TO_COMPARE),
+                    button(CHOOSE_FILE),
+                    button(OPEN_AUTOEQ),
+                );
+                let left = across - hold - choose - 2.0 * layout::GAP;
+                if left < 0.0 || left < open * super::super::MIN_BUTTON_FIT_SCALE {
+                    problems.push(format!(
+                        "{code}: the compare row leaves {left:.0} for {open:.0}"
+                    ));
+                }
+                // The listening choices are 320 wide each.
+                for key in [LISTEN_HEADPHONES, SEPARATE_SPEAKERS, BUILT_IN_SPEAKERS] {
+                    if button(key) * super::super::MIN_BUTTON_FIT_SCALE > 320.0 {
+                        problems.push(format!("{code}: {key:?} is squeezed too far in 320"));
+                    }
+                }
+                // A channel's name on its button: 55 % of half the row's width.
+                let cell = (across / 2.0 - layout::GAP) * 0.55;
+                let mut names = vec![
+                    "Front left",
+                    "Front right",
+                    "Centre",
+                    "Subwoofer",
+                    "Side left",
+                    "Side right",
+                    "Rear left",
+                    "Rear right",
+                    "Rear centre",
+                    "Front left of centre",
+                    "Front right of centre",
+                    "Top centre",
+                ]
+                .into_iter()
+                .map(say)
+                .collect::<Vec<_>>();
+                names.push(say(CHANNEL_N).replace("%s", "12"));
+                for name in &names {
+                    let wanted = one_line(name, font.clone()) + 2.0 * layout::BUTTON_PADDING;
+                    if wanted * super::super::MIN_BUTTON_FIT_SCALE > cell {
+                        problems.push(format!("{code}: {name:?} is squeezed too far in {cell:.0}"));
+                    }
+                }
+            }
+        });
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
     #[test]
     fn the_window_fits_its_content_and_chrome() {
         assert_eq!(

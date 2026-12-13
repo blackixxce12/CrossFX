@@ -554,7 +554,7 @@ countries: pt
 "Not every model is listed. A profile for another model will not fit." = "Nem todos os modelos constam da lista. O perfil de outro modelo não serve."
 "The sound is quieter with the profile: this headroom keeps loud passages clean. Turn the volume up if you need to." = "Com o perfil, o som fica mais baixo: esta margem mantém limpas as passagens fortes. Aumente o volume se precisar."
 "Without the profile the sound will be louder by about %s dB." = "Sem o perfil, o som seria cerca de %s dB mais alto."
-"Hold to compare" = "Mantenha premido para comparar"
+"Hold to compare" = "Premir para comparar"
 "Remove the profile" = "Remover o perfil"
 "If speakers play through this device too, they get the profile as well." = "Se também tocarem altifalantes por este dispositivo, estes recebem igualmente o perfil."
 "CrossFX cannot use this file: line %s is not supported." = "O CrossFX não pode usar este ficheiro: a linha %s não é suportada."

@@ -478,7 +478,7 @@ countries: bg
 "%s is a virtual device: there is nothing to level." = "„%s“ е виртуално устройство: няма какво да се изравнява."
 "%s sets its volume itself." = "Устройството „%s“ само управлява силата на звука си."
 "CrossFX needs a virtual cable to process the microphone, such as VB-CABLE." = "За обработка на микрофона CrossFX се нуждае от виртуален кабел, например VB-CABLE."
-"Calibrate…" = "Калибриране…"
+"Calibrate…" = "Корекция…"
 "Speaker and headphone calibration" = "Калибриране на тонколони и слушалки"
 "Nothing is saved for this device." = "За това устройство няма запазено нищо."
 "Channel check" = "Проверка на каналите"

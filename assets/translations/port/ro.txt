@@ -555,7 +555,7 @@ countries: ro
 "Not every model is listed. A profile for another model will not fit." = "Nu toate modelele sunt în listă. Profilul altui model nu se potrivește."
 "The sound is quieter with the profile: this headroom keeps loud passages clean. Turn the volume up if you need to." = "Cu profilul sunetul este mai încet: această rezervă păstrează curate pasajele tari. Măriți volumul dacă este nevoie."
 "Without the profile the sound will be louder by about %s dB." = "Fără profil, sunetul ar fi mai tare cu aproximativ %s dB."
-"Hold to compare" = "Țineți apăsat pentru comparație"
+"Hold to compare" = "Țineți pentru a compara"
 "Remove the profile" = "Elimină profilul"
 "If speakers play through this device too, they get the profile as well." = "Dacă prin acest dispozitiv redau și difuzoare, acestea primesc și ele profilul."
 "CrossFX cannot use this file: line %s is not supported." = "CrossFX nu poate folosi acest fișier: linia %s nu este acceptată."

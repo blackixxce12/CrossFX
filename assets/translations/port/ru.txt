@@ -554,7 +554,7 @@ countries: ru
 "Not every model is listed. A profile for another model will not fit." = "В списке есть не все модели. Профиль от другой модели не подойдёт."
 "The sound is quieter with the profile: this headroom keeps loud passages clean. Turn the volume up if you need to." = "С профилем звук тише: это запас, чтобы громкие места не искажались. При необходимости прибавьте громкость."
 "Without the profile the sound will be louder by about %s dB." = "Без профиля звук станет громче примерно на %s дБ."
-"Hold to compare" = "Удерживайте, чтобы сравнить"
+"Hold to compare" = "Удерживайте для сравнения"
 "Remove the profile" = "Удалить профиль"
 "If speakers play through this device too, they get the profile as well." = "Если к этому устройству подключены и колонки, профиль будет действовать и на них."
 "CrossFX cannot use this file: line %s is not supported." = "CrossFX не может использовать этот файл: строка %s не поддерживается."
