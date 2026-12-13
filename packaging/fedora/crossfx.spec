@@ -49,7 +49,7 @@
 # into CrossFX-<version>: that is srcname, which %%prep gives %%autosetup.
 %global srcname CrossFX
 Name:           crossfx
-Version:        1.1.2
+Version:        1.1.3
 Release:        1%{?dist}
 Summary:        System-wide audio enhancement: EQ, ambience, surround, bass and dynamic boost
 
@@ -408,6 +408,11 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Sun Dec 13 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.3-1
+- Update to 1.1.3: a sound a program cuts off no longer clicks, the equalizer's curve goes through
+  its points, the language is picked from a list, the visualizer moves evenly, a check of the speakers' channels and headphone profiles, and the
+  microphone calibration takes more into account
+
 * Tue Dec 08 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.2-1
 - Update to 1.1.2: the reverb of Slowed + Reverb ends with the sound that fed it, the microphone
   calibration judges the room under the voice and says when the microphone itself is the trouble, and

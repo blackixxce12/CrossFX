@@ -1,32 +1,9 @@
 # Roadmap
 
-What is planned for CrossFX 1.1.3 and 1.2, and what may come after them. It is a plan, not a
-promise: there are no dates, and something that turns out not to work well is changed or left out.
-What has already changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
+What is planned for CrossFX 1.2, and what may come after it. It is a plan, not a promise: there are
+no dates, and something that turns out not to work well is changed or left out. What has already
+changed is in [CHANGELOG.md](CHANGELOG.md). Wishes and ideas are welcome as
 [issues](https://github.com/blackixxce12/CrossFX/issues).
-
-## CrossFX 1.1.3
-
-### Soft stops
-
-When you seek, pause or reload a page, a browser may cut the sound off in the middle of a wave, and
-that is heard as a click. CrossFX will fade the last milliseconds out and the new sound in.
-
-### Calibration for speakers and headphones
-
-Settings > Audio > Calibrate…: a check of every channel with a quiet test sound, and a correction
-profile for your headphones from a file you download at autoeq.app.
-
-### Small faults of 1.1.2 on Windows
-
-- Settings > Audio: while no virtual cable is installed and a device is quiet or leveled, the list
-  of devices is too short, and its second row lies over the text about the volume.
-- After "Level" and then "Stop" for one device, Windows' slider can go down by itself when the sound
-  moves on to another one, for example from 100 % to 42 %. It never goes up. Until this is fixed,
-  set the slider again once; it stays where you put it.
-- A microphone can be picked while no virtual cable is installed. CrossFX then records nothing and
-  says that a cable is missing, but the list shows the microphone as if it were in use. It will stay
-  at Off until there is a cable.
 
 ## CrossFX 1.2
 
@@ -49,24 +26,33 @@ The driver stays the first choice where it is installed. The effect steps in whe
 and you can choose it yourself in Settings > Experimental. First tests on one PC went well; the mode
 itself is still to be built.
 
-### Calibration with a microphone
+### Your PC's sound along with the microphone
 
-1.1.3 brings a check of every channel and headphone profiles from a file you choose. Next, with a
-microphone: the level and delay of each speaker, and the room's boom in the bass.
+Some programs share your screen without its sound: Telegram Desktop does in one-to-one calls on
+Windows. CrossFX will be able to add what your programs play to the processed microphone, so that
+the other side hears the game or the video as well as your voice, and never themselves.
 
 ### Presets for applications on Windows
 
-On Linux a game, a browser and a player can each have a preset of their own at the same time. We are
-looking for a safe way to do the same on Windows. The first step may be one preset at a time that
+On Linux a game, a browser and a player can each have a preset of their own at the same time.
+Windows gives CrossFX one sound for all programs, so there it starts with one preset at a time that
 follows the program you are listening to.
+
+### More calibration
+
+- With a microphone: the level and delay of each speaker, and the room's boom in the bass.
+- The delay of each speaker typed in by hand, for those who know their distances.
+
+### A newer driver
+
+A newer build of FxSound LLC's driver once there is a signed one, with what was reported in
+[#10](https://github.com/fxsound2/fxsound-driver/issues/10) and
+[#12](https://github.com/fxsound2/fxsound-driver/issues/12).
 
 ### Under the hood
 
-- A review of the whole code, not only of what a version changes.
-- A newer build of FxSound LLC's driver once there is a signed one, with what was reported in
-  [#10](https://github.com/fxsound2/fxsound-driver/issues/10) and
-  [#12](https://github.com/fxsound2/fxsound-driver/issues/12).
-- The rest of the improvements to the microphone calibration that 1.1.2 begins.
+The smaller faults that the review of the whole code for 1.1.3 found and that version did not fix
+yet.
 
 ## A driver of our own: wanted most, and in need of a signature
 

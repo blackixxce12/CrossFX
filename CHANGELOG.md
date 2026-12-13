@@ -5,17 +5,18 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.1.3] — 2026-12-13
 
 CrossFX 1.1.3 brings a calibration of speakers and headphones: Settings > Audio > Calibrate…
 checks the channels with a quiet test sound and can apply a headphone profile from AutoEq. A sound
 that a program cuts off in the middle of a wave no longer clicks, the equalizer's curve goes through
 its points, the language is picked from a list, the visualizer moves evenly, and a click where the
-mouse already stood counts after Alt+Tab. On Windows, Settings > Audio always shows the row about
-the volume of the speakers, and no microphone can be picked while no virtual cable is installed.
-The microphone calibration judges rumble, clipping, noisy rooms and sound played meanwhile better.
-It reads the settings and files of 1.0, 1.1.0, 1.1.1 and 1.1.2 as they are, and what it writes
-stays readable by 1.1.2: every new key is written only when it is set.
+mouse already stood counts after Alt+Tab. On Windows, a call no longer comes out louder on speakers
+that "Level" raised, Settings > Audio always shows the row about their volume, and no microphone can
+be picked while no virtual cable is installed. The microphone calibration judges rumble, clipping,
+noisy rooms and sound played meanwhile better. It reads the settings and files of 1.0, 1.1.0, 1.1.1
+and 1.1.2 as they are, and what it writes stays readable by 1.1.2: every new key is written only
+when it is set.
 
 ### Added
 - **Settings > Audio > Calibrate… checks the channels of your speakers or headphones.** A short,
@@ -198,7 +199,6 @@ stays readable by 1.1.2: every new key is written only when it is set.
   as it was. The device goes up again no sooner than 30 seconds later, and only in a silence in
   which nobody else plays to it. "Level" itself works as before. A call that begins with a sound
   can still be heard at the device's full volume for that fifth of a second.
-
 
 ## [1.1.2] — 2026-12-08
 

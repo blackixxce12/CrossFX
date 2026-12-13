@@ -76,7 +76,7 @@ runs. Calls keep your own device.
 If the driver could not be installed, CrossFX still works with a virtual cable. The setup program
 writes a log, a "Setup Log" text file in your Temp folder; the .msi writes one only when asked:
 uninstall CrossFX, then install it again with
-msiexec /i crossfx-1.1.0-windows-x64.msi /l*v crossfx-install.log
+msiexec /i crossfx-1.1.3-windows-x64.msi /l*v crossfx-install.log
 The README at https://github.com/blackixxce12/CrossFX explains the codes the setup reports (12, 13,
 20 and 21) and what to do.
 
@@ -456,7 +456,7 @@ FxSound ещё нет, и никогда не заменяет более нов
 Если драйвер не удалось установить, CrossFX всё равно работает с виртуальным кабелем. Программа
 установки пишет журнал — текстовый файл «Setup Log» в вашей папке Temp; .msi пишет журнал только
 по запросу: удалите CrossFX и установите его заново командой
-msiexec /i crossfx-1.1.0-windows-x64.msi /l*v crossfx-install.log
+msiexec /i crossfx-1.1.3-windows-x64.msi /l*v crossfx-install.log
 Что означают коды установки (12, 13, 20 и 21) и что делать, объясняет README на странице
 https://github.com/blackixxce12/CrossFX.
 
