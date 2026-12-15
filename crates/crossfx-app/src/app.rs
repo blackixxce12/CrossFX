@@ -2071,7 +2071,7 @@ impl App {
             return;
         }
         // A solo was walking the old curve's bands; the new curve plays as it is.
-        self.drop_solo_on(self.state.direction);
+        let solo_dropped = self.drop_solo_on(self.state.direction);
         let lane = self.state.direction;
 
         let bands_before = self.state.eq_bands.len();
@@ -2115,6 +2115,11 @@ impl App {
             Err(err) => {
                 log::warn!("could not load preset {name}: {err}");
                 self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
+                // The curve stays as it was, but the solo that was laid over it is over, and the
+                // engine still plays it: nothing else publishes on this path.
+                if solo_dropped {
+                    self.sync_params_from_state();
+                }
             }
         }
         self.note_presets();
@@ -2656,11 +2661,10 @@ impl App {
         dropped
     }
 
-    /// Forget a solo on `lane`, whose curve is being replaced; the caller publishes.
-    fn drop_solo_on(&mut self, lane: DeviceDirection) {
-        if self.solo.as_ref().is_some_and(|(on, _)| *on == lane) {
-            self.drop_solo();
-        }
+    /// Forget a solo on `lane`, whose curve is being replaced; whether there was one. The caller
+    /// publishes.
+    fn drop_solo_on(&mut self, lane: DeviceDirection) -> bool {
+        self.solo.as_ref().is_some_and(|(on, _)| *on == lane) && self.drop_solo()
     }
 
     /// End a solo the window cannot end itself: the window went away with the button still down,
@@ -11005,6 +11009,83 @@ mod tests {
             "a solo the curve cannot take is refused, and the window hears so"
         );
         assert!(app.solo.is_none());
+    }
+
+    #[test]
+    fn a_preset_that_cannot_be_loaded_still_ends_the_solo_in_the_sound() {
+        // The pick ends the solo in the application and in the window before it reads the file;
+        // when the file is gone — since the last rescan — the curve stays as it was, and so must
+        // what is played: the engine held the last snapshot with the solo laid over it.
+        for (lane, gone) in [(OUT, "Alpha"), (IN, "Quiet")] {
+            let (mut app, engine, dir) = started_with(saved_settings(lane));
+            let count = app.state.eq_bands.len();
+            let curve = app.state.eq_bands.clone();
+            let at_rest = *app.params();
+            app.handle(&[UiAction::SoloBand(solo_of(0, count, -9.0))]);
+            let soloed = match lane {
+                OUT => played_gains(&engine.params().expect("published")),
+                IN => engine.input_params().expect("published").bands().1.to_vec(),
+            };
+            assert!(soloed.iter().skip(1).all(|&db| db == -9.0), "{soloed:?}");
+            let generation = app.state.eq_solo_generation;
+
+            let file = match lane {
+                OUT => dir.path().join("factory").join(format!("{gone}.fac")),
+                IN => dir
+                    .path()
+                    .join("voice-factory")
+                    .join(InputPresetStore::file_name(gone).expect("a file name")),
+            };
+            std::fs::remove_file(&file).expect("the preset's file is gone");
+            let at = app
+                .state
+                .presets
+                .iter()
+                .position(|entry| entry.name == gone)
+                .expect("still listed");
+            let selected = app.state.selected_preset;
+            let _ = app.drain_events();
+            app.handle(&[UiAction::SelectPreset(at)]);
+
+            assert!(app.solo.is_none(), "{lane:?}");
+            assert_eq!(app.state.eq_solo_generation, generation + 1, "{lane:?}");
+            assert_eq!(
+                app.state.selected_preset, selected,
+                "{lane:?}: not switched"
+            );
+            assert_eq!(app.state.eq_bands, curve, "{lane:?}: the curve on screen");
+            let played = match lane {
+                OUT => played_gains(&engine.params().expect("published")),
+                IN => engine.input_params().expect("published").bands().1.to_vec(),
+            };
+            assert_ne!(
+                played, soloed,
+                "{lane:?}: the solo is not played any longer"
+            );
+            assert!(
+                played.iter().skip(1).any(|&db| db != -9.0),
+                "{lane:?}: {played:?}"
+            );
+            if lane == OUT {
+                assert_eq!(engine.params(), Some(at_rest), "the curve as it was");
+            }
+            assert!(
+                app.drain_events().into_iter().any(|event| event
+                    == AppEvent::Notice {
+                        message: tr_args("Could not load %s", &[gone])
+                    }),
+                "{lane:?}: the user is told"
+            );
+
+            // With no solo to end, a failed load has nothing new to play.
+            let before = engine.publications();
+            app.handle(&[UiAction::SelectPreset(at)]);
+            assert_eq!(
+                engine.publications(),
+                before,
+                "{lane:?}: nothing to publish"
+            );
+        }
     }
 
     /// The engine's own words for a lane attached to `node_name`, or to nothing.
