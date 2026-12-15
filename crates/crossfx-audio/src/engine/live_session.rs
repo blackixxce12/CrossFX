@@ -1361,6 +1361,143 @@ fn a_stream_and_a_client_gone_before_the_main_loop_bound_them_leave_the_connecti
     assert!(!shared.restart_requested);
 }
 
+/// What [`a_stream_and_a_client_gone_before_the_main_loop_bound_them_leave_the_connection_alone`]
+/// asks of an application's probes, asked of a device's and a card's: a sink a script loads and
+/// unloads in a moment, a headset's card made and destroyed by a failed connection, gone before
+/// the main loop bound them. Dropped as the registry said they went, their probes cost the whole
+/// connection — both pairs, the default handed to the real device unprocessed (review C, d8-1).
+#[test]
+fn a_device_gone_before_the_main_loop_bound_it_leaves_the_connection_alone() {
+    let Some(graph) = PrivateGraph::start("devicerace") else {
+        return;
+    };
+    if let Some(missing) = ["pw-cli", "pw-dump"]
+        .into_iter()
+        .find(|tool| !installed(tool))
+    {
+        skip(&format!(
+            "{missing} is not installed, so the probes of devices were not checked"
+        ));
+        return;
+    }
+    let harness = Harness::connect(graph);
+
+    // Out of this loop's sight: the sink comes and goes. The loop hears of both at once, with its
+    // bind still to reach the server.
+    assert!(
+        harness.graph.add_mono_sink("t_blink_sink").is_some(),
+        "the sink never appeared"
+    );
+    assert!(
+        harness.graph.remove_node("t_blink_sink").is_some(),
+        "the sink never went"
+    );
+    harness.pump(Duration::from_millis(500));
+    {
+        let shared = harness.shared.borrow();
+        assert!(
+            !shared.restart_requested,
+            "a probe of a device already gone cost the connection"
+        );
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .any(|probe| matches!(probe._bound, Bound::Node { .. })),
+            "no device was bound after it had gone, so this test tested nothing"
+        );
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .all(|probe| probe.removed.get()),
+            "the server removed every failed bind within half a second"
+        );
+        assert!(
+            shared
+                .devices
+                .iter()
+                .all(|device| device.name != "t_blink_sink"),
+            "a device that went is still listed"
+        );
+    }
+
+    harness.supervise_for(1);
+    let shared = harness.shared.borrow();
+    assert!(
+        shared.retired_probes.is_empty(),
+        "the tick keeps retired probes the server has removed"
+    );
+    assert!(shared.session.is_some(), "the connection was restarted");
+    assert!(!shared.restart_requested);
+}
+
+/// [`a_device_gone_before_the_main_loop_bound_it_leaves_the_connection_alone`], for a card.
+#[test]
+fn a_card_gone_before_the_main_loop_bound_it_leaves_the_connection_alone() {
+    let Some(graph) = PrivateGraph::start_with_cards("cardrace") else {
+        return;
+    };
+    if let Some(missing) = ["pw-cli", "pw-dump"]
+        .into_iter()
+        .find(|tool| !installed(tool))
+    {
+        skip(&format!(
+            "{missing} is not installed, so the probes of cards were not checked"
+        ));
+        return;
+    }
+    let harness = Harness::connect(graph);
+
+    // Out of this loop's sight: the card comes, and goes with the client that made it.
+    let Some(card) = harness.graph.add_card("t_blink_card", "00:11:22:33:44:66") else {
+        skip("the card never appeared, so the probes of cards were not checked");
+        return;
+    };
+    let card_id = u32::try_from(card.id).expect("a registry id");
+    drop(card);
+    let deadline = Instant::now() + PATIENCE;
+    while harness.graph.card_prop("t_blink_card", "device.name") != Some(None) {
+        assert!(Instant::now() < deadline, "the card never went");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    harness.pump(Duration::from_millis(500));
+    {
+        let shared = harness.shared.borrow();
+        assert!(
+            !shared.restart_requested,
+            "a probe of a card already gone cost the connection"
+        );
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .any(|probe| matches!(probe._bound, Bound::Card { .. })),
+            "no card was bound after it had gone, so this test tested nothing"
+        );
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .all(|probe| probe.removed.get()),
+            "the server removed every failed bind within half a second"
+        );
+        assert!(
+            shared.cards.iter().all(|known| known.object_id != card_id),
+            "a card that went is still listed"
+        );
+    }
+
+    harness.supervise_for(1);
+    let shared = harness.shared.borrow();
+    assert!(
+        shared.retired_probes.is_empty(),
+        "the tick keeps retired probes the server has removed"
+    );
+    assert!(shared.session.is_some(), "the connection was restarted");
+    assert!(!shared.restart_requested);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The handover (`fades`, `crate::stream_handover`)
 // ---------------------------------------------------------------------------------------------
