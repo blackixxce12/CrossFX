@@ -2217,9 +2217,12 @@ impl<'a> Shell<'a> {
             &mut self.settings_icons,
         );
 
-        // A wizard open on top owns the input: Settings is drawn under it and nothing it reports
-        // counts — its Escape and its clicks belong to the wizard.
-        if self.calibration.is_some() || self.output_calibration.is_some() {
+        // A wizard, or a question (Reset presets, Restart WirePlumber), open on top owns the
+        // input: Settings is drawn under it and nothing it reports counts — its Escape and its
+        // clicks belong to the one on top, and an Escape that backs out of the question must
+        // not close Settings with it.
+        if self.calibration.is_some() || self.output_calibration.is_some() || self.confirm.is_some()
+        {
             self.settings = Some(state);
             return;
         }
@@ -4913,6 +4916,68 @@ mod confirmation_tests {
             Some(crossfx_ui::dialogs::settings::WirePlumberHook::default()),
             "nothing to restart in a test run"
         );
+    }
+
+    #[test]
+    fn escape_backs_out_of_a_question_over_settings_and_leaves_settings_open() {
+        // Review C, e30-1: the question is drawn over the pane, and the pane — drawn first —
+        // took the same Escape as a request to close, so backing out of "Reset presets" or
+        // "Restart WirePlumber" also dropped the user out of Settings.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::font_definitions());
+        let escape = || egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // One frame as the window's own goes about it: the pane, then the question.
+        let frame = |shell: &mut Shell<'_>, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    shell.window_size(),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let palette = shell.rt.app.palette();
+            ctx.run_ui(input, |ui| {
+                let ctx = ui.ctx().clone();
+                shell.show_settings(&ctx, ui, palette);
+                shell.show_confirmation(&ctx, palette);
+            })
+            .drop_without_applying_deltas();
+        };
+        for question in [Confirm::ResetPresets, Confirm::RestartWirePlumber] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let mut rt = runtime(dir.path());
+            let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+            shell.open_settings();
+            shell.confirm = Some(question.clone());
+            // Drawn once before the key, as a question is drawn before anyone answers it.
+            frame(&mut shell, Vec::new());
+            assert_eq!(shell.confirm, Some(question.clone()));
+            assert!(shell.settings.is_some(), "{question:?}: the pane is open");
+
+            frame(&mut shell, vec![escape()]);
+            assert_eq!(
+                shell.confirm, None,
+                "{question:?}: Escape dismisses the question"
+            );
+            assert!(
+                shell.settings.is_some(),
+                "{question:?}: and Settings stays open under it"
+            );
+
+            // With nothing asked, Escape still closes the pane.
+            frame(&mut shell, vec![escape()]);
+            assert!(
+                shell.settings.is_none(),
+                "{question:?}: Escape closes Settings"
+            );
+        }
     }
 
     #[test]
