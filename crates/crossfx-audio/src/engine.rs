@@ -3513,9 +3513,16 @@ fn connect(
         AudioError::PipewireUnavailable(format!("could not connect to PipeWire: {error}"))
     })?;
 
+    let shared_for_info = Rc::clone(shared);
     let core_listener = core
         .add_listener_local()
         .info(move |info| {
+            // Which server this is: one started since the last connection numbers its nodes from
+            // the beginning again, and the serials of CrossFX's route nodes before are not
+            // CrossFX's any more ([`route_pairs::server`]).
+            if let Ok(mut shared) = shared_for_info.try_borrow_mut() {
+                route_pairs::server(&mut shared, info.cookie());
+            }
             // The server's version, not this library's: the scheduler that decides what runs is
             // the server's. Sent once on connect, ahead of the registry dump, so it is known
             // before any pair is built on this connection.

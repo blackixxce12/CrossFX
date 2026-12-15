@@ -1316,6 +1316,18 @@ fn route_stream_props(
 // The registry and the metadata
 // ---------------------------------------------------------------------------------------------
 
+/// The connection's server has said who it is (`cookie`, from its core info). Another server than
+/// the last connection's has begun its serials again, so the route serials of the earlier one are
+/// no longer CrossFX's ([`Moves::server`]).
+pub(super) fn server(shared: &mut Shared, cookie: u32) {
+    if shared.routes.moves.server(cookie) {
+        log::info!(
+            "PipeWire is a server started since the last connection: the route nodes of the \
+             earlier one are forgotten"
+        );
+    }
+}
+
 /// A node of CrossFX's appeared in the registry. A route's virtual node gives its route the serial
 /// moved streams are written with; the next [`reconcile`] writes them.
 pub(super) fn node_appeared(shared: &mut Shared, id: u32, serial: Option<u64>, node_name: &str) {
