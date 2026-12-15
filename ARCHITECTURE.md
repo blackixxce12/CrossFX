@@ -1827,12 +1827,12 @@ browser allows it, and by CrossFX otherwise.
   notice has no room for it and keeps its button). With a rate mode in effect the same is said once
   after five seconds, and not again until a mode is chosen again: in the window for twelve seconds,
   and on the desktop too unless the window has the focus. The first question of any script ends it
-  and takes the notice down. The sites the script leaves alone (web messengers, games) and web
-  players on Web Audio cannot be told from a script that is gone: there the modes turn grey, and the
-  notice may come once, although the script works; the next page with a player it handles makes them
-  ordinary. Nothing is judged in the server's first twenty seconds, when a script may still be
-  looking for it. Only who plays, how loud, and who records is read; nothing of it is kept or logged
-  (`crates/crossfx-app/src/app/speed/watch.rs`, `crates/crossfx-audio/src/wasapi/browsers.rs`).
+  and takes the notice down. The sites the script leaves alone (web messengers, game portals) and
+  web players on Web Audio cannot be told from a script that is gone: there the modes turn grey,
+  and the notice may come once, although the script works; the next page with a player it handles
+  makes them ordinary. Nothing is judged in the server's first twenty seconds, when a script may
+  still be looking for it. Only who plays, how loud, and who records is read; nothing of it is kept
+  or logged (`crates/crossfx-app/src/app/speed/watch.rs`, `crates/crossfx-audio/src/wasapi/browsers.rs`).
 - **What it needs:** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
   profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow
   User Scripts" switch turned on once (Opera: Developer mode as well). In Firefox, ScriptCat needs
@@ -1851,9 +1851,11 @@ browser allows it, and by CrossFX otherwise.
   headless: rates on attached, never-attached and shadow-root elements, a cross-origin frame, the
   in-page reverb's routing and level. It runs neither a script manager nor a particular browser
   product.
-- **Not covered:** games, calls and web messengers (Telegram, WhatsApp, Discord, Slack: the script
-  skips them), native players, live streams, and web players that play through Web Audio. To keep a
-  site at normal speed, turn the script off for that site in the manager's menu.
+- **Not covered:** calls and web messengers (Telegram, WhatsApp, Discord, Slack, Meet, Zoom, Teams:
+  the script skips them), the game portals itch.io, Poki and CrazyGames, native players, live
+  streams, and web players and games that play through Web Audio. A game on any other site that
+  plays through an ordinary audio or video element longer than ten seconds is slowed like any
+  player. To keep a site at normal speed, turn the script off for that site in the manager's menu.
 - **Turning it off:** untick Settings > Browser > *Show the speed modes*. The modes leave the
   window, the menu and the tray, players play at normal speed, and CrossFX closes its local port.
 - **Removing:** delete "CrossFX speed modes" in the manager (a manager in another language shows

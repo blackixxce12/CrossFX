@@ -11,8 +11,8 @@
 //!   the count began. The first question ends it; with nothing playing it stays as it is.
 //! - **A notice** is due after [`TELL_AFTER`] of that sound while a rate mode is in effect: once,
 //!   until a mode is chosen again. A script that talks in between does not bring it back: the
-//!   script leaves some sites alone (web messengers, games), and whoever goes from a page with a
-//!   player to one of those would be told again each time (pa1).
+//!   script leaves some sites alone (web messengers, game portals), and whoever goes from a page
+//!   with a player to one of those would be told again each time (pa1).
 //!
 //! In memory only, on the clock it is given.
 
