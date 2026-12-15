@@ -5311,7 +5311,17 @@ impl App {
         }
         let outputs = self.device_rows(DeviceDirection::Output);
         if state.devices != outputs {
+            // The selected row is a place in the list, so it follows its device: a newcomer
+            // learned above it, or a row above it forgotten, moves the place, and Shift+Up or
+            // Shift+Down must go on carrying the device that was clicked, not whichever one
+            // stands there now. A device that is gone leaves no selection.
+            let selected = state
+                .selected_device
+                .and_then(|row| state.devices.get(row))
+                .map(|row| row.id.clone());
             state.devices = outputs;
+            state.selected_device =
+                selected.and_then(|id| state.devices.iter().position(|row| row.id == id));
         }
         let microphones = self.device_rows(DeviceDirection::Input);
         if state.microphones != microphones {
@@ -15996,6 +16006,46 @@ mod tests {
         app.handle_settings(&SettingsAction::MoveDeviceDown(1), &mut pane);
         assert_eq!(pane.selected_device, Some(1));
         app.handle_settings(&SettingsAction::SelectDeviceRow(7), &mut pane);
+        assert_eq!(pane.selected_device, None);
+    }
+
+    #[test]
+    fn the_selected_row_stays_with_its_device_when_the_list_changes_above_it() {
+        // Review C, ui-1: the selection was a bare index, so a newcomer learned at the top, or a
+        // row above it forgotten, left the highlight and Shift+Up/Down on another device.
+        let mut settings = saved_settings(OUT);
+        settings.prioritize_new_output = true;
+        let (mut app, engine, _dir) = listed_with(settings, HEADPHONES);
+        let mut pane = app.settings_state();
+        let ids = |pane: &SettingsState| -> Vec<String> {
+            pane.devices.iter().map(|row| row.id.clone()).collect()
+        };
+        assert_eq!(ids(&pane), owned(&[HEADPHONES, SPEAKERS]));
+        app.handle_settings(&SettingsAction::SelectDeviceRow(1), &mut pane);
+        assert_eq!(pane.selected_device, Some(1), "the speakers");
+
+        // A dock is plugged in and, prioritised, learned at the top.
+        let mut more = two_lane_devices();
+        more.push(device(DOCK, OUT, false));
+        engine.feed(AudioToUi::Devices(more));
+        app.poll_audio();
+        app.refresh_settings_state(&mut pane);
+        assert_eq!(ids(&pane), owned(&[DOCK, HEADPHONES, SPEAKERS]));
+        assert_eq!(pane.selected_device, Some(2), "still the speakers");
+
+        // Shift+Up carries the speakers, not the headphones that now stand at the old place.
+        app.handle_settings(&SettingsAction::MoveDeviceUp(2), &mut pane);
+        assert_eq!(ids(&pane), owned(&[DOCK, SPEAKERS, HEADPHONES]));
+        assert_eq!(pane.selected_device, Some(1));
+
+        // A row above it forgotten: the speakers move up a place and stay selected.
+        app.handle_settings(&SettingsAction::RemoveDevice(0), &mut pane);
+        assert_eq!(ids(&pane), owned(&[SPEAKERS, HEADPHONES]));
+        assert_eq!(pane.selected_device, Some(0));
+
+        // The selected row itself forgotten: nothing is selected, rather than its neighbour.
+        app.handle_settings(&SettingsAction::RemoveDevice(0), &mut pane);
+        assert_eq!(ids(&pane), owned(&[HEADPHONES]));
         assert_eq!(pane.selected_device, None);
     }
 
