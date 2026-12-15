@@ -123,7 +123,8 @@ pub(super) struct AppPresets {
     /// ([`STREAMS_PATIENCE`]).
     holding: Option<Instant>,
     /// The presets named in the meantime for applications CrossFX does not remember, in the order
-    /// they were named: `(text, lane, preset)`.
+    /// they were named: `(text, lane, preset)`. An empty preset is a choice to follow the lane,
+    /// kept so that it comes after the choices named before it.
     held: Vec<(String, DeviceDirection, String)>,
     /// Per lane and application, the route the engine last reported its streams on, in the order
     /// the engine listed them: what `app_routed` has said.
@@ -556,8 +557,9 @@ impl App {
     /// When `text` names nothing, a rule is added for `text` as the identifier it looks like
     /// ([`unseen_key`]) — except to follow the lane, which an application with no rule does
     /// already. While a cold start waits to hear which applications play and record
-    /// ([`App::hold_app_presets`]), such a choice is held instead, and made once it has. The
-    /// store is written at once when it changed.
+    /// ([`App::hold_app_presets`]), such a choice is held instead, and made once it has — and so
+    /// is a choice to follow the lane that comes after a held one, which the held one must not
+    /// outlive. The store is written at once when it changed.
     ///
     /// # Errors
     ///
@@ -590,7 +592,9 @@ impl App {
                 return Err(AppRuleRefusal::NoApplication);
             }
             let held = !preset.is_empty() && self.apps.holding.is_some();
-            if held {
+            // To follow the lane takes back what was held before it, so it is held too and made
+            // after those; with nothing held there is nothing to take back.
+            if held || (self.apps.holding.is_some() && !self.apps.held.is_empty()) {
                 self.apps
                     .held
                     .push((text.to_owned(), direction, preset.to_owned()));
@@ -650,6 +654,9 @@ impl App {
         }
         for (text, direction, preset) in std::mem::take(&mut self.apps.held) {
             match self.set_named_app_preset(&text, direction, Some(&preset)) {
+                Ok(_) if preset.is_empty() => {
+                    log::info!("{text:?} follows the lane's preset, as named last");
+                }
                 Ok(done) if done.unseen => log::info!(
                     "no application CrossFX knows or hears is called {text:?}: {preset} is kept \
                      for {}",

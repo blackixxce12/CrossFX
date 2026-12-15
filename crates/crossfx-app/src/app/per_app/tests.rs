@@ -1576,6 +1576,74 @@ fn what_a_cold_start_held_is_kept_on_the_way_out() {
     );
 }
 
+#[test]
+fn to_follow_the_lane_named_after_a_held_choice_is_the_last_word_when_the_wait_ends() {
+    let (mut app, _engine, _dir) = started();
+    app.hold_app_presets();
+    let held = app
+        .set_named_app_preset("bf6.exe", OUT, Some("Gaming"))
+        .expect("held");
+    assert!(held.held && !held.changed, "{held:?}");
+    // The user takes it back before CrossFX has heard what plays: nothing is chosen for now.
+    let done = app
+        .set_named_app_preset("bf6.exe", OUT, None)
+        .expect("accepted");
+    assert!(
+        !done.held && !done.changed && done.apps.is_empty(),
+        "{done:?}"
+    );
+    assert!(app.app_rules().apps.is_empty());
+
+    let until = app.next_deadline().expect("a wait with an end");
+    app.poll_audio_at(until);
+    assert_eq!(
+        app.app_rules().preset_for(&battlefield(), OUT),
+        None,
+        "the earlier choice must not outlive the later one: {:?}",
+        app.app_rules()
+    );
+    assert_eq!(store_choice(&app, OUT, &battlefield()), None);
+}
+
+#[test]
+fn to_follow_the_lane_named_after_a_held_choice_reaches_the_application_that_answers() {
+    let (mut app, engine, _dir) = started();
+    app.hold_app_presets();
+    let firefox = key("firefox-bin", "Firefox", "");
+    for preset in [Some("Music"), None] {
+        app.set_named_app_preset("Firefox", OUT, preset)
+            .expect("held or accepted");
+    }
+
+    play(&mut app, &engine, vec![stream(1, OUT, &firefox)]);
+    assert_eq!(store_choice(&app, OUT, &firefox), None);
+    assert_eq!(engine_choice(app.app_routes(), OUT, &firefox), None);
+}
+
+#[test]
+fn held_choices_are_made_in_the_order_they_were_named() {
+    let (mut app, _engine, dir) = started();
+    let file = dir.path().join("apps.toml");
+    app.use_app_rules_file_for_tests(file.clone());
+    app.hold_app_presets();
+    // Nothing is held yet, so there is nothing for the first to take back; the last word on the
+    // output lane is the last one named there, and the other lane is not touched.
+    for (direction, preset) in [
+        (OUT, None),
+        (OUT, Some("Gaming")),
+        (OUT, None),
+        (OUT, Some("Music")),
+        (IN, None),
+    ] {
+        app.set_named_app_preset("bf6.exe", direction, preset)
+            .expect("held or accepted");
+    }
+    app.shutdown();
+    let kept = AppRules::load_from(&file);
+    assert_eq!(kept.preset_for(&battlefield(), OUT), Some("Music"));
+    assert_eq!(kept.preset_for(&battlefield(), IN), None);
+}
+
 // ---- the event stream ---------------------------------------------------------------------------
 
 fn routed_events(events: &[AppEvent]) -> Vec<(AppKey, DeviceDirection, Option<String>)> {
