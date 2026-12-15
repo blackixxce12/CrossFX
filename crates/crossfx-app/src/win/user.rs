@@ -198,10 +198,13 @@ impl SecurityDescriptor {
     /// Owned by `sid` and open to `sid` alone: `GENERIC_ALL` for that one account, a protected
     /// DACL so that nothing is inherited, and so no access at all for any other account, for
     /// anonymous callers or for an AppContainer. A process of the same user at low integrity cannot
-    /// reach the pipe either, by the medium mandatory label (`S:(ML;;NW;;;ME)`): that is the
-    /// server's half. The label is also what a client knows CrossFX's pipe by
-    /// ([`integrity_of`]), since a low-integrity process could make a pipe of the same name and
-    /// owner, but not one labelled medium.
+    /// reach the pipe either, by the medium mandatory label (`S:(ML;;NWNR;;;ME)`): that is the
+    /// server's half. The label refuses reading as well as writing to a caller below medium, for
+    /// `NW` alone leaves it the read-only open — even one with no access asked for at all — and
+    /// an accepted connection holds one of the server's connection slots for its whole request
+    /// timeout, whether or not its caller can ever send a request. The label is also what a
+    /// client knows CrossFX's pipe by ([`integrity_of`]), since a low-integrity process could
+    /// make a pipe of the same name and owner, but not one labelled medium.
     ///
     /// The owner and the label are named rather than left to the token's defaults. An elevated
     /// administrator's default owner is the Administrators group, and a client compares the owner
@@ -210,7 +213,7 @@ impl SecurityDescriptor {
     /// on the pipe whichever of the two runs elevated — a start from an elevated terminal, a
     /// keybind from the desktop.
     pub(crate) fn only(sid: &str) -> io::Result<Self> {
-        Self::parse(&format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)"))
+        Self::parse(&format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NWNR;;;ME)"))
     }
 
     /// The descriptor `sddl` describes.

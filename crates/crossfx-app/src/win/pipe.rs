@@ -920,6 +920,174 @@ mod tests {
         );
     }
 
+    /// What `SECURITY_MANDATORY_LOW_RID` is: the level of a sandboxed process of this user.
+    const LOW_INTEGRITY: u32 = 0x1000;
+
+    /// Run `f` on this thread as a process of this user at integrity level `rid` would, not above
+    /// the level this process runs at: the thread takes a copy of the process token with its level
+    /// lowered, and is put back afterwards, a panic included. Nothing beyond this one thread is
+    /// touched.
+    fn at_integrity<T>(rid: u32, f: impl FnOnce() -> T) -> T {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+        use windows::Win32::Security::{
+            DuplicateTokenEx, GetLengthSid, PSID, RevertToSelf, SID_AND_ATTRIBUTES,
+            SecurityImpersonation, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE,
+            TOKEN_IMPERSONATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation,
+            TokenIntegrityLevel,
+        };
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, OpenProcessToken, SetThreadToken,
+        };
+
+        /// `SE_GROUP_INTEGRITY`: the attribute of the SID that names a token's level.
+        const SE_GROUP_INTEGRITY: u32 = 0x20;
+
+        /// Ends the impersonation of the thread it was made on.
+        struct Revert;
+        impl Drop for Revert {
+            fn drop(&mut self) {
+                // SAFETY: takes the calling thread's token off again; nothing else is touched.
+                let _ = unsafe { RevertToSelf() };
+            }
+        }
+
+        let mut process = HANDLE::default();
+        // SAFETY: the pseudo-handle of this process, and an out-pointer to a local.
+        unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_DUPLICATE | TOKEN_QUERY,
+                &raw mut process,
+            )
+        }
+        .expect("the process token");
+        // SAFETY: a fresh handle nothing else owns.
+        let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+        let mut copy = HANDLE::default();
+        // SAFETY: the token above, and an out-pointer to a local.
+        unsafe {
+            DuplicateTokenEx(
+                HANDLE(process.as_raw_handle()),
+                TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                None,
+                SecurityImpersonation,
+                TokenImpersonation,
+                &raw mut copy,
+            )
+        }
+        .expect("a copy of the token to impersonate");
+        // SAFETY: a fresh handle nothing else owns.
+        let copy = unsafe { OwnedHandle::from_raw_handle(copy.0) };
+        let copy_handle = HANDLE(copy.as_raw_handle());
+
+        let level = wide(format!("S-1-16-{rid}"));
+        let mut sid = PSID::default();
+        // SAFETY: `level` is NUL-terminated and outlives the call; the SID is ours to free.
+        unsafe { ConvertStringSidToSidW(PCWSTR(level.as_ptr()), &raw mut sid) }
+            .expect("the level's SID");
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        // SAFETY: `sid` is the valid SID just made.
+        let length = u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>()).expect("a few bytes")
+            + unsafe { GetLengthSid(sid) };
+        // SAFETY: `label` and the SID it points to outlive the call; the token is the copy above,
+        // opened with the right to change it. A level above the process's own is refused.
+        let lowered = unsafe {
+            SetTokenInformation(
+                copy_handle,
+                TokenIntegrityLevel,
+                (&raw const label).cast(),
+                length,
+            )
+        };
+        // SAFETY: allocated by `ConvertStringSidToSidW`, freed once; the token holds a copy.
+        unsafe { LocalFree(Some(HLOCAL(sid.0))) };
+        lowered.expect("the copy's level, which may not be above this process's own");
+
+        // SAFETY: the calling thread (no handle given) and a token opened for impersonation.
+        unsafe { SetThreadToken(None, Some(copy_handle)) }.expect("impersonation of the copy");
+        let _revert = Revert;
+        f()
+    }
+
+    /// Open the pipe at `path` as [`PipeStream::connect`] does, with `access` asked for: only the
+    /// opening, not the owner and label checks after it.
+    fn open_with(path: &Path, access: u32) -> io::Result<OwnedHandle> {
+        let name = wide(path);
+        // SAFETY: `name` is NUL-terminated and outlives the call; the handle is ours.
+        unsafe {
+            CreateFileW(
+                PCWSTR(name.as_ptr()),
+                access,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                None,
+            )
+        }
+        .map(|handle| {
+            // SAFETY: a fresh handle nothing else owns.
+            unsafe { OwnedHandle::from_raw_handle(handle.0) }
+        })
+        .map_err(|e| io_error(&e))
+    }
+
+    #[test]
+    fn a_caller_below_medium_integrity_cannot_open_the_pipe_in_any_way_and_a_medium_one_can() {
+        let path = unique("below-medium");
+        let listener = PipeListener::bind(&path).expect("bind");
+
+        // A sandboxed process of this user: its token carries the user's SID, which the access
+        // list grants everything to. Only the label keeps it out, and it must keep it out of
+        // reading too: a read-only open, even one asking for no access, would otherwise connect
+        // and hold one of the server's connection slots until its request timeout, over and over.
+        for access in [
+            GENERIC_READ.0,
+            GENERIC_WRITE.0,
+            (GENERIC_READ | GENERIC_WRITE).0,
+            0,
+        ] {
+            let e = at_integrity(LOW_INTEGRITY, || open_with(&path, access))
+                .expect_err("a caller at low integrity opened the pipe");
+            assert_eq!(
+                e.raw_os_error(),
+                Some(ERROR_ACCESS_DENIED.0.cast_signed()),
+                "access {access:#x}: {e}"
+            );
+        }
+
+        // A caller at medium integrity — the plain CrossFX and its command line — is as welcome as
+        // before, and gets its answer; the refusals above left the instance free for it.
+        let server = thread::spawn(move || {
+            let (stream, ()) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).expect("read");
+            (&stream)
+                .write_all(format!("echo {line}").as_bytes())
+                .expect("write");
+        });
+        let client = at_integrity(user::MEDIUM_INTEGRITY, || PipeStream::connect(&path))
+            .expect("a caller at medium integrity");
+        (&client).write_all(b"hello\n").expect("write");
+        server.join().expect("server");
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).expect("read");
+        assert_eq!(line, "echo hello\n");
+
+        // And a caller at this process's own level, whatever it is (an elevated terminal's
+        // command line meets the pipe at high): no impersonation at all.
+        let path = unique("own-level");
+        let listener = PipeListener::bind(&path).expect("bind");
+        let _client = PipeStream::connect(&path).expect("a caller at this process's own level");
+        let _ = listener.accept().expect("accept");
+    }
+
     #[test]
     fn a_file_is_never_opened_for_a_pipe() {
         let dir = tempfile::tempdir().expect("temp dir");
