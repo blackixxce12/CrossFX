@@ -899,6 +899,36 @@ pub fn store_listing(path: &Path, json: bool) -> Outcome {
 /// What `crossfx` says when it cannot find a running CrossFX to answer.
 pub const NOT_RUNNING: &str = "CrossFX is not running";
 
+/// Whether a command line starts CrossFX when none runs: [`answer_without_an_instance`] has
+/// nothing to say to it, and it does so without reading or writing a file. `main` asks it of the
+/// line of a start that finds another instance holding the lock, to know whether to wait for that
+/// instance to leave ([`crate::ipc::Client::forward_or_take_over`]) or to leave it be: a
+/// `--status` probe is never made into a start by waiting.
+#[must_use]
+pub fn starts_an_instance(commands: &[Command]) -> bool {
+    let asks_a_running_instance = matches!(
+        commands,
+        [Command::ListApps { .. }
+            | Command::Status { .. }
+            | Command::Watch { .. }
+            | Command::BrowserInstallUrl]
+    );
+    let forgets_only = !commands.is_empty()
+        && commands
+            .iter()
+            .all(|command| matches!(command, Command::ForgetDevice(_)));
+    let steps_from_nothing = commands.iter().any(|command| {
+        matches!(
+            command,
+            Command::Output(DeviceCommand::Next) | Command::Input(DeviceCommand::Next)
+        )
+    });
+    !(asks_a_running_instance
+        || forgets_only
+        || steps_from_nothing
+        || commands.contains(&Command::Quit))
+}
+
 /// The answer to a command line that has no CrossFX to ask, or `None` when it starts one.
 ///
 /// `main` asks this once it holds the lock, before the engine starts, with the line's
@@ -6091,6 +6121,50 @@ mod tests {
             Path::new("/nonexistent/apps.toml"),
             settings,
         )
+    }
+
+    #[test]
+    fn a_line_starts_an_instance_exactly_when_nothing_answers_it_without_one() {
+        // `starts_an_instance` is `answer_without_an_instance` read without its side effects
+        // (review C, ap2-1): the two cannot drift apart, or a start would wait for an instance
+        // it must leave, or a probe would be made to wait.
+        let lines: &[&[&str]] = &[
+            &[],
+            &["--hide"],
+            &["--power=on"],
+            &["--preset=Rock"],
+            &["--next-preset"],
+            &["--output=Speakers"],
+            &["--status"],
+            &["--status", "--json"],
+            &["--watch"],
+            &["--watch", "--json"],
+            &["--list-apps"],
+            &["--list-apps", "--json"],
+            &["--watch", "--list-apps"],
+            &["--browser-install-url"],
+            &["--quit"],
+            &["--quit", "--forget-device=USB Dock"],
+            &["--forget-device=USB Dock"],
+            &["--forget-device=USB Dock", "--power=on"],
+            &["--next-output"],
+            &["--next-input"],
+            &["--power=on", "--next-output"],
+            &["--output=Speakers", "--next-input"],
+        ];
+        for line in lines {
+            let cli = crate::cli::Cli::try_parse_from(
+                std::iter::once("crossfx").chain(line.iter().copied()),
+            )
+            .expect("parses");
+            assert_eq!(
+                starts_an_instance(&cli.commands()),
+                without_an_instance(line, Path::new("/nonexistent/apps.toml")).is_none(),
+                "{line:?}"
+            );
+        }
+        assert!(starts_an_instance(&[]), "a bare `crossfx` is the start");
+        assert!(!starts_an_instance(&[Command::Status { json: false }]));
     }
 
     /// A settings file at `path` that remembers the laptop's speakers and a dock with a sink and

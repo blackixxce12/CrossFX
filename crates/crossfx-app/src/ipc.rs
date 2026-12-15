@@ -280,6 +280,13 @@ impl Response {
         !self.ok && self.stderr == NO_ANSWER_IN_TIME
     }
 
+    /// Whether this is the refusal of a CrossFX on its way out: the command was not carried out
+    /// and never will be by that instance, so a start may take its place ([`Client::forward_or_take_over`]).
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        !self.ok && self.stderr == SHUTTING_DOWN
+    }
+
     /// The process exit code the forwarding process should use.
     #[must_use]
     pub const fn exit_code(&self) -> i32 {
@@ -1001,6 +1008,28 @@ impl Client {
         forward_to(&self.path, argv, cwd, timeout)
     }
 
+    /// [`Client::forward`], for a command line that is not asked of a running instance but is
+    /// CrossFX's own start (`starts`; `commands::starts_an_instance`).
+    ///
+    /// The instance this process found may be on its way out: it keeps the control channel until
+    /// its way out is done, a second or more, and answers every line meanwhile with "shutting
+    /// down"; a `--status` probe holds it for a few milliseconds before it leaves. A start that
+    /// gives up there is silent from the Start menu or an autostart entry, and nothing runs. So
+    /// a start whose line was refused for that reason, or found the other end gone, tries the
+    /// channel again every fifth of a second for up to five seconds: when it becomes the
+    /// primary it goes on as the start it is; when a live instance takes the line, that answer is
+    /// the line's. A line that does not start CrossFX, or an answer of any other kind, is
+    /// returned at once as [`Client::forward`] returns it; nothing is ever run twice.
+    pub fn forward_or_take_over(self, starts: bool) -> Taken {
+        forward_or_take_over_with(
+            self,
+            starts,
+            Client::forward,
+            Instance::acquire,
+            thread::sleep,
+        )
+    }
+
     /// `crossfx --watch`: subscribe with this process's own command line and copy every event to
     /// stdout, a line at a time, until the running instance quits. Returns the exit code.
     #[must_use]
@@ -1016,6 +1045,83 @@ impl Client {
             &mut io::stderr().lock(),
         )
     }
+}
+
+/// How often a start that found the control channel held by a CrossFX on its way out tries it
+/// again ([`Client::forward_or_take_over`]).
+const TAKEOVER_STEP: Duration = Duration::from_millis(200);
+
+/// How long such a start keeps trying: the way out hands the defaults back, stops the engine and
+/// waits out the browser server's second, and the notifier's grace is up to two more.
+const TAKEOVER_PATIENCE: Duration = Duration::from_secs(5);
+
+/// What a start that found another instance holding the control channel comes to.
+pub enum Taken {
+    /// A live instance took the line, or refused it for a reason that waiting does not change:
+    /// print this and exit with its code.
+    Answered(Response),
+    /// The channel could not be reached, and not because it was gone for a moment.
+    Failed(io::Error),
+    /// The other instance left while this one waited, and this process holds the channel now: it
+    /// is the application and goes on as a start.
+    Primary(Listener),
+}
+
+/// [`Client::forward_or_take_over`], with the forward, the claim and the wait handed in.
+fn forward_or_take_over_with(
+    mut client: Client,
+    starts: bool,
+    mut forward: impl FnMut(&Client) -> io::Result<Response>,
+    mut acquire: impl FnMut() -> io::Result<Instance>,
+    mut wait: impl FnMut(Duration),
+) -> Taken {
+    let mut waited = Duration::ZERO;
+    loop {
+        let result = forward(&client);
+        let gone = match &result {
+            Ok(response) => response.is_shutting_down(),
+            Err(err) => went_away(err),
+        };
+        if !(starts && gone && waited < TAKEOVER_PATIENCE) {
+            return Taken::of(result);
+        }
+        wait(TAKEOVER_STEP);
+        waited += TAKEOVER_STEP;
+        match acquire() {
+            Ok(Instance::Primary(listener)) => return Taken::Primary(listener),
+            Ok(Instance::Secondary(next)) => client = next,
+            Err(claim) => {
+                // The claim itself failed: the answer already in hand is the honest one.
+                log::debug!("could not claim the control channel to take over: {claim}");
+                return Taken::of(result);
+            }
+        }
+    }
+}
+
+impl Taken {
+    /// What a forward that is not tried again comes to.
+    fn of(result: io::Result<Response>) -> Self {
+        match result {
+            Ok(response) => Self::Answered(response),
+            Err(err) => Self::Failed(err),
+        }
+    }
+}
+
+/// Whether `e` says the other end was not there to take a line — nobody on the channel, or a
+/// hang-up before any answer — and not that it answered slowly or badly: only then is a line
+/// sent again, so that it is never run twice by an instance that is still alive.
+fn went_away(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 /// What `crossfx --watch` says when its stream ends without the instance's `quit` event.
@@ -3007,6 +3113,183 @@ mod tests {
         let response = answer(&closing);
         assert!(!response.ok, "dropped with the channel: nothing ran it");
         assert_eq!(response.stderr, SHUTTING_DOWN);
+    }
+
+    /// A client for the tests of the take-over that never reaches a channel: the forward is
+    /// handed in, and nothing opens the path.
+    fn a_client_nowhere() -> Client {
+        Client {
+            path: PathBuf::from("nowhere"),
+        }
+    }
+
+    /// The claim of a channel that another instance still holds.
+    fn still_held() -> io::Result<Instance> {
+        Ok(Instance::Secondary(a_client_nowhere()))
+    }
+
+    #[test]
+    fn only_the_refusal_of_a_crossfx_on_its_way_out_is_the_shutting_down_response() {
+        assert!(Response::failed(SHUTTING_DOWN).is_shutting_down());
+        assert!(!Response::ok().is_shutting_down());
+        assert!(!Response::output(SHUTTING_DOWN).is_shutting_down());
+        assert!(!Response::unanswered().is_shutting_down());
+        assert!(!Response::failed("unknown option").is_shutting_down());
+    }
+
+    #[test]
+    fn a_start_that_meets_a_crossfx_on_its_way_out_takes_its_place_once_it_has_left() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let server = primary(dir.path());
+        server.refuse_pending();
+        let Instance::Secondary(client) = Instance::acquire_in(dir.path()).expect("acquire") else {
+            panic!("the old instance holds the channel");
+        };
+        let mut old = Some(server);
+        let mut waits = 0;
+        let taken = forward_or_take_over_with(
+            client,
+            true,
+            |client| client.send(&argv(&["crossfx"]), Path::new("/"), REPLY_TIMEOUT),
+            || Instance::acquire_in(dir.path()),
+            |step| {
+                assert_eq!(step, TAKEOVER_STEP);
+                waits += 1;
+                // The way out is done: the old instance lets go of the channel.
+                drop(old.take());
+            },
+        );
+        assert!(
+            matches!(taken, Taken::Primary(_)),
+            "the start goes on as the application"
+        );
+        assert_eq!(waits, 1, "it tried once, waited once, and was the primary");
+    }
+
+    #[test]
+    fn a_start_is_refused_for_good_when_the_old_instance_never_leaves() {
+        let mut forwards = 0;
+        let mut waits = 0;
+        let taken = forward_or_take_over_with(
+            a_client_nowhere(),
+            true,
+            |_| {
+                forwards += 1;
+                Ok(Response::failed(SHUTTING_DOWN))
+            },
+            still_held,
+            |_| waits += 1,
+        );
+        let Taken::Answered(response) = taken else {
+            panic!("the refusal is what the line comes to");
+        };
+        assert!(response.is_shutting_down());
+        let allowed = usize::try_from(TAKEOVER_PATIENCE.as_millis() / TAKEOVER_STEP.as_millis())
+            .expect("a few dozen");
+        assert_eq!(waits, allowed, "five seconds, a fifth of a second a time");
+        assert_eq!(forwards, allowed + 1);
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_start_is_answered_at_once_whatever_the_answer_is() {
+        for result in [
+            Ok(Response::failed(SHUTTING_DOWN)),
+            Ok(Response::ok()),
+            Err(io::Error::from(io::ErrorKind::NotFound)),
+        ] {
+            let failed = result.is_err();
+            let taken = forward_or_take_over_with(
+                a_client_nowhere(),
+                false,
+                |_| match &result {
+                    Ok(response) => Ok(response.clone()),
+                    Err(err) => Err(io::Error::from(err.kind())),
+                },
+                || panic!("a line that does not start CrossFX does not claim the channel"),
+                |_| panic!("and does not wait"),
+            );
+            match taken {
+                Taken::Answered(_) => assert!(!failed),
+                Taken::Failed(_) => assert!(failed),
+                Taken::Primary(_) => panic!("never the primary"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_start_is_not_tried_again_after_an_answer_that_waiting_does_not_change() {
+        for result in [
+            Ok(Response::ok()),
+            Ok(Response::failed("unknown option")),
+            Ok(Response::unanswered()),
+            Err(io::Error::from(io::ErrorKind::TimedOut)),
+            Err(io::Error::from(io::ErrorKind::InvalidData)),
+        ] {
+            let taken = forward_or_take_over_with(
+                a_client_nowhere(),
+                true,
+                |_| match &result {
+                    Ok(response) => Ok(response.clone()),
+                    Err(err) => Err(io::Error::from(err.kind())),
+                },
+                || panic!("an instance that answered is not waited for"),
+                |_| panic!("and not waited out"),
+            );
+            assert!(matches!(
+                (&result, taken),
+                (Ok(_), Taken::Answered(_)) | (Err(_), Taken::Failed(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_start_that_finds_the_channel_gone_for_a_moment_tries_again() {
+        // The `--status` probe that held the lock left before the start's forward connected.
+        for gone in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            let mut forwards = 0;
+            let mut waits = 0;
+            let taken = forward_or_take_over_with(
+                a_client_nowhere(),
+                true,
+                |_| {
+                    forwards += 1;
+                    if forwards == 1 {
+                        Err(io::Error::from(gone))
+                    } else {
+                        Ok(Response::ok())
+                    }
+                },
+                still_held,
+                |_| waits += 1,
+            );
+            let Taken::Answered(response) = taken else {
+                panic!("the live instance's answer is the line's ({gone:?})");
+            };
+            assert!(response.ok);
+            assert_eq!((forwards, waits), (2, 1), "{gone:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_that_cannot_claim_the_channel_again_keeps_the_answer_it_has() {
+        let mut waits = 0;
+        let taken = forward_or_take_over_with(
+            a_client_nowhere(),
+            true,
+            |_| Ok(Response::failed(SHUTTING_DOWN)),
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |_| waits += 1,
+        );
+        let Taken::Answered(response) = taken else {
+            panic!("the refusal in hand is the answer");
+        };
+        assert!(response.is_shutting_down());
+        assert_eq!(waits, 1);
     }
 
     #[cfg(target_os = "linux")]

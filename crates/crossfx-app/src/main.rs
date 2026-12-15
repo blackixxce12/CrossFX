@@ -124,7 +124,7 @@ use crossfx_app::{
     cli::{Cli, Command},
     commands::{self, WindowRequest},
     events::{self, AppEvent, EventSink, TraySink},
-    ipc::{self, Instance},
+    ipc::{self, Instance, Taken},
     selftest,
     sleep::SleepWatch,
     tray::{self, TrayCommand, TrayHandle},
@@ -265,9 +265,13 @@ fn main() -> eframe::Result<()> {
             if let [Command::Watch { meters, .. }] = cli.commands().as_slice() {
                 std::process::exit(client.watch(*meters));
             }
-            // The primary re-parses our argv itself, so nothing is lost in translation.
-            match client.forward() {
-                Ok(response) => {
+            // The primary re-parses our argv itself, so nothing is lost in translation. A start
+            // that meets one on its way out waits for it to leave and takes its place, rather than
+            // exiting silently with nothing running (review C, ap2-1).
+            let starts = commands::starts_an_instance(&cli.commands());
+            match client.forward_or_take_over(starts) {
+                Taken::Primary(listener) => listener,
+                Taken::Answered(response) => {
                     if !response.stdout.is_empty() {
                         println!("{}", response.stdout);
                     }
@@ -276,7 +280,7 @@ fn main() -> eframe::Result<()> {
                     }
                     std::process::exit(response.exit_code());
                 }
-                Err(err) => {
+                Taken::Failed(err) => {
                     // Not "the running instance": another program may hold the control pipe's name.
                     eprintln!("could not reach a running CrossFX: {err}");
                     std::process::exit(1);
