@@ -844,6 +844,8 @@ fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
     assert_eq!(output_stream(&h), None);
     assert!(errors(&h.messages()).contains(&AudioError::SteppedAsideForAnotherProgram.to_string()));
     h.fake().playing.clear();
+    // Gone for a whole look (review C, d4-1).
+    h.tick(ORIGINAL_EVERY);
     h.tick(ORIGINAL_EVERY);
     h.tick(SUPERVISOR_PERIOD);
     assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
@@ -979,6 +981,39 @@ fn a_known_processor_has_the_lane_stand_aside_at_once() {
             .any(|message| matches!(message, AudioToUi::ProbableProcessor { .. })),
         "a known one is not asked about"
     );
+}
+
+/// A known processor that opens its stream anew is missing for a moment, and the lane stays aside
+/// through it rather than render beside it to the same device (review C, d4-1); once it has been
+/// gone for a whole look, the lane takes over.
+#[test]
+fn a_stand_aside_outlasts_a_known_processor_missing_for_a_moment() {
+    let mut h = harness_with(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            known_processors: vec!["SONAR.exe".to_owned()],
+            ..StartOptions::default()
+        },
+    );
+    h.start();
+    plays_to_both(&mut h, true);
+    assert_eq!(output_stream(&h), None);
+    beats(&mut h, 3);
+    plays_to_both(&mut h, false);
+    h.tick(Duration::from_millis(400));
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_stream(&h), None, "missing for a moment");
+    assert!(h.engine.lanes.output.aside.is_some());
+    plays_to_both(&mut h, true);
+    beats(&mut h, 10);
+    assert_eq!(output_stream(&h), None);
+    plays_to_both(&mut h, false);
+    beats(&mut h, 2 * ORIGINAL_EVERY.as_secs() + 1);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(h.engine.lanes.output.aside, None);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
 }
 
 /// The record's devnode in these fixtures, for the readers of `OURS`.

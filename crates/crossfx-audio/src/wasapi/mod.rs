@@ -1856,6 +1856,9 @@ pub(crate) struct Engine<S: System> {
     browser_watch: Option<browsers::BrowserWatch>,
     /// Who plays to both of the output lane's devices now ([`coexist`], N10).
     suspects: Vec<coexist::Suspect>,
+    /// The first look that no longer found the process the output lane stands aside for
+    /// ([`coexist::Aside::Processor`]): a stream it opens anew is missing for a moment.
+    aside_missed: Option<Instant>,
     /// The probable processors the GUI has been told of in this run, by name, each as often as it
     /// was.
     hinted: Vec<String>,
@@ -1992,6 +1995,7 @@ impl<S: System> Engine<S> {
             known_processors: options.known_processors.clone(),
             browser_watch: None,
             suspects: Vec::new(),
+            aside_missed: None,
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
             next_console_look: Instant::now(),
