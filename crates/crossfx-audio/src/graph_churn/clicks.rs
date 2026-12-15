@@ -51,7 +51,8 @@
 //!    applications' through the graph's own `pipewire-pulse`;
 //! 2. an application's route on and off ([`UiToAudio::SetAppRoutes`]);
 //! 3. CrossFX picking another device for both lanes, as the device list, `--output`,
-//!    `--next-output` and `--input` do ([`UiToAudio::SelectDevice`]);
+//!    `--next-output` and `--input` do ([`UiToAudio::SelectDevice`]), and the same under
+//!    applications' routes, which follow their lanes;
 //! 4. the desktop picking another default device (`wpctl set-default`) with CrossFX on,
 //! 5. and with CrossFX off;
 //!
@@ -1807,11 +1808,19 @@ fn run_once(scenario: &Scenario) -> Option<Run> {
             } else {
                 let switches = &frames[1..];
                 let windows: Vec<Window> = switches.iter().map(|&at| Window::around(at)).collect();
+                // A device picked under routes builds them again there: they come in anew.
+                let routed = scenario
+                    .before
+                    .iter()
+                    .any(|switch| matches!(switch, Switch::Route(true)));
                 let routes_in: Vec<usize> = scenario
                     .switches
                     .iter()
                     .zip(switches)
-                    .filter(|(switch, _)| matches!(switch, Switch::Route(true)))
+                    .filter(|(switch, _)| {
+                        matches!(switch, Switch::Route(true))
+                            || (routed && matches!(switch, Switch::Device(_)))
+                    })
                     .map(|(_, &at)| at)
                     .collect();
                 analyse_windows(&recording, frames[0], &windows, switches, &routes_in)
@@ -2611,6 +2620,36 @@ fn under_a_steady_tone_crossfx_picks_another_device_without_a_click() {
         both_devices: true,
         before: Vec::new(),
         budget: Some(HANDOVER_BUDGET),
+        pulse: false,
+        claims: false,
+        hook: false,
+        ranked: false,
+    });
+}
+
+/// The same picks with the tone's player and recorder on routes of their own from before they
+/// start: each route follows its lane to the other device (`engine::route_pairs`). Its streams are
+/// faded off it and its chain is switched off and let play its tail out before its pair goes, as
+/// for a route taken away, and it is built again on the new device, the streams moved onto it
+/// once its node is there. Its pair taken down at once, the stream to the old device stopped in
+/// the middle of the wave, at the routed application's full level. Gated; the two moves of each
+/// pick are not held to [`HANDOVER_BUDGET`], and the route that comes in anew is kept clear of
+/// for [`ROUTE_IN_CLEAR`].
+#[test]
+fn under_a_steady_tone_crossfx_picks_another_device_under_application_routes_without_a_click() {
+    check(&Scenario {
+        tag: "clk-devroute",
+        title: "CrossFX picks another device under application routes",
+        streams: Streams::Following,
+        lanes: &DeviceDirection::ALL,
+        switches: [true, false, true, false].map(Switch::Device).to_vec(),
+        spacing: Duration::from_secs(3),
+        gated: true,
+        note: "",
+        off: false,
+        both_devices: true,
+        before: vec![Switch::Route(true)],
+        budget: None,
         pulse: false,
         claims: false,
         hook: false,

@@ -228,6 +228,11 @@ struct LiveRoute {
     /// Failed pairs in a row, for the route's own backoff, and when the next may be tried.
     attempts: u32,
     next_attempt: Instant,
+    /// The lane has moved, and the pair goes as a route that goes does ([`Leaving`]) before it is
+    /// built again where the lane is: `Some(None)` while its streams are moved off it, then
+    /// `Some(Some(at))` with its chain switched off, its tail played by `at`. Taken down at once,
+    /// it was cut in the middle of the wave and its streams relinked unfaded.
+    following: Option<Option<Instant>>,
 }
 
 impl LiveRoute {
@@ -252,14 +257,15 @@ impl LiveRoute {
             node: None,
             attempts: 0,
             next_attempt: now,
+            following: None,
         }
     }
 
     /// The serial moved streams are written with: the pair's virtual node's, while the pair is on
-    /// `on` and its node has been announced.
+    /// `on`, is not about to follow its lane, and its node has been announced.
     fn serial_on(&self, on: Option<&Attachment>) -> Option<u64> {
         let pair = self.pair.as_ref()?;
-        if on != Some(&pair.on) {
+        if on != Some(&pair.on) || self.following.is_some() {
             return None;
         }
         self.node.and_then(|(_, serial)| serial)
@@ -274,6 +280,20 @@ impl LiveRoute {
         while let Ok(dsp) = self.recycle.1.try_recv() {
             self.dsp = Some(dsp);
         }
+        // A route that followed its lane runs its preset again on its next pair.
+        if self.following.take().is_some() {
+            self.writer.write(self.preset.params);
+        }
+    }
+
+    /// Switch the route's chain off: it fades what it still plays out over its 20 ms glide.
+    fn switch_off(&mut self) {
+        let mut params = self.preset.params;
+        match &mut params {
+            RouteParams::Output(params) => params.power = false,
+            RouteParams::Input(params) => params.power = false,
+        }
+        self.writer.write(params);
     }
 }
 
@@ -404,7 +424,8 @@ pub(super) fn set_rules(shared: &mut Shared, asked: Vec<AppRoute>) {
     for preset in changes.params.iter().chain(&renamed) {
         if let Some(route) = live_route(routes, preset.direction, &preset.name)
             && route.preset.params != preset.params
-            && route.writer.write(preset.params)
+            // Not into a chain switched off to follow its lane: its next pair runs them.
+            && (route.following.is_some() || route.writer.write(preset.params))
         {
             route.preset.params = preset.params;
         }
@@ -556,12 +577,13 @@ pub(super) fn reconcile(shared: &mut Shared, now: Instant) {
                 .any(|(gone, _)| gone.slot == route.slot && gone.preset == route.preset.name)
         })
         .filter(|route| {
-            route.pair.as_ref().is_some_and(|pair| {
-                attachments
-                    .get(route.slot.direction)
-                    .as_ref()
-                    .is_none_or(|on| *on == pair.on)
-            })
+            route.following.is_none()
+                && route.pair.as_ref().is_some_and(|pair| {
+                    attachments
+                        .get(route.slot.direction)
+                        .as_ref()
+                        .is_none_or(|on| *on == pair.on)
+                })
         })
         .filter_map(|route| Some((route.slot, route.node?.1?)))
         .collect();
@@ -635,7 +657,22 @@ pub(super) fn reconcile(shared: &mut Shared, now: Instant) {
             });
         }
     }
-    hand_over_moves(shared, deletes, writes, leaving);
+    // And the routes whose lane has moved: each pair goes as one that goes does, its streams moved
+    // off it first, and is built again on the lane's device once its tail has played.
+    let mut following = Vec::new();
+    for route in &mut shared.routes.live {
+        let moved = route.pair.as_ref().is_some_and(|pair| {
+            attachments
+                .get(route.slot.direction)
+                .as_ref()
+                .is_some_and(|on| *on != pair.on)
+        });
+        if moved && route.following.is_none() {
+            route.following = Some(None);
+            following.push((route.slot, route.preset.name.clone()));
+        }
+    }
+    hand_over_moves(shared, deletes, writes, leaving, following);
 
     // 3. The new ones, as routes with no pair yet.
     for (slot, preset) in &plan.build {
@@ -777,7 +814,9 @@ fn build_pairs(shared: &mut Shared, attachments: &PerDirection<Option<Attachment
         let Some(on) = attachments.get(route.slot.direction) else {
             continue;
         };
-        if route.pair.as_ref().is_some_and(|pair| pair.on == *on) || now < route.next_attempt {
+        if (route.pair.as_ref().is_some_and(|pair| pair.on == *on) && route.following.is_none())
+            || now < route.next_attempt
+        {
             continue;
         }
         // Not under a name a route that is going still holds: the server never sees two nodes of
@@ -790,6 +829,11 @@ fn build_pairs(shared: &mut Shared, attachments: &PerDirection<Option<Attachment
             continue;
         }
         if route.pair.is_some() {
+            // Not before its streams are off it and its switched-off chain's tail has played
+            // (`reconcile`, [`hand_over_moves`]).
+            if !route.following.flatten().is_some_and(|at| now >= at) {
+                continue;
+            }
             log::info!(
                 "route {} follows its lane to {}",
                 route.slot.node_name(),
@@ -831,15 +875,18 @@ fn build_pairs(shared: &mut Shared, attachments: &PerDirection<Option<Attachment
 /// Write `deletes` and then `writes` to the `default` metadata object once every stream they move
 /// that plays has faded to silence (`fades`), and then switch off the routes of `leaving` — each
 /// slot and preset, held in [`Routes::leaving`] meanwhile — for [`drop_gone_routes`] to take down
-/// once their tails have been played. The streams get their volume back once they are linked where
-/// the keys put them. With nothing moved and nothing leaving, nothing is asked of the handover.
+/// once their tails have been played — and those of `following`, whose lane has moved, alike, for
+/// [`build_pairs`] to build again on the lane's device. The streams get their volume back once they
+/// are linked where the keys put them. With nothing moved, nothing leaving and nothing following,
+/// nothing is asked of the handover.
 fn hand_over_moves(
     shared: &mut Shared,
     deletes: Vec<MetadataOp>,
     writes: Vec<MetadataOp>,
     leaving: Vec<(RouteSlot, String)>,
+    following: Vec<(RouteSlot, String)>,
 ) {
-    if deletes.is_empty() && writes.is_empty() && leaving.is_empty() {
+    if deletes.is_empty() && writes.is_empty() && leaving.is_empty() && following.is_empty() {
         return;
     }
     let mut streams: Vec<u32> = deletes
@@ -865,13 +912,18 @@ fn hand_over_moves(
                         .iter()
                         .any(|(slot, preset)| route.slot == *slot && route.preset.name == *preset)
                 {
-                    let mut params = route.preset.params;
-                    match &mut params {
-                        RouteParams::Output(params) => params.power = false,
-                        RouteParams::Input(params) => params.power = false,
-                    }
-                    route.writer.write(params);
+                    route.switch_off();
                     gone.goes_at = Some(goes_at);
+                }
+            }
+            for route in &mut shared.routes.live {
+                if route.following == Some(None)
+                    && following
+                        .iter()
+                        .any(|(slot, preset)| route.slot == *slot && route.preset.name == *preset)
+                {
+                    route.switch_off();
+                    route.following = Some(Some(goes_at));
                 }
             }
             !deletes.is_empty() || !writes.is_empty()
