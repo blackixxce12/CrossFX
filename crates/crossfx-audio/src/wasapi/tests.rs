@@ -4120,18 +4120,30 @@ fn a_stream_stuck_in_wasapi_keeps_the_lane_waiting_not_dead_and_it_moves_once_it
         node_name: headphones().id,
         direction: OUT,
     });
+    let did = h.did();
     assert_eq!(
-        h.did(),
-        [Did::Stopped(OUT, Duration::ZERO)],
-        "nothing started without the DSP"
+        did.first(),
+        Some(&Did::Stopped(OUT, Duration::ZERO)),
+        "{did:?}"
     );
     assert!(
-        !h.messages()
-            .iter()
-            .any(|message| matches!(message, AudioToUi::Error { .. })),
-        "a lane waiting for its DSP has nothing to report"
+        !did.iter().any(|did| matches!(did, Did::Started(..))),
+        "nothing started without the DSP: {did:?}"
+    );
+    // Nothing plays through the virtual device meanwhile: the default is not left on it, and
+    // the user is told (review C, d2-1).
+    assert!(
+        !h.fake().defaults.output.any_is(&fxsound().id),
+        "the default handed back: {:?}",
+        h.fake().defaults.output
+    );
+    assert!(h.engine.lanes.output.claim.is_none());
+    assert_eq!(
+        errors(&h.messages(), OUT),
+        [AudioError::DeviceUnavailable.to_string()]
     );
     assert!(h.engine.lanes.output.dsp.is_none());
+    h.forget();
     // WASAPI lets the thread go.
     drop(release);
     while !h
@@ -4146,10 +4158,15 @@ fn a_stream_stuck_in_wasapi_keeps_the_lane_waiting_not_dead_and_it_moves_once_it
     }
     h.tick(SUPERVISOR_PERIOD);
     assert!(h.engine.lanes.output.left_behind.is_none());
+    let did = h.did();
     assert_eq!(
-        h.did()[1..],
-        [Did::Started(OUT, fxsound().id, headphones().id)],
-        "the user's pick, kept for when the DSP came back"
+        did.first(),
+        Some(&Did::Started(OUT, fxsound().id, headphones().id)),
+        "the user's pick, kept for when the DSP came back: {did:?}"
+    );
+    assert!(
+        did.contains(&Did::SetDefault(OUT, fxsound().id, Role::Console)),
+        "claimed again: {did:?}"
     );
 }
 

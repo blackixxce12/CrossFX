@@ -699,6 +699,26 @@ fn ways_to_leave() -> Vec<Leave> {
                 direction: OUT,
             });
         }),
+        ("a stream stuck on its way to another device", |desk| {
+            // Its thread stays in WASAPI past the stop's wait (review C, d2-1).
+            let (stays, stuck) = crossbeam_channel::bounded::<()>(0);
+            std::mem::forget(stays);
+            if let Ok(mut slot) = desk.h.fake().stuck.lock() {
+                *slot = Some(stuck);
+            }
+            desk.h.send(UiToAudio::SelectDevice {
+                node_name: headphones().id,
+                direction: OUT,
+            });
+        }),
+        ("a stream stuck as it restarts", |desk| {
+            let (stays, stuck) = crossbeam_channel::bounded::<()>(0);
+            std::mem::forget(stays);
+            if let Ok(mut slot) = desk.h.fake().stuck.lock() {
+                *slot = Some(stuck);
+            }
+            desk.h.send(UiToAudio::Restart);
+        }),
         ("another session", |desk| {
             desk.h.fake().console = false;
             desk.h.event(Event::Console);
@@ -734,6 +754,13 @@ fn every_way_of_leaving_lowers_the_device_to_what_was_heard_first() {
             assert!(near(real, before), "{way}: {real} for {before}");
             assert_eq!(desk.written()[writes..], [speakers().id], "{way}");
             if way == "another device" {
+                continue;
+            }
+            if way == "a stream stuck on its way to another device" {
+                // Straight on the device picked, at its own level, as the lane would have played.
+                let heard = desk.music();
+                let picked = desk.level(&headphones().id).master;
+                assert!(near(heard, picked), "{way}: {heard} for {picked}");
                 continue;
             }
             assert!(desk.loudest() <= before + TOLERANCE, "{way}");

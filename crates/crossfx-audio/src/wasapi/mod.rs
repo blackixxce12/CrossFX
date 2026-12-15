@@ -4543,7 +4543,14 @@ impl<S: System> Engine<S> {
         let lane = self.lanes.get(direction);
         if lane.dsp.is_none() && lane.left_behind.is_some() {
             // The DSP is on a thread still stuck in WASAPI; the rules run again once it is back
-            // (`collect_left_behind`), with nothing to report meanwhile.
+            // (`collect_left_behind`). Meanwhile nothing plays through the virtual device: the
+            // default goes back to a real device, as on a hand-back, and the user is told.
+            if direction == DeviceDirection::Output {
+                self.leave_levelled(None);
+                self.sound_goes_straight();
+            }
+            self.release(direction);
+            self.report_error(direction, AudioError::DeviceUnavailable);
             self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
             return;
         }
