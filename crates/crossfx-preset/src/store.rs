@@ -2396,6 +2396,28 @@ mod tests {
         assert_eq!(store.entries().len(), 2);
     }
 
+    #[test]
+    fn a_new_name_that_is_a_windows_device_is_filed_under_one_that_is_not() {
+        // Review C e19-1: `Aux.fac` is the device AUX on Windows 10; saving a preset called
+        // "Aux" there failed. The new name carries a `_`, and the file is an ordinary one.
+        let tmp = tempdir("device-name");
+        let mut store = PresetStore::with_dirs(Vec::new(), tmp.join("user"));
+        let preset = Preset::default();
+
+        let name = new_preset_name("Aux");
+        let path = store.save_as(&preset, &name).expect("save");
+        store.rescan();
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("Aux_.fac"));
+        assert!(store.find("Aux_").is_some());
+        assert!(store.load("Aux_").is_ok());
+        // Renamed to another device name, the preset goes under the new, safe name as well.
+        let renamed = new_preset_name("Con");
+        store.rename("Aux_", &renamed).expect("rename");
+        store.rescan();
+        assert!(store.find("Con_").is_some());
+        assert!(store.find("Aux_").is_none());
+    }
+
     fn twenty_band_preset(name: &str, ladder: &[f32; 20]) -> Preset {
         Preset {
             name: name.into(),

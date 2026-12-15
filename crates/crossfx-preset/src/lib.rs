@@ -178,9 +178,22 @@ pub const MAX_NAME_BYTES: usize = 126;
 /// name back shifted by a line. Only new names are cut. A preset already on disk keeps its name
 /// and its files — the autosave and export paths come from [`sanitise_preset_name`], which is
 /// unchanged — so nothing that exists is orphaned.
+///
+/// A name whose part before the first dot is one of the names Windows 10 reserves for devices
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, in any case, and the superscript
+/// forms `COM¹`–`COM³` and `LPT¹`–`LPT³`) gets a `_` after that part: `Aux` is saved as `Aux_`,
+/// `Con.mix` as `Con_.mix`. There `Aux.fac` is the device, not a file, and the save, the rename
+/// and the export all failed. The rule holds on every platform, because a folder of presets is
+/// carried from one to the other.
 #[must_use]
 pub fn new_preset_name(name: &str) -> String {
     let mut name = sanitise_preset_name(name);
+    if let Some(end) = windows_device_name_end(&name) {
+        name.insert(end, '_');
+        // The `_` is one character more than the 64 the name was cut to.
+        name = name.chars().take(MAX_PRESET_NAME_LEN).collect();
+        name.truncate(name.trim_end().len());
+    }
     if name.len() > MAX_NAME_BYTES {
         let mut end = MAX_NAME_BYTES;
         while !name.is_char_boundary(end) {
@@ -190,6 +203,25 @@ pub fn new_preset_name(name: &str) -> String {
         name.truncate(name.trim_end().len());
     }
     name
+}
+
+/// Where a `_` goes to keep the file made of `name` from being a Windows 10 device: the byte
+/// after the part of `name` before its first dot — trailing spaces left out, Windows ignores them
+/// there — when that part is a reserved device name, whatever its case. Windows reads
+/// `Aux.v2.fac` as the device too, and so the extension the store adds makes no difference.
+fn windows_device_name_end(name: &str) -> Option<usize> {
+    let head = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = head.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") || {
+        // `COM` or `LPT` and one digit, the superscript digits `COM¹`–`COM³` included.
+        let mut chars = upper.chars();
+        let prefix: String = chars.by_ref().take(3).collect();
+        let digit = chars.next();
+        (prefix == "COM" || prefix == "LPT")
+            && chars.next().is_none()
+            && digit.is_some_and(|d| matches!(d, '0'..='9' | '¹' | '²' | '³'))
+    };
+    reserved.then_some(head.len())
 }
 
 /// The two prefixes an installed CrossFX's presets are looked for under — only these, see the
@@ -1127,6 +1159,68 @@ Band 10
     fn a_current_file_is_still_written_back_byte_for_byte() {
         let preset = parse(FIXTURE.as_bytes()).expect("parse");
         assert_eq!(write(&preset), FIXTURE);
+    }
+
+    #[test]
+    fn a_new_name_is_never_a_windows_device_name() {
+        // Review C e19-1: on Windows 10 `Aux.fac` is the device AUX, so the save, the rename and
+        // the export of a preset called "Aux" failed with an OS error.
+        for reserved in [
+            "CON", "prn", "Aux", "nul", "COM0", "COM1", "com9", "LPT0", "LPT1", "lpt9", "COM¹",
+            "com²", "LPT³",
+        ] {
+            let made = new_preset_name(reserved);
+            assert_eq!(made, format!("{reserved}_"), "{reserved}");
+            assert_eq!(windows_device_name_end(&made), None, "{reserved}");
+            // The file name the store makes of it is the name itself, so nothing else is cut.
+            assert_eq!(sanitise_preset_name(&made), made, "{reserved}");
+            assert_eq!(new_preset_name(&made), made, "once is enough");
+        }
+        // Windows takes the part before the first dot, and ignores spaces at its end.
+        assert_eq!(new_preset_name("Con.mix"), "Con_.mix");
+        assert_eq!(new_preset_name("aux.v2.fac"), "aux_.v2.fac");
+        assert_eq!(new_preset_name("Nul .copy"), "Nul_ .copy");
+        assert_eq!(new_preset_name(" Aux "), "Aux_", "after the sanitiser");
+        assert_eq!(
+            new_preset_name("A:ux"),
+            "Aux_",
+            "after the reserved characters"
+        );
+        // A name that only starts like a device, or holds one, is a file.
+        for fine in [
+            "Aux_",
+            "Console",
+            "Con Air",
+            "Com10",
+            "COM",
+            "COMX",
+            "LPT",
+            "Lpt11",
+            "Nul1",
+            "AUXX",
+            "My Aux",
+            "Radio.Con",
+            ".Con",
+            "Rock",
+            "COM¹²",
+            // Only the ASCII letters are reserved: this starts with a Cyrillic С.
+            "\u{421}OM1",
+        ] {
+            assert_eq!(new_preset_name(fine), fine, "{fine}");
+        }
+        // The `_` does not push a name past the 64 characters or the 126 bytes.
+        let long = format!("Aux.{}", "x".repeat(MAX_PRESET_NAME_LEN));
+        let made = new_preset_name(&long);
+        assert_eq!(made.chars().count(), MAX_PRESET_NAME_LEN);
+        assert!(made.starts_with("Aux_.x"));
+        let wide = format!("Aux.{}", "音".repeat(41));
+        let made = new_preset_name(&wide);
+        assert!(
+            made.len() <= MAX_NAME_BYTES && made.starts_with("Aux_."),
+            "{made}"
+        );
+        // Names already on disk are not this function's business: they keep their files.
+        assert_eq!(sanitise_preset_name("Aux"), "Aux");
     }
 
     #[test]
