@@ -106,7 +106,8 @@ impl Outcome {
 /// While the microphone is hidden ([`App::microphone_hidden`]) a line with any command about the
 /// microphone is refused whole, before anything on it runs: the preset, band and gain commands
 /// after `--edit=input` act on whichever lane the window edits, and with the microphone refused
-/// that would be the speakers'.
+/// that would be the speakers'. For the same reason a refused `--output=NAME` or `--input=NAME`
+/// stops its line: nothing after it is done.
 pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
     if app.microphone_hidden() && commands.iter().any(targets_the_microphone) {
         return Outcome::refused(MICROPHONE_HIDDEN);
@@ -116,8 +117,22 @@ pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
         return Outcome::refused(tr(MICROPHONE_NEEDS_CABLE));
     }
     let mut outcome = Outcome::default();
-    for command in commands {
-        let one = run_one(app, command);
+    for (at, command) in commands.iter().enumerate() {
+        let mut one = run_one(app, command);
+        // A refused `--output=NAME` or `--input=NAME` leaves the edit direction where it was, so
+        // the preset, band and gain commands after it would land on the other lane (review C,
+        // e27-1): the rest of the line is refused with it.
+        let stop = one.failed
+            && at + 1 < commands.len()
+            && matches!(
+                command,
+                Command::Output(DeviceCommand::Select(_))
+                    | Command::Input(DeviceCommand::Select(_))
+            );
+        if stop {
+            one.stderr
+                .push_str("; nothing after it on the line was done");
+        }
         if !one.stderr.is_empty() {
             if !outcome.stderr.is_empty() {
                 outcome.stderr.push('\n');
@@ -132,6 +147,9 @@ pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
             outcome.stdout.push_str(&one.stdout);
         }
         outcome.window.merge(one.window);
+        if stop {
+            break;
+        }
     }
     outcome
 }
@@ -4306,6 +4324,73 @@ mod tests {
         );
         assert!(outcome.failed);
         assert!(outcome.stderr.contains("no microphone is called \"Jabra\""));
+    }
+
+    /// Review C, e27-1: a refused device leaves the edit direction where it was, so the gains,
+    /// effects and preset after it would land on the other lane. The rest of the line is not done.
+    #[test]
+    fn a_refused_device_stops_its_line() {
+        let mut a = app();
+        a.state.devices = mixed_devices();
+        a.mark_devices_seen_for_tests();
+        let before = a.state.master_gain_db;
+        let bass = a.state.effect(Effect::Bass);
+        let outcome = run(
+            &mut a,
+            &[
+                Command::Input(InputCommand::Select("Jabra".into())),
+                Command::MasterGain(12.0),
+                Command::Effects(vec![(Effect::Bass, 10.0)]),
+            ],
+        );
+        assert!(outcome.failed);
+        assert!(
+            outcome
+                .stderr
+                .contains("no microphone is called \"Jabra\"; nothing after it on the line"),
+            "{:?}",
+            outcome.stderr
+        );
+        assert_eq!(a.state.master_gain_db, before, "the speakers' gain moved");
+        assert_eq!(
+            a.state.effect(Effect::Bass),
+            bass,
+            "the speakers' bass moved"
+        );
+
+        // A microphone named on --output is refused the same way.
+        let outcome = run(
+            &mut a,
+            &[
+                Command::Output(OutputCommand::Select("alsa_input.pci".into())),
+                Command::MasterGain(12.0),
+            ],
+        );
+        assert!(outcome.failed);
+        assert!(
+            outcome.stderr.contains("nothing after it"),
+            "{:?}",
+            outcome.stderr
+        );
+        assert_eq!(a.state.master_gain_db, before);
+
+        // Alone on its line, the refusal says nothing about a rest.
+        let outcome = run(
+            &mut a,
+            &[Command::Input(InputCommand::Select("Jabra".into()))],
+        );
+        assert!(!outcome.stderr.contains("nothing after it"));
+
+        // A line whose device is found goes on as before.
+        let outcome = run(
+            &mut a,
+            &[
+                Command::Output(OutputCommand::Select("alsa_output.pci".into())),
+                Command::MasterGain(-6.0),
+            ],
+        );
+        assert!(!outcome.failed, "{:?}", outcome.stderr);
+        assert_eq!(a.state.master_gain_db, -6.0);
     }
 
     #[test]
