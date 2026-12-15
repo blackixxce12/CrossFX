@@ -24,10 +24,11 @@ use windows::Win32::Security::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::System::RemoteDesktop::{
-    WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory,
+    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_INFO_CLASS,
+    WTS_SESSION_INFOW, WTSActive, WTSDomainName, WTSEnumerateSessionsW, WTSFreeMemory,
     WTSQuerySessionInformationW, WTSUserName,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken};
 use windows_core::{PCWSTR, PWSTR};
 
 use crate::os::{OsError, SessionUser};
@@ -259,4 +260,47 @@ pub fn token_user() -> Option<String> {
     // SAFETY: the call above filled the buffer with a `TOKEN_USER` and its SID, suitably aligned.
     let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
     sid_string(user.User.Sid)
+}
+
+/// The session `process` runs in (`ProcessIdToSessionId`); `None` when Windows does not say.
+pub fn session_of_process(process: u32) -> Option<u32> {
+    let mut session = 0_u32;
+    // SAFETY: an out-pointer to a local.
+    unsafe { ProcessIdToSessionId(process, &raw mut session) }.ok()?;
+    Some(session)
+}
+
+/// The session of this process itself.
+pub fn own_session() -> Option<u32> {
+    // SAFETY: no arguments.
+    session_of_process(unsafe { GetCurrentProcessId() })
+}
+
+/// Every session of this machine and whether it is the active one (`WTSActive`, not disconnected
+/// or idle), from `WTSEnumerateSessionsW`; `None` when the list cannot be read.
+pub fn session_states() -> Option<Vec<(u32, bool)>> {
+    let mut list: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+    let mut count = 0_u32;
+    // SAFETY: out-pointers to locals; the list is the call's, freed once below.
+    unsafe {
+        WTSEnumerateSessionsW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            0,
+            1,
+            &raw mut list,
+            &raw mut count,
+        )
+    }
+    .ok()?;
+    if list.is_null() {
+        return None;
+    }
+    // SAFETY: `count` entries the call allocated, read before they are freed.
+    let states = unsafe { std::slice::from_raw_parts(list, count as usize) }
+        .iter()
+        .map(|session| (session.SessionId, session.State == WTSActive))
+        .collect();
+    // SAFETY: allocated by `WTSEnumerateSessionsW`, freed once.
+    unsafe { WTSFreeMemory(list.cast()) };
+    Some(states)
 }

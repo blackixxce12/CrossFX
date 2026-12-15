@@ -1268,13 +1268,23 @@ fn remove_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> Ex
                 run.say("R2: nothing of CrossFX's is installed");
                 return Exit::Nothing;
             }
-            RemovePlan::Remove { shared, .. } if dry => {
+            RemovePlan::Remove { shared, owned, .. } if dry => {
                 if shared {
                     run.say(
                         "R2b: another installer has installed a driver on CrossFX's device since",
                     );
                 }
-                return plan_exit(shared);
+                // R2d: a CrossFX that runs where nobody is at the keyboard (another user's
+                // session) plays through the device; both installers act on exit 4 as "No" and
+                // run `forget`, which keeps it. Asked only when a device is CrossFX's to remove.
+                let kept = !shared && owned.is_some() && run.os.crossfx_unattended();
+                if kept {
+                    run.say(
+                        "R2d: CrossFX runs in a session nobody is at (another user's, perhaps); \
+                         its device stays: forget keeps it",
+                    );
+                }
+                return plan_exit(shared || kept);
             }
             RemovePlan::Remove { recover: true, .. } => {
                 if let Err(stop) = run.check("row 3") {

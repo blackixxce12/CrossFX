@@ -688,7 +688,7 @@ render endpoints, which the engine and the helper share without the helper linki
 | 0 | changed (installed, updated, repaired or removed) |
 | 2 | nothing to do: CrossFX's device is current, or there is no record |
 | 3 | kept: the original FxSound is installed |
-| 4 | `remove --dry-run`: another program has installed a driver on CrossFX's device since |
+| 4 | `remove --dry-run`: keep the device (both installers then run `forget`): another program has installed a driver on it since, or CrossFX runs in a session nobody is at (another account's, switched away) |
 | 5, 6, 7 | nothing: another program's driver is present and working (5) or not (6); CrossFX's device is disabled (7) |
 | 8 | `plan` only: would update or repair |
 | 9 | `remove`: a program named `FxSound.exe` runs; nothing changed |

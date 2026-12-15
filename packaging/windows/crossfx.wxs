@@ -537,9 +537,11 @@
          feature. Before RemoveFiles, while the helper is still there. The helper's
          "remove - -dry-run" says what "remove" would do, and the uninstall's silent defaults follow
          (rev 2 section 3.4.3; the .msi asks nothing): 0, CrossFX's device - "remove"; 4, another
-         program has put a driver on it since - "forget", which keeps the device and drops the
-         record; 3, the original FxSound is installed - "remove", which then changes nothing but
-         CrossFX's record (R1); 2, nothing of CrossFX's, and 9, a program named FxSound.exe runs,
+         program has put a driver on it since, or CrossFX runs in a session nobody is at (another
+         account's, switched away, which Restart Manager does not close; the helper's own rule,
+         it runs in session 0, ignores the active sessions) - "forget", which keeps the device
+         and drops the record; 3, the original FxSound is installed - "remove", which then changes
+         nothing but CrossFX's record (R1); 2, nothing of CrossFX's, and 9, a program named FxSound.exe runs,
          and every other code - nothing. cmd.exe tells the codes apart with "if errorlevel N"
          (N or more): below 5, then 4, else 3, else from 0 up to 1, so that one branch at most
          runs and a code below 0 (an abnormal end) or of 5 and more matches none; %h is the

@@ -16,7 +16,9 @@ pub enum Exit {
     Nothing,
     /// 3: kept: the original FxSound is installed.
     FxsoundInstalled,
-    /// 4: `--dry-run` only: CrossFX's device has had a driver installed on it by another program.
+    /// 4: `--dry-run` only: `remove` had better keep CrossFX's device (the installers answer
+    /// `forget`): another program has installed a driver on it, or CrossFX runs in a session
+    /// nobody is at (R2b, R2d).
     SharedDevice,
     /// 5: nothing: an FxSound driver installed by another program is present and working.
     OtherWorking,
@@ -108,7 +110,8 @@ impl Exit {
             Self::Nothing => "nothing to do",
             Self::FxsoundInstalled => "kept: the original FxSound is installed",
             Self::SharedDevice => {
-                "CrossFX's device has had a driver installed on it by another program since"
+                "CrossFX's device should stay: another program has installed a driver on it since, \
+                 or CrossFX runs in a session nobody is at"
             }
             Self::OtherWorking => {
                 "an FxSound driver installed by another program is present and working"

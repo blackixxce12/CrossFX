@@ -1402,6 +1402,112 @@ fn t_u5_the_shared_device_signal_is_exit_4_on_the_dry_run() {
     }
 }
 
+/// Review C, e15-2: a CrossFX that runs in a session nobody is at (another account's, after fast
+/// user switching) plays through the device, so the dry run says exit 4, which the setup
+/// program's uninstaller and the `.msi`'s command line both answer with `forget`.
+#[test]
+fn t_u5_a_crossfx_in_a_session_nobody_is_at_makes_the_dry_run_exit_4() {
+    let (mut fake, mut record) = installed();
+    // Nobody elsewhere: R2 as before.
+    let report = remove_with(&mut fake, &mut record, true);
+    assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+    assert!(fake.calls.contains(&"crossfx".to_owned()));
+    fake.calls.clear();
+    fake.crossfx_unattended = true;
+    let values_before = record.values.clone();
+    let devices_before = fake.devnodes.clone();
+    let report = remove_with(&mut fake, &mut record, true);
+    assert_eq!(report.exit, Exit::SharedDevice, "{:#?}", report.lines);
+    assert_eq!(report.exit.code(), 4);
+    assert!(report.lines.iter().any(|l| l.contains("R2d")));
+    assert_eq!(record.values, values_before, "a dry run changes nothing");
+    assert_eq!(fake.devnodes, devices_before);
+    assert!(fake.changes().is_empty(), "{:?}", fake.changes());
+    // What both installers then run: forget keeps the device, tagged, and drops the record.
+    let instance = read(&record).unwrap().device_instance_id.unwrap();
+    let deadline = Deadline::new(fake.clock(), engine::REMOVE_LIMIT);
+    let report = engine::forget(&mut fake, &mut record, &deadline, &options());
+    assert_eq!(report.exit, Exit::Changed, "{:#?}", report.lines);
+    assert!(record.values.is_empty());
+    assert!(fake.devnode_mut(&instance).is_some_and(|d| d.present));
+    assert!(!fake.changes().iter().any(|c| c.starts_with("!uninstall")));
+}
+
+#[test]
+fn t_u5_the_session_question_is_asked_only_where_a_device_is_crossfxs_to_remove() {
+    // R1 (FxSound's product), exit 9 (only its process), a device another installer has driven
+    // since (R2b, which says exit 4 already), and nothing of CrossFX's: none looks at the sessions.
+    let (mut fake, mut record) = installed();
+    fake.crossfx_unattended = true;
+    fake.product = ProductQuery::Installed;
+    assert_eq!(
+        remove_with(&mut fake, &mut record, true).exit,
+        Exit::FxsoundInstalled
+    );
+    fake.product = ProductQuery::NotInstalled;
+    fake.process = true;
+    assert_eq!(
+        remove_with(&mut fake, &mut record, true).exit,
+        Exit::FxsoundRunning
+    );
+    fake.process = false;
+    let instance = read(&record).unwrap().device_instance_id.unwrap();
+    let d = fake.devnode_mut(&instance).unwrap();
+    d.install_date = Some(d.install_date.unwrap() + 1);
+    assert_eq!(
+        remove_with(&mut fake, &mut record, true).exit,
+        Exit::SharedDevice
+    );
+    assert!(
+        !fake.calls.contains(&"crossfx".to_owned()),
+        "{:?}",
+        fake.calls
+    );
+    let mut clean = Fake::new();
+    clean.crossfx_unattended = true;
+    let mut empty = FakeRecord::default();
+    assert_eq!(
+        remove_with(&mut clean, &mut empty, true).exit,
+        Exit::Nothing
+    );
+    assert!(!clean.calls.contains(&"crossfx".to_owned()));
+}
+
+#[test]
+fn t_u5_a_crossfx_that_is_the_users_own_or_active_is_not_unattended() {
+    use crate::facts::crossfx_in_an_unattended_session as unattended;
+    // Session 1 is where the user sits (active), 2 is another account that switched away
+    // (disconnected), 0 is services.
+    let active = |id: u32| match id {
+        1 => Some(true),
+        0 | 2 => Some(false),
+        _ => None,
+    };
+    // No CrossFX at all.
+    assert!(!unattended(Some(1), [], active));
+    // The helper's own session, whatever its state: the setup program's own copies, which its
+    // uninstaller closes (and the .msi's, in session 0, which Windows Installer does).
+    assert!(!unattended(Some(1), [Some(1)], active));
+    assert!(!unattended(Some(0), [Some(0), Some(0)], active));
+    assert!(!unattended(Some(2), [Some(2)], active));
+    // The .msi's helper (session 0): the user's active session is not unattended, the account
+    // that switched away is.
+    assert!(!unattended(Some(0), [Some(1)], active));
+    assert!(unattended(Some(0), [Some(1), Some(2)], active));
+    assert!(unattended(Some(0), [Some(2)], active));
+    // The setup program's helper, in session 1: another account's disconnected session counts, and
+    // so does services' session 0.
+    assert!(unattended(Some(1), [Some(1), Some(2)], active));
+    assert!(unattended(Some(1), [Some(0)], active));
+    // Where Windows does not say - a process without a session, a session the list lacks, the
+    // helper's own session or the list itself - the device stays.
+    assert!(unattended(Some(1), [None], active));
+    assert!(unattended(Some(1), [Some(7)], active));
+    assert!(unattended(None, [Some(2)], active));
+    assert!(unattended(Some(1), [Some(1), Some(2)], |_| None));
+    assert!(!unattended(Some(1), [Some(1)], |_| None));
+}
+
 #[test]
 fn t_u5_a_package_whose_bytes_differ_is_never_deleted() {
     let (mut fake, mut record) = installed();
