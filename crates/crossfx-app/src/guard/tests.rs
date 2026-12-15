@@ -24,6 +24,7 @@ fn crashed(code: u32) -> Facts {
         session_ending: false,
         original_running: false,
         another_instance: false,
+        quit_asked: false,
         record_holds_claims: false,
         last_restart: None,
         now: now(),
@@ -137,6 +138,53 @@ fn the_record_decides_the_repair_and_the_exit_code_the_restart() {
     assert_eq!(decide(&facts), REPAIR);
     // A clean exit leaves no claim: nothing.
     assert_eq!(decide(&crashed(0)), NOTHING);
+}
+
+/// Review C e26-2: a crash on the way out of a quit the user chose is not restarted — the
+/// program the user just ended does not come back — but the defaults it may have left behind are
+/// still given back.
+#[test]
+fn a_crash_on_the_way_out_of_the_user_s_quit_is_no_restart_but_still_a_repair() {
+    for code in [FAST_FAIL, ACCESS_VIOLATION, 0xE06D_7363] {
+        let mut facts = crashed(code);
+        facts.quit_asked = true;
+        assert_eq!(decide(&facts), NOTHING, "{code:#x}");
+        facts.record_holds_claims = true;
+        assert_eq!(decide(&facts), REPAIR, "{code:#x}");
+        // Not told of a quit, it is the crash it was.
+        facts.quit_asked = false;
+        assert_eq!(decide(&facts), REPAIR_AND_RESTART, "{code:#x}");
+    }
+
+    let dir = scratch("quit-asked");
+    let mark = Mark::at(dir.join(MARK_FILE));
+    let mut facts = crashed(FAST_FAIL);
+    facts.quit_asked = true;
+    facts.record_holds_claims = true;
+    let repaired = RefCell::new(false);
+    let plan = conclude(
+        &facts,
+        &mark,
+        || *repaired.borrow_mut() = true,
+        || false,
+        || panic!("no start after the user's quit"),
+    );
+    assert!(*repaired.borrow(), "the repair stands");
+    assert_eq!(plan, REPAIR);
+    assert_eq!(
+        mark.read(),
+        None,
+        "and no mark of a restart that was not made"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_quit_event_is_named_for_its_parent_in_the_session_s_own_namespace() {
+    assert_eq!(quit_event_name(4242), "Local\\CrossFX-guard-quit-4242");
+    assert_ne!(quit_event_name(4242), quit_event_name(4243));
+    // Never `Global\`: another session's program cannot make or set it.
+    assert!(!quit_event_name(1).starts_with("Global"));
 }
 
 /// A scratch folder of this test's own, inside the temporary folder the run was given.

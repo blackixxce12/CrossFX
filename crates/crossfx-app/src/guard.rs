@@ -22,10 +22,15 @@
 //!   4. the guard's own exceptions: no session end (the guard leaves at `WM_QUERYENDSESSION`,
 //!      `WM_ENDSESSION` and `WM_CLOSE`, so an install, upgrade, uninstall or Restart Manager
 //!      shutdown never gets here), the original FxSound does not run, and no other CrossFX
-//!      instance answers on the control pipe.
+//!      instance answers on the control pipe;
+//!   5. the user did not choose Exit: CrossFX tells its guard when it begins to quit (the tray's
+//!      Exit, `--quit`, a console's Ctrl+C or close) through an event only this user can reach
+//!      ([`quit_event_name`]), so that a crash on the way out — a panic in a teardown aborts with
+//!      `0xC0000409` — does not bring back the program the user has just ended.
 //!
-//! The same three exceptions hold back the repair: the original's defaults are its own, and a
-//! CrossFX that answers has its own lanes and its own start-up repair.
+//! The first three exceptions of rule 4 hold back the repair: the original's defaults are its own,
+//! and a CrossFX that answers has its own lanes and its own start-up repair. Rule 5 holds back the
+//! restart alone: a CrossFX that crashed on its way out may well have left a default behind.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -145,6 +150,15 @@ pub const HUNG_CLOSED: u32 = 0xCFFF_FFFF;
 /// `0xFFFFFFFF` (-1): `Stop-Process` and .NET's `Process.Kill` end a program with it.
 pub const TERMINATED: u32 = u32::MAX;
 
+/// The name of the event through which the application tells the guard of `parent` that the user
+/// has chosen to quit (rule 5): `Local\CrossFX-guard-quit-<pid>`, in the session's own namespace.
+/// The guard makes it, with a descriptor that lets only the user's own account in
+/// (`crate::win::guard`), as it starts; the application sets it as it begins to quit.
+#[must_use]
+pub fn quit_event_name(parent: u32) -> String {
+    format!("Local\\CrossFX-guard-quit-{parent}")
+}
+
 /// What the guard knows when its parent has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
@@ -158,6 +172,9 @@ pub struct Facts {
     pub original_running: bool,
     /// Another CrossFX instance answers on the control pipe.
     pub another_instance: bool,
+    /// The user chose to quit before the parent ended: the application set the guard's quit event
+    /// ([`quit_event_name`]). Holds the restart back, not the repair.
+    pub quit_asked: bool,
     /// The claimed-defaults record names an endpoint for either lane.
     pub record_holds_claims: bool,
     /// The last restart, as the mark says; `None` for no mark, or one that cannot be read.
@@ -182,6 +199,7 @@ pub fn decide(facts: &Facts) -> Plan {
     Plan {
         repair: free && facts.record_holds_claims,
         restart: free
+            && !facts.quit_asked
             && is_exception(facts.exit_code)
             && facts.ran_for >= MIN_RUN
             && !recent(facts.last_restart, facts.now),
@@ -224,6 +242,9 @@ pub fn conclude(
         plan.repair,
         plan.restart
     );
+    if facts.quit_asked && is_exception(facts.exit_code) {
+        log::info!("guard: the user had chosen to quit: no restart");
+    }
     if plan.repair {
         repair();
     }

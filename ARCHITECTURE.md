@@ -1027,9 +1027,14 @@ signals it takes the exit code and decides two things:
   `0xCFFFFFFF` (closed from the "not responding" dialog) or `0xFFFFFFFF` (`Stop-Process`), nor 0);
   the parent ran at least 60 seconds; the last such restart was more than ten minutes ago, by the
   mark `guard-restart.toml`, which is written before the start so that a restarted instance that
-  crashes at once cannot loop; no session end is going on; the original FxSound does not run; and
-  no other CrossFX instance answers on the control pipe. The restarted instance shows notice N11.
-  The same three exceptions (no session end, the original not running, no other instance answering) hold back the repair.
+  crashes at once cannot loop; no session end is going on; the original FxSound does not run; no
+  other CrossFX instance answers on the control pipe; and the user did not choose to quit. CrossFX
+  tells its guard of a quit (the tray's Exit, `--quit`, Ctrl+C or the console closing) as it begins
+  to quit, by setting an event the guard made for it (`Local\CrossFX-guard-quit-<pid>`, open to the
+  user's own account alone), so that a crash on the way out does not bring back the program the user
+  has just ended. The restarted instance shows notice N11.
+  The first three exceptions (no session end, the original not running, no other instance answering) hold back the repair;
+  a quit the user chose does not: the defaults a crashed program left are still given back.
 
 The guard writes its decisions to `%LOCALAPPDATA%\CrossFX\guard.log` (64 KiB, then once to
 `guard.old.log`) and N11's line goes there too. A panic hook in the running instance writes the
