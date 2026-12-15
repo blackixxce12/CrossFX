@@ -791,6 +791,82 @@ fn t_u4_an_incomplete_undo_is_exit_21() {
     assert_eq!(fake.outcome.last().map(|o| o.0), Some(21));
 }
 
+/// Exit 21 says "run this setup again to complete the undo": the record stays, in state
+/// `Installing`, so that the next run's row 3 retries it; without the record that run would adopt
+/// the tagged device (row 4) and repair it, i.e. install the driver again (inst-1).
+#[test]
+fn t_u4_an_incomplete_undo_keeps_the_record_and_the_next_run_completes_it() {
+    let mut fake = Fake::new();
+    fake.install_ends = InstallEnds::Code10;
+    fake.fail = Some("!uninstall-device");
+    let mut record = FakeRecord::default();
+    let report = install(&mut fake, &mut record);
+    assert_eq!(report.exit, Exit::RollbackIncomplete, "{:#?}", report.lines);
+    let kept = read(&record).expect("the record of the run whose undo did not finish stays");
+    assert_eq!(kept.state, Some(RecordState::Installing));
+    assert_eq!(crossfx_devnodes(&fake).len(), 1, "the device stayed");
+    // The next run, with the driver task unticked (`--owned-only`), on a machine where the
+    // removal works now: it undoes what stayed and installs nothing.
+    fake.fail = None;
+    fake.install_ends = InstallEnds::Works;
+    fake.calls.clear();
+    let next = install_with(
+        &mut fake,
+        &mut record,
+        &Options {
+            owned_only: true,
+            ..options()
+        },
+    );
+    assert_eq!(next.exit, Exit::Nothing, "{:#?}", next.lines);
+    assert!(next.lines.iter().any(|l| l.contains("row 3")));
+    assert!(crossfx_devnodes(&fake).is_empty(), "the undo is complete");
+    assert!(fake.store.is_empty(), "no package left over");
+    assert!(
+        read(&record).is_none(),
+        "the record goes with the last part"
+    );
+    assert!(!fake.changes().iter().any(|c| c.starts_with("!install")));
+}
+
+/// A second try that fails too does not wedge the helper: row 3 forgets the record as before,
+/// what stayed is logged, and the table goes on.
+#[test]
+fn t_u4_a_retry_of_an_incomplete_undo_that_fails_again_still_drops_the_record() {
+    let mut fake = Fake::new();
+    fake.install_ends = InstallEnds::Code10;
+    fake.fail = Some("!uninstall-device");
+    let mut record = FakeRecord::default();
+    assert_eq!(
+        install(&mut fake, &mut record).exit,
+        Exit::RollbackIncomplete
+    );
+    assert!(read(&record).is_some());
+    fake.calls.clear();
+    let next = install_with(
+        &mut fake,
+        &mut record,
+        &Options {
+            owned_only: true,
+            ..options()
+        },
+    );
+    assert!(next.lines.iter().any(|l| l.contains("row 3")));
+    assert!(
+        next.lines
+            .iter()
+            .any(|l| l == "record deleted: the interrupted or failed install was undone"),
+        "{:#?}",
+        next.lines
+    );
+    assert!(
+        !next.lines.iter().any(|l| l.contains("did not settle")),
+        "{:#?}",
+        next.lines
+    );
+    assert!(read(&record).is_none_or(|r| r.state != Some(RecordState::Installing)));
+}
+
 #[test]
 fn t_u4_an_intent_that_cannot_be_written_changes_nothing_on_the_system() {
     let mut fake = Fake::new();
@@ -1476,6 +1552,30 @@ fn t_u25_rollback_undoes_only_the_matching_run() {
     assert!(record.values.is_empty());
     // Again: nothing is left of it.
     assert_eq!(rollback(&mut fake, &mut record, RUN_ID).exit, Exit::Nothing);
+}
+
+/// An incomplete rollback keeps the record too, and the same rollback, run again, finishes it.
+#[test]
+fn t_u25_an_incomplete_rollback_keeps_the_record_for_the_next_try() {
+    let mut fake = Fake::new();
+    let mut record = FakeRecord::default();
+    let run = Options {
+        record_id: Some(RUN_ID.into()),
+        ..options()
+    };
+    install_with(&mut fake, &mut record, &run);
+    fake.calls.clear();
+    fake.fail = Some("!uninstall-device");
+    let first = rollback(&mut fake, &mut record, RUN_ID);
+    assert_eq!(first.exit, Exit::RollbackIncomplete, "{:#?}", first.lines);
+    assert!(read(&record).is_some(), "{:#?}", first.lines);
+    assert_eq!(crossfx_devnodes(&fake).len(), 1, "the device stayed");
+    fake.fail = None;
+    let second = rollback(&mut fake, &mut record, RUN_ID);
+    assert_eq!(second.exit, Exit::Changed, "{:#?}", second.lines);
+    assert!(crossfx_devnodes(&fake).is_empty());
+    assert!(fake.store.is_empty());
+    assert!(record.values.is_empty());
 }
 
 #[test]
