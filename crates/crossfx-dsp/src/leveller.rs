@@ -604,12 +604,13 @@ fn peak_magnitude(samples: &[Real]) -> Real {
 }
 
 /// The first frame of `segment` that `gain` — the gain each frame would be played at — would carry
-/// past `ceiling` on any channel.
+/// past `ceiling` on any channel but `skip`, a channel the gain does not reach.
 fn first_crossing(
     segment: &[Real],
     channels: usize,
     gain: impl Fn(usize) -> Real,
     ceiling: Real,
+    skip: Option<usize>,
 ) -> Option<usize> {
     segment
         .chunks_exact(channels)
@@ -618,7 +619,8 @@ fn first_crossing(
             let gain = gain(index);
             frame
                 .iter()
-                .any(|value| (value * gain).abs() > ceiling)
+                .enumerate()
+                .any(|(channel, value)| Some(channel) != skip && (value * gain).abs() > ceiling)
                 .then_some(index)
         })
 }
@@ -1063,7 +1065,7 @@ impl VolumeLeveller {
         }
         if self.target_rms <= 0.0 || channels == 0 {
             if self.release.is_gliding() && channels > 0 {
-                self.let_go(buffer, channels);
+                self.let_go(buffer, channels, lfe_channel);
             }
             return;
         }
@@ -1144,8 +1146,14 @@ impl VolumeLeveller {
     /// is held under it until the glide ends and then passes untouched, as it does through a stage
     /// that is off; the running stage held it the same way, so the step back up to unity at the
     /// end is the one the original took at once when the stage was switched off.
-    fn let_go(&mut self, buffer: &mut [Real], channels: usize) {
+    ///
+    /// At the original's arithmetic the running stage leaves the subwoofer at unity, gain and clip
+    /// (#3 taken back), and so does the let-down: lifting it by the gain the other channels were
+    /// riding would be a thump at the switch (review C, e12-1). At CrossFX's own it was levelled
+    /// with the rest, and comes down with the rest.
+    fn let_go(&mut self, buffer: &mut [Real], channels: usize, lfe_channel: Option<usize>) {
         let ceiling = self.release_ceiling;
+        let skip = lfe_channel.filter(|lfe| self.compat.windows() && *lfe < channels);
         let frames = buffer.len() / channels;
         let gliding = (self.release.frames_left() as usize).min(frames);
         let Some(glide) = buffer.get_mut(..gliding * channels) else {
@@ -1158,12 +1166,30 @@ impl VolumeLeveller {
 
         // The glide is a straight line, so if neither end of it carries the peak past the ceiling
         // no frame does, and the search below runs only when a loud onset meets the let-down.
-        let peak = peak_magnitude(glide);
+        let peak = match skip {
+            None => peak_magnitude(glide),
+            Some(lfe) => glide
+                .chunks_exact(channels)
+                .flat_map(|frame| {
+                    frame
+                        .iter()
+                        .enumerate()
+                        .filter(move |(channel, _)| *channel != lfe)
+                })
+                .fold(0.0, |peak: Real, (_, value)| {
+                    // Compared rather than `max`ed, to ignore a NaN as `peak_magnitude` does.
+                    if value.abs() > peak {
+                        value.abs()
+                    } else {
+                        peak
+                    }
+                }),
+        };
         let mut guard = None;
         if peak > TINY && gliding > 0 {
             let safe_gain = ceiling / peak;
             if gain_at(0).max(gain_at(gliding - 1)) > safe_gain
-                && let Some(crossing) = first_crossing(glide, channels, gain_at, ceiling)
+                && let Some(crossing) = first_crossing(glide, channels, gain_at, ceiling, skip)
             {
                 let start = crossing.saturating_sub(self.peak_ramp_frames);
                 guard = Some(PeakGuard {
@@ -1180,7 +1206,10 @@ impl VolumeLeveller {
             let glide_gain = self.release.advance();
             let gain = guard.map_or(glide_gain, |guard| glide_gain.min(guard.limit(index)));
             played = gain;
-            for value in frame.iter_mut() {
+            for (channel, value) in frame.iter_mut().enumerate() {
+                if Some(channel) == skip {
+                    continue;
+                }
                 // Compared rather than `clamp`ed, which panics on a NaN bound.
                 *value *= gain;
                 if *value > ceiling {
@@ -1607,7 +1636,7 @@ impl VolumeLeveller {
             let safe_gain = ceiling / segment_peak;
             if ramp.at(0).max(ramp.at(frames - 1)) > safe_gain
                 && let Some(crossing) =
-                    first_crossing(segment, channels, |index| ramp.at(index), ceiling)
+                    first_crossing(segment, channels, |index| ramp.at(index), ceiling, None)
             {
                 let start = crossing.saturating_sub(self.peak_ramp_frames);
                 guard = Some(PeakGuard {
@@ -1735,7 +1764,7 @@ impl VolumeLeveller {
         if gain(0).max(gain(window_frames - 1)) * peak_magnitude(window) <= ceiling {
             return None;
         }
-        let offset = first_crossing(window, channels, gain, ceiling)?;
+        let offset = first_crossing(window, channels, gain, ceiling, None)?;
         let crossing = frames + offset;
         let start = crossing.saturating_sub(self.peak_ramp_frames);
         Some(PeakGuard {

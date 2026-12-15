@@ -315,6 +315,49 @@ mod tests {
     }
 
     #[test]
+    fn at_interface_and_sound_switching_the_level_off_lets_the_fronts_down_and_leaves_the_subwoofer_alone()
+     {
+        // Review C, e12-1: the 20 ms let-down after Volume Leveling goes to 0 multiplied every
+        // channel by the gain the fronts had been riding, so the subwoofer, at unity all along,
+        // jumped by it between two samples and glided back. It now stays the input, bit for bit,
+        // while the fronts come down.
+        const CHANNELS: usize = 6;
+        const LFE: usize = 3;
+        let mut leveller = leveller(DspCompat::Windows);
+        let scene = |n: usize, channel: usize| {
+            if channel == LFE {
+                sine(50.0, 0.1, n)
+            } else {
+                sine(300.0, 0.05, n)
+            }
+        };
+        for index in 0..400 {
+            let mut wet = block(index * BLOCK, BLOCK, CHANNELS, scene);
+            leveller.process_with_lfe(&mut wet, CHANNELS, Some(LFE));
+        }
+        leveller.set_amount(0.0);
+        let mut let_down = 0.0_f32;
+        for index in 400..410 {
+            let dry = block(index * BLOCK, BLOCK, CHANNELS, scene);
+            let mut wet = dry.clone();
+            leveller.process_with_lfe(&mut wet, CHANNELS, Some(LFE));
+            for (dry, wet) in dry
+                .as_chunks::<CHANNELS>()
+                .0
+                .iter()
+                .zip(wet.as_chunks::<CHANNELS>().0)
+            {
+                assert_eq!(dry[LFE].to_bits(), wet[LFE].to_bits(), "block {index}");
+                if dry[0].abs() > 0.04 {
+                    let_down = let_down.max(wet[0] / dry[0]);
+                }
+            }
+        }
+        // The fronts did come down from their gain rather than drop to unity at once.
+        assert!(let_down > 4.0, "the fronts came down from x{let_down}");
+    }
+
+    #[test]
     fn switching_the_arithmetic_crossfades_the_subwoofer_rather_than_stepping_it() {
         // Levelled at CrossFX, at unity at Interface and sound: a quiet 5.1 scene
         // being lifted took its subwoofer from the fronts' gain to x1 between two samples when
