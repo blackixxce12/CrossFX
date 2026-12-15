@@ -12,8 +12,8 @@
 //!   was empty: `crossfx.exe --hide --after-crash` once, when **all** of these hold —
 //!   1. the exit code is an exception: an NTSTATUS of error severity (both top bits set), such as
 //!      `0xC0000409` (Rust's `abort` through `__fastfail`) or `0xC0000005`; never code 1, which
-//!      `taskkill /F` and Task Manager's "End task" give — that is the user's choice — nor 0 or any
-//!      other code;
+//!      `taskkill /F` and Task Manager's "End task" give — that is the user's choice — nor
+//!      [`HUNG_CLOSED`] or [`TERMINATED`], the user's choice too, nor 0 or any other code;
 //!   2. the parent ran at least [`MIN_RUN`];
 //!   3. the last such restart was more than [`RESTART_GAP`] ago, by the mark ([`Mark`],
 //!      `guard-restart.toml` in `Settings::local_dir()`; absent or unreadable counts as long ago),
@@ -130,10 +130,20 @@ pub fn guard_pid(args: &[OsString]) -> Option<u32> {
 }
 
 /// Whether `code` is an exception exit: an NTSTATUS of error severity (rule 1).
+///
+/// Two codes with both top bits set are no exception but another program ending CrossFX on the
+/// user's word: [`HUNG_CLOSED`] and [`TERMINATED`].
 #[must_use]
 pub const fn is_exception(code: u32) -> bool {
-    code >> 30 == 0b11
+    code >> 30 == 0b11 && code != HUNG_CLOSED && code != TERMINATED
 }
+
+/// `0xCFFFFFFF`: Windows ends a hung window's program with it when the user closes it from the
+/// "not responding" dialog.
+pub const HUNG_CLOSED: u32 = 0xCFFF_FFFF;
+
+/// `0xFFFFFFFF` (-1): `Stop-Process` and .NET's `Process.Kill` end a program with it.
+pub const TERMINATED: u32 = u32::MAX;
 
 /// What the guard knows when its parent has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]

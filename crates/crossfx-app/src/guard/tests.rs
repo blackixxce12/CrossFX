@@ -60,6 +60,15 @@ fn only_an_exception_exit_restarts() {
     );
     assert!(!is_exception(0x4000_0015), "nor an informational one");
     assert!(!is_exception(259), "STILL_ACTIVE");
+    // Review C e26-1 and ap4-1: ended by the user through another program, not a crash.
+    assert!(
+        !is_exception(0xCFFF_FFFF),
+        "closed from the not responding dialog"
+    );
+    assert!(!is_exception(0xFFFF_FFFF), "Stop-Process, Process.Kill");
+    assert!(is_exception(0xE06D_7363), "an unhandled C++ exception");
+    assert_eq!(decide(&crashed(0xCFFF_FFFF)), NOTHING);
+    assert_eq!(decide(&crashed(0xFFFF_FFFF)), NOTHING);
 
     assert_eq!(decide(&crashed(FAST_FAIL)), RESTART);
     assert_eq!(decide(&crashed(ACCESS_VIOLATION)), RESTART);

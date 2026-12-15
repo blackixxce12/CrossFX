@@ -1023,7 +1023,8 @@ signals it takes the exit code and decides two things:
   would give them back;
 - **the restart:** it starts `crossfx.exe --hide --after-crash` once, when all of these hold: the
   exit code is an exception (an NTSTATUS of error severity, such as `0xC0000409`, which is Rust's
-  abort, or `0xC0000005`; never 1, which `taskkill /F` and Task Manager's "End task" give, nor 0);
+  abort, or `0xC0000005`; never 1, which `taskkill /F` and Task Manager's "End task" give, nor
+  `0xCFFFFFFF` (closed from the "not responding" dialog) or `0xFFFFFFFF` (`Stop-Process`), nor 0);
   the parent ran at least 60 seconds; the last such restart was more than ten minutes ago, by the
   mark `guard-restart.toml`, which is written before the start so that a restarted instance that
   crashes at once cannot loop; no session end is going on; the original FxSound does not run; and
