@@ -1486,6 +1486,35 @@ struct SecondNode {
     stream: pw::stream::StreamRc,
 }
 
+/// Take a pair's stream off the server, and with it off the data thread, while its listener still
+/// holds the user data its `process()` runs on. Main loop, as the node is dropped.
+///
+/// A dropped listener only unlinks its `spa_hook` and frees the box `process()` is handed a `&mut`
+/// into; nothing fences that against a `process()` already running on the data thread, which an
+/// `RT_PROCESS` stream is in every cycle — NODE 1's `SinkData::drop` even sends the lane's DSP home
+/// under it. `pw_stream_disconnect` destroys the stream's node, which waits on the data loop for
+/// the node to be taken out of it (`pw_impl_node_destroy`), so once it returns no `process()` runs
+/// or will run. The stream's own destroy, after the listener, disconnects again and finds nothing
+/// left to do. The listener hears the stream go `Unconnected` here: every `state_changed` of a pair
+/// touches only atomics, and the caller clears what NODE 1 and NODE 2 said once they are gone.
+fn leave_data_thread(stream: &pw::stream::Stream, what: &str) {
+    if let Err(error) = stream.disconnect() {
+        log::warn!("could not disconnect {what} before freeing what it processes with: {error}");
+    }
+}
+
+impl Drop for FirstNode {
+    fn drop(&mut self) {
+        leave_data_thread(&self.stream, "NODE 1");
+    }
+}
+
+impl Drop for SecondNode {
+    fn drop(&mut self) {
+        leave_data_thread(&self.stream, "NODE 2");
+    }
+}
+
 /// A recording stream of CrossFX's own on the input lane's virtual source, made while the app
 /// holds the microphone awake ([`UiToAudio::KeepInputAwake`], module docs, "Idle").
 ///
@@ -1503,6 +1532,12 @@ struct SecondNode {
 struct KeepAwake {
     _listener: pw::stream::StreamListener<()>,
     _stream: pw::stream::StreamRc,
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        leave_data_thread(&self._stream, KEEP_AWAKE_NODE_NAME);
+    }
 }
 
 impl KeepAwake {

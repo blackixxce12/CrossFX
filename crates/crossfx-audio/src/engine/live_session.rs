@@ -323,6 +323,64 @@ fn a_pair_follows_its_device_to_a_new_channel_count() {
     }
 }
 
+/// A node of a pair is taken off the data thread before its listener — and the user data its
+/// `process()` runs on — is freed (review C, e04-1). Before, the listener went first and the
+/// stream after it, still connected, so a `process()` running at that moment carried on in freed
+/// memory; and the stream left the server unheard. Now the listener hears it leave: NODE 1's
+/// `state_changed` counts an `Unconnected` as the node is dropped.
+#[test]
+fn a_node_leaves_the_data_thread_before_its_listener_goes() {
+    let Some(graph) = PrivateGraph::start("leave") else {
+        return;
+    };
+    let harness = Harness::connect(graph);
+    {
+        let mut shared = harness.shared.borrow_mut();
+        shared.memory.output.user_selected = "t_stereo".to_owned();
+        run_rules(&mut shared, DeviceDirection::Output);
+        assert!(pair_of(&shared, DeviceDirection::Output).is_some());
+    }
+    assert!(
+        // `Paused` once the server has bound it, `Streaming` once the graph runs it: either way
+        // past the `Connecting` that `connect` itself reports.
+        harness.until("NODE 1 on the server", |shared| {
+            let wish = shared
+                .lanes
+                .output
+                .status
+                .second_wish
+                .load(Ordering::Relaxed);
+            Wish::from_code(wish) != Wish::AsYouWere
+        }),
+        "the sink never said it was on the server"
+    );
+
+    let mut shared = harness.shared.borrow_mut();
+    let status = Arc::clone(&shared.lanes.output.status);
+    let Nodes {
+        keep_awake,
+        own,
+        first,
+        second,
+        ..
+    } = shared.lanes.output.nodes.take().expect("the output pair");
+    drop(keep_awake);
+    drop(own);
+    let before = status.first_changes.load(Ordering::Relaxed);
+    drop(first);
+    assert!(
+        status.first_changes.load(Ordering::Relaxed) > before,
+        "the sink's listener was gone before its stream left the server"
+    );
+    assert_eq!(
+        Wish::from_code(status.second_wish.load(Ordering::Relaxed)),
+        Wish::AsYouWere,
+        "the last state the sink reported was not its leaving"
+    );
+    drop(second);
+    shared.lanes.output.status.clear();
+}
+
 /// The graph's rate is in the server's `settings` object, whose properties come as events on the
 /// proxy bound to it — and 0.3.0 dropped that proxy as soon as it had bound it. A graph forced to
 /// 44.1 kHz got a 48 kHz sink, and one forced back again was never heard of.
