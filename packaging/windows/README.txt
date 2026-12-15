@@ -346,13 +346,13 @@ The setup program and the .msi install CrossFX into Program Files, and only ther
 account on the computer; it can be uninstalled from the list of installed apps in Windows Settings.
 Uninstalling removes the shortcuts, the start-up entry of the account that uninstalls and what
 CrossFX keeps for itself in %LOCALAPPDATA%\CrossFX (the notifications' icon, the crash guard's
-restart mark and logs, the last crash report, the record of the update check, the level CrossFX
-left on the FxSound device, unfinished temporary files). It keeps your settings in %APPDATA%\CrossFX
-and,
-in %LOCALAPPDATA%\CrossFX, the files that hold your own choices: the browser script's key
-(browser.toml) and the record of the default devices (claimed-defaults.toml,
-fxvad-defaults-done.toml). An upgrade keeps everything. The setup program asks whether to remove
-the driver as well; the .msi removes it without asking. CrossFX removes the driver only if it
+restart mark and logs, the last crash report, the record of the update check, unfinished temporary
+files). It keeps your settings in %APPDATA%\CrossFX and, in %LOCALAPPDATA%\CrossFX, the files that
+hold your own choices: the browser script's key (browser.toml), the record of the default devices
+(claimed-defaults.toml, fxvad-defaults-done.toml) and the record of the levels CrossFX left on the
+FxSound device and on the real devices you levelled (fxsound-level.toml), by which a device left
+raised is lowered at the next start. An upgrade keeps everything. The setup program asks whether to
+remove the driver as well; the .msi removes it without asking. CrossFX removes the driver only if it
 installed it, and not while the original FxSound is installed; if a program named FxSound.exe is
 running during the uninstall, the FxSound device stays: install CrossFX again and uninstall it
 with that program closed, and it is removed.
@@ -750,11 +750,13 @@ CrossFX («Настройки > Аудио > Эффекты устройств�
 учётных записей компьютера; удалить его можно из списка установленных приложений в параметрах
 Windows. При удалении убираются ярлыки, запись автозапуска той учётной записи, из которой идёт
 удаление, и то, что CrossFX хранит для себя в %LOCALAPPDATA%\CrossFX (значок уведомлений, отметка
-о перезапуске после сбоя и журналы, отчёт о последнем сбое, запись о проверке обновлений, запись о
-громкости, которую CrossFX оставил на устройстве FxSound, недописанные временные файлы). Остаются
-ваши настройки в %APPDATA%\CrossFX, а в %LOCALAPPDATA%\CrossFX — файлы с вашим собственным
-выбором: ключ скрипта для браузера (browser.toml) и запись об устройствах по умолчанию
-(claimed-defaults.toml, fxvad-defaults-done.toml). При обновлении сохраняется всё. Программа
+о перезапуске после сбоя и журналы, отчёт о последнем сбое, запись о проверке обновлений,
+недописанные временные файлы). Остаются ваши настройки в %APPDATA%\CrossFX, а в
+%LOCALAPPDATA%\CrossFX — файлы с вашим собственным выбором: ключ скрипта для браузера (browser.toml),
+запись об устройствах по умолчанию (claimed-defaults.toml, fxvad-defaults-done.toml) и запись об
+уровнях громкости (fxsound-level.toml) на устройстве FxSound и на настоящих устройствах, выровненных
+кнопкой «Выровнять»: по ней устройство, оставленное поднятым, опускается при следующем запуске. При
+обновлении сохраняется всё. Программа
 установки спрашивает, удалять ли и драйвер; .msi удаляет его без вопроса. CrossFX удаляет драйвер,
 только если сам его установил, и никогда не удаляет, пока установлен оригинальный FxSound; если во
 время удаления была запущена программа с именем FxSound.exe, устройство FxSound остаётся: снова

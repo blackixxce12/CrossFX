@@ -411,9 +411,10 @@ function Get-ModeEntry($status, [string]$id) {
 }
 
 # The files left in %LOCALAPPDATA%\CrossFX: an uninstall keeps only the user's own (wave 5's
-# policy: browser.toml, claimed-defaults.toml, fxvad-defaults-done.toml).
+# policy: browser.toml, claimed-defaults.toml, fxvad-defaults-done.toml and, since 1.1.2,
+# fxsound-level.toml, the record by which a device a run left raised is lowered at the next start).
 function Test-LocalFilesAfterUninstall {
-    $kept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.toml')
+    $kept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.toml', 'fxsound-level.toml')
     $left = @()
     if (Test-Path -LiteralPath $CrossFxLocalDir) {
         $left = @(Get-ChildItem -LiteralPath $CrossFxLocalDir -Force | ForEach-Object { $_.Name })

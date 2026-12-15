@@ -519,7 +519,9 @@ CrossFX запущен в режиме драйвера. Claude открывае
   `Edition`, `FxvadBundled`, `FxvadOutcome` нет; пакеты `fxvad.inf` — ровно те, что оставил B6 (пакет
   CrossFX удалён, оставленный B6 остаётся); устройства по умолчанию — как перед установкой; в
   `%LOCALAPPDATA%\CrossFX` остаются только файлы пользователя (`browser.toml`, `claimed-defaults.toml`,
-  `fxvad-defaults-done.toml`): так решено в 1.1.0, остальные файлы CrossFX удалены.
+  `fxvad-defaults-done.toml`) и, с 1.1.2, запись об уровнях громкости (`fxsound-level.toml`): по ней
+  CrossFX при следующем запуске опускает устройство, оставленное поднятым. Остальные файлы CrossFX
+  удалены.
 
 ### C4 · `.msi` с драйвером: T-M1 и T-M6
 

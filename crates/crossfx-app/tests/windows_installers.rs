@@ -1573,7 +1573,7 @@ fn the_legs_run_the_elevated_plan_the_adoption_and_a_helper_that_does_not_start(
 /// The files CrossFX writes into `%LOCALAPPDATA%\CrossFX` (`Settings::local_dir()`), each with the
 /// constant that names it in the code, and what a real uninstall does with it (wave 5,
 /// uninstall-local-files): CrossFX's own files go, the files that record the user's choices stay.
-const LOCAL_REMOVED: [(&str, &str); 8] = [
+const LOCAL_REMOVED: [(&str, &str); 7] = [
     ("notification.png", "crates/crossfx-app/src/win/toast.rs"),
     ("guard-restart.toml", "crates/crossfx-app/src/guard.rs"),
     ("guard.log", "crates/crossfx-app/src/guard.rs"),
@@ -1583,13 +1583,14 @@ const LOCAL_REMOVED: [(&str, &str); 8] = [
         "last-panic-guard.txt",
         "crates/crossfx-app/src/panic_file.rs",
     ),
-    (
-        "fxsound-level.toml",
-        "crates/crossfx-audio/src/wasapi/level.rs",
-    ),
     ("update-check.toml", "crates/crossfx-app/src/updates.rs"),
 ];
-const LOCAL_KEPT: [(&str, &str); 3] = [
+/// What stays: the files that record the user's own choices, and (review C, e15-1)
+/// `fxsound-level.toml`: since 1.1.2 its `levelled` table is the only record by which a real device
+/// that a run left raised (a power cut, a guard that ended with it) is lowered at the next start,
+/// and the user's choice of levelling. The uninstaller lowers nothing, so deleting the file would
+/// leave such a device up for good.
+const LOCAL_KEPT: [(&str, &str); 4] = [
     ("browser.toml", "crates/crossfx-app/src/browser/secrets.rs"),
     (
         "claimed-defaults.toml",
@@ -1598,6 +1599,10 @@ const LOCAL_KEPT: [(&str, &str); 3] = [
     (
         "fxvad-defaults-done.toml",
         "crates/crossfx-audio/src/wasapi/first_defaults.rs",
+    ),
+    (
+        "fxsound-level.toml",
+        "crates/crossfx-audio/src/wasapi/level.rs",
     ),
 ];
 /// CrossFX's scratch files in the same folder (fix round 1 of wave 5, pa2): a write that is killed

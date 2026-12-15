@@ -732,11 +732,12 @@ Uninstalling asks the helper to `remove`: the setup program asks one question af
 `FxSound.exe` running at that moment (exit 9) leaves the device in place.
 
 Uninstalling removes what CrossFX keeps for itself in `%LOCALAPPDATA%\CrossFX` (the notifications'
-icon, the crash guard's restart mark and logs, the last crash report, the level CrossFX left on the
-FxSound device, unfinished temporary files) and keeps what holds the user's own choices: the
-settings in `%APPDATA%\CrossFX`, and in `%LOCALAPPDATA%\CrossFX` the browser script's key
-(`browser.toml`) and the records of the default devices (`claimed-defaults.toml`,
-`fxvad-defaults-done.toml`). An upgrade keeps everything.
+icon, the crash guard's restart mark and logs, the last crash report, unfinished temporary files)
+and keeps what holds the user's own choices: the settings in `%APPDATA%\CrossFX`, and in
+`%LOCALAPPDATA%\CrossFX` the browser script's key (`browser.toml`), the records of the default
+devices (`claimed-defaults.toml`, `fxvad-defaults-done.toml`) and the record of the levels CrossFX
+left on the FxSound device and on the real devices you levelled (`fxsound-level.toml`), by which a
+device left raised is lowered at the next start. An upgrade keeps everything.
 
 **The setup program's own choices** are three tasks of `crossfx.iss` in a group of their own,
 "Shortcuts and start-up", above the driver's: `startmenuicon` (ticked), `desktopicon` and
