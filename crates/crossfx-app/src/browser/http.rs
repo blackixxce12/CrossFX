@@ -165,6 +165,22 @@ fn head_end(bytes: &[u8], from: usize) -> Option<usize> {
     })
 }
 
+/// Whether the head names an `X-CrossFX-Key` header: the lines and the name [`parse`] reads, found
+/// without a copy, so that a refused request still costs none. Only whether the header is there
+/// is told, never whether its value is the key (that is the API's check, in constant time).
+#[must_use]
+pub fn carries_key(head: &[u8]) -> bool {
+    head.split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .any(|line| {
+            line.iter()
+                .position(|&byte| byte == b':')
+                .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(b"x-crossfx-key"))
+        })
+}
+
 /// Parse one head.
 ///
 /// # Errors
@@ -654,6 +670,54 @@ mod tests {
         assert!(!lower.contains("set-cookie"));
         let empty = String::from_utf8(Response::empty(404).to_bytes()).unwrap();
         assert!(empty.contains("Content-Length: 0\r\n") && empty.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn the_key_header_is_found_where_the_parser_would_read_it() {
+        let with = |head: &str| carries_key(head.as_bytes());
+        assert!(with(
+            "GET / HTTP/1.1\r\nHost: h\r\nX-CrossFX-Key: k\r\n\r\n"
+        ));
+        assert!(with("GET / HTTP/1.1\r\nhost: h\r\nx-crossfx-key:k\r\n\r\n"));
+        assert!(with("GET / HTTP/1.1\nHOST: h\nX-CROSSFX-KEY: \n\n"));
+        // Whatever the value, even none: the key is the API's to judge.
+        assert!(with("GET / HTTP/1.1\r\nHost: h\r\nX-CrossFX-Key:\r\n\r\n"));
+        assert!(!with("GET / HTTP/1.1\r\nHost: h\r\n\r\n"));
+        assert!(!with(""));
+        // The name is the whole text before the colon: no longer, shorter or spaced name is it.
+        assert!(!with(
+            "GET / HTTP/1.1\r\nHost: h\r\nX-CrossFX-Keys: k\r\n\r\n"
+        ));
+        assert!(!with(
+            "GET / HTTP/1.1\r\nHost: h\r\nX-CrossFX-Ke: k\r\n\r\n"
+        ));
+        assert!(!with(
+            "GET / HTTP/1.1\r\nHost: h\r\nX-CrossFX-Key : k\r\n\r\n"
+        ));
+        assert!(!with(
+            "GET / HTTP/1.1\r\nHost: h\r\nY-X-CrossFX-Key: k\r\n\r\n"
+        ));
+        // Not in the request line, not in another header's value, not after the blank line.
+        assert!(!with("GET /x-crossfx-key: HTTP/1.1\r\nHost: h\r\n\r\n"));
+        assert!(!with(
+            "GET / HTTP/1.1\r\nHost: h\r\nCookie: x-crossfx-key: k\r\n\r\n"
+        ));
+        assert!(!with(
+            "GET / HTTP/1.1\r\nHost: h\r\n\r\nX-CrossFX-Key: k\r\n\r\n"
+        ));
+    }
+
+    #[test]
+    fn what_the_parser_reads_as_the_key_is_what_the_scan_finds() {
+        for head in [
+            "GET / HTTP/1.1\r\nHost: h\r\nX-CrossFX-Key: k\r\n\r\n",
+            "GET / HTTP/1.1\r\nx-crossfx-key: k\r\nHost: h\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: h\r\nCookie: x-crossfx-key: k\r\n\r\n",
+        ] {
+            let parsed = parse(head.as_bytes()).unwrap();
+            assert_eq!(carries_key(head.as_bytes()), parsed.key.is_some(), "{head}");
+        }
     }
 
     #[test]
