@@ -1,10 +1,11 @@
 //! The FxSound driver's first defaults and the coexistence rules against the fake system (the
 //! driver design §4.5 and §4.7): T-U6's arrival rows, T-U32's one-shot rows, T-U23 (the console
 //! rule and the hand-over mutex, its squatting cases included), the fight guard and T-U24 (the
-//! probable-processor hint). Nothing here touches the machine: no default is written, no mutex
-//! made, no session read.
+//! probable-processor hint, and the stand-aside for a processor only on the user's word, 1.1.5).
+//! Nothing here touches the machine: no default is written, no mutex made, no session read.
 
 use crossfx_core::fxvad::{DefaultsBefore, DefaultsRestore, Record};
+use crossfx_core::messages::AsideEnd;
 
 use super::super::driver::tests::{
     OURS, RECORD_ID, our_devnode, our_fxsound, our_record, setup_install, their_devnode,
@@ -798,10 +799,11 @@ fn moves_spread_out_or_in_the_cable_mode_are_no_fight() {
 }
 
 /// A program playing both to the FxSound device and to the real device is a probable processor:
-/// said once per name, and nothing done on it alone. The user's "Step aside" stands the lane aside
-/// for it while it is there, and the lane takes over once it has gone.
+/// asked about once per name, and nothing done on it alone. The user's "Step aside" stands the lane
+/// aside for it, with N8 naming it — and the stand-aside outlasts its pauses and a stream it opens
+/// anew, for as long as it runs (1.1.5: d4-1 can no longer happen).
 #[test]
-fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
+fn a_probable_processor_is_stood_aside_for_only_on_the_user_s_word_and_while_it_runs() {
     let mut h = harness();
     h.start();
     h.fake().playing.insert(fxsound().id, vec![42, 7]);
@@ -809,14 +811,7 @@ fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
     h.fake().names.insert(42, "Sonar.exe".to_owned());
     h.fake().names.insert(7, "chrome.exe".to_owned());
     h.forget();
-    let device = h
-        .engine
-        .lanes
-        .output
-        .virtual_device
-        .as_ref()
-        .map(|device| device.name.clone())
-        .expect("on the FxSound device");
+    let device = fxsound_name(&h);
     h.event(Event::Session(fxsound().id));
     h.event(Event::Session(fxsound().id));
     beats(&mut h, 14);
@@ -829,7 +824,7 @@ fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
         hints,
         [AudioToUi::ProbableProcessor {
             name: "Sonar.exe".to_owned(),
-            device,
+            device: device.clone(),
         }],
         "once, and only for the one on both devices"
     );
@@ -842,13 +837,224 @@ fn a_probable_processor_is_only_named_until_the_user_says_step_aside() {
     assert!(output_stream(&h).is_some(), "the hint alone moves nothing");
     h.send(UiToAudio::StepAsideFor("sonar.EXE".to_owned()));
     assert_eq!(output_stream(&h), None);
-    assert!(errors(&h.messages()).contains(&AudioError::SteppedAsideForAnotherProgram.to_string()));
+    let messages = h.messages();
+    let at = messages
+        .iter()
+        .position(|message| {
+            matches!(message, AudioToUi::Error { message, .. }
+                if *message == AudioError::SteppedAsideForProcessor.to_string())
+        })
+        .expect("N8 of a processor");
+    assert_eq!(
+        messages[at - 1],
+        AudioToUi::TroubleDevices {
+            direction: OUT,
+            device: Some(device),
+            given_back_to: None,
+            program: Some("sonar.EXE".to_owned()),
+        },
+        "N8 names the program and the FxSound device"
+    );
+    // Its pause: nobody plays at all, for long.
     h.fake().playing.clear();
-    // Gone for a whole look (review C, d4-1).
-    h.tick(ORIGINAL_EVERY);
-    h.tick(ORIGINAL_EVERY);
+    beats(&mut h, 120);
+    assert_eq!(output_stream(&h), None, "a pause ends nothing");
+    // It resumes, and opens its streams anew a beat apart: nothing is heard twice meanwhile.
+    h.fake().playing.insert(fxsound().id, vec![7]);
+    h.event(Event::Session(fxsound().id));
+    h.tick(Duration::from_millis(400));
+    h.fake().playing.insert(speakers().id, vec![42]);
+    beats(&mut h, 30);
+    assert_eq!(output_stream(&h), None);
+    assert!(
+        matches!(
+            h.engine.lanes.output.aside,
+            Some(coexist::Aside::Processor(_))
+        ),
+        "still aside"
+    );
+    assert!(aside_ends(&h).is_empty());
+}
+
+/// A known processor — one the user let process the sound before, kept in the settings — is asked
+/// about at its first look, and never stood aside for without the user's word (1.1.5).
+#[test]
+fn a_known_processor_is_asked_about_at_once_and_not_stood_aside_for() {
+    let mut h = harness_with(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            known_processors: vec!["SONAR.exe".to_owned()],
+            ..StartOptions::default()
+        },
+    );
+    h.start();
+    assert!(output_stream(&h).is_some());
+    h.forget();
+    plays_to_both(&mut h, true);
+    assert_eq!(processor_news(&h), ["+Sonar.exe"], "at the first look");
+    beats(&mut h, 60);
+    assert_eq!(processor_news(&h), Vec::<String>::new(), "once");
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    assert_eq!(h.engine.lanes.output.aside, None);
+    assert!(
+        !errors(&h.messages()).contains(&AudioError::SteppedAsideForProcessor.to_string()),
+        "no N8 without the user's word"
+    );
+}
+
+/// The program stood aside for closes: CrossFX processes again and says so, and the program, back,
+/// is asked about afresh, at once — the count of the run begun anew.
+#[test]
+fn a_stand_aside_ends_when_its_program_closes_and_the_program_back_is_asked_about_again() {
+    let mut h = harness();
+    h.start();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    h.forget();
+    // It closes, but the process list cannot be read: nothing ends on it.
+    h.fake().processes_unknown = true;
+    h.fake().names.clear();
+    h.fake().playing.clear();
+    beats(&mut h, 10);
+    assert_eq!(output_stream(&h), None);
+    h.fake().processes_unknown = false;
+    beats(&mut h, 3);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(
+        aside_ends(&h),
+        [AudioToUi::StepAsideEnded {
+            name: "Sonar.exe".to_owned(),
+            device: fxsound_name(&h),
+            why: AsideEnd::Closed,
+        }]
+    );
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    // Twice more in this run, at once each time: it is known now.
+    for _ in 0..2 {
+        h.forget();
+        plays_to_both(&mut h, true);
+        assert_eq!(processor_news(&h), ["+Sonar.exe"]);
+        h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+        assert_eq!(output_stream(&h), None);
+        h.fake().names.clear();
+        h.fake().playing.clear();
+        beats(&mut h, 3);
+        h.tick(SUPERVISOR_PERIOD);
+        assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    }
+}
+
+/// Rule 5 (the owner's answer of 2026-12-16): the program runs, but plays nothing to the real
+/// device while others play to the FxSound device — after four seconds of it CrossFX processes
+/// again by itself and says so; and asks again once the program plays to both once more.
+#[test]
+fn a_program_that_processes_nothing_for_four_seconds_ends_the_stand_aside() {
+    let mut h = harness();
+    h.start();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    h.forget();
+    // A browser plays to the FxSound device; the program puts nothing on the speakers.
+    h.fake().names.insert(7, "chrome.exe".to_owned());
+    h.fake().playing.insert(fxsound().id, vec![7]);
+    h.fake().playing.insert(speakers().id, Vec::new());
+    h.event(Event::Session(fxsound().id));
+    beats(&mut h, 3);
+    assert_eq!(output_stream(&h), None, "under four seconds");
+    // It comes back in time: the count starts over.
+    h.fake().playing.insert(speakers().id, vec![42]);
+    beats(&mut h, 2);
+    h.fake().playing.insert(speakers().id, Vec::new());
+    beats(&mut h, 3);
+    assert_eq!(output_stream(&h), None, "under four seconds again");
+    assert!(aside_ends(&h).is_empty());
+    beats(&mut h, 3);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(
+        aside_ends(&h),
+        [AudioToUi::StepAsideEnded {
+            name: "Sonar.exe".to_owned(),
+            device: fxsound_name(&h),
+            why: AsideEnd::NotProcessing,
+        }]
+    );
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    beats(&mut h, 30);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    assert_eq!(
+        processor_news(&h),
+        Vec::<String>::new(),
+        "it plays to one only"
+    );
+    // It processes again: asked at once, never stood aside for by itself.
+    h.fake().playing.insert(fxsound().id, vec![7, 42]);
+    h.fake().playing.insert(speakers().id, vec![42]);
+    beats(&mut h, 2);
+    assert_eq!(processor_news(&h), ["+Sonar.exe"]);
+    assert_eq!(h.engine.lanes.output.aside, None);
+}
+
+/// "Process in CrossFX again": the lane processes at once, and the program is not asked about while
+/// it runs — however it plays —; closed and started again, it is asked about at once.
+#[test]
+fn process_again_ends_the_stand_aside_and_mutes_the_question_until_the_program_closes() {
+    let mut h = harness();
+    h.start();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    h.forget();
+    h.send(UiToAudio::ProcessAgain);
     h.tick(SUPERVISOR_PERIOD);
     assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    assert!(
+        aside_ends(&h).is_empty(),
+        "the user's own word: nothing to say"
+    );
+    beats(&mut h, 60);
+    plays_to_both(&mut h, false);
+    beats(&mut h, 6);
+    plays_to_both(&mut h, true);
+    beats(&mut h, 60);
+    assert_eq!(
+        processor_news(&h),
+        Vec::<String>::new(),
+        "not while it runs"
+    );
+    // It closes, and starts again.
+    h.fake().names.clear();
+    h.fake().playing.clear();
+    beats(&mut h, 3);
+    plays_to_both(&mut h, true);
+    beats(&mut h, 2);
+    assert_eq!(processor_news(&h), ["+Sonar.exe"]);
+    assert!(output_stream(&h).is_some());
+    // Nor does the button do anything without a stand-aside of its own, the fight guard's
+    // included.
+    h.send(UiToAudio::ProcessAgain);
+    assert!(output_stream(&h).is_some());
+}
+
+/// The user's word for a program that has closed meanwhile does nothing.
+#[test]
+fn step_aside_for_a_program_closed_meanwhile_does_nothing() {
+    let mut h = harness();
+    h.start();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    h.fake().names.clear();
+    h.fake().playing.clear();
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    assert_eq!(h.engine.lanes.output.aside, None);
 }
 
 /// `seconds` of the engine's beat.
@@ -868,6 +1074,25 @@ fn processor_news(h: &Harness) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// How the stand-asides for a program ended, as the application was told.
+fn aside_ends(h: &Harness) -> Vec<AudioToUi> {
+    h.messages()
+        .into_iter()
+        .filter(|message| matches!(message, AudioToUi::StepAsideEnded { .. }))
+        .collect()
+}
+
+/// The FxSound device's name, as the lane knows it.
+fn fxsound_name(h: &Harness) -> String {
+    h.engine
+        .lanes
+        .output
+        .virtual_device
+        .as_ref()
+        .map(|device| device.name.clone())
+        .expect("on the FxSound device")
 }
 
 /// One program starts or stops playing both to the FxSound device and to the speakers.
@@ -956,107 +1181,6 @@ fn a_named_program_is_gone_once_the_lane_leaves_the_fxsound_device() {
     assert_eq!(processor_news(&h), ["-Sonar.exe"]);
 }
 
-/// A name on the known-processors list has the lane stand aside at once.
-#[test]
-fn a_known_processor_has_the_lane_stand_aside_at_once() {
-    let mut h = harness_with(
-        vec![speakers(), fxsound(), microphone()],
-        all_roles(&speakers().id),
-        all_roles(&microphone().id),
-        &StartOptions {
-            known_processors: vec!["SONAR.exe".to_owned()],
-            ..StartOptions::default()
-        },
-    );
-    h.start();
-    assert!(output_stream(&h).is_some());
-    h.fake().playing.insert(fxsound().id, vec![42]);
-    h.fake().playing.insert(speakers().id, vec![42]);
-    h.fake().names.insert(42, "Sonar.exe".to_owned());
-    h.event(Event::Session(fxsound().id));
-    assert_eq!(output_stream(&h), None);
-    assert!(
-        !h.messages()
-            .iter()
-            .any(|message| matches!(message, AudioToUi::ProbableProcessor { .. })),
-        "a known one is not asked about"
-    );
-}
-
-/// A known processor that opens its stream anew is missing for a moment, and the lane stays aside
-/// through it rather than render beside it to the same device (review C, d4-1); once it has been
-/// gone for a whole look, the lane takes over.
-#[test]
-fn a_stand_aside_outlasts_a_known_processor_missing_for_a_moment() {
-    let mut h = harness_with(
-        vec![speakers(), fxsound(), microphone()],
-        all_roles(&speakers().id),
-        all_roles(&microphone().id),
-        &StartOptions {
-            known_processors: vec!["SONAR.exe".to_owned()],
-            ..StartOptions::default()
-        },
-    );
-    h.start();
-    plays_to_both(&mut h, true);
-    assert_eq!(output_stream(&h), None);
-    beats(&mut h, 3);
-    plays_to_both(&mut h, false);
-    h.tick(Duration::from_millis(400));
-    h.tick(SUPERVISOR_PERIOD);
-    assert_eq!(output_stream(&h), None, "missing for a moment");
-    assert!(h.engine.lanes.output.aside.is_some());
-    plays_to_both(&mut h, true);
-    beats(&mut h, 10);
-    assert_eq!(output_stream(&h), None);
-    plays_to_both(&mut h, false);
-    beats(&mut h, 2 * ORIGINAL_EVERY.as_secs() + 1);
-    h.tick(SUPERVISOR_PERIOD);
-    assert_eq!(h.engine.lanes.output.aside, None);
-    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
-}
-
-/// A known processor idle for long has the lane take over; when the sound resumes, it opens its
-/// stream to the real device a moment after the session on the FxSound device, where no session is
-/// heard, and the lane stands aside again on the next beats rather than render beside it until the
-/// next look (review C, d4-1).
-#[test]
-fn a_known_processor_resuming_after_the_lane_took_over_is_stood_aside_for_on_the_next_beats() {
-    let mut h = harness_with(
-        vec![speakers(), fxsound(), microphone()],
-        all_roles(&speakers().id),
-        all_roles(&microphone().id),
-        &StartOptions {
-            known_processors: vec!["SONAR.exe".to_owned()],
-            ..StartOptions::default()
-        },
-    );
-    h.start();
-    plays_to_both(&mut h, true);
-    assert_eq!(output_stream(&h), None);
-    plays_to_both(&mut h, false);
-    for _ in 0..50 {
-        if h.engine.lanes.output.aside.is_none() {
-            break;
-        }
-        h.tick(SUPERVISOR_PERIOD);
-    }
-    assert_eq!(h.engine.lanes.output.aside, None, "idle for long");
-    h.tick(SUPERVISOR_PERIOD);
-    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
-    // The music resumes on the FxSound device; the processor follows on the speakers.
-    h.fake().playing.insert(fxsound().id, vec![7]);
-    h.fake().playing.insert(speakers().id, Vec::new());
-    h.event(Event::Session(fxsound().id));
-    h.fake().playing.insert(fxsound().id, vec![7, 42]);
-    h.fake().playing.insert(speakers().id, vec![42]);
-    for _ in 0..3 {
-        h.tick(SUPERVISOR_PERIOD);
-    }
-    assert!(h.engine.lanes.output.aside.is_some());
-    assert_eq!(output_stream(&h), None);
-}
-
 /// The record's devnode in these fixtures, for the readers of `OURS`.
 #[test]
 fn the_fixtures_record_names_crossfx_s_devnode() {
@@ -1102,7 +1226,7 @@ fn a_stand_aside_for_another_program_ends_on_the_cable() {
     h.tick(ORIGINAL_EVERY);
     h.tick(SUPERVISOR_PERIOD);
     assert!(
-        !errors(&h.messages()).contains(&AudioError::SteppedAsideForAnotherProgram.to_string()),
+        !errors(&h.messages()).contains(&AudioError::SteppedAsideForProcessor.to_string()),
         "no N8 on the cable"
     );
 

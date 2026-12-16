@@ -601,8 +601,10 @@ pub struct Settings {
     /// notice N10's "Step aside"): executables that play both to the FxSound device CrossFX's
     /// output lane captures and to the real device, and so may process that device's sound
     /// themselves. The engine's known-processors list starts with them
-    /// (`crossfx_audio::StartOptions::known_processors`), so the stand-aside is immediate. Read
-    /// without ever failing, written only when there are any. Linux keeps and ignores it.
+    /// (`crossfx_audio::StartOptions::known_processors`), so that they are asked about at once;
+    /// since 1.1.5 CrossFX never stands aside for one without the user's word, and 1.1.4 reads the
+    /// same list as before. Read without ever failing, written only when there are any. Linux
+    /// keeps and ignores it.
     #[serde(
         default,
         deserialize_with = "crate::audio_mode::serde_fields::names",

@@ -1138,11 +1138,17 @@ pub enum UiToAudio {
     SetAudioMode(crate::AudioMode),
     /// The user's answer to a probable other processor of the FxSound device (Windows only; the
     /// driver design §4.7, notice N10's "Step aside for `<name>`"): `name`, the executable
-    /// [`AudioToUi::ProbableProcessor`] named, joins the engine's known-processors list, and the
-    /// output lane stands aside for it while it plays both to the FxSound device and to the real
-    /// device. The app keeps the name with its settings, for the next start's list. Linux takes it
-    /// and ignores it.
+    /// [`AudioToUi::ProbableProcessor`] named, joins the engine's known-processors list — which only
+    /// has it asked about at once next time — and the output lane stands aside for it for as long as
+    /// a process of that name runs (1.1.5: CrossFX never stands aside for one by itself). The end
+    /// of it is [`AudioToUi::StepAsideEnded`], or the user's [`UiToAudio::ProcessAgain`]. The app
+    /// keeps the name with its settings, for the next start's list. Linux takes it and ignores it.
     StepAsideFor(String),
+    /// "Process in CrossFX again" (Windows only; notice N8 of a program stood aside for at the
+    /// user's word): the output lane's stand-aside for that program ends, and the program is not
+    /// asked about again until it has closed. Nothing happens without such a stand-aside. Linux
+    /// takes it and ignores it.
+    ProcessAgain,
     /// Look once a second whether a known web browser can be heard through CrossFX
     /// ([`crate::browsers`]), or stop looking: asked while no browser script says anything.
     /// Answered with [`AudioToUi::BrowserAudible`], the first look's answer whatever it is.
@@ -1239,13 +1245,24 @@ pub enum AudioToUi {
     /// A process other than CrossFX plays both to the FxSound device the output lane captures and
     /// to the lane's real device, and may be processing that device's sound itself (Windows only;
     /// the driver design §4.7, notice N10): `name` is its executable, `device` the FxSound device's
-    /// name. Sent once the process has done so for ten seconds, at most twice per name in a run, the
-    /// second time only after [`AudioToUi::ProcessorGone`]; nothing is done on it alone — the answer
-    /// is [`UiToAudio::StepAsideFor`].
+    /// name. Sent once the process has done so for ten seconds — at once for one on the
+    /// known-processors list, which the user let process the sound before —, at most twice per
+    /// name in a run, the second time only after [`AudioToUi::ProcessorGone`] (a stand-aside for it
+    /// that ended begins the count anew); nothing is done on it alone — the answer is
+    /// [`UiToAudio::StepAsideFor`]. Never for a program the user took the processing back from
+    /// ([`UiToAudio::ProcessAgain`]) while it still runs.
     ProbableProcessor { name: String, device: String },
     /// The process `name` of an [`AudioToUi::ProbableProcessor`] ended, or no longer plays to both
     /// devices, or the output lane has left the FxSound device: the hint is void.
     ProcessorGone { name: String },
+    /// The output lane's stand-aside for the program `name`, which the user let process the sound
+    /// of the FxSound device `device` ([`UiToAudio::StepAsideFor`]), ended by itself, and CrossFX
+    /// processes it again (Windows only): `why` says how.
+    StepAsideEnded {
+        name: String,
+        device: String,
+        why: AsideEnd,
+    },
     /// Whether a known web browser can be heard through CrossFX, sent when it changes while
     /// [`UiToAudio::WatchBrowsers`] asks. A browser that records from a microphone is in a call and
     /// does not count. On Linux a stream that runs counts, its level not being known.
@@ -1256,11 +1273,14 @@ pub enum AudioToUi {
     /// is held in exclusive mode or stands aside for another user's session, and only with it.
     /// `device` is the device held, or the one the other session uses; `given_back_to` the real
     /// device the sound went back to (N1). `None` where the engine knows no name (a device gone
-    /// meanwhile): the notice then keeps its wording without one. Nothing of it is kept.
+    /// meanwhile): the notice then keeps its wording without one. Nothing of it is kept. Sent too
+    /// before the error that the output lane stands aside for a program at the user's word (N8 of
+    /// a processor): `device` is the FxSound device, `program` the program.
     TroubleDevices {
         direction: DeviceDirection,
         device: Option<String>,
         given_back_to: Option<String>,
+        program: Option<String>,
     },
     /// The real device the output lane plays to from its virtual device: its mute and slider, the
     /// silence to tell of ([`crate::silent_output`]) and whether its level is low
@@ -1279,6 +1299,18 @@ pub enum AudioToUi {
     /// lanes stand on ([`crate::enhancers`]; Windows only). Sent whenever either changes, and when a
     /// read that was asked for is back.
     DeviceEffects(crate::enhancers::DeviceEffects),
+}
+
+/// How a stand-aside for a program the user let process the FxSound device's sound ended by
+/// itself ([`AudioToUi::StepAsideEnded`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsideEnd {
+    /// No process of that name runs any more.
+    Closed,
+    /// It runs, but other programs have played to the FxSound device for four seconds while it
+    /// played nothing to the real device: it processes nothing, and without CrossFX nothing would
+    /// be heard (the owner's answer of 2026-12-16).
+    NotProcessing,
 }
 
 /// What the endpoint of the input lane's microphone says ([`AudioToUi::Microphone`]).

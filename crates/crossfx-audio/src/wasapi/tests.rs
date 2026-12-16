@@ -134,8 +134,11 @@ struct Fake {
     user_sid: Option<String>,
     /// The `RecordId` the done-mark names.
     done: Option<String>,
-    /// The processes' executable names ([`System::process_name`]).
+    /// The processes' executable names ([`System::process_name`]): the processes that run
+    /// ([`System::running`]).
     names: HashMap<u32, String>,
+    /// The process list cannot be read ([`System::running`] `None`).
+    processes_unknown: bool,
     /// The endpoints' master volume scalars ([`System::endpoint_scalar`]): none read by default.
     scalars: HashMap<String, f32>,
     /// The volume writes the engine made, in order.
@@ -624,6 +627,10 @@ impl System for Fake {
         self.names.get(&pid).cloned()
     }
 
+    fn running(&mut self) -> Option<Vec<String>> {
+        (!self.processes_unknown).then(|| self.names.values().cloned().collect())
+    }
+
     fn endpoint_scalar(&mut self, id: &str) -> Option<f32> {
         self.scalars.get(id).copied()
     }
@@ -785,6 +792,7 @@ fn harness_kept(
         user_sid: Some(OWNER_SID.to_owned()),
         done: None,
         names: HashMap::new(),
+        processes_unknown: false,
         scalars: HashMap::new(),
         scalar_writes: Vec::new(),
         levels: level::Levels::default(),
@@ -7086,6 +7094,7 @@ fn an_exclusive_hold_names_its_devices_just_before_its_error() {
                     direction,
                     device,
                     given_back_to,
+                    ..
                 } if *direction == OUT => Some((device.clone(), given_back_to.clone())),
                 _ => None,
             })
