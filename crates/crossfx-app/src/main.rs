@@ -433,7 +433,16 @@ fn main() -> eframe::Result<()> {
     let _ = app.take_tray_refresh();
 
     let (tray_tx, tray_rx) = crossbeam_channel::unbounded();
-    let tray = match tray::spawn(app.tray_state(), WakingSender::new(tray_tx, waker.clone())) {
+    let tray_tx = WakingSender::new(tray_tx, waker.clone());
+    // A click on a toast that asks something of the window (N10) opens it, as the tray's Open.
+    #[cfg(windows)]
+    {
+        let tray_tx = tray_tx.clone();
+        crossfx_app::win::toast::set_window_opener(move || {
+            let _ = tray_tx.send(TrayCommand::Open);
+        });
+    }
+    let tray = match tray::spawn(app.tray_state(), tray_tx) {
         Ok(handle) => Some(handle),
         Err(err) => {
             log::warn!("no system tray: {err}");

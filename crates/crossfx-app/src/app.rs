@@ -1385,18 +1385,23 @@ impl App {
             AudioToUi::AudioMode(resolution) => self.adopt_audio_mode(resolution),
             // A probable other processor of the FxSound device (Windows; the driver design §4.7):
             // notice N10 with its "Step aside" button, which sends `UiToAudio::StepAsideFor` and
-            // keeps the name in the settings; nothing is done on the hint alone.
+            // keeps the name in the settings; nothing is done on the question alone.
             AudioToUi::ProbableProcessor { name, device } => {
                 self.probable_processor(name, device);
             }
             AudioToUi::ProcessorGone { name } => self.processor_gone(&name),
+            // The stand-aside for a program the user chose ended by itself: said in the window.
+            AudioToUi::StepAsideEnded { name, device, why } => {
+                self.step_aside_ended(name, device, why);
+            }
             AudioToUi::BrowserAudible(audible) => self.browser_audible(audible),
             // The devices the lane's next error names (N1–N3, N9; the driver design rev 2 §4.9).
             AudioToUi::TroubleDevices {
                 direction,
                 device,
                 given_back_to,
-            } => self.trouble_devices(direction, device, given_back_to),
+                program,
+            } => self.trouble_devices(direction, device, given_back_to, program),
             AudioToUi::RealOutput(output) => self.real_output_heard(output),
             AudioToUi::Microphone(facts) => self.microphone_facts = facts,
             AudioToUi::Levelled { label, outcome } => {
@@ -1812,6 +1817,7 @@ impl App {
             UiAction::OpenNoticeLink(NoticeLink::StepAside(name)) => {
                 self.step_aside_for_the_processor(name);
             }
+            UiAction::OpenNoticeLink(NoticeLink::ProcessAgain) => self.process_in_crossfx_again(),
             UiAction::OpenNoticeLink(NoticeLink::NewRelease) => self.open_new_release(),
             UiAction::OpenNoticeLink(NoticeLink::Level(device)) => self.level_output(device),
             UiAction::OpenNoticeLink(NoticeLink::LeaveQuiet(device)) => self.leave_quiet(device),
@@ -4885,7 +4891,8 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         want_default: settings.power,
         output_enabled: settings.lane_enabled(DeviceDirection::Output),
         audio_mode: settings.audio_mode.clone(),
-        // The programs notice N10's answers named: stood aside for at once.
+        // The programs notice N10's answers named: asked about at once (never stood aside for
+        // without the user's word, 1.1.5).
         known_processors: settings.known_processors.clone(),
         output_device: saved(DeviceDirection::Output),
         input_device: saved(DeviceDirection::Input),
@@ -5006,6 +5013,7 @@ fn engine_error_notice(message: &str) -> String {
         // the FxSound device, has the device — N8 and N9, raised before this; the same fallback.
         || is(AudioError::SteppedAsideForAnotherSession)
         || is(AudioError::SteppedAsideForAnotherProgram)
+        || is(AudioError::SteppedAsideForProcessor)
     {
         "The audio device is unavailable"
     } else if message.starts_with(unavailable.trim_end()) {
@@ -9200,6 +9208,10 @@ mod tests {
             ),
             (
                 AudioError::SteppedAsideForAnotherProgram,
+                "The audio device is unavailable",
+            ),
+            (
+                AudioError::SteppedAsideForProcessor,
                 "The audio device is unavailable",
             ),
             (

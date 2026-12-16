@@ -1,6 +1,7 @@
 //! The driver's app surface (W7): the loss rule of N4 and N5 (T-U28's 1.1.0 rows), the notices of
-//! the engine's lane errors (N1–N3, N8, N9) and their persisting state, N6's hint, N10's answer,
-//! N11 and the tray's line.
+//! the engine's lane errors (N1–N3, N8, N9) and their persisting state, N6's hint, N10's answer
+//! and its desktop notification, N8 of a processor and the end of its stand-aside, N11 and the
+//! tray's line.
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{
@@ -935,6 +936,7 @@ fn names(device: Option<&str>, given_back_to: Option<&str>) -> TroubleNames {
     TroubleNames {
         device: device.map(str::to_owned),
         given_back_to: given_back_to.map(str::to_owned),
+        program: None,
     }
 }
 
@@ -1020,6 +1022,7 @@ fn the_engines_device_names_reach_the_notices_and_stand_with_them() {
         direction: DeviceDirection::Output,
         device: Some(fxsound.to_owned()),
         given_back_to: Some(speakers.to_owned()),
+        program: None,
     });
     app.receive(AudioToUi::Error {
         direction: Some(DeviceDirection::Output),
@@ -1046,6 +1049,7 @@ fn the_engines_device_names_reach_the_notices_and_stand_with_them() {
         direction: DeviceDirection::Input,
         device: Some("Microphone (fifine)".to_owned()),
         given_back_to: None,
+        program: None,
     });
     app.receive(AudioToUi::Error {
         direction: Some(DeviceDirection::Input),
@@ -1062,6 +1066,7 @@ fn the_engines_device_names_reach_the_notices_and_stand_with_them() {
         direction: DeviceDirection::Output,
         device: Some(fxsound.to_owned()),
         given_back_to: None,
+        program: None,
     });
     app.receive(AudioToUi::Error {
         direction: Some(DeviceDirection::Output),
@@ -1073,6 +1078,7 @@ fn the_engines_device_names_reach_the_notices_and_stand_with_them() {
         direction: DeviceDirection::Output,
         device: None,
         given_back_to: None,
+        program: None,
     });
     app.receive(AudioToUi::Error {
         direction: Some(DeviceDirection::Output),
@@ -1170,12 +1176,186 @@ fn n10_goes_by_itself_once_the_program_has_gone_and_is_forgotten_unseen() {
     app.receive(gone("Other.exe"));
     app.poll_audio();
     assert_eq!(app.state.notification.as_deref(), Some(sonar.as_str()));
-    // Answered: not asked again in this run, whatever the engine says.
+    // Dismissed: down, nothing sent; the engine decides whether it asks once more in the run
+    // (after the program had gone), and then it is asked (1.1.5, the design's item 7).
     app.handle(&[UiAction::DismissNotice]);
+    app.poll_audio();
+    assert_eq!(app.state.notification, None);
     app.receive(gone("Sonar.exe"));
     let _ = notices(&mut app);
     app.receive(hint("Sonar.exe"));
-    app.poll_audio();
+    assert_eq!(notices(&mut app), [sonar]);
+}
+
+/// A sink that keeps every desktop notification whole.
+struct Toasts(crossbeam_channel::Sender<crate::notify::Message>);
+
+impl crate::notify::Sink for Toasts {
+    fn deliver(&mut self, message: &crate::notify::Message, _: Option<u32>) -> Option<u32> {
+        let _ = self.0.send(message.clone());
+        Some(1)
+    }
+}
+
+/// An application with an engine whose desktop notifications are read back.
+fn with_toasts() -> (
+    App,
+    FakeEngine,
+    crossbeam_channel::Receiver<crate::notify::Message>,
+) {
+    let (mut app, engine) = with_engine();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    app.notifier = crate::notify::Notifier::with_sink(false, Toasts(tx));
+    (app, engine, rx)
+}
+
+/// What the desktop was sent until now: the notifier's thread delivers, so a marker of the test's
+/// own closes the list.
+fn toasts(app: &App, rx: &crossbeam_channel::Receiver<crate::notify::Message>) -> Vec<String> {
+    let _ = app
+        .notifier
+        .notify(crate::notify::Message::new("-- marker --"));
+    let mut said = Vec::new();
+    while let Ok(message) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        if message.body == "-- marker --" {
+            break;
+        }
+        assert!(
+            message.opens_window,
+            "N10's toast opens the window: {message:?}"
+        );
+        assert!(message.link.is_none());
+        said.push(message.body);
+    }
+    said
+}
+
+/// N10 while the window is out of sight (the owner's answer of 2026-12-16): a desktop
+/// notification as well, once per program in a run, whose click opens the window — where the
+/// question stands. Never while the window is in sight.
+#[test]
+fn n10_out_of_sight_is_a_desktop_notification_once_per_program_in_a_run() {
+    let hint = |name: &str| AudioToUi::ProbableProcessor {
+        name: name.to_owned(),
+        device: "FxSound Speakers".to_owned(),
+    };
+    let gone = |name: &str| AudioToUi::ProcessorGone {
+        name: name.to_owned(),
+    };
+    // In the tray.
+    let (mut app, _engine, rx) = with_toasts();
+    app.receive(hint("Sonar.exe"));
+    assert_eq!(toasts(&app, &rx), [modes::n10_toast("Sonar.exe")]);
+    // Asked again in the run: once is enough for the desktop.
+    app.receive(gone("Sonar.exe"));
+    app.receive(hint("SONAR.exe"));
+    assert_eq!(toasts(&app, &rx), Vec::<String>::new());
+    // Another program has its own.
+    app.receive(hint("Krisp.exe"));
+    assert_eq!(toasts(&app, &rx), [modes::n10_toast("Krisp.exe")]);
+    // The click brings the window up: the question stands there.
+    app.set_window_shown(true);
+    assert_eq!(
+        app.state.notification.as_deref(),
+        Some(modes::n10("Krisp.exe", "FxSound Speakers").as_str())
+    );
+    // In sight: the window alone says it.
+    app.receive(hint("Voicemod.exe"));
+    assert_eq!(toasts(&app, &rx), Vec::<String>::new());
+    // Behind a minimised window: out of sight.
+    let (mut app, _engine, rx) = with_toasts();
+    app.set_window_shown(true);
+    app.set_window_minimised(true);
+    app.receive(hint("Sonar.exe"));
+    assert_eq!(toasts(&app, &rx), [modes::n10_toast("Sonar.exe")]);
+}
+
+/// N8 of a program the user let process the sound: it names the program and the FxSound device,
+/// stands with "Process in CrossFX again", and the tray and the selector say "Stopped: <program>
+/// processes the sound" — until the lane processes again.
+#[test]
+fn n8_of_a_processor_names_it_and_process_again_tells_the_engine() {
+    use crossfx_ui::modes::{Halt, N8_PROCESSOR, STOPPED_PROCESSOR};
+    let (mut app, engine) = with_engine();
+    app.set_window_shown(true);
+    app.receive(AudioToUi::TroubleDevices {
+        direction: DeviceDirection::Output,
+        device: Some("FxSound Speakers".to_owned()),
+        given_back_to: None,
+        program: Some("Sonar.exe".to_owned()),
+    });
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::SteppedAsideForProcessor.to_string(),
+    });
+    let text = tr_args(N8_PROCESSOR, &["Sonar.exe", "FxSound Speakers"]);
+    assert_eq!(notices(&mut app), std::slice::from_ref(&text));
+    assert_eq!(app.state.notice_link, Some(NoticeLink::ProcessAgain));
+    assert_eq!(app.stands_aside(), Some(Aside::Processor));
+    assert_eq!(app.stands_aside_for(), Some("Sonar.exe"));
+    let stopped = tr_args(STOPPED_PROCESSOR, &["Sonar.exe"]);
+    app.state.power = true;
+    assert_eq!(app.tray_trouble().as_deref(), Some(stopped.as_str()));
+    assert_eq!(
+        app.modes_halt(),
+        Some(Halt::Processor("Sonar.exe".to_owned()))
+    );
+    // It stands past its four seconds.
+    let later = std::time::Instant::now() + crossfx_ui::state::NOTICE_LIFETIME;
+    app.poll_audio_at(later);
+    assert_eq!(app.state.notification.as_deref(), Some(text.as_str()));
+    // "Process in CrossFX again": the engine is told; the notice goes down and stays down.
+    let _ = engine.take_sent();
+    app.handle(&[UiAction::OpenNoticeLink(NoticeLink::ProcessAgain)]);
+    assert_eq!(engine.take_sent(), [UiToAudio::ProcessAgain]);
+    app.poll_audio_at(later + crossfx_ui::state::NOTICE_LIFETIME);
     assert_eq!(app.state.notification, None);
+    // The lane processes: nothing stops it any more.
+    processing(&mut app, DeviceDirection::Output);
+    assert_eq!(app.stands_aside(), None);
+    assert_eq!(app.tray_trouble(), None);
+    assert_eq!(app.modes_halt(), None);
+    // Without the names (none heard): the fight guard's wording, still with its own button.
+    let (mut app, _engine) = with_engine();
+    app.receive(AudioToUi::Error {
+        direction: Some(DeviceDirection::Output),
+        message: crossfx_audio::AudioError::SteppedAsideForProcessor.to_string(),
+    });
+    assert_eq!(notices(&mut app), [modes::N8.to_owned()]);
+    assert_eq!(app.state.notice_link, Some(NoticeLink::ProcessAgain));
+}
+
+/// The stand-aside the engine ends by itself is said in the window: the program closed, or it
+/// processes nothing (rule 5) — now with the window in sight, else the first time it is.
+#[test]
+fn a_stand_aside_that_ends_by_itself_is_said_in_the_window() {
+    use crossfx_core::messages::AsideEnd;
+    use crossfx_ui::modes::{PROCESSOR_CLOSED, PROCESSOR_IDLE};
+    let ended = |why| AudioToUi::StepAsideEnded {
+        name: "Sonar.exe".to_owned(),
+        device: "FxSound Speakers".to_owned(),
+        why,
+    };
+    let (mut app, _engine) = with_engine();
+    app.set_window_shown(true);
+    app.receive(ended(AsideEnd::Closed));
+    assert_eq!(
+        notices(&mut app),
+        [tr_args(PROCESSOR_CLOSED, &["Sonar.exe"])]
+    );
+    assert_eq!(app.state.notice_link, None);
+    app.receive(ended(AsideEnd::NotProcessing));
+    assert_eq!(
+        notices(&mut app),
+        [tr_args(PROCESSOR_IDLE, &["Sonar.exe", "FxSound Speakers"])]
+    );
+    // In the tray: kept for the window.
+    let (mut app, _engine) = with_engine();
+    app.receive(ended(AsideEnd::Closed));
     assert!(notices(&mut app).is_empty());
+    app.set_window_shown(true);
+    assert_eq!(
+        notices(&mut app),
+        [tr_args(PROCESSOR_CLOSED, &["Sonar.exe"])]
+    );
 }

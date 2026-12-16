@@ -64,10 +64,14 @@ pub enum NoticeLink {
     /// makes one attempt again (`UiToAudio::Restart`).
     TryAgain,
     /// "Step aside for `<name>`", with notice N10 (the driver design §4.7; rev 2 §4.9, the owner's
-    /// decision of 2026-12-06): CrossFX stands aside for the program the notice names, now and at
-    /// later starts. The payload is that program, as the notice names it: the button shows it
+    /// decision of 2026-12-06): CrossFX stands aside for the program the notice names, for as long
+    /// as it runs (1.1.5). The payload is that program, as the notice names it: the button shows it
     /// ([`step_aside_label`], elided to [`STEP_ASIDE_NAME_CHARS`]) and acts on it.
     StepAside(String),
+    /// "Process in CrossFX again", with notice N8 of a program stood aside for at the user's word
+    /// (1.1.5): CrossFX processes the sound again, and does not ask about that program while it
+    /// runs (`UiToAudio::ProcessAgain`).
+    ProcessAgain,
     /// "Open Windows settings", with the notice that a real device is muted or at 0 %: the page of
     /// the output with this endpoint ID in Windows' settings.
     WindowsSettings(String),
@@ -224,9 +228,8 @@ pub fn step_aside_label(name: &str) -> String {
     }
     tr_args(STEP_ASIDE_FOR, &[&elide_program_name(name)])
 }
-/// What [`STEP_ASIDE_LINK`] does, on hover.
-pub const STEP_ASIDE_NOTE: &str = "CrossFX stops processing the FxSound device while that program \
-                                   plays to it, now and at later starts.";
+/// The button of notice N8 of a program stood aside for at the user's word (1.1.5).
+pub const PROCESS_AGAIN_LINK: &str = "Process in CrossFX again";
 
 /// The link button of the notice that a speed mode was chosen while no browser script has ever
 /// connected (design §5.2, §5.5): shorter than the Browser tab's «Установить скрипт для
@@ -284,6 +287,7 @@ impl NoticeLink {
             Self::CrossfxReleases | Self::NewRelease => tr(CROSSFX_RELEASES_LINK),
             Self::TryAgain => tr(TRY_AGAIN_LINK),
             Self::StepAside(name) => step_aside_label(name),
+            Self::ProcessAgain => tr(PROCESS_AGAIN_LINK),
             Self::WindowsSettings(_) | Self::LevelByHand(_) => tr(OPEN_WINDOWS_SETTINGS),
             Self::DeviceEffects => tr(DEVICE_EFFECTS_BUTTON),
             Self::Level(_) => tr(LEVEL_BUTTON),
@@ -314,9 +318,11 @@ impl NoticeLink {
                 tr(CROSSFX_RELEASES_NOTE)
             }
             Self::TryAgain => tr(TRY_AGAIN_NOTE),
-            Self::StepAside(_) => tr(STEP_ASIDE_NOTE),
             Self::Level(_) => tr(LEVEL_NOTE),
-            Self::WindowsSettings(_)
+            // N10's and N8's own sentences say what these do.
+            Self::StepAside(_)
+            | Self::ProcessAgain
+            | Self::WindowsSettings(_)
             | Self::LevelByHand(_)
             | Self::DeviceEffects
             | Self::LeaveQuiet(_) => return None,
@@ -337,6 +343,7 @@ impl NoticeLink {
             | Self::NewRelease
             | Self::TryAgain
             | Self::StepAside(_)
+            | Self::ProcessAgain
             | Self::WindowsSettings(_)
             | Self::Level(_)
             | Self::LevelByHand(_)

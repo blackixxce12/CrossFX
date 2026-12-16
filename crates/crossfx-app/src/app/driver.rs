@@ -6,8 +6,10 @@
 //! - **N1–N3** (another application's exclusive use, §4.6) and **N8**, **N9** (§4.7, another
 //!   program or another session's CrossFX has the FxSound device) come from the engine's errors,
 //!   matched by their English text as every engine error is; each is kept per lane until that lane
-//!   processes again, and N1–N3 and N8 offer "Try again" (`UiToAudio::Restart`, which clears the
-//!   latch and the fight guard's stand-aside). They **stand** while latched (§4.9, "persistent:
+//!   processes again, and N1–N3 and the fight guard's N8 offer "Try again" (`UiToAudio::Restart`,
+//!   which clears the latch and the fight guard's stand-aside). N8 of a program the user let
+//!   process the sound names it and the FxSound device, and offers "Process in CrossFX again"
+//!   (`UiToAudio::ProcessAgain`, 1.1.5). They **stand** while latched (§4.9, "persistent:
 //!   yes, while latched"; fix round 1 of wave 4, pb2): whenever the window is in sight and no
 //!   other notice is up, the latched lane's notice and its button come back, until the lane
 //!   processes again, "Try again" is clicked, or the user dismisses it — then until the window is
@@ -24,10 +26,15 @@
 //!   the hint about the original's own start with Windows after it, as one text (pb1); its toast
 //!   is shown once ever (`original_fxsound_toasted`, pb16), and never in a run whose N11 toast
 //!   came first: the toast has one slot, and N11's is the one a crash depends on.
-//! - **N10** is the engine's hint of a probable other processor, with "Step aside", which sends
-//!   `UiToAudio::StepAsideFor` and keeps the name in the settings (`known_processors`). It stands
-//!   like N1–N3 until answered — "Step aside", or dismissed (pb8) — or until the program no longer
-//!   plays to both devices (o1).
+//! - **N10** is the engine's question about a probable other processor, with "Step aside", which
+//!   sends `UiToAudio::StepAsideFor` and keeps the name in the settings (`known_processors`, which
+//!   only has it asked about at once next time: CrossFX never stands aside by itself, 1.1.5). It
+//!   stands like N1–N3 until answered — "Step aside", or dismissed (pb8; the engine may ask once
+//!   more in the run, after the program had gone) — or until the program no longer plays to both
+//!   devices (o1). While the window is out of sight it is a desktop notification as well, once per
+//!   program in a run, whose click opens the window with the question (the owner's answer of
+//!   2026-12-16). The end of a stand-aside the engine decides — the program closed, or it processes
+//!   nothing (rule 5) — is said in the window ([`App::step_aside_ended`]).
 //! - **N11** is the restarted instance's (`--after-crash`): a toast, and in the window the first
 //!   time it is in sight, since the restart is hidden; and a line in the guard's log for T-C15.
 //!
@@ -45,10 +52,12 @@ use std::time::{Duration, Instant};
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{DriverState, Entry, Reason, Resolution, UpgradeNotice};
 use crossfx_core::i18n::{tr, tr_args};
+use crossfx_core::messages::AsideEnd;
 use crossfx_core::messages::UiToAudio;
 use crossfx_ui::modes::{
-    self, DriverNotice, N1, N1_NAMED, N2, N2_NAMED, N3, N3_NAMED, N8, N9, N9_NAMED, N11,
-    STOPPED_EXCLUSIVE, STOPPED_OTHER_SESSION, WAITING_FOR_THE_ORIGINAL,
+    self, DriverNotice, N1, N1_NAMED, N2, N2_NAMED, N3, N3_NAMED, N8, N8_PROCESSOR, N9, N9_NAMED,
+    N11, PROCESSOR_CLOSED, PROCESSOR_IDLE, STOPPED_EXCLUSIVE, STOPPED_OTHER_SESSION,
+    STOPPED_PROCESSOR, WAITING_FOR_THE_ORIGINAL,
 };
 use crossfx_ui::state::NoticeLink;
 
@@ -88,8 +97,11 @@ impl Hold {
 /// Why the output lane stands aside for somebody else's processing (§4.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Aside {
-    /// Another program processes the FxSound device's sound (N8).
+    /// Another program processes the FxSound device's sound: the fight guard (N8).
     AnotherProgram,
+    /// The program the user let process the FxSound device's sound, for as long as it runs (N8 of
+    /// a processor, which names it: [`TroubleNames::program`]).
+    Processor,
     /// CrossFX in another user's session has the device, or this session is not the console's
     /// (N9).
     AnotherSession,
@@ -127,6 +139,8 @@ impl LaneTrouble {
             })
         } else if is(AudioError::SteppedAsideForAnotherProgram) {
             Some(Self::Aside(Aside::AnotherProgram))
+        } else if is(AudioError::SteppedAsideForProcessor) {
+            Some(Self::Aside(Aside::Processor))
         } else if is(AudioError::SteppedAsideForAnotherSession) {
             Some(Self::Aside(Aside::AnotherSession))
         } else {
@@ -168,6 +182,14 @@ impl LaneTrouble {
                 Some(NoticeLink::TryAgain),
             ),
             Self::Aside(Aside::AnotherProgram) => (tr(N8), Some(NoticeLink::TryAgain)),
+            Self::Aside(Aside::Processor) => {
+                let program = names.and_then(|names| names.program.as_deref());
+                let text = match (program, device) {
+                    (Some(program), Some(device)) => tr_args(N8_PROCESSOR, &[program, device]),
+                    _ => tr(N8),
+                };
+                (text, Some(NoticeLink::ProcessAgain))
+            }
             // Nothing to try: it frees when that user signs out or switches away.
             Self::Aside(Aside::AnotherSession) => (
                 device.map_or_else(|| tr(N9), |device| tr_args(N9_NAMED, &[device])),
@@ -187,6 +209,8 @@ pub struct TroubleNames {
     pub device: Option<String>,
     /// N1's real device, which the sound went back to.
     pub given_back_to: Option<String>,
+    /// The program N8 of a processor stands aside for.
+    pub program: Option<String>,
 }
 
 /// What a lane trouble's notice says, and its button.
@@ -269,8 +293,8 @@ pub(super) struct DriverSurface {
     /// The programs notice N10 named, the newest last, each until it is answered or has gone: what
     /// "Step aside" stands aside for.
     pub(super) processors: Vec<Processor>,
-    /// Those answered, by name: not asked about again in this run.
-    pub(super) processors_answered: Vec<String>,
+    /// The programs N10's desktop notification went out for in this run, by name: once each.
+    pub(super) processors_toasted: Vec<String>,
     /// Notices raised while the window was out of sight, oldest first (N11, R11's N4, A9).
     pub(super) for_the_window: VecDeque<Kept>,
     /// The standing notice (N1–N3, N8, N10) the user dismissed: not brought back until the window
@@ -446,10 +470,12 @@ impl App {
         direction: DeviceDirection,
         device: Option<String>,
         given_back_to: Option<String>,
+        program: Option<String>,
     ) {
         self.driver.heard_names[slot(direction)] = Some(TroubleNames {
             device,
             given_back_to,
+            program,
         });
     }
 
@@ -509,10 +535,22 @@ impl App {
         }
     }
 
+    /// "Process in CrossFX again" (N8 of a processor, 1.1.5): the engine ends the stand-aside and
+    /// does not ask about that program while it runs.
+    pub(super) fn process_in_crossfx_again(&mut self) {
+        self.state.dismiss_notification();
+        // The answer is the lane processing again, which takes the notice down for good.
+        self.driver.standing_dismissed = true;
+        if let Some(engine) = &self.engine {
+            engine.send(UiToAudio::ProcessAgain);
+        }
+    }
+
     /// The user took the notice up down (✕ or a click on it). A standing notice (pb2, pb8) then
-    /// stays down: N10 is answered "no" (its program is not stood aside for, nor asked about again in
-    /// this run), and a latched lane's notice stays down until the window is next shown
-    /// or a new trouble is heard — the tray and the selector still say what stops the lane.
+    /// stays down: N10 is answered "no" (its program is not stood aside for; the engine asks once
+    /// more at most in this run, after the program had gone), and a latched lane's notice stays
+    /// down until the window is next shown or a new trouble is heard — the tray and the selector
+    /// still say what stops the lane.
     pub(super) fn dismiss_notice(&mut self) {
         let up = self.state.notification.clone();
         self.state.dismiss_notification();
@@ -527,8 +565,7 @@ impl App {
             .enumerate()
             .find_map(|(at, processor)| (processor.words().text() == up).then_some(at))
         {
-            let answered = self.driver.processors.remove(at);
-            self.driver.processors_answered.push(answered.name);
+            self.driver.processors.remove(at);
         } else if self
             .standing_notice()
             .is_some_and(|(words, _)| words.text() == up)
@@ -546,8 +583,11 @@ impl App {
                 hold,
             }
         });
-        let aside = (self.driver.aside == Some(Aside::AnotherProgram))
-            .then_some(LaneTrouble::Aside(Aside::AnotherProgram));
+        let aside = self
+            .driver
+            .aside
+            .filter(|aside| *aside != Aside::AnotherSession)
+            .map(LaneTrouble::Aside);
         let input = self.driver.exclusive[slot(DeviceDirection::Input)].map(|hold| {
             LaneTrouble::Exclusive {
                 direction: DeviceDirection::Input,
@@ -659,18 +699,26 @@ impl App {
         self.tray_stale = true;
     }
 
-    /// The engine's hint of a probable other processor of the FxSound device `device` (N10):
-    /// the notice with "Step aside", nothing done on the hint alone. It stands until it is answered
-    /// or the program has gone; one answered in this run is not asked about again.
+    /// The engine's question about a probable other processor of the FxSound device `device`
+    /// (N10): the notice with "Step aside", nothing done on the question alone. It stands until it
+    /// is answered or the program has gone; the engine decides how often it is asked. While the
+    /// window is out of sight it goes to the desktop too, once per program in a run, and a click
+    /// on it opens the window, where the question stands (the owner's answer of 2026-12-16).
     pub(super) fn probable_processor(&mut self, name: String, device: String) {
-        let answered = &self.driver.processors_answered;
-        if answered
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(&name))
-        {
-            return;
-        }
         log::info!("{name} may also process the sound of {device}: notice N10");
+        if !self.in_sight()
+            && !self
+                .driver
+                .processors_toasted
+                .iter()
+                .any(|toasted| toasted.eq_ignore_ascii_case(&name))
+        {
+            self.driver.processors_toasted.push(name.clone());
+            // Not through `App::notify`, which keeps quiet while a preset is being adopted.
+            let _ = self
+                .notifier
+                .notify(Message::alert(modes::n10_toast(&name)).opening_the_window());
+        }
         self.driver
             .processors
             .retain(|processor| !processor.name.eq_ignore_ascii_case(&name));
@@ -711,8 +759,9 @@ impl App {
     }
 
     /// "Step aside for `<name>`" (N10): the engine stands aside for `name`, the program of the notice
-    /// the button sat on (its payload), now, and the next starts know it from the settings. Only
-    /// while that notice is unanswered: a button of a notice answered already does nothing.
+    /// the button sat on (its payload), for as long as it runs, and the next starts know it from
+    /// the settings — to ask about it at once, never to stand aside by themselves. Only while that
+    /// notice is unanswered: a button of a notice answered already does nothing.
     pub(super) fn step_aside_for_the_processor(&mut self, name: String) {
         self.state.dismiss_notification();
         let before = self.driver.processors.len();
@@ -722,7 +771,6 @@ impl App {
         if self.driver.processors.len() == before {
             return;
         }
-        self.driver.processors_answered.push(name.clone());
         if !self
             .settings
             .known_processors
@@ -735,6 +783,20 @@ impl App {
         if let Some(engine) = &self.engine {
             engine.send(UiToAudio::StepAsideFor(name));
         }
+    }
+
+    /// The engine's stand-aside for the program `name` ended by itself (`why`), and CrossFX
+    /// processes the sound of `device` again: said in the window — now, or the first time it is in
+    /// sight. The lane processing again takes N8 down.
+    pub(super) fn step_aside_ended(&mut self, name: String, device: String, why: AsideEnd) {
+        log::info!("the stand-aside for {name} ended ({why:?}): CrossFX processes again");
+        let words = match why {
+            AsideEnd::Closed => Words::new(move || tr_args(PROCESSOR_CLOSED, &[&name])),
+            AsideEnd::NotProcessing => {
+                Words::new(move || tr_args(PROCESSOR_IDLE, &[&name, &device]))
+            }
+        };
+        self.raise_for_the_window(words, None, None);
     }
 
     /// The engine's warning that the original FxSound runs (N6): its sentence and the hint about
@@ -886,7 +948,19 @@ impl App {
     pub(super) fn lane_is_stopped(&self, direction: DeviceDirection) -> bool {
         self.driver.exclusive[slot(direction)].is_some()
             || (direction == DeviceDirection::Output
-                && self.driver.aside == Some(Aside::AnotherProgram))
+                && matches!(
+                    self.driver.aside,
+                    Some(Aside::AnotherProgram | Aside::Processor)
+                ))
+    }
+
+    /// The program the output lane stands aside for at the user's word, if it does (N8 of a
+    /// processor): the selector's status line and the tray's tooltip name it.
+    #[must_use]
+    pub fn stands_aside_for(&self) -> Option<&str> {
+        (self.driver.aside == Some(Aside::Processor))
+            .then(|| self.driver.aside_names.as_ref()?.program.as_deref())
+            .flatten()
     }
 
     /// What a kept notice records once it has been in sight.
@@ -928,9 +1002,9 @@ impl App {
     }
 
     /// The tooltip's line under "CrossFX is on.": the lane stopped for exclusive use, standing aside
-    /// for another user's CrossFX, or waiting for the original FxSound — the selector's own status
-    /// words (the selector design §7.2) — or `None`, as always while the power is off, when the
-    /// tooltip says "CrossFX is off." alone (pb7).
+    /// for another user's CrossFX or for a program the user chose, or waiting for the original
+    /// FxSound — the selector's own status words (the selector design §7.2) — or `None`, as always
+    /// while the power is off, when the tooltip says "CrossFX is off." alone (pb7).
     #[must_use]
     pub fn tray_trouble(&self) -> Option<String> {
         if !self.state.power {
@@ -939,6 +1013,8 @@ impl App {
             Some(tr(STOPPED_EXCLUSIVE))
         } else if self.driver.aside == Some(Aside::AnotherSession) {
             Some(tr(STOPPED_OTHER_SESSION))
+        } else if let Some(program) = self.stands_aside_for() {
+            Some(tr_args(STOPPED_PROCESSOR, &[program]))
         } else if self.browser.original_running() {
             Some(tr(WAITING_FOR_THE_ORIGINAL))
         } else {
