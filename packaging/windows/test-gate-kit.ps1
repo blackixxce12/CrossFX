@@ -16,9 +16,10 @@
         B6's four checks, the defaults' comparisons, the record's DefaultsBefore, the .reg roots
         Phase D may restore, the backup's hash list, the test tone's bytes (written, never
         played), the record's rows T-M4, T-M1 and T-M6 composed from made-up step outputs, and the
-        walk up the parents to a process with an app package (made-up process tables) with the
-        message that stops a step touching the user's profile under one (the walk's read of this
-        computer's processes changes nothing);
+        walk up the parents to a process with an app package, or to where the chain breaks
+        (made-up process tables), with the messages that stop a step touching the user's profile
+        under one or when it cannot tell (the walk's read of this computer's processes changes
+        nothing);
       - kit-step.ps1 itself, copied into -WorkDir, for the one thing it does anywhere: refusing,
         with its last line and exit code 1, to run outside the protected folder.
     It writes -WorkDir\record-rows.toml (the rows of a sitting where every step was ok), which
@@ -656,18 +657,77 @@ Test-Case 'a step started from Claude''s shell finds the app package above it, t
     Assert-Equal 100 (Find-KitPackagedAncestor $table 100 $script:fakePackageOf).Id 'the process itself'
 }
 
-Test-Case 'a step started by a double-click or through WMI finds no package above it' {
+Test-Case 'a step started by a double-click, explorer.exe or WMI finds no package above it, and its chain ends at a root' {
     $table = New-FakeTree
     if ($null -ne (Find-KitPackagedAncestor $table 220 $script:fakePackageOf)) { throw 'a double-clicked step was taken for one inside the package' }
     # The parent of explorer.exe is gone (its id is not in the table): the walk ends there.
     if ($null -ne (Find-KitPackagedAncestor $table 200 $script:fakePackageOf)) { throw 'explorer.exe' }
-    # A parent that started after its child is another process under a reused id: not followed.
+    $t0 = [datetime]'2026-12-16T08:00:00'
+    # Through WMI: ... -> WmiPrvSE.exe -> svchost.exe -> services.exe -> wininit.exe, whose parent has ended
+    # (the chain read on this computer, 2026-12-16).
+    $wmi = @{}
+    foreach ($p in @(
+        (New-FakeProcess 300 9999 'wininit.exe' $t0), (New-FakeProcess 310 300 'services.exe' $t0), (New-FakeProcess 320 310 'svchost.exe' $t0),
+        (New-FakeProcess 330 320 'WmiPrvSE.exe' $t0.AddMinutes(1)), (New-FakeProcess 340 330 'cmd.exe' $t0.AddMinutes(2)), (New-FakeProcess 350 340 'powershell.exe' $t0.AddMinutes(3))
+    )) { $wmi[$p.Id] = $p }
+    if ($null -ne (Find-KitPackagedAncestor $wmi 350 $script:fakePackageOf)) { throw 'a step started through WMI was not taken for one outside the package' }
+    # Through explorer.exe "<file>.cmd": a second explorer.exe, the COM factory, hangs under svchost.exe.
+    $factory = @{}
+    foreach ($p in @(
+        (New-FakeProcess 400 9999 'wininit.exe' $t0), (New-FakeProcess 410 400 'services.exe' $t0), (New-FakeProcess 420 410 'svchost.exe' $t0),
+        (New-FakeProcess 430 420 'explorer.exe' $t0.AddMinutes(1)), (New-FakeProcess 440 430 'cmd.exe' $t0.AddMinutes(2)), (New-FakeProcess 450 440 'powershell.exe' $t0.AddMinutes(3))
+    )) { $factory[$p.Id] = $p }
+    if ($null -ne (Find-KitPackagedAncestor $factory 450 $script:fakePackageOf)) { throw 'a step started by explorer.exe "<file>" was not taken for one outside the package' }
+    # An explorer.exe whose parent id belongs to a younger process (its real parent has ended) is the root.
+    $reused = @{
+        100 = (New-FakeProcess 100 4 'claude.exe' ([datetime]'2026-12-16T08:30:00'))
+        200 = (New-FakeProcess 200 100 'explorer.exe' $t0)
+        210 = (New-FakeProcess 210 200 'cmd.exe' $t0.AddMinutes(2))
+        220 = (New-FakeProcess 220 210 'powershell.exe' $t0.AddMinutes(3))
+    }
+    if ($null -ne (Find-KitPackagedAncestor $reused 220 $script:fakePackageOf)) { throw 'a reused process id was followed up to the package' }
+    # A root's package need not be readable: it cannot have one.
+    if ($null -ne (Find-KitPackagedAncestor $table 220 { param([int]$id) if ($id -eq 200) { $null } else { '' } })) { throw 'an unreadable explorer.exe stopped the walk' }
+}
+
+Test-Case 'a step whose chain of parents breaks short of a root, or cannot be read, is not taken for one outside the package' {
+    $t0 = [datetime]'2026-12-16T08:00:00'
+    # A launcher inside the package started the step and ended: its child's parent id is not running.
+    $orphan = @{ 510 = (New-FakeProcess 510 500 'cmd.exe' $t0); 520 = (New-FakeProcess 520 510 'powershell.exe' $t0.AddMinutes(1)) }
+    $found = Find-KitPackagedAncestor $orphan 520 $script:fakePackageOf
+    if ($null -eq $found) { throw 'an orphaned step was taken for one outside the package' }
+    Assert-Equal 510 $found.Id 'the process the walk stopped at'
+    Assert-Equal 'cmd.exe' $found.Name 'its name'
+    if ($found.Package) { throw 'an orphan has no package' }
+    if (-not ([string]$found.Unknown).Contains('process 500) is not running')) { throw "the reason: $($found.Unknown)" }
+    # The parent id went to a younger process: the chain is broken, not followed, and not trusted.
+    $table = New-FakeTree
     $table[210] = New-FakeProcess 210 100 'cmd.exe' ([datetime]'2026-12-16T09:00:00')
     $table[220] = New-FakeProcess 220 210 'powershell.exe' ([datetime]'2026-12-16T08:03:00')
-    if ($null -ne (Find-KitPackagedAncestor $table 220 $script:fakePackageOf)) { throw 'a reused process id was followed up to the package' }
-    # A loop in the table ends the walk.
-    $loop = @{ 1 = (New-FakeProcess 1 2 'a.exe' ([datetime]'2026-12-16T08:00:00')); 2 = (New-FakeProcess 2 1 'b.exe' ([datetime]'2026-12-16T08:00:00')) }
-    if ($null -ne (Find-KitPackagedAncestor $loop 1 { param([int]$id) '' })) { throw 'a loop gave a package' }
+    $found = Find-KitPackagedAncestor $table 220 $script:fakePackageOf
+    if ($null -eq $found -or $found.Package) { throw 'a reused process id gave no stop, or a package' }
+    Assert-Equal 220 $found.Id 'the process the walk stopped at'
+    if (-not ([string]$found.Unknown).Contains('started after it')) { throw "the reason: $($found.Unknown)" }
+    # A loop in the table.
+    $loop = @{ 1 = (New-FakeProcess 1 2 'a.exe' $t0); 2 = (New-FakeProcess 2 1 'b.exe' $t0) }
+    $found = Find-KitPackagedAncestor $loop 1 { param([int]$id) '' }
+    if ($null -eq $found -or $found.Package -or -not ([string]$found.Unknown).Contains('loops')) { throw 'a loop was trusted' }
+    # More than 64 parents, none of them a root.
+    $long = @{}
+    for ($i = 0; $i -lt 70; $i++) { $long[1000 + $i] = (New-FakeProcess (1000 + $i) (1001 + $i) 'cmd.exe' $t0) }
+    $found = Find-KitPackagedAncestor $long 1000 { param([int]$id) '' }
+    if ($null -eq $found -or $found.Package -or -not ([string]$found.Unknown).Contains('more than 64')) { throw 'a chain of more than 64 parents was trusted' }
+    # A process that is not in the table at all.
+    $found = Find-KitPackagedAncestor @{} 7 { param([int]$id) '' }
+    if ($null -eq $found -or $found.Package -or -not $found.Unknown) { throw 'a start outside the table was trusted' }
+    # A process whose package cannot be read is not guessed at.
+    $found = Find-KitPackagedAncestor (New-FakeTree) 220 { param([int]$id) if ($id -eq 210) { $null } else { '' } }
+    if ($null -eq $found -or $found.Package) { throw 'an unreadable package was taken for none' }
+    Assert-Equal 210 $found.Id 'the process that could not be read'
+    if (-not ([string]$found.Unknown).Contains('could not be read')) { throw "the reason: $($found.Unknown)" }
+    # A package found above wins over everything else.
+    $found = Find-KitPackagedAncestor (New-FakeTree) 130 $script:fakePackageOf
+    Assert-Equal 'Claude_19.0.0.0_x64__pzs8sxrjxfjjc' $found.Package 'the package above the shell'
 }
 
 Test-Case 'what stops a step inside the package says where, why and how to start it instead' {
@@ -678,6 +738,14 @@ Test-Case 'what stops a step inside the package says where, why and how to start
         if (-not $problem.Contains($part)) { throw "the message lacks '$part': $problem" }
     }
     if ($problem -cmatch '[^\x20-\x7e]') { throw 'the message is not plain ASCII' }
+    # A step that cannot tell says so, where the chain broke, and how to start it instead.
+    $orphan = Find-KitPackagedAncestor @{ 510 = (New-FakeProcess 510 500 'cmd.exe' ([datetime]'2026-12-16T08:00:00')) } 510 $script:fakePackageOf
+    $problem = Get-KitPackageProblem $orphan
+    foreach ($part in @('cannot tell', 'cmd.exe', 'process 510', 'process 500) is not running', 'private copy', 'double-click in Explorer', 'explorer.exe', 'WMI')) {
+        if (-not $problem.Contains($part)) { throw "the message lacks '$part': $problem" }
+    }
+    if ($problem.Contains('was started from inside the app package')) { throw 'a step that cannot tell claims to know' }
+    if ($problem -cmatch '[^\x20-\x7e]') { throw 'the message is not plain ASCII' }
 }
 
 Test-Case 'the walk runs on this computer: this process is readable, and an answer names a package' {
@@ -687,16 +755,30 @@ Test-Case 'the walk runs on this computer: this process is readable, and an answ
     if ($null -eq $self) { throw 'this process''s own package identity could not be read' }
     $found = Get-KitPackagedAncestorOfThisProcess
     if ($null -ne $found) {
-        if (-not $found.Package -or $found.Id -le 0 -or -not $found.Name) { throw "an ancestor without a package, id or name: $($found | Out-String)" }
-        if (-not (Get-KitPackageProblem $found)) { throw 'an ancestor with a package gave no problem' }
+        # Either a process with a package, or a chain that breaks where it cannot be told.
+        if ($found.Id -le 0 -or -not $found.Name) { throw "an ancestor without an id or a name: $($found | Out-String)" }
+        if (-not $found.Package -and -not $found.Unknown) { throw "an answer with neither a package nor a reason: $($found | Out-String)" }
+        if (-not (Get-KitPackageProblem $found)) { throw 'an ancestor gave no problem' }
     } elseif (Get-KitPackageProblem $found) {
         throw 'no ancestor, yet a problem'
     }
 }
 
 Test-Case 'the profile steps are the kit''s steps, each checked by Assert-KitProtected, and the header says so' {
-    foreach ($step in @('B3-backup-fxsound', 'D2-restore-fxsound-data', 'D8-check')) {
+    # The steps that read or write the profile or HKCU, start CrossFX, or run the setup program's
+    # uninstaller (it deletes CrossFX's HKCU values and its files in %LOCALAPPDATA%).
+    foreach ($step in @('B3-backup-fxsound', 'D2-restore-fxsound-data', 'D8-check', 'C1-start-crossfx', 'C4-first-start', 'A1-setup-uninstall', 'C3-setup-uninstall')) {
         if ($KitProfileSteps -notcontains $step) { throw "$step reads or writes the profile and is not in `$KitProfileSteps" }
+    }
+    # The Russian checklist's table starts each of them by a double-click ("dvojnoj schelchok").
+    $double = -join ([char[]](0x434, 0x432, 0x43e, 0x439, 0x43d, 0x43e, 0x439, 0x20, 0x449, 0x435, 0x43b, 0x447, 0x43e, 0x43a))
+    $checklist = [System.IO.File]::ReadAllText((Join-Path $kitDir 'checklist-ru.md'), [System.Text.Encoding]::UTF8)
+    foreach ($step in $KitProfileSteps) {
+        $rows = @($checklist -split "`n" | Where-Object { $_.StartsWith('| ') -and $_.Contains("``$step.cmd``") })
+        if ($rows.Count -eq 0) { throw "checklist-ru.md's table has no row for $step" }
+        foreach ($row in $rows) {
+            if (($row -split '\|')[3].Trim() -ne $double) { throw "checklist-ru.md does not start $step by a double-click: $row" }
+        }
     }
     $text = [System.IO.File]::ReadAllText((Join-Path $kitDir 'kit-step.ps1'))
     $header = $text.Substring(0, $text.IndexOf('#>'))

@@ -23,14 +23,18 @@
     Not every step may run from Claude's shell. The Claude app is an MSIX package: its shells,
     and every program they start, see a private copy of %APPDATA%, %LOCALAPPDATA% and HKCU that
     shadows the real ones (AGENTS.md section 6), so a step run there would read the wrong profile,
-    or write the backup back into the private copy and then check it through the same view. A
+    or write the backup back into the private copy and then check it through the same view; and
+    what it deletes from HKCU stays in the real one (a file it deletes is gone for real). A
     step that reads or writes the user's profile or HKCU, or starts the program that does
     (kit-common.ps1's $KitProfileSteps: B3-backup-fxsound, D2-restore-fxsound-data, D8-check,
-    C1-start-crossfx, C4-first-start) refuses when it or a process above it has a package
-    identity (the app's own processes do; the shells below them report none, yet get the private
-    copy, so the check walks up the parents). Run it by a double-click in Explorer, by
-    explorer.exe "<kit>\<step>.cmd" from the shell, or through WMI (Win32_Process Create), and
-    read its out\ files.
+    C1-start-crossfx, C4-first-start, and the two that run the setup program's uninstaller,
+    A1-setup-uninstall and C3-setup-uninstall) refuses when it or a process above it has a
+    package identity (the app's own processes do; the shells below them report none, yet get the
+    private copy, so the check walks up the parents), and also when it cannot tell: when the
+    chain of parents breaks before it reaches explorer.exe or the system's own tree (a launcher
+    that ended: its child keeps the private copy it got at its start), or a process's package
+    cannot be read. Run it by a double-click in Explorer, by explorer.exe "<kit>\<step>.cmd" from
+    the shell, or through WMI (Win32_Process Create), and read its out\ files.
 
     What a step may change on the PC, and nothing else: the installers it runs (CrossFX's gate
     build; the original FxSound's uninstall and reinstall by AGENTS.md section 2.4), B6's one

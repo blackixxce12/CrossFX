@@ -111,14 +111,26 @@ $IntegrityHigh = 0x3000
 
 # The steps that read or write the user's own %APPDATA%, %LOCALAPPDATA% or HKCU, or start the
 # program that does: B3 backs the original FxSound's data up, D2 and D8 put it back and read it
-# back, C1-start-crossfx and C4-first-start start CrossFX. The Claude app is an MSIX package: its
-# shells and every program they start see a private copy of those places, which shadows the real
-# ones (AGENTS.md section 6), so such a step would read the wrong profile, or write into the
-# private copy and then check what it wrote through the same view. The app's own processes carry
-# the package identity; the shells and programs below them do not (their GetCurrentPackageFullName
-# says "no package", checked 2026-12-16), but still get the private copy. So each of these steps
-# refuses when a process above it, or it itself, has a package identity (Assert-KitProtected).
-$KitProfileSteps = @('B3-backup-fxsound', 'D2-restore-fxsound-data', 'D8-check', 'C1-start-crossfx', 'C4-first-start')
+# back, C1-start-crossfx and C4-first-start start CrossFX, A1-setup-uninstall and
+# C3-setup-uninstall run the setup program's uninstaller, which deletes CrossFX's own files in
+# %LOCALAPPDATA% and its HKCU values. The Claude app is an MSIX package: its shells and every
+# program they start see a private copy of those places, which shadows the real ones (AGENTS.md
+# section 6), so such a step would read the wrong profile, or write into the private copy and then
+# check what it wrote through the same view. A registry delete there only hides the real value
+# from the shell's own view (measured 2026-12-16: an HKCU key made outside the package was gone
+# for the shell and still there outside; a file delete does reach the real file). The app's own
+# processes carry the package identity; the shells and programs below them do not (their
+# GetCurrentPackageFullName says "no package", checked 2026-12-16), but still get the private
+# copy. So each of these steps refuses when a process above it, or it itself, has a package
+# identity, or when it cannot tell where it was started (Assert-KitProtected).
+$KitProfileSteps = @('B3-backup-fxsound', 'D2-restore-fxsound-data', 'D8-check', 'C1-start-crossfx', 'C4-first-start', 'A1-setup-uninstall', 'C3-setup-uninstall')
+
+# Where a chain of parent processes may end when nothing in it is inside an app package: the
+# processes Windows itself starts outside every package. explorer.exe is the shell a double-click
+# goes through (its parent, userinit.exe, has ended); services.exe, wininit.exe and winlogon.exe are
+# the top of the system's own tree, which WMI's WmiPrvSE.exe, the Task Scheduler and the second
+# explorer.exe that explorer.exe "<file>" hands a file to hang under (measured 2026-12-16).
+$KitOutsideRoots = @('explorer.exe', 'services.exe', 'wininit.exe', 'winlogon.exe')
 
 # ------------------------------------------------------------------------------- pure helpers
 
@@ -945,38 +957,72 @@ function Read-KitProcessTable {
     return $table
 }
 
-# The nearest process at or above $start, going up through the parents in $table, that has a
-# package identity ($packageOf takes a process id and answers as Read-KitProcessPackage does): an
-# object with Id, Name and Package, or $null when none has. A process that started after its child
-# is not its parent (the parent ended and its id went to another process), so the walk stops there.
+# What the processes above $start, going up through the parents in $table, say about where it was
+# started ($packageOf takes a process id and answers as Read-KitProcessPackage does): the nearest
+# process that has a package identity, as an object with Id, Name, Package and Unknown = ''; $null
+# when none has and the chain ends at a process Windows starts outside every package
+# ($KitOutsideRoots: the parent of explorer.exe, userinit.exe, has ended; the system's own tree
+# ends under wininit.exe); and an object with Package = '' and Unknown = the reason when it cannot
+# tell: a parent that is not running (a launcher that ended: the process still has the package's
+# private view, which it got at its start), a parent that started after its child (the parent
+# ended and its id went to another process), a loop, more than 64 parents, or a process whose
+# package cannot be read (a root's does not matter: it cannot have one). Id and Name are those of
+# the process the walk stopped at.
 function Find-KitPackagedAncestor($table, [int]$start, [scriptblock]$packageOf) {
     $seen = @{}
     $id = $start
     $child = $null
+    $top = $null
+    $reason = ''
+    $ended = $false
     for ($hops = 0; $hops -lt 64; $hops++) {
-        if ($seen.ContainsKey($id) -or -not $table.ContainsKey($id)) {
-            return $null
+        if ($seen.ContainsKey($id)) {
+            $reason = 'the chain of parents loops'
+            $ended = $true
+            break
+        }
+        if (-not $table.ContainsKey($id)) {
+            $reason = "its parent (process $id) is not running"
+            $ended = $true
+            break
         }
         $process = $table[$id]
         if ($null -ne $child -and $null -ne $child.Created -and $null -ne $process.Created -and $process.Created -gt $child.Created) {
-            return $null
+            $reason = "its parent (process $id) started after it, so that id belongs to another process"
+            $ended = $true
+            break
         }
         $seen[$id] = $true
+        $top = $process
         $package = & $packageOf $id
         if ($package) {
-            return [pscustomobject]@{ Id = $id; Name = [string]$process.Name; Package = [string]$package }
+            return [pscustomobject]@{ Id = $id; Name = [string]$process.Name; Package = [string]$package; Unknown = '' }
+        }
+        if ($null -eq $package -and $KitOutsideRoots -notcontains ([string]$process.Name).ToLowerInvariant()) {
+            $reason = "the package of process $id could not be read"
+            break
         }
         $child = $process
         $id = $process.Parent
     }
-    return $null
+    if ($ended -and $null -ne $top -and $KitOutsideRoots -contains ([string]$top.Name).ToLowerInvariant()) {
+        return $null
+    }
+    if (-not $reason) {
+        $reason = 'there are more than 64 parents'
+    }
+    return [pscustomobject]@{ Id = $(if ($null -ne $top) { $top.Id } else { $start }); Name = $(if ($null -ne $top) { [string]$top.Name } else { '' }); Package = ''; Unknown = $reason }
 }
 
 # What stops a step that touches the user's profile and HKCU (the $KitProfileSteps) from running
-# under an app package, or '' when it may run. Pure: it takes Find-KitPackagedAncestor's answer.
+# when it is under an app package or cannot tell, or '' when it may run. Pure: it takes
+# Find-KitPackagedAncestor's answer.
 function Get-KitPackageProblem($ancestor) {
     if ($null -eq $ancestor) {
         return ''
+    }
+    if (-not $ancestor.Package) {
+        return "this step cannot tell whether it was started from inside an app package: the chain of processes above it stops at $($ancestor.Name) (process $($ancestor.Id)), because $($ancestor.Unknown); a program that a launcher inside the Claude app's package started and that outlived it has the package's private copy of %APPDATA%, %LOCALAPPDATA% and HKCU, which shadows the real ones, and a step that touches the user's profile must not guess; run this step by a double-click in Explorer, by explorer.exe `"<file>.cmd`" from the shell, or through WMI (Win32_Process Create)"
     }
     return "this step was started from inside the app package $($ancestor.Package) (by $($ancestor.Name), process $($ancestor.Id), or a program that it started): %APPDATA%, %LOCALAPPDATA% and HKCU there are a private copy that shadows the real ones, so the step would read or write the wrong profile and check it through the same view; run this step by a double-click in Explorer, by explorer.exe `"<file>.cmd`" from the shell, or through WMI (Win32_Process Create), not by cmd /c from the Claude app's shell"
 }
