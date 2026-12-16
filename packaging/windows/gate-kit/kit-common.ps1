@@ -109,6 +109,17 @@ $KitRoles = @('console', 'multimedia', 'communications')
 # Integrity levels (the label's RID).
 $IntegrityHigh = 0x3000
 
+# The steps that read or write the user's own %APPDATA%, %LOCALAPPDATA% or HKCU, or start the
+# program that does: B3 backs the original FxSound's data up, D2 and D8 put it back and read it
+# back, C1-start-crossfx and C4-first-start start CrossFX. The Claude app is an MSIX package: its
+# shells and every program they start see a private copy of those places, which shadows the real
+# ones (AGENTS.md section 6), so such a step would read the wrong profile, or write into the
+# private copy and then check what it wrote through the same view. The app's own processes carry
+# the package identity; the shells and programs below them do not (their GetCurrentPackageFullName
+# says "no package", checked 2026-12-16), but still get the private copy. So each of these steps
+# refuses when a process above it, or it itself, has a package identity (Assert-KitProtected).
+$KitProfileSteps = @('B3-backup-fxsound', 'D2-restore-fxsound-data', 'D8-check', 'C1-start-crossfx', 'C4-first-start')
+
 # ------------------------------------------------------------------------------- pure helpers
 
 # A property of a PSCustomObject or a hashtable, or $default when it is not there (StrictMode
@@ -870,6 +881,23 @@ namespace CrossFxGateKit {
         [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr info, int length, out int returned);
         [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
         [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetPackageFullName(IntPtr process, ref uint length, System.Text.StringBuilder name);
+        // The package full name of a process: "" when it has no package identity
+        // (APPMODEL_ERROR_NO_PACKAGE, 15700), null when it cannot be read (no access, or another
+        // error). Reads only.
+        public static string PackageOfProcess(int pid) {
+            IntPtr process = OpenProcess(0x1000, false, pid);
+            if (process == IntPtr.Zero) return null;
+            try {
+                uint length = 0;
+                int code = GetPackageFullName(process, ref length, null);
+                if (code == 15700) return "";
+                if (code != 122) return null; // ERROR_INSUFFICIENT_BUFFER: there is a package
+                System.Text.StringBuilder text = new System.Text.StringBuilder((int)length);
+                code = GetPackageFullName(process, ref length, text);
+                return code == 0 ? text.ToString() : null;
+            } finally { CloseHandle(process); }
+        }
         // The RID of the process's integrity label (0x2000 medium, 0x3000 high, 0x4000 system);
         // -1 when it cannot be read.
         public static int IntegrityRid(int pid) {
@@ -900,6 +928,62 @@ namespace CrossFxGateKit {
 function Get-KitIntegrity([int]$processId) {
     Initialize-KitNative
     return [CrossFxGateKit.Native]::IntegrityRid($processId)
+}
+
+# The package full name of a process: '' for none, $null when it cannot be read.
+function Read-KitProcessPackage([int]$processId) {
+    Initialize-KitNative
+    return [CrossFxGateKit.Native]::PackageOfProcess($processId)
+}
+
+# Every process of this computer by id: its id, its parent's id, its name and its creation time.
+function Read-KitProcessTable {
+    $table = @{}
+    foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
+        $table[[int]$process.ProcessId] = [pscustomobject]@{ Id = [int]$process.ProcessId; Parent = [int]$process.ParentProcessId; Name = [string]$process.Name; Created = $process.CreationDate }
+    }
+    return $table
+}
+
+# The nearest process at or above $start, going up through the parents in $table, that has a
+# package identity ($packageOf takes a process id and answers as Read-KitProcessPackage does): an
+# object with Id, Name and Package, or $null when none has. A process that started after its child
+# is not its parent (the parent ended and its id went to another process), so the walk stops there.
+function Find-KitPackagedAncestor($table, [int]$start, [scriptblock]$packageOf) {
+    $seen = @{}
+    $id = $start
+    $child = $null
+    for ($hops = 0; $hops -lt 64; $hops++) {
+        if ($seen.ContainsKey($id) -or -not $table.ContainsKey($id)) {
+            return $null
+        }
+        $process = $table[$id]
+        if ($null -ne $child -and $null -ne $child.Created -and $null -ne $process.Created -and $process.Created -gt $child.Created) {
+            return $null
+        }
+        $seen[$id] = $true
+        $package = & $packageOf $id
+        if ($package) {
+            return [pscustomobject]@{ Id = $id; Name = [string]$process.Name; Package = [string]$package }
+        }
+        $child = $process
+        $id = $process.Parent
+    }
+    return $null
+}
+
+# What stops a step that touches the user's profile and HKCU (the $KitProfileSteps) from running
+# under an app package, or '' when it may run. Pure: it takes Find-KitPackagedAncestor's answer.
+function Get-KitPackageProblem($ancestor) {
+    if ($null -eq $ancestor) {
+        return ''
+    }
+    return "this step was started from inside the app package $($ancestor.Package) (by $($ancestor.Name), process $($ancestor.Id), or a program that it started): %APPDATA%, %LOCALAPPDATA% and HKCU there are a private copy that shadows the real ones, so the step would read or write the wrong profile and check it through the same view; run this step by a double-click in Explorer, by explorer.exe `"<file>.cmd`" from the shell, or through WMI (Win32_Process Create), not by cmd /c from the Claude app's shell"
+}
+
+# The package identity above this very process, for Assert-KitProtected.
+function Get-KitPackagedAncestorOfThisProcess {
+    return (Find-KitPackagedAncestor (Read-KitProcessTable) $PID { param([int]$processId) Read-KitProcessPackage $processId })
 }
 
 # The three default render endpoints: role -> endpoint id ('' for none).

@@ -15,7 +15,10 @@
         among the kit's names, kit-info.txt's CI build, the machine line, the pre-check's stops,
         B6's four checks, the defaults' comparisons, the record's DefaultsBefore, the .reg roots
         Phase D may restore, the backup's hash list, the test tone's bytes (written, never
-        played), and the record's rows T-M4, T-M1 and T-M6 composed from made-up step outputs;
+        played), the record's rows T-M4, T-M1 and T-M6 composed from made-up step outputs, and the
+        walk up the parents to a process with an app package (made-up process tables) with the
+        message that stops a step touching the user's profile under one (the walk's read of this
+        computer's processes changes nothing);
       - kit-step.ps1 itself, copied into -WorkDir, for the one thing it does anywhere: refusing,
         with its last line and exit code 1, to run outside the protected folder.
     It writes -WorkDir\record-rows.toml (the rows of a sitting where every step was ok), which
@@ -613,6 +616,100 @@ Test-Case 'a native program''s stderr is text, not a terminating error, and its 
     $run = Invoke-KitNative (Join-Path $env:SystemRoot 'System32\cmd.exe') @('/d', '/c', 'echo refused 1>&2 & exit /b 3')
     Assert-Equal 3 $run.Code 'a failing exit code'
     if (-not $run.Text.Contains('refused')) { throw "the text: $($run.Text)" }
+}
+
+# ---- the steps that touch the user's profile and HKCU (e38-1) ----
+
+function New-FakeProcess([int]$id, [int]$parent, [string]$name, [datetime]$created) {
+    return [pscustomobject]@{ Id = $id; Parent = $parent; Name = $name; Created = $created }
+}
+
+# The tree of a step started from Claude's shell: claude.exe (the app's own process, with the
+# package identity) -> claude.exe (no identity, like the shell's host) -> cmd.exe -> powershell.exe
+# (the step); and one started by a double-click: explorer.exe -> cmd.exe -> powershell.exe.
+function New-FakeTree {
+    $t0 = [datetime]'2026-12-16T08:00:00'
+    $table = @{}
+    foreach ($p in @(
+        (New-FakeProcess 100 4 'claude.exe' $t0),
+        (New-FakeProcess 110 100 'claude.exe' $t0.AddMinutes(1)),
+        (New-FakeProcess 120 110 'cmd.exe' $t0.AddMinutes(2)),
+        (New-FakeProcess 130 120 'powershell.exe' $t0.AddMinutes(3)),
+        (New-FakeProcess 200 9999 'explorer.exe' $t0),
+        (New-FakeProcess 210 200 'cmd.exe' $t0.AddMinutes(2)),
+        (New-FakeProcess 220 210 'powershell.exe' $t0.AddMinutes(3))
+    )) { $table[$p.Id] = $p }
+    return $table
+}
+$script:fakePackages = @{ 100 = 'Claude_19.0.0.0_x64__pzs8sxrjxfjjc' }
+$script:fakePackageOf = { param([int]$id) if ($script:fakePackages.ContainsKey($id)) { return $script:fakePackages[$id] } else { return '' } }
+
+Test-Case 'a step started from Claude''s shell finds the app package above it, though the shell reports none' {
+    $table = New-FakeTree
+    # The shell's own processes answer '' (no identity); only claude.exe 100 has one.
+    $found = Find-KitPackagedAncestor $table 130 $script:fakePackageOf
+    if ($null -eq $found) { throw 'the package above the step was not found' }
+    Assert-Equal 100 $found.Id 'the process with the identity'
+    Assert-Equal 'claude.exe' $found.Name 'its name'
+    Assert-Equal 'Claude_19.0.0.0_x64__pzs8sxrjxfjjc' $found.Package 'its package'
+    # A process with an identity of its own counts, too.
+    Assert-Equal 100 (Find-KitPackagedAncestor $table 100 $script:fakePackageOf).Id 'the process itself'
+}
+
+Test-Case 'a step started by a double-click or through WMI finds no package above it' {
+    $table = New-FakeTree
+    if ($null -ne (Find-KitPackagedAncestor $table 220 $script:fakePackageOf)) { throw 'a double-clicked step was taken for one inside the package' }
+    # The parent of explorer.exe is gone (its id is not in the table): the walk ends there.
+    if ($null -ne (Find-KitPackagedAncestor $table 200 $script:fakePackageOf)) { throw 'explorer.exe' }
+    # A parent that started after its child is another process under a reused id: not followed.
+    $table[210] = New-FakeProcess 210 100 'cmd.exe' ([datetime]'2026-12-16T09:00:00')
+    $table[220] = New-FakeProcess 220 210 'powershell.exe' ([datetime]'2026-12-16T08:03:00')
+    if ($null -ne (Find-KitPackagedAncestor $table 220 $script:fakePackageOf)) { throw 'a reused process id was followed up to the package' }
+    # A loop in the table ends the walk.
+    $loop = @{ 1 = (New-FakeProcess 1 2 'a.exe' ([datetime]'2026-12-16T08:00:00')); 2 = (New-FakeProcess 2 1 'b.exe' ([datetime]'2026-12-16T08:00:00')) }
+    if ($null -ne (Find-KitPackagedAncestor $loop 1 { param([int]$id) '' })) { throw 'a loop gave a package' }
+}
+
+Test-Case 'what stops a step inside the package says where, why and how to start it instead' {
+    Assert-Equal '' (Get-KitPackageProblem $null) 'no package above'
+    $found = Find-KitPackagedAncestor (New-FakeTree) 130 $script:fakePackageOf
+    $problem = Get-KitPackageProblem $found
+    foreach ($part in @('Claude_19.0.0.0_x64__pzs8sxrjxfjjc', 'claude.exe', 'process 100', 'private copy', 'double-click in Explorer', 'explorer.exe', 'WMI')) {
+        if (-not $problem.Contains($part)) { throw "the message lacks '$part': $problem" }
+    }
+    if ($problem -cmatch '[^\x20-\x7e]') { throw 'the message is not plain ASCII' }
+}
+
+Test-Case 'the walk runs on this computer: this process is readable, and an answer names a package' {
+    # Reads only; the answer depends on where the test runs (under the Claude app's shell it is
+    # that app's process), so only its form is held.
+    $self = Read-KitProcessPackage $PID
+    if ($null -eq $self) { throw 'this process''s own package identity could not be read' }
+    $found = Get-KitPackagedAncestorOfThisProcess
+    if ($null -ne $found) {
+        if (-not $found.Package -or $found.Id -le 0 -or -not $found.Name) { throw "an ancestor without a package, id or name: $($found | Out-String)" }
+        if (-not (Get-KitPackageProblem $found)) { throw 'an ancestor with a package gave no problem' }
+    } elseif (Get-KitPackageProblem $found) {
+        throw 'no ancestor, yet a problem'
+    }
+}
+
+Test-Case 'the profile steps are the kit''s steps, each checked by Assert-KitProtected, and the header says so' {
+    foreach ($step in @('B3-backup-fxsound', 'D2-restore-fxsound-data', 'D8-check')) {
+        if ($KitProfileSteps -notcontains $step) { throw "$step reads or writes the profile and is not in `$KitProfileSteps" }
+    }
+    $text = [System.IO.File]::ReadAllText((Join-Path $kitDir 'kit-step.ps1'))
+    $header = $text.Substring(0, $text.IndexOf('#>'))
+    $function = $text.Substring($text.IndexOf('function Assert-KitProtected'))
+    $function = $function.Substring(0, $function.IndexOf("`nfunction ", 10))
+    if (-not $function.Contains('$KitProfileSteps -contains $Step') -or -not $function.Contains('Get-KitPackageProblem')) { throw 'Assert-KitProtected does not stop a profile step inside a package' }
+    foreach ($step in $KitProfileSteps) {
+        if (-not $KitSteps.Contains($step)) { throw "$step is no step of the kit" }
+        if (-not $header.Contains($step)) { throw "kit-step.ps1's header does not name $step" }
+        $line = @($text -split "`n" | Where-Object { $_.TrimStart().StartsWith("'$step'") -and $_.Contains('{ Assert-KitProtected') })
+        if ($line.Count -ne 1) { throw "$step is not dispatched through Assert-KitProtected" }
+    }
+    if (-not $header.Contains('MSIX')) { throw 'the header does not say why' }
 }
 
 # ---- kit-step.ps1 outside the protected folder ----
