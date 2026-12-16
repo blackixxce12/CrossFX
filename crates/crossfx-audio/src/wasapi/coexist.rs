@@ -345,6 +345,7 @@ impl<S: System> Engine<S> {
             lane.target.clone(),
         ) else {
             // The lane is not on the FxSound device: nobody processes it in CrossFX's stead.
+            self.aside_missed = None;
             for suspect in std::mem::take(&mut self.suspects) {
                 self.processor_gone(suspect);
             }

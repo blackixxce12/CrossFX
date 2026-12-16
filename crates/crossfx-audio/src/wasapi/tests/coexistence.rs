@@ -1016,6 +1016,47 @@ fn a_stand_aside_outlasts_a_known_processor_missing_for_a_moment() {
     assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
 }
 
+/// A known processor idle for long has the lane take over; when the sound resumes, it opens its
+/// stream to the real device a moment after the session on the FxSound device, where no session is
+/// heard, and the lane stands aside again on the next beats rather than render beside it until the
+/// next look (review C, d4-1).
+#[test]
+fn a_known_processor_resuming_after_the_lane_took_over_is_stood_aside_for_on_the_next_beats() {
+    let mut h = harness_with(
+        vec![speakers(), fxsound(), microphone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            known_processors: vec!["SONAR.exe".to_owned()],
+            ..StartOptions::default()
+        },
+    );
+    h.start();
+    plays_to_both(&mut h, true);
+    assert_eq!(output_stream(&h), None);
+    plays_to_both(&mut h, false);
+    for _ in 0..50 {
+        if h.engine.lanes.output.aside.is_none() {
+            break;
+        }
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert_eq!(h.engine.lanes.output.aside, None, "idle for long");
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+    // The music resumes on the FxSound device; the processor follows on the speakers.
+    h.fake().playing.insert(fxsound().id, vec![7]);
+    h.fake().playing.insert(speakers().id, Vec::new());
+    h.event(Event::Session(fxsound().id));
+    h.fake().playing.insert(fxsound().id, vec![7, 42]);
+    h.fake().playing.insert(speakers().id, vec![42]);
+    for _ in 0..3 {
+        h.tick(SUPERVISOR_PERIOD);
+    }
+    assert!(h.engine.lanes.output.aside.is_some());
+    assert_eq!(output_stream(&h), None);
+}
+
 /// The record's devnode in these fixtures, for the readers of `OURS`.
 #[test]
 fn the_fixtures_record_names_crossfx_s_devnode() {

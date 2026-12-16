@@ -1865,6 +1865,9 @@ pub(crate) struct Engine<S: System> {
     /// When the probable processors are looked at next while the output lane is on an FxSound
     /// endpoint.
     next_processor_look: Instant,
+    /// Until when they are looked at on every beat: a known processor starts its stream to the
+    /// real device a moment after the session on the FxSound endpoint that had them looked at.
+    quick_looks_until: Option<Instant>,
     /// When the console rule is read again on the beat, where session changes are not heard
     /// ([`System::console_watched`]).
     next_console_look: Instant,
@@ -1998,6 +2001,7 @@ impl<S: System> Engine<S> {
             aside_missed: None,
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
+            quick_looks_until: None,
             next_console_look: Instant::now(),
             levels,
             level_lane: None,
@@ -3262,6 +3266,15 @@ impl<S: System> Engine<S> {
                     // A session on the FxSound device the output lane captures: a probable other
                     // processor of it, perhaps (§4.7).
                     self.look_for_processors(now);
+                    if self.lanes.output.aside.is_none() && !self.known_processors.is_empty() {
+                        // A known processor resuming with the sound opens its stream to the real
+                        // device a moment later, where no session is heard: looked at on every
+                        // beat for a while, not to render beside it for a whole look (review C,
+                        // d4-1).
+                        self.quick_looks_until = Some(now + ORIGINAL_EVERY);
+                        self.next_processor_look =
+                            self.next_processor_look.min(now + SUPERVISOR_PERIOD);
+                    }
                 }
                 if self.recorders_watched.as_deref() == Some(endpoint.as_str()) {
                     // A recorder on the input lane's cable opened a session, or started or stopped
@@ -4129,7 +4142,12 @@ impl<S: System> Engine<S> {
             // Whether a known processor is still there, or has come, and whether a probable one
             // goes on (§4.7, `coexist`); a new one shows by its session on the FxSound device
             // (`Event::Session`).
-            self.next_processor_look = now + ORIGINAL_EVERY;
+            self.next_processor_look = now
+                + if self.quick_looks_until.is_some_and(|until| now < until) {
+                    SUPERVISOR_PERIOD
+                } else {
+                    ORIGINAL_EVERY
+                };
             self.look_for_processors(now);
         }
         self.look_for_browsers(now);
