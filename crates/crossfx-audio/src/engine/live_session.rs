@@ -1544,6 +1544,39 @@ fn a_card_gone_before_the_main_loop_bound_it_leaves_the_connection_alone() {
             shared.cards.iter().all(|known| known.object_id != card_id),
             "a card that went is still listed"
         );
+        // Its routes were never asked for: the request would name the object the server never
+        // made, and that costs the connection as a drop did ([`CardProbe`]). The `bound` event
+        // that asks gives up its weak reference to the device once it has asked.
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .all(|probe| match &probe._bound {
+                    Bound::Card { _probe: card } => Rc::weak_count(&card._device) == 1,
+                    _ => true,
+                }),
+            "a card whose bind failed was asked for its routes"
+        );
+    }
+
+    // A card that stays is still asked for its routes, once the server has bound it.
+    let Some(steady) = harness.graph.add_card("t_steady_card", "00:11:22:33:44:67") else {
+        skip("the second card never appeared, so the cards that stay were not checked");
+        return;
+    };
+    let steady_id = u32::try_from(steady.id).expect("a registry id");
+    harness.pump(Duration::from_millis(500));
+    {
+        let shared = harness.shared.borrow();
+        let probe = shared
+            .card_probes
+            .get(&steady_id)
+            .expect("a card that stays has a probe");
+        assert_eq!(
+            Rc::weak_count(&probe._device),
+            0,
+            "a card that stays was never asked for its routes"
+        );
     }
 
     harness.supervise_for(1);

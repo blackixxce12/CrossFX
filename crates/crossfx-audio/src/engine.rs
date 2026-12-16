@@ -1729,10 +1729,16 @@ struct OwnNode {
 /// A bound `Device` object, held only to receive its `info` event ([`Shared::card_probes`]), for
 /// the same reason and in the same drop order as a [`NodeProbe`], and retired like one
 /// ([`retire_card_probe`]).
+///
+/// Unlike a node's probe it also asks the server something: the card's routes. That request
+/// waits for the proxy's `bound` event, which a failed bind never gets — asked at once, with the
+/// bind, it named the object the server never made and cost the connection just as a drop did.
+/// The device is in an [`Rc`] for that event, which holds the only other reference — weak, and
+/// given up once used.
 struct CardProbe {
     _listener: pw::device::DeviceListener,
     _events: pw::proxy::ProxyListener,
-    _device: pw::device::Device,
+    _device: Rc<pw::device::Device>,
     /// [`AppProbe::removed`].
     removed: Rc<Cell<bool>>,
 }
@@ -4284,9 +4290,26 @@ fn on_global(
                             }
                         })
                         .register();
-                    device.subscribe_params(&RouteList::PARAMS);
+                    // Subscribed once the server has bound it, never for a bind that failed
+                    // ([`CardProbe`]).
+                    let device = Rc::new(device);
                     let removed = Rc::new(Cell::new(false));
-                    let events = removed_event(pw::proxy::ProxyT::upcast_ref(&device), &removed);
+                    let events = pw::proxy::ProxyT::upcast_ref(&*device)
+                        .add_listener_local()
+                        .bound({
+                            let device = Cell::new(Some(Rc::downgrade(&device)));
+                            move |_| {
+                                if let Some(device) = device.take().and_then(|weak| weak.upgrade())
+                                {
+                                    device.subscribe_params(&RouteList::PARAMS);
+                                }
+                            }
+                        })
+                        .removed({
+                            let removed = Rc::clone(&removed);
+                            move || removed.set(true)
+                        })
+                        .register();
                     let probe = CardProbe {
                         _listener: listener,
                         _events: events,
@@ -4597,8 +4620,9 @@ fn retire_card_probe(shared: &mut Shared, probe: CardProbe) {
     );
 }
 
-/// The `removed` event of a device's or a card's probe, which says it may be dropped without a
-/// word to the server ([`AppProbe::removed`]).
+/// The `removed` event of a device's probe, which says it may be dropped without a word to the
+/// server ([`AppProbe::removed`]). A card's probe has the same event on the listener of its
+/// `bound` ([`CardProbe`]).
 fn removed_event(proxy: &pw::proxy::Proxy, removed: &Rc<Cell<bool>>) -> pw::proxy::ProxyListener {
     proxy
         .add_listener_local()
