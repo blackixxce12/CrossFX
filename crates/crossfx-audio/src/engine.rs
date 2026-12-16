@@ -87,6 +87,17 @@
 //! merely paused and resumed — 16 ms at the quantum CrossFX asks for — which it resumes that much
 //! further on than it stopped.
 //!
+//! One case is not a stand-still for the ring, though it is for the sound: digital silence inside
+//! a track — a break in a mastered track, a seek — while the Slowed + Reverb Hall rings. The pair
+//! ran on through it: every block came on the beat (`kept_running`), reached the chain and the
+//! ring, and the Hall's tail is in them. Skipping the ring and fading the whole lane in from
+//! silence would cut that tail in a step, 20–30 ms of it, right before the sound that follows. So
+//! when the blocks since the last sound all came on the beat and the Hall rings
+//! (`LaneDsp::room_keeps_tail`), the ring is left as it is and only the sound itself fades in, on
+//! the chain's input (`LaneDsp::fade_in_keeping_room`), over the same 30 ms. A pair told it
+//! paused, one an empty packet or a gap of over 100 ms broke, a Hall that is off or has gone
+//! quiet, and a block that another start fades in anyway take the way above, as before.
+//!
 //! The input lane idles the same way with the two nodes' parts swapped (`docs/0.4.0-upstream.md`
 //! U19). Its device-facing stream is NODE 1, the capture stream, and on a server that runs a
 //! link-group together that stream is passive: the microphone's link to it no longer keeps the
@@ -284,7 +295,7 @@
 //! application hands over, not in what the ring holds from before, and the ring's fade cannot reach
 //! it. That one, and one too quiet for `CUT_LEVEL`, the music lanes soften in front of the chain
 //! since 1.1.3 (`crate::soft_stop`), as on Windows. Never both: a cut found here starts that stage
-//! afresh ([`LaneDsp::fade_in`]) before it sees the silence.
+//! afresh (`LaneDsp::fade_in`) before it sees the silence.
 //!
 //! Measured in the click test (`graph_churn::clicks`) on the desktop's picks, the speakers' monitors
 //! read one by one over twelve passes, 144 picks: the speakers CrossFX had played through went from
@@ -1295,6 +1306,14 @@ pub(crate) struct SinkData {
     /// first sound after a stretch without any from one that goes on
     /// ([`woke_after_standing_still`]).
     last_sound: Option<Instant>,
+    /// When `process()` last took a block that went through the chain into the ring, sound or
+    /// silence; `None` before the first, and after a block that did not (an empty packet, bytes
+    /// that were not there).
+    last_block: Option<Instant>,
+    /// Since when the blocks have come on the quantum's beat, each one through the chain into the
+    /// ring ([`kept_running`]): the pair ran on through everything from then to now. A pair that
+    /// stood still starts it again with the block that wakes it.
+    ran_since: Option<Instant>,
     /// This pair's next block fades in from silence ([`first_node_went_idle`]). This pair's own,
     /// not the lane volume's fade count, which the lane's per-application routes share with it.
     fade_next: AtomicBool,
@@ -1326,6 +1345,8 @@ impl SinkData {
             // A new pair fades in by itself; a fade asked for before it is not its own.
             fades_seen: lane.volume.fades(),
             last_sound: None,
+            last_block: None,
+            ran_since: None,
             fade_next: AtomicBool::new(false),
             cut: CutWatch::default(),
             dsp: Some(dsp),
@@ -7866,9 +7887,26 @@ const STOOD_STILL: Duration = Duration::from_millis(250);
 /// at 2 kHz, and the stream was never told `Paused` in between. So the first sound after a quarter
 /// of a second without one fades in, whatever woke the pair — at the cost of a 30 ms fade in on a
 /// track that starts hard after that much digital silence.
+///
+/// Where the pair ran on through the silence and the Slowed + Reverb Hall rings in it, `take_block`
+/// does not do it after all: the ring is not skipped, and only the sound fades in, in front of the
+/// chain (module docs, "Idle").
 fn woke_after_standing_still(gap: Duration, frames: usize, rate: u32) -> bool {
     let block_nanos = (frames as u64).saturating_mul(1_000_000_000) / u64::from(rate.max(1));
     gap > STOOD_STILL.max(Duration::from_nanos(block_nanos.saturating_mul(4)))
+}
+
+/// How long NODE 1 may go between two blocks and still be running on: well over the beat of the
+/// quanta CrossFX asks for, and under [`STOOD_STILL`].
+const KEPT_RUNNING: Duration = Duration::from_millis(100);
+
+/// Whether NODE 1's block of `frames` at `rate`, `gap` after the one before it, came on the beat:
+/// within [`KEPT_RUNNING`] or four blocks of it, whichever is longer. A longer gap is a pair that
+/// stopped, or a stream that stalled, and what the ring holds across it is not to be trusted to
+/// join the next block.
+fn kept_running(gap: Duration, frames: usize, rate: u32) -> bool {
+    let block_nanos = (frames as u64).saturating_mul(1_000_000_000) / u64::from(rate.max(1));
+    rate > 0 && gap <= KEPT_RUNNING.max(Duration::from_nanos(block_nanos.saturating_mul(4)))
 }
 
 /// How long the end of a sound cut off between two blocks fades over, in the ring (module docs,
@@ -8019,6 +8057,9 @@ fn on_sink_process(stream: &pw::stream::Stream, data: &mut SinkData) {
 /// silence, which is the same outcome with less work — and after a block that ended loud, it is a
 /// sound cut off, whose end still in the ring fades (module docs, "A sound cut off").
 fn take_empty_packet(data: &mut SinkData) {
+    // Nothing went into the ring: what the pair does after it is a new start.
+    data.last_block = None;
+    data.ran_since = None;
     if data.cut.block(false, false) == Cut::Now {
         cut_off(data);
     }
@@ -8037,15 +8078,38 @@ fn take_block(data: &mut SinkData, valid: Option<&[u8]>) {
     if cut == Cut::Now {
         cut_off(data);
     }
-    if has_sound && let Some(valid) = valid {
-        let now = Instant::now();
-        if let Some(last) = data.last_sound.replace(now)
-            && woke_after_standing_still(
-                now.saturating_duration_since(last),
-                valid.len() / (channels.max(1) * size_of::<f32>()),
-                data.format.rate(),
-            )
-        {
+    let now = Instant::now();
+    let rate = data.format.rate();
+    let frames = valid.map_or(0, |valid| {
+        valid.len() / (channels.max(1) * size_of::<f32>())
+    });
+    // Whether the blocks have come on the beat, each through the chain into the ring, since the
+    // sound before this one: the ring holds what the chain made of the silence in between.
+    if valid.is_some() {
+        let on_the_beat = data
+            .last_block
+            .is_some_and(|last| kept_running(now.saturating_duration_since(last), frames, rate));
+        if !on_the_beat {
+            data.ran_since = Some(now);
+        }
+        data.last_block = Some(now);
+    } else {
+        data.last_block = None;
+        data.ran_since = None;
+    }
+    // The Hall rang through the silence the pair ran on in, and the sound after it need not drop
+    // that tail: `first_node_went_idle` would skip the ring's, and fade the whole lane in from
+    // silence over what the chain still plays.
+    let mut keeps_room = false;
+    if has_sound
+        && valid.is_some()
+        && let Some(last) = data.last_sound.replace(now)
+        && woke_after_standing_still(now.saturating_duration_since(last), frames, rate)
+    {
+        keeps_room = data.ran_since.is_some_and(|since| since <= last)
+            && !data.fade_next.load(Ordering::Acquire)
+            && data.dsp.as_ref().is_some_and(LaneDsp::room_keeps_tail);
+        if !keeps_room {
             first_node_went_idle(data);
         }
     }
@@ -8072,19 +8136,24 @@ fn take_block(data: &mut SinkData, valid: Option<&[u8]>) {
             || data.status.switch_mute.load(Ordering::Acquire)
             || (data.cut.silenced() && !dsp.wants_to_run()),
     );
+    // Whether one of the starts below fades the whole lane in from silence.
+    let mut faded = false;
     // The first sound after a cut: the chain comes back from silence.
     if cut == Cut::Resumed {
         dsp.fade_in();
+        faded = true;
     }
     // The target's port changed under the pair and the volume with it (`follow_port`): the new
     // level fades in from silence, as a new pair's does.
     if fades != data.fades_seen {
         data.fades_seen = fades;
         dsp.fade_in();
+        faded = true;
     }
     // The pair stood still, and this is the first block of whatever woke it.
     if data.fade_next.swap(false, Ordering::Acquire) {
         dsp.fade_in();
+        faded = true;
     }
     // The lane is on another device now, and its new NODE 2 has begun to play: the chain comes
     // back from silence. A plain load first, as for the ring's stale mark.
@@ -8092,6 +8161,18 @@ fn take_block(data: &mut SinkData, valid: Option<&[u8]>) {
         && data.status.switch_fade_in.swap(false, Ordering::Acquire)
     {
         dsp.fade_in();
+        faded = true;
+    }
+    if keeps_room {
+        if faded {
+            // Another start is fading the whole lane in anyway, and the ring is skipped as it
+            // would have been without the Hall.
+            data.ring.mark_stale();
+        } else {
+            // Neither the ring nor the tail is touched: the sound alone fades in, in front of
+            // the chain (`LaneDsp::fade_in_keeping_room`).
+            dsp.fade_in_keeping_room();
+        }
     }
 
     let Some(valid) = valid else {
@@ -15814,5 +15895,205 @@ mod tests {
         drop(data);
         drain_recycled_dsp(&mut shared);
         assert!(shared.lanes.output.dsp.is_some());
+    }
+
+    // ---- a silence inside a track, with the Slowed + Reverb Hall ringing -----------------------
+
+    /// A thread between pairs of nodes, the Slowed + Reverb Hall engaged for the output lane.
+    fn shared_with_the_hall_for_tests() -> Shared {
+        let (notify, _) = crossbeam_channel::unbounded();
+        let (dsp, handover, mut params) = crate::lane_dsp::tests::lanes_with_params_for_tests();
+        params.write(DspParams {
+            mode_reverb: crossfx_core::ModeReverb::Hall { strength: 100 },
+            ..DspParams::default()
+        });
+        Shared::new(
+            notify,
+            None,
+            None,
+            PerDirection {
+                output: Some(dsp.output),
+                input: Some(dsp.input),
+            },
+            handover,
+        )
+    }
+
+    /// [`tone_block`] as the last of a sound that died away on its own: at −68 dBFS, under what
+    /// [`CUT_LEVEL`] takes for the end of a cut and the soft stop for a stop. The silence after it
+    /// is no cut, and the Hall rings on.
+    fn tone_block_died_away(from: usize) -> Vec<u8> {
+        tone_block(from)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|raw| f32::from_le_bytes(*raw) * 0.000_4)
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    }
+
+    fn frames_pushed(data: &SinkData) -> usize {
+        usize::try_from(data.counters.frames_processed.load(Ordering::Relaxed))
+            .expect("a test's frames")
+    }
+
+    /// `ms` milliseconds ago, as far as the stand-still rule can tell.
+    fn ms_ago(ms: u64) -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_millis(ms))
+            .expect("this machine runs for over a second")
+    }
+
+    /// NODE 1 of a pair in the middle of a track: the Hall engaged, 120 blocks of a tone that has died
+    /// away by the last, and 56 blocks (300 ms) of digital silence after it, NODE 2 playing a block
+    /// after each. The sound is about to come back. The clocks say what the blocks would have taken
+    /// on a real stream: the last sound 300 ms ago, the pair running on for 600 ms, its last block
+    /// just now — the test runs the blocks in a few milliseconds.
+    fn pair_ringing_through_a_break(shared: &mut Shared) -> (SinkData, Vec<f32>) {
+        let mut data = node_one_at_48_khz(shared);
+        let ring = Arc::clone(&data.ring);
+        let silence = vec![0_u8; 2 * CUT_BLOCK * size_of::<f32>()];
+        let mut played = Vec::new();
+        for block in 0..119 {
+            take_block(&mut data, Some(&tone_block(block * CUT_BLOCK)));
+            node_two_plays(&ring, &mut played);
+        }
+        take_block(&mut data, Some(&tone_block_died_away(119 * CUT_BLOCK)));
+        node_two_plays(&ring, &mut played);
+        for _ in 0..56 {
+            take_block(&mut data, Some(&silence));
+            node_two_plays(&ring, &mut played);
+        }
+        assert!(!data.cut.silenced(), "a sound that ended quietly is no cut");
+        assert!(
+            data.dsp.as_ref().is_some_and(LaneDsp::room_keeps_tail),
+            "the Hall rings through the break"
+        );
+        data.last_sound = Some(ms_ago(300));
+        data.ran_since = Some(ms_ago(600));
+        data.last_block = Some(Instant::now());
+        (data, played)
+    }
+
+    #[test]
+    fn the_sound_after_a_silence_the_pair_ran_on_through_leaves_the_halls_tail_in_the_ring() {
+        let mut shared = shared_with_the_hall_for_tests();
+        let (mut data, mut played) = pair_ringing_through_a_break(&mut shared);
+        let ring = Arc::clone(&data.ring);
+        let joined_at = frames_pushed(&data);
+
+        for block in 0..10 {
+            take_block(&mut data, Some(&tone_block(block * CUT_BLOCK)));
+            assert!(
+                !ring.stale_pending(),
+                "the ring is not skipped: the tail in it is the track's"
+            );
+            node_two_plays(&ring, &mut played);
+        }
+        for _ in 0..4 {
+            node_two_plays(&ring, &mut played);
+        }
+        assert_eq!(
+            played.len(),
+            frames_pushed(&data),
+            "NODE 2 played all of it, in order, with nothing skipped"
+        );
+
+        // The step where the sound joins what the Hall rang: no larger than the tail's own.
+        let tail = peak(&played[joined_at - 48..joined_at]);
+        assert!(tail > 1.0e-3, "the Hall rings through the break: {tail}");
+        let steepest = played[joined_at - 256..joined_at]
+            .windows(2)
+            .fold(0.0_f32, |steepest, pair| {
+                steepest.max((pair[1] - pair[0]).abs())
+            });
+        let joined = (played[joined_at] - played[joined_at - 1]).abs();
+        assert!(
+            joined <= 1.5 * steepest,
+            "a step of {joined} where the tail's own are {steepest}"
+        );
+        // The tail goes on under the first frames of the sound, which rises from nothing.
+        assert!(
+            peak(&played[joined_at..joined_at + 48]) > 0.5 * tail,
+            "the tail is not dropped: {:?}",
+            &played[joined_at..joined_at + 8]
+        );
+        // And the sound is heard once its 30 ms have passed.
+        let sound = &played[played.len() - 96..];
+        assert!(peak(sound) > 0.25, "the sound is heard: {}", peak(sound));
+        drop(data);
+        drain_recycled_dsp(&mut shared);
+    }
+
+    #[test]
+    fn the_ring_is_skipped_as_it_was_where_the_pair_did_not_run_on_or_the_hall_does_not_ring() {
+        let sound_after_the_break = |prepare: fn(&mut SinkData), hall: bool| {
+            let mut shared = if hall {
+                shared_with_the_hall_for_tests()
+            } else {
+                shared_with_dsp_for_tests()
+            };
+            let (mut data, _) = if hall {
+                pair_ringing_through_a_break(&mut shared)
+            } else {
+                let mut data = node_one_at_48_khz(&mut shared);
+                for block in 0..8 {
+                    take_block(&mut data, Some(&tone_block(block * CUT_BLOCK)));
+                }
+                data.last_sound = Some(ms_ago(300));
+                data.ran_since = Some(ms_ago(600));
+                data.last_block = Some(Instant::now());
+                (data, Vec::new())
+            };
+            prepare(&mut data);
+            take_block(&mut data, Some(&tone_block(0)));
+            let stale = data.ring.stale_pending();
+            drop(data);
+            drain_recycled_dsp(&mut shared);
+            stale
+        };
+        assert!(
+            !sound_after_the_break(|_| {}, true),
+            "the Hall rings, and the pair ran on: kept"
+        );
+        assert!(
+            sound_after_the_break(|_| {}, false),
+            "without the Hall, as before"
+        );
+        assert!(
+            sound_after_the_break(|data| data.last_block = Some(ms_ago(400)), true),
+            "a gap of 400 ms between two blocks is a pair that did not run on"
+        );
+        assert!(
+            sound_after_the_break(take_empty_packet, true),
+            "an empty packet fed the chain nothing"
+        );
+        assert!(
+            sound_after_the_break(|data| data.fade_next.store(true, Ordering::Release), true),
+            "a pair told it paused"
+        );
+        assert!(
+            sound_after_the_break(|data| data.volume.request_fade(), true),
+            "another start fades the lane in whole"
+        );
+        assert!(
+            sound_after_the_break(|data| data.ran_since = Some(Instant::now()), true),
+            "a pair that woke after the last sound did not run through the silence"
+        );
+    }
+
+    #[test]
+    fn a_pair_is_running_on_while_its_blocks_come_on_the_beat() {
+        let at = |ms| Duration::from_millis(ms);
+        assert!(kept_running(at(5), 256, 48_000), "one quantum");
+        assert!(kept_running(at(21), 1_024, 48_000));
+        assert!(kept_running(at(100), 256, 48_000), "the floor");
+        assert!(!kept_running(at(101), 256, 48_000));
+        assert!(
+            kept_running(at(600), 8_192, 48_000),
+            "four of the longest quanta"
+        );
+        assert!(!kept_running(at(700), 8_192, 48_000), "and not more");
+        assert!(!kept_running(at(0), 256, 0), "no rate yet: never");
     }
 }

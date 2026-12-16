@@ -1215,6 +1215,8 @@ fn build_pair(
         system_mute: Arc::clone(&lane.system_mute),
         fades_seen: volume.fades(),
         last_sound: None,
+        last_block: None,
+        ran_since: None,
         fade_next: AtomicBool::new(false),
         cut: CutWatch::default(),
         dsp: Some(dsp),
