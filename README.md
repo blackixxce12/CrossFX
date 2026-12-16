@@ -572,13 +572,14 @@ while another program plays at the same time, and with "Like the original FxSoun
 - **Windows:** use the list of installed apps in Windows Settings. It removes CrossFX's program
   files, its shortcuts, the start-up entry of the account that uninstalls and what CrossFX keeps
   for itself in `%LOCALAPPDATA%\CrossFX`, and keeps your settings in `%APPDATA%\CrossFX` and, in
-  `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices (the browser script's key and the
-  record of the default devices). The setup program asks whether to remove the driver as well; the
-  `.msi` removes it without asking. **CrossFX removes the driver only
-  if it installed it, and not while the original FxSound is installed.** If a program named
-  `FxSound.exe` was running during the uninstall, the FxSound device stays: install CrossFX again
-  and uninstall it with that program closed, and it is removed. A copy from the `.zip` is deleted
-  with its folder, after "Launch on system startup" is turned off.
+  `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices (the browser script's key, the
+  record of the default devices and the record of the levels CrossFX left on a device). The setup
+  program asks whether to remove the driver as well; the `.msi` removes it without asking.
+  **CrossFX removes the driver only if it installed it, and not while the original FxSound is
+  installed.** If a program named `FxSound.exe` was running during the uninstall, the FxSound
+  device stays: install CrossFX again and uninstall it with that program closed, and it is
+  removed. A copy from the `.zip` is deleted with its folder, after "Launch on system startup" is
+  turned off.
 - **Linux:** if you ticked "Smooth moves in WirePlumber" under Settings > Experimental, untick it
   first: it leaves a script for WirePlumber in your home that no package removes. Then remove the
   package with your package manager; `pkill crossfx` hands your audio straight back. Your settings
