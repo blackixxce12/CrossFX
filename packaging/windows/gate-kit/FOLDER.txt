@@ -22,7 +22,10 @@ The files:
                    C4-first-start, A1-setup-uninstall and C3-setup-uninstall refuse when
                    started from the Claude app's package (its shells see a private %APPDATA%
                    and HKCU), or when they cannot tell where they were started from, so those
-                   are started by a double-click, explorer.exe "<file>.cmd" or WMI
+                   are started by a double-click or explorer.exe "<file>.cmd"; WMI too, but
+                   not A1-setup-uninstall and C3-setup-uninstall, whose uninstaller window
+                   needs clicks (a window made through WMI is in the caller's session, and
+                   that is session 0, where nobody can click it, for a service or a remote call)
   checklist-ru.md  the sitting, step by step, in Russian (package W9's texts)
   report-ru.md     the template of Claude's report to the owner
 

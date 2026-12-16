@@ -1021,10 +1021,18 @@ function Get-KitPackageProblem($ancestor) {
     if ($null -eq $ancestor) {
         return ''
     }
+    # How to start the step instead. A double-click or explorer.exe puts a window on the desktop
+    # Claude clicks in. A process made through WMI (Win32_Process Create) belongs to the session of
+    # the caller: Claude's own shell is in the desktop's session, but a call from a service or over
+    # the network is in session 0, where nobody can click, and the two steps that run an
+    # uninstaller (A1-setup-uninstall, C3-setup-uninstall) would wait their 30 minutes. So WMI is
+    # only for the steps that need no clicks.
+    $start = "by a double-click in Explorer or by explorer.exe `"<file>.cmd`" from the shell"
+    $wmi = "it may be run through WMI (Win32_Process Create) only if it needs no clicks (B3-backup-fxsound, D2-restore-fxsound-data, D8-check, C1-start-crossfx, C4-first-start), because a window made through WMI is in the caller's session, which for a service or a remote call is session 0, where nobody can click it: A1-setup-uninstall and C3-setup-uninstall, whose uninstaller needs clicks, are started only $start"
     if (-not $ancestor.Package) {
-        return "this step cannot tell whether it was started from inside an app package: the chain of processes above it stops at $($ancestor.Name) (process $($ancestor.Id)), because $($ancestor.Unknown); a program that a launcher inside the Claude app's package started and that outlived it has the package's private copy of %APPDATA%, %LOCALAPPDATA% and HKCU, which shadows the real ones, and a step that touches the user's profile must not guess; run this step by a double-click in Explorer, by explorer.exe `"<file>.cmd`" from the shell, or through WMI (Win32_Process Create)"
+        return "this step cannot tell whether it was started from inside an app package: the chain of processes above it stops at $($ancestor.Name) (process $($ancestor.Id)), because $($ancestor.Unknown); a program that a launcher inside the Claude app's package started and that outlived it has the package's private copy of %APPDATA%, %LOCALAPPDATA% and HKCU, which shadows the real ones, and a step that touches the user's profile must not guess; run this step $start; $wmi"
     }
-    return "this step was started from inside the app package $($ancestor.Package) (by $($ancestor.Name), process $($ancestor.Id), or a program that it started): %APPDATA%, %LOCALAPPDATA% and HKCU there are a private copy that shadows the real ones, so the step would read or write the wrong profile and check it through the same view; run this step by a double-click in Explorer, by explorer.exe `"<file>.cmd`" from the shell, or through WMI (Win32_Process Create), not by cmd /c from the Claude app's shell"
+    return "this step was started from inside the app package $($ancestor.Package) (by $($ancestor.Name), process $($ancestor.Id), or a program that it started): %APPDATA%, %LOCALAPPDATA% and HKCU there are a private copy that shadows the real ones, so the step would read or write the wrong profile and check it through the same view; run this step $start, not by cmd /c from the Claude app's shell; $wmi"
 }
 
 # The package identity above this very process, for Assert-KitProtected.
