@@ -2050,6 +2050,44 @@ begin
   until not Again;
 end;
 
+// The repair before anything is removed (1.1.5; the owner's "the uninstaller lowers the device
+// itself"): {app}\crossfx.exe --uninstalling, hidden, as the uninstalling user (elevated, as the
+// whole uninstaller runs), while the file is still there. It does what the crash guard does after
+// a crash, once: a real device the user levelled with "Level" that a run left raised (a power
+// cut, a kill that took the guard with it) goes down to the level it was heard at, unless the user
+// has moved it since, and the default devices the claimed-defaults record names as CrossFX's go
+// back. Its lines and exit code go into the uninstall log; it always exits with 0 and ends itself
+// within 15 seconds, and whatever comes of it, the uninstall goes on.
+procedure RepairBeforeUninstall;
+var
+  Exe: String;
+  Code, I: Integer;
+  Output: TExecOutput;
+begin
+  Exe := ExpandConstant('{app}\{#AppExeName}');
+  if not FileExists(Exe) then
+  begin
+    Log('The repair before the uninstall: crossfx.exe is not there');
+    Exit;
+  end;
+  Log('The repair before the uninstall: crossfx.exe --uninstalling');
+  try
+    if ExecAndCaptureOutput(Exe, '--uninstalling', ExpandConstant('{app}'), SW_HIDE,
+      ewWaitUntilTerminated, Code, Output) then
+    begin
+      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+        Log('crossfx.exe: ' + Output.StdOut[I]);
+      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+        Log('crossfx.exe: ' + Output.StdErr[I]);
+      Log('crossfx.exe --uninstalling ended with exit code ' + IntToStr(Code));
+    end
+    else
+      Log('crossfx.exe --uninstalling did not start: ' + SysErrorMessage(Code));
+  except
+    Log('crossfx.exe --uninstalling did not start: ' + GetExceptionMessage);
+  end;
+end;
+
 // Exit 30 from "remove".
 function UninstallNeedRestart: Boolean;
 begin
@@ -2060,13 +2098,16 @@ procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   case CurUninstallStep of
     // After the user has confirmed the uninstall and before anything is removed; Cancel on the
-    // question leaves everything as it was. Then the driver step, before any file goes (the
-    // helper runs from {app}), and the helper's outcome values, which the [Registry] rows do not
-    // cover; the record (Fxvad) is the helper's alone and is never deleted here. No
-    // [UninstallRun] row: nothing runs but this code (rev 2 section 3.4.3).
+    // question leaves everything as it was. Then, with CrossFX closed, the repair of what a run
+    // left raised (RepairBeforeUninstall: crossfx.exe --uninstalling, while it is still there),
+    // the driver step, before any file goes (the helper runs from {app}), and the helper's
+    // outcome values, which the [Registry] rows do not cover; the record (Fxvad) is the helper's
+    // alone and is never deleted here. No [UninstallRun] row: nothing runs but this code (rev 2
+    // section 3.4.3).
     usUninstall:
       begin
         CloseRunningProgram;
+        RepairBeforeUninstall;
         DriverUninstallStep;
         RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcome');
         RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcomeTime');
@@ -2088,10 +2129,12 @@ begin
     // over a device that stayed never moves a role the user has picked since) and
     // fxsound-level.toml (the level CrossFX left on the FxSound device, 18.3, and, since 1.1.2,
     // the real devices the user levelled with "Level": where each was heard, and whether a run
-    // left it raised). The last is the only record by which a device left raised is lowered at
-    // the next start, and the uninstaller lowers nothing itself: after a run that ended without
-    // lowering it (a power cut) it is kept for the next CrossFX, and it holds the user's choice
-    // of levelling. The .msi does the same (crossfx.wxs, ForgetLocalFiles; wave 5).
+    // left it raised). The last is the record by which a device left raised is lowered: by
+    // RepairBeforeUninstall above, which leaves it saying the device is down, and by the next
+    // start of CrossFX where that could not (another account's files, a device unplugged then);
+    // it is kept, as it holds the user's choice of levelling, and a reinstall finds a device the
+    // user has moved since to be the user's. The .msi does the same (crossfx.wxs, UninstallRepair
+    // and ForgetLocalFiles; wave 5).
     usPostUninstall:
       begin
         RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run',
