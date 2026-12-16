@@ -204,8 +204,9 @@ fn spawn_xdg_open(target: &std::ffi::OsStr) -> Result<(), String> {
 /// Whether CrossFX starts with the session.
 ///
 /// Read live, as the original reads the registry (`FxController.cpp:2789-2812`), so that an entry
-/// taken away by hand shows as unticked. On Linux: the XDG autostart entry exists and is not
-/// `Hidden=true`, which is how a desktop's own autostart editor disables one without deleting it.
+/// taken away by hand shows as unticked. On Linux: the XDG autostart entry exists and is neither
+/// `Hidden=true` nor `X-GNOME-Autostart-enabled=false`, which is how a desktop's own autostart
+/// editor disables one without deleting it.
 /// On Windows: the `Run` value exists and Task Manager has not turned it off (`win::autostart`).
 #[must_use]
 pub fn autostart_enabled() -> bool {
@@ -279,11 +280,21 @@ fn autostart_path_in(config: &Path) -> std::path::PathBuf {
         .join(format!("{}.desktop", crossfx_core::identity::APP_ID))
 }
 
-/// Whether the entry under `config` starts CrossFX: it is there, and not `Hidden=true`.
+/// Whether the entry under `config` starts CrossFX: it is there, and neither `Hidden=true` nor
+/// `X-GNOME-Autostart-enabled=false`, the two ways a desktop's autostart editor turns an entry
+/// off without deleting it (GNOME's "Startup Applications" flips the second key, which
+/// [`AUTOSTART_ENTRY`] itself carries). Of a repeated key the last line counts, as in a key file.
 #[cfg(any(target_os = "linux", test))]
 fn autostart_enabled_in(config: &Path) -> bool {
-    std::fs::read_to_string(autostart_path_in(config))
-        .is_ok_and(|text| !text.lines().any(|line| line.trim() == "Hidden=true"))
+    std::fs::read_to_string(autostart_path_in(config)).is_ok_and(|text| {
+        let gnome_off = text
+            .lines()
+            .rev()
+            .filter_map(|line| line.split_once('='))
+            .find(|(key, _)| key.trim() == "X-GNOME-Autostart-enabled")
+            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("false"));
+        !gnome_off && !text.lines().any(|line| line.trim() == "Hidden=true")
+    })
 }
 
 /// Write [`AUTOSTART_ENTRY`] under `config`, or remove it.
@@ -481,6 +492,51 @@ mod tests {
         std::fs::write(&entry, format!("{AUTOSTART_ENTRY}Hidden=true\n")).expect("turned off");
         assert!(!autostart_enabled_in(config.path()));
 
+        set_autostart_entry_in(config.path(), true).expect("tick again");
+        assert!(autostart_enabled_in(config.path()));
+        assert_eq!(
+            std::fs::read_to_string(&entry).expect("the entry"),
+            AUTOSTART_ENTRY
+        );
+    }
+
+    /// GNOME's "Startup Applications" turns an entry off by rewriting the
+    /// `X-GNOME-Autostart-enabled` key [`AUTOSTART_ENTRY`] carries to `false`, and gnome-session then
+    /// skips it: the box must read unticked, and ticking it writes the entry afresh. Only that key
+    /// with that value counts: a comment, another key, or the key's last line saying `true` do not.
+    #[test]
+    fn an_entry_gnome_startup_applications_switched_off_reads_as_unticked() {
+        let config = tempfile::tempdir().expect("temp dir");
+        set_autostart_entry_in(config.path(), true).expect("tick");
+        let entry = autostart_path_in(config.path());
+        let on = "X-GNOME-Autostart-enabled=true\n";
+        assert!(AUTOSTART_ENTRY.ends_with(on));
+
+        let with = |tail: &str| {
+            let text = AUTOSTART_ENTRY.replace(on, tail);
+            assert_ne!(text, AUTOSTART_ENTRY, "{tail:?} replaced nothing");
+            std::fs::write(&entry, text).expect("write the entry");
+            autostart_enabled_in(config.path())
+        };
+        for off in [
+            "X-GNOME-Autostart-enabled=false\n",
+            "X-GNOME-Autostart-enabled=false",
+            "  X-GNOME-Autostart-enabled = false  \n",
+            "X-GNOME-Autostart-enabled=False\n",
+            "X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-enabled=false\n",
+        ] {
+            assert!(!with(off), "{off:?} is off");
+        }
+        for still_on in [
+            "X-GNOME-Autostart-enabled=false\nX-GNOME-Autostart-enabled=true\n",
+            "#X-GNOME-Autostart-enabled=false\nX-GNOME-Autostart-enabled=true\n",
+            "X-GNOME-Autostart-enabled=true\nX-GNOME-Autostart-Delay=false\n",
+            "X-GNOME-Autostart-enabled=true\nComment[de]=false\n",
+        ] {
+            assert!(with(still_on), "{still_on:?} is on");
+        }
+
+        assert!(!with("X-GNOME-Autostart-enabled=false\n"));
         set_autostart_entry_in(config.path(), true).expect("tick again");
         assert!(autostart_enabled_in(config.path()));
         assert_eq!(
