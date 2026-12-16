@@ -2400,10 +2400,17 @@ impl App {
     /// Stash every lane's unsaved edits in its autosave: the periodic save (0.4.0 audit #47). A
     /// lane whose preset has none writes nothing, so a clock left running by an edit that was
     /// saved or undone since costs nothing when it runs out.
+    ///
+    /// A stash that cannot be written is said, while the window is still there to say it: the
+    /// stash on the way out fails the same way and can only log, so a user who quits next would
+    /// otherwise lose the edits without a word. Once per burst of edits: only the next edit
+    /// starts the clock again.
     fn autosave_unsaved_presets(&mut self) {
         for lane in DeviceDirection::ALL {
-            if let Some(preset) = self.unsaved_lane_preset(lane) {
-                self.autosave_lane_preset(&preset);
+            if let Some(preset) = self.unsaved_lane_preset(lane)
+                && !self.autosave_lane_preset(&preset)
+            {
+                self.raise_notice(tr_args("Could not save %s", &[preset.name()]));
             }
         }
     }
@@ -15184,6 +15191,52 @@ mod tests {
         let (stashed, from_autosave) = app.presets.load("Music").expect("load");
         assert!(from_autosave);
         assert!(stashed.effect(Effect::Bass) > 0.5, "the edits survived");
+    }
+
+    #[test]
+    fn a_periodic_stash_that_cannot_be_written_is_said_once_per_burst_of_edits() {
+        // Review C ap1-1, round 2: the minute's stash failed into the log, and so did the one on
+        // the way out, so a user who edited and then quit lost the edits without a word.
+        let (mut app, dir) = with_store();
+        add_user_preset(&mut app, "Music");
+        pick(&mut app, "Music");
+        let blocker = dir.path().join("user/AutoSave");
+        std::fs::write(&blocker, "").expect("block the autosave folder");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 8.0)]);
+        let _ = app.drain_events();
+        let notices = |app: &mut App| -> Vec<AppEvent> {
+            app.drain_events()
+                .into_iter()
+                .filter(|event| matches!(event, AppEvent::Notice { .. }))
+                .collect()
+        };
+
+        let due = app.autosave_due.expect("the edit starts the clock");
+        app.poll_audio_at(due);
+        assert_eq!(
+            notices(&mut app),
+            [AppEvent::Notice {
+                message: tr_args("Could not save %s", &["Music"])
+            }]
+        );
+        assert!(app.state.preset().expect("a selection").modified);
+        app.poll_audio_at(due + AUTOSAVE_INTERVAL);
+        assert_eq!(
+            notices(&mut app),
+            Vec::<AppEvent>::new(),
+            "once, until the next edit"
+        );
+
+        // The next edit tries again, and a stash that is written says nothing.
+        std::fs::remove_file(&blocker).expect("unblock");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 7.0)]);
+        let _ = app.drain_events();
+        let due = app.autosave_due.expect("the edit starts the clock again");
+        app.poll_audio_at(due);
+        assert_eq!(notices(&mut app), Vec::<AppEvent>::new());
+        let (stashed, from_autosave) = app.presets.load("Music").expect("load");
+        assert!(from_autosave, "the edits reached their autosave");
+        assert!(stashed.effect(Effect::Bass) > 0.5);
     }
 
     #[test]
