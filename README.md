@@ -533,9 +533,12 @@ does not retry on a timer, but it also tries again by itself when the device cha
 **"Waiting: the original FxSound is running."** Close the original FxSound
 ([above](#crossfx-and-the-original-fxsound)).
 
-**Another program may also be processing the FxSound device.** If a notice says so, **Step aside**
-makes CrossFX leave the device to it, so that nothing is processed twice. The notice goes by itself
-when that program ends.
+**Another program may also be processing the FxSound device.** If a notice says so, the sound may be
+heard twice. **Step aside for …** makes CrossFX leave the device to that program for as long as it
+runs; **Process in CrossFX again** takes it back. CrossFX never steps aside by itself: it asks, and a
+program you stepped aside for before is asked about at once. When that program closes, or stops
+putting out sound while others play, CrossFX processes the sound again and says so. With CrossFX in
+the tray, the question also comes as a Windows notification; click it to open CrossFX.
 
 **The speed modes are grey.** No browser script has connected yet: install it with Menu (the three
 lines next to the CrossFX name) > Settings > Browser > *Install the browser script…* (or the button

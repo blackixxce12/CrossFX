@@ -365,14 +365,15 @@ Notices, as the application raises them (all in the 29 translation tables):
 | N5 | the driver is installed but disabled in Device Manager or in Sound settings, has a problem code or no playback device |
 | N6 | the original FxSound runs and the lane stands aside, with the hint that the original has its own start with Windows |
 | N7 | the explicit choice cannot run, so CrossFX uses another entry |
-| N8, N9, N10 | another program fights CrossFX for the FxSound device, or is one the user told CrossFX to step aside for, and the lane stands aside (N8); this session is not the console's, so another user's CrossFX has the device (N9); a program that plays to both the FxSound device and the real device may be processing it too, with a "Step aside" button naming it (N10) |
+| N8, N9, N10 | another program fights CrossFX for the FxSound device, and the lane stands aside, with "Try again" (N8); or the lane stands aside for a program the user told CrossFX to step aside for, while it runs, and N8 names it, with "Process in CrossFX again"; this session is not the console's, so another user's CrossFX has the device (N9); a program that plays to both the FxSound device and the real device may be processing it too, with a "Step aside for …" button naming it (N10), and a Windows notification whose click opens the window while the window is out of sight, once per program in a run |
 | N11 | CrossFX was restarted after an unexpected stop |
 | E3 | no mode can run: where CrossFX's setup could install the driver, "No playback device: add the FxSound driver", else 1.0's "No virtual playback device: install VB-CABLE" |
 | A9 | once, to a 1.0 user whose cable CrossFX 1.1 no longer uses |
 
 The settings file gains `audio_mode_notice` (absent in a 1.0 file, `checked` in a file 1.1 creates,
 `shown` or `checked` once decided), `known_processors` (the programs the user told CrossFX to step
-aside for) and `fxvad_restart_seen`, each written only when set.
+aside for: since 1.1.5 only asked about at once, never stood aside for without asking) and
+`fxvad_restart_seen`, each written only when set.
 
 A notice is kept as what it says, not as a finished text (`Words`, `crossfx-app/src/app/words.rs`):
 the standing and the kept notices, the desktop alerts that wait for a window and the lines of the
@@ -542,9 +543,16 @@ Other users and other programs are handled by rules of their own:
   back from the lane (three moves within ten seconds) is fighting it: the lane stands aside by
   itself and offers "Try again" (N8). A program that plays both to the FxSound device and to the
   lane's real device may be processing the same sound: once it has done so for ten seconds, CrossFX
-  goes on, names it and offers "Step aside for …" (N10); the notice goes when the program ends. The
-  answer is kept in `known_processors`, and for a program on that list the lane stands aside without
-  asking while the program plays there.
+  goes on, names it and offers "Step aside for …" (N10); the notice goes when the program no longer
+  plays to both. While the window is out of sight the question is a Windows notification too, once
+  per program in a run, whose click opens the window. CrossFX never stands aside for such a program
+  by itself (1.1.5): only the user's "Step aside for …" does, and then for as long as a process of
+  that name runs — its pauses change nothing — with N8 naming it and "Process in CrossFX again". The
+  lane takes over again, and says so, when the program has closed, or when other programs have
+  played to the FxSound device for four seconds while it put nothing on the real device; "Process in
+  CrossFX again" ends it too, and the program is then not asked about until it has closed. The
+  answer is kept in `known_processors`, which only has a program on it asked about at once, at its
+  first look, rather than after ten seconds.
 - **Exclusive mode.** When another application holds a device in exclusive mode
   (`AUDCLNT_E_DEVICE_IN_USE`), the lane stops, hands the default back and waits, without a retry on
   a timer, until the device or the session changes or the user clicks "Try again" in the notice
