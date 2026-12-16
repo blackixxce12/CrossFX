@@ -460,12 +460,23 @@ pub fn tr_breakable(key: &str) -> String {
 
 /// Translate a string with `%s` placeholders, filling them in order — the original formats its
 /// notifications this way (`"Preset %s is deleted."`, `FxController.cpp:1313`).
+///
+/// The template is read once, left to right, so a `%s` inside an argument — a device or a preset
+/// can be named anything — is text, not a placeholder for the arguments after it. A placeholder
+/// with no argument is left as it stands; an argument with no placeholder is dropped.
 #[must_use]
 pub fn tr_args(key: &str, args: &[&str]) -> String {
-    let mut text = tr(key);
-    for arg in args {
-        text = text.replacen("%s", arg, 1);
+    let template = tr(key);
+    let mut text = String::with_capacity(template.len());
+    let mut rest = template.as_str();
+    let mut args = args.iter();
+    while let Some(at) = rest.find("%s") {
+        let Some(arg) = args.next() else { break };
+        text.push_str(&rest[..at]);
+        text.push_str(arg);
+        rest = &rest[at + "%s".len()..];
     }
+    text.push_str(rest);
     text
 }
 
@@ -1091,6 +1102,26 @@ mod tests {
         );
         assert_eq!(tr_args("%s and %s", &["a", "b"]), "a and b");
         assert_eq!(tr_args("no placeholder", &["a"]), "no placeholder");
+    }
+
+    #[test]
+    fn a_placeholder_inside_an_argument_is_text() {
+        // A device or a preset can be named anything, `%s` included: it must reach the notice
+        // as it is, not take the arguments that follow it.
+        let _table = hold_the_table();
+        set_language(ENGLISH);
+        assert_eq!(
+            tr_args("%s is at %s.", &["Desk %s", "30 %"]),
+            "Desk %s is at 30 %."
+        );
+        assert_eq!(tr_args("%s and %s", &["%s", "b"]), "%s and b");
+        // An argument without a placeholder is dropped, and does not go into an earlier name.
+        assert_eq!(
+            tr_args("Preset %s is deleted.", &["Desk %s", "x"]),
+            "Preset Desk %s is deleted."
+        );
+        // A placeholder without an argument stays as it stands.
+        assert_eq!(tr_args("%s and %s", &["a"]), "a and %s");
     }
 
     #[test]

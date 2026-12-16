@@ -60,7 +60,7 @@ use crossfx_preset::input::InputPreset;
 use serde::Serialize;
 use std::io;
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::FileTypeExt as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 /// The rate both chains are run at: the one rate RNNoise exists at.
@@ -1517,11 +1517,83 @@ fn check_man_page(dir: &Path) -> Check {
 #[cfg(target_os = "linux")]
 const SUN_PATH_LEN: usize = 108;
 
-/// The directory the lock and the control socket go in: there already and a directory, or
-/// creatable because its parent is, and shallow enough for the socket's path to fit in a Unix
-/// socket address. Nothing is created here.
+/// Who the kernel weighs a file's permissions for: the user id and the groups (the filesystem gid,
+/// then the supplementary ones) that the group bits fall to.
+#[cfg(any(target_os = "linux", test))]
+struct Caller {
+    uid: u32,
+    groups: Vec<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl Caller {
+    /// This process: the uid `ipc::runtime_dir` names its fallback directory by, and the groups out
+    /// of `/proc/self/status`; where that cannot be read, none (only the owner's bits and the
+    /// others' are then weighed).
+    fn this_process() -> Self {
+        let groups = std::fs::read_to_string("/proc/self/status")
+            .map(|status| groups_from_status(&status))
+            .unwrap_or_default();
+        Self {
+            uid: crate::ipc::current_uid(),
+            groups,
+        }
+    }
+}
+
+/// The filesystem gid and the supplementary groups out of the text of `/proc/self/status`
+/// (`Gid:` is the real, effective, saved and filesystem ids, in that order; `Groups:` the rest).
+#[cfg(any(target_os = "linux", test))]
+fn groups_from_status(status: &str) -> Vec<u32> {
+    let mut groups = Vec::new();
+    for line in status.lines() {
+        if let Some(ids) = line.strip_prefix("Gid:") {
+            groups.extend(
+                ids.split_whitespace()
+                    .nth(3)
+                    .and_then(|id| id.parse::<u32>().ok()),
+            );
+        } else if let Some(ids) = line.strip_prefix("Groups:") {
+            groups.extend(
+                ids.split_whitespace()
+                    .filter_map(|id| id.parse::<u32>().ok()),
+            );
+        }
+    }
+    groups
+}
+
+/// Whether `caller` may make an entry in a directory of this owner, group and mode: root always;
+/// anyone else by the one class of bits that is theirs (the owner's, else the group's, else the
+/// others', as the kernel picks it, not the most generous of the three), and by write and search
+/// both, which a new subdirectory takes.
+#[cfg(any(target_os = "linux", test))]
+fn may_create_in(owner: u32, group: u32, mode: u32, caller: &Caller) -> bool {
+    if caller.uid == 0 {
+        return true;
+    }
+    let bits = if caller.uid == owner {
+        mode >> 6
+    } else if caller.groups.contains(&group) {
+        mode >> 3
+    } else {
+        mode
+    };
+    bits & 0o3 == 0o3
+}
+
+/// [`check_runtime_dir_as`] for this process.
 #[cfg(target_os = "linux")]
 fn check_runtime_dir(dir: &Path) -> Check {
+    check_runtime_dir_as(dir, &Caller::this_process())
+}
+
+/// The directory the lock and the control socket go in: there already, a directory and one the
+/// caller may set to `0700` as every start does (that is the owner's, or root's, to do), or
+/// creatable because its parent is one the caller may write to, and shallow enough for the
+/// socket's path to fit in a Unix socket address. Nothing is created here.
+#[cfg(target_os = "linux")]
+fn check_runtime_dir_as(dir: &Path, caller: &Caller) -> Check {
     const NAME: &str = "runtime_dir";
     // A deep `XDG_RUNTIME_DIR` — a CI scratch directory, a test harness's — gives a directory that
     // is perfectly usable for the lock and a control socket that cannot be claimed.
@@ -1545,6 +1617,18 @@ fn check_runtime_dir(dir: &Path) -> Check {
                 dir.display()
             ),
         ),
+        // The start sets the directory to `0700`, which only its owner (or root) may do: one
+        // another account made, in the shared `/tmp` fallback, stops the start with EPERM.
+        Ok(meta) if meta.is_dir() && caller.uid != 0 && meta.uid() != caller.uid => Check::fail(
+            NAME,
+            format!(
+                "{} belongs to another account (uid {}) and CrossFX (uid {}) cannot set its \
+                 mode to 0700, as every start does",
+                dir.display(),
+                meta.uid(),
+                caller.uid
+            ),
+        ),
         Ok(meta) if meta.is_dir() => Check::ok(NAME, dir.display().to_string()),
         Ok(_) => Check::fail(
             NAME,
@@ -1552,14 +1636,19 @@ fn check_runtime_dir(dir: &Path) -> Check {
         ),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             match dir.parent().map(std::fs::metadata) {
-                Some(Ok(parent)) if parent.is_dir() && !parent.permissions().readonly() => {
+                Some(Ok(parent))
+                    if parent.is_dir()
+                        && may_create_in(parent.uid(), parent.gid(), parent.mode(), caller) =>
+                {
                     Check::ok(NAME, format!("{} (created at start)", dir.display()))
                 }
                 Some(Ok(_)) => Check::fail(
                     NAME,
                     format!(
-                        "{} cannot be created: its parent is not a writable directory",
-                        dir.display()
+                        "{} cannot be created: its parent is not a directory this account \
+                         (uid {}) may write to",
+                        dir.display(),
+                        caller.uid
                     ),
                 ),
                 _ => Check::fail(
@@ -3288,6 +3377,111 @@ pub(crate) mod tests {
         let check = check_runtime_dir(&absent);
         assert_eq!(check.status, Status::Fail);
         assert!(check.detail.contains("socket"), "{}", check.detail);
+    }
+
+    #[test]
+    fn a_status_file_gives_the_filesystem_gid_and_the_supplementary_groups() {
+        let status = "Name:\tcrossfx\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1001\t1002\t1003\n\
+                      Groups:\t4 24 27 1000 \nVmPeak:\t 1 kB\n";
+        assert_eq!(groups_from_status(status), vec![1003, 4, 24, 27, 1000]);
+        assert!(groups_from_status("Name:\tx\nGroups:\t\n").is_empty());
+        assert!(groups_from_status("").is_empty());
+    }
+
+    #[test]
+    fn only_the_class_of_bits_that_is_the_callers_decides_whether_they_may_create() {
+        let user = |uid: u32, groups: &[u32]| Caller {
+            uid,
+            groups: groups.to_vec(),
+        };
+        // The owner is weighed by the owner's bits alone: a directory 0o077 shuts its owner out.
+        assert!(may_create_in(1000, 100, 0o040_700, &user(1000, &[100])));
+        assert!(!may_create_in(1000, 100, 0o040_077, &user(1000, &[100])));
+        assert!(!may_create_in(1000, 100, 0o040_500, &user(1000, &[])));
+        // A member of the group, by the group's bits alone, not by the others'.
+        assert!(may_create_in(0, 100, 0o040_730, &user(1001, &[100])));
+        assert!(!may_create_in(0, 100, 0o040_703, &user(1001, &[100])));
+        // Anyone else by the others' bits; write without search, or search without write, is not enough.
+        assert!(may_create_in(0, 100, 0o041_777, &user(1001, &[7])));
+        assert!(!may_create_in(0, 100, 0o040_755, &user(1001, &[7])));
+        assert!(!may_create_in(0, 100, 0o040_752, &user(1001, &[7])));
+        assert!(!may_create_in(0, 100, 0o040_751, &user(1001, &[7])));
+        // Root may, whatever the mode.
+        assert!(may_create_in(1000, 100, 0o040_000, &user(0, &[])));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runtime_directory_another_account_owns_fails_where_the_start_cannot_set_its_mode() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // `prepare_dir` sets the directory to 0700 at every start, and EPERM stops the start for
+        // anyone but its owner or root: the shared `/tmp/crossfx-<uid>` of an earlier account, or
+        // of one that was deleted, is the way to it. Said as `ok` before, whatever the mode.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("crossfx");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let owner = fs::metadata(&dir).unwrap().uid();
+        let user = |uid: u32| Caller {
+            uid,
+            groups: Vec::new(),
+        };
+
+        let stranger = check_runtime_dir_as(&dir, &user(owner + 1));
+        assert_eq!(stranger.status, Status::Fail, "{}", stranger.detail);
+        assert!(
+            stranger.detail.contains(&format!("uid {owner}"))
+                && stranger.detail.contains(&format!("uid {}", owner + 1)),
+            "the report should name both accounts: {}",
+            stranger.detail
+        );
+        assert_eq!(check_runtime_dir_as(&dir, &user(owner)).status, Status::Ok);
+        assert_eq!(check_runtime_dir_as(&dir, &user(0)).status, Status::Ok);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_runtime_directory_to_be_made_needs_a_parent_its_caller_may_write_to() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        // Creating it takes write and search on the parent for the caller's own class of bits,
+        // which `permissions().readonly()` (no write bit for anyone) did not say.
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("run");
+        fs::create_dir(&parent).unwrap();
+        let dir = parent.join("crossfx");
+        let meta = fs::metadata(&parent).unwrap();
+        let (owner, group) = (meta.uid(), meta.gid());
+        let check = |mode: u32, uid: u32, groups: Vec<u32>| {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+            let outcome = check_runtime_dir_as(&dir, &Caller { uid, groups });
+            assert!(!dir.exists(), "checking created it");
+            outcome
+        };
+
+        assert_eq!(check(0o700, owner, vec![]).status, Status::Ok);
+        // Not as root: the owner of a directory made by root is root, which may write to anything.
+        // The owner without a write bit is also in the table test above.
+        if owner != 0 {
+            assert_eq!(check(0o500, owner, vec![]).status, Status::Fail);
+        }
+        // Another account gets nothing from the owner's bits, nor from a write bit that is not
+        // theirs: this parent is "not read-only", and still not theirs to write to.
+        let stranger = owner + 1;
+        assert_eq!(check(0o755, stranger, vec![]).status, Status::Fail);
+        assert_eq!(check(0o702, stranger, vec![]).status, Status::Fail);
+        let refused = check(0o770, stranger, vec![]);
+        assert_eq!(refused.status, Status::Fail, "{}", refused.detail);
+        assert!(
+            refused.detail.contains(&format!("uid {stranger}")),
+            "{}",
+            refused.detail
+        );
+        assert_eq!(check(0o703, stranger, vec![]).status, Status::Ok);
+        // A member of the parent's group, by the group's bits.
+        assert_eq!(check(0o730, stranger, vec![group]).status, Status::Ok);
+        assert_eq!(check(0o703, stranger, vec![group]).status, Status::Fail);
+        // Root, whatever the mode.
+        assert_eq!(check(0o500, 0, vec![]).status, Status::Ok);
     }
 
     #[cfg(target_os = "linux")]

@@ -921,7 +921,7 @@ impl FxTray {
         let options = indices
             .iter()
             .map(|&i| RadioItem {
-                label: preset_label(&lane.presets[i]),
+                label: dbusmenu_text(&preset_label(&lane.presets[i])),
                 ..Default::default()
             })
             .collect();
@@ -1000,7 +1000,7 @@ impl FxTray {
             ..Default::default()
         })
         .chain(indices.iter().map(|&i| RadioItem {
-            label: self.device_label(direction, &self.state.devices[i].name),
+            label: dbusmenu_text(&self.device_label(direction, &self.state.devices[i].name)),
             ..Default::default()
         }))
         .collect();
@@ -1472,6 +1472,17 @@ fn truncate_label_as_windows(text: &str) -> String {
     format!("{head}{ELLIPSIS}")
 }
 
+/// A name as a DBusMenu label shows it. There an underscore is no letter: `__` shows as one,
+/// every other is hidden and the first of them marks the next letter as the row's access key
+/// (`ksni-0.3.8/src/menu/helper.rs:32-38`), so a preset called "Bass_Boost_2" would read
+/// "BassBoost2" with its `B` underlined. Doubling each makes the name come out as it is, as
+/// `crate::win::tray`'s `menu_text` does for the `&` of a Win32 menu. Applied to what the user
+/// names (presets, devices), after the cut, so the length counted is the one shown.
+#[cfg(target_os = "linux")]
+fn dbusmenu_text(label: &str) -> String {
+    label.replace('_', "__")
+}
+
 // The StatusNotifierItem's: `crate::win::tray` has the Windows tray's own.
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -1876,6 +1887,116 @@ mod tests {
         );
         (voices[0].select)(&mut tray, 9);
         assert!(rx.try_recv().is_err(), "a row past the group sends nothing");
+    }
+
+    /// What a DBusMenu host makes of a label: the text it shows and the access key it takes
+    /// (`ksni-0.3.8/src/menu/helper.rs:32-38`). `__` shows as one underscore, any other is
+    /// hidden, and the first of those marks the letter after it, unless it ends the label.
+    fn as_a_host_shows(label: &str) -> (String, Option<char>) {
+        let mut shown = String::new();
+        let mut key = None;
+        let mut chars = label.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '_' {
+                shown.push(c);
+            } else if chars.peek() == Some(&'_') {
+                chars.next();
+                shown.push('_');
+            } else if key.is_none() {
+                key = chars.peek().copied();
+            }
+        }
+        (shown, key)
+    }
+
+    #[test]
+    fn a_host_makes_nothing_of_a_name_that_dbusmenu_text_has_doubled() {
+        for name in [
+            "Plain",
+            "Bass_Boost_2",
+            "_leading",
+            "trailing_",
+            "two__together",
+            "___",
+        ] {
+            assert_eq!(
+                as_a_host_shows(&dbusmenu_text(name)),
+                (name.to_owned(), None),
+                "{name}"
+            );
+        }
+        assert_eq!(dbusmenu_text("Bass_Boost_2"), "Bass__Boost__2");
+        assert_eq!(dbusmenu_text("Plain"), "Plain");
+        // The host's reading of a label as it came, which is what this fixed: the underscores
+        // vanish and the letter after the first becomes its access key.
+        assert_eq!(
+            as_a_host_shows("Bass_Boost_2"),
+            ("BassBoost2".to_owned(), Some('B'))
+        );
+    }
+
+    #[test]
+    fn an_underscore_in_a_preset_or_a_device_name_is_shown_and_not_taken_for_an_access_key() {
+        let mut state = populated();
+        state
+            .output
+            .presets
+            .push(preset("Bass_Boost_2", false, true));
+        state.output.selected_preset = Some(3);
+        state.devices.push(device("USB_Audio__Device_", OUT));
+        let (mut tray, rx) = with_state(state);
+        let menu = tray.menu();
+
+        let presets = radio_groups(submenu_of(&menu, "Output Presets"));
+        let user = options(presets[1]);
+        assert_eq!(user, vec!["My Mix *", "Bass__Boost__2 *"]);
+        assert_eq!(
+            as_a_host_shows(&user[1]),
+            ("Bass_Boost_2 *".to_owned(), None),
+            "the host shows the name as it was saved"
+        );
+        (presets[1].select)(&mut tray, 1);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(TrayCommand::SelectPreset {
+                direction: OUT,
+                name: "Bass_Boost_2".to_owned(),
+            }),
+            "what is sent is the name itself, not its label"
+        );
+
+        let outputs = devices_of(&menu, OUT);
+        let rows = options(outputs);
+        assert_eq!(rows.len(), 5, "Off and four outputs");
+        assert_eq!(rows[4], "USB__Audio____Device__");
+        assert_eq!(
+            as_a_host_shows(&rows[4]),
+            ("USB_Audio__Device_".to_owned(), None)
+        );
+        for row in &rows[..4] {
+            assert_eq!(row, &dbusmenu_text(row), "a name without one is left alone");
+        }
+        (outputs.select)(&mut tray, 4);
+        assert_eq!(
+            rx.try_recv(),
+            Ok(pick("USB_Audio__Device_", OUT)),
+            "the device is picked by its node name, not its label"
+        );
+    }
+
+    #[test]
+    fn a_long_device_name_with_underscores_is_cut_first_and_doubled_after() {
+        let name = "Card_One_".repeat(9);
+        assert!(name.chars().count() > MENU_LABEL_MAX);
+        let mut state = populated();
+        state.devices[2] = device(&name, OUT);
+        let (tray, _rx) = with_state(state);
+        let menu = tray.menu();
+        let rows = options(devices_of(&menu, OUT));
+        let (shown, key) = as_a_host_shows(&rows[3]);
+        assert_eq!(shown, truncate_label(&name), "the cut is the one of a name");
+        assert_eq!(shown.chars().count(), MENU_LABEL_MAX);
+        assert_eq!(key, None);
     }
 
     #[test]

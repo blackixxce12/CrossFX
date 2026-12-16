@@ -106,7 +106,8 @@ impl Outcome {
 /// While the microphone is hidden ([`App::microphone_hidden`]) a line with any command about the
 /// microphone is refused whole, before anything on it runs: the preset, band and gain commands
 /// after `--edit=input` act on whichever lane the window edits, and with the microphone refused
-/// that would be the speakers'.
+/// that would be the speakers'. For the same reason a refused `--output=NAME` or `--input=NAME`
+/// stops its line: nothing after it is done.
 pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
     if app.microphone_hidden() && commands.iter().any(targets_the_microphone) {
         return Outcome::refused(MICROPHONE_HIDDEN);
@@ -116,8 +117,22 @@ pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
         return Outcome::refused(tr(MICROPHONE_NEEDS_CABLE));
     }
     let mut outcome = Outcome::default();
-    for command in commands {
-        let one = run_one(app, command);
+    for (at, command) in commands.iter().enumerate() {
+        let mut one = run_one(app, command);
+        // A refused `--output=NAME` or `--input=NAME` leaves the edit direction where it was, so
+        // the preset, band and gain commands after it would land on the other lane (review C,
+        // e27-1): the rest of the line is refused with it.
+        let stop = one.failed
+            && at + 1 < commands.len()
+            && matches!(
+                command,
+                Command::Output(DeviceCommand::Select(_))
+                    | Command::Input(DeviceCommand::Select(_))
+            );
+        if stop {
+            one.stderr
+                .push_str("; nothing after it on the line was done");
+        }
         if !one.stderr.is_empty() {
             if !outcome.stderr.is_empty() {
                 outcome.stderr.push('\n');
@@ -132,6 +147,9 @@ pub fn run(app: &mut App, commands: &[Command]) -> Outcome {
             outcome.stdout.push_str(&one.stdout);
         }
         outcome.window.merge(one.window);
+        if stop {
+            break;
+        }
     }
     outcome
 }
@@ -564,6 +582,11 @@ fn run_device(app: &mut App, lane: DeviceDirection, command: &DeviceCommand) -> 
             app.cancel_pending_device(lane);
             if let Some(next) = next_device(app, lane) {
                 app.handle(&[select_on(lane, next)]);
+            } else {
+                // Nowhere to move (a lone device, or none): the lane still becomes the edit
+                // direction, as a move would make it, so the gains, effects and preset after it on
+                // the line act on this lane and not on the other one (review C, e27-1).
+                app.handle(&[UiAction::SetEditDirection(lane)]);
             }
         }
         DeviceCommand::Select(name) => match resolve_device(&app.state.devices, name, lane) {
@@ -880,6 +903,36 @@ pub fn store_listing(path: &Path, json: bool) -> Outcome {
 
 /// What `crossfx` says when it cannot find a running CrossFX to answer.
 pub const NOT_RUNNING: &str = "CrossFX is not running";
+
+/// Whether a command line starts CrossFX when none runs: [`answer_without_an_instance`] has
+/// nothing to say to it, and it does so without reading or writing a file. `main` asks it of the
+/// line of a start that finds another instance holding the lock, to know whether to wait for that
+/// instance to leave ([`crate::ipc::Client::forward_or_take_over`]) or to leave it be: a
+/// `--status` probe is never made into a start by waiting.
+#[must_use]
+pub fn starts_an_instance(commands: &[Command]) -> bool {
+    let asks_a_running_instance = matches!(
+        commands,
+        [Command::ListApps { .. }
+            | Command::Status { .. }
+            | Command::Watch { .. }
+            | Command::BrowserInstallUrl]
+    );
+    let forgets_only = !commands.is_empty()
+        && commands
+            .iter()
+            .all(|command| matches!(command, Command::ForgetDevice(_)));
+    let steps_from_nothing = commands.iter().any(|command| {
+        matches!(
+            command,
+            Command::Output(DeviceCommand::Next) | Command::Input(DeviceCommand::Next)
+        )
+    });
+    !(asks_a_running_instance
+        || forgets_only
+        || steps_from_nothing
+        || commands.contains(&Command::Quit))
+}
 
 /// The answer to a command line that has no CrossFX to ask, or `None` when it starts one.
 ///
@@ -4308,6 +4361,73 @@ mod tests {
         assert!(outcome.stderr.contains("no microphone is called \"Jabra\""));
     }
 
+    /// Review C, e27-1: a refused device leaves the edit direction where it was, so the gains,
+    /// effects and preset after it would land on the other lane. The rest of the line is not done.
+    #[test]
+    fn a_refused_device_stops_its_line() {
+        let mut a = app();
+        a.state.devices = mixed_devices();
+        a.mark_devices_seen_for_tests();
+        let before = a.state.master_gain_db;
+        let bass = a.state.effect(Effect::Bass);
+        let outcome = run(
+            &mut a,
+            &[
+                Command::Input(InputCommand::Select("Jabra".into())),
+                Command::MasterGain(12.0),
+                Command::Effects(vec![(Effect::Bass, 10.0)]),
+            ],
+        );
+        assert!(outcome.failed);
+        assert!(
+            outcome
+                .stderr
+                .contains("no microphone is called \"Jabra\"; nothing after it on the line"),
+            "{:?}",
+            outcome.stderr
+        );
+        assert_eq!(a.state.master_gain_db, before, "the speakers' gain moved");
+        assert_eq!(
+            a.state.effect(Effect::Bass),
+            bass,
+            "the speakers' bass moved"
+        );
+
+        // A microphone named on --output is refused the same way.
+        let outcome = run(
+            &mut a,
+            &[
+                Command::Output(OutputCommand::Select("alsa_input.pci".into())),
+                Command::MasterGain(12.0),
+            ],
+        );
+        assert!(outcome.failed);
+        assert!(
+            outcome.stderr.contains("nothing after it"),
+            "{:?}",
+            outcome.stderr
+        );
+        assert_eq!(a.state.master_gain_db, before);
+
+        // Alone on its line, the refusal says nothing about a rest.
+        let outcome = run(
+            &mut a,
+            &[Command::Input(InputCommand::Select("Jabra".into()))],
+        );
+        assert!(!outcome.stderr.contains("nothing after it"));
+
+        // A line whose device is found goes on as before.
+        let outcome = run(
+            &mut a,
+            &[
+                Command::Output(OutputCommand::Select("alsa_output.pci".into())),
+                Command::MasterGain(-6.0),
+            ],
+        );
+        assert!(!outcome.failed, "{:?}", outcome.stderr);
+        assert_eq!(a.state.master_gain_db, -6.0);
+    }
+
     #[test]
     fn off_detaches_each_lane_and_leaves_the_other_alone() {
         let mut a = app();
@@ -4451,6 +4571,30 @@ mod tests {
         let outcome = run(&mut a, &[Command::Input(InputCommand::Next)]);
         assert!(!outcome.failed);
         assert_eq!(a.state.selected_input, None);
+    }
+
+    /// Review C, e27-1: a `--next-input` with nowhere to move still makes the microphone the
+    /// lane the line edits, so the gain after it does not land on the speakers.
+    #[test]
+    fn a_next_that_cannot_move_still_points_the_line_at_its_lane() {
+        let mut a = app();
+        a.state.devices = mixed_devices();
+        a.state.devices.truncate(3); // two outputs, one input
+        run(&mut a, &[Command::Input(InputCommand::Next)]);
+        assert_eq!(a.state.selected_input, Some(2));
+        a.handle(&[UiAction::SetEditDirection(DeviceDirection::Output)]);
+        let speakers = a.state.master_gain_db;
+
+        let outcome = run(
+            &mut a,
+            &[Command::Input(InputCommand::Next), Command::MasterGain(7.0)],
+        );
+        assert!(!outcome.failed, "{:?}", outcome.stderr);
+        assert_eq!(a.state.selected_input, Some(2), "nowhere else to go");
+        assert_eq!(a.state.direction, DeviceDirection::Input);
+        assert_eq!(a.state.master_gain_db, 7.0, "the microphone's gain");
+        a.handle(&[UiAction::SetEditDirection(DeviceDirection::Output)]);
+        assert_eq!(a.state.master_gain_db, speakers, "the speakers' gain moved");
     }
 
     #[test]
@@ -6006,6 +6150,50 @@ mod tests {
             Path::new("/nonexistent/apps.toml"),
             settings,
         )
+    }
+
+    #[test]
+    fn a_line_starts_an_instance_exactly_when_nothing_answers_it_without_one() {
+        // `starts_an_instance` is `answer_without_an_instance` read without its side effects
+        // (review C, ap2-1): the two cannot drift apart, or a start would wait for an instance
+        // it must leave, or a probe would be made to wait.
+        let lines: &[&[&str]] = &[
+            &[],
+            &["--hide"],
+            &["--power=on"],
+            &["--preset=Rock"],
+            &["--next-preset"],
+            &["--output=Speakers"],
+            &["--status"],
+            &["--status", "--json"],
+            &["--watch"],
+            &["--watch", "--json"],
+            &["--list-apps"],
+            &["--list-apps", "--json"],
+            &["--watch", "--list-apps"],
+            &["--browser-install-url"],
+            &["--quit"],
+            &["--quit", "--forget-device=USB Dock"],
+            &["--forget-device=USB Dock"],
+            &["--forget-device=USB Dock", "--power=on"],
+            &["--next-output"],
+            &["--next-input"],
+            &["--power=on", "--next-output"],
+            &["--output=Speakers", "--next-input"],
+        ];
+        for line in lines {
+            let cli = crate::cli::Cli::try_parse_from(
+                std::iter::once("crossfx").chain(line.iter().copied()),
+            )
+            .expect("parses");
+            assert_eq!(
+                starts_an_instance(&cli.commands()),
+                without_an_instance(line, Path::new("/nonexistent/apps.toml")).is_none(),
+                "{line:?}"
+            );
+        }
+        assert!(starts_an_instance(&[]), "a bare `crossfx` is the start");
+        assert!(!starts_an_instance(&[Command::Status { json: false }]));
     }
 
     /// A settings file at `path` that remembers the laptop's speakers and a dock with a sink and

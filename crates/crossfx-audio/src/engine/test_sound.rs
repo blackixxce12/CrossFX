@@ -43,6 +43,14 @@ pub(super) struct Silence {
     pub(super) ends: Instant,
 }
 
+/// The stream off the data thread before its listener, and the stride its `process()` reads, is
+/// freed ([`leave_data_thread`]).
+impl Drop for Silence {
+    fn drop(&mut self) {
+        leave_data_thread(&self._stream, crate::PROBE_NODE_NAME);
+    }
+}
+
 impl Silence {
     /// Play silence at the output pair's `format` into CrossFX's own sink, until `ends`.
     fn start(

@@ -123,7 +123,8 @@ pub(super) struct AppPresets {
     /// ([`STREAMS_PATIENCE`]).
     holding: Option<Instant>,
     /// The presets named in the meantime for applications CrossFX does not remember, in the order
-    /// they were named: `(text, lane, preset)`.
+    /// they were named: `(text, lane, preset)`. An empty preset is a choice to follow the lane,
+    /// kept so that it comes after the choices named before it.
     held: Vec<(String, DeviceDirection, String)>,
     /// Per lane and application, the route the engine last reported its streams on, in the order
     /// the engine listed them: what `app_routed` has said.
@@ -556,8 +557,10 @@ impl App {
     /// When `text` names nothing, a rule is added for `text` as the identifier it looks like
     /// ([`unseen_key`]) — except to follow the lane, which an application with no rule does
     /// already. While a cold start waits to hear which applications play and record
-    /// ([`App::hold_app_presets`]), such a choice is held instead, and made once it has. The
-    /// store is written at once when it changed.
+    /// ([`App::hold_app_presets`]), such a choice is held instead, and made once it has — and so
+    /// is a choice to follow the lane that comes after a held one, which the held one must not
+    /// outlive. A held choice is dropped when a later one names the same text in the same lane.
+    /// The store is written at once when it changed.
     ///
     /// # Errors
     ///
@@ -589,8 +592,19 @@ impl App {
             if kept.is_empty() {
                 return Err(AppRuleRefusal::NoApplication);
             }
-            let held = !preset.is_empty() && self.apps.holding.is_some();
-            if held {
+            self.drop_held_for(text, direction);
+            let holding = self.apps.holding.is_some();
+            let held = !preset.is_empty() && holding;
+            // To follow the lane takes back what is held in its lane before it, so it is held too
+            // and made after those; with nothing held there is nothing to take back.
+            if held
+                || (holding
+                    && self
+                        .apps
+                        .held
+                        .iter()
+                        .any(|(_, held_direction, _)| *held_direction == direction))
+            {
                 self.apps
                     .held
                     .push((text.to_owned(), direction, preset.to_owned()));
@@ -604,6 +618,8 @@ impl App {
                 });
             }
             apps.push(kept);
+        } else {
+            self.drop_held_for(text, direction);
         }
         // A rule's key is that rule's own best match, so its upsert changes it in place; the
         // others each add the one rule of their own.
@@ -622,6 +638,14 @@ impl App {
             held: false,
             changed,
         })
+    }
+
+    /// A choice for `text` in `direction` that is accepted takes the place of the ones held for
+    /// the same name in the same lane before it: they are dropped, not made and then taken back.
+    fn drop_held_for(&mut self, text: &str, direction: DeviceDirection) {
+        self.apps.held.retain(|(held_text, held_direction, _)| {
+            held_text != text || *held_direction != direction
+        });
     }
 
     /// Hold every preset [`App::set_named_app_preset`] is given for an application CrossFX does
@@ -650,6 +674,9 @@ impl App {
         }
         for (text, direction, preset) in std::mem::take(&mut self.apps.held) {
             match self.set_named_app_preset(&text, direction, Some(&preset)) {
+                Ok(_) if preset.is_empty() => {
+                    log::info!("{text:?} follows the lane's preset, as named last");
+                }
                 Ok(done) if done.unseen => log::info!(
                     "no application CrossFX knows or hears is called {text:?}: {preset} is kept \
                      for {}",

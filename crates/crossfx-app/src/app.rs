@@ -2058,17 +2058,21 @@ impl App {
         else {
             return;
         };
-        // A solo was walking the old curve's bands; the new curve plays as it is.
-        self.drop_solo_on(self.state.direction);
-        let lane = self.state.direction;
-
+        // Edits whose stash cannot be written would exist nowhere once the new preset loads, while
+        // the list kept the `*` that promises them: the switch is refused, and the edits stay on
+        // screen for the user to save under another name or to drop with Undo.
         if let Some(current) = self.state.preset()
             && current.modified
             && current.name != name
             && let Some(preset) = self.current_preset_snapshot()
+            && !self.autosave_lane_preset(&preset)
         {
-            self.autosave_lane_preset(&preset);
+            self.raise_notice(tr_args("Could not save %s", &[preset.name()]));
+            return;
         }
+        // A solo was walking the old curve's bands; the new curve plays as it is.
+        let solo_dropped = self.drop_solo_on(self.state.direction);
+        let lane = self.state.direction;
 
         let bands_before = self.state.eq_bands.len();
         let loaded = match lane {
@@ -2111,6 +2115,11 @@ impl App {
             Err(err) => {
                 log::warn!("could not load preset {name}: {err}");
                 self.raise_notice(tr_args("Could not load %s", &[name.as_str()]));
+                // The curve stays as it was, but the solo that was laid over it is over, and the
+                // engine still plays it: nothing else publishes on this path.
+                if solo_dropped {
+                    self.sync_params_from_state();
+                }
             }
         }
         self.note_presets();
@@ -2337,9 +2346,9 @@ impl App {
     }
 
     /// Stash unsaved edits in their own lane's store, so they survive a preset switch or a
-    /// restart. A failure is logged: only the disk can make one, and nothing else here can hold
-    /// the edits then.
-    fn autosave_lane_preset(&self, preset: &LanePreset) {
+    /// restart. A failure is logged, and reported as `false`: only the disk can make one, and
+    /// nothing else here can hold the edits then, so a preset switch must not go on past it.
+    fn autosave_lane_preset(&self, preset: &LanePreset) -> bool {
         let result = match preset {
             LanePreset::Music(preset) => self.presets.autosave(preset).map_err(|e| e.to_string()),
             LanePreset::Voice(preset) => self
@@ -2347,9 +2356,10 @@ impl App {
                 .autosave(preset)
                 .map_err(|e| e.to_string()),
         };
-        if let Err(err) = result {
+        if let Err(err) = &result {
             log::warn!("could not autosave {}: {err}", preset.name());
         }
+        result.is_ok()
     }
 
     /// Save `preset` as a user preset called `name` in its own lane's store — the overwrite when
@@ -2390,10 +2400,17 @@ impl App {
     /// Stash every lane's unsaved edits in its autosave: the periodic save (0.4.0 audit #47). A
     /// lane whose preset has none writes nothing, so a clock left running by an edit that was
     /// saved or undone since costs nothing when it runs out.
+    ///
+    /// A stash that cannot be written is said, while the window is still there to say it: the
+    /// stash on the way out fails the same way and can only log, so a user who quits next would
+    /// otherwise lose the edits without a word. Once per burst of edits: only the next edit
+    /// starts the clock again.
     fn autosave_unsaved_presets(&mut self) {
         for lane in DeviceDirection::ALL {
-            if let Some(preset) = self.unsaved_lane_preset(lane) {
-                self.autosave_lane_preset(&preset);
+            if let Some(preset) = self.unsaved_lane_preset(lane)
+                && !self.autosave_lane_preset(&preset)
+            {
+                self.raise_notice(tr_args("Could not save %s", &[preset.name()]));
             }
         }
     }
@@ -2651,11 +2668,10 @@ impl App {
         dropped
     }
 
-    /// Forget a solo on `lane`, whose curve is being replaced; the caller publishes.
-    fn drop_solo_on(&mut self, lane: DeviceDirection) {
-        if self.solo.as_ref().is_some_and(|(on, _)| *on == lane) {
-            self.drop_solo();
-        }
+    /// Forget a solo on `lane`, whose curve is being replaced; whether there was one. The caller
+    /// publishes.
+    fn drop_solo_on(&mut self, lane: DeviceDirection) -> bool {
+        self.solo.as_ref().is_some_and(|(on, _)| *on == lane) && self.drop_solo()
     }
 
     /// End a solo the window cannot end itself: the window went away with the button still down,
@@ -5306,7 +5322,17 @@ impl App {
         }
         let outputs = self.device_rows(DeviceDirection::Output);
         if state.devices != outputs {
+            // The selected row is a place in the list, so it follows its device: a newcomer
+            // learned above it, or a row above it forgotten, moves the place, and Shift+Up or
+            // Shift+Down must go on carrying the device that was clicked, not whichever one
+            // stands there now. A device that is gone leaves no selection.
+            let selected = state
+                .selected_device
+                .and_then(|row| state.devices.get(row))
+                .map(|row| row.id.clone());
             state.devices = outputs;
+            state.selected_device =
+                selected.and_then(|id| state.devices.iter().position(|row| row.id == id));
         }
         let microphones = self.device_rows(DeviceDirection::Input);
         if state.microphones != microphones {
@@ -10992,6 +11018,83 @@ mod tests {
         assert!(app.solo.is_none());
     }
 
+    #[test]
+    fn a_preset_that_cannot_be_loaded_still_ends_the_solo_in_the_sound() {
+        // The pick ends the solo in the application and in the window before it reads the file;
+        // when the file is gone — since the last rescan — the curve stays as it was, and so must
+        // what is played: the engine held the last snapshot with the solo laid over it.
+        for (lane, gone) in [(OUT, "Alpha"), (IN, "Quiet")] {
+            let (mut app, engine, dir) = started_with(saved_settings(lane));
+            let count = app.state.eq_bands.len();
+            let curve = app.state.eq_bands.clone();
+            let at_rest = *app.params();
+            app.handle(&[UiAction::SoloBand(solo_of(0, count, -9.0))]);
+            let soloed = match lane {
+                OUT => played_gains(&engine.params().expect("published")),
+                IN => engine.input_params().expect("published").bands().1.to_vec(),
+            };
+            assert!(soloed.iter().skip(1).all(|&db| db == -9.0), "{soloed:?}");
+            let generation = app.state.eq_solo_generation;
+
+            let file = match lane {
+                OUT => dir.path().join("factory").join(format!("{gone}.fac")),
+                IN => dir
+                    .path()
+                    .join("voice-factory")
+                    .join(InputPresetStore::file_name(gone).expect("a file name")),
+            };
+            std::fs::remove_file(&file).expect("the preset's file is gone");
+            let at = app
+                .state
+                .presets
+                .iter()
+                .position(|entry| entry.name == gone)
+                .expect("still listed");
+            let selected = app.state.selected_preset;
+            let _ = app.drain_events();
+            app.handle(&[UiAction::SelectPreset(at)]);
+
+            assert!(app.solo.is_none(), "{lane:?}");
+            assert_eq!(app.state.eq_solo_generation, generation + 1, "{lane:?}");
+            assert_eq!(
+                app.state.selected_preset, selected,
+                "{lane:?}: not switched"
+            );
+            assert_eq!(app.state.eq_bands, curve, "{lane:?}: the curve on screen");
+            let played = match lane {
+                OUT => played_gains(&engine.params().expect("published")),
+                IN => engine.input_params().expect("published").bands().1.to_vec(),
+            };
+            assert_ne!(
+                played, soloed,
+                "{lane:?}: the solo is not played any longer"
+            );
+            assert!(
+                played.iter().skip(1).any(|&db| db != -9.0),
+                "{lane:?}: {played:?}"
+            );
+            if lane == OUT {
+                assert_eq!(engine.params(), Some(at_rest), "the curve as it was");
+            }
+            assert!(
+                app.drain_events().into_iter().any(|event| event
+                    == AppEvent::Notice {
+                        message: tr_args("Could not load %s", &[gone])
+                    }),
+                "{lane:?}: the user is told"
+            );
+
+            // With no solo to end, a failed load has nothing new to play.
+            let before = engine.publications();
+            app.handle(&[UiAction::SelectPreset(at)]);
+            assert_eq!(
+                engine.publications(),
+                before,
+                "{lane:?}: nothing to publish"
+            );
+        }
+    }
+
     /// The engine's own words for a lane attached to `node_name`, or to nothing.
     fn attached(direction: DeviceDirection, node_name: Option<&str>) -> AudioToUi {
         AudioToUi::Attached {
@@ -15052,6 +15155,91 @@ mod tests {
     }
 
     #[test]
+    fn a_switch_whose_stash_cannot_be_written_is_refused_and_keeps_the_edits() {
+        // Review C ap1-1: the switch used to go on past a failed stash, the edits existed nowhere
+        // and the list kept the `*` that promised them.
+        let (mut app, dir) = with_store();
+        add_user_preset(&mut app, "Music");
+        add_user_preset(&mut app, "Other");
+        pick(&mut app, "Music");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 8.0)]);
+        // A file where the autosave folder goes: nothing can be stashed.
+        let blocker = dir.path().join("user/AutoSave");
+        std::fs::write(&blocker, "").expect("block the autosave folder");
+        let _ = app.drain_events();
+
+        pick(&mut app, "Other");
+        let selected = app.state.preset().expect("a selection");
+        assert_eq!(selected.name, "Music", "the switch is refused");
+        assert!(selected.modified, "the edits are still unsaved");
+        let notices: Vec<AppEvent> = app
+            .drain_events()
+            .into_iter()
+            .filter(|event| matches!(event, AppEvent::Notice { .. }))
+            .collect();
+        assert_eq!(
+            notices,
+            [AppEvent::Notice {
+                message: tr_args("Could not save %s", &["Music"])
+            }]
+        );
+
+        // Once the folder can be written, the same pick stashes the edits that were kept.
+        std::fs::remove_file(&blocker).expect("unblock");
+        pick(&mut app, "Other");
+        assert_eq!(app.state.preset().map(|p| p.name.as_str()), Some("Other"));
+        let (stashed, from_autosave) = app.presets.load("Music").expect("load");
+        assert!(from_autosave);
+        assert!(stashed.effect(Effect::Bass) > 0.5, "the edits survived");
+    }
+
+    #[test]
+    fn a_periodic_stash_that_cannot_be_written_is_said_once_per_burst_of_edits() {
+        // Review C ap1-1, round 2: the minute's stash failed into the log, and so did the one on
+        // the way out, so a user who edited and then quit lost the edits without a word.
+        let (mut app, dir) = with_store();
+        add_user_preset(&mut app, "Music");
+        pick(&mut app, "Music");
+        let blocker = dir.path().join("user/AutoSave");
+        std::fs::write(&blocker, "").expect("block the autosave folder");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 8.0)]);
+        let _ = app.drain_events();
+        let notices = |app: &mut App| -> Vec<AppEvent> {
+            app.drain_events()
+                .into_iter()
+                .filter(|event| matches!(event, AppEvent::Notice { .. }))
+                .collect()
+        };
+
+        let due = app.autosave_due.expect("the edit starts the clock");
+        app.poll_audio_at(due);
+        assert_eq!(
+            notices(&mut app),
+            [AppEvent::Notice {
+                message: tr_args("Could not save %s", &["Music"])
+            }]
+        );
+        assert!(app.state.preset().expect("a selection").modified);
+        app.poll_audio_at(due + AUTOSAVE_INTERVAL);
+        assert_eq!(
+            notices(&mut app),
+            Vec::<AppEvent>::new(),
+            "once, until the next edit"
+        );
+
+        // The next edit tries again, and a stash that is written says nothing.
+        std::fs::remove_file(&blocker).expect("unblock");
+        app.handle(&[UiAction::SetEffect(Effect::Bass, 7.0)]);
+        let _ = app.drain_events();
+        let due = app.autosave_due.expect("the edit starts the clock again");
+        app.poll_audio_at(due);
+        assert_eq!(notices(&mut app), Vec::<AppEvent>::new());
+        let (stashed, from_autosave) = app.presets.load("Music").expect("load");
+        assert!(from_autosave, "the edits reached their autosave");
+        assert!(stashed.effect(Effect::Bass) > 0.5);
+    }
+
+    #[test]
     fn exporting_from_the_window_writes_the_saved_preset_not_its_unsaved_edits() {
         // The original's PR #155 (U16): the edits live in the autosave until they are saved.
         let (mut app, dir) = with_store();
@@ -15952,6 +16140,46 @@ mod tests {
         app.handle_settings(&SettingsAction::MoveDeviceDown(1), &mut pane);
         assert_eq!(pane.selected_device, Some(1));
         app.handle_settings(&SettingsAction::SelectDeviceRow(7), &mut pane);
+        assert_eq!(pane.selected_device, None);
+    }
+
+    #[test]
+    fn the_selected_row_stays_with_its_device_when_the_list_changes_above_it() {
+        // Review C, ui-1: the selection was a bare index, so a newcomer learned at the top, or a
+        // row above it forgotten, left the highlight and Shift+Up/Down on another device.
+        let mut settings = saved_settings(OUT);
+        settings.prioritize_new_output = true;
+        let (mut app, engine, _dir) = listed_with(settings, HEADPHONES);
+        let mut pane = app.settings_state();
+        let ids = |pane: &SettingsState| -> Vec<String> {
+            pane.devices.iter().map(|row| row.id.clone()).collect()
+        };
+        assert_eq!(ids(&pane), owned(&[HEADPHONES, SPEAKERS]));
+        app.handle_settings(&SettingsAction::SelectDeviceRow(1), &mut pane);
+        assert_eq!(pane.selected_device, Some(1), "the speakers");
+
+        // A dock is plugged in and, prioritised, learned at the top.
+        let mut more = two_lane_devices();
+        more.push(device(DOCK, OUT, false));
+        engine.feed(AudioToUi::Devices(more));
+        app.poll_audio();
+        app.refresh_settings_state(&mut pane);
+        assert_eq!(ids(&pane), owned(&[DOCK, HEADPHONES, SPEAKERS]));
+        assert_eq!(pane.selected_device, Some(2), "still the speakers");
+
+        // Shift+Up carries the speakers, not the headphones that now stand at the old place.
+        app.handle_settings(&SettingsAction::MoveDeviceUp(2), &mut pane);
+        assert_eq!(ids(&pane), owned(&[DOCK, SPEAKERS, HEADPHONES]));
+        assert_eq!(pane.selected_device, Some(1));
+
+        // A row above it forgotten: the speakers move up a place and stay selected.
+        app.handle_settings(&SettingsAction::RemoveDevice(0), &mut pane);
+        assert_eq!(ids(&pane), owned(&[SPEAKERS, HEADPHONES]));
+        assert_eq!(pane.selected_device, Some(0));
+
+        // The selected row itself forgotten: nothing is selected, rather than its neighbour.
+        app.handle_settings(&SettingsAction::RemoveDevice(0), &mut pane);
+        assert_eq!(ids(&pane), owned(&[HEADPHONES]));
         assert_eq!(pane.selected_device, None);
     }
 

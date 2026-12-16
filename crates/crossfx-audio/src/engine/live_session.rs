@@ -323,6 +323,120 @@ fn a_pair_follows_its_device_to_a_new_channel_count() {
     }
 }
 
+/// A node of a pair is taken off the data thread before its listener — and the user data its
+/// `process()` runs on — is freed (review C, e04-1). Before, the listener went first and the
+/// stream after it, still connected, so a `process()` running at that moment carried on in freed
+/// memory; and the stream left the server unheard. Now the listener hears it leave: NODE 1's
+/// `state_changed` counts an `Unconnected` as the node is dropped.
+#[test]
+fn a_node_leaves_the_data_thread_before_its_listener_goes() {
+    let Some(graph) = PrivateGraph::start("leave") else {
+        return;
+    };
+    let harness = Harness::connect(graph);
+    {
+        let mut shared = harness.shared.borrow_mut();
+        shared.memory.output.user_selected = "t_stereo".to_owned();
+        run_rules(&mut shared, DeviceDirection::Output);
+        assert!(pair_of(&shared, DeviceDirection::Output).is_some());
+    }
+    assert!(
+        // `Paused` once the server has bound it, `Streaming` once the graph runs it: either way
+        // past the `Connecting` that `connect` itself reports.
+        harness.until("NODE 1 on the server", |shared| {
+            let wish = shared
+                .lanes
+                .output
+                .status
+                .second_wish
+                .load(Ordering::Relaxed);
+            Wish::from_code(wish) != Wish::AsYouWere
+        }),
+        "the sink never said it was on the server"
+    );
+
+    let mut shared = harness.shared.borrow_mut();
+    let status = Arc::clone(&shared.lanes.output.status);
+    let Nodes {
+        keep_awake,
+        own,
+        first,
+        second,
+        ..
+    } = shared.lanes.output.nodes.take().expect("the output pair");
+    drop(keep_awake);
+    drop(own);
+    let before = status.first_changes.load(Ordering::Relaxed);
+    drop(first);
+    assert!(
+        status.first_changes.load(Ordering::Relaxed) > before,
+        "the sink's listener was gone before its stream left the server"
+    );
+    assert_eq!(
+        Wish::from_code(status.second_wish.load(Ordering::Relaxed)),
+        Wish::AsYouWere,
+        "the last state the sink reported was not its leaving"
+    );
+    drop(second);
+    shared.lanes.output.status.clear();
+}
+
+/// A route's pair, too, takes both its streams off the data thread before its listeners — and the
+/// route's DSP its NODE 1's `process()` runs — are freed (review C, e04-1): NODE 1's listener
+/// hears it leave as the pair is dropped, which it never did with the listeners going first.
+#[test]
+fn a_route_pair_leaves_the_data_thread_before_its_listeners_go() {
+    let Some(graph) = PrivateGraph::start("leave-route") else {
+        return;
+    };
+    let harness = Harness::connect(graph);
+    let slot = crate::app_routes::RouteSlot::new(DeviceDirection::Output, 1);
+    let status = {
+        let mut shared = harness.shared.borrow_mut();
+        shared.memory.output.user_selected = "t_stereo".to_owned();
+        run_rules(&mut shared, DeviceDirection::Output);
+        assert!(pair_of(&shared, DeviceDirection::Output).is_some());
+        shared.routes.add_for_tests(
+            slot,
+            crate::app_routes::RoutePreset {
+                direction: DeviceDirection::Output,
+                name: "Gaming".to_owned(),
+                params: crossfx_core::messages::RouteParams::Output(
+                    crate::lane_dsp::tests::busy_output_params(false),
+                ),
+                chain: String::new(),
+            },
+        );
+        route_pairs::build_pairs_for_tests(&mut shared);
+        assert_eq!(shared.routes.counts(), (1, 1), "the route got no pair");
+        shared.routes.status_for_tests(slot).expect("the route")
+    };
+    assert!(
+        harness.until("the route's NODE 1 on the server", |_| {
+            Wish::from_code(status.second_wish.load(Ordering::Relaxed)) != Wish::AsYouWere
+        }),
+        "the route's sink never said it was on the server"
+    );
+
+    let before = status.first_changes.load(Ordering::Relaxed);
+    assert!(
+        harness
+            .shared
+            .borrow_mut()
+            .routes
+            .drop_only_the_pair_for_tests(slot)
+    );
+    assert!(
+        status.first_changes.load(Ordering::Relaxed) > before,
+        "the route's sink's listener was gone before its stream left the server"
+    );
+    assert_eq!(
+        Wish::from_code(status.second_wish.load(Ordering::Relaxed)),
+        Wish::AsYouWere,
+        "the last state the route's sink reported was not its leaving"
+    );
+}
+
 /// The graph's rate is in the server's `settings` object, whose properties come as events on the
 /// proxy bound to it — and 0.3.0 dropped that proxy as soon as it had bound it. A graph forced to
 /// 44.1 kHz got a 48 kHz sink, and one forced back again was never heard of.
@@ -1349,6 +1463,176 @@ fn a_stream_and_a_client_gone_before_the_main_loop_bound_them_leave_the_connecti
             "the server removed every failed bind within half a second"
         );
         assert!(shared.apps.report().is_empty());
+    }
+
+    harness.supervise_for(1);
+    let shared = harness.shared.borrow();
+    assert!(
+        shared.retired_probes.is_empty(),
+        "the tick keeps retired probes the server has removed"
+    );
+    assert!(shared.session.is_some(), "the connection was restarted");
+    assert!(!shared.restart_requested);
+}
+
+/// What [`a_stream_and_a_client_gone_before_the_main_loop_bound_them_leave_the_connection_alone`]
+/// asks of an application's probes, asked of a device's and a card's: a sink a script loads and
+/// unloads in a moment, a headset's card made and destroyed by a failed connection, gone before
+/// the main loop bound them. Dropped as the registry said they went, their probes cost the whole
+/// connection — both pairs, the default handed to the real device unprocessed (review C, d8-1).
+#[test]
+fn a_device_gone_before_the_main_loop_bound_it_leaves_the_connection_alone() {
+    let Some(graph) = PrivateGraph::start("devicerace") else {
+        return;
+    };
+    if let Some(missing) = ["pw-cli", "pw-dump"]
+        .into_iter()
+        .find(|tool| !installed(tool))
+    {
+        skip(&format!(
+            "{missing} is not installed, so the probes of devices were not checked"
+        ));
+        return;
+    }
+    let harness = Harness::connect(graph);
+
+    // Out of this loop's sight: the sink comes and goes. The loop hears of both at once, with its
+    // bind still to reach the server.
+    assert!(
+        harness.graph.add_mono_sink("t_blink_sink").is_some(),
+        "the sink never appeared"
+    );
+    assert!(
+        harness.graph.remove_node("t_blink_sink").is_some(),
+        "the sink never went"
+    );
+    harness.pump(Duration::from_millis(500));
+    {
+        let shared = harness.shared.borrow();
+        assert!(
+            !shared.restart_requested,
+            "a probe of a device already gone cost the connection"
+        );
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .any(|probe| matches!(probe._bound, Bound::Node { .. })),
+            "no device was bound after it had gone, so this test tested nothing"
+        );
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .all(|probe| probe.removed.get()),
+            "the server removed every failed bind within half a second"
+        );
+        assert!(
+            shared
+                .devices
+                .iter()
+                .all(|device| device.name != "t_blink_sink"),
+            "a device that went is still listed"
+        );
+    }
+
+    harness.supervise_for(1);
+    let shared = harness.shared.borrow();
+    assert!(
+        shared.retired_probes.is_empty(),
+        "the tick keeps retired probes the server has removed"
+    );
+    assert!(shared.session.is_some(), "the connection was restarted");
+    assert!(!shared.restart_requested);
+}
+
+/// [`a_device_gone_before_the_main_loop_bound_it_leaves_the_connection_alone`], for a card.
+#[test]
+fn a_card_gone_before_the_main_loop_bound_it_leaves_the_connection_alone() {
+    let Some(graph) = PrivateGraph::start_with_cards("cardrace") else {
+        return;
+    };
+    if let Some(missing) = ["pw-cli", "pw-dump"]
+        .into_iter()
+        .find(|tool| !installed(tool))
+    {
+        skip(&format!(
+            "{missing} is not installed, so the probes of cards were not checked"
+        ));
+        return;
+    }
+    let harness = Harness::connect(graph);
+
+    // Out of this loop's sight: the card comes, and goes with the client that made it.
+    let Some(card) = harness.graph.add_card("t_blink_card", "00:11:22:33:44:66") else {
+        skip("the card never appeared, so the probes of cards were not checked");
+        return;
+    };
+    let card_id = u32::try_from(card.id).expect("a registry id");
+    drop(card);
+    let deadline = Instant::now() + PATIENCE;
+    while harness.graph.card_prop("t_blink_card", "device.name") != Some(None) {
+        assert!(Instant::now() < deadline, "the card never went");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    harness.pump(Duration::from_millis(500));
+    {
+        let shared = harness.shared.borrow();
+        assert!(
+            !shared.restart_requested,
+            "a probe of a card already gone cost the connection"
+        );
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .any(|probe| matches!(probe._bound, Bound::Card { .. })),
+            "no card was bound after it had gone, so this test tested nothing"
+        );
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .all(|probe| probe.removed.get()),
+            "the server removed every failed bind within half a second"
+        );
+        assert!(
+            shared.cards.iter().all(|known| known.object_id != card_id),
+            "a card that went is still listed"
+        );
+        // Its routes were never asked for: the request would name the object the server never
+        // made, and that costs the connection as a drop did ([`CardProbe`]). The `bound` event
+        // that asks gives up its weak reference to the device once it has asked.
+        assert!(
+            shared
+                .retired_probes
+                .iter()
+                .all(|probe| match &probe._bound {
+                    Bound::Card { _probe: card } => Rc::weak_count(&card._device) == 1,
+                    _ => true,
+                }),
+            "a card whose bind failed was asked for its routes"
+        );
+    }
+
+    // A card that stays is still asked for its routes, once the server has bound it.
+    let Some(steady) = harness.graph.add_card("t_steady_card", "00:11:22:33:44:67") else {
+        skip("the second card never appeared, so the cards that stay were not checked");
+        return;
+    };
+    let steady_id = u32::try_from(steady.id).expect("a registry id");
+    harness.pump(Duration::from_millis(500));
+    {
+        let shared = harness.shared.borrow();
+        let probe = shared
+            .card_probes
+            .get(&steady_id)
+            .expect("a card that stays has a probe");
+        assert_eq!(
+            Rc::weak_count(&probe._device),
+            0,
+            "a card that stays was never asked for its routes"
+        );
     }
 
     harness.supervise_for(1);

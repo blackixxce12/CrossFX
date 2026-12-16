@@ -467,7 +467,7 @@ countries: cn sg
 "The microphone is too quiet. Raise its level in the sound settings or speak closer to it, then measure again." = "麦克风声音太小。请在声音设置中调高其音量，或靠近麦克风说话，然后重新测量。"
 "Loud speech is distorted. Turn down the gain on the microphone or its level in the sound settings, then measure again." = "大声说话时声音失真。请调低麦克风本身的增益，或在声音设置中调低其音量，然后重新测量。"
 "%s (the three lines next to the CrossFX name) > %s > %s > %s" = "%s（CrossFX 名称旁的三条横线） > %s > %s > %s"
-"What you hear stays as loud as it is, and Windows' slider then sets the whole volume. While CrossFX plays to the device, the device itself is at its full level, and programs that play straight to it are louder; when CrossFX closes, the device gets the volume you hear." = "听到的音量不变，之后由 Windows 的滑块决定整体音量。CrossFX 向设备播放期间，设备本身为最大音量，直接在该设备上播放的程序声音会更大；CrossFX 关闭后，设备会设为当前听到的音量。"
+"What you hear stays as loud as it is, and Windows' slider then sets the whole volume. While CrossFX plays to the device, the device itself is at its full level; if another program plays straight to it, CrossFX lowers the device's volume within about a twentieth of a second, and raises it again only after a time of silence. When CrossFX closes, the device gets the volume you hear." = "听到的音量不变，之后由 Windows 的滑块决定整体音量。CrossFX 向设备播放期间，设备本身为最大音量。如果其他程序直接在该设备上播放，CrossFX 会在大约二十分之一秒内调低设备音量，并在安静一段时间后才重新调高。CrossFX 关闭后，设备会设为当前听到的音量。"
 "CrossFX keeps the volume of %s in line with Windows' slider." = "CrossFX 会让“%s”的音量与 Windows 的滑块保持一致。"
 "Stop" = "停止统一音量"
 "The device gets the volume you hear now, and Windows' slider goes to 100%. After that CrossFX leaves the device's volume alone." = "设备会设为当前听到的音量，Windows 的滑块会移到 100%。此后 CrossFX 不再更改设备的音量。"

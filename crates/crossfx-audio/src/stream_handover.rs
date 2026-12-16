@@ -310,13 +310,8 @@ enum Phase {
     /// Its fade to 0 is written, and the echo has not come back.
     FadingOut { sent: Instant },
     /// The echo came: the ramp plays out until `ramped`, and what is buffered drains until
-    /// `settled`. `last` is the lowest volume reported on the way down so far: a converter at a
-    /// small quantum may report more than one point of the same ramp.
-    Silent {
-        ramped: Instant,
-        settled: Instant,
-        last: f32,
-    },
+    /// `settled`.
+    Silent { ramped: Instant, settled: Instant },
     /// Silent where it is heard, and ready to be moved.
     Settled,
     /// The echo never came within [`ECHO_WAIT`]: whether it is silent is not known, and the move
@@ -346,6 +341,13 @@ struct Faded {
     /// It records ([`Watched::records`]).
     records: bool,
     phase: Phase,
+    /// When the first report of its fade down came — the echo, perhaps only after the move, when
+    /// it came late — and the volume last reported on the way down since (`saved` until then).
+    /// The converter reports a ramp's target first and the points on the way after it, so a rise
+    /// within [`SETTLE`] of the first report is the ramp's own; one after it is somebody else's,
+    /// as in CrossFX's hook in WirePlumber (`crate::wireplumber_hook`).
+    echoed: Option<Instant>,
+    last: f32,
 }
 
 /// The handover in progress.
@@ -443,6 +445,8 @@ impl Handover {
                 saved: level,
                 records: watched.records,
                 phase: Phase::FadingOut { sent: now },
+                echoed: None,
+                last: level,
             });
         }
         if faded.is_empty() {
@@ -478,37 +482,41 @@ impl Handover {
         };
         let saved = stream.saved;
         let ours = match stream.phase {
-            // The echo — or the ramp under way: the converter reports the volume it has come to
-            // when its `Props` are sent again in the middle of a ramp longer than a cycle, and
-            // may never report the end of it.
-            Phase::FadingOut { .. } | Phase::Unconfirmed
+            // The echo — or the ramp under way, before the move or, when the echo came late,
+            // after it. The converter reports a ramp's target first and the points on the way
+            // after it, and when its `Props` are sent again in the middle of a ramp longer than a
+            // cycle, the volume it has come to — and may never report the end of it. So a point
+            // above the last one reported is still the ramp's own until [`SETTLE`] after the first
+            // report; after that only one not above it is (CrossFX's hook in WirePlumber goes by
+            // the same rule). The ramp began with the first report, so its end is not moved.
+            Phase::FadingOut { .. }
+            | Phase::Unconfirmed
+            | Phase::Silent { .. }
+            | Phase::Settled
+            | Phase::Moved { .. }
+            | Phase::Linked { .. }
                 if silent(level) || on_the_way(level, saved) =>
             {
-                stream.phase = Phase::Silent {
-                    ramped: now + RAMP_DONE,
-                    settled: now + SETTLE,
-                    last: level,
-                };
-                true
+                let played = stream.echoed.is_some_and(|echoed| now >= echoed + SETTLE);
+                let ours = !played || level <= stream.last + SAME;
+                if ours {
+                    stream.last = level;
+                    if stream.echoed.is_none() {
+                        stream.echoed = Some(now);
+                        if matches!(stream.phase, Phase::FadingOut { .. } | Phase::Unconfirmed) {
+                            stream.phase = Phase::Silent {
+                                ramped: now + RAMP_DONE,
+                                settled: now + SETTLE,
+                            };
+                        }
+                    }
+                }
+                ours
             }
             // What the stream said before our write reached it.
             Phase::FadingOut { .. } | Phase::Unconfirmed => same(level, saved),
-            // A further point of the same ramp down: not above the last one reported. The ramp
-            // began with the first report, so its end is not moved.
-            Phase::Silent {
-                ramped,
-                settled,
-                last,
-            } if silent(level) || (on_the_way(level, saved) && level <= last + SAME) => {
-                stream.phase = Phase::Silent {
-                    ramped,
-                    settled,
-                    last: level,
-                };
-                true
-            }
             Phase::Silent { .. } | Phase::Settled | Phase::Moved { .. } | Phase::Linked { .. } => {
-                silent(level)
+                false
             }
             Phase::FadingIn { .. } if same(level, saved) || on_the_way(level, saved) => {
                 stream.phase = Phase::Restoring {
@@ -1207,20 +1215,79 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_that_rises_after_the_ramp_down_began_is_somebody_elses() {
+    fn a_volume_that_rises_once_the_ramp_down_has_played_out_is_somebody_elses() {
         let start = Instant::now();
         let mut handover = ramping();
         let player = playing("Output/Audio:application.name:Player", 0.8);
         handover.begin(&[(7, &player)], start);
         assert!(handover.volume(7, Some(0.2), after(start, 5)).is_empty());
-        let steps = handover.volume(7, Some(0.6), after(start, 10));
+        let steps = handover.volume(7, Some(0.6), after(start, 5) + SETTLE);
         assert!(
             steps.contains(&Step::Forget {
                 key: "Output/Audio:application.name:Player".to_owned()
             }),
-            "a ramp down does not go up"
+            "a ramp down played out does not go up"
         );
         assert!(!handover.holds(7));
+    }
+
+    #[test]
+    fn a_ramp_down_reported_target_first_keeps_the_stream_held_and_its_volume_comes_back() {
+        // Measured on PipeWire 1.6.9 (`fade-on-move.lua`): the converter reports a ramp's target
+        // first and the points on the way after it. At a small quantum the 20 ms fade from 0.8
+        // spans several cycles: 0.0, then 0.7, 0.5, 0.3.
+        let start = Instant::now();
+        let mut handover = ramping();
+        let player = playing("Output/Audio:application.name:Player", 0.8);
+        handover.begin(&[(7, &player)], start);
+        for (ms, level) in [(3, 0.0), (8, 0.7), (13, 0.5), (18, 0.3)] {
+            let steps = handover.volume(7, Some(level), after(start, ms));
+            assert!(steps.is_empty(), "{level} at +{ms} ms: {steps:?}");
+        }
+        assert!(
+            handover.holds(7),
+            "a point of its own ramp let the stream go"
+        );
+        assert!(moves(&handover.tick(after(start, 3) + SETTLE)));
+        assert_eq!(volumes(&handover.linked(7, after(start, 90))), [(7, 0.8)]);
+        assert!(handover.volume(7, Some(0.8), after(start, 95)).is_empty());
+        assert_eq!(
+            volumes(&handover.tick(after(start, 95) + RAMP_IN_DONE)),
+            [(7, 0.8)]
+        );
+        let steps = handover.volume(7, Some(0.8), after(start, 196));
+        assert_eq!(
+            steps,
+            [
+                Step::Forget {
+                    key: "Output/Audio:application.name:Player".to_owned()
+                },
+                Step::Finished
+            ],
+            "the journal line goes only once the volume is back"
+        );
+    }
+
+    #[test]
+    fn a_ramp_down_echoed_after_the_move_target_first_is_still_the_handovers() {
+        // The echo came later than `ECHO_WAIT`: the move was made without it, and the converter
+        // then reports the ramp — its target first, the points on the way after it.
+        let start = Instant::now();
+        let mut handover = ramping();
+        let player = playing("Output/Audio:application.name:Player", 0.8);
+        handover.begin(&[(7, &player)], start);
+        assert!(moves(&handover.tick(start + ECHO_WAIT)));
+        let late = start + ECHO_WAIT;
+        for (ms, level) in [(10, 0.0), (15, 0.6), (20, 0.4)] {
+            let steps = handover.volume(7, Some(level), late + Duration::from_millis(ms));
+            assert!(steps.is_empty(), "{level} at +{ms} ms: {steps:?}");
+        }
+        assert!(handover.holds(7));
+        assert_eq!(
+            volumes(&handover.linked(7, late + Duration::from_millis(30))),
+            [(7, 0.8)],
+            "the volume is put back"
+        );
     }
 
     /// A handover's stream brought back to 0.8 and its ramp played out, at `+195 ms`: its volume

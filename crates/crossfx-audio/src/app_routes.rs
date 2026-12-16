@@ -86,7 +86,9 @@
 //!
 //! A delete someone else sent, or a key they wrote over CrossFX's, takes CrossFX's word back: what
 //! it wrote no longer stands, and the next plan writes it again where the rule still wants it. A key
-//! naming a route of an earlier connection to the same server is taken over the same way. The
+//! naming a route of an earlier connection to the same server is taken over the same way — the
+//! same running server, which [`Moves::server`] tells from one started since: a server's serials
+//! begin again when it does, and the old numbers name whatever the new one gives them. The
 //! server forgets a subject's keys when the subject goes, and refuses keys for a subject that does
 //! not exist (measured on PipeWire 1.6.8 with `pw-metadata`), so a stream that has gone takes its
 //! key with it. On the way out every key that puts a stream onto a route node of this process's is
@@ -883,9 +885,12 @@ pub(crate) struct Moves {
     unconfirmed: HashMap<u32, VecDeque<Option<u64>>>,
     /// The `target.object` the metadata holds for each subject, as its events report it.
     held: HashMap<u32, Held>,
-    /// The serial of every route node this process has made, on any connection, with the lane of
-    /// its route. A serial is never handed to another object.
+    /// The serial of every route node this process has made, on any connection to the server that
+    /// is running, with the lane of its route. A serial is never handed to another object by the
+    /// server that gave it ([`Self::server`]).
     ours: HashMap<u64, DeviceDirection>,
+    /// The cookie of the server the last connection was to, once it has said ([`Self::server`]).
+    cookie: Option<u32>,
     /// For each stream WirePlumber will not move again once it is linked, the route node its key
     /// named when CrossFX first saw it ([`Self::anchor`]).
     anchored: HashMap<u32, u64>,
@@ -909,6 +914,20 @@ impl Moves {
     /// `direction` lane — a sink for a playback route, a source for a recording one.
     pub(crate) fn route_node(&mut self, serial: u64, direction: DeviceDirection) {
         self.ours.insert(serial, direction);
+    }
+
+    /// The connection is to the server whose core info carries `cookie`, a number the server
+    /// draws when it starts. A server that was started since the last connection counts its
+    /// serials from the beginning again, so the ones remembered name whatever it hands them to,
+    /// a user's device among it: they are forgotten. A connection made again to the same server
+    /// keeps them. Returns whether they were forgotten.
+    pub(crate) fn server(&mut self, cookie: u32) -> bool {
+        let another = self.cookie.is_some_and(|known| known != cookie);
+        if another {
+            self.ours.clear();
+        }
+        self.cookie = Some(cookie);
+        another
     }
 
     /// An application stream appeared under `id`: a player (`Output`) or a recorder (`Input`).
@@ -1012,7 +1031,7 @@ impl Moves {
 
     /// The connection went, and every route node with it. What the server holds, and which
     /// streams record, is read again from the next one; which route nodes were this process's is
-    /// not forgotten.
+    /// not forgotten, until the next connection says it is to another server ([`Self::server`]).
     pub(crate) fn forget_session(&mut self) {
         self.written.clear();
         self.unconfirmed.clear();
@@ -2536,6 +2555,43 @@ mod tests {
                 serial: 410
             }]
         );
+    }
+
+    /// A PipeWire that was started again counts its serials from the beginning: 301 was CrossFX's
+    /// route, and is now whatever the new server gave that number — a headphones sink, say, that
+    /// the user moved a player onto. The same server connected to again keeps its numbers.
+    #[test]
+    fn a_route_serial_of_a_server_since_replaced_is_not_crossfxs_on_the_new_one() {
+        let mut moves = Moves::default();
+        assert!(!moves.server(7), "the first server replaces nothing");
+        moves.route_node(301, OUT);
+        moves.route_node(401, IN);
+        // The connection goes and comes back to the same server: its numbers stand.
+        moves.forget_session();
+        assert!(!moves.server(7));
+        moves.heard(40, Some("301"));
+        assert!(!moves.moved_by_hand(40));
+        assert_eq!(moves.plan(&[]), vec![MetadataOp::Delete { subject: 40 }]);
+        // The server itself is started again, and 301 names a sink of the user's.
+        moves.forget_session();
+        assert!(moves.server(8));
+        moves.heard(40, Some("301"));
+        assert!(moves.moved_by_hand(40), "301 is the user's device now");
+        assert!(moves.plan(&[]).is_empty(), "nothing of CrossFX's to delete");
+        assert!(moves.everything_back().is_empty());
+        assert_eq!(moves.anchor(40), None);
+        // Nor does a route's number of the earlier server tell a recorder from a player any more.
+        moves.stream_appeared(90, IN);
+        moves.heard(90, Some("401"));
+        assert!(moves.moved_by_hand(90));
+        assert!(moves.plan(&[]).is_empty());
+        // A route of the new server's own, under any number, is CrossFX's again.
+        moves.route_node(301, OUT);
+        moves.heard(40, Some("301"));
+        assert!(!moves.moved_by_hand(40));
+        assert_eq!(moves.plan(&[]), vec![MetadataOp::Delete { subject: 40 }]);
+        assert!(!moves.server(8), "the same server again forgets nothing");
+        assert!(!moves.moved_by_hand(40));
     }
 
     #[test]

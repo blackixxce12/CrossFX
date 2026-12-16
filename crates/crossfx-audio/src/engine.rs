@@ -1486,6 +1486,35 @@ struct SecondNode {
     stream: pw::stream::StreamRc,
 }
 
+/// Take a pair's stream off the server, and with it off the data thread, while its listener still
+/// holds the user data its `process()` runs on. Main loop, as the node is dropped.
+///
+/// A dropped listener only unlinks its `spa_hook` and frees the box `process()` is handed a `&mut`
+/// into; nothing fences that against a `process()` already running on the data thread, which an
+/// `RT_PROCESS` stream is in every cycle — NODE 1's `SinkData::drop` even sends the lane's DSP home
+/// under it. `pw_stream_disconnect` destroys the stream's node, which waits on the data loop for
+/// the node to be taken out of it (`pw_impl_node_destroy`), so once it returns no `process()` runs
+/// or will run. The stream's own destroy, after the listener, disconnects again and finds nothing
+/// left to do. The listener hears the stream go `Unconnected` here: every `state_changed` of a pair
+/// touches only atomics, and the caller clears what NODE 1 and NODE 2 said once they are gone.
+fn leave_data_thread(stream: &pw::stream::Stream, what: &str) {
+    if let Err(error) = stream.disconnect() {
+        log::warn!("could not disconnect {what} before freeing what it processes with: {error}");
+    }
+}
+
+impl Drop for FirstNode {
+    fn drop(&mut self) {
+        leave_data_thread(&self.stream, "NODE 1");
+    }
+}
+
+impl Drop for SecondNode {
+    fn drop(&mut self) {
+        leave_data_thread(&self.stream, "NODE 2");
+    }
+}
+
 /// A recording stream of CrossFX's own on the input lane's virtual source, made while the app
 /// holds the microphone awake ([`UiToAudio::KeepInputAwake`], module docs, "Idle").
 ///
@@ -1503,6 +1532,12 @@ struct SecondNode {
 struct KeepAwake {
     _listener: pw::stream::StreamListener<()>,
     _stream: pw::stream::StreamRc,
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        leave_data_thread(&self._stream, KEEP_AWAKE_NODE_NAME);
+    }
 }
 
 impl KeepAwake {
@@ -1669,9 +1704,17 @@ impl GraphClock {
 /// and fields drop in declaration order — a tuple drops the proxy first. 0.3.0 got the order right
 /// in exactly one place, an explicit drain on disconnect; a device unplugged and a node announced
 /// again under its id both dropped the tuple as it was.
+///
+/// Its node goes like an application's stream, and a bind that failed because the node had already
+/// gone — a sink loaded and unloaded in a moment — costs the connection the same way if the probe
+/// is dropped as the registry says so: it is retired like an [`AppProbe`] instead
+/// ([`retire_node_probe`]).
 struct NodeProbe {
     _listener: pw::node::NodeListener,
+    _events: pw::proxy::ProxyListener,
     _node: pw::node::Node,
+    /// [`AppProbe::removed`].
+    removed: Rc<Cell<bool>>,
 }
 
 /// A bound proxy for one of the lane's own virtual nodes ([`Nodes::own`]), in the drop order of a
@@ -1684,10 +1727,20 @@ struct OwnNode {
 }
 
 /// A bound `Device` object, held only to receive its `info` event ([`Shared::card_probes`]), for
-/// the same reason and in the same drop order as a [`NodeProbe`].
+/// the same reason and in the same drop order as a [`NodeProbe`], and retired like one
+/// ([`retire_card_probe`]).
+///
+/// Unlike a node's probe it also asks the server something: the card's routes. That request
+/// waits for the proxy's `bound` event, which a failed bind never gets — asked at once, with the
+/// bind, it named the object the server never made and cost the connection just as a drop did.
+/// The device is in an [`Rc`] for that event, which holds the only other reference — weak, and
+/// given up once used.
 struct CardProbe {
     _listener: pw::device::DeviceListener,
-    _device: pw::device::Device,
+    _events: pw::proxy::ProxyListener,
+    _device: Rc<pw::device::Device>,
+    /// [`AppProbe::removed`].
+    removed: Rc<Cell<bool>>,
 }
 
 /// A bound application stream or client, held only to receive its `info` event
@@ -1726,6 +1779,10 @@ enum Bound {
         _events: pw::proxy::ProxyListener,
         _client: pw::client::Client,
     },
+    /// A device's node, retired ([`retire_node_probe`]).
+    Node { _probe: NodeProbe },
+    /// A card, retired ([`retire_card_probe`]).
+    Card { _probe: CardProbe },
 }
 
 /// One PipeWire connection. Replaced wholesale on a reconnect.
@@ -2139,9 +2196,10 @@ struct Shared {
     /// says who it is"). Apart from [`Self::node_probes`], which are the devices', and emptied with
     /// them.
     app_probes: std::collections::HashMap<u32, AppProbe>,
-    /// Probes whose object has left the registry before the server removed them: a bind that
-    /// failed because the object had already gone. Dropped once the server has removed them, on the
-    /// next supervisor tick ([`AppProbe`] says why not before), and with the session.
+    /// Probes — an application's, a device's or a card's ([`Bound`]) — whose object has left the
+    /// registry before the server removed them: a bind that failed because the object had already
+    /// gone. Dropped once the server has removed them, on the next supervisor tick ([`AppProbe`]
+    /// says why not before), and with the session.
     retired_probes: Vec<AppProbe>,
     /// Every link of the graph and CrossFX's own sink and source, to find a stream that follows a
     /// default CrossFX holds and was linked to nothing ([`rescue_stranded_streams`]). Belongs to
@@ -3461,9 +3519,16 @@ fn connect(
         AudioError::PipewireUnavailable(format!("could not connect to PipeWire: {error}"))
     })?;
 
+    let shared_for_info = Rc::clone(shared);
     let core_listener = core
         .add_listener_local()
         .info(move |info| {
+            // Which server this is: one started since the last connection numbers its nodes from
+            // the beginning again, and the serials of CrossFX's route nodes before are not
+            // CrossFX's any more ([`route_pairs::server`]).
+            if let Ok(mut shared) = shared_for_info.try_borrow_mut() {
+                route_pairs::server(&mut shared, info.cookie());
+            }
             // The server's version, not this library's: the scheduler that decides what runs is
             // the server's. Sent once on connect, ahead of the registry dump, so it is known
             // before any pair is built on this connection.
@@ -4170,13 +4235,17 @@ fn on_global(
                             }
                         })
                         .register();
-                    guard.node_probes.insert(
-                        object_id,
-                        NodeProbe {
-                            _listener: listener,
-                            _node: node,
-                        },
-                    );
+                    let removed = Rc::new(Cell::new(false));
+                    let events = removed_event(pw::proxy::ProxyT::upcast_ref(&node), &removed);
+                    let probe = NodeProbe {
+                        _listener: listener,
+                        _events: events,
+                        _node: node,
+                        removed,
+                    };
+                    if let Some(old) = guard.node_probes.insert(object_id, probe) {
+                        retire_node_probe(&mut guard, old);
+                    }
                 }
                 Err(err) => {
                     log::debug!("could not bind node {object_id} to read its format: {err}")
@@ -4221,14 +4290,35 @@ fn on_global(
                             }
                         })
                         .register();
-                    device.subscribe_params(&RouteList::PARAMS);
-                    guard.card_probes.insert(
-                        id,
-                        CardProbe {
-                            _listener: listener,
-                            _device: device,
-                        },
-                    );
+                    // Subscribed once the server has bound it, never for a bind that failed
+                    // ([`CardProbe`]).
+                    let device = Rc::new(device);
+                    let removed = Rc::new(Cell::new(false));
+                    let events = pw::proxy::ProxyT::upcast_ref(&*device)
+                        .add_listener_local()
+                        .bound({
+                            let device = Cell::new(Some(Rc::downgrade(&device)));
+                            move |_| {
+                                if let Some(device) = device.take().and_then(|weak| weak.upgrade())
+                                {
+                                    device.subscribe_params(&RouteList::PARAMS);
+                                }
+                            }
+                        })
+                        .removed({
+                            let removed = Rc::clone(&removed);
+                            move || removed.set(true)
+                        })
+                        .register();
+                    let probe = CardProbe {
+                        _listener: listener,
+                        _events: events,
+                        _device: device,
+                        removed,
+                    };
+                    if let Some(old) = guard.card_probes.insert(id, probe) {
+                        retire_card_probe(&mut guard, old);
+                    }
                 }
                 Err(err) => log::debug!("could not bind card {id} to read its address: {err}"),
             }
@@ -4505,6 +4595,44 @@ fn retire(shared: &mut Shared, probe: AppProbe) {
     }
 }
 
+/// A device's node has left the registry, or been announced again under its id: drop its probe,
+/// or retire it until the server has removed it, as an application's ([`NodeProbe`]).
+fn retire_node_probe(shared: &mut Shared, probe: NodeProbe) {
+    let removed = Rc::clone(&probe.removed);
+    retire(
+        shared,
+        AppProbe {
+            _bound: Bound::Node { _probe: probe },
+            removed,
+        },
+    );
+}
+
+/// [`retire_node_probe`], for a card's probe.
+fn retire_card_probe(shared: &mut Shared, probe: CardProbe) {
+    let removed = Rc::clone(&probe.removed);
+    retire(
+        shared,
+        AppProbe {
+            _bound: Bound::Card { _probe: probe },
+            removed,
+        },
+    );
+}
+
+/// The `removed` event of a device's probe, which says it may be dropped without a word to the
+/// server ([`AppProbe::removed`]). A card's probe has the same event on the listener of its
+/// `bound` ([`CardProbe`]).
+fn removed_event(proxy: &pw::proxy::Proxy, removed: &Rc<Cell<bool>>) -> pw::proxy::ProxyListener {
+    proxy
+        .add_listener_local()
+        .removed({
+            let removed = Rc::clone(removed);
+            move || removed.set(true)
+        })
+        .register()
+}
+
 /// Drop every retired probe the server has removed since the last tick ([`AppProbe`]).
 fn drop_removed_probes(shared: &mut Shared) {
     shared.retired_probes.retain(|probe| !probe.removed.get());
@@ -4562,7 +4690,9 @@ fn on_global_remove(shared: &Rc<RefCell<Shared>>, id: u32) {
     // Every bound node's probe goes with its node, a device or not: one of WirePlumber's internal
     // Bluetooth nodes is bound like any other before its info says what it is, and is no device
     // by the time it goes ([`forget_internal_node`]).
-    guard.node_probes.remove(&id);
+    if let Some(probe) = guard.node_probes.remove(&id) {
+        retire_node_probe(&mut guard, probe);
+    }
     let Some(removed) = remove_device(&mut guard, id) else {
         return;
     };
@@ -4582,7 +4712,9 @@ fn on_global_remove(shared: &Rc<RefCell<Shared>>, id: u32) {
 fn remove_device(shared: &mut Shared, id: u32) -> Option<DeviceInfo> {
     let index = shared.devices.iter().position(|d| d.object_id == id)?;
     let removed = shared.devices.remove(index);
-    shared.node_probes.remove(&id);
+    if let Some(probe) = shared.node_probes.remove(&id) {
+        retire_node_probe(shared, probe);
+    }
     shared.needs_publish = true;
     shared.mark_lane_for_rules(removed.direction);
     let now = Instant::now();
@@ -4626,7 +4758,9 @@ fn remove_card(shared: &mut Shared, id: u32) -> bool {
         return false;
     };
     shared.cards.remove(index);
-    shared.card_probes.remove(&id);
+    if let Some(probe) = shared.card_probes.remove(&id) {
+        retire_card_probe(shared, probe);
+    }
     // Its ports went with it. A node of it still listed — it goes in the same batch — is one no
     // card speaks for any more, and heard like any such node.
     shared.card_routes.remove(&id);

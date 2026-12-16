@@ -110,8 +110,10 @@ pub const LEVEL_BUTTON: &str = "Level";
 /// What [`LEVEL_BUTTON`] does, on hover.
 pub const LEVEL_NOTE: &str = "What you hear stays as loud as it is, and Windows' slider then sets \
                               the whole volume. While CrossFX plays to the device, the device \
-                              itself is at its full level, and programs that play straight to it \
-                              are louder; when CrossFX closes, the device gets the volume you hear.";
+                              itself is at its full level; if another program plays straight to \
+                              it, CrossFX lowers the device's volume within about a twentieth of \
+                              a second, and raises it again only after a time of silence. When \
+                              CrossFX closes, the device gets the volume you hear.";
 /// The button that keeps it as it is.
 pub const LEAVE_QUIET_BUTTON: &str = "Leave it";
 /// [`LEVEL_BUTTON`] did it; Settings > Audio says so of the device from then on.
@@ -1466,6 +1468,26 @@ mod tests {
         state.notice_clock = Some(("stale".to_owned(), Instant::now()));
         assert!(!state.expire_notification(Instant::now()));
         assert!(state.notice_clock.is_none());
+    }
+
+    #[test]
+    fn the_level_hover_text_says_the_device_is_lowered_for_a_program_playing_straight_to_it() {
+        // Since 1.1.3 a levelled device is lowered, within about a twentieth of a second, as soon
+        // as another program plays straight to it, and goes up again only after a time of
+        // silence. The text read before clicking must not promise louder calls any more.
+        assert!(!LEVEL_NOTE.contains("louder"), "{LEVEL_NOTE}");
+        for part in [
+            "lowers the device's volume",
+            "within about a twentieth of a second",
+            "only after a time of silence",
+        ] {
+            assert!(
+                LEVEL_NOTE.contains(part),
+                "{part:?} is missing from {LEVEL_NOTE}"
+            );
+        }
+        // The refusal of Level itself, while another program plays straight to the device, stands.
+        assert!(LEVEL_IN_USE.contains("would become much louder"));
     }
 
     #[test]
