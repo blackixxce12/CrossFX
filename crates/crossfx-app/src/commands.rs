@@ -582,6 +582,11 @@ fn run_device(app: &mut App, lane: DeviceDirection, command: &DeviceCommand) -> 
             app.cancel_pending_device(lane);
             if let Some(next) = next_device(app, lane) {
                 app.handle(&[select_on(lane, next)]);
+            } else {
+                // Nowhere to move (a lone device, or none): the lane still becomes the edit
+                // direction, as a move would make it, so the gains, effects and preset after it on
+                // the line act on this lane and not on the other one (review C, e27-1).
+                app.handle(&[UiAction::SetEditDirection(lane)]);
             }
         }
         DeviceCommand::Select(name) => match resolve_device(&app.state.devices, name, lane) {
@@ -4566,6 +4571,30 @@ mod tests {
         let outcome = run(&mut a, &[Command::Input(InputCommand::Next)]);
         assert!(!outcome.failed);
         assert_eq!(a.state.selected_input, None);
+    }
+
+    /// Review C, e27-1: a `--next-input` with nowhere to move still makes the microphone the
+    /// lane the line edits, so the gain after it does not land on the speakers.
+    #[test]
+    fn a_next_that_cannot_move_still_points_the_line_at_its_lane() {
+        let mut a = app();
+        a.state.devices = mixed_devices();
+        a.state.devices.truncate(3); // two outputs, one input
+        run(&mut a, &[Command::Input(InputCommand::Next)]);
+        assert_eq!(a.state.selected_input, Some(2));
+        a.handle(&[UiAction::SetEditDirection(DeviceDirection::Output)]);
+        let speakers = a.state.master_gain_db;
+
+        let outcome = run(
+            &mut a,
+            &[Command::Input(InputCommand::Next), Command::MasterGain(7.0)],
+        );
+        assert!(!outcome.failed, "{:?}", outcome.stderr);
+        assert_eq!(a.state.selected_input, Some(2), "nowhere else to go");
+        assert_eq!(a.state.direction, DeviceDirection::Input);
+        assert_eq!(a.state.master_gain_db, 7.0, "the microphone's gain");
+        a.handle(&[UiAction::SetEditDirection(DeviceDirection::Output)]);
+        assert_eq!(a.state.master_gain_db, speakers, "the speakers' gain moved");
     }
 
     #[test]
