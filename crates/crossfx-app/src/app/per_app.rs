@@ -410,6 +410,19 @@ fn same_ignoring_case(a: &str, b: &str) -> bool {
         .eq(b.chars().flat_map(char::to_lowercase))
 }
 
+/// Whether two texts given to [`apps_named`] name the same application there: the same text, or
+/// the same program by its last path component, each without regard to case or surrounding
+/// whitespace. A text with no last component (`/`) names no program, so it is the same only as
+/// itself.
+fn same_name(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if same_ignoring_case(a, b) {
+        return true;
+    }
+    let (program_a, program_b) = (basename(a), basename(b));
+    !program_a.is_empty() && same_ignoring_case(program_a, program_b)
+}
+
 /// `route` as it was, with the power off in its parameters: what a route the engine keeps once no
 /// rule names it goes on running ([`App::refresh_app_routes`]).
 fn switched_off(mut route: AppRoute) -> AppRoute {
@@ -559,7 +572,8 @@ impl App {
     /// already. While a cold start waits to hear which applications play and record
     /// ([`App::hold_app_presets`]), such a choice is held instead, and made once it has — and so
     /// is a choice to follow the lane that comes after a held one, which the held one must not
-    /// outlive. A held choice is dropped when a later one names the same text in the same lane.
+    /// outlive. A held choice is dropped when a later one names the same application in the same
+    /// lane, however its text differs in case, surrounding whitespace or path.
     /// The store is written at once when it changed.
     ///
     /// # Errors
@@ -642,9 +656,11 @@ impl App {
 
     /// A choice for `text` in `direction` that is accepted takes the place of the ones held for
     /// the same name in the same lane before it: they are dropped, not made and then taken back.
+    /// The same name is the one [`apps_named`] reads: `BF6.EXE`, `bf6.exe` and `C:\Games\bf6.exe`
+    /// are one program, so a later choice for any of them replaces a held one for another.
     fn drop_held_for(&mut self, text: &str, direction: DeviceDirection) {
         self.apps.held.retain(|(held_text, held_direction, _)| {
-            held_text != text || *held_direction != direction
+            *held_direction != direction || !same_name(held_text, text)
         });
     }
 

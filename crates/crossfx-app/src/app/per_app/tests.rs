@@ -1676,6 +1676,53 @@ fn a_held_choice_that_a_later_one_for_the_same_name_replaces_is_dropped_not_made
 }
 
 #[test]
+fn a_held_choice_is_dropped_by_a_later_one_that_names_the_program_in_another_case_or_by_its_path() {
+    let (mut app, _engine, _dir) = started();
+    app.hold_app_presets();
+    // The same game in two cases: the last word, to follow the lane, takes back the first, so no
+    // rule is made for it and then emptied.
+    for (text, preset) in [("BF6.EXE", Some("Gaming")), ("bf6.exe", None)] {
+        app.set_named_app_preset(text, OUT, preset)
+            .expect("held or accepted");
+    }
+    // Replaced by the same program's path, and by its name with stray whitespace around it.
+    for (text, preset) in [
+        ("ghost.exe", Some("Gaming")),
+        ("C:\\Games\\GHOST.exe", Some("Music")),
+        ("  Ghost.EXE ", Some("Volume Boost")),
+    ] {
+        app.set_named_app_preset(text, OUT, preset).expect("held");
+    }
+    // Another program in the same folder, and the same name in the other lane, are not it.
+    app.set_named_app_preset("C:\\Games\\other.exe", OUT, Some("Music"))
+        .expect("held");
+    app.set_named_app_preset("ghost.exe", IN, Some("Clean"))
+        .expect("held");
+
+    // Nothing plays before the wait ends, so only what was kept is made then.
+    let until = app.next_deadline().expect("a wait with an end");
+    app.poll_audio_at(until);
+    let ghost = key("ghost.exe", "", "");
+    assert_eq!(
+        app.app_rules().preset_for(&ghost, OUT),
+        Some("Volume Boost")
+    );
+    assert_eq!(app.app_rules().preset_for(&ghost, IN), Some("Clean"));
+    assert_eq!(
+        app.app_rules().preset_for(&key("other.exe", "", ""), OUT),
+        Some("Music")
+    );
+    assert!(
+        app.app_rules()
+            .apps
+            .iter()
+            .all(|rule| { !rule.key.binary.eq_ignore_ascii_case("bf6.exe") }),
+        "no empty rule for the game: {:?}",
+        app.app_rules()
+    );
+}
+
+#[test]
 fn a_held_choice_is_dropped_by_a_later_one_for_a_name_that_has_a_rule_by_then() {
     let (mut app, _engine, dir) = started();
     app.use_app_rules_file_for_tests(dir.path().join("apps.toml"));
