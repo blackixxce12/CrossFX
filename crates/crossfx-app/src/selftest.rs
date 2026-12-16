@@ -3459,7 +3459,11 @@ pub(crate) mod tests {
         };
 
         assert_eq!(check(0o700, owner, vec![]).status, Status::Ok);
-        assert_eq!(check(0o500, owner, vec![]).status, Status::Fail);
+        // Not as root: the owner of a directory made by root is root, which may write to anything.
+        // The owner without a write bit is also in the table test above.
+        if owner != 0 {
+            assert_eq!(check(0o500, owner, vec![]).status, Status::Fail);
+        }
         // Another account gets nothing from the owner's bits, nor from a write bit that is not
         // theirs: this parent is "not read-only", and still not theirs to write to.
         let stranger = owner + 1;
