@@ -739,6 +739,23 @@ devices (`claimed-defaults.toml`, `fxvad-defaults-done.toml`) and the record of 
 left on the FxSound device and on the real devices you levelled (`fxsound-level.toml`), by which a
 device left raised is lowered at the next start. An upgrade keeps everything.
 
+**Before it removes anything** (1.1.5), a real uninstall runs `crossfx.exe --uninstalling` once,
+hidden, after CrossFX is closed and before the driver step: the setup program from
+`CurUninstallStepChanged(usUninstall)` (`ExecAndCaptureOutput`, its lines and exit code in the
+uninstall log), the `.msi` as the deferred `UninstallRepair` (WixQuietExec, `Impersonate="yes"`,
+`Return="ignore"`, before `FxvadRemove` and `RemoveFiles`, on `REMOVE~="ALL" AND NOT
+UPGRADINGPRODUCTCODE`); an upgrade runs nothing. It is the crash guard's repair
+(`wasapi_guard::repair_after_crash` with the user's settings): a levelled device a run left raised
+and still where CrossFX left it goes down to where it was heard, one the user has moved since stays,
+and the defaults the claimed-defaults record names go back. No window, no pipe, no instance, no
+guard; nothing while a CrossFX of the user answers on its pipe or the original FxSound runs; exit 0
+always, and the process ends itself after 15 s, as neither uninstaller limits its wait. It and the
+guard take one lock first, `Global\CrossFX-repair-<SID>` (a mutex open to that account alone), so
+that the guard of the CrossFX just closed never repairs the same files at the same time: the guard
+waits up to 30 s for it, `--uninstalling` up to 8 s and then leaves the repair to the guard. It
+reads the uninstalling account's `%LOCALAPPDATA%`, so an uninstall allowed with another
+administrator's account lowers nothing.
+
 **The setup program's own choices** are three tasks of `crossfx.iss` in a group of their own,
 "Shortcuts and start-up", above the driver's: `startmenuicon` (ticked), `desktopicon` and
 `autostart` (neither ticked). The shortcuts are `[Icons]` rows in the common Start menu and the

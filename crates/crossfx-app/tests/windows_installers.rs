@@ -1679,9 +1679,10 @@ const LOCAL_REMOVED: [(&str, &str); 7] = [
 ];
 /// What stays: the files that record the user's own choices, and (review C, e15-1)
 /// `fxsound-level.toml`: since 1.1.2 its `levelled` table is the only record by which a real device
-/// that a run left raised (a power cut, a guard that ended with it) is lowered at the next start,
-/// and the user's choice of levelling. The uninstaller lowers nothing, so deleting the file would
-/// leave such a device up for good.
+/// that a run left raised (a power cut, a guard that ended with it) is lowered — by the
+/// uninstallers' `crossfx.exe --uninstalling` since 1.1.5, and by the next start where that could
+/// not (another account's files, a device unplugged then) — and the user's choice of levelling.
+/// Deleted, a reinstall would find no record of such a device and leave it up for good.
 const LOCAL_KEPT: [(&str, &str); 4] = [
     ("browser.toml", "crates/crossfx-app/src/browser/secrets.rs"),
     (

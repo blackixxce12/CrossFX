@@ -351,7 +351,11 @@ files). It keeps your settings in %APPDATA%\CrossFX and, in %LOCALAPPDATA%\Cross
 hold your own choices: the browser script's key (browser.toml), the record of the default devices
 (claimed-defaults.toml, fxvad-defaults-done.toml) and the record of the levels CrossFX left on the
 FxSound device and on the real devices you levelled (fxsound-level.toml), by which a device left
-raised is lowered at the next start. An upgrade keeps everything. The setup program asks whether to
+raised is lowered at the next start. Before it removes anything, the uninstaller closes CrossFX and
+lowers a device you levelled that CrossFX could not lower itself (after a power cut, say) to the
+volume you heard it at; a device whose volume you have changed since is left as it is. It reads the
+files of the account that uninstalls: if you allow the uninstall with another administrator's
+account, nothing is lowered. An upgrade keeps everything. The setup program asks whether to
 remove the driver as well; the .msi removes it without asking. CrossFX removes the driver only if it
 installed it, and not while the original FxSound is installed; if a program named FxSound.exe is
 running during the uninstall, the FxSound device stays: install CrossFX again and uninstall it
@@ -755,8 +759,12 @@ Windows. При удалении убираются ярлыки, запись �
 %LOCALAPPDATA%\CrossFX — файлы с вашим собственным выбором: ключ скрипта для браузера (browser.toml),
 запись об устройствах по умолчанию (claimed-defaults.toml, fxvad-defaults-done.toml) и запись об
 уровнях громкости (fxsound-level.toml) на устройстве FxSound и на настоящих устройствах, выровненных
-кнопкой «Выровнять»: по ней устройство, оставленное поднятым, опускается при следующем запуске. При
-обновлении сохраняется всё. Программа
+кнопкой «Выровнять»: по ней устройство, оставленное поднятым, опускается при следующем запуске.
+Прежде чем что-либо удалить, деинсталлятор закрывает CrossFX и опускает выровненное устройство,
+которое CrossFX не смог опустить сам (например, после отключения питания), до громкости, на которой
+вы его слышали; устройство, громкость которого вы с тех пор меняли, остаётся как есть. Деинсталлятор
+читает файлы той учётной записи, из которой идёт удаление: если удаление разрешено учётной записью
+другого администратора, ничего не опускается. При обновлении сохраняется всё. Программа
 установки спрашивает, удалять ли и драйвер; .msi удаляет его без вопроса. CrossFX удаляет драйвер,
 только если сам его установил, и никогда не удаляет, пока установлен оригинальный FxSound; если во
 время удаления была запущена программа с именем FxSound.exe, устройство FxSound остаётся: снова
