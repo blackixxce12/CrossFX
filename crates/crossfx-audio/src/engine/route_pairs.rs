@@ -262,6 +262,9 @@ struct LiveRoute {
     /// `Some(Some(at))` with its chain switched off, its tail played by `at`. Taken down at once,
     /// it was cut in the middle of the wave and its streams relinked unfaded.
     following: Option<Option<Instant>>,
+    /// How many pairs have been built for it: which pair a queued [`hand_over_moves`] was made
+    /// for, so that one made for an earlier pair leaves a later one playing.
+    pairs_built: u64,
 }
 
 impl LiveRoute {
@@ -287,6 +290,7 @@ impl LiveRoute {
             attempts: 0,
             next_attempt: now,
             following: None,
+            pairs_built: 0,
         }
     }
 
@@ -707,7 +711,7 @@ pub(super) fn reconcile(shared: &mut Shared, now: Instant) {
         });
         if moved && route.following.is_none() {
             route.following = Some(None);
-            following.push((route.slot, route.preset.name.clone()));
+            following.push((route.slot, route.preset.name.clone(), route.pairs_built));
         }
     }
     hand_over_moves(shared, deletes, writes, leaving, following);
@@ -895,6 +899,7 @@ fn build_pairs(shared: &mut Shared, attachments: &PerDirection<Option<Attachment
                     }
                 );
                 route.pair = Some(pair);
+                route.pairs_built += 1;
             }
             Err(error) => {
                 log::warn!(
@@ -922,7 +927,7 @@ fn hand_over_moves(
     deletes: Vec<MetadataOp>,
     writes: Vec<MetadataOp>,
     leaving: Vec<(RouteSlot, String)>,
-    following: Vec<(RouteSlot, String)>,
+    following: Vec<(RouteSlot, String, u64)>,
 ) {
     if deletes.is_empty() && writes.is_empty() && leaving.is_empty() && following.is_empty() {
         return;
@@ -954,19 +959,33 @@ fn hand_over_moves(
                     gone.goes_at = Some(goes_at);
                 }
             }
-            for route in &mut shared.routes.live {
-                if route.following == Some(None)
-                    && following
-                        .iter()
-                        .any(|(slot, preset)| route.slot == *slot && route.preset.name == *preset)
-                {
-                    route.switch_off();
-                    route.following = Some(Some(goes_at));
-                }
-            }
+            switch_off_following(&mut shared.routes.live, &following, goes_at);
             !deletes.is_empty() || !writes.is_empty()
         }),
     );
+}
+
+/// Switch off the routes of `following` — each slot, preset and the pair the move was made for —
+/// that still wait for their streams to be moved off that pair, their tails played by `goes_at`. A
+/// move made for an earlier pair, one that has failed and been built again since, finds nothing:
+/// it would have silenced the new pair before its own move had faded its streams off it.
+fn switch_off_following(
+    live: &mut [LiveRoute],
+    following: &[(RouteSlot, String, u64)],
+    goes_at: Instant,
+) {
+    for route in live {
+        if route.following == Some(None)
+            && following.iter().any(|(slot, preset, pairs_built)| {
+                route.slot == *slot
+                    && route.preset.name == *preset
+                    && route.pairs_built == *pairs_built
+            })
+        {
+            route.switch_off();
+            route.following = Some(Some(goes_at));
+        }
+    }
 }
 
 /// Take down every route on its way out whose tail has been played ([`Leaving`]).
@@ -1572,6 +1591,36 @@ mod tests {
                 &NODES
             ),
             Some(RouteSlot::new(IN, 1))
+        );
+    }
+
+    /// A route's lane moved (move 1 queued for its first pair); the pair failed and was built
+    /// again on the new device, and the lane moved once more (move 2 queued for that pair). Move 1,
+    /// run first, leaves the new pair playing: switched off by it, the pair would have gone 80 ms
+    /// later with a stream just moved onto it, before move 2 had faded that stream off. Move 2
+    /// switches it off and sets its tail.
+    #[test]
+    fn a_move_made_for_an_earlier_pair_leaves_a_following_route_playing() {
+        let slot = RouteSlot::new(IN, 1);
+        let preset = RoutePreset {
+            direction: IN,
+            name: "Calls".to_owned(),
+            params: RouteParams::Input(crossfx_core::messages::InputDspParams::default()),
+            chain: String::new(),
+        };
+        let mut live = [LiveRoute::new(slot, preset, Instant::now())];
+        live[0].pairs_built = 2;
+        live[0].following = Some(None);
+        let goes_at = Instant::now() + ROUTE_TAIL;
+
+        switch_off_following(&mut live, &[(slot, "Calls".to_owned(), 1)], goes_at);
+        assert_eq!(live[0].following, Some(None), "move 1 finds nothing");
+
+        switch_off_following(&mut live, &[(slot, "Calls".to_owned(), 2)], goes_at);
+        assert_eq!(
+            live[0].following,
+            Some(Some(goes_at)),
+            "move 2 switches the pair off"
         );
     }
 }
