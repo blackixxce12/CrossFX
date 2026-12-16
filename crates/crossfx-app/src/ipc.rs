@@ -1338,7 +1338,8 @@ fn runtime_dir_from(session: Option<PathBuf>, uid: u32) -> PathBuf {
 /// Our own uid, read from `/proc/self` so that no libc binding is needed in a crate that is
 /// otherwise `forbid(unsafe_code)`.
 #[cfg(unix)]
-fn current_uid() -> u32 {
+#[must_use]
+pub fn current_uid() -> u32 {
     fs::metadata("/proc/self").map_or(0, |m| m.uid())
 }
 
