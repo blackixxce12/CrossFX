@@ -194,6 +194,35 @@ impl Routes {
             .map(|route| (route.slot, route.events.len()))
             .collect()
     }
+
+    /// What the pair of the route in `slot` has said about its nodes.
+    #[cfg(test)]
+    pub(super) fn status_for_tests(&self, slot: RouteSlot) -> Option<Arc<StreamStatus>> {
+        self.live
+            .iter()
+            .find(|route| route.slot == slot)
+            .map(|route| Arc::clone(&route.status))
+    }
+
+    /// Drop the pair of the route in `slot`, and nothing else: what its listeners said last is
+    /// left as they said it. Whether it had one.
+    #[cfg(test)]
+    pub(super) fn drop_only_the_pair_for_tests(&mut self, slot: RouteSlot) -> bool {
+        self.live
+            .iter_mut()
+            .find(|route| route.slot == slot)
+            .and_then(|route| route.pair.take())
+            .is_some()
+    }
+}
+
+/// Build a pair for every route on its lane's device, as a tick does once its plan is made — for
+/// tests on a private daemon, with no stream to plan the routes for.
+#[cfg(test)]
+pub(super) fn build_pairs_for_tests(shared: &mut Shared) {
+    let attachments =
+        PerDirection::from_fn(|direction| Attachment::of(shared.lanes.get(direction)));
+    build_pairs(shared, &attachments, Instant::now());
 }
 
 /// One route: the preset it runs, its DSP and its paths, and its pair while it has one.
@@ -357,6 +386,15 @@ struct RoutePair {
     built_at: Instant,
     /// The delay last declared on NODE 1, in frames.
     published_latency: u32,
+}
+
+/// Both streams off the data thread before their listeners, and the route's DSP and ring with
+/// them, are freed: as the lanes' [`FirstNode`] and [`SecondNode`] ([`leave_data_thread`]).
+impl Drop for RoutePair {
+    fn drop(&mut self) {
+        leave_data_thread(&self.first, "a route's NODE 1");
+        leave_data_thread(&self._second, "a route's NODE 2");
+    }
 }
 
 /// The voice chain a route's preset names; the `voice` chain for a name this build does not know,

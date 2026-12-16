@@ -381,6 +381,62 @@ fn a_node_leaves_the_data_thread_before_its_listener_goes() {
     shared.lanes.output.status.clear();
 }
 
+/// A route's pair, too, takes both its streams off the data thread before its listeners — and the
+/// route's DSP its NODE 1's `process()` runs — are freed (review C, e04-1): NODE 1's listener
+/// hears it leave as the pair is dropped, which it never did with the listeners going first.
+#[test]
+fn a_route_pair_leaves_the_data_thread_before_its_listeners_go() {
+    let Some(graph) = PrivateGraph::start("leave-route") else {
+        return;
+    };
+    let harness = Harness::connect(graph);
+    let slot = crate::app_routes::RouteSlot::new(DeviceDirection::Output, 1);
+    let status = {
+        let mut shared = harness.shared.borrow_mut();
+        shared.memory.output.user_selected = "t_stereo".to_owned();
+        run_rules(&mut shared, DeviceDirection::Output);
+        assert!(pair_of(&shared, DeviceDirection::Output).is_some());
+        shared.routes.add_for_tests(
+            slot,
+            crate::app_routes::RoutePreset {
+                direction: DeviceDirection::Output,
+                name: "Gaming".to_owned(),
+                params: crossfx_core::messages::RouteParams::Output(
+                    crate::lane_dsp::tests::busy_output_params(false),
+                ),
+                chain: String::new(),
+            },
+        );
+        route_pairs::build_pairs_for_tests(&mut shared);
+        assert_eq!(shared.routes.counts(), (1, 1), "the route got no pair");
+        shared.routes.status_for_tests(slot).expect("the route")
+    };
+    assert!(
+        harness.until("the route's NODE 1 on the server", |_| {
+            Wish::from_code(status.second_wish.load(Ordering::Relaxed)) != Wish::AsYouWere
+        }),
+        "the route's sink never said it was on the server"
+    );
+
+    let before = status.first_changes.load(Ordering::Relaxed);
+    assert!(
+        harness
+            .shared
+            .borrow_mut()
+            .routes
+            .drop_only_the_pair_for_tests(slot)
+    );
+    assert!(
+        status.first_changes.load(Ordering::Relaxed) > before,
+        "the route's sink's listener was gone before its stream left the server"
+    );
+    assert_eq!(
+        Wish::from_code(status.second_wish.load(Ordering::Relaxed)),
+        Wish::AsYouWere,
+        "the last state the route's sink reported was not its leaving"
+    );
+}
+
 /// The graph's rate is in the server's `settings` object, whose properties come as events on the
 /// proxy bound to it — and 0.3.0 dropped that proxy as soon as it had bound it. A graph forced to
 /// 44.1 kHz got a 48 kHz sink, and one forced back again was never heard of.
