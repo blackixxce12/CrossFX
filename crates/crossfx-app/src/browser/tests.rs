@@ -203,6 +203,38 @@ fn the_rate_limit_answers_503_with_retry_after() {
 }
 
 #[test]
+fn a_flood_without_the_key_cannot_starve_the_scripts_requests() {
+    // Review finding e20-1: a web page can reach the port from the user's own browser and send
+    // requests without the key header (it cannot send that one cross-origin). They get their own
+    // bucket: empty, it still leaves the script's.
+    let (mut config, _) = setup(vec![0]);
+    config.rate_limit = (0.5, 3.0);
+    let key = config.file.secrets().key().to_owned();
+    let server = Server::start(config).unwrap();
+    let addr = server.addr();
+    let flood: Vec<u16> = (0..6).map(|_| get(addr, "/", None).0).collect();
+    assert_eq!(flood, [404, 404, 404, 503, 503, 503]);
+    let (status, _, _) = get(addr, "/v1/hello", Some(&key));
+    assert_eq!(status, 200);
+    server.stop();
+}
+
+#[test]
+fn a_flood_with_a_wrong_key_spends_the_scripts_bucket_not_the_others() {
+    // The two buckets are apart the other way round too.
+    let (mut config, _) = setup(vec![0]);
+    config.rate_limit = (0.5, 3.0);
+    let server = Server::start(config).unwrap();
+    let addr = server.addr();
+    let wrong: Vec<u16> = (0..4)
+        .map(|_| get(addr, "/v1/hello", Some("wrong")).0)
+        .collect();
+    assert_eq!(wrong, [404, 404, 404, 503]);
+    assert_eq!(get(addr, "/", None).0, 404);
+    server.stop();
+}
+
+#[test]
 fn a_slow_or_oversized_head_gets_no_service() {
     let (server, _, _) = start();
     let addr = server.addr();

@@ -87,6 +87,34 @@ pub enum RemoveFxsound {
     Absent,
 }
 
+/// Whether a CrossFX runs where nobody is at the keyboard: in a session that is neither the
+/// helper's own nor an active one (`remove --dry-run`, [`crate::engine::remove`]).
+///
+/// The device "FxSound Speakers" belongs to the whole machine, so a CrossFX that another account
+/// left running (fast user switching: that session is disconnected) plays through it, and
+/// removing the device would take it from under that program with no one there to be asked.
+/// Windows Installer's Restart Manager and the setup program's own check close the copies of the
+/// session that started the removal; neither can close this one.
+///
+/// `crossfx_sessions` is the session of each running `crossfx.exe`, `None` where Windows did not
+/// give it; `own_session` is the helper's. Never counted: the helper's own session (the setup
+/// program's helper runs in the session of the user who uninstalls) and every active one (where
+/// that user sits, for the `.msi`, whose helper runs in session 0 and cannot tell which session
+/// it is). `session_is_active` answers for any other session; `None` (an unknown session) counts
+/// as one nobody is at, as does a missing id: where this cannot tell, the device stays.
+#[must_use]
+pub fn crossfx_in_an_unattended_session(
+    own_session: Option<u32>,
+    crossfx_sessions: impl IntoIterator<Item = Option<u32>>,
+    session_is_active: impl Fn(u32) -> Option<bool>,
+) -> bool {
+    crossfx_sessions.into_iter().any(|session| match session {
+        None => true,
+        Some(id) if Some(id) == own_session => false,
+        Some(id) => session_is_active(id) != Some(true),
+    })
+}
+
 /// The driver bound to a devnode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BoundDriver {

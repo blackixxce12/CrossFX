@@ -699,6 +699,26 @@ fn ways_to_leave() -> Vec<Leave> {
                 direction: OUT,
             });
         }),
+        ("a stream stuck on its way to another device", |desk| {
+            // Its thread stays in WASAPI past the stop's wait (review C, d2-1).
+            let (stays, stuck) = crossbeam_channel::bounded::<()>(0);
+            std::mem::forget(stays);
+            if let Ok(mut slot) = desk.h.fake().stuck.lock() {
+                *slot = Some(stuck);
+            }
+            desk.h.send(UiToAudio::SelectDevice {
+                node_name: headphones().id,
+                direction: OUT,
+            });
+        }),
+        ("a stream stuck as it restarts", |desk| {
+            let (stays, stuck) = crossbeam_channel::bounded::<()>(0);
+            std::mem::forget(stays);
+            if let Ok(mut slot) = desk.h.fake().stuck.lock() {
+                *slot = Some(stuck);
+            }
+            desk.h.send(UiToAudio::Restart);
+        }),
         ("another session", |desk| {
             desk.h.fake().console = false;
             desk.h.event(Event::Console);
@@ -734,6 +754,13 @@ fn every_way_of_leaving_lowers_the_device_to_what_was_heard_first() {
             assert!(near(real, before), "{way}: {real} for {before}");
             assert_eq!(desk.written()[writes..], [speakers().id], "{way}");
             if way == "another device" {
+                continue;
+            }
+            if way == "a stream stuck on its way to another device" {
+                // Straight on the device picked, at its own level, as the lane would have played.
+                let heard = desk.music();
+                let picked = desk.level(&headphones().id).master;
+                assert!(near(heard, picked), "{way}: {heard} for {picked}");
                 continue;
             }
             assert!(desk.loudest() <= before + TOLERANCE, "{way}");
@@ -1241,6 +1268,54 @@ fn a_session_opened_on_the_raised_device_has_it_lowered_before_it_plays() {
         "left: not watched"
     );
     assert!(!desk.h.engine.looks_straight());
+}
+
+/// Review C, e02-1: the lane comes back to a levelled device that stands at 100 % already — turned
+/// up by hand while the lane played elsewhere, or brought back so by its driver after a call had
+/// it down — and so up without CrossFX raising it: it is watched as one CrossFX raised, and another
+/// program that opens a session there, or plays there between two beats, has it lowered at once.
+#[test]
+fn a_device_back_at_its_full_level_is_watched_as_a_raised_one() {
+    for (by_hand, opened) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut desk, _) = levelled();
+        let heard = desk.heard();
+        if by_hand {
+            desk.select(&headphones());
+            desk.set(&speakers().id, at(100.0, -65.0, 0.0));
+            desk.select(&speakers());
+        } else {
+            desk.h.fake().playing.insert(speakers().id, vec![77]);
+            desk.play(0.2, 0.3);
+            assert!(near(desk.level(&speakers().id).master, -23.97), "the call");
+            desk.h.fake().playing.clear();
+            desk.replug(vec![fxsound(), microphone()], 0.4, 100.0);
+        }
+        let case = (by_hand, opened);
+        desk.play(2.0, 0.3);
+        assert_eq!(desk.level(&speakers().id).master, 0.0, "back at 100 %");
+        assert!(near(desk.heard(), heard), "{case:?}: {}", desk.heard());
+        assert!(desk.h.engine.looks_straight(), "{case:?}: looked at");
+        assert!(
+            desk.h.fake().watched.contains(&speakers().id),
+            "{case:?}: watched"
+        );
+        desk.loudest();
+        if opened {
+            desk.h.event(Event::Session(speakers().id));
+        } else {
+            desk.h.fake().playing.insert(speakers().id, vec![77]);
+            desk.h.now += STRAIGHT_LOOK;
+            desk.h.engine.look_straight(desk.h.now);
+            desk.h.engine.settle(desk.h.now);
+        }
+        desk.mixer().listen();
+        assert!(
+            near(desk.level(&speakers().id).master, -23.97),
+            "{case:?}: down within a look"
+        );
+        assert!(near(desk.heard(), heard));
+        assert!(desk.loudest() <= heard + TOLERANCE);
+    }
 }
 
 #[test]

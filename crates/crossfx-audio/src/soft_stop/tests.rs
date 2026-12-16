@@ -380,6 +380,54 @@ fn the_sound_after_a_cut_starts_without_a_step() {
 }
 
 #[test]
+fn a_quiet_start_on_a_blocks_last_frame_leaves_nothing_for_the_next_start_to_take() {
+    // Seeks in a browser: a sound is cut; a sound begins on a block's last frame with a first sample
+    // under QUIET, so nothing is taken out of it; it is cut; a loud sound begins 80 frames before the
+    // end of a block, and its step is still being taken out when the next block begins. Where the
+    // quiet start was is no matter to the loud one.
+    let wave = |from: usize, phase: f64, n: usize| {
+        0.5 * (phase + TAU * 220.0 * (n - from) as f64 / RATE).sin()
+    };
+    for packet in PACKETS {
+        // The ends of the sounds are 3000 and 3200 frames on, more than the 60 ms a sound needs to be cut.
+        let quiet = (4000 / packet + 1) * packet - 1;
+        let loud = ((quiet + 3200 + 1500) / packet + 1) * packet - 80;
+        let length = loud + 80 + 3 * packet;
+        let sound = |with_quiet: bool| {
+            stereo((0..length).map(|n| {
+                if n < 3000 {
+                    wave(0, 0.3, n)
+                } else if with_quiet && (quiet..quiet + 3200).contains(&n) {
+                    wave(quiet, 0.0012, n)
+                } else if n >= loud {
+                    wave(loud, 0.8_f64.asin(), n)
+                } else {
+                    0.0
+                }
+            }))
+        };
+        let input = sound(true);
+        assert!(
+            input[quiet * 2..quiet * 2 + 2]
+                .iter()
+                .all(|s| s.abs() <= QUIET),
+            "packets of {packet}: the first sample is quiet"
+        );
+        let (with, without) = (softened(&input, packet), softened(&sound(false), packet));
+        let (with, without) = (&with[loud * 2..], &without[loud * 2..]);
+        let differs = with
+            .iter()
+            .zip(without)
+            .position(|(with, without)| with != without);
+        assert_eq!(
+            differs.map(|at| loud + at / 2),
+            None,
+            "packets of {packet}: the first frame of the loud start after the quiet one that sounds otherwise"
+        );
+    }
+}
+
+#[test]
 fn a_sound_that_is_back_at_once_is_cross_faded() {
     const STOP: usize = 5003;
     for (name, sound) in sounds(9600) {

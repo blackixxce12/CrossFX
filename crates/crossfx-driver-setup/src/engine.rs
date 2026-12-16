@@ -357,7 +357,17 @@ impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
     /// instance id, never by the tag alone: the devnode (only if the ownership function says it is
     /// CrossFX's, or between E2 and E3 the exact `ROOT\FXVAD` spelling with no driver and no tag),
     /// then every package the run added, verified, then the record. Whether every part went.
-    fn undo_install(&mut self, record: &RecordData, element: bool) -> bool {
+    ///
+    /// When a part stayed and `keep_if_incomplete` is set, the record stays too, as written (state
+    /// `Installing`): the next run's row 3 then retries the undo, which is what exit 21 promises
+    /// ("run this setup again to complete the undo"). Without the record that run would find the
+    /// tagged device, adopt it (row 4) and repair it, i.e. install the driver again.
+    fn undo_install(
+        &mut self,
+        record: &RecordData,
+        element: bool,
+        keep_if_incomplete: bool,
+    ) -> bool {
         let mut complete = true;
         if element {
             self.os.discard_element();
@@ -392,8 +402,14 @@ impl<'a, O: Os, S: RecordStore, C: Clock> Run<'a, O, S, C> {
                 complete = false;
             }
         }
-        if !self.drop_record("the interrupted or failed install was undone") {
-            complete = false;
+        if complete || !keep_if_incomplete {
+            if !self.drop_record("the interrupted or failed install was undone") {
+                complete = false;
+            }
+        } else {
+            self.say(
+                "record kept: the undo did not finish; the next run undoes what stayed (row 3)",
+            );
         }
         complete
     }
@@ -543,8 +559,9 @@ fn recover<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>, facts: &
                 "row 3: an interrupted install (step {}) is undone",
                 record.devnode_step.map_or("none", DevnodeStep::key)
             ));
-            // An undo that left something behind still deletes the record; what stayed is logged.
-            let _ = run.undo_install(&record, false);
+            // An undo that left something behind still deletes the record, as this is the second
+            // try when the run that reported exit 21 kept it; what stayed is logged.
+            let _ = run.undo_install(&record, false, false);
             true
         }
         Some(RecordState::Updating) => {
@@ -782,7 +799,7 @@ fn full_install<O: Os, S: RecordStore, C: Clock>(
             run.say(why);
             // Undo only what this run created, by the record as it stands now.
             let element = undo.step == Some(DevnodeStep::Created);
-            let complete = run.undo_install(&record, element);
+            let complete = run.undo_install(&record, element, true);
             if complete {
                 Exit::Failed
             } else {
@@ -1251,13 +1268,23 @@ fn remove_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> Ex
                 run.say("R2: nothing of CrossFX's is installed");
                 return Exit::Nothing;
             }
-            RemovePlan::Remove { shared, .. } if dry => {
+            RemovePlan::Remove { shared, owned, .. } if dry => {
                 if shared {
                     run.say(
                         "R2b: another installer has installed a driver on CrossFX's device since",
                     );
                 }
-                return plan_exit(shared);
+                // R2d: a CrossFX that runs where nobody is at the keyboard (another user's
+                // session) plays through the device; both installers act on exit 4 as "No" and
+                // run `forget`, which keeps it. Asked only when a device is CrossFX's to remove.
+                let kept = !shared && owned.is_some() && run.os.crossfx_unattended();
+                if kept {
+                    run.say(
+                        "R2d: CrossFX runs in a session nobody is at (another user's, perhaps); \
+                         its device stays: forget keeps it",
+                    );
+                }
+                return plan_exit(shared || kept);
             }
             RemovePlan::Remove { recover: true, .. } => {
                 if let Err(stop) = run.check("row 3") {
@@ -1502,7 +1529,7 @@ fn rollback_run<O: Os, S: RecordStore, C: Clock>(run: &mut Run<'_, O, S, C>) -> 
             continue;
         }
         run.say(format!("rollback of the run {id}"));
-        return if run.undo_install(&record, false) {
+        return if run.undo_install(&record, false, true) {
             Exit::Changed
         } else {
             Exit::RollbackIncomplete

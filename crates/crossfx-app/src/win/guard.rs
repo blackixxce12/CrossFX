@@ -11,6 +11,14 @@
 //! never from the environment), as the same user in the same session: the guard's own token and
 //! session, unelevated as the parent was. Then it exits.
 //!
+//! **It is told when the user quits.** A crash on the way out of a deliberate quit — a panic in a
+//! teardown aborts with `0xC0000409` — must not bring back the program the user has just ended.
+//! The guard makes an event named for its parent ([`guard::quit_event_name`], in the session's own
+//! namespace) as it starts, open to this user's account alone, and CrossFX sets it as it begins to
+//! quit ([`tell_the_guard_of_the_quit`]): the tray's Exit, `--quit`, Ctrl+C or the console closing.
+//! It holds the restart back and leaves the repair alone ([`crate::guard`], rule 5). An event the
+//! guard did not make first, or cannot make, is not trusted: it goes by the exit code alone.
+//!
 //! **It can be closed.** It keeps a hidden top-level window and leaves at `WM_QUERYENDSESSION`,
 //! `WM_ENDSESSION` and `WM_CLOSE`, doing nothing: the session's end, an installer's or Restart
 //! Manager's shutdown, a plain `taskkill`. A windowless guard would make every installer report
@@ -39,14 +47,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use windows::Win32::Foundation::{
-    CloseHandle, FILETIME, HANDLE, HWND, LPARAM, LRESULT, WAIT_EVENT, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
+    WAIT_EVENT, WAIT_OBJECT_0, WPARAM,
 };
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateProcessW, DETACHED_PROCESS, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-    STARTUPINFOW,
+    CreateEventW, CreateProcessW, DETACHED_PROCESS, EVENT_MODIFY_STATE, GetExitCodeProcess,
+    GetProcessTimes, OpenEventW, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, STARTUPINFOW, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
@@ -55,6 +65,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
+use super::user::{self, SecurityDescriptor};
+use super::wide;
 use crate::guard::{self, Facts, GUARD_FLAG, Mark, restart_args};
 
 /// The session is ending, or the guard was asked to close: set by its window, read by its wait.
@@ -232,6 +244,91 @@ impl Parent {
     }
 }
 
+/// The guard's end of the quit event (module docs). Public so that the application's own tests can
+/// play the guard of their process.
+pub struct QuitEvent(OwnedHandle);
+
+impl QuitEvent {
+    /// The event of the guard of `parent`, which nothing is signalled on yet. `None`, with a line in
+    /// the log, where it cannot be made or where something else made it first: its state would
+    /// then be that other's word, not CrossFX's.
+    #[must_use]
+    pub fn make(parent: u32) -> Option<Self> {
+        let security = match user::sid().and_then(|sid| SecurityDescriptor::only(&sid)) {
+            Ok(security) => security,
+            Err(error) => {
+                log::warn!("guard: no event for the quit ({error}); the exit code alone decides");
+                return None;
+            }
+        };
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(u32::MAX),
+            lpSecurityDescriptor: security.as_ptr(),
+            bInheritHandle: false.into(),
+        };
+        let name = wide(guard::quit_event_name(parent));
+        // SAFETY: the name is NUL-terminated, and it, the attributes and the descriptor they point
+        // to outlive the call; a failure is an error, not a handle.
+        let created = unsafe {
+            CreateEventW(
+                Some(&raw const attributes),
+                true,
+                false,
+                PCWSTR(name.as_ptr()),
+            )
+        };
+        // SAFETY: this thread's last error, read before anything else can change it.
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let handle = match created {
+            // SAFETY: a fresh handle that nothing else owns.
+            Ok(handle) => unsafe { OwnedHandle::from_raw_handle(handle.0) },
+            Err(error) => {
+                log::warn!("guard: no event for the quit ({error}); the exit code alone decides");
+                return None;
+            }
+        };
+        if existed {
+            log::warn!(
+                "guard: the event for the quit was made by another; the exit code alone decides"
+            );
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    /// Whether the application has said that the user is quitting.
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        // SAFETY: the handle is ours and open; a wait of no time.
+        let waited = unsafe { WaitForSingleObject(HANDLE(self.0.as_raw_handle()), 0) };
+        waited == WAIT_OBJECT_0
+    }
+}
+
+/// Tell this instance's guard that the user has chosen to quit (module docs): CrossFX calls it as
+/// it begins to quit, as many times as it likes. Nothing happens, and nothing is said, where the
+/// guard could not be started or has gone.
+pub fn tell_the_guard_of_the_quit() {
+    if !tell_the_guard_of(std::process::id()) {
+        log::debug!("no crash guard to tell of the quit");
+    }
+}
+
+/// Set the quit event of the guard of `parent`; whether there was one to set.
+fn tell_the_guard_of(parent: u32) -> bool {
+    let name = wide(guard::quit_event_name(parent));
+    // SAFETY: the name is NUL-terminated and outlives the call; a failure is an error, not a
+    // handle.
+    let Ok(handle) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) })
+    else {
+        return false;
+    };
+    // SAFETY: a fresh handle that nothing else owns, closed when it goes.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    // SAFETY: the handle is ours and open.
+    unsafe { SetEvent(HANDLE(handle.as_raw_handle())) }.is_ok()
+}
+
 /// The guard's window: it only says that the guard is to leave.
 unsafe extern "system" fn guard_window(
     window: HWND,
@@ -338,6 +435,7 @@ pub fn run(pid: u32) -> i32 {
         return 0;
     };
     let image = parent.image();
+    let quit = QuitEvent::make(pid);
     make_window();
     if !wait_for(&parent) {
         log::info!("guard: asked to leave; nothing done");
@@ -354,6 +452,7 @@ pub fn run(pid: u32) -> i32 {
         session_ending: LEAVING.load(Ordering::SeqCst),
         original_running: crossfx_audio::wasapi_guard::original_fxsound_running(),
         another_instance: super::pipe::default_path().is_ok_and(|path| super::pipe::exists(&path)),
+        quit_asked: quit.as_ref().is_some_and(QuitEvent::is_set),
         record_holds_claims: crossfx_audio::wasapi_guard::record_holds_claims(),
         last_restart: mark.read(),
         now: SystemTime::now(),
@@ -389,5 +488,56 @@ fn repair() {
     match crossfx_audio::wasapi_guard::repair_after_crash(options, remembered) {
         Ok(()) => log::info!("guard: the defaults a lane held are given back"),
         Err(error) => log::warn!("guard: the defaults cannot be given back: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Parents that no process is: a Windows process id is far below these, so that no running
+    // guard has an event of these names, and each test has its own.
+    const NOBODY_A: u32 = 0xFFFF_FF01;
+    const NOBODY_B: u32 = 0xFFFF_FF02;
+    const NOBODY_C: u32 = 0xFFFF_FF03;
+
+    #[test]
+    fn the_application_s_word_reaches_the_guard_s_event() {
+        // No guard: nothing to tell, and nothing happens.
+        assert!(!tell_the_guard_of(NOBODY_A));
+        let event = QuitEvent::make(NOBODY_A).expect("the event of a guard");
+        assert!(!event.is_set(), "not before the user quits");
+        assert!(tell_the_guard_of(NOBODY_A));
+        assert!(event.is_set());
+        // Said again at the next tick of the quit: still set, still fine.
+        assert!(tell_the_guard_of(NOBODY_A));
+        assert!(event.is_set());
+        // A guard that has gone leaves no event behind to be set.
+        drop(event);
+        assert!(!tell_the_guard_of(NOBODY_A));
+    }
+
+    #[test]
+    fn each_parent_has_its_own_event() {
+        let first = QuitEvent::make(NOBODY_B).expect("the event of a guard");
+        let second = QuitEvent::make(NOBODY_C).expect("the event of another guard");
+        assert!(tell_the_guard_of(NOBODY_B));
+        assert!(first.is_set());
+        assert!(!second.is_set(), "the other parent's guard hears nothing");
+    }
+
+    #[test]
+    fn an_event_that_another_made_first_is_not_the_guard_s() {
+        let parent = NOBODY_A - 0x10;
+        let name = wide(guard::quit_event_name(parent));
+        // SAFETY: a NUL-terminated name that outlives the call, no attributes.
+        let squatter = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }
+            .expect("a squatter's event");
+        // SAFETY: a fresh handle that nothing else owns.
+        let _squatter = unsafe { OwnedHandle::from_raw_handle(squatter.0) };
+        assert!(
+            QuitEvent::make(parent).is_none(),
+            "the exit code alone decides, as without the event"
+        );
     }
 }

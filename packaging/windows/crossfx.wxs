@@ -398,17 +398,22 @@
                   Return="ignore" />
     <!-- In the same user's %LOCALAPPDATA%\CrossFX (Settings::local_dir()), the files CrossFX keeps
          for itself go on a real uninstall: the crash guard's restart mark and logs, the last
-         panic's files, the level CrossFX left on the FxSound device (18.3) and the last update
-         check; the notifications' icon goes with StartMenuShortcut above. What records the user's own choices stays, as
-         %APPDATA%\CrossFX does: browser.toml (the browser script's key), claimed-defaults.toml
-         (the defaults CrossFX holds, with the user's picks) and fxvad-defaults-done.toml (the
-         first defaults done). Then the folder, only if that left it empty (rd without /s). As the
-         setup program's usPostUninstall does (wave 5); not on a major upgrade, which keeps them
-         all, and after InstallFinalize as ForgetAutostart, as the user. del and rd say nothing
-         that matters when a file or the folder is not there: Return="ignore". -->
+         panic's files and the last update check; the notifications' icon goes with
+         StartMenuShortcut above. What records the user's own choices stays, as %APPDATA%\CrossFX
+         does: browser.toml (the browser script's key), claimed-defaults.toml (the defaults CrossFX
+         holds, with the user's picks), fxvad-defaults-done.toml (the first defaults done) and
+         fxsound-level.toml (the level CrossFX left on the FxSound device, 18.3, and, since 1.1.2,
+         the real devices the user levelled with "Level": where each was heard, and whether a run
+         left it raised). The last is the only record by which a device left raised is lowered at
+         the next start, and the uninstall lowers nothing itself: after a run that ended without
+         lowering it (a power cut) it is kept for the next CrossFX, and it holds the user's choice
+         of levelling. Then the folder, only if that left it empty (rd without /s). As the setup
+         program's usPostUninstall does (wave 5); not on a major upgrade, which keeps them all, and
+         after InstallFinalize as ForgetAutostart, as the user. del and rd say nothing that
+         matters when a file or the folder is not there: Return="ignore". -->
     <CustomAction Id="ForgetLocalFiles"
                   Directory="System64Folder"
-                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;(for %f in (guard-restart.toml guard.log guard.old.log last-panic.txt last-panic-guard.txt fxsound-level.toml update-check.toml) do @del /f /q &quot;[LocalAppDataFolder]CrossFX\%f&quot;) &amp; rd &quot;[LocalAppDataFolder]CrossFX&quot;&quot;"
+                  ExeCommand="&quot;[System64Folder]cmd.exe&quot; /d /s /c &quot;(for %f in (guard-restart.toml guard.log guard.old.log last-panic.txt last-panic-guard.txt update-check.toml) do @del /f /q &quot;[LocalAppDataFolder]CrossFX\%f&quot;) &amp; rd &quot;[LocalAppDataFolder]CrossFX&quot;&quot;"
                   Execute="immediate"
                   Return="ignore" />
     <InstallExecuteSequence>
@@ -532,9 +537,11 @@
          feature. Before RemoveFiles, while the helper is still there. The helper's
          "remove - -dry-run" says what "remove" would do, and the uninstall's silent defaults follow
          (rev 2 section 3.4.3; the .msi asks nothing): 0, CrossFX's device - "remove"; 4, another
-         program has put a driver on it since - "forget", which keeps the device and drops the
-         record; 3, the original FxSound is installed - "remove", which then changes nothing but
-         CrossFX's record (R1); 2, nothing of CrossFX's, and 9, a program named FxSound.exe runs,
+         program has put a driver on it since, or CrossFX runs in a session nobody is at (another
+         account's, switched away, which Restart Manager does not close; the helper's own rule,
+         it runs in session 0, ignores the active sessions) - "forget", which keeps the device
+         and drops the record; 3, the original FxSound is installed - "remove", which then changes
+         nothing but CrossFX's record (R1); 2, nothing of CrossFX's, and 9, a program named FxSound.exe runs,
          and every other code - nothing. cmd.exe tells the codes apart with "if errorlevel N"
          (N or more): below 5, then 4, else 3, else from 0 up to 1, so that one branch at most
          runs and a code below 0 (an abnormal end) or of 5 and more matches none; %h is the

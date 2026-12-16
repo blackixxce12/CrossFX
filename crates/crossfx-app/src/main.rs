@@ -776,6 +776,13 @@ impl Runtime {
         // Flush settings a tray or IPC path may have dirtied without going through `handle`.
         self.app.handle(&[]);
         self.publish_events();
+        // The user's own way out — the tray's Exit, `--quit`, Ctrl+C, the console closing, a
+        // session's end — is told to the crash guard before the teardown begins, so that a crash
+        // on the way out does not restart the program just ended (review C, e26-2).
+        #[cfg(windows)]
+        if request.quit {
+            crossfx_app::win::guard::tell_the_guard_of_the_quit();
+        }
         request
     }
 
@@ -3740,6 +3747,23 @@ mod runtime_tests {
         // for the window again at once.
         runtime.terminate.store(true, Ordering::Relaxed);
         assert_eq!(runtime.run_headless(), HeadlessExit::Quit);
+        runtime.shutdown();
+    }
+
+    /// Review C e26-2: the quit the user chose is told to the crash guard as it begins, so that a
+    /// crash on the way out is not restarted.
+    #[cfg(windows)]
+    #[test]
+    fn a_quit_is_told_to_the_crash_guard_as_it_begins() {
+        // The guard's own event, made as the guard makes it, for this very process: no guard
+        // watches it, and no other test of this process makes one of that name.
+        let guard = crossfx_app::win::guard::QuitEvent::make(std::process::id())
+            .expect("the guard's event");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut runtime = runtime(dir.path());
+        runtime.terminate.store(true, Ordering::Relaxed);
+        assert!(runtime.tick().quit);
+        assert!(guard.is_set(), "the guard is told before the teardown");
         runtime.shutdown();
     }
 

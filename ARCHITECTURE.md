@@ -688,7 +688,7 @@ render endpoints, which the engine and the helper share without the helper linki
 | 0 | changed (installed, updated, repaired or removed) |
 | 2 | nothing to do: CrossFX's device is current, or there is no record |
 | 3 | kept: the original FxSound is installed |
-| 4 | `remove --dry-run`: another program has installed a driver on CrossFX's device since |
+| 4 | `remove --dry-run`: keep the device (both installers then run `forget`): another program has installed a driver on it since, or CrossFX runs in a session nobody is at (another account's, switched away) |
 | 5, 6, 7 | nothing: another program's driver is present and working (5) or not (6); CrossFX's device is disabled (7) |
 | 8 | `plan` only: would update or repair |
 | 9 | `remove`: a program named `FxSound.exe` runs; nothing changed |
@@ -732,11 +732,12 @@ Uninstalling asks the helper to `remove`: the setup program asks one question af
 `FxSound.exe` running at that moment (exit 9) leaves the device in place.
 
 Uninstalling removes what CrossFX keeps for itself in `%LOCALAPPDATA%\CrossFX` (the notifications'
-icon, the crash guard's restart mark and logs, the last crash report, the level CrossFX left on the
-FxSound device, unfinished temporary files) and keeps what holds the user's own choices: the
-settings in `%APPDATA%\CrossFX`, and in `%LOCALAPPDATA%\CrossFX` the browser script's key
-(`browser.toml`) and the records of the default devices (`claimed-defaults.toml`,
-`fxvad-defaults-done.toml`). An upgrade keeps everything.
+icon, the crash guard's restart mark and logs, the last crash report, unfinished temporary files)
+and keeps what holds the user's own choices: the settings in `%APPDATA%\CrossFX`, and in
+`%LOCALAPPDATA%\CrossFX` the browser script's key (`browser.toml`), the records of the default
+devices (`claimed-defaults.toml`, `fxvad-defaults-done.toml`) and the record of the levels CrossFX
+left on the FxSound device and on the real devices you levelled (`fxsound-level.toml`), by which a
+device left raised is lowered at the next start. An upgrade keeps everything.
 
 **The setup program's own choices** are three tasks of `crossfx.iss` in a group of their own,
 "Shortcuts and start-up", above the driver's: `startmenuicon` (ticked), `desktopicon` and
@@ -1023,12 +1024,18 @@ signals it takes the exit code and decides two things:
   would give them back;
 - **the restart:** it starts `crossfx.exe --hide --after-crash` once, when all of these hold: the
   exit code is an exception (an NTSTATUS of error severity, such as `0xC0000409`, which is Rust's
-  abort, or `0xC0000005`; never 1, which `taskkill /F` and Task Manager's "End task" give, nor 0);
+  abort, or `0xC0000005`; never 1, which `taskkill /F` and Task Manager's "End task" give, nor
+  `0xCFFFFFFF` (closed from the "not responding" dialog) or `0xFFFFFFFF` (`Stop-Process`), nor 0);
   the parent ran at least 60 seconds; the last such restart was more than ten minutes ago, by the
   mark `guard-restart.toml`, which is written before the start so that a restarted instance that
-  crashes at once cannot loop; no session end is going on; the original FxSound does not run; and
-  no other CrossFX instance answers on the control pipe. The restarted instance shows notice N11.
-  The same three exceptions (no session end, the original not running, no other instance answering) hold back the repair.
+  crashes at once cannot loop; no session end is going on; the original FxSound does not run; no
+  other CrossFX instance answers on the control pipe; and the user did not choose to quit. CrossFX
+  tells its guard of a quit (the tray's Exit, `--quit`, Ctrl+C or the console closing) as it begins
+  to quit, by setting an event the guard made for it (`Local\CrossFX-guard-quit-<pid>`, open to the
+  user's own account alone), so that a crash on the way out does not bring back the program the user
+  has just ended. The restarted instance shows notice N11.
+  The first three exceptions (no session end, the original not running, no other instance answering) hold back the repair;
+  a quit the user chose does not: the defaults a crashed program left are still given back.
 
 The guard writes its decisions to `%LOCALAPPDATA%\CrossFX\guard.log` (64 KiB, then once to
 `guard.old.log`) and N11's line goes there too. A panic hook in the running instance writes the
@@ -1826,12 +1833,12 @@ browser allows it, and by CrossFX otherwise.
   notice has no room for it and keeps its button). With a rate mode in effect the same is said once
   after five seconds, and not again until a mode is chosen again: in the window for twelve seconds,
   and on the desktop too unless the window has the focus. The first question of any script ends it
-  and takes the notice down. The sites the script leaves alone (web messengers, games) and web
-  players on Web Audio cannot be told from a script that is gone: there the modes turn grey, and the
-  notice may come once, although the script works; the next page with a player it handles makes them
-  ordinary. Nothing is judged in the server's first twenty seconds, when a script may still be
-  looking for it. Only who plays, how loud, and who records is read; nothing of it is kept or logged
-  (`crates/crossfx-app/src/app/speed/watch.rs`, `crates/crossfx-audio/src/wasapi/browsers.rs`).
+  and takes the notice down. The sites the script leaves alone (web messengers, game portals) and
+  web players on Web Audio cannot be told from a script that is gone: there the modes turn grey,
+  and the notice may come once, although the script works; the next page with a player it handles
+  makes them ordinary. Nothing is judged in the server's first twenty seconds, when a script may
+  still be looking for it. Only who plays, how loud, and who records is read; nothing of it is kept
+  or logged (`crates/crossfx-app/src/app/speed/watch.rs`, `crates/crossfx-audio/src/wasapi/browsers.rs`).
 - **What it needs:** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
   profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow
   User Scripts" switch turned on once (Opera: Developer mode as well). In Firefox, ScriptCat needs
@@ -1850,9 +1857,11 @@ browser allows it, and by CrossFX otherwise.
   headless: rates on attached, never-attached and shadow-root elements, a cross-origin frame, the
   in-page reverb's routing and level. It runs neither a script manager nor a particular browser
   product.
-- **Not covered:** games, calls and web messengers (Telegram, WhatsApp, Discord, Slack: the script
-  skips them), native players, live streams, and web players that play through Web Audio. To keep a
-  site at normal speed, turn the script off for that site in the manager's menu.
+- **Not covered:** calls and web messengers (Telegram, WhatsApp, Discord, Slack, Meet, Zoom, Teams:
+  the script skips them), the game portals itch.io, Poki and CrazyGames, native players, live
+  streams, and web players and games that play through Web Audio. A game on any other site that
+  plays through an ordinary audio or video element ten seconds or longer is slowed like any
+  player. To keep a site at normal speed, turn the script off for that site in the manager's menu.
 - **Turning it off:** untick Settings > Browser > *Show the speed modes*. The modes leave the
   window, the menu and the tray, players play at normal speed, and CrossFX closes its local port.
 - **Removing:** delete "CrossFX speed modes" in the manager (a manager in another language shows

@@ -18,7 +18,11 @@ The files:
   <step>.cmd       one thin file per step (kit-common.ps1's $KitSteps), the same three lines
                    naming its step: Claude runs it from its elevated shell (cmd /c from
                    PowerShell; from Git Bash only as MSYS_NO_PATHCONV=1 cmd.exe /c, since MSYS
-                   turns /c into a path) or by a double-click
+                   turns /c into a path) or by a double-click; B3, D2, D8, C1-start-crossfx,
+                   C4-first-start, A1-setup-uninstall and C3-setup-uninstall refuse when
+                   started from the Claude app's package (its shells see a private %APPDATA%
+                   and HKCU), or when they cannot tell where they were started from, so those
+                   are started by a double-click, explorer.exe "<file>.cmd" or WMI
   checklist-ru.md  the sitting, step by step, in Russian (package W9's texts)
   report-ru.md     the template of Claude's report to the owner
 

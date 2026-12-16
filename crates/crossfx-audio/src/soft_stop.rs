@@ -371,8 +371,11 @@ impl SoftStop {
             self.forget();
         }
         let frames = block.len() / channels;
+        // A held first frame is for the block that follows it and for no later one: if nothing of that
+        // start is being taken out, it must not pass for the first frame of another start's step.
+        let held = frames > 0 && std::mem::take(&mut self.held);
         if frames > 0 && self.is_starting() {
-            if std::mem::take(&mut self.held) {
+            if held {
                 let first = self.offsets.map(|offset| offset.from);
                 self.start(first, block, 0);
             } else {

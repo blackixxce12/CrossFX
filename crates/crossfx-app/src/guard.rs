@@ -12,8 +12,8 @@
 //!   was empty: `crossfx.exe --hide --after-crash` once, when **all** of these hold —
 //!   1. the exit code is an exception: an NTSTATUS of error severity (both top bits set), such as
 //!      `0xC0000409` (Rust's `abort` through `__fastfail`) or `0xC0000005`; never code 1, which
-//!      `taskkill /F` and Task Manager's "End task" give — that is the user's choice — nor 0 or any
-//!      other code;
+//!      `taskkill /F` and Task Manager's "End task" give — that is the user's choice — nor
+//!      [`HUNG_CLOSED`] or [`TERMINATED`], the user's choice too, nor 0 or any other code;
 //!   2. the parent ran at least [`MIN_RUN`];
 //!   3. the last such restart was more than [`RESTART_GAP`] ago, by the mark ([`Mark`],
 //!      `guard-restart.toml` in `Settings::local_dir()`; absent or unreadable counts as long ago),
@@ -22,10 +22,15 @@
 //!   4. the guard's own exceptions: no session end (the guard leaves at `WM_QUERYENDSESSION`,
 //!      `WM_ENDSESSION` and `WM_CLOSE`, so an install, upgrade, uninstall or Restart Manager
 //!      shutdown never gets here), the original FxSound does not run, and no other CrossFX
-//!      instance answers on the control pipe.
+//!      instance answers on the control pipe;
+//!   5. the user did not choose Exit: CrossFX tells its guard when it begins to quit (the tray's
+//!      Exit, `--quit`, a console's Ctrl+C or close) through an event only this user can reach
+//!      ([`quit_event_name`]), so that a crash on the way out — a panic in a teardown aborts with
+//!      `0xC0000409` — does not bring back the program the user has just ended.
 //!
-//! The same three exceptions hold back the repair: the original's defaults are its own, and a
-//! CrossFX that answers has its own lanes and its own start-up repair.
+//! The first three exceptions of rule 4 hold back the repair: the original's defaults are its own,
+//! and a CrossFX that answers has its own lanes and its own start-up repair. Rule 5 holds back the
+//! restart alone: a CrossFX that crashed on its way out may well have left a default behind.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -130,9 +135,28 @@ pub fn guard_pid(args: &[OsString]) -> Option<u32> {
 }
 
 /// Whether `code` is an exception exit: an NTSTATUS of error severity (rule 1).
+///
+/// Two codes with both top bits set are no exception but another program ending CrossFX on the
+/// user's word: [`HUNG_CLOSED`] and [`TERMINATED`].
 #[must_use]
 pub const fn is_exception(code: u32) -> bool {
-    code >> 30 == 0b11
+    code >> 30 == 0b11 && code != HUNG_CLOSED && code != TERMINATED
+}
+
+/// `0xCFFFFFFF`: Windows ends a hung window's program with it when the user closes it from the
+/// "not responding" dialog.
+pub const HUNG_CLOSED: u32 = 0xCFFF_FFFF;
+
+/// `0xFFFFFFFF` (-1): `Stop-Process` and .NET's `Process.Kill` end a program with it.
+pub const TERMINATED: u32 = u32::MAX;
+
+/// The name of the event through which the application tells the guard of `parent` that the user
+/// has chosen to quit (rule 5): `Local\CrossFX-guard-quit-<pid>`, in the session's own namespace.
+/// The guard makes it, with a descriptor that lets only the user's own account in
+/// (`crate::win::guard`), as it starts; the application sets it as it begins to quit.
+#[must_use]
+pub fn quit_event_name(parent: u32) -> String {
+    format!("Local\\CrossFX-guard-quit-{parent}")
 }
 
 /// What the guard knows when its parent has ended.
@@ -148,6 +172,9 @@ pub struct Facts {
     pub original_running: bool,
     /// Another CrossFX instance answers on the control pipe.
     pub another_instance: bool,
+    /// The user chose to quit before the parent ended: the application set the guard's quit event
+    /// ([`quit_event_name`]). Holds the restart back, not the repair.
+    pub quit_asked: bool,
     /// The claimed-defaults record names an endpoint for either lane.
     pub record_holds_claims: bool,
     /// The last restart, as the mark says; `None` for no mark, or one that cannot be read.
@@ -172,6 +199,7 @@ pub fn decide(facts: &Facts) -> Plan {
     Plan {
         repair: free && facts.record_holds_claims,
         restart: free
+            && !facts.quit_asked
             && is_exception(facts.exit_code)
             && facts.ran_for >= MIN_RUN
             && !recent(facts.last_restart, facts.now),
@@ -214,6 +242,9 @@ pub fn conclude(
         plan.repair,
         plan.restart
     );
+    if facts.quit_asked && is_exception(facts.exit_code) {
+        log::info!("guard: the user had chosen to quit: no restart");
+    }
     if plan.repair {
         repair();
     }

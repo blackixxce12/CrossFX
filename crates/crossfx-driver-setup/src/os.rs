@@ -83,6 +83,11 @@ pub trait Os {
     fn fxsound_product(&mut self) -> ProductQuery;
     /// Whether a process whose image name is `FxSound.exe` (any case, any folder) runs.
     fn fxsound_process(&mut self) -> bool;
+    /// Whether a process whose image name is `crossfx.exe` (any case, any folder) runs in a
+    /// session nobody is at: not this process's own, and not an active one
+    /// ([`crate::facts::crossfx_in_an_unattended_session`]). An unreadable process list counts as
+    /// running.
+    fn crossfx_unattended(&mut self) -> bool;
     /// The native machine.
     fn native_arch(&mut self) -> Arch;
     /// The platform facts `plan` reports.

@@ -896,6 +896,47 @@ impl Os for WindowsOs {
         found
     }
 
+    fn crossfx_unattended(&mut self) -> bool {
+        // SAFETY: a snapshot of the process list, closed below.
+        let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+            // Fail closed: an unreadable process list counts as CrossFX running.
+            return true;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+            ..PROCESSENTRY32W::default()
+        };
+        let mut sessions = Vec::new();
+        // SAFETY: our snapshot; `entry` has its size set.
+        let mut more = unsafe { Process32FirstW(snapshot, &raw mut entry) }.is_ok();
+        while more {
+            if text_of(&entry.szExeFile).eq_ignore_ascii_case("crossfx.exe") {
+                sessions.push(crate::win_defaults::session_of_process(entry.th32ProcessID));
+            }
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot, &raw mut entry) }.is_ok();
+        }
+        // SAFETY: closed once.
+        let _ = unsafe { CloseHandle(snapshot) };
+        if sessions.is_empty() {
+            return false;
+        }
+        // The sessions are read only once there is a CrossFX to place in one; a list that cannot
+        // be read leaves every other session unknown, which counts as unattended.
+        let states = crate::win_defaults::session_states();
+        crate::facts::crossfx_in_an_unattended_session(
+            crate::win_defaults::own_session(),
+            sessions,
+            |id| {
+                states
+                    .as_ref()?
+                    .iter()
+                    .find(|(session, _)| *session == id)
+                    .map(|(_, active)| *active)
+            },
+        )
+    }
+
     fn native_arch(&mut self) -> Arch {
         let mut process = IMAGE_FILE_MACHINE(0);
         let mut native = IMAGE_FILE_MACHINE(0);

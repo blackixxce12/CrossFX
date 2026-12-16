@@ -2080,13 +2080,18 @@ begin
     // ran CrossFX unless an administrator's account was used to elevate.
     //
     // In %LOCALAPPDATA%\CrossFX (Settings::local_dir()) the files CrossFX keeps for itself go: the
-    // notifications' icon, the crash guard's restart mark and logs, the last panic's files, the
-    // level CrossFX left on the FxSound device (18.3) and the last update check. What records the user's own choices stays,
-    // as %APPDATA%\CrossFX does: browser.toml (the browser script's key, kept on purpose so that an
-    // installed script works again after a reinstall), claimed-defaults.toml (the defaults CrossFX
-    // holds, with the user's own picks in it) and fxvad-defaults-done.toml (the first defaults
-    // done, so that a reinstall over a device that stayed never moves a role the user has picked
-    // since). The .msi does the same (crossfx.wxs, ForgetLocalFiles; wave 5).
+    // notifications' icon, the crash guard's restart mark and logs, the last panic's files and the
+    // last update check. What records the user's own choices stays, as %APPDATA%\CrossFX does:
+    // browser.toml (the browser script's key, kept on purpose so that an installed script works
+    // again after a reinstall), claimed-defaults.toml (the defaults CrossFX holds, with the user's
+    // own picks in it), fxvad-defaults-done.toml (the first defaults done, so that a reinstall
+    // over a device that stayed never moves a role the user has picked since) and
+    // fxsound-level.toml (the level CrossFX left on the FxSound device, 18.3, and, since 1.1.2,
+    // the real devices the user levelled with "Level": where each was heard, and whether a run
+    // left it raised). The last is the only record by which a device left raised is lowered at
+    // the next start, and the uninstaller lowers nothing itself: after a run that ended without
+    // lowering it (a power cut) it is kept for the next CrossFX, and it holds the user's choice
+    // of levelling. The .msi does the same (crossfx.wxs, ForgetLocalFiles; wave 5).
     usPostUninstall:
       begin
         RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run',
@@ -2099,7 +2104,6 @@ begin
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\guard.old.log'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\last-panic.txt'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\last-panic-guard.txt'));
-        DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\fxsound-level.toml'));
         DeleteFile(ExpandConstant('{localappdata}\{#AppDirName}\update-check.toml'));
         // CrossFX's scratch files, its own whatever file they were written for: <name>.toml.tmp
         // and .<name>.<pid>.<n>.tmp, which a write leaves when CrossFX is killed between the

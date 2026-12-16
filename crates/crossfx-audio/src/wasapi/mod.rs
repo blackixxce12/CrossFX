@@ -1856,12 +1856,18 @@ pub(crate) struct Engine<S: System> {
     browser_watch: Option<browsers::BrowserWatch>,
     /// Who plays to both of the output lane's devices now ([`coexist`], N10).
     suspects: Vec<coexist::Suspect>,
+    /// The first look that no longer found the process the output lane stands aside for
+    /// ([`coexist::Aside::Processor`]): a stream it opens anew is missing for a moment.
+    aside_missed: Option<Instant>,
     /// The probable processors the GUI has been told of in this run, by name, each as often as it
     /// was.
     hinted: Vec<String>,
     /// When the probable processors are looked at next while the output lane is on an FxSound
     /// endpoint.
     next_processor_look: Instant,
+    /// Until when they are looked at on every beat: a known processor starts its stream to the
+    /// real device a moment after the session on the FxSound endpoint that had them looked at.
+    quick_looks_until: Option<Instant>,
     /// When the console rule is read again on the beat, where session changes are not heard
     /// ([`System::console_watched`]).
     next_console_look: Instant,
@@ -1992,8 +1998,10 @@ impl<S: System> Engine<S> {
             known_processors: options.known_processors.clone(),
             browser_watch: None,
             suspects: Vec::new(),
+            aside_missed: None,
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
+            quick_looks_until: None,
             next_console_look: Instant::now(),
             levels,
             level_lane: None,
@@ -3258,6 +3266,15 @@ impl<S: System> Engine<S> {
                     // A session on the FxSound device the output lane captures: a probable other
                     // processor of it, perhaps (§4.7).
                     self.look_for_processors(now);
+                    if self.lanes.output.aside.is_none() && !self.known_processors.is_empty() {
+                        // A known processor resuming with the sound opens its stream to the real
+                        // device a moment later, where no session is heard: looked at on every
+                        // beat for a while, not to render beside it for a whole look (review C,
+                        // d4-1).
+                        self.quick_looks_until = Some(now + ORIGINAL_EVERY);
+                        self.next_processor_look =
+                            self.next_processor_look.min(now + SUPERVISOR_PERIOD);
+                    }
                 }
                 if self.recorders_watched.as_deref() == Some(endpoint.as_str()) {
                     // A recorder on the input lane's cable opened a session, or started or stopped
@@ -4125,7 +4142,12 @@ impl<S: System> Engine<S> {
             // Whether a known processor is still there, or has come, and whether a probable one
             // goes on (§4.7, `coexist`); a new one shows by its session on the FxSound device
             // (`Event::Session`).
-            self.next_processor_look = now + ORIGINAL_EVERY;
+            self.next_processor_look = now
+                + if self.quick_looks_until.is_some_and(|until| now < until) {
+                    SUPERVISOR_PERIOD
+                } else {
+                    ORIGINAL_EVERY
+                };
             self.look_for_processors(now);
         }
         self.look_for_browsers(now);
@@ -4539,7 +4561,14 @@ impl<S: System> Engine<S> {
         let lane = self.lanes.get(direction);
         if lane.dsp.is_none() && lane.left_behind.is_some() {
             // The DSP is on a thread still stuck in WASAPI; the rules run again once it is back
-            // (`collect_left_behind`), with nothing to report meanwhile.
+            // (`collect_left_behind`). Meanwhile nothing plays through the virtual device: the
+            // default goes back to a real device, as on a hand-back, and the user is told.
+            if direction == DeviceDirection::Output {
+                self.leave_levelled(None);
+                self.sound_goes_straight();
+            }
+            self.release(direction);
+            self.report_error(direction, AudioError::DeviceUnavailable);
             self.give_back_the_choice(direction, &selection, fresh_pick, start_over);
             return;
         }

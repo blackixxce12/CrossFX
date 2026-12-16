@@ -345,6 +345,7 @@ impl<S: System> Engine<S> {
             lane.target.clone(),
         ) else {
             // The lane is not on the FxSound device: nobody processes it in CrossFX's stead.
+            self.aside_missed = None;
             for suspect in std::mem::take(&mut self.suspects) {
                 self.processor_gone(suspect);
             }
@@ -380,7 +381,15 @@ impl<S: System> Engine<S> {
             self.suspects.push(suspect);
         }
         if let Some(Aside::Processor(name)) = self.lanes.output.aside.clone() {
-            if !names.iter().any(|seen| same(seen, &name)) {
+            if names.iter().any(|seen| same(seen, &name)) {
+                self.aside_missed = None;
+                return;
+            }
+            // A stream it opens anew is missing for a moment (`Suspect::missed`): the lane takes
+            // over only once it has been gone for a whole look, not to render beside it.
+            let missed = *self.aside_missed.get_or_insert(now);
+            if now.saturating_duration_since(missed) >= super::ORIGINAL_EVERY {
+                self.aside_missed = None;
                 log::info!(
                     "output lane: {name} no longer plays to both devices; CrossFX takes over"
                 );
@@ -402,6 +411,7 @@ impl<S: System> Engine<S> {
                  device: CrossFX stands aside for it"
             );
             self.suspects.retain(|suspect| !same(&suspect.name, known));
+            self.aside_missed = None;
             let lane = &mut self.lanes.output;
             lane.aside = Some(Aside::Processor(known.clone()));
             lane.needs_rules = lane.enabled;

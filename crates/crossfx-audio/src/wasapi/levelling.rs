@@ -1283,6 +1283,8 @@ impl<S: System> Engine<S> {
             return;
         };
         if self.may_raise(capture, render) && (real.below() >= -SAME || self.raise(render)) {
+            // Up already counts as raised: the device is watched however it came to stand there.
+            self.lane_gain.raised = true;
             self.lane_gain.make_up_for(real.below().max(0.0));
             return;
         }

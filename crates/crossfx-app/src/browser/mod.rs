@@ -99,7 +99,8 @@ const WORKERS: usize = 4;
 const WORKER_STACK: usize = 64 * 1024;
 /// How long `stop` serves Normal before it closes (design §2.2).
 pub const STOP_GRACE: Duration = Duration::from_secs(1);
-/// The global rate limit (design §2.2): 200 requests a second, a burst of 100.
+/// The rate limit (design §2.2): 200 requests a second, a burst of 100, for the requests that
+/// name the key header and, in a bucket of its own, for all the others.
 pub const RATE_LIMIT: (f64, f64) = (200.0, 100.0);
 
 /// What a server starts with.
@@ -119,7 +120,8 @@ pub struct ServerConfig {
     pub scriptcat: ManagerStatus,
     /// How long [`Server::stop`] serves Normal first ([`STOP_GRACE`]).
     pub stop_grace: Duration,
-    /// The global rate limit, requests a second and burst ([`RATE_LIMIT`]).
+    /// The rate limit, requests a second and burst ([`RATE_LIMIT`]); each of the two buckets, the
+    /// key-bearing requests' and the others', has it.
     pub rate_limit: (f64, f64),
     /// Where the server's events go: the app's waking channel.
     pub notify: Arc<dyn Fn(BrowserEvent) + Send + Sync>,
@@ -179,7 +181,12 @@ impl Housekeeping {
 /// What the threads share.
 struct Shared {
     core: Mutex<Core>,
+    /// The rate limit of the requests that name the key header: the script's.
     bucket: Mutex<TokenBucket>,
+    /// The same limit for every other request, a web page's included: a page cannot send the key
+    /// header cross-origin, so what it floods can never spend the script's tokens (review finding
+    /// e20-1).
+    keyless_bucket: Mutex<TokenBucket>,
     file: Mutex<(BrowserFile, Option<PathBuf>, bool)>,
     housekeeping: Housekeeping,
     stopping: AtomicBool,
@@ -267,8 +274,14 @@ impl Shared {
 
     fn answer(&self, head: &[u8]) -> Response {
         let now = self.now_ms();
-        let allowed = self
-            .bucket
+        // Which bucket the request spends from is told from the head's bytes, before the parse:
+        // a refused request still costs no allocation. The key itself is checked later, by the API.
+        let bucket = if http::carries_key(head) {
+            &self.bucket
+        } else {
+            &self.keyless_bucket
+        };
+        let allowed = bucket
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take(now);
@@ -374,6 +387,7 @@ impl Server {
         let shared = Arc::new(Shared {
             core: Mutex::new(core),
             bucket: Mutex::new(TokenBucket::new(config.rate_limit.0, config.rate_limit.1)),
+            keyless_bucket: Mutex::new(TokenBucket::new(config.rate_limit.0, config.rate_limit.1)),
             file: Mutex::new((config.file, config.file_path, saved)),
             housekeeping: Housekeeping::default(),
             stopping: AtomicBool::new(false),

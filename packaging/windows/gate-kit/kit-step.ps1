@@ -6,18 +6,35 @@
 
 .DESCRIPTION
     Claude runs the sitting itself (AGENTS.md section 2.10, 2026-12-01): from its elevated shell
-    (cmd /c "<kit>\<step>.cmd") or by a double-click in Explorer. So no step waits for a key or
-    for typed input: each runs to its end by itself, takes every value from fixed paths and the
-    earlier steps' output files, writes its log and its facts under the protected kit folder's
-    out\ (<label>.txt and <label>.json; an earlier run's files are kept with a time stamp), and
-    ends with one last line, "<step>: done" (exit code 0) or "<step>: STOPPED - <reason>" (exit
-    code 1). An unexpected state stops the step before it changes anything; a check that does not
-    hold after a step's action stops it too and says which.
+    (cmd /c "<kit>\<step>.cmd", except the steps named below) or by a double-click in Explorer.
+    So no step waits for a key or for typed input: each runs to its end by itself, takes every
+    value from fixed paths and the earlier steps' output files, writes its log and its facts under
+    the protected kit folder's out\ (<label>.txt and <label>.json; an earlier run's files are kept
+    with a time stamp), and ends with one last line, "<step>: done" (exit code 0) or
+    "<step>: STOPPED - <reason>" (exit code 1). An unexpected state stops the step before it
+    changes anything; a check that does not hold after a step's action stops it too and says
+    which.
 
     Every step but 01-protect-kit runs only from C:\ProgramData\CrossFX-Checks\fxvad\ (the
     protected copy 01-protect-kit makes), at High integrity, and first checks the folder's DACL,
     its own .cmd, this file, kit-common.ps1 and every kit file it uses against the protected
     kit-sha256.txt.
+
+    Not every step may run from Claude's shell. The Claude app is an MSIX package: its shells,
+    and every program they start, see a private copy of %APPDATA%, %LOCALAPPDATA% and HKCU that
+    shadows the real ones (AGENTS.md section 6), so a step run there would read the wrong profile,
+    or write the backup back into the private copy and then check it through the same view; and
+    what it deletes from HKCU stays in the real one (a file it deletes is gone for real). A
+    step that reads or writes the user's profile or HKCU, or starts the program that does
+    (kit-common.ps1's $KitProfileSteps: B3-backup-fxsound, D2-restore-fxsound-data, D8-check,
+    C1-start-crossfx, C4-first-start, and the two that run the setup program's uninstaller,
+    A1-setup-uninstall and C3-setup-uninstall) refuses when it or a process above it has a
+    package identity (the app's own processes do; the shells below them report none, yet get the
+    private copy, so the check walks up the parents), and also when it cannot tell: when the
+    chain of parents breaks before it reaches explorer.exe or the system's own tree (a launcher
+    that ended: its child keeps the private copy it got at its start), or a process's package
+    cannot be read. Run it by a double-click in Explorer, by explorer.exe "<kit>\<step>.cmd" from
+    the shell, or through WMI (Win32_Process Create), and read its out\ files.
 
     What a step may change on the PC, and nothing else: the installers it runs (CrossFX's gate
     build; the original FxSound's uninstall and reinstall by AGENTS.md section 2.4), B6's one
@@ -174,6 +191,12 @@ function Read-KitListText([string]$path) {
 function Assert-KitProtected([string[]]$inputs = @(), [switch]$AnyIntegrity) {
     if (-not (Test-SamePath $script:KitRoot $KitProtectedRoot)) {
         Stop-KitStep "this step runs only from $KitProtectedRoot (01-protect-kit copies the kit there); it runs from $($script:KitRoot)"
+    }
+    if ($KitProfileSteps -contains $Step) {
+        $problem = Get-KitPackageProblem (Get-KitPackagedAncestorOfThisProcess)
+        if ($problem) {
+            Stop-KitStep $problem
+        }
     }
     if (-not $AnyIntegrity) {
         $rid = Get-KitIntegrity $PID
@@ -411,9 +434,10 @@ function Get-ModeEntry($status, [string]$id) {
 }
 
 # The files left in %LOCALAPPDATA%\CrossFX: an uninstall keeps only the user's own (wave 5's
-# policy: browser.toml, claimed-defaults.toml, fxvad-defaults-done.toml).
+# policy: browser.toml, claimed-defaults.toml, fxvad-defaults-done.toml and, since 1.1.2,
+# fxsound-level.toml, the record by which a device a run left raised is lowered at the next start).
 function Test-LocalFilesAfterUninstall {
-    $kept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.toml')
+    $kept = @('browser.toml', 'claimed-defaults.toml', 'fxvad-defaults-done.toml', 'fxsound-level.toml')
     $left = @()
     if (Test-Path -LiteralPath $CrossFxLocalDir) {
         $left = @(Get-ChildItem -LiteralPath $CrossFxLocalDir -Force | ForEach-Object { $_.Name })

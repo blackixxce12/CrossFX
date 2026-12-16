@@ -358,9 +358,9 @@ script…* themselves). The script connects the first time a page with a player 
 that has it; from then on the buttons are ordinary, with no restart. They turn grey again if a
 browser plays through CrossFX for a while and the script does not answer: reload the page with the
 player (F5), restart the browser, or install the script again if it was removed. The same happens on
-sites the script leaves alone (web messengers, games, web players on Web Audio): there nothing is
-wrong, and the buttons are ordinary again as soon as a page with another player is open. A mode
-chosen with `--speed-mode` or remembered from the last run is shown as chosen all the same.
+sites the script leaves alone (web messengers, game portals, web players on Web Audio): there
+nothing is wrong, and the buttons are ordinary again as soon as a page with another player is open.
+A mode chosen with `--speed-mode` or remembered from the last run is shown as chosen all the same.
 
 - **Script manager.** Requires Tampermonkey, Violentmonkey or ScriptCat (one manager per browser
   profile). In Chrome, Edge, Brave and the other Chromium browsers the manager also needs its "Allow
@@ -381,9 +381,12 @@ chosen with `--speed-mode` or remembered from the last run is shown as chosen al
   adds it to everything it plays, for as long as such a slowed track is heard. It ends with the
   sound that fed it: a pause, the end of a track or a mute fades it away in a fraction of a second,
   and it does not ring on under what plays next.
-- **Whose speed is left alone:** games, calls and web messengers (Telegram, WhatsApp, Discord,
-  Slack: the script skips them), native players, live streams, and web players that play through Web
-  Audio. To keep a site at normal speed, turn the script off for it in the manager's menu.
+- **Whose speed is left alone:** calls and web messengers (Telegram, WhatsApp, Discord, Slack,
+  Meet, Zoom, Teams: the script skips them), the game portals itch.io, Poki and CrazyGames, native
+  players, live streams, and web players and games that play through Web Audio. A game on any
+  other site that plays through an ordinary audio or video element ten seconds or longer is
+  slowed like any player. To keep a site at normal speed, turn the script off for it in the
+  manager's menu.
 - **Privacy:** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
   25463) for its browser script; nothing is reachable from the network and nothing leaves the
   computer. In Tampermonkey, Violentmonkey and ScriptCat the script never updates itself from that
@@ -540,8 +543,8 @@ that a click on a grey mode offers; the tip on a grey mode names the same way), 
 *Install* in the manager, and open a page with a player. They are ordinary buttons as soon as the
 script has connected once. If they were ordinary before, the script no longer answers: reload the
 page with the player (F5), close the browser completely and open it again, or install the script
-again. After a web messenger, a game or a web player on Web Audio, which the script leaves alone,
-opening a page with another player is enough.
+again. After a web messenger, a game portal or a web player on Web Audio, which the script leaves
+alone, opening a page with another player is enough.
 
 **The speed modes do not change the speed.** Settings > Browser says what CrossFX sees, and below it
 the checks that usually explain it: the manager's "Allow User Scripts" switch, its site access ("On
@@ -569,13 +572,14 @@ while another program plays at the same time, and with "Like the original FxSoun
 - **Windows:** use the list of installed apps in Windows Settings. It removes CrossFX's program
   files, its shortcuts, the start-up entry of the account that uninstalls and what CrossFX keeps
   for itself in `%LOCALAPPDATA%\CrossFX`, and keeps your settings in `%APPDATA%\CrossFX` and, in
-  `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices (the browser script's key and the
-  record of the default devices). The setup program asks whether to remove the driver as well; the
-  `.msi` removes it without asking. **CrossFX removes the driver only
-  if it installed it, and not while the original FxSound is installed.** If a program named
-  `FxSound.exe` was running during the uninstall, the FxSound device stays: install CrossFX again
-  and uninstall it with that program closed, and it is removed. A copy from the `.zip` is deleted
-  with its folder, after "Launch on system startup" is turned off.
+  `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices (the browser script's key, the
+  record of the default devices and the record of the levels CrossFX left on a device). The setup
+  program asks whether to remove the driver as well; the `.msi` removes it without asking.
+  **CrossFX removes the driver only if it installed it, and not while the original FxSound is
+  installed.** If a program named `FxSound.exe` was running during the uninstall, the FxSound
+  device stays: install CrossFX again and uninstall it with that program closed, and it is
+  removed. A copy from the `.zip` is deleted with its folder, after "Launch on system startup" is
+  turned off.
 - **Linux:** if you ticked "Smooth moves in WirePlumber" under Settings > Experimental, untick it
   first: it leaves a script for WirePlumber in your home that no package removes. Then remove the
   package with your package manager; `pkill crossfx` hands your audio straight back. Your settings

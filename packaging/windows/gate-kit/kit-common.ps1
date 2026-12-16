@@ -109,6 +109,29 @@ $KitRoles = @('console', 'multimedia', 'communications')
 # Integrity levels (the label's RID).
 $IntegrityHigh = 0x3000
 
+# The steps that read or write the user's own %APPDATA%, %LOCALAPPDATA% or HKCU, or start the
+# program that does: B3 backs the original FxSound's data up, D2 and D8 put it back and read it
+# back, C1-start-crossfx and C4-first-start start CrossFX, A1-setup-uninstall and
+# C3-setup-uninstall run the setup program's uninstaller, which deletes CrossFX's own files in
+# %LOCALAPPDATA% and its HKCU values. The Claude app is an MSIX package: its shells and every
+# program they start see a private copy of those places, which shadows the real ones (AGENTS.md
+# section 6), so such a step would read the wrong profile, or write into the private copy and then
+# check what it wrote through the same view. A registry delete there only hides the real value
+# from the shell's own view (measured 2026-12-16: an HKCU key made outside the package was gone
+# for the shell and still there outside; a file delete does reach the real file). The app's own
+# processes carry the package identity; the shells and programs below them do not (their
+# GetCurrentPackageFullName says "no package", checked 2026-12-16), but still get the private
+# copy. So each of these steps refuses when a process above it, or it itself, has a package
+# identity, or when it cannot tell where it was started (Assert-KitProtected).
+$KitProfileSteps = @('B3-backup-fxsound', 'D2-restore-fxsound-data', 'D8-check', 'C1-start-crossfx', 'C4-first-start', 'A1-setup-uninstall', 'C3-setup-uninstall')
+
+# Where a chain of parent processes may end when nothing in it is inside an app package: the
+# processes Windows itself starts outside every package. explorer.exe is the shell a double-click
+# goes through (its parent, userinit.exe, has ended); services.exe, wininit.exe and winlogon.exe are
+# the top of the system's own tree, which WMI's WmiPrvSE.exe, the Task Scheduler and the second
+# explorer.exe that explorer.exe "<file>" hands a file to hang under (measured 2026-12-16).
+$KitOutsideRoots = @('explorer.exe', 'services.exe', 'wininit.exe', 'winlogon.exe')
+
 # ------------------------------------------------------------------------------- pure helpers
 
 # A property of a PSCustomObject or a hashtable, or $default when it is not there (StrictMode
@@ -870,6 +893,23 @@ namespace CrossFxGateKit {
         [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr info, int length, out int returned);
         [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthorityCount(IntPtr sid);
         [DllImport("advapi32.dll")] static extern IntPtr GetSidSubAuthority(IntPtr sid, uint index);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetPackageFullName(IntPtr process, ref uint length, System.Text.StringBuilder name);
+        // The package full name of a process: "" when it has no package identity
+        // (APPMODEL_ERROR_NO_PACKAGE, 15700), null when it cannot be read (no access, or another
+        // error). Reads only.
+        public static string PackageOfProcess(int pid) {
+            IntPtr process = OpenProcess(0x1000, false, pid);
+            if (process == IntPtr.Zero) return null;
+            try {
+                uint length = 0;
+                int code = GetPackageFullName(process, ref length, null);
+                if (code == 15700) return "";
+                if (code != 122) return null; // ERROR_INSUFFICIENT_BUFFER: there is a package
+                System.Text.StringBuilder text = new System.Text.StringBuilder((int)length);
+                code = GetPackageFullName(process, ref length, text);
+                return code == 0 ? text.ToString() : null;
+            } finally { CloseHandle(process); }
+        }
         // The RID of the process's integrity label (0x2000 medium, 0x3000 high, 0x4000 system);
         // -1 when it cannot be read.
         public static int IntegrityRid(int pid) {
@@ -900,6 +940,96 @@ namespace CrossFxGateKit {
 function Get-KitIntegrity([int]$processId) {
     Initialize-KitNative
     return [CrossFxGateKit.Native]::IntegrityRid($processId)
+}
+
+# The package full name of a process: '' for none, $null when it cannot be read.
+function Read-KitProcessPackage([int]$processId) {
+    Initialize-KitNative
+    return [CrossFxGateKit.Native]::PackageOfProcess($processId)
+}
+
+# Every process of this computer by id: its id, its parent's id, its name and its creation time.
+function Read-KitProcessTable {
+    $table = @{}
+    foreach ($process in @(Get-CimInstance -ClassName Win32_Process)) {
+        $table[[int]$process.ProcessId] = [pscustomobject]@{ Id = [int]$process.ProcessId; Parent = [int]$process.ParentProcessId; Name = [string]$process.Name; Created = $process.CreationDate }
+    }
+    return $table
+}
+
+# What the processes above $start, going up through the parents in $table, say about where it was
+# started ($packageOf takes a process id and answers as Read-KitProcessPackage does): the nearest
+# process that has a package identity, as an object with Id, Name, Package and Unknown = ''; $null
+# when none has and the chain ends at a process Windows starts outside every package
+# ($KitOutsideRoots: the parent of explorer.exe, userinit.exe, has ended; the system's own tree
+# ends under wininit.exe); and an object with Package = '' and Unknown = the reason when it cannot
+# tell: a parent that is not running (a launcher that ended: the process still has the package's
+# private view, which it got at its start), a parent that started after its child (the parent
+# ended and its id went to another process), a loop, more than 64 parents, or a process whose
+# package cannot be read (a root's does not matter: it cannot have one). Id and Name are those of
+# the process the walk stopped at.
+function Find-KitPackagedAncestor($table, [int]$start, [scriptblock]$packageOf) {
+    $seen = @{}
+    $id = $start
+    $child = $null
+    $top = $null
+    $reason = ''
+    $ended = $false
+    for ($hops = 0; $hops -lt 64; $hops++) {
+        if ($seen.ContainsKey($id)) {
+            $reason = 'the chain of parents loops'
+            $ended = $true
+            break
+        }
+        if (-not $table.ContainsKey($id)) {
+            $reason = "its parent (process $id) is not running"
+            $ended = $true
+            break
+        }
+        $process = $table[$id]
+        if ($null -ne $child -and $null -ne $child.Created -and $null -ne $process.Created -and $process.Created -gt $child.Created) {
+            $reason = "its parent (process $id) started after it, so that id belongs to another process"
+            $ended = $true
+            break
+        }
+        $seen[$id] = $true
+        $top = $process
+        $package = & $packageOf $id
+        if ($package) {
+            return [pscustomobject]@{ Id = $id; Name = [string]$process.Name; Package = [string]$package; Unknown = '' }
+        }
+        if ($null -eq $package -and $KitOutsideRoots -notcontains ([string]$process.Name).ToLowerInvariant()) {
+            $reason = "the package of process $id could not be read"
+            break
+        }
+        $child = $process
+        $id = $process.Parent
+    }
+    if ($ended -and $null -ne $top -and $KitOutsideRoots -contains ([string]$top.Name).ToLowerInvariant()) {
+        return $null
+    }
+    if (-not $reason) {
+        $reason = 'there are more than 64 parents'
+    }
+    return [pscustomobject]@{ Id = $(if ($null -ne $top) { $top.Id } else { $start }); Name = $(if ($null -ne $top) { [string]$top.Name } else { '' }); Package = ''; Unknown = $reason }
+}
+
+# What stops a step that touches the user's profile and HKCU (the $KitProfileSteps) from running
+# when it is under an app package or cannot tell, or '' when it may run. Pure: it takes
+# Find-KitPackagedAncestor's answer.
+function Get-KitPackageProblem($ancestor) {
+    if ($null -eq $ancestor) {
+        return ''
+    }
+    if (-not $ancestor.Package) {
+        return "this step cannot tell whether it was started from inside an app package: the chain of processes above it stops at $($ancestor.Name) (process $($ancestor.Id)), because $($ancestor.Unknown); a program that a launcher inside the Claude app's package started and that outlived it has the package's private copy of %APPDATA%, %LOCALAPPDATA% and HKCU, which shadows the real ones, and a step that touches the user's profile must not guess; run this step by a double-click in Explorer, by explorer.exe `"<file>.cmd`" from the shell, or through WMI (Win32_Process Create)"
+    }
+    return "this step was started from inside the app package $($ancestor.Package) (by $($ancestor.Name), process $($ancestor.Id), or a program that it started): %APPDATA%, %LOCALAPPDATA% and HKCU there are a private copy that shadows the real ones, so the step would read or write the wrong profile and check it through the same view; run this step by a double-click in Explorer, by explorer.exe `"<file>.cmd`" from the shell, or through WMI (Win32_Process Create), not by cmd /c from the Claude app's shell"
+}
+
+# The package identity above this very process, for Assert-KitProtected.
+function Get-KitPackagedAncestorOfThisProcess {
+    return (Find-KitPackagedAncestor (Read-KitProcessTable) $PID { param([int]$processId) Read-KitProcessPackage $processId })
 }
 
 # The three default render endpoints: role -> endpoint id ('' for none).

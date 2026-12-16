@@ -133,6 +133,8 @@ pub enum InstallEnds {
 pub struct Fake {
     pub product: ProductQuery,
     pub process: bool,
+    /// A `crossfx.exe` runs in a session nobody is at ([`Os::crossfx_unattended`]).
+    pub crossfx_unattended: bool,
     pub native: Arch,
     pub platform: Platform,
     pub devnodes: Vec<DevnodeInfo>,
@@ -224,6 +226,7 @@ impl Fake {
         Self {
             product: ProductQuery::NotInstalled,
             process: false,
+            crossfx_unattended: false,
             native: Arch::X64,
             platform: Platform {
                 workstation: Some(true),
@@ -377,6 +380,11 @@ impl Os for Fake {
     fn fxsound_process(&mut self) -> bool {
         self.calls.push("process".into());
         self.process
+    }
+
+    fn crossfx_unattended(&mut self) -> bool {
+        self.calls.push("crossfx".into());
+        self.crossfx_unattended
     }
 
     fn native_arch(&mut self) -> Arch {

@@ -219,6 +219,9 @@ impl<O: Os> Os for Faulting<'_, O> {
     fn fxsound_process(&mut self) -> bool {
         self.inner.fxsound_process()
     }
+    fn crossfx_unattended(&mut self) -> bool {
+        self.inner.crossfx_unattended()
+    }
     fn native_arch(&mut self) -> Arch {
         self.inner.native_arch()
     }
