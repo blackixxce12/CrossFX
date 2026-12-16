@@ -322,6 +322,55 @@ fn only_the_exact_guard_line_is_a_guard() {
     assert_eq!(restart_args(), ["--hide", "--after-crash"]);
 }
 
+/// The uninstallers' line (1.1.5): exactly `crossfx.exe --uninstalling`, nothing before or after
+/// it, and never a guard's.
+#[test]
+fn only_the_exact_uninstalling_line_is_the_uninstallers() {
+    let line = |args: &[&str]| -> Vec<OsString> { args.iter().map(OsString::from).collect() };
+    assert!(uninstalling(&line(&["crossfx.exe", "--uninstalling"])));
+    assert!(uninstalling(&line(&[
+        r"C:\Program Files\CrossFX\crossfx.exe",
+        UNINSTALLING_FLAG
+    ])));
+    assert!(!uninstalling(&line(&["crossfx.exe"])));
+    assert!(!uninstalling(&line(&[
+        "crossfx.exe",
+        "--uninstalling",
+        "--hide"
+    ])));
+    assert!(!uninstalling(&line(&[
+        "crossfx.exe",
+        "--hide",
+        "--uninstalling"
+    ])));
+    assert!(!uninstalling(&line(&["crossfx.exe", "--uninstalling=1"])));
+    assert!(!uninstalling(&line(&["crossfx.exe", "--Uninstalling"])));
+    assert!(!uninstalling(&line(&["crossfx.exe", "--guard", "4242"])));
+    assert_eq!(guard_pid(&line(&["crossfx.exe", "--uninstalling"])), None);
+}
+
+/// The uninstallers wait for `--uninstalling` without a limit of their own: it ends itself within
+/// a quarter of a minute, the lock's wait included, and the guard waits for it longer than that.
+#[test]
+fn the_uninstalling_run_is_short_and_the_guard_outwaits_it() {
+    assert!(UNINSTALLING_LIMIT <= Duration::from_secs(20));
+    assert!(UNINSTALLING_LOCK_WAIT < UNINSTALLING_LIMIT);
+    assert!(GUARD_LOCK_WAIT > UNINSTALLING_LIMIT);
+}
+
+/// One lock for the user's account, whatever session the uninstaller's process runs in.
+#[test]
+fn the_repair_s_lock_is_the_user_s_across_sessions() {
+    assert_eq!(
+        repair_lock_name("S-1-5-21-1-2-3-1001"),
+        r"Global\CrossFX-repair-S-1-5-21-1-2-3-1001"
+    );
+    assert_ne!(
+        repair_lock_name("S-1-5-21-1-2-3-1001"),
+        repair_lock_name("S-1-5-21-1-2-3-1002")
+    );
+}
+
 #[test]
 fn the_user_s_mark_is_crossfx_s_own_and_local_to_the_machine() {
     // T-U21: only built, nothing read or written there.

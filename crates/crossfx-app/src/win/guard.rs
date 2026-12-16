@@ -30,6 +30,17 @@
 //! CrossFX's, nor does the instance it restarts (`spawn_detached`), and it logs to `guard.log`
 //! in CrossFX's local folder ([`init_log`]).
 //!
+//! **One repair at a time.** The uninstallers run the same repair once, as `crossfx.exe
+//! --uninstalling` ([`run_uninstalling`], [`guard::UNINSTALLING_FLAG`]), right after they have
+//! closed CrossFX — whose guard, unless it was closed with it, may be repairing the very same files
+//! then. Both take one lock for the user's account first ([`guard::repair_lock_name`], a named
+//! mutex open to that account alone): `--uninstalling` waits for it at most
+//! [`guard::UNINSTALLING_LOCK_WAIT`] and leaves the repair to the guard that holds it past that;
+//! the guard waits at most [`guard::GUARD_LOCK_WAIT`], longer than `--uninstalling` can run, and
+//! then repairs without it. One after the other, the second repair finds the first one's record:
+//! a levelled device the first lowered is down by its record and stays, a default it gave back is
+//! no claim any more.
+//!
 //! **A kill by name ends it too.** The guard runs the same image as CrossFX, as CrossFX's child:
 //! `taskkill /F /IM crossfx.exe` ends both, and Task Manager's "End task" on CrossFX's group very
 //! probably does as well (not yet checked live: T-M8 gains an "End task" variant, W9). Then nothing
@@ -48,15 +59,16 @@ use std::time::{Duration, SystemTime};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
-    WAIT_EVENT, WAIT_OBJECT_0, WPARAM,
+    WAIT_ABANDONED, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateProcessW, DETACHED_PROCESS, EVENT_MODIFY_STATE, GetExitCodeProcess,
-    GetProcessTimes, OpenEventW, OpenProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, STARTUPINFOW, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, CreateProcessW, DETACHED_PROCESS, EVENT_MODIFY_STATE,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenEventW, OpenProcess,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+    ReleaseMutex, STARTUPINFOW, SetEvent, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, QS_ALLINPUT,
@@ -477,8 +489,29 @@ pub fn run(pid: u32) -> i32 {
     0
 }
 
-/// The start-up repair of the defaults, once, with the settings' remembered defaults and rankings.
+/// The guard's repair after a crash: the repair's lock first ([`RepairLock`]), which `--uninstalling`
+/// may hold for a moment as an uninstaller closes CrossFX; past [`guard::GUARD_LOCK_WAIT`], or with
+/// no lock to be had, the guard repairs without it, as it did before the lock.
 fn repair() {
+    let _lock = match RepairLock::take(guard::GUARD_LOCK_WAIT) {
+        Locking::Held(lock) => Some(lock),
+        Locking::Busy => {
+            log::warn!("guard: another repair still holds the lock; repairing without it");
+            None
+        }
+        Locking::Unavailable(error) => {
+            log::warn!("guard: no lock for the repair ({error}); repairing without it");
+            None
+        }
+    };
+    repair_with_settings("guard");
+}
+
+/// The start-up repair of the defaults, once, with the settings' remembered defaults and rankings:
+/// a levelled device left raised goes down where it is still where CrossFX left it, and every
+/// default a lane held goes back (`crossfx_audio::wasapi_guard::repair_after_crash`). `who` begins
+/// the log's lines.
+fn repair_with_settings(who: &str) {
     let settings = crossfx_core::Settings::load();
     let options = crate::app::engine_start_options(&settings, settings.effective_language());
     let remembered = [
@@ -486,9 +519,119 @@ fn repair() {
         settings.remembered_default_input.clone(),
     ];
     match crossfx_audio::wasapi_guard::repair_after_crash(options, remembered) {
-        Ok(()) => log::info!("guard: the defaults a lane held are given back"),
-        Err(error) => log::warn!("guard: the defaults cannot be given back: {error}"),
+        Ok(()) => log::info!("{who}: the defaults a lane held are given back"),
+        Err(error) => log::warn!("{who}: the defaults cannot be given back: {error}"),
     }
+}
+
+/// The lock one repair of the user's files holds at a time ([`guard::repair_lock_name`]): a named
+/// mutex open to this user's account alone, owned by the thread that took it, released and closed
+/// when dropped.
+struct RepairLock(OwnedHandle);
+
+/// What came of asking for the repair's lock.
+enum Locking {
+    /// Taken (or left abandoned by a repair that was killed, which is taken too).
+    Held(RepairLock),
+    /// Another repair held it all the wait long.
+    Busy,
+    /// It could not be made, opened or waited on: what stood in the way.
+    Unavailable(String),
+}
+
+impl RepairLock {
+    /// The repair's lock, waited for at most `wait`.
+    fn take(wait: Duration) -> Locking {
+        match user::sid() {
+            Ok(sid) => Self::take_named(&guard::repair_lock_name(&sid), &sid, wait),
+            Err(error) => Locking::Unavailable(error.to_string()),
+        }
+    }
+
+    /// The lock `name`, open to `sid` alone, waited for at most `wait`. (The tests' locks have
+    /// names of their own, never the user's.)
+    fn take_named(name: &str, sid: &str, wait: Duration) -> Locking {
+        let security = match SecurityDescriptor::only(sid) {
+            Ok(security) => security,
+            Err(error) => return Locking::Unavailable(error.to_string()),
+        };
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(u32::MAX),
+            lpSecurityDescriptor: security.as_ptr(),
+            bInheritHandle: false.into(),
+        };
+        let name = wide(name);
+        // SAFETY: the name is NUL-terminated, and it, the attributes and the descriptor they point
+        // to outlive the call; a failure is an error, not a handle. An existing mutex is opened
+        // (the other repair's), with the access its descriptor grants this account.
+        let created =
+            unsafe { CreateMutexW(Some(&raw const attributes), false, PCWSTR(name.as_ptr())) };
+        let handle = match created {
+            // SAFETY: a fresh handle that nothing else owns.
+            Ok(handle) => unsafe { OwnedHandle::from_raw_handle(handle.0) },
+            Err(error) => return Locking::Unavailable(error.to_string()),
+        };
+        let millis = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
+        // SAFETY: the handle is ours and open.
+        let waited = unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), millis) };
+        if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+            Locking::Held(Self(handle))
+        } else if waited == WAIT_TIMEOUT {
+            Locking::Busy
+        } else {
+            Locking::Unavailable(std::io::Error::last_os_error().to_string())
+        }
+    }
+}
+
+impl Drop for RepairLock {
+    fn drop(&mut self) {
+        // SAFETY: the handle is open, and this thread owns the mutex (`RepairLock::take`, on the
+        // thread that drops it).
+        let _ = unsafe { ReleaseMutex(HANDLE(self.0.as_raw_handle())) };
+    }
+}
+
+/// Be `crossfx.exe --uninstalling` ([`guard::UNINSTALLING_FLAG`]): the repair once, for the user
+/// who uninstalls, before the uninstaller removes anything; the process's exit code, always 0. Its
+/// lines go to the standard error stream, which both uninstallers write into their logs (the setup
+/// program's `ExecAndCaptureOutput`, the `.msi`'s `WixQuietExec`); none to `guard.log`, which the
+/// uninstall deletes.
+#[must_use]
+pub fn run_uninstalling() -> i32 {
+    let _ = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or(crate::DEFAULT_LOG_FILTER),
+    )
+    .try_init();
+    // Neither uninstaller limits its wait: whatever this run is doing, it ends at the limit.
+    std::thread::spawn(|| {
+        std::thread::sleep(guard::UNINSTALLING_LIMIT);
+        log::warn!(
+            "uninstalling: still at work after {} s; ended, nothing more done",
+            guard::UNINSTALLING_LIMIT.as_secs()
+        );
+        // SAFETY: this process's own pseudo-handle; nothing is left to tear down, and the files
+        // this run writes are written whole or not at all (a scratch file, then a rename).
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    });
+    log::info!("uninstalling: CrossFX {}", env!("CARGO_PKG_VERSION"));
+    if super::pipe::default_path().is_ok_and(|path| super::pipe::exists(&path)) {
+        log::info!("uninstalling: CrossFX runs for this user and lowers its own; nothing done");
+        return 0;
+    }
+    let _lock = match RepairLock::take(guard::UNINSTALLING_LOCK_WAIT) {
+        Locking::Held(lock) => Some(lock),
+        Locking::Busy => {
+            log::info!("uninstalling: the crash guard is repairing the same files; nothing done");
+            return 0;
+        }
+        Locking::Unavailable(error) => {
+            log::warn!("uninstalling: no lock for the repair ({error}); repairing without it");
+            None
+        }
+    };
+    repair_with_settings("uninstalling");
+    0
 }
 
 #[cfg(test)]
@@ -524,6 +667,45 @@ mod tests {
         assert!(tell_the_guard_of(NOBODY_B));
         assert!(first.is_set());
         assert!(!second.is_set(), "the other parent's guard hears nothing");
+    }
+
+    /// The repair's lock (`--uninstalling` against the guard): one holder at a time, the other
+    /// told it is busy once its wait is over, and free again once the holder has let it go — or has
+    /// gone without letting it go (a repair killed at its limit), which counts as let go.
+    #[test]
+    fn one_repair_holds_the_lock_at_a_time() {
+        let sid = user::sid().expect("this user's SID");
+        let name = format!(
+            "Global\\CrossFX-repair-test-{}-{}",
+            std::process::id(),
+            line!()
+        );
+        let take = |wait: u64| {
+            let (name, sid) = (name.clone(), sid.clone());
+            std::thread::spawn(move || {
+                matches!(
+                    RepairLock::take_named(&name, &sid, Duration::from_millis(wait)),
+                    Locking::Held(_)
+                )
+            })
+            .join()
+            .expect("the thread")
+        };
+        let Locking::Held(held) = RepairLock::take_named(&name, &sid, Duration::ZERO) else {
+            panic!("the first repair takes the lock");
+        };
+        assert!(!take(50), "the second waits, and is told it is busy");
+        drop(held);
+        assert!(take(50), "free once it is let go");
+        // A holder whose thread ends with the lock held leaves it abandoned: taken all the same.
+        let (left_name, left_sid) = (name.clone(), sid.clone());
+        std::thread::spawn(move || {
+            let lock = RepairLock::take_named(&left_name, &left_sid, Duration::ZERO);
+            std::mem::forget(lock);
+        })
+        .join()
+        .expect("the thread");
+        assert!(take(50), "an abandoned lock is taken");
     }
 
     #[test]
