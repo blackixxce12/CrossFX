@@ -1860,7 +1860,7 @@ browser allows it, and by CrossFX otherwise.
 - **Not covered:** calls and web messengers (Telegram, WhatsApp, Discord, Slack, Meet, Zoom, Teams:
   the script skips them), the game portals itch.io, Poki and CrazyGames, native players, live
   streams, and web players and games that play through Web Audio. A game on any other site that
-  plays through an ordinary audio or video element longer than ten seconds is slowed like any
+  plays through an ordinary audio or video element ten seconds or longer is slowed like any
   player. To keep a site at normal speed, turn the script off for that site in the manager's menu.
 - **Turning it off:** untick Settings > Browser > *Show the speed modes*. The modes leave the
   window, the menu and the tray, players play at normal speed, and CrossFX closes its local port.

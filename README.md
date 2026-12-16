@@ -384,7 +384,7 @@ A mode chosen with `--speed-mode` or remembered from the last run is shown as ch
 - **Whose speed is left alone:** calls and web messengers (Telegram, WhatsApp, Discord, Slack,
   Meet, Zoom, Teams: the script skips them), the game portals itch.io, Poki and CrazyGames, native
   players, live streams, and web players and games that play through Web Audio. A game on any
-  other site that plays through an ordinary audio or video element longer than ten seconds is
+  other site that plays through an ordinary audio or video element ten seconds or longer is
   slowed like any player. To keep a site at normal speed, turn the script off for it in the
   manager's menu.
 - **Privacy:** With speed modes in use CrossFX listens on 127.0.0.1 (port 27463, 21463, 23463 or
