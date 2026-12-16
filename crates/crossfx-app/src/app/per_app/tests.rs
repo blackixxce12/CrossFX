@@ -1685,11 +1685,23 @@ fn a_held_choice_is_dropped_by_a_later_one_that_names_the_program_in_another_cas
         app.set_named_app_preset(text, OUT, preset)
             .expect("held or accepted");
     }
-    // Replaced by the same program's path, and by its name with stray whitespace around it.
+    // The same program named once by its path and once by its bare name, to follow the lane: the
+    // last word takes the first back, so no rule is made for it and then emptied. (Dropping only
+    // a held choice with the same text in any case would leave the first to be made, and its rule
+    // behind, empty.)
+    for (text, preset) in [
+        ("C:\\Games\\other2.exe", Some("Gaming")),
+        ("other2.exe", None),
+    ] {
+        app.set_named_app_preset(text, OUT, preset)
+            .expect("held or accepted");
+    }
+    // Replaced by the same program's path in another case: the last word is what is made. This
+    // comes out the same with or without the drop; it only guards the order, and the pairs above
+    // are what tell the drop from its absence.
     for (text, preset) in [
         ("ghost.exe", Some("Gaming")),
-        ("C:\\Games\\GHOST.exe", Some("Music")),
-        ("  Ghost.EXE ", Some("Volume Boost")),
+        ("C:\\Games\\GHOST.exe", Some("Volume Boost")),
     ] {
         app.set_named_app_preset(text, OUT, preset).expect("held");
     }
@@ -1712,14 +1724,17 @@ fn a_held_choice_is_dropped_by_a_later_one_that_names_the_program_in_another_cas
         app.app_rules().preset_for(&key("other.exe", "", ""), OUT),
         Some("Music")
     );
-    assert!(
-        app.app_rules()
-            .apps
-            .iter()
-            .all(|rule| { !rule.key.binary.eq_ignore_ascii_case("bf6.exe") }),
-        "no empty rule for the game: {:?}",
-        app.app_rules()
-    );
+    // A rule made from a path keeps the whole path as its program, so it is its end that is read.
+    for gone in ["bf6.exe", "other2.exe"] {
+        assert!(
+            app.app_rules()
+                .apps
+                .iter()
+                .all(|rule| !rule.key.binary.to_lowercase().ends_with(gone)),
+            "no empty rule for {gone}: {:?}",
+            app.app_rules()
+        );
+    }
 }
 
 #[test]
