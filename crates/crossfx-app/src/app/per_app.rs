@@ -559,7 +559,8 @@ impl App {
     /// already. While a cold start waits to hear which applications play and record
     /// ([`App::hold_app_presets`]), such a choice is held instead, and made once it has — and so
     /// is a choice to follow the lane that comes after a held one, which the held one must not
-    /// outlive. The store is written at once when it changed.
+    /// outlive. A held choice is dropped when a later one names the same text in the same lane.
+    /// The store is written at once when it changed.
     ///
     /// # Errors
     ///
@@ -591,10 +592,19 @@ impl App {
             if kept.is_empty() {
                 return Err(AppRuleRefusal::NoApplication);
             }
-            let held = !preset.is_empty() && self.apps.holding.is_some();
-            // To follow the lane takes back what was held before it, so it is held too and made
-            // after those; with nothing held there is nothing to take back.
-            if held || (self.apps.holding.is_some() && !self.apps.held.is_empty()) {
+            self.drop_held_for(text, direction);
+            let holding = self.apps.holding.is_some();
+            let held = !preset.is_empty() && holding;
+            // To follow the lane takes back what is held in its lane before it, so it is held too
+            // and made after those; with nothing held there is nothing to take back.
+            if held
+                || (holding
+                    && self
+                        .apps
+                        .held
+                        .iter()
+                        .any(|(_, held_direction, _)| *held_direction == direction))
+            {
                 self.apps
                     .held
                     .push((text.to_owned(), direction, preset.to_owned()));
@@ -608,6 +618,8 @@ impl App {
                 });
             }
             apps.push(kept);
+        } else {
+            self.drop_held_for(text, direction);
         }
         // A rule's key is that rule's own best match, so its upsert changes it in place; the
         // others each add the one rule of their own.
@@ -626,6 +638,14 @@ impl App {
             held: false,
             changed,
         })
+    }
+
+    /// A choice for `text` in `direction` that is accepted takes the place of the ones held for
+    /// the same name in the same lane before it: they are dropped, not made and then taken back.
+    fn drop_held_for(&mut self, text: &str, direction: DeviceDirection) {
+        self.apps.held.retain(|(held_text, held_direction, _)| {
+            held_text != text || *held_direction != direction
+        });
     }
 
     /// Hold every preset [`App::set_named_app_preset`] is given for an application CrossFX does

@@ -1644,6 +1644,63 @@ fn held_choices_are_made_in_the_order_they_were_named() {
     assert_eq!(kept.preset_for(&battlefield(), IN), None);
 }
 
+#[test]
+fn a_held_choice_that_a_later_one_for_the_same_name_replaces_is_dropped_not_made_and_taken_back() {
+    let (mut app, engine, _dir) = started();
+    app.hold_app_presets();
+    // Withdrawn before CrossFX has heard what plays: no rule for it, as if it was never named.
+    for preset in [Some("Gaming"), None] {
+        app.set_named_app_preset("ghost.exe", OUT, preset)
+            .expect("held or accepted");
+    }
+    // Replaced: only the last of the two is ever made.
+    for preset in [Some("Gaming"), Some("Music")] {
+        app.set_named_app_preset("bf6.exe", OUT, preset)
+            .expect("held");
+    }
+
+    play(&mut app, &engine, vec![stream(1, OUT, &battlefield())]);
+    assert_eq!(app.app_rules().apps.len(), 1, "{:?}", app.app_rules());
+    assert_eq!(
+        app.app_rules().preset_for(&battlefield(), OUT),
+        Some("Music")
+    );
+    for routes in routes_sent(&engine) {
+        assert!(
+            presets_of(&routes)
+                .iter()
+                .all(|(_, _, preset)| *preset != "Gaming"),
+            "the superseded choice reached the engine: {routes:?}"
+        );
+    }
+}
+
+#[test]
+fn a_held_choice_is_dropped_by_a_later_one_for_a_name_that_has_a_rule_by_then() {
+    let (mut app, _engine, dir) = started();
+    app.use_app_rules_file_for_tests(dir.path().join("apps.toml"));
+    app.hold_app_presets();
+    app.set_named_app_preset("bf6.exe", OUT, Some("Gaming"))
+        .expect("held");
+    // A rule for the game appears while CrossFX still waits, and the user now asks for another
+    // preset by the same name: the held Gaming must not come after it and replace it.
+    app.set_app_preset(&battlefield(), OUT, Some("Music"))
+        .expect("rule");
+    let done = app
+        .set_named_app_preset("bf6.exe", OUT, Some("Music"))
+        .expect("accepted");
+    assert!(!done.held && !done.unseen, "{done:?}");
+
+    let until = app.next_deadline().expect("a wait with an end");
+    app.poll_audio_at(until);
+    assert_eq!(
+        app.app_rules().preset_for(&battlefield(), OUT),
+        Some("Music"),
+        "{:?}",
+        app.app_rules()
+    );
+}
+
 // ---- the event stream ---------------------------------------------------------------------------
 
 fn routed_events(events: &[AppEvent]) -> Vec<(AppKey, DeviceDirection, Option<String>)> {
