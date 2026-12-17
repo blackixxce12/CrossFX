@@ -575,11 +575,12 @@ pub(crate) fn start(options: StartOptions) -> Result<EngineHandle, AudioError> {
 /// The crash guard's one repair of the defaults a run left (`guard`, the driver design §4.8): an
 /// engine of its own on this thread, with no lane attached, that reads the endpoints, the defaults
 /// and the record, takes the settings' remembered defaults, gives back every default left on a
-/// virtual endpoint, and ends. No stream is started and no default claimed.
+/// virtual endpoint, and ends. No stream is started and no default claimed. What it came to
+/// ([`RepairRun`]) is for the guard's log.
 fn repair_once(
     mut options: StartOptions,
     remembered: PerDirection<String>,
-) -> Result<(), AudioError> {
+) -> Result<RepairRun, AudioError> {
     // No lane is attached: the output lane is the only one that starts on by itself.
     options.output_enabled = false;
     options.want_default = false;
@@ -597,8 +598,19 @@ fn repair_once(
     let system = Windows::new(system_events)?;
     let (notify, _ui) = crossbeam_channel::unbounded();
     let mut engine = Engine::new(system, notify, dsp, handover, events_tx, &options);
-    engine.repair_once(Instant::now(), remembered);
-    Ok(())
+    Ok(engine.repair_once(Instant::now(), remembered))
+}
+
+/// How far the crash guard's one repair ([`Engine::repair_once`]) went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RepairRun {
+    /// The original FxSound runs: its defaults are its own, and nothing was read or written.
+    OriginalRuns,
+    /// The endpoints could not be read, so no default could be given back nor a device lowered.
+    EndpointsUnreadable,
+    /// The endpoints were read and the repair went through them: what it gave back or lowered is
+    /// in the log lines it wrote, and in what the record holds afterwards.
+    Went,
 }
 
 /// Everything the control thread is started with.
@@ -5654,20 +5666,25 @@ impl<S: System> Engine<S> {
     /// first word would give them, and give back every default a run left on a virtual endpoint —
     /// [`Self::repair_defaults`], at once rather than after [`REPAIR_PATIENCE`]: no lane of this
     /// engine will stand behind one. Nothing while the original FxSound runs, nothing when the
-    /// endpoints cannot be read.
-    pub(crate) fn repair_once(&mut self, now: Instant, remembered: PerDirection<String>) {
+    /// endpoints cannot be read; the [`RepairRun`] says which of the three it was.
+    pub(crate) fn repair_once(
+        &mut self,
+        now: Instant,
+        remembered: PerDirection<String>,
+    ) -> RepairRun {
         self.original = self.system.original_fxsound();
         if let Some(original) = self.original.as_ref() {
             log::info!("the original FxSound runs ({original}): its defaults are its own");
-            return;
+            return RepairRun::OriginalRuns;
         }
         if !self.refresh_endpoints(now) {
             log::warn!("the endpoints cannot be read: no default can be given back");
-            return;
+            return RepairRun::EndpointsUnreadable;
         }
         let PerDirection { output, input } = remembered;
         self.control(UiToAudio::SeedRememberedDefaults { output, input }, now);
         self.repair_defaults();
+        RepairRun::Went
     }
 
     /// The virtual endpoint a run that did not hand back left a default of `direction` on, as

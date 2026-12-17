@@ -878,6 +878,15 @@ impl Settings {
         Self::load_from(&Self::config_path())
     }
 
+    /// [`Settings::load`] that changes nothing on disk: a file that does not load is left where it
+    /// is, the defaults are used, and the log says so ([`Settings::load_from_unmoved`]). For a
+    /// program that only reads the settings and may run with more rights than the user's own
+    /// files are written with: `crossfx.exe --uninstalling` of the uninstallers (review u-4).
+    #[must_use]
+    pub fn load_unmoved() -> Self {
+        Self::load_from_unmoved(&Self::config_path())
+    }
+
     /// [`Settings::load`] from an explicit path — the seam the tests use.
     ///
     /// A file that is there but does not load is **moved aside**, to `<path>.bad`, before the
@@ -903,6 +912,29 @@ impl Settings {
     /// ([`Settings::save_to`]).
     #[must_use]
     pub fn load_from(path: &Path) -> Self {
+        Self::read_from(path, true)
+    }
+
+    /// [`Settings::load_from`] that moves nothing: a file that is there but does not load is left
+    /// where it is, and the defaults are returned, whatever the file's fault. Every other case is
+    /// as in [`Settings::load_from`].
+    #[must_use]
+    pub fn load_from_unmoved(path: &Path) -> Self {
+        Self::read_from(path, false)
+    }
+
+    /// The load of [`Settings::load_from`] (`move_aside`) and [`Settings::load_from_unmoved`].
+    fn read_from(path: &Path, move_aside: bool) -> Self {
+        let aside = |why: &dyn std::fmt::Display| {
+            if move_aside {
+                Self::move_aside(path, why);
+            } else {
+                log::warn!(
+                    "{}: {why}; left where it is, and using defaults",
+                    path.display()
+                );
+            }
+        };
         let text = match crate::held::read_to_string(path) {
             Ok(text) => {
                 crate::held::read_after_all(path);
@@ -932,7 +964,7 @@ impl Settings {
                 return Self::unread();
             }
             Err(err) => {
-                Self::move_aside(path, &err);
+                aside(&err);
                 return Self::unread();
             }
         };
@@ -942,7 +974,7 @@ impl Settings {
                 settings
             }
             Err(err) => {
-                Self::move_aside(path, &err);
+                aside(&err);
                 Self::unread()
             }
         }
@@ -2225,6 +2257,37 @@ num_bands = 4000000
         assert_eq!(
             std::fs::read_to_string(&aside).expect("still there"),
             broken
+        );
+    }
+
+    #[test]
+    fn a_load_that_moves_nothing_leaves_a_file_that_does_not_load_where_it_is() {
+        // `crossfx.exe --uninstalling` runs with more rights than the files are written with
+        // (review u-4): it reads, and renames nothing.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.toml");
+        let broken = "power = \"yes\"\noutput_preset = \"Rock\"\n";
+        std::fs::write(&path, broken).expect("write");
+        assert_eq!(Settings::load_from_unmoved(&path), loaded_defaults());
+        assert_eq!(std::fs::read_to_string(&path).expect("in place"), broken);
+        assert!(!Settings::bad_path(&path).exists(), "no `.bad` beside it");
+
+        // A file that is not UTF-8 is left too.
+        let cp1251: &[u8] = b"# \xc7\xe2\xf3\xea\npower = false\n";
+        std::fs::write(&path, cp1251).expect("write");
+        assert_eq!(Settings::load_from_unmoved(&path), loaded_defaults());
+        assert_eq!(std::fs::read(&path).expect("in place"), cp1251);
+        assert!(!Settings::bad_path(&path).exists());
+
+        // A file that loads is read as it is, and a missing one is the defaults.
+        std::fs::write(&path, "output_preset = \"Rock\"\n").expect("write");
+        assert_eq!(
+            Settings::load_from_unmoved(&path),
+            Settings::load_from(&path)
+        );
+        assert_eq!(
+            Settings::load_from_unmoved(&dir.path().join("none.toml")),
+            loaded_defaults()
         );
     }
 
