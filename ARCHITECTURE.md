@@ -753,8 +753,13 @@ always, and the process ends itself after 15 s, as neither uninstaller limits it
 guard take one lock first, `Global\CrossFX-repair-<SID>` (a mutex open to that account alone), so
 that the guard of the CrossFX just closed never repairs the same files at the same time: the guard
 waits up to 30 s for it, `--uninstalling` up to 8 s and then leaves the repair to the guard. It
-reads the uninstalling account's `%LOCALAPPDATA%`, so an uninstall allowed with another
-administrator's account lowers nothing.
+reads the `%LOCALAPPDATA%` of the account it runs as. The setup program's uninstaller is elevated,
+so it runs as the account whose rights allowed the uninstall: with another administrator's account
+it lowers nothing. The `.msi`'s deferred action (`UninstallRepair`, `Impersonate="yes"`) runs as
+the account that started the uninstall, which Windows Installer does not change when it elevates
+its own service (not yet checked live). A device that is not listed when the uninstall runs (a
+monitor on HDMI or DisplayPort that is switched off, a USB DAC or a dock that is unplugged) is
+skipped, as `leave_levelled` skips it at any time, and nothing lowers it afterwards.
 
 **The setup program's own choices** are three tasks of `crossfx.iss` in a group of their own,
 "Shortcuts and start-up", above the driver's: `startmenuicon` (ticked), `desktopicon` and
