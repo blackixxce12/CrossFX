@@ -34,18 +34,28 @@ fn crashed(code: u32) -> Facts {
 const REPAIR_AND_RESTART: Plan = Plan {
     repair: true,
     restart: true,
+    disengage_apo: true,
 };
 const RESTART: Plan = Plan {
     repair: false,
     restart: true,
+    disengage_apo: true,
 };
 const REPAIR: Plan = Plan {
     repair: true,
     restart: false,
+    disengage_apo: true,
 };
 const NOTHING: Plan = Plan {
     repair: false,
     restart: false,
+    disengage_apo: true,
+};
+/// A guard that is not free: not another instance's or the original's place, or a session ending.
+const BLOCKED: Plan = Plan {
+    repair: false,
+    restart: false,
+    disengage_apo: false,
 };
 
 #[test]
@@ -120,7 +130,16 @@ fn the_guard_s_exceptions_hold_back_the_repair_and_the_restart() {
         let mut facts = crashed(FAST_FAIL);
         facts.record_holds_claims = true;
         change(&mut facts);
-        assert_eq!(decide(&facts), NOTHING, "{what}");
+        assert_eq!(decide(&facts), BLOCKED, "{what}");
+        // Even with no claimed defaults, the APO duty is held back too.
+        facts.record_holds_claims = false;
+        assert_eq!(decide(&facts), BLOCKED, "{what}: APO");
+    }
+    // A free guard with no claims still disengages the APO, whatever the exit code.
+    for code in [FAST_FAIL, KILLED, 0] {
+        let plan = decide(&crashed(code));
+        assert!(plan.disengage_apo, "{code:#x}");
+        assert!(!plan.repair, "{code:#x}");
     }
 }
 
@@ -165,6 +184,7 @@ fn a_crash_on_the_way_out_of_the_user_s_quit_is_no_restart_but_still_a_repair() 
     let plan = conclude(
         &facts,
         &mark,
+        || true,
         || *repaired.borrow_mut() = true,
         || false,
         || panic!("no start after the user's quit"),
@@ -204,6 +224,10 @@ fn the_mark_is_written_before_the_start_and_the_repair_comes_first() {
     let plan = conclude(
         &facts,
         &mark,
+        || {
+            order.borrow_mut().push("disengage");
+            true
+        },
         || order.borrow_mut().push("repair"),
         || {
             order.borrow_mut().push("leaving?");
@@ -216,12 +240,22 @@ fn the_mark_is_written_before_the_start_and_the_repair_comes_first() {
         },
     );
     assert_eq!(plan, REPAIR_AND_RESTART);
-    assert_eq!(*order.borrow(), ["repair", "leaving?", "start"]);
+    assert_eq!(
+        *order.borrow(),
+        ["disengage", "repair", "leaving?", "start"]
+    );
     // The restarted instance crashing at once: no second start.
     let mut again = crashed(FAST_FAIL);
     again.now = now() + Duration::from_secs(70);
     again.last_restart = mark.read();
-    let plan = conclude(&again, &mark, || {}, || false, || panic!("no second start"));
+    let plan = conclude(
+        &again,
+        &mark,
+        || true,
+        || {},
+        || false,
+        || panic!("no second start"),
+    );
     assert_eq!(plan, NOTHING);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -238,6 +272,7 @@ fn a_session_end_during_the_repair_holds_the_restart_and_its_mark_back() {
     let plan = conclude(
         &facts,
         &mark,
+        || true,
         || *repaired.borrow_mut() = true,
         || true,
         || panic!("no start into an ending session"),
@@ -248,6 +283,7 @@ fn a_session_end_during_the_repair_holds_the_restart_and_its_mark_back() {
         Plan {
             repair: true,
             restart: false,
+            disengage_apo: true,
         }
     );
     assert_eq!(mark.read(), None, "no mark");
@@ -264,6 +300,7 @@ fn a_mark_that_cannot_be_written_is_no_restart() {
     let plan = conclude(
         &crashed(FAST_FAIL),
         &Mark::at(path),
+        || true,
         || {},
         || false,
         || panic!("no start without its mark"),

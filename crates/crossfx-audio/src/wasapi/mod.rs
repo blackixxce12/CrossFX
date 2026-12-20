@@ -2056,6 +2056,9 @@ pub(crate) struct Engine<S: System> {
     apo_next_probe: Instant,
     /// The disengage acknowledgement waited for while leaving APO for a lane mode (TECH-11).
     apo_disengage_pending: Option<ApoDisengage>,
+    /// Set by [`UiToAudio::DisengageApo`] while the app runs the remove helper: disengage and do
+    /// not re-engage until `RefreshApo` clears it, even though the resolution still says APO.
+    apo_suspended: bool,
     /// The current clock, for helpers called without `now`.
     last_now: Instant,
 }
@@ -2196,6 +2199,7 @@ impl<S: System> Engine<S> {
             apo_retry_at: None,
             apo_next_probe: Instant::now(),
             apo_disengage_pending: None,
+            apo_suspended: false,
             last_now: Instant::now(),
         };
         for (direction, priority) in [
@@ -2934,6 +2938,7 @@ impl<S: System> Engine<S> {
             UiToAudio::LevelOutput(device) => self.level_output(&device, now),
             UiToAudio::StopLevelling(device) => self.stop_levelling(&device, now),
             UiToAudio::RefreshApo => self.refresh_apo(now),
+            UiToAudio::DisengageApo => self.suspend_apo(now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
         // item 9, [`first_defaults`]).
@@ -3011,6 +3016,7 @@ impl<S: System> Engine<S> {
     /// `RefreshApo` (rev 4 R4-D42): clear the load verdict, read the APO facts again and resolve.
     fn refresh_apo(&mut self, now: Instant) {
         self.last_now = now;
+        self.apo_suspended = false;
         self.apo_load_failed = false;
         self.apo_playing_without_hb_since = None;
         self.devices_dirty = true;
@@ -3112,8 +3118,18 @@ impl<S: System> Engine<S> {
             && self.console
     }
 
+    /// [`UiToAudio::DisengageApo`]: leave the APO for the remove helper and stay disengaged until
+    /// [`Engine::refresh_apo`] re-reads the facts after the helper finished.
+    fn suspend_apo(&mut self, now: Instant) {
+        self.last_now = now;
+        self.apo_suspended = true;
+        self.disengage_apo(now, "the APO is being removed");
+        self.publish_apo_status(now, true);
+    }
+
     fn should_engage_apo(&self) -> bool {
-        self.apo_effective()
+        !self.apo_suspended
+            && self.apo_effective()
             && self.lanes.output.enabled
             && self.lanes.output.want_default
             && self.asleep_since.is_none()

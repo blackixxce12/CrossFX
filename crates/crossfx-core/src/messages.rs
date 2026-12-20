@@ -1160,6 +1160,11 @@ pub enum UiToAudio {
     /// when the resolution changed and [`AudioToUi::ApoStatus`] when the status did. Linux takes
     /// it and ignores it.
     RefreshApo,
+    /// Leave the APO for its removal (Windows only; rev 4 R4-D42): disengage every registered and
+    /// listed endpoint now and keep the effect disengaged until the next [`UiToAudio::RefreshApo`]
+    /// (or a fresh choice resolution), so the engine writes no engaged blob while the helper
+    /// removes the registration and restarts Windows Audio. Linux takes it and ignores it.
+    DisengageApo,
 }
 
 /// Control-thread notifications for the GUI.

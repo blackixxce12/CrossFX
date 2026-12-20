@@ -901,6 +901,45 @@ fn fresh_processing_heartbeat_while_playing_prevents_the_negative_verdict() {
 }
 
 #[test]
+fn disengage_apo_suspends_until_refresh_apo() {
+    let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
+    h.start();
+    assert!(h.engine.apo_session.engaged);
+    let _ = std::mem::take(&mut h.fake().apo_writes);
+    h.send(UiToAudio::DisengageApo);
+    let writes = std::mem::take(&mut h.fake().apo_writes);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| *id == speakers().id && !blob.engaged),
+        "DisengageApo writes a disengaged blob at once: {writes:?}"
+    );
+    assert!(!h.engine.apo_session.engaged);
+    assert!(h.engine.apo_suspended);
+    assert_eq!(h.engine.mode.as_ref().and_then(|m| m.effective), Some(Entry::Apo));
+    // While the remove helper runs, neither the 33 ms beat nor a resolution change re-engages.
+    h.tick(Duration::from_millis(500));
+    assert!(!h.engine.apo_session.engaged);
+    assert!(
+        h.fake().apo_writes.iter().all(|(_, blob)| !blob.engaged),
+        "no engaged write while suspended: {:?}",
+        h.fake().apo_writes
+    );
+    // RefreshApo after the helper finished clears the suspension and resolves again.
+    let _ = std::mem::take(&mut h.fake().apo_writes);
+    h.send(UiToAudio::RefreshApo);
+    assert!(!h.engine.apo_suspended);
+    assert!(
+        h.fake()
+            .apo_writes
+            .iter()
+            .any(|(id, blob)| *id == speakers().id && blob.engaged),
+        "engages again after RefreshApo: {:?}",
+        h.fake().apo_writes
+    );
+}
+
+#[test]
 fn refresh_apo_clears_the_load_verdict_and_reengages_when_usable_again() {
     let mut h = simple_apo(AudioMode::Apo, &[speakers().id.as_str()]);
     h.start();

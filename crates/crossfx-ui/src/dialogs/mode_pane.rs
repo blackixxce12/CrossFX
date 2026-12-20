@@ -31,12 +31,13 @@ use super::{
     DialogResponse, TextButton, draw_fitted, draw_truncated, link_in, normal_font, small_font,
 };
 use crate::modes::{
-    self, AUDIO_MODE_HEADING, CHOOSE_AUTOMATICALLY, DETAILS, Line, ModesPane, RIGHT_CLICK_TIP,
+    self, APO_REMOVE, AUDIO_MODE_HEADING, ApoPrimary, CHOOSE_AUTOMATICALLY, DETAILS, Line,
+    ModesPane, RIGHT_CLICK_TIP,
 };
 use crate::state::NoticeLink;
 use crate::theme::{FxColor, Palette};
 use crossfx_core::AudioMode;
-use crossfx_core::audio_mode::Entry;
+use crossfx_core::audio_mode::{Entry, Reason};
 use crossfx_core::i18n::tr;
 use egui::{
     Align2, Color32, Context, CornerRadius, CursorIcon, Id, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -202,19 +203,36 @@ pub fn button_width(ctx: &Context, label: &str, room: f32) -> f32 {
     (text + geometry::BUTTON_PAD).min(room.max(0.0))
 }
 
-/// The two buttons' rectangles in the button row: "Details…" first, and the action button — as
-/// wide as its label — after it, if there is one.
+/// The button row's rectangles: "Details…" first, the primary action — as wide as its label —
+/// after it, and the secondary action (`remove`: «Удалить APO…») right-aligned, if each is there.
 #[must_use]
-pub fn button_rects(ctx: &Context, row: Rect, action: Option<&str>) -> (Rect, Option<Rect>) {
+pub fn button_rects_with(
+    ctx: &Context,
+    row: Rect,
+    action: Option<&str>,
+    remove: Option<&str>,
+) -> (Rect, Option<Rect>, Option<Rect>) {
     let top = row.top() + (row.height() - geometry::BUTTON_HEIGHT) / 2.0;
     let place = |left: f32, width: f32| {
         Rect::from_min_size(pos2(left, top), vec2(width, geometry::BUTTON_HEIGHT))
     };
     let details = place(row.left(), button_width(ctx, &tr(DETAILS), row.width()));
+    let remove = remove.map(|label| {
+        let width = button_width(ctx, label, row.width());
+        place(row.right() - width, width)
+    });
+    let right = remove.map_or(row.right(), |rect| rect.left() - geometry::BUTTON_GAP);
     let action = action.map(|label| {
         let left = details.right() + geometry::BUTTON_GAP;
-        place(left, button_width(ctx, label, row.right() - left))
+        place(left, button_width(ctx, label, right - left))
     });
+    (details, action, remove)
+}
+
+/// The two buttons' rectangles, without a secondary action: "Details…" and the primary action.
+#[must_use]
+pub fn button_rects(ctx: &Context, row: Rect, action: Option<&str>) -> (Rect, Option<Rect>) {
+    let (details, action, _) = button_rects_with(ctx, row, action, None);
     (details, action)
 }
 
@@ -366,11 +384,17 @@ pub fn show(
         let _ = row;
     }
     if let Some(entry) = picked {
-        // Choosing what already runs by choice changes nothing; choosing what runs by `auto`
-        // makes it the user's own choice.
-        let mode = entry.mode();
-        if *chosen != mode {
-            response.push(SettingsAction::SetAudioMode(mode));
+        if entry == Entry::Apo && modes_pane.reason(entry) == Some(Reason::ApoNotSetUp) {
+            // Picking entry 1 while not set up starts the set-up confirmation (rev 4 R4-D42);
+            // the saved choice becomes `apo` once the helper succeeds.
+            response.push(SettingsAction::ApoSetUp);
+        } else {
+            // Choosing what already runs by choice changes nothing; choosing what runs by `auto`
+            // makes it the user's own choice.
+            let mode = entry.mode();
+            if *chosen != mode {
+                response.push(SettingsAction::SetAudioMode(mode));
+            }
         }
     } else if reset {
         response.push(SettingsAction::SetAudioMode(AudioMode::Auto));
@@ -436,17 +460,28 @@ pub fn show(
         );
     }
 
-    // The buttons: "Details…" on every entry, and its action button where it has one.
-    let action = modes_pane.action(shown, state.cable_missing);
-    let action_label = action.as_ref().map(NoticeLink::label);
-    let (details_rect, action_rect) =
-        button_rects(ui.ctx(), rects.buttons, action_label.as_deref());
+    // The buttons: "Details…" on every entry, its primary action where it has one, and entry 1's
+    // secondary «Удалить APO…» while anything is registered or pending.
+    let link = modes_pane.action(shown, state.cable_missing);
+    let primary = modes_pane.primary_action(shown);
+    let action_label = link
+        .as_ref()
+        .map(NoticeLink::label)
+        .or_else(|| primary.map(ApoPrimary::label));
+    let remove_available = modes_pane.remove_available(shown);
+    let remove_label = remove_available.then(|| tr(APO_REMOVE));
+    let (details_rect, action_rect, remove_rect) = button_rects_with(
+        ui.ctx(),
+        rects.buttons,
+        action_label.as_deref(),
+        remove_label.as_deref(),
+    );
     let details = TextButton::new(&tr(DETAILS)).show(ui, details_rect, palette, id.with("details"));
     focus_inside |= details.has_focus();
     if details.clicked() {
         response.push(SettingsAction::ShowModeDetails(shown));
     }
-    if let (Some(link), Some(label), Some(rect)) = (action, action_label.as_deref(), action_rect) {
+    if let (Some(link), Some(label), Some(rect)) = (link, action_label.as_deref(), action_rect) {
         let button = TextButton::new(label).show(ui, rect, palette, id.with("action"));
         focus_inside |= button.has_focus();
         if button.clicked()
@@ -458,6 +493,43 @@ pub fn show(
             && let Some(note) = link.note()
         {
             let _ = button.on_hover_text(note);
+        }
+    } else if let (Some(primary), Some(label), Some(rect)) =
+        (primary, action_label.as_deref(), action_rect)
+    {
+        let disabled = modes_pane.primary_disabled(primary);
+        let button =
+            TextButton::new(label)
+                .enabled(!disabled)
+                .show(ui, rect, palette, id.with("action"));
+        focus_inside |= button.has_focus();
+        if button.clicked() && !disabled {
+            response.push(match primary {
+                ApoPrimary::SetUp => SettingsAction::ApoSetUp,
+                ApoPrimary::Restore | ApoPrimary::StartNow => SettingsAction::ApoRepair,
+            });
+        }
+        if !state.settings.hide_help_tooltips
+            && let Some(tip) = modes_pane.primary_tip(primary)
+        {
+            let _ = button.on_hover_text(tip);
+        }
+    }
+    if let (Some(label), Some(rect)) = (remove_label.as_deref(), remove_rect) {
+        let disabled = modes_pane.remove_disabled();
+        let button =
+            TextButton::new(label)
+                .enabled(!disabled)
+                .show(ui, rect, palette, id.with("remove"));
+        focus_inside |= button.has_focus();
+        if button.clicked() && !disabled {
+            response.push(SettingsAction::ApoRemove);
+        }
+        if !state.settings.hide_help_tooltips
+            && disabled
+            && let Some(tip) = modes_pane.primary_tip(ApoPrimary::SetUp)
+        {
+            let _ = button.on_hover_text(tip);
         }
     }
 
@@ -496,7 +568,9 @@ mod tests {
     use super::*;
     use crate::AssetCache;
     use crate::dialogs::settings::{NavIcons, SettingsDialog, SettingsTab, WINDOW_SIZE};
-    use crossfx_core::audio_mode::{CrossfxDriverFacts, DriverState, Edition, ModeFacts, resolve};
+    use crossfx_core::audio_mode::{
+        ApoFacts, CrossfxDriverFacts, DriverState, Edition, ModeFacts, resolve,
+    };
     use crossfx_core::{Platform, Settings, ThemeMode};
     use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape};
 
@@ -510,6 +584,7 @@ mod tests {
         state.modes = ModesPane {
             resolution: facts.map(|facts| resolve(&chosen, &facts)),
             halt: None,
+            ..ModesPane::default()
         };
         state.settings.audio_mode = chosen;
         state
@@ -519,6 +594,14 @@ mod tests {
     /// no other program's driver.
     fn facts(cable: bool, driver: bool) -> ModeFacts {
         ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11: true,
+                installed: true,
+                eligible_endpoints: 1,
+                default_on: true,
+                ..ApoFacts::default()
+            },
             crossfx_driver: CrossfxDriverFacts {
                 devnode: driver.then_some(DriverState::Working),
                 edition: Edition::Setup,
@@ -716,33 +799,38 @@ mod tests {
     }
 
     #[test]
-    fn a_row_chooses_its_entry_where_it_can_run_and_the_apo_row_never() {
+    fn a_row_chooses_its_entry_where_it_can_run_and_the_apo_row_starts_set_up() {
         let rects = rects(pane());
         let mut harness = Harness::new();
-        // A cable and no driver: the cable can be chosen; APO, and both driver rows, cannot.
+        // A cable and no driver: the cable can be chosen; APO (not set up yet) starts its
+        // set-up confirmation, and both driver rows cannot be chosen.
         let no_driver = state(AudioMode::Auto, Some(facts(true, false)));
         let at = |index: usize| rects.rows[index].center();
         assert_eq!(
             chose(&harness.click(&no_driver, at(1), PointerButton::Primary)),
             [AudioMode::Cable]
         );
-        for (index, what) in [
-            (0, "APO"),
-            (2, "entry 3, not installed"),
-            (3, "entry 4, none"),
-        ] {
+        assert_eq!(
+            harness.click(&no_driver, at(0), PointerButton::Primary),
+            [SettingsAction::ApoSetUp],
+            "APO not set up opens the set-up action"
+        );
+        for (index, what) in [(2, "entry 3, not installed"), (3, "entry 4, none")] {
             assert!(
                 chose(&harness.click(&no_driver, at(index), PointerButton::Primary)).is_empty(),
                 "{what} was chosen"
             );
         }
-        // With CrossFX's driver working, its row can be chosen too, and APO's still cannot.
+        // With CrossFX's driver working, its row can be chosen too.
         let driver = state(AudioMode::Auto, Some(facts(true, true)));
         assert_eq!(
             chose(&harness.click(&driver, at(2), PointerButton::Primary)),
             [AudioMode::FxsoundCrossfx]
         );
-        assert!(chose(&harness.click(&driver, at(0), PointerButton::Primary)).is_empty());
+        assert_eq!(
+            harness.click(&driver, at(0), PointerButton::Primary),
+            [SettingsAction::ApoSetUp]
+        );
         // Entry 2 is always there to be chosen: with no cable the choice is kept, and the
         // status line says why it cannot run.
         let no_cable = state(AudioMode::Auto, Some(facts(false, false)));
@@ -753,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn space_and_enter_choose_the_focused_row_and_never_the_apo_one() {
+    fn space_and_enter_choose_the_focused_row_and_apo_not_set_up_opens_set_up() {
         let mut harness = Harness::new();
         let state = state(AudioMode::Auto, Some(facts(true, false)));
         harness.focus(&state, row_id(1));
@@ -763,12 +851,14 @@ mod tests {
             "Enter on the cable"
         );
         harness.focus(&state, row_id(0));
-        assert!(
-            chose(&harness.key(&state, Key::Space)).is_empty(),
+        assert_eq!(
+            harness.key(&state, Key::Space),
+            [SettingsAction::ApoSetUp],
             "Space on APO"
         );
-        assert!(
-            chose(&harness.key(&state, Key::Enter)).is_empty(),
+        assert_eq!(
+            harness.key(&state, Key::Enter),
+            [SettingsAction::ApoSetUp],
             "Enter on APO"
         );
     }
@@ -847,15 +937,21 @@ mod tests {
         );
         // On the APO row: its reason and its panel.
         let texts = harness.point(&state, rects.rows[0].center()).texts;
-        assert!(texts.iter().any(|t| t == "In development"), "{texts:?}");
-        assert!(texts.iter().any(|t| t == "CrossFX 1.2"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Not set up yet"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "CrossFX's setup.exe or .msi"),
+            "{texts:?}"
+        );
         assert!(
             !texts.iter().any(|t| t == "Chosen automatically"),
             "{texts:?}"
         );
         // On the way to its button the pointer leaves the row, and the panel stays.
         let texts = harness.point(&state, rects.details[3].center()).texts;
-        assert!(texts.iter().any(|t| t == "CrossFX 1.2"), "{texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "CrossFX's setup.exe or .msi"),
+            "{texts:?}"
+        );
         // Out of the selector altogether, and it is the selected entry's again.
         let texts = harness
             .point(&state, pos2(pane().left() + 40.0, pane().top() + 20.0))
@@ -864,7 +960,10 @@ mod tests {
             texts.iter().any(|t| t == "Chosen automatically"),
             "{texts:?}"
         );
-        assert!(!texts.iter().any(|t| t == "CrossFX 1.2"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t == "CrossFX's setup.exe or .msi"),
+            "{texts:?}"
+        );
     }
 
     #[test]
@@ -873,10 +972,103 @@ mod tests {
         let state = state(AudioMode::Auto, Some(facts(true, false)));
         harness.focus(&state, row_id(0));
         let texts = harness.frame(&state, vec![]).texts;
-        assert!(texts.iter().any(|t| t == "In development"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Not set up yet"), "{texts:?}");
         assert!(
-            texts.iter().any(|t| t == "Known when it ships"),
+            texts.iter().any(|t| t == "CrossFX's setup.exe or .msi"),
             "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn apo_shows_its_primary_and_remove_buttons_and_respects_the_original_fxsound() {
+        let rects = rects(pane());
+        let mut harness = Harness::new();
+        // Not set up: "Set up…" in the pane, and no "Remove APO…" yet.
+        let not_set_up = state(AudioMode::Auto, Some(facts(true, false)));
+        harness.point(&not_set_up, rects.rows[0].center());
+        let texts = harness.frame(&not_set_up, vec![]).texts;
+        assert!(texts.iter().any(|t| t == "Set up…"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t == "Remove APO…"), "{texts:?}");
+        let (_, action, _) = button_rects_with(&harness.ctx, rects.buttons, Some("Set up…"), None);
+        assert_eq!(
+            harness.click(
+                &not_set_up,
+                action.expect("set-up button").center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::ApoSetUp]
+        );
+        // Registered and usable: no primary action, "Remove APO…" on the right, and a click on
+        // the row chooses APO.
+        let mut usable_facts = facts(true, false);
+        usable_facts.apo.registered = true;
+        let usable = state(AudioMode::Auto, Some(usable_facts));
+        harness.point(&usable, rects.rows[0].center());
+        let texts = harness.frame(&usable, vec![]).texts;
+        assert!(!texts.iter().any(|t| t == "Set up…"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Remove APO…"), "{texts:?}");
+        let (_, _, remove) =
+            button_rects_with(&harness.ctx, rects.buttons, None, Some("Remove APO…"));
+        assert_eq!(
+            harness.click(
+                &usable,
+                remove.expect("remove button").center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::ApoRemove]
+        );
+        assert_eq!(
+            chose(&harness.click(&usable, rects.rows[0].center(), PointerButton::Primary)),
+            [AudioMode::Apo]
+        );
+        // Restart pending while the original FxSound runs: "Start now…" disabled, and
+        // "Remove APO…" enabled.
+        let mut pending_facts = usable_facts;
+        pending_facts.apo.restart_pending = true;
+        let mut pending = state(AudioMode::Auto, Some(pending_facts));
+        pending.modes.original_running = true;
+        harness.point(&pending, rects.rows[0].center());
+        let texts = harness.frame(&pending, vec![]).texts;
+        assert!(texts.iter().any(|t| t == "Start now…"), "{texts:?}");
+        assert!(texts.iter().any(|t| t == "Remove APO…"), "{texts:?}");
+        let (_, action, _) = button_rects_with(
+            &harness.ctx,
+            rects.buttons,
+            Some("Start now…"),
+            Some("Remove APO…"),
+        );
+        assert!(
+            harness
+                .click(
+                    &pending,
+                    action.expect("start now button").center(),
+                    PointerButton::Primary
+                )
+                .is_empty(),
+            "disabled while the original runs"
+        );
+        // Not loaded: "Restore".
+        let mut failed_facts = pending_facts;
+        failed_facts.apo.restart_pending = false;
+        failed_facts.apo.load_failed = true;
+        let mut failed = state(AudioMode::Auto, Some(failed_facts));
+        failed.modes.original_running = false;
+        harness.point(&failed, rects.rows[0].center());
+        let texts = harness.frame(&failed, vec![]).texts;
+        assert!(texts.iter().any(|t| t == "Restore"), "{texts:?}");
+        let (_, action, _) = button_rects_with(
+            &harness.ctx,
+            rects.buttons,
+            Some("Restore"),
+            Some("Remove APO…"),
+        );
+        assert_eq!(
+            harness.click(
+                &failed,
+                action.expect("restore button").center(),
+                PointerButton::Primary
+            ),
+            [SettingsAction::ApoRepair]
         );
     }
 
@@ -1143,6 +1335,40 @@ mod tests {
         assert_eq!(
             harness.click(&open, close.center(), PointerButton::Primary),
             [SettingsAction::CloseModeDetails]
+        );
+    }
+
+    #[test]
+    fn the_apo_details_dialog_offers_remove_apo_when_registered() {
+        let mut harness = Harness::new();
+        let mut facts = facts(true, false);
+        facts.apo.registered = true;
+        let mut open = state(AudioMode::Auto, Some(facts));
+        open.mode_details = Some(Entry::Apo);
+        let frame = harness.frame(&open, vec![]);
+        assert!(
+            frame.texts.iter().any(|t| t == "Remove APO…"),
+            "{:?}",
+            frame.texts
+        );
+        // The dialog's button sits at the bottom right of the content; click it.
+        let window = outer();
+        let content = crate::dialogs::content_rect(window);
+        let label = "Remove APO…";
+        let text_width = harness.ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(label.to_owned(), normal_font(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        });
+        let width = text_width + 24.0;
+        let place = pos2(
+            content.right() - 20.0 - width / 2.0,
+            content.bottom() - 10.0 - 12.0,
+        );
+        assert_eq!(
+            harness.click(&open, place, PointerButton::Primary),
+            [SettingsAction::ApoRemove]
         );
     }
 }

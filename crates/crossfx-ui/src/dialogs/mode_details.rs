@@ -9,13 +9,14 @@
 //! draws it last, over a dimmed backdrop that takes the pointer), so that it is a window state of
 //! Settings alone: Escape and the ✕ close it and not Settings. It opens at its top every time.
 
-use super::{ChromeResponse, DialogChrome, DialogResponse, frame_rect};
+use super::{ChromeResponse, DialogChrome, DialogResponse, TextButton, frame_rect};
 use crate::AssetCache;
-use crate::modes::ModeDetails;
+use crate::modes::{APO_REMOVE, ModeDetails};
 use crate::theme::{self, FxColor, Palette};
+use crossfx_core::i18n::tr;
 use egui::{
     Color32, CornerRadius, Id, Key, Modifiers, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder,
-    Vec2, vec2,
+    Vec2, pos2, vec2,
 };
 
 /// The same window as Settings, so that opening one over the other changes nothing about the
@@ -38,6 +39,8 @@ pub enum ModeDetailsAction {
     Close,
     /// A link block was clicked: open its address in the browser (pa7).
     OpenUrl(String),
+    /// Entry 1's secondary «Удалить APO…» button.
+    RemoveApo,
 }
 
 /// The face a block's caption is set in.
@@ -119,8 +122,33 @@ impl<'a> ModeDetailsPane<'a> {
         response.push_if(escape, ModeDetailsAction::Close);
 
         let inner = Rect::from_min_max(content.min + TEXT_INSET, content.max - TEXT_INSET);
-        let mut child = ui.new_child(UiBuilder::new().max_rect(inner).id_salt(id.with("text")));
-        child.set_clip_rect(inner);
+        let button_height = 24.0;
+        let mut text_bottom = inner.bottom();
+        if self.details.remove_apo {
+            let label = tr(APO_REMOVE);
+            let label_width = ui
+                .painter()
+                .layout_no_wrap(label.clone(), super::normal_font(), Color32::PLACEHOLDER)
+                .size()
+                .x;
+            let width = (label_width + button_height).min(inner.width());
+            let rect = Rect::from_min_size(
+                pos2(inner.right() - width, inner.bottom() - button_height),
+                vec2(width, button_height),
+            );
+            let button = TextButton::new(&label).show(ui, rect, palette, id.with("remove"));
+            if button.clicked() {
+                response.push(ModeDetailsAction::RemoveApo);
+            }
+            text_bottom = rect.top() - 8.0;
+        }
+        let text_inner = Rect::from_min_max(inner.min, pos2(inner.right(), text_bottom));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(text_inner)
+                .id_salt(id.with("text")),
+        );
+        child.set_clip_rect(text_inner);
         let body = palette.color(FxColor::DefaultText);
         let heading = palette.color(FxColor::HighlightedText);
         let mut text = ScrollArea::vertical()

@@ -51,9 +51,11 @@ use crossfx_core::settings::CalibrationRecord;
 use crossfx_ui::dialogs::settings::{DevicePriority, LINK_COPIED, SettingsState};
 
 mod alerts;
+pub(crate) mod apo;
 mod device_notices;
 mod driver;
 mod hotkeys;
+pub(crate) mod mode_record;
 mod modes;
 mod output_calibration;
 mod per_app;
@@ -742,6 +744,22 @@ pub struct App {
     /// The FxSound driver's app surface (`driver`): what the lanes' trouble and the notices N1–N11
     /// keep between the engine's messages.
     driver: driver::DriverSurface,
+    /// The latest live APO status from the engine (`AudioToUi::ApoStatus`, rev 4 R4-D42):
+    /// `--status --json`'s `heartbeat`/`fresh`, `--watch`'s `apo` event and the selector's pane.
+    apo_status: Option<crossfx_core::apo::ApoStatusSnapshot>,
+    /// What `EngineState` says for the status: `registered_by` and `pending_removal`.
+    apo_record: apo::ApoRecordInfo,
+    /// Reads `EngineState`'s record (a test's seam never touches the registry).
+    read_apo_record: fn() -> apo::ApoRecordInfo,
+    /// Runs the elevated helper (a test's seam never raises a prompt).
+    run_apo_helper: fn(apo::ApoHelperRequest) -> apo::ApoHelperResult,
+    /// The helper thread's answer channel, while a run is in progress.
+    apo_helper: Option<crossbeam_channel::Receiver<apo::ApoRunResult>>,
+    /// The elevated helper is running: every APO action is disabled.
+    apo_busy: bool,
+    /// The paper record `HKCU\Software\CrossFX\Mode`: written on resolution changes, settings
+    /// saves and clean exit; a in-memory record in tests.
+    mode_record: mode_record::ModeRecordWriter,
 }
 
 impl App {
@@ -905,6 +923,13 @@ impl App {
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
             driver: driver::DriverSurface::default(),
+            apo_status: None,
+            apo_record: apo::ApoRecordInfo::default(),
+            read_apo_record: apo::read_record_for(persist),
+            run_apo_helper: apo::run_helper_for(persist),
+            apo_helper: None,
+            apo_busy: false,
+            mode_record: mode_record::ModeRecordWriter::new(persist && cfg!(windows)),
         };
         // A hook an earlier CrossFX installed is this build's from now on.
         app.wireplumber.bring_up_to_date();
@@ -1077,6 +1102,8 @@ impl App {
         self.tend_driver_notices(now);
         self.tend_effect_notice(now);
         self.tend_alerts(now);
+        // A finished elevated helper run, with or without an engine (rev 4 R4-D42).
+        self.poll_apo_helper();
 
         let Some(engine) = self.engine.as_mut() else {
             // Nothing will ever flow: a run that was started waits out its wake-up and says so.
@@ -1150,6 +1177,7 @@ impl App {
         self.refresh_speed();
         // The original FxSound's stand-aside is `audio_mode.waiting` too.
         self.note_audio_mode();
+        self.note_apo();
     }
 
     fn receive_one(&mut self, message: AudioToUi) {
@@ -1383,6 +1411,12 @@ impl App {
             // The sound mode's resolution (Windows): kept for the selector, `--status` and
             // `--watch`, with the notices N7 and A9 that follow from it ([`modes`]).
             AudioToUi::AudioMode(resolution) => self.adopt_audio_mode(resolution),
+            // The APO's live status (Windows; rev 4 R4-D42): kept for `--status --json`'s
+            // `heartbeat`/`fresh`, `--watch`'s `apo` event and the selector's pane.
+            AudioToUi::ApoStatus(snapshot) => {
+                self.apo_status = Some(snapshot);
+                self.note_apo();
+            }
             // A probable other processor of the FxSound device (Windows; the driver design §4.7):
             // notice N10 with its "Step aside" button, which sends `UiToAudio::StepAsideFor` and
             // keeps the name in the settings; nothing is done on the question alone.
@@ -1715,6 +1749,8 @@ impl App {
     /// once per action.
     fn save_settings_if_dirty(&mut self) {
         if self.settings_dirty {
+            // The saved choice is mirrored in the paper record at every settings save.
+            self.note_mode_record();
             if self.persist
                 && let Err(err) = self.settings.save()
             {
@@ -3508,6 +3544,13 @@ impl App {
             params_sent_reverb: crossfx_core::ModeReverb::Off,
             audio_mode: None,
             driver: driver::DriverSurface::default(),
+            apo_status: None,
+            apo_record: apo::ApoRecordInfo::default(),
+            read_apo_record: apo::no_apo_record,
+            run_apo_helper: apo::run_helper_for(false),
+            apo_helper: None,
+            apo_busy: false,
+            mode_record: mode_record::ModeRecordWriter::new(false),
         };
         // The guard's log of N11 (restarted_after_a_crash) in a folder of the tests, never the
         // user's %LOCALAPPDATA%\CrossFX (wave 5 fix round 1, pb13).
@@ -3586,6 +3629,9 @@ impl App {
         {
             log::warn!("could not save settings on exit: {err}");
         }
+        // The paper record once more, with the mode effective until the stop (rev 3 §4.3).
+        self.note_mode_record();
+        self.mode_record.flush();
         self.save_app_rules_on_exit();
         if let Some(engine) = self.engine.take() {
             engine.shutdown();
@@ -6022,6 +6068,20 @@ impl App {
             }
             A::ShowModeDetails(entry) => state.mode_details = Some(*entry),
             A::CloseModeDetails => state.mode_details = None,
+            // The window asks its confirmation before these reach here (rev 4 R4-D42); the
+            // action itself starts the elevated helper on its own thread.
+            A::ApoSetUp => {
+                self.start_apo_set_up();
+                state.modes = self.modes_pane();
+            }
+            A::ApoRepair => {
+                self.start_apo_repair();
+                state.modes = self.modes_pane();
+            }
+            A::ApoRemove => {
+                self.start_apo_remove();
+                state.modes = self.modes_pane();
+            }
 
             // The dialog "Device effects": a state of the pane, and nothing of Windows is changed.
             A::ShowDeviceEffects => state.device_effects_open = true,
@@ -6121,6 +6181,8 @@ impl App {
     }
 
     fn persist_settings(&mut self) {
+        // The saved choice is mirrored in the paper record at every settings save (rev 3 §4.3).
+        self.note_mode_record();
         #[cfg(test)]
         if let Some(path) = self.settings_file.clone() {
             if let Err(err) = self.settings.save_to(&path) {

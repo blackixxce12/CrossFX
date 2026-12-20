@@ -23,7 +23,7 @@
 //! test binary of its own, its tests taking turns at [`LANGUAGE`].
 
 use crossfx_core::audio_mode::{
-    CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts, Reason, resolve,
+    ApoFacts, CrossfxDriverFacts, DriverState, Edition, Entry, ModeFacts, Reason, resolve,
 };
 use crossfx_core::enhancers::{
     DeviceEffects, EffectFacts, EffectLanes, Kind, MicrophoneFacts, OutputFacts, Processing,
@@ -1003,9 +1003,25 @@ fn mode_state(chosen: AudioMode, facts: Option<ModeFacts>, halt: Option<Halt>) -
     state.modes = ModesPane {
         resolution: facts.map(|facts| resolve(&chosen, &facts)),
         halt,
+        ..ModesPane::default()
     };
     state.settings.audio_mode = chosen;
     state
+}
+
+/// The APO's shipped facts with `registered`, `restart_pending` and `load_failed`, as given.
+fn apo_facts(registered: bool, restart_pending: bool, load_failed: bool) -> ApoFacts {
+    ApoFacts {
+        shipped: true,
+        windows_11: true,
+        installed: true,
+        eligible_endpoints: 1,
+        registered,
+        restart_pending,
+        load_failed,
+        default_on: true,
+        ..ApoFacts::default()
+    }
 }
 
 /// What the selector can say: nothing known yet, each of the things the status line can be, the
@@ -1104,6 +1120,57 @@ fn mode_states() -> Vec<(&'static str, SettingsState)> {
                 None,
             ),
         ),
+        // Entry 1's 1.2.0 states (rev 4 R4-D42): "Set up…", "Restore", "Start now…" disabled
+        // while the original FxSound runs, and the secondary "Remove APO…".
+        (
+            "APO not set up",
+            mode_state(
+                AudioMode::Auto,
+                Some(ModeFacts {
+                    apo: apo_facts(false, false, false),
+                    cable: true,
+                    ..ModeFacts::default()
+                }),
+                None,
+            ),
+        ),
+        (
+            "APO usable with remove",
+            mode_state(
+                AudioMode::Auto,
+                Some(ModeFacts {
+                    apo: apo_facts(true, false, false),
+                    cable: true,
+                    ..ModeFacts::default()
+                }),
+                None,
+            ),
+        ),
+        (
+            "APO not loaded",
+            mode_state(
+                AudioMode::Auto,
+                Some(ModeFacts {
+                    apo: apo_facts(true, false, true),
+                    cable: true,
+                    ..ModeFacts::default()
+                }),
+                None,
+            ),
+        ),
+        ("APO restart pending, original running", {
+            let mut state = mode_state(
+                AudioMode::Auto,
+                Some(ModeFacts {
+                    apo: apo_facts(true, true, false),
+                    cable: true,
+                    ..ModeFacts::default()
+                }),
+                None,
+            );
+            state.modes.original_running = true;
+            state
+        }),
     ]
 }
 
@@ -1148,6 +1215,10 @@ fn every_language_fits_the_sound_mode_selector_in_each_of_its_states() {
                 "entry 3 removed, msi",
                 "entry 3 in the zip, nothing runs",
                 "entry 3 chosen, the original installed",
+                "APO not set up",
+                "APO usable with remove",
+                "APO not loaded",
+                "APO restart pending, original running",
             ]
             .contains(&what)
             {
@@ -1250,23 +1321,40 @@ fn every_language_fits_every_string_of_the_selector_at_its_own_size() {
                     }
                 }
             }
-            // "Details…" beside the longest action button.
+            // "Details…" beside the longest action button, and entry 1's Remove APO button too.
             let details = line_width(ctx, &i18n::tr(modes::DETAILS), normal.clone());
+            let pad = mode_pane::geometry::BUTTON_PAD;
+            let gap = mode_pane::geometry::BUTTON_GAP;
             for link in [
                 NoticeLink::VbCable,
                 NoticeLink::CrossfxSetup,
                 NoticeLink::CrossfxReleases,
             ] {
                 let action = line_width(ctx, &link.label(), normal.clone());
-                let needed = details
-                    + action
-                    + 2.0 * mode_pane::geometry::BUTTON_PAD
-                    + mode_pane::geometry::BUTTON_GAP;
+                let needed = details + action + 2.0 * pad + gap;
                 if needed > rects.buttons.width() + SLACK {
                     found.push(format!(
                         "{code}: \"Details…\" and {:?} need {needed:.1} points, the row {:.1}",
                         link.label(),
                         rects.buttons.width()
+                    ));
+                }
+            }
+            let remove = line_width(ctx, &i18n::tr(modes::APO_REMOVE), normal.clone());
+            if details + remove + pad + gap > rects.buttons.width() + SLACK {
+                found.push(format!(
+                    "{code}: \"Details…\" and Remove APO need too much room"
+                ));
+            }
+            for label in [
+                i18n::tr(modes::APO_SET_UP),
+                i18n::tr(modes::APO_RESTORE),
+                i18n::tr(modes::APO_START_NOW),
+            ] {
+                let action = line_width(ctx, &label, normal.clone());
+                if details + action + remove + pad + gap > rects.buttons.width() + SLACK {
+                    found.push(format!(
+                        "{code}: \"Details…\", {label:?} and Remove APO do not fit the row"
                     ));
                 }
             }
@@ -1306,16 +1394,33 @@ fn details_dialog_problems(
 fn every_language_fits_the_details_dialogs_of_entries_one_and_two() {
     in_every_language(|code| {
         let mut found = Vec::new();
-        for (what, entry, cable) in [
-            ("APO", Entry::Apo, true),
-            ("cable", Entry::Cable, true),
-            ("cable, none installed", Entry::Cable, false),
+        for (what, entry, facts) in [
+            (
+                "APO not set up",
+                Entry::Apo,
+                ModeFacts {
+                    apo: apo_facts(false, false, false),
+                    cable: true,
+                    ..mode_facts(None, None, None, true)
+                },
+            ),
+            (
+                "APO registered",
+                Entry::Apo,
+                ModeFacts {
+                    apo: apo_facts(true, false, false),
+                    cable: true,
+                    ..mode_facts(None, None, None, true)
+                },
+            ),
+            ("cable", Entry::Cable, mode_facts(None, None, None, true)),
+            (
+                "cable, none installed",
+                Entry::Cable,
+                mode_facts(None, None, None, false),
+            ),
         ] {
-            let state = mode_state(
-                AudioMode::Auto,
-                Some(mode_facts(None, None, None, cable)),
-                None,
-            );
+            let state = mode_state(AudioMode::Auto, Some(facts), None);
             found.extend(details_dialog_problems(
                 code,
                 what,
@@ -1475,20 +1580,20 @@ fn the_worst_case_of_k24_paints_entry_threes_seven_values_a_reason_and_both_butt
 }
 
 #[test]
-fn every_language_keeps_crossfx_1_2_as_written_in_entry_ones_values_and_dialog() {
-    // T-A12 and the owner's answer to §18 item 32 (O26, AGENTS.md §3.5): «CrossFX 1.2» is the
-    // "Needs" value of the APO entry and is in its Details paragraph, unchanged in every table.
+fn every_language_drops_the_in_development_wording_of_entry_one() {
+    // Rev 4 R4-D42: entry 1's visible strings no longer promise CrossFX 1.2 or "in development".
     in_every_language(|code| {
         let mut found = Vec::new();
-        let needs = modes::value(Entry::Apo, Line::Needs, 0);
-        if needs != "CrossFX 1.2" {
-            found.push(format!("{code}: Needs is {needs:?}"));
-        }
-        let paragraph = i18n::tr(modes::APO_DETAILS);
-        if !paragraph.contains("CrossFX 1.2") {
-            found.push(format!(
-                "{code}: the paragraph loses CrossFX 1.2: {paragraph:?}"
-            ));
+        let visible = [
+            modes::value(Entry::Apo, Line::Needs, 0),
+            modes::value(Entry::Apo, Line::Unprocessed, 0),
+            modes::value(Entry::Apo, Line::Microphone, 0),
+            i18n::tr(modes::APO_DETAILS),
+        ];
+        for text in visible {
+            if text.contains("CrossFX 1.2") || text.to_lowercase().contains("in development") {
+                found.push(format!("{code}: old wording in {text:?}"));
+            }
         }
         found
     });

@@ -5,7 +5,8 @@
 #[cfg(windows)]
 use crossfx_core::DeviceDirection;
 use crossfx_core::audio_mode::{
-    CrossfxDriverFacts, DriverState, Edition, ModeFacts, Resolution, UpgradeNotice, resolve,
+    ApoFacts, CrossfxDriverFacts, DriverState, Edition, ModeFacts, Resolution, UpgradeNotice,
+    resolve,
 };
 use crossfx_core::messages::{AudioToUi, UiToAudio};
 use crossfx_core::{AudioMode, PLATFORM};
@@ -28,9 +29,22 @@ fn app(record: Option<UpgradeNotice>) -> App {
     app
 }
 
+/// The APO's facts on a host that can set it up and has not yet.
+fn apo_not_set_up() -> ApoFacts {
+    ApoFacts {
+        shipped: true,
+        windows_11: true,
+        installed: true,
+        eligible_endpoints: 1,
+        default_on: true,
+        ..ApoFacts::default()
+    }
+}
+
 /// A cable and nothing else.
 fn cable() -> ModeFacts {
     ModeFacts {
+        apo: apo_not_set_up(),
         cable: true,
         ..ModeFacts::default()
     }
@@ -39,6 +53,7 @@ fn cable() -> ModeFacts {
 /// The driver CrossFX's setup installed, working, beside a cable.
 fn crossfx_driver_and_cable() -> ModeFacts {
     ModeFacts {
+        apo: apo_not_set_up(),
         cable: true,
         crossfx_driver: CrossfxDriverFacts {
             devnode: Some(DriverState::Working),
@@ -82,7 +97,8 @@ fn notices(events: &[AppEvent]) -> Vec<String> {
 
 #[test]
 fn the_status_carries_the_sound_mode_on_windows_and_null_on_linux() {
-    // T-A11: `audio_mode` whole, `apo` = { "shipped": false } and nothing else.
+    // Rev 4 R4-D42: `audio_mode` whole, `apo` the full status object in a build that ships it
+    // (`{ "shipped": false }` only otherwise).
     let mut a = app(Some(UpgradeNotice::Checked));
     let json = status(&mut a);
     assert!(
@@ -90,7 +106,17 @@ fn the_status_carries_the_sound_mode_on_windows_and_null_on_linux() {
         "before the engine said: {json}"
     );
     if PLATFORM.audio_modes {
-        assert_eq!(json["apo"], serde_json::json!({ "shipped": false }));
+        if crossfx_core::apo::APO_SHIPPED {
+            assert_eq!(json["apo"]["shipped"], true);
+            assert_eq!(json["apo"]["state"], "not_set_up");
+            assert_eq!(json["apo"]["registered"], false);
+            assert_eq!(json["apo"]["render_slot"], "efx");
+            assert_eq!(json["apo"]["default_on"], true);
+            assert!(json["apo"]["heartbeat"].is_null());
+            assert_eq!(json["apo"]["fresh"], false);
+        } else {
+            assert_eq!(json["apo"], serde_json::json!({ "shipped": false }));
+        }
     } else {
         assert!(json["apo"].is_null());
     }
@@ -115,7 +141,7 @@ fn the_status_carries_the_sound_mode_on_windows_and_null_on_linux() {
     assert_eq!(ids, ["apo", "cable", "fxsound-crossfx", "fxsound-other"]);
     assert_eq!(
         mode["entries"][0],
-        serde_json::json!({ "id": "apo", "available": false, "reason": "in_development" })
+        serde_json::json!({ "id": "apo", "available": false, "reason": "not_set_up" })
     );
     assert_eq!(
         mode["entries"][1],
@@ -123,7 +149,34 @@ fn the_status_carries_the_sound_mode_on_windows_and_null_on_linux() {
     );
     assert_eq!(mode["entries"][2]["reason"], "zip_edition");
     assert_eq!(mode["entries"][3]["reason"], "no_driver");
-    assert_eq!(json["apo"], serde_json::json!({ "shipped": false }));
+    if crossfx_core::apo::APO_SHIPPED {
+        assert_eq!(json["apo"]["shipped"], true);
+        assert_eq!(json["apo"]["state"], "not_set_up");
+        assert_eq!(json["apo"]["registered"], false);
+        assert_eq!(json["apo"]["removed_by_user"], false);
+        assert_eq!(json["apo"]["registered_by"], serde_json::Value::Null);
+        assert_eq!(json["apo"]["pending_removal"], false);
+        assert!(json["apo"]["heartbeat"].is_null());
+        assert_eq!(json["apo"]["fresh"], false);
+        let object = json["apo"].as_object().expect("object");
+        assert_eq!(object.len(), 10);
+        for key in [
+            "default_on",
+            "fresh",
+            "heartbeat",
+            "pending_removal",
+            "registered",
+            "registered_by",
+            "removed_by_user",
+            "render_slot",
+            "shipped",
+            "state",
+        ] {
+            assert!(object.contains_key(key), "{key} missing");
+        }
+    } else {
+        assert_eq!(json["apo"], serde_json::json!({ "shipped": false }));
+    }
     assert_eq!(json["schema"], 1, "additive under schema 1");
 }
 
@@ -135,17 +188,17 @@ fn an_explicit_apo_runs_as_auto_without_it_and_says_why() {
     let json = status(&mut a);
     assert_eq!(json["audio_mode"]["chosen"], "apo");
     assert_eq!(json["audio_mode"]["effective"], "cable");
-    assert_eq!(json["audio_mode"]["reason"], "in_development");
+    assert_eq!(json["audio_mode"]["reason"], "not_set_up");
     let text = status_text(&mut a);
     assert!(
-        text.contains("\naudio_mode: cable (apo), unavailable: in_development\n"),
+        text.contains("\naudio_mode: cable (apo), unavailable: not_set_up\n"),
         "{text}"
     );
-    assert!(text.contains("\napo: in development\n"), "{text}");
+    assert!(text.contains("\napo: not_set_up\n"), "{text}");
     // N7, the reason as a sentence of its own.
     assert_eq!(
         notices(&a.drain_events()),
-        ["“APO” is unavailable, so CrossFX uses “Virtual cable”. In development."]
+        ["“APO” is unavailable, so CrossFX uses “Virtual cable”. Not set up yet."]
     );
 }
 
@@ -155,7 +208,10 @@ fn the_text_status_says_the_mode_and_the_apo_on_windows_only() {
     let text = status_text(&mut a);
     if PLATFORM.audio_modes {
         assert!(text.contains("\naudio_mode: unknown (auto)\n"), "{text}");
-        assert!(text.contains("\napo: in development\n"), "{text}");
+        assert!(
+            text.contains("\napo: not_set_up\n") || text.contains("\napo: not_in_this_version\n"),
+            "{text}"
+        );
     } else {
         assert!(
             !text.contains("audio_mode:") && !text.contains("apo:"),
@@ -253,7 +309,7 @@ fn watch_says_the_mode_once_per_change() {
     let json: Value = serde_json::from_str(&event.to_json(7)).expect("JSON");
     assert_eq!(json["event"], "audio_mode");
     assert_eq!(json["effective"], "cable");
-    assert_eq!(json["entries"][0]["reason"], "in_development");
+    assert_eq!(json["entries"][0]["reason"], "not_set_up");
 
     // The same resolution again says nothing; another one says it.
     tell(&mut a, resolved(&AudioMode::Auto, cable()));
@@ -287,10 +343,7 @@ fn audio_mode_saves_the_choice_and_notes_the_apo_and_linux() {
     );
     assert_eq!(a.settings().audio_mode, AudioMode::Apo, "saved");
     if PLATFORM.audio_modes {
-        assert_eq!(
-            outcome.stderr,
-            "APO mode is in development; CrossFX uses “Virtual cable”."
-        );
+        assert_eq!(outcome.stderr, super::APO_NEEDS_SETUP_NOTE);
         let outcome = run(&mut a, &[Command::AudioMode(AudioMode::FxsoundOther)]);
         assert!(!outcome.failed && outcome.stderr.is_empty(), "{outcome:?}");
         assert_eq!(a.settings().audio_mode, AudioMode::FxsoundOther);
@@ -314,17 +367,21 @@ fn audio_mode_saves_the_choice_and_notes_the_apo_and_linux() {
 
 #[cfg(windows)]
 #[test]
-fn the_apo_note_says_when_no_other_mode_can_run_or_none_is_known_yet() {
+fn the_apo_note_is_deterministic_and_points_to_the_settings_page() {
     let a = app(Some(UpgradeNotice::Checked));
     assert_eq!(
         a.audio_mode_note(&AudioMode::Apo).as_deref(),
-        Some("APO mode is in development; CrossFX chooses another mode automatically.")
+        Some(super::APO_NEEDS_SETUP_NOTE)
+    );
+    assert!(
+        super::APO_NEEDS_SETUP_NOTE.contains("Settings > Experimental")
+            && !super::APO_NEEDS_SETUP_NOTE.contains("in development")
     );
     let mut a = app(Some(UpgradeNotice::Checked));
     tell(&mut a, resolved(&AudioMode::Auto, ModeFacts::default()));
-    assert!(
-        a.audio_mode_note(&AudioMode::Apo)
-            .is_some_and(|note| note.contains("no other mode here"))
+    assert_eq!(
+        a.audio_mode_note(&AudioMode::Apo).as_deref(),
+        Some(super::APO_NEEDS_SETUP_NOTE)
     );
     assert_eq!(a.audio_mode_note(&AudioMode::Cable), None);
 }
@@ -814,4 +871,366 @@ fn another_users_crossfx_has_the_lane_in_the_pane_too() {
         message: crossfx_audio::AudioError::SteppedAsideForAnotherSession.to_string(),
     });
     assert_eq!(a.modes_halt(), Some(Halt::OtherSession));
+}
+
+#[cfg(windows)]
+fn hb_with(state: crossfx_core::apo::ApoAckState) -> crossfx_core::apo::ApoHeartbeat {
+    crossfx_core::apo::ApoHeartbeat {
+        pid: 42,
+        lock_serial: 7,
+        mode: 0,
+        applied_generation: 10,
+        applied_major: 1,
+        applied_minor: 0,
+        state,
+        sample_rate: 48_000,
+        channels: 2,
+        frames_total: 1000,
+        processed_frames: 900,
+        written_at: 123_456,
+        budget_left_frames: 384_000,
+    }
+}
+
+#[cfg(windows)]
+fn registered_apo_facts() -> ModeFacts {
+    let mut facts = cable();
+    facts.apo.registered = true;
+    facts
+}
+
+#[test]
+fn apo_status_carries_the_record_the_heartbeat_and_freshness() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.read_apo_record = || crate::app::apo::ApoRecordInfo {
+        registered_by: Some("run-1".to_owned()),
+        pending_removal: false,
+    };
+    tell(&mut a, resolved(&AudioMode::Auto, registered_apo_facts()));
+    let json = status(&mut a);
+    assert_eq!(json["apo"]["shipped"], true);
+    assert_eq!(json["apo"]["registered"], true);
+    assert_eq!(json["apo"]["state"], "usable");
+    assert_eq!(json["apo"]["registered_by"], "run-1");
+    assert_eq!(json["apo"]["pending_removal"], false);
+    assert!(json["apo"]["heartbeat"].is_null());
+    assert_eq!(json["apo"]["fresh"], false);
+
+    // A snapshot without a heartbeat keeps heartbeat null and fresh false.
+    a.receive(AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        fresh: false,
+        processing: false,
+        engaged: true,
+        target: Some("Speakers".to_owned()),
+        ..crossfx_core::apo::ApoStatusSnapshot::default()
+    }));
+    let json = status(&mut a);
+    assert!(json["apo"]["heartbeat"].is_null());
+    assert_eq!(json["apo"]["fresh"], false);
+
+    // A fresh processing heartbeat: every field named 1:1, state as a string.
+    let heartbeat = hb_with(crossfx_core::apo::ApoAckState::Processing);
+    a.receive(AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+        heartbeat: Some(heartbeat),
+        fresh: true,
+        processing: true,
+        engaged: true,
+        target: Some("Speakers".to_owned()),
+        load_failed: false,
+    }));
+    let json = status(&mut a);
+    assert_eq!(json["apo"]["fresh"], true);
+    let hb = &json["apo"]["heartbeat"];
+    assert_eq!(hb["pid"], 42);
+    assert_eq!(hb["lock_serial"], 7);
+    assert_eq!(hb["mode"], 0);
+    assert_eq!(hb["applied_generation"], 10);
+    assert_eq!(hb["applied_major"], 1);
+    assert_eq!(hb["applied_minor"], 0);
+    assert_eq!(hb["state"], "processing");
+    assert_eq!(hb["sample_rate"], 48_000);
+    assert_eq!(hb["channels"], 2);
+    assert_eq!(hb["frames_total"], 1000);
+    assert_eq!(hb["processed_frames"], 900);
+    assert_eq!(hb["written_at"], 123_456);
+    assert_eq!(hb["budget_left_frames"], 384_000);
+    for (state, word) in [
+        (crossfx_core::apo::ApoAckState::PassThrough, "pass_through"),
+        (crossfx_core::apo::ApoAckState::Disengaged, "disengaged"),
+        (
+            crossfx_core::apo::ApoAckState::UnsupportedFormat,
+            "unsupported_format",
+        ),
+        (crossfx_core::apo::ApoAckState::OutOfMemory, "out_of_memory"),
+        (
+            crossfx_core::apo::ApoAckState::FxSoundEndpoint,
+            "fxsound_endpoint",
+        ),
+    ] {
+        assert_eq!(
+            crate::commands::ApoHeartbeatStatus::of(&hb_with(state)).state,
+            word
+        );
+    }
+}
+
+#[test]
+fn apo_watch_ignores_renewals_and_speaks_when_the_state_changes() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    tell(&mut a, resolved(&AudioMode::Auto, registered_apo_facts()));
+    let _ = a.drain_events();
+    let mut heartbeat = hb_with(crossfx_core::apo::ApoAckState::Processing);
+    let snapshot = |heartbeat: crossfx_core::apo::ApoHeartbeat, processing: bool| {
+        AudioToUi::ApoStatus(crossfx_core::apo::ApoStatusSnapshot {
+            heartbeat: Some(heartbeat),
+            fresh: true,
+            processing,
+            engaged: true,
+            target: Some("Speakers".to_owned()),
+            load_failed: false,
+        })
+    };
+    a.receive(snapshot(heartbeat, true));
+    let events = a.drain_events();
+    let apo: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, AppEvent::Apo(_)))
+        .collect();
+    assert_eq!(apo.len(), 1, "{events:?}");
+    assert_eq!(apo[0].name(), "apo");
+    let json: Value = serde_json::from_str(&apo[0].to_json(1)).expect("JSON");
+    assert_eq!(json["event"], "apo");
+    assert_eq!(json["shipped"], true);
+    assert_eq!(json["heartbeat"]["state"], "processing");
+    assert_eq!(json["fresh"], true);
+    // A renewal: only the frames, generation, timestamp and exact budget move.
+    heartbeat.frames_total += 960;
+    heartbeat.processed_frames += 960;
+    heartbeat.applied_generation += 1;
+    heartbeat.written_at += 1;
+    heartbeat.budget_left_frames -= 960;
+    a.receive(snapshot(heartbeat, true));
+    assert!(
+        !a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_))),
+        "a renewal is no event"
+    );
+    // The state changes: an event.
+    heartbeat.state = crossfx_core::apo::ApoAckState::PassThrough;
+    a.receive(snapshot(heartbeat, false));
+    assert!(
+        a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_)))
+    );
+    // The budget runs out: its class changes.
+    heartbeat.budget_left_frames = 0;
+    a.receive(snapshot(heartbeat, false));
+    assert!(
+        a.drain_events()
+            .iter()
+            .any(|event| matches!(event, AppEvent::Apo(_)))
+    );
+    assert!(a.published.unsaid(&a).is_empty());
+}
+
+static HELPER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static APO_RUNS: std::sync::Mutex<Vec<crate::app::apo::ApoHelperRequest>> =
+    std::sync::Mutex::new(Vec::new());
+static APO_NEXT_RESULT: std::sync::Mutex<Option<crate::app::apo::ApoHelperResult>> =
+    std::sync::Mutex::new(None);
+
+fn recording_runner(
+    request: crate::app::apo::ApoHelperRequest,
+) -> crate::app::apo::ApoHelperResult {
+    APO_RUNS.lock().expect("lock").push(request);
+    APO_NEXT_RESULT
+        .lock()
+        .expect("lock")
+        .take()
+        .unwrap_or(crate::app::apo::ApoHelperResult::Changed)
+}
+
+fn wait_for_helper(a: &mut App) {
+    for _ in 0..400 {
+        a.poll_audio();
+        if !a.apo_busy() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the helper thread did not finish");
+}
+
+#[test]
+fn set_up_clears_the_record_refreshes_and_saves_the_apo_choice_on_success() {
+    let _guard = HELPER_TEST_LOCK.lock().expect("lock");
+    APO_RUNS.lock().expect("lock").clear();
+    *APO_NEXT_RESULT.lock().expect("lock") = Some(crate::app::apo::ApoHelperResult::Changed);
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.run_apo_helper = recording_runner;
+    let engine = FakeEngine::new();
+    a.engine = Some(AudioLink::Fake(engine.clone()));
+    let mut state = a.settings_state();
+    a.handle_settings(
+        &crossfx_ui::dialogs::settings::SettingsAction::ApoSetUp,
+        &mut state,
+    );
+    assert!(a.apo_busy());
+    wait_for_helper(&mut a);
+    assert!(!a.apo_busy());
+    assert_eq!(
+        a.settings().audio_mode,
+        AudioMode::Apo,
+        "saved after success"
+    );
+    let runs = APO_RUNS.lock().expect("lock").clone();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].command, crate::app::apo::ApoCommand::Register);
+    assert!(runs[0].restart_audio);
+    let args = runs[0].arguments();
+    assert_eq!(args[0], "register");
+    assert!(args.iter().any(|arg| arg.starts_with("--record-id=")));
+    assert!(args.iter().any(|arg| arg == "--restart-audio"));
+    assert!(!args.iter().any(|arg| arg.contains("--dll")));
+    let sent = engine.take_sent();
+    assert!(sent.contains(&UiToAudio::RefreshApo), "{sent:?}");
+    assert!(
+        sent.contains(&UiToAudio::SetAudioMode(AudioMode::Apo)),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn remove_disengages_engine_only_keeps_the_choice_and_reports_pending_removal() {
+    let _guard = HELPER_TEST_LOCK.lock().expect("lock");
+    APO_RUNS.lock().expect("lock").clear();
+    *APO_NEXT_RESULT.lock().expect("lock") = Some(crate::app::apo::ApoHelperResult::Changed);
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.run_apo_helper = recording_runner;
+    a.read_apo_record = || crate::app::apo::ApoRecordInfo {
+        registered_by: None,
+        pending_removal: true,
+    };
+    a.settings.audio_mode = AudioMode::Cable;
+    let engine = FakeEngine::new();
+    a.engine = Some(AudioLink::Fake(engine.clone()));
+    tell(&mut a, resolved(&AudioMode::Cable, cable()));
+    let mut state = a.settings_state();
+    a.handle_settings(
+        &crossfx_ui::dialogs::settings::SettingsAction::ApoRemove,
+        &mut state,
+    );
+    // The engine is told to disengage the APO without the saved choice changing.
+    assert_eq!(a.settings().audio_mode, AudioMode::Cable);
+    assert!(engine.take_sent().contains(&UiToAudio::DisengageApo));
+    wait_for_helper(&mut a);
+    let runs = APO_RUNS.lock().expect("lock").clone();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].command, crate::app::apo::ApoCommand::Remove);
+    assert_eq!(runs[0].arguments(), ["remove", "--restart-audio"]);
+    let sent = engine.take_sent();
+    assert!(sent.contains(&UiToAudio::RefreshApo), "{sent:?}");
+    assert!(
+        sent.contains(&UiToAudio::SetAudioMode(AudioMode::Cable)),
+        "the saved choice is restored for the engine: {sent:?}"
+    );
+    assert_eq!(a.settings().audio_mode, AudioMode::Cable);
+    assert!(
+        notices(&a.drain_events())
+            .iter()
+            .any(|text| text.contains("will finish being removed")),
+        "pending removal is told"
+    );
+}
+
+#[test]
+fn a_cancelled_or_failed_helper_says_so_and_saves_nothing() {
+    let _guard = HELPER_TEST_LOCK.lock().expect("lock");
+    for (result, expected) in [
+        (
+            crate::app::apo::ApoHelperResult::Cancelled,
+            "administrator prompt was cancelled",
+        ),
+        (
+            crate::app::apo::ApoHelperResult::Refused,
+            "could not be changed (code 10)",
+        ),
+        (
+            crate::app::apo::ApoHelperResult::Failed(20),
+            "could not be changed (code 20)",
+        ),
+        (
+            crate::app::apo::ApoHelperResult::Timeout,
+            "did not finish in time",
+        ),
+        (
+            crate::app::apo::ApoHelperResult::Missing,
+            "helper is missing",
+        ),
+    ] {
+        APO_RUNS.lock().expect("lock").clear();
+        *APO_NEXT_RESULT.lock().expect("lock") = Some(result.clone());
+        let mut a = app(Some(UpgradeNotice::Checked));
+        a.run_apo_helper = recording_runner;
+        let mut state = a.settings_state();
+        a.handle_settings(
+            &crossfx_ui::dialogs::settings::SettingsAction::ApoSetUp,
+            &mut state,
+        );
+        wait_for_helper(&mut a);
+        assert_eq!(a.settings().audio_mode, AudioMode::Auto, "nothing saved");
+        let texts = notices(&a.drain_events());
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "{result:?}: {texts:?}"
+        );
+    }
+    assert_eq!(
+        crate::app::apo::result_from_exit_code(0),
+        crate::app::apo::ApoHelperResult::Changed
+    );
+    assert_eq!(
+        crate::app::apo::result_from_exit_code(2),
+        crate::app::apo::ApoHelperResult::Nothing
+    );
+    assert_eq!(
+        crate::app::apo::result_from_exit_code(1223),
+        crate::app::apo::ApoHelperResult::Cancelled
+    );
+    assert_eq!(
+        crate::app::apo::result_from_exit_code(10),
+        crate::app::apo::ApoHelperResult::Refused
+    );
+}
+
+#[test]
+fn the_mode_record_follows_the_resolution_and_mirrors_the_saved_choice() {
+    let mut a = app(Some(UpgradeNotice::Checked));
+    a.set_audio_mode(AudioMode::Cable);
+    let last = a
+        .mode_record
+        .last()
+        .expect("the paper record was written")
+        .clone();
+    assert_eq!(last.audio_mode, "cable");
+    assert_eq!(last.effective, "");
+    tell(&mut a, resolved(&AudioMode::Cable, cable()));
+    let after_resolution = a.mode_record.last().expect("record").clone();
+    assert_eq!(after_resolution.effective, "cable");
+    assert_eq!(after_resolution.audio_mode, "cable");
+    let at = after_resolution.effective_at;
+    // Mirroring the choice keeps the effective change's time.
+    a.set_audio_mode(AudioMode::Auto);
+    let mirrored = a.mode_record.last().expect("record").clone();
+    assert_eq!(mirrored.audio_mode, "auto");
+    assert_eq!(mirrored.effective, "cable");
+    assert_eq!(mirrored.effective_at, at);
+    // The record survives the clean exit with the same effective entry.
+    a.shutdown();
+    let at_exit = a.mode_record.last().expect("record").clone();
+    assert_eq!(at_exit.effective, "cable");
+    assert_eq!(at_exit.audio_mode, "auto");
+    assert_eq!(at_exit.effective_at, at);
 }

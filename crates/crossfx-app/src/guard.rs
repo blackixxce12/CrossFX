@@ -240,6 +240,10 @@ pub struct Plan {
     pub repair: bool,
     /// Start CrossFX again, once.
     pub restart: bool,
+    /// Write a disengaged APO blob to every registered endpoint, whenever the guard is free (not
+    /// another CrossFX instance or the original FxSound running), independent of the claimed-defaults
+    /// record (rev 4 R4-D40, TECH-12).
+    pub disengage_apo: bool,
 }
 
 /// The guard's decision on `facts` (module docs).
@@ -253,6 +257,7 @@ pub fn decide(facts: &Facts) -> Plan {
             && is_exception(facts.exit_code)
             && facts.ran_for >= MIN_RUN
             && !recent(facts.last_restart, facts.now),
+        disengage_apo: free,
     }
 }
 
@@ -280,20 +285,31 @@ pub fn recent(last: Option<SystemTime>, now: SystemTime) -> bool {
 pub fn conclude(
     facts: &Facts,
     mark: &Mark,
+    disengage_apo: impl FnOnce() -> bool,
     repair: impl FnOnce(),
     leaving: impl FnOnce() -> bool,
     start: impl FnOnce() -> std::io::Result<()>,
 ) -> Plan {
     let mut plan = decide(facts);
     log::info!(
-        "guard: the parent ended with {:#010x} after {} s; repair {}, restart {}",
+        "guard: the parent ended with {:#010x} after {} s; disengage_apo {}, repair {}, restart {}",
         facts.exit_code,
         facts.ran_for.as_secs(),
+        plan.disengage_apo,
         plan.repair,
         plan.restart
     );
     if facts.quit_asked && is_exception(facts.exit_code) {
         log::info!("guard: the user had chosen to quit: no restart");
+    }
+    if plan.disengage_apo {
+        if disengage_apo() {
+            log::info!("guard: APO disengaged on every registered endpoint");
+        } else {
+            log::warn!(
+                "guard: the APO could not be disengaged on every registered endpoint; the lease remains the backstop"
+            );
+        }
     }
     if plan.repair {
         repair();

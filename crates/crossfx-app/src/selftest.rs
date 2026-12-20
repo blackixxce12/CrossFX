@@ -423,6 +423,7 @@ pub fn run(env: &Environment) -> Report {
     ];
     #[cfg(target_os = "linux")]
     {
+        checks.push(Check::skip("apo_registration", "Windows 11 only"));
         checks.extend(check_installed_files(env));
         checks.push(check_runtime_dir(&env.runtime_dir));
         checks.push(check_pipewire(env.xdg_runtime_dir.as_deref()));
@@ -432,13 +433,22 @@ pub fn run(env: &Environment) -> Report {
     {
         let service = env.probe_audio.then(crate::win::audio::service);
         checks.push(check_windows_audio(service.as_ref()));
+        let running = matches!(service, Some(crate::win::audio::Service::Running));
         // The sound mode, resolved on the facts the engine would read (the selector design §7.8):
         // the endpoints, the driver's devnodes and CrossFX's registry keys, read only.
-        let probe = matches!(service, Some(crate::win::audio::Service::Running))
-            .then(|| crossfx_audio::ModeProbe::read().map_err(|err| err.to_string()));
+        let probe =
+            running.then(|| crossfx_audio::ModeProbe::read().map_err(|err| err.to_string()));
         let mode = ModeCheck::of(probe, &chosen_audio_mode(&env.settings_path));
         checks.push(check_virtual_device(env.probe_audio, &mode));
         checks.push(check_audio_mode(env.probe_audio, &mode));
+        // Right after `audio_mode` (rev 4 R4-D42): the APO's registration, registry-only.
+        let registration = (running && crossfx_core::apo::APO_SHIPPED)
+            .then(crate::win::apo_state::read_registration);
+        checks.push(check_apo_registration(
+            env.probe_audio,
+            running,
+            registration,
+        ));
         // The driver's checks, in the one order (K14): the FxSound driver, the original FxSound,
         // the third-party notices the installed tree must carry (the driver design §4.10).
         checks.push(check_fxsound_driver(env.probe_audio, &mode));
@@ -447,7 +457,6 @@ pub fn run(env: &Environment) -> Report {
             .then(crossfx_audio::wasapi_guard::original_fxsound_running);
         checks.push(check_original_fxsound(original));
         checks.push(check_third_party_notices(&env.exe, &mode));
-        let running = matches!(service, Some(crate::win::audio::Service::Running));
         let levels = running.then(|| crossfx_audio::output_levels().map_err(|err| err.to_string()));
         checks.push(check_output_levels(levels));
         let effects =
@@ -479,6 +488,7 @@ fn check_windows_audio(service: Option<&crate::win::audio::Service>) -> Check {
 /// The sound mode as `--self-test` reads it (the selector design §7.8): resolved on the facts the
 /// engine would read, with the virtual playback devices each entry would stand on.
 #[cfg(windows)]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ModeCheck {
     /// Not read: not probed, or the audio service does not run.
@@ -601,6 +611,88 @@ fn check_audio_mode(probed: bool, mode: &ModeCheck) -> Check {
                     format!("{line}: no FxSound driver works and no virtual cable is installed"),
                 )
             }
+        }
+    }
+}
+
+/// The APO's registration (rev 4 R4-D42): registry-only; `ok "not set up"` while nothing is
+/// registered, a failure only for an inconsistent or broken registration that should be present.
+#[cfg(windows)]
+fn check_apo_registration(
+    probed: bool,
+    service_running: bool,
+    registration: Option<Result<crate::win::apo_state::ApoRegistration, u32>>,
+) -> Check {
+    const NAME: &str = "apo_registration";
+    if !crossfx_core::apo::APO_SHIPPED {
+        return Check::skip(NAME, "the APO is not in this build");
+    }
+    if !probed {
+        return Check::skip(NAME, "not probed");
+    }
+    if !service_running {
+        return Check::skip(NAME, "without the audio service there is nothing to list");
+    }
+    match registration {
+        None => Check::skip(NAME, "not probed"),
+        Some(Err(code)) => Check::fail(
+            NAME,
+            format!("the registration could not be read (Win32 error {code})"),
+        ),
+        Some(Ok(registration)) => {
+            if registration.registered() {
+                return Check::ok(
+                    NAME,
+                    format!(
+                        "registered on {} endpoint(s)",
+                        registration.listed_endpoints
+                    ),
+                );
+            }
+            if registration.pending_removal {
+                return Check::ok(NAME, "removal pending until Windows restarts");
+            }
+            if registration.not_set_up() {
+                return Check::ok(NAME, "not set up");
+            }
+            if registration.listed_endpoints > 0 {
+                let mut missing = Vec::new();
+                if !registration.com_class {
+                    missing.push("the COM class is missing");
+                }
+                if !registration.audio_engine {
+                    missing.push("the AudioEngine entry is missing");
+                }
+                if !registration.dll_present {
+                    missing.push("the DLL is missing");
+                }
+                if registration.listed_with_context == 0 {
+                    missing.push("the context key is missing");
+                }
+                if !missing.is_empty() {
+                    return Check::fail(
+                        NAME,
+                        format!(
+                            "listed on {} endpoint(s) but {}",
+                            registration.listed_endpoints,
+                            missing.join(", ")
+                        ),
+                    );
+                }
+            }
+            if registration.state_registered {
+                return Check::fail(
+                    NAME,
+                    "EngineState says registered but no endpoint lists CrossFX's effect",
+                );
+            }
+            if registration.com_class || registration.audio_engine || registration.dll_present {
+                return Check::fail(
+                    NAME,
+                    "COM registration exists but no endpoint lists CrossFX's effect",
+                );
+            }
+            Check::ok(NAME, "not set up")
         }
     }
 }
@@ -1843,6 +1935,7 @@ pub(crate) mod tests {
                     | "windows_audio"
                     | "virtual_device"
                     | "audio_mode"
+                    | "apo_registration"
                     | "fxsound_driver"
                     | "original_fxsound"
                     | "third_party_notices"
@@ -1889,6 +1982,7 @@ pub(crate) mod tests {
                 "output_calibration",
                 "output_chain",
                 "input_chain",
+                "apo_registration",
                 "desktop_file",
                 "app_icons",
                 "status_icons",
@@ -2028,6 +2122,7 @@ pub(crate) mod tests {
                 "windows_audio",
                 "virtual_device",
                 "audio_mode",
+                "apo_registration",
                 "fxsound_driver",
                 "original_fxsound",
                 "third_party_notices",
@@ -2425,14 +2520,21 @@ pub(crate) mod tests {
                 (check.status, check.detail.as_str()),
                 (Status::Ok, "cable (auto)")
             );
-            // `apo` runs as auto without it, and says why (1.1.0: in development).
+            // `apo` runs as auto without it, and says why (the APO's facts on this probe).
             let apo = check_audio_mode(
                 true,
                 &ModeCheck::of(probe(cable, vec![(name, Entry::Cable)]), &AudioMode::Apo),
             );
-            assert_eq!(
-                (apo.status, apo.detail.as_str()),
-                (Status::Ok, "cable (apo), unavailable: in_development")
+            assert_eq!(apo.status, Status::Ok);
+            assert!(
+                apo.detail.starts_with("cable (apo), unavailable: "),
+                "{}",
+                apo.detail
+            );
+            assert!(
+                !apo.detail.contains("in_development"),
+                "1.2.0 never says in development: {}",
+                apo.detail
             );
         }
 
@@ -2481,6 +2583,66 @@ pub(crate) mod tests {
                 .starts_with("the playback devices cannot be listed: ")
         );
         assert_eq!(check_audio_mode(true, &unreadable).status, Status::Skip);
+        // The APO registration check (rev 4 R4-D42): ok "not set up" while not set up; a
+        // failure only for an inconsistent registration that should be present.
+        use crate::win::apo_state::ApoRegistration;
+        let none = ApoRegistration::default();
+        let check = check_apo_registration(true, true, Some(Ok(none)));
+        assert_eq!(
+            (check.status, check.detail.as_str()),
+            (Status::Ok, "not set up")
+        );
+        let listed_but_broken = ApoRegistration {
+            listed_endpoints: 1,
+            ..ApoRegistration::default()
+        };
+        let check = check_apo_registration(true, true, Some(Ok(listed_but_broken)));
+        assert_eq!(check.status, Status::Fail);
+        assert!(
+            check.detail.contains("listed on 1 endpoint"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("COM class is missing"),
+            "{}",
+            check.detail
+        );
+        let state_only = ApoRegistration {
+            state_registered: true,
+            ..ApoRegistration::default()
+        };
+        let check = check_apo_registration(true, true, Some(Ok(state_only)));
+        assert_eq!(check.status, Status::Fail);
+        assert!(
+            check.detail.contains("EngineState says registered"),
+            "{}",
+            check.detail
+        );
+        let complete = ApoRegistration {
+            com_class: true,
+            audio_engine: true,
+            dll_present: true,
+            listed_endpoints: 2,
+            listed_with_context: 2,
+            state_registered: true,
+            ..ApoRegistration::default()
+        };
+        let check = check_apo_registration(true, true, Some(Ok(complete)));
+        assert_eq!(check.status, Status::Ok);
+        assert!(
+            check.detail.contains("registered on 2 endpoint"),
+            "{}",
+            check.detail
+        );
+        assert_eq!(
+            check_apo_registration(true, false, None).status,
+            Status::Skip
+        );
+        assert_eq!(
+            check_apo_registration(false, false, None).detail,
+            "not probed"
+        );
     }
 
     #[cfg(windows)]

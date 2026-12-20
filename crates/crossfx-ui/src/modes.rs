@@ -7,9 +7,7 @@
 //! `crossfx-core`, and the constants here.
 
 use crossfx_core::AudioMode;
-use crossfx_core::audio_mode::{
-    ApoFacts, Edition, Entry, ModeFacts, Reason, Resolution, Unavailable,
-};
+use crossfx_core::audio_mode::{Edition, Entry, ModeFacts, Reason, Resolution, Unavailable};
 use crossfx_core::i18n::{tr, tr_args};
 
 use crate::dialogs::device_effects::DEVICE_EFFECTS_TITLE;
@@ -296,18 +294,105 @@ const CAPTION_UNPROCESSED: &str = "Plays unprocessed";
 const CAPTION_DEFAULT_DEVICE: &str = "Default device";
 const CAPTION_ORIGINAL: &str = "The original FxSound";
 
-// Entry 1 («APO») in 1.1.0 (§7.0): only what the owner's decisions already fix. «CrossFX 1.2»
-// is the owner's answer to §18 item 32 (O26, AGENTS.md §3.5): the same text in every table.
-const APO_NEEDS: &str = "CrossFX 1.2";
+// Entry 1 («APO») in 1.2.0 (rev 4 R4-D42): the seven lines, the Details dialog and the
+// actions' wording.
+const APO_NEEDS: &str = "CrossFX's setup.exe or .msi";
 const APO_WINDOWS_10: &str = "No, Windows 11 only";
-const APO_KNOWN_WHEN_IT_SHIPS: &str = "Known when it ships";
+const APO_UNPROCESSED: &str = "Exclusive sound, some devices";
+const APO_MICROPHONE: &str = "Via a cable, echo cancelled";
 const APO_DEFAULT_DEVICE: &str = "Stays your device";
 const APO_ORIGINAL: &str = "CrossFX pauses while it runs";
-/// Entry 1's Details dialog in 1.1.0: one paragraph, naming «CrossFX 1.2» (§7.0).
-pub const APO_DETAILS: &str = "CrossFX's own effect in Windows' audio engine (APO) is in \
-                               development for CrossFX 1.2. It will run on Windows 11 and, for \
-                               the sound output, need neither a driver nor a virtual cable. \
-                               Until then CrossFX uses the FxSound driver or a virtual cable.";
+/// Entry 1's Details dialog, first paragraph: what it is, what it needs, and its limits in this
+/// version.
+pub const APO_DETAILS: &str = "CrossFX's own effect in Windows' audio engine (APO): it runs on \
+                               Windows 11 x64 with an installed copy of CrossFX and works for \
+                               every app without a separate driver or a virtual cable. It needs \
+                               CrossFX's setup.exe or .msi; Smart App Control may block it. \
+                               Application presets are not available in this version.";
+const APO_DETAILS_SWITCHING: &str = "While it runs, Windows applies CrossFX to the chosen \
+                                     playback device for all apps and the device stays your \
+                                     default. Switching between processed and unprocessed sound \
+                                     dips briefly to silence. When CrossFX exits the device plays \
+                                     unprocessed again.";
+const APO_DETAILS_SCOPE: &str = "It processes 16-192 kHz and 2-8 channels. Exclusive-mode sound, \
+                                 some devices and protected content may play unprocessed. The \
+                                 effect is unsigned.";
+const APO_DETAILS_MICROPHONE: &str = "The microphone is not processed by this effect. In this \
+                                      mode the microphone goes through the ordinary lane and a \
+                                      virtual cable with echo cancellation, as in other modes.";
+const APO_DETAILS_MICROPHONE_NO_CABLE: &str = "The microphone is not processed by this effect. \
+                                               With no virtual cable installed, the microphone is \
+                                               not processed in this mode; Settings > Microphone \
+                                               offers VB-CABLE.";
+const APO_REMEDY_NOT_SET_UP: &str = "Choose “Set up…” to register the effect. Windows asks for \
+                                     administrator permission and may restart the audio service.";
+const APO_REMEDY_NOT_LOADED: &str = "Choose “Restore” to register the effect again; restart \
+                                     Windows if it still does not load.";
+const APO_REMEDY_RESTART_PENDING: &str = "Restart Windows to finish setting up the effect, or \
+                                          choose “Start now…” to restart the audio service now.";
+
+// The buttons of entry 1 and their tooltips (rev 4 R4-D42).
+/// «Настроить…» / "Set up…": register the effect (path E), after confirmation.
+pub const APO_SET_UP: &str = "Set up…";
+/// «Восстановить» / "Restore": register the effect again when Windows did not load it.
+pub const APO_RESTORE: &str = "Restore";
+/// «Запустить сейчас…» / "Start now…": restart the audio service now for a pending registration.
+pub const APO_START_NOW: &str = "Start now…";
+/// «Удалить APO…» / "Remove APO…": the secondary action in the pane and Details.
+pub const APO_REMOVE: &str = "Remove APO…";
+/// The hover tooltip of an APO action while the elevated helper runs.
+pub const APO_BUSY_TIP: &str = "Waiting for the administrator prompt…";
+
+// The confirmations and notices of the APO actions (rev 4 R4-D42).
+/// Confirmation before `register --restart-audio`.
+pub const APO_SETUP_QUESTION: &str = "Set up the APO now? Windows asks for administrator \
+                                      permission; sound may stop briefly.";
+/// Confirmation before `repair --restart-audio`.
+pub const APO_REPAIR_QUESTION: &str = "Repair the APO now? Windows asks for administrator \
+                                       permission; sound may stop briefly.";
+/// Confirmation before `remove --restart-audio`.
+pub const APO_REMOVE_QUESTION: &str = "Remove the APO now? Windows asks for administrator \
+                                       permission; sound stops briefly and apps may need \
+                                       restarting.";
+/// Notice: the UAC prompt was cancelled.
+pub const APO_CANCELLED_NOTICE: &str =
+    "The administrator prompt was cancelled: nothing was changed.";
+/// Notice: the helper failed with exit code `%s`.
+pub const APO_FAILED_NOTICE: &str = "The APO could not be changed (code %s).";
+/// Notice: the helper is not beside an installed CrossFX (the portable copy).
+pub const APO_MISSING_NOTICE: &str =
+    "The APO helper is missing: install CrossFX with its setup program or .msi.";
+/// Notice: the helper did not finish within its time limit.
+pub const APO_TIMEOUT_NOTICE: &str = "The APO helper did not finish in time.";
+/// Notice: removal phase 2 waits for a Windows restart.
+pub const APO_REMOVAL_PENDING_NOTICE: &str =
+    "The APO will finish being removed after Windows restarts.";
+
+/// [`APO_FAILED_NOTICE`] with the helper's exit code.
+#[must_use]
+pub fn apo_failed_notice(code: u32) -> String {
+    tr_args(APO_FAILED_NOTICE, &[&code.to_string()])
+}
+/// [`APO_CANCELLED_NOTICE`], translated.
+#[must_use]
+pub fn apo_cancelled_notice() -> String {
+    tr(APO_CANCELLED_NOTICE)
+}
+/// [`APO_MISSING_NOTICE`], translated.
+#[must_use]
+pub fn apo_missing_notice() -> String {
+    tr(APO_MISSING_NOTICE)
+}
+/// [`APO_TIMEOUT_NOTICE`], translated.
+#[must_use]
+pub fn apo_timeout_notice() -> String {
+    tr(APO_TIMEOUT_NOTICE)
+}
+/// [`APO_REMOVAL_PENDING_NOTICE`], translated.
+#[must_use]
+pub fn apo_removal_pending_notice() -> String {
+    tr(APO_REMOVAL_PENDING_NOTICE)
+}
 
 // Entry 2, the virtual cable (§7.3): short values and long forms.
 const CABLE_NEEDS: &str = "A virtual cable, e.g. VB-CABLE";
@@ -525,7 +610,8 @@ pub fn value(entry: Entry, line: Line, cables: u8) -> String {
         (Entry::Apo, Line::Needs) => tr(APO_NEEDS),
         (Entry::Apo, Line::Windows10) => tr(APO_WINDOWS_10),
         (Entry::Apo, Line::AppPresets) => tr("No"),
-        (Entry::Apo, Line::Unprocessed | Line::Microphone) => tr(APO_KNOWN_WHEN_IT_SHIPS),
+        (Entry::Apo, Line::Unprocessed) => tr(APO_UNPROCESSED),
+        (Entry::Apo, Line::Microphone) => tr(APO_MICROPHONE),
         (Entry::Apo, Line::DefaultDevice) => tr(APO_DEFAULT_DEVICE),
         (Entry::Apo, Line::Original) => tr(APO_ORIGINAL),
         (Entry::Cable, Line::Needs) => tr(CABLE_NEEDS),
@@ -636,8 +722,28 @@ pub fn remedy(reason: Reason, edition: Edition, own: OwnDriver) -> Option<String
             OwnDriver::Installable if msi => tr_args(REMEDY_NO_DRIVER_MSI, &[&own_entry()]),
             OwnDriver::Installable => tr_args(REMEDY_NO_DRIVER, &[&own_entry()]),
         },
-        Reason::InDevelopment | Reason::NoCable => return None,
+        Reason::InDevelopment
+        | Reason::NotInThisVersion
+        | Reason::Windows10
+        | Reason::SmartAppControl
+        | Reason::NoEligibleDevice
+        | Reason::EnhancementsDisabled
+        | Reason::EffectPack
+        | Reason::ApoNotSetUp
+        | Reason::ApoNotLoaded
+        | Reason::NoCable => return None,
     })
+}
+
+/// Entry 1's remedy under its reason in the Details dialog, where the reason has one.
+#[must_use]
+pub fn apo_remedy(reason: Reason) -> Option<String> {
+    match reason {
+        Reason::ApoNotSetUp => Some(tr(APO_REMEDY_NOT_SET_UP)),
+        Reason::ApoNotLoaded => Some(tr(APO_REMEDY_NOT_LOADED)),
+        Reason::RestartPending => Some(tr(APO_REMEDY_RESTART_PENDING)),
+        _ => None,
+    }
 }
 
 /// What stops the effective entry's lane, in the status line's words (§7.2): the same words the
@@ -678,28 +784,122 @@ pub struct ModesPane {
     pub resolution: Option<Resolution>,
     /// What stops the effective entry's lane, if anything.
     pub halt: Option<Halt>,
+    /// The original FxSound runs: "Restore" and "Start now…" are disabled with their tooltip.
+    pub original_running: bool,
+    /// The elevated APO helper runs: every APO action is disabled.
+    pub apo_busy: bool,
+    /// `EngineState` records a pending removal (phase 2 waits for a Windows restart).
+    pub apo_pending_removal: bool,
+    /// The latest live APO status from the engine ([`crossfx_core::apo::ApoStatusSnapshot`]).
+    pub apo: Option<crossfx_core::apo::ApoStatusSnapshot>,
+}
+
+/// The primary action of entry 1 for its current reason (rev 4 R4-D42).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ApoPrimary {
+    /// «Настроить…» / "Set up…" while not set up.
+    SetUp,
+    /// «Восстановить» / "Restore" when Windows did not load the effect.
+    Restore,
+    /// «Запустить сейчас…» / "Start now…" while a registration waits for its restart.
+    StartNow,
+}
+
+impl ApoPrimary {
+    /// The button's label, translated.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Self::SetUp => tr(APO_SET_UP),
+            Self::Restore => tr(APO_RESTORE),
+            Self::StartNow => tr(APO_START_NOW),
+        }
+    }
 }
 
 impl ModesPane {
-    /// Why `entry` cannot run, or `None` while it can — and while nothing is known: entry 1 is
-    /// never available in 1.1.0 (`in_development`, §7.0), which needs no facts to say; the others
-    /// are the resolver's to judge.
+    /// Why `entry` cannot run, or `None` while it can — and while nothing is known: entry 2 to 0
+    /// are the resolver's to judge; entry 1 before the engine has spoken is "not set up yet" in
+    /// a build that ships it and "not in this version" otherwise.
     #[must_use]
     pub fn reason(&self, entry: Entry) -> Option<Reason> {
         match &self.resolution {
             Some(resolution) => resolution.status(entry).reason,
-            None if entry == Entry::Apo => ApoFacts::default().reason(),
+            None if entry == Entry::Apo => {
+                if crossfx_core::apo::APO_SHIPPED {
+                    Some(Reason::ApoNotSetUp)
+                } else {
+                    Some(Reason::NotInThisVersion)
+                }
+            }
             None => None,
         }
     }
 
-    /// Whether a click, Space or Enter on `entry`'s row chooses it. Entry 1 never does in 1.1.0
-    /// (§7.0); entry 2 always does (§7.4: with no cable the choice is kept, and `no_cable` says
-    /// why it cannot run); entries 3 and 4 when they can run (the driver design §4.1, "enabled
-    /// when").
+    /// Whether a click, Space or Enter on `entry`'s row chooses it. Entry 1 does when it can run
+    /// or while it is not set up yet (the click starts the set-up confirmation, rev 4 R4-D42);
+    /// entry 2 always does (§7.4: with no cable the choice is kept, and `no_cable` says why it
+    /// cannot run); entries 3 and 4 when they can run (the driver design §4.1, "enabled when").
     #[must_use]
     pub fn selectable(&self, entry: Entry) -> bool {
-        entry == Entry::Cable || self.reason(entry).is_none()
+        entry == Entry::Cable
+            || self.reason(entry).is_none()
+            || (entry == Entry::Apo && self.reason(entry) == Some(Reason::ApoNotSetUp))
+    }
+
+    /// Entry 1's primary action for its reason, if it has one.
+    #[must_use]
+    pub fn primary_action(&self, entry: Entry) -> Option<ApoPrimary> {
+        if entry != Entry::Apo {
+            return None;
+        }
+        match self.reason(entry)? {
+            Reason::ApoNotSetUp => Some(ApoPrimary::SetUp),
+            Reason::ApoNotLoaded => Some(ApoPrimary::Restore),
+            Reason::RestartPending => Some(ApoPrimary::StartNow),
+            _ => None,
+        }
+    }
+
+    /// Whether `action` is disabled now: while the helper runs; and "Restore" and "Start now…"
+    /// while the original FxSound runs (rev 4 R4-D42).
+    #[must_use]
+    pub fn primary_disabled(&self, action: ApoPrimary) -> bool {
+        self.apo_busy || (action != ApoPrimary::SetUp && self.original_running)
+    }
+
+    /// The hover tooltip of a disabled primary action.
+    #[must_use]
+    pub fn primary_tip(&self, action: ApoPrimary) -> Option<String> {
+        if self.apo_busy {
+            Some(tr(APO_BUSY_TIP))
+        } else if action != ApoPrimary::SetUp && self.original_running {
+            Some(tr(WAITING_FOR_THE_ORIGINAL))
+        } else {
+            None
+        }
+    }
+
+    /// Whether entry 1's secondary «Удалить APO…» action is shown: anything is registered or a
+    /// removal is pending (which includes the usable and the loaded-pending reasons).
+    #[must_use]
+    pub fn remove_available(&self, entry: Entry) -> bool {
+        entry == Entry::Apo
+            && (self.apo_pending_removal
+                || self
+                    .resolution
+                    .as_ref()
+                    .is_some_and(|resolution| resolution.facts.apo.registered)
+                || matches!(
+                    self.reason(entry),
+                    None | Some(Reason::ApoNotLoaded | Reason::RestartPending)
+                ))
+    }
+
+    /// Whether «Удалить APO…» is disabled now: while the helper runs.
+    #[must_use]
+    pub const fn remove_disabled(&self) -> bool {
+        self.apo_busy
     }
 
     /// The entry whose radio is on: the one that runs (with `auto` the effective entry is shown
@@ -851,6 +1051,8 @@ pub struct ModeDetails {
     pub heading: Option<String>,
     /// The paragraphs, top to bottom.
     pub blocks: Vec<DetailsBlock>,
+    /// Entry 1's secondary «Удалить APO…» button while anything is registered or pending.
+    pub remove_apo: bool,
 }
 
 /// In the Details dialogs of entries 2 to 4: there are two devices then, and spatial sound belongs
@@ -875,15 +1077,37 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
     let title = tr(DETAILS_TITLE);
     let heading = Some(entry_label(entry));
     match entry {
-        Entry::Apo => ModeDetails {
-            title,
-            heading,
-            blocks: vec![DetailsBlock {
+        Entry::Apo => {
+            let mut blocks = Vec::new();
+            if let Some(reason) = pane.reason(Entry::Apo)
+                && let Some(text) = apo_remedy(reason)
+            {
+                blocks.push(DetailsBlock {
+                    caption: Some(reason_label(reason)),
+                    text,
+                    link: false,
+                });
+            }
+            let plain = |text: String| DetailsBlock {
                 caption: None,
-                text: tr(APO_DETAILS),
+                text,
                 link: false,
-            }],
-        },
+            };
+            blocks.push(plain(tr(APO_DETAILS)));
+            blocks.push(plain(tr(APO_DETAILS_SWITCHING)));
+            blocks.push(plain(tr(APO_DETAILS_SCOPE)));
+            blocks.push(plain(if pane.microphone_cables() >= 1 {
+                tr(APO_DETAILS_MICROPHONE)
+            } else {
+                tr(APO_DETAILS_MICROPHONE_NO_CABLE)
+            }));
+            ModeDetails {
+                title,
+                heading,
+                blocks,
+                remove_apo: pane.remove_available(Entry::Apo),
+            }
+        }
         Entry::Cable => {
             let mut blocks: Vec<DetailsBlock> = Line::ALL
                 .into_iter()
@@ -910,6 +1134,7 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
                 title,
                 heading,
                 blocks,
+                remove_apo: false,
             }
         }
         Entry::FxsoundCrossfx | Entry::FxsoundOther => driver_details(entry, pane),
@@ -972,6 +1197,7 @@ fn driver_details(entry: Entry, pane: &ModesPane) -> ModeDetails {
         title: tr(DRIVER_DETAILS_TITLE),
         heading: Some(entry_label(entry)),
         blocks,
+        remove_apo: false,
     }
 }
 
@@ -1076,6 +1302,7 @@ mod tests {
         ModesPane {
             resolution: Some(resolve(chosen, facts)),
             halt,
+            ..ModesPane::default()
         }
     }
 
@@ -1108,14 +1335,23 @@ mod tests {
         let nothing = pane(&auto, &pc(false, false), None);
         assert!(nothing.selectable(Entry::Cable));
         assert_eq!(nothing.reason(Entry::Cable), Some(Reason::NoCable));
-        // Before the engine has said, APO is known to be in development, nothing else is.
+        // Before the engine has said, entry 1 is "not set up yet" in a build that ships it (and
+        // "not in this version" otherwise); the others are always open to the choice.
         let unknown = ModesPane::default();
-        assert_eq!(unknown.reason(Entry::Apo), Some(Reason::InDevelopment));
+        let apo_reason = if crossfx_core::apo::APO_SHIPPED {
+            Reason::ApoNotSetUp
+        } else {
+            Reason::NotInThisVersion
+        };
+        assert_eq!(unknown.reason(Entry::Apo), Some(apo_reason));
         for entry in [Entry::Cable, Entry::FxsoundCrossfx, Entry::FxsoundOther] {
             assert_eq!(unknown.reason(entry), None, "{entry}");
             assert!(unknown.selectable(entry), "{entry}");
         }
-        assert!(!unknown.selectable(Entry::Apo));
+        assert_eq!(
+            unknown.selectable(Entry::Apo),
+            apo_reason == Reason::ApoNotSetUp
+        );
     }
 
     #[test]
@@ -1145,7 +1381,7 @@ mod tests {
             none.action(none.panel_entry(&apo, None), true),
             Some(NoticeLink::VbCable)
         );
-        // Looked at, «APO» still says it is in development.
+        // Looked at, «APO» still shows its own panel.
         assert_eq!(none.panel_entry(&apo, Some(Entry::Apo)), Entry::Apo);
         let cable_chosen = pane(&AudioMode::Cable, &pc(false, false), None);
         assert_eq!(
@@ -1157,7 +1393,10 @@ mod tests {
         // Before the engine has said: the user's own pick where it can run.
         let unknown = ModesPane::default();
         assert_eq!(unknown.selected(&AudioMode::Cable), Some(Entry::Cable));
-        assert_eq!(unknown.selected(&AudioMode::Apo), None);
+        assert_eq!(
+            unknown.selected(&AudioMode::Apo),
+            crossfx_core::apo::APO_SHIPPED.then_some(Entry::Apo)
+        );
         assert_eq!(unknown.selected(&auto), None);
         // A value from a later version runs as `auto`.
         let later = AudioMode::Other("sixth".to_owned());
@@ -1186,7 +1425,7 @@ mod tests {
         // A hovered entry that cannot run says why; one that can leaves the state as it is.
         assert_eq!(
             running.status_line(&auto, Some(Entry::Apo)).as_deref(),
-            Some("In development")
+            Some("Not in this version")
         );
         assert_eq!(
             running
@@ -1292,14 +1531,14 @@ mod tests {
             assert_eq!(long_forms(entry), five, "{entry}");
         }
         assert!(long_forms(Entry::Apo).is_empty());
-        // The values entry 1's owner decisions fix (§7.0), word for word.
+        // Entry 1's values in 1.2.0 (rev 4 R4-D42), word for word.
         let apo = |line| value(Entry::Apo, line, 0);
-        assert_eq!(apo(Line::Needs), "CrossFX 1.2");
+        assert_eq!(apo(Line::Needs), "CrossFX's setup.exe or .msi");
         assert_eq!(apo(Line::Windows10), "No, Windows 11 only");
         assert_eq!(apo(Line::AppPresets), "No");
-        assert_eq!(apo(Line::Unprocessed), "Known when it ships");
+        assert_eq!(apo(Line::Unprocessed), "Exclusive sound, some devices");
         assert_eq!(apo(Line::DefaultDevice), "Stays your device");
-        assert_eq!(apo(Line::Microphone), "Known when it ships");
+        assert_eq!(apo(Line::Microphone), "Via a cable, echo cancelled");
         assert_eq!(apo(Line::Original), "CrossFX pauses while it runs");
         // Entry 2's: the cable has presets for applications in no version yet (item 3.6 is 1.2.0).
         let cable = |line| value(Entry::Cable, line, 0);
@@ -1322,6 +1561,7 @@ mod tests {
                     },
                 )),
                 halt: None,
+                ..ModesPane::default()
             };
             let long = details(entry, &pane)
                 .blocks
@@ -1424,15 +1664,23 @@ mod tests {
     #[test]
     fn the_details_dialogs_of_entries_one_and_two_say_what_the_design_says() {
         let auto = AudioMode::Auto;
-        // Entry 1: its one paragraph, which names «CrossFX 1.2» (O26).
+        // Entry 1: the 1.2.0 paragraphs (rev 4 R4-D42), with no in-development wording.
         let pane_ = pane(&auto, &pc(true, false), None);
         let apo = details(Entry::Apo, &pane_);
         assert_eq!(apo.title, "Audio mode details");
         assert_eq!(apo.heading.as_deref(), Some("APO"));
-        assert_eq!(apo.blocks.len(), 1);
-        assert_eq!(apo.blocks[0].caption, None);
-        assert!(apo.blocks[0].text.contains("CrossFX 1.2"));
-        assert!(apo.blocks[0].text.contains("in development"));
+        assert_eq!(apo.blocks.len(), 4);
+        for block in &apo.blocks {
+            assert_eq!(block.caption, None);
+        }
+        assert_eq!(apo.blocks[0].text, APO_DETAILS);
+        assert!(apo.blocks[0].text.contains("Windows 11 x64"));
+        assert!(!apo.blocks[0].text.contains("in development"));
+        assert!(!apo.blocks[0].text.contains("CrossFX 1.2"));
+        assert_eq!(apo.blocks[1].text, APO_DETAILS_SWITCHING);
+        assert_eq!(apo.blocks[2].text, APO_DETAILS_SCOPE);
+        assert_eq!(apo.blocks[3].text, APO_DETAILS_MICROPHONE_NO_CABLE);
+        assert!(!apo.remove_apo, "nothing is registered yet");
         // Entry 2: the five long forms and where spatial sound goes, each under its caption.
         let cable = details(Entry::Cable, &pane_);
         let captions: Vec<_> = cable
@@ -1743,7 +1991,16 @@ mod tests {
             for reason in Reason::ALL {
                 let text = remedy(reason, edition, own);
                 match reason {
-                    Reason::InDevelopment | Reason::NoCable => assert_eq!(text, None, "{reason}"),
+                    Reason::InDevelopment
+                    | Reason::NotInThisVersion
+                    | Reason::Windows10
+                    | Reason::SmartAppControl
+                    | Reason::NoEligibleDevice
+                    | Reason::EnhancementsDisabled
+                    | Reason::EffectPack
+                    | Reason::ApoNotSetUp
+                    | Reason::ApoNotLoaded
+                    | Reason::NoCable => assert_eq!(text, None, "{reason}"),
                     _ => {
                         let text = text.unwrap_or_else(|| panic!("{reason} {edition:?}"));
                         assert!(!text.is_empty() && !text.contains("%s"), "{reason}: {text}");

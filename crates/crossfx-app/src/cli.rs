@@ -347,9 +347,10 @@ pub struct Cli {
     /// automatically), `apo`, `cable`, `fxsound-crossfx` or `fxsound-other`, in any case; saved.
     ///
     /// A CrossFX addition (item 3.5). An entry that cannot run leaves the choice saved and runs as
-    /// "choose automatically" without it, with a notice; `apo` is in development (CrossFX 1.2), and
-    /// stderr says which mode runs instead. Linux has no sound modes: the choice is saved with a
-    /// note on stderr and does nothing there.
+    /// "choose automatically" without it, with a notice; `apo` is saved and set up in Settings by
+    /// its confirmation (rev 4 R4-D42), with a deterministic note on stderr and no prompt from the
+    /// command line. Linux has no sound modes: the choice is saved with a note on stderr and does
+    /// nothing there.
     #[arg(
         long = "audio-mode",
         alias = "audio_mode",

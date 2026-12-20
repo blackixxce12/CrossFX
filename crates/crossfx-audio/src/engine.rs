@@ -2983,7 +2983,7 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         UiToAudio::SetAppRoutes(routes) => route_pairs::set_rules(shared, routes),
         // Linux has no sound modes: the key is kept in the settings and ignored here.
         UiToAudio::SetAudioMode(_) => {}
-        UiToAudio::RefreshApo => {}
+        UiToAudio::RefreshApo | UiToAudio::DisengageApo => {}
         // Nor an FxSound device to share with another processor.
         UiToAudio::StepAsideFor(_) | UiToAudio::ProcessAgain => {}
         UiToAudio::WatchBrowsers(watch) => {

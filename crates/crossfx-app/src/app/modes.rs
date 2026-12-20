@@ -36,11 +36,17 @@ use crossfx_ui::state::NoticeLink;
 use super::App;
 use super::driver::Aside;
 use super::words::Words;
-use crate::commands::AudioModeStatus;
+use crate::commands::{ApoStatus, AudioModeStatus};
 
 /// The note `--audio-mode` writes on stderr on a platform without sound modes.
 pub const NO_AUDIO_MODES: &str = "sound modes exist on Windows only: the choice is saved and \
                                   changes nothing here";
+
+/// The note `--audio-mode=apo` writes on stderr on Windows (rev 4 R4-D42): deterministic, no
+/// administrator prompt from the command line; the APO is set up in Settings by its confirmation.
+pub const APO_NEEDS_SETUP_NOTE: &str = "APO mode is saved. Set it up in Settings > Experimental \
+                                         > Audio mode, where CrossFX asks for confirmation and \
+                                         administrator permission; it uses another mode until then.";
 
 /// What N7 says for `resolution`: the explicit choice that cannot run and the entry CrossFX runs
 /// instead, or `None` — for `auto`, for a choice that runs, and where nothing runs at all, which is
@@ -100,13 +106,67 @@ impl App {
         }
     }
 
+    /// The `apo` object of `--status --json`; `None` on Linux (no sound modes). `Some` on Windows
+    /// even before the engine first resolves (and `{"shipped": false}` in a build without it).
+    #[must_use]
+    pub fn apo_status(&self) -> Option<ApoStatus> {
+        PLATFORM.audio_modes.then(|| ApoStatus::of(self))
+    }
+
+    /// The compared key of the `apo` watch event; `None` on Linux.
+    #[must_use]
+    pub(crate) fn apo_watch_key(&self) -> Option<crate::commands::ApoWatchKey> {
+        if !PLATFORM.audio_modes {
+            return None;
+        }
+        let status = ApoStatus::of(self);
+        Some(status.watch_key(self.apo_status.as_ref()))
+    }
+
+    /// The latest live APO snapshot, for the status object and the watch key.
+    #[must_use]
+    pub(crate) fn apo_snapshot(&self) -> Option<&crossfx_core::apo::ApoStatusSnapshot> {
+        self.apo_status.as_ref()
+    }
+
+    /// What the helper's `EngineState` record said for the status: `registered_by` and
+    /// `pending_removal`.
+    #[must_use]
+    pub(crate) fn apo_record_info(&self) -> &super::apo::ApoRecordInfo {
+        &self.apo_record
+    }
+
+    /// Queue the `apo` event when the compared status changed.
+    pub(super) fn note_apo(&mut self) {
+        self.note(|published, app| published.apo(app.apo_watch_key(), app.apo_status()));
+    }
+
+    /// Keep the paper record `HKCU\Software\CrossFX\Mode` (Windows) up to date with the saved
+    /// choice and the effective entry; best-effort, a test's writer keeps it in memory.
+    pub(super) fn note_mode_record(&mut self) {
+        if !PLATFORM.audio_modes {
+            return;
+        }
+        let entry = self
+            .audio_mode
+            .as_ref()
+            .and_then(|resolution| resolution.effective);
+        let mode = self.settings.audio_mode.key().to_owned();
+        self.mode_record
+            .update(&mode, entry, super::mode_record::now_filetime());
+    }
+
     /// What Settings ▸ Experimental's «Режим звука» draws: the engine's resolution and what stops
-    /// the lane.
+    /// the lane, the original FxSound's state and the APO's live facts.
     #[must_use]
     pub fn modes_pane(&self) -> ModesPane {
         ModesPane {
             resolution: self.audio_mode.clone(),
             halt: self.modes_halt(),
+            original_running: self.original_fxsound_running(),
+            apo_busy: self.apo_busy,
+            apo_pending_removal: self.apo_record.pending_removal,
+            apo: self.apo_status.clone(),
         }
     }
 
@@ -140,35 +200,15 @@ impl App {
     }
 
     /// What `--audio-mode=<mode>` adds on stderr, without failing: on Linux that sound modes are
-    /// Windows' only; on Windows for `apo` that the APO is in development and which mode CrossFX
-    /// runs instead — "auto" without it, on the facts the engine last read (the selector design
-    /// §7.0). English, like every command-line text.
+    /// Windows' only; on Windows for `apo` the deterministic note that the choice is saved and
+    /// the APO is set up in Settings by its confirmation — no administrator prompt from the
+    /// command line (rev 4 R4-D42). English, like every command-line text.
     #[must_use]
     pub fn audio_mode_note(&self, mode: &AudioMode) -> Option<String> {
         if !PLATFORM.audio_modes {
             return Some(NO_AUDIO_MODES.to_owned());
         }
-        if *mode != AudioMode::Apo {
-            return None;
-        }
-        let instead = self
-            .audio_mode
-            .as_ref()
-            .map(|resolution| crossfx_core::audio_mode::resolve(mode, &resolution.facts).effective);
-        Some(match instead {
-            Some(Some(entry)) => {
-                format!(
-                    "APO mode is in development; CrossFX uses “{}”.",
-                    entry.label()
-                )
-            }
-            Some(None) => "APO mode is in development, and CrossFX has no other mode here: no \
-                           FxSound driver works and no virtual cable is installed."
-                .to_owned(),
-            None => {
-                "APO mode is in development; CrossFX chooses another mode automatically.".to_owned()
-            }
-        })
+        (*mode == AudioMode::Apo).then(|| APO_NEEDS_SETUP_NOTE.to_owned())
     }
 
     /// Take the engine's resolution of the sound mode: keep it, raise N7 when an explicit choice
@@ -190,7 +230,12 @@ impl App {
         {
             self.raise_notice(Words::new(move || modes::n7(unavailable, effective)));
         }
+        // The status's `registered_by`/`pending_removal` come from the helper's record; the
+        // paper `Mode` record follows every resolution change (rev 4 R4-D42).
+        self.refresh_apo_record();
+        self.note_mode_record();
         self.note_audio_mode();
+        self.note_apo();
     }
 
     /// Notice A9 (D34), at the first resolution of a run while the settings file has no record of

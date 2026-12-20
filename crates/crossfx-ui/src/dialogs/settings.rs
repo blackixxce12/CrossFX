@@ -1485,6 +1485,15 @@ pub enum SettingsAction {
     ShowModeDetails(Entry),
     /// The Details dialog's ✕ or Escape.
     CloseModeDetails,
+    /// Entry 1's «Настроить…» or a click on its row while not set up: the window asks its
+    /// confirmation, then the elevated helper registers the APO and the choice is saved `apo`.
+    ApoSetUp,
+    /// Entry 1's «Восстановить» or «Запустить сейчас…»: the window asks its confirmation, then
+    /// the elevated helper repairs the registration.
+    ApoRepair,
+    /// Entry 1's secondary «Удалить APO…»: the window asks its confirmation, then the engine is
+    /// told to disengage and the elevated helper removes the registration.
+    ApoRemove,
 
     // ---- the dialog "Device effects" ([`super::device_effects`]; Windows) ---------------------
     /// Settings ▸ Audio ▸ "Device effects…": open the dialog over the window.
@@ -1637,6 +1646,7 @@ impl<'a> SettingsDialog<'a> {
                     super::mode_details::ModeDetailsAction::OpenUrl(url) => {
                         SettingsAction::OpenUrl(url)
                     }
+                    super::mode_details::ModeDetailsAction::RemoveApo => SettingsAction::ApoRemove,
                 });
             }
         }

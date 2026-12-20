@@ -475,6 +475,7 @@ pub fn run(pid: u32) -> i32 {
     guard::conclude(
         &facts,
         &mark,
+        crossfx_audio::disengage_apo_all_registered,
         repair,
         // A session end that came while the repair ran (with no message pumped) is answered, and
         // holds the restart back.

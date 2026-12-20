@@ -1026,10 +1026,8 @@ const SPELLED_AS_IN_ENGLISH: &[&str] = &[
     "Start",
     "Surround Sound",
     "Version",
-    // The sound mode selector (item 3.5, S2): the Windows version the panel names, and the
-    // CrossFX version entry 1 waits for, which is the same text in every language (O26).
+    // The sound mode selector (item 3.5, S2): the Windows version the panel names.
     "Windows 10",
-    "CrossFX 1.2",
     // The selector's Details button and the driver dialog's heading (item 3.5, S4): "Details" is
     // the German and Dutch word too, and "Licences" is spelled so in French.
     "Details…",
@@ -1239,7 +1237,7 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 56] = [
+const MEAN_THE_ORIGINAL: [&str; 55] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The calibration of speakers and headphones is off in that mode (AGENTS.md 3.13,
@@ -1271,10 +1269,9 @@ const MEAN_THE_ORIGINAL: [&str; 56] = [
     "%s. To keep the original FxSound from starting with Windows, turn that off in its own settings.",
     "Another program uses the FxSound driver's device and processes its sound, so CrossFX has stepped aside.",
     "Waiting: the original FxSound is running",
-    // The selector's panel and its entry 1's Details dialog (item 3.5, S2): the original FxSound
-    // by FxSound LLC, and the driver of FxSound LLC that CrossFX uses until the APO ships.
+    // The selector's panel (item 3.5, S2): the original FxSound by FxSound LLC. Entry 1's 1.2.0
+    // Details dialog no longer names FxSound.
     "The original FxSound",
-    "CrossFX's own effect in Windows' audio engine (APO) is in development for CrossFX 1.2. It will run on Windows 11 and, for the sound output, need neither a driver nor a virtual cable. Until then CrossFX uses the FxSound driver or a virtual cable.",
     // The driver entries' values, long forms, remedies and Details dialog (item 3.4, W6,
     // `crossfx-ui/src/modes.rs`): FxSound LLC's driver, whoever installed it, and the original.
     "FxSound LLC's driver, from setup",

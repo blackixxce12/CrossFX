@@ -1183,9 +1183,9 @@ pub struct StatusDocument {
     /// the choice, the entry CrossFX runs and why, and the four entries. `null` on Linux, which has
     /// no sound modes, and on Windows until the engine has first read the endpoints.
     pub audio_mode: Option<AudioModeStatus>,
-    /// CrossFX's own effect in Windows' audio engine (APO): in 1.1.0 only
-    /// `{ "shipped": false }`, since the APO is CrossFX 1.2's (§7.0); 1.2.0 adds its fields
-    /// beside `shipped`. `null` on Linux.
+    /// CrossFX's own effect in Windows' audio engine (APO), additive under schema 1 (rev 4
+    /// R4-D42): `{ "shipped": false }` in a build without it, otherwise the registration, state,
+    /// record, heartbeat and freshness fields. `null` on Linux.
     pub apo: Option<ApoStatus>,
     /// The FxSound driver (Windows; the driver design §4.10, K13), additive under schema 1: the one
     /// CrossFX's setup installed where it is there, else another program's. `null` on Linux and
@@ -1535,16 +1535,292 @@ impl AudioModeStatus {
     }
 }
 
-/// The `apo` object of the status (the selector design §7.0): in 1.1.0 only whether the APO is
-/// shipped, which it is not.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// The `apo` object of the status and `--watch`'s `apo` event (rev 4 R4-D42): `{ "shipped": false }`
+/// only in a build without the APO, otherwise the registration facts, the state, the helper's
+/// record fields, the heartbeat and its freshness.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApoStatus {
+    /// Whether this build ships the APO.
     pub shipped: bool,
+    /// The rest, present only in a build that ships it.
+    pub details: Option<ApoStatusDetails>,
+}
+
+/// The fields of [`ApoStatus`] when the APO ships.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApoStatusDetails {
+    /// COM/AudioEngine/DLL/context and at least one listed eligible endpoint.
+    pub registered: bool,
+    /// `EngineState\RemovedByUser = 1`.
+    pub removed_by_user: bool,
+    /// The reason code of entry 1, or `usable`.
+    pub state: String,
+    /// The render slot: always `efx` in 1.2.0.
+    pub render_slot: &'static str,
+    /// The build's default-on constant (`APO_DEFAULT_ON`).
+    pub default_on: bool,
+    /// `EngineState\RegisteredBy`, or `null` when absent/unreadable.
+    pub registered_by: Option<String>,
+    /// `EngineState\PendingRemoval = 1`.
+    pub pending_removal: bool,
+    /// The latest heartbeat, or `null` when none was read (or no snapshot yet).
+    pub heartbeat: Option<ApoHeartbeatStatus>,
+    /// Whether the snapshot's heartbeat is fresh (false without a snapshot).
+    pub fresh: bool,
+}
+
+/// The heartbeat fields of the status, named 1:1 as the 80-byte heartbeat of rev 4 carries them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApoHeartbeatStatus {
+    pub pid: u32,
+    pub lock_serial: u32,
+    pub mode: u32,
+    pub applied_generation: u32,
+    pub applied_major: u16,
+    pub applied_minor: u16,
+    /// `processing`, `pass_through`, `disengaged`, `unsupported_format`, `out_of_memory` or
+    /// `fxsound_endpoint`.
+    pub state: &'static str,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub frames_total: u64,
+    pub processed_frames: u64,
+    pub written_at: u64,
+    pub budget_left_frames: u64,
+}
+
+impl ApoHeartbeatStatus {
+    /// Map a decoded heartbeat to its status object.
+    #[must_use]
+    pub fn of(heartbeat: &crossfx_core::apo::ApoHeartbeat) -> Self {
+        use crossfx_core::apo::ApoAckState;
+        let state = match heartbeat.state {
+            ApoAckState::Processing => "processing",
+            ApoAckState::PassThrough => "pass_through",
+            ApoAckState::Disengaged => "disengaged",
+            ApoAckState::UnsupportedFormat => "unsupported_format",
+            ApoAckState::OutOfMemory => "out_of_memory",
+            ApoAckState::FxSoundEndpoint => "fxsound_endpoint",
+        };
+        Self {
+            pid: heartbeat.pid,
+            lock_serial: heartbeat.lock_serial,
+            mode: heartbeat.mode,
+            applied_generation: heartbeat.applied_generation,
+            applied_major: heartbeat.applied_major,
+            applied_minor: heartbeat.applied_minor,
+            state,
+            sample_rate: heartbeat.sample_rate,
+            channels: heartbeat.channels,
+            frames_total: heartbeat.frames_total,
+            processed_frames: heartbeat.processed_frames,
+            written_at: heartbeat.written_at,
+            budget_left_frames: heartbeat.budget_left_frames,
+        }
+    }
 }
 
 impl ApoStatus {
-    /// This build's: 1.1.0 has no APO (D33).
-    pub const THIS_BUILD: Self = Self { shipped: false };
+    /// This build's status for `app`: `{"shipped": false}` when [`crossfx_core::apo::APO_SHIPPED`]
+    /// is false; otherwise the resolver's facts, the helper's readable record and the latest
+    /// engine snapshot (no snapshot: `heartbeat = null`, `fresh = false`).
+    #[must_use]
+    pub fn of(app: &App) -> Self {
+        use crossfx_core::apo::{APO_DEFAULT_ON, APO_SHIPPED};
+        use crossfx_core::audio_mode::{Entry, Reason};
+        if !APO_SHIPPED {
+            return Self {
+                shipped: false,
+                details: None,
+            };
+        }
+        let resolution = app.audio_mode();
+        let (registered, removed_by_user, state, default_on) = match resolution {
+            Some(resolution) => {
+                let facts = resolution.facts.apo;
+                let reason = resolution.status(Entry::Apo).reason.map(Reason::code);
+                (
+                    facts.registered,
+                    facts.removed_by_user,
+                    reason.unwrap_or("usable").to_owned(),
+                    facts.default_on,
+                )
+            }
+            // Before the engine has first resolved: nothing registered yet on a shipping build.
+            None => (false, false, "not_set_up".to_owned(), APO_DEFAULT_ON),
+        };
+        let record = app.apo_record_info();
+        let snapshot = app.apo_snapshot();
+        let heartbeat = snapshot
+            .and_then(|snapshot| snapshot.heartbeat.as_ref())
+            .map(ApoHeartbeatStatus::of);
+        let fresh = snapshot.is_some_and(|snapshot| snapshot.fresh) && heartbeat.is_some();
+        Self {
+            shipped: true,
+            details: Some(ApoStatusDetails {
+                registered,
+                removed_by_user,
+                state,
+                render_slot: "efx",
+                default_on,
+                registered_by: record.registered_by.clone(),
+                pending_removal: record.pending_removal,
+                heartbeat,
+                fresh,
+            }),
+        }
+    }
+
+    /// The state word of the text `--status` line: the reason code or `usable`; `not_set_up`
+    /// before the resolver spoke; `not_in_this_version` for a build without the APO.
+    #[must_use]
+    pub fn state(&self) -> &str {
+        match (&self.shipped, &self.details) {
+            (true, Some(details)) => &details.state,
+            _ => "not_in_this_version",
+        }
+    }
+
+    /// The values compared for `--watch`: everything but `frames_total`, `processed_frames` and
+    /// the renewal-only `applied_generation`/`written_at`; the RT lease's budget is compared as
+    /// live or expired only (`budget_left_frames != 0`). The snapshot's other fields (`processing`,
+    /// `engaged`, `target`, `load_failed`) are part of the comparison too, so the stream hears
+    /// when the effect starts or stops processing even before the JSON object's fields move.
+    #[must_use]
+    pub(crate) fn watch_key(
+        &self,
+        snapshot: Option<&crossfx_core::apo::ApoStatusSnapshot>,
+    ) -> ApoWatchKey {
+        if !self.shipped {
+            return ApoWatchKey::NotShipped;
+        }
+        let Some(details) = &self.details else {
+            return ApoWatchKey::NotShipped;
+        };
+        ApoWatchKey::Shipped(Box::new(ApoWatchDetails {
+            registered: details.registered,
+            removed_by_user: details.removed_by_user,
+            state: details.state.clone(),
+            default_on: details.default_on,
+            registered_by: details.registered_by.clone(),
+            pending_removal: details.pending_removal,
+            fresh: details.fresh,
+            heartbeat: details
+                .heartbeat
+                .as_ref()
+                .map(|heartbeat| ApoWatchHeartbeat {
+                    pid: heartbeat.pid,
+                    lock_serial: heartbeat.lock_serial,
+                    mode: heartbeat.mode,
+                    applied_major: heartbeat.applied_major,
+                    applied_minor: heartbeat.applied_minor,
+                    state: heartbeat.state,
+                    sample_rate: heartbeat.sample_rate,
+                    channels: heartbeat.channels,
+                    budget_live: heartbeat.budget_left_frames != 0,
+                }),
+            processing: snapshot.is_some_and(|snapshot| snapshot.processing),
+            engaged: snapshot.is_some_and(|snapshot| snapshot.engaged),
+            target: snapshot.and_then(|snapshot| snapshot.target.clone()),
+            load_failed: snapshot.is_some_and(|snapshot| snapshot.load_failed),
+        }))
+    }
+
+    /// The status object's own fields for an event: shipped, and the details' fields in the
+    /// documented order when it ships.
+    #[must_use]
+    pub(crate) fn event_fields(&self) -> Vec<(&'static str, Value)> {
+        let Some(details) = &self.details else {
+            return vec![("shipped", Value::from(self.shipped))];
+        };
+        vec![
+            ("shipped", Value::from(self.shipped)),
+            ("registered", Value::from(details.registered)),
+            ("removed_by_user", Value::from(details.removed_by_user)),
+            ("state", Value::from(details.state.as_str())),
+            ("render_slot", Value::from(details.render_slot)),
+            ("default_on", Value::from(details.default_on)),
+            (
+                "registered_by",
+                details
+                    .registered_by
+                    .as_deref()
+                    .map_or(Value::Null, Value::from),
+            ),
+            ("pending_removal", Value::from(details.pending_removal)),
+            (
+                "heartbeat",
+                details.heartbeat.as_ref().map_or(Value::Null, |heartbeat| {
+                    serde_json::to_value(heartbeat).unwrap_or(Value::Null)
+                }),
+            ),
+            ("fresh", Value::from(details.fresh)),
+        ]
+    }
+}
+
+impl Serialize for ApoStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let Some(details) = &self.details else {
+            let mut map = serializer.serialize_map(Some(1))?;
+            map.serialize_entry("shipped", &self.shipped)?;
+            return map.end();
+        };
+        let mut map = serializer.serialize_map(Some(11))?;
+        map.serialize_entry("shipped", &self.shipped)?;
+        map.serialize_entry("registered", &details.registered)?;
+        map.serialize_entry("removed_by_user", &details.removed_by_user)?;
+        map.serialize_entry("state", &details.state)?;
+        map.serialize_entry("render_slot", &details.render_slot)?;
+        map.serialize_entry("default_on", &details.default_on)?;
+        map.serialize_entry("registered_by", &details.registered_by)?;
+        map.serialize_entry("pending_removal", &details.pending_removal)?;
+        map.serialize_entry("heartbeat", &details.heartbeat)?;
+        map.serialize_entry("fresh", &details.fresh)?;
+        map.end()
+    }
+}
+
+/// What `--watch` compares for the `apo` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ApoWatchKey {
+    /// A build without the APO: `{"shipped": false}` never changes.
+    NotShipped,
+    /// A shipping build: every field except the excluded ones.
+    Shipped(Box<ApoWatchDetails>),
+}
+
+/// The compared fields of a shipping build's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApoWatchDetails {
+    registered: bool,
+    removed_by_user: bool,
+    state: String,
+    default_on: bool,
+    registered_by: Option<String>,
+    pending_removal: bool,
+    fresh: bool,
+    heartbeat: Option<ApoWatchHeartbeat>,
+    processing: bool,
+    engaged: bool,
+    target: Option<String>,
+    load_failed: bool,
+}
+
+/// The compared fields of the heartbeat: presence, identity, state, format and whether the lease
+/// budget is live; not the moving frames, generation, timestamp or the exact budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApoWatchHeartbeat {
+    pid: u32,
+    lock_serial: u32,
+    mode: u32,
+    applied_major: u16,
+    applied_minor: u16,
+    state: &'static str,
+    sample_rate: u32,
+    channels: u32,
+    budget_live: bool,
 }
 
 /// The rates of the three rate modes.
@@ -2261,7 +2537,7 @@ pub fn status_document(app: &App) -> StatusDocument {
         audio_mode: app.audio_mode_status(),
         apo: crossfx_core::PLATFORM
             .audio_modes
-            .then_some(ApoStatus::THIS_BUILD),
+            .then(|| ApoStatus::of(app)),
         fxsound_driver: app
             .audio_mode()
             .filter(|_| crossfx_core::PLATFORM.audio_modes)
@@ -2461,20 +2737,15 @@ fn status_report_of(app: &App, doc: &StatusDocument) -> String {
     let _ = writeln!(out, "view: {}", doc.view);
     let _ = writeln!(out, "theme: {}", doc.theme);
     let _ = writeln!(out, "windows_parity: {}", doc.windows_parity);
-    // The sound mode (Windows, item 3.5): the entry CrossFX runs and the choice, and the APO,
-    // which is in development in 1.1.0. Linux has neither.
-    if let Some(apo) = doc.apo {
+    // The sound mode (Windows, item 3.5): the entry CrossFX runs and the choice, the APO's state
+    // word (rev 4 R4-D42). Linux has neither.
+    if let Some(apo) = &doc.apo {
         let mode = doc.audio_mode.as_ref().map_or_else(
             || format!("unknown ({})", app.settings().audio_mode.key()),
             AudioModeStatus::line,
         );
         let _ = writeln!(out, "audio_mode: {mode}");
-        let apo = if apo.shipped {
-            "shipped"
-        } else {
-            "in development"
-        };
-        let _ = writeln!(out, "apo: {apo}");
+        let _ = writeln!(out, "apo: {}", apo.state());
         // The FxSound driver and what stands in the lanes' way (the driver design §4.10).
         let driver = doc
             .fxsound_driver
@@ -5158,6 +5429,7 @@ mod tests {
             "windows_audio: skip",
             "virtual_device: skip",
             "audio_mode: skip",
+            "apo_registration: skip",
             "fxsound_driver: skip",
             "original_fxsound: skip",
             "third_party_notices: skip",
@@ -5171,8 +5443,8 @@ mod tests {
         }
         let report: Value =
             serde_json::from_str(&self_test_outcome(&env, true).stdout).expect("JSON");
-        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 18.
-        assert_eq!(report["checks"].as_array().map(Vec::len), Some(18));
+        // selftest's `on_windows_the_checks_come_in_a_fixed_order_with_stable_names` names all 19.
+        assert_eq!(report["checks"].as_array().map(Vec::len), Some(19));
     }
 
     #[cfg(target_os = "linux")]

@@ -35,6 +35,7 @@
 
 #![allow(unsafe_code)]
 
+pub mod apo_state;
 pub mod audio;
 pub mod autostart;
 #[cfg(test)]

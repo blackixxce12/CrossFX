@@ -140,6 +140,7 @@ use crossfx_ui::{
         settings::{NavIcons, SettingsAction, SettingsDialog, SettingsState},
     },
     layout,
+    modes::{APO_REMOVE_QUESTION, APO_REPAIR_QUESTION, APO_SETUP_QUESTION},
     state::{NoticeLink, PresetEntry},
     theme,
     views::ViewScratch,
@@ -1448,6 +1449,13 @@ enum Confirm {
     RestartWirePlumber,
     /// Whether CrossFX may ask GitHub for its newest version ([`App::update_question_due`]).
     UpdateCheck,
+    /// Entry 1's «Настроить…» / a click on its row while not set up: the APO's elevated helper
+    /// runs `register --restart-audio` after the answer (rev 4 R4-D42).
+    ApoSetUp,
+    /// Entry 1's «Восстановить» or «Запустить сейчас…»: the helper runs `repair --restart-audio`.
+    ApoRepair,
+    /// Entry 1's «Удалить APO…»: the engine disengages and the helper runs `remove --restart-audio`.
+    ApoRemove,
 }
 
 impl Confirm {
@@ -1460,6 +1468,9 @@ impl Confirm {
             Self::ResetPresets => tr(RESET_QUESTION),
             Self::RestartWirePlumber => tr(RESTART_WIREPLUMBER_QUESTION),
             Self::UpdateCheck => tr(UPDATE_QUESTION),
+            Self::ApoSetUp => tr(APO_SETUP_QUESTION),
+            Self::ApoRepair => tr(APO_REPAIR_QUESTION),
+            Self::ApoRemove => tr(APO_REMOVE_QUESTION),
         };
         self.question_from(ctx, &template)
     }
@@ -1469,9 +1480,12 @@ impl Confirm {
     fn question_from(&self, ctx: &egui::Context, template: &str) -> String {
         match self {
             Self::Delete { name, .. } => dialogs::message::message_with_name(ctx, template, name),
-            Self::ResetPresets | Self::RestartWirePlumber | Self::UpdateCheck => {
-                template.to_owned()
-            }
+            Self::ResetPresets
+            | Self::RestartWirePlumber
+            | Self::UpdateCheck
+            | Self::ApoSetUp
+            | Self::ApoRepair
+            | Self::ApoRemove => template.to_owned(),
         }
     }
 }
@@ -2288,6 +2302,20 @@ impl<'a> Shell<'a> {
                     self.confirm = Some(Confirm::RestartWirePlumber);
                     continue;
                 }
+                // The APO's actions ask first too (rev 4 R4-D42): the helper elevates and the
+                // audio service may restart. `answer` starts them on a Yes.
+                SettingsAction::ApoSetUp => {
+                    self.confirm = Some(Confirm::ApoSetUp);
+                    continue;
+                }
+                SettingsAction::ApoRepair => {
+                    self.confirm = Some(Confirm::ApoRepair);
+                    continue;
+                }
+                SettingsAction::ApoRemove => {
+                    self.confirm = Some(Confirm::ApoRemove);
+                    continue;
+                }
                 _ => {}
             }
             self.rt.app.handle_settings(action, state);
@@ -2351,11 +2379,17 @@ impl<'a> Shell<'a> {
                     log::info!("{name} is no longer the selected preset; not deleting it");
                 }
             }
-            Confirm::ResetPresets | Confirm::RestartWirePlumber => {
-                let action = if confirm == Confirm::ResetPresets {
-                    SettingsAction::ResetPresets
-                } else {
-                    SettingsAction::RestartWirePlumber
+            Confirm::ResetPresets
+            | Confirm::RestartWirePlumber
+            | Confirm::ApoSetUp
+            | Confirm::ApoRepair
+            | Confirm::ApoRemove => {
+                let action = match confirm {
+                    Confirm::ResetPresets => SettingsAction::ResetPresets,
+                    Confirm::RestartWirePlumber => SettingsAction::RestartWirePlumber,
+                    Confirm::ApoSetUp => SettingsAction::ApoSetUp,
+                    Confirm::ApoRepair => SettingsAction::ApoRepair,
+                    _ => SettingsAction::ApoRemove,
                 };
                 let open = self.settings.is_some();
                 let mut state = self
@@ -2652,8 +2686,12 @@ impl eframe::App for Shell<'_> {
         // docs), and this is for what nothing announces — a notice due to go, sound starting on a
         // device that was running already. Once a second, sooner when something is due.
         let mut interval = self.rt.pump_interval(Instant::now());
-        if self.rt.app.calibration_is_live() || self.rt.app.output_calibration_is_live() {
-            // Measured behind a minimised window too, which has no frames.
+        if self.rt.app.calibration_is_live()
+            || self.rt.app.output_calibration_is_live()
+            || self.rt.app.apo_busy()
+        {
+            // Measured behind a minimised window too, which has no frames; an APO helper run is
+            // polled for its finish on the tick.
             interval = interval.min(FRAME_INTERVAL);
         }
         ctx.request_repaint_after(interval);
@@ -4713,6 +4751,9 @@ mod confirmation_tests {
                     Confirm::ResetPresets,
                     Confirm::RestartWirePlumber,
                     Confirm::UpdateCheck,
+                    Confirm::ApoSetUp,
+                    Confirm::ApoRepair,
+                    Confirm::ApoRemove,
                 ]
                 .into_iter()
                 .chain(names.iter().map(|name| Confirm::Delete {
@@ -4724,6 +4765,9 @@ mod confirmation_tests {
                         Confirm::ResetPresets => RESET_QUESTION,
                         Confirm::RestartWirePlumber => RESTART_WIREPLUMBER_QUESTION,
                         Confirm::UpdateCheck => UPDATE_QUESTION,
+                        Confirm::ApoSetUp => APO_SETUP_QUESTION,
+                        Confirm::ApoRepair => APO_REPAIR_QUESTION,
+                        Confirm::ApoRemove => APO_REMOVE_QUESTION,
                     };
                     let question = confirm.question_from(ui.ctx(), &translate(key));
                     let galley =
@@ -4924,6 +4968,28 @@ mod confirmation_tests {
         );
         assert!(shell.settings.is_some(), "the pane stays open");
         assert!(!shell.settings.as_ref().is_some_and(|s| s.can_reset_presets));
+    }
+
+    #[test]
+    fn apo_actions_ask_first_and_keep_the_pane_open() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut rt = runtime(dir.path());
+        let mut shell = Shell::new(&mut rt, Palette::new(ThemeMode::Dark));
+        shell.open_settings();
+        for (action, confirm) in [
+            (SettingsAction::ApoSetUp, Confirm::ApoSetUp),
+            (SettingsAction::ApoRepair, Confirm::ApoRepair),
+            (SettingsAction::ApoRemove, Confirm::ApoRemove),
+        ] {
+            let mut state = shell.settings.take().expect("the pane is open");
+            let closed = shell.act_on_settings(std::slice::from_ref(&action), &mut state);
+            assert!(!closed);
+            shell.settings = Some(state);
+            assert_eq!(shell.confirm.as_ref(), Some(&confirm));
+            shell.answer(ConfirmChoice::No);
+            assert!(shell.confirm.is_none());
+            assert!(shell.settings.is_some(), "the pane stays open");
+        }
     }
 
     #[test]

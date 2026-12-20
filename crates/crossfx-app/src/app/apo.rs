@@ -1,0 +1,424 @@
+//! The controller's APO actions (rev 4 R4-D42): the elevated helper's commands, their bounded
+//! run, their exit-code notices and the refresh that follows.
+//!
+//! The window asks its confirmation first ([`crate::app::App::start_apo_set_up`] and the like are
+//! reached only after the user's Yes). The helper itself runs on a thread of its own through
+//! `ShellExecuteExW` with the `runas` verb, because an administrator prompt is modal to the
+//! caller and the window must stay responsive; the result comes back through a channel and is
+//! acted on in [`App::poll_apo_helper`] (`crate::app::App::poll_audio`). Tests replace the runner
+//! and the registry reader with seams of their own, so no test raises a prompt or writes HKCU.
+
+use std::time::Duration;
+
+use crossfx_core::AudioMode;
+use crossfx_core::messages::UiToAudio;
+use crossfx_ui::modes;
+
+use super::App;
+use super::words::Words;
+
+/// How long the window waits for the elevated helper's process before reporting a time-out.
+/// The helper's own watchdog ends a run after 120 s; this leaves it its margin.
+pub const APO_HELPER_TIMEOUT: Duration = Duration::from_secs(135);
+
+/// Delay before `remove` starts the helper after the engine was told to disengage, so that the
+/// audio thread has a moment to write its disengaged blob before the helper restarts the service.
+pub const APO_REMOVE_DISENGAGE_WAIT: Duration = Duration::from_millis(250);
+
+/// The helper verb the window asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApoCommand {
+    /// `register --record-id=<id> --restart-audio` (path E, explicit set-up).
+    Register,
+    /// `repair --restart-audio --record-id=<id>` (path E, restore / start now).
+    Repair,
+    /// `remove --restart-audio` («Удалить APO…»).
+    Remove,
+}
+
+impl ApoCommand {
+    /// The verb as the helper's command line spells it.
+    #[must_use]
+    pub const fn verb(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Repair => "repair",
+            Self::Remove => "remove",
+        }
+    }
+}
+
+/// One helper run: the verb, the run's journal id (for `register` and `repair`) and the user's
+/// confirmation of the brief sound stop (`--restart-audio`, always given from the window after
+/// its confirmation dialog).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApoHelperRequest {
+    /// The verb.
+    pub command: ApoCommand,
+    /// The run's `--record-id` for `register` and `repair`; never for `remove`.
+    pub record_id: Option<String>,
+    /// `--restart-audio` (the user confirmed the sound stop).
+    pub restart_audio: bool,
+}
+
+impl ApoHelperRequest {
+    /// A request for `command` with a fresh run id for the verbs that take one.
+    #[must_use]
+    pub fn new(command: ApoCommand) -> Self {
+        Self {
+            command,
+            record_id: matches!(command, ApoCommand::Register | ApoCommand::Repair)
+                .then(new_record_id),
+            restart_audio: true,
+        }
+    }
+
+    /// The arguments after the helper's path, in deterministic order: no `--dll`, no path, no
+    /// CLSID and no key (the helper's command line refuses them all).
+    #[must_use]
+    pub fn arguments(&self) -> Vec<String> {
+        let mut args = vec![self.command.verb().to_owned()];
+        match (self.command, &self.record_id) {
+            (ApoCommand::Register, Some(id)) => {
+                args.push(format!("--record-id={id}"));
+                if self.restart_audio {
+                    args.push("--restart-audio".to_owned());
+                }
+            }
+            (ApoCommand::Repair, Some(id)) => {
+                if self.restart_audio {
+                    args.push("--restart-audio".to_owned());
+                }
+                args.push(format!("--record-id={id}"));
+            }
+            (ApoCommand::Remove, _) => {
+                if self.restart_audio {
+                    args.push("--restart-audio".to_owned());
+                }
+            }
+            // A register/repair without an id never comes from `new`; keep the line valid anyway.
+            (_, None) => {
+                if self.restart_audio {
+                    args.push("--restart-audio".to_owned());
+                }
+            }
+        }
+        args
+    }
+
+    /// The arguments joined as `ShellExecuteExW`'s `lpParameters` takes them.
+    #[must_use]
+    pub fn parameters(&self) -> String {
+        self.arguments().join(" ")
+    }
+}
+
+/// A fresh journal run id: a GUID-shaped ASCII hex string with hyphens (the helper accepts
+/// optional braces, hex digits and hyphens only). Not a secret: it names one journal entry.
+#[must_use]
+pub fn new_record_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_nanos() as u64);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = u64::from(std::process::id());
+    // Mixed with a xorshift so two calls in one tick still differ in every field.
+    let mut seed = nanos ^ count.rotate_left(17) ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let next = |seed: &mut u64| {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    };
+    let a = next(&mut seed);
+    let b = next(&mut seed);
+    format!(
+        "{:08X}-{:04X}-{:04X}-{:04X}-{:012X}",
+        (a >> 32) as u32,
+        (a >> 16) as u16,
+        a as u16,
+        (b >> 48) as u16,
+        b & 0xFFFF_FFFF_FFFF
+    )
+}
+
+/// How the helper ended, mapped from its exit code (rev 4 R4-D41: 0 changed, 2 nothing to do,
+/// 10 refused, 11 DLL, 12 journal, 13 time limit, 20 failed) and from the shell's own errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApoHelperResult {
+    /// Exit 0: changed.
+    Changed,
+    /// Exit 2: nothing to do (already registered, or nothing registered).
+    Nothing,
+    /// The UAC prompt was cancelled (the shell's `ERROR_CANCELLED`, 1223).
+    Cancelled,
+    /// Exit 10: refused (not elevated, wrong place, Windows 10/ARM64/SAC, bad arguments).
+    Refused,
+    /// Any other non-zero helper exit code (11, 12, 13, 20, or an unexpected one).
+    Failed(u32),
+    /// The helper is not beside an installed CrossFX (the portable copy), or could not be
+    /// started for a reason other than a cancelled prompt.
+    Missing,
+    /// The helper did not exit within [`APO_HELPER_TIMEOUT`].
+    Timeout,
+}
+
+impl ApoHelperResult {
+    /// Whether the helper did what was asked (changed something or had nothing to do).
+    #[must_use]
+    pub const fn succeeded(&self) -> bool {
+        matches!(self, Self::Changed | Self::Nothing)
+    }
+}
+
+/// Map a helper process exit code to its result.
+#[must_use]
+pub const fn result_from_exit_code(code: i32) -> ApoHelperResult {
+    match code {
+        0 => ApoHelperResult::Changed,
+        2 => ApoHelperResult::Nothing,
+        1223 => ApoHelperResult::Cancelled,
+        10 => ApoHelperResult::Refused,
+        other => ApoHelperResult::Failed(if other < 0 { 1 } else { other as u32 }),
+    }
+}
+
+/// What a finished helper run asks the controller to do next, kept with the run while its
+/// thread works.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApoRun {
+    /// The verb run.
+    pub command: ApoCommand,
+    /// Set the saved choice to `apo` when the run succeeded (the set-up action and a click on
+    /// entry 1 while not set up).
+    pub select_on_success: bool,
+    /// For `remove`: whether the engine was told to disengage with a temporary mode, which is
+    /// restored after the helper finishes.
+    pub restore_engine_mode: bool,
+}
+
+/// The result of a thread's helper run, sent back to the controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApoRunResult {
+    /// The run that finished.
+    pub run: ApoRun,
+    /// How the helper ended.
+    pub result: ApoHelperResult,
+}
+
+impl App {
+    /// Whether the elevated helper is running now (the pane disables the APO actions).
+    #[must_use]
+    pub const fn apo_busy(&self) -> bool {
+        self.apo_busy
+    }
+
+    /// `--status --json`'s `apo.registered_by` and `apo.pending_removal`, read from the helper's
+    /// `EngineState` on Windows (a test's seam elsewhere).
+    pub(super) fn refresh_apo_record(&mut self) {
+        self.apo_record = (self.read_apo_record)();
+    }
+
+    /// Start `request` on a background thread. The runner is the machine's own or a test's seam;
+    /// one helper runs at a time.
+    pub(super) fn start_apo_run(&mut self, run: ApoRun, request: ApoHelperRequest) {
+        if self.apo_busy {
+            log::info!("an APO helper run is already in progress; not starting another");
+            return;
+        }
+        self.apo_busy = true;
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.apo_helper = Some(rx);
+        let runner = self.run_apo_helper;
+        let wait_before = (run.command == ApoCommand::Remove).then_some(APO_REMOVE_DISENGAGE_WAIT);
+        let spawned = std::thread::Builder::new()
+            .name("crossfx-apo-helper".to_owned())
+            .spawn(move || {
+                if let Some(wait) = wait_before {
+                    std::thread::sleep(wait);
+                }
+                let result = runner(request);
+                let _ = tx.send(ApoRunResult { run, result });
+            });
+        if let Err(error) = spawned {
+            log::warn!("the APO helper could not be started on a thread: {error}");
+            self.apo_helper = None;
+            self.apo_busy = false;
+            self.raise_notice(Words::new(modes::apo_missing_notice));
+        }
+    }
+
+    /// Entry 1's «Настроить…» (or its row clicked while not set up) after the confirmation: the
+    /// helper registers the APO with `--restart-audio`, and on success the saved choice becomes
+    /// `apo` (rev 4 R4-D42).
+    pub fn start_apo_set_up(&mut self) {
+        let request = ApoHelperRequest::new(ApoCommand::Register);
+        let run = ApoRun {
+            command: ApoCommand::Register,
+            select_on_success: true,
+            restore_engine_mode: false,
+        };
+        self.start_apo_run(run, request);
+    }
+
+    /// Entry 1's «Восстановить» / «Запустить сейчас…» after the confirmation: the helper repairs
+    /// the registration with `--restart-audio` (path E).
+    pub fn start_apo_repair(&mut self) {
+        let request = ApoHelperRequest::new(ApoCommand::Repair);
+        let run = ApoRun {
+            command: ApoCommand::Repair,
+            select_on_success: false,
+            restore_engine_mode: false,
+        };
+        self.start_apo_run(run, request);
+    }
+
+    /// Entry 1's «Удалить APO…» after the confirmation. First the engine is told to disengage the
+    /// APO and stay disengaged (`UiToAudio::DisengageApo`; the saved setting is not changed). The
+    /// helper's `remove --restart-audio` follows; after it `RefreshApo` re-reads the facts and
+    /// resolves the saved choice again. The saved choice stays as it was.
+    pub fn start_apo_remove(&mut self) {
+        self.send(UiToAudio::DisengageApo);
+        let saved = self.settings.audio_mode.chosen();
+        let restore_engine_mode = !saved.is_auto();
+        let request = ApoHelperRequest::new(ApoCommand::Remove);
+        let run = ApoRun {
+            command: ApoCommand::Remove,
+            select_on_success: false,
+            restore_engine_mode,
+        };
+        self.start_apo_run(run, request);
+    }
+
+    /// Take a finished helper run's result, when its thread has finished: notices, `RefreshApo`
+    /// and the choice that follows (called from [`App::poll_audio_at`]). Returns whether a run
+    /// finished this tick.
+    pub(super) fn poll_apo_helper(&mut self) -> bool {
+        let Some(rx) = &self.apo_helper else {
+            return false;
+        };
+        let finished = match rx.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                // The thread died without sending: nothing changed.
+                self.apo_helper = None;
+                self.apo_busy = false;
+                self.raise_notice(Words::new(|| modes::apo_failed_notice(1)));
+                return true;
+            }
+        };
+        self.apo_helper = None;
+        self.apo_busy = false;
+        self.refresh_apo_record();
+        log::info!(
+            "APO helper {} ended: {:?}",
+            finished.run.command.verb(),
+            finished.result
+        );
+        match &finished.result {
+            ApoHelperResult::Cancelled => {
+                self.raise_notice(Words::new(modes::apo_cancelled_notice));
+            }
+            ApoHelperResult::Missing => {
+                self.raise_notice(Words::new(modes::apo_missing_notice));
+            }
+            ApoHelperResult::Timeout => {
+                self.raise_notice(Words::new(modes::apo_timeout_notice));
+            }
+            ApoHelperResult::Refused => {
+                self.raise_notice(Words::new(|| modes::apo_failed_notice(10)));
+            }
+            ApoHelperResult::Failed(code) => {
+                let code = *code;
+                self.raise_notice(Words::new(move || modes::apo_failed_notice(code)));
+            }
+            ApoHelperResult::Changed | ApoHelperResult::Nothing => {}
+        }
+        // The engine re-probes the facts, clears its load verdict and resolves; the saved choice
+        // goes back for `remove` when the temporary engine-only mode had replaced it.
+        self.send(UiToAudio::RefreshApo);
+        if finished.result.succeeded() {
+            match finished.run.command {
+                ApoCommand::Register if finished.run.select_on_success => {
+                    self.set_audio_mode(AudioMode::Apo);
+                }
+                ApoCommand::Remove => {
+                    if finished.run.restore_engine_mode {
+                        self.send(UiToAudio::SetAudioMode(self.settings.audio_mode.clone()));
+                    }
+                    if self.apo_record.pending_removal {
+                        self.raise_notice(Words::new(modes::apo_removal_pending_notice));
+                    }
+                }
+                _ => {}
+            }
+        } else if finished.run.command == ApoCommand::Remove && finished.run.restore_engine_mode {
+            // A failed or cancelled removal leaves the effect where it was: put the saved mode
+            // back for the engine too.
+            self.send(UiToAudio::SetAudioMode(self.settings.audio_mode.clone()));
+        }
+        self.note_audio_mode();
+        self.note_apo();
+        true
+    }
+}
+
+/// What the controller reads from the helper's readable `EngineState` for the status object.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApoRecordInfo {
+    /// `RegisteredBy`: the run id that registered the APO, when present and not empty.
+    pub registered_by: Option<String>,
+    /// `PendingRemoval = 1`: phase 2 waits for a Windows restart.
+    pub pending_removal: bool,
+}
+
+/// The default registry reader: none (no facts) off Windows.
+#[must_use]
+pub fn no_apo_record() -> ApoRecordInfo {
+    ApoRecordInfo::default()
+}
+
+/// The registry reader a real run uses; a test's writer never reads the machine's `EngineState`.
+#[must_use]
+pub fn read_record_for(persist: bool) -> fn() -> ApoRecordInfo {
+    #[cfg(windows)]
+    {
+        if persist {
+            crate::win::apo_state::read_record
+        } else {
+            no_apo_record
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = persist;
+        no_apo_record
+    }
+}
+
+/// The helper runner a real run uses; a test's controller never starts an elevated process unless
+/// it installs a seam of its own.
+#[must_use]
+pub fn run_helper_for(persist: bool) -> fn(ApoHelperRequest) -> ApoHelperResult {
+    if persist { run_helper } else { fake_helper }
+}
+
+fn fake_helper(_request: ApoHelperRequest) -> ApoHelperResult {
+    ApoHelperResult::Missing
+}
+
+/// Run the elevated helper as the user's administrator token and wait for it, bounded by
+/// [`APO_HELPER_TIMEOUT`]. No test calls this: the app's test constructors replace it.
+#[cfg(windows)]
+pub fn run_helper(request: ApoHelperRequest) -> ApoHelperResult {
+    crate::win::apo_state::run_helper(request)
+}
+
+/// Off Windows there is no helper; the action is never offered, and a test seam is used instead.
+#[cfg(not(windows))]
+pub fn run_helper(_request: ApoHelperRequest) -> ApoHelperResult {
+    ApoHelperResult::Missing
+}
