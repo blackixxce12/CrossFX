@@ -816,9 +816,11 @@ pub(crate) trait System {
     /// The executable's file name of process `pid`, when it can be read (the probable-processor
     /// hint, [`coexist`]).
     fn process_name(&mut self, pid: u32) -> Option<String>;
-    /// The executables' file names of every running process, `None` when the list cannot be read:
-    /// how long a stand-aside for a program the user chose lasts ([`coexist`]).
-    fn running(&mut self) -> Option<Vec<String>>;
+    /// Those of `names` (executables' file names, compared without regard to case) that a process
+    /// of this session runs as, `None` when the process list cannot be read: how long a stand-aside
+    /// for a program the user chose lasts ([`coexist`]). Another user's process of that name — fast
+    /// user switching — does not count; one whose session cannot be read does ([`running_among`]).
+    fn running(&mut self, names: &[String]) -> Option<Vec<String>>;
     /// The executable of `pid` with its path, or `None` as above.
     fn process_path(&mut self, pid: u32) -> Option<String>;
     /// The master volume scalar of the playback endpoint `id` (`IAudioEndpointVolume`), only read:
@@ -1038,6 +1040,28 @@ impl Windows {
         }
         Ok(all)
     }
+}
+
+/// Those of `names` that one of `processes` (executable's file name, ID) runs as, in the session
+/// `own` ([`System::running`]); names compared without regard to case. Only a process whose name
+/// matches has its session read (`session_of`), and one whose session cannot be read counts, as
+/// does every one when `own` cannot: a stand-aside lasts rather than ends on what is not known.
+pub(crate) fn running_among<'a>(
+    names: &[String],
+    processes: impl Iterator<Item = (&'a str, u32)> + Clone,
+    own: Option<u32>,
+    mut session_of: impl FnMut(u32) -> Option<u32>,
+) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| {
+            processes.clone().any(|(exe, pid)| {
+                exe.eq_ignore_ascii_case(name)
+                    && own.is_none_or(|own| session_of(pid).is_none_or(|session| session == own))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 impl System for Windows {
@@ -1375,10 +1399,20 @@ impl System for Windows {
             .map(|name| name.to_string_lossy().into_owned())
     }
 
-    fn running(&mut self) -> Option<Vec<String>> {
+    fn running(&mut self, names: &[String]) -> Option<Vec<String>> {
         // The list is never empty but when the snapshot could not be taken.
         let processes = com::processes();
-        (!processes.is_empty()).then(|| processes.into_iter().map(|process| process.exe).collect())
+        if processes.is_empty() {
+            return None;
+        }
+        Some(running_among(
+            names,
+            processes
+                .iter()
+                .map(|process| (process.exe.as_str(), process.pid)),
+            com::session::session_of(std::process::id()),
+            com::session::session_of,
+        ))
     }
 
     fn process_path(&mut self, pid: u32) -> Option<String> {
@@ -1867,8 +1901,13 @@ pub(crate) struct Engine<S: System> {
     /// Who plays to both of the output lane's devices now ([`coexist`], N10).
     suspects: Vec<coexist::Suspect>,
     /// Since when the program the output lane stands aside for has played nothing to the real
-    /// device while others play to the FxSound device ([`coexist::Aside::Processor`], rule 5).
+    /// device while others could be heard on the FxSound device ([`coexist::Aside::Processor`],
+    /// rule 5).
     not_processing_since: Option<Instant>,
+    /// The program the user said to step aside for ([`UiToAudio::StepAsideFor`]) while that could
+    /// not be done — the output lane off the FxSound device, or aside already —: stood aside for at
+    /// the first look that can, for as long as it runs ([`coexist`]).
+    aside_asked: Option<String>,
     /// The programs the user took the processing back from ([`UiToAudio::ProcessAgain`]): not
     /// asked about again until they have closed.
     declined: Vec<String>,
@@ -2009,6 +2048,7 @@ impl<S: System> Engine<S> {
             browser_watch: None,
             suspects: Vec::new(),
             not_processing_since: None,
+            aside_asked: None,
             declined: Vec::new(),
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
@@ -3082,6 +3122,9 @@ impl<S: System> Engine<S> {
         if direction == DeviceDirection::Output {
             // The speakers' cable may be the microphone's now.
             self.lanes.input.needs_rules = self.lanes.input.enabled;
+            // A lane that is off stands aside for nobody: switched on again, it asks afresh rather
+            // than stand aside for whatever runs under that name by then (§4.7, `coexist`).
+            self.drop_step_aside("the output lane is off");
         }
         // What the lists show changed with what the lane stands on.
         self.list_dirty = true;
@@ -4389,7 +4432,11 @@ impl<S: System> Engine<S> {
             );
             self.stop_lane(direction, Stop::HandBack);
             // A stand-aside for another program was for the device the lane leaves: the fight and
-            // the processor were on it (§4.7, `coexist`). The new one is looked at afresh.
+            // the processor were on it (§4.7, `coexist`). The new one is looked at afresh, and a
+            // program stood aside for may be asked about again there.
+            if direction == DeviceDirection::Output {
+                self.drop_step_aside("the device it was for is gone");
+            }
             let lane = self.lanes.get_mut(direction);
             lane.fights.clear();
             if let Some(aside) = lane.aside.take() {
@@ -4427,8 +4474,12 @@ impl<S: System> Engine<S> {
         let selection = match selection {
             Ok(selection) => selection,
             Err(error) => {
-                // No device to play to or record from: whatever the lane holds goes back.
+                // No device to play to or record from: whatever the lane holds goes back, and the
+                // output lane stands aside for nobody — with a device again, it asks afresh.
                 self.stop_lane(direction, Stop::HandBack);
+                if direction == DeviceDirection::Output {
+                    self.drop_step_aside("there is no device to play to");
+                }
                 let lane = self.lanes.get_mut(direction);
                 lane.target = None;
                 lane.held = false;

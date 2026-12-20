@@ -627,8 +627,15 @@ impl System for Fake {
         self.names.get(&pid).cloned()
     }
 
-    fn running(&mut self) -> Option<Vec<String>> {
-        (!self.processes_unknown).then(|| self.names.values().cloned().collect())
+    fn running(&mut self, names: &[String]) -> Option<Vec<String>> {
+        (!self.processes_unknown).then(|| {
+            super::running_among(
+                names,
+                self.names.iter().map(|(pid, exe)| (exe.as_str(), *pid)),
+                Some(1),
+                |_| Some(1),
+            )
+        })
     }
 
     fn endpoint_scalar(&mut self, id: &str) -> Option<f32> {

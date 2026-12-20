@@ -46,17 +46,30 @@
 //!   it holds for as long as a process of that name runs ([`System::running`], the name compared
 //!   without regard to case) — not for as long as it plays, so that its pauses change nothing and
 //!   nothing is heard twice when its sound resumes. It ends, and CrossFX processes again and says
-//!   so ([`AudioToUi::StepAsideEnded`]), when the program has closed, or when other programs have
-//!   played to the FxSound device for [`NOT_PROCESSING_AFTER`] while it played nothing to the real
-//!   device (rule 5: it processes nothing, and nothing would be heard). Silence on the FxSound
-//!   device ends nothing. The user's "Process in CrossFX again" ([`UiToAudio::ProcessAgain`])
-//!   ends it too, and the program is then not asked about until it has closed.
+//!   so ([`AudioToUi::StepAsideEnded`]), when the program has closed, or when other programs could
+//!   be heard on the FxSound device — a session's own meter above [`AUDIBLE`] — for
+//!   [`NOT_PROCESSING_AFTER`] while it played nothing to the real device (rule 5: it processes
+//!   nothing, and nothing would be heard). Silence on the FxSound device ends nothing, nor does a
+//!   program that holds its stream open there and plays nothing (a game's menu, a voice chat). The
+//!   user's "Process in CrossFX again" ([`UiToAudio::ProcessAgain`]) ends it too, and the program
+//!   is then not asked about until it has closed. Only programs of this session count as running
+//!   ([`System::running`]): another user's of the same name keeps nothing up.
+//! - **What ends it without a word**: the output lane switched off, no real device left to play
+//!   to, or the lane leaving the FxSound device it was for (another endpoint, the cable). CrossFX
+//!   processes nothing then either, and once it processes on an FxSound device again the program
+//!   may be asked about afresh, never stood aside for by itself. Whether the program has closed is
+//!   looked at whatever the lane does, so that a program closed and started again is asked about.
+//! - **A word that cannot be acted on at once** — "Step aside" while the lane is off the FxSound
+//!   device, or stands aside already (the fight guard's, or for another program) — is kept, and
+//!   acted on at the first look that can, for as long as the program runs; the user's next word on
+//!   the lane (switching it off, say) drops it.
 
 use std::time::{Duration, Instant};
 
 use crossfx_core::DeviceDirection;
 use crossfx_core::messages::{AsideEnd, AudioToUi};
 
+use super::browsers::AUDIBLE;
 use super::endpoints::{self, VirtualKind};
 use super::{Engine, Stop, System};
 use crate::AudioError;
@@ -244,6 +257,7 @@ impl<S: System> Engine<S> {
             .is_some_and(|device| device.kind == VirtualKind::FxSound);
         if !on_fxsound {
             log::info!("output lane: not on the FxSound device; the stand-aside ends");
+            self.drop_step_aside("the lane is not on the FxSound device");
             self.lanes.output.aside = None;
             return false;
         }
@@ -376,12 +390,50 @@ impl<S: System> Engine<S> {
             Some(Aside::Processor(name)) => Some(name.clone()),
             _ => None,
         };
-        // One read of the process list for both, and only when one of them needs it.
-        let running = (standing.is_some() || !self.declined.is_empty())
-            .then(|| self.system.running())
+        // One read of the process list for all of them, and only when one needs it.
+        let wanted: Vec<String> = standing
+            .iter()
+            .chain(&self.aside_asked)
+            .chain(&self.declined)
+            .cloned()
+            .collect();
+        let running = (!wanted.is_empty())
+            .then(|| self.system.running(&wanted))
             .flatten();
+        let closed = |name: &str| {
+            running
+                .as_ref()
+                .is_some_and(|running| !running.iter().any(|exe| same(exe, name)))
+        };
         if let Some(running) = &running {
             self.forget_the_closed(running);
+        }
+        if let Some(name) = self.aside_asked.clone()
+            && closed(&name)
+        {
+            log::info!("{name} has closed before CrossFX could stand aside for it");
+            self.aside_asked = None;
+        }
+        // The program stood aside for has closed: whatever the lane does now, so that one closed
+        // and started again while the lane was off or had no device is asked about, not stood
+        // aside for (review y-2). Said only where CrossFX processes again on it.
+        if let Some(name) = &standing
+            && closed(name)
+        {
+            let lane = &self.lanes.output;
+            match lane
+                .virtual_device
+                .as_ref()
+                .filter(|device| device.kind == VirtualKind::FxSound && lane.enabled)
+                .filter(|_| lane.target.is_some())
+            {
+                Some(device) => {
+                    let device = device.name.clone();
+                    self.end_step_aside(name.clone(), device, AsideEnd::Closed);
+                }
+                None => self.drop_step_aside("it has closed"),
+            }
+            return;
         }
         let lane = &self.lanes.output;
         let (Some(device), Some(target)) = (
@@ -397,6 +449,14 @@ impl<S: System> Engine<S> {
             }
             return;
         };
+        // The user's word kept for when it could be acted on: now, as the lane is on the FxSound
+        // device and stands aside for nobody (the fight guard's over, say, or switched on again).
+        if lane.aside.is_none()
+            && let Some(name) = self.aside_asked.take()
+        {
+            self.stand_aside_now(name);
+            return;
+        }
         let runs = lane.stream.is_some();
         if !runs && standing.is_none() && self.suspects.is_empty() {
             return;
@@ -424,20 +484,19 @@ impl<S: System> Engine<S> {
             self.suspects.push(suspect);
         }
         if let Some(name) = standing {
-            if running
-                .as_ref()
-                .is_some_and(|running| !running.iter().any(|exe| same(exe, &name)))
-            {
-                self.end_step_aside(name, device_name, AsideEnd::Closed);
-                return;
-            }
-            // Rule 5: others play to the FxSound device, and the program puts nothing on the real
-            // device — for a while, not for a stream it opens anew.
-            let others = on_render.iter().any(|&pid| {
-                self.system
-                    .process_name(pid)
-                    .is_none_or(|exe| !same(&exe, &name))
-            });
+            // Rule 5: others can be heard on the FxSound device, and the program puts nothing on
+            // the real device — for a while, not for a stream it opens anew. A session held open
+            // in silence is nobody playing (review y-1).
+            let others = self
+                .system
+                .session_peaks(&render)
+                .into_iter()
+                .filter(|&(_, peak)| peak > AUDIBLE)
+                .any(|(pid, _)| {
+                    self.system
+                        .process_name(pid)
+                        .is_none_or(|exe| !same(&exe, &name))
+                });
             let it_plays = on_device.iter().any(|&pid| {
                 self.system
                     .process_name(pid)
@@ -556,11 +615,39 @@ impl<S: System> Engine<S> {
         self.notify(AudioToUi::StepAsideEnded { name, device, why });
     }
 
+    /// The stand-aside for a program, and a word for one kept for later, end without a word
+    /// (`why`): the output lane is off, has no device, or left the FxSound device it was for —
+    /// CrossFX processes nothing there either. The programs may be asked about afresh once the lane
+    /// processes on an FxSound device again (reviews y-2, y-3): never stood aside for by themselves.
+    pub(super) fn drop_step_aside(&mut self, why: &str) {
+        let standing = match &self.lanes.output.aside {
+            Some(Aside::Processor(name)) => Some(name.clone()),
+            _ => None,
+        };
+        let names: Vec<String> = standing
+            .iter()
+            .cloned()
+            .chain(self.aside_asked.take())
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        log::info!("output lane: {why}; CrossFX stands aside for none of {names:?} now");
+        if standing.is_some() {
+            self.lanes.output.aside = None;
+            self.not_processing_since = None;
+        }
+        self.hinted
+            .retain(|hinted| !names.iter().any(|name| hinted.eq_ignore_ascii_case(name)));
+    }
+
     /// The user's word on a probable processor: step aside for `name` (the notice's button), for
     /// as long as a process of that name runs. It joins the known-processors list for this run —
     /// the app keeps it in the settings — so that it is asked about at once next time. Nothing is
-    /// done while the output lane is not on an FxSound device, nor for a program that has closed
-    /// meanwhile, nor over the fight guard's stand-aside.
+    /// done for a program that has closed meanwhile. While the output lane is not on an FxSound
+    /// device, or stands aside already — the fight guard's, or for another program —, the word is
+    /// kept and acted on at the first look that can, for as long as the program runs (review y-5:
+    /// the application has taken the notice down, and a word dropped here would be lost).
     pub(super) fn step_aside_for(&mut self, name: String) {
         let name = name.trim().to_owned();
         if name.is_empty() {
@@ -579,20 +666,34 @@ impl<S: System> Engine<S> {
                 .virtual_device
                 .as_ref()
                 .is_some_and(|device| device.kind == VirtualKind::FxSound);
-        if !on_fxsound || lane.aside.is_some() {
-            log::info!("output lane: not on the FxSound device, or aside already: {name} waits");
+        if matches!(&lane.aside, Some(Aside::Processor(standing)) if same(standing, &name)) {
             return;
         }
         if self
             .system
-            .running()
-            .is_some_and(|running| !running.iter().any(|exe| same(exe, &name)))
+            .running(std::slice::from_ref(&name))
+            .is_some_and(|running| running.is_empty())
         {
             log::info!("{name} has closed meanwhile: CrossFX goes on processing");
             return;
         }
+        let lane = &self.lanes.output;
+        if !on_fxsound || lane.aside.is_some() {
+            log::info!(
+                "output lane: not on the FxSound device, or aside already: CrossFX stands aside \
+                 for {name} as soon as it can, while it runs"
+            );
+            self.aside_asked = Some(name);
+            return;
+        }
+        self.stand_aside_now(name);
+    }
+
+    /// Stand the output lane aside for `name` now, on the user's word ([`Self::step_aside_for`]).
+    fn stand_aside_now(&mut self, name: String) {
         log::warn!("output lane: CrossFX stands aside for {name} while it runs, as the user asked");
-        self.declined.retain(|declined| !same(declined, &name));
+        self.declined
+            .retain(|declined| !declined.eq_ignore_ascii_case(&name));
         self.not_processing_since = None;
         let lane = &mut self.lanes.output;
         lane.aside = Some(Aside::Processor(name));
