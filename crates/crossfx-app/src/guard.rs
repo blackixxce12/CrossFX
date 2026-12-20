@@ -159,6 +159,56 @@ pub fn quit_event_name(parent: u32) -> String {
     format!("Local\\CrossFX-guard-quit-{parent}")
 }
 
+/// The command line's flag with which the uninstallers run the repair once before they remove
+/// anything: `crossfx.exe --uninstalling`, alone, hidden from help as `--guard` is (the owner's
+/// «Деинсталлятор должен сам опускать устройство», 1.1.5).
+///
+/// A run that ended without lowering a real device the user had levelled — a power cut, a kill
+/// that took the guard with it — leaves it raised to the full level CrossFX gave it, and only the
+/// next start of CrossFX lowered it; after an uninstall there is none. So the setup program's
+/// uninstaller (`CurUninstallStepChanged`, after it has closed CrossFX and before the driver step)
+/// and the `.msi` (`UninstallRepair`, before `FxvadRemove` and `RemoveFiles`, as the user who
+/// uninstalls) run this, which does what the guard does after a crash: the start-up repair once
+/// (`crossfx_audio::wasapi_guard::repair_after_crash`, with the user's settings). A levelled device
+/// still where CrossFX left it goes down to where it was heard; one the user has moved since is the
+/// user's and stays; every default the claimed-defaults record names as CrossFX's goes back. With
+/// no window, no control pipe, no single instance and no guard of its own, and nothing while a
+/// CrossFX of this user answers on its pipe (it lowers its own as it closes) or while the original
+/// FxSound runs; it always exits with 0 and ends itself after [`UNINSTALLING_LIMIT`], as neither
+/// uninstaller limits how long it waits.
+pub const UNINSTALLING_FLAG: &str = "--uninstalling";
+
+/// The longest `--uninstalling` runs before it ends itself, whatever it is doing.
+pub const UNINSTALLING_LIMIT: Duration = Duration::from_secs(15);
+
+/// How long `--uninstalling` waits for the repair's lock ([`repair_lock_name`]) that a guard holds:
+/// the guard of the CrossFX the uninstaller has just closed, repairing the same files. Past it, the
+/// guard is doing the same repair, and `--uninstalling` leaves it to the guard.
+pub const UNINSTALLING_LOCK_WAIT: Duration = Duration::from_secs(8);
+
+/// How long a guard waits for the repair's lock that `--uninstalling` or another guard holds (the
+/// former ends itself within [`UNINSTALLING_LIMIT`]). Past it, the guard repairs without it, as it
+/// did before the lock.
+pub const GUARD_LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether `args` (the whole command line, the program first) is exactly the uninstallers' line:
+/// `crossfx.exe --uninstalling`. Anything else is an ordinary start, which the command line's own
+/// parser reads (and refuses an unknown `--uninstalling` on).
+#[must_use]
+pub fn uninstalling(args: &[OsString]) -> bool {
+    matches!(args, [_, flag] if flag == UNINSTALLING_FLAG)
+}
+
+/// The name of the lock that one repair of the user's files holds at a time: the guard's after a
+/// crash and `--uninstalling`'s, which would otherwise read and write `fxsound-level.toml` and
+/// `claimed-defaults.toml` together when an uninstaller closes a CrossFX whose guard then repairs.
+/// `Global\CrossFX-repair-<SID>`: one for the user's account across sessions, whatever session an
+/// uninstaller's process is given; made with a descriptor that lets only that account in.
+#[must_use]
+pub fn repair_lock_name(sid: &str) -> String {
+    format!("Global\\CrossFX-repair-{sid}")
+}
+
 /// What the guard knows when its parent has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {

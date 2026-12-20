@@ -573,7 +573,15 @@ while another program plays at the same time, and with "Like the original FxSoun
   files, its shortcuts, the start-up entry of the account that uninstalls and what CrossFX keeps
   for itself in `%LOCALAPPDATA%\CrossFX`, and keeps your settings in `%APPDATA%\CrossFX` and, in
   `%LOCALAPPDATA%\CrossFX`, the files that hold your own choices (the browser script's key, the
-  record of the default devices and the record of the levels CrossFX left on a device). The setup
+  record of the default devices and the record of the levels CrossFX left on a device). Before it
+  removes anything, it closes CrossFX and lowers a device you levelled with "Level" that CrossFX
+  could not lower itself (after a power cut, say) to the volume you heard it at, as CrossFX's next
+  start would have; a device whose volume you have changed since is left as it is. A device that
+  is not connected then (a monitor on HDMI or DisplayPort that is switched off, a USB DAC or a
+  dock that is unplugged) stays as it is: connect it before you uninstall. The setup program's
+  uninstaller reads the files of the account whose rights allowed the uninstall, so with another
+  administrator's account it lowers nothing; the `.msi` reads those of the account that started
+  the uninstall. The setup
   program asks whether to remove the driver as well; the `.msi` removes it without asking.
   **CrossFX removes the driver only if it installed it, and not while the original FxSound is
   installed.** If a program named `FxSound.exe` was running during the uninstall, the FxSound

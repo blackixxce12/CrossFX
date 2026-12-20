@@ -14,7 +14,7 @@
 //! in it is what tells the guard there is something to repair; the user's own cable defaults the
 //! record keeps besides are no claim.
 
-use super::{AudioError, StartOptions, com, level, original, record};
+use super::{AudioError, RepairRun, StartOptions, com, level, original, record};
 use crate::per_direction::PerDirection;
 
 /// Whether a run ended without handing back: CrossFX's record of the defaults it holds names an
@@ -39,6 +39,28 @@ pub fn original_fxsound_running() -> bool {
     original::find(&com::processes()).is_some()
 }
 
+/// What the start-up repair of the defaults came to ([`repair_after_crash`]): for the line the
+/// guard, or `crossfx.exe --uninstalling`, writes in its log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repaired {
+    /// The original FxSound runs: its defaults are its own, and nothing was touched.
+    OriginalRuns,
+    /// The endpoints cannot be read: nothing could be given back, nothing lowered.
+    EndpointsUnreadable,
+    /// The record named no endpoint and no levelled device left up (`record_holds_claims`): of
+    /// what a run leaves behind, nothing was recorded to give back or to lower. (A default the
+    /// repair itself found left on an FxSound endpoint by no program is given back all the same,
+    /// and the engine's own line says so.)
+    NothingRecorded,
+    /// The record named an endpoint or a levelled device left up, and names none now: given back
+    /// or lowered, or struck from the record as out of date (the engine's own lines say which).
+    Settled,
+    /// The record still names an endpoint or a levelled device left up after the repair: a default
+    /// with nowhere to go back to yet, or a device that could not be lowered (the engine's own
+    /// lines say which).
+    Unsettled,
+}
+
 /// Run the start-up repair of the defaults once (module docs), with the settings' `options` and
 /// their remembered default of each direction (`remembered`, the device each lane's default was on
 /// before CrossFX last took it; empty for none). Does nothing while the original FxSound runs: its
@@ -49,7 +71,16 @@ pub fn original_fxsound_running() -> bool {
 pub fn repair_after_crash(
     options: StartOptions,
     remembered: [String; 2],
-) -> Result<(), AudioError> {
+) -> Result<Repaired, AudioError> {
     let [output, input] = remembered;
-    super::repair_once(options, PerDirection { output, input })
+    let held = record_holds_claims();
+    Ok(
+        match super::repair_once(options, PerDirection { output, input })? {
+            RepairRun::OriginalRuns => Repaired::OriginalRuns,
+            RepairRun::EndpointsUnreadable => Repaired::EndpointsUnreadable,
+            RepairRun::Went if !held => Repaired::NothingRecorded,
+            RepairRun::Went if record_holds_claims() => Repaired::Unsettled,
+            RepairRun::Went => Repaired::Settled,
+        },
+    )
 }

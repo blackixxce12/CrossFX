@@ -202,6 +202,12 @@ fn main() -> eframe::Result<()> {
         crossfx_app::win::guard::init_log();
         std::process::exit(crossfx_app::win::guard::run(pid));
     }
+    // The uninstallers' repair (`--uninstalling`, 1.1.5): as the guard's, before anything else, with
+    // no instance, no window, no console, no control pipe and no guard of its own; always 0.
+    #[cfg(windows)]
+    if crossfx_app::guard::uninstalling(&std::env::args_os().collect::<Vec<_>>()) {
+        std::process::exit(crossfx_app::win::guard::run_uninstalling());
+    }
     // Before anything reads it: Windows says the desktop's language where Linux's session does.
     crossfx_app::platform::adopt_desktop_language();
     // Before anything prints: a GUI build started from a terminal prints there.

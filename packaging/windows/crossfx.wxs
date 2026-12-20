@@ -404,10 +404,12 @@
          holds, with the user's picks), fxvad-defaults-done.toml (the first defaults done) and
          fxsound-level.toml (the level CrossFX left on the FxSound device, 18.3, and, since 1.1.2,
          the real devices the user levelled with "Level": where each was heard, and whether a run
-         left it raised). The last is the only record by which a device left raised is lowered at
-         the next start, and the uninstall lowers nothing itself: after a run that ended without
-         lowering it (a power cut) it is kept for the next CrossFX, and it holds the user's choice
-         of levelling. Then the folder, only if that left it empty (rd without /s). As the setup
+         left it raised). The last is the record by which a device left raised is lowered: by
+         UninstallRepair below, which leaves it saying the device is down, and by the next start of
+         CrossFX where that could not (another account's files, a device unplugged then); it is
+         kept, as it holds the user's choice of levelling, and a reinstall finds a device the user
+         has moved since to be the user's. Then the folder, only if that left it empty (rd without
+         /s). As the setup
          program's usPostUninstall does (wave 5); not on a major upgrade, which keeps them all, and
          after InstallFinalize as ForgetAutostart, as the user. del and rd say nothing that
          matters when a file or the folder is not there: Return="ignore". -->
@@ -530,6 +532,30 @@
     </InstallExecuteSequence>
   <?endif?>
 <?endif?>
+
+    <!-- The repair before anything is removed (1.1.5; the owner's "the uninstaller lowers the
+         device itself"): [INSTALLFOLDER]crossfx.exe - -uninstalling, as the setup program's
+         uninstaller runs it (RepairBeforeUninstall in crossfx.iss). It does what the crash guard
+         does after a crash, once: a real device the user levelled with "Level" that a run left
+         raised (a power cut, a kill that took the guard with it) goes down to the level it was
+         heard at, unless the user has moved it since, and the default devices the claimed-defaults
+         record names as CrossFX's go back. As the user who uninstalls (Impersonate="yes"), whose
+         %LOCALAPPDATA% and %APPDATA% hold that user's record and settings; a volume needs no
+         administrator. On a real uninstall only, never on the old version's removal in a major
+         upgrade (its UPGRADINGPRODUCTCODE), whose CrossFX starts again over the same files. After
+         InstallValidate, whose Restart Manager closes a running CrossFX (one still running answers
+         on its pipe, and the program then does nothing: it lowers its own as it closes), and
+         before FxvadRemove and RemoveFiles, while crossfx.exe is still there. WixQuietExec writes
+         the program's lines into the installation log; it always exits with 0 and ends itself
+         within 15 seconds, and Return="ignore" lets the uninstall go on whatever comes of it. -->
+    <SetProperty Id="UninstallRepair" Sequence="execute" Before="UninstallRepair"
+                 Value="&quot;[INSTALLFOLDER]crossfx.exe&quot; --uninstalling" />
+    <CustomAction Id="UninstallRepair" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UninstallRepair" Before="FxvadRemove"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
 
     <!-- The removal, in every form (a build without the driver removes what an earlier build
          installed): on a real uninstall, never on the old version's removal in a major upgrade

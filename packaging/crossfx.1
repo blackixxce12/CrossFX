@@ -2444,7 +2444,23 @@ and what CrossFX keeps for this machine alone in
 and
 .I last\-panic.txt
 (above), and the notifications' icon. Uninstalling removes them all but the first
-three, which hold the user's own choices.
+four, which hold the user's own choices. Before it removes anything, the
+uninstaller (the setup program's and the
+.IR .msi 's
+alike) closes CrossFX and runs
+.BR "crossfx \-\-uninstalling" ,
+hidden, which does what the guard above does after a crash, once: a real device
+the user levelled with \(lqLevel\(rq that a run left raised (a power cut, a
+kill that took the guard with it) goes down to the level it was heard at,
+unless the user has moved it since, and the default devices CrossFX held go
+back. Nothing while the original FxSound runs; it ends itself within 15
+seconds. A device that is not connected then (a monitor on HDMI or DisplayPort
+that is switched off, a USB DAC or a dock that is unplugged) stays as it is.
+The setup program's uninstaller reads the files of the account whose rights
+allowed the uninstall, so with another administrator's account it lowers
+nothing; the
+.I .msi
+reads those of the account that started the uninstall.
 \(lqLaunch on system startup\(rq is the value
 .B CrossFX
 under

@@ -1030,6 +1030,98 @@ fn every_setup_program_runs_the_drivers_uninstall_step() {
     }
 }
 
+/// Both uninstallers lower what a run left raised before they remove anything (1.1.5; the owner's
+/// «Деинсталлятор должен сам опускать устройство»): `crossfx.exe --uninstalling`, the flag the
+/// program reads (`crossfx_app::guard::UNINSTALLING_FLAG`), in every form of each, the ones without
+/// the driver too. The setup program runs it in `usUninstall` after `CloseRunningProgram` and
+/// before `DriverUninstallStep`, from `{app}`, hidden, waiting for it and logging its lines and
+/// exit code; the `.msi` as a deferred WixQuietExec as the uninstalling user, never failing the
+/// uninstall, before `FxvadRemove` (itself before `RemoveFiles`), on a real uninstall only.
+#[test]
+fn the_uninstallers_lower_what_a_run_left_raised_before_removing_anything() {
+    let flag = crossfx_app::guard::UNINSTALLING_FLAG;
+    assert_eq!(flag, "--uninstalling");
+
+    let iss = text("crossfx.iss");
+    let common = outside_fxvad(&iss);
+    let repair = routine(&common, "procedure RepairBeforeUninstall;");
+    assert!(
+        repair.contains("Exe := ExpandConstant('{app}\\{#AppExeName}');"),
+        "{repair}"
+    );
+    assert_eq!(define(&iss, "AppExeName"), format!("{BINARY}.exe"));
+    assert!(
+        repair.contains(&format!(
+            "ExecAndCaptureOutput(Exe, '{flag}', ExpandConstant('{{app}}'), SW_HIDE,\n      ewWaitUntilTerminated, Code, Output)"
+        )),
+        "{repair}"
+    );
+    assert!(
+        repair
+            .contains("Log('crossfx.exe --uninstalling ended with exit code ' + IntToStr(Code));")
+    );
+    // Nothing of what it says decides anything: no Abort, no question, no exit of the uninstaller.
+    for never in ["Abort", "MsgBox", "RaiseException"] {
+        assert!(
+            !code_lines(repair).any(|line| line.contains(never)),
+            "RepairBeforeUninstall has {never}"
+        );
+    }
+    let step = &iss[iss.find("    usUninstall:").expect("usUninstall")..];
+    let step = &step[..step.find("    usPostUninstall:").expect("usPostUninstall")];
+    let at = |call: &str| {
+        step.find(call)
+            .unwrap_or_else(|| panic!("usUninstall has no {call}"))
+    };
+    assert!(
+        at("CloseRunningProgram;") < at("RepairBeforeUninstall;"),
+        "the repair runs before CrossFX is closed"
+    );
+    assert!(
+        at("RepairBeforeUninstall;") < at("DriverUninstallStep;"),
+        "the repair runs after the driver step"
+    );
+    assert_eq!(
+        iss.matches("RepairBeforeUninstall;").count(),
+        2,
+        "declared once, called once"
+    );
+
+    let wxs = text("crossfx.wxs");
+    let common = outside_wix_fxvad(&wxs);
+    let action = tag_with(&common, "CustomAction", "Id", "UninstallRepair");
+    assert_eq!(
+        attribute(action, "BinaryRef"),
+        Some("Wix4UtilCA_$(sys.BUILDARCHSHORT)")
+    );
+    assert_eq!(attribute(action, "DllEntry"), Some("WixQuietExec"));
+    assert_eq!(attribute(action, "Execute"), Some("deferred"));
+    assert_eq!(attribute(action, "Impersonate"), Some("yes"));
+    assert_eq!(attribute(action, "Return"), Some("ignore"));
+    let data = tag_with(&common, "SetProperty", "Id", "UninstallRepair");
+    assert_eq!(attribute(data, "Sequence"), Some("execute"));
+    assert_eq!(attribute(data, "Before"), Some("UninstallRepair"));
+    assert_eq!(
+        attribute(data, "Value"),
+        Some(format!("&quot;[INSTALLFOLDER]{BINARY}.exe&quot; {flag}").as_str())
+    );
+    let sequenced = tag_with(&common, "Custom", "Action", "UninstallRepair");
+    assert_eq!(attribute(sequenced, "Before"), Some("FxvadRemove"));
+    assert_eq!(
+        attribute(sequenced, "Condition"),
+        Some("REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE")
+    );
+    // FxvadRemove, which it goes before, goes before RemoveFiles in every form.
+    let removals: Vec<&str> = tags(&wxs, "Custom")
+        .into_iter()
+        .filter(|tag| attribute(tag, "Action") == Some("FxvadRemove"))
+        .collect();
+    assert!(!removals.is_empty());
+    for removal in removals {
+        assert_eq!(attribute(removal, "Before"), Some("RemoveFiles"));
+    }
+}
+
 /// The setup program's install side ends with the driver step and nothing after it: no `[Run]` row
 /// runs the helper, and no 1.1.0 text speaks of an APO (D25); the "not chosen" sentence is the
 /// cable's (OD29); Smart App Control is named as a limitation of the unsigned 1.x (section 3.4.6).
@@ -1587,9 +1679,10 @@ const LOCAL_REMOVED: [(&str, &str); 7] = [
 ];
 /// What stays: the files that record the user's own choices, and (review C, e15-1)
 /// `fxsound-level.toml`: since 1.1.2 its `levelled` table is the only record by which a real device
-/// that a run left raised (a power cut, a guard that ended with it) is lowered at the next start,
-/// and the user's choice of levelling. The uninstaller lowers nothing, so deleting the file would
-/// leave such a device up for good.
+/// that a run left raised (a power cut, a guard that ended with it) is lowered — by the
+/// uninstallers' `crossfx.exe --uninstalling` since 1.1.5, and by the next start where that could
+/// not (another account's files, a device unplugged then) — and the user's choice of levelling.
+/// Deleted, a reinstall would find no record of such a device and leave it up for good.
 const LOCAL_KEPT: [(&str, &str); 4] = [
     ("browser.toml", "crates/crossfx-app/src/browser/secrets.rs"),
     (

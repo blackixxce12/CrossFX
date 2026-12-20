@@ -36,8 +36,11 @@ fn a_killed_run_s_default_on_the_fxsound_device_goes_back_to_the_remembered_devi
             input: None,
         },
     );
-    h.engine
-        .repair_once(h.now, remembered(&headphones().id, ""));
+    assert_eq!(
+        h.engine
+            .repair_once(h.now, remembered(&headphones().id, "")),
+        RepairRun::Went
+    );
     assert_eq!(
         h.did(),
         every_role(OUT, &headphones().id),
@@ -335,7 +338,11 @@ fn nothing_is_given_back_while_the_original_runs_or_when_the_endpoints_cannot_be
         record.clone(),
     );
     h.fake().original = Some("FxSound.exe (process 12364)".to_owned());
-    h.engine.repair_once(h.now, remembered(&speakers().id, ""));
+    assert_eq!(
+        h.engine.repair_once(h.now, remembered(&speakers().id, "")),
+        RepairRun::OriginalRuns,
+        "and the guard's log says it was the original, not that defaults were given back"
+    );
     assert_eq!(h.did(), [], "the original's default is its own");
 
     let mut h = harness_recorded(
@@ -346,6 +353,9 @@ fn nothing_is_given_back_while_the_original_runs_or_when_the_endpoints_cannot_be
         record,
     );
     h.fake().service_gone = true;
-    h.engine.repair_once(h.now, remembered(&speakers().id, ""));
+    assert_eq!(
+        h.engine.repair_once(h.now, remembered(&speakers().id, "")),
+        RepairRun::EndpointsUnreadable
+    );
     assert_eq!(h.did(), []);
 }
