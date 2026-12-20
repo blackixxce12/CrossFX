@@ -53,7 +53,8 @@ on:
         type: string
         default: ''
       # Driver design rev 3, section 3.9 (D19): the setup program and the .msi with the driver,
-      # for the owner's checks. No apo input in 1.1.0 (D25).
+      # for the owner's checks. 1.2.0's APO files are in every x64 edition installer (R4-D43)
+      # and in neither the .zip nor a Linux package; there is no switch for them.
       driver:
         description: Both Windows installers carry FxSound LLC's driver
         required: false
@@ -567,10 +568,12 @@ jobs:
   # runtime linked in and refuses a binary whose --version is not Cargo.toml's version:
   #
   #   windows-lite        the binaries and the portable .zip (-Edition lite); never runs
-  #                       fetch-fxvad.ps1 and carries no driver, no driver licence and no helper.
+  #                       fetch-fxvad.ps1 and carries no driver, no driver licence, no driver or APO
+  #                       helper and no APO file (Assert-LiteZip, Assert-NoApoFiles).
   #                       Uploads package-windows-lite (the .zip) and windows-binaries.
   #   windows-installers  the setup program and the .msi from one stage (-Edition installers):
-  #                       the driver for both or neither. With it only in a tag's build whose
+  #                       both x64 installers carry crossfx-apo-setup.exe and crossfx_apo.dll.new
+  #                       (R4-D43) and the driver for both or neither. With it only in a tag's build whose
   #                       manifest says bundle = true, or in a workflow_dispatch run with the input
   #                       driver: true; a push or pull request never packs it. The catalog check
   #                       gates it (T-B9): fetch-fxvad.ps1 fails closed on any byte that differs,
@@ -618,7 +621,7 @@ jobs:
             .cargo-home/registry
             .cargo-home/git
             target
-          key: packages-windows-lite-${{ hashFiles('Cargo.lock') }}-1.100.1
+          key: packages-windows-lite-${{ hashFiles('Cargo.lock', 'apo/Cargo.lock') }}-1.100.1
           restore-keys: |
             packages-windows-lite-
 
@@ -634,7 +637,8 @@ jobs:
       - name: Build the portable .zip
         run: packaging\windows\build-windows.ps1 -Edition lite
 
-      # The .zip unpacked, its tree, crossfx.exe --version and --self-test --json.
+      # The .zip unpacked, its tree (no driver or APO file), crossfx.exe --version and
+      # --self-test --json.
       - name: Check it
         run: packaging\windows\smoke-test.ps1 -Edition lite
 
@@ -718,7 +722,7 @@ jobs:
             .cargo-home/registry
             .cargo-home/git
             target
-          key: packages-windows-installers-${{ hashFiles('Cargo.lock') }}-1.100.1
+          key: packages-windows-installers-${{ hashFiles('Cargo.lock', 'apo/Cargo.lock') }}-1.100.1
           restore-keys: |
             packages-windows-installers-
 
@@ -786,9 +790,12 @@ jobs:
           }
 
       # One stage, both installers; T-B2 to T-B10 inside: the stage against the catalog before
-      # ISCC and wix run (T-B9), the .msi's tables (T-B2, T-B4m, T-B7), the helper's and the custom
-      # actions' imports (T-B6), no FxSound artwork (T-B5), the crash-test marker nowhere (T-B10),
-      # and the .msi's administrative image (T-B3, T-B9's second half, T-B10 again).
+      # ISCC and wix run (T-B9), the .msi's tables (T-B2, T-B4m, T-B7), the two helpers' and the
+      # DLLs' imports (T-B6), the APO files in both x64 installers and absent from the stage
+      # (T-B7), no FxSound artwork (T-B5), the crash-test marker nowhere (T-B10), and the .msi's
+      # administrative image (T-B3, T-B9's second half, T-B10 again). build-windows.ps1 also
+      # builds the standalone apo/ workspace's crossfx_apo.dll and the root workspace's
+      # crossfx-apo-setup.exe (R4-D43).
       - name: Build the setup program and the .msi
         run: |
           $fxvad = Join-Path $env:RUNNER_TEMP 'fxvad'

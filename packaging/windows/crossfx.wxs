@@ -14,15 +14,19 @@
     IconFile     assets\windows\crossfx.ico, for Apps and Features
     HelperFile   target\release\crossfx-driver-setup.exe, the driver helper every form installs
                  (driver design rev 3, section 3.1 and C3), never staged: the .zip packs the stage
+    MsiActionsFile  target\release\crossfx_msi_actions.dll, the custom actions every form installs
+                 beside WiX's own: FxvadRunInit and FxvadRestartCheck (immediate), FxvadOutcomeEnsure
+                 (deferred), and in 1.2.0 ApoRunInit and ApoOutcomeInit (immediate), ApoUnhook
+                 (deferred): the .msi's APO actions (R4-D43), never in a .zip
+    ApoDllFile   target\release\crossfx_apo.dll, the render APO every x64 form installs as
+                 crossfx_apo.dll.new (R4-D43); never staged, never in the .zip or on ARM64
+    ApoHelperFile  target\release\crossfx-apo-setup.exe, the APO helper every x64 form installs;
+                 never staged, never in the .zip or on ARM64
 
   and, only in a build with FxSound LLC's driver (manifest.toml's bundle = true, or CI's opt-in;
   driver design rev 3, section 3.5):
 
     Fxvad=1             the driver-bearing form: the feature FxvadDriver and the driver's licences
-    MsiActionsFile      target\release\crossfx_msi_actions.dll, the three custom actions this form
-                        needs beside WiX's own: two immediate (the run's id and the restart) and
-                        one deferred (FxvadOutcomeEnsure, which records a driver step whose
-                        helper left no outcome as failed)
     DriverStageDir      the driver tree, staged apart from StageDir (which never holds drivers\):
                         <dir>\drivers\fxvad\{LICENSE,license.rtf,NOTICE.txt} and
                         <dir>\drivers\fxvad\x64\{fxvad.inf,fxvad.sys,fxvadntamd64.cat}, the INF
@@ -58,6 +62,15 @@
   <?ifndef HelperFile?>
     <?error HelperFile, the driver helper crossfx-driver-setup.exe, is in every form ?>
   <?endif?>
+  <?ifndef MsiActionsFile?>
+    <?error MsiActionsFile, crossfx_msi_actions.dll, is in every form (the APO actions need it) ?>
+  <?endif?>
+  <?ifndef ApoDllFile?>
+    <?error ApoDllFile, crossfx_apo.dll, is in every form (staged as crossfx_apo.dll.new) ?>
+  <?endif?>
+  <?ifndef ApoHelperFile?>
+    <?error ApoHelperFile, crossfx-apo-setup.exe, is in every form ?>
+  <?endif?>
   <?ifdef CiServerDriverTest?>
     <?ifndef Fxvad?>
       <?error CiServerDriverTest needs the driver-bearing form, Fxvad=1 ?>
@@ -70,9 +83,6 @@
     <?ifndef DriverStageDir?>
       <?error Fxvad=1 needs DriverStageDir, the driver tree staged apart ?>
     <?endif?>
-    <?ifndef MsiActionsFile?>
-      <?error Fxvad=1 needs MsiActionsFile, crossfx_msi_actions.dll ?>
-    <?endif?>
     <?ifdef DriverLicenceDir?>
       <?error DriverLicenceDir is for a build without the driver; this one takes them from DriverStageDir ?>
     <?endif?>
@@ -81,9 +91,6 @@
   <?else?>
     <?ifdef DriverStageDir?>
       <?error DriverStageDir without Fxvad=1 ?>
-    <?endif?>
-    <?ifdef MsiActionsFile?>
-      <?error MsiActionsFile without Fxvad=1: a build without the driver runs no driver install ?>
     <?endif?>
     <?define FxvadBundled = 0 ?>
     <?ifdef DriverLicenceDir?>
@@ -199,6 +206,8 @@
       <ComponentGroupRef Id="Program" />
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="EditionValues" />
+      <ComponentRef Id="ApoHelper" />
+      <ComponentRef Id="ApoDll" />
 <?ifdef FxvadLicences?>
       <ComponentGroupRef Id="FxvadLicences" />
 <?endif?>
@@ -315,11 +324,29 @@
       <UpgradeVersion OnlyDetect="yes" Minimum="0.0.0" Property="FXSOUNDINSTALLED" />
     </Upgrade>
 
+  <?endif?>
     <!-- WIX_NATIVE_MACHINE: the machine's native architecture, which an x64 package running
          under emulation on ARM64 cannot read from its own properties. Set after AppSearch, in both
-         sequences, before CostFinalize. -->
+         sequences, before CostFinalize; every form needs it for the APO's ARM64 condition. -->
     <util:QueryNativeMachine />
-<?endif?>
+
+    <!-- The APO's files (R4-D43, 1.2.0): fixed names crossfx-apo-setup.exe and crossfx_apo.dll.new
+         in Program Files\CrossFX on x64 only (no file and no action on ARM64: WIX_NATIVE_MACHINE
+         0xAA64 = 43620). Permanent="yes": Windows Installer never removes them, so an old version's
+         removal in a major upgrade cannot take the DLL before the new register repoints the
+         CLSID; the uninstaller's ApoUnhook action removes them after a successful unhook, with
+         restart-delete for a mapped DLL, and leaves them loadable when unhook fails (rev 4
+         review corrections, DLL lifecycle). -->
+    <Component Id="ApoHelper" Directory="INSTALLFOLDER"
+               Condition="WIX_NATIVE_MACHINE &lt;&gt; 43620" Permanent="yes">
+      <File Id="CrossFxApoSetup" Name="crossfx-apo-setup.exe"
+            Source="$(var.ApoHelperFile)" KeyPath="yes" />
+    </Component>
+    <Component Id="ApoDll" Directory="INSTALLFOLDER"
+               Condition="WIX_NATIVE_MACHINE &lt;&gt; 43620" Permanent="yes">
+      <File Id="CrossFxApoDll" Name="crossfx_apo.dll.new"
+            Source="$(var.ApoDllFile)" KeyPath="yes" />
+    </Component>
 
     <!-- The executable by name, because the shortcut and the launch at the end point at it; the
          rest of the staged tree (the licences and README.txt at its top, presets\) by wildcard,
@@ -438,6 +465,9 @@
          property holds its path in every run, where [#CrossFxDriverSetup] depends on the
          helper's component's action state, which is null in a Modify that leaves it alone
          (https://learn.microsoft.com/en-us/windows/win32/msi/formatted). -->
+    <!-- The custom actions' DLL, in every form: the driver's actions in a build with the driver,
+         and in 1.2.0 the APO's immediate and deferred actions in every form (R4-D43). -->
+    <Binary Id="CrossFxMsiActions" SourceFile="$(var.MsiActionsFile)" />
 <?ifdef Fxvad?>
     <!-- The install, in a build with the driver only (a build without it has no package to
          install from):
@@ -452,7 +482,6 @@
            3a, pb8); without a record it still adopts CrossFX's tagged device (row 4).
          And with Windows Installer's UserSID, the account the setup was run for, for the default
          devices the driver's arrival moves (D28; an empty UserSID is "no user"). -->
-    <Binary Id="CrossFxMsiActions" SourceFile="$(var.MsiActionsFile)" />
     <CustomAction Id="FxvadRunInit" BinaryRef="CrossFxMsiActions" DllEntry="FxvadRunInit"
                   Execute="immediate" Return="ignore" />
     <SetProperty Id="FxvadInstall" Action="SetFxvadInstallNew" Sequence="execute"
@@ -532,6 +561,83 @@
     </InstallExecuteSequence>
   <?endif?>
 <?endif?>
+
+    <!-- The APO's steps (R4-D43, 1.2.0), in every form (a build without the driver registers the
+         APO through the same helper when no working FxSound driver is there; the helper itself
+         decides from the driver outcome argument and PnP facts):
+         - ApoRunInit, immediate before InstallInitialize, sets this run's GUID (APORUNID), its start
+           (APORUNSTART) and the initial APODRIVEROUTCOME = not_run;
+         - ApoOutcomeInit, immediate after FxvadOutcomeEnsure (or after ApoRunInit in a build
+           without the driver), replaces APODRIVEROUTCOME with this run's FxvadOutcome code when
+           FxvadOutcomeTime >= APORUNSTART, else keeps not_run;
+         - ApoRegister, deferred as LocalSystem through WixQuietExec, runs the helper's register
+           verb with the from-installer, driver-outcome and record-id switches (the SetProperty
+           value below) after the driver step, never on uninstall and never on ARM64, Return
+           ignore;
+         - ApoRegisterRollback, rollback before it, runs the helper's unhook verb with the
+           record-id switch, undoing only what this run added (no restart), never on ARM64;
+         - ApoUnhook, deferred before FxvadRemove, runs the helper's unhook verb with the
+           restart-audio switch on a real uninstall only (never a major upgrade's old-version
+           removal) and removes the APO's files only after exit 0 or 2, with restart-delete for a
+           mapped DLL (ApoUnhook in crossfx_msi_actions.dll, which invokes the helper and removes
+           the files); on failure it leaves them loadable and the install still succeeds. All
+           ARM64 checks are WIX_NATIVE_MACHINE <> 0xAA64 (43620); no action runs there. -->
+    <CustomAction Id="ApoRunInit" BinaryRef="CrossFxMsiActions" DllEntry="ApoRunInit"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="ApoOutcomeInit" BinaryRef="CrossFxMsiActions" DllEntry="ApoOutcomeInit"
+                  Execute="immediate" Return="ignore" />
+    <CustomAction Id="ApoRegisterRollback" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="rollback" Impersonate="no" Return="ignore" />
+    <CustomAction Id="ApoRegister" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)"
+                  DllEntry="WixQuietExec" Execute="deferred" Impersonate="no" Return="ignore" />
+<?ifdef Fxvad?>
+    <SetProperty Id="ApoRegister" Action="SetApoRegister" Sequence="execute"
+                 After="ApoOutcomeInit"
+                 Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=[APODRIVEROUTCOME] --record-id [APORUNID]" />
+    <SetProperty Id="ApoRegisterRollback" Action="SetApoRegisterRollback" Sequence="execute"
+                 Before="ApoRegisterRollback"
+                 Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; unhook --record-id [APORUNID]" />
+    <InstallExecuteSequence>
+      <Custom Action="ApoRunInit" Before="InstallInitialize"
+              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+      <Custom Action="ApoOutcomeInit" After="FxvadOutcomeEnsure"
+              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+      <Custom Action="ApoRegisterRollback" Before="ApoRegister"
+              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID" />
+      <Custom Action="ApoRegister" After="SetApoRegister"
+              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+    </InstallExecuteSequence>
+<?else?>
+    <SetProperty Id="ApoRegister" Action="SetApoRegister" Sequence="execute"
+                 Before="ApoRegister"
+                 Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=[APODRIVEROUTCOME] --record-id [APORUNID]" />
+    <SetProperty Id="ApoRegisterRollback" Action="SetApoRegisterRollback" Sequence="execute"
+                 Before="ApoRegisterRollback"
+                 Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID"
+                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; unhook --record-id [APORUNID]" />
+    <InstallExecuteSequence>
+      <Custom Action="ApoRunInit" Before="InstallInitialize"
+              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+      <Custom Action="ApoOutcomeInit" After="ApoRunInit"
+              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+      <Custom Action="ApoRegisterRollback" Before="ApoRegister"
+              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID" />
+      <Custom Action="ApoRegister" Before="InstallFinalize"
+              Condition="NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+    </InstallExecuteSequence>
+<?endif?>
+    <SetProperty Id="ApoUnhook" Sequence="execute" Before="ApoUnhook"
+                 Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND WIX_NATIVE_MACHINE &lt;&gt; 43620"
+                 Value="&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; unhook --restart-audio" />
+    <CustomAction Id="ApoUnhook" BinaryRef="CrossFxMsiActions" DllEntry="ApoUnhook"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="ApoUnhook" Before="FxvadRemove"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND WIX_NATIVE_MACHINE &lt;&gt; 43620" />
+    </InstallExecuteSequence>
 
     <!-- The repair before anything is removed (1.1.5; the owner's "the uninstaller lowers the
          device itself"): [INSTALLFOLDER]crossfx.exe - -uninstalling, as the setup program's

@@ -91,6 +91,8 @@ $goodFiles = @(
     , @('fLicence', 'cLicence', 'LICENSE', 'INSTALLFOLDER')
     , @('fPreset', 'cPreset', '1.fac', 'dirFactsoft')
     , @('fHelper', 'cHelper', 'crossf~1.exe|crossfx-driver-setup.exe', 'INSTALLFOLDER')
+    , @('ApoHelper', 'cApoHelper', 'crossfx-apo-setup.exe', 'INSTALLFOLDER')
+    , @('ApoDll', 'cApoDll', 'crossfx_apo.dll.new', 'INSTALLFOLDER')
     , @('FxvadLicence', 'cFxLicence', 'LICENSE', 'FxvadFolder')
     , @('FxvadInf', 'cInf', 'fxvad.inf', 'FxvadPackageFolder')
 )
@@ -99,18 +101,23 @@ $goodFeatures = @(
     , @('CrossFX', 'cLicence')
     , @('CrossFX', 'cPreset')
     , @('CrossFX', 'cHelper')
+    , @('CrossFX', 'cApoHelper')
+    , @('CrossFX', 'cApoDll')
     , @('CrossFX', 'cFxLicence')
     , @('FxvadDriver', 'cInf')
 )
 $goodExpected = @{
     'crossfx.exe' = 'CrossFX'; 'license' = 'CrossFX'; 'presets\factsoft\1.fac' = 'CrossFX'
-    'crossfx-driver-setup.exe' = 'CrossFX'; 'drivers\fxvad\license' = 'CrossFX'; 'drivers\fxvad\x64\fxvad.inf' = 'FxvadDriver'
+    'crossfx-driver-setup.exe' = 'CrossFX'; 'crossfx-apo-setup.exe' = 'CrossFX'; 'crossfx_apo.dll.new' = 'CrossFX'
+    'drivers\fxvad\license' = 'CrossFX'; 'drivers\fxvad\x64\fxvad.inf' = 'FxvadDriver'
 }
 
 Test-Case 'T-B2 .msi: files by folder, name and feature pass' {
     $payload = ConvertTo-MsiPayload (New-Tables $goodFiles $goodFeatures)
-    if ($payload.Count -ne 6) { throw "payload has $($payload.Count) files" }
+    if ($payload.Count -ne 8) { throw "payload has $($payload.Count) files" }
     if ($payload['drivers\fxvad\x64\fxvad.inf'].Feature -ne 'FxvadDriver') { throw 'the INF is not in FxvadDriver' }
+    if ($payload['crossfx-apo-setup.exe'].Feature -ne 'CrossFX') { throw 'the APO helper is not in CrossFX' }
+    if ($payload['crossfx_apo.dll.new'].Feature -ne 'CrossFX') { throw 'the APO DLL is not in CrossFX' }
     if ($payload['presets\factsoft\1.fac'].Directory -ne 'dirFactsoft') { throw 'the preset is not in dirFactsoft' }
     Assert-MsiPayload 'fixture.msi' $payload $goodExpected
 }
@@ -143,10 +150,10 @@ Test-Case 'T-B2 .msi: a file outside CrossFX''s folder fails' {
 function New-Facts([switch]$Driver, [switch]$Ci) {
     $files = @($goodFiles | Where-Object { $Driver -or $_[0] -ne 'FxvadInf' })
     $features = @($goodFeatures | Where-Object { $Driver -or $_[1] -ne 'cInf' })
-    $binaries = @('Wix4UtilCA_X64', 'WixUI_Bmp_Banner')
-    $actions = @('ForgetAutostart', 'ForgetLocalFiles', 'FxvadRemove', 'FxvadForgetOutcome')
+    $binaries = @('Wix4UtilCA_X64', 'WixUI_Bmp_Banner', 'CrossFxMsiActions')
+    $actions = @('ForgetAutostart', 'ForgetLocalFiles', 'FxvadRemove', 'FxvadForgetOutcome',
+        'ApoRunInit', 'ApoOutcomeInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')
     if ($Driver) {
-        $binaries += 'CrossFxMsiActions'
         $actions += @('FxvadRunInit', 'FxvadInstall', 'FxvadInstallRollback', 'FxvadRestartCheck', 'FxvadOutcomeEnsure')
     }
     if ($Ci) {
@@ -174,10 +181,10 @@ Test-Case 'T-B4m: a published .msi with a CI-only action fails' {
 Test-Case 'T-B4m: CI''s server build without its actions fails' {
     Assert-Throws { Assert-MsiForm 'ci.msi' (New-Facts -Driver) $goodExpected -WithDriver -CiServer } 'T-B4m:' 'no CI-only action'
 }
-Test-Case 'T-B4m: the custom-action DLL in a .msi without the driver fails' {
+Test-Case 'T-B4m: every form carries the custom-action DLL' {
     $facts = New-Facts
-    $facts.Binaries = @($facts.Binaries) + 'CrossFxMsiActions'
-    Assert-Throws { Assert-MsiForm 'nodriver.msi' $facts $noDriverExpected } 'T-B4m:' 'has crossfx_msi_actions.dll'
+    $facts.Binaries = @($facts.Binaries | Where-Object { $_ -ne 'CrossFxMsiActions' })
+    Assert-Throws { Assert-MsiForm 'nodriver.msi' $facts $noDriverExpected } 'T-B4m:' 'lacks crossfx_msi_actions.dll'
 }
 Test-Case 'T-B4m: FxvadBundled other than the form''s fails' {
     $facts = New-Facts -Driver
@@ -189,12 +196,23 @@ Test-Case 'T-B2: the driver feature in a .msi without the driver fails' {
     $facts.Features = @('CrossFX', 'FxvadDriver')
     Assert-Throws { Assert-MsiForm 'nodriver.msi' $facts $noDriverExpected } 'T-B2:' 'features'
 }
-Test-Case 'T-B7: an APO action or binary fails' {
-    foreach ($item in @('ApoInstall', 'CrossFxApo', 'FxvadApoStep', 'APOREGISTER')) {
+Test-Case 'T-B7: every x64 form carries the APO files and actions, and no old action name is accepted' {
+    foreach ($missing in @('ApoRunInit', 'ApoOutcomeInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')) {
         $facts = New-Facts -Driver
-        $facts.Actions = @($facts.Actions) + $item
-        Assert-Throws { Assert-MsiForm 'driver.msi' $facts $goodExpected -WithDriver } 'T-B7:' $item
+        $facts.Actions = @($facts.Actions | Where-Object { $_ -ne $missing })
+        Assert-Throws { Assert-MsiForm 'driver.msi' $facts $goodExpected -WithDriver } 'T-B7:' $missing
     }
+    foreach ($old in @('ApoInstall', 'CrossFxApo', 'FxvadApoStep', 'APOREGISTER')) {
+        $facts = New-Facts -Driver
+        $facts.Actions = @($facts.Actions) + $old
+        Assert-Throws { Assert-MsiForm 'driver.msi' $facts $goodExpected -WithDriver } 'T-B7:' $old
+    }
+    $expected = $goodExpected.Clone()
+    $expected.Remove('crossfx_apo.dll.new')
+    Assert-Throws { Assert-MsiForm 'driver.msi' (New-Facts -Driver) $expected -WithDriver } 'T-B7:' 'crossfx_apo.dll.new'
+    $expected = $goodExpected.Clone()
+    $expected.Remove('crossfx-apo-setup.exe')
+    Assert-Throws { Assert-MsiForm 'driver.msi' (New-Facts -Driver) $expected -WithDriver } 'T-B7:' 'crossfx-apo-setup.exe'
 }
 Test-Case 'T-B7: no false alarm on words that only hold the letters' {
     $facts = New-Facts -Driver
@@ -212,19 +230,21 @@ Test-Case 'T-B2: an FxSound LLC installer tool in the payload fails' {
 
 # ---- T-B2 and T-B7 over names ----
 
-Test-Case 'T-B7: APO file names fail, other names pass' {
-    Assert-Throws { Assert-NoForeignFiles 'stage' @('crossfx_apo.dll') } 'T-B7:'
-    Assert-Throws { Assert-NoForeignFiles 'stage' @('x\crossfx-apo-setup.exe') } 'T-B7:'
+Test-Case 'T-B7: APO file names fail where they are not allowed, other names pass' {
+    foreach ($bad in @('crossfx_apo.dll', 'x\crossfx-apo-setup.exe', 'crossfx_apo.dll.new', 'crossfx_apo.dll.old')) {
+        Assert-Throws { Assert-NoApoFiles 'stage' @($bad) } 'T-B7:'
+    }
+    Assert-NoApoFiles 'installers' @('presets\BonusPresets\Apollo.fac', 'crossfx.exe', 'LICENSE', 'happy.toml')
+    Assert-NoForeignFiles 'stage' @('presets\BonusPresets\Apollo.fac', 'crossfx.exe', 'LICENSE', 'happy.toml')
     Assert-Throws { Assert-NoForeignFiles 'stage' @('fxdevcon64.exe') } 'T-B2:'
     Assert-Throws { Assert-NoForeignFiles 'stage' @('drivers/DfxInstall.exe') } 'T-B2:'
-    Assert-NoForeignFiles 'stage' @('presets\BonusPresets\Apollo.fac', 'crossfx.exe', 'LICENSE', 'happy.toml')
 }
 
 # ---- T-B2: the setup program's manifest ----
 
 $innoDir = Join-Path $WorkDir 'inno'
 [void](New-Item -ItemType Directory -Path $innoDir)
-$innoFiles = @('crossfx.exe', 'LICENSE', 'crossfx-driver-setup.exe') | ForEach-Object {
+$innoFiles = @('crossfx.exe', 'LICENSE', 'crossfx-driver-setup.exe', 'crossfx-apo-setup.exe', 'crossfx_apo.dll') | ForEach-Object {
     $p = Join-Path $innoDir $_
     [System.IO.File]::WriteAllText($p, "made-up $_")
     $p
@@ -297,6 +317,12 @@ Test-Case 'T-B4: the driver''s files, licence or helper in the .zip fail' {
 Test-Case 'T-B4: a missing or extra file fails' {
     Assert-Throws { Assert-LiteZip (New-Zip 'missing.zip' @($zipGood | Select-Object -Skip 1)) $zipBase $zipStage } 'T-B4:' 'not the stage'
     Assert-Throws { Assert-LiteZip (New-Zip 'extra.zip' ($zipGood + "$zipBase/extra.txt")) $zipBase $zipStage } 'T-B4:' 'not the stage'
+}
+Test-Case 'T-B7: the portable .zip never carries an APO file' {
+    foreach ($bad in @("$zipBase/crossfx_apo.dll", "$zipBase/crossfx_apo.dll.new", "$zipBase/crossfx_apo.dll.old", "$zipBase/crossfx-apo-setup.exe")) {
+        $zip = New-Zip "apo-$([Math]::Abs($bad.GetHashCode())).zip" ($zipGood + $bad)
+        Assert-Throws { Assert-LiteZip $zip $zipBase $zipStage } 'T-B7:'
+    }
 }
 
 # ---- T-B5: the artwork ----
@@ -516,6 +542,8 @@ $imgWork = Join-Path $WorkDir 'image'
 $imgStage = Join-Path $imgWork 'stage'
 $imgDriver = Join-Path $imgWork 'stage-driver'
 $imgHelper = Join-Path $imgWork 'crossfx-driver-setup.exe'
+$imgApoDll = Join-Path $imgWork 'crossfx_apo.dll'
+$imgApoHelper = Join-Path $imgWork 'crossfx-apo-setup.exe'
 $imgNotice = Join-Path $imgWork 'NOTICE.txt'
 foreach ($p in @("$imgStage\presets\Factsoft", "$imgDriver\drivers\fxvad\x64")) { [void](New-Item -ItemType Directory -Path $p -Force) }
 $imgFiles = @{
@@ -523,13 +551,15 @@ $imgFiles = @{
     "$imgDriver\drivers\fxvad\LICENSE" = 'made-up driver licence'; "$imgDriver\drivers\fxvad\license.rtf" = 'made-up rtf'
     "$imgDriver\drivers\fxvad\NOTICE.txt" = 'made-up notice'; "$imgDriver\drivers\fxvad\x64\fxvad.inf" = "made-up`r`ninf"
     "$imgDriver\drivers\fxvad\x64\fxvad.sys" = 'made-up sys'; "$imgDriver\drivers\fxvad\x64\fxvadntamd64.cat" = 'made-up cat'
-    $imgHelper = 'made-up helper'; $imgNotice = 'made-up notice'
+    $imgHelper = 'made-up helper'; $imgApoDll = 'made-up apo dll'; $imgApoHelper = 'made-up apo helper'; $imgNotice = 'made-up notice'
 }
 foreach ($k in $imgFiles.Keys) { [System.IO.File]::WriteAllText($k, $imgFiles[$k]) }
 function Get-ImageExpectation([switch]$Package, [switch]$NoDriver) {
     $e = @{}
     foreach ($entry in (Get-FolderFiles $imgStage).GetEnumerator()) { $e[$entry.Key] = $entry.Value.Path }
     $e['crossfx-driver-setup.exe'] = $imgHelper
+    $e['crossfx_apo.dll.new'] = $imgApoDll
+    $e['crossfx-apo-setup.exe'] = $imgApoHelper
     if (-not $NoDriver) {
         foreach ($entry in (Get-FolderFiles $imgDriver).GetEnumerator()) {
             if ($Package -or -not $entry.Key.StartsWith('drivers\fxvad\x64\')) { $e[$entry.Key] = $entry.Value.Path }
@@ -621,16 +651,14 @@ Test-Case 'T-B3: NOTICE.txt other than the repository''s fails; T-B9: the placed
     $refuse = { param($folder, $what) throw 'T-B9: fetch-fxvad.ps1 -CheckDir rejects the made-up catalog' }
     Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $refuse } 'T-B9:'
 }
-Test-Case 'T-B7: an APO''s file in the image fails' {
+Test-Case 'T-B7: the image must carry the APO files in its expected set, and no unexpected APO copy' {
     $e = Get-ImageExpectation -Package
-    $apo = Join-Path $imgStage 'crossfx_apo.dll'
-    [System.IO.File]::WriteAllText($apo, 'made-up')
-    try {
-        $e2 = Get-ImageExpectation -Package
-        Assert-Throws { Invoke-MsiImageCheck (New-Image 'apo' $e2) $msiLeaf (New-ImageTables $e2) $e2 -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B7:'
-    } finally {
-        Remove-Item -LiteralPath $apo
-    }
+    $without = $e.Clone()
+    $without.Remove('crossfx_apo.dll.new')
+    Assert-Throws { Invoke-MsiImageCheck (New-Image 'apo-missing-expected' $e) $msiLeaf (New-ImageTables $e) $without -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B7:' 'crossfx_apo.dll.new'
+    $img = New-Image 'apo-extra' $e
+    [System.IO.File]::WriteAllText((Join-Path $img 'PFiles64\CrossFX\crossfx_apo.dll.old'), 'made-up')
+    Assert-Throws { Invoke-MsiImageCheck $img $msiLeaf (New-ImageTables $e) $e -Driver 'all' -noticeSource $imgNotice -CheckPlaced $recordPlaced } 'T-B3:' 'unexpected crossfx_apo.dll.old'
 }
 Test-Case 'T-B3: an image named by its 8.3 path checks the same' {
     $e = Get-ImageExpectation -Package
@@ -657,11 +685,11 @@ Test-Case 'T-B3: check-msi-image.ps1 stops before anything outside CI unless -Fr
     $saved = $env:GITHUB_ACTIONS
     try {
         $env:GITHUB_ACTIONS = $null
-        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $script -Msi 'none.msi' -ImageDir (Join-Path $imgWork 'never') -StageDir $imgStage -HelperFile $imgHelper 2>&1 | Out-String
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $script -Msi 'none.msi' -ImageDir (Join-Path $imgWork 'never') -StageDir $imgStage -HelperFile $imgHelper -ApoDllFile $imgApoDll -ApoHelperFile $imgApoHelper 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0 -or $out -notmatch 'GitHub-hosted runner only') { throw "not refused: $out" }
         if (Test-Path -LiteralPath (Join-Path $imgWork 'never')) { throw 'the refused run made the image folder' }
         $env:GITHUB_ACTIONS = 'true'
-        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $script -Msi 'none.msi' -ImageDir $imgWork -FromImage -StageDir $imgStage -HelperFile $imgHelper -DriverStageDir $imgDriver 2>&1 | Out-String
+        $out = & powershell -NoProfile -ExecutionPolicy Bypass -File $script -Msi 'none.msi' -ImageDir $imgWork -FromImage -StageDir $imgStage -HelperFile $imgHelper -ApoDllFile $imgApoDll -ApoHelperFile $imgApoHelper -DriverStageDir $imgDriver 2>&1 | Out-String
         if ($LASTEXITCODE -eq 0 -or $out -notmatch 'CI makes the administrative image itself') { throw "not refused in CI: $out" }
     } finally {
         $env:GITHUB_ACTIONS = $saved
@@ -1274,6 +1302,71 @@ Test-Case 'driver-legs.ps1 reads files only through the shared reads' {
                 $node.Member.Value -match '^(ReadAllText|ReadAllLines|ReadAllBytes|ReadLines|OpenRead|OpenText)$'
             }, $true) | ForEach-Object { "line $($_.Extent.StartLineNumber): $($_.Extent.Text)" })
     if ($calls.Count -gt 0) { throw "driver-legs.ps1 reads a file sharing it for reading only: $($calls -join '; ')" }
+}
+
+# ---- the APO release gate record (R4-D45; SEC-13/TECH-20) ----
+
+$gatePath = Join-Path $here 'apo\release-gate.toml'
+$gateText = [System.IO.File]::ReadAllText($gatePath)
+function Write-GateFixture([string]$name, [string]$text) {
+    $path = Join-Path $WorkDir "gate-$name.toml"
+    [System.IO.File]::WriteAllText($path, $text)
+    return $path
+}
+Test-Case 'APO gate: the repository record has the 1.2.0 schema, pending rows pass a local build and refuse a release' {
+    $g = Read-ApoReleaseGate $gatePath
+    if (-not ($g.DefaultOn -is [bool]) -or $g.Checks.Count -ne 7) { throw "schema: $($g.Checks.Count) rows" }
+    if (Get-ApoReleaseGateProblem $g) { throw 'non-release schema check refused a pending record' }
+    if (-not (Get-ApoReleaseGateProblem $g -Release)) { throw 'a pending record admits a release' }
+    if (Get-ApoGateRefusal $gatePath $root) { throw 'a local build is refused with a pending record' }
+    $refusal = Get-ApoGateRefusal $gatePath $root -ReleaseBuild
+    if (-not $refusal -or $refusal -notmatch "P1'" -or $refusal -notmatch 'L11') { throw "release refusal: $refusal" }
+}
+Test-Case 'APO gate: a passed record admits a release, and P10, L11 and default_on are held to the rule' {
+    $passed = $gateText.Replace('result = "pending"', 'result = "passed"').Replace('attempts = 0', 'attempts = 1').Replace('credited = 0', 'credited = 1')
+    $path = Write-GateFixture 'passed' $passed
+    $g = Read-ApoReleaseGate $path
+    if (Get-ApoReleaseGateProblem $g -Release) { throw "passed record refused: $(Get-ApoReleaseGateProblem $g -Release)" }
+    if ((Get-ApoGateRefusal $path $root -ReleaseBuild) -and (Get-ApoBuildConstants $root).APO_DEFAULT_ON) { throw "passed record refused by the constants check" }
+    # P10 counted failure and no credited attempt.
+    $fail = Read-ApoReleaseGate (Write-GateFixture 'p10fail' $passed.Replace('failures = 0', 'failures = 1'))
+    $p = Get-ApoReleaseGateProblem $fail -Release
+    if (-not $p -or $p -notmatch 'counted 1 failure') { throw "P10 failure: $p" }
+    $nocredit = Read-ApoReleaseGate (Write-GateFixture 'p10nocredit' $passed.Replace('credited = 1', 'credited = 0'))
+    $p = Get-ApoReleaseGateProblem $nocredit -Release
+    if (-not $p -or $p -notmatch 'no credited attempt') { throw "P10 credit: $p" }
+    # L11 pending / failed with the wrong default_on.
+    $l11pending = Read-ApoReleaseGate (Write-GateFixture 'l11pending' ($passed -replace 'id = "L11"\r?\nresult = "passed"', "id = `"L11`"`nresult = `"pending`""))
+    $p = Get-ApoReleaseGateProblem $l11pending -Release
+    if (-not $p -or $p -notmatch 'L11 is pending') { throw "L11 pending: $p" }
+    $l11failed = Read-ApoReleaseGate (Write-GateFixture 'l11failed' ($passed -replace 'id = "L11"\r?\nresult = "passed"', "id = `"L11`"`nresult = `"failed`""))
+    $p = Get-ApoReleaseGateProblem $l11failed -Release
+    if (-not $p -or $p -notmatch 'L11 failed but default_on is true') { throw "L11 failed: $p" }
+    $l11failedOff = Read-ApoReleaseGate (Write-GateFixture 'l11failedoff' (($passed -replace 'id = "L11"\r?\nresult = "passed"', "id = `"L11`"`nresult = `"failed`"") -replace 'default_on = true', 'default_on = false'))
+    if (Get-ApoReleaseGateProblem $l11failedOff -Release) { throw 'L11 failed with default_on false must admit the explicit-choice release' }
+    # A shipped row pending.
+    $p11 = Read-ApoReleaseGate (Write-GateFixture 'p11pending' ($passed -replace 'id = "P11''"\r?\nresult = "passed"', "id = `"P11'`"`nresult = `"pending`""))
+    $p = Get-ApoReleaseGateProblem $p11 -Release
+    if (-not $p -or $p -notmatch "P11' is pending") { throw "P11 pending: $p" }
+}
+Test-Case 'APO gate: the parser is strict about keys, ids, evidence paths and P10 counters' {
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-key' ($gateText.Replace('schema = 1', "schema = 1`nunknown = 1"))) } '' 'unknown top-level key'
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-result' ($gateText.Replace('result = "pending"', 'result = "maybe"'))) } '' 'result'
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-evidence' ($gateText.Replace("crossfx-research\v1.2\e1b\P1-load-and-process", 'elsewhere\P1'))) } '' 'evidence'
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-max' ($gateText.Replace('max_attempts = 3', 'max_attempts = 4'))) } '' 'max_attempts'
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'missing-row' ($gateText -replace '(?ms)\[\[check\]\]\r?\nid = "P4''".*?(?=\[\[check\]\])', '')) } '' 'rows'
+    Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'duplicate-row' ($gateText.Replace("[[check]]`nid = `"P5'`"", "[[check]]`nid = `"P1'`""))) } '' 'twice'
+    $badDefaults = Write-GateFixture 'bad-default' ($gateText.Replace('default_on = true', 'default_on = yes'))
+    Assert-Throws { Read-ApoReleaseGate $badDefaults } '' 'unsupported value'
+}
+Test-Case 'APO gate: the build constants and the helper version read from the sources' {
+    $c = Get-ApoBuildConstants $root
+    if ($c.APO_SHIPPED -isnot [bool] -or $c.APO_DEFAULT_ON -isnot [bool]) { throw 'constants are not booleans' }
+    if ((Get-ApoSetupDelayLoaded $root) -join ',' -ne 'cfgmgr32.dll,wtsapi32.dll') { throw 'APO helper delay-loaded list' }
+    if (Get-ApoHelperVersionProblem 'crossfx-apo-setup 1.2.0' '1.2.0') { throw 'the APO helper version is refused' }
+    foreach ($bad in @('CrossFX 1.2.0', 'crossfx-apo-setup 1.1.5', 'crossfx-apo-setup')) {
+        if (-not (Get-ApoHelperVersionProblem $bad '1.2.0')) { throw "$bad accepted" }
+    }
 }
 
 Write-Output ''

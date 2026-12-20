@@ -916,7 +916,10 @@ fn disengage_apo_suspends_until_refresh_apo() {
     );
     assert!(!h.engine.apo_session.engaged);
     assert!(h.engine.apo_suspended);
-    assert_eq!(h.engine.mode.as_ref().and_then(|m| m.effective), Some(Entry::Apo));
+    assert_eq!(
+        h.engine.mode.as_ref().and_then(|m| m.effective),
+        Some(Entry::Apo)
+    );
     // While the remove helper runs, neither the 33 ms beat nor a resolution change re-engages.
     h.tick(Duration::from_millis(500));
     assert!(!h.engine.apo_session.engaged);

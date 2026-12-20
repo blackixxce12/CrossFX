@@ -522,7 +522,8 @@ in
 .IR settings.toml ).
 .B auto
 (the default) chooses: the FxSound driver CrossFX's setup installed, else an
-FxSound driver another program installed, else a virtual cable.
+FxSound driver another program installed, else CrossFX's APO on Windows 11 when
+it is usable and chosen by default, else a virtual cable.
 .B cable
 is a virtual cable,
 .B fxsound\-crossfx
@@ -530,15 +531,18 @@ the FxSound driver installed by CrossFX and
 .B fxsound\-other
 one installed separately (by the original FxSound).
 .B apo
-is CrossFX's own effect in Windows' audio engine, in development for CrossFX
-1.2: it is accepted and saved, CrossFX runs as
-.B auto
-without it, and standard error says which mode it uses instead. A chosen mode
+is CrossFX's own render effect in Windows' audio engine (Windows 11 x64; the
+setup program or .msi on x64 carries it): the choice is accepted and saved, and
+no elevation is raised from the command line. Set-up and removal are done from
+Settings \(-> Experimental \(-> Audio mode by confirmation (Set up..., Restore,
+Start now..., Remove APO...), which asks for administrator rights. A chosen mode
 that cannot run stays chosen and comes back when it can; meanwhile CrossFX runs
 .B auto
-without it and the window says why. The mode in use is
+without it, the window says why, and for an unavailable
+.B apo
+standard error says which mode CrossFX uses instead. The mode in use is the
 .B audio_mode
-in
+object of
 .BR \-\-status .
 On Linux, which has no sound modes, the choice is saved with a note on standard
 error and changes nothing. The exit status is 0 in every case.
@@ -790,7 +794,11 @@ while the original FxSound holds the device, and
 .I unknown
 for the mode before the audio engine has read the devices) and
 .BR apo
-.RI ( "in development" ),
+(the state word: a reason code or
+.IR usable ,
+or
+.I not_in_this_version
+in a build without the APO),
 .B fxsound_driver
 (who installed it, which driver, its version and date where CrossFX's record
 keeps them, and
@@ -874,7 +882,7 @@ document); after that
 .BR power ", " preset_changed ", " device_changed ", " devices_changed ", "
 .BR audio_state ", " direction ", " notice ", " echo_cancel ", " calibrated ", "
 .BR app_routed ", " windows_parity ", " speed_mode ", " browser ", " audio_mode ,
-.BR window " and " quit
+.BR apo ", " window " and " quit
 as they happen;
 .B windows_parity
 carries the new
@@ -884,9 +892,13 @@ carries the new
 .B audio_mode
 object of the status
 .RB ( chosen ", " effective ", " reason ", " waiting ", " entries )
-whenever one of them changes
-.RB ( apo
-is a reserved event name, not sent in this version);
+whenever one of them changes;
+.B apo
+(Windows, 1.2) carries the
+.B apo
+object of the status whenever its fields change, ignoring the heartbeat's moving
+frame counters, renewal-only generation and timestamp, and the lease budget's
+exact value (its live or expired state is compared);
 .B speed_mode
 carries
 .BR mode ", " effective ", " rate ", " strength ", " hidden " and " remember
@@ -944,7 +956,11 @@ PipeWire and the session bus are reported as
 rather than as failures when there is none, so the test is meaningful in a
 container with no session; when they are there, it only checks that something
 answers on their sockets. It writes nothing, not even a broken settings file
-aside. One
+aside. On Windows it also checks
+.B apo_registration
+(registry-only: whether the APO's COM class, DLL, AudioEngine entry, context key
+and eligible endpoint lists agree, ok with "not set up" while the APO is not set
+up). One
 .I name: ok|skip|fail detail
 line per check. It runs before the single-instance lock is taken,
 so it works beside a running CrossFX and forwards nothing to it; it only asks
@@ -1348,9 +1364,21 @@ and
 .B reason
 (or
 .BR null ).
-The reasons:
+The reasons for entry 1 (APO) are
+.BR not_in_this_version ", " windows_10 ", " arm64 ", " zip_edition ,
+.BR smart_app_control ", " other_session ", " no_eligible_device ,
+.BR enhancements_disabled ", " effect_pack ", " not_loaded ", " not_set_up ,
+.B restart_pending
+(with
+.B not_loaded
+before
+.B not_set_up
+and
+.B restart_pending
+while the engine's negative load verdict for the run holds); the older
 .B in_development
-(APO, in this version always),
+row is kept only for the selector's earlier wording and no 1.2 resolver
+produces it. For the other entries:
 .B no_cable
 (cable);
 .BR original_installed ", " arm64 ", " install_failed ", " not_installed ,
@@ -1366,11 +1394,44 @@ The reasons:
 on Linux, and until the audio engine has read the devices.
 .TP
 .B apo
-Windows (1.1): CrossFX's own effect in Windows' audio engine, in development
-for CrossFX 1.2: only
+Windows (1.2): the APO mode's status. In a build without the APO only
 .B shipped
-.RB ( false ).
-A later version adds keys beside it.
+.RB ( false );
+in this build
+.BR shipped ": true" ,
+.B registered
+(COM class, AudioEngine entry, DLL, context and at least one eligible endpoint
+list),
+.B removed_by_user
+(the helper's EngineState),
+.B state
+(the reason code of entry 1, or
+.IR usable ),
+.B render_slot
+.RB ( "efx" ),
+.B default_on
+(the build's default-on constant),
+.B registered_by
+(EngineState's run id, or
+.BR null ),
+.B pending_removal
+(EngineState's PendingRemoval), and
+.B heartbeat
+.RB ( null
+or an object with the 80-byte heartbeat's fields 1:1:
+.BR pid ", " lock_serial ", " mode ", " applied_generation ", " applied_major ,
+.BR applied_minor ", " state ", " sample_rate ", " channels ", " frames_total ,
+.BR processed_frames ", " written_at ", " budget_left_frames ;
+.B state
+being
+.BR processing ", " pass_through ", " disengaged ", " unsupported_format ,
+.B out_of_memory
+or
+.BR fxsound_endpoint )
+with
+.B fresh
+(whether that heartbeat is present, not from the future and at most five seconds
+old).
 .B null
 on Linux.
 .TP
@@ -2307,14 +2368,28 @@ of the status document still reports it.
 Which of them CrossFX uses is the sound mode, Settings \(-> Experimental \(->
 Audio mode, or
 .BR \-\-audio\-mode :
-four entries, \(lqAPO\(rq (in development for CrossFX 1.2, shown but not
-selectable), \(lqVirtual cable\(rq, \(lqFxSound driver (installed by CrossFX)\(rq
-and \(lqFxSound driver (installed separately)\(rq. By default CrossFX chooses
-automatically and takes the FxSound driver before a cable; once an entry has been
-picked, the link \(lqChoose automatically\(rq under them gives the choice back. An
-entry that cannot run says why. A 1.0 user whose cable CrossFX 1.1
-no longer uses after the upgrade is told so once, the first time the window is
-shown.
+four entries, \(lqAPO\(rq (CrossFX's own render effect in Windows' audio engine,
+Windows 11 x64, installed by the x64 setup program or .msi), \(lqVirtual
+cable\(rq, \(lqFxSound driver (installed by CrossFX)\(rq and \(lqFxSound driver
+(installed separately)\(rq. In APO mode there is no virtual playback device for
+the sound output: the effect processes the speakers or headphones you use, your
+default device stays yours, and the effect's limits (exclusive-mode sound,
+calls where Windows uses a separate communications mode, RAW and unknown modes,
+unsupported formats, the microphone still on its cable, no application presets,
+and speaker calibration, channel check and soft stop not applied in APO mode in
+this version) are in its Details dialog. The effect is unsigned, so Smart App
+Control blocks it and CrossFX uses the driver or a cable. By default CrossFX
+chooses automatically: the FxSound driver before the APO, the APO before a
+virtual cable; once an entry has been picked, the link \(lqChoose
+automatically\(rq under them gives the choice back. Entry 1 shows its state
+when it cannot run and offers Set up..., Restore, Start now... and Remove APO...
+after confirmation, which ask for administrator rights; Windows may restart its
+audio service and sound stops briefly while setting up or removing the effect
+(removal may finish after a Windows restart when Windows Audio is busy).
+Uninstalling CrossFX removes the effect as well. An entry that cannot run says
+why. A 1.0 user whose cable CrossFX 1.1 no longer uses after the upgrade is told
+so once, the first time the window is shown. Details and the APO helper's
+commands are in the README and ARCHITECTURE.md.
 .PP
 The microphone lane has an echo canceller of its own on Windows, WebRTC's AEC3
 in front of the voice chain, and is no longer experimental (1.1): Settings \(->

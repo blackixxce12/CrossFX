@@ -257,7 +257,8 @@ fn the_windows_packages_are_the_lite_and_the_installers_jobs() {
         ["package", "windows-lite", "windows-installers"],
         "{name}: the Linux matrix and the two Windows jobs of §3.9"
     );
-    // The driver input (no apo input in 1.1.0, D25) and the release input release.yml sets.
+    // The driver input (1.2.0's APO files are in every x64 edition installer: no input switches
+    // them on or off; R4-D43) and the release input release.yml sets.
     assert_eq!(
         text.matches("      driver:\n").count(),
         2,
@@ -922,22 +923,89 @@ fn every_script_call_in_the_workflows_names_declared_parameters() {
     assert_eq!(names, ["a", "c", "f"]);
 }
 
+/// 1.2.0 (R4-D43): candidate installers carry the APO files with no `apo_step` switch; CI
+/// builds and tests the standalone `apo/` workspace (x64 and an aarch64-pc-windows-msvc
+/// build-only check), fetches its own `Cargo.lock` for the shipped notices and audits it;
+/// release.yml checks its version stamps and refuses a tag until the APO release gate record
+/// admits it (R4-D45; the gate's own rule is tested in windows_installers.rs and
+/// packaging/test-check-apo-gate.sh).
 #[test]
-fn no_workflow_has_an_apo_input_in_1_1_0() {
-    let dir = repo().join(".github/workflows");
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let file = entry.unwrap().file_name().into_string().unwrap();
-        if !file.ends_with(".yml") {
-            continue;
-        }
-        let text = workflow(&file);
+fn ci_and_release_carry_1_2_0s_apo_workspace_gate_and_version_stamps() {
+    for file in [
+        "ci.yml",
+        "release.yml",
+        "packages.yml",
+        "fxvad-drift.yml",
+        "fxvad-first-pin.yml",
+        "fxvad-gate-kit.yml",
+    ] {
+        let text = workflow(file);
         for line in code(&text) {
             assert!(
-                line.trim() != "apo:" && !line.contains("-ApoStep") && !line.contains("ApoStep="),
-                "{file}: no apo input or APO step in 1.1.0 (D25): {line}"
+                line.trim() != "apo:"
+                    && !line.contains("-ApoStep")
+                    && !line.contains("ApoStep=")
+                    && !line.contains("apo_step"),
+                "{file}: no apo_step switch in 1.2.0 candidate builds (R4-D43): {line}"
             );
         }
     }
+    let ci = workflow("ci.yml");
+    let windows = job(&ci, "windows");
+    for wanted in [
+        "rustup target add aarch64-pc-windows-msvc",
+        "name: APO workspace (x64 tests and build, ARM64 check)",
+        "working-directory: apo",
+        "cargo test --release --workspace --no-fail-fast",
+        "cargo build --release --locked -p crossfx-apo --lib --target-dir \"$env:GITHUB_WORKSPACE\\target\"",
+        "cargo check --locked --workspace --target aarch64-pc-windows-msvc",
+        "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+        "cargo fetch --locked",
+    ] {
+        assert!(
+            windows.contains(wanted),
+            "ci.yml windows job lacks {wanted}"
+        );
+    }
+    // The APO workspace's own lockfile is fetched in every job that compares the notices, and
+    // audited beside the root Cargo.lock.
+    for id in ["check", "test-arch", "windows"] {
+        assert!(
+            job(&ci, id).contains("name: Crates of the APO workspace\n") || id == "windows",
+            "ci.yml {id} does not fetch the APO workspace's crates"
+        );
+    }
+    assert!(ci.contains("working-directory: apo\n        run: cargo fetch --locked"));
+    assert!(ci.contains(
+        "working-directory: apo\n        run: runuser -u tester -- cargo fetch --locked"
+    ));
+    let audit = job(&ci, "audit");
+    assert!(audit.contains("name: Dependency audit of the APO workspace"));
+    assert!(audit.contains("working-directory: apo"));
+    // release.yml version stamps and the APO release gate.
+    let release = workflow("release.yml");
+    let verify = job(&release, "verify");
+    assert!(verify.contains("check \"apo/Cargo.toml [workspace.package] version\""));
+    assert!(verify.contains("check \"apo/Cargo.lock crossfx-apo version\""));
+    assert!(verify.contains("crates/crossfx-apo-setup version.workspace"));
+    assert!(verify.contains("apo/crossfx-apo (crossfx_apo) version.workspace"));
+    assert!(verify.contains("name: The APO release gate (R4-D45)"));
+    assert!(verify.contains("CROSSFX_RELEASE_BUILD=1 bash packaging/check-apo-gate.sh packaging/windows/apo/release-gate.toml"));
+    // packages.yml's Windows handlers build the APO workspace through build-windows.ps1 for the
+    // installers and the lite job never carries the APO files.
+    let packages = workflow("packages.yml");
+    for id in ["package"] {
+        let body = job(&packages, id);
+        for line in code(body) {
+            assert!(
+                !line.contains("crossfx_apo")
+                    && !line.contains("crossfx-apo-setup")
+                    && !line.contains("apo/Cargo.toml"),
+                "packages.yml Linux leg {id} names an APO build input: {line}"
+            );
+        }
+    }
+    assert!(packages.contains("hashFiles('Cargo.lock', 'apo/Cargo.lock')"));
 }
 
 /// ci-dispatch (wave 5): GitHub dispatches only workflows on the default branch, and main holds

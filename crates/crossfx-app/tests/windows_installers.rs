@@ -596,8 +596,9 @@ fn the_packages_driver_feature_is_1_1_0s() {
 /// form; FxvadInstallRollback, FxvadInstall and FxvadRemove as deferred, unimpersonated WixQuietExec
 /// actions that never fail the installation, in their places; the install with this run's id only
 /// in the driver-bearing form, the removal in every form and never in a major upgrade's removal of
-/// the old version; the run's id and the restart from crossfx_msi_actions.dll; no APO action
-/// (D25); the upgrade's feature states carried over; the exit texts; the licence page's sentence.
+/// the old version; the run's id and the restart from crossfx_msi_actions.dll; the upgrade's
+/// feature states carried over; the exit texts; the licence page's sentence. The 1.2.0 APO
+/// actions and files are held by `the_installers_carry_the_apo_files_and_actions` below (R4-D43).
 /// (The helper's own test `msi_lines` parses each command line.)
 #[test]
 fn the_packages_driver_steps_are_1_1_0s() {
@@ -845,8 +846,16 @@ fn the_packages_driver_steps_are_1_1_0s() {
         }
         assert!(!value.contains(fxvad::RECORD_KEY));
     }
-    // No APO action in 1.1.0 (D25).
-    assert!(!wxs.contains("APORUN") && !wxs.contains("Id=\"Apo"));
+    // 1.2.0 carries the APO actions in every form (R4-D43); the dedicated test below checks them.
+    for id in [
+        "ApoRunInit",
+        "ApoOutcomeInit",
+        "ApoRegister",
+        "ApoRegisterRollback",
+        "ApoUnhook",
+    ] {
+        assert!(wxs.contains(&format!("Id=\"{id}\"")), "{id}");
+    }
     // The upgrade (section 3.5 item 6): every later version replaces every earlier one and the
     // same one itself, early (WiX's default schedule), the features' states carried over.
     let upgrade = tags(&wxs, "MajorUpgrade");
@@ -1122,11 +1131,11 @@ fn the_uninstallers_lower_what_a_run_left_raised_before_removing_anything() {
     }
 }
 
-/// The setup program's install side ends with the driver step and nothing after it: no `[Run]` row
-/// runs the helper, and no 1.1.0 text speaks of an APO (D25); the "not chosen" sentence is the
-/// cable's (OD29); Smart App Control is named as a limitation of the unsigned 1.x (section 3.4.6).
+/// The setup program's texts in 1.2.0: no `[Run]` row runs either helper, the driver sentences
+/// stay 1.1.0's, and the APO's own progress/uninstall sentences are present in both languages
+/// (R4-D43); Smart App Control is named as a limitation of the unsigned 1.x (section 3.4.6).
 #[test]
-fn the_setup_programs_driver_texts_are_1_1_0s() {
+fn the_setup_programs_texts_are_1_2_0s() {
     let iss = text("crossfx.iss");
     let texts: Vec<&str> = iss
         .lines()
@@ -1134,8 +1143,8 @@ fn the_setup_programs_driver_texts_are_1_1_0s() {
         .collect();
     for line in &texts {
         assert!(
-            !line.contains("APO") && !line.to_lowercase().contains("own effect"),
-            "a 1.1.0 text speaks of the APO: {line}"
+            !line.to_lowercase().contains("own effect"),
+            "a 1.2.0 text speaks of an own effect: {line}"
         );
     }
     let run = &iss[iss.find("\n[Run]").expect("[Run]")..];
@@ -1143,6 +1152,10 @@ fn the_setup_programs_driver_texts_are_1_1_0s() {
     assert!(
         !run.contains("crossfx-driver-setup"),
         "a [Run] row runs the driver helper"
+    );
+    assert!(
+        !run.contains("crossfx-apo-setup"),
+        "a [Run] row runs the APO helper"
     );
     assert!(texts.contains(
         &"english.FxvadCable=CrossFX then uses a virtual cable: Settings > Experimental > Audio mode."
@@ -1154,7 +1167,20 @@ fn the_setup_programs_driver_texts_are_1_1_0s() {
                 && line.ends_with("a known limitation of the unsigned CrossFX 1.x.")),
         "the Smart App Control sentence is not 1.x's"
     );
-    // Both languages say every driver text.
+    for wanted in [
+        "english.ApoInstalling=Installing CrossFX's audio effect (APO)...",
+        "russian.ApoInstalling=",
+        "english.ApoRemoving=Removing CrossFX's audio effect (APO)...",
+        "russian.ApoRemoving=",
+        "english.ApoNotRemoved=CrossFX's effect could not be removed from Windows' audio; run CrossFX's setup again and uninstall, or see the README.",
+        "russian.ApoNotRemoved=",
+    ] {
+        assert!(
+            texts.iter().any(|line| line.starts_with(wanted)),
+            "crossfx.iss lacks {wanted}"
+        );
+    }
+    // Both languages say every text.
     let names = |lang: &str| -> Vec<String> {
         texts
             .iter()
@@ -1163,6 +1189,170 @@ fn the_setup_programs_driver_texts_are_1_1_0s() {
             .collect()
     };
     assert_eq!(names("english."), names("russian."));
+}
+
+/// 1.2.0's APO in both installers and the custom-action DLL (R4-D43, R4-D41; T-A13): the files
+/// are staged for both x64 installers and never in the stage/.zip; the Inno step registers with
+/// `--from-installer --driver-outcome=... --record-id=...` right after the driver step and
+/// unhooks with `--restart-audio` first on uninstall, removing its files only after a successful
+/// unhook with RestartReplace for a mapped DLL; the .msi has the matching permanent x64-only
+/// components, ApoRunInit/ApoOutcomeInit/ApoRegister/ApoRegisterRollback/ApoUnhook actions, the
+/// same ARM64 exclusion, WixQuietExec commands for register and rollback, and no `--dll`; no
+/// installer script names `--dll`.
+#[test]
+fn the_installers_carry_the_apo_files_and_actions() {
+    use crossfx_core::apo;
+    let iss = text("crossfx.iss");
+    let wxs = text("crossfx.wxs");
+    let actions = fs::read_to_string(repo().join("crates/crossfx-msi-actions/src/msi.rs"))
+        .expect("the custom action DLL's source");
+    for wanted in [
+        "#ifndef ApoDllFile",
+        "#ifndef ApoHelperFile",
+        "Source: \"{#ApoHelperFile}\"; DestDir: \"{app}\"; DestName: \"crossfx-apo-setup.exe\"; Check: ApoFilesWanted; Flags: ignoreversion uninsneveruninstall",
+        "Source: \"{#ApoDllFile}\"; DestDir: \"{app}\"; DestName: \"crossfx_apo.dll.new\"; Check: ApoFilesWanted; Flags: ignoreversion uninsneveruninstall",
+        "function ApoFilesWanted: Boolean;",
+        "Result := not IsArm64;",
+        "procedure ApoInstallStep;",
+        "Params := 'register --from-installer --driver-outcome=' + DriverStepOutcomeArg +",
+        "' --record-id=' + RunId;",
+        "procedure ApoUninstallStep;",
+        "RunApoHelper('unhook --restart-audio', Code, Lines)",
+        "RestartReplace(Path, '');",
+        "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll'));",
+        "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll.new'));",
+        "RemoveApoFile(ExpandConstant('{app}\\crossfx_apo.dll.old'));",
+        "RemoveApoFile(ExpandConstant('{app}\\crossfx-apo-setup.exe'));",
+    ] {
+        assert!(iss.contains(wanted), "crossfx.iss lacks {wanted}");
+    }
+    assert!(
+        iss.contains("else\n    Result := 'not_run';\n#endif")
+            || iss.contains("Result := 'not_run';"),
+        "DriverStepOutcomeArg has no not_run"
+    );
+    let step = &iss[iss.find("    usUninstall:").expect("usUninstall")..];
+    let step = &step[..step.find("    usPostUninstall:").expect("usPostUninstall")];
+    let at = |call: &str| {
+        step.find(call)
+            .unwrap_or_else(|| panic!("usUninstall has no {call}"))
+    };
+    assert!(
+        at("CloseRunningProgram;") < at("ApoUninstallStep;"),
+        "the APO unhook runs before CrossFX is closed"
+    );
+    assert!(
+        at("ApoUninstallStep;") < at("DriverUninstallStep;"),
+        "the APO unhook runs after the driver's remove"
+    );
+    let post = &iss[iss
+        .find("if CurStep = ssPostInstall then")
+        .expect("ssPostInstall")..];
+    let driver = post.find("DriverStep;").expect("DriverStep");
+    let apo = post.find("ApoInstallStep;").expect("ApoInstallStep");
+    assert!(driver < apo, "the APO step runs before the driver step");
+    assert!(
+        iss.matches("ApoInstallStep;").count() == 2,
+        "ApoInstallStep declared once, called once"
+    );
+
+    // The .msi.
+    for wanted in [
+        "ApoDllFile",
+        "ApoHelperFile",
+        "Component Id=\"ApoHelper\"",
+        "Component Id=\"ApoDll\"",
+        "Permanent=\"yes\"",
+        "Name=\"crossfx-apo-setup.exe\"",
+        "Name=\"crossfx_apo.dll.new\"",
+        "WIX_NATIVE_MACHINE &lt;&gt; 43620",
+        "DllEntry=\"ApoRunInit\"",
+        "DllEntry=\"ApoOutcomeInit\"",
+        "DllEntry=\"ApoUnhook\"",
+        "register --from-installer --driver-outcome=[APODRIVEROUTCOME] --record-id [APORUNID]",
+        "unhook --record-id [APORUNID]",
+        "unhook --restart-audio",
+        "After=\"FxvadOutcomeEnsure\"",
+    ] {
+        assert!(wxs.contains(wanted), "crossfx.wxs lacks {wanted}");
+    }
+    assert_eq!(wxs.matches("WIX_NATIVE_MACHINE &lt;&gt; 43620").count(), 16);
+    let apo_helper = tag_with(&wxs, "Component", "Id", "ApoHelper");
+    assert_eq!(attribute(apo_helper, "Permanent"), Some("yes"));
+    assert_eq!(
+        attribute(apo_helper, "Condition"),
+        Some("WIX_NATIVE_MACHINE &lt;&gt; 43620")
+    );
+    let apo_dll = tag_with(&wxs, "Component", "Id", "ApoDll");
+    assert_eq!(attribute(apo_dll, "Permanent"), Some("yes"));
+    let registered = tags(&wxs, "SetProperty")
+        .into_iter()
+        .find(|tag| attribute(tag, "Action") == Some("SetApoRegister"))
+        .expect("SetApoRegister");
+    assert_eq!(
+        attribute(registered, "Condition"),
+        Some("NOT REMOVE AND WIX_NATIVE_MACHINE &lt;&gt; 43620 AND APORUNID")
+    );
+    assert_eq!(
+        attribute(registered, "Value"),
+        Some(
+            "&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; register --from-installer --driver-outcome=[APODRIVEROUTCOME] --record-id [APORUNID]"
+        )
+    );
+    let rollback_cmd = tags(&wxs, "SetProperty")
+        .into_iter()
+        .find(|tag| attribute(tag, "Action") == Some("SetApoRegisterRollback"))
+        .expect("SetApoRegisterRollback");
+    assert_eq!(
+        attribute(rollback_cmd, "Value"),
+        Some("&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; unhook --record-id [APORUNID]")
+    );
+    let unhook_cmd = tags(&wxs, "SetProperty")
+        .into_iter()
+        .find(|tag| attribute(tag, "Id") == Some("ApoUnhook"))
+        .expect("ApoUnhook SetProperty");
+    assert_eq!(
+        attribute(unhook_cmd, "Value"),
+        Some("&quot;[INSTALLFOLDER]crossfx-apo-setup.exe&quot; unhook --restart-audio")
+    );
+    for (id, execute, impersonate) in [
+        ("ApoRunInit", "immediate", None),
+        ("ApoOutcomeInit", "immediate", None),
+        ("ApoRegister", "deferred", Some("no")),
+        ("ApoRegisterRollback", "rollback", Some("no")),
+        ("ApoUnhook", "deferred", Some("no")),
+    ] {
+        let action = tag_with(&wxs, "CustomAction", "Id", id);
+        assert_eq!(attribute(action, "Execute"), Some(execute), "{id}");
+        assert_eq!(attribute(action, "Return"), Some("ignore"), "{id}");
+        assert_eq!(attribute(action, "Impersonate"), impersonate, "{id}");
+    }
+    let binary = tag_with(&wxs, "Binary", "Id", "CrossFxMsiActions");
+    assert_eq!(
+        attribute(binary, "SourceFile"),
+        Some("$(var.MsiActionsFile)")
+    );
+    for id in ["ApoRegister", "ApoRegisterRollback", "ApoUnhook"] {
+        let action = tag_with(&wxs, "CustomAction", "Id", id);
+        assert_eq!(attribute(action, "Return"), Some("ignore"), "{id}");
+    }
+    assert!(
+        !wxs.contains("--dll") && !iss.contains("--dll"),
+        "an installer script names --dll"
+    );
+    assert!(wxs.contains(
+        "DllEntry=\"WixQuietExec\" Execute=\"deferred\" Impersonate=\"no\" Return=\"ignore\" />"
+    ));
+    assert!(actions.contains("ApoRunInit"));
+    assert!(actions.contains("ApoOutcomeInit"));
+    assert!(actions.contains("ApoUnhook"));
+    assert!(actions.contains("MOVEFILE_DELAY_UNTIL_REBOOT"));
+    assert!(actions.contains(apo::APO_DLL_NAME));
+    assert!(actions.contains(apo::APO_SETUP_EXE));
+    // The stage and the .zip carry neither APO file (T-B4/T-B7).
+    let build = text("build-windows.ps1");
+    assert!(build.contains("Assert-NoApoFiles 'the stage' $stagedRelative"));
+    assert!(!build.contains("T-B7   no APO in any build"));
 }
 
 /// The body of the Pascal routine `<head>` in `crossfx.iss`, up to its `end;` at the margin.
@@ -1959,4 +2149,452 @@ fn the_running_leg_seeds_before_crossfx_starts_and_sees_its_guard_end() {
     assert!(
         smoke.contains("    if (-not $NoLocalFiles) {\n        Write-LocalFiles ($localRemoved")
     );
+}
+
+/// The APO release gate record (APO design rev 4 R4-D45; review corrections SEC-13/TECH-20,
+/// TECH-19), parsed by the same strict rules as packaging/check-apo-gate.sh and
+/// packaging/windows/payload-checks.ps1: `packaging/windows/apo/release-gate.toml` names the rows
+/// P1', P4', P5', P11', P12', P10' and L11; the candidate build carries the APO files with
+/// APO_SHIPPED and APO_DEFAULT_ON true while the live rows are pending. A release build
+/// (CROSSFX_RELEASE_BUILD=1) admits the tag only when the shipped rows are passed, P10' has at
+/// least one credited attempt and 0 counted failures in 1..3 attempts, L11 is passed or failed
+/// with default_on matching it, APO_SHIPPED is true and APO_DEFAULT_ON equals default_on.
+/// Non-release builds check the schema only.
+#[derive(Debug, Clone)]
+struct ApoGateCheck {
+    id: String,
+    result: String,
+    evidence: String,
+    attempts: Option<u32>,
+    credited: Option<u32>,
+    failures: Option<u32>,
+    max_attempts: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct ApoGate {
+    default_on: bool,
+    evidence_root: String,
+    checks: Vec<ApoGateCheck>,
+}
+
+fn parse_apo_gate(text: &str) -> Result<ApoGate, String> {
+    let mut schema: Option<i64> = None;
+    let mut default_on: Option<bool> = None;
+    let mut evidence_root: Option<String> = None;
+    let mut checks: Vec<ApoGateCheck> = Vec::new();
+    let mut current: Option<ApoGateCheck> = None;
+    let finish = |current: &mut Option<ApoGateCheck>, checks: &mut Vec<ApoGateCheck>| {
+        if let Some(row) = current.take() {
+            checks.push(row);
+        }
+    };
+    for (index, raw) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t == "[[check]]" {
+            finish(&mut current, &mut checks);
+            current = Some(ApoGateCheck {
+                id: String::new(),
+                result: String::new(),
+                evidence: String::new(),
+                attempts: None,
+                credited: None,
+                failures: None,
+                max_attempts: None,
+            });
+            continue;
+        }
+        if t.starts_with('[') {
+            return Err(format!("line {line_no}: unknown table {t}"));
+        }
+        let (key, value) = t
+            .split_once('=')
+            .map(|(k, v)| (k.trim(), v.trim()))
+            .ok_or_else(|| format!("line {line_no}: not key = value: {t}"))?;
+        let parsed: String = if value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2
+        {
+            let inner = &value[1..value.len() - 1];
+            if inner.contains('\'') {
+                return Err(format!("line {line_no}: bad literal string"));
+            }
+            inner.to_owned()
+        } else if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
+            let inner = &value[1..value.len() - 1];
+            if inner.contains('"') || inner.contains('\\') {
+                return Err(format!("line {line_no}: unsupported quoted string"));
+            }
+            inner.to_owned()
+        } else if (value == "true" || value == "false")
+            || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        {
+            value.to_owned()
+        } else {
+            return Err(format!("line {line_no}: unsupported value {value}"));
+        };
+        let is_bool = |v: &str| v == "true" || v == "false";
+        let is_int = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+        if let Some(row) = current.as_mut() {
+            let slot_str = |slot: &mut String, name: &str| -> Result<(), String> {
+                if !slot.is_empty() {
+                    return Err(format!("line {line_no}: duplicate {name} in a [[check]]"));
+                }
+                *slot = parsed.clone();
+                Ok(())
+            };
+            let int_slot = |slot: &mut Option<u32>, name: &str| -> Result<(), String> {
+                if slot.is_some() {
+                    return Err(format!("line {line_no}: duplicate {name} in a [[check]]"));
+                }
+                if !is_int(&parsed) {
+                    return Err(format!("line {line_no}: {name} not an integer"));
+                }
+                *slot = Some(
+                    parsed
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: bad {name}"))?,
+                );
+                Ok(())
+            };
+            match key {
+                "id" => slot_str(&mut row.id, "id")?,
+                "result" => slot_str(&mut row.result, "result")?,
+                "evidence" => slot_str(&mut row.evidence, "evidence")?,
+                "notes" => {}
+                "attempts" => int_slot(&mut row.attempts, "attempts")?,
+                "credited" => int_slot(&mut row.credited, "credited")?,
+                "failures" => int_slot(&mut row.failures, "failures")?,
+                "max_attempts" => int_slot(&mut row.max_attempts, "max_attempts")?,
+                other => return Err(format!("line {line_no}: unknown check key {other}")),
+            }
+        } else {
+            match key {
+                "schema" => {
+                    if schema.is_some() {
+                        return Err(format!("line {line_no}: duplicate schema"));
+                    }
+                    if !is_int(&parsed) {
+                        return Err("schema is not 1".into());
+                    }
+                    schema = Some(parsed.parse().map_err(|_| "schema is not 1")?);
+                }
+                "default_on" => {
+                    if default_on.is_some() {
+                        return Err(format!("line {line_no}: duplicate default_on"));
+                    }
+                    if !is_bool(&parsed) {
+                        return Err("default_on is not true or false".into());
+                    }
+                    default_on = Some(parsed == "true");
+                }
+                "evidence_root" => {
+                    if evidence_root.is_some() {
+                        return Err(format!("line {line_no}: duplicate evidence_root"));
+                    }
+                    evidence_root = Some(parsed);
+                }
+                other => return Err(format!("line {line_no}: unknown top-level key {other}")),
+            }
+        }
+    }
+    finish(&mut current, &mut checks);
+    if schema != Some(1) {
+        return Err("release-gate.toml schema is not 1".into());
+    }
+    let default_on = default_on.ok_or("release-gate.toml has no default_on")?;
+    let evidence_root = evidence_root.ok_or("release-gate.toml has no evidence_root")?;
+    if !evidence_root.starts_with("crossfx-research\\v1.2\\e1b") {
+        return Err(format!(
+            "evidence_root '{evidence_root}' is not under crossfx-research\\v1.2\\e1b"
+        ));
+    }
+    if checks.len() != 7 {
+        return Err(format!(
+            "release-gate.toml has {} [[check]] rows, not 7",
+            checks.len()
+        ));
+    }
+    let want = ["P1'", "P4'", "P5'", "P10'", "P11'", "P12'", "L11"];
+    let mut seen: Vec<&str> = Vec::new();
+    for row in &checks {
+        if !want.contains(&row.id.as_str()) {
+            return Err(format!("unknown check id '{}'", row.id));
+        }
+        if seen.contains(&row.id.as_str()) {
+            return Err(format!("check {} appears twice", row.id));
+        }
+        seen.push(row.id.as_str());
+        if row.result.is_empty() || row.evidence.is_empty() {
+            return Err("a [[check]] row lacks result or evidence".into());
+        }
+        if !["pending", "passed", "failed", "not_performed"].contains(&row.result.as_str()) {
+            return Err(format!("{} has result '{}'", row.id, row.result));
+        }
+        if !row.evidence.starts_with(&format!("{evidence_root}\\")) {
+            return Err(format!(
+                "{} evidence '{}' is not under {evidence_root}\\",
+                row.id, row.evidence
+            ));
+        }
+        if row.id == "P10'" {
+            if row.attempts.is_none() || row.credited.is_none() || row.failures.is_none() {
+                return Err("P10' lacks attempts, credited or failures".into());
+            }
+            if row.max_attempts.is_some_and(|v| v != 3) {
+                return Err("P10' max_attempts is not 3".into());
+            }
+        } else if row.attempts.is_some()
+            || row.credited.is_some()
+            || row.failures.is_some()
+            || row.max_attempts.is_some()
+        {
+            return Err(format!("{} has P10' counters", row.id));
+        }
+    }
+    for id in want {
+        if !seen.contains(&id) {
+            return Err(format!("missing check row {id}"));
+        }
+    }
+    Ok(ApoGate {
+        default_on,
+        evidence_root,
+        checks,
+    })
+}
+
+fn apo_gate_check<'a>(gate: &'a ApoGate, id: &str) -> &'a ApoGateCheck {
+    gate.checks
+        .iter()
+        .find(|c| c.id == id)
+        .unwrap_or_else(|| panic!("no {id}"))
+}
+
+/// The R4-D45 release rule: empty when the record admits a release with these build constants.
+fn apo_gate_release_refusals(gate: &ApoGate, shipped: bool, build_default_on: bool) -> Vec<String> {
+    let mut problems = Vec::new();
+    for id in ["P1'", "P4'", "P5'", "P11'", "P12'", "P10'"] {
+        let row = apo_gate_check(gate, id);
+        if row.result != "passed" {
+            problems.push(format!("{id} is {}, not passed", row.result));
+        }
+    }
+    let p10 = apo_gate_check(gate, "P10'");
+    let attempts = p10.attempts.unwrap_or(0);
+    let credited = p10.credited.unwrap_or(0);
+    let failures = p10.failures.unwrap_or(0);
+    if credited < 1 {
+        problems.push(format!(
+            "P10' has no credited attempt ({credited} credited of {attempts})"
+        ));
+    }
+    if failures != 0 {
+        problems.push(format!(
+            "P10' counted {failures} failure(s); none may be counted"
+        ));
+    }
+    if !(1..=3).contains(&attempts) {
+        problems.push(format!("P10' has {attempts} attempts; it allows 1 to 3"));
+    }
+    if credited > attempts {
+        problems.push(format!("P10' credits {credited} attempts of {attempts}"));
+    }
+    let l11 = apo_gate_check(gate, "L11");
+    match l11.result.as_str() {
+        "passed" => {
+            if !gate.default_on {
+                problems.push("L11 passed but default_on is false".into());
+            }
+        }
+        "failed" => {
+            if gate.default_on {
+                problems.push("L11 failed but default_on is true; it must be false".into());
+            }
+        }
+        other => problems.push(format!("L11 is {other}, not passed or failed")),
+    }
+    if !shipped {
+        problems.push("APO_SHIPPED is false; this candidate build carries the APO files".into());
+    }
+    if build_default_on != gate.default_on {
+        problems.push(format!(
+            "APO_DEFAULT_ON is {build_default_on} but release-gate.toml default_on is {}",
+            gate.default_on
+        ));
+    }
+    problems
+}
+
+fn repo_apo_gate() -> (String, ApoGate) {
+    let path = repo().join("packaging/windows/apo/release-gate.toml");
+    let text =
+        fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let gate = parse_apo_gate(&text).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    (text, gate)
+}
+
+#[test]
+fn the_apo_release_gate_record_has_the_1_2_0_schema_and_candidate_constants() {
+    let (text, gate) = repo_apo_gate();
+    assert_eq!(gate.checks.len(), 7);
+    assert_eq!(gate.evidence_root, "crossfx-research\\v1.2\\e1b");
+    assert!(text.contains("evidence = 'crossfx-research\\v1.2\\e1b\\"));
+    // Candidate build: the APO files travel so E1b/L11 can run; the live rows are pending.
+    assert!(
+        std::hint::black_box(crossfx_core::apo::APO_SHIPPED),
+        "1.2.0 candidate APO_SHIPPED"
+    );
+    assert_eq!(
+        gate.default_on,
+        crossfx_core::apo::APO_DEFAULT_ON,
+        "the record's default_on matches the build's APO_DEFAULT_ON"
+    );
+    // Non-release builds check the schema only (a pending record is green), but the record's
+    // shape is strict.
+    let mut bad = text.clone();
+    bad.push_str("\nunknown = 1\n");
+    assert!(parse_apo_gate(&bad).is_err());
+    for (from, to) in [
+        ("result = \"pending\"", "result = \"maybe\""),
+        ("max_attempts = 3", "max_attempts = 4"),
+        ("default_on = true", "default_on = yes"),
+    ] {
+        let broken = text.replace(from, to);
+        assert_ne!(broken, text);
+        assert!(parse_apo_gate(&broken).is_err(), "{from} -> {to} accepted");
+    }
+    let bad_evidence = text.replace(
+        "crossfx-research\\v1.2\\e1b\\P1-load-and-process",
+        "elsewhere\\P1",
+    );
+    assert!(parse_apo_gate(&bad_evidence).is_err());
+}
+
+#[test]
+fn the_apo_release_gate_rule_refuses_pending_failed_and_bad_p10() {
+    let (_, pending) = repo_apo_gate();
+    let refusals = apo_gate_release_refusals(&pending, true, true);
+    assert!(
+        refusals.iter().any(|r| r.contains("P1' is pending")),
+        "{refusals:#?}"
+    );
+    assert!(
+        refusals.iter().any(|r| r.contains("L11 is pending")),
+        "{refusals:#?}"
+    );
+    let mut passed = pending.clone();
+    for row in &mut passed.checks {
+        row.result = "passed".into();
+    }
+    let p10 = passed
+        .checks
+        .iter_mut()
+        .find(|c| c.id == "P10'")
+        .expect("P10'");
+    p10.attempts = Some(1);
+    p10.credited = Some(1);
+    p10.failures = Some(0);
+    assert!(apo_gate_release_refusals(&passed, true, true).is_empty());
+    // Explicit-choice release after L11 failed: default_on false matches.
+    let mut explicit = passed.clone();
+    explicit
+        .checks
+        .iter_mut()
+        .find(|c| c.id == "L11")
+        .unwrap()
+        .result = "failed".into();
+    explicit.default_on = false;
+    assert!(apo_gate_release_refusals(&explicit, true, false).is_empty());
+    let mut wrong = explicit.clone();
+    wrong.default_on = true;
+    assert!(
+        apo_gate_release_refusals(&wrong, true, true)
+            .iter()
+            .any(|r| r.contains("L11 failed but default_on is true"))
+    );
+    let mut bad_p10 = passed.clone();
+    bad_p10
+        .checks
+        .iter_mut()
+        .find(|c| c.id == "P10'")
+        .unwrap()
+        .failures = Some(1);
+    assert!(
+        apo_gate_release_refusals(&bad_p10, true, true)
+            .iter()
+            .any(|r| r.contains("counted 1 failure"))
+    );
+    let mut no_credit = passed.clone();
+    no_credit
+        .checks
+        .iter_mut()
+        .find(|c| c.id == "P10'")
+        .unwrap()
+        .credited = Some(0);
+    assert!(
+        apo_gate_release_refusals(&no_credit, true, true)
+            .iter()
+            .any(|r| r.contains("no credited attempt"))
+    );
+    let mut too_many = passed.clone();
+    too_many
+        .checks
+        .iter_mut()
+        .find(|c| c.id == "P10'")
+        .unwrap()
+        .attempts = Some(4);
+    assert!(
+        apo_gate_release_refusals(&too_many, true, true)
+            .iter()
+            .any(|r| r.contains("1 to 3"))
+    );
+    let mut p11_pending = passed.clone();
+    p11_pending
+        .checks
+        .iter_mut()
+        .find(|c| c.id == "P11'")
+        .unwrap()
+        .result = "pending".into();
+    assert!(
+        apo_gate_release_refusals(&p11_pending, true, true)
+            .iter()
+            .any(|r| r.contains("P11' is pending"))
+    );
+    assert!(
+        apo_gate_release_refusals(&passed, false, true)
+            .iter()
+            .any(|r| r.contains("APO_SHIPPED is false"))
+    );
+    assert!(
+        apo_gate_release_refusals(&passed, true, false)
+            .iter()
+            .any(|r| r.contains("APO_DEFAULT_ON"))
+    );
+}
+
+/// The release entry (R4-D45; SEC-13/TECH-20), the mirror of the driver's T-R8 entry: under
+/// CROSSFX_RELEASE_BUILD=1 (release.yml's verify job) the committed record and build constants
+/// must admit the release; otherwise only its schema is checked (the candidate build's pending
+/// rows are green locally and in non-release CI).
+#[test]
+fn the_apo_release_gate_admits_this_release() {
+    let (_, gate) = repo_apo_gate();
+    if std::env::var("CROSSFX_RELEASE_BUILD").as_deref() == Ok("1") {
+        let refusals = apo_gate_release_refusals(
+            &gate,
+            crossfx_core::apo::APO_SHIPPED,
+            crossfx_core::apo::APO_DEFAULT_ON,
+        );
+        assert!(
+            refusals.is_empty(),
+            "Apo gate: release-gate.toml does not admit this release: {}",
+            refusals.join("; ")
+        );
+        println!("Apo gate: release-gate.toml admits this release");
+    } else {
+        println!("Apo gate: schema ok; not a release build, the release rule is not checked");
+    }
 }

@@ -65,6 +65,18 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.2.0" date="2026-12-20">
+      <description>
+        <p>
+          The APO mode on Windows 11: CrossFX's own render effect runs inside Windows' audio engine
+          on your speakers or headphones, without the FxSound Speakers virtual device or a cable
+          for the sound output. Settings &gt; Experimental &gt; Audio mode offers Set up, Restore,
+          Start now and Remove APO with confirmations and administrator prompts, and the installers
+          carry the APO helper and effect.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.1.5" date="2026-12-20">
       <description>
         <p>

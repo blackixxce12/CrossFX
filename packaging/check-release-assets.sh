@@ -22,6 +22,13 @@
 #   windows-installers job scanned, whose record says so (section 7.3's [A]).
 #   Any tool's failure (grep's status 2, unzip, zipinfo, 7z) fails the check: nothing counts as
 #   clean because it could not be read.
+# T-R11 (APO 1.2.0, R4-D43): every x64 edition installer carries the APO's crossfx-apo-setup.exe
+#   and crossfx_apo.dll.new in its payload (the .msi's cabinet has both; WiX names cabinet entries
+#   by the File table key, the File/@Id of crossfx.wxs: CrossFxApoSetup and CrossFxApoDll. The
+#   setup program's build record says apo=included, T-B2 ties it to that stage), the portable .zip
+#   and every Linux package/archive carry no APO file by name or by the APO DLL's bytes, and the
+#   installers' build record has apo=included while the lite record has apo=absent. The APO file
+#   bytes of an unpacked .msi are also compared against every file of the portable .zip.
 # T-R8 (section 2.8, the asset half; the record half is crates/crossfx-core/tests/release_gate.rs,
 #   which the verify job runs): the Windows installers carry the driver exactly when bundle is
 #   true (the setup program's and the .msi's build record: driver=true), and the driver's
@@ -222,6 +229,15 @@ for record in "${record_files[@]}"; do
     for key in tree-version app-version file-version; do
         [[ "$(get "$key")" == "$version" ]] || fail "$where: $key is '$(get "$key")', not $version"
     done
+    case "$(get edition)" in
+        installers)
+            recorded_driver=$(get driver)
+            [[ "$(get apo)" == included ]] || fail "$where: edition installers with apo='$(get apo)', not included (T-R11)"
+            ;;
+        lite)
+            [[ "$(get apo)" == absent ]] || fail "$where: edition lite with apo='$(get apo)', not absent (T-R11)"
+            ;;
+    esac
     if [[ "$(get edition)" == installers ]]; then
         recorded_driver=$(get driver)
     fi
@@ -250,8 +266,9 @@ for f in "${files[@]}"; do
     fi
 done
 ok "the bytes of ${#files[@]} assets: none holds the marker"
-# Every .zip and every .msi unpacked once; the folders serve T-R8 and O9 below as well.
+# Every .zip and every .msi unpacked once; the folders serve T-R8, O9 and T-R11 below as well.
 declare -A unpacked=()
+declare -A apo_hashes=()
 for f in "${files[@]}"; do
     case "$f" in
         *.zip) dir=$(unpack_zip "$f") ;;
@@ -268,6 +285,33 @@ for f in "${files[@]}"; do
     else
         ok "${f##*/}: $count files unpacked, none the crash-test build's"
     fi
+    case "$f" in
+        *.msi)
+            cabhas_help=false
+            cabhas_dll=false
+            while IFS= read -r -d '' cabfile; do
+                case "${cabfile##*/}" in
+                    CrossFxApoSetup|crossfx-apo-setup.exe) cabhas_help=true ;;
+                    CrossFxApoDll|crossfx_apo.dll|crossfx_apo.dll.new) cabhas_dll=true ;;
+                esac
+            done < <(find "$dir"/cab* -type f -print0 2>/dev/null)
+            if $cabhas_help && $cabhas_dll; then
+                ok "${f##*/}: its cabinet carries crossfx-apo-setup.exe and crossfx_apo.dll.new"
+                while IFS= read -r -d '' apofile; do
+                    case "${apofile##*/}" in
+                        CrossFxApoSetup|crossfx-apo-setup.exe)
+                            apo_hashes[$(sha256sum < "$apofile" | cut -d' ' -f1)]='crossfx-apo-setup.exe'
+                            ;;
+                        CrossFxApoDll|crossfx_apo.dll|crossfx_apo.dll.new)
+                            apo_hashes[$(sha256sum < "$apofile" | cut -d' ' -f1)]='crossfx_apo.dll'
+                            ;;
+                    esac
+                done < <(find "$dir"/cab* -type f -print0 2>/dev/null)
+            else
+                fail "${f##*/}: its cabinet carries no APO files (helper: $cabhas_help, DLL: $cabhas_dll; T-R11)"
+            fi
+            ;;
+    esac
 done
 
 # ------------------------------------------------------------------------------------- T-R8
@@ -312,6 +356,7 @@ for f in "${files[@]}"; do
     name=${f##*/}
     [[ "$name" == "$archive" ]] && continue
     [[ "${name,,}" == *fxsound* || "${name,,}" == *fxvad* ]] && fail "$name: an asset named after FxSound or its driver"
+    [[ "${name,,}" == *crossfx_apo* || "${name,,}" == *crossfx-apo-setup* ]] && fail "$name: an asset named after an APO file"
 done
 mapfile -t package_sums < <(awk -F'\t' '$1 == "inf" || $1 == "sys" || $1 == "cat" { if ($3 != "") print $3 }' <<<"$pinned")
 for f in "${files[@]}"; do
@@ -323,30 +368,34 @@ done
 ok "no other asset is the driver's or named after it (${#package_sums[@]} pinned package hashes)"
 # O9: publicly the package exists only inside the two installers. A .zip other than the source
 # archive (the portable .zip) holds no file of the driver package (by name or by pinned SHA-256),
-# no license.rtf and neither the helper nor the .msi's custom action DLL (T-B4 at the build). The
-# AGPL licence is not matched by its SHA-256: a plain GNU licence text may well be CrossFX's own.
-zip_driver_entry='(^|/)(fxvad[^/]*|[^/]*\.sys|[^/]*\.cat|license\.rtf|crossfx-driver-setup\.exe|crossfx_msi_actions\.dll)$'
+# no license.rtf and neither the driver helper, the .msi's custom action DLL nor any APO file
+# (T-B4 at the build; T-R11 for the APO). The AGPL licence is not matched by its SHA-256: a plain
+# GNU licence text may well be CrossFX's own.
+zip_driver_entry='(^|/)(fxvad[^/]*|[^/]*\.sys|[^/]*\.cat|license\.rtf|crossfx-driver-setup\.exe|crossfx_msi_actions\.dll|crossfx-apo-setup\.exe|crossfx_apo\.dll(\.new|\.old)?)$'
 for f in "${files[@]}"; do
     name=${f##*/}
     [[ "$f" == *.zip && "$name" != "$archive" ]] || continue
     dir=${unpacked[$f]}
     entries=$(cd "$dir" && find . -type f | sed 's|^\./||' | sort)
     hits=$(grep -iE "$zip_driver_entry" <<<"$entries" || true)
-    [[ -z "$hits" ]] || fail "$name holds driver or driver-setup files: $(tr '\n' ' ' <<<"$hits")"
+    [[ -z "$hits" ]] || fail "$name holds driver, APO or driver-setup files: $(tr '\n' ' ' <<<"$hits")"
     sums=$(cd "$dir" && find . -type f -print0 | xargs -0 -r sha256sum --) \
         || die "$name: sha256sum cannot read its unpacked files"
     while read -r sum entry; do
         for pin in "${package_sums[@]}"; do
             [[ "$sum" == "$pin" ]] && fail "$name: ${entry#./} is a file of the driver package ($pin)"
         done
+        if [[ -n "${apo_hashes[$sum]:-}" ]]; then
+            fail "$name: ${entry#./} has the APO file bytes of ${apo_hashes[$sum]} (T-R11)"
+        fi
     done <<<"$sums"
-    ok "$name: no driver file, licence, helper or custom action DLL among its $(wc -l <<<"$entries") files"
+    ok "$name: no driver file, licence, helper, custom action DLL or APO file among its $(wc -l <<<"$entries") files"
 done
 
 # ------------------------------------------------------------------------------------- T-R2
 
-echo 'T-R2: no Linux package holds a file of the driver'
-driver_entry='(^|/)(fxvad[^/]*|[^/]*\.sys|[^/]*\.cat|license\.rtf)$'
+echo 'T-R2: no Linux package holds a file of the driver or the APO'
+driver_entry='(^|/)(fxvad[^/]*|[^/]*\.sys|[^/]*\.cat|license\.rtf|crossfx-apo-setup\.exe|crossfx_apo\.dll(\.new|\.old)?)$'
 list_entries() {
     case "$1" in
         *.deb) dpkg-deb -c -- "$1" | awk '{ print $NF }' ;;
@@ -371,9 +420,9 @@ for f in "${files[@]}"; do
     fi
     hits=$(grep -iE "$driver_entry" <<<"$listing" || true)
     if [[ -n "$hits" ]]; then
-        fail "$name holds driver files: $(tr '\n' ' ' <<<"$hits")"
+        fail "$name holds driver or APO files: $(tr '\n' ' ' <<<"$hits")"
     else
-        ok "$name: $(wc -l <<<"$listing") entries, no driver file"
+        ok "$name: $(wc -l <<<"$listing") entries, no driver or APO file"
     fi
 done
 ok "$linux Linux packages and archives listed"

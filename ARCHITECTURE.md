@@ -23,11 +23,13 @@ CrossFX is an independent community project, not affiliated with FxSound LLC.
 - [Building the packages](#building-the-packages)
 - [Windows](#windows)
   - [The sound modes and the resolver](#the-sound-modes-and-the-resolver)
+  - [The APO mode (Windows 11)](#the-apo-mode-windows-11)
   - [The virtual devices and the default devices](#the-virtual-devices-and-the-default-devices)
   - [The microphone lane](#the-microphone-lane)
   - [The original FxSound and other programs](#the-original-fxsound-and-other-programs)
   - [The FxSound driver](#the-fxsound-driver)
   - [The driver helper](#the-driver-helper)
+  - [The APO helper](#the-apo-helper)
   - [Windows installers](#windows-installers)
   - [The release gate and CI](#the-release-gate-and-ci)
   - [The FxSound device's level after the original](#the-fxsound-devices-level-after-the-original)
@@ -96,19 +98,23 @@ The binary lands at `target/release/crossfx` and can be run straight from there.
   brought; both installers refuse an older Windows.
 - A virtual playback device: FxSound LLC's driver, which CrossFX's setup program and `.msi` can
   install, or a virtual cable such as VB-Audio's VB-CABLE, which CrossFX never installs, downloads
-  or bundles. [Windows](#windows) has the details.
+  or bundles. On Windows 11 x64 the APO mode needs neither for the sound output: CrossFX's own
+  render effect is installed by the x64 setup program and `.msi` and registered by its helper
+  ([the APO mode](#the-apo-mode-windows-11)). [Windows](#windows) has the details.
 - To build: the Windows Rust toolchain; `cargo build --release --bin crossfx` makes
   `target\release\crossfx.exe`. The packages are made by `packaging/windows/build-windows.ps1`
   (Inno Setup 6.3 or later for the setup program, WiX 7.0.1 with its UI and Util extensions for the
-  `.msi`, the .NET SDK for WiX). The driver itself is added only by CI, from
-  `packaging/windows/fetch-fxvad.ps1`'s checked output ([the driver](#the-fxsound-driver)).
+  `.msi`, the .NET SDK for WiX). The script also builds `crossfx-apo-setup.exe` from the root
+  workspace and `crossfx_apo.dll` from the standalone `apo/` workspace with its own `Cargo.lock`;
+  neither is part of the portable `.zip` or the Linux packages. The driver itself is added only by
+  CI, from `packaging/windows/fetch-fxvad.ps1`'s checked output ([the driver](#the-fxsound-driver)).
 
 ## The crates
 
-The workspace has twelve crates: eight make up the program, and four are for Windows alone, mostly
-the installers' side (`crossfx-policy` is linked by the engine too). The dependencies point one way.
-`crossfx-core`, `crossfx-rnnoise`, `crossfx-aec` and `crossfx-policy` depend on no other crate of
-the workspace; the rest build on `crossfx-core`.
+The workspace has thirteen crates: eight make up the program, and five are for Windows alone, mostly
+the installers' and helpers' side (`crossfx-policy` is linked by the engine too). The dependencies
+point one way. `crossfx-core`, `crossfx-rnnoise`, `crossfx-aec` and `crossfx-policy` depend on no
+other crate of the workspace; the rest build on `crossfx-core`.
 
 | Crate | What it is |
 |---|---|
@@ -117,13 +123,21 @@ the workspace; the rest build on `crossfx-core`.
 | `crossfx-rnnoise` | RNNoise, vendored from `nnnoiseless`, with an in-place reset and its band gains exposed (BSD-3-Clause) |
 | `crossfx-aec` | the echo canceller of the Windows microphone lane: WebRTC's AEC3 through `sonora`, a pure-Rust port (BSD-3-Clause, from crates.io), with only the canceller switched on |
 | `crossfx-preset` | the `.fac` reader and writer, the TOML voice presets, the preset stores, the trash |
-| `crossfx-audio` | the audio backends: PipeWire on Linux (two lanes, per-application routes, echo cancellation), WASAPI on Windows (two lanes on a virtual device; the sound modes' facts, the default devices, the exclusive-mode back-off, the guard's lane duty, the FxSound endpoint's level rule) |
+| `crossfx-audio` | the audio backends: PipeWire on Linux (two lanes, per-application routes, echo cancellation), WASAPI on Windows (two lanes on a virtual device; the sound modes' facts, the default devices, the exclusive-mode back-off, the guard's lane duty, the FxSound endpoint's level rule, and the APO mode: facts probe, CAPX transport, path U and the lease/blobs writer) |
 | `crossfx-ui` | the egui front end: palettes, geometry, widgets, views and dialogs, among them the Audio mode pane; it has no audio dependency and renders what it is handed |
 | `crossfx-app` | the application: controller, command line, the control socket or pipe, D-Bus (Linux), the event stream, tray, notifications, the window shell, the browser script's server, the self-test, the crash guard |
 | `crossfx-hardening` | Windows only: what an elevated helper needs ([the driver helper](#the-driver-helper)) |
 | `crossfx-policy` | Windows only: `IPolicyConfig` and the default render endpoints, shared by the engine and the helper |
 | `crossfx-driver-setup` | Windows only: `crossfx-driver-setup.exe`, the elevated helper the installers run to install and remove the driver |
-| `crossfx-msi-actions` | Windows only: `crossfx_msi_actions.dll`, the three custom actions the `.msi` needs besides what the helper does |
+| `crossfx-apo-setup` | Windows only: `crossfx-apo-setup.exe`, the elevated helper that registers, repairs and removes CrossFX's render APO ([the APO helper](#the-apo-helper)) |
+| `crossfx-msi-actions` | Windows only: `crossfx_msi_actions.dll`, the custom actions the `.msi` needs besides what the helpers do, including the APO registration and rollback |
+
+Besides the workspace, `apo/` is a standalone Cargo workspace for the Windows 11 render effect:
+`crossfx-apo` (the `crossfx_apo.dll` cdylib loaded by `audiodg.exe`: COM aggregation, the render
+EFX interfaces, the RT block around `crossfx_dsp::Engine`, the watcher thread and CAPX heartbeat and
+meters; `+crt-static`, `/DEPENDENTLOADFLAG:0x800`, `panic = "unwind"`) and `crossfx-apo-harness`
+(its out-of-process COM and DSP tests). Its dependency tree is its own `apo/Cargo.lock`, included
+in `THIRD-PARTY-NOTICES.txt`.
 
 ## Building the packages
 
@@ -271,13 +285,15 @@ files.
 
 ### The sound modes and the resolver
 
-On Windows CrossFX processes sound that applications play into a virtual playback device, and the
-**sound mode** says which one. `crossfx_core::audio_mode` holds the whole of it as pure code that
-the engine, the window, `--status` and `--self-test` share:
+On Windows applications normally play into a virtual playback device; the **sound mode** says how
+CrossFX processes that sound. In the APO mode there is no virtual device for the output: CrossFX's
+own effect runs inside Windows' audio engine on the chosen speakers or headphones. The APO is the
+only mode that does not use a virtual playback device. `crossfx_core::audio_mode` holds the whole
+of the selector as pure code that the engine, the window, `--status` and `--self-test` share:
 
 | Entry | `audio_mode` value | What it is |
 |---|---|---|
-| 1 | `apo` | «APO», CrossFX's own effect in Windows' audio engine, in development for CrossFX 1.2: in 1.1.0 the entry is shown, disabled, with the reason `in_development`, and no 1.1.0 build has any APO code |
+| 1 | `apo` | «APO», CrossFX's own render effect in Windows' audio engine (Windows 11 x64; [the APO mode](#the-apo-mode-windows-11)) |
 | 2 | `cable` | a virtual cable, such as VB-CABLE, that the user installed |
 | 3 | `fxsound-crossfx` | FxSound LLC's driver, installed by CrossFX's setup program or `.msi` |
 | 4 | `fxsound-other` | the same driver, installed by the original FxSound or another program |
@@ -285,66 +301,92 @@ the engine, the window, `--status` and `--self-test` share:
 `auto`, "Choose automatically" in the window, is no entry of its own but the absence of a choice,
 and is the default. The resolver, `audio_mode::resolve`, takes plain facts gathered by the Windows
 backend (which devnodes are there and whether each works, the record of CrossFX's setup, the
-installed edition, the cables, whether another session holds a lane) and answers which entry runs
-and why each of the others does not:
+installed edition, the cables, whether another session holds a lane, and the APO's `ApoFacts`:
+Windows build, architecture, installed edition, Smart App Control, console session, eligible render
+endpoints, registration and helper state, enhancements and effect packs, the engine's load verdict
+and whether the APO is registered by default) and answers which entry runs and why each of the
+others does not:
 
 ```text
 auto:
   a working driver that CrossFX's setup installed, not held by another session  -> fxsound-crossfx
   else a working FxSound driver of another program, not held                    -> fxsound-other
+  else the APO is usable and APO_DEFAULT_ON                                      -> apo
   else a virtual cable                                                          -> cable
   else                                                                          -> none (notice E3)
 an explicit choice X: X if it can run, else `auto` without X, with notice N7; the choice stays saved
 ```
 
-The order is deliberate: the driver, then a cable. The APO row of the full design sits between the
-drivers and the cable and never applies in 1.1.0. Whether the original FxSound runs is no input:
-the mode does not change, the lane stands aside while the original runs and the status says
-`waiting: original_fxsound`. A driver that is disabled, has a problem code, has no playback device
-or is held by CrossFX in another user's session counts as absent for `auto`, and its own reason
-still tells its state. The resolver never writes the user's choice, so an unavailable choice comes
-back when its entry does, and it runs at the start, after the endpoints are read, on
-`UiToAudio::SetAudioMode`, on resume and when the console session changes, never on a timer: only a
-change of the effective entry acts, and switching hands the old lane's defaults back before the new
-one takes them.
+The order is deliberate: the driver, then the APO, then a cable. The APO is skipped by `auto` when
+its build's default-on constant is false; an explicit choice of `apo` still runs it when it is
+usable. Whether the original FxSound runs is no input: the mode does not change, the lane stands
+aside while the original runs and the status says `waiting: original_fxsound`. A driver that is
+disabled, has a problem code, has no playback device or is held by CrossFX in another user's
+session counts as absent for `auto`, and its own reason still tells its state. The resolver never
+writes the user's choice, so an unavailable choice comes back when its entry does, and it runs at
+the start, after the endpoints are read, on `UiToAudio::SetAudioMode`, on resume, when the console
+session changes and when the APO facts are re-read, never on a timer: only a change of the
+effective entry acts, and switching hands the old lane's defaults back before the new one takes
+them.
 
-The reasons, as `--status` writes them, are `in_development`, `no_cable`, `original_installed`,
-`arm64`, `install_failed` (with the helper's exit code), `not_installed`, `msi_feature_off`,
-`no_driver_in_setup`, `zip_edition`, `removed`, `restart_pending`, `no_endpoint`,
-`disabled_device`, `disabled_endpoint`, `problem_code` (with Windows' code), `other_session` and
-`no_driver`. Each has a label in the translation tables, which is also the sentence notice N7
-quotes: "“%s” is unavailable, so CrossFX uses “%s”. %s."
+The reasons, as `--status` writes them, are for entry 1: `not_in_this_version`, `windows_10`,
+`arm64`, `zip_edition`, `smart_app_control`, `other_session`, `no_eligible_device`,
+`enhancements_disabled`, `effect_pack`, `not_loaded` (the engine's negative load verdict for this
+run, before `not_set_up` and `restart_pending`), `not_set_up` and `restart_pending`; for the
+entries 2 to 4: `no_cable`, `original_installed`, `arm64`, `install_failed` (with the helper's exit
+code), `not_installed`, `msi_feature_off`, `no_driver_in_setup`, `zip_edition`, `removed`,
+`restart_pending`, `no_endpoint`, `disabled_device`, `disabled_endpoint`, `problem_code` (with
+Windows' code), `other_session` and `no_driver`. The old table row `in_development` remains only
+for the selector's earlier wording and its translation audit; no 1.2 resolver produces it. Each
+reason has a label in the translation tables, which is also the sentence notice N7 quotes: "“%s” is
+unavailable, so CrossFX uses “%s”. %s."
 
 The window's side is `crates/crossfx-ui`: `modes.rs` holds the entries' names, the reasons, the
 remedies and the notices' texts, and `dialogs/mode_pane.rs` and `dialogs/mode_details.rs` draw
 **Settings > Experimental > Audio mode**: four rows in this order, a status line (In use,
 Chosen automatically, Waiting: the original FxSound is running, Stopped: the device is in
-exclusive use, Stopped: another user's CrossFX uses it), seven detail lines for the entry under the
-pointer or selected, and one button row with "Details…" and, where the remedy is CrossFX's own
-installer, "Download CrossFX setup…" or "CrossFX releases…". Entries 3 and 4 open a "FxSound
-driver" dialog that says whose driver it is (FxSound LLC's, unmodified, and that CrossFX is not
-affiliated with FxSound LLC), its source and its two licences. Entry 1 takes focus and hover so
-that its reason can be read, and changes nothing when activated. Its Needs line and its dialog
-both name "CrossFX 1.2", the same text in every translation table.
-After an explicit pick the link "Choose automatically" appears under the status line; it, and a
-right click on a row, put the choice back to `auto`.
+exclusive use, Stopped: another user's CrossFX uses it), eight detail lines for the entry under the
+pointer or selected, and one button row with "Details…" and the entry's action buttons. Entry 1 is
+focusable always and selectable when it is usable or `not_set_up`; its buttons are «Set up…»
+(English "Set up…"), «Restore» / «Start now…» for `not_loaded` and `restart_pending`, and the
+secondary **«Remove APO…»** ("Remove APO…") whenever the APO is registered or its removal is
+pending. The actions open a confirmation dialog; the application then runs the elevated helper
+`crossfx-apo-setup.exe` in the background (bounded time, UAC cancel and exit codes turned into
+notices), sends `UiToAudio::RefreshApo` and re-reads the facts. «Restore» and «Start now…» are
+disabled with a hover tooltip while the original FxSound runs. Removing asks the engine first to
+disengage through `UiToAudio::DisengageApo` (the engine stays disengaged until `RefreshApo`, so no
+engaged blob is written while the helper removes the registration and restarts Windows Audio), and
+the saved `audio_mode` stays as it was; a pending removal is told after a restart. Entries 3 and 4
+open a "FxSound driver" dialog that says whose driver it is (FxSound LLC's, unmodified, and that
+CrossFX is not affiliated with FxSound LLC), its source and its two licences. Entry 1's Details
+dialog says what the APO effect is, its scope, its microphone and bypass limits and the remedy for
+its current reason. After an explicit pick the link "Choose automatically" appears under the status
+line; it, and a right click on a row, put the choice back to `auto`.
 
 `audio_mode` in `settings.toml` is `auto` | `apo` | `cable` | `fxsound-crossfx` | `fxsound-other`,
 written only when it is not `auto`, and read leniently: a value this version does not know is kept
 as it was and run as `auto`, and written back verbatim, so a later version finds its own value again
-and nothing is moved aside to `.bad`. `apo` is a known value in 1.1.0: a file that holds it (from
-`--audio-mode=apo`, or from a later version) runs as `auto` without the APO and is written back
-unchanged, so a later version that has the APO needs no migration. A 1.0 file has no such key and reads as `auto`. Linux has
-no sound modes and ignores the key.
+and nothing is moved aside to `.bad`. A saved explicit `apo` that cannot run now shows the reason
+and the usual N7 fallback and comes back when the APO is usable again; a 1.0 file has no such key
+and reads as `auto`. The application writes a paper record of the mode in `HKCU\Software\CrossFX\Mode` (`audio_mode`, `effective`, `effective_at`), on changes and at exit, which the helper's
+`register --from-installer` reads from the console user's hive for its due check. Linux has no
+sound modes and ignores the key.
 
 On the command line, `--audio-mode=auto|apo|cable|fxsound-crossfx|fxsound-other` sets and saves
-the choice (for `apo`, with a note on stderr that the APO is in development). `--status --json`
-carries, additively under schema 1:
+the choice; for `apo` it prints a deterministic note that the APO is set up from Settings >
+Experimental by the confirmation and that no elevation is raised from the command line. `--status
+--json` carries, additively under schema 1:
 
 - `audio_mode`: `chosen`, `effective` (`null` when no entry can run), `reason`, `waiting`
   (`original_fxsound` or `null`) and `entries`, the four entries each with `id`, `available` and
   `reason`; `null` on Linux and until the engine has read the endpoints;
-- `apo`: `{ "shipped": false }` and nothing else in 1.1.0;
+- `apo`: `{ "shipped": false }` in a build without the APO; otherwise `shipped: true` and
+  `registered`, `removed_by_user`, `state` (the reason code or `usable`), `render_slot: "efx"`,
+  `default_on`, `registered_by`, `pending_removal`, `heartbeat` (`null` or the 1:1 fields of the
+  80-byte heartbeat: `pid`, `lock_serial`, `mode`, `applied_generation`, `applied_major`,
+  `applied_minor`, `state` as `processing|pass_through|disengaged|unsupported_format|
+  out_of_memory|fxsound_endpoint`, `sample_rate`, `channels`, `frames_total`, `processed_frames`,
+  `written_at`, `budget_left_frames`) and `fresh`;
 - `fxsound_driver`: `present`, `kind` (`fxvad` or `dfx`), `version` and `date` where CrossFX's
   record has them, `installed_by` (`crossfx` or `other`), `problem`, `problem_code`,
   `held_by_other_session` and `last_install_outcome` (the helper's last exit code);
@@ -352,9 +394,11 @@ carries, additively under schema 1:
 - `exclusive_hold`: per lane, `virtual_device`, `device` or `null`;
 - `original_fxsound_running`.
 
-The text `--status` has `audio_mode:`, `apo:`, `fxsound_driver:` and `exclusive_hold:` lines;
-`--watch` has an `audio_mode` event; `--self-test` has `audio_mode`, `fxsound_driver`,
-`original_fxsound` and `third_party_notices` checks, and its `virtual_device` check is mode-aware.
+The text `--status` has `audio_mode:`, `apo: <state>`, `fxsound_driver:` and `exclusive_hold:`
+lines; `--watch` has `audio_mode` and `apo` events, the latter comparing the object without the
+moving frame counters and renewal-only generation/timestamp; `--self-test` has `audio_mode`,
+`apo_registration` (registry-only), `fxsound_driver`, `original_fxsound` and
+`third_party_notices` checks, and its `virtual_device` check is mode-aware.
 
 Notices, as the application raises them (all in the 29 translation tables):
 
@@ -382,6 +426,114 @@ diagnostics are put into words when they are shown, in the language in force the
 summary and the notice that is up in the new language, its time and its button kept, or takes the
 notice down if its words cannot follow; the event stream (`--watch`, the D-Bus `Notice` signal),
 which was told when the notice was raised, is not told again.
+
+### The APO mode (Windows 11)
+
+CrossFX 1.2.0's APO is a **render EFX** (an effect for the whole device in the default playback
+slot) loaded by Windows into `audiodg.exe` for the chosen speakers or headphones. The identifiers
+are fixed in `crossfx_core::apo`: the render class
+`{91BC3E81-F29D-42B3-BA25-D4B37A334F0A}`, the CAPX property-store context
+`{26D96DA3-889A-428C-AF87-43F63C8EAB7A}`, the discovery context
+`{E8BCF830-411E-4E16-8B82-EA21E4BDDE84}`, the blob format/property ids
+`{A25D3749-77F6-4870-A404-01E60533DB2B}` PIDs 2 (control blob), 3 (heartbeat), 4 (meters); the
+DLL is `crossfx_apo.dll`, the helper `crossfx-apo-setup.exe`. The endpoints carry the class in the
+composite EFX list `{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15` and the mode list
+`{d3993a3f-99c2-4402-b5ec-a92a0367664b},7` containing `{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}`
+(DEFAULT); the classification and list rules are mirrored by the helper and the engine's read-only
+probe so the selector and the helper agree. EFX is used everywhere in 1.2.0: there is no MFX/pin
+path and no capture APO (the microphone stays on the ordinary WASAPI lane and a virtual cable; the
+E1b-AEC results are kept for that later work). A build with `APO_SHIPPED = false` has the entry
+`not_in_this_version` and ships no APO files; `APO_DEFAULT_ON` is the separate default-on gate.
+
+**The effect and its real-time path.** `crossfx-apo` is a cycle-collected custom COM aggregator
+outside the loader lock path (the harness checks refcounts, `DllCanUnloadNow` and allocation-free
+`APOProcess`/`Process` with a counting allocator and a one-shot panic arm that falls back to a
+bit-exact copy). `Initialize` accepts `APOInitSystemEffects3`, `2` and `1`; the render EFX is not
+per-stream-mode, so a zero `AudioProcessingMode` (or struct 1, which has no mode field) is DEFAULT
+and explicit other modes (MEDIA, MOVIE, COMMUNICATIONS, RAW, SPEECH, unknown) stay direct
+pass-through with latency 0 for the object's life. The device is the collection item whose endpoint
+id yields a valid CrossFX context key; where that is not exactly one it falls back to the last item
+(what E1b observed) and an object with no valid endpoint id stays pass-through with no
+watcher/heartbeat. A locked DEFAULT object processes 2–8 channels and 16–192 kHz through
+`crossfx_dsp::Engine` (the music chain only: speaker calibration, the channel-check probe and the
+soft stop are lane-mode stages and do not run here in 1.2.0). Out-of-scope formats accept the lock
+as direct pass-through with latency 0 and heartbeat `unsupported_format`; an allocation failure in
+`LockForProcess` accepts pass-through and reports `out_of_memory`. `GetLatency` is the engine's
+look-ahead latency when in scope (constant per lock, also during pass-through), 0 for non-DEFAULT
+or unsupported locks. Every output block is produced by the current source and the shell fades to
+silence over 10 ms and back over 20 ms when the source changes (no crossfade click); pass-through
+is bit-exact *delayed* at unity, the Windows device volume being the only volume. `DspParams::mute`
+is a 20 ms ramp to silence in the shell while the chain keeps running; `power = false` is never sent
+as `engaged` and if seen is treated as disengaged. Events (filter-state reset, spectrum reset,
+processed-time reset, reverb tail stopped/moved) travel as fixed wire counters; the legacy
+`reset_filter_seq` fires only when slot 0 did not change with it. A fresh engagement syncs the event
+counters so an old reset does not fire again.
+
+**The wire and the watcher.** The writer puts a `VT_BLOB` in the endpoint's CAPX `User` store:
+16-byte header ("CFXA", major 1, minor 0, body length 356, reserved), then `engaged`, `generation`,
+`renewed_at` (UTC FILETIME), `lease_ms` (2 000–30 000 ms; 0 or out of range means stale, never
+clamped), legacy `reset_filter_seq`, eight event counters, and the sanitised `DspParams` table.
+Unknown major or bad length decodes to disengaged; a same-major higher minor decodes the v1.0 prefix
+and ignores its tail; any future `renewed_at` is stale. The effect's non-RT watcher thread (one per
+locked object, bounded join, re-armed registry notification plus a 1 s poll, a disjoint `Volatile`
+store for its writes, at most four detached threads, `DllCanUnloadNow` refuses while one lives)
+publishes the blob through a triple buffer, re-evaluates the lease, charges the RT frame budget, and
+writes the **heartbeat** (80 bytes: magic "CFXK", schema 1, pid, lock serial, mode, applied
+generation, applied major/minor, state, sample rate, channels, reserved, `frames_total`,
+`processed_frames` zeroed by event slot 2, `written_at`, `budget_left_frames`) and **meters** (80
+bytes: magic "CFXM", schema 1, processed frames, timestamp, sample rate, active, peaks, ten
+spectrum bands, finite and clamped). `processing` is reported only when locked, DEFAULT, the
+published blob is engaged with power on and the RT budget is positive; otherwise the state is
+`pass_through`, `disengaged`, `unsupported_format` or `out_of_memory`. Unlock writes a final
+pass-through heartbeat and inactive meters; the engine treats freshness as `written_at` non-zero,
+not in the future and at most 5 s old, and `processing` as fresh + mode 0 + `Processing`. The RT
+block never allocates, locks, reads a clock or makes a syscall; the watcher, CAPX and registry
+calls are non-RT.
+
+**The engine side.** The Windows engine (`crossfx-audio/src/wasapi/apo.rs` and `mod.rs`) probes the
+read-only facts: Windows build, architecture, installed edition, Smart App Control, console session,
+the eligible hardware render endpoints (not virtual, not an FxSound driver devnode, not combined
+Bluetooth; audio enhancements not off; no Windows effect pack; valid EFX/mode lists), COM class,
+DLL, `AudioEngine` entry, context key and endpoint lists, and the helper's readable `EngineState`
+(`RemovedByUser`, `RestartPending` with the boot marker). It overlays its dynamic negative load
+verdict and feeds `ApoFacts`. The writer keeps an `ApoSession` (generation, events, params, last
+blob, last push, last write error) on the control beat (33 ms while APO wants work, heartbeat poll
+200 ms, meters poll 100 ms), renews the lease every 2 s and writes immediately on parameter/event
+changes or engage/disengage, with a 200 ms retry after a failed CAPX write and one log per distinct
+error. It targets one registered eligible render endpoint at a time: the main-role Windows default
+if it is registered, else the user's selected real output (and sets Console+Multimedia defaults to
+it), else the first registered endpoint; none means no engagement. Picking a real registered
+output in the UI sets it as target/defaults; picking a virtual or ineligible device while APO is
+effective does not retarget. On engagement every other registered/listed endpoint gets a
+disengaged blob first; leaving for a lane writes `engaged = false` and waits for a fresh
+acknowledgement (`applied_generation >= disengage_generation`, state not Processing, or a 2 s
+bounded wait) before the output lane stream starts; entering APO from a lane stops the lane and
+hands the defaults back first. In APO mode the output lane is stopped and its target is the real
+endpoint so the microphone lane's far-end rules see what the user hears; the input lane still plans
+its cable and the far end. Power off, sleep, shutdown, detach, exit, the original FxSound running
+and console loss disengage; the crash guard (`crossfx.exe --guard`) calls
+`crossfx_audio::disengage_apo_all_registered()` as an explicit duty whenever it is free, and the
+lease is the backstop if both processes die. If the target is playing with no fresh Processing
+heartbeat for 5 s, or the registration probe is broken, the engine runs path U: the
+console-session app removes only its own compiled-in CLSID from the endpoint's composite EFX `,15`
+by read-modify-write in `FxProperties` (re-reading before writing, deleting the value if empty,
+never touching other CLSIDs or lists; bumping the same code never adds), sets the negative load
+verdict, re-probes, resolves the next mode, disengages and waits for its acknowledgement before the
+fallback lane starts. `UiToAudio::RefreshApo` clears the verdict and re-probes; `UiToAudio::
+DisengageApo` disengages and suspends re-engagement until `RefreshApo` for the removal helper.
+`AudioToUi::ApoStatus` carries the latest heartbeat snapshot, `fresh`, `processing`, `engaged`,
+`target`, `load_failed`; output status and meters are synthesized from the heartbeat and CAPX
+meters.
+
+**What the APO does not do in 1.2.0.** Exclusive-mode streams, calls on devices with a separate
+communications mode where Windows bypasses the effect, RAW streams and unknown playback modes play
+unprocessed; formats outside 16–192 kHz / 2–8 channels play unprocessed; the microphone is not
+processed by this object (it uses the ordinary lane and cable); there are no application presets and
+no lane calibration/soft-stop/channel-check stages in APO mode; the effect is unsigned, so Smart App
+Control blocks it and the selector shows `smart_app_control` with the driver/cable fallback; a
+same-user process can write the CAPX User/Volatile values of a device it owns, which is accepted as
+bounded by the compiled-in DSP and lease and documented in the design's threat model. The release
+gate and live E1b/L11 record is described below.
 
 ### The virtual devices and the default devices
 
@@ -722,17 +874,115 @@ render endpoints, which the engine and the helper share without the helper linki
 21 is a failed install: it is what the application shows as "Could not be installed (code N)" (the
 reason `install_failed`) and what the README's troubleshooting explains.
 
+### The APO helper
+
+`crossfx-apo-setup.exe` (`crates/crossfx-apo-setup`) is the elevated helper that registers, repairs
+and removes the render APO. It runs only as `<Program Files>\CrossFX\crossfx-apo-setup.exe` with
+administrator rights, uses the hardening crate's place check, DLL search order, private single-run
+lock and bounded run time, and acts on compiled-in identifiers only: the CLSID, context GUID,
+property keys, Registry paths and `<ProgramFiles>\CrossFX\crossfx_apo.dll` are constants. No
+argument names a path, DLL, key or CLSID; `--dll` and unknown arguments are refused (exit 10).
+
+| Verb | What it does |
+|---|---|
+| `plan [--json]`, `status [--json]` | read only, no elevation, never writes and never reads the admin-only journal value; identical in 1.2.0: host support/refusal, endpoints with eligibility reasons, registration parts, `EngineState` readable flags, DLL status, staged `.new`, journal presence only |
+| `register [--from-installer] [--driver-outcome=<code\|not_run>] [--record-id=<id>] [--restart-audio] [--no-restart]` | explicit set-up (the app, without `--from-installer`), or the installers' due-table entry point |
+| `repair [--record-id=<id>] [--restart-audio] [--no-restart]` | path E: re-points/re-registers an existing or missing registration, renews the context DACL and fixes lists; "Start now" with `--restart-audio` |
+| `remove [--restart-audio] [--no-restart]` | "Remove APO…": two-phase removal, records `RemovedByUser = 1` |
+| `unhook [--record-id=<id>] [--restart-audio] [--no-restart]` | full uninstall removal (`unhook` without a record id), or rollback of only one installer run's additions (with a record id; no restart) |
+
+**From-installer due table.** The installers always start `register --from-installer
+--driver-outcome=<run's driver outcome or not_run> --record-id=<run id>` after the driver step on
+x64 (the `.msi` also rolls back with `unhook --record-id` and uninstalls with `unhook
+--restart-audio` before files are removed). The helper exits 2 with no writes on Windows older than
+11, ARM64, Smart App Control enforcing with no previous registration, a working driver outcome
+(0, 30 or 2), an FxSound driver outcome that means present (5 or 3), a working FxSound-classified
+PnP devnode, or `RemovedByUser = 1`. Otherwise it registers only when the console user's saved
+`HKEY_USERS\<SID>\Software\CrossFX\Mode\audio_mode` is `apo`, or that value is absent/unreadable or
+`auto` and the build's `APO_DEFAULT_ON` is true. A previous CrossFX registration is always
+re-pointed/repaired regardless of the due check; Smart App Control state 1 with a previous
+registration runs a two-phase unhook instead (`LastError = smart_app_control`), never leaving a
+blocked COM class behind. When not due on a supported host it may ensure `EngineState` with
+`Registered = 0, LastOutcome = nothing` and exits 2. The console user's SID comes from
+`WTSGetActiveConsoleSessionId` → `WTSQuerySessionInformationW(WTSUserName, WTSDomainName)` →
+`LookupAccountNameW` → `ConvertSidToStringSidW` (never `WTSQueryUserToken`; no `IU` fallback);
+`remove`/`unhook` never need it.
+
+**What registration writes.** The DLL is checked first (PE machine is native x64; if a staged
+`crossfx_apo.dll.new` exists it is verified, any old final renamed to `.old`, `.new` renamed into
+place and verified; missing or wrong PE exits 11 with no registry writes). Then COM class
+`HKLM\SOFTWARE\Classes\CLSID\{91BC3E81-F29D-42B3-BA25-D4B37A334F0A}` (`InprocServer32`, version,
+threading) and `HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{…}`; the context keys
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\<guid>\FxProperties\{context}`
+with protected DACLs (SYSTEM/Administrators full, the console user `0x0002001b` on base/Default/User
+and `KR` on Volatile, LOCAL SERVICE `KR` on base/Default/User and `0x0002001b` on Volatile), reset
+and read back on repair; and the eligible endpoints' composite EFX `,15` (prepending the CLSID, or
+building the composite from a single list under the copy bound — machine-wide registered classes
+only, our CLSID once — and creating the DEFAULT mode list when clean), each write CAS-checked by a
+re-read, read back, and reverted on mismatch. A write-ahead journal is under
+`HKLM\SOFTWARE\CrossFX\Engine` (admin-only) with every prior value, `created_by` markers and the
+COM prior state; `HKLM\SOFTWARE\CrossFX\EngineState` is Users-read and protected
+(`Registered`, `RemovedByUser`, `RestartPending`, `PendingRemoval`, `RegisteredBy`, `AudiosrvPid`,
+`BootId`, `LastOutcome`, `LastError`, `At`). A failed run rolls back its additions and restores
+prior COM values; a tampered journal refuses mutation (exit 12) except that a full remove/unhook
+rescans lists and touches only our CLSID. `plan`/`status` never read the journal value.
+
+**Removal and restarts.** Phase 1 CAS-unhooks lists (restoring a prior value only when the current
+value equals what CrossFX wrote; otherwise removing only our CLSID), then rescans all render
+endpoints' `,15`, `,7`, `,14`, `,6` lists: any residue or unreadable reference exits 20 and keeps
+COM, context, journal and DLL loadable. Phase 2 deletes context keys, COM, journal and `EngineState`
+only after a successful Windows Audio (`Audiosrv`) restart in this run, or immediately when no
+endpoint was involved. `--restart-audio` requests the restart only when the original FxSound is
+not installed or running and no affected endpoint has an active render session (fail-closed:
+unreadable/exclusive counts as active), with the boot marker recorded; `--no-restart` always wins
+and installers never auto-restart. Without a restart the lists stay clear, `EngineState` records
+`Registered = 0`, `PendingRemoval = 1`, `RestartPending = 1`, `RemovedByUser = 1` for `remove` (or
+leaves `RemovedByUser` as it was for `unhook`), `LastOutcome = pending_removal`, exit 0; a later
+`remove`/`unhook --restart-audio` finalizes. `unhook --record-id` restores only that run's prior
+endpoint and COM values byte for byte. The helper never deletes its own exe or the DLL: the
+installers remove them (with restart-delete for a mapped DLL) after a successful unhook, leaving
+them in place if the unhook failed so the registration stays loadable.
+
+**Exit codes.** 0 changed (or pending phase 1 recorded); 2 nothing to do (already registered,
+nothing registered, no-op from-installer, rollback with nothing of that run); 10 refused (not
+elevated, not in place, unsupported host on explicit verbs, missing console user SID for
+registration, bad arguments including `--dll`); 11 DLL missing or wrong architecture; 12 journal
+tampered/unrecoverable; 13 time limit or single-run lock held; 20 failed (rolled back what it
+could; `LastError`/`LastOutcome` carry the short step code).
+
 ### Windows installers
 
 Each release has three Windows files, built by `packaging/windows/build-windows.ps1` from one
 staged tree (`crossfx.exe`, `presets\`, the licences, `THIRD-PARTY-NOTICES.txt`, `NOTICE.txt` and
-`README.txt`):
+`README.txt`). The x64 edition installers also carry the APO helper `crossfx-apo-setup.exe` and
+`crossfx_apo.dll` staged as `crossfx_apo.dll.new`; the stage, the portable `.zip` and ARM64 builds
+carry neither APO file:
 
 | File | Built with | Driver |
 |---|---|---|
 | `crossfx-<version>-windows-x64-setup.exe` | Inno Setup 6.3 or later (`crossfx.iss`) | task `fxvad`: ticked by default in the wizard; a silent install installs it only with `/MERGETASKS="fxvad"` (or `/TASKS`); never offered where the original FxSound is installed, on ARM64 or on Windows Server |
 | `crossfx-<version>-windows-x64.msi` | WiX 7.0.1 with the UI and Util extensions (`crossfx.wxs`, the custom actions in `crates/crossfx-msi-actions`) | feature `FxvadDriver`: selected in the wizard; a silent install installs it only with `ADDLOCAL=ALL` (or `ADDLOCAL=CrossFX,FxvadDriver`); not offered where the original FxSound is installed; Modify adds or removes it |
-| `crossfx-<version>-windows-x64.zip` | the stage | none: portable |
+| `crossfx-<version>-windows-x64.zip` | the stage | none: portable; no APO files |
+
+Both x64 edition installers run `crossfx-apo-setup.exe register --from-installer
+--driver-outcome=<the driver step's outcome or not_run> --record-id=<run id>` after the driver
+step (`ApoInstallStep` in `crossfx.iss`; `ApoRunInit` / `ApoOutcomeInit` / `ApoRegister` in
+`crossfx.wxs` with `WixQuietExec` as LocalSystem), and neither runs it on ARM64. The `.msi`'s
+`ApoRegisterRollback` calls `unhook --record-id=<run id>` (no restart) if the install rolls back,
+and its `.msi` components for the helper and DLL are `Permanent="yes"` so a major upgrade cannot
+remove them before the new registration repoints the CLSID. On a real uninstall, before the driver
+step and before any file is removed (`ApoUninstallStep` in `crossfx.iss`; `ApoUnhook` before
+`FxvadRemove` in the `.msi`, never during a major upgrade's old-version removal), the installer
+runs `unhook --restart-audio`; only exit 0 or 2 lets it remove the helper and the final, `.new`
+and `.old` DLL files with restart-delete for a mapped DLL, while any other outcome leaves them
+loadable and the uninstaller says so. `crossfx-apo-setup.exe` and `crossfx_apo.dll.new` are never
+staged in the tree the `.zip` packs; both installers give the APO helper and DLL the same
+hardened folder ACL as the driver helper, check the helper's manifest (`asInvoker`), delay-load
+list and static imports, verify the DLL's PE machine and `apo/.cargo/config.toml` flags, ensure the
+helper's `--version` matches CrossFX's version, and prove that `plan --dll` is refused by name and
+that no installer script passes `--dll`. A local build (`build-windows.ps1`) builds the helper from
+the root workspace and the DLL from `apo/` (with the working directory in `apo/` so its
+`.cargo/config.toml` applies); the driver itself is still added only by CI.
 
 The two installers refuse to run over each other; switching means uninstalling first. Both write
 `Edition` and `FxvadBundled`, run the helper after CrossFX's files are in place, and treat its
@@ -812,11 +1062,17 @@ in the README.
 
 The build checks its payload before anything is uploaded (`packaging/windows/payload-checks.ps1`):
 the setup program's own manifest of compiled-in files and the `.msi`'s File, Component and Feature
-tables against the stage, file by file with SHA-256; the `.zip` holds the stage and nothing else;
-no APO file in any 1.1.0 build; no image equals one of the pieces of FxSound LLC's artwork that this
-tree once had and no longer ships; `crossfx.exe`, the helper and the DLL import no C runtime DLL,
-and the helper and the DLL are linked with `/DEPENDENTLOADFLAG:0x800`, the helper's delay-load list
-being the hardening crate's. The setup program and the `.msi` of a release are built on CI only.
+tables against the stage and the two APO files, file by file with SHA-256; the `.zip` holds the
+stage and nothing else, with no driver, helper or APO file; every x64 edition installer carries
+`crossfx-apo-setup.exe` and `crossfx_apo.dll.new` (and no ARM64 build carries them), while the lite
+build and every Linux package or tarball hold neither an APO file by name nor its bytes; no image
+equals one of the pieces of FxSound LLC's artwork that this tree once had and no longer ships;
+`crossfx.exe`, both helpers, `crossfx_msi_actions.dll` and `crossfx_apo.dll` import no C runtime
+DLL, and the helpers and the APO DLL are linked with `/DEPENDENTLOADFLAG:0x800` (the APO helper's
+delay-load list is `cfgmgr32.dll` and `wtsapi32.dll`, the hardening crate's check list); the APO
+helper carries the `asInvoker` manifest and the fixed DLL path rules, and the APO DLL's release
+flags come from `apo/.cargo/config.toml`. The setup program and the `.msi` of a release are built
+on CI only.
 
 ### The release gate and CI
 
@@ -827,6 +1083,19 @@ with who decided, when and why. Every release with a Windows asset also needs th
 statement about the restart after a crash. The checklist the checks follow, with a step file for
 each, is `packaging/windows/gate-kit/` (`gate-kit.ps1`, built by `fxvad-gate-kit.yml`); it reads and
 changes only what the checklist says, and never runs in a user's installation.
+
+`packaging/windows/apo/release-gate.toml` is the separate record of the live APO checks (P1′, P4′,
+P5′, P11′, P12′, P10′ with attempts/credited/failures and L11), parsed strictly by
+`packaging/check-apo-gate.sh` and mirrored by `payload-checks.ps1` and the installer tests. The
+candidate 1.2.0 build has `APO_SHIPPED = true` and `APO_DEFAULT_ON = true` so the live E1b and L11
+can run; local builds and non-release CI check only the record's schema (its rows start pending).
+A release build (`CROSSFX_RELEASE_BUILD=1` in `release.yml`'s `verify` job) refuses the tag until
+P1′, P4′, P5′, P11′ and P12′ are `passed`, P10′ is recorded with one to three attempts, at least one
+credited and 0 counted failures, L11 is `passed` or `failed`, and `APO_DEFAULT_ON` matches L11's
+result (`true` for passed, `false` for failed; if L11 fails the APO still ships as an explicit
+choice, never silently as default). The evidence of each live run lives under
+`crossfx-research\v1.2\e1b\`; a failed gate before the tag is fixed in the code, and the record is
+only updated from real runs on the owner's PC with the FxProperties/settings backup and restore.
 
 `ci.yml` runs on every push to `main` and `release/**` and on every pull request. A push to any
 other branch starts nothing: run it there by a dispatch, which takes a `run` input: `ci` (the
@@ -848,6 +1117,11 @@ page, the dependency audit) it runs:
   the installers and the helper (`CiServerDriverTest`, and the helper's `ci-faults` and
   `ci-server-accept` features) that no release carries, and prove that the published ones lack
   them. The real driver's own checks are the release gate's;
+- **the APO workspace** (`apo/`): builds and tests `crossfx-apo` and `crossfx-apo-harness` on
+  Windows x64 in release, checks an `aarch64-pc-windows-msvc` build, fetches each job's crates from
+  `apo/Cargo.lock` and audits them; local and non-release CI runs check
+  `packaging/windows/apo/release-gate.toml`'s schema only, while a release build enforces the full
+  gate rule; the Linux package jobs name no APO build input and prove no APO file is packed;
 - **the browser script's tests** under the pinned Node.js (`scripts/browser-tests.sh`), and its
   **end-to-end run** in Playwright's own Chromium and Firefox builds, headless, with a sound server
   for a device clock;
@@ -2337,6 +2611,7 @@ Settings tabs among them, stay as they are.
 | `crossfx-audio` — the PipeWire backend (Linux): two lanes, per-application routes, echo cancellation; the WASAPI backend (Windows): two lanes on a virtual device, the sound modes' facts, echo cancellation in the microphone lane, the ring that follows the clocks' drift (`docs/1.1.0-windows-audio.md`) | Linux: complete, verified on a live PipeWire 1.6 session, its graph tests run a private daemon. Windows: what `docs/1.0.0-windows-port.md` lists, with 1.1's changes; the end-to-end checks on a live machine are run by hand, not in CI |
 | `crossfx-app` — controller, CLI, IPC, D-Bus (Linux), event stream, tray, notifications, window shell, the browser script's server, the crash guard | complete on both systems |
 | `crossfx-hardening`, `crossfx-policy`, `crossfx-driver-setup`, `crossfx-msi-actions` — the Windows installers' side | complete; CI exercises the helper and the installers in CI-only builds of both, with FxSound LLC's real package, which Windows Server does not load; the release gate records the checks that the driver itself has passed ([the release gate](#the-release-gate-and-ci)) |
+| `crossfx-apo-setup` and the standalone `apo/` workspace — the APO helper, render effect and its harness | complete for 1.2.0 (render EFX only; capture APO deferred); unit, FakeOs and COM/DSP harness tests in CI; the live E1b, P10′ and L11 checks and their record gate the 1.2.0 release ([the APO mode](#the-apo-mode-windows-11), [the APO helper](#the-apo-helper)) |
 
 The test counts are not kept here: `cargo test --workspace` is the count, and the Linux-only tests
 run on Linux. On Windows the tests that open a stream on the machine's own devices (a loopback
@@ -2444,22 +2719,23 @@ model, is BSD-3-Clause (`COPYING.rnnoise`), and the Noto fallback faces and the 
 faces are SIL OFL 1.1, each with its own notice (`OFL.noto`, from `assets/fonts/OFL.txt`, and
 `OFL.manrope`, from `assets/fonts/OFL-Manrope.txt`).
 
-The binary is also built from crates that `Cargo.lock` resolves from crates.io, which are not in
-the tree. Each comes under a licence of its own, and `THIRD-PARTY-NOTICES.txt` at the root of the
-tree reproduces the licence and copyright notices of every one of them, as their sources ship them
-(those in a crate's subfolders too, with their path in the crate), and every package installs it
-beside the other notices (the `.deb` gzipped in `/usr/share/doc/crossfx`); the Fedora package also
-names each crate's licence in `LICENSE.dependencies`. The crates are exactly those that `cargo tree`
-lists under `crossfx-app` for each build of a shipped binary, with that build's target and package
-selection: x86_64 and aarch64 Linux, and x86_64 Windows. The file is generated by
-`crates/crossfx-app/tests/third_party_notices.rs`. With every target's crates on disk
-(`cargo fetch --locked`),
-`CROSSFX_CHECK_NOTICES=1 cargo test -p crossfx-app --test third_party_notices` fails when the
-file is not what `Cargo.lock` produces, which CI runs, and
+The binary is also built from crates that `Cargo.lock` resolves from crates.io, and the Windows
+APO and helper from the crates of `apo/Cargo.lock` beside it, which are not in the tree. Each comes
+under a licence of its own, and `THIRD-PARTY-NOTICES.txt` at the root of the tree reproduces the
+licence and copyright notices of every one of them, as their sources ship them (those in a crate's
+subfolders too, with their path in the crate), and every package installs it beside the other
+notices (the `.deb` gzipped in `/usr/share/doc/crossfx`); the Fedora package also names each
+crate's licence in `LICENSE.dependencies`. The crates are those that `cargo tree` lists under
+`crossfx-app` for each build of a shipped binary, with that build's target and package selection
+(x86_64 and aarch64 Linux, and x86_64 Windows), together with the `apo/` workspace's crates on
+Windows x64. The file is generated by `crates/crossfx-app/tests/third_party_notices.rs`. With every
+target's crates on disk (`cargo fetch --locked` in the root and in `apo`),
+`CROSSFX_CHECK_NOTICES=1 cargo test -p crossfx-app --test third_party_notices` fails when the file
+is not what the lockfiles produce, which CI runs, and
 `CROSSFX_WRITE_NOTICES=1 cargo test -p crossfx-app --test third_party_notices` rewrites the file
-after a change to `Cargo.lock`. Without
-either variable the test makes no comparison, so a package build's check, offline and with its own
-target's crates only, passes it. One of the crates brings faces rather than
+after a change to `Cargo.lock` or `apo/Cargo.lock`. Without either variable the test makes no
+comparison, so a package build's check, offline and with its own target's crates only, passes it.
+One of the crates brings faces rather than
 code: egui's `epaint_default_fonts` 0.38.0. The window starts from egui's own set of faces and puts
 its own before them, so three of that crate's faces are compiled into the binary as well: Ubuntu
 Light (Ubuntu Font Licence 1.0, copyright Canonical Ltd.), Hack (MIT, and the Bitstream Vera

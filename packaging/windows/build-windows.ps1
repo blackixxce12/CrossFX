@@ -34,8 +34,10 @@
         NOTICE.txt   (the repository's NOTICE: the credits and the third-party components)
         README.txt
 
-    The installers add the driver helper (never staged: the .zip packs the stage) and, with the
-    driver, the driver tree, staged apart from the stage (crossfx.iss's DriverStageDir,
+    The installers add the driver helper (never staged: the .zip packs the stage) and the APO
+    helper crossfx-apo-setup.exe and crossfx_apo.dll.new (built from the standalone apo/
+    workspace and the root workspace; also never staged: the .zip carries neither, R4-D43) and,
+    with the driver, the driver tree, staged apart from the stage (crossfx.iss's DriverStageDir,
     crossfx.wxs's DriverStageDir):
 
         drivers\fxvad\LICENSE  license.rtf  NOTICE.txt
@@ -62,24 +64,29 @@
       T-B2   the setup program's own manifest of the files compiled into it (Inno's
              OutputManifestFile) and the .msi's File, Component, Directory and FeatureComponents
              tables, by folder and name: the stage and the helper in the feature CrossFX, the
-             driver's licences and notice in CrossFX, the package files only in FxvadDriver;
-             each file's SHA-256 the staged one's; no fxdevcon*, DfxInstall* or DfxSetupDrv*.
+             APO helper and crossfx_apo.dll.new in CrossFX (R4-D43), the driver's licences and
+             notice in CrossFX, the package files only in FxvadDriver; each file's SHA-256 the
+             staged one's; no fxdevcon*, DfxInstall* or DfxSetupDrv*.
       T-B4   the .zip: the stage and nothing else, no driver file, no licence of the driver, no
-             helper, no custom-action DLL; the published setup program built without
-             CiServerDriverTest (its version information says so); the packed helper is not the
-             CI-only build (no CROSSFX_CI_ONLY_HELPER in it or in anything packed with it) and
-             refuses the CI-only flags --ci-fault-after and --ci-probe by name (run with --dry-run
-             behind each, so that no build of the helper can act on the line).
+             helper, no custom-action DLL, no APO file; the published setup program built
+             without CiServerDriverTest (its version information says so); the packed helper is
+             not the CI-only build (no CROSSFX_CI_ONLY_HELPER in it or in anything packed with
+             it) and refuses the CI-only flags --ci-fault-after and --ci-probe by name (run with
+             --dry-run behind each, so that no build of the helper can act on the line).
       T-B4m  the published .msi built without CiServerDriverTest (no CI-only action); without the
-             driver no package file and no driver feature, but the helper.
+             driver no package file and no driver feature, but the helper and the custom-action
+             DLL (the APO actions need it).
       T-B5   no image this tree ships, nor the installers' icon, equals FxSound LLC's artwork,
              byte for byte or by decoded pixels.
-      T-B6   crossfx.exe, the helper and the DLL import no C runtime DLL; the helper and the DLL
-             are linked with /DEPENDENTLOADFLAG:0x800; the helper's static imports are KnownDLLs,
-             API sets or the allowed list, and the DLLs crossfx_hardening::dll::DELAY_LOADED names
-             are delay-loaded.
-      T-B7   no APO in any build (D25): no APO DLL or setup in the stage or either installer, no
-             APO action or binary in the .msi.
+      T-B6   crossfx.exe, both helpers and the DLLs import no C runtime DLL; they are linked with
+             /DEPENDENTLOADFLAG:0x800; the helpers' static imports are KnownDLLs, API sets or the
+             allowed list and their delay-loaded DLLs are the ones their build scripts name; the
+             APO helper's manifest is asInvoker; crossfx_apo.dll is x64 with the flags its
+             apo/.cargo/config.toml sets; the APO helper's --version matches crossfx's tree
+             version and it refuses --dll by name.
+      T-B7   the 1.2.0 APO (R4-D43): crossfx_apo.dll.new and crossfx-apo-setup.exe in both
+             edition installers on x64 (the stage and the .zip carry neither), their actions in
+             the .msi, and no installer script passes --dll.
       T-B3, T-B9  with -AdminImage (CI, a GitHub-hosted runner only): the published .msi's
              administrative image (msiexec /a, check-msi-image.ps1) holds exactly the staged
              files, byte for byte; the driver's licences and package in it check against the
@@ -478,6 +485,13 @@ $refusal = Get-BuildRefusal -Edition $Edition -Driver:$Driver -CiVariants:$CiVar
 if ($refusal) {
     throw $refusal
 }
+# The APO release gate record: its schema always, the whole R4-D45 rule and the build constants
+# in a release build (CROSSFX_RELEASE_BUILD=1; non-release builds keep the candidate constants
+# true while the live rows are pending, SEC-13/TECH-20).
+$apoRefusal = Get-ApoGateRefusal (Join-Path $here 'apo\release-gate.toml') $root -ReleaseBuild:($env:CROSSFX_RELEASE_BUILD -eq '1')
+if ($apoRefusal) {
+    throw $apoRefusal
+}
 $fxvadManifestPath = if ($FxvadManifest) { (Resolve-Path -LiteralPath $FxvadManifest).Path } else { $repoManifest }
 if ($FxvadDir) {
     $FxvadDir = (Resolve-Path -LiteralPath $FxvadDir).Path
@@ -567,14 +581,17 @@ if ($installers) {
 
 if ($Binary) {
     $exe = (Resolve-Path -LiteralPath $Binary).Path
-    # The driver helper every installer carries (crossfx.iss's HelperFile, driver design rev 3 D2)
-    # and the .msi's custom actions: those built beside the given binary.
+    # The driver helper every installer carries (crossfx.iss's HelperFile, driver design rev 3 D2),
+    # the .msi's custom actions and the APO's two files (the helper and the DLL staged as .new,
+    # R4-D43): those built beside the given binary.
     $helper = Join-Path (Split-Path -Parent $exe) 'crossfx-driver-setup.exe'
     $msiActions = Join-Path (Split-Path -Parent $exe) 'crossfx_msi_actions.dll'
+    $apoDll = Join-Path (Split-Path -Parent $exe) 'crossfx_apo.dll'
+    $apoHelper = Join-Path (Split-Path -Parent $exe) 'crossfx-apo-setup.exe'
     if ($installers) {
-        foreach ($beside in @($helper, $msiActions)) {
+        foreach ($beside in @($helper, $msiActions, $apoDll, $apoHelper)) {
             if (-not (Test-Path -LiteralPath $beside -PathType Leaf)) {
-                throw "$beside does not exist: -Binary needs crossfx-driver-setup.exe and crossfx_msi_actions.dll beside it for the installers"
+                throw "$beside does not exist: -Binary needs crossfx-driver-setup.exe, crossfx_msi_actions.dll, crossfx_apo.dll and crossfx-apo-setup.exe beside it for the installers"
             }
         }
     }
@@ -626,10 +643,31 @@ if ($Binary) {
             Write-Step 'cargo build --release --locked -p crossfx-driver-setup'
             Invoke-Tool $cargo.Source @('build', '--release', '--locked', '-p', 'crossfx-driver-setup', '--bin', 'crossfx-driver-setup')
             # The .msi's custom actions (crossfx.wxs, MsiActionsFile; section 3.5 item 5), the same
-            # static C runtime and /DEPENDENTLOADFLAG:0x800. Every form of the build makes it, so
-            # that a build without the driver checks it too; only a .msi with the driver packs it.
+            # static C runtime and /DEPENDENTLOADFLAG:0x800. Every form of the build makes and
+            # packs it (in 1.2.0 the APO's immediate/deferred actions live in it too, R4-D43).
             Write-Step 'cargo build --release --locked -p crossfx-msi-actions'
             Invoke-Tool $cargo.Source @('build', '--release', '--locked', '-p', 'crossfx-msi-actions', '--lib')
+            # The APO helper crossfx-apo-setup.exe (root workspace, Windows x64), the same static
+            # C runtime; its build script adds /DEPENDENTLOADFLAG:0x800 and delay-loads cfgmgr32
+            # and wtsapi32 (R4-D41, R4-D43).
+            Write-Step 'cargo build --release --locked -p crossfx-apo-setup --bin crossfx-apo-setup'
+            Invoke-Tool $cargo.Source @('build', '--release', '--locked', '-p', 'crossfx-apo-setup', '--bin', 'crossfx-apo-setup')
+            # The render APO crossfx_apo.dll from the standalone apo/ workspace (its own Cargo.lock,
+            # +crt-static, /DEPENDENTLOADFLAG:0x800 and panic = unwind in apo/.cargo/config.toml and
+            # apo/Cargo.toml). Cargo discovers .cargo/config.toml from the current directory, not
+            # from --manifest-path, so this runs with the working directory in apo/; RUSTFLAGS
+            # from the root build would override that config, so it is cleared for this command.
+            $savedApoFlags = @{ RUSTFLAGS = $env:RUSTFLAGS; CARGO_ENCODED_RUSTFLAGS = $env:CARGO_ENCODED_RUSTFLAGS }
+            try {
+                [System.Environment]::SetEnvironmentVariable('RUSTFLAGS', $null, 'Process')
+                [System.Environment]::SetEnvironmentVariable('CARGO_ENCODED_RUSTFLAGS', $null, 'Process')
+                Write-Step 'cargo build --release --locked -p crossfx-apo --lib (apo workspace)'
+                Invoke-Tool $cargo.Source @('build', '--release', '--locked', '-p', 'crossfx-apo', '--lib', '--target-dir', (Join-Path $root 'target')) '' (Join-Path $root 'apo')
+            } finally {
+                foreach ($name in $savedApoFlags.Keys) {
+                    [System.Environment]::SetEnvironmentVariable($name, $savedApoFlags[$name], 'Process')
+                }
+            }
         }
     } finally {
         foreach ($name in $saved.Keys) {
@@ -640,6 +678,8 @@ if ($Binary) {
     $exe = Join-Path $root 'target\release\crossfx.exe'
     $helper = Join-Path $root 'target\release\crossfx-driver-setup.exe'
     $msiActions = Join-Path $root 'target\release\crossfx_msi_actions.dll'
+    $apoDll = Join-Path $root 'target\release\crossfx_apo.dll'
+    $apoHelper = Join-Path $root 'target\release\crossfx-apo-setup.exe'
 }
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "$exe does not exist"
@@ -663,7 +703,7 @@ if ($runtime.Count -gt 0) {
 }
 
 if ($installers) {
-    foreach ($file in @($helper, $msiActions)) {
+    foreach ($file in @($helper, $msiActions, $apoDll, $apoHelper)) {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
             throw "$file does not exist"
         }
@@ -693,6 +733,55 @@ if ($installers) {
         Assert-HardenedImage $CiHelper -DelayLoaded (Get-HardeningDelayLoaded $root)
     }
     Assert-HardenedImage $msiActions -AlsoAllowed @('msi.dll')
+    # T-B6/T-B7: the APO helper and DLL (R4-D43): a PE32+ x64 image each, no C runtime DLL, the
+    # hardened DependentLoadFlags, the APO helper's own delay-loaded pair and asInvoker manifest,
+    # its version the tree's, and it refuses --dll by name before doing anything.
+    foreach ($image in @($apoDll, $apoHelper)) {
+        $pe = Read-PeImage $image
+        $machine = [BitConverter]::ToUInt16($pe.Bytes, [BitConverter]::ToInt32($pe.Bytes, 0x3C) + 4)
+        if (-not $pe.Is64 -or $machine -ne 0x8664) {
+            throw ("T-B7: $(Split-Path -Leaf $image) is not an x64 PE32+ image (machine 0x{0:x4})" -f $machine)
+        }
+    }
+    $apoHelperSaid = Get-VersionOutput $apoHelper
+    $apoVersionProblem = Get-ApoHelperVersionProblem $apoHelperSaid $treeVersion
+    if ($apoVersionProblem) {
+        throw "build-windows.ps1: $apoHelper --version: $apoVersionProblem; Cargo.toml is at $treeVersion"
+    }
+    Write-Host "$apoHelper --version: $apoHelperSaid"
+    Assert-HardenedImage $apoHelper -DelayLoaded (Get-ApoSetupDelayLoaded $root)
+    Assert-ApoHelperManifest $apoHelper
+    Assert-HardenedImage $apoDll
+    $dllCheck = New-Object System.Diagnostics.ProcessStartInfo
+    $dllCheck.FileName = $apoHelper
+    $dllCheck.Arguments = 'plan --dll'
+    $dllCheck.UseShellExecute = $false
+    $dllCheck.RedirectStandardOutput = $true
+    $dllCheck.RedirectStandardError = $true
+    $dllCheck.CreateNoWindow = $true
+    $dllProcess = [System.Diagnostics.Process]::Start($dllCheck)
+    try {
+        $dllOut = $dllProcess.StandardOutput.ReadToEndAsync()
+        $dllErr = $dllProcess.StandardError.ReadToEndAsync()
+        if (-not $dllProcess.WaitForExit(30000)) {
+            $dllProcess.Kill()
+            throw 'T-B7: crossfx-apo-setup.exe plan --dll did not end within 30 s'
+        }
+        $dllErrText = $dllErr.Result
+        $null = $dllOut.Result
+        if ($dllProcess.ExitCode -ne 10 -or $dllErrText -notmatch '--dll') {
+            throw "T-B7: crossfx-apo-setup.exe plan --dll exited $($dllProcess.ExitCode) and did not refuse --dll by name"
+        }
+    } finally {
+        $dllProcess.Dispose()
+    }
+    foreach ($scriptName in @('crossfx.iss', 'crossfx.wxs')) {
+        $scriptText = [System.IO.File]::ReadAllText((Join-Path $here $scriptName))
+        if ($scriptText -match '(?<![A-Za-z0-9_])--dll(?![A-Za-z0-9_])') {
+            throw "T-B7: $scriptName passes or names the --dll option; no installer argument names a DLL"
+        }
+    }
+    Write-Host 'T-B7 crossfx-apo-setup.exe refuses --dll by name; no installer script passes --dll'
 }
 
 # ----------------------------------------------------------------------------------- the stage
@@ -767,6 +856,7 @@ foreach ($file in $staged) {
 }
 $stagedRelative = @($staged | ForEach-Object { $_.FullName.Substring($stage.Length + 1) })
 Assert-NoForeignFiles 'the stage' $stagedRelative
+Assert-NoApoFiles 'the stage' $stagedRelative
 
 # --------------------------------------------------- the driver's tree, staged apart (installers)
 
@@ -891,8 +981,10 @@ foreach ($path in @($stage, $driverStage, $licenceStage)) {
 if ($installers) {
     $scanned.Add($helper)
     $scanned.Add($msiActions)
+    $scanned.Add($apoDll)
+    $scanned.Add($apoHelper)
 }
-$scannedWhat = if ($installers) { 'the stage, the driver''s staged tree, the helper and the custom-action DLL' } else { 'the stage' }
+$scannedWhat = if ($installers) { 'the stage, the driver''s staged tree, the helpers, the APO DLL and the custom-action DLL' } else { 'the stage' }
 if ($CrashTest) {
     # The stage's files one by one, crossfx.exe apart; the other folders and files whole.
     $stagedExe = Join-Path $stage 'crossfx.exe'
@@ -932,12 +1024,16 @@ $artefacts = New-Object System.Collections.Generic.List[string]
 # ------------------------------------------------------------------------------- the installers
 
 # The stage's files as the .msi lays them out: @{ '<relative path, lower case>' = 'CrossFX' }.
+# In 1.2.0 every x64 form also carries the APO helper and the DLL staged as crossfx_apo.dll.new
+# (R4-D43); the stage and the .zip carry neither.
 function Get-StageMsiExpectation {
     $expected = @{}
     foreach ($relative in $stagedRelative) {
         $expected[$relative.ToLowerInvariant()] = 'CrossFX'
     }
     $expected['crossfx-driver-setup.exe'] = 'CrossFX'
+    $expected['crossfx-apo-setup.exe'] = 'CrossFX'
+    $expected['crossfx_apo.dll.new'] = 'CrossFX'
     return $expected
 }
 
@@ -946,8 +1042,11 @@ function Invoke-Iscc([string]$outputDir, [string]$outputBase, [string]$manifest,
         "/DAppVersion=$appVersion",
         "/DAppVersionNumeric=$numeric.0",
         "/DStageDir=$stage",
-        # Never staged: the .zip packs the stage and carries no helper (crossfx.iss, HelperFile).
+        # Never staged: the .zip packs the stage and carries no helper or APO file (crossfx.iss,
+        # HelperFile, ApoDllFile, ApoHelperFile).
         "/DHelperFile=$helper",
+        "/DApoDllFile=$apoDll",
+        "/DApoHelperFile=$apoHelper",
         "/DIconFile=$icon",
         "/DOutputDir=$outputDir",
         "/DOutputBaseFilename=$outputBase",
@@ -967,7 +1066,7 @@ function Invoke-WixBuild([string]$msi, [string]$label, [switch]$WithDriver, [str
     [System.IO.File]::WriteAllText($rtf, (ConvertTo-Rtf $license $lead), (New-Object System.Text.ASCIIEncoding))
     $defines = @()
     if ($WithDriver) {
-        $defines += @('-d', 'Fxvad=1', '-d', "DriverStageDir=$driverStage", '-d', "MsiActionsFile=$msiActions")
+        $defines += @('-d', 'Fxvad=1', '-d', "DriverStageDir=$driverStage")
         if ($CiServer) {
             $defines += @('-d', 'CiServerDriverTest=1')
         }
@@ -985,8 +1084,11 @@ function Invoke-WixBuild([string]$msi, [string]$label, [switch]$WithDriver, [str
         '-d', "StageDir=$stage",
         '-d', "LicenseRtf=$rtf",
         '-d', "IconFile=$icon",
-        # Never staged, as for the setup program; every form of the .msi installs it too.
+        # Never staged, as for the setup program; every form of the .msi installs them too.
         '-d', "HelperFile=$helper",
+        '-d', "MsiActionsFile=$msiActions",
+        '-d', "ApoDllFile=$apoDll",
+        '-d', "ApoHelperFile=$apoHelper",
         '-intermediatefolder', (Join-Path $work "wix-$label"),
         '-pdb', (Join-Path $work "$label.wixpdb"),
         '-o', $msi
@@ -1028,9 +1130,10 @@ function Assert-BuiltMsi([string]$msi, [switch]$WithDriver, [string]$LicenceDir,
     Assert-MsiForm (Split-Path -Leaf $msi) (Read-MsiFacts $msi) $expected -WithDriver:$WithDriver -CiServer:$CiServer
 }
 
-# T-B2, T-B4 and T-B7 over one built setup program.
+# T-B2, T-B4 and T-B7 over one built setup program: the stage, the driver helper and the APO's
+# helper and DLL in every form (R4-D43).
 function Assert-SetupForm([string]$setup, [string]$manifest, [switch]$WithDriver, [switch]$CiServer, [switch]$UpgradeTest, [switch]$CrashTest) {
-    $expected = @($staged | ForEach-Object { $_.FullName }) + @($helper)
+    $expected = @($staged | ForEach-Object { $_.FullName }) + @($helper, $apoDll, $apoHelper)
     if ($WithDriver) {
         $expected += @($driverFiles | ForEach-Object { $_.FullName })
     }
@@ -1077,7 +1180,8 @@ if ($installers) {
         if ($AdminImage) {
             $image = Join-Path ([System.IO.Path]::GetFullPath($AdminImage)) (Split-Path -Leaf $work)
             $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $here 'check-msi-image.ps1'),
-                '-Msi', $msi, '-ImageDir', $image, '-StageDir', $stage, '-HelperFile', $helper)
+                '-Msi', $msi, '-ImageDir', $image, '-StageDir', $stage, '-HelperFile', $helper,
+                '-ApoDllFile', $apoDll, '-ApoHelperFile', $apoHelper)
             if ($Driver) {
                 $arguments += @('-DriverStageDir', $driverStage)
             } else {
@@ -1186,6 +1290,7 @@ $record = @(
     'schema=1',
     "edition=$Edition",
     "driver=$(([bool]$Driver).ToString().ToLowerInvariant())",
+    "apo=$(if ($installers) { 'included' } else { 'absent' })",
     "ci-variants=$(([bool]$CiVariants).ToString().ToLowerInvariant())",
     "upgrade-stamp=$(([bool]$UpgradeStamp).ToString().ToLowerInvariant())",
     "crash-test=$(([bool]$CrashTest).ToString().ToLowerInvariant())",

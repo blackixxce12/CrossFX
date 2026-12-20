@@ -1,0 +1,104 @@
+# The release gate of the APO mode in CrossFX 1.2.0 (APO design rev 4, R4-D45; review
+# corrections SEC-13/TECH-20, TECH-19, SEC-17).
+#
+# The candidate build of 1.2.0 carries the APO files and has APO_SHIPPED = true and
+# APO_DEFAULT_ON = true (crates/crossfx-core/src/apo.rs), so that the new live E1b and L11 can
+# run on the owner's PC. This record starts with the live checks pending: local builds and the
+# non-release CI accept the schema alone, with every row pending. A release build
+# (CROSSFX_RELEASE_BUILD=1, and release.yml's verify job) refuses to build or publish while the
+# rows needed for shipping are not passed:
+#
+#   - APO_SHIPPED requires P1', P4', P5', P11' and P12' passed, and P10' recorded with at least
+#     one credited attempt and 0 counted failures (at most 3 attempts);
+#   - APO_DEFAULT_ON requires L11 passed, and the build's constant must match L11's result:
+#     L11 passed -> default_on = true; L11 failed -> default_on = false (the APO still ships as
+#     an explicit choice); pending or not_performed does not admit a release.
+#
+# A failed gate is fixed by fixing the code before the tag (1.2.0); it never ships silently.
+# The evidence of each run (commands, registry exports, heartbeat/meter logs, CPU samples) is
+# kept under crossfx-research\v1.2\e1b\ and summarised here. The run is described in R4-D45 of
+# crossfx-research\v1.1\modes\apo-design.md: P1' load and process, P4' installed by setup,
+# P5' live parameters through the watcher, P10' protected content regression (Microsoft
+# PlayReady test stream in Edge; max 3 attempts, one credited, 0 counted failures),
+# P11' restore, P12' lease renewal and stop, L11 10-minute load and CPU check on the RC build.
+#
+# This parser is strict: the key set, the row ids and the value types are held by
+# packaging/windows/payload-checks.ps1 (Read-ApoReleaseGate, Get-ApoReleaseGateProblem) and by
+# crates/crossfx-app/tests/windows_installers.rs. result is pending | passed | failed |
+# not_performed; attempts, credited and failures are whole numbers; evidence is a path below
+# crossfx-research\v1.2\e1b\.
+schema = 1
+default_on = true
+evidence_root = 'crossfx-research\v1.2\e1b'
+
+# P1': the built crossfx_apo.dll is registered through the helper, the EFX loads in audiodg on
+# the Realtek speakers, a stream plays, the heartbeat reports state = processing with rising
+# frames_processed, the visualizer meters move, and no CodeIntegrity/audiodg fault appears.
+[[check]]
+id = "P1'"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\P1-load-and-process'
+notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+
+# P4': installed by setup, not by hand: the helper's register writes the endpoint list, context
+# keys with the protected DACL, COM/AudioEngine entries and journal; read-back succeeds; a
+# second run is idempotent; out-of-place/unelevated/--dll-like arguments are refused; an
+# in-place repair works.
+[[check]]
+id = "P4'"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\P4-installed-by-setup'
+notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+
+# P5': live parameters through the watcher: while one stream keeps playing with no restart,
+# CrossFX changes a preset/effect/slider; the User blob's generation and the heartbeat's
+# applied_generation/state change within <= 2 s; processing continues and the audible/metered
+# result follows; the last engaged = false is observed after exit.
+[[check]]
+id = "P5'"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\P5-live-parameters'
+notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+
+# P10': protected content regression (Microsoft PlayReady test stream in Edge; max 3 attempts,
+# one credited, 0 counted failures). A counted failure is reported to the owner, blocks
+# APO_DEFAULT_ON and is fixed before release.
+[[check]]
+id = "P10'"
+result = "pending"
+attempts = 0
+credited = 0
+failures = 0
+max_attempts = 3
+evidence = 'crossfx-research\v1.2\e1b\P10-protected-content'
+notes = 'Not run yet: max 3 attempts; attempt credit = an active audio session on the test endpoint while the protected stream plays.'
+
+# P11': restore: all FxProperties and settings restored exactly, default devices and volumes
+# unchanged, sound plays normally after restore, and the final release build is installed
+# afterwards.
+[[check]]
+id = "P11'"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\P11-restore'
+notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+
+# P12': lease renewal and stop: processing continues past two lease periods (> 20 s; renewals
+# every 2 s); killing CrossFX ends processing within the lease/frame budget (<= 10 s) and
+# leaves delayed bit-exact pass-through without a click and without a level jump; future or
+# zero-lease blobs are stale, a malformed blob is disengaged; normal exit writes engaged =
+# false at once; the watcher thread stops/joins without hanging UnlockForProcess.
+[[check]]
+id = "P12'"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\P12-lease-renewal-and-stop'
+notes = 'Not run yet: the live E1b of 1.2.0 starts after the candidate build is installed.'
+
+# L11: load check on the RC build, for APO_DEFAULT_ON: 10-minute playback with a heavy preset
+# plus Slowed + Reverb (Hall) on the Realtek speakers at their highest offered format and
+# channels; audiodg CPU sampled read-only and compared with a baseline without the effect; no
+# glitch caused by CrossFX's DLL; the threshold recorded before the run.
+[[check]]
+id = "L11"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\L11-load'
+notes = 'Not run yet: L11 runs on the RC build; if it fails, APO_DEFAULT_ON is false and the APO ships as an explicit choice.'

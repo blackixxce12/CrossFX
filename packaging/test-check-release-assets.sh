@@ -103,6 +103,7 @@ record() { # file edition driver artefacts...
         echo schema=1
         echo "edition=$edition"
         echo "driver=$driver"
+        if [[ "$edition" == installers ]]; then echo apo=included; else echo apo=absent; fi
         echo ci-variants=false
         echo upgrade-stamp=false
         echo crash-test=false
@@ -206,6 +207,9 @@ d="$base/rec-version"; make_good "$d"; set_key "$d" "$lite_record" app-version 1
 d="$base/rec-sha-unknown"; make_good "$d"; set_key "$d" "$lite_record" sha unknown; expect 'a record of a build outside a git checkout (sha=unknown)' 1 "$d" false
 d="$base/rec-sha-short"; make_good "$d"; set_key "$d" "$inst_record" sha 241e7be; expect 'a record whose sha= is not a full commit' 1 "$d" false
 d="$base/rec-sha-gone"; make_good "$d"; sed -i '/^sha=/d' "$d/$lite_record"; expect 'a record without sha=' 1 "$d" false
+d="$base/rec-apo-lite"; make_good "$d"; set_key "$d" "$lite_record" apo included; expect 'a lite record saying apo=included' 1 "$d" false
+d="$base/rec-apo-inst"; make_good "$d"; set_key "$d" "$inst_record" apo absent; expect 'an installers record saying apo=absent' 1 "$d" false
+d="$base/rec-apo-missing"; make_good "$d"; sed -i '/^apo=/d' "$d/$inst_record"; expect 'an installers record without apo=' 1 "$d" false
 
 # ---- T-R10's marker scan
 
@@ -276,10 +280,14 @@ d="$base/sysbytes"; make_good "$d"; printf 'sys\n' > "$d/assets/crossfx-$v-notes
 d="$base/tr2"; make_good "$d"; mkdir -p "$d/tree/crossfx-$v/share/drivers"; printf 'x' > "$d/tree/crossfx-$v/share/drivers/fxvad.sys"
 tar -C "$d/tree" -czf "$d/assets/crossfx-$v-x86_64.tar.gz" "crossfx-$v"; expect 'T-R2: a Linux tarball holding fxvad.sys' 1 "$d" false
 d="$base/tr2-unlistable"; make_good "$d"; printf 'not a tarball' > "$d/assets/crossfx-$v-x86_64.tar.gz"; expect 'T-R2: a package that cannot be listed' 1 "$d" false
+d="$base/tr2-apo"; make_good "$d"; mkdir -p "$d/tree/crossfx-$v/bin"; printf 'apo' > "$d/tree/crossfx-$v/bin/crossfx_apo.dll"
+tar -C "$d/tree" -czf "$d/assets/crossfx-$v-x86_64.tar.gz" "crossfx-$v"; expect 'T-R2: a Linux tarball holding crossfx_apo.dll' 1 "$d" false
+d="$base/tr2-helper"; make_good "$d"; mkdir -p "$d/tree/crossfx-$v/bin"; printf 'helper' > "$d/tree/crossfx-$v/bin/crossfx-apo-setup.exe"
+tar -C "$d/tree" -czf "$d/assets/crossfx-$v-x86_64.tar.gz" "crossfx-$v"; expect 'T-R2: a Linux tarball holding crossfx-apo-setup.exe' 1 "$d" false
 
 # ---- O9: the portable .zip holds no driver file, licence .rtf, helper or custom action DLL
 
-for bad in drivers/fxvad/x64/fxvad.inf drivers/fxvad/x64/fxvadntamd64.cat x/oem.sys license.rtf crossfx-driver-setup.exe crossfx_msi_actions.dll; do
+for bad in drivers/fxvad/x64/fxvad.inf drivers/fxvad/x64/fxvadntamd64.cat x/oem.sys license.rtf crossfx-driver-setup.exe crossfx_msi_actions.dll crossfx-apo-setup.exe crossfx_apo.dll crossfx_apo.dll.new; do
     d="$base/zip-$(tr '/.' '__' <<< "$bad")"; make_good "$d"; rm "$d/assets/crossfx-$v-windows-x64.zip"
     mkzip "$d/assets/crossfx-$v-windows-x64.zip" "crossfx-$v-windows-x64/crossfx.exe" "$plain" "crossfx-$v-windows-x64/$bad" "$plain"
     expect "O9: the portable .zip holding $bad" 1 "$d" false

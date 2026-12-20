@@ -25,6 +25,7 @@ crossfx-hardening = { workspace = true }
 # the outcome values (`Registry`); the clock (`SystemInformation`). GUIDs come from windows-core.
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Storage_FileSystem",
     "Win32_System_ApplicationInstallationAndServicing",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",

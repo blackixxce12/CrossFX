@@ -17,8 +17,10 @@
 //! check, which has only its own target's crates and no network, runs the workspace's tests too.
 //!
 //! The crates are those `cargo tree -e normal --target <target>` lists under a shipped package
-//! ([`SHIPPED`]: `crossfx-app`, and on Windows the driver helper and the `.msi`'s DLL) for
-//! each build of a shipped binary ([`BUILDS`]), with the package selection that build uses; the
+//! ([`SHIPPED`]: `crossfx-app`, and on Windows the driver helper, the `.msi`'s DLL, the APO
+//! helper and the `apo/` workspace's packages) for each build of a shipped binary ([`BUILDS`]),
+//! with the package selection that build uses and its Cargo.lock (the root workspace's and
+//! `apo/Cargo.lock` for the APO DLL); the
 //! workspace's own crates are left out, and a proc-macro crate that generates part of the code is
 //! kept, with what it depends on. Each crate's texts are those its sources ship in the cargo
 //! registry: the files named `LICENSE*`, `COPYING*`, `NOTICE*`, `COPYRIGHT*` or `UNLICENSE*`,
@@ -35,26 +37,80 @@ use std::process::Command;
 
 use serde_json::Value;
 
-/// The builds of the shipped binaries, as `(target, package selection)`, which the packaging
-/// says. On Linux `cargo build --release --bin crossfx` at the workspace root (CI, which builds
-/// the binary of the tarball, `.deb` and RPM; `packaging/build-tarball.sh`; `packaging/PKGBUILD`;
+/// The builds of the shipped binaries, as `(manifest, target, package selection)`, which the
+/// packaging says. A manifest of `None` is the root workspace; `Some("apo/Cargo.toml")` is the
+/// standalone APO workspace with its own `Cargo.lock` (APO design rev 4 R4-D43). On Linux
+/// `cargo build --release --bin crossfx` at the workspace root (CI, which builds the binary of
+/// the tarball, `.deb` and RPM; `packaging/build-tarball.sh`; `packaging/PKGBUILD`;
 /// `packaging/debian/rules`, on amd64 and arm64) and Fedora's `%cargo_build` select every member
 /// of the workspace; on Windows `packaging/windows/build-windows.ps1` runs
-/// `cargo build --release --locked -p crossfx-app` for the setup, `.msi` and `.zip`, and, each in a
-/// command of its own, `-p crossfx-driver-setup` (the driver helper both installers carry) and
-/// `-p crossfx-msi-actions` (the `.msi`'s custom actions; driver design rev 3 §3.1, W4).
-const BUILDS: [(&str, &[&str]); 5] = [
-    ("x86_64-unknown-linux-gnu", &["--workspace"]),
-    ("aarch64-unknown-linux-gnu", &["--workspace"]),
-    ("x86_64-pc-windows-msvc", &["-p", "crossfx-app"]),
-    ("x86_64-pc-windows-msvc", &["-p", "crossfx-driver-setup"]),
-    ("x86_64-pc-windows-msvc", &["-p", "crossfx-msi-actions"]),
+/// `cargo build --release --locked -p crossfx-app` for the setup, `.msi` and `.zip`, and, each in
+/// a command of its own, `-p crossfx-driver-setup` (the driver helper both installers carry),
+/// `-p crossfx-msi-actions` (the `.msi`'s custom actions; driver design rev 3 §3.1, W4),
+/// `-p crossfx-apo-setup` (the APO helper) and the `apo/` workspace's `crossfx-apo` cdylib
+/// (`crossfx_apo.dll`), whose harness crate's dependencies cargo tree lists under its workspace
+/// selection too.
+struct Build {
+    manifest: Option<&'static str>,
+    target: &'static str,
+    selection: &'static [&'static str],
+}
+
+const BUILDS: [Build; 8] = [
+    Build {
+        manifest: None,
+        target: "x86_64-unknown-linux-gnu",
+        selection: &["--workspace"],
+    },
+    Build {
+        manifest: None,
+        target: "aarch64-unknown-linux-gnu",
+        selection: &["--workspace"],
+    },
+    Build {
+        manifest: None,
+        target: "x86_64-pc-windows-msvc",
+        selection: &["-p", "crossfx-app"],
+    },
+    Build {
+        manifest: None,
+        target: "x86_64-pc-windows-msvc",
+        selection: &["-p", "crossfx-driver-setup"],
+    },
+    Build {
+        manifest: None,
+        target: "x86_64-pc-windows-msvc",
+        selection: &["-p", "crossfx-msi-actions"],
+    },
+    Build {
+        manifest: None,
+        target: "x86_64-pc-windows-msvc",
+        selection: &["-p", "crossfx-apo-setup"],
+    },
+    Build {
+        manifest: Some("apo/Cargo.toml"),
+        target: "x86_64-pc-windows-msvc",
+        selection: &["--workspace"],
+    },
+    Build {
+        manifest: Some("apo/Cargo.toml"),
+        target: "aarch64-pc-windows-msvc",
+        selection: &["--workspace"],
+    },
 ];
 
-/// The workspace's packages whose binaries ship: `crossfx`, and on Windows
-/// `crossfx-driver-setup.exe` and `crossfx_msi_actions.dll` (empty libraries on Linux, which a
-/// Linux build lists with no dependency under them).
-const SHIPPED: [&str; 3] = ["crossfx-app", "crossfx-driver-setup", "crossfx-msi-actions"];
+/// The workspaces' packages whose binaries ship: `crossfx`, and on Windows
+/// `crossfx-driver-setup.exe`, `crossfx_msi_actions.dll`, `crossfx-apo-setup.exe` and the APO
+/// workspace's `crossfx-apo` cdylib (`crossfx_apo.dll`) and harness (empty libraries on Linux,
+/// which a Linux build lists with no dependency under them).
+const SHIPPED: [&str; 6] = [
+    "crossfx-app",
+    "crossfx-driver-setup",
+    "crossfx-msi-actions",
+    "crossfx-apo-setup",
+    "crossfx-apo",
+    "crossfx-apo-harness",
+];
 
 /// The prefixes, in lower case, of the names of the files that carry a crate's licence or notice.
 const PREFIXES: [&str; 6] = [
@@ -125,11 +181,16 @@ fn cargo(args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-/// Every package of `Cargo.lock`, for every target, by `(name, version)`; those of the
-/// workspace, and any other that is not from a registry, left out.
-fn packages() -> HashMap<(String, String), Krate> {
-    let metadata: Value = serde_json::from_slice(&cargo(&["metadata", "--format-version", "1"]))
-        .expect("cargo metadata prints JSON");
+/// Every registry package of one workspace's lockfile (`manifest`: `None` the root
+/// workspace, `Some` another workspace's manifest), for every target, by `(name, version)`;
+/// workspace members and any other package that is not from a registry are left out.
+fn packages_in(manifest: Option<&str>) -> HashMap<(String, String), Krate> {
+    let mut args = vec!["metadata", "--format-version", "1"];
+    if let Some(manifest) = manifest {
+        args.extend_from_slice(&["--manifest-path", manifest]);
+    }
+    let metadata: Value =
+        serde_json::from_slice(&cargo(&args)).expect("cargo metadata prints JSON");
     metadata["packages"]
         .as_array()
         .expect("packages")
@@ -159,11 +220,29 @@ fn packages() -> HashMap<(String, String), Krate> {
         .collect()
 }
 
+/// Every registry package of the root `Cargo.lock` and the APO workspace's `apo/Cargo.lock`,
+/// for every target, by `(name, version)`; workspace members and any other package that is not
+/// from a registry are left out.
+fn packages() -> HashMap<(String, String), Krate> {
+    let mut all = packages_in(None);
+    for (key, krate) in packages_in(Some("apo/Cargo.toml")) {
+        all.entry(key).or_insert(krate);
+    }
+    all
+}
+
 /// The `(name, version)` of every package `cargo tree` lists under a [`SHIPPED`] package for `target`
-/// with the package `selection` of a build, through normal dependencies, the workspace's own
-/// among them.
-fn compiled_in(target: &str, selection: &[&str]) -> BTreeSet<(String, String)> {
+/// with the package `selection` of a build (and `manifest`, when that build is a workspace other
+/// than the root), through normal dependencies, the workspace's own among them.
+fn compiled_in(
+    manifest: Option<&str>,
+    target: &str,
+    selection: &[&str],
+) -> BTreeSet<(String, String)> {
     let mut args = vec!["tree"];
+    if let Some(manifest) = manifest {
+        args.extend_from_slice(&["--manifest-path", manifest]);
+    }
     args.extend_from_slice(selection);
     args.extend_from_slice(&[
         "-e",
@@ -505,8 +584,8 @@ struct Group {
 fn generate() -> String {
     let mut known = packages();
     let mut crates: BTreeMap<(String, String), Krate> = BTreeMap::new();
-    for (target, selection) in BUILDS {
-        for key in compiled_in(target, selection) {
+    for build in &BUILDS {
+        for key in compiled_in(build.manifest, build.target, build.selection) {
             if let Some(krate) = known.remove(&key) {
                 crates.insert(key, krate);
             }
@@ -560,19 +639,24 @@ fn generate() -> String {
          ===================\n\
          \n\
          CrossFX itself is AGPL-3.0-or-later (LICENSE). The crossfx binary, and on Windows the\n\
-         driver helper crossfx-driver-setup.exe and the .msi's crossfx_msi_actions.dll, are also\n\
-         built from the Rust crates listed below, each under a licence of its own, which\n\
-         requires its text and copyright notice to accompany copies of the binaries: they\n\
-         follow. The notices of the RNNoise code and of the faces compiled into the crossfx\n\
-         binary are shipped beside this file.\n\
+         driver helper crossfx-driver-setup.exe, the .msi's crossfx_msi_actions.dll and the APO\n\
+         helper crossfx-apo-setup.exe, are also built from the Rust crates listed below, each\n\
+         under a licence of its own, which requires its text and copyright notice to accompany\n\
+         copies of the binaries: they follow. The APO DLL crossfx_apo.dll is built from the\n\
+         standalone apo/ workspace and the crates listed below from its own Cargo.lock. The\n\
+         notices of the RNNoise code and of the faces compiled into the crossfx binary are\n\
+         shipped beside this file.\n\
          \n\
          The crates are those that cargo tree, given the target and the package selection of\n\
-         each build of a shipped binary, lists under crossfx-app, crossfx-driver-setup and\n\
-         crossfx-msi-actions through normal dependencies: \"cargo build --release --bin\n\
-         crossfx\", which selects every crate of the workspace, as Fedora's %cargo_build does,\n\
-         for x86_64 and aarch64 Linux, and \"cargo build --release\" with -p crossfx-app, with\n\
-         -p crossfx-driver-setup and with -p crossfx-msi-actions, each on its own, for x86_64\n\
-         Windows, all from Cargo.lock.\n\
+         each build of a shipped binary, lists under crossfx-app, crossfx-driver-setup,\n\
+         crossfx-msi-actions and crossfx-apo-setup through normal dependencies, and under the\n\
+         apo/ workspace's packages (crossfx-apo and crossfx-apo-harness): \"cargo build\n\
+         --release --bin crossfx\", which selects every crate of the workspace, as Fedora's\n\
+         %cargo_build does, for x86_64 and aarch64 Linux, and \"cargo build --release\" with\n\
+         -p crossfx-app, with -p crossfx-driver-setup, with -p crossfx-msi-actions and with\n\
+         -p crossfx-apo-setup, each on its own, for x86_64 Windows, and the apo/ workspace for\n\
+         x86_64 and aarch64 Windows, all from their Cargo.lock files (Cargo.lock and\n\
+         apo/Cargo.lock).\n\
          CrossFX's own crates are left out. The proc-macro crates among them generate part of\n\
          the code while it is built, and are listed with the crates they depend on.\n\
          \n\
@@ -770,11 +854,30 @@ fn only_ci_compares_the_notices_with_cargo_lock() {
     assert_eq!(
         ci.lines()
             .filter(|line| line.trim_start().starts_with("run:")
-                && line.trim_end().ends_with("cargo fetch --locked"))
+                && (line.trim_end().ends_with("cargo fetch --locked")
+                    || line
+                        .trim_end()
+                        .ends_with("runuser -u tester -- cargo fetch --locked")))
             .count(),
-        runs,
-        "a CI job that compares the notices does not fetch every target's crates"
+        runs * 2,
+        "a CI job that compares the notices does not fetch every target's crates from both Cargo.lock and apo/Cargo.lock"
     );
+    assert!(
+        ci.contains("working-directory: apo\n        run: cargo fetch --locked")
+            && ci.contains(
+                "working-directory: apo\n        run: runuser -u tester -- cargo fetch --locked"
+            ),
+        "ci.yml does not fetch the APO workspace's own Cargo.lock where it compares the notices"
+    );
+    // The APO workspace's packages are listed in the shipped notices' crate list: the record
+    // includes crossfx-apo and crossfx-apo-harness (left out as CrossFX's own crates) and the
+    // crates of apo/Cargo.lock, e.g. triple_buffer, which ships in crossfx_apo.dll.
+    assert!(BUILDS.iter().any(|b| b.manifest == Some("apo/Cargo.toml")));
+    assert!(SHIPPED.contains(&"crossfx-apo"));
+    assert!(SHIPPED.contains(&"crossfx-apo-setup"));
+    let text = fs::read_to_string(repo().join("THIRD-PARTY-NOTICES.txt")).expect("notices");
+    assert!(text.contains("crossfx_apo.dll"));
+    assert!(text.contains("apo/Cargo.lock"));
 }
 
 /// Both Arch recipes say what license=() lists and where the Rust crates' licences are.

@@ -16,11 +16,12 @@
     folder.
 
     The checks, each failing the run (and so the job, before any upload):
-      T-B3   the .msi's File table is exactly the expected files (the stage, the helper, and the
-             driver's licences and package as built); the image's CrossFX folder holds exactly
-             those, each with the staged file's SHA-256; nothing else is in the image but the
-             administrative copy of the .msi; no FxSound LLC installer tool and no APO (T-B2,
-             T-B7); drivers\fxvad\NOTICE.txt is the repository's packaging\windows\fxvad\NOTICE.txt.
+      T-B3   the .msi's File table is exactly the expected files (the stage, the driver helper,
+             the APO's crossfx-apo-setup.exe and crossfx_apo.dll.new, and the driver's licences
+             and package as built); the image's CrossFX folder holds exactly those, each with
+             the staged file's SHA-256; nothing else is in the image but the administrative copy
+             of the .msi; no FxSound LLC installer tool (T-B2, T-B7); drivers\fxvad\NOTICE.txt
+             is the repository's packaging\windows\fxvad\NOTICE.txt.
       T-B9   fetch-fxvad.ps1 -CheckDir over CrossFX's folder in the image: each driver file's
              size and SHA-256 against the manifest's placed values (placed_sha256 for the INF),
              and, with the package, `signtool verify /c fxvadntamd64.cat` for the INF and the .sys
@@ -46,6 +47,12 @@
 .PARAMETER HelperFile
     The crossfx-driver-setup.exe the .msi was built with.
 
+.PARAMETER ApoDllFile
+    The crossfx_apo.dll the .msi was built with, staged as crossfx_apo.dll.new (R4-D43).
+
+.PARAMETER ApoHelperFile
+    The crossfx-apo-setup.exe the .msi was built with.
+
 .PARAMETER DriverStageDir
     The driver's checked tree the .msi was built with (-d DriverStageDir): its licences and
     package. Not with -LicenceDir.
@@ -60,7 +67,7 @@
     The fixture's replacements for the signature checks (a local test only; refused in CI).
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\check-msi-image.ps1 -Msi dist\crossfx-1.1.0-windows-x64.msi -ImageDir $env:RUNNER_TEMP\msi-image -StageDir target\windows-package\stage -HelperFile target\release\crossfx-driver-setup.exe -DriverStageDir target\windows-package\stage-driver
+    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\check-msi-image.ps1 -Msi dist\crossfx-1.2.0-windows-x64.msi -ImageDir $env:RUNNER_TEMP\msi-image -StageDir target\windows-package\stage -HelperFile target\release\crossfx-driver-setup.exe -ApoDllFile target\release\crossfx_apo.dll -ApoHelperFile target\release\crossfx-apo-setup.exe -DriverStageDir target\windows-package\stage-driver
 #>
 [CmdletBinding()]
 param(
@@ -73,6 +80,10 @@ param(
     [string]$StageDir,
     [Parameter(Mandatory = $true)]
     [string]$HelperFile,
+    [Parameter(Mandatory = $true)]
+    [string]$ApoDllFile,
+    [Parameter(Mandatory = $true)]
+    [string]$ApoHelperFile,
     [string]$DriverStageDir,
     [string]$LicenceDir,
     [string]$FxvadManifest,
@@ -111,6 +122,8 @@ $Msi = (Resolve-Path -LiteralPath $Msi).Path
 $msiLeaf = Split-Path -Leaf $Msi
 $StageDir = (Resolve-Path -LiteralPath $StageDir).Path
 $HelperFile = (Resolve-Path -LiteralPath $HelperFile).Path
+$ApoDllFile = (Resolve-Path -LiteralPath $ApoDllFile).Path
+$ApoHelperFile = (Resolve-Path -LiteralPath $ApoHelperFile).Path
 $ImageDir = [System.IO.Path]::GetFullPath($ImageDir)
 $manifest = if ($FxvadManifest) { (Resolve-Path -LiteralPath $FxvadManifest).Path } else { Join-Path $here 'fxvad\manifest.toml' }
 
@@ -157,6 +170,10 @@ foreach ($entry in (Get-FolderFiles $StageDir).GetEnumerator()) {
     $expected[$entry.Key] = $entry.Value.Path
 }
 $expected['crossfx-driver-setup.exe'] = $HelperFile
+# 1.2.0's APO files in every x64 form: the helper and the DLL staged as .new (R4-D43). The
+# administrative image has the package's File table names, so the DLL is crossfx_apo.dll.new.
+$expected['crossfx-apo-setup.exe'] = $ApoHelperFile
+$expected['crossfx_apo.dll.new'] = $ApoDllFile
 $driverTree = if ($DriverStageDir) { $DriverStageDir } elseif ($LicenceDir) { $LicenceDir } else { $null }
 if ($driverTree) {
     $driverTree = (Resolve-Path -LiteralPath $driverTree).Path

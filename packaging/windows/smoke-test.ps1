@@ -363,6 +363,11 @@ function Invoke-Installer([string]$file, [string]$arguments, [switch]$Refused) {
 # What every installed package has to look like, and what every uninstall has to leave behind.
 function Assert-Installed([string]$what, [string[]]$extras, [string]$displayVersion) {
     Assert-Tree $installDir $extras
+    # 1.2.0's edition installers carry the APO helper and crossfx_apo.dll (staged as .new and
+    # renamed into place by the helper; a previous copy may sit as .old). The .zip carries neither.
+    Assert (Test-Path -LiteralPath (Join-Path $installDir 'crossfx-apo-setup.exe') -PathType Leaf) "$what installed no crossfx-apo-setup.exe"
+    Assert ((Test-Path -LiteralPath (Join-Path $installDir 'crossfx_apo.dll') -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $installDir 'crossfx_apo.dll.new') -PathType Leaf)) "$what installed neither crossfx_apo.dll nor crossfx_apo.dll.new"
     Assert (Test-Path -LiteralPath $shortcut -PathType Leaf) "$what made no Start menu shortcut at $shortcut"
     $target = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut).TargetPath
     Assert ($target -eq (Join-Path $installDir 'crossfx.exe')) "the shortcut points at $target"
@@ -572,7 +577,7 @@ Write-Step "The .msi: $msi"
 # licences and notice in a build that carries the driver, chosen or not (F2). /qn without ADDLOCAL
 # leaves the driver out (section 3.5 item 2): no package files (T-C2 checks the system too).
 Invoke-Installer 'msiexec.exe' "/i `"$msi`" /qn /norestart /l*v `"$logs\msi-install.log`""
-$msiFiles = @('crossfx-driver-setup.exe')
+$msiFiles = @('crossfx-driver-setup.exe', 'crossfx-apo-setup.exe', 'crossfx_apo.dll', 'crossfx_apo.dll.new', 'crossfx_apo.dll.old')
 $msiBundled = Assert-EditionValues 'the .msi' 'msi'
 if ($msiBundled -eq 1) {
     $msiFiles += $driverLicences
@@ -594,7 +599,7 @@ Write-Step "The setup program: $setup"
 # it (driver design rev 3, D2); a setup that carries the driver also installs its licences and its
 # notice whether or not the driver is chosen (F2). A silent install without /MERGETASKS="fxvad"
 # installs no driver (T-C3 checks that on the CI-only build).
-$setupFiles = @('unins000.exe', 'unins000.dat', 'unins000.msg', 'crossfx-driver-setup.exe')
+$setupFiles = @('unins000.exe', 'unins000.dat', 'unins000.msg', 'crossfx-driver-setup.exe', 'crossfx-apo-setup.exe', 'crossfx_apo.dll', 'crossfx_apo.dll.new', 'crossfx_apo.dll.old')
 Invoke-Installer $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG=`"$logs\setup-install.log`""
 $bundled = Assert-EditionValues 'the setup program' 'setup'
 if ($bundled -eq 1) {

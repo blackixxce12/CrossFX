@@ -201,10 +201,13 @@ $KnownDlls = @(
     'sechost.dll', 'setupapi.dll', 'shcore.dll', 'shell32.dll', 'shlwapi.dll', 'user32.dll',
     'wldap32.dll', 'ws2_32.dll'
 )
-# Beyond the KnownDLLs, the allowed list: ntdll.dll (above) and nothing else. A new static import
-# that is neither fails the build: delay-load it (crossfx_hardening::dll::DELAY_LOADED and the
-# helper's build script), or, if it has to be static, add it here with the reason.
-$AllowedStaticImports = @('ntdll.dll')
+# Beyond the KnownDLLs, the allowed list: ntdll.dll and bcryptprimitives.dll. The latter is the
+# Windows system DLL Rust's standard library takes its random seed from (ProcessPrng); it lives
+# in System32 only and is loaded there under DependentLoadFlags 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32).
+# A new static import that is neither fails the build: delay-load it (crossfx_hardening::dll::
+# DELAY_LOADED and the helper's build script), or, if it has to be static, add it here with the
+# reason.
+$AllowedStaticImports = @('ntdll.dll', 'bcryptprimitives.dll')
 
 # crossfx_hardening::dll::DELAY_LOADED, read from its source: the one list (a test holds the
 # helper's build script to it as well).
@@ -219,6 +222,73 @@ function Get-HardeningDelayLoaded([string]$repoRoot) {
         throw "crossfx_hardening::dll::DELAY_LOADED was not read whole"
     }
     return $names
+}
+
+# The APO helper's delay-loaded DLLs, read from crates\crossfx-apo-setup\build.rs (its own
+# DELAY_LOADED, two DLLs: cfgmgr32.dll and wtsapi32.dll).
+function Get-ApoSetupDelayLoaded([string]$repoRoot) {
+    $source = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'crates\crossfx-apo-setup\build.rs'))
+    $m = [regex]::Match($source, 'const DELAY_LOADED: \[&str; (\d+)\] = \[([^\]]*)\];')
+    if (-not $m.Success) {
+        throw 'crates\crossfx-apo-setup\build.rs has no DELAY_LOADED list'
+    }
+    $names = @([regex]::Matches($m.Groups[2].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+    if ($names.Count -ne [int]$m.Groups[1].Value -or $names.Count -eq 0) {
+        throw 'the APO helper''s DELAY_LOADED list was not read whole'
+    }
+    return $names
+}
+
+# The APO build constants of crates\crossfx-core\src\apo.rs (R4-D45; SEC-13/TECH-20).
+function Get-ApoBuildConstants([string]$repoRoot) {
+    $source = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'crates\crossfx-core\src\apo.rs'))
+    $result = @{}
+    foreach ($name in @('APO_SHIPPED', 'APO_DEFAULT_ON')) {
+        $m = [regex]::Match($source, "pub const $name\s*:\s*bool\s*=\s*(true|false)\s*;")
+        if (-not $m.Success) {
+            throw "crates\crossfx-core\src\apo.rs has no pub const ${name}: bool"
+        }
+        $result[$name] = ($m.Groups[1].Value -eq 'true')
+    }
+    return $result
+}
+
+# The APO helper embeds assets\windows\crossfx-apo-setup.exe.manifest with asInvoker (never
+# requireAdministrator): read back from the source manifest and from the binary's bytes.
+function Assert-ApoHelperManifest([string]$helper, [string]$manifest = '') {
+    if (-not $manifest) {
+        $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
+        $manifest = Join-Path $root 'assets\windows\crossfx-apo-setup.exe.manifest'
+    }
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+        throw "T-B6: the APO helper manifest $manifest does not exist"
+    }
+    $text = [System.IO.File]::ReadAllText($manifest)
+    if ($text -notmatch '<requestedExecutionLevel\s+level="asInvoker"') {
+        throw "T-B6: $manifest does not request asInvoker"
+    }
+    if ($text -match 'requireAdministrator') {
+        throw "T-B6: $manifest requests requireAdministrator"
+    }
+    $bytes = [System.IO.File]::ReadAllBytes($helper)
+    $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+    if (-not $ascii.Contains('asInvoker')) {
+        throw "T-B6: $(Split-Path -Leaf $helper) carries no asInvoker manifest"
+    }
+    if ($ascii.Contains('requireAdministrator')) {
+        throw "T-B6: $(Split-Path -Leaf $helper) carries a requireAdministrator manifest"
+    }
+    Write-Host "T-B6 $(Split-Path -Leaf $helper): manifest asInvoker"
+}
+
+# Why a helper's --version output is not the APO helper's of $treeVersion, or $null:
+# "crossfx-apo-setup <version>" (the helper prints its package version; the build script holds
+# the same tree version as crossfx).
+function Get-ApoHelperVersionProblem([string]$said, [string]$treeVersion) {
+    if ($said -cne "crossfx-apo-setup $treeVersion") {
+        return "it says '$said', not 'crossfx-apo-setup $treeVersion'"
+    }
+    return $null
 }
 
 # T-B6 for an image that runs elevated or inside msiexec: no C runtime DLL; DependentLoadFlags
@@ -561,18 +631,28 @@ function Assert-MsiPayload([string]$name, [hashtable]$payload, [hashtable]$expec
 
 # The names nothing CrossFX builds may carry (rev 2 T-B2): FxSound LLC's own installer tools.
 $ForeignToolPattern = '^(fxdevcon|dfxinstall|dfxsetupdrv)'
-# An APO's file (D25, T-B7): crossfx_apo.dll, crossfx-apo-setup.exe or anything named so.
-$ApoPattern = '(^|[-_.])apo([-_.]|$)'
+# The APO's files (1.2.0, R4-D43): fixed names under Program Files\CrossFX. The .new and .old
+# suffixes are the installer staging and the previous copy the helper renames aside.
+$ApoPattern = '(^|[-_.])apo([-_.]|$)|^(?i)crossfx_apo\.dll(\.new|\.old)?$|^(?i)crossfx-apo-setup\.exe$'
 
-# T-B2 and T-B7 over a list of relative paths a payload holds.
+# T-B2 over a list of relative paths a payload holds: no FxSound LLC installer tool.
 function Assert-NoForeignFiles([string]$what, [string[]]$paths) {
     foreach ($path in $paths) {
         $leaf = ($path -split '[\\/]')[-1]
         if ($leaf -match $ForeignToolPattern) {
             throw "T-B2: $what holds $path, an FxSound LLC installer tool"
         }
-        if ($leaf -match $ApoPattern) {
-            throw "T-B7: $what holds $path; no 1.1.0 build carries an APO (D25)"
+    }
+}
+
+# T-B4/T-B7 over the payloads that never carry the APO: the stage (and so the .zip), the lite
+# edition, the gate kit and the Linux packages. In 1.2.0 only the edition installers carry
+# crossfx_apo.dll.new and crossfx-apo-setup.exe (R4-D43).
+function Assert-NoApoFiles([string]$what, [string[]]$paths) {
+    foreach ($path in $paths) {
+        $leaf = ($path -split '[\\/]')[-1]
+        if ($leaf -match $ApoPattern -or $leaf -match '(?i)^crossfx_apo\.dll') {
+            throw "T-B7: $what holds $path; the lite edition and the stage carry no APO files"
         }
     }
 }
@@ -651,11 +731,18 @@ function Read-MsiFacts([string]$msi) {
 # T-B2, T-B4m and T-B7 over a .msi's facts (Read-MsiFacts, or a test's made-up ones):
 #   T-B2   exactly $expected's files, each in its feature; the features CrossFX, and FxvadDriver
 #          only in a build with the driver; no FxSound LLC installer tool;
-#   T-B4m  crossfx_msi_actions.dll (Binary CrossFxMsiActions) only with the driver, WiX's Util
-#          actions once; CI-only actions (Ci*) in CI's server build and nowhere else;
-#          FxvadBundled #1 with the driver, #0 without (D18);
-#   T-B7   no APO binary, action or file (D25).
+#   T-B4m  crossfx_msi_actions.dll (Binary CrossFxMsiActions) in every form (the APO actions need
+#          it), WiX's Util actions once; CI-only actions (Ci*) in CI's server build and nowhere
+#          else; FxvadBundled #1 with the driver, #0 without (D18);
+#   T-B7   1.2.0's APO files in every x64 form (crossfx_apo.dll.new and crossfx-apo-setup.exe),
+#          carrying the APO custom actions (ApoRunInit, ApoOutcomeInit, ApoRegister,
+#          ApoRegisterRollback, ApoUnhook) in every form; no old 1.1.0 "no APO" rule (R4-D43).
 function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, [switch]$WithDriver, [switch]$CiServer) {
+    foreach ($required in @('crossfx-apo-setup.exe', 'crossfx_apo.dll.new')) {
+        if (-not $expected.ContainsKey($required)) {
+            throw "T-B7: $name's expected payload lacks the APO file $required"
+        }
+    }
     Assert-MsiPayload $name $facts.Payload $expected
     Assert-NoForeignFiles $name @($facts.Payload.Keys)
     $features = @($facts.Features | Sort-Object)
@@ -665,18 +752,21 @@ function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, 
     }
     $binaries = @($facts.Binaries)
     $actions = @($facts.Actions)
-    foreach ($item in @($binaries + $actions)) {
-        # The identifiers are PascalCase: Apo as a word of one (ApoInstall, CrossFxApo), or APO.
-        if ($item -cmatch 'Apo([A-Z_0-9]|$)|(^|_)apo|APO') {
-            throw "T-B7: $name has $item; no 1.1.0 build carries an APO (D25)"
-        }
-    }
-    $wantDll = [bool]$WithDriver
-    if (($binaries -contains 'CrossFxMsiActions') -ne $wantDll) {
-        throw "T-B4m: $name $(if ($wantDll) { 'lacks' } else { 'has' }) crossfx_msi_actions.dll (Binary CrossFxMsiActions)"
+    if ($binaries -notcontains 'CrossFxMsiActions') {
+        throw "T-B4m: $name lacks crossfx_msi_actions.dll (Binary CrossFxMsiActions); every form carries it for the APO actions"
     }
     if (@($binaries | Where-Object { $_ -like 'Wix4UtilCA_*' }).Count -ne 1) {
         throw "T-B4m: $name does not carry WiX's Util custom actions once: $($binaries -join ', ')"
+    }
+    foreach ($requiredAction in @('ApoRunInit', 'ApoOutcomeInit', 'ApoRegister', 'ApoRegisterRollback', 'ApoUnhook')) {
+        if ($actions -cnotcontains $requiredAction) {
+            throw "T-B7: $name has no $requiredAction custom action; every 1.2.0 x64 .msi carries the APO actions"
+        }
+    }
+    foreach ($oldAction in @('ApoInstall', 'CrossFxApo', 'FxvadApoStep', 'APOREGISTER')) {
+        if ($actions -ccontains $oldAction) {
+            throw "T-B7: $name has the unknown old action $oldAction"
+        }
     }
     $ciActions = @($actions | Where-Object { $_ -clike 'Ci*' })
     if ($CiServer -and $ciActions.Count -eq 0) {
@@ -690,12 +780,13 @@ function Assert-MsiForm([string]$name, [hashtable]$facts, [hashtable]$expected, 
     if ($bundled.Count -ne 1 -or $bundled[0] -ne $wantBundled) {
         throw "T-B4m: $name writes FxvadBundled = $($bundled -join ', '), not $wantBundled"
     }
-    Write-Host "T-B4m/T-B7 ${name}: features $($features -join ', '); binaries $($binaries -join ', '); $($actions.Count) custom actions, none of them an APO's$(if ($CiServer) { '' } else { ' or CI-only' })"
+    Write-Host "T-B4m/T-B7 ${name}: features $($features -join ', '); binaries $($binaries -join ', '); $($actions.Count) custom actions, APO actions present$(if ($CiServer) { '' } else { ', no CI-only' })"
 }
 
 # T-B4: the .zip holds exactly the stage under its one top folder $base and nothing of the
-# driver: no drivers\ folder, no fxvad* file, no license.rtf, no helper, no custom-action DLL
-# (rev 2 T-B4, section 2.7). Read back from the archive.
+# driver or the APO: no drivers\ folder, no fxvad* file, no license.rtf, no driver helper, no
+# custom-action DLL, no crossfx_apo.dll(.new/.old) and no crossfx-apo-setup.exe (rev 2 T-B4,
+# R4-D43). Read back from the archive.
 function Assert-LiteZip([string]$zip, [string]$base, [string[]]$stagedRelative) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -713,6 +804,7 @@ function Assert-LiteZip([string]$zip, [string]$base, [string[]]$stagedRelative) 
         }
     }
     Assert-NoForeignFiles $name $entries
+    Assert-NoApoFiles $name $entries
     $wantEntries = @($stagedRelative | ForEach-Object { "$base/" + $_.Replace('\', '/') })
     $difference = @(Compare-Object ($wantEntries | Sort-Object) ($entries | Sort-Object))
     if ($difference.Count -gt 0) {
@@ -819,6 +911,224 @@ function Get-ManifestBundle([string]$manifest) {
         throw "$manifest has no single top-level bundle = true or false ($($values.Count) lines)"
     }
     return $values[0]
+}
+
+# ---------------------------------------------------------------- the APO release gate (R4-D45)
+
+# Reads packaging\windows\apo\release-gate.toml strictly (the TOML subset it uses: top-level
+# key = value, then [[check]] tables with key = value lines; basic and literal strings without
+# escapes, booleans and whole numbers; comments on lines of their own). Returns @{ Schema;
+# DefaultOn; EvidenceRoot; Checks = the list of check tables }. Any unknown key, table, row id,
+# result value, wrong type or evidence path outside the record's evidence_root throws.
+function Read-ApoReleaseGate([string]$path) {
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "the APO release gate record $path does not exist"
+    }
+    $top = @{}
+    $checks = New-Object System.Collections.Generic.List[object]
+    $current = $null
+    $lineNo = 0
+    foreach ($raw in [System.IO.File]::ReadAllLines($path)) {
+        $lineNo++
+        $t = $raw.Trim()
+        if ($t -eq '' -or $t.StartsWith('#')) {
+            continue
+        }
+        if ($t -eq '[[check]]') {
+            $current = @{}
+            $checks.Add($current)
+            continue
+        }
+        if ($t.StartsWith('[')) {
+            throw "release-gate.toml line ${lineNo}: unknown table $t"
+        }
+        $m = [regex]::Match($t, '^([A-Za-z0-9_]+)\s*=\s*(.*)$')
+        if (-not $m.Success) {
+            throw "release-gate.toml line ${lineNo}: not 'key = value': $t"
+        }
+        $key = $m.Groups[1].Value
+        $value = $m.Groups[2].Value.Trim()
+        if ($null -eq $current) {
+            if ($top.ContainsKey($key)) {
+                throw "release-gate.toml line ${lineNo}: duplicate key $key"
+            }
+            if (@('schema', 'default_on', 'evidence_root') -notcontains $key) {
+                throw "release-gate.toml line ${lineNo}: unknown top-level key $key"
+            }
+        } else {
+            if ($current.ContainsKey($key)) {
+                throw "release-gate.toml line ${lineNo}: duplicate key $key in a [[check]]"
+            }
+            if (@('id', 'result', 'evidence', 'notes', 'attempts', 'credited', 'failures', 'max_attempts') -notcontains $key) {
+                throw "release-gate.toml line ${lineNo}: unknown check key $key"
+            }
+        }
+        if ($value -match "^'([^']*)'$") {
+            $parsed = $Matches[1]
+        } elseif ($value -match '^"([^"\\]*)"$') {
+            $parsed = $Matches[1]
+        } elseif ($value -eq 'true') {
+            $parsed = $true
+        } elseif ($value -eq 'false') {
+            $parsed = $false
+        } elseif ($value -match '^[0-9]+$') {
+            $parsed = [int64]$value
+        } else {
+            throw "release-gate.toml line ${lineNo}: unsupported value $value"
+        }
+        if ($null -eq $current) {
+            $top[$key] = $parsed
+        } else {
+            $current[$key] = $parsed
+        }
+    }
+    foreach ($key in @('schema', 'default_on', 'evidence_root')) {
+        if (-not $top.ContainsKey($key)) {
+            throw "release-gate.toml has no top-level $key"
+        }
+    }
+    if (-not ($top['schema'] -is [int64]) -or $top['schema'] -ne 1) {
+        throw "release-gate.toml schema is not 1"
+    }
+    if (-not ($top['default_on'] -is [bool])) {
+        throw "release-gate.toml default_on is not true or false"
+    }
+    $root = [string]$top['evidence_root']
+    if ($root -notmatch '^crossfx-research\\v1\.2\\e1b') {
+        throw "release-gate.toml evidence_root '$root' is not under crossfx-research\v1.2\e1b"
+    }
+    if ($checks.Count -ne 7) {
+        throw "release-gate.toml has $($checks.Count) [[check]] rows, not the 7 of 1.2.0 (P1', P4', P5', P10', P11', P12', L11)"
+    }
+    $wantIds = @("P1'", "P4'", "P5'", "P10'", "P11'", "P12'", 'L11')
+    $seen = @{}
+    $results = @('pending', 'passed', 'failed', 'not_performed')
+    foreach ($check in $checks) {
+        foreach ($key in @('id', 'result', 'evidence')) {
+            if (-not $check.ContainsKey($key) -or -not ($check[$key] -is [string])) {
+                throw "release-gate.toml: a [[check]] row lacks the string $key"
+            }
+        }
+        $id = [string]$check['id']
+        if ($wantIds -notcontains $id) {
+            throw "release-gate.toml: unknown check id '$id'"
+        }
+        if ($seen.ContainsKey($id)) {
+            throw "release-gate.toml: check $id appears twice"
+        }
+        $seen[$id] = $true
+        if ($results -notcontains [string]$check['result']) {
+            throw "release-gate.toml: $id has result '$($check['result'])', not pending, passed, failed or not_performed"
+        }
+        if (-not ([string]$check['evidence']).StartsWith($root + '\', [System.StringComparison]::Ordinal)) {
+            throw "release-gate.toml: $id evidence '$($check['evidence'])' is not under $root\"
+        }
+        if ($check.ContainsKey('notes') -and -not ($check['notes'] -is [string])) {
+            throw "release-gate.toml: $id notes is not a string"
+        }
+        if ($id -eq "P10'") {
+            foreach ($key in @('attempts', 'credited', 'failures')) {
+                if (-not $check.ContainsKey($key) -or -not ($check[$key] -is [int64]) -or $check[$key] -lt 0) {
+                    throw "release-gate.toml: P10' $key is not a non-negative whole number"
+                }
+            }
+            if ($check.ContainsKey('max_attempts') -and (-not ($check['max_attempts'] -is [int64]) -or $check['max_attempts'] -ne 3)) {
+                throw "release-gate.toml: P10' max_attempts is not 3"
+            }
+        } else {
+            foreach ($key in @('attempts', 'credited', 'failures', 'max_attempts')) {
+                if ($check.ContainsKey($key)) {
+                    throw "release-gate.toml: $id has $key, which only P10' has"
+                }
+            }
+        }
+    }
+    foreach ($id in $wantIds) {
+        if (-not $seen.ContainsKey($id)) {
+            throw "release-gate.toml: missing check row $id"
+        }
+    }
+    return @{
+        Schema = [int64]1
+        DefaultOn = [bool]$top['default_on']
+        EvidenceRoot = $root
+        Checks = $checks.ToArray()
+    }
+}
+
+# The R4-D45 rule over a parsed record: $null when the record admits a release, else the reason.
+# Non-release builds do not call it with -Release: they only validate the schema.
+function Get-ApoReleaseGateProblem([hashtable]$gate, [switch]$Release) {
+    if (-not $Release) {
+        return $null
+    }
+    $byId = @{}
+    foreach ($check in $gate.Checks) {
+        $byId[[string]$check['id']] = $check
+    }
+    $problems = New-Object System.Collections.Generic.List[string]
+    foreach ($id in @("P1'", "P4'", "P5'", "P11'", "P12'", "P10'")) {
+        if ([string]$byId[$id]['result'] -ne 'passed') {
+            $problems.Add("$id is $($byId[$id]['result']), not passed")
+        }
+    }
+    $p10 = $byId["P10'"]
+    $attempts = [int64]$p10['attempts']
+    $credited = [int64]$p10['credited']
+    $failures = [int64]$p10['failures']
+    if ($credited -lt 1) {
+        $problems.Add("P10' has no credited attempt ($credited credited of $attempts)")
+    }
+    if ($failures -ne 0) {
+        $problems.Add("P10' counted $failures failure(s); none may be counted")
+    }
+    if ($attempts -lt 1 -or $attempts -gt 3) {
+        $problems.Add("P10' has $attempts attempts; it allows 1 to 3")
+    }
+    if ($credited -gt $attempts) {
+        $problems.Add("P10' credits $credited attempts of $attempts")
+    }
+    $l11 = [string]$byId['L11']['result']
+    if ($l11 -eq 'passed') {
+        if (-not $gate.DefaultOn) {
+            $problems.Add("L11 passed but default_on is false")
+        }
+    } elseif ($l11 -eq 'failed') {
+        if ($gate.DefaultOn) {
+            $problems.Add("L11 failed but default_on is true; it must be false")
+        }
+    } else {
+        $problems.Add("L11 is $l11, not passed or failed")
+    }
+    if ($problems.Count -gt 0) {
+        return 'the APO release gate record does not admit this release: ' + ($problems -join '; ')
+    }
+    return $null
+}
+
+# What build-windows.ps1 asks before building: the schema always (local and non-release CI), the
+# whole R4-D45 rule and the build constants under CROSSFX_RELEASE_BUILD=1: returns $null or why.
+function Get-ApoGateRefusal([string]$gatePath, [string]$root, [switch]$ReleaseBuild) {
+    try {
+        $gate = Read-ApoReleaseGate $gatePath
+    } catch {
+        return $_.Exception.Message
+    }
+    if (-not $ReleaseBuild) {
+        return $null
+    }
+    $problem = Get-ApoReleaseGateProblem $gate -Release
+    if ($problem) {
+        return $problem
+    }
+    $constants = Get-ApoBuildConstants $root
+    if (-not $constants['APO_SHIPPED']) {
+        return 'CROSSFX_RELEASE_BUILD=1 with APO_SHIPPED = false: a release without APO must be built with APO_SHIPPED = false and no APO files (R4-D43); this candidate build carries them'
+    }
+    if ($constants['APO_DEFAULT_ON'] -ne $gate.DefaultOn) {
+        return "APO_DEFAULT_ON is $($constants['APO_DEFAULT_ON'].ToString().ToLowerInvariant()) but release-gate.toml default_on is $($gate.DefaultOn.ToString().ToLowerInvariant())"
+    }
+    return $null
 }
 
 # Why build-windows.ps1 must not build what it was given, or $null (driver design rev 3, sections
@@ -1028,7 +1338,8 @@ function Get-FolderFiles([string]$folder) {
 # Get-MsiImageFolder) holds exactly $expected's files (@{ '<relative path, lower case>' = '<the
 # staged file it must equal>' }), each with the staged file's SHA-256; outside that folder the
 # image holds nothing but the administrative copy of the package itself ($msiLeaf, at its top);
-# no file is an FxSound LLC installer tool or an APO's (T-B2, T-B7).
+# no file is an FxSound LLC installer tool (T-B2); the expected set carries the 1.2.0 APO files
+# (T-B7, required by Invoke-MsiImageCheck).
 function Assert-MsiImage([string]$imageDir, [string]$installRelative, [string]$msiLeaf, [hashtable]$expected) {
     $all = Get-FolderFiles $imageDir
     $prefix = if ($installRelative) { $installRelative.ToLowerInvariant() + '\' } else { '' }
@@ -1072,6 +1383,11 @@ function Assert-MsiImage([string]$imageDir, [string]$installRelative, [string]$m
 # runs with that folder and $Driver, and must throw on any mismatch.
 function Invoke-MsiImageCheck([string]$imageDir, [string]$msiLeaf, [hashtable]$tables, [hashtable]$expected,
     [ValidateSet('none', 'licences', 'all')][string]$Driver, [string]$noticeSource, [scriptblock]$CheckPlaced) {
+    foreach ($required in @('crossfx-apo-setup.exe', 'crossfx_apo.dll.new')) {
+        if (-not $expected.ContainsKey($required)) {
+            throw "T-B7: $msiLeaf's expected files lack the APO file $required"
+        }
+    }
     $installRelative = Get-MsiImageFolder $tables.Directory
     $payload = ConvertTo-MsiPayload $tables
     $difference = @(Compare-Object @($payload.Keys | Sort-Object) @($expected.Keys | Sort-Object))
@@ -1276,6 +1592,7 @@ function Assert-KitNames([string]$kitDir) {
     }
     $names = @(Get-ChildItem -LiteralPath $kitDir -File -Force | ForEach-Object { $_.Name })
     Assert-NoForeignFiles 'the gate''s kit' $names
+    Assert-NoApoFiles 'the gate''s kit' $names
     $crash = @($names | Where-Object { $_ -match '(?i)crashtest' })
     if ($crash.Count -gt 1 -or ($crash.Count -eq 1 -and $crash[0] -cnotmatch '^crossfx-.+-crashtest-windows-x64-setup\.exe$')) {
         throw "the gate's kit names $($crash -join ', ') crash-test; only crossfx-<version>-crashtest-windows-x64-setup.exe may"

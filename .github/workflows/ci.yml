@@ -34,8 +34,9 @@ on:
         type: string
         default: ''
       # Driver design rev 3, section 3.9: the Windows installers of this run (packages.yml's
-      # windows-installers) carry FxSound LLC's driver, and the driver legs test those. No apo
-      # input in 1.1.0 (D25).
+      # windows-installers) carry FxSound LLC's driver, and the driver legs test those. In 1.2.0
+      # the APO files are part of every x64 edition installer (R4-D43): no input switches them on
+      # or off in candidate builds; the release build's gate is packaging/windows/apo/release-gate.toml.
       driver:
         description: Both Windows installers carry FxSound LLC's driver
         required: false
@@ -156,6 +157,12 @@ jobs:
       - name: Crates of every target
         run: cargo fetch --locked
 
+      # The APO workspace's own lockfile (apo/Cargo.lock) for the shipped notices and its own
+      # build in CI; 1.2.0's APO crates are listed in THIRD-PARTY-NOTICES.txt (R4-D43).
+      - name: Crates of the APO workspace
+        working-directory: apo
+        run: cargo fetch --locked
+
       # The runner has an XDG_RUNTIME_DIR but no session bus and no session PipeWire in it, and
       # nothing in the suite may reach for any of them: a test that needs the user's session is a
       # test that would take a developer's default device away mid-run. The graph-churn tests in
@@ -250,8 +257,11 @@ jobs:
           runuser -u tester -- cargo --version
 
       # Every target's crates, for the comparison CROSSFX_CHECK_NOTICES=1 turns on, as in the job
-      # above.
+      # above (the root Cargo.lock and the APO workspace's apo/Cargo.lock).
       - name: Crates of every target
+        run: runuser -u tester -- cargo fetch --locked
+      - name: Crates of the APO workspace
+        working-directory: apo
         run: runuser -u tester -- cargo fetch --locked
 
       # As in the job above: no session bus, no session PipeWire; every test that needs a daemon
@@ -331,9 +341,11 @@ jobs:
           persist-credentials: false
 
       # rust-toolchain.toml's toolchain and components, installed outright rather than on first use.
+      # The aarch64-pc-windows-msvc target is for the APO workspace's build-only ARM64 check.
       - name: Install the toolchain
         run: |
           rustup toolchain install
+          rustup target add aarch64-pc-windows-msvc
           rustc --version
           cargo clippy --version
 
@@ -341,6 +353,32 @@ jobs:
 
       - name: Lints
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      # The standalone APO workspace (apo/, its own Cargo.lock; +crt-static,
+      # /DEPENDENTLOADFLAG:0x800 and panic = unwind in apo/.cargo/config.toml and apo/Cargo.toml):
+      # run from apo so cargo discovers its .cargo/config.toml, with GitHub's global RUSTFLAGS
+      # cleared so those flags are not overridden; clippy denies warnings on its own command line.
+      # x64 runs the harness and builds the DLL into the shared target dir; aarch64-pc-windows-msvc
+      # is a build-only check (no ARM64 runner) and builds no shippable file.
+      - name: APO workspace (x64 tests and build, ARM64 check)
+        working-directory: apo
+        run: |
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+          cargo fmt --all --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RUSTDOCFLAGS = '-D warnings'
+          cargo doc --workspace --no-deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RUSTDOCFLAGS = ''
+          cargo test --release --workspace --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked -p crossfx-apo --lib --target-dir "$env:GITHUB_WORKSPACE\target"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --locked --workspace --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # As in the check job, for the pages of CrossFX on Windows, which has items of its own and
       # lacks Linux's: a link to one of those is broken here.
@@ -350,8 +388,11 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
       # Every target's crates, for the comparison CROSSFX_CHECK_NOTICES=1 turns on, as in the check
-      # job.
+      # job, plus the APO workspace's own lockfile.
       - name: Crates of every target
+        run: cargo fetch --locked
+      - name: Crates of the APO workspace
+        working-directory: apo
         run: cargo fetch --locked
 
       - name: Tests
@@ -414,6 +455,12 @@ jobs:
             sudo apt-get install -y --no-install-recommends zip unzip
           fi
           CROSSFX_TEST_DIR="$RUNNER_TEMP/release-assets-fixture" bash packaging/test-check-release-assets.sh
+
+      # The APO release gate check (R4-D45; SEC-13/TECH-20) on made-up records: a pending
+      # candidate passes the schema and is refused for a release, a passed record admits it,
+      # P10 failures/credit, L11/default_on and bad schemas are refused as they must be.
+      - name: The APO release gate on fixtures
+        run: CROSSFX_TEST_DIR="$RUNNER_TEMP/apo-gate-fixture" bash packaging/test-check-apo-gate.sh
 
       # The release body is the tag's CHANGELOG.md section, cut by packaging/release-notes.sh, which
       # joins every paragraph and list item into one line (GitHub shows each line break of a release
@@ -948,6 +995,13 @@ jobs:
       - uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432 # v2.0.0 + Node 24
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+      # The standalone APO workspace's own Cargo.lock (apo/Cargo.lock): its crates ship in
+      # crossfx_apo.dll and must be audited with the rest (R4-D43).
+      - name: Dependency audit of the APO workspace
+        uses: rustsec/audit-check@858dc40f52ca2b8570b7a997c1c4e35c6fc9a432 # v2.0.0 + Node 24
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: apo
 
   # A dispatch with run = first-pin: the driver's first pin (OA2) before 1.1.0 is on main (the
   # inputs above say why). The called file's permissions are capped by this job's, which are its

@@ -35,12 +35,20 @@
 
 mod msi;
 
-pub use msi::{FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit};
+pub use msi::{
+    ApoOutcomeInit, ApoRunInit, ApoUnhook, FxvadOutcomeEnsure, FxvadRestartCheck, FxvadRunInit,
+};
 
 /// The property `FxvadRunInit` sets to this run's GUID.
 pub const RUN_ID_PROPERTY: &str = "FXVADRUNID";
 /// The property `FxvadRunInit` sets to this run's start, a UTC FILETIME in decimal.
 pub const RUN_START_PROPERTY: &str = "FXVADRUNSTART";
+/// The property `ApoRunInit` sets to this run's GUID for the APO actions and their rollback.
+pub const APO_RUN_ID_PROPERTY: &str = "APORUNID";
+/// The property `ApoRunInit` sets to this run's start, a UTC FILETIME in decimal.
+pub const APO_RUN_START_PROPERTY: &str = "APORUNSTART";
+/// The property `ApoRunInit`/`ApoOutcomeInit` set to this run's `--driver-outcome`.
+pub const APO_DRIVER_OUTCOME_PROPERTY: &str = "APODRIVEROUTCOME";
 /// The one property a deferred action can read: what the package's `SetProperty` of the same name
 /// as the action gave it (`FxvadOutcomeEnsure` gets `[FXVADRUNSTART]`).
 pub const CUSTOM_ACTION_DATA: &str = "CustomActionData";

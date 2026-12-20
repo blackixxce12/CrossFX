@@ -79,9 +79,9 @@ has three Windows files:
 
 | File | What it is |
 |---|---|
-| `crossfx-1.1.5-windows-x64-setup.exe` | the **setup program**, recommended. It installs CrossFX into Program Files for every account, asks about shortcuts and starting with Windows (below), and can install FxSound LLC's driver as well ([the driver](#the-fxsound-driver-windows)): the box is ticked in the wizard |
-| `crossfx-1.1.5-windows-x64.msi` | the Windows Installer package, for deployment tools and administrators. It makes the Start menu shortcut, and its driver is a feature, selected in the wizard |
-| `crossfx-1.1.5-windows-x64.zip` | portable, with no driver: unpack it into a folder of your own, such as one under `%LOCALAPPDATA%\Programs`, keep the `presets` folder beside `crossfx.exe`, and run it |
+| `crossfx-1.1.5-windows-x64-setup.exe` | the **setup program**, recommended. It installs CrossFX into Program Files for every account, asks about shortcuts and starting with Windows (below), and can install FxSound LLC's driver as well ([the driver](#the-fxsound-driver-windows)): the box is ticked in the wizard. On Windows 11 x64 it also carries CrossFX's own audio effect ([APO mode](#apo-mode-windows-11)) |
+| `crossfx-1.1.5-windows-x64.msi` | the Windows Installer package, for deployment tools and administrators. It makes the Start menu shortcut, and its driver is a feature, selected in the wizard. On Windows 11 x64 it also carries CrossFX's audio effect |
+| `crossfx-1.1.5-windows-x64.zip` | portable, with no driver and no APO files: unpack it into a folder of your own, such as one under `%LOCALAPPDATA%\Programs`, keep the `presets` folder beside `crossfx.exe`, and run it |
 
 **The setup program's choices.** Its tasks page has a group, **Shortcuts and start-up**, with
 three boxes:
@@ -116,7 +116,9 @@ installers and offers no way to run them anyway — this includes CrossFX itself
 so CrossFX can neither run nor be uninstalled while Smart App Control is on. To install or remove
 CrossFX, turn it off in Windows Security > App & browser control > Smart App Control settings.
 Microsoft says recent Windows updates let you turn Smart App Control back on later without
-reinstalling Windows. While it is on, CrossFX does not run.
+reinstalling Windows. While it is on, CrossFX does not run. CrossFX's own audio effect (the APO,
+Windows 11) is unsigned too: where Smart App Control is on, the APO mode is unavailable and
+CrossFX uses the FxSound driver or a virtual cable instead.
 
 If the sound goes silent after Smart App Control blocked CrossFX, choose your speakers again in
 Settings > System > Sound.
@@ -133,9 +135,12 @@ asked, by task name, in one list: `/MERGETASKS="fxvad,desktopicon,autostart"` in
 (`autostart`), for the account that starts the setup only: run by a deployment tool as SYSTEM, it
 starts CrossFX for nobody. Name only the ones you want, and put `!startmenuicon` in the list to
 leave the Start menu shortcut out. A silent install of the `.msi` makes the Start menu shortcut and
-installs the driver only with `ADDLOCAL=ALL`. The `.zip` carries no driver, and no installer offers
-one on ARM64 in this version. Before deleting a portable copy, turn off "Launch on system startup"
-in its Settings, or Windows keeps trying to start it.
+installs the driver only with `ADDLOCAL=ALL`. The `.zip` carries no driver and no APO files, and no
+installer offers a driver on ARM64 in this version. The APO files are installed only by the x64
+setup program and `.msi`; the installer registers the effect on Windows 11 only when it is needed
+and allowed (a saved APO choice, or no working FxSound driver with APO chosen by default), and you
+can set it up at any time in Settings > Experimental > Audio mode. Before deleting a portable copy,
+turn off "Launch on system startup" in its Settings, or Windows keeps trying to start it.
 
 **Your default devices.** When the setup installs the driver, Windows makes the new FxSound device
 your default for everything. The setup program puts your previous defaults back; the `.msi` leaves
@@ -222,45 +227,90 @@ for Hyprland.
 
 ## Sound modes on Windows
 
-![Settings > Experimental: the "Like the original FxSound LLC" slider and, under Audio mode, four entries, "APO" and "FxSound driver (installed separately)" greyed and "FxSound driver (installed by CrossFX)" chosen, then "Chosen automatically", what the chosen entry needs and does, and the Details… button](docs/images/audio-modes.png)
+![Settings > Experimental: the "Like the original FxSound LLC" slider and, under Audio mode, the four entries APO, Virtual cable, FxSound driver (installed by CrossFX) and FxSound driver (installed separately), the chosen entry's status and Details… button](docs/images/audio-modes.png)
 
-On Windows applications play into a **virtual playback device**, which CrossFX captures, processes
-and plays on your real speakers. The **sound mode** decides which device that is. Choose it under
-Settings > Experimental > Audio mode, which has four entries, in this order:
+On Windows applications normally play into a **virtual playback device**, which CrossFX captures,
+processes and plays on your real speakers. The **sound mode** decides how CrossFX processes your
+sound; in APO mode there is no virtual device, and CrossFX's effect runs inside Windows' own audio
+engine. Choose the mode under Settings > Experimental > Audio mode, which has four entries, in this
+order:
 
 | Entry | What it needs | Windows 10 | Notes |
 |---|---|---|---|
-| **APO** | CrossFX 1.2 | no | CrossFX's own effect in Windows' audio engine, in development: shown, and not selectable in 1.1 |
+| **APO** | Windows 11 x64, CrossFX's setup program or `.msi`, audio enhancements on and Smart App Control off | no | CrossFX's own effect in Windows' audio engine: no driver or cable is needed for the sound output; see [APO mode](#apo-mode-windows-11) |
 | **Virtual cable** | a virtual cable that you install, such as VB-Audio's VB-CABLE | yes | CrossFX does not bundle, download or install it; "Get VB-CABLE…" opens its page, <https://vb-audio.com/Cable/> |
 | **FxSound driver (installed by CrossFX)** | FxSound LLC's driver, from CrossFX's setup program or `.msi` | yes | the first choice; it comes ticked in the wizard |
 | **FxSound driver (installed separately)** | an FxSound driver that another program installed, such as the original FxSound | yes | CrossFX uses it and never changes it |
 
 By default CrossFX chooses by itself (the status line says "Chosen automatically"): it takes the
-FxSound driver CrossFX installed, else one that another program installed, else a virtual cable.
-Point at an entry, without clicking, to see what it needs, what plays unprocessed, what happens to
-your default devices and what it means for the microphone; "Details…" says more. A click chooses the
-entry. **Choose automatically**, which then appears under the status line, or a right click on an
-entry, gives the choice back. If your choice cannot run, CrossFX uses the next best and says why;
-the choice stays saved and comes back when its entry does.
+FxSound driver CrossFX installed, else one that another program installed, else the APO on
+Windows 11 when it can run, else a virtual cable. Point at an entry, without clicking, to see what
+it needs, what plays unprocessed, what happens to your default devices and what it means for the
+microphone; "Details…" says more. A click chooses the entry. **Choose automatically**, which then
+appears under the status line, or a right click on an entry, gives the choice back. If your choice
+cannot run, CrossFX uses the next best and says why; the choice stays saved and comes back when its
+entry does.
 
 - **The microphone needs a virtual cable of its own in every mode.** FxSound's driver has no
-  recording side. In the driver modes one cable is enough; in the cable mode the speakers and the
-  microphone need two cables. [The microphone](#the-microphone) says how it works.
+  recording side, and the APO works on the sound output only in this version. In the driver modes
+  one cable is enough; in the cable mode the speakers and the microphone need two cables.
+  [The microphone](#the-microphone) says how it works.
 - **Presets for applications are Linux's** in this version: on Windows every application plays with
-  the one preset chosen in the window.
+  the one preset chosen in the window. APO mode processes the whole device, so it has no application
+  presets either.
 - **Some sound is not processed** in any mode: calls keep the device you chose for them, an
   application you point at another device plays there, and an application that takes a device in
-  exclusive mode bypasses CrossFX.
+  exclusive mode bypasses CrossFX. In APO mode an unsupported device format, a stream mode other
+  than the ordinary one and a device that Windows gives no usable render endpoint also play
+  unprocessed.
 - **Spatial sound goes on one device.** Settings > Audio > Device effects… says where to switch
   Windows Sonic, Dolby Atmos or another spatial sound on: at the speakers you hear, and off at the
   device CrossFX takes the sound from. It tells you when spatial sound, or Voice Clarity on a
   microphone, would work twice. CrossFX reads these settings and never changes them.
 
+### APO mode (Windows 11)
+
+The APO (Audio Processing Object) is CrossFX's own effect loaded by Windows into its audio engine
+(`audiodg.exe`). It processes the speakers or headphones you actually use, without the FxSound
+Speakers virtual device and without a cable for the sound output, so your default device stays
+yours and Windows' volume slider is simply the device's. CrossFX registers the effect on the
+eligible hardware render devices with their audio enhancements on; in this version it processes the
+render output only, in the ordinary effect slot, for 16–192 kHz and 2–8 channels.
+
+- **Requirements.** Windows 11 x64, CrossFX installed by its setup program or `.msi` (the portable
+  `.zip` carries no APO files), audio enhancements on for the device, no Windows effect pack active
+  and Smart App Control off. The effect is **unsigned**; where Smart App Control is on, the APO
+  mode is unavailable and CrossFX uses the FxSound driver or a cable. A device that is disabled,
+  virtual or on another bus than the supported hardware buses cannot run it.
+- **Setting up and removing.** Open Settings > Experimental > Audio mode. Entry **APO** shows why
+  it cannot run when it cannot. **Set up…** (or clicking the entry when it is not set up yet)
+  asks for confirmation and then for administrator rights; Windows may restart its audio service
+  and sound stops for a moment. **Restore** or **Start now…** repairs the registration when Windows
+  did not load the effect or waits for a restart. **Remove APO…** asks for confirmation, stops
+  CrossFX's processing and removes CrossFX's effect registration from your devices; sound may stop
+  briefly and some applications may need restarting. If Windows Audio is busy, the removal finishes
+  after Windows restarts. Uninstalling CrossFX removes the effect as well. CrossFX never registers
+  the effect while the original FxSound is installed or a working FxSound driver is set up by it
+  as the chosen mode; the FxSound driver stays the first choice where it is installed.
+- **While it runs.** The effect processes with the presets and effects you choose in CrossFX, in
+  Windows' audio engine. When CrossFX exits, turns processing off or crashes, its lease runs out
+  (at most a few seconds, normally at once on a clean exit) and the sound returns unprocessed at the
+  device's own volume; pass-through is bit-exact delayed pass-through with no hidden gain. If the
+  effect does not load, CrossFX removes its own entry from the device and falls back to the next
+  mode, showing the reason.
+- **What it does not do in 1.2.** The microphone is not processed by the APO: with a virtual cable
+  it goes through CrossFX's ordinary microphone lane as in every other mode. Speaker and headphone
+  calibration, the channel check and the soft stop are applied in the virtual-device modes, not in
+  APO mode. Applications that take a device in exclusive mode, calls on devices with a separate
+  communications mode where Windows bypasses the effect, RAW streams and unknown playback modes
+  bypass the effect. The effect has no application presets.
+
 ## Calibrating speakers and headphones
 
 Settings > Audio > **Calibrate…** opens a window for the device CrossFX plays on (on Linux, for its
 port too). What you save there is kept for that device; with nothing saved the sound is exactly as
-before.
+before. In 1.2 these speaker and headphone corrections, the channel check and the soft stop are
+applied in the virtual-device sound modes; in APO mode they are not applied.
 
 - **Channel check.** A short, quiet test sound on one channel at a time: swapped sides, a channel
   that is louder than the others and, for separate speakers, one connected the wrong way round are

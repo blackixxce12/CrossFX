@@ -5,6 +5,65 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] — 2026-12-20
+
+CrossFX 1.2.0 adds the **APO mode** on Windows 11: CrossFX's own audio effect now runs inside
+Windows' audio engine on the chosen speakers or headphones, with no virtual device and no cable
+needed for the sound output. It reads the settings and files of 1.0 and every 1.1 as they are; the
+new APO state lives in separate keys and values, and a 1.1 file with `audio_mode = "apo"` comes
+back when the APO can run again.
+
+### Added
+- **APO mode on Windows 11 (render output effect).** The four entries of Settings > Experimental >
+  Audio mode keep their order, and **APO** is now a working entry on Windows 11 x64: CrossFX's own
+  render effect (APO) is loaded by Windows into its audio engine for the speakers or headphones you
+  use. The output needs neither FxSound's driver nor a cable, your default device stays yours, and
+  Windows' volume slider is the device's own. By default CrossFX still prefers the FxSound driver,
+  then the APO, then a virtual cable; on Windows 10, ARM64 and the portable `.zip` the APO entry
+  shows why it cannot run. The effect is unsigned; where Smart App Control is on, the APO mode is
+  unavailable and CrossFX uses the driver or a cable. The entry's Details dialog explains the
+  effect, its limits, and the microphone stays on its ordinary path with a virtual cable. The
+  effect processes 16-192 kHz and 2-8 channels; exclusive-mode streams, calls on devices with a
+  separate communications mode where Windows bypasses the effect, RAW streams, unknown modes and
+  unsupported formats play unprocessed. It has no application presets; speaker calibration, the
+  channel check and the soft stop are not applied in APO mode in this version.
+- **APO controls in Settings > Experimental > Audio mode.** Entry 1 shows its state (not set up,
+  waiting for a restart, Windows did not load the effect, why the device cannot run it). **Set
+  up...** registers the effect after confirmation, asking for administrator rights; Windows may
+  restart its audio service and sound stops briefly. **Restore** and **Start now...** repair a
+  registration Windows did not load or finish, and are disabled while the original FxSound runs.
+  **Remove APO...** disengages CrossFX's effect and removes its registration after confirmation
+  (sound may stop briefly, some applications may need restarting; if Windows Audio is busy the
+  removal finishes after Windows restarts). Uninstalling CrossFX removes the effect as well.
+- **The APO's registration is written only where it is needed:** by the x64 setup program and
+  `.msi` after the driver step when no FxSound driver works and the saved mode allows it (or the
+  saved choice is APO), by **Set up...**, or when restoring a registration; the helper refuses
+  arguments that name a path, DLL or class, and never changes another program's registration.
+- **Status, watch and self-test for the APO:** `--status --json` carries the full `apo` object
+  (registration state and reason, default-on, pending removal, the effect's heartbeat and whether
+  it is fresh), the text status has `apo: <state>`, `--watch` has an `apo` event that ignores
+  moving frame counters and lease renewals, `--self-test` adds `apo_registration`, and
+  `--audio-mode=apo` saves the choice and says that set-up is done from Settings by confirmation
+  (no elevation is raised from the command line).
+- **The Windows x64 installers carry the APO helper and DLL** (`crossfx-apo-setup.exe`,
+  `crossfx_apo.dll.new`); the portable `.zip`, ARM64 builds and Linux packages carry no APO files.
+  The helper runs only from Program Files and both installers keep the APO files loadable if
+  removal fails.
+
+### Changed
+- **Settings > Experimental > Audio mode entry 1 is no longer "in development"** and no longer
+  says "CrossFX 1.2"; its texts and the new confirmation and status texts are in all 29 languages.
+  The sound-mode selector's default precedence (driver, APO, cable) and the saved `audio_mode`
+  key are unchanged; unavailable choices still fall back with the reason and come back when the
+  entry can run.
+- **`--status --json` stays schema 1:** the `apo` object now carries the shipping build's fields
+  (`registered`, `removed_by_user`, `state`, `render_slot`, `default_on`, `registered_by`,
+  `pending_removal`, `heartbeat`, `fresh`) instead of `{ "shipped": false }` in a build that ships
+  the APO; a build without it keeps `{ "shipped": false }`.
+- **The APO remembers the console user's chosen mode** in `HKCU\Software\CrossFX\Mode` as a paper
+  record for the installer's check; the original FxSound is never asked to change and its files,
+  settings and autostart are left alone.
+
 ## [1.1.5] — 2026-12-20
 
 CrossFX 1.1.5 is a release of fixes. It brings what a review of the whole code found, and two

@@ -12,6 +12,10 @@
 ;   /DHelperFile=<file>       crossfx-driver-setup.exe, the driver helper: in every setup program,
 ;                             with the driver or without it, never in the .zip (driver design
 ;                             rev 3, D2, section 3.1)
+;   /DApoDllFile=<file>       crossfx_apo.dll, the render APO: packed as crossfx_apo.dll.new in
+;                             every x64 edition installer (R4-D43), never in the .zip or on ARM64
+;   /DApoHelperFile=<file>    crossfx-apo-setup.exe, the APO helper: in every x64 edition installer,
+;                             never in the .zip or on ARM64
 ;   /DDriverStageDir=<dir>    only in a build with the driver (manifest.toml's bundle = true, or
 ;                             CI's opt-in): the driver tree staged apart from StageDir,
 ;                             <dir>\drivers\fxvad\{LICENSE,license.rtf,NOTICE.txt} and
@@ -76,6 +80,18 @@
 #if !FileExists(HelperFile)
   #error HelperFile does not name a file
 #endif
+#ifndef ApoDllFile
+  #error ApoDllFile is not defined: build with packaging\windows\build-windows.ps1
+#endif
+#ifndef ApoHelperFile
+  #error ApoHelperFile is not defined: build with packaging\windows\build-windows.ps1
+#endif
+#if !FileExists(ApoDllFile)
+  #error ApoDllFile does not name a file
+#endif
+#if !FileExists(ApoHelperFile)
+  #error ApoHelperFile does not name a file
+#endif
 ; The helper's SHA-256 as it is packed: the wizard runs the copy it extracts into {tmp} elevated
 ; only when that copy still has these bytes (RunPlanElevated).
 #define HelperSha256 GetSHA256OfFile(HelperFile)
@@ -83,6 +99,9 @@
 ; helper nor the driver (section 3.1): both are named below, from places of their own.
 #if FileExists(StageDir + "\crossfx-driver-setup.exe")
   #error The stage holds crossfx-driver-setup.exe: the helper is passed as HelperFile, never staged
+#endif
+#if FileExists(StageDir + "\crossfx_apo.dll") || FileExists(StageDir + "\crossfx_apo.dll.new") || FileExists(StageDir + "\crossfx-apo-setup.exe")
+  #error The stage holds an APO file: the APO files are passed as ApoDllFile and ApoHelperFile, never staged
 #endif
 #if DirExists(StageDir + "\drivers")
   #error The stage holds drivers\: the driver tree is staged apart and passed as DriverStageDir
@@ -316,6 +335,14 @@ russian.FxvadByHand=Его можно удалить и вручную: в ди�
 ; Where the helper could not run (design section 3.4.6, D24).
 english.FxvadSmartAppControl=Smart App Control blocks programs without a code signature, which CrossFX does not have yet: a known limitation of the unsigned CrossFX 1.x.
 russian.FxvadSmartAppControl=Интеллектуальное управление приложениями (Smart App Control) блокирует программы без цифровой подписи, а у CrossFX её пока нет: это известное ограничение неподписанных версий CrossFX 1.x.
+; The APO step (R4-D43): progress line, and the uninstaller's note when an unhook fails and the
+; APO's files stay loadable.
+english.ApoInstalling=Installing CrossFX's audio effect (APO)...
+russian.ApoInstalling=Установка звукового эффекта CrossFX (APO)…
+english.ApoRemoving=Removing CrossFX's audio effect (APO)...
+russian.ApoRemoving=Удаление звукового эффекта CrossFX (APO)…
+english.ApoNotRemoved=CrossFX's effect could not be removed from Windows' audio; run CrossFX's setup again and uninstall, or see the README.
+russian.ApoNotRemoved=Не удалось удалить эффект CrossFX из звуковой системы Windows; снова запустите программу установки CrossFX и удалите её или обратитесь к README.
 #ifdef Fxvad
 ; The driver's pages (rev 2 section 3.4.1, rev 3 section 3.4). The task, and above it its group,
 ; which says what the driver is to CrossFX.
@@ -396,7 +423,7 @@ russian.FxvadDoneOtherBroken=Драйвер FxSound, установленный 
 ; An upgrade on which the task was offered and not chosen: CrossFX's device stays (rev 2 3.4.4).
 english.FxvadStays=It stays installed until CrossFX is uninstalled.
 russian.FxvadStays=Он останется установленным до удаления CrossFX.
-; Not chosen: in 1.1.0 followed by FxvadCable (OD29), never by an APO sentence (D25).
+; Not chosen: followed by FxvadCable (OD29); the APO's own step follows in ssPostInstall (R4-D43).
 english.FxvadNotChosen=FxSound LLC's driver was not installed.
 russian.FxvadNotChosen=Драйвер FxSound LLC не установлен.
 ; Failed and rolled back (setup exit code 100), %1 the reason below.
@@ -452,6 +479,13 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 ; place check lets it act (exit 10 anywhere else), and the uninstaller "remove" or "forget". Never
 ; run with runasoriginaluser.
 Source: "{#HelperFile}"; DestDir: "{app}"; DestName: "crossfx-driver-setup.exe"; Flags: ignoreversion uninsrestartdelete
+; The APO helper and its render DLL in every x64 edition installer (R4-D43); the stage, the .zip
+; and ARM64 carry neither. The DLL is staged as crossfx_apo.dll.new: the helper verifies it and
+; renames it into place before registration (R4-D41). uninsneveruninstall leaves both files to
+; ApoUninstallStep below, which removes them only after a successful unhook and leaves them
+; loadable when it fails (rev 4 review corrections).
+Source: "{#ApoHelperFile}"; DestDir: "{app}"; DestName: "crossfx-apo-setup.exe"; Check: ApoFilesWanted; Flags: ignoreversion uninsneveruninstall
+Source: "{#ApoDllFile}"; DestDir: "{app}"; DestName: "crossfx_apo.dll.new"; Check: ApoFilesWanted; Flags: ignoreversion uninsneveruninstall
 #ifdef Fxvad
 ; FxSound LLC's licences and the notice, whenever the setup carries the driver, chosen or not (F2).
 Source: "{#FxvadDir}\LICENSE"; DestDir: "{app}\drivers\fxvad"; Flags: ignoreversion uninsrestartdelete
@@ -711,6 +745,75 @@ begin
       Log('The driver helper did not start: ' + SysErrorMessage(Code));
   except
     Log('The driver helper did not start: ' + GetExceptionMessage);
+  end;
+end;
+
+// ---------------------------------------------------------------------------- the APO, install
+//
+// The render APO crossfx_apo.dll (staged as crossfx_apo.dll.new) and its elevated helper
+// crossfx-apo-setup.exe (R4-D41, R4-D43): the helper's "register --from-installer" runs after the
+// driver step of this run, with its outcome or not_run and a fresh run id; never a [Run] right,
+// because Inno does not document [Run]'s place relative to ssPostInstall. The uninstaller runs
+// "unhook --restart-audio" before the driver's remove and removes the APO's files only after a
+// successful unhook, with restart-delete for a mapped DLL; on failure they stay loadable.
+
+function ApoFilesWanted: Boolean;
+begin
+  Result := not IsArm64;
+end;
+
+// A fresh braced GUID for --record-id (the helper accepts ASCII hex digits and hyphens; Format's
+// %x is lower case, fine).
+function NewApoRunId: String;
+var
+  A, B, C, D, E: Cardinal;
+  Raw: String;
+begin
+  A := Random($7FFFFFFF);
+  B := Random($FFFF);
+  C := Random($FFFF);
+  D := Random($FFFF);
+  E := Random($7FFFFFFF);
+  Raw := Format('%.8x%.4x%.4x%.4x%.12x', [A, B, C, D, E]);
+  Result := '{' + Copy(Raw, 1, 8) + '-' + Copy(Raw, 9, 4) + '-' + Copy(Raw, 13, 4) + '-' +
+    Copy(Raw, 17, 4) + '-' + Copy(Raw, 21, 12) + '}';
+end;
+
+// {app}\crossfx-apo-setup.exe Params, elevated (the setup and the uninstaller run elevated),
+// from {app}, where its place check lets it act: its exit code into Code, its output into Lines
+// and the log. False when it did not start (absent, or blocked), Code then -1.
+function RunApoHelper(const Params: String; var Code: Integer; var Lines: TArrayOfString): Boolean;
+var
+  Helper: String;
+  Output: TExecOutput;
+  I: Integer;
+begin
+  Result := False;
+  Code := -1;
+  SetArrayLength(Lines, 0);
+  Helper := ExpandConstant('{app}\crossfx-apo-setup.exe');
+  if not FileExists(Helper) then
+  begin
+    Log('The APO helper is not there: ' + Helper);
+    Exit;
+  end;
+  Log('The APO step: crossfx-apo-setup.exe ' + Params);
+  try
+    if ExecAndCaptureOutput(Helper, Params, ExpandConstant('{app}'), SW_HIDE,
+      ewWaitUntilTerminated, Code, Output) then
+    begin
+      Lines := Output.StdOut;
+      for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+        Log('APO helper: ' + Output.StdOut[I]);
+      for I := 0 to GetArrayLength(Output.StdErr) - 1 do
+        Log('APO helper: ' + Output.StdErr[I]);
+      Log('crossfx-apo-setup.exe ' + Params + ' ended with exit code ' + IntToStr(Code));
+      Result := True;
+    end
+    else
+      Log('The APO helper did not start: ' + SysErrorMessage(Code));
+  except
+    Log('The APO helper did not start: ' + GetExceptionMessage);
   end;
 end;
 
@@ -1234,7 +1337,7 @@ end;
 
 // The finish page's one sentence for the driver step's outcome (rev 2 section 3.4.2, design
 // section 3.4): '' when there is nothing to say (a silent install without the driver, which shows
-// no page anyway). In 1.1.0 "not chosen" says the cable, never an APO (OD29, D25).
+// no page anyway). "Not chosen" says the cable (OD29); the APO step runs separately in 1.2.0.
 function DriverOutcome: String;
 var
   Cable, Action, Reason: String;
@@ -1323,6 +1426,52 @@ begin
   WizardForm.NoRadio.Top := WizardForm.NoRadio.Top + Delta;
 end;
 #endif
+
+// The driver step's outcome for the APO helper's --driver-outcome: this run's exit code, or
+// not_run when the driver step did not run (not offered, task unticked, or no driver helper).
+function DriverStepOutcomeArg: String;
+begin
+#ifdef Fxvad
+  if (DriverExit = DriverNotRun) or (DriverExit = DriverHelperNotStarted) then
+    Result := 'not_run'
+  else
+    Result := IntToStr(DriverExit);
+#else
+  Result := 'not_run';
+#endif
+end;
+
+// The APO install step, after the driver step in ssPostInstall (R4-D43): every x64 edition
+// install starts the helper, not as the original user (the setup runs elevated), hidden, waited
+// for. Its failure never fails the setup.
+procedure ApoInstallStep;
+var
+  Params, RunId: String;
+  Code: Integer;
+  Lines: TArrayOfString;
+begin
+  if IsArm64 then
+  begin
+    Log('The APO step is skipped: an ARM64 computer');
+    Exit;
+  end;
+  if not FileExists(ExpandConstant('{app}\crossfx-apo-setup.exe')) then
+  begin
+    Log('The APO step is skipped: crossfx-apo-setup.exe is not in ' + ExpandConstant('{app}'));
+    Exit;
+  end;
+  RunId := NewApoRunId;
+  Params := 'register --from-installer --driver-outcome=' + DriverStepOutcomeArg +
+    ' --record-id=' + RunId;
+  WizardForm.StatusLabel.Caption := CustomMessage('ApoInstalling');
+  if RunApoHelper(Params, Code, Lines) then
+  begin
+    if (Code <> 0) and (Code <> 2) then
+      Log('The APO step ended with exit code ' + IntToStr(Code) + '; CrossFX''s first start reports it')
+  end
+  else
+    Log('The APO step did not run: the helper did not start');
+end;
 
 // ------------------------------------------------------------ the wizard's own events, both forms
 
@@ -1449,7 +1598,8 @@ end;
 // (OwnedOnlyWanted: an upgrade updates or repairs that device and adopts one with only its tag,
 // and never creates one), else nothing. Elevated, from {app}: never as the original user. Its
 // output goes into the setup log; it is its own transaction, and its failure leaves CrossFX
-// installed (GetCustomSetupExitCode says so). Nothing runs after it in 1.1.0 (no APO step, D25).
+// installed (GetCustomSetupExitCode says so). In 1.2.0 ApoInstallStep runs right after it in
+// ssPostInstall (R4-D43).
 procedure DriverStep;
 var
   Params: String;
@@ -1599,6 +1749,7 @@ begin
     // Never touched by RemoveLeftovers: drivers\ is not one of its folders.
     DriverStep;
 #endif
+    ApoInstallStep;
   end;
 end;
 
@@ -2088,6 +2239,74 @@ begin
   end;
 end;
 
+// --------------------------------------------------------------------------- the APO, uninstall
+//
+// The uninstaller's APO step (R4-D43): "unhook --restart-audio" first, before the driver's remove
+// and before any file is removed; the helper reads the effective-mode record, unhooks, removes
+// its registry traces and restarts Audiosrv by D18 when it may. Only after exit 0 or 2 are the
+// APO's files removed -- the final crossfx_apo.dll, the staged .new, the previous .old and the
+// helper -- with RestartReplace for a file still mapped in audiodg. On any other outcome the
+// files stay loadable and the last message says so (rev 4 review corrections).
+
+var
+  // What the last message says about the APO; '' for nothing.
+  ApoUninstallNote: String;
+
+procedure RemoveApoFile(const Path: String);
+begin
+  if not FileExists(Path) then
+    Exit;
+  if DeleteFile(Path) then
+    Log('Removed ' + Path)
+  else
+  begin
+    try
+      // DestFile '': the file is deleted when Windows next starts.
+      RestartReplace(Path, '');
+      Log('Scheduled the removal of ' + Path + ' after the next Windows restart');
+      UninstallRestart := True;
+    except
+      Log('Could not remove ' + Path + ': ' + GetExceptionMessage);
+    end;
+  end;
+end;
+
+procedure ApoUninstallStep;
+var
+  Code: Integer;
+  Lines: TArrayOfString;
+  Success: Boolean;
+begin
+  if IsArm64 then
+    Exit;
+  if not FileExists(ExpandConstant('{app}\crossfx-apo-setup.exe')) then
+  begin
+    Log('The APO step: crossfx-apo-setup.exe is not there; no APO file is removed here');
+    Exit;
+  end;
+  if UninstallProgressForm <> nil then
+    UninstallProgressForm.StatusLabel.Caption := CustomMessage('ApoRemoving');
+  Success := False;
+  if RunApoHelper('unhook --restart-audio', Code, Lines) then
+  begin
+    Success := (Code = 0) or (Code = 2);
+    if not Success then
+      Log('The APO step: unhook ended with exit code ' + IntToStr(Code) +
+        '; the APO files stay loadable');
+  end
+  else
+    Log('The APO step: the helper did not start; the APO files stay loadable');
+  if not Success then
+    ApoUninstallNote := CustomMessage('ApoNotRemoved')
+  else
+  begin
+    RemoveApoFile(ExpandConstant('{app}\crossfx_apo.dll'));
+    RemoveApoFile(ExpandConstant('{app}\crossfx_apo.dll.new'));
+    RemoveApoFile(ExpandConstant('{app}\crossfx_apo.dll.old'));
+    RemoveApoFile(ExpandConstant('{app}\crossfx-apo-setup.exe'));
+  end;
+end;
+
 // Exit 30 from "remove".
 function UninstallNeedRestart: Boolean;
 begin
@@ -2108,6 +2327,7 @@ begin
       begin
         CloseRunningProgram;
         RepairBeforeUninstall;
+        ApoUninstallStep;
         DriverUninstallStep;
         RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcome');
         RegDeleteValue(HKLM64, CrossFxKey, 'FxvadOutcomeTime');
@@ -2161,6 +2381,12 @@ begin
           Log('The driver: ' + UninstallNote);
           if not UninstallSilent then
             SuppressibleMsgBox(UninstallNote, mbInformation, MB_OK, IDOK);
+        end;
+        if ApoUninstallNote <> '' then
+        begin
+          Log('The APO: ' + ApoUninstallNote);
+          if not UninstallSilent then
+            SuppressibleMsgBox(ApoUninstallNote, mbInformation, MB_OK, IDOK);
         end;
       end;
   end;

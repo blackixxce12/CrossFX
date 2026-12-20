@@ -5,7 +5,12 @@
 //! installation log and every entry returns `ERROR_SUCCESS`. Nothing here panics (the release
 //! profile aborts on a panic, which would end the custom action server): no `unwrap`, no indexing.
 
+use std::os::windows::process::CommandExt as _;
+use std::path::Path;
+use std::process::Command;
+
 use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows::Win32::System::ApplicationInstallationAndServicing::{
     INSTALLMESSAGE_INFO, MSIHANDLE, MSIRUNMODE_REBOOTATEND, MsiCloseHandle, MsiCreateRecord,
     MsiGetPropertyW, MsiProcessMessage, MsiRecordSetStringW, MsiSetMode, MsiSetPropertyW,
@@ -17,11 +22,13 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_core::{GUID, PCWSTR, PWSTR};
 
+use crossfx_core::apo::{APO_DLL_NAME, APO_SETUP_EXE};
 use crossfx_core::fxvad::{self, RegValue};
 use crossfx_hardening::journal;
 
 use crate::{
-    CUSTOM_ACTION_DATA, RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start,
+    APO_DRIVER_OUTCOME_PROPERTY, APO_RUN_ID_PROPERTY, APO_RUN_START_PROPERTY, CUSTOM_ACTION_DATA,
+    RUN_ID_PROPERTY, RUN_START_PROPERTY, braced_guid, parse_run_start,
 };
 
 /// `ERROR_SUCCESS` as a custom action returns it.
@@ -169,6 +176,226 @@ pub extern "system" fn FxvadOutcomeEnsure(install: MSIHANDLE) -> u32 {
         ),
     }
     DONE
+}
+
+/// Sets `APORUNID` to a new GUID, `APORUNSTART` to the current UTC FILETIME and
+/// `APODRIVEROUTCOME` to `not_run`. Scheduled before `InstallInitialize` on every x64
+/// install/repair (not on ARM64, where no APO action runs). Returns `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn ApoRunInit(install: MSIHANDLE) -> u32 {
+    match GUID::new() {
+        Ok(guid) => {
+            let id = braced_guid(guid.data1, guid.data2, guid.data3, guid.data4);
+            if set_property(install, APO_RUN_ID_PROPERTY, &id) {
+                log(
+                    install,
+                    &format!("ApoRunInit: {APO_RUN_ID_PROPERTY} = {id}"),
+                );
+            } else {
+                log(
+                    install,
+                    &format!("ApoRunInit: {APO_RUN_ID_PROPERTY} could not be set"),
+                );
+            }
+        }
+        Err(error) => log(
+            install,
+            &format!("ApoRunInit: no GUID ({error}); the helper makes its own record id"),
+        ),
+    }
+    let start = now();
+    if set_property(install, APO_RUN_START_PROPERTY, &start.to_string()) {
+        log(
+            install,
+            &format!("ApoRunInit: {APO_RUN_START_PROPERTY} = {start}"),
+        );
+    } else {
+        log(
+            install,
+            &format!("ApoRunInit: {APO_RUN_START_PROPERTY} could not be set"),
+        );
+    }
+    if !set_property(install, APO_DRIVER_OUTCOME_PROPERTY, "not_run") {
+        log(
+            install,
+            &format!("ApoRunInit: {APO_DRIVER_OUTCOME_PROPERTY} could not be set"),
+        );
+    }
+    DONE
+}
+
+/// Sets `APODRIVEROUTCOME` to this run's driver step outcome: `FxvadOutcome` as a decimal code
+/// when `FxvadOutcomeTime >= APORUNSTART` (the driver step of this run wrote it; exit 30 counts
+/// as working in the helper), else `not_run` (feature left out, no driver build, or an older
+/// value). Scheduled immediate before the APO register command is formed. Returns
+/// `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn ApoOutcomeInit(install: MSIHANDLE) -> u32 {
+    let start =
+        get_property(install, APO_RUN_START_PROPERTY).and_then(|value| parse_run_start(&value));
+    let outcome = read_dword(fxvad::FXVAD_OUTCOME);
+    let time = read_qword(fxvad::FXVAD_OUTCOME_TIME);
+    let outcome_text = match (start, outcome, time) {
+        (Some(start), Some(code), Some(time)) if time >= start => code.to_string(),
+        _ => "not_run".to_owned(),
+    };
+    if set_property(install, APO_DRIVER_OUTCOME_PROPERTY, &outcome_text) {
+        log(
+            install,
+            &format!(
+                "ApoOutcomeInit: {APO_DRIVER_OUTCOME_PROPERTY} = {outcome_text} (outcome {outcome:?}, time {time:?}, run start {start:?})"
+            ),
+        );
+    } else {
+        log(
+            install,
+            &format!("ApoOutcomeInit: {APO_DRIVER_OUTCOME_PROPERTY} could not be set"),
+        );
+    }
+    DONE
+}
+
+/// Runs the APO helper's `unhook --restart-audio` as a deferred action and then removes the
+/// APO's files only when the helper returned 0 (changed) or 2 (nothing to do): the final
+/// `crossfx_apo.dll`, the staged `.new`, the previous `.old` and `crossfx-apo-setup.exe`. A file
+/// still mapped (in audiodg) is queued for deletion at the next restart with
+/// `MoveFileExW(MOVEFILE_DELAY_UNTIL_REBOOT)`. On any other helper outcome the files stay in
+/// place so the registration remains loadable; the install still succeeds (`Return="ignore"`).
+/// The command line comes in `CustomActionData` (the package's `ApoUnhook` property).
+/// Returns `ERROR_SUCCESS` always.
+#[unsafe(no_mangle)]
+#[allow(non_snake_case)]
+pub extern "system" fn ApoUnhook(install: MSIHANDLE) -> u32 {
+    let Some(command) = get_property(install, CUSTOM_ACTION_DATA) else {
+        log(
+            install,
+            "ApoUnhook: no command in CustomActionData; the APO files stay",
+        );
+        return DONE;
+    };
+    let Some((program, args)) = split_command_line(&command) else {
+        log(
+            install,
+            "ApoUnhook: the helper command line is malformed; the APO files stay",
+        );
+        return DONE;
+    };
+    log(install, &format!("ApoUnhook: {program} {}", args.join(" ")));
+    let output = match Command::new(&program)
+        .args(&args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            log(
+                install,
+                &format!("ApoUnhook: the APO helper did not start ({error}); the APO files stay"),
+            );
+            return DONE;
+        }
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        log(install, &format!("ApoUnhook helper: {line}"));
+    }
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        log(install, &format!("ApoUnhook helper: {line}"));
+    }
+    let code = output.status.code();
+    log(
+        install,
+        &format!("ApoUnhook: the APO helper exited with {code:?}"),
+    );
+    if !matches!(code, Some(0 | 2)) {
+        log(
+            install,
+            "ApoUnhook: unhook did not finish; the APO files stay loadable",
+        );
+        return DONE;
+    }
+    let Some(folder) = Path::new(&program).parent() else {
+        log(install, "ApoUnhook: no install folder for the APO files");
+        return DONE;
+    };
+    for name in [
+        APO_DLL_NAME,
+        "crossfx_apo.dll.new",
+        "crossfx_apo.dll.old",
+        APO_SETUP_EXE,
+    ] {
+        let path = folder.join(name);
+        if !path.exists() {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => log(install, &format!("ApoUnhook: removed {name}")),
+            Err(error) => {
+                let existing = wide(&path.to_string_lossy());
+                // SAFETY: a NUL-terminated path and a null destination; MoveFileExW only reads
+                // them. A failure is logged, never fails the uninstall.
+                let queued = unsafe {
+                    MoveFileExW(
+                        PCWSTR(existing.as_ptr()),
+                        PCWSTR::null(),
+                        MOVEFILE_DELAY_UNTIL_REBOOT,
+                    )
+                    .is_ok()
+                };
+                if queued {
+                    log(
+                        install,
+                        &format!(
+                            "ApoUnhook: {name} is in use ({error}); removal queued for the next restart"
+                        ),
+                    );
+                } else {
+                    log(
+                        install,
+                        &format!("ApoUnhook: {name} could not be removed or queued ({error})"),
+                    );
+                }
+            }
+        }
+    }
+    DONE
+}
+
+/// Splits a command line into the program and its arguments, with double quotes as the only
+/// quoting (the package's `[INSTALLFOLDER]crossfx-apo-setup.exe unhook --restart-audio`).
+fn split_command_line(line: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut started = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if started {
+                    tokens.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    if started {
+        tokens.push(current);
+    }
+    let mut iter = tokens.into_iter();
+    let program = iter.next()?;
+    Some((program, iter.collect()))
 }
 
 /// A string as Windows wants it: UTF-16, NUL-terminated.

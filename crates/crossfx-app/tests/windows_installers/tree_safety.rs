@@ -271,10 +271,76 @@ const SELF: &str = "crates/crossfx-app/tests/windows_installers/tree_safety.rs";
 /// allowed by its kind and is not listed.
 const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
+        "apo/crossfx-apo-harness/src/lib.rs",
+        Rule::Forbidden,
+        2,
+        "the COM/DSP harness's fake endpoint store and comment (tests only, never audiodg)",
+    ),
+    (
+        "apo/crossfx-apo/src/watcher.rs",
+        Rule::Forbidden,
+        3,
+        "the render APO watcher reads the endpoint's FxProperties User key through CAPX (read-only path, R4-D38)",
+    ),
+    (
+        "crates/crossfx-apo-setup/src/decide.rs",
+        Rule::HardwareId,
+        1,
+        "the helper's fake-system test builds an FxSound devnode to prove it is ineligible",
+    ),
+    (
+        "crates/crossfx-apo-setup/src/engine.rs",
+        Rule::Place,
+        1,
+        "a doc comment on the original FxSound installed check (D18)",
+    ),
+    (
+        "crates/crossfx-apo-setup/src/os.rs",
+        Rule::Forbidden,
+        2,
+        "doc comments naming the render endpoint registry path the helper reads",
+    ),
+    (
+        "crates/crossfx-apo-setup/src/os.rs",
+        Rule::Place,
+        1,
+        "a doc comment on the original FxSound installed check (D18)",
+    ),
+    (
+        "crates/crossfx-apo-setup/src/win.rs",
+        Rule::Forbidden,
+        1,
+        "the render endpoint registry root the helper scans read-only (R4-D41)",
+    ),
+    (
+        "crates/crossfx-apo-setup/src/win.rs",
+        Rule::Place,
+        1,
+        "the read-only check that %ProgramFiles%\\FxSound LLC exists, for D18",
+    ),
+    (
+        "crates/crossfx-app/src/win/apo_state.rs",
+        Rule::Forbidden,
+        2,
+        "the app reads the render endpoint list to probe the APO registration (registry read only)",
+    ),
+    (
         "crates/crossfx-app/tests/windows_installers.rs",
         Rule::Place,
         1,
         "a test that the installers name none of the original's keys",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/com.rs",
+        Rule::Forbidden,
+        1,
+        "a doc comment naming the audio endpoint registry key for the COM helpers",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/tests/apo_mode.rs",
+        Rule::Place,
+        1,
+        "the APO mode test's fake original FxSound process image (tests only)",
     ),
     (
         "crates/crossfx-audio/src/devices.rs",
@@ -446,8 +512,8 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "packaging/windows/fxvad/drift.toml",
         Rule::Forbidden,
-        1,
-        "the drift job watches FxSound's installer tool in fxsound-app, never ships it",
+        2,
+        "the drift job watches FxSound's installer tools (x64 and ARM64) in fxsound-app, never ships them",
     ),
     (
         "packaging/windows/fxvad/manifest.toml",
@@ -458,7 +524,7 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "packaging/windows/fxvad/test-check-fxvad-drift.ps1",
         Rule::Forbidden,
-        2,
+        4,
         "the drift check's test fixture",
     ),
     (

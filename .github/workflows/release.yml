@@ -83,6 +83,29 @@ jobs:
           # The one the binary reports (env!("CARGO_PKG_VERSION")).
           check "Cargo.toml [workspace.package] version" \
             "$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p}' Cargo.toml | head -1)"
+          # The render APO's standalone workspace (apo/Cargo.toml and apo/Cargo.lock; the cdylib
+          # is crossfx-apo, built into crossfx_apo.dll) carries the same version (R4-D43).
+          check "apo/Cargo.toml [workspace.package] version" \
+            "$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p}' apo/Cargo.toml | head -1)"
+          check "apo/Cargo.lock crossfx-apo version" \
+            "$(awk '/^name = "crossfx-apo"$/{getline; gsub(/^version = "|"$/, ""); print; exit}' apo/Cargo.lock)"
+          # The APO helper crossfx-apo-setup.exe is a root-workspace package (so its version is
+          # crossfx's), and the DLL's package is the apo workspace's version (same tag check above).
+          extra_ver() { printf '  %-52s %s\n' "$1" "$2"; }
+          helper_ws=$(sed -n 's/^version\.workspace = true$/{workspace}/p' crates/crossfx-apo-setup/Cargo.toml | head -1)
+          dll_ws=$(sed -n 's/^version\.workspace = true$/{workspace}/p' apo/crossfx-apo/Cargo.toml | head -1)
+          if [ "$helper_ws" = "{workspace}" ]; then
+            extra_ver "crates/crossfx-apo-setup version.workspace" "equals crossfx"
+          else
+            printf '  WRONG  %-52s version.workspace is not set\n' "crates/crossfx-apo-setup version.workspace"
+            fail=1
+          fi
+          if [ "$dll_ws" = "{workspace}" ]; then
+            extra_ver "apo/crossfx-apo (crossfx_apo) version.workspace" "equals apo/Cargo.toml"
+          else
+            printf '  WRONG  %-52s version.workspace is not set\n' "apo/crossfx-apo (crossfx_apo) version.workspace"
+            fail=1
+          fi
           check "packaging/PKGBUILD pkgver" \
             "$(sed -n 's/^pkgver=//p' packaging/PKGBUILD)"
           check "packaging/aur/crossfx-bin/PKGBUILD pkgver" \
@@ -208,6 +231,18 @@ jobs:
           cargo test --locked -p crossfx-core --test fxvad_manifest -- --nocapture 2>&1 | tee "$RUNNER_TEMP/t-r4.log"
           grep -q 'T-R4 (release half): ' "$RUNNER_TEMP/t-r4.log" \
             || { echo "::error::T-R4's release half did not run (no 'T-R4 (release half):' line)"; exit 1; }
+
+      # The APO release gate (R4-D45; review corrections SEC-13/TECH-20, TECH-19): under
+      # CROSSFX_RELEASE_BUILD=1 (set for every job of this workflow) a release is refused while the
+      # shipped rows P1', P4', P5', P11', P12' and P10' are not passed with at least one credited
+      # attempt and 0 counted failures, or while L11 is not passed/failed, or while the build's
+      # APO_SHIPPED/APO_DEFAULT_ON do not match the record. The record's schema is checked on every
+      # build; only a release requires it to be passed. Pending rows fail this step as they must
+      # until the owner's live E1b and L11 are recorded.
+      - name: The APO release gate (R4-D45)
+        run: |
+          set -euo pipefail
+          CROSSFX_RELEASE_BUILD=1 bash packaging/check-apo-gate.sh packaging/windows/apo/release-gate.toml
 
   packages:
     name: Packages
