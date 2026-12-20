@@ -65,6 +65,16 @@
        date, and release.yml's verify job refuses a tag where the two differ, so a version bump
        dates both together. -->
   <releases>
+    <release version="1.1.5" date="2026-12-20">
+      <description>
+        <p>
+          The fixes a review of the whole code found. On Windows, CrossFX asks before it steps
+          aside for another program that processes the sound of the FxSound device, and
+          uninstalling it lowers a device that Level raised.
+        </p>
+      </description>
+      <url>https://github.com/blackixxce12/CrossFX/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="1.1.4" date="2026-12-13">
       <description>
         <p>

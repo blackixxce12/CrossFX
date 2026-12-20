@@ -5,6 +5,110 @@ whose entries keep the names of their time. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.5] — 2026-12-20
+
+CrossFX 1.1.5 is a release of fixes. It brings what a review of the whole code found, and two
+changes on Windows: CrossFX no longer steps aside by itself for another program that processes the
+sound of the FxSound device, but asks you, and uninstalling CrossFX lowers a device that "Level"
+raised and a crashed run left up. It reads the settings and files of 1.0 and every 1.1 as they
+are, and what it writes stays readable by 1.1.4.
+
+### Changed
+- **CrossFX no longer steps aside by itself for another program that processes the FxSound
+  device's sound.** When a program such as another sound enhancer plays both to the FxSound device
+  and to your real device, CrossFX asks whether to step aside for it: at once for a program you let
+  process the sound before, otherwise after ten seconds, and while CrossFX is in the tray as a
+  Windows notification too, which opens the window. Once you say so, it stays aside for as long as
+  that program runs, so the program's pauses no longer have both play at once when the sound
+  resumes. CrossFX processes the sound again, and says so, when the program closes, or when other
+  programs play sound you can hear and that program has put out nothing for four seconds; "Process
+  in CrossFX again" ends the step-aside at any time, and the program is not asked about again until
+  it is started anew. The notices are in every language.
+- **Uninstalling CrossFX now lowers a device you levelled with "Level" that a run left raised**
+  (after a power cut, say) to the volume you heard it at, and gives back the default devices
+  CrossFX held, before it removes anything, as CrossFX's next start would have. A device whose
+  volume you have changed since is left as it is, and so is one that is not connected then (a
+  monitor that is switched off, a USB DAC or a dock that is unplugged): connect it before you
+  uninstall. The setup program's uninstaller reads the files of the account whose rights allowed
+  the uninstall, the .msi those of the account that started it. Uninstalling keeps the record of
+  the devices you levelled (`fxsound-level.toml`), so that a device left raised is still lowered
+  after a reinstall.
+- **The hover text of "Level"** (Settings > Audio and the quiet-output notice) now says that
+  CrossFX lowers the device within about a twentieth of a second when another program plays
+  straight to it, instead of promising louder programs. It is reworded in all 29 languages.
+- **The speed-mode texts in the README and the manuals no longer say that games are left alone:**
+  the browser script skips only the game portals itch.io, Poki and CrazyGames, and a game elsewhere
+  that plays an ordinary audio or video element of ten seconds or longer is slowed like any player.
+
+### Fixed
+- **Starting CrossFX again right after quitting it, or while a status check is running, now waits
+  for the old one to finish and starts,** instead of silently doing nothing.
+- **Switching presets no longer loses unsaved changes that cannot be stored.** When the changes of a
+  preset cannot be saved to its autosave, CrossFX now says "Could not save <preset>" and stays on
+  that preset instead of switching; the same notice appears, once, when the autosave of the last
+  minute fails.
+- **A refused `--output` or `--input` on the command line now stops the rest of that line,** so
+  gains, effects and presets after it no longer land on the other device's lane. `--next-input` or
+  `--next-output` with no other device to move to still makes the options after it act on that
+  lane.
+- **A `--app-preset` choice that is taken back again while CrossFX is still starting leaves no rule
+  behind,** also when the program is named in another case or by its path the second time.
+- **A device, program or preset name that contains the characters `%s` no longer garbles the notice
+  or settings row that names it.**
+- **In Settings > Audio the selected device row now stays with its device** when a new device is
+  added above it or a row above it is removed, so Shift+Up and Shift+Down move the device you
+  clicked.
+- **A preset that cannot be loaded no longer leaves the equalizer playing a band solo that the
+  window has already ended.**
+- **Escape now dismisses the questions about resetting presets and restarting WirePlumber without
+  closing Settings.**
+- **A seek in a browser right after another one no longer leaves a rare click in the sound.**
+- **A web page that floods CrossFX's local server with requests can no longer make the browser
+  script's polls fail with 503,** so the speed modes keep working while it does.
+- **Saving, renaming or importing a preset under a name Windows reserves for devices (such as Aux,
+  Con or Nul) now files it as Aux_, Con_ or Nul_** instead of failing on Windows 10. Presets already
+  on disk keep their names.
+- **With "Like the original FxSound LLC" set to "Interface and sound", switching Volume Leveling off
+  no longer thumps the subwoofer** on 5.1 and 7.1 outputs.
+- **Windows: a call no longer plays too loud on a levelled device that was already at 100 % when
+  CrossFX came back to it** (Settings > Audio > Level).
+- **Windows: if a device stops answering while CrossFX moves its sound, Windows' sound goes straight
+  back to a real device** and CrossFX shows "The audio device is unavailable" instead of leaving
+  every program silent.
+- **Windows: CrossFX no longer restarts itself after you close it from Windows' "not responding"
+  dialog or end it with `Stop-Process`,** and no longer comes back by itself when it crashes while
+  you are closing it with Exit.
+- **Windows: "Try again" in the notice that CrossFX stepped aside for a program did nothing** for a
+  program you had let process the sound; that notice now offers "Process in CrossFX again", which
+  takes the device back.
+- **Windows: the .msi uninstall from one account no longer removes the FxSound Audio Enhancer driver
+  device while another account that switched away still has CrossFX running.** The setup program
+  already kept it.
+- **Windows: a sandboxed program running as the same user can no longer tie up the control pipe**
+  so that the keyboard shortcuts and the command line answer "too many callers".
+- **The manual page now says that an uninstall keeps four of CrossFX's local files,** not three:
+  `fxsound-level.toml` stays too.
+- **Linux: a sound device or a Bluetooth card that appears and vanishes at once no longer makes
+  CrossFX reconnect to PipeWire,** so CrossFX no longer drops its processing for a moment when
+  another program adds and removes a device in quick succession.
+- **Linux: a rare crash when the microphone or speakers were switched, or a pair of streams was
+  rebuilt, while sound played is gone.**
+- **Linux: a route that follows the speakers or microphone you pick in CrossFX no longer clicks on
+  the old device.**
+- **Linux: an application's sound no longer stays silent after CrossFX is switched on or off or the
+  output changes while it plays.**
+- **Linux: after PipeWire itself is restarted, CrossFX no longer moves a player back** that you put
+  on a new device whose number was used before.
+- **Linux: a preset or device name with an underscore is now shown as it is in the tray menu**
+  instead of losing the underscore and underlining a letter.
+- **Linux: "Launch on system startup" is unticked in Settings when GNOME's Startup Applications has
+  switched the entry off.**
+- **Linux: `crossfx --self-test` now reports `runtime_dir` as failed, with the reason,** for a
+  directory CrossFX cannot use.
+- **Linux: with Slowed + Reverb on, a sound that comes back after a break of digital silence inside
+  a track no longer cuts the Hall's reverb tail short:** the tail keeps ringing and only the new
+  sound fades in, over the same 30 milliseconds.
+
 ## [1.1.4] — 2026-12-13
 
 CrossFX 1.1.4 brings a calibration of speakers and headphones: Settings > Audio > Calibrate…

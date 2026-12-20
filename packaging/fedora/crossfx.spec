@@ -49,7 +49,7 @@
 # into CrossFX-<version>: that is srcname, which %%prep gives %%autosetup.
 %global srcname CrossFX
 Name:           crossfx
-Version:        1.1.4
+Version:        1.1.5
 Release:        1%{?dist}
 Summary:        System-wide audio enhancement: EQ, ambience, surround, bass and dynamic boost
 
@@ -408,6 +408,10 @@ appstreamcli validate --no-net %{buildroot}%{_metainfodir}/io.github.blackixxce1
 
 
 %changelog
+* Sun Dec 20 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.5-1
+- Update to 1.1.5: the fixes a review of the whole code found, CrossFX asks before it steps aside
+  for another sound processor, and an uninstall lowers a device that Level raised
+
 * Sun Dec 13 2026 CrossFX contributors <blackixxce12@users.noreply.github.com> - 1.1.4-1
 - Update to 1.1.4: a check of the speakers' channels, and headphone profiles from AutoEq
 

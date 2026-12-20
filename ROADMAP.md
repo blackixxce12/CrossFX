@@ -49,11 +49,6 @@ A newer build of FxSound LLC's driver once there is a signed one, with what was 
 [#10](https://github.com/fxsound2/fxsound-driver/issues/10) and
 [#12](https://github.com/fxsound2/fxsound-driver/issues/12).
 
-### Under the hood
-
-The smaller faults that the review of the whole code for 1.1.3 found and that version did not fix
-yet.
-
 ## A driver of our own: wanted most, and in need of a signature
 
 If it could be had, this would come before everything above: CrossFX's own virtual speakers and its
