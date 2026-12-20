@@ -3,22 +3,23 @@
 //! engine, the GUI, `--status` and `--self-test` (D16): its inputs are plain facts — no Windows
 //! types — gathered by the Windows backend, and its answer is all any of them shows.
 //!
-//! # Precedence in 1.1.0
+//! # Precedence
 //!
 //! ```text
 //! auto:
 //!   a working CrossFX-owned FxSound driver, not held by another session  -> fxsound-crossfx
 //!   else a working other FxSound/DFX driver, not held                    -> fxsound-other
-//!   else Windows 11 and apo == Usable (and the default-on constant)      -> apo   (never in 1.1.0)
+//!   else apo == usable (no reason) and `default_on`                      -> apo
 //!   else a virtual cable                                                 -> cable
 //!   else                                                                 -> none (notice E3)
 //! explicit X: X if available, else auto without X, with N7; the choice stays saved.
 //! ```
 //!
-//! The APO's row is in the function and never applies: 1.1.0 has no APO code at all, so the only
-//! APO facts it constructs are [`ApoFacts::NotShipped`] — never Usable, never offered
-//! (`apo_offer`), and entry 1's reason is `in_development` (D33). 1.2.0 adds the APO's facts as
-//! further variants, without touching the settings key or this order.
+//! The APO's facts are the shipped facts of 1.2.0 (rev 4 R4-D42; [`ApoFacts`]): Windows 11 x64,
+//! installed edition, console session, Smart App Control, the eligible render endpoints and how
+//! they are registered, the enhancements and effect packs, the helper's readable state, and the
+//! load evidence. The reason rows are a pure function of them; the settings key and this order do
+//! not change.
 //!
 //! Whether the original FxSound runs is no input: it never changes the mode (the lane stands aside
 //! while it runs, and the status says "Waiting…"). A driver that is disabled, has a problem code,
@@ -141,8 +142,25 @@ impl AudioMode {
 /// snake case, for `--status`; the labels and remedies are the translation tables'.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reason {
-    /// Entry 1 in 1.1.0 (§7.4 row 1a): "In development" · «В разработке».
+    /// Entry 1 in 1.1.0 (§7.4 row 1a): "In development" · «В разработке». No longer produced by
+    /// [`ApoFacts`] in 1.2.0; kept in the table for the selector's old wording and audits.
     InDevelopment,
+    /// Entry 1: the build ships no APO (`APO_SHIPPED = false`, rev 4 R4-D45).
+    NotInThisVersion,
+    /// Entry 1: Windows 10 or older ([`crate::apo::WIN11_MIN_BUILD`]).
+    Windows10,
+    /// Entry 1: Smart App Control is enforcing (state 1).
+    SmartAppControl,
+    /// Entry 1: no eligible hardware render endpoint exists.
+    NoEligibleDevice,
+    /// Entry 1: audio enhancements are disabled on every eligible endpoint.
+    EnhancementsDisabled,
+    /// Entry 1: an effect pack of Windows is active on every eligible endpoint.
+    EffectPack,
+    /// Entry 1: not registered (the helper has not set it up, or removed it), or the user removed it.
+    ApoNotSetUp,
+    /// Entry 1: Windows did not load the effect (negative load verdict: heartbeat/watchdog).
+    ApoNotLoaded,
     /// Entry 2: "No virtual cable installed".
     NoCable,
     /// Entry 3: the original FxSound is installed, so CrossFX's setup does not install the driver.
@@ -186,8 +204,16 @@ pub enum Reason {
 impl Reason {
     /// Every reason, the two that carry a number with 0 in its place: what the translation audit
     /// reads the labels of.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 25] = [
         Self::InDevelopment,
+        Self::NotInThisVersion,
+        Self::Windows10,
+        Self::SmartAppControl,
+        Self::NoEligibleDevice,
+        Self::EnhancementsDisabled,
+        Self::EffectPack,
+        Self::ApoNotSetUp,
+        Self::ApoNotLoaded,
         Self::NoCable,
         Self::OriginalInstalled,
         Self::Arm64,
@@ -215,6 +241,14 @@ impl Reason {
     pub const fn label(self) -> &'static str {
         match self {
             Self::InDevelopment => "In development",
+            Self::NotInThisVersion => "Not in this version",
+            Self::Windows10 => "Windows 11 only",
+            Self::SmartAppControl => "Blocked by Windows security",
+            Self::NoEligibleDevice => "No device can run CrossFX's effect",
+            Self::EnhancementsDisabled => "Audio enhancements are off on every device",
+            Self::EffectPack => "An effect pack of Windows is in use",
+            Self::ApoNotSetUp => "Not set up yet",
+            Self::ApoNotLoaded => "Windows did not load CrossFX's effect",
             Self::NoCable => "No virtual cable installed",
             Self::OriginalInstalled => "Not installed beside the original FxSound",
             Self::Arm64 => "Not available on ARM64 in this version",
@@ -239,6 +273,14 @@ impl Reason {
     pub const fn code(self) -> &'static str {
         match self {
             Self::InDevelopment => "in_development",
+            Self::NotInThisVersion => "not_in_this_version",
+            Self::Windows10 => "windows_10",
+            Self::SmartAppControl => "smart_app_control",
+            Self::NoEligibleDevice => "no_eligible_device",
+            Self::EnhancementsDisabled => "enhancements_disabled",
+            Self::EffectPack => "effect_pack",
+            Self::ApoNotSetUp => "not_set_up",
+            Self::ApoNotLoaded => "not_loaded",
             Self::NoCable => "no_cable",
             Self::OriginalInstalled => "original_installed",
             Self::Arm64 => "arm64",
@@ -274,45 +316,121 @@ impl std::fmt::Display for Reason {
     }
 }
 
-/// What the build knows of the APO. 1.1.0 has no APO code, so this is the only value it
-/// constructs (D33); 1.2.0 adds the shipped facts — registration, the load probe, Smart App
-/// Control, the console session — as further variants.
+/// What the build and the host say of the APO (rev 4 R4-D42): plain facts read by the Windows
+/// backend (registry, COM/DLL presence, EngineState, heartbeat/watchdog) and passed to the one
+/// pure resolver. Every field is a fact so tests can vary one condition at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum ApoFacts {
-    /// This build has no APO: never Usable, never offered, entry 1 reads `in_development`.
-    #[default]
-    NotShipped,
+pub struct ApoFacts {
+    /// This build ships the APO (`APO_SHIPPED`; false for builds without it, and the default).
+    pub shipped: bool,
+    /// Windows build 22000 or newer (`CurrentBuildNumber`).
+    pub windows_11: bool,
+    /// Native ARM64 machine.
+    pub arm64: bool,
+    /// Installed by `setup.exe` or the `.msi` (not the portable `.zip`).
+    pub installed: bool,
+    /// Smart App Control is enforcing (`VerifiedAndReputablePolicyState == 1`).
+    pub smart_app_control: bool,
+    /// This CrossFX is not in the active console session.
+    pub outside_console: bool,
+    /// Number of structurally eligible hardware render endpoints the selector counts (the
+    /// helper's hardware/FxSound/combined-Bluetooth/FxProperties/list rules; endpoints in the
+    /// `enhancements_off` or `effect_pack` states are counted so those reasons stay reachable).
+    pub eligible_endpoints: u32,
+    /// COM class, `AudioEngine` entry and DLL are present, at least one eligible endpoint lists
+    /// our CLSID in composite EFX `,15` with the context key, and the context key exists.
+    pub registered: bool,
+    /// Every eligible endpoint has `Disable_SysFx = 1`, so none can run the effect.
+    pub enhancements_off: bool,
+    /// Every eligible endpoint has an active Windows effect pack.
+    pub effect_pack: bool,
+    /// `EngineState\RemovedByUser = 1` (status only: the user took the APO out).
+    pub removed_by_user: bool,
+    /// `EngineState` says registered with `RestartPending = 1` for this boot (or it cannot tell).
+    pub restart_pending: bool,
+    /// Negative load evidence: the engine watchdog saw playback without a fresh Processing
+    /// heartbeat, or the registration is broken.
+    pub load_failed: bool,
+    /// Build constant `APO_DEFAULT_ON` (release gate: E1b, P10, L11).
+    pub default_on: bool,
 }
 
 impl ApoFacts {
-    /// Entry 1's reason, or `None` when the APO is Usable (K3's one definition, word for word:
-    /// "shipped (E1b gate passed), x64 native, installed copy, SAC not 1, and, for at least one
-    /// eligible endpoint: registered, loaded (load probe positive), enhancements on, format in
-    /// scope; this CrossFX in the console session"). "Shipped" is false here.
+    /// Entry 1's reason, the first row that applies in rev 4 R4-D42's order (with the SEC-1
+    /// correction that a held negative load verdict reads `not_loaded` before "not set up yet"):
+    /// shipped, Windows 11, not ARM64, installed edition, Smart App Control, console session, an
+    /// eligible endpoint, audio enhancements on, no effect pack, loaded, set up (registered and
+    /// not removed by the user), no restart pending; `None` when usable.
     #[must_use]
     pub const fn reason(self) -> Option<Reason> {
-        match self {
-            Self::NotShipped => Some(Reason::InDevelopment),
+        if !self.shipped {
+            return Some(Reason::NotInThisVersion);
         }
+        if !self.windows_11 {
+            return Some(Reason::Windows10);
+        }
+        if self.arm64 {
+            return Some(Reason::Arm64);
+        }
+        if !self.installed {
+            return Some(Reason::ZipEdition);
+        }
+        if self.smart_app_control {
+            return Some(Reason::SmartAppControl);
+        }
+        if self.outside_console {
+            return Some(Reason::OtherSession);
+        }
+        if self.eligible_endpoints == 0 {
+            return Some(Reason::NoEligibleDevice);
+        }
+        if self.enhancements_off {
+            return Some(Reason::EnhancementsDisabled);
+        }
+        if self.effect_pack {
+            return Some(Reason::EffectPack);
+        }
+        // The engine's negative load verdict for this run wins over a registration that path U
+        // has just removed: the selector says Windows did not load the effect (not "not set up
+        // yet") while `load_failed` holds (TECH-15/SEC-1 correction).
+        if self.load_failed {
+            return Some(Reason::ApoNotLoaded);
+        }
+        if !self.registered || self.removed_by_user {
+            return Some(Reason::ApoNotSetUp);
+        }
+        if self.restart_pending {
+            return Some(Reason::RestartPending);
+        }
+        None
     }
 
-    /// Whether `auto` may take the APO's row: Usable, and the build's default-on constant set
-    /// (E1b, P10, L11). Never in 1.1.0.
+    /// Whether `auto` may take the APO's row: usable, and the build's default-on constant set
+    /// (E1b, P10, L11).
     #[must_use]
     pub const fn on_by_default(self) -> bool {
-        match self {
-            Self::NotShipped => false,
-        }
+        self.reason().is_none() && self.default_on
     }
 
-    /// The selector design's one predicate `apo_offer` (§7.5): a lost driver whose place the APO
-    /// could take once set up. It needs a shipped APO, so it never holds in 1.1.0 — no notice A11,
-    /// no tray item, and N4 is shown on every driver loss.
+    /// Whether the host can be set up for the APO (the conditions before registration: the
+    /// «Настроить…»/«Восстановить» path E). Does not look at registration, the restart or load.
+    #[must_use]
+    pub const fn can_install(self) -> bool {
+        self.windows_11
+            && !self.arm64
+            && self.installed
+            && !self.smart_app_control
+            && !self.outside_console
+            && self.eligible_endpoints > 0
+            && !self.enhancements_off
+            && !self.effect_pack
+    }
+
+    /// The selector design's predicate `apo_offer` (notice A11): a lost driver whose place the
+    /// APO could take once set up, with the default-on constant set.
     #[must_use]
     pub const fn offer(self) -> bool {
-        match self {
-            Self::NotShipped => false,
-        }
+        self.shipped && self.can_install() && !self.registered && self.default_on
     }
 }
 
@@ -472,7 +590,7 @@ impl CrossfxDriverFacts {
 /// gathers them on every device change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ModeFacts {
-    /// The APO's facts: [`ApoFacts::NotShipped`] in 1.1.0.
+    /// The APO's facts (rev 4 R4-D42): the probe's values and the engine's dynamic load verdict.
     pub apo: ApoFacts,
     /// Entry 3's facts.
     pub crossfx_driver: CrossfxDriverFacts,

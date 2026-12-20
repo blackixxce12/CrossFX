@@ -56,17 +56,17 @@ use windows::Win32::Media::Audio::{
     ENDPOINT_HARDWARE_SUPPORT_VOLUME, ERole, IAudioCaptureClient, IAudioClient, IAudioClient2,
     IAudioRenderClient, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
     IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, PKEY_AudioEndpoint_FormFactor,
-    PKEY_AudioEndpoint_JackSubType, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eCommunications,
-    eConsole, eMultimedia, eRender,
+    IAudioSessionNotification_Impl, IAudioSystemEffectsPropertyStore, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    PKEY_AudioEndpoint_FormFactor, PKEY_AudioEndpoint_JackSubType, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, eCapture, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantToGUID, PropVariantToStringAlloc, PropVariantToUInt32,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize, STGM_READ,
+    CoTaskMemAlloc, CoTaskMemFree, CoUninitialize, STGM_READ,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -78,6 +78,7 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
     WaitForSingleObject,
 };
+use windows::Win32::System::Variant::VT_CLSID;
 use windows::Win32::System::Variant::{VT_BOOL, VT_EMPTY};
 use windows_core::{BOOL, GUID, HRESULT, Interface, PCWSTR, PWSTR};
 
@@ -324,6 +325,17 @@ pub(crate) fn wait_any(events: &[&WaitEvent], timeout: Duration) -> Woken {
 // ---------------------------------------------------------------------------------------------
 // The MMDevice API
 // ---------------------------------------------------------------------------------------------
+
+/// Value `name` of `HKLM\<key>` in the 64-bit view, as the registry helper reads it (used by the
+/// APO probe, `super::apo`, for read-only facts).
+pub(crate) fn registry_value(key: &str, name: &str) -> Option<crossfx_core::fxvad::RegValue> {
+    install::value(key, name)
+}
+
+/// The `HKLM` key where Windows keeps every audio endpoint (`...\MMDevices\Audio`).
+pub(crate) fn endpoints_key() -> &'static str {
+    install::ENDPOINTS_KEY
+}
 
 /// The endpoint enumerator, and the place notifications are registered with.
 pub(crate) struct Enumerator(IMMDeviceEnumerator);
@@ -591,6 +603,33 @@ const PKEY_LISTEN: PROPERTYKEY = PROPERTYKEY {
 pub(crate) struct Device(IMMDevice);
 
 impl Device {
+    /// Activate the endpoint's CAPX property store for the context `context` (rev 4 R4-D37/D38):
+    /// `IMMDevice::Activate` with the activation `PROPVARIANT` `VT_CLSID` = context GUID. The
+    /// activation parameters are allocated with `CoTaskMemAlloc` and released by the
+    /// `PROPVARIANT`'s own `Drop` (`PropVariantClear`) after the call.
+    #[allow(unsafe_code)]
+    pub(crate) fn activate_system_effects_property_store(
+        &self,
+        context: GUID,
+    ) -> windows_core::Result<IAudioSystemEffectsPropertyStore> {
+        let mut pv = PROPVARIANT::default();
+        // SAFETY: `CoTaskMemAlloc` allocates `size_of::<GUID>()` bytes; `pv` owns the pointer and
+        // its `Drop` clears it with `PropVariantClear`. `self.0` is a live `IMMDevice` owned by
+        // `self`, and `pv` outlives the `Activate` call.
+        unsafe {
+            let mem = CoTaskMemAlloc(size_of::<GUID>()).cast::<GUID>();
+            if mem.is_null() {
+                return Err(windows_core::Error::from_hresult(
+                    windows::Win32::Foundation::E_OUTOFMEMORY,
+                ));
+            }
+            mem.write(context);
+            (*pv.Anonymous.Anonymous).vt = VT_CLSID;
+            (*pv.Anonymous.Anonymous).Anonymous.puuid = mem;
+            self.0.Activate(CLSCTX_ALL, Some(&raw const pv))
+        }
+    }
+
     /// Whether "Listen to this device" is ticked for it; not where that cannot be read.
     #[allow(unsafe_code)]
     fn listens(&self) -> bool {

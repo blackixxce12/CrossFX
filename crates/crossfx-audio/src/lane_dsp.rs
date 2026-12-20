@@ -436,6 +436,37 @@ impl LaneDsp {
             Self::Input(dsp) => dsp.meters.write(meters),
         }
     }
+
+    /// Hand `meters` to the GUI through this lane's own buffer, without running the chain (the
+    /// APO mode's synthetic meters, read from the effect's CAPX `Volatile` store). The output
+    /// lane only; whether this was it.
+    pub(crate) fn write_synthetic_meters(&mut self, meters: Meters) -> bool {
+        match self {
+            Self::Output(dsp) => {
+                dsp.meters.write(meters);
+                true
+            }
+            Self::Input(_) => false,
+        }
+    }
+
+    /// Read the output lane's newest parameter snapshot and drain its event queue into `on_event`,
+    /// without applying either to the chain. Main loop / control thread only, and only while no
+    /// stream holds this DSP (in APO mode the output lane has no stream): the APO blob writer
+    /// takes its parameters and event counters from here. `None` for the input lane.
+    pub(crate) fn read_output_snapshot(
+        &mut self,
+        on_event: &mut impl FnMut(DspEvent),
+    ) -> Option<DspParams> {
+        let Self::Output(dsp) = self else {
+            return None;
+        };
+        let params = *dsp.params.read();
+        while let Ok(event) = dsp.events.try_recv() {
+            on_event(event);
+        }
+        Some(params)
+    }
 }
 
 impl std::fmt::Debug for LaneDsp {
@@ -1922,13 +1953,44 @@ pub(crate) mod tests {
     /// plays something other than the defaults.
     pub(crate) fn lanes_with_params_for_tests()
     -> (PerDirection<LaneDsp>, ChainHandover, Input<DspParams>) {
+        let (lanes, handover, params_in, _events) = lanes_with_all_for_tests();
+        (lanes, handover, params_in)
+    }
+
+    /// [`lanes_with_params_for_tests`], with the sending ends of both lanes' DSP event queues, for
+    /// the APO tests that deliver `DspEvent`s to the output lane's blob writer.
+    pub(crate) fn lanes_with_all_for_tests() -> (
+        PerDirection<LaneDsp>,
+        ChainHandover,
+        Input<DspParams>,
+        PerDirection<Sender<DspEvent>>,
+    ) {
+        let (lanes, handover, params_in, events_tx, _meters_out) =
+            lanes_with_everything_for_tests();
+        (lanes, handover, params_in, events_tx)
+    }
+
+    /// The lanes, their handover, the output parameters' writing end, the event queues' sending
+    /// ends and the meters buffers' reading ends (for the APO tests).
+    pub(crate) type LanesForTests = (
+        PerDirection<LaneDsp>,
+        ChainHandover,
+        Input<DspParams>,
+        PerDirection<Sender<DspEvent>>,
+        PerDirection<Output<Meters>>,
+    );
+
+    /// [`lanes_with_all_for_tests`], with the reading ends of both lanes' meters buffers, for the
+    /// APO tests that check the synthetic meters.
+    pub(crate) fn lanes_with_everything_for_tests() -> LanesForTests {
         let (params_in, params) = TripleBuffer::new(&DspParams::default()).split();
         let (_, input_params) = TripleBuffer::new(&InputDspParams::default()).split();
-        let meters = PerDirection::from_fn(|_| TripleBuffer::new(&Meters::default()).split().0);
-        let events =
-            PerDirection::from_fn(|_| crossbeam_channel::bounded(crate::EVENT_QUEUE_LEN).1);
-        let (lanes, handover) = build(params, input_params, meters, events);
-        (lanes, handover, params_in)
+        let (meters_in, meters_out) =
+            PerDirection::from_fn(|_| TripleBuffer::new(&Meters::default()).split()).unzip();
+        let (events_tx, events_rx) =
+            PerDirection::from_fn(|_| crossbeam_channel::bounded(crate::EVENT_QUEUE_LEN)).unzip();
+        let (lanes, handover) = build(params, input_params, meters_in, events_rx);
+        (lanes, handover, params_in, events_tx, meters_out)
     }
 
     /// The input lane's holder on its own, with its hand-over.

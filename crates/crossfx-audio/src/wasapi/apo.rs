@@ -1,0 +1,1663 @@
+//! Windows 11 APO mode (design rev 4, 1.2.0): the read-only facts probe, the CAPX `User` and
+//! `Volatile` property-store transport of the control blob, heartbeat and meters, the non-elevated
+//! path U removal of a broken CLSID, and the pure engagement session state the engine drives.
+//!
+//! # What is where
+//!
+//! - **The facts probe** ([`probe_apo_facts`]): reads the Windows build, Smart App Control, the
+//!   COM/DLL/AudioEngine registration, every eligible hardware render endpoint's `FxProperties`
+//!   (composite EFX `,15` listing our CLSID, the context key, `Disable_SysFx`, effect packs) and
+//!   the helper's readable `EngineState`. Read only, no elevation; the engine overlays its
+//!   dynamic `load_failed` verdict and passes the result to the pure resolver
+//!   [`crossfx_core::audio_mode::ApoFacts`].
+//! - **CAPX transport** ([`write_apo_blob_with`], [`read_apo_heartbeat_with`],
+//!   [`read_apo_meters_with`]): the `User` store holds the versioned control blob (PID 2), the
+//!   `Volatile` store the effect's heartbeat (PID 3) and post-DSP meters (PID 4), all through
+//!   `IAudioSystemEffectsPropertyStore` activated with the context GUID. Every HRESULT is
+//!   checked; a short or malformed value decodes to `None`, never panics.
+//! - **Path U** ([`remove_our_clsid_from_endpoint`]): a non-elevated removal of our CLSID from an
+//!   endpoint's composite EFX list when the load verdict is negative (SEC-1), leaving every other
+//!   value and list untouched; read back after the write.
+//! - **The session** ([`ApoSession`]): pure state of the blob writer — generation, event counters,
+//!   params and lease — tested without Windows.
+//!
+//! # What APO mode does not do (1.2.0 scope)
+//!
+//! In APO mode the output lane is off: the effect runs in Windows' audio engine on the real
+//! device. Pass-through is bit-exact delayed pass-through at the Windows device volume (no gain
+//! is added to it); the output lane's calibration, soft stop and channel-check probe stages are
+//! lane-mode features and do not run in APO mode. The microphone lane is unchanged (a cable).
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crossfx_core::DeviceDirection;
+use crossfx_core::apo::{
+    APO_BLOB_MAX_LEN, APO_BLOB_MINOR, APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DEFAULT_ON,
+    APO_EVENT_RESET_FILTER_STATE, APO_EVENT_RESET_PROCESSED_TIME, APO_EVENT_RESET_SPECTRUM,
+    APO_EVENT_REVERB_TAIL_MOVED, APO_EVENT_REVERB_TAIL_STOPPED, APO_EVENT_SLOTS, APO_HEARTBEAT_LEN,
+    APO_HEARTBEAT_PID, APO_LEASE_MS, APO_METERS_LEN, APO_METERS_PID, APO_PARAMS_FMTID_U128,
+    APO_PARAMS_PID, APO_RENEW_MS, APO_SHIPPED, APO_STATE_KEY, ApoAckState, ApoControlBlob,
+    ApoHeartbeat, ApoMeters, CLSID_RENDER_APO, HARDWARE_ENUMERATORS, PKEY_COMPOSITE_FX_ENDPOINT,
+    PKEY_DISABLE_SYSFX, PKEY_EFX_MODES, PKEY_FX_ENDPOINT, WIN11_MIN_BUILD, decode_apo_heartbeat,
+    decode_apo_meters, encode_apo_blob,
+};
+use crossfx_core::audio_mode::{ApoFacts, Edition};
+use crossfx_core::fxvad::{self, DeviceFacts, RegValue};
+use crossfx_core::messages::{DspEvent, DspParams, TailEnd};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, PROPERTYKEY};
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CoTaskMemAlloc, STGM_READ, STGM_READWRITE};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, REG_MULTI_SZ,
+    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
+};
+use windows::Win32::System::SystemInformation::{GetSystemTimePreciseAsFileTime, GetTickCount64};
+use windows::Win32::System::Variant::VT_BLOB;
+use windows_core::{GUID, PCWSTR};
+
+use super::com;
+use super::driver;
+use super::endpoints::Endpoint;
+
+/// How often the engine's APO fast path wakes while APO mode is active and wants to process.
+pub(crate) const APO_SYNC_PERIOD: Duration = Duration::from_millis(33);
+/// How often the heartbeat is read from the CAPX `Volatile` store while APO is engaged.
+pub(crate) const APO_HEARTBEAT_POLL: Duration = Duration::from_millis(200);
+/// How often the post-DSP meters are read while APO is engaged (the visualizer's cadence).
+pub(crate) const APO_METER_POLL: Duration = Duration::from_millis(100);
+/// How often the read-only facts probe runs on the engine beat (and on [`RefreshApo`]).
+pub(crate) const APO_PROBE_PERIOD: Duration = Duration::from_secs(1);
+/// At most one parameter-only write per this interval; events and engage/disengage are immediate.
+pub(crate) const APO_WRITE_MIN: Duration = Duration::from_millis(33);
+/// A heartbeat written longer ago than this is stale (rev 4 R4-D39).
+pub(crate) const APO_HEARTBEAT_FRESH_SECS: u64 = 5;
+/// The ticks of [`APO_HEARTBEAT_FRESH_SECS`].
+pub(crate) const APO_HEARTBEAT_FRESH_TICKS: u64 = APO_HEARTBEAT_FRESH_SECS * 10_000_000;
+/// How long playback on the target may run without a fresh Processing heartbeat before the load
+/// verdict is negative (rev 4 R4-D39; SEC-1 path U).
+pub(crate) const APO_LOAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long leaving APO for a lane waits for the effect's disengage acknowledgement before it
+/// starts the lane stream anyway (TECH-11).
+pub(crate) const APO_DISENGAGE_WAIT: Duration = Duration::from_secs(2);
+/// How far the helper's `BootId` may differ from the boot time computed from the current clock.
+pub(crate) const BOOT_ID_TOLERANCE_TICKS: u64 = 120 * 10_000_000;
+
+/// `PKEY_FX_EffectPackClsid` / `PKEY_FX_EffectPack_Enabled`: the active Windows effect pack.
+const PKEY_FX_EFFECT_PACK_NAME: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},27";
+const PKEY_FX_EFFECT_PACK_ENABLED: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},28";
+/// `PKEY_Device_Combined`: a combined Bluetooth endpoint (`Properties` `{b3f8fa53-…},41`),
+/// ineligible in 1.2.0 as in the helper (addendum "Eligibility/list rules").
+const PKEY_COMBINED_BLUETOOTH: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},41";
+
+/// A registry FX value as the helper reads it (`FxValue` in `crossfx-apo-setup`): absent,
+/// wrong type/unreadable (malformed, fail closed), or present with its parsed value.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum FxValue<T> {
+    #[default]
+    Absent,
+    Malformed,
+    Present(T),
+}
+
+/// One endpoint's registry facts needed for the helper's eligibility rules.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct EndpointRegData {
+    combined_bluetooth: bool,
+    has_fx_properties: bool,
+    disable_sysfx: FxValue<u32>,
+    effect_pack_active: FxValue<bool>,
+    composite_efx: FxValue<Vec<String>>,
+    single_efx: FxValue<Vec<String>>,
+    efx_modes: FxValue<Vec<String>>,
+    context_key: bool,
+}
+
+/// What the probe counts of one eligible endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbeEndpointState {
+    lists_clsid: bool,
+    context: bool,
+    enhancements_off: bool,
+    effect_pack: bool,
+}
+
+/// The facts probe's answer (plain data).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ApoProbe {
+    /// The resolver's APO facts (with `load_failed = false`; the engine overlays its verdict).
+    pub(crate) facts: ApoFacts,
+    /// Eligible render endpoints that list our CLSID in composite EFX `,15` and have the context
+    /// key; sorted. The engine targets one of these.
+    pub(crate) registered: Vec<String>,
+    /// Eligible render endpoints that list our CLSID in composite EFX `,15`, with or without the
+    /// context key; sorted. Path U removes our CLSID from all of these.
+    pub(crate) listed: Vec<String>,
+}
+
+/// Current UTC wall-clock FILETIME (100 ns ticks since 1601).
+pub(crate) fn now_filetime() -> u64 {
+    // SAFETY: no arguments; writes a UTC FILETIME through the returned value.
+    let ft = unsafe { GetSystemTimePreciseAsFileTime() };
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+/// The boot time as a UTC FILETIME computed from the wall clock and `GetTickCount64`, or `None`
+/// when the arithmetic cannot be made.
+fn current_boot_filetime() -> Option<u64> {
+    let now = now_filetime();
+    // SAFETY: no arguments.
+    let up_ms = unsafe { GetTickCount64() };
+    now.checked_sub(up_ms.checked_mul(10_000)?)
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Whether `text` is a braced GUID `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` (the helper's rule).
+fn is_braced_guid(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    bytes
+        .iter()
+        .enumerate()
+        .take(37)
+        .skip(1)
+        .all(|(index, byte)| {
+            if matches!(index, 9 | 14 | 19 | 24) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// The endpoint ID's `{guid}` part, when it has a registry-safe shape.
+fn endpoint_guid(endpoint_id: &str) -> Option<&str> {
+    let (_, guid) = endpoint_id.rsplit_once('.')?;
+    is_braced_guid(guid).then_some(guid)
+}
+
+fn parse_build_number(value: &RegValue) -> Option<u32> {
+    match value {
+        RegValue::Sz(text) => text.trim().parse().ok(),
+        RegValue::Dword(number) => Some(*number),
+        _ => None,
+    }
+}
+
+fn windows_build() -> Option<u32> {
+    com::registry_value(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "CurrentBuildNumber",
+    )
+    .as_ref()
+    .and_then(parse_build_number)
+}
+
+fn smart_app_control_enforcing() -> bool {
+    matches!(
+        com::registry_value(
+            r"SYSTEM\CurrentControlSet\Control\CI\Policy",
+            "VerifiedAndReputablePolicyState"
+        ),
+        Some(RegValue::Dword(1))
+    )
+}
+
+/// Whether `HKLM\<key>` exists (read-only open).
+#[allow(unsafe_code)]
+fn registry_key_exists(key: &str) -> bool {
+    let key = wide(key);
+    let mut open = HKEY::default();
+    // SAFETY: `key` is a NUL-terminated wide string that outlives the call; `open` is a local.
+    let result = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key.as_ptr()),
+            None,
+            KEY_READ | KEY_WOW64_64KEY,
+            &raw mut open,
+        )
+    };
+    if result == ERROR_SUCCESS {
+        // SAFETY: the key opened above, closed once.
+        let _ = unsafe { RegCloseKey(open) };
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether an endpoint is structurally eligible for the effect (pure part of the helper's
+/// eligibility, rev 4 R4-D36/R4-D41 and addendum "Eligibility/list rules"): an active render
+/// endpoint on one of the exact hardware enumerators, not a virtual device or combined Bluetooth
+/// endpoint, and its parent devnode not classified as FxSound's driver. Registry facts
+/// ([`EndpointRegData`]) are applied by [`probe_endpoint`].
+pub(crate) fn is_eligible_endpoint(endpoint: &Endpoint) -> bool {
+    if endpoint.direction != DeviceDirection::Output || endpoint.virtual_kind().is_some() {
+        return false;
+    }
+    on_hardware_bus(&endpoint.enumerator) && !endpoint_is_fxsound_classified(endpoint)
+}
+
+fn on_hardware_bus(enumerator: &str) -> bool {
+    let trimmed = enumerator.trim();
+    !trimmed.is_empty()
+        && HARDWARE_ENUMERATORS
+            .iter()
+            .any(|bus| bus.eq_ignore_ascii_case(trimmed))
+}
+
+fn endpoint_is_fxsound_classified(endpoint: &Endpoint) -> bool {
+    let parent = endpoint.parent.as_ref();
+    fxvad::classify(&DeviceFacts {
+        service: parent.and_then(|parent| parent.service.as_deref()),
+        hardware_ids: parent.map_or(&[], |parent| parent.hardware_ids.as_slice()),
+        compatible_ids: parent.map_or(&[], |parent| parent.compatible_ids.as_slice()),
+        friendly_name: &endpoint.friendly_name,
+        adapter_name: &endpoint.interface_name,
+        on_hardware_bus: on_hardware_bus(&endpoint.enumerator),
+    })
+    .is_some()
+}
+
+fn normalized_list(value: &FxValue<Vec<String>>) -> Result<Option<Vec<String>>, ()> {
+    match value {
+        FxValue::Absent => Ok(None),
+        FxValue::Malformed => Err(()),
+        FxValue::Present(raw) => {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            if raw.len() == 1 && raw[0].trim().is_empty() {
+                return Ok(None);
+            }
+            let mut out = Vec::with_capacity(raw.len());
+            for entry in raw {
+                let trimmed = entry.trim();
+                if trimmed.is_empty() || !is_braced_guid(trimmed) {
+                    return Err(());
+                }
+                out.push(trimmed.to_owned());
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn parse_dword(raw: Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32>) -> FxValue<u32> {
+    match raw {
+        Err(_) => FxValue::Malformed,
+        Ok(None) => FxValue::Absent,
+        Ok(Some((kind, bytes))) if kind == REG_DWORD && bytes.len() >= 4 => {
+            let value = u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
+            FxValue::Present(value)
+        }
+        Ok(Some(_)) => FxValue::Malformed,
+    }
+}
+
+fn read_list_value(raw: Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32>) -> FxValue<Vec<String>> {
+    match raw {
+        Err(_) => FxValue::Malformed,
+        Ok(None) => FxValue::Absent,
+        Ok(Some((kind, bytes))) if kind == REG_MULTI_SZ || kind == REG_SZ => {
+            match parse_reg_strings(kind, &bytes) {
+                Some(mut list) => {
+                    if kind == REG_SZ {
+                        list = list
+                            .into_iter()
+                            .map(|text| {
+                                if text.trim().is_empty() {
+                                    String::new()
+                                } else {
+                                    text
+                                }
+                            })
+                            .collect();
+                    }
+                    FxValue::Present(list)
+                }
+                None => FxValue::Malformed,
+            }
+        }
+        Ok(Some(_)) => FxValue::Malformed,
+    }
+}
+
+/// `Disable_SysFx`: `FxProperties` first, then the endpoint `Properties` key when absent there
+/// (addendum; correction 2).
+fn read_disable_sysfx(
+    from_fx: Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32>,
+    from_props: Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32>,
+) -> FxValue<u32> {
+    match parse_dword(from_fx) {
+        FxValue::Absent => parse_dword(from_props),
+        other => other,
+    }
+}
+
+/// The effect pack is active when its name value (`,27`) is present and its enabled value (`,28`)
+/// is `1`; absent `,28` reads as enabled `false` (the helper's rule).
+fn read_effect_pack(
+    name: Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32>,
+    enabled: Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32>,
+) -> FxValue<bool> {
+    match name {
+        Err(_) => FxValue::Malformed,
+        Ok(None) => FxValue::Absent,
+        Ok(Some(_)) => match enabled {
+            Err(_) => FxValue::Malformed,
+            Ok(None) => FxValue::Present(false),
+            Ok(Some((kind, bytes))) if kind == REG_DWORD && bytes.len() >= 4 => {
+                let value = u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
+                FxValue::Present(value == 1)
+            }
+            Ok(Some(_)) => FxValue::Malformed,
+        },
+    }
+}
+
+/// Whether the machine has a CLSID registered under `HKLM\SOFTWARE\Classes\CLSID` (the helper's
+/// copy bound for a single-only list).
+fn machine_clsid_registered(clsid: &str) -> bool {
+    if !is_braced_guid(clsid) {
+        return false;
+    }
+    let path = format!(r"SOFTWARE\Classes\CLSID\{clsid}\InprocServer32");
+    matches!(reg_open_read(&path), Ok(Some(_)))
+}
+
+/// Whether the endpoint's composite EFX list `,15` names our CLSID (as read afresh from the
+/// registry; used by the guard's scan and path U).
+fn endpoint_lists_clsid(endpoint_id: &str) -> bool {
+    let Some(guid) = endpoint_guid(endpoint_id) else {
+        return false;
+    };
+    let fx_path = format!(r"{}\Render\{guid}\FxProperties", com::endpoints_key());
+    let Ok(Some(key)) = reg_open_read(&fx_path) else {
+        return false;
+    };
+    match read_list_value(query_raw(key.0, PKEY_COMPOSITE_FX_ENDPOINT)) {
+        FxValue::Present(list) => list
+            .iter()
+            .any(|entry| entry.trim().eq_ignore_ascii_case(CLSID_RENDER_APO)),
+        _ => false,
+    }
+}
+
+/// Whether the endpoint's CAPX context key exists.
+fn endpoint_has_context(endpoint_id: &str) -> bool {
+    let Some(guid) = endpoint_guid(endpoint_id) else {
+        return false;
+    };
+    let path = format!(
+        r"{}\Render\{guid}\FxProperties\{APO_CONTEXT_GUID}",
+        com::endpoints_key()
+    );
+    matches!(reg_open_read(&path), Ok(Some(_)))
+}
+
+/// Read the endpoint's registry facts once (read only; errors fail closed like the helper).
+fn read_endpoint_registry(endpoint_id: &str) -> Option<EndpointRegData> {
+    let guid = endpoint_guid(endpoint_id)?;
+    let base = format!(r"{}\Render\{guid}", com::endpoints_key());
+    let props_path = format!(r"{base}\Properties");
+    let fx_path = format!(r"{base}\FxProperties");
+    let props_open = reg_open_read(&props_path);
+    let combined_bluetooth = match &props_open {
+        Ok(None) => false,
+        Ok(Some(key)) => match query_raw(key.0, PKEY_COMBINED_BLUETOOTH) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => true,
+        },
+        Err(_) => true,
+    };
+    let fx_open = reg_open_read(&fx_path);
+    let has_fx_properties = matches!(&fx_open, Ok(Some(_)));
+    let props_query = |name: &str| -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32> {
+        match &props_open {
+            Ok(Some(key)) => query_raw(key.0, name),
+            Ok(None) => Ok(None),
+            Err(code) => Err(*code),
+        }
+    };
+    let fx_query = |name: &str| -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32> {
+        match &fx_open {
+            Ok(Some(key)) => query_raw(key.0, name),
+            Ok(None) => Ok(None),
+            Err(code) => Err(*code),
+        }
+    };
+    let (disable_sysfx, effect_pack_active, composite_efx, single_efx, efx_modes) =
+        if has_fx_properties {
+            let disable = read_disable_sysfx(
+                fx_query(PKEY_DISABLE_SYSFX),
+                props_query(PKEY_DISABLE_SYSFX),
+            );
+            let effect_pack = read_effect_pack(
+                fx_query(PKEY_FX_EFFECT_PACK_NAME),
+                fx_query(PKEY_FX_EFFECT_PACK_ENABLED),
+            );
+            let composite = read_list_value(fx_query(PKEY_COMPOSITE_FX_ENDPOINT));
+            let single = read_list_value(fx_query(PKEY_FX_ENDPOINT));
+            let modes = read_list_value(fx_query(PKEY_EFX_MODES));
+            (disable, effect_pack, composite, single, modes)
+        } else {
+            (
+                FxValue::Absent,
+                FxValue::Absent,
+                FxValue::Absent,
+                FxValue::Absent,
+                FxValue::Absent,
+            )
+        };
+    let context_key = matches!(
+        reg_open_read(&format!(r"{fx_path}\{APO_CONTEXT_GUID}")),
+        Ok(Some(_))
+    );
+    Some(EndpointRegData {
+        combined_bluetooth,
+        has_fx_properties,
+        disable_sysfx,
+        effect_pack_active,
+        composite_efx,
+        single_efx,
+        efx_modes,
+        context_key,
+    })
+}
+
+/// Apply the helper's eligibility and list rules to one endpoint and its registry facts. `None`
+/// when the helper refuses the endpoint structurally (not hardware, FxSound driver, combined
+/// Bluetooth, missing/malformed `FxProperties`, malformed lists, a modes list without DEFAULT, a
+/// composite vendor list without modes, or a single-only list failing the copy bound).
+/// `enhancements_off` and `effect_pack` are reported as states of a counted eligible endpoint so
+/// the selector's reasons stay reachable (addendum).
+fn probe_endpoint(
+    endpoint: &Endpoint,
+    data: &EndpointRegData,
+    machine_registered: &mut dyn FnMut(&str) -> bool,
+) -> Option<ProbeEndpointState> {
+    if !is_eligible_endpoint(endpoint) || data.combined_bluetooth || !data.has_fx_properties {
+        return None;
+    }
+    let disable = match &data.disable_sysfx {
+        FxValue::Malformed => return None,
+        FxValue::Present(value) => *value,
+        FxValue::Absent => 0,
+    };
+    let pack = match &data.effect_pack_active {
+        FxValue::Malformed => return None,
+        FxValue::Present(active) => *active,
+        FxValue::Absent => false,
+    };
+    let enhancements_off = disable == 1;
+    if enhancements_off || pack {
+        // The helper reports these states before it judges the lists: counted as an eligible
+        // endpoint in that state, never registered or targetable.
+        return Some(ProbeEndpointState {
+            lists_clsid: false,
+            context: data.context_key,
+            enhancements_off,
+            effect_pack: pack,
+        });
+    }
+    let composite = normalized_list(&data.composite_efx).ok()?;
+    let single = normalized_list(&data.single_efx).ok()?;
+    let modes = normalized_list(&data.efx_modes).ok()?;
+    if let Some(modes) = &modes
+        && !modes
+            .iter()
+            .any(|mode| mode.eq_ignore_ascii_case(crossfx_core::apo::MODE_DEFAULT))
+    {
+        return None;
+    }
+    let lists_clsid = composite.as_ref().is_some_and(|list| {
+        list.iter()
+            .any(|entry| entry.eq_ignore_ascii_case(CLSID_RENDER_APO))
+    });
+    if let Some(composite) = &composite {
+        let has_vendor = composite
+            .iter()
+            .any(|entry| !entry.eq_ignore_ascii_case(CLSID_RENDER_APO));
+        if modes.is_none() && has_vendor {
+            return None;
+        }
+    } else if let Some(single) = &single {
+        for entry in single
+            .iter()
+            .filter(|entry| !entry.eq_ignore_ascii_case(CLSID_RENDER_APO))
+        {
+            if !machine_registered(entry) {
+                return None;
+            }
+        }
+    }
+    Some(ProbeEndpointState {
+        lists_clsid,
+        context: data.context_key,
+        enhancements_off: false,
+        effect_pack: false,
+    })
+}
+
+/// Whether the COM class, its DLL and the `AudioEngine` registration are present.
+fn com_registration_ok() -> bool {
+    let inproc_key = format!(r"SOFTWARE\Classes\CLSID\{CLSID_RENDER_APO}\InprocServer32");
+    let dll_present = match com::registry_value(&inproc_key, "") {
+        Some(RegValue::Sz(path)) => {
+            let path = path.trim().trim_matches('"');
+            !path.is_empty() && Path::new(path).is_file()
+        }
+        _ => false,
+    };
+    let audio_engine =
+        format!(r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\{CLSID_RENDER_APO}");
+    dll_present && registry_key_exists(&audio_engine)
+}
+
+/// The helper's readable state: `(removed_by_user, restart_pending)`.
+fn engine_state_facts() -> (bool, bool) {
+    let key = APO_STATE_KEY;
+    let flag = |name: &str| {
+        matches!(
+            com::registry_value(key, name),
+            Some(RegValue::Dword(value)) if value == 1
+        )
+    };
+    let removed_by_user = flag("RemovedByUser");
+    let registered = flag("Registered");
+    let pending = flag("RestartPending");
+    let restart_pending = registered && pending && {
+        let boot_id = match com::registry_value(key, "BootId") {
+            Some(RegValue::Qword(value)) if value != 0 => Some(value),
+            _ => None,
+        };
+        match (boot_id, current_boot_filetime()) {
+            (Some(boot_id), Some(now_boot)) => {
+                boot_id.abs_diff(now_boot) <= BOOT_ID_TOLERANCE_TICKS
+            }
+            // Either side unknown: the flag still says pending.
+            _ => true,
+        }
+    };
+    (removed_by_user, restart_pending)
+}
+
+/// Probe the APO's facts, read only (module docs).
+pub(crate) fn probe_apo_facts(
+    endpoints: &[Endpoint],
+    install: &driver::InstallFacts,
+    console: bool,
+) -> ApoProbe {
+    let windows_11 = windows_build().is_some_and(|build| build >= WIN11_MIN_BUILD);
+    let installed = matches!(install.edition, Edition::Setup | Edition::Msi);
+    let smart_app_control = smart_app_control_enforcing();
+    let com_ok = com_registration_ok();
+    let mut eligible_endpoints = 0_u32;
+    let mut disabled_endpoints = 0_u32;
+    let mut pack_endpoints = 0_u32;
+    let mut registered = Vec::new();
+    let mut listed = Vec::new();
+    let mut machine_registered = |clsid: &str| machine_clsid_registered(clsid);
+    for endpoint in endpoints
+        .iter()
+        .filter(|endpoint| is_eligible_endpoint(endpoint))
+    {
+        let Some(data) = read_endpoint_registry(&endpoint.id) else {
+            continue;
+        };
+        let Some(state) = probe_endpoint(endpoint, &data, &mut machine_registered) else {
+            continue;
+        };
+        eligible_endpoints = eligible_endpoints.saturating_add(1);
+        if state.enhancements_off {
+            disabled_endpoints = disabled_endpoints.saturating_add(1);
+        }
+        if state.effect_pack {
+            pack_endpoints = pack_endpoints.saturating_add(1);
+        }
+        if state.lists_clsid {
+            listed.push(endpoint.id.clone());
+        }
+        let runnable = !state.enhancements_off && !state.effect_pack;
+        if state.lists_clsid && state.context && runnable {
+            registered.push(endpoint.id.clone());
+        }
+    }
+    registered.sort();
+    listed.sort();
+    let enhancements_off = eligible_endpoints > 0 && disabled_endpoints == eligible_endpoints;
+    let effect_pack = eligible_endpoints > 0 && pack_endpoints == eligible_endpoints;
+    let (removed_by_user, restart_pending) = engine_state_facts();
+    let facts = ApoFacts {
+        shipped: APO_SHIPPED,
+        windows_11,
+        arm64: install.arm64,
+        installed,
+        smart_app_control,
+        outside_console: !console,
+        eligible_endpoints,
+        registered: com_ok && !registered.is_empty(),
+        enhancements_off,
+        effect_pack,
+        removed_by_user,
+        restart_pending,
+        load_failed: false,
+        default_on: APO_DEFAULT_ON,
+    };
+    ApoProbe {
+        facts,
+        registered,
+        listed,
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// CAPX User / Volatile property stores
+// -------------------------------------------------------------------------------------------------
+
+fn property_key(pid: u32) -> PROPERTYKEY {
+    PROPERTYKEY {
+        fmtid: GUID::from_u128(APO_PARAMS_FMTID_U128),
+        pid,
+    }
+}
+
+fn activate_store(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+) -> Result<windows::Win32::Media::Audio::IAudioSystemEffectsPropertyStore, String> {
+    let device = enumerator
+        .device(endpoint_id)
+        .map_err(|error| format!("CAPX device: {error}"))?;
+    device
+        .activate_system_effects_property_store(GUID::from_u128(APO_CONTEXT_GUID_U128))
+        .map_err(|error| format!("CAPX activate: {error}"))
+}
+
+/// A `VT_BLOB` `PROPVARIANT` whose data is allocated with the COM allocator; its `Drop` clears it.
+#[allow(unsafe_code)]
+fn blob_propvariant(bytes: &[u8]) -> Result<PROPVARIANT, String> {
+    let len = u32::try_from(bytes.len()).map_err(|_| "CAPX blob too large".to_owned())?;
+    let mut pv = PROPVARIANT::default();
+    // SAFETY: `CoTaskMemAlloc` allocates `bytes.len().max(1)` bytes; the pointer is stored in the
+    // `VT_BLOB` variant, whose `Drop` (`PropVariantClear`) frees it once.
+    unsafe {
+        let mem = CoTaskMemAlloc(bytes.len().max(1)).cast::<u8>();
+        if mem.is_null() {
+            return Err("CAPX blob: out of memory".to_owned());
+        }
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len());
+        }
+        let inner = &mut *pv.Anonymous.Anonymous;
+        inner.vt = VT_BLOB;
+        inner.Anonymous.blob = windows::Win32::System::Com::BLOB {
+            cbSize: len,
+            pBlobData: mem,
+        };
+    }
+    Ok(pv)
+}
+
+/// The bytes of a `VT_BLOB` `PROPVARIANT`, bounded by `max_len`.
+#[allow(unsafe_code)]
+fn propvariant_blob(pv: &PROPVARIANT, max_len: usize) -> Option<&[u8]> {
+    // SAFETY: `pv` is a live variant owned by the caller; the union is read only when `vt` is
+    // `VT_BLOB`, and the slice is bounded by `max_len` and the variant's own lifetime.
+    unsafe {
+        let inner = &*pv.Anonymous.Anonymous;
+        if inner.vt != VT_BLOB {
+            return None;
+        }
+        let blob = inner.Anonymous.blob;
+        let len = blob.cbSize as usize;
+        if blob.pBlobData.is_null() || len > max_len {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(blob.pBlobData, len))
+    }
+}
+
+/// Write `bytes` as the APO control blob into the endpoint's CAPX `User` store (PID 2). Every
+/// HRESULT is checked: `OpenUserPropertyStore(STGM_READWRITE)`, `SetValue`, `Commit`.
+pub(crate) fn write_apo_blob_with(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    if bytes.is_empty() || bytes.len() > APO_BLOB_MAX_LEN {
+        return Err(format!("CAPX blob length {} out of range", bytes.len()));
+    }
+    let store = activate_store(enumerator, endpoint_id)?;
+    // SAFETY: `store` is a live CAPX store; the returned `IPropertyStore` is owned by `user`.
+    let user = unsafe { store.OpenUserPropertyStore(STGM_READWRITE.0) }
+        .map_err(|error| format!("CAPX User store: {error}"))?;
+    let pv = blob_propvariant(bytes)?;
+    let key = property_key(APO_PARAMS_PID);
+    // SAFETY: `user` and `pv` are live; `key` is a local property key.
+    unsafe { user.SetValue(&raw const key, &raw const pv) }
+        .map_err(|error| format!("CAPX User SetValue: {error}"))?;
+    // SAFETY: `user` is live; Commit persists the value into the shared User store.
+    unsafe { user.Commit() }.map_err(|error| format!("CAPX User Commit: {error}"))?;
+    Ok(())
+}
+
+fn read_volatile<T>(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+    pid: u32,
+    max_len: usize,
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
+    let store = activate_store(enumerator, endpoint_id).ok()?;
+    // SAFETY: `store` is live; the returned property store is owned by `volatile`.
+    let volatile = unsafe { store.OpenVolatilePropertyStore(STGM_READ.0) }.ok()?;
+    let key = property_key(pid);
+    // SAFETY: `volatile` is live; `key` is a local property key; the variant is owned here.
+    let pv = unsafe { volatile.GetValue(&raw const key) }.ok()?;
+    let bytes = propvariant_blob(&pv, max_len)?;
+    decode(bytes)
+}
+
+/// Read and decode the heartbeat from the endpoint's CAPX `Volatile` store (PID 3).
+pub(crate) fn read_apo_heartbeat_with(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+) -> Option<ApoHeartbeat> {
+    read_volatile(
+        enumerator,
+        endpoint_id,
+        APO_HEARTBEAT_PID,
+        APO_HEARTBEAT_LEN,
+        decode_apo_heartbeat,
+    )
+}
+
+/// Read and decode the post-DSP meters from the endpoint's CAPX `Volatile` store (PID 4).
+pub(crate) fn read_apo_meters_with(
+    enumerator: &com::Enumerator,
+    endpoint_id: &str,
+) -> Option<ApoMeters> {
+    read_volatile(
+        enumerator,
+        endpoint_id,
+        APO_METERS_PID,
+        APO_METERS_LEN,
+        decode_apo_meters,
+    )
+}
+
+// -------------------------------------------------------------------------------------------------
+// Path U: non-elevated removal of our CLSID from an endpoint's composite EFX list
+// -------------------------------------------------------------------------------------------------
+
+/// An open registry key, closed on drop.
+struct OwnedKey(HKEY);
+
+/// Open `HKLM\<path>` read-only: `Ok(None)` when the key is absent, `Err(code)` on another error.
+#[allow(unsafe_code)]
+fn reg_open_read(path: &str) -> Result<Option<OwnedKey>, u32> {
+    let path = wide(path);
+    let mut open = HKEY::default();
+    // SAFETY: `path` is a NUL-terminated wide string that outlives the call; `open` is a local.
+    let result = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path.as_ptr()),
+            None,
+            KEY_READ | KEY_WOW64_64KEY,
+            &raw mut open,
+        )
+    };
+    if result == ERROR_SUCCESS {
+        Ok(Some(OwnedKey(open)))
+    } else if result == ERROR_FILE_NOT_FOUND {
+        Ok(None)
+    } else {
+        Err(result.0)
+    }
+}
+
+impl Drop for OwnedKey {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened with `RegOpenKeyExW` and is closed once.
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// Read a registry value's raw type and bytes from an open key: `Ok(None)` when the value is
+/// absent, `Err(code)` for any other error.
+#[allow(unsafe_code)]
+fn query_raw(key: HKEY, name: &str) -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32> {
+    let name = wide(name);
+    let mut kind = REG_VALUE_TYPE(0);
+    let mut size = 0_u32;
+    // SAFETY: `key` is an open key; `name` is NUL-terminated and outlives the call; `kind` and
+    // `size` are locals.
+    let result = unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&raw mut kind),
+            None,
+            Some(&raw mut size),
+        )
+    };
+    if result == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if result != ERROR_SUCCESS {
+        return Err(result.0);
+    }
+    let mut buffer = vec![0_u8; size as usize];
+    let mut read = size;
+    // SAFETY: `buffer` holds `read` bytes; `key` and `name` are as above.
+    let result = unsafe {
+        RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            Some(&raw mut kind),
+            Some(buffer.as_mut_ptr()),
+            Some(&raw mut read),
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(result.0);
+    }
+    buffer.truncate(read as usize);
+    Ok(Some((kind, buffer)))
+}
+
+fn utf16_words(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect()
+}
+
+/// Decode a `REG_SZ` or `REG_MULTI_SZ` value into its strings.
+fn parse_reg_strings(kind: REG_VALUE_TYPE, bytes: &[u8]) -> Option<Vec<String>> {
+    let words = utf16_words(bytes);
+    let parts: Vec<String> = words
+        .split(|&word| word == 0)
+        .filter(|part| !part.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect();
+    if kind == REG_SZ {
+        Some(parts.into_iter().take(1).collect())
+    } else if kind == REG_MULTI_SZ {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+/// Encode strings as a `REG_SZ` (the first) or a `REG_MULTI_SZ`.
+fn encode_reg_strings(kind: REG_VALUE_TYPE, list: &[String]) -> Option<Vec<u8>> {
+    let mut words: Vec<u16> = Vec::new();
+    if kind == REG_SZ {
+        if let Some(first) = list.first() {
+            words.extend(first.encode_utf16());
+        }
+        words.push(0);
+    } else if kind == REG_MULTI_SZ {
+        for item in list {
+            words.extend(item.encode_utf16());
+            words.push(0);
+        }
+        words.push(0);
+    } else {
+        return None;
+    }
+    Some(
+        words
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>(),
+    )
+}
+
+fn clsid_in_list(list: &[String]) -> bool {
+    list.iter()
+        .any(|item| item.trim().eq_ignore_ascii_case(CLSID_RENDER_APO))
+}
+
+fn strip_clsid(list: Vec<String>) -> Vec<String> {
+    list.into_iter()
+        .filter(|item| !item.trim().eq_ignore_ascii_case(CLSID_RENDER_APO))
+        .collect()
+}
+
+/// Path U (SEC-1): remove our CLSID from the endpoint's composite EFX `,15` value without
+/// elevation. Only that value is touched; other values, `,7` and vendor entries stay. Reads back
+/// after writing; re-reads before writing and skips if someone changed it meanwhile. `true` when
+/// our CLSID is gone (or was already absent); `false` when the value could not be changed.
+pub(crate) fn remove_our_clsid_from_endpoint(endpoint_id: &str) -> bool {
+    let Some(guid) = endpoint_guid(endpoint_id) else {
+        return false;
+    };
+    let path = format!(r"{}\Render\{guid}\FxProperties", com::endpoints_key());
+    let path_w = wide(&path);
+    let mut open = HKEY::default();
+    // SAFETY: `path_w` is a NUL-terminated wide string that outlives the call; `open` a local.
+    let result = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path_w.as_ptr()),
+            None,
+            KEY_READ | KEY_SET_VALUE | KEY_WOW64_64KEY,
+            &raw mut open,
+        )
+    };
+    if result == ERROR_FILE_NOT_FOUND {
+        return true;
+    }
+    if result != ERROR_SUCCESS {
+        log::warn!(
+            "APO path U: cannot open {path} for writing (Win32 error {})",
+            result.0
+        );
+        return false;
+    }
+    let key = OwnedKey(open);
+    let value_name = wide(PKEY_COMPOSITE_FX_ENDPOINT);
+    let query = |key: HKEY| query_raw(key, PKEY_COMPOSITE_FX_ENDPOINT);
+    for _ in 0..2 {
+        let (kind, bytes) = match query(key.0) {
+            Ok(Some(found)) => found,
+            Ok(None) => return true,
+            Err(code) => {
+                log::warn!(
+                    "APO path U: cannot read {PKEY_COMPOSITE_FX_ENDPOINT} of {endpoint_id} (Win32 error {code})"
+                );
+                return false;
+            }
+        };
+        let Some(list) = parse_reg_strings(kind, &bytes) else {
+            log::warn!(
+                "APO path U: {PKEY_COMPOSITE_FX_ENDPOINT} of {endpoint_id} is not a string list"
+            );
+            return false;
+        };
+        if !clsid_in_list(&list) {
+            return true;
+        }
+        // Re-read just before writing: if another program changed the list, start over.
+        match query(key.0) {
+            Ok(Some((kind2, bytes2))) if kind2 == kind && bytes2 == bytes => {}
+            _ => continue,
+        }
+        let remaining = strip_clsid(list);
+        let write = if remaining.is_empty() {
+            // SAFETY: `key.0` is open; `value_name` is NUL-terminated and outlives the call.
+            let rc = unsafe { RegDeleteValueW(key.0, PCWSTR(value_name.as_ptr())) };
+            rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND
+        } else {
+            let Some(encoded) = encode_reg_strings(kind, &remaining) else {
+                return false;
+            };
+            // SAFETY: `key.0` is open; `value_name` is NUL-terminated; `encoded` outlives the call.
+            let rc = unsafe {
+                RegSetValueExW(
+                    key.0,
+                    PCWSTR(value_name.as_ptr()),
+                    None,
+                    kind,
+                    Some(&encoded),
+                )
+            };
+            rc == ERROR_SUCCESS
+        };
+        if !write {
+            log::warn!(
+                "APO path U: could not rewrite {PKEY_COMPOSITE_FX_ENDPOINT} of {endpoint_id}"
+            );
+            return false;
+        }
+        // Read back: our CLSID must be absent.
+        let gone = match query(key.0) {
+            Ok(None) => true,
+            Ok(Some((kind, bytes))) => {
+                parse_reg_strings(kind, &bytes).is_some_and(|list| !clsid_in_list(&list))
+            }
+            Err(_) => false,
+        };
+        if !gone {
+            log::warn!("APO path U: read-back of {endpoint_id} still lists {CLSID_RENDER_APO}");
+        }
+        return gone;
+    }
+    false
+}
+
+// -------------------------------------------------------------------------------------------------
+// Guard disengage and session state
+// -------------------------------------------------------------------------------------------------
+
+/// The disengaged blob a guard writes: `engaged = false`, generation 1, a live lease stamp.
+pub(crate) fn disengage_blob(now_ft: u64) -> ApoControlBlob {
+    ApoControlBlob {
+        engaged: false,
+        generation: 1,
+        renewed_at: now_ft,
+        lease_ms: APO_LEASE_MS,
+        minor: APO_BLOB_MINOR,
+        ..ApoControlBlob::default()
+    }
+}
+
+/// Write a disengaged blob to every active render endpoint that lists our CLSID or has our
+/// context key (the crash guard's APO duty; rev 4 R4-D40). Returns `true` when every write made
+/// succeeded (and when there was nothing to write), `false` if any failed.
+pub fn disengage_apo_all_registered() -> bool {
+    let run = || -> bool {
+        let Ok(_apartment) = com::Apartment::join() else {
+            return false;
+        };
+        let Ok(enumerator) = com::Enumerator::new() else {
+            return false;
+        };
+        let Ok(endpoints) = enumerator.endpoints(DeviceDirection::Output) else {
+            return false;
+        };
+        let bytes = encode_apo_blob(&disengage_blob(now_filetime()));
+        let mut ok = true;
+        for endpoint in endpoints {
+            if !(endpoint_lists_clsid(&endpoint.id) || endpoint_has_context(&endpoint.id)) {
+                continue;
+            }
+            if let Err(error) = write_apo_blob_with(&enumerator, &endpoint.id, &bytes) {
+                log::warn!("APO guard: could not disengage {}: {error}", endpoint.id);
+                ok = false;
+            }
+        }
+        ok
+    };
+    std::thread::Builder::new()
+        .name("crossfx-apo-disengage".to_owned())
+        .spawn(run)
+        .ok()
+        .and_then(|thread| thread.join().ok())
+        .unwrap_or(false)
+}
+
+/// Whether a heartbeat is fresh at `now_ft` (rev 4 R4-D39): a non-zero pid, `written_at` non-zero,
+/// not in the future (any future stamp is stale) and at most
+/// [`APO_HEARTBEAT_FRESH_SECS`] old.
+pub(crate) fn heartbeat_fresh(heartbeat: &ApoHeartbeat, now_ft: u64) -> bool {
+    if heartbeat.pid == 0 || heartbeat.written_at == 0 {
+        return false;
+    }
+    let Some(age) = now_ft.checked_sub(heartbeat.written_at) else {
+        return false;
+    };
+    age <= APO_HEARTBEAT_FRESH_TICKS
+}
+
+/// Whether a heartbeat proves the effect is processing: fresh, DEFAULT mode, `Processing`.
+pub(crate) fn heartbeat_processing(heartbeat: &ApoHeartbeat, now_ft: u64) -> bool {
+    heartbeat_fresh(heartbeat, now_ft)
+        && heartbeat.mode == 0
+        && heartbeat.state == ApoAckState::Processing
+}
+
+/// Whether a heartbeat proves the effect left processing after the disengage blob of
+/// `generation`: fresh, `applied_generation >= generation`, and its state is not `Processing`.
+pub(crate) fn heartbeat_acknowledges_disengage(
+    heartbeat: &ApoHeartbeat,
+    now_ft: u64,
+    generation: u32,
+) -> bool {
+    heartbeat_fresh(heartbeat, now_ft)
+        && heartbeat.applied_generation >= generation
+        && heartbeat.state != ApoAckState::Processing
+}
+
+/// The blob writer's pure session state (rev 4 R4-D37/D40): generation, event counters, the last
+/// written blob and the lease renewal cadence.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ApoSession {
+    /// Generation of the last blob written; 0 before the first write; every write bumps it.
+    pub(crate) generation: u32,
+    /// Whether the last blob written was engaged.
+    pub(crate) engaged: bool,
+    /// The endpoint the last engaged blob went to.
+    pub(crate) active_endpoint: Option<String>,
+    /// The parameters last written.
+    pub(crate) last_params: DspParams,
+    /// The last blob written.
+    pub(crate) last_blob: Option<ApoControlBlob>,
+    /// When the last blob was written.
+    pub(crate) last_push: Option<Instant>,
+    /// Filter-state reset counter carried in every blob.
+    pub(crate) reset_filter_seq: u64,
+    /// Monotonic event counters (see `APO_EVENT_*`).
+    pub(crate) events: [u32; APO_EVENT_SLOTS],
+    /// The last write error, so it is logged once.
+    pub(crate) last_write_error: Option<String>,
+}
+
+impl Default for ApoSession {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            engaged: false,
+            active_endpoint: None,
+            last_params: DspParams::default(),
+            last_blob: None,
+            last_push: None,
+            reset_filter_seq: 0,
+            events: [0; APO_EVENT_SLOTS],
+            last_write_error: None,
+        }
+    }
+}
+
+impl ApoSession {
+    fn bump(&mut self, slot: usize) {
+        if let Some(counter) = self.events.get_mut(slot) {
+            *counter = counter.wrapping_add(1);
+            if *counter == 0 {
+                *counter = 1;
+            }
+        }
+    }
+
+    fn bump_reset_filter(&mut self) {
+        self.reset_filter_seq = self.reset_filter_seq.wrapping_add(1);
+        if self.reset_filter_seq == 0 {
+            self.reset_filter_seq = 1;
+        }
+    }
+
+    /// Account for one drained DSP event in the blob's counters (rev 4 R4-D37): reset filter
+    /// state, spectrum, processed time, reverb tail ended/moved; `ResetAfterWake` resets the
+    /// filter state and ends the tail; probe/capture-statistics events are lane-only and ignored.
+    pub(crate) fn note_event(&mut self, event: DspEvent) {
+        match event {
+            DspEvent::ResetFilterState => {
+                self.bump_reset_filter();
+                self.bump(APO_EVENT_RESET_FILTER_STATE);
+            }
+            DspEvent::ResetAfterWake => {
+                self.bump_reset_filter();
+                self.bump(APO_EVENT_RESET_FILTER_STATE);
+                self.bump(APO_EVENT_REVERB_TAIL_STOPPED);
+            }
+            DspEvent::ResetSpectrum => self.bump(APO_EVENT_RESET_SPECTRUM),
+            DspEvent::ResetProcessedTime => self.bump(APO_EVENT_RESET_PROCESSED_TIME),
+            DspEvent::ReverbTail(TailEnd::Stopped) => self.bump(APO_EVENT_REVERB_TAIL_STOPPED),
+            DspEvent::ReverbTail(TailEnd::Moved) => self.bump(APO_EVENT_REVERB_TAIL_MOVED),
+            DspEvent::ResetCaptureStats | DspEvent::Probe(_) | DspEvent::StopProbe => {}
+        }
+    }
+
+    /// The next blob to write (generation bumped, lease stamped, params sanitised).
+    pub(crate) fn next_blob(
+        &self,
+        engaged: bool,
+        mut params: DspParams,
+        now_ft: u64,
+    ) -> ApoControlBlob {
+        params.sanitise();
+        let next = self.generation.wrapping_add(1);
+        ApoControlBlob {
+            engaged,
+            generation: if next == 0 { 1 } else { next },
+            renewed_at: now_ft,
+            lease_ms: APO_LEASE_MS,
+            reset_filter_seq: self.reset_filter_seq,
+            events: self.events,
+            params,
+            minor: APO_BLOB_MINOR,
+            budget_frames: 0,
+        }
+    }
+
+    /// Whether another engaged blob must be written now for `target`: a transition, an event, a
+    /// changed parameter (at most every [`APO_WRITE_MIN`]) or the 2 s lease renewal. A disengaged
+    /// session writes nothing periodically.
+    pub(crate) fn write_due(
+        &self,
+        target: &str,
+        desired_engaged: bool,
+        params: &DspParams,
+        now: Instant,
+    ) -> bool {
+        if self.engaged != desired_engaged {
+            return true;
+        }
+        if !desired_engaged {
+            return false;
+        }
+        if self.active_endpoint.as_deref() != Some(target) {
+            return true;
+        }
+        let Some(last) = self.last_blob else {
+            return true;
+        };
+        if last.reset_filter_seq != self.reset_filter_seq || last.events != self.events {
+            return true;
+        }
+        let mut current = *params;
+        current.sanitise();
+        if last.params != current {
+            return self
+                .last_push
+                .is_none_or(|at| now.saturating_duration_since(at) >= APO_WRITE_MIN);
+        }
+        self.last_push.is_none_or(|at| {
+            now.saturating_duration_since(at) >= Duration::from_millis(APO_RENEW_MS)
+        })
+    }
+
+    /// Record a blob that was written successfully.
+    pub(crate) fn record_write(
+        &mut self,
+        endpoint: Option<String>,
+        blob: ApoControlBlob,
+        now: Instant,
+    ) {
+        self.generation = blob.generation;
+        self.engaged = blob.engaged;
+        self.active_endpoint = if blob.engaged { endpoint } else { None };
+        self.last_params = blob.params;
+        self.last_blob = Some(blob);
+        self.last_push = Some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wasapi::endpoints::tests::{OUT, endpoint, fxsound, speakers};
+    use crossfx_core::apo::{
+        APO_HEARTBEAT_MAGIC, APO_HEARTBEAT_SCHEMA, encode_apo_blob, encode_apo_heartbeat,
+    };
+    use windows::Win32::System::Registry::REG_DWORD;
+
+    fn heartbeat(state: ApoAckState, generation: u32, written_at: u64) -> ApoHeartbeat {
+        ApoHeartbeat {
+            pid: 1234,
+            lock_serial: 1,
+            mode: 0,
+            applied_generation: generation,
+            applied_major: 1,
+            applied_minor: 0,
+            state,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_total: 1000,
+            processed_frames: 900,
+            written_at,
+            budget_left_frames: 100,
+        }
+    }
+
+    #[test]
+    fn heartbeat_freshness_requires_a_real_recent_non_future_stamp() {
+        let base = 134_000_000_000_000_000_u64;
+        let hb = heartbeat(ApoAckState::Processing, 3, base);
+        assert!(heartbeat_fresh(&hb, base));
+        assert!(heartbeat_fresh(&hb, base + APO_HEARTBEAT_FRESH_TICKS));
+        assert!(!heartbeat_fresh(&hb, base + APO_HEARTBEAT_FRESH_TICKS + 1));
+        assert!(!heartbeat_fresh(&hb, base - 1), "future stamp is stale");
+        assert!(!heartbeat_fresh(&ApoHeartbeat { pid: 0, ..hb }, base));
+        assert!(!heartbeat_fresh(
+            &ApoHeartbeat {
+                written_at: 0,
+                ..hb
+            },
+            base
+        ));
+        assert!(heartbeat_processing(&hb, base));
+        assert!(!heartbeat_processing(&ApoHeartbeat { mode: 1, ..hb }, base));
+        assert!(!heartbeat_processing(
+            &ApoHeartbeat {
+                state: ApoAckState::PassThrough,
+                ..hb
+            },
+            base
+        ));
+        assert!(!heartbeat_processing(&hb, base + 6 * 10_000_000));
+    }
+
+    #[test]
+    fn disengage_ack_needs_fresh_generation_and_not_processing() {
+        let base = 134_000_000_000_000_000_u64;
+        let mut hb = heartbeat(ApoAckState::PassThrough, 5, base);
+        assert!(heartbeat_acknowledges_disengage(&hb, base, 5));
+        assert!(!heartbeat_acknowledges_disengage(&hb, base, 6));
+        hb.state = ApoAckState::Processing;
+        assert!(!heartbeat_acknowledges_disengage(&hb, base, 5));
+        hb.state = ApoAckState::Disengaged;
+        assert!(heartbeat_acknowledges_disengage(&hb, base, 4));
+        assert!(!heartbeat_acknowledges_disengage(
+            &hb,
+            base + APO_HEARTBEAT_FRESH_TICKS + 1,
+            4
+        ));
+    }
+
+    #[test]
+    fn heartbeat_wire_constants_are_the_80_byte_v1_0() {
+        let hb = heartbeat(ApoAckState::UnsupportedFormat, 7, 1);
+        let encoded = encode_apo_heartbeat(&hb);
+        assert_eq!(encoded.len(), 80);
+        assert_eq!(encoded.len(), APO_HEARTBEAT_LEN);
+        assert_eq!(&encoded[0..4], &APO_HEARTBEAT_MAGIC);
+        assert_eq!(
+            u32::from_le_bytes(encoded[4..8].try_into().unwrap()),
+            APO_HEARTBEAT_SCHEMA
+        );
+        assert_eq!(decode_apo_heartbeat(&encoded), Some(hb));
+    }
+
+    #[test]
+    fn session_maps_dsp_events_to_the_frozen_slots() {
+        let mut session = ApoSession::default();
+        session.note_event(DspEvent::ResetFilterState);
+        session.note_event(DspEvent::ResetSpectrum);
+        session.note_event(DspEvent::ResetProcessedTime);
+        session.note_event(DspEvent::ReverbTail(TailEnd::Stopped));
+        session.note_event(DspEvent::ReverbTail(TailEnd::Moved));
+        session.note_event(DspEvent::ResetAfterWake);
+        session.note_event(DspEvent::ResetCaptureStats);
+        session.note_event(DspEvent::StopProbe);
+        assert_eq!(session.events[APO_EVENT_RESET_FILTER_STATE], 2);
+        assert_eq!(session.events[APO_EVENT_RESET_SPECTRUM], 1);
+        assert_eq!(session.events[APO_EVENT_RESET_PROCESSED_TIME], 1);
+        assert_eq!(session.events[APO_EVENT_REVERB_TAIL_STOPPED], 2);
+        assert_eq!(session.events[APO_EVENT_REVERB_TAIL_MOVED], 1);
+        assert_eq!(session.reset_filter_seq, 2);
+    }
+
+    #[test]
+    fn session_writes_on_transition_change_and_lease_renewal_only() {
+        let mut session = ApoSession::default();
+        let params = DspParams::default();
+        let t0 = Instant::now();
+        let ft0 = 134_000_000_000_000_000_u64;
+        let target = "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}";
+
+        // First engage is due, generation starts at 1.
+        assert!(session.write_due(target, true, &params, t0));
+        let blob = session.next_blob(true, params, ft0);
+        assert_eq!(blob.generation, 1);
+        assert_eq!(blob.lease_ms, APO_LEASE_MS);
+        assert_eq!(blob.renewed_at, ft0);
+        session.record_write(Some(target.to_owned()), blob, t0);
+
+        // Unchanged params: no write until the 2 s renewal.
+        let t1 = t0 + Duration::from_millis(APO_RENEW_MS - 1);
+        assert!(!session.write_due(target, true, &params, t1));
+        let t2 = t0 + Duration::from_millis(APO_RENEW_MS);
+        assert!(session.write_due(target, true, &params, t2));
+        let renewed = session.next_blob(true, params, ft0 + APO_RENEW_MS * 10_000);
+        assert_eq!(renewed.generation, 2);
+        session.record_write(Some(target.to_owned()), renewed, t2);
+
+        // A new event writes at once, even inside the lease period.
+        session.note_event(DspEvent::ResetSpectrum);
+        let t3 = t2 + Duration::from_millis(1);
+        assert!(session.write_due(target, true, &params, t3));
+        let evented = session.next_blob(true, params, ft0 + 2_000_010_000);
+        assert_eq!(evented.events[APO_EVENT_RESET_SPECTRUM], 1);
+        assert_eq!(evented.generation, 3);
+        session.record_write(Some(target.to_owned()), evented, t3);
+
+        // A parameter change is throttled to APO_WRITE_MIN.
+        let mut louder = params;
+        louder.master_gain_db = 3.0;
+        assert!(!session.write_due(target, true, &louder, t3));
+        let t4 = t3 + APO_WRITE_MIN;
+        assert!(session.write_due(target, true, &louder, t4));
+        let changed = session.next_blob(true, louder, ft0 + 3_000_000_000);
+        assert_eq!(changed.generation, 4);
+        session.record_write(Some(target.to_owned()), changed, t4);
+
+        // A target switch is due; a disengaged session never renews.
+        let other = "{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}";
+        assert!(session.write_due(other, true, &louder, t4));
+        assert!(session.write_due(target, false, &louder, t4));
+        let off = session.next_blob(false, louder, ft0 + 4_000_000_000);
+        session.record_write(None, off, t4);
+        assert!(!session.write_due(target, false, &louder, t4 + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn disengaging_resets_the_engaged_state_and_keeps_generation_monotonic() {
+        let mut session = ApoSession::default();
+        let t0 = Instant::now();
+        let ft = 134_000_000_000_000_000_u64;
+        let ep = "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}";
+        let params = DspParams::default();
+        let on = session.next_blob(true, params, ft);
+        session.record_write(Some(ep.to_owned()), on, t0);
+        assert!(session.engaged);
+        assert_eq!(session.active_endpoint.as_deref(), Some(ep));
+        let off = session.next_blob(false, params, ft + 10_000);
+        assert_eq!(off.generation, 2);
+        assert!(!off.engaged);
+        assert!(!off.lease_active(ft + 10_000 + 10_001 * 10_000));
+        session.record_write(None, off, t0 + Duration::from_secs(1));
+        assert!(!session.engaged);
+        assert_eq!(session.active_endpoint, None);
+        assert_eq!(session.generation, 2);
+    }
+
+    #[test]
+    fn build_numbers_and_braced_guids_parse_as_the_probe_needs() {
+        assert_eq!(
+            parse_build_number(&RegValue::Sz(" 26300 ".to_owned())),
+            Some(26_300)
+        );
+        assert_eq!(parse_build_number(&RegValue::Dword(22_000)), Some(22_000));
+        assert_eq!(parse_build_number(&RegValue::Sz("abc".to_owned())), None);
+        assert_eq!(parse_build_number(&RegValue::Qword(1)), None);
+        assert!(is_braced_guid(CLSID_RENDER_APO));
+        assert!(is_braced_guid(&CLSID_RENDER_APO.to_lowercase()));
+        assert!(!is_braced_guid("{62dc1a93-ae24-464c-a43e-452f824c425}"));
+        assert!(!is_braced_guid("{..\\..\\somewhere-else------------}"));
+        assert!(!is_braced_guid("62dc1a93-ae24-464c-a43e-452f824c42500"));
+    }
+
+    #[test]
+    fn registry_string_lists_round_trip_and_strip_only_our_clsid() {
+        let vendor = "{62dc1a93-ae24-464c-a43e-452f824c4250}".to_owned();
+        let list = vec![CLSID_RENDER_APO.to_owned(), vendor.clone()];
+        let bytes = encode_reg_strings(REG_MULTI_SZ, &list).expect("multisz");
+        assert_eq!(parse_reg_strings(REG_MULTI_SZ, &bytes), Some(list.clone()));
+        let remaining = strip_clsid(list);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0], vendor);
+        let encoded = encode_reg_strings(REG_MULTI_SZ, &remaining).expect("multisz");
+        assert_eq!(
+            parse_reg_strings(REG_MULTI_SZ, &encoded),
+            Some(remaining.clone())
+        );
+        let only_ours = strip_clsid(vec![CLSID_RENDER_APO.to_owned()]);
+        assert!(only_ours.is_empty());
+        let sz = encode_reg_strings(REG_SZ, std::slice::from_ref(&vendor)).expect("sz");
+        assert_eq!(parse_reg_strings(REG_SZ, &sz), Some(vec![vendor]));
+        assert_eq!(parse_reg_strings(REG_DWORD, &[1, 0, 0, 0]), None);
+    }
+
+    #[test]
+    fn disengage_blob_is_a_valid_unengaged_v1_blob() {
+        let ft = 134_000_000_000_000_000_u64;
+        let blob = disengage_blob(ft);
+        let bytes = encode_apo_blob(&blob);
+        let decoded = crossfx_core::apo::decode_apo_blob(&bytes).expect("decodes");
+        assert!(!decoded.engaged);
+        assert_eq!(decoded.generation, 1);
+        assert_eq!(decoded.renewed_at, ft);
+        assert_eq!(decoded.lease_ms, APO_LEASE_MS);
+        assert!(!decoded.effective_engaged(ft));
+    }
+
+    #[test]
+    fn only_hardware_render_endpoints_that_are_not_virtual_or_fxsound_are_eligible() {
+        assert!(is_eligible_endpoint(&speakers()));
+        assert!(!is_eligible_endpoint(&fxsound()));
+        let mut input = speakers();
+        input.direction = DeviceDirection::Input;
+        assert!(!is_eligible_endpoint(&input));
+        let mut virtual_cable_on_usb = endpoint(
+            "{0.0.0.00000000}.{deadbeef}",
+            OUT,
+            "CABLE Input (VB-Audio Virtual Cable)",
+            "CABLE Input",
+            "VB-Audio Virtual Cable",
+        );
+        virtual_cable_on_usb.enumerator = "USB".to_owned();
+        assert!(
+            is_eligible_endpoint(&virtual_cable_on_usb),
+            "on a hardware bus the names are the device's say-so; virtual_kind is None"
+        );
+        let mut no_bus = speakers();
+        no_bus.enumerator.clear();
+        assert!(!is_eligible_endpoint(&no_bus), "unknown bus fails closed");
+        let mut root = speakers();
+        root.enumerator = "ROOT".to_owned();
+        assert!(!is_eligible_endpoint(&root));
+        let mut bluetooth_le = speakers();
+        bluetooth_le.enumerator = "BLUETOOTHLEDEVICE".to_owned();
+        assert!(!is_eligible_endpoint(&bluetooth_le));
+        // A hardware-bus endpoint whose parent devnode is classified as FxSound's driver.
+        let mut fxsound_parent = speakers();
+        fxsound_parent.parent = Some(crate::wasapi::endpoints::Parent {
+            instance_id: r"USB\VID_0000&PID_0000\1".to_owned(),
+            service: Some("FXVAD".to_owned()),
+            hardware_ids: Vec::new(),
+            compatible_ids: Vec::new(),
+        });
+        assert!(!is_eligible_endpoint(&fxsound_parent));
+    }
+
+    fn good_reg_data() -> EndpointRegData {
+        EndpointRegData {
+            combined_bluetooth: false,
+            has_fx_properties: true,
+            disable_sysfx: FxValue::Absent,
+            effect_pack_active: FxValue::Absent,
+            composite_efx: FxValue::Present(vec![CLSID_RENDER_APO.to_owned()]),
+            single_efx: FxValue::Absent,
+            efx_modes: FxValue::Present(vec![crossfx_core::apo::MODE_DEFAULT.to_owned()]),
+            context_key: true,
+        }
+    }
+
+    #[test]
+    fn helper_eligibility_rules_exclude_combined_bluetooth_missing_fx_and_bad_lists() {
+        let ep = speakers();
+        let mut machine = |_: &str| false;
+        let state = probe_endpoint(&ep, &good_reg_data(), &mut machine).expect("eligible");
+        assert!(state.lists_clsid && state.context);
+        assert!(!state.enhancements_off && !state.effect_pack);
+
+        let mut combined = good_reg_data();
+        combined.combined_bluetooth = true;
+        assert!(probe_endpoint(&ep, &combined, &mut machine).is_none());
+
+        let mut no_fx = good_reg_data();
+        no_fx.has_fx_properties = false;
+        assert!(probe_endpoint(&ep, &no_fx, &mut machine).is_none());
+
+        // Malformed list type.
+        let mut malformed = good_reg_data();
+        malformed.composite_efx = FxValue::Malformed;
+        assert!(probe_endpoint(&ep, &malformed, &mut machine).is_none());
+
+        // Modes list without DEFAULT.
+        let mut no_default = good_reg_data();
+        no_default.efx_modes =
+            FxValue::Present(vec!["{4780004e-7133-41d8-8c74-660dadd2c0ee}".to_owned()]);
+        assert!(probe_endpoint(&ep, &no_default, &mut machine).is_none());
+
+        // Vendor composite without a modes list.
+        let mut vendor_no_modes = good_reg_data();
+        vendor_no_modes.composite_efx = FxValue::Present(vec![
+            CLSID_RENDER_APO.to_owned(),
+            "{62dc1a93-ae24-464c-a43e-452f824c4250}".to_owned(),
+        ]);
+        vendor_no_modes.efx_modes = FxValue::Absent;
+        assert!(probe_endpoint(&ep, &vendor_no_modes, &mut machine).is_none());
+
+        // Single-only list with an unregistered vendor fails the copy bound; a registered one
+        // passes (and is not "listed" until we write the composite).
+        let vendor = "{62dc1a93-ae24-464c-a43e-452f824c4250}".to_owned();
+        let mut single_only = good_reg_data();
+        single_only.composite_efx = FxValue::Absent;
+        single_only.single_efx = FxValue::Present(vec![vendor.clone()]);
+        single_only.efx_modes = FxValue::Absent;
+        let mut none_registered = |_: &str| false;
+        assert!(probe_endpoint(&ep, &single_only, &mut none_registered).is_none());
+        let mut all_registered = |cls: &str| cls == vendor;
+        let state = probe_endpoint(&ep, &single_only, &mut all_registered).expect("copy bound ok");
+        assert!(!state.lists_clsid);
+    }
+
+    #[test]
+    fn disable_sysfx_falls_back_to_endpoint_properties_and_states_are_reported() {
+        let dword = |value: u32| -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, u32> {
+            Ok(Some((REG_DWORD, value.to_le_bytes().to_vec())))
+        };
+        // Absent in FxProperties, 1 in Properties -> enhancements off.
+        assert_eq!(read_disable_sysfx(Ok(None), dword(1)), FxValue::Present(1));
+        // Present in FxProperties wins over Properties.
+        assert_eq!(read_disable_sysfx(dword(0), dword(1)), FxValue::Present(0));
+        // Wrong type is malformed; read errors fail closed.
+        assert_eq!(
+            read_disable_sysfx(Ok(Some((REG_SZ, Vec::new()))), Ok(None)),
+            FxValue::Malformed
+        );
+        assert_eq!(read_disable_sysfx(Err(5), Ok(None)), FxValue::Malformed);
+
+        let ep = speakers();
+        let mut machine = |_: &str| false;
+        let mut disabled = good_reg_data();
+        disabled.disable_sysfx = FxValue::Present(1);
+        let state = probe_endpoint(&ep, &disabled, &mut machine).expect("state counted");
+        assert!(state.enhancements_off && !state.effect_pack && !state.lists_clsid);
+
+        let mut pack = good_reg_data();
+        pack.effect_pack_active = FxValue::Present(true);
+        let state = probe_endpoint(&ep, &pack, &mut machine).expect("state counted");
+        assert!(state.effect_pack && !state.enhancements_off && !state.lists_clsid);
+
+        // Effect pack: name present + enabled 1 -> active; name present + enabled absent -> off;
+        // name absent -> absent; wrong type -> malformed.
+        let name_present = Ok(Some((
+            REG_SZ,
+            "Pack".encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        )));
+        assert_eq!(
+            read_effect_pack(name_present.clone(), dword(1)),
+            FxValue::Present(true)
+        );
+        assert_eq!(
+            read_effect_pack(name_present.clone(), Ok(None)),
+            FxValue::Present(false)
+        );
+        assert_eq!(read_effect_pack(Ok(None), dword(1)), FxValue::Absent);
+        assert_eq!(
+            read_effect_pack(name_present, Ok(Some((REG_SZ, Vec::new())))),
+            FxValue::Malformed
+        );
+    }
+}

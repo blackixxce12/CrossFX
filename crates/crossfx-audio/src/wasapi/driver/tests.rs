@@ -119,6 +119,7 @@ fn crossfx_s_devnode_is_entry_3_and_its_endpoints_are_its_own() {
         &endpoints,
         &scan(vec![our_devnode(), their_devnode()], setup_install()),
         no_one_holds,
+        ApoFacts::default(),
     );
     assert_eq!(
         facts.mode.crossfx_driver.devnode,
@@ -141,6 +142,7 @@ fn without_the_record_and_tag_no_devnode_is_crossfx_s() {
         &endpoints,
         &scan(vec![retagged], InstallFacts::default()),
         no_one_holds,
+        ApoFacts::default(),
     );
     assert_eq!(facts.mode.crossfx_driver.devnode, None);
     assert_eq!(facts.mode.other_driver, Some(DriverState::Working));
@@ -152,6 +154,7 @@ fn without_the_record_and_tag_no_devnode_is_crossfx_s() {
         &endpoints,
         &scan(vec![unreadable], setup_install()),
         no_one_holds,
+        ApoFacts::default(),
     );
     assert_eq!(facts.owned, [our_fxsound().id]);
 }
@@ -194,6 +197,7 @@ fn a_devnode_s_problem_code_and_its_disabled_endpoint_are_its_state() {
             &[speakers()],
             &scan(vec![devnode], setup_install()),
             no_one_holds,
+            ApoFacts::default(),
         );
         assert_eq!(facts.mode.crossfx_driver.devnode, state, "{problem:?}");
         assert_eq!(
@@ -208,6 +212,7 @@ fn a_devnode_s_problem_code_and_its_disabled_endpoint_are_its_state() {
         &[speakers()],
         &scan(vec![our_devnode()], setup_install()),
         no_one_holds,
+        ApoFacts::default(),
     );
     assert_eq!(
         facts.mode.crossfx_driver.devnode,
@@ -236,6 +241,7 @@ fn a_devnode_s_problem_code_and_its_disabled_endpoint_are_its_state() {
             &[speakers()],
             &scan(vec![our_devnode()], install.clone()),
             no_one_holds,
+            ApoFacts::default(),
         );
         let reason = facts.mode.reason(Entry::FxsoundCrossfx);
         // Without the record the devnode is CrossFX's by its tag alone.
@@ -259,6 +265,7 @@ fn a_broken_crossfx_devnode_s_endpoint_is_never_entry_4_s() {
         &endpoints,
         &scan(vec![broken, their_devnode()], setup_install()),
         no_one_holds,
+        ApoFacts::default(),
     );
     assert_eq!(
         facts.mode.crossfx_driver.devnode,
@@ -284,6 +291,7 @@ fn a_broken_crossfx_devnode_s_endpoint_is_never_entry_4_s() {
         &endpoints,
         &scan(vec![broken], setup_install()),
         no_one_holds,
+        ApoFacts::default(),
     );
     let kinds = crate::wasapi::endpoints::OutputKinds::OtherDriver(&facts.ours);
     let plan = crate::wasapi::endpoints::plan(&endpoints, kinds, true, None, |_| false);
@@ -297,6 +305,7 @@ fn a_devnode_another_session_holds_works_but_is_not_free() {
         &endpoints,
         &scan(vec![our_devnode()], setup_install()),
         |instance| instance == OURS,
+        ApoFacts::default(),
     );
     assert_eq!(
         facts.mode.crossfx_driver.devnode,
@@ -314,7 +323,12 @@ fn a_devnode_another_session_holds_works_but_is_not_free() {
 #[test]
 fn an_endpoint_known_by_its_names_alone_is_another_program_s() {
     let endpoints = [speakers(), fxsound()];
-    let facts = super::facts(&endpoints, &Scan::default(), no_one_holds);
+    let facts = super::facts(
+        &endpoints,
+        &Scan::default(),
+        no_one_holds,
+        ApoFacts::default(),
+    );
     assert_eq!(facts.mode.crossfx_driver.devnode, None);
     assert_eq!(facts.mode.other_driver, Some(DriverState::Working));
     assert!(facts.owned.is_empty());
@@ -325,7 +339,12 @@ fn an_endpoint_known_by_its_names_alone_is_another_program_s() {
     );
     let [cable_in, cable_out] = cable();
     let endpoints = [speakers(), cable_in, cable_out];
-    let facts = super::facts(&endpoints, &Scan::default(), no_one_holds);
+    let facts = super::facts(
+        &endpoints,
+        &Scan::default(),
+        no_one_holds,
+        ApoFacts::default(),
+    );
     assert!(facts.mode.cable);
     assert_eq!(facts.mode.other_driver, None);
 }
@@ -377,13 +396,23 @@ fn the_bound_service_decides_before_the_names() {
 #[test]
 fn the_same_devnode_under_a_new_endpoint_id_is_still_crossfx_s() {
     let scan = scan(vec![our_devnode()], setup_install());
-    let before = super::facts(&[speakers(), our_fxsound()], &scan, no_one_holds);
+    let before = super::facts(
+        &[speakers(), our_fxsound()],
+        &scan,
+        no_one_holds,
+        ApoFacts::default(),
+    );
     let recreated = fxsound_on(
         "{0.0.0.00000000}.{c0ffee09}",
         "FxSound Speakers (FxSound Audio Enhancer)",
         OURS,
     );
-    let after = super::facts(&[speakers(), recreated.clone()], &scan, no_one_holds);
+    let after = super::facts(
+        &[speakers(), recreated.clone()],
+        &scan,
+        no_one_holds,
+        ApoFacts::default(),
+    );
     assert_eq!(before.owned, [our_fxsound().id]);
     assert_eq!(after.owned, [recreated.id]);
     assert_eq!(after.mode, before.mode);
@@ -445,6 +474,7 @@ fn the_install_s_facts_are_entry_3_s() {
             &[speakers()],
             &scan(Vec::new(), install.clone()),
             no_one_holds,
+            ApoFacts::default(),
         );
         assert_eq!(
             facts.mode.reason(Entry::FxsoundCrossfx),
@@ -463,6 +493,7 @@ fn the_install_s_facts_are_entry_3_s() {
         &[speakers()],
         &scan(Vec::new(), pending.clone()),
         no_one_holds,
+        ApoFacts::default(),
     );
     assert!(facts.mode.crossfx_driver.restart_pending);
     assert_eq!(facts.mode.crossfx_driver.install_failed, None);
@@ -470,7 +501,12 @@ fn the_install_s_facts_are_entry_3_s() {
         boot: Some(written + 10),
         ..pending
     };
-    let facts = super::facts(&[speakers()], &scan(Vec::new(), booted), no_one_holds);
+    let facts = super::facts(
+        &[speakers()],
+        &scan(Vec::new(), booted),
+        no_one_holds,
+        ApoFacts::default(),
+    );
     assert!(!facts.mode.crossfx_driver.restart_pending);
 }
 
@@ -488,12 +524,14 @@ fn of_two_devnodes_of_one_entry_the_working_one_counts() {
             InstallFacts::default(),
         ),
         no_one_holds,
+        ApoFacts::default(),
     );
     assert_eq!(facts.mode.other_driver, Some(DriverState::Working));
     let facts = super::facts(
         &[speakers()],
         &scan(vec![broken], InstallFacts::default()),
         no_one_holds,
+        ApoFacts::default(),
     );
     assert_eq!(facts.mode.other_driver, Some(DriverState::Problem(52)));
 }

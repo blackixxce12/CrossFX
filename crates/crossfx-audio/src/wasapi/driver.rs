@@ -26,7 +26,7 @@
 //! installed" (§3.2 item 8).
 
 use crossfx_core::DeviceDirection;
-use crossfx_core::audio_mode::{CrossfxDriverFacts, DriverState, Edition, ModeFacts};
+use crossfx_core::audio_mode::{ApoFacts, CrossfxDriverFacts, DriverState, Edition, ModeFacts};
 use crossfx_core::fxvad::{self, DriverKind, Ownership};
 
 use super::endpoints::{Endpoint, VirtualKind};
@@ -95,7 +95,7 @@ impl Scan {
 /// owns (entry 3's; every other FxSound endpoint is entry 4's).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct DriverFacts {
-    /// The resolver's facts: entry 3's and entry 4's, the cable's. The APO's are `NotShipped`.
+    /// The resolver's facts: entry 3's and entry 4's, the cable's and the APO's (rev 4 R4-D42).
     pub(crate) mode: ModeFacts,
     /// The active playback endpoints on the devnode CrossFX owns while it works: what entry 3's
     /// lane may stand on.
@@ -182,6 +182,7 @@ pub(crate) fn facts(
     endpoints: &[Endpoint],
     scan: &Scan,
     held: impl Fn(&str) -> bool,
+    apo: ApoFacts,
 ) -> DriverFacts {
     let mut crossfx: Option<DriverState> = None;
     let mut other: Option<DriverState> = None;
@@ -237,6 +238,7 @@ pub(crate) fn facts(
     owned.dedup();
     let install = &scan.install;
     let mode = ModeFacts {
+        apo,
         crossfx_driver: CrossfxDriverFacts {
             devnode: crossfx,
             original_installed: install.original_installed,
@@ -272,7 +274,8 @@ pub(crate) fn facts(
                 && endpoint.virtual_kind().is_some_and(VirtualKind::is_cable)
         }),
         microphone_cables: super::endpoints::microphone_cables(endpoints),
-        ..ModeFacts::default()
+        // The APO facts carry the console rule themselves; the two stay equal by construction.
+        outside_console: apo.outside_console,
     };
     DriverFacts {
         mode,

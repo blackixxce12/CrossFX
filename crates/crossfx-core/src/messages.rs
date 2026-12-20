@@ -1153,6 +1153,13 @@ pub enum UiToAudio {
     /// ([`crate::browsers`]), or stop looking: asked while no browser script says anything.
     /// Answered with [`AudioToUi::BrowserAudible`], the first look's answer whatever it is.
     WatchBrowsers(bool),
+    /// Read the APO facts again (Windows only; rev 4 R4-D42): sent after the helper
+    /// `crossfx-apo-setup.exe` ran (set-up, repair, remove, "Start now…") or after a failed load
+    /// was repaired. Clears the engine's own load-failure verdict, reads the endpoints and the
+    /// APO's facts again and resolves the sound mode; answered with [`AudioToUi::AudioMode`]
+    /// when the resolution changed and [`AudioToUi::ApoStatus`] when the status did. Linux takes
+    /// it and ignores it.
+    RefreshApo,
 }
 
 /// Control-thread notifications for the GUI.
@@ -1299,6 +1306,11 @@ pub enum AudioToUi {
     /// lanes stand on ([`crate::enhancers`]; Windows only). Sent whenever either changes, and when a
     /// read that was asked for is back.
     DeviceEffects(crate::enhancers::DeviceEffects),
+    /// The Windows 11 APO mode's live status (rev 4 R4-D39/D42; Windows only): the effect's latest
+    /// heartbeat, whether it is fresh and Processing (the load evidence), whether CrossFX has it
+    /// engaged, the endpoint it targets and the engine's load verdict. Sent when it changes —
+    /// at most about once a second while the heartbeat renews — and once when the APO is left.
+    ApoStatus(crate::apo::ApoStatusSnapshot),
 }
 
 /// How a stand-aside for a program the user let process the FxSound device's sound ended by

@@ -14,7 +14,7 @@ use super::endpoints::tests::{
 use super::format::StreamFormat;
 use super::ring::Targets;
 use super::*;
-use crate::lane_dsp::tests::lanes_for_tests;
+use crate::lane_dsp::tests::lanes_with_everything_for_tests;
 use crossfx_core::audio_mode::{Entry, Reason, Resolution, Unavailable};
 
 /// Everything the engine asked of the fake system, in order.
@@ -54,6 +54,10 @@ mod original_runs;
 
 // A device that vanishes, at sleep or with its monitor, and comes back; the first start's guess.
 mod returns;
+
+// The Windows 11 APO mode (rev 4): engagement, lease renewal, heartbeat, watchdog, handover and
+// the real target endpoint.
+mod apo_mode;
 
 /// A real device that is muted or at 0 %, and the devices' effects.
 mod silent;
@@ -163,6 +167,20 @@ struct Fake {
     effects_answer: Waited<EffectFacts>,
     /// The endpoints the engine played silence into, for the calibration's test sound.
     silences: Vec<String>,
+    /// The canned APO facts probe.
+    apo_probe: apo::ApoProbe,
+    /// Blob writes the engine made, in order: the endpoint and the decoded blob.
+    apo_writes: Vec<(String, crossfx_core::apo::ApoControlBlob)>,
+    /// Heartbeats the CAPX `Volatile` store answers per endpoint.
+    apo_heartbeats: HashMap<String, crossfx_core::apo::ApoHeartbeat>,
+    /// Meters the CAPX `Volatile` store answers per endpoint.
+    apo_meters: HashMap<String, crossfx_core::apo::ApoMeters>,
+    /// Path U removals asked of the fake.
+    apo_removed_clsid: Vec<String>,
+    /// When set, every APO blob write fails with this message.
+    apo_write_error: Option<String>,
+    /// The fake wall clock as a UTC FILETIME.
+    filetime: u64,
 }
 
 /// What a fake hand-over mutex does when taken.
@@ -678,6 +696,42 @@ impl System for Fake {
         mixer.moment(levels);
         true
     }
+
+    fn apo_facts(&mut self, _: &[Endpoint], _: &driver::Scan, console: bool) -> apo::ApoProbe {
+        let mut probe = self.apo_probe.clone();
+        probe.facts.outside_console = !console;
+        probe
+    }
+
+    fn write_apo_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String> {
+        if let Some(error) = &self.apo_write_error {
+            return Err(error.clone());
+        }
+        let blob = crossfx_core::apo::decode_apo_blob(bytes)
+            .ok_or_else(|| "not a control blob".to_owned())?;
+        self.apo_writes.push((endpoint_id.to_owned(), blob));
+        Ok(())
+    }
+
+    fn read_apo_heartbeat(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoHeartbeat> {
+        self.apo_heartbeats.get(endpoint_id).copied()
+    }
+
+    fn read_apo_meters(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoMeters> {
+        self.apo_meters.get(endpoint_id).copied()
+    }
+
+    fn remove_our_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
+        self.apo_removed_clsid.push(endpoint_id.to_owned());
+        self.apo_probe.listed.retain(|id| id != endpoint_id);
+        self.apo_probe.registered.retain(|id| id != endpoint_id);
+        self.apo_probe.facts.registered = !self.apo_probe.registered.is_empty();
+        true
+    }
+
+    fn now_filetime(&mut self) -> u64 {
+        self.filetime
+    }
 }
 
 /// An engine on a [`Fake`], the GUI's end of its notifications, and a clock the test moves.
@@ -687,6 +741,12 @@ struct Harness {
     now: Instant,
     log: Arc<std::sync::Mutex<Vec<Did>>>,
     events: PerDirection<Receiver<DspEvent>>,
+    /// The writing end of the output lane's parameters, for a test that changes them.
+    params: triple_buffer::Input<DspParams>,
+    /// The sending ends of the lanes' DSP event queues, for a test that delivers events.
+    dsp_events: PerDirection<Sender<DspEvent>>,
+    /// The reading ends of the lanes' meters buffers.
+    meters: PerDirection<triple_buffer::Output<Meters>>,
 }
 
 fn all_roles(id: &str) -> Defaults {
@@ -812,9 +872,16 @@ fn harness_kept(
         effects_wanted: Vec::new(),
         effects_answer: Waited::Pending,
         silences: Vec::new(),
+        apo_probe: apo::ApoProbe::default(),
+        apo_writes: Vec::new(),
+        apo_heartbeats: HashMap::new(),
+        apo_meters: HashMap::new(),
+        apo_removed_clsid: Vec::new(),
+        apo_write_error: None,
+        filetime: 134_000_000_000_000_000,
     };
     let (ui_tx, ui) = crossbeam_channel::unbounded();
-    let (dsp, handover) = lanes_for_tests();
+    let (dsp, handover, params, dsp_events, meters) = lanes_with_everything_for_tests();
     let (lane_events, events) =
         PerDirection::from_fn(|_| crossbeam_channel::bounded(EVENT_QUEUE_LEN)).unzip();
     Harness {
@@ -823,6 +890,9 @@ fn harness_kept(
         now: Instant::now(),
         log,
         events,
+        params,
+        dsp_events,
+        meters,
     }
 }
 
@@ -889,6 +959,8 @@ impl Harness {
 
     fn tick(&mut self, by: Duration) {
         self.now += by;
+        let ticks = u64::try_from(by.as_nanos() / 100).unwrap_or(u64::MAX);
+        self.fake().filetime = self.fake().filetime.saturating_add(ticks);
         self.engine.tick(self.now);
     }
 
@@ -6184,7 +6256,8 @@ fn auto_stands_on_fxsound_s_driver_before_the_cable_as_1_0_did_and_says_so() {
     assert!(resolution.status(Entry::Cable).available());
     assert_eq!(
         resolution.status(Entry::Apo).reason,
-        Some(Reason::InDevelopment)
+        Some(Reason::Windows10),
+        "the fake host reports no Windows 11 APO facts"
     );
     assert!(!resolution.apo_offer);
     // Nothing changed: not told again.
@@ -6289,7 +6362,7 @@ fn an_explicit_apo_runs_as_auto_and_says_it_is_in_development() {
         resolution.unavailable,
         Some(Unavailable {
             entry: Entry::Apo,
-            reason: Reason::InDevelopment,
+            reason: Reason::Windows10,
         })
     );
 }

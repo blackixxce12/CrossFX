@@ -239,6 +239,12 @@ pub use locale::{node_description, sink_description, source_description};
 /// (`wasapi::probe::ModeProbe`).
 #[cfg(windows)]
 pub use wasapi::ModeProbe;
+/// The crash guard's APO duty (rev 4 R4-D40): write a disengaged blob to every active render
+/// endpoint that lists CrossFX's APO CLSID or has its context key, through the CAPX `User` store.
+/// Returns `true` when every write succeeded (and when there was nothing to write); joins COM on a
+/// thread of its own and is safe to call from the guard without an apartment.
+#[cfg(windows)]
+pub use wasapi::disengage_apo_all_registered;
 /// What the crash guard (`crossfx.exe --guard <pid>`) asks of the audio side: whether a run left a
 /// claim in the record, whether the original FxSound runs, and the start-up repair of the defaults
 /// run once (`wasapi::guard`; the driver design §4.8).

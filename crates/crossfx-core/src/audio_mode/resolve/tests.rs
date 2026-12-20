@@ -7,7 +7,7 @@ use super::*;
 /// entry but the APO can run.
 fn everything() -> ModeFacts {
     ModeFacts {
-        apo: ApoFacts::NotShipped,
+        apo: ApoFacts::default(),
         crossfx_driver: CrossfxDriverFacts {
             devnode: Some(DriverState::Working),
             edition: Edition::Setup,
@@ -103,7 +103,7 @@ fn auto_takes_crossfx_s_driver_then_another_then_the_cable_then_nothing() {
 }
 
 #[test]
-fn the_apo_is_shown_in_development_and_never_available_never_offered() {
+fn an_unshipped_apo_is_never_available_never_offered() {
     for facts in every_row() {
         for chosen in AudioMode::KNOWN {
             let resolution = resolve(&chosen, &facts);
@@ -111,9 +111,9 @@ fn the_apo_is_shown_in_development_and_never_available_never_offered() {
                 resolution.status(Entry::Apo),
                 EntryStatus {
                     entry: Entry::Apo,
-                    reason: Some(Reason::InDevelopment),
+                    reason: Some(Reason::NotInThisVersion),
                 },
-                "entry 1 reads in_development first, whatever else holds"
+                "an unshipped build reads not_in_this_version first"
             );
             assert!(!resolution.status(Entry::Apo).available());
             assert_ne!(
@@ -121,7 +121,10 @@ fn the_apo_is_shown_in_development_and_never_available_never_offered() {
                 Some(Entry::Apo),
                 "{chosen} on {facts:?}"
             );
-            assert!(!resolution.apo_offer, "apo_offer never holds in 1.1.0");
+            assert!(
+                !resolution.apo_offer,
+                "apo_offer never holds without shipping"
+            );
         }
     }
 }
@@ -135,11 +138,420 @@ fn an_explicit_apo_runs_as_auto_without_it_with_n7_and_stays_chosen() {
             resolution.unavailable,
             Some(Unavailable {
                 entry: Entry::Apo,
-                reason: Reason::InDevelopment,
+                reason: Reason::NotInThisVersion,
             })
         );
         assert_eq!(resolution.chosen, AudioMode::Apo, "the choice stays saved");
     }
+}
+
+/// Usable APO facts: shipped, Windows 11 x64 setup install, console session, one eligible
+/// registered endpoint, default-on set, no load failure.
+fn usable_apo() -> ApoFacts {
+    ApoFacts {
+        shipped: true,
+        windows_11: true,
+        arm64: false,
+        installed: true,
+        smart_app_control: false,
+        outside_console: false,
+        eligible_endpoints: 1,
+        registered: true,
+        enhancements_off: false,
+        effect_pack: false,
+        removed_by_user: false,
+        restart_pending: false,
+        load_failed: false,
+        default_on: true,
+    }
+}
+
+#[test]
+fn apo_reasons_follow_the_rev4_order_first_row_wins() {
+    // Each row is set on top of all the ones after it: the first applicable row must win.
+    let base = ApoFacts {
+        shipped: false,
+        windows_11: false,
+        arm64: true,
+        installed: false,
+        smart_app_control: true,
+        outside_console: true,
+        eligible_endpoints: 0,
+        registered: false,
+        enhancements_off: true,
+        effect_pack: true,
+        removed_by_user: true,
+        restart_pending: true,
+        load_failed: true,
+        default_on: false,
+    };
+    let rows: [(ApoFacts, Option<Reason>); 12] = [
+        (base, Some(Reason::NotInThisVersion)),
+        (
+            ApoFacts {
+                shipped: true,
+                ..base
+            },
+            Some(Reason::Windows10),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                ..base
+            },
+            Some(Reason::Arm64),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                ..base
+            },
+            Some(Reason::ZipEdition),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                ..base
+            },
+            Some(Reason::SmartAppControl),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                smart_app_control: false,
+                ..base
+            },
+            Some(Reason::OtherSession),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                smart_app_control: false,
+                outside_console: false,
+                ..base
+            },
+            Some(Reason::NoEligibleDevice),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                smart_app_control: false,
+                outside_console: false,
+                eligible_endpoints: 2,
+                ..base
+            },
+            Some(Reason::EnhancementsDisabled),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                smart_app_control: false,
+                outside_console: false,
+                eligible_endpoints: 2,
+                enhancements_off: false,
+                ..base
+            },
+            Some(Reason::EffectPack),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                smart_app_control: false,
+                outside_console: false,
+                eligible_endpoints: 2,
+                enhancements_off: false,
+                effect_pack: false,
+                ..base
+            },
+            Some(Reason::ApoNotLoaded),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                smart_app_control: false,
+                outside_console: false,
+                eligible_endpoints: 2,
+                enhancements_off: false,
+                effect_pack: false,
+                load_failed: false,
+                ..base
+            },
+            Some(Reason::ApoNotSetUp),
+        ),
+        (
+            ApoFacts {
+                shipped: true,
+                windows_11: true,
+                arm64: false,
+                installed: true,
+                smart_app_control: false,
+                outside_console: false,
+                eligible_endpoints: 2,
+                enhancements_off: false,
+                effect_pack: false,
+                load_failed: false,
+                registered: true,
+                removed_by_user: false,
+                ..base
+            },
+            Some(Reason::RestartPending),
+        ),
+    ];
+    for (facts, expected) in rows {
+        assert_eq!(facts.reason(), expected, "{facts:?}");
+    }
+    let usable = usable_apo();
+    assert_eq!(usable.reason(), None);
+    // removed_by_user alone gives not_set_up.
+    assert_eq!(
+        ApoFacts {
+            removed_by_user: true,
+            ..usable
+        }
+        .reason(),
+        Some(Reason::ApoNotSetUp)
+    );
+    // The negative load verdict wins over a just-removed registration (path U, SEC-1).
+    assert_eq!(
+        ApoFacts {
+            registered: false,
+            removed_by_user: false,
+            load_failed: true,
+            ..usable
+        }
+        .reason(),
+        Some(Reason::ApoNotLoaded)
+    );
+    // A shipped, usable host with default_on false is still usable explicitly.
+    assert_eq!(
+        ApoFacts {
+            default_on: false,
+            ..usable
+        }
+        .reason(),
+        None
+    );
+}
+
+#[test]
+fn apo_default_on_and_can_install_and_offer_predicates() {
+    let usable = usable_apo();
+    assert!(usable.on_by_default());
+    assert!(
+        !ApoFacts {
+            default_on: false,
+            ..usable
+        }
+        .on_by_default()
+    );
+    assert!(
+        !ApoFacts {
+            load_failed: true,
+            ..usable
+        }
+        .on_by_default()
+    );
+    // can_install ignores registration/removal/restart/load.
+    assert!(usable.can_install());
+    for facts in [
+        ApoFacts {
+            registered: false,
+            ..usable
+        },
+        ApoFacts {
+            removed_by_user: true,
+            ..usable
+        },
+        ApoFacts {
+            restart_pending: true,
+            ..usable
+        },
+        ApoFacts {
+            load_failed: true,
+            ..usable
+        },
+        ApoFacts {
+            shipped: false,
+            ..usable
+        },
+    ] {
+        assert!(facts.can_install(), "{facts:?}");
+    }
+    for facts in [
+        ApoFacts {
+            windows_11: false,
+            ..usable
+        },
+        ApoFacts {
+            arm64: true,
+            ..usable
+        },
+        ApoFacts {
+            installed: false,
+            ..usable
+        },
+        ApoFacts {
+            smart_app_control: true,
+            ..usable
+        },
+        ApoFacts {
+            outside_console: true,
+            ..usable
+        },
+        ApoFacts {
+            eligible_endpoints: 0,
+            ..usable
+        },
+        ApoFacts {
+            enhancements_off: true,
+            ..usable
+        },
+        ApoFacts {
+            effect_pack: true,
+            ..usable
+        },
+    ] {
+        assert!(!facts.can_install(), "{facts:?}");
+    }
+    // offer: can_install && !registered && default_on.
+    assert!(!usable.offer(), "already registered: nothing to offer");
+    let unregistered = ApoFacts {
+        registered: false,
+        ..usable
+    };
+    assert!(unregistered.offer());
+    assert!(
+        !ApoFacts {
+            default_on: false,
+            ..unregistered
+        }
+        .offer()
+    );
+    assert!(
+        !ApoFacts {
+            enhancements_off: true,
+            ..unregistered
+        }
+        .offer()
+    );
+    // Resolution.apo_offer carries it; the unregistered APO itself cannot run yet.
+    let mut facts = without_crossfx_driver(without_other_driver(without_cable(everything())));
+    facts.apo = unregistered;
+    let resolution = resolve(&AudioMode::Auto, &facts);
+    assert!(resolution.apo_offer);
+    assert_eq!(resolution.effective, None);
+    assert_eq!(
+        resolution.status(Entry::Apo).reason,
+        Some(Reason::ApoNotSetUp)
+    );
+}
+
+#[test]
+fn auto_prefers_drivers_then_apo_then_cable_and_respects_default_on() {
+    let apo = usable_apo();
+    let mut facts = everything();
+    facts.apo = apo;
+    assert_eq!(
+        resolve(&AudioMode::Auto, &facts).effective,
+        Some(Entry::FxsoundCrossfx)
+    );
+    let no_crossfx = without_crossfx_driver(facts);
+    assert_eq!(
+        resolve(&AudioMode::Auto, &no_crossfx).effective,
+        Some(Entry::FxsoundOther)
+    );
+    let no_driver = without_other_driver(no_crossfx);
+    assert!(no_driver.cable);
+    assert_eq!(
+        resolve(&AudioMode::Auto, &no_driver).effective,
+        Some(Entry::Apo),
+        "APO before the cable"
+    );
+    let no_cable = without_cable(no_driver);
+    assert_eq!(
+        resolve(&AudioMode::Auto, &no_cable).effective,
+        Some(Entry::Apo)
+    );
+    // default_on false: auto skips the APO row and takes the cable / none.
+    let mut off = no_cable;
+    off.apo.default_on = false;
+    assert_eq!(resolve(&AudioMode::Auto, &off).effective, None);
+    let mut off_with_cable =
+        without_cable(without_other_driver(without_crossfx_driver(everything())));
+    off_with_cable.cable = true;
+    off_with_cable.apo = ApoFacts {
+        default_on: false,
+        ..apo
+    };
+    assert_eq!(
+        resolve(&AudioMode::Auto, &off_with_cable).effective,
+        Some(Entry::Cable)
+    );
+    // Explicit apo still runs when usable, even with default_on false.
+    let resolution = resolve(&AudioMode::Apo, &off_with_cable);
+    assert_eq!(resolution.effective, Some(Entry::Apo));
+    assert_eq!(resolution.unavailable, None);
+    assert_eq!(resolution.chosen, AudioMode::Apo);
+    // Explicit apo that is unavailable falls back and says why.
+    let mut broken = everything();
+    broken.apo = usable_apo();
+    broken.apo.windows_11 = false;
+    let resolution = resolve(&AudioMode::Apo, &broken);
+    assert_eq!(resolution.effective, Some(Entry::FxsoundCrossfx));
+    assert_eq!(
+        resolution.unavailable,
+        Some(Unavailable {
+            entry: Entry::Apo,
+            reason: Reason::Windows10,
+        })
+    );
+}
+
+#[test]
+fn a9_is_unaffected_by_a_usable_apo() {
+    // A9 compares what 1.0 would have run with the effective entry on the same facts; the APO
+    // row does not change either side.
+    let mut facts = moved_cable_user();
+    facts.apo = usable_apo();
+    let resolution = resolve(&AudioMode::Auto, &facts);
+    assert_eq!(resolution.effective, Some(Entry::FxsoundCrossfx));
+    assert_eq!(
+        a9(&resolution, &facts),
+        A9::Show {
+            now: Entry::FxsoundCrossfx,
+            before: Entry::Cable,
+        }
+    );
+    let mut only_apo = without_crossfx_driver(without_other_driver(without_cable(everything())));
+    only_apo.apo = usable_apo();
+    let resolution = resolve(&AudioMode::Auto, &only_apo);
+    assert_eq!(resolution.effective, Some(Entry::Apo));
+    // 1.0 had nothing to run here (no driver, no cable): no change notice.
+    assert_eq!(a9(&resolution, &only_apo), A9::Checked);
 }
 
 #[test]
@@ -434,6 +846,14 @@ fn a_driver_waiting_for_its_restart_or_without_an_endpoint_is_never_removed_or_n
 fn the_reason_codes_are_the_designs() {
     let codes = [
         (Reason::InDevelopment, "in_development"),
+        (Reason::NotInThisVersion, "not_in_this_version"),
+        (Reason::Windows10, "windows_10"),
+        (Reason::SmartAppControl, "smart_app_control"),
+        (Reason::NoEligibleDevice, "no_eligible_device"),
+        (Reason::EnhancementsDisabled, "enhancements_disabled"),
+        (Reason::EffectPack, "effect_pack"),
+        (Reason::ApoNotSetUp, "not_set_up"),
+        (Reason::ApoNotLoaded, "not_loaded"),
         (Reason::NoCable, "no_cable"),
         (Reason::OriginalInstalled, "original_installed"),
         (Reason::Arm64, "arm64"),
@@ -458,6 +878,34 @@ fn the_reason_codes_are_the_designs() {
     assert_eq!(Reason::InstallFailed(12).number(), Some(12));
     assert_eq!(Reason::ProblemCode(52).number(), Some(52));
     assert_eq!(Reason::NoCable.number(), None);
+    // Every variant is in ALL once, with its label non-empty.
+    assert_eq!(Reason::ALL.len(), 25);
+    for reason in Reason::ALL {
+        assert!(!reason.label().is_empty(), "{reason:?}");
+        assert!(!reason.code().is_empty(), "{reason:?}");
+    }
+    let labels = [
+        (Reason::NotInThisVersion, "Not in this version"),
+        (Reason::Windows10, "Windows 11 only"),
+        (Reason::SmartAppControl, "Blocked by Windows security"),
+        (
+            Reason::NoEligibleDevice,
+            "No device can run CrossFX's effect",
+        ),
+        (
+            Reason::EnhancementsDisabled,
+            "Audio enhancements are off on every device",
+        ),
+        (Reason::EffectPack, "An effect pack of Windows is in use"),
+        (Reason::ApoNotSetUp, "Not set up yet"),
+        (
+            Reason::ApoNotLoaded,
+            "Windows did not load CrossFX's effect",
+        ),
+    ];
+    for (reason, label) in labels {
+        assert_eq!(reason.label(), label);
+    }
 }
 
 // ---- A9 (D34; T-A6's A9 rows) ---------------------------------------------------------------

@@ -237,6 +237,8 @@
 //! Per-application routes are PipeWire's, and their messages are taken and ignored:
 //! [`Engine::control`] says why.
 
+#[allow(unsafe_code)]
+mod apo;
 mod browsers;
 mod coexist;
 #[allow(unsafe_code)]
@@ -277,7 +279,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 use crossfx_core::DeviceDirection;
-use crossfx_core::audio_mode::{self, Resolution};
+use crossfx_core::apo::{ApoHeartbeat, ApoMeters, ApoStatusSnapshot};
+use crossfx_core::audio_mode::{self, ApoFacts, Resolution};
 use crossfx_core::enhancers::EffectFacts;
 use crossfx_core::messages::{AudioToUi, DspEvent, DspParams, InputDspParams, Meters, UiToAudio};
 use crossfx_core::silent_output::{Levels, RealOutput};
@@ -293,6 +296,7 @@ use crate::{
     ONE_HEADSET_ON_BOTH_LANES, ORIGINAL_FXSOUND_RUNNING, START_TIMEOUT, StartOptions,
 };
 
+pub use apo::disengage_apo_all_registered;
 pub use probe::{ModeProbe, OutputLevels, device_effects, endpoint_list, output_levels, probe};
 
 use deadline::Waited;
@@ -662,11 +666,16 @@ fn run(config: Config) {
     // read a fraction of a millisecond), so a few ms of CPU a second while the device stays raised.
     let mut next_look = started + levelling::STRAIGHT_LOOK;
     loop {
-        let due = if engine.looks_straight() {
-            next_tick.min(next_look)
-        } else {
-            next_tick
-        };
+        let now_before = Instant::now();
+        let mut due = next_tick;
+        if engine.looks_straight() {
+            due = due.min(next_look);
+        }
+        if engine.apo_wants_fast_sync() {
+            // The APO control thread owns the lease renewal and parameter writes (R4-D40): it
+            // wakes on its own 33 ms beat while the window may be hidden or stalled.
+            due = due.min(now_before + apo::APO_SYNC_PERIOD);
+        }
         let timeout = due.saturating_duration_since(Instant::now());
         let mut shutdown = false;
         crossbeam_channel::select! {
@@ -871,6 +880,23 @@ pub(crate) trait System {
     /// at most, until the value returned is dropped: what runs the lane for the calibration
     /// window's test sound (`test_sound`). `None` when it could not be started.
     fn play_silence(&mut self, id: &str, longest: Duration) -> Option<Box<dyn std::any::Any>>;
+    /// Read the APO facts, read only (rev 4 R4-D42; [`apo::probe_apo_facts`]).
+    fn apo_facts(
+        &mut self,
+        endpoints: &[Endpoint],
+        scan: &driver::Scan,
+        console: bool,
+    ) -> apo::ApoProbe;
+    /// Write the encoded control blob into the endpoint's CAPX `User` store (PID 2).
+    fn write_apo_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String>;
+    /// Read the heartbeat from the endpoint's CAPX `Volatile` store (PID 3).
+    fn read_apo_heartbeat(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoHeartbeat>;
+    /// Read the post-DSP meters from the endpoint's CAPX `Volatile` store (PID 4).
+    fn read_apo_meters(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoMeters>;
+    /// Path U (SEC-1): remove our CLSID from the endpoint's composite EFX list without elevation.
+    fn remove_our_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool;
+    /// Current UTC FILETIME (100 ns ticks since 1601).
+    fn now_filetime(&mut self) -> u64;
 }
 
 /// Why a far device's loopback could not be opened ([`System::probe_far_end`]).
@@ -1499,6 +1525,35 @@ impl System for Windows {
         test_sound::Silence::start(id, longest)
             .map(|silence| Box::new(silence) as Box<dyn std::any::Any>)
     }
+
+    fn apo_facts(
+        &mut self,
+        endpoints: &[Endpoint],
+        scan: &driver::Scan,
+        console: bool,
+    ) -> apo::ApoProbe {
+        apo::probe_apo_facts(endpoints, &scan.install, console)
+    }
+
+    fn write_apo_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String> {
+        apo::write_apo_blob_with(&self.enumerator, endpoint_id, bytes)
+    }
+
+    fn read_apo_heartbeat(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoHeartbeat> {
+        apo::read_apo_heartbeat_with(&self.enumerator, endpoint_id)
+    }
+
+    fn read_apo_meters(&mut self, endpoint_id: &str) -> Option<crossfx_core::apo::ApoMeters> {
+        apo::read_apo_meters_with(&self.enumerator, endpoint_id)
+    }
+
+    fn remove_our_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
+        apo::remove_our_clsid_from_endpoint(endpoint_id)
+    }
+
+    fn now_filetime(&mut self) -> u64 {
+        apo::now_filetime()
+    }
 }
 
 /// The devnodes: every one the system enumerates and every FxSound endpoint's parent, each
@@ -1745,6 +1800,17 @@ impl Lane {
     }
 }
 
+/// Leaving APO for a lane mode waits for the effect to acknowledge the disengaged blob before
+/// the output lane starts its stream again (TECH-11): a fresh heartbeat with
+/// `applied_generation >= generation` and a state other than Processing, or
+/// [`apo::APO_DISENGAGE_WAIT`] at most.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApoDisengage {
+    since: Instant,
+    generation: u32,
+    endpoints: Vec<String>,
+}
+
 /// What one run of a lane's rules chose, and what it spent choosing it.
 struct Choice {
     selection: Result<Selection, AudioError>,
@@ -1956,6 +2022,42 @@ pub(crate) struct Engine<S: System> {
     microphone_level_stale: bool,
     /// The devices' effects ([`enhancers`]).
     effects: enhancers::Reads,
+    /// The APO facts as last probed, overlaid with the engine's dynamic load verdict.
+    apo_facts: ApoFacts,
+    /// Eligible render endpoints registered for the effect (composite EFX lists our CLSID and the
+    /// context key exists), sorted.
+    apo_registered: Vec<String>,
+    /// Eligible render endpoints listing our CLSID (whether or not the context key exists), sorted.
+    apo_listed: Vec<String>,
+    /// The engine's negative load verdict for this run (path U ran; cleared by `RefreshApo` or a
+    /// fresh Processing heartbeat).
+    apo_load_failed: bool,
+    /// The APO control blob writer's session state.
+    apo_session: apo::ApoSession,
+    /// The APO status last told to the GUI.
+    apo_status_told: Option<ApoStatusSnapshot>,
+    /// When the APO status was last sent (frames at most once a second).
+    apo_status_at: Option<Instant>,
+    /// When the heartbeat and meters were last read from CAPX.
+    apo_last_heartbeat_read: Option<Instant>,
+    apo_last_meter_read: Option<Instant>,
+    /// The latest heartbeat read and its derived flags.
+    apo_last_heartbeat: Option<ApoHeartbeat>,
+    apo_heartbeat_fresh: bool,
+    apo_heartbeat_processing: bool,
+    /// The latest meters read.
+    apo_last_meters: Option<ApoMeters>,
+    /// Since when the APO target has played audio without a fresh Processing heartbeat: the
+    /// negative load verdict's timer (rev 4 R4-D39; SEC-1).
+    apo_playing_without_hb_since: Option<Instant>,
+    /// Retry gate after a failed CAPX write.
+    apo_retry_at: Option<Instant>,
+    /// When the APO facts are probed again periodically.
+    apo_next_probe: Instant,
+    /// The disengage acknowledgement waited for while leaving APO for a lane mode (TECH-11).
+    apo_disengage_pending: Option<ApoDisengage>,
+    /// The current clock, for helpers called without `now`.
+    last_now: Instant,
 }
 
 impl<S: System> Engine<S> {
@@ -2077,6 +2179,24 @@ impl<S: System> Engine<S> {
             microphone: None,
             microphone_level_stale: false,
             effects: enhancers::Reads::default(),
+            apo_facts: ApoFacts::default(),
+            apo_registered: Vec::new(),
+            apo_listed: Vec::new(),
+            apo_load_failed: false,
+            apo_session: apo::ApoSession::default(),
+            apo_status_told: None,
+            apo_status_at: None,
+            apo_last_heartbeat_read: None,
+            apo_last_meter_read: None,
+            apo_last_heartbeat: None,
+            apo_heartbeat_fresh: false,
+            apo_heartbeat_processing: false,
+            apo_last_meters: None,
+            apo_playing_without_hb_since: None,
+            apo_retry_at: None,
+            apo_next_probe: Instant::now(),
+            apo_disengage_pending: None,
+            last_now: Instant::now(),
         };
         for (direction, priority) in [
             (DeviceDirection::Output, &options.output_priority),
@@ -2170,6 +2290,7 @@ impl<S: System> Engine<S> {
     /// for as soon as the first read lists its driver, before any lane's rules run ([`Self::settle`])
     /// — the first device list; the output lane's first stream, when it is on.
     fn start(&mut self, now: Instant) {
+        self.last_now = now;
         // Who this engine is, and where (the driver design §4.5 rule 1, §4.7).
         self.user_sid = self.system.user_sid();
         self.console = self.system.console_session();
@@ -2589,7 +2710,9 @@ impl<S: System> Engine<S> {
     /// way the original's own capture of it shows; otherwise in [`ORIGINAL_FALLBACK`], its start
     /// being seen at once ([`Event::Session`], a default moved onto its driver).
     fn check_original(&mut self, now: Instant) {
-        let running = if self.driver_seen {
+        // In APO mode the original's check is always armed (R4-D40): its device need not be listed
+        // (the effect runs on the real endpoint), and starting FxSound.exe must disengage at once.
+        let running = if self.driver_seen || self.apo_effective() {
             // Whatever has the list read — the beat a session waits for, the fallback's, a default
             // moved onto the driver — answers a session that waits: it is that session's look, and
             // the next one opened waits a beat from it (`Event::Session`).
@@ -2605,7 +2728,7 @@ impl<S: System> Engine<S> {
                 && !self.sessions_watched.contains(&stream.plan().capture)
         });
         self.next_original_check = now
-            + if running.is_some() || unwatched {
+            + if running.is_some() || unwatched || self.apo_effective() {
                 ORIGINAL_EVERY
             } else {
                 ORIGINAL_FALLBACK
@@ -2652,6 +2775,9 @@ impl<S: System> Engine<S> {
             _ => {}
         }
         self.original = running;
+        if self.original.is_some() && (self.apo_session.engaged || self.apo_effective()) {
+            self.disengage_apo(now, "the original FxSound runs");
+        }
         self.lanes.output.needs_rules = self.lanes.output.enabled;
     }
 
@@ -2659,6 +2785,7 @@ impl<S: System> Engine<S> {
 
     /// Act on one control message. Everything but `Shutdown`, which ends the loop in [`run`].
     pub(crate) fn control(&mut self, message: UiToAudio, now: Instant) {
+        self.last_now = now;
         // The app has spoken — the settings' word first (`startup_messages`): a default found on
         // a cable at the start is known by now to be the user's, or Windows'.
         if self.waiting_for_app.take().is_some() {
@@ -2696,6 +2823,10 @@ impl<S: System> Engine<S> {
                 lane.needs_rules = lane.enabled;
                 if !want {
                     self.end_wait(direction);
+                    if direction == DeviceDirection::Output {
+                        // Power off disengages the APO at once (R4-D40; TECH-4).
+                        self.disengage_apo(now, "the power is off");
+                    }
                     // Now, and on a lane that is off too: whatever it holds goes back.
                     self.stop_lane(direction, Stop::HandBack);
                     let lane = self.lanes.get_mut(direction);
@@ -2802,6 +2933,7 @@ impl<S: System> Engine<S> {
             UiToAudio::ReadDeviceEffects(request) => self.effects.asked(request, now),
             UiToAudio::LevelOutput(device) => self.level_output(&device, now),
             UiToAudio::StopLevelling(device) => self.stop_levelling(&device, now),
+            UiToAudio::RefreshApo => self.refresh_apo(now),
         }
         // The settings' word is in: the record's `DefaultsBefore` fills the gap it may leave (§3.2
         // item 9, [`first_defaults`]).
@@ -2839,16 +2971,55 @@ impl<S: System> Engine<S> {
 
     /// The facts the sound mode is resolved on, and entry 3's endpoints: the endpoint list and the
     /// driver's scan as last read ([`driver::facts`]: provenance by CrossFX's record and tag, each
-    /// devnode's state, the install's facts). The APO's are `NotShipped`: 1.1.0 has no APO (D33).
+    /// devnode's state, the install's facts) and the APO facts as last probed (rev 4 R4-D42).
     fn driver_facts(&self) -> driver::DriverFacts {
         // The console rule (§4.7, [`coexist`]): outside the console session every devnode's lane is
         // the console user's CrossFX's, and entries 3 and 4 read `other_session`. In the console
         // session none is held: the hand-over mutex never makes it yield.
         let console = self.console;
-        let mut facts = driver::facts(&self.endpoints, &self.scan, |_| !console);
+        let mut apo = self.apo_facts;
+        apo.outside_console = !console;
+        let mut facts = driver::facts(&self.endpoints, &self.scan, |_| !console, apo);
         // What is effective outside the console session decides nothing (A9, `audio_mode::a9`).
         facts.mode.outside_console = !console;
         facts
+    }
+
+    /// Re-read the read-only APO facts (rev 4 R4-D42) and overlay the engine's dynamic verdicts:
+    /// `load_failed` and the console rule. Whether any input of the resolver changed.
+    fn reprobe_apo_facts(&mut self) -> bool {
+        let probe = self
+            .system
+            .apo_facts(&self.endpoints, &self.scan, self.console);
+        let mut facts = probe.facts;
+        facts.shipped = crossfx_core::apo::APO_SHIPPED;
+        facts.default_on = crossfx_core::apo::APO_DEFAULT_ON;
+        facts.outside_console = !self.console;
+        // The engine's own negative verdict, or a registration broken between the endpoints and
+        // the COM/DLL/context keys (our CLSID listed but not usable): negative load evidence.
+        let probe_broken = !facts.registered && !probe.listed.is_empty();
+        facts.load_failed = self.apo_load_failed || probe_broken;
+        let changed = facts != self.apo_facts
+            || probe.registered != self.apo_registered
+            || probe.listed != self.apo_listed;
+        self.apo_facts = facts;
+        self.apo_registered = probe.registered;
+        self.apo_listed = probe.listed;
+        changed
+    }
+
+    /// `RefreshApo` (rev 4 R4-D42): clear the load verdict, read the APO facts again and resolve.
+    fn refresh_apo(&mut self, now: Instant) {
+        self.last_now = now;
+        self.apo_load_failed = false;
+        self.apo_playing_without_hb_since = None;
+        self.devices_dirty = true;
+        self.reprobe_apo_facts();
+        self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
+        if self.mode.is_some() {
+            self.resolve_mode();
+        }
+        self.publish_apo_status(now, true);
     }
 
     /// Resolve the sound mode on the facts as they are now, tell the GUI when the resolution
@@ -2887,8 +3058,9 @@ impl<S: System> Engine<S> {
         if self.mode.as_ref() == Some(&resolution) {
             return;
         }
-        let before = self.mode.as_ref().map(|mode| mode.effective);
-        if before != Some(resolution.effective) {
+        let before = self.mode.as_ref().and_then(|mode| mode.effective);
+        let after = resolution.effective;
+        if before != after {
             match (resolution.effective, resolution.unavailable) {
                 (Some(entry), None) => log::info!("sound mode: {entry} ({})", self.audio_mode),
                 (None, None) => log::info!("sound mode: none: no FxSound driver and no cable"),
@@ -2903,9 +3075,602 @@ impl<S: System> Engine<S> {
             self.list_dirty = true;
             let output = &mut self.lanes.output;
             output.needs_rules |= output.enabled;
+            if before == Some(audio_mode::Entry::Apo) && after != Some(audio_mode::Entry::Apo) {
+                // Leaving APO for a lane waits until the effect acknowledges the disengaged blob
+                // (TECH-11), so the virtual lane does not start beside a still-processing effect.
+                self.leave_apo(after.is_some(), self.last_now);
+            }
+            if after == Some(audio_mode::Entry::Apo) {
+                // The original FxSound's check is always armed in APO mode (R4-D40).
+                self.next_original_check = self.next_original_check.min(self.last_now);
+                // Entering APO: any handover wait from an earlier departure is moot.
+                self.apo_disengage_pending = None;
+            }
         }
         self.notify(AudioToUi::AudioMode(resolution.clone()));
         self.mode = Some(resolution);
+        if before != after {
+            self.publish_apo_status(self.last_now, true);
+        }
+    }
+
+    // ---- the APO mode (rev 4 R4-D37..R4-D42) -------------------------------------------------
+
+    fn apo_effective(&self) -> bool {
+        self.mode.as_ref().and_then(|mode| mode.effective) == Some(audio_mode::Entry::Apo)
+    }
+
+    /// Whether the control loop should wake on the 33 ms APO beat: the APO is effective or still
+    /// engaged, the output lane is on and wants the default, awake, in the console session and
+    /// not standing aside for the original FxSound.
+    pub(crate) fn apo_wants_fast_sync(&self) -> bool {
+        (self.apo_effective() || self.apo_session.engaged)
+            && self.lanes.output.enabled
+            && self.lanes.output.want_default
+            && self.asleep_since.is_none()
+            && self.original.is_none()
+            && self.console
+    }
+
+    fn should_engage_apo(&self) -> bool {
+        self.apo_effective()
+            && self.lanes.output.enabled
+            && self.lanes.output.want_default
+            && self.asleep_since.is_none()
+            && self.console
+            && self.original.is_none()
+    }
+
+    /// Every endpoint a disengaged blob goes to: the active one, the registered and listed ones
+    /// and `also` when given; sorted and deduplicated.
+    fn apo_disengage_endpoints(&self, also: Option<&str>) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(active) = self.apo_session.active_endpoint.as_ref() {
+            ids.push(active.clone());
+        }
+        if let Some(extra) = also {
+            ids.push(extra.to_owned());
+        }
+        ids.extend(self.apo_registered.iter().cloned());
+        ids.extend(self.apo_listed.iter().cloned());
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// The endpoint APO mode targets (TECH-9): the Windows default render endpoint for the main
+    /// role when it is a registered eligible endpoint; else the user's picked output when it is
+    /// one (setting Windows Console and Multimedia defaults to it); else the first registered
+    /// eligible endpoint; `None` when none is registered. One target at a time (1.2.0 scope).
+    fn apo_pick_target(&mut self) -> Option<String> {
+        let registered = self.apo_registered.clone();
+        if registered.is_empty() {
+            return None;
+        }
+        let defaults = self.defaults.get(DeviceDirection::Output).clone();
+        if let Some(main) = defaults.main_role().and_then(|role| defaults.get(role))
+            && registered.iter().any(|id| id == main)
+        {
+            return Some(main.to_owned());
+        }
+        let user = self
+            .memory
+            .get(DeviceDirection::Output)
+            .user_selected
+            .clone();
+        if !user.is_empty() && registered.iter().any(|id| id == &user) {
+            if self.asleep_since.is_none() {
+                for role in [Role::Console, Role::Multimedia] {
+                    let current = self.defaults.get(DeviceDirection::Output).get(role);
+                    if current != Some(user.as_str()) {
+                        self.write_default(DeviceDirection::Output, &user, role);
+                    }
+                }
+            }
+            return Some(user);
+        }
+        registered.first().cloned()
+    }
+
+    /// The output lane's rules in APO mode: no virtual lane and no error. The lane stops and
+    /// hands its default back; its target is the real endpoint the effect runs on, so the far
+    /// end's rules (the input lane's echo canceller) see the device the user hears (TECH-10).
+    fn apply_apo_output_rules(&mut self, now: Instant) {
+        self.last_now = now;
+        self.stop_lane(DeviceDirection::Output, Stop::HandBack);
+        {
+            let lane = &mut self.lanes.output;
+            lane.held = false;
+            lane.dormant = false;
+            lane.waiting = false;
+            lane.exclusive = None;
+            lane.wake = None;
+            lane.wake_mute_until = None;
+            lane.missing.clear();
+            lane.last_error = None;
+            lane.attempts = 0;
+            if lane.virtual_device.take().is_some() {
+                self.list_dirty = true;
+            }
+        }
+        let target = self.apo_pick_target();
+        self.lanes.output.target = target.clone();
+        if let Some(target) = target {
+            self.far.last_output = Some(target);
+        }
+        self.publish_attachment(DeviceDirection::Output);
+    }
+
+    /// Read the output lane's DSP snapshot without running it, draining its queued events into
+    /// the APO session's counters (the output lane has no stream in APO mode). Main loop only.
+    fn drain_apo_output_events(&mut self) -> DspParams {
+        let mut events: Vec<DspEvent> = Vec::new();
+        let snapshot = self
+            .lanes
+            .output
+            .dsp
+            .as_mut()
+            .and_then(|dsp| dsp.read_output_snapshot(&mut |event| events.push(event)));
+        for event in events {
+            self.apo_session.note_event(event);
+        }
+        match snapshot {
+            Some(mut params) => {
+                params.sanitise();
+                params
+            }
+            None => {
+                let mut params = self.apo_session.last_params;
+                params.sanitise();
+                params
+            }
+        }
+    }
+
+    fn write_silent_apo_meters(&mut self) {
+        if let Some(dsp) = self.lanes.output.dsp.as_mut() {
+            dsp.write_synthetic_meters(Meters {
+                sample_rate: crate::DEFAULT_SAMPLE_RATE,
+                ..Meters::default()
+            });
+        }
+    }
+
+    fn reset_apo_runtime_status(&mut self) {
+        self.apo_last_heartbeat = None;
+        self.apo_heartbeat_fresh = false;
+        self.apo_heartbeat_processing = false;
+        self.apo_last_heartbeat_read = None;
+        self.apo_last_meter_read = None;
+        self.apo_last_meters = None;
+        self.apo_playing_without_hb_since = None;
+        self.apo_retry_at = None;
+        self.apo_session.last_write_error = None;
+        self.write_silent_apo_meters();
+    }
+
+    /// Write a disengaged blob to `endpoints` with the next generation, stamping the session as
+    /// disengaged. Returns the generation written.
+    fn write_disengage(&mut self, endpoints: &[String], params: &DspParams, now: Instant) -> u32 {
+        let now_ft = self.system.now_filetime();
+        let blob = self.apo_session.next_blob(false, *params, now_ft);
+        let bytes = crossfx_core::apo::encode_apo_blob(&blob);
+        for id in endpoints {
+            if let Err(error) = self.system.write_apo_blob(id, &bytes) {
+                log::warn!("APO mode: could not write the disengaged blob to {id}: {error}");
+            }
+        }
+        let generation = blob.generation;
+        self.apo_session.record_write(None, blob, now);
+        self.reset_apo_runtime_status();
+        generation
+    }
+
+    /// Disengage the APO at once (power off, detach, sleep, shutdown, the original FxSound,
+    /// leaving APO): one disengaged blob to the active, registered and listed endpoints.
+    fn disengage_apo(&mut self, now: Instant, why: &str) -> Option<u32> {
+        self.last_now = now;
+        if !self.apo_session.engaged && self.apo_session.active_endpoint.is_none() {
+            return None;
+        }
+        let params = self.drain_apo_output_events();
+        let endpoints = self.apo_disengage_endpoints(None);
+        let generation = self.write_disengage(&endpoints, &params, now);
+        log::info!(
+            "APO mode: disengaged on {} endpoint(s) ({why})",
+            endpoints.len()
+        );
+        self.publish_apo_status(now, true);
+        Some(generation)
+    }
+
+    /// Leaving APO for a lane mode (TECH-11): write the disengaged blob and, if a lane will
+    /// start, wait for the effect's acknowledgement (or at most the bounded wait) before the
+    /// output lane's stream starts.
+    fn leave_apo(&mut self, wait_for_lane: bool, now: Instant) {
+        self.last_now = now;
+        let was_engaged = self.apo_session.engaged || self.apo_session.active_endpoint.is_some();
+        let endpoints = self.apo_disengage_endpoints(None);
+        let generation = if was_engaged {
+            let params = self.drain_apo_output_events();
+            let generation = self.write_disengage(&endpoints, &params, now);
+            log::info!(
+                "APO mode: disengaged on {} endpoint(s) (leaving APO)",
+                endpoints.len()
+            );
+            self.reset_apo_runtime_status();
+            Some(generation)
+        } else {
+            self.reset_apo_runtime_status();
+            None
+        };
+        if wait_for_lane && let Some(generation) = generation {
+            self.apo_disengage_pending = Some(ApoDisengage {
+                since: now,
+                generation,
+                endpoints,
+            });
+            self.lanes.output.needs_rules = self.lanes.output.enabled;
+        }
+        self.publish_apo_status(now, true);
+    }
+
+    /// Check the disengage acknowledgement while leaving APO for a lane (TECH-11): a fresh
+    /// heartbeat with `applied_generation >= generation` and a state other than Processing ends
+    /// the wait; so does [`apo::APO_DISENGAGE_WAIT`], with a warning. Once done the output lane's
+    /// rules run again.
+    fn check_apo_disengage_ack(&mut self, now: Instant) {
+        let Some(pending) = self.apo_disengage_pending.clone() else {
+            return;
+        };
+        let now_ft = self.system.now_filetime();
+        let mut acknowledged = false;
+        for id in &pending.endpoints {
+            if let Some(hb) = self.system.read_apo_heartbeat(id)
+                && apo::heartbeat_acknowledges_disengage(&hb, now_ft, pending.generation)
+            {
+                acknowledged = true;
+                break;
+            }
+        }
+        let timed_out = now.saturating_duration_since(pending.since) >= apo::APO_DISENGAGE_WAIT;
+        if acknowledged || timed_out {
+            if timed_out && !acknowledged {
+                log::warn!(
+                    "APO mode: the effect did not acknowledge the disengage within {:?}; \
+                     starting the output lane anyway",
+                    apo::APO_DISENGAGE_WAIT
+                );
+            }
+            self.apo_disengage_pending = None;
+            let output = &mut self.lanes.output;
+            output.needs_rules = output.enabled;
+        }
+    }
+
+    /// The current APO status snapshot.
+    fn apo_status_snapshot(&self) -> ApoStatusSnapshot {
+        ApoStatusSnapshot {
+            heartbeat: self.apo_last_heartbeat,
+            fresh: self.apo_heartbeat_fresh,
+            processing: self.apo_heartbeat_processing,
+            engaged: self.apo_session.engaged,
+            target: self.apo_session.active_endpoint.clone().or_else(|| {
+                if self.apo_effective() {
+                    self.lanes.output.target.clone()
+                } else {
+                    None
+                }
+            }),
+            load_failed: self.apo_load_failed,
+        }
+    }
+
+    /// Tell the GUI the APO status when it changed. The effect writes its heartbeat about once a
+    /// second, so a changed snapshot arrives at that cadence; repeated polls of the same heartbeat
+    /// send nothing.
+    fn publish_apo_status(&mut self, now: Instant, _force: bool) {
+        let snapshot = self.apo_status_snapshot();
+        if self.apo_status_told.as_ref() != Some(&snapshot) {
+            self.apo_status_at = Some(now);
+            self.apo_status_told = Some(snapshot.clone());
+            self.notify(AudioToUi::ApoStatus(snapshot));
+        }
+    }
+
+    /// Poll the heartbeat on the engaged target (throttled to [`apo::APO_HEARTBEAT_POLL`]).
+    fn poll_apo_heartbeat(&mut self, target: &str, now: Instant) {
+        let due = self
+            .apo_last_heartbeat_read
+            .is_none_or(|at| now.saturating_duration_since(at) >= apo::APO_HEARTBEAT_POLL);
+        if due {
+            self.apo_last_heartbeat = self.system.read_apo_heartbeat(target);
+            self.apo_last_heartbeat_read = Some(now);
+        }
+        let now_ft = self.system.now_filetime();
+        let heartbeat = self.apo_last_heartbeat;
+        self.apo_heartbeat_fresh = heartbeat
+            .as_ref()
+            .is_some_and(|hb| apo::heartbeat_fresh(hb, now_ft));
+        self.apo_heartbeat_processing = heartbeat
+            .as_ref()
+            .is_some_and(|hb| apo::heartbeat_processing(hb, now_ft));
+        if self.apo_heartbeat_processing {
+            self.apo_playing_without_hb_since = None;
+            if self.apo_load_failed {
+                self.apo_load_failed = false;
+                if self.reprobe_apo_facts() && self.mode.is_some() {
+                    self.resolve_mode();
+                }
+            }
+        }
+    }
+
+    /// Poll the post-DSP meters on the engaged target and feed the GUI's output meters buffer.
+    fn poll_apo_meters(&mut self, target: &str, now: Instant) {
+        let due = self
+            .apo_last_meter_read
+            .is_none_or(|at| now.saturating_duration_since(at) >= apo::APO_METER_POLL);
+        if !due {
+            return;
+        }
+        self.apo_last_meter_read = Some(now);
+        let Some(meters) = self.system.read_apo_meters(target) else {
+            return;
+        };
+        let now_ft = self.system.now_filetime();
+        let fresh = meters.written_at == 0
+            || (now_ft >= meters.written_at
+                && now_ft - meters.written_at <= apo::APO_HEARTBEAT_FRESH_TICKS);
+        if !fresh {
+            return;
+        }
+        self.apo_last_meters = Some(meters);
+        if let Some(dsp) = self.lanes.output.dsp.as_mut() {
+            dsp.write_synthetic_meters(meters.to_meters());
+        }
+    }
+
+    /// The load watchdog (rev 4 R4-D39; SEC-1): while the target really plays audio, the target
+    /// must produce a fresh Processing heartbeat within [`apo::APO_LOAD_TIMEOUT`]; otherwise the
+    /// verdict is negative and path U removes our CLSID from every listed endpoint.
+    fn tend_apo_load_watchdog(&mut self, target: &str, now: Instant) {
+        let playing = self.system.is_played_to(target) == Some(true)
+            || self
+                .system
+                .sessions(target)
+                .iter()
+                .any(|(_, active)| *active);
+        if !playing || self.apo_heartbeat_processing {
+            self.apo_playing_without_hb_since = None;
+            return;
+        }
+        let since = *self.apo_playing_without_hb_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < apo::APO_LOAD_TIMEOUT {
+            return;
+        }
+        self.apo_playing_without_hb_since = None;
+        self.apo_negative_load_verdict(target, now);
+    }
+
+    /// Negative load verdict (SEC-1): remove our CLSID from every listed endpoint (path U), set
+    /// `load_failed`, read the facts again, resolve the mode (leaving APO and waiting for the
+    /// disengage acknowledgement before a lane starts) and tell the GUI.
+    fn apo_negative_load_verdict(&mut self, target: &str, now: Instant) {
+        self.last_now = now;
+        log::warn!(
+            "APO mode: no fresh Processing heartbeat while {target} plays for {:?}: marking the \
+             APO not loaded and removing {CLSID} from the endpoints (path U)",
+            apo::APO_LOAD_TIMEOUT,
+            CLSID = crossfx_core::apo::CLSID_RENDER_APO
+        );
+        self.apo_load_failed = true;
+        let mut ids = self.apo_listed.clone();
+        if !ids.iter().any(|id| id == target) {
+            ids.push(target.to_owned());
+        }
+        let mut removed_all = true;
+        for id in &ids {
+            if !self.system.remove_our_clsid_from_endpoint(id) {
+                removed_all = false;
+                log::warn!(
+                    "APO path U: could not remove {} from {id}",
+                    crossfx_core::apo::CLSID_RENDER_APO
+                );
+            }
+        }
+        if removed_all {
+            log::info!(
+                "APO path U: removed the CLSID from all {} listed endpoint(s)",
+                ids.len()
+            );
+        } else {
+            log::warn!("APO path U: removed the CLSID from some endpoints only");
+        }
+        self.reprobe_apo_facts();
+        self.resolve_mode();
+        self.publish_apo_status(now, true);
+    }
+
+    /// The APO writer, heartbeat/meters poll and watchdog (rev 4 R4-D37/D38/D39/D40; TECH-9/11).
+    ///
+    /// Pass-through is at the Windows device volume: the engine adds no gain to the effect's
+    /// delayed pass-through. The output lane's calibration, soft stop and channel-check probe are
+    /// lane-mode stages and do not run in APO mode (1.2.0 scope); the mute bit travels in `params`.
+    fn sync_apo(&mut self, now: Instant) {
+        self.last_now = now;
+        if !self.apo_effective() && !self.apo_session.engaged {
+            self.apo_heartbeat_fresh = false;
+            self.apo_heartbeat_processing = false;
+            self.publish_apo_status(now, false);
+            return;
+        }
+        let params = self.drain_apo_output_events();
+        let active = self.apo_effective();
+        let target = if active && self.lanes.output.enabled {
+            let picked = self.apo_pick_target();
+            if self.lanes.output.target != picked {
+                self.lanes.output.target = picked.clone();
+            }
+            picked
+        } else {
+            if active && !self.lanes.output.enabled {
+                self.lanes.output.target = None;
+            }
+            None
+        };
+        let desired_eligible = self.should_engage_apo();
+        // TECH-4: power off disengages rather than sending engaged + power = false.
+        let desired = desired_eligible && params.power && target.is_some();
+        let mut disengaged_now: Vec<String> = Vec::new();
+
+        // Leaving, or switching to another target: disengage the old target and every other
+        // registered/listed endpoint first (R4-D40; TECH-9).
+        if self.apo_session.engaged
+            && (!desired || target.as_deref() != self.apo_session.active_endpoint.as_deref())
+        {
+            let mut ids = self.apo_disengage_endpoints(None);
+            if desired && let Some(new_target) = target.as_deref() {
+                ids.retain(|id| id != new_target);
+            }
+            let params = self.drain_apo_output_events();
+            let old = self.apo_session.active_endpoint.clone();
+            self.write_disengage(&ids, &params, now);
+            disengaged_now.extend(ids);
+            log::info!(
+                "APO mode: disengaged{}",
+                old.map_or_else(String::new, |id| format!(
+                    " from {}",
+                    self.friendly_name(&id)
+                ))
+            );
+            self.publish_apo_status(now, true);
+        }
+
+        if desired && let Some(target) = target {
+            let ready = self.apo_retry_at.is_none_or(|at| now >= at);
+            if !self.apo_session.engaged && ready {
+                let now_ft = self.system.now_filetime();
+                // Every other registered/listed endpoint gets a disengaged blob before the target
+                // engages (R4-D40), except the ones just disengaged in this same tick.
+                let mut others = self.apo_disengage_endpoints(None);
+                others.retain(|id| id != &target && !disengaged_now.contains(id));
+                if !others.is_empty() {
+                    let off = self.apo_session.next_blob(false, params, now_ft);
+                    let bytes = crossfx_core::apo::encode_apo_blob(&off);
+                    for id in &others {
+                        if let Err(error) = self.system.write_apo_blob(id, &bytes) {
+                            log::debug!("APO mode: disengaged blob to {id} failed: {error}");
+                        }
+                    }
+                    self.apo_session.generation = off.generation;
+                }
+                let blob = self.apo_session.next_blob(true, params, now_ft);
+                let bytes = crossfx_core::apo::encode_apo_blob(&blob);
+                match self.system.write_apo_blob(&target, &bytes) {
+                    Ok(()) => {
+                        self.apo_session
+                            .record_write(Some(target.clone()), blob, now);
+                        self.apo_session.last_write_error = None;
+                        self.apo_retry_at = None;
+                        self.apo_last_heartbeat = None;
+                        self.apo_heartbeat_fresh = false;
+                        self.apo_heartbeat_processing = false;
+                        self.apo_last_heartbeat_read = None;
+                        self.apo_last_meter_read = None;
+                        self.apo_last_meters = None;
+                        self.apo_playing_without_hb_since = None;
+                        log::info!("APO mode: engaged on {}", self.friendly_name(&target));
+                        self.publish_apo_status(now, true);
+                    }
+                    Err(error) => {
+                        if self.apo_session.last_write_error.as_deref() != Some(error.as_str()) {
+                            log::warn!(
+                                "APO mode: writing the engaged blob to {target} failed: {error}"
+                            );
+                            self.apo_session.last_write_error = Some(error);
+                        }
+                        self.apo_retry_at = Some(now + Duration::from_millis(200));
+                    }
+                }
+            } else if self.apo_session.engaged
+                && self.apo_session.active_endpoint.as_deref() == Some(target.as_str())
+            {
+                self.poll_apo_heartbeat(&target, now);
+                self.poll_apo_meters(&target, now);
+                self.tend_apo_load_watchdog(&target, now);
+                if self.apo_session.engaged
+                    && self.apo_session.active_endpoint.as_deref() == Some(target.as_str())
+                    && self.apo_retry_at.is_none_or(|at| now >= at)
+                    && self.apo_session.write_due(&target, true, &params, now)
+                {
+                    let now_ft = self.system.now_filetime();
+                    let blob = self.apo_session.next_blob(true, params, now_ft);
+                    let bytes = crossfx_core::apo::encode_apo_blob(&blob);
+                    match self.system.write_apo_blob(&target, &bytes) {
+                        Ok(()) => {
+                            self.apo_session
+                                .record_write(Some(target.clone()), blob, now);
+                            self.apo_session.last_write_error = None;
+                            self.apo_retry_at = None;
+                        }
+                        Err(error) => {
+                            if self.apo_session.last_write_error.as_deref() != Some(error.as_str())
+                            {
+                                log::warn!(
+                                    "APO mode: writing the blob to {target} failed: {error}"
+                                );
+                                self.apo_session.last_write_error = Some(error);
+                            }
+                            self.apo_retry_at = Some(now + Duration::from_millis(200));
+                        }
+                    }
+                }
+            }
+        }
+        if !self.apo_session.engaged {
+            self.apo_heartbeat_fresh = false;
+            self.apo_heartbeat_processing = false;
+        }
+        self.publish_apo_status(now, false);
+    }
+
+    /// The output lane's status and meters in APO mode (rev 4 R4-D39/D42): synthesized from the
+    /// heartbeat and the effect's CAPX `Volatile` meters; no virtual lane runs.
+    fn publish_apo_lane_status(&mut self, now: Instant) {
+        let heartbeat = self.apo_last_heartbeat;
+        let rate = heartbeat
+            .and_then(|hb| (hb.sample_rate > 0).then_some(hb.sample_rate))
+            .unwrap_or(crate::DEFAULT_SAMPLE_RATE);
+        let channels = heartbeat
+            .and_then(|hb| u16::try_from(hb.channels).ok())
+            .filter(|channels| *channels > 0)
+            .unwrap_or(2);
+        let frames = heartbeat.map_or(0, |hb| hb.processed_frames);
+        let processing = self.apo_session.engaged && self.apo_heartbeat_processing;
+        let status = AudioStatus {
+            processing,
+            sample_rate: rate,
+            channels,
+            processed_secs: frames / u64::from(rate.max(1)),
+            ..AudioStatus::default()
+        };
+        let lane = &mut self.lanes.output;
+        let due = lane
+            .last_status_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= LIVE_STATUS_EVERY);
+        let live_only = AudioStatus {
+            processed_secs: lane.last_status.processed_secs,
+            ..status
+        } == lane.last_status;
+        if status != lane.last_status && (!live_only || due) || lane.last_status_at.is_none() {
+            lane.last_status = status;
+            lane.last_status_at = Some(now);
+            self.notify(AudioToUi::Status {
+                direction: DeviceDirection::Output,
+                status,
+            });
+        }
     }
 
     /// What the output lane may stand on: the effective entry's endpoints. Before the endpoints
@@ -3035,6 +3800,33 @@ impl<S: System> Engine<S> {
     /// engine's `select_device`): the pick is recorded rather than forced onto the system's
     /// default, as `docs/spec/12-audio-io.md` open question 8 asks.
     fn select_device(&mut self, direction: DeviceDirection, node_name: String, now: Instant) {
+        if direction == DeviceDirection::Output && self.apo_effective() {
+            // TECH-9: in APO mode a real registered eligible endpoint becomes the target and the
+            // Windows Console/Multimedia default; a virtual or non-eligible device is ignored.
+            if self.apo_registered.iter().any(|id| id == &node_name) {
+                self.memory.get_mut(DeviceDirection::Output).user_selected = node_name.clone();
+                for role in [Role::Console, Role::Multimedia] {
+                    let current = self.defaults.get(DeviceDirection::Output).get(role);
+                    if current != Some(node_name.as_str()) {
+                        self.write_default(DeviceDirection::Output, &node_name, role);
+                    }
+                }
+                self.end_wait(DeviceDirection::Output);
+                if !self.lanes.output.enabled {
+                    log::info!("enabling the output lane");
+                    self.lanes.output.enabled = true;
+                }
+                self.lanes.output.target = Some(node_name.clone());
+                self.lanes.output.needs_rules = true;
+                self.apply_rules(DeviceDirection::Output, now);
+                self.publish_attachment(DeviceDirection::Output);
+            } else {
+                log::info!(
+                    "APO mode: {node_name} is not a registered hardware output; the target stays"
+                );
+            }
+            return;
+        }
         let repeated = {
             let lane = self.lanes.get(direction);
             let memory = self.memory.get(direction);
@@ -3107,6 +3899,9 @@ impl<S: System> Engine<S> {
     /// [`AudioToUi::Attached`] carrying `None`, as on Linux.
     fn detach_lane(&mut self, direction: DeviceDirection) {
         log::info!("detaching the {} lane", direction.key());
+        if direction == DeviceDirection::Output {
+            self.disengage_apo(self.last_now, "the output lane is detached");
+        }
         self.stop_lane(direction, Stop::HandBack);
         let asleep = self.asleep_since.is_some();
         let lane = self.lanes.get_mut(direction);
@@ -3199,7 +3994,13 @@ impl<S: System> Engine<S> {
     /// Events for a lane whose DSP is here, not on a stream: applied here, so that its queue does
     /// not fill while the lane is off.
     fn apply_idle_events(&mut self) {
-        for (_, lane) in self.lanes.iter_mut() {
+        // In APO mode the output lane has no stream; its events are drained by `sync_apo` into
+        // the blob's counters, not silently applied to the idle chain.
+        let apo_output = self.apo_effective();
+        for (direction, lane) in self.lanes.iter_mut() {
+            if apo_output && direction == DeviceDirection::Output {
+                continue;
+            }
             if let Some(dsp) = lane.dsp.as_mut() {
                 dsp.drain_events();
             }
@@ -3214,6 +4015,7 @@ impl<S: System> Engine<S> {
             self.asleep_since = Some(now);
             self.settle_spent_waits(now);
         }
+        self.disengage_apo(now, "the system is going to sleep");
         for (_, lane) in self.lanes.iter_mut() {
             lane.system_mute = true;
             if let Some(stream) = lane.stream.as_ref() {
@@ -3288,6 +4090,7 @@ impl<S: System> Engine<S> {
     // ---- events ------------------------------------------------------------------------------
 
     pub(crate) fn event(&mut self, event: Event, now: Instant) {
+        self.last_now = now;
         match event {
             Event::Devices => self.devices_dirty = true,
             Event::DefaultChanged {
@@ -3970,12 +4773,15 @@ impl<S: System> Engine<S> {
 
     /// After every wake: act on what changed.
     pub(crate) fn settle(&mut self, now: Instant) {
+        self.last_now = now;
         if self.devices_dirty {
             self.devices_dirty = false;
             if self.refresh_endpoints(now) {
                 // The sound mode first: what the output lane may stand on, and so what is
-                // CrossFX's, follows from it.
+                // CrossFX's, follows from it. The APO facts are read on every device change too.
+                self.reprobe_apo_facts();
                 self.resolve_mode();
+                self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
                 self.watch_sessions();
                 self.watch_recorders(true);
                 let driver = self.endpoints.iter().any(|endpoint| {
@@ -4001,6 +4807,13 @@ impl<S: System> Engine<S> {
             // A levelled device raised, lowered or left: its sessions watched, or no longer.
             self.watch_sessions();
         }
+        if now >= self.apo_next_probe {
+            self.apo_next_probe = now + apo::APO_PROBE_PERIOD;
+            if self.reprobe_apo_facts() && self.mode.is_some() {
+                self.resolve_mode();
+            }
+        }
+        self.check_apo_disengage_ack(now);
         self.publish_devices();
         // The echo canceller's far device, against the endpoints as just read: a microphone
         // stream running with another is restarted by the input lane's rules below.
@@ -4025,6 +4838,9 @@ impl<S: System> Engine<S> {
         self.tell_echo(now);
         self.publish_real_output();
         self.publish_effects();
+        // The APO writer, heartbeat/meters poll and watchdog: after the rules, so a lane leaving
+        // APO has stopped and handed its default back, and a lane entering APO is off first.
+        self.sync_apo(now);
     }
 
     /// Watch the sessions of the playback endpoints of FxSound's driver: the original FxSound
@@ -4150,6 +4966,7 @@ impl<S: System> Engine<S> {
 
     /// Every [`SUPERVISOR_PERIOD`]: everything that is looked at whether or not anything said so.
     pub(crate) fn tick(&mut self, now: Instant) {
+        self.last_now = now;
         if now >= self.next_original_check {
             self.check_original(now);
         }
@@ -4345,6 +5162,18 @@ impl<S: System> Engine<S> {
         let lane = self.lanes.get_mut(direction);
         lane.needs_rules = false;
         if !lane.enabled {
+            return;
+        }
+        if direction == DeviceDirection::Output && self.apo_effective() {
+            // APO mode has no virtual output lane: no stream, no error, the real endpoint as the
+            // target for the far end (TECH-10). The APO writer engages in `sync_apo`.
+            self.apply_apo_output_rules(now);
+            return;
+        }
+        if direction == DeviceDirection::Output && self.apo_disengage_pending.is_some() {
+            // Leaving APO for a lane: do not start the virtual stream until the effect has
+            // acknowledged the disengaged blob or the bounded wait is up (TECH-11).
+            self.lanes.output.needs_rules = true;
             return;
         }
         // Asleep, or with no list of endpoints to choose
@@ -5805,8 +6634,9 @@ impl<S: System> Engine<S> {
             .or_else(seen)
     }
 
-    /// Shut down: every lane's default back, every stream stopped.
+    /// Shut down: the APO disengaged, every lane's default back, every stream stopped.
     pub(crate) fn shutdown(&mut self) {
+        self.disengage_apo(self.last_now, "CrossFX is exiting");
         for direction in DeviceDirection::ALL {
             self.stop_lane(direction, Stop::HandBack);
         }
@@ -5815,8 +6645,24 @@ impl<S: System> Engine<S> {
     // ---- the reports -------------------------------------------------------------------------
 
     fn publish_attachment(&mut self, direction: DeviceDirection) {
+        let now = if direction == DeviceDirection::Output
+            && (self.apo_effective() || self.apo_session.engaged)
+        {
+            if self.apo_session.engaged {
+                self.apo_session.active_endpoint.clone()
+            } else if self.apo_effective() {
+                self.lanes
+                    .output
+                    .target
+                    .clone()
+                    .or_else(|| self.apo_session.active_endpoint.clone())
+            } else {
+                None
+            }
+        } else {
+            self.lanes.get(direction).attachment().map(str::to_owned)
+        };
         let lane = self.lanes.get_mut(direction);
-        let now = lane.attachment().map(str::to_owned);
         if lane.attached == now {
             return;
         }
@@ -5838,6 +6684,15 @@ impl<S: System> Engine<S> {
             && let Some(place) = self.calibration.take_place_news()
         {
             self.notify(AudioToUi::CalibrationPlace(place));
+        }
+        if direction == DeviceDirection::Output
+            && (self.apo_effective() || self.apo_session.engaged)
+        {
+            // APO mode: no stream of our own; the output status is synthesized from the effect's
+            // heartbeat and its post-DSP meters (R4-D39/D42; TECH-10 status/meters).
+            self.publish_apo_status(now, false);
+            self.publish_apo_lane_status(now);
+            return;
         }
         if direction == DeviceDirection::Output
             && let Some(stream) = self.lanes.get(direction).stream.as_ref()

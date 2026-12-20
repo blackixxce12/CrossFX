@@ -295,7 +295,8 @@ impl ModeProbe {
                 // The console rule, as the engine reads it: outside the console session every
                 // devnode's lane is the console user's CrossFX's.
                 let console = com::session::is_console_session();
-                let mut facts = super::driver::facts(&all, &scan, |_| !console);
+                let apo = super::apo::probe_apo_facts(&all, &scan.install, console);
+                let mut facts = super::driver::facts(&all, &scan, |_| !console, apo.facts);
                 facts.mode.outside_console = !console;
                 Ok(Self::among(&all, facts.mode, &facts.owned))
             })
