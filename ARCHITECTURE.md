@@ -547,16 +547,20 @@ Other users and other programs are handled by rules of their own:
   plays to both. While the window is out of sight the question is a Windows notification too, once
   per program in a run, whose click opens the window. CrossFX never stands aside for such a program
   by itself (1.1.5): only the user's "Step aside for …" does, and then for as long as a process of
-  that name runs in this session — its pauses change nothing, another user's process of that name
-  counts for nothing — with N8 naming it and "Process in CrossFX again". The lane takes over again,
+  that name runs in this session — its pauses change nothing, nor does a real device that goes and
+  comes back; another user's process of that name counts for nothing where CrossFX can read which
+  session it runs in (`ProcessIdToSessionId`, which may be refused without elevation, and a process
+  whose session cannot be read counts as running) — with N8 naming it and "Process in CrossFX
+  again". The lane takes over again,
   and says so, when the program has closed, or when other programs could be heard on the FxSound
   device (a session's own meter above -60 dB, not a stream merely held open) for four seconds while
   it put nothing on the real device; "Process in CrossFX again" ends it too, without a word, and the
-  program is then not asked about until it has closed. A lane switched off, left with no real
-  device, or moved off that FxSound device stands aside for nobody, without a word, and the program
-  may be asked about again once the lane processes; whether it has closed is looked at whatever the
-  lane does. "Step aside for …" that cannot be acted on at once (the lane off the FxSound device, or
-  aside already) is kept until it can, for as long as the program runs. The answer is kept in
+  program is then not asked about until it has closed. A lane switched off or moved off that
+  FxSound device stands aside for nobody, without a word, and the program may be asked about again
+  once the lane processes; whether it has closed is looked at whatever the lane does, with no real
+  device too. "Step aside for …" that cannot be acted on at once (the lane off the FxSound device,
+  or aside already) is kept until it can, for as long as the program runs, unless the lane is
+  switched off or "Process in CrossFX again" is clicked first. The answer is kept in
   `known_processors`, which only has a program on it asked about at once, at its first look, rather
   than after ten seconds.
 - **Exclusive mode.** When another application holds a device in exclusive mode
