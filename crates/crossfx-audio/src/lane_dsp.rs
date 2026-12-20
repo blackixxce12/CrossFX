@@ -56,6 +56,14 @@
 //!   fade again, without a new pair, when the device's port changes under the pair and the volume
 //!   with it (`crate::volume`, "Per target").
 //!
+//! The fade has a second form for one case, the Slowed + Reverb Hall ringing through a silence
+//! inside a track ([`LaneDsp::fade_in_keeping_room`]). The whole of what leaves the chain fading
+//! in from silence would drop the Hall's tail to nothing in a step and bring it back under the
+//! sound, so there the sound alone fades in, on the chain's input ([`DryFade`]), and the Hall,
+//! the chain and this stage go on as they were. PipeWire's NODE 1 picks it
+//! (`crate::engine`, "Idle"); nothing on Windows ever does, where the lane goes idle and the
+//! Hall's tail is dropped with it ([`OutputDsp::tend_the_room`]).
+//!
 //! # Above unity, in front of the chain
 //!
 //! A desktop lets the volume go past 100 % — GNOME's and KDE's over-amplification, `wpctl
@@ -242,6 +250,8 @@ impl LaneDsp {
         self.boost_mut().begin_pair();
         self.tail_mut().begin_pair();
         if let Self::Output(dsp) = self {
+            // This start fades the whole lane in: a dry fade begun before it is over.
+            dsp.dry_fade = DryFade::default();
             dsp.soft_stop.forget();
             // A new pair, or the port changed under one: a test sound asked for on the device
             // before is dropped unheard (design §4.4), and the speakers start where they are set.
@@ -281,6 +291,40 @@ impl LaneDsp {
                 slider_limits: false,
             };
         }
+    }
+
+    /// Whether the Slowed + Reverb Hall is ringing in the output lane's chain right now: the lane
+    /// has run the Hall in the last [`ROOM_KEEPS`], and its tank has not been stopped or emptied.
+    /// Always `false` for the input lane, and while the Hall is off.
+    ///
+    /// Read by PipeWire's NODE 1 when the first sound after a stretch of digital silence arrives
+    /// ([`Self::fade_in_keeping_room`]); a clock read, so not for every block.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn room_keeps_tail(&self) -> bool {
+        match self {
+            Self::Output(dsp) => dsp.room_keeps_tail(),
+            Self::Input(_) => false,
+        }
+    }
+
+    /// [`Self::fade_in`] for a pair that kept running through a silence while the Hall rang
+    /// ([`Self::room_keeps_tail`]): the first sound after it rises from silence over
+    /// [`FADE_IN_SECONDS`] *in front of the chain*, and everything behind it goes on as it was, so
+    /// the Hall's tail neither drops to silence in a step nor restarts from nothing under the
+    /// sound's own fade. [`Self::fade_in`] fades the whole of what leaves the chain, the tail with
+    /// it, and zeroes it up to the sound's first sample.
+    ///
+    /// Only the fade of the sound. What [`Self::fade_in`] does besides — the volume and the mute
+    /// taken as they stand, a test sound dropped, the speakers restarted — is not done: the pair
+    /// never stopped, and nothing the listener hears is hidden under a fade from silence to cover
+    /// for it. The input lane has no Hall, and fades in as [`Self::fade_in`] does. Real-time safe.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn fade_in_keeping_room(&mut self) {
+        if let Self::Output(dsp) = self {
+            dsp.fade_dry_in();
+            return;
+        }
+        self.fade_in();
     }
 
     /// Whether the output lane has a test sound to play or playing: the Windows pump counts it as
@@ -563,6 +607,9 @@ pub(crate) struct OutputDsp {
     tail: Tail,
     /// When the Slowed + Reverb Hall last played a block; `None` while it is off.
     room_played: Option<Instant>,
+    /// The fade in of the first sound after a silence the Hall rang through, in front of the chain
+    /// ([`LaneDsp::fade_in_keeping_room`]).
+    dry_fade: DryFade,
     /// Softens a sound that was cut off and the start after it. See the module's "A sound its
     /// program cut off". Boxed as the engine is.
     soft_stop: Box<SoftStop>,
@@ -621,6 +668,7 @@ impl OutputDsp {
             boost: Boost::new(),
             tail: Tail::new(),
             room_played: None,
+            dry_fade: DryFade::default(),
             soft_stop: Box::new(SoftStop::new()),
             softens: false,
             calibration: TripleBuffer::new(&LaneCalibration::default()).split().1,
@@ -902,6 +950,26 @@ impl OutputDsp {
         self.room_played = Some(now);
     }
 
+    /// Whether the Hall rings in the chain now: it is engaged or ringing out, its tank is running,
+    /// and a block of it ran within [`ROOM_KEEPS`] — so [`Self::tend_the_room`] will not drop its
+    /// tail before the next block. See [`LaneDsp::room_keeps_tail`]. A clock read.
+    fn room_keeps_tail(&self) -> bool {
+        let hall = self.engine.hall();
+        hall.is_active()
+            && !hall.is_parked()
+            && self
+                .room_played
+                .is_some_and(|at| Instant::now().saturating_duration_since(at) <= ROOM_KEEPS)
+    }
+
+    /// See [`LaneDsp::fade_in_keeping_room`]: the first sound from here rises from silence in
+    /// front of the chain. The soft stop forgets, as it does when the lane fades in as a whole: the
+    /// start is faded here and not touched there.
+    fn fade_dry_in(&mut self) {
+        self.dry_fade = DryFade::over(self.rate);
+        self.soft_stop.forget();
+    }
+
     /// See [`LaneDsp::process_bytes`]. The conversion lives in the holder rather than in the
     /// callback because it writes into `self.scratch`: a caller holding that slice and calling a
     /// `&mut self` method would be borrowing the whole struct twice. Inside one method the
@@ -927,6 +995,7 @@ impl OutputDsp {
         } else {
             self.soft_stop.forget();
         }
+        self.dry_fade.apply(scratch, channels);
         self.boost.apply(scratch, channels);
         self.engine.process(scratch, channels);
         self.tail
@@ -962,6 +1031,58 @@ const ROOM_KEEPS: Duration = Duration::from_millis(250);
 /// Whether the Hall last ran too long ago for its tail to go on now.
 fn room_is_stale(played: Option<Instant>, now: Instant) -> bool {
     played.is_some_and(|at| now.saturating_duration_since(at) > ROOM_KEEPS)
+}
+
+/// A fade in from silence on the chain's input, for the first sound after a silence that the
+/// Slowed + Reverb Hall rang through ([`LaneDsp::fade_in_keeping_room`]): the sound rises linearly
+/// over [`FADE_IN_SECONDS`], the way a new pair's does behind the chain ([`Tail`]), and what the
+/// Hall still holds is not touched. The fade begins at the first frame with sound in it, not at
+/// the block's start: a block that opens with digital silence waits, as the soft stop's does.
+///
+/// Real-time safe: two counters, and a multiply per sample for the length of the fade only.
+#[derive(Clone, Copy, Debug, Default)]
+struct DryFade {
+    /// Frames faded so far; zero until the sound begins.
+    done: u32,
+    /// The fade's length in frames. Zero while there is no fade, which a `done` of zero already
+    /// counts as over.
+    len: u32,
+}
+
+impl DryFade {
+    /// A fade over [`FADE_IN_SECONDS`] at `rate`, not begun.
+    fn over(rate: f32) -> Self {
+        Self {
+            done: 0,
+            len: ((rate * FADE_IN_SECONDS) as u32).max(1),
+        }
+    }
+
+    /// Whether the fade has frames to go.
+    const fn pending(&self) -> bool {
+        self.done < self.len
+    }
+
+    /// Fade one block of interleaved frames in, from the first frame that is not digital silence.
+    #[inline]
+    fn apply(&mut self, block: &mut [f32], channels: usize) {
+        if !self.pending() {
+            return;
+        }
+        for frame in block.chunks_exact_mut(channels.max(1)) {
+            if !self.pending() {
+                break;
+            }
+            if self.done == 0 && frame.iter().all(|&sample| sample == 0.0) {
+                continue;
+            }
+            let gain = self.done as f32 / self.len as f32;
+            self.done += 1;
+            for sample in frame {
+                *sample *= gain;
+            }
+        }
+    }
 }
 
 /// The input lane's DSP: the voice chain, the paths that address it, and the audio thread's ends
@@ -1793,12 +1914,21 @@ pub(crate) mod tests {
     /// Both lanes' DSP with nobody on the other end of their buffers, and the main loop's ends of
     /// the chain hand-over they were built with.
     pub(crate) fn lanes_for_tests() -> (PerDirection<LaneDsp>, ChainHandover) {
-        let (_, params) = TripleBuffer::new(&DspParams::default()).split();
+        let (lanes, handover, _) = lanes_with_params_for_tests();
+        (lanes, handover)
+    }
+
+    /// [`lanes_for_tests`], with the writing end of the output lane's parameters, for a test that
+    /// plays something other than the defaults.
+    pub(crate) fn lanes_with_params_for_tests()
+    -> (PerDirection<LaneDsp>, ChainHandover, Input<DspParams>) {
+        let (params_in, params) = TripleBuffer::new(&DspParams::default()).split();
         let (_, input_params) = TripleBuffer::new(&InputDspParams::default()).split();
         let meters = PerDirection::from_fn(|_| TripleBuffer::new(&Meters::default()).split().0);
         let events =
             PerDirection::from_fn(|_| crossbeam_channel::bounded(crate::EVENT_QUEUE_LEN).1);
-        build(params, input_params, meters, events)
+        let (lanes, handover) = build(params, input_params, meters, events);
+        (lanes, handover, params_in)
     }
 
     /// The input lane's holder on its own, with its hand-over.
@@ -3674,6 +3804,213 @@ pub(crate) mod tests {
                 .to_vec()
         };
         assert_eq!(play(cut), play(&vec![0; cut.len()]));
+    }
+
+    /// An output lane with the Slowed + Reverb Hall engaged, a second of tone through it, and then
+    /// `silent` blocks (10 ms each) of digital silence, as a track's break hands it over: the Hall
+    /// rings through the break. With the last block the lane made of the silence.
+    fn lane_ringing_through_a_break(silent: usize) -> (Wired, Vec<f32>) {
+        let mut w = wired();
+        w.params.write(DspParams {
+            mode_reverb: crossfx_core::ModeReverb::Hall { strength: 100 },
+            ..DspParams::default()
+        });
+        let lane = &mut w.lanes.output;
+        lane.refresh();
+        for index in 0..100 {
+            run_block(lane, index);
+        }
+        let silence = vec![0_u8; 480 * 2 * 4];
+        let mut last = Vec::new();
+        for _ in 0..silent {
+            last = lane.process_bytes(&silence, 2).expect("it fits").to_vec();
+        }
+        assert!(music_engine(lane).hall().is_engaged());
+        (w, last)
+    }
+
+    /// The block the sound comes back in: `lead` frames of digital silence, then the tone.
+    fn sound_after(lead: usize) -> Vec<u8> {
+        (0..480)
+            .flat_map(|frame| {
+                let sample = if frame < lead {
+                    0.0
+                } else {
+                    0.5 * (std::f32::consts::TAU * 1_000.0 * frame as f32 / 48_000.0).sin()
+                };
+                [sample, sample]
+            })
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn the_hall_rings_while_it_has_run_lately_and_not_otherwise() {
+        let w = wired();
+        assert!(!w.lanes.output.room_keeps_tail(), "the Hall is off");
+        assert!(!w.lanes.input.room_keeps_tail(), "the input lane has none");
+
+        let (mut w, _) = lane_ringing_through_a_break(30);
+        assert!(w.lanes.output.room_keeps_tail(), "ringing");
+        assert!(!w.lanes.input.room_keeps_tail());
+        // The lane stood still for over ROOM_KEEPS: the tail is the old one's, and dropped.
+        let LaneDsp::Output(dsp) = &mut w.lanes.output else {
+            panic!("the output lane's");
+        };
+        dsp.room_played = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(
+            dsp.room_played.is_some(),
+            "this machine runs for over a second"
+        );
+        assert!(!w.lanes.output.room_keeps_tail(), "stood still");
+
+        // The Hall switched off still rings out.
+        let (mut w, _) = lane_ringing_through_a_break(30);
+        w.params.write(DspParams::default());
+        w.lanes.output.refresh();
+        assert!(
+            w.lanes.output.room_keeps_tail(),
+            "a tail ringing out is a tail"
+        );
+    }
+
+    #[test]
+    fn a_fade_in_that_keeps_the_room_leaves_the_halls_tail_as_it_rings_and_fades_the_sound_in() {
+        const LEAD: usize = 200;
+        // The block after a break of 300 ms, three ways: its sound faded in alone, the whole lane
+        // faded in, and no sound at all.
+        let after = |way: u8| {
+            let (mut w, last) = lane_ringing_through_a_break(30);
+            let lane = &mut w.lanes.output;
+            match way {
+                0 => lane.fade_in_keeping_room(),
+                1 => lane.fade_in(),
+                _ => {}
+            }
+            let block = if way == 2 {
+                vec![0_u8; 480 * 2 * 4]
+            } else {
+                sound_after(LEAD)
+            };
+            let out = lane.process_bytes(&block, 2).expect("it fits").to_vec();
+            (out, last)
+        };
+        let ((kept, last), (whole, _), (ringing, _)) = (after(0), after(1), after(2));
+        let tail = peak(&ringing[..2 * LEAD]);
+        assert!(tail > 1e-3, "the Hall rings through the break: {tail}");
+        assert_eq!(
+            kept[..2 * LEAD],
+            ringing[..2 * LEAD],
+            "the tail goes on as it was until the sound comes"
+        );
+        assert_eq!(
+            peak(&whole[..2 * LEAD]),
+            0.0,
+            "a fade in of the whole lane zeroes the tail up to the sound"
+        );
+        // The step from the break's last block into this one is a step of the tail's own: no more
+        // than its steepest in the block before.
+        let left: Vec<f32> = last.iter().step_by(2).copied().collect();
+        let steepest = left.windows(2).fold(0.0_f32, |steepest, pair| {
+            steepest.max((pair[1] - pair[0]).abs())
+        });
+        let joined = (kept[0] - last[last.len() - 2]).abs();
+        assert!(
+            joined <= 1.5 * steepest,
+            "a step of {joined} where the tail's own are {steepest}"
+        );
+        // The sound rises from nothing: nothing of it in its first frames, all of it at the end.
+        let head = &kept[2 * LEAD..2 * LEAD + 8];
+        let head_before = &ringing[2 * LEAD..2 * LEAD + 8];
+        for (heard, silent) in head.iter().zip(head_before) {
+            assert!(
+                (heard - silent).abs() < 1e-3,
+                "{head:?} against {head_before:?}"
+            );
+        }
+        assert!(
+            peak(&kept[kept.len() - 96..]) > 0.5 * peak(&whole[whole.len() - 96..]),
+            "and is heard"
+        );
+    }
+
+    #[test]
+    fn the_sound_fades_in_over_thirty_milliseconds_from_its_first_sample_and_not_from_the_blocks() {
+        let mut w = wired();
+        w.params.write(DspParams {
+            power: false,
+            ..DspParams::default()
+        });
+        let lane = &mut w.lanes.output;
+        for index in 0..4 {
+            run_block(lane, index);
+        }
+        lane.fade_in_keeping_room();
+        let level = |from: usize| -> Vec<u8> {
+            (0..480)
+                .flat_map(|frame| {
+                    let sample = if frame < from { 0.0 } else { 0.5_f32 };
+                    [sample, sample]
+                })
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        };
+        let first = lane
+            .process_bytes(&level(100), 2)
+            .expect("it fits")
+            .to_vec();
+        assert!(first[..200].iter().all(|&sample| sample == 0.0));
+        // 30 ms at 48 kHz are 1440 frames: the fade starts at the sound, in frame 100.
+        for frame in 100..480 {
+            let wanted = 0.5 * ((frame - 100) as f32 / 1_440.0);
+            for channel in 0..2 {
+                let got = first[2 * frame + channel];
+                assert!(
+                    (got - wanted).abs() < 1e-6,
+                    "frame {frame}: {got} for {wanted}"
+                );
+            }
+        }
+        let mut last = Vec::new();
+        for _ in 0..4 {
+            last = lane.process_bytes(&level(0), 2).expect("it fits").to_vec();
+        }
+        assert!(
+            last.iter().all(|&sample| (sample - 0.5).abs() < 1e-6),
+            "at its level once the fade is over"
+        );
+    }
+
+    #[test]
+    fn a_fade_in_of_the_whole_lane_ends_a_fade_of_the_sound_alone() {
+        let (mut w, _) = lane_ringing_through_a_break(30);
+        let lane = &mut w.lanes.output;
+        lane.fade_in_keeping_room();
+        let LaneDsp::Output(dsp) = &mut *lane else {
+            panic!("the output lane's");
+        };
+        assert!(dsp.dry_fade.pending());
+        lane.fade_in();
+        let LaneDsp::Output(dsp) = &mut *lane else {
+            panic!("the output lane's");
+        };
+        assert!(!dsp.dry_fade.pending(), "the whole lane fades in instead");
+        lane.fade_in_keeping_room();
+        lane.begin_pair();
+        let LaneDsp::Output(dsp) = &mut *lane else {
+            panic!("the output lane's");
+        };
+        assert!(!dsp.dry_fade.pending(), "and a new pair starts without it");
+    }
+
+    #[test]
+    fn the_input_lane_fades_in_whole_as_it_always_did() {
+        let mut w = wired();
+        w.lanes.input.fade_in_keeping_room();
+        let LaneDsp::Input(input) = &mut w.lanes.input else {
+            panic!("the input lane's");
+        };
+        assert!(input.tail.fading(), "from silence, the whole of it");
     }
 
     #[test]

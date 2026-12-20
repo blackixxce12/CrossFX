@@ -1926,7 +1926,10 @@ a new strength or another mode ends nothing. CrossFX's own reverb (the Hall) is 
 `DspEvent::ReverbTail` when a frame reports that nothing plays any more, when the script's counter
 `z` of such ends moves or when the frames fall silent: it fades the wet away in 0.3 s after a stop
 and 60 ms after a move and empties its tank, and a lane that stood still for 250 ms drops the tail
-it stopped in. [The speed modes notes](docs/1.1.0-speed-modes.md) have the details.
+it stopped in. A silence of that length inside a playing track, which the lane ran on through, keeps
+its tail: the sound after it fades in alone, on the chain's input, over the same 30 ms a new
+stream's does, and nothing the Hall still rings is cut (on PipeWire; Windows does not take this
+path). [The speed modes notes](docs/1.1.0-speed-modes.md) have the details.
 
 **When the script does not connect.** Settings > Browser says what CrossFX sees: connected (with
 the script's revision), no player playing, not connected yet, silent for some days, or all ports
