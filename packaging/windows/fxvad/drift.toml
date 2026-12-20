@@ -54,3 +54,12 @@ git_blob = "3353eaad348823caf8921863348dc68ae21a9a42"
 path = "Installer/Drivers/Version14/win10/arm64/fxvadntarm64.cat"
 size = 11745
 git_blob = "a421b9395674b294a1c56da688192b0349fea5c5"
+
+# FxSound's ARM64 device tool, which appeared beside the ARM64 package in fxsound-app's commit
+# 7ce33eb4 ("ARM64 driver build and installation utility"; seen by the drift run of 2026-12-14,
+# run 49412138173). CrossFX bundles and runs neither ARM64 tool (rev 2 T-B2, T-R7) - it installs
+# the x64 package only (section 2.9) - so this entry only records the folder's contents.
+[[watch]]
+path = "Installer/Drivers/Version14/win10/arm64/fxdevcon64.exe"
+size = 233984
+git_blob = "edbf2587dc4edceb95698f02c7242a9d14fef23f"

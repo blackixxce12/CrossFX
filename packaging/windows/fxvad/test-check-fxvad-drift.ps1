@@ -260,6 +260,12 @@ Test-Case 'drift: FxSound''s device tool beside the package changed' {
     Assert-Run (Invoke-Fixture 'devcon' $s) 1 @('fxdevcon64.exe is blob', 'drift.toml pins blob df5dfb52')
 }
 
+Test-Case 'drift: FxSound''s ARM64 device tool beside the ARM64 package changed' {
+    $s = New-State
+    (Get-Entry $s $arm64 'fxdevcon64.exe').sha = 'e' * 40
+    Assert-Run (Invoke-Fixture 'devcon-arm64' $s) 1 @('fxdevcon64.exe is blob', 'drift.toml pins blob edbf2587')
+}
+
 Test-Case 'drift: a new x64 INF stored with CR is flagged (section 2.10)' {
     $s = New-State
     $sha = 'f' * 40
