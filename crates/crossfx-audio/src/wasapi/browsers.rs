@@ -21,7 +21,7 @@ use super::{Engine, System};
 const EVERY: Duration = Duration::from_secs(1);
 
 /// A session's peak that can be heard: -60 dBFS.
-const AUDIBLE: f32 = 0.001;
+pub(super) const AUDIBLE: f32 = 0.001;
 
 /// What the engine keeps of it while the application asks.
 #[derive(Debug)]

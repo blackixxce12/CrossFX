@@ -828,6 +828,12 @@ pub(crate) trait System {
     /// The executable's file name of process `pid`, when it can be read (the probable-processor
     /// hint, [`coexist`]).
     fn process_name(&mut self, pid: u32) -> Option<String>;
+    /// Those of `names` (executables' file names, compared without regard to case) that a process
+    /// of this session runs as, `None` when the process list cannot be read: how long a stand-aside
+    /// for a program the user chose lasts ([`coexist`]). Another user's process of that name — fast
+    /// user switching — does not count; one whose session cannot be read does ([`running_among`]),
+    /// as another user's may be without elevation (`ProcessIdToSessionId` needs query access).
+    fn running(&mut self, names: &[String]) -> Option<Vec<String>>;
     /// The executable of `pid` with its path, or `None` as above.
     fn process_path(&mut self, pid: u32) -> Option<String>;
     /// The master volume scalar of the playback endpoint `id` (`IAudioEndpointVolume`), only read:
@@ -1047,6 +1053,28 @@ impl Windows {
         }
         Ok(all)
     }
+}
+
+/// Those of `names` that one of `processes` (executable's file name, ID) runs as, in the session
+/// `own` ([`System::running`]); names compared without regard to case. Only a process whose name
+/// matches has its session read (`session_of`), and one whose session cannot be read counts, as
+/// does every one when `own` cannot: a stand-aside lasts rather than ends on what is not known.
+pub(crate) fn running_among<'a>(
+    names: &[String],
+    processes: impl Iterator<Item = (&'a str, u32)> + Clone,
+    own: Option<u32>,
+    mut session_of: impl FnMut(u32) -> Option<u32>,
+) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| {
+            processes.clone().any(|(exe, pid)| {
+                exe.eq_ignore_ascii_case(name)
+                    && own.is_none_or(|own| session_of(pid).is_none_or(|session| session == own))
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 impl System for Windows {
@@ -1382,6 +1410,22 @@ impl System for Windows {
         std::path::Path::new(&image)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
+    }
+
+    fn running(&mut self, names: &[String]) -> Option<Vec<String>> {
+        // The list is never empty but when the snapshot could not be taken.
+        let processes = com::processes();
+        if processes.is_empty() {
+            return None;
+        }
+        Some(running_among(
+            names,
+            processes
+                .iter()
+                .map(|process| (process.exe.as_str(), process.pid)),
+            com::session::session_of(std::process::id()),
+            com::session::session_of,
+        ))
     }
 
     fn process_path(&mut self, pid: u32) -> Option<String> {
@@ -1861,25 +1905,31 @@ pub(crate) struct Engine<S: System> {
     /// The record's `DefaultsBefore` has had its one chance to seed the default from before CrossFX
     /// ([`Self::seed_from_record`]).
     record_seeded: bool,
-    /// The known-processors list: the output lane stands aside for these at once
-    /// ([`coexist`], `StartOptions::known_processors`, [`UiToAudio::StepAsideFor`]).
+    /// The known-processors list: programs the user let process the FxSound device's sound before,
+    /// asked about at once ([`coexist`], `StartOptions::known_processors`,
+    /// [`UiToAudio::StepAsideFor`]).
     known_processors: Vec<String>,
     /// Whether a browser can be heard, while the application asks ([`browsers`]).
     browser_watch: Option<browsers::BrowserWatch>,
     /// Who plays to both of the output lane's devices now ([`coexist`], N10).
     suspects: Vec<coexist::Suspect>,
-    /// The first look that no longer found the process the output lane stands aside for
-    /// ([`coexist::Aside::Processor`]): a stream it opens anew is missing for a moment.
-    aside_missed: Option<Instant>,
+    /// Since when the program the output lane stands aside for has played nothing to the real
+    /// device while others could be heard on the FxSound device ([`coexist::Aside::Processor`],
+    /// rule 5).
+    not_processing_since: Option<Instant>,
+    /// The program the user said to step aside for ([`UiToAudio::StepAsideFor`]) while that could
+    /// not be done — the output lane off the FxSound device, or aside already —: stood aside for at
+    /// the first look that can, for as long as it runs ([`coexist`]).
+    aside_asked: Option<String>,
+    /// The programs the user took the processing back from ([`UiToAudio::ProcessAgain`]): not
+    /// asked about again until they have closed.
+    declined: Vec<String>,
     /// The probable processors the GUI has been told of in this run, by name, each as often as it
     /// was.
     hinted: Vec<String>,
     /// When the probable processors are looked at next while the output lane is on an FxSound
     /// endpoint.
     next_processor_look: Instant,
-    /// Until when they are looked at on every beat: a known processor starts its stream to the
-    /// real device a moment after the session on the FxSound endpoint that had them looked at.
-    quick_looks_until: Option<Instant>,
     /// When the console rule is read again on the beat, where session changes are not heard
     /// ([`System::console_watched`]).
     next_console_look: Instant,
@@ -2010,10 +2060,11 @@ impl<S: System> Engine<S> {
             known_processors: options.known_processors.clone(),
             browser_watch: None,
             suspects: Vec::new(),
-            aside_missed: None,
+            not_processing_since: None,
+            aside_asked: None,
+            declined: Vec::new(),
             hinted: Vec::new(),
             next_processor_look: Instant::now(),
-            quick_looks_until: None,
             next_console_look: Instant::now(),
             levels,
             level_lane: None,
@@ -2064,12 +2115,14 @@ impl<S: System> Engine<S> {
     }
 
     /// [`Self::report_error`] for a trouble whose notice names its devices (N1–N3, N9; the
-    /// driver design rev 2 §4.9): the names go just before the error, and only when it does.
+    /// driver design rev 2 §4.9) — the device, the one the sound went back to, and the program
+    /// stood aside for (N8 of a processor): the names go just before the error, and only when it
+    /// does.
     fn report_error_about(
         &mut self,
         direction: DeviceDirection,
         error: AudioError,
-        names: Option<(Option<String>, Option<String>)>,
+        names: Option<(Option<String>, Option<String>, Option<String>)>,
     ) {
         let lane = self.lanes.get_mut(direction);
         if lane
@@ -2082,11 +2135,12 @@ impl<S: System> Engine<S> {
         }
         log::warn!("audio engine, {} lane: {error}", direction.key());
         lane.last_error = Some(error.clone());
-        if let Some((device, given_back_to)) = names {
+        if let Some((device, given_back_to, program)) = names {
             self.notify(AudioToUi::TroubleDevices {
                 direction,
                 device,
                 given_back_to,
+                program,
             });
         }
         self.notify(AudioToUi::Error {
@@ -2742,7 +2796,8 @@ impl<S: System> Engine<S> {
             // own, or the default.
             UiToAudio::SetAppRoutes(_) => {}
             UiToAudio::SetAudioMode(mode) => self.set_audio_mode(mode),
-            UiToAudio::StepAsideFor(name) => self.step_aside_for(name, now),
+            UiToAudio::StepAsideFor(name) => self.step_aside_for(name),
+            UiToAudio::ProcessAgain => self.process_again(),
             UiToAudio::WatchBrowsers(watch) => self.watch_browsers(watch, now),
             UiToAudio::ReadDeviceEffects(request) => self.effects.asked(request, now),
             UiToAudio::LevelOutput(device) => self.level_output(&device, now),
@@ -3080,6 +3135,9 @@ impl<S: System> Engine<S> {
         if direction == DeviceDirection::Output {
             // The speakers' cable may be the microphone's now.
             self.lanes.input.needs_rules = self.lanes.input.enabled;
+            // A lane that is off stands aside for nobody: switched on again, it asks afresh rather
+            // than stand aside for whatever runs under that name by then (§4.7, `coexist`).
+            self.drop_step_aside("the output lane is off");
         }
         // What the lists show changed with what the lane stands on.
         self.list_dirty = true;
@@ -3278,15 +3336,6 @@ impl<S: System> Engine<S> {
                     // A session on the FxSound device the output lane captures: a probable other
                     // processor of it, perhaps (§4.7).
                     self.look_for_processors(now);
-                    if self.lanes.output.aside.is_none() && !self.known_processors.is_empty() {
-                        // A known processor resuming with the sound opens its stream to the real
-                        // device a moment later, where no session is heard: looked at on every
-                        // beat for a while, not to render beside it for a whole look (review C,
-                        // d4-1).
-                        self.quick_looks_until = Some(now + ORIGINAL_EVERY);
-                        self.next_processor_look =
-                            self.next_processor_look.min(now + SUPERVISOR_PERIOD);
-                    }
                 }
                 if self.recorders_watched.as_deref() == Some(endpoint.as_str()) {
                     // A recorder on the input lane's cable opened a session, or started or stopped
@@ -4149,17 +4198,13 @@ impl<S: System> Engine<S> {
         }
         let known = !self.known_processors.is_empty()
             || !self.suspects.is_empty()
+            || !self.declined.is_empty()
             || matches!(self.lanes.output.aside, Some(coexist::Aside::Processor(_)));
         if known && now >= self.next_processor_look {
-            // Whether a known processor is still there, or has come, and whether a probable one
-            // goes on (§4.7, `coexist`); a new one shows by its session on the FxSound device
-            // (`Event::Session`).
-            self.next_processor_look = now
-                + if self.quick_looks_until.is_some_and(|until| now < until) {
-                    SUPERVISOR_PERIOD
-                } else {
-                    ORIGINAL_EVERY
-                };
+            // Whether a known processor has come, whether a probable one goes on, and whether the
+            // program stood aside for still runs and processes (§4.7, `coexist`); a new one shows
+            // by its session on the FxSound device (`Event::Session`).
+            self.next_processor_look = now + ORIGINAL_EVERY;
             self.look_for_processors(now);
         }
         self.look_for_browsers(now);
@@ -4400,7 +4445,11 @@ impl<S: System> Engine<S> {
             );
             self.stop_lane(direction, Stop::HandBack);
             // A stand-aside for another program was for the device the lane leaves: the fight and
-            // the processor were on it (§4.7, `coexist`). The new one is looked at afresh.
+            // the processor were on it (§4.7, `coexist`). The new one is looked at afresh, and a
+            // program stood aside for may be asked about again there.
+            if direction == DeviceDirection::Output {
+                self.drop_step_aside("the device it was for is gone");
+            }
             let lane = self.lanes.get_mut(direction);
             lane.fights.clear();
             if let Some(aside) = lane.aside.take() {
@@ -4438,7 +4487,10 @@ impl<S: System> Engine<S> {
         let selection = match selection {
             Ok(selection) => selection,
             Err(error) => {
-                // No device to play to or record from: whatever the lane holds goes back.
+                // No device to play to or record from: whatever the lane holds goes back. A
+                // stand-aside for a program holds for as long as the program runs, a device or none
+                // (the owner's answer of 2026-12-16); whether it has closed is looked at all the
+                // same (`coexist`).
                 self.stop_lane(direction, Stop::HandBack);
                 let lane = self.lanes.get_mut(direction);
                 lane.target = None;
@@ -4653,7 +4705,7 @@ impl<S: System> Engine<S> {
         // No backoff: the attempt a clear allows is made at once.
         lane.attempts = 0;
         lane.next_attempt = now;
-        self.report_error_about(direction, error, Some((device, given_back_to)));
+        self.report_error_about(direction, error, Some((device, given_back_to, None)));
     }
 
     /// Clear `direction`'s latch, if it has one, for `why`: the lane's rules make one attempt.

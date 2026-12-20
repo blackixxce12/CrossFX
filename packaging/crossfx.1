@@ -2359,9 +2359,22 @@ when another program keeps taking the default device back from it. A
 program that plays both to the FxSound device and to the real device may be
 processing the same sound: CrossFX goes on and names it, with
 a \(lqStep aside for\(rq button that names it too, in a notice that stays until
-it is answered or closed; CrossFX remembers the answer
+it is answered or closed, and in a notification, once per program in a run,
+while the window is hidden. CrossFX never steps aside by itself: after the
+button it leaves the FxSound device to that program for as long as the program
+runs (in this session, where CrossFX can tell which session a process runs
+in), with or without a device to play to, until \(lqProcess in CrossFX
+again\(rq is clicked, the program closes, or it puts out no sound for four seconds while others can be
+heard on the FxSound device; in the last two cases CrossFX processes again and
+says so. A \(lqStep aside\(rq that cannot be done at once (the output lane is
+off the FxSound device, or stands aside already) is kept for as long as the
+program runs, unless the output lane is switched off or \(lqProcess in
+CrossFX again\(rq is clicked first. Switched off, the output lane steps aside
+for nobody, and asks again once it processes. It remembers the
+programs it
+stepped aside for
 .RB ( known_processors
-in the settings file). When the FxSound driver the mode ran on goes away, is
+in the settings file), only to ask about them at once the next time. When the FxSound driver the mode ran on goes away, is
 disabled or stops working, CrossFX moves to another mode and says what happened
 once; so it does, once, when the driver CrossFX's setup installed with
 \(lqrestart pending\(rq has not started within a minute of the first start after

@@ -603,11 +603,17 @@ pub enum AudioError {
     )]
     SteppedAsideForAnotherSession,
     /// Windows only: another program processes the FxSound device's sound — the fight guard
-    /// tripped, or a program on the known-processors list plays both to the FxSound device and to
-    /// the real device — so the output lane stands aside, the default left where that program put
-    /// it (the driver design §4.7; notice N8).
+    /// tripped: it set the default back each time CrossFX took it — so the output lane stands
+    /// aside, the default left where that program put it (the driver design §4.7; notice N8).
     #[error("another program processes the FxSound device's sound")]
     SteppedAsideForAnotherProgram,
+    /// Windows only: the user let a program that plays both to the FxSound device and to the real
+    /// device process the FxSound device's sound ("Step aside for `<name>`", notice N10), so the
+    /// output lane stands aside for as long as that program runs (notice N8 of a processor, which
+    /// names it: [`crossfx_core::messages::AudioToUi::TroubleDevices`] goes just before). CrossFX
+    /// never does so by itself (1.1.5). A unit variant: the app recognises errors by their text.
+    #[error("a program the user chose processes the FxSound device's sound")]
+    SteppedAsideForProcessor,
     /// Windows only: the Windows audio service could not be reached — COM, the MMDevice
     /// enumerator or an `IAudioClient` failed outright. The Windows twin of
     /// [`AudioError::PipewireUnavailable`].
@@ -690,8 +696,9 @@ pub struct StartOptions {
     pub audio_mode: crossfx_core::AudioMode,
     /// The known-processors list (Windows only; the driver design §4.7): programs the user said
     /// process the FxSound device's sound themselves (the notice N10's "Step aside for `<name>`"),
-    /// by executable name, for which the output lane stands aside at once while one plays both to
-    /// the FxSound device it captures and to its real device. Empty by default. Linux ignores it.
+    /// by executable name, each asked about at once — not after ten seconds — when it plays both
+    /// to the FxSound device the output lane captures and to its real device. Never stood aside
+    /// for without the user's word (1.1.5). Empty by default. Linux ignores it.
     pub known_processors: Vec<String>,
     /// The device the settings save for the output lane, which the app announces once the device
     /// list names it (Windows only); empty for none, or for a lane left off. It chooses nothing:

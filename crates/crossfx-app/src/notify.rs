@@ -163,6 +163,11 @@ pub struct Message {
     pub body: String,
     pub link: Option<Link>,
     pub weight: Weight,
+    /// A click on it brings CrossFX's window up, where the notice it repeats stands (N10's, the
+    /// owner's answer of 2026-12-16). Windows only, where the toast's click is CrossFX's to take
+    /// (`crate::win::toast::set_window_opener`); elsewhere an ordinary notification. Never with a
+    /// [`Self::link`], which a click follows instead.
+    pub opens_window: bool,
 }
 
 impl Message {
@@ -173,6 +178,7 @@ impl Message {
             body: body.into(),
             link: None,
             weight: Weight::Echo,
+            opens_window: false,
         }
     }
 
@@ -182,6 +188,15 @@ impl Message {
         Self {
             weight: Weight::Alert,
             ..Self::new(body)
+        }
+    }
+
+    /// The same message, a click on which brings the window up ([`Self::opens_window`]).
+    #[must_use]
+    pub fn opening_the_window(self) -> Self {
+        Self {
+            opens_window: true,
+            ..self
         }
     }
 
@@ -209,6 +224,7 @@ impl Message {
                 url: url.into(),
             }),
             weight: Weight::Alert,
+            opens_window: false,
         }
     }
 

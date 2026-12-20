@@ -100,10 +100,22 @@ pub const N5_OTHER: &str = "The FxSound driver installed by another program is n
 /// start-up entry (O2).
 pub const N6: &str = "%s. To keep the original FxSound from starting with Windows, turn that off \
                       in its own settings.";
-/// N8: another program processes the FxSound device's sound (the fight guard, or a known
-/// processor), so the output lane stood aside.
+/// N8: another program processes the FxSound device's sound (the fight guard: it set the default
+/// back each time CrossFX took it), so the output lane stood aside.
 pub const N8: &str = "Another program uses the FxSound driver's device and processes its sound, so \
                       CrossFX has stepped aside.";
+/// N8 of a processor: the output lane stood aside for the program the user chose (N10's "Step
+/// aside for `<name>`"), for as long as it runs; `%s` the program, then the FxSound device's name
+/// (1.1.5, the owner's decision of 2026-12-16).
+pub const N8_PROCESSOR: &str =
+    "CrossFX has stepped aside for %s: while it runs, it processes the sound of “%s”.";
+/// The stand-aside for a processor ended: the program has closed; `%s` the program.
+pub const PROCESSOR_CLOSED: &str = "%s has closed: CrossFX processes the sound again.";
+/// The stand-aside for a processor ended: the program runs, but played nothing to the real device
+/// while others played to the FxSound device (rule 5); `%s` the program, then the FxSound
+/// device's name.
+pub const PROCESSOR_IDLE: &str =
+    "%s is not processing the sound of “%s”: CrossFX processes it again.";
 /// N9: CrossFX in another user's session holds the lane, or this session is not the console's.
 pub const N9: &str = "CrossFX in another user's session is using the virtual device, so CrossFX \
                       has stepped aside here.";
@@ -111,8 +123,12 @@ pub const N9: &str = "CrossFX in another user's session is using the virtual dev
 pub const N9_NAMED: &str = "CrossFX in another user's session is using “%s”, so CrossFX has \
                             stepped aside here.";
 /// N10: a probable other processor; `%s` the program, then the FxSound device's name.
-pub const N10: &str = "%s may also be processing the sound of “%s”. If it is, CrossFX can step \
-                       aside for it so that nothing is processed twice.";
+pub const N10: &str = "%s may also be processing the sound of “%s”, so it may be heard twice. \
+                       CrossFX can step aside for it while it runs.";
+/// N10 as a desktop notification while the window is out of sight (the owner's answer of
+/// 2026-12-16): once per program in a run; a click opens the window with the question. `%s` the
+/// program.
+pub const N10_TOAST: &str = "%s may also be processing the sound. Open CrossFX to choose.";
 /// N11: the instance the crash guard started again after a crash (D30, item 18.4).
 pub const N11: &str = "CrossFX was restarted after an unexpected stop.";
 
@@ -122,6 +138,9 @@ pub const N11: &str = "CrossFX was restarted after an unexpected stop.";
 pub const STOPPED_EXCLUSIVE: &str = "Stopped: the device is in exclusive use";
 /// The status line's word for a lane that stands aside for another user's CrossFX (§7.2).
 pub const STOPPED_OTHER_SESSION: &str = "Stopped: another user's CrossFX uses it";
+/// The status line's word for the output lane that stands aside for a program the user chose; `%s`
+/// the program.
+pub const STOPPED_PROCESSOR: &str = "Stopped: %s processes the sound";
 /// The status line's word while the effective entry's lane stands aside for the original FxSound
 /// (§7.2).
 pub const WAITING_FOR_THE_ORIGINAL: &str = "Waiting: the original FxSound is running";
@@ -187,6 +206,12 @@ pub fn n6(message: &str) -> String {
 #[must_use]
 pub fn n10(name: &str, device: &str) -> String {
     tr_args(N10, &[name, device])
+}
+
+/// N10's desktop notification for the program `name`.
+#[must_use]
+pub fn n10_toast(name: &str) -> String {
+    tr_args(N10_TOAST, &[name])
 }
 
 /// `entry`'s name, translated.
@@ -617,13 +642,15 @@ pub fn remedy(reason: Reason, edition: Edition, own: OwnDriver) -> Option<String
 
 /// What stops the effective entry's lane, in the status line's words (§7.2): the same words the
 /// tray's tooltip carries. The application works it out from the engine's facts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Halt {
     /// The lane is held in exclusive mode by another application (the driver design §4.6).
     ExclusiveUse,
     /// CrossFX in another user's session has the lane, or this session is not the console's
     /// (§4.7).
     OtherSession,
+    /// The output lane stands aside for this program, at the user's word (N8 of a processor).
+    Processor(String),
     /// The original FxSound runs, and the lane waits for it (§4.7).
     WaitingForTheOriginal,
 }
@@ -631,10 +658,11 @@ pub enum Halt {
 impl Halt {
     /// The status line's words for it, translated.
     #[must_use]
-    pub fn label(self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::ExclusiveUse => tr(STOPPED_EXCLUSIVE),
             Self::OtherSession => tr(STOPPED_OTHER_SESSION),
+            Self::Processor(name) => tr_args(STOPPED_PROCESSOR, &[name]),
             Self::WaitingForTheOriginal => tr(WAITING_FOR_THE_ORIGINAL),
         }
     }
@@ -732,7 +760,7 @@ impl ModesPane {
         if let Some(reason) = subject.and_then(|entry| self.reason(entry)) {
             return Some(reason_label(reason));
         }
-        if let Some(halt) = self.halt {
+        if let Some(halt) = &self.halt {
             return Some(halt.label());
         }
         selected?;
@@ -1179,6 +1207,10 @@ mod tests {
             (
                 Halt::OtherSession,
                 "Stopped: another user's CrossFX uses it",
+            ),
+            (
+                Halt::Processor("Sonar.exe".to_owned()),
+                "Stopped: Sonar.exe processes the sound",
             ),
             (
                 Halt::WaitingForTheOriginal,

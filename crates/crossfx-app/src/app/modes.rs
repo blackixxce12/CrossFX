@@ -82,15 +82,17 @@ impl App {
     }
 
     /// What stops the effective entry's lane, in the selector's status words (the selector design
-    /// §7.2): the lane held in exclusive mode, CrossFX in another user's session, or the original
-    /// FxSound running — in that order, as the tray's tooltip has them. `None` while nothing stands
-    /// in the way.
+    /// §7.2): the lane held in exclusive mode, CrossFX in another user's session, a program the
+    /// user let process the sound, or the original FxSound running — in that order, as the tray's
+    /// tooltip has them. `None` while nothing stands in the way.
     #[must_use]
     pub fn modes_halt(&self) -> Option<Halt> {
         if self.exclusive_hold().iter().any(Option::is_some) {
             Some(Halt::ExclusiveUse)
         } else if self.stands_aside() == Some(Aside::AnotherSession) {
             Some(Halt::OtherSession)
+        } else if let Some(program) = self.stands_aside_for() {
+            Some(Halt::Processor(program.to_owned()))
         } else if self.waits_for_the_original() {
             Some(Halt::WaitingForTheOriginal)
         } else {

@@ -2984,7 +2984,7 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         // Linux has no sound modes: the key is kept in the settings and ignored here.
         UiToAudio::SetAudioMode(_) => {}
         // Nor an FxSound device to share with another processor.
-        UiToAudio::StepAsideFor(_) => {}
+        UiToAudio::StepAsideFor(_) | UiToAudio::ProcessAgain => {}
         UiToAudio::WatchBrowsers(watch) => {
             shared.browser_watch = watch.then_some(None);
             publish_browsers(shared);

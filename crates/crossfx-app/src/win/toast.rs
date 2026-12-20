@@ -10,7 +10,9 @@
 //! - **Weight.** An [`Weight::Alert`] pops up; an [`Weight::Echo`] goes to the notification centre
 //!   without a banner (`SuppressPopup`), as GNOME files a low-urgency one. Do Not Disturb holds
 //!   back either, as it does any application's.
-//! - **A link** is followed when the toast is clicked, its body or its button.
+//! - **A link** is followed when the toast is clicked, its body or its button. A toast that
+//!   [opens the window](Message::opens_window) has CrossFX's window brought up instead, by what
+//!   [`set_window_opener`] was given.
 //! - **Gone with CrossFX.** What CrossFX showed is taken out of the notification centre when it
 //!   quits, as GNOME takes the notices of a sender that left the bus: they would otherwise offer
 //!   a link of an application that is not running.
@@ -28,6 +30,7 @@
 //! carry it.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Data::Xml::Dom::XmlDocument;
@@ -55,6 +58,16 @@ const SLOT: &str = crossfx_core::identity::BINARY;
 
 /// Where an unpackaged application's AppUserModelID is described.
 const APP_ID_KEY: &str = r"Software\Classes\AppUserModelId";
+
+/// What a click on a toast that opens the window does: set once, by the binary, to ask the
+/// controller for the window as the tray's Open does. Unset, such a click does nothing.
+static WINDOW_OPENER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Have a click on a toast that [opens the window](Message::opens_window) call `open`. Only the
+/// first call counts.
+pub fn set_window_opener(open: impl Fn() + Send + Sync + 'static) {
+    let _ = WINDOW_OPENER.set(Box::new(open));
+}
 
 /// `text` with the five characters XML gives a meaning escaped.
 fn escape(text: &str) -> String {
@@ -225,6 +238,13 @@ impl ToastSink {
             toast.Activated(&TypedEventHandler::new(move |_, _| {
                 if let Err(err) = crate::platform::open_url(&url) {
                     log::warn!("could not open {url}: {err}");
+                }
+                Ok(())
+            }))?;
+        } else if message.opens_window {
+            toast.Activated(&TypedEventHandler::new(|_, _| {
+                if let Some(open) = WINDOW_OPENER.get() {
+                    open();
                 }
                 Ok(())
             }))?;

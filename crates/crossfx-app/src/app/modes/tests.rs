@@ -618,16 +618,18 @@ fn e3s_driver_variant_and_its_links_fit_the_lite_strip_in_every_language() {
 
 #[test]
 fn the_driver_notices_buttons_leave_the_lite_strip_most_of_its_room_in_every_language() {
-    // N1–N3 and N8 carry "Try again", N10 carries "Step aside for <name>": a button beside a
-    // one-line text that the strip elides to what the button leaves. The button itself is never
-    // elided as a whole, so in every language "Try again" takes at most a third of the strip at the
-    // size the strip sets its line in (the notice's whole text is the strip's tooltip). N10's names
-    // the program, elided to STEP_ASIDE_NAME_CHARS (rev 2 §4.9; the owner's decision of
-    // 2026-12-06), and takes at most half: the worst case is that many of the widest characters a
-    // name can have, in the widest table.
+    // N1–N3 and N8 carry "Try again", N10 carries "Step aside for <name>", N8 of a processor
+    // "Process in CrossFX again" (1.1.5): a button beside a one-line text that the strip elides to
+    // what the button leaves. The button itself is never elided as a whole, so in every language
+    // "Try again" takes at most a third of the strip at the size the strip sets its line in (the
+    // notice's whole text is the strip's tooltip), and "Process in CrossFX again" at most half.
+    // N10's names the program, elided to STEP_ASIDE_NAME_CHARS (rev 2 §4.9; the owner's decision
+    // of 2026-12-06), and takes at most half: the worst case is that many of the widest characters
+    // a name can have, in the widest table.
     use crossfx_core::i18n::{Catalogue, LANGUAGES};
     use crossfx_ui::state::{
-        STEP_ASIDE_FOR, STEP_ASIDE_LINK, STEP_ASIDE_NAME_CHARS, TRY_AGAIN_LINK, elide_program_name,
+        PROCESS_AGAIN_LINK, STEP_ASIDE_FOR, STEP_ASIDE_LINK, STEP_ASIDE_NAME_CHARS, TRY_AGAIN_LINK,
+        elide_program_name,
     };
     let worst_names: Vec<String> = ["W", "M", "Ш", "Щ", "中", "ש", "م"]
         .iter()
@@ -649,6 +651,13 @@ fn the_driver_notices_buttons_leave_the_lite_strip_most_of_its_room_in_every_lan
             let labels = [TRY_AGAIN_LINK, STEP_ASIDE_LINK]
                 .iter()
                 .map(|key| (table.get(key).unwrap_or(key).to_owned(), 3.0))
+                .chain(std::iter::once((
+                    table
+                        .get(PROCESS_AGAIN_LINK)
+                        .unwrap_or(PROCESS_AGAIN_LINK)
+                        .to_owned(),
+                    2.0,
+                )))
                 .chain(
                     worst_names
                         .iter()

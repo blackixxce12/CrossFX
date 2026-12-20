@@ -75,6 +75,17 @@ pub(crate) fn is_console_session() -> bool {
     }
 }
 
+/// The session process `pid` runs in, `None` when it cannot be read: a process gone meanwhile, or
+/// one this user may not query (another user's, unless CrossFX runs elevated). What tells a
+/// program of this user's from another user's of the same name (fast user switching; `coexist`).
+pub(crate) fn session_of(pid: u32) -> Option<u32> {
+    let mut session = 0_u32;
+    // SAFETY: a process id and an out-pointer to a local; a failure is only an error.
+    unsafe { ProcessIdToSessionId(pid, &raw mut session) }
+        .ok()
+        .map(|()| session)
+}
+
 /// The SID of the account this process runs as (`S-1-5-21-…`), from its token: what the record's
 /// `DefaultsUser` is compared with. `None` when the token cannot be read.
 pub(crate) fn own_user_sid() -> Option<String> {

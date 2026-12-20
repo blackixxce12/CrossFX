@@ -1239,7 +1239,7 @@ const GILROY_EXPLAINED: &str = "Gilroy, the font of the original FxSound, is Rad
 /// FxSound by FxSound LLC: the font it is set in ([`GILROY_EXPLAINED`]), the mode named after it
 /// (crossfx-ui's `LIKE_ORIGINAL_TITLE`) and the original running (crossfx-audio's
 /// `ORIGINAL_FXSOUND_RUNNING`). Any other string that says FxSound calls CrossFX by its old name.
-const MEAN_THE_ORIGINAL: [&str; 57] = [
+const MEAN_THE_ORIGINAL: [&str; 56] = [
     GILROY_EXPLAINED,
     "Like the original FxSound LLC",
     // The calibration of speakers and headphones is off in that mode (AGENTS.md 3.13,
@@ -1257,8 +1257,8 @@ const MEAN_THE_ORIGINAL: [&str; 57] = [
     "Removed, perhaps with the original FxSound",
     "No FxSound driver from another program",
     "No playback device: add the FxSound driver",
-    // FxSound LLC's driver and the original FxSound in the driver's notices N4–N6, N8, the status
-    // words and "Step aside" (item 3.4, W7, `crossfx-ui/src/modes.rs`, `state.rs`).
+    // FxSound LLC's driver and the original FxSound in the driver's notices N4–N6, N8 and the
+    // status words (item 3.4, W7, `crossfx-ui/src/modes.rs`).
     "The FxSound driver is not installed. Run CrossFX's setup program (or change the .msi installation) and choose the FxSound driver, or choose another audio mode.",
     "The FxSound driver CrossFX installed is gone, perhaps removed with the original FxSound. Run CrossFX's setup program and choose the FxSound driver, or choose another audio mode.",
     "The FxSound driver installed by CrossFX's setup did not start after the restart. Run CrossFX's setup program again (or change the .msi installation) and choose the FxSound driver, or choose another audio mode.",
@@ -1271,7 +1271,6 @@ const MEAN_THE_ORIGINAL: [&str; 57] = [
     "%s. To keep the original FxSound from starting with Windows, turn that off in its own settings.",
     "Another program uses the FxSound driver's device and processes its sound, so CrossFX has stepped aside.",
     "Waiting: the original FxSound is running",
-    "CrossFX stops processing the FxSound device while that program plays to it, now and at later starts.",
     // The selector's panel and its entry 1's Details dialog (item 3.5, S2): the original FxSound
     // by FxSound LLC, and the driver of FxSound LLC that CrossFX uses until the APO ships.
     "The original FxSound",
