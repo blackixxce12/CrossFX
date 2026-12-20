@@ -100,7 +100,7 @@ pub enum Aside {
     /// Another program processes the FxSound device's sound: the fight guard (N8).
     AnotherProgram,
     /// The program the user let process the FxSound device's sound, for as long as it runs (N8 of
-    /// a processor, which names it: [`TroubleNames::program`]).
+    /// a processor, which names it: `TroubleNames::program`).
     Processor,
     /// CrossFX in another user's session has the device, or this session is not the console's
     /// (N9).
