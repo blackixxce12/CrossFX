@@ -819,7 +819,8 @@ pub(crate) trait System {
     /// Those of `names` (executables' file names, compared without regard to case) that a process
     /// of this session runs as, `None` when the process list cannot be read: how long a stand-aside
     /// for a program the user chose lasts ([`coexist`]). Another user's process of that name — fast
-    /// user switching — does not count; one whose session cannot be read does ([`running_among`]).
+    /// user switching — does not count; one whose session cannot be read does ([`running_among`]),
+    /// as another user's may be without elevation (`ProcessIdToSessionId` needs query access).
     fn running(&mut self, names: &[String]) -> Option<Vec<String>>;
     /// The executable of `pid` with its path, or `None` as above.
     fn process_path(&mut self, pid: u32) -> Option<String>;
@@ -4474,12 +4475,11 @@ impl<S: System> Engine<S> {
         let selection = match selection {
             Ok(selection) => selection,
             Err(error) => {
-                // No device to play to or record from: whatever the lane holds goes back, and the
-                // output lane stands aside for nobody — with a device again, it asks afresh.
+                // No device to play to or record from: whatever the lane holds goes back. A
+                // stand-aside for a program holds for as long as the program runs, a device or none
+                // (the owner's answer of 2026-12-16); whether it has closed is looked at all the
+                // same (`coexist`).
                 self.stop_lane(direction, Stop::HandBack);
-                if direction == DeviceDirection::Output {
-                    self.drop_step_aside("there is no device to play to");
-                }
                 let lane = self.lanes.get_mut(direction);
                 lane.target = None;
                 lane.held = false;

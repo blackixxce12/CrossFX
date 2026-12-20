@@ -53,16 +53,20 @@
 //!   program that holds its stream open there and plays nothing (a game's menu, a voice chat). The
 //!   user's "Process in CrossFX again" ([`UiToAudio::ProcessAgain`]) ends it too, and the program
 //!   is then not asked about until it has closed. Only programs of this session count as running
-//!   ([`System::running`]): another user's of the same name keeps nothing up.
-//! - **What ends it without a word**: the output lane switched off, no real device left to play
-//!   to, or the lane leaving the FxSound device it was for (another endpoint, the cable). CrossFX
-//!   processes nothing then either, and once it processes on an FxSound device again the program
-//!   may be asked about afresh, never stood aside for by itself. Whether the program has closed is
-//!   looked at whatever the lane does, so that a program closed and started again is asked about.
+//!   ([`System::running`]): another user's of the same name keeps nothing up — where its session
+//!   can be read, which without elevation it may not be; one that cannot counts as running.
+//! - **What ends it without a word**: the output lane switched off (the user's word), or the lane
+//!   leaving the FxSound device it was for (another endpoint, the cable). CrossFX processes nothing
+//!   there either, and once it processes on an FxSound device again the program may be asked about
+//!   afresh, never stood aside for by itself. No real device to play to ends nothing: the program
+//!   runs, and the device back, the lane stands aside again. Whether the program has closed is
+//!   looked at whatever the lane does — off, or with no device —, so that a program closed and
+//!   started again is asked about.
 //! - **A word that cannot be acted on at once** — "Step aside" while the lane is off the FxSound
 //!   device, or stands aside already (the fight guard's, or for another program) — is kept, and
 //!   acted on at the first look that can, for as long as the program runs; the user's next word on
-//!   the lane (switching it off, say) drops it.
+//!   the lane — switching it off, or "Process in CrossFX again" — drops it. ("Try again" ending the
+//!   fight guard's stand-aside is what lets it be acted on.)
 
 use std::time::{Duration, Instant};
 
@@ -616,7 +620,8 @@ impl<S: System> Engine<S> {
     }
 
     /// The stand-aside for a program, and a word for one kept for later, end without a word
-    /// (`why`): the output lane is off, has no device, or left the FxSound device it was for —
+    /// (`why`): the output lane is off, or left the FxSound device it was for, or (with no device to
+    /// play to) the program has closed —
     /// CrossFX processes nothing there either. The programs may be asked about afresh once the lane
     /// processes on an FxSound device again (reviews y-2, y-3): never stood aside for by themselves.
     pub(super) fn drop_step_aside(&mut self, why: &str) {
@@ -709,6 +714,11 @@ impl<S: System> Engine<S> {
             return;
         };
         log::info!("output lane: the user takes the processing back from {name}");
+        // A word kept for another program is answered too: the user wants CrossFX to process.
+        if let Some(asked) = self.aside_asked.take() {
+            log::info!("output lane: the kept word to stand aside for {asked} is dropped");
+        }
+        let lane = &mut self.lanes.output;
         lane.aside = None;
         lane.needs_rules = lane.enabled;
         self.not_processing_since = None;

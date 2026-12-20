@@ -1161,8 +1161,8 @@ fn a_program_started_again_while_the_lane_was_off_is_asked_about_not_stood_aside
     );
 }
 
-/// The program closes while there is no real device to play to: the stand-aside ends without a
-/// word, and the device back, CrossFX processes (review y-2).
+/// The program closes while there is no real device to play to: the stand-aside, which held
+/// meanwhile, ends without a word, and the device back, CrossFX processes (review y-2).
 #[test]
 fn a_program_that_closes_while_there_is_no_device_ends_the_stand_aside_without_a_word() {
     let mut h = harness();
@@ -1171,26 +1171,84 @@ fn a_program_that_closes_while_there_is_no_device_ends_the_stand_aside_without_a
     beats(&mut h, 12);
     h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
     assert_eq!(output_stream(&h), None);
-    let speakers_gone = h.fake().endpoints.clone();
+    let machine = h.fake().endpoints.clone();
     h.fake()
         .endpoints
         .retain(|endpoint| endpoint.id != speakers().id);
     h.event(Event::Devices);
     beats(&mut h, 3);
     assert_eq!(
-        h.engine.lanes.output.aside, None,
-        "no device: aside for nobody"
+        h.engine.lanes.output.aside,
+        Some(coexist::Aside::Processor("Sonar.exe".to_owned())),
+        "no device: the program runs, and the stand-aside holds"
     );
     h.fake().names.clear();
     h.fake().playing.clear();
     beats(&mut h, 3);
+    assert_eq!(h.engine.lanes.output.aside, None, "closed: it ends");
     h.forget();
-    h.fake().endpoints = speakers_gone;
+    h.fake().endpoints = machine;
     h.event(Event::Devices);
     beats(&mut h, 3);
     h.tick(SUPERVISOR_PERIOD);
     assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
     assert!(aside_ends(&h).is_empty());
+}
+
+/// The only real device goes and comes back while the program stood aside for runs: the
+/// stand-aside holds through it (the owner's answer of 2026-12-16: for as long as the program
+/// runs), N8 is said again, and the program is not asked about anew (review round 2, R1).
+#[test]
+fn a_stand_aside_holds_while_the_device_is_away_and_back() {
+    let mut h = harness();
+    h.start();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    let machine = h.fake().endpoints.clone();
+    h.fake()
+        .endpoints
+        .retain(|endpoint| endpoint.id != speakers().id);
+    h.event(Event::Devices);
+    beats(&mut h, 30);
+    h.forget();
+    h.fake().endpoints = machine;
+    h.event(Event::Devices);
+    beats(&mut h, 6);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(output_stream(&h), None, "still aside: {:?}", h.did());
+    assert_eq!(
+        h.engine.lanes.output.aside,
+        Some(coexist::Aside::Processor("Sonar.exe".to_owned()))
+    );
+    assert!(
+        errors(&h.messages()).contains(&AudioError::SteppedAsideForProcessor.to_string()),
+        "N8 again"
+    );
+    assert_eq!(processor_news(&h), Vec::<String>::new(), "no N10");
+    assert!(aside_ends(&h).is_empty());
+}
+
+/// "Process in CrossFX again" also drops a word to step aside for another program kept for later
+/// (review round 2, R2): the user wants CrossFX to process, and it does.
+#[test]
+fn process_again_drops_a_kept_word_for_another_program() {
+    let mut h = harness();
+    h.start();
+    plays_to_both(&mut h, true);
+    h.fake().playing.insert(fxsound().id, vec![42, 43]);
+    h.fake().playing.insert(speakers().id, vec![42, 43]);
+    h.fake().names.insert(43, "Krisp.exe".to_owned());
+    beats(&mut h, 12);
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    h.send(UiToAudio::StepAsideFor("Krisp.exe".to_owned()));
+    h.send(UiToAudio::ProcessAgain);
+    beats(&mut h, 6);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(h.engine.lanes.output.aside, None);
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
 }
 
 /// A stand-aside that ends with the FxSound device it was for lets the program be asked about
