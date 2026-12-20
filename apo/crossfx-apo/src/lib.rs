@@ -80,10 +80,13 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoTaskMemAlloc, CoTaskMemFree, IClassFactory, IClassFactory_Vtbl,
     STGM_READ, STGM_READWRITE,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RegCloseKey, RegOpenKeyExW,
+};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Variant::{VARENUM, VT_BLOB, VT_CLSID};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore_Vtbl;
-use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR};
+use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR};
 
 use crate::dsp_shell::{DspShell, FormatState, MetersSnapshot};
 
@@ -140,6 +143,9 @@ struct Shared {
     non_rt: Mutex<NonRt>,
     /// The watcher handle; taken and dropped outside `non_rt` so the join cannot deadlock.
     watcher: Mutex<Option<watcher::Watcher>>,
+    /// Bumped on every watcher start and stop: a detached old thread checks it under `non_rt`
+    /// before touching the shared state, so it can never publish into a newer lock.
+    watcher_epoch: AtomicU64,
     /// The object was initialised as a non-discovery DEFAULT instance.
     is_default: AtomicBool,
     /// A real endpoint device was captured (so the CAPX stores can be opened).
@@ -157,6 +163,9 @@ struct Shared {
     latency_100ns: AtomicI64,
     /// Cumulative frames seen by `APOProcess` (including pass-through).
     frames_total: AtomicU64,
+    /// Frames processed by the DSP path (the engine's processed-audio accumulator, zeroed by
+    /// event slot 2 `ResetProcessedTime`).
+    processed_frames: AtomicU64,
     /// Non-RT -> RT: the published control blob (wait-free).
     tb_in: UnsafeCell<triple_buffer::Input<ApoControlBlob>>,
     tb_out: UnsafeCell<triple_buffer::Output<ApoControlBlob>>,
@@ -176,6 +185,7 @@ struct RtState {
     last_generation: u32,
     last_renewed_at: u64,
     last_engaged: bool,
+    last_power: bool,
     budget_left: u64,
 }
 
@@ -200,6 +210,11 @@ struct NonRt {
     raw_blob: Option<ApoControlBlob>,
     /// The last blob published to the RT side (dedup).
     last_published: Option<ApoControlBlob>,
+    /// Processing mode code reported in the heartbeat (`0` = DEFAULT; nonzero = explicit mode).
+    mode_code: u32,
+    /// Major/minor version of the last blob the effect decoded (`0` before any).
+    applied_major: u16,
+    applied_minor: u16,
 }
 
 impl Default for NonRt {
@@ -214,6 +229,9 @@ impl Default for NonRt {
             out_of_memory: false,
             raw_blob: None,
             last_published: None,
+            mode_code: 0,
+            applied_major: 0,
+            applied_minor: 0,
         }
     }
 }
@@ -237,6 +255,7 @@ impl Shared {
         Arc::new(Self {
             non_rt: Mutex::new(NonRt::default()),
             watcher: Mutex::new(None),
+            watcher_epoch: AtomicU64::new(0),
             is_default: AtomicBool::new(false),
             has_device: AtomicBool::new(false),
             active: AtomicBool::new(false),
@@ -249,6 +268,7 @@ impl Shared {
             lease_budget: AtomicU64::new(0),
             latency_100ns: AtomicI64::new(0),
             frames_total: AtomicU64::new(0),
+            processed_frames: AtomicU64::new(0),
             tb_in: UnsafeCell::new(tb_in),
             tb_out: UnsafeCell::new(tb_out),
             tb_meters_in: UnsafeCell::new(tb_meters_in),
@@ -310,6 +330,9 @@ impl Drop for RenderApo {
         // `Arc<Shared>`, so a detached stuck thread stays safe).
         if let Ok(mut slot) = self.core.watcher.lock() {
             let watcher = slot.take();
+            if watcher.is_some() {
+                self.core.watcher_epoch.fetch_add(1, Ordering::AcqRel);
+            }
             drop(slot);
             drop(watcher);
         }
@@ -582,6 +605,8 @@ fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
     match parsed {
         Some(raw) => {
             let effective = raw.published_at(now, rate);
+            nonrt.applied_major = crossfx_core::apo::APO_BLOB_MAJOR;
+            nonrt.applied_minor = raw.minor;
             nonrt.raw_blob = Some(raw);
             publish_blob(shared, nonrt, effective)
         }
@@ -602,7 +627,10 @@ fn ack_state(shared: &Shared, nonrt: &NonRt) -> ApoAckState {
     }
     if shared.locked.load(Ordering::Acquire)
         && shared.active.load(Ordering::Acquire)
-        && shared.last_engaged.load(Ordering::Relaxed)
+        && nonrt
+            .last_published
+            .as_ref()
+            .is_some_and(|b| b.engaged && b.params.power)
         && shared.lease_budget.load(Ordering::Relaxed) > 0
     {
         ApoAckState::Processing
@@ -617,12 +645,15 @@ fn build_heartbeat(shared: &Shared, nonrt: &NonRt) -> ApoHeartbeat {
     ApoHeartbeat {
         pid: std::process::id(),
         lock_serial: shared.lock_serial.load(Ordering::Relaxed),
-        mode: 0,
+        mode: nonrt.mode_code,
         applied_generation: shared.last_generation.load(Ordering::Relaxed),
+        applied_major: nonrt.applied_major,
+        applied_minor: nonrt.applied_minor,
         state: ack_state(shared, nonrt),
         sample_rate: shared.sample_rate.load(Ordering::Relaxed),
         channels: shared.channels.load(Ordering::Relaxed),
-        frames_processed: shared.frames_total.load(Ordering::Relaxed),
+        frames_total: shared.frames_total.load(Ordering::Relaxed),
+        processed_frames: shared.processed_frames.load(Ordering::Relaxed),
         written_at: now_filetime(),
         budget_left_frames: shared.lease_budget.load(Ordering::Relaxed),
     }
@@ -635,6 +666,20 @@ fn write_heartbeat(shared: &Shared, nonrt: &NonRt) -> bool {
     }
     let mut bytes = encode_apo_heartbeat(&build_heartbeat(shared, nonrt));
     unsafe { write_blob_property(nonrt.device, true, &HEARTBEAT_KEY, &mut bytes) }
+}
+
+/// Zero the exported meters when the effect stops processing (unlock or disengage).
+fn write_inactive_meters(shared: &Shared, nonrt: &NonRt) {
+    if nonrt.device.is_null() {
+        return;
+    }
+    let meters = ApoMeters {
+        sample_rate: shared.sample_rate.load(Ordering::Relaxed),
+        written_at: now_filetime(),
+        ..ApoMeters::default()
+    };
+    let mut bytes = encode_apo_meters(&meters);
+    unsafe { write_blob_property(nonrt.device, true, &METERS_KEY, &mut bytes) };
 }
 
 // ---- Watcher callback (non-RT thread) ---------------------------------------------------------
@@ -654,11 +699,15 @@ fn on_watcher_wake(
     shared: &Shared,
     local: &mut WatchLocal,
     wake: watcher::Wake,
+    epoch: u64,
 ) -> watcher::WakeMode {
     let mut mode = watcher::WakeMode::Idle;
     let Ok(mut nonrt) = shared.non_rt.lock() else {
         return mode;
     };
+    if shared.watcher_epoch.load(Ordering::Acquire) != epoch {
+        return mode;
+    }
     if !shared.locked.load(Ordering::Acquire) || nonrt.discovery_only || nonrt.device.is_null() {
         return mode;
     }
@@ -677,16 +726,25 @@ fn on_watcher_wake(
         }
     }
 
-    if wake.meters && processing {
-        // SAFETY: one reader of `tb_meters_out`, RT is the only writer of `tb_meters_in`.
-        let snapshot = unsafe { *(*shared.tb_meters_out.get()).read() };
-        let written_at = now_filetime();
-        let meters = snapshot.to_apo(written_at);
-        if local.last_meters != Some(meters) {
-            let mut bytes = encode_apo_meters(&meters);
-            unsafe { write_blob_property(nonrt.device, true, &METERS_KEY, &mut bytes) };
-            local.last_meters = Some(meters);
+    if processing {
+        if wake.meters {
+            // SAFETY: one reader of `tb_meters_out`, RT is the only writer of `tb_meters_in`.
+            let snapshot = unsafe { *(*shared.tb_meters_out.get()).read() };
+            let written_at = now_filetime();
+            let meters = snapshot.to_apo(written_at);
+            if local.last_meters != Some(meters) {
+                let mut bytes = encode_apo_meters(&meters);
+                unsafe { write_blob_property(nonrt.device, true, &METERS_KEY, &mut bytes) };
+                local.last_meters = Some(meters);
+            }
         }
+    } else if local.last_processing {
+        // Processing stopped (disengage/stale/lease): zero the meters once so the UI falls silent.
+        write_inactive_meters(shared, &nonrt);
+        local.last_meters = Some(ApoMeters {
+            sample_rate: shared.sample_rate.load(Ordering::Relaxed),
+            ..ApoMeters::default()
+        });
     }
 
     let total = shared.frames_total.load(Ordering::Relaxed);
@@ -709,12 +767,13 @@ fn on_watcher_wake(
 /// the stop mechanism.
 fn start_watcher(shared: &Arc<Shared>, endpoint_id: &str) -> Option<watcher::Watcher> {
     let key = watcher::user_key_path(endpoint_id, crossfx_core::apo::APO_CONTEXT_GUID)?;
+    let epoch = shared.watcher_epoch.fetch_add(1, Ordering::AcqRel) + 1;
     let cb_shared = Arc::clone(shared);
     let mut local = WatchLocal::default();
     // The closure captures its own Arc<Shared>; a detached stuck thread keeps the shared state
     // alive without touching the COM object.
     watcher::Watcher::spawn(Some(key), move |wake| {
-        on_watcher_wake(&cb_shared, &mut local, wake)
+        on_watcher_wake(&cb_shared, &mut local, wake, epoch)
     })
 }
 
@@ -907,6 +966,40 @@ unsafe fn classify_init(cb: usize, p: *const u8) -> InitData {
     }
 }
 
+fn user_context_key_exists(endpoint_id: &str) -> bool {
+    let Some(path) = watcher::user_key_path(endpoint_id, crossfx_core::apo::APO_CONTEXT_GUID)
+    else {
+        return false;
+    };
+    let path_w: Vec<u16> = path.encode_utf16().chain(core::iter::once(0)).collect();
+    let mut hkey = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path_w.as_ptr()),
+            Some(0),
+            KEY_READ | KEY_WOW64_64KEY,
+            &raw mut hkey,
+        )
+    } == windows::Win32::Foundation::ERROR_SUCCESS;
+    if ok {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+    }
+    ok
+}
+
+/// The collection item to treat as this object's endpoint: the single item whose CrossFX context
+/// key is present, else the last item (what E1b saw audiodg pass). Pure so it is unit-tested.
+fn choose_collection_index(keyed: &[u32], count: u32) -> u32 {
+    if keyed.len() == 1 {
+        keyed[0]
+    } else {
+        count.saturating_sub(1)
+    }
+}
+
 unsafe fn capture_device(nonrt: &mut NonRt, coll: *mut c_void) {
     if coll.is_null() {
         return;
@@ -917,8 +1010,29 @@ unsafe fn capture_device(nonrt: &mut NonRt, coll: *mut c_void) {
     if hr.is_err() || n == 0 {
         return;
     }
+    // Choose the collection item whose endpoint carries CrossFX's context key; where that is not
+    // exactly one (or the key cannot be read yet), fall back to the last item, which E1b's live
+    // run showed to be the endpoint being initialised.
+    let mut keyed: Vec<u32> = Vec::new();
+    for index in 0..n {
+        let mut probe: *mut c_void = null_mut();
+        if unsafe { ((*cv).Item)(coll, index, &raw mut probe) }.is_err() || probe.is_null() {
+            continue;
+        }
+        let mut id = PWSTR::null();
+        let hr = unsafe { ((*vt::<IMMDevice_Vtbl>(probe)).GetId)(probe, &raw mut id) };
+        if hr.is_ok() && !id.is_null() {
+            let text = String::from_utf16_lossy(unsafe { id.as_wide() });
+            unsafe { CoTaskMemFree(Some(id.0.cast_const().cast())) };
+            if user_context_key_exists(&text) {
+                keyed.push(index);
+            }
+        }
+        unsafe { com_release(probe) };
+    }
+    let chosen = choose_collection_index(&keyed, n);
     let mut dev: *mut c_void = null_mut();
-    let hr = unsafe { ((*cv).Item)(coll, n - 1, &raw mut dev) };
+    let hr = unsafe { ((*cv).Item)(coll, chosen, &raw mut dev) };
     if hr.is_err() || dev.is_null() {
         return;
     }
@@ -941,6 +1055,24 @@ unsafe fn capture_device(nonrt: &mut NonRt, coll: *mut c_void) {
         }
         unsafe { CoTaskMemFree(Some(id.0.cast_const().cast())) };
     }
+    // An endpoint id that is not a valid MMDevice id cannot name the CAPX store or the context
+    // key: leave `device` null so the object stays pass-through with no watcher/heartbeat.
+    let valid_id = nonrt.id_len > 0 && {
+        let text = String::from_utf16_lossy(unsafe {
+            core::slice::from_raw_parts(nonrt.endpoint_id.as_ptr(), nonrt.id_len)
+        });
+        watcher::user_key_path(&text, crossfx_core::apo::APO_CONTEXT_GUID).is_some()
+    };
+    if !valid_id {
+        let dev = nonrt.device;
+        nonrt.device = null_mut();
+        nonrt.id_len = 0;
+        if !dev.is_null() {
+            unsafe {
+                com_release(dev);
+            }
+        }
+    }
 }
 
 unsafe extern "system" fn apo_initialize(this: *mut c_void, cb: u32, p: *const u8) -> HRESULT {
@@ -951,9 +1083,17 @@ unsafe extern "system" fn apo_initialize(this: *mut c_void, cb: u32, p: *const u
             return E_FAIL;
         };
         let d = classify_init(cb as usize, p);
-        let is_default = d.known && !d.discovery && d.mode == MODE_DEFAULT;
+        // The render EFX is not a per-stream-mode instance; a zero mode (or struct 1, which has no
+        // mode field) means DEFAULT. Explicit other modes stay pass-through for the object's life.
+        let is_default =
+            d.known && !d.discovery && (d.mode == MODE_DEFAULT || d.mode == GUID::zeroed());
         nonrt.initialized = true;
         nonrt.discovery_only = d.discovery;
+        nonrt.mode_code = if d.mode == MODE_DEFAULT || d.mode == GUID::zeroed() {
+            0
+        } else {
+            1
+        };
         capture_device(&mut nonrt, d.collection);
         let has_device = !nonrt.device.is_null();
         drop(nonrt);
@@ -1022,7 +1162,11 @@ unsafe extern "system" fn cfg_lock(
                 Ok(slot) => slot,
                 Err(_) => return E_FAIL,
             };
-            slot.take()
+            let watcher = slot.take();
+            if watcher.is_some() {
+                shared.watcher_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            watcher
         };
         drop(stale);
 
@@ -1066,6 +1210,8 @@ unsafe extern "system" fn cfg_lock(
         nonrt.out_of_memory = false;
         nonrt.raw_blob = None;
         nonrt.last_published = None;
+        nonrt.applied_major = 0;
+        nonrt.applied_minor = 0;
         shared.last_generation.store(0, Ordering::Relaxed);
         shared.last_engaged.store(false, Ordering::Relaxed);
         shared.lease_budget.store(0, Ordering::Relaxed);
@@ -1139,8 +1285,13 @@ unsafe extern "system" fn cfg_unlock(this: *mut c_void) -> HRESULT {
             if was_default && !nonrt.device.is_null() {
                 nonrt.raw_blob = None;
                 write_heartbeat(shared, &nonrt);
+                write_inactive_meters(shared, &nonrt);
             }
-            slot.take()
+            let watcher = slot.take();
+            if watcher.is_some() {
+                shared.watcher_epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            watcher
         };
         // Joined outside `non_rt`: the watcher callback takes that lock.
         drop(watcher);
@@ -1231,10 +1382,9 @@ unsafe fn process_body(
     let output = unsafe { &mut **pp_out };
     let frames = input.u32ValidFrameCount;
     let channels = shared.channels.load(Ordering::Relaxed) as usize;
-    let total_frames = shared
+    shared
         .frames_total
-        .fetch_add(u64::from(frames), Ordering::Relaxed)
-        .saturating_add(u64::from(frames));
+        .fetch_add(u64::from(frames), Ordering::Relaxed);
     output.u32ValidFrameCount = frames;
 
     let Some(samples) = (frames as usize).checked_mul(channels) else {
@@ -1278,19 +1428,22 @@ unsafe fn process_body(
         || blob.generation != rt.last_generation
         || blob.renewed_at != rt.last_renewed_at
         || blob.engaged != rt.last_engaged
+        || blob.params.power != rt.last_power
     {
         rt.has_blob = true;
         rt.last_generation = blob.generation;
         rt.last_renewed_at = blob.renewed_at;
         rt.last_engaged = blob.engaged;
+        rt.last_power = blob.params.power;
         rt.budget_left = blob.budget_frames;
     }
-    let desired = if blob.engaged && rt.budget_left >= u64::from(frames) {
+    let want_processing = blob.engaged && blob.params.power;
+    let desired = if want_processing && rt.budget_left >= u64::from(frames) {
         rt.budget_left -= u64::from(frames);
         shared.lease_budget.store(rt.budget_left, Ordering::Relaxed);
         true
     } else {
-        if blob.engaged {
+        if want_processing {
             rt.budget_left = 0;
             shared.lease_budget.store(0, Ordering::Relaxed);
         }
@@ -1299,7 +1452,10 @@ unsafe fn process_body(
 
     let slice = unsafe { core::slice::from_raw_parts_mut(dst, samples) };
     let _processed = dsp.process_block(slice, frames as usize, desired, &blob);
-    let snapshot = dsp.meters(total_frames);
+    let snapshot = dsp.meters();
+    shared
+        .processed_frames
+        .store(snapshot.frames_processed, Ordering::Relaxed);
     // SAFETY: one RT writer, one watcher reader of the meters triple buffer.
     unsafe {
         (*shared.tb_meters_in.get()).write(snapshot);
@@ -1694,3 +1850,17 @@ fn copy_wide(dst: &mut [u16; 256], text: &str) {
 
 const _: () = assert!(APO_FLAG_DEFAULT.0 == 0x0E);
 const _: () = assert!(APO_LEASE_MS >= 1_000);
+
+#[cfg(test)]
+mod selection_tests {
+    use super::choose_collection_index;
+
+    #[test]
+    fn single_keyed_item_wins_otherwise_last_item() {
+        assert_eq!(choose_collection_index(&[1], 3), 1);
+        assert_eq!(choose_collection_index(&[], 3), 2);
+        assert_eq!(choose_collection_index(&[0, 2], 3), 2);
+        assert_eq!(choose_collection_index(&[0, 1], 3), 2);
+        assert_eq!(choose_collection_index(&[], 0), 0);
+    }
+}

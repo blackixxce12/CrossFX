@@ -1,5 +1,6 @@
 # Cargo build output
 /target/
+/apo/target/
 # makepkg working directories and the built package
 /packaging/pkg/
 /packaging/src/

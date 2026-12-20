@@ -25,6 +25,16 @@ use crate::{Effect, eq};
 /// `IAudioProcessingObjectNotifications`, `IAudioSystemEffectsPropertyStore`): Windows 11 21H2.
 pub const WIN11_MIN_BUILD: u32 = 22_000;
 
+/// Whether this build ships the APO at all (rev 4 R4-D45): `false` turns entry 1 into
+/// `not_in_this_version` and is what a build without the APO files and helper ships with. The
+/// release-gate record (`packaging/windows/apo/release-gate.toml`) gates this constant in the
+/// packaging tests; it is `true` for 1.2.0's code until the gate says otherwise.
+pub const APO_SHIPPED: bool = true;
+/// Whether `auto` may choose the APO when it is usable (rev 4 R4-D42/D45): requires the release
+/// gate's E1b, P10 and L11 results. Explicit `audio_mode = apo` runs regardless of this constant
+/// when the facts are usable.
+pub const APO_DEFAULT_ON: bool = true;
+
 /// File name of the render APO DLL in `%ProgramFiles%\CrossFX\`.
 pub const APO_DLL_NAME: &str = "crossfx_apo.dll";
 /// File name of the elevated APO helper in `%ProgramFiles%\CrossFX\`.
@@ -121,9 +131,9 @@ pub const APO_BLOB_BODY_LEN_V1_0: usize = 356;
 pub const APO_BLOB_MAX_LEN: usize = 4_096;
 /// Lease a writer puts in a blob: 10 s.
 pub const APO_LEASE_MS: u32 = 10_000;
-/// Smallest lease a non-zero `lease_ms` clamps to.
+/// Smallest accepted `lease_ms` (values outside the range are stale, never clamped).
 pub const APO_LEASE_MIN_MS: u32 = 2_000;
-/// Largest lease a non-zero `lease_ms` clamps to.
+/// Largest accepted `lease_ms` (values outside the range are stale, never clamped).
 pub const APO_LEASE_MAX_MS: u32 = 30_000;
 /// How often CrossFX's audio control thread renews the lease: 2 s.
 pub const APO_RENEW_MS: u64 = 2_000;
@@ -154,7 +164,7 @@ pub struct ApoControlBlob {
     pub generation: u32,
     /// UTC `FILETIME` (100 ns ticks since 1601-01-01) of the last renewal; 0 = invalid/stale.
     pub renewed_at: u64,
-    /// Lease length in ms (0 = invalid/stale; non-zero is clamped to 2 000–30 000).
+    /// Lease length in ms (only 2 000–30 000 is valid; 0 or anything else is stale).
     pub lease_ms: u32,
     /// Bumped when the filter state must be reset (`DspEvent::ResetFilterState`).
     pub reset_filter_seq: u64,
@@ -162,6 +172,8 @@ pub struct ApoControlBlob {
     pub events: [u32; APO_EVENT_SLOTS],
     /// The DSP snapshot.
     pub params: DspParams,
+    /// Header minor version this blob was encoded with / decoded from (0 in v1.0 writers).
+    pub minor: u16,
     /// Set by the non-RT side after decoding: frames the RT side may still process under the
     /// lease. Not encoded; recomputed at every publication (`0` for a stale or future blob).
     pub budget_frames: u64,
@@ -177,26 +189,26 @@ impl Default for ApoControlBlob {
             reset_filter_seq: 0,
             events: [0; APO_EVENT_SLOTS],
             params: DspParams::default(),
+            minor: 0,
             budget_frames: 0,
         }
     }
 }
 
 impl ApoControlBlob {
-    /// Whether the lease is valid at `now_filetime`: `renewed_at` non-zero, `lease_ms` non-zero,
-    /// `now >= renewed_at` (any future stamp is stale, however small the skew) and the elapsed
-    /// time within the clamped lease.
+    /// Whether the lease is valid at `now_filetime`: `renewed_at` non-zero, `lease_ms` in the
+    /// accepted 2 000–30 000 ms range, `now >= renewed_at` (any future stamp is stale, however
+    /// small the skew) and the elapsed time within the lease.
     #[must_use]
     pub fn lease_active(&self, now_filetime: u64) -> bool {
-        if self.renewed_at == 0 || self.lease_ms == 0 {
+        if self.renewed_at == 0 || !valid_lease_ms(self.lease_ms) {
             return false;
         }
         let Some(elapsed) = now_filetime.checked_sub(self.renewed_at) else {
             // `now < renewed_at`: a stamp from the future is stale, never trusted.
             return false;
         };
-        let lease_ms = self.lease_ms.clamp(APO_LEASE_MIN_MS, APO_LEASE_MAX_MS);
-        let lease_ticks = u64::from(lease_ms).saturating_mul(10_000);
+        let lease_ticks = u64::from(self.lease_ms).saturating_mul(10_000);
         elapsed <= lease_ticks
     }
 
@@ -217,8 +229,7 @@ impl ApoControlBlob {
         let Some(elapsed) = now_filetime.checked_sub(self.renewed_at) else {
             return 0;
         };
-        let lease_ms = self.lease_ms.clamp(APO_LEASE_MIN_MS, APO_LEASE_MAX_MS);
-        let lease_ticks = u64::from(lease_ms).saturating_mul(10_000);
+        let lease_ticks = u64::from(self.lease_ms).saturating_mul(10_000);
         let remaining_ticks = lease_ticks.saturating_sub(elapsed);
         // ticks (100 ns) * frames/s / 10_000_000 ticks/s
         remaining_ticks
@@ -260,6 +271,13 @@ impl ApoControlBlob {
     }
 }
 
+/// Whether a lease length is one this protocol accepts (2 000–30 000 ms); 0 and anything
+/// outside the range mean stale.
+#[inline]
+const fn valid_lease_ms(ms: u32) -> bool {
+    ms >= APO_LEASE_MIN_MS && ms <= APO_LEASE_MAX_MS
+}
+
 /// Encode a control blob as v1.0 (header + [`APO_BLOB_BODY_LEN_V1_0`]). Only non-RT callers use
 /// it; the layout is the frozen wire table of rev 4 R4-D37.
 #[must_use]
@@ -267,7 +285,7 @@ pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
     let mut out = Vec::with_capacity(APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0);
     out.extend_from_slice(&APO_BLOB_MAGIC);
     out.extend_from_slice(&APO_BLOB_MAJOR.to_le_bytes());
-    out.extend_from_slice(&APO_BLOB_MINOR.to_le_bytes());
+    out.extend_from_slice(&blob.minor.to_le_bytes());
     out.extend_from_slice(&(APO_BLOB_BODY_LEN_V1_0 as u32).to_le_bytes());
     out.extend_from_slice(&0_u32.to_le_bytes()); // reserved
     debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN);
@@ -331,7 +349,7 @@ pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
     if major != APO_BLOB_MAJOR {
         return None;
     }
-    let _minor = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let minor = u16::from_le_bytes([bytes[6], bytes[7]]);
     let length = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
     if length < APO_BLOB_BODY_LEN_V1_0 {
         return None;
@@ -351,10 +369,10 @@ pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
     let generation = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
     let renewed_at = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().ok()?);
     let raw_lease = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
-    let lease_ms = if raw_lease == 0 {
+    let lease_ms = if raw_lease == 0 || !valid_lease_ms(raw_lease) {
         0
     } else {
-        raw_lease.clamp(APO_LEASE_MIN_MS, APO_LEASE_MAX_MS)
+        raw_lease
     };
     let reset_filter_seq = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().ok()?);
     let mut events = [0_u32; APO_EVENT_SLOTS];
@@ -427,6 +445,7 @@ pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
         reset_filter_seq,
         events,
         params,
+        minor,
         budget_frames: 0,
     })
 }
@@ -439,8 +458,9 @@ pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
 pub const APO_HEARTBEAT_MAGIC: [u8; 4] = *b"CFXK";
 /// Schema version of the heartbeat.
 pub const APO_HEARTBEAT_SCHEMA: u32 = 1;
-/// Encoded heartbeat length: 4 + 4 + 12 * 4? Fixed below and asserted in a test.
-pub const APO_HEARTBEAT_LEN: usize = 64;
+/// Encoded heartbeat length of v1.0 (80 bytes; the layout is frozen in
+/// [`encode_apo_heartbeat`]).
+pub const APO_HEARTBEAT_LEN: usize = 80;
 
 /// Processing state reported by the effect, the load evidence of rev 4 R4-D39.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -487,21 +507,54 @@ pub struct ApoHeartbeat {
     pub mode: u32,
     /// Last blob generation the effect published (0 = none).
     pub applied_generation: u32,
+    /// Major version of the last blob the effect decoded (0 before any).
+    pub applied_major: u16,
+    /// Minor version of the last blob the effect decoded (0 before any).
+    pub applied_minor: u16,
     /// What the effect is doing now.
     pub state: ApoAckState,
     /// Locked sample rate in Hz (0 when unlocked).
     pub sample_rate: u32,
     /// Locked channel count (0 when unlocked).
     pub channels: u32,
-    /// Cumulative frames processed in lock+pass-through (monotonic per process? per object).
-    pub frames_processed: u64,
+    /// Cumulative frames seen by `APOProcess` since the object was created, pass-through included:
+    /// the monotonic load evidence.
+    pub frames_total: u64,
+    /// Frames processed by the DSP path, zeroed by event slot 2 (`ResetProcessedTime`).
+    pub processed_frames: u64,
     /// UTC `FILETIME` when this heartbeat was written.
     pub written_at: u64,
     /// Frames left in the RT lease budget at the last publication.
     pub budget_left_frames: u64,
 }
 
-/// Encode a heartbeat into its fixed 64-byte layout.
+/// Live APO status as the engine reports it ([`crate::messages::AudioToUi::ApoStatus`]; rev 4
+/// R4-D39/D42): the effect's latest heartbeat, whether it is fresh and Processing (the load
+/// evidence), whether CrossFX has it engaged, the endpoint it targets and the engine's negative
+/// load verdict. `heartbeat.frames_total` and `heartbeat.processed_frames` move as audio flows;
+/// consumers that watch for changes compare the other fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ApoStatusSnapshot {
+    /// The latest heartbeat read from the target's CAPX `Volatile` store, if any.
+    pub heartbeat: Option<ApoHeartbeat>,
+    /// The heartbeat is fresh: `written_at != 0`, `now >= written_at`, and at most 5 s old, with
+    /// a non-zero pid.
+    pub fresh: bool,
+    /// Load evidence: fresh, DEFAULT mode (`mode == 0`), `state == Processing`.
+    pub processing: bool,
+    /// CrossFX has written an engaged blob to the target (and not yet disengaged it).
+    pub engaged: bool,
+    /// The real hardware render endpoint CrossFX targets, if any.
+    pub target: Option<String>,
+    /// The engine's negative load verdict (watchdog or broken registration).
+    pub load_failed: bool,
+}
+
+/// Encode a heartbeat into its fixed 80-byte v1.0 layout:
+/// magic (4), schema (4), pid (4), lock_serial (4), mode (4), applied_generation (4),
+/// applied_major (2), applied_minor (2), state (4), sample_rate (4), channels (4),
+/// reserved (4), frames_total (8), processed_frames (8), written_at (8), budget_left_frames (8),
+/// reserved (4). Little-endian.
 #[must_use]
 pub fn encode_apo_heartbeat(hb: &ApoHeartbeat) -> [u8; APO_HEARTBEAT_LEN] {
     let mut out = [0_u8; APO_HEARTBEAT_LEN];
@@ -511,13 +564,17 @@ pub fn encode_apo_heartbeat(hb: &ApoHeartbeat) -> [u8; APO_HEARTBEAT_LEN] {
     out[12..16].copy_from_slice(&hb.lock_serial.to_le_bytes());
     out[16..20].copy_from_slice(&hb.mode.to_le_bytes());
     out[20..24].copy_from_slice(&hb.applied_generation.to_le_bytes());
-    out[24..28].copy_from_slice(&(hb.state as u32).to_le_bytes());
-    out[28..32].copy_from_slice(&hb.sample_rate.to_le_bytes());
-    out[32..36].copy_from_slice(&hb.channels.to_le_bytes());
-    out[36..44].copy_from_slice(&hb.frames_processed.to_le_bytes());
-    out[44..52].copy_from_slice(&hb.written_at.to_le_bytes());
-    out[52..60].copy_from_slice(&hb.budget_left_frames.to_le_bytes());
-    // 60..64 reserved, zero.
+    out[24..26].copy_from_slice(&hb.applied_major.to_le_bytes());
+    out[26..28].copy_from_slice(&hb.applied_minor.to_le_bytes());
+    out[28..32].copy_from_slice(&(hb.state as u32).to_le_bytes());
+    out[32..36].copy_from_slice(&hb.sample_rate.to_le_bytes());
+    out[36..40].copy_from_slice(&hb.channels.to_le_bytes());
+    // 40..44 reserved, zero.
+    out[44..52].copy_from_slice(&hb.frames_total.to_le_bytes());
+    out[52..60].copy_from_slice(&hb.processed_frames.to_le_bytes());
+    out[60..68].copy_from_slice(&hb.written_at.to_le_bytes());
+    out[68..76].copy_from_slice(&hb.budget_left_frames.to_le_bytes());
+    // 76..80 reserved, zero.
     out
 }
 
@@ -536,12 +593,15 @@ pub fn decode_apo_heartbeat(bytes: &[u8]) -> Option<ApoHeartbeat> {
         lock_serial: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
         mode: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
         applied_generation: u32::from_le_bytes(bytes[20..24].try_into().ok()?),
-        state: ApoAckState::from_u32(u32::from_le_bytes(bytes[24..28].try_into().ok()?)),
-        sample_rate: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
-        channels: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
-        frames_processed: u64::from_le_bytes(bytes[36..44].try_into().ok()?),
-        written_at: u64::from_le_bytes(bytes[44..52].try_into().ok()?),
-        budget_left_frames: u64::from_le_bytes(bytes[52..60].try_into().ok()?),
+        applied_major: u16::from_le_bytes(bytes[24..26].try_into().ok()?),
+        applied_minor: u16::from_le_bytes(bytes[26..28].try_into().ok()?),
+        state: ApoAckState::from_u32(u32::from_le_bytes(bytes[28..32].try_into().ok()?)),
+        sample_rate: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
+        channels: u32::from_le_bytes(bytes[36..40].try_into().ok()?),
+        frames_total: u64::from_le_bytes(bytes[44..52].try_into().ok()?),
+        processed_frames: u64::from_le_bytes(bytes[52..60].try_into().ok()?),
+        written_at: u64::from_le_bytes(bytes[60..68].try_into().ok()?),
+        budget_left_frames: u64::from_le_bytes(bytes[68..76].try_into().ok()?),
     })
 }
 
@@ -680,6 +740,7 @@ mod tests {
             reset_filter_seq: 9,
             events,
             params,
+            minor: 0,
             budget_frames: 0,
         }
     }
@@ -755,6 +816,7 @@ mod tests {
         newer[8..12].copy_from_slice(&body_len.to_le_bytes());
         let decoded = decode_apo_blob(&newer).expect("known prefix decodes");
         assert_eq!(decoded.generation, 42);
+        assert_eq!(decoded.minor, 7);
         assert_eq!(decoded.params.master_gain_db, -3.5);
     }
 
@@ -803,6 +865,15 @@ mod tests {
         let mut zero_lease = sample_blob();
         zero_lease.lease_ms = 0;
         assert!(!zero_lease.lease_active(blob.renewed_at));
+        // Out-of-range lease lengths are stale too, never clamped up.
+        for bad_ms in [1_u32, APO_LEASE_MIN_MS - 1, APO_LEASE_MAX_MS + 1, u32::MAX] {
+            let mut bad = sample_blob();
+            bad.lease_ms = bad_ms;
+            assert!(
+                !bad.lease_active(blob.renewed_at),
+                "{bad_ms} ms must be stale"
+            );
+        }
         // Decoding keeps zero lease as stale, never clamps it into a live lease.
         let mut zero_lease_encoded = encode_apo_blob(&zero_lease);
         let lease_at = APO_BLOB_HEADER_LEN + 1 + 4 + 8;
@@ -859,15 +930,19 @@ mod tests {
             lock_serial: 9,
             mode: 0,
             applied_generation: 42,
+            applied_major: APO_BLOB_MAJOR,
+            applied_minor: APO_BLOB_MINOR,
             state: ApoAckState::Processing,
             sample_rate: 48_000,
             channels: 2,
-            frames_processed: 960_000,
+            frames_total: 960_000,
+            processed_frames: 480_000,
             written_at: 133_000_000_000_000_000,
             budget_left_frames: 432_000,
         };
         let encoded = encode_apo_heartbeat(&hb);
         assert_eq!(encoded.len(), APO_HEARTBEAT_LEN);
+        assert_eq!(APO_HEARTBEAT_LEN, 80);
         assert_eq!(decode_apo_heartbeat(&encoded), Some(hb));
         assert_eq!(decode_apo_heartbeat(&encoded[..10]), None);
         let mut bad = encoded;
@@ -878,7 +953,7 @@ mod tests {
         assert_eq!(decode_apo_heartbeat(&schema), None);
         // Unknown state values read as pass-through, never panic.
         let mut unknown_state = encoded;
-        unknown_state[24..28].copy_from_slice(&999_u32.to_le_bytes());
+        unknown_state[28..32].copy_from_slice(&999_u32.to_le_bytes());
         assert_eq!(
             decode_apo_heartbeat(&unknown_state).map(|h| h.state),
             Some(ApoAckState::PassThrough)
@@ -916,5 +991,54 @@ mod tests {
         corrupt[0] = b'X';
         assert_eq!(decode_apo_meters(&corrupt), None);
         assert_eq!(decode_apo_meters(&encoded[..APO_METERS_LEN - 1]), None);
+    }
+
+    #[test]
+    fn random_bytes_never_panic_any_decoder_or_sanitiser() {
+        // Deterministic xorshift64: property/fuzz sweep over arbitrary lengths and bytes.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..2_000 {
+            let len = (next() as usize) % 512;
+            let mut bytes = vec![0_u8; len];
+            for b in &mut bytes {
+                *b = next() as u8;
+            }
+            // Occasionally start from a valid header so the deeper body paths run on garbage.
+            if round % 3 == 0 && len >= APO_BLOB_HEADER_LEN {
+                bytes[0..4].copy_from_slice(&APO_BLOB_MAGIC);
+                bytes[4..6].copy_from_slice(&APO_BLOB_MAJOR.to_le_bytes());
+                let body_len = (len - APO_BLOB_HEADER_LEN) as u32;
+                bytes[8..12].copy_from_slice(&body_len.to_le_bytes());
+            }
+            if round % 5 == 0 && len >= 4 {
+                bytes[0..4].copy_from_slice(&APO_HEARTBEAT_MAGIC);
+            }
+            if round % 7 == 0 && len >= 4 {
+                bytes[0..4].copy_from_slice(&APO_METERS_MAGIC);
+            }
+            let _ = decode_apo_blob(&bytes);
+            let _ = decode_apo_heartbeat(&bytes);
+            let _ = decode_apo_meters(&bytes);
+            if let Some(m) = decode_apo_meters(&bytes) {
+                let _ = m.to_meters();
+            }
+            if round % 17 == 0
+                && len == APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0
+                && let Some(mut blob) = decode_apo_blob(&bytes)
+            {
+                // Sanitised fields stay finite / bounded and published_at never panics.
+                blob.params.sanitise();
+                let _ = blob.published_at(u64::MAX, 48_000);
+                let _ = blob.lease_active(0);
+                let _ = blob.remaining_frames(123, 0);
+                let _ = encode_apo_blob(&blob);
+            }
+        }
     }
 }

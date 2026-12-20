@@ -177,6 +177,8 @@ pub(crate) struct DspShell {
     gain: f32,
     fade_out_step: f32,
     fade_in_step: f32,
+    mute_gain: f32,
+    mute_step: f32,
     /// Event counters the engine last saw (synced on entering Processed).
     last_reset_seq: u64,
     last_events: [u32; crossfx_core::apo::APO_EVENT_SLOTS],
@@ -212,6 +214,8 @@ impl DspShell {
             gain: 1.0,
             fade_out_step: 1.0 / (fade_out_frames as f32),
             fade_in_step: 1.0 / (fade_in_frames as f32),
+            mute_gain: 1.0,
+            mute_step: 1.0 / (fade_out_frames as f32),
             last_reset_seq: 0,
             last_events: [0; crossfx_core::apo::APO_EVENT_SLOTS],
             delay,
@@ -239,6 +243,9 @@ impl DspShell {
         let fade_in_frames = fade_frames(sample_rate, FADE_IN_SECONDS);
         self.fade_out_step = 1.0 / (fade_out_frames as f32);
         self.fade_in_step = 1.0 / (fade_in_frames as f32);
+        let mute_frames = fade_frames(sample_rate, 0.020);
+        self.mute_gain = 1.0;
+        self.mute_step = 1.0 / (mute_frames as f32);
         self.last_reset_seq = 0;
         self.last_events = [0; crossfx_core::apo::APO_EVENT_SLOTS];
         if let Some(slice) = self.delay.get_mut(..MAX_DELAY_FRAMES * MAX_DSP_CHANNELS) {
@@ -287,17 +294,19 @@ impl DspShell {
     }
 
     /// Snapshot the post-DSP meters for the watcher thread (RT-safe, no allocation).
-    pub(crate) fn meters(&self, frames_processed: u64) -> MetersSnapshot {
+    /// `frames_processed` is the engine's processed-audio accumulator (`ResetProcessedTime`
+    /// zeroes it), not the pass-through frame total of the heartbeat.
+    pub(crate) fn meters(&self) -> MetersSnapshot {
+        let m = self.engine.meters();
         if self.current != Phase::Processed {
             return MetersSnapshot {
-                frames_processed,
+                frames_processed: m.processed_samples,
                 sample_rate: self.sample_rate.round().max(0.0) as u32,
                 ..MetersSnapshot::default()
             };
         }
-        let m = self.engine.meters();
         MetersSnapshot {
-            frames_processed,
+            frames_processed: m.processed_samples,
             sample_rate: m.sample_rate,
             active: m.active,
             peak_left: m.peak_left,
@@ -312,6 +321,7 @@ impl DspShell {
         self.current = Phase::Bypass;
         self.target = Phase::Bypass;
         self.gain = 1.0;
+        self.mute_gain = 1.0;
         self.last_reset_seq = 0;
         self.last_events = [0; crossfx_core::apo::APO_EVENT_SLOTS];
         if let Some(slice) = self.delay.get_mut(..MAX_DELAY_FRAMES * MAX_DSP_CHANNELS) {
@@ -364,7 +374,16 @@ impl DspShell {
             Phase::Bypass => self.run_bypass(dst, frames, channels),
             Phase::Processed => self.run_processed(dst, frames, channels, blob),
         }
-        self.apply_ramp(dst, frames, channels, gain_from, gain_to);
+        // Mute belongs to the processing path only: a disengaged/power-off pass-through stays
+        // raw at device level, never muted by leftover DspParams.
+        self.apply_gains(
+            dst,
+            frames,
+            channels,
+            gain_from,
+            gain_to,
+            blob.params.mute && desired_processing,
+        );
 
         if self.current != self.target {
             if gain_to <= 1.0e-6 {
@@ -386,6 +405,7 @@ impl DspShell {
     /// already seen, so a pre-existing counter does not fire on a fresh engagement.
     fn begin_processed(&mut self, blob: &ApoControlBlob) {
         self.engine.reset();
+        self.mute_gain = if blob.params.mute { 0.0 } else { 1.0 };
         self.last_reset_seq = blob.reset_filter_seq;
         self.last_events = blob.events;
     }
@@ -428,7 +448,9 @@ impl DspShell {
         blob: &ApoControlBlob,
     ) {
         if blob.reset_filter_seq != self.last_reset_seq {
-            if blob.reset_filter_seq != 0 {
+            // Event slot 0 is authoritative; the legacy reset_filter_seq fires only when slot 0 did
+            // not change in the same blob, so one reset event never runs twice.
+            if blob.reset_filter_seq != 0 && blob.events[0] == self.last_events[0] {
                 self.engine.handle_event(DspEvent::ResetFilterState);
             }
             self.last_reset_seq = blob.reset_filter_seq;
@@ -486,11 +508,19 @@ impl DspShell {
         }
     }
 
-    /// Linear fade across the block from `from` to `to` (no-op when both are 1).
-    fn apply_ramp(&mut self, dst: &mut [f32], frames: usize, channels: usize, from: f32, to: f32) {
-        if (from - 1.0).abs() <= f32::EPSILON && (to - 1.0).abs() <= f32::EPSILON {
-            return;
-        }
+    /// Linear fade across the block from `from` to `to` combined with the 20 ms mute ramp
+    /// (`DspParams::mute`; the chain keeps running while the output is ramped to silence).
+    fn apply_gains(
+        &mut self,
+        dst: &mut [f32],
+        frames: usize,
+        channels: usize,
+        from: f32,
+        to: f32,
+        mute: bool,
+    ) {
+        let target_mute = if mute { 0.0_f32 } else { 1.0_f32 };
+        let fade_active = (from - 1.0).abs() > f32::EPSILON || (to - 1.0).abs() > f32::EPSILON;
         let step = if frames == 0 {
             0.0
         } else {
@@ -499,11 +529,19 @@ impl DspShell {
         let mut g = from;
         for f in 0..frames {
             g += step;
-            if (g - 1.0).abs() > f32::EPSILON {
+            if (self.mute_gain - target_mute).abs() > f32::EPSILON {
+                if self.mute_gain < target_mute {
+                    self.mute_gain = (self.mute_gain + self.mute_step).min(1.0);
+                } else {
+                    self.mute_gain = (self.mute_gain - self.mute_step).max(0.0);
+                }
+            }
+            let gain = if fade_active { g } else { 1.0 } * self.mute_gain;
+            if (gain - 1.0).abs() > f32::EPSILON {
                 let base = f * channels;
                 for c in 0..channels {
                     if let Some(sample) = dst.get_mut(base + c) {
-                        *sample *= g;
+                        *sample *= gain;
                     }
                 }
             }
@@ -759,5 +797,49 @@ mod tests {
         );
         assert!(!shell.is_processing());
         assert!(!shell.process_block(&mut buf, frames, false, &disengaged));
+    }
+
+    #[test]
+    fn mute_ramps_to_silence_while_the_chain_keeps_running() {
+        let mut shell = DspShell::try_new().expect("shell");
+        shell.lock_format(48_000.0, 2, 0x3);
+        let mut blob = test_blob(true, DspParams::default());
+        let frames = 480_usize; // 10 ms blocks; the mute ramp is about 20 ms
+        let mut buf = vec![0.5_f32; frames * 2];
+        for _ in 0..8 {
+            buf.fill(0.5);
+            shell.process_block(&mut buf, frames, true, &blob);
+        }
+        assert!(shell.is_processing());
+        let before = shell.meters().frames_processed;
+        assert!(before > 0, "the engine counts processed frames");
+
+        blob.generation = 2;
+        blob.params.mute = true;
+        for _ in 0..4 {
+            buf.fill(0.5);
+            shell.process_block(&mut buf, frames, true, &blob);
+        }
+        let peak = buf.iter().fold(0.0_f32, |p, &s| p.max(s.abs()));
+        assert!(
+            peak < 0.01,
+            "muted output must fall to silence: peak {peak}"
+        );
+        assert!(
+            shell.meters().frames_processed > before,
+            "the chain keeps running while muted"
+        );
+
+        blob.generation = 3;
+        blob.params.mute = false;
+        for _ in 0..4 {
+            buf.fill(0.5);
+            shell.process_block(&mut buf, frames, true, &blob);
+        }
+        let peak = buf.iter().fold(0.0_f32, |p, &s| p.max(s.abs()));
+        assert!(
+            peak > 0.1,
+            "unmute must restore processed audio: peak {peak}"
+        );
     }
 }

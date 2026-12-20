@@ -18,21 +18,23 @@ mod tests {
         crossfx_apo_live_objects, crossfx_apo_thread_allocs,
     };
     use crossfx_core::apo::{
-        APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID, APO_LEASE_MS,
-        APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState, ApoControlBlob,
-        MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128, MODE_MOVIE_U128,
-        MODE_RAW_U128, decode_apo_heartbeat, decode_apo_meters, encode_apo_blob,
+        APO_CONTEXT_GUID, APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID,
+        APO_LEASE_MS, APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState,
+        ApoControlBlob, MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128,
+        MODE_MOVIE_U128, MODE_RAW_U128, decode_apo_heartbeat, decode_apo_meters, encode_apo_blob,
     };
     use crossfx_core::messages::{DspParams, ModeReverb};
     use crossfx_dsp::Engine;
     use windows::Win32::Foundation::{
-        CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, HANDLE, PROPERTYKEY, S_FALSE, S_OK,
+        CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, ERROR_SUCCESS, HANDLE, PROPERTYKEY,
+        S_FALSE, S_OK,
     };
     use windows::Win32::Media::Audio::Apo::{
         APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE_ALLOCATED, APO_CONNECTION_DESCRIPTOR,
         APO_CONNECTION_PROPERTY, APO_NOTIFICATION,
         APO_NOTIFICATION_TYPE_SYSTEM_EFFECTS_PROPERTY_CHANGE, APOInitBaseStruct,
-        APOInitSystemEffects3, AUDIO_SYSTEMEFFECT_STATE_OFF, AUDIO_SYSTEMEFFECT_STATE_ON,
+        APOInitSystemEffects, APOInitSystemEffects2, APOInitSystemEffects3,
+        AUDIO_SYSTEMEFFECT_STATE_OFF, AUDIO_SYSTEMEFFECT_STATE_ON,
         AUDIO_SYSTEMEFFECTS_PROPERTY_CHANGE_NOTIFICATION, BUFFER_SILENT, BUFFER_VALID,
         IAudioMediaType, IAudioMediaType_Impl, IAudioProcessingObject,
         IAudioProcessingObjectConfiguration, IAudioProcessingObjectNotifications,
@@ -46,9 +48,15 @@ mod tests {
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{CLSCTX, CoTaskMemAlloc, CoTaskMemFree, IClassFactory, STGM};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    };
     use windows::Win32::System::Variant::{VT_BLOB, VT_CLSID};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, IPropertyStore_Impl};
-    use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR, implement};
+    use windows_core::{
+        BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR, implement,
+    };
 
     const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
     const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
@@ -333,18 +341,18 @@ mod tests {
 
     #[implement(IMMDeviceCollection)]
     struct FakeCollection {
-        id: &'static str,
-        store: Arc<Mutex<StoreState>>,
+        items: Vec<(&'static str, Arc<Mutex<StoreState>>)>,
     }
 
     impl IMMDeviceCollection_Impl for FakeCollection_Impl {
         fn GetCount(&self) -> windows_core::Result<u32> {
-            Ok(1)
+            Ok(self.items.len() as u32)
         }
-        fn Item(&self, _ndevice: u32) -> windows_core::Result<IMMDevice> {
+        fn Item(&self, ndevice: u32) -> windows_core::Result<IMMDevice> {
+            let (id, store) = self.items.get(ndevice as usize).ok_or(E_INVALIDARG)?;
             Ok(FakeDevice {
-                id: self.id,
-                store: Arc::clone(&self.store),
+                id,
+                store: Arc::clone(store),
             }
             .into())
         }
@@ -467,14 +475,29 @@ mod tests {
         out_desc: APO_CONNECTION_DESCRIPTOR,
     }
 
+    #[derive(Clone, Copy)]
+    enum InitShape {
+        V1,
+        V2,
+        V3,
+    }
+
     fn make_fixture(ep_id: &'static str, mode: GUID, initial_blob: Option<Vec<u8>>) -> Fixture {
+        make_fixture_with_init(ep_id, mode, initial_blob, InitShape::V3)
+    }
+
+    fn make_fixture_with_init(
+        ep_id: &'static str,
+        mode: GUID,
+        initial_blob: Option<Vec<u8>>,
+        shape: InitShape,
+    ) -> Fixture {
         let store_state = Arc::new(Mutex::new(StoreState {
             user_blob: initial_blob,
             ..StoreState::default()
         }));
         let coll: IMMDeviceCollection = FakeCollection {
-            id: ep_id,
-            store: Arc::clone(&store_state),
+            items: vec![(ep_id, Arc::clone(&store_state))],
         }
         .into();
         let outer = create_aggregated();
@@ -482,30 +505,86 @@ mod tests {
         let cfg: IAudioProcessingObjectConfiguration = qi_from_outer(outer);
         let rt: IAudioProcessingObjectRT = qi_from_outer(outer);
         let notif: IAudioProcessingObjectNotifications = qi_from_outer(outer);
-        let init = APOInitSystemEffects3 {
-            APOInit: APOInitBaseStruct {
-                cbSize: size_of::<APOInitSystemEffects3>() as u32,
-                clsid: RENDER_CLSID,
-            },
-            pAPOEndpointProperties: ManuallyDrop::new(None),
-            pServiceProvider: ManuallyDrop::new(None),
-            pDeviceCollection: ManuallyDrop::new(Some(coll)),
-            nSoftwareIoDeviceInCollection: 0,
-            nSoftwareIoConnectorIndex: 0,
-            AudioProcessingMode: mode,
-            InitializeForDiscoveryOnly: BOOL(0),
-        };
-        let init_bytes = unsafe {
-            core::slice::from_raw_parts(
-                (&raw const init).cast::<u8>(),
-                size_of::<APOInitSystemEffects3>(),
-            )
-        };
-        unsafe { apo.Initialize(init_bytes) }.expect("Initialize");
-        unsafe {
-            ManuallyDrop::drop(
-                &mut (*(&raw const init as *mut APOInitSystemEffects3)).pDeviceCollection,
-            );
+        match shape {
+            InitShape::V3 => {
+                let init = APOInitSystemEffects3 {
+                    APOInit: APOInitBaseStruct {
+                        cbSize: size_of::<APOInitSystemEffects3>() as u32,
+                        clsid: RENDER_CLSID,
+                    },
+                    pAPOEndpointProperties: ManuallyDrop::new(None),
+                    pServiceProvider: ManuallyDrop::new(None),
+                    pDeviceCollection: ManuallyDrop::new(Some(coll)),
+                    nSoftwareIoDeviceInCollection: 0,
+                    nSoftwareIoConnectorIndex: 0,
+                    AudioProcessingMode: mode,
+                    InitializeForDiscoveryOnly: BOOL(0),
+                };
+                let init_bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&raw const init).cast::<u8>(),
+                        size_of::<APOInitSystemEffects3>(),
+                    )
+                };
+                unsafe { apo.Initialize(init_bytes) }.expect("Initialize");
+                unsafe {
+                    ManuallyDrop::drop(
+                        &mut (*(&raw const init as *mut APOInitSystemEffects3)).pDeviceCollection,
+                    );
+                }
+            }
+            InitShape::V2 => {
+                let init = APOInitSystemEffects2 {
+                    APOInit: APOInitBaseStruct {
+                        cbSize: size_of::<APOInitSystemEffects2>() as u32,
+                        clsid: RENDER_CLSID,
+                    },
+                    pAPOEndpointProperties: ManuallyDrop::new(None),
+                    pAPOSystemEffectsProperties: ManuallyDrop::new(None),
+                    pReserved: null_mut(),
+                    pDeviceCollection: ManuallyDrop::new(Some(coll)),
+                    nSoftwareIoDeviceInCollection: 0,
+                    nSoftwareIoConnectorIndex: 0,
+                    AudioProcessingMode: mode,
+                    InitializeForDiscoveryOnly: BOOL(0),
+                };
+                let init_bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&raw const init).cast::<u8>(),
+                        size_of::<APOInitSystemEffects2>(),
+                    )
+                };
+                unsafe { apo.Initialize(init_bytes) }.expect("Initialize");
+                unsafe {
+                    ManuallyDrop::drop(
+                        &mut (*(&raw const init as *mut APOInitSystemEffects2)).pDeviceCollection,
+                    );
+                }
+            }
+            InitShape::V1 => {
+                let init = APOInitSystemEffects {
+                    APOInit: APOInitBaseStruct {
+                        cbSize: size_of::<APOInitSystemEffects>() as u32,
+                        clsid: RENDER_CLSID,
+                    },
+                    pAPOEndpointProperties: ManuallyDrop::new(None),
+                    pAPOSystemEffectsProperties: ManuallyDrop::new(None),
+                    pReserved: null_mut(),
+                    pDeviceCollection: ManuallyDrop::new(Some(coll)),
+                };
+                let init_bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        (&raw const init).cast::<u8>(),
+                        size_of::<APOInitSystemEffects>(),
+                    )
+                };
+                unsafe { apo.Initialize(init_bytes) }.expect("Initialize");
+                unsafe {
+                    ManuallyDrop::drop(
+                        &mut (*(&raw const init as *mut APOInitSystemEffects)).pDeviceCollection,
+                    );
+                }
+            }
         }
         let fmt = FakeMediaType::float32(2, 48_000);
         let in_desc = APO_CONNECTION_DESCRIPTOR {
@@ -899,8 +978,7 @@ mod tests {
             }));
             let ep_id = "{0.0.0.00000000}.{33333333-4444-5555-6666-777777777777}";
             let coll: IMMDeviceCollection = FakeCollection {
-                id: ep_id,
-                store: Arc::clone(&store_state),
+                items: vec![(ep_id, Arc::clone(&store_state))],
             }
             .into();
             let outer = create_aggregated();
@@ -1004,14 +1082,13 @@ mod tests {
             true,
             2,
             DspParams {
-                power: false,
                 master_gain_db: -12.0,
                 ..DspParams::default()
             },
         ));
         let hb = wait_heartbeat(&f.store_state, |hb| hb.applied_generation == 2);
         assert_eq!(hb.state, ApoAckState::Processing);
-        // After the dip the processed path applies -12 dB (power off bypass keeps master gain).
+        // After the dip the processed path applies -12 dB.
         for _ in 0..12 {
             output.fill(0.0);
             run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
@@ -1081,6 +1158,298 @@ mod tests {
         assert_eq!(after, 1);
         assert_eq!(crossfx_apo_live_objects(), 0);
         // The watcher thread exited with the unlock/drop.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while DllCanUnloadNow() != S_OK && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn init_v1_and_zero_mode_v2_v3_are_default_and_processing() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let params = DspParams {
+            master_gain_db: 6.0,
+            ..DspParams::default()
+        };
+        for (label, shape, mode) in [
+            ("v1", InitShape::V1, MODE_DEFAULT),
+            ("v2 zero", InitShape::V2, GUID::zeroed()),
+            ("v3 zero", InitShape::V3, GUID::zeroed()),
+        ] {
+            let f = make_fixture_with_init(
+                "{0.0.0.00000000}.{44444444-5555-6666-7777-888888888888}",
+                mode,
+                Some(blob_bytes(true, 1, params)),
+                shape,
+            );
+            lock(&f, &f.fmt);
+            let hb = wait_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
+            assert_eq!(hb.applied_generation, 1, "{label}");
+            let frames = 480_usize;
+            let input: Vec<f32> = (0..frames * 2)
+                .map(|i| ((i as f32) * 0.037).sin() * 0.25)
+                .collect();
+            let input_rms: f32 = input.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let mut output = vec![0.0_f32; frames * 2];
+            for _ in 0..8 {
+                run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+            }
+            let out_rms: f32 = output.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!(
+                out_rms > input_rms * 1.5,
+                "{label}: expected about +6 dB processing, in={input_rms} out={out_rms}"
+            );
+            unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+            drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+            unsafe { outer_release(f.outer.cast::<c_void>()) };
+        }
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn engaged_blob_with_power_false_is_disengaged_pass_through() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let f = make_fixture(
+            "{0.0.0.00000000}.{55555555-6666-7777-8888-999999999999}",
+            MODE_DEFAULT,
+            Some(blob_bytes(
+                true,
+                1,
+                DspParams {
+                    power: false,
+                    master_gain_db: 12.0,
+                    ..DspParams::default()
+                },
+            )),
+        );
+        lock(&f, &f.fmt);
+        let hb = wait_heartbeat(&f.store_state, |hb| hb.applied_generation == 1);
+        assert_ne!(
+            hb.state,
+            ApoAckState::Processing,
+            "power = false must never report processing"
+        );
+        let frames = 480_usize;
+        let input: Vec<f32> = (0..frames * 2)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.25)
+            .collect();
+        let input_rms: f32 = input.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut output = vec![0.0_f32; frames * 2];
+        for _ in 0..8 {
+            run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+        }
+        let out_rms: f32 = output.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(
+            out_rms <= input_rms * 1.1,
+            "power=false must pass through at unity, in={input_rms} out={out_rms}"
+        );
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        // Unlock writes a final pass-through heartbeat and zeroed meters, and the heartbeat
+        // contains the 80-byte v1.0 fields.
+        let final_hb = f
+            .store_state
+            .lock()
+            .unwrap()
+            .volatile_heartbeat
+            .clone()
+            .and_then(|b| decode_apo_heartbeat(&b))
+            .expect("final heartbeat");
+        assert!(final_hb.frames_total > 0);
+        assert_eq!(final_hb.applied_major, 1);
+        assert_eq!(final_hb.state, ApoAckState::PassThrough);
+        let final_meters = f
+            .store_state
+            .lock()
+            .unwrap()
+            .volatile_meters
+            .clone()
+            .and_then(|b| decode_apo_meters(&b))
+            .expect("inactive meters on unlock");
+        assert!(!final_meters.active);
+        assert_eq!(final_meters.peak_left, 0.0);
+        assert_eq!(final_meters.frames_processed, 0);
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    fn ensure_test_key(path: &str) -> bool {
+        let mut current = String::new();
+        for part in path.split('\\') {
+            if !current.is_empty() {
+                current.push('\\');
+            }
+            current.push_str(part);
+            let wide: Vec<u16> = current.encode_utf16().chain(core::iter::once(0)).collect();
+            let mut hkey = HKEY::default();
+            let err = unsafe {
+                RegCreateKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(wide.as_ptr()),
+                    Some(0),
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_ALL_ACCESS | KEY_WOW64_64KEY,
+                    None,
+                    &raw mut hkey,
+                    None,
+                )
+            };
+            if err != ERROR_SUCCESS {
+                return false;
+            }
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+        }
+        true
+    }
+
+    struct RegTree(String);
+    impl Drop for RegTree {
+        fn drop(&mut self) {
+            let wide: Vec<u16> = self.0.encode_utf16().chain(core::iter::once(0)).collect();
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_LOCAL_MACHINE, PCWSTR(wide.as_ptr()));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_endpoint_id_stays_pass_through_without_heartbeat() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let f = make_fixture(
+            "not-an-endpoint-id",
+            MODE_DEFAULT,
+            Some(blob_bytes(
+                true,
+                1,
+                DspParams {
+                    master_gain_db: 12.0,
+                    ..DspParams::default()
+                },
+            )),
+        );
+        lock(&f, &f.fmt);
+        assert_eq!(unsafe { f.apo.GetLatency() }.expect("latency"), 0);
+        let input = vec![0.125_f32; 480 * 2];
+        let mut output = vec![0.0_f32; 480 * 2];
+        run_block(&f, &input, &mut output, 480, BUFFER_VALID);
+        assert_eq!(output, input, "invalid id must pass through bit-exact");
+        assert!(f.store_state.lock().unwrap().volatile_heartbeat.is_none());
+        assert!(f.store_state.lock().unwrap().volatile_meters.is_none());
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn three_item_collection_selects_the_context_keyed_item_not_the_last() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const FIRST_ID: &str = "{0.0.0.00000000}.{aaaaaaaa-1111-2222-3333-444444444444}";
+        const MIDDLE_ID: &str = "{0.0.0.00000000}.{bbbbbbbb-1111-2222-3333-444444444444}";
+        const LAST_ID: &str = "{0.0.0.00000000}.{cccccccc-1111-2222-3333-444444444444}";
+        let tree = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render\{bbbbbbbb-1111-2222-3333-444444444444}";
+        let guard = RegTree(tree.to_owned());
+        let user_key = format!(r"{tree}\FxProperties\{APO_CONTEXT_GUID}\User");
+        if !ensure_test_key(&user_key) {
+            eprintln!("skipping context-keyed identity test: cannot create HKLM test key");
+            return;
+        }
+        let stores: Vec<Arc<Mutex<StoreState>>> = (0..3)
+            .map(|_| Arc::new(Mutex::new(StoreState::default())))
+            .collect();
+        stores[1].lock().unwrap().user_blob = Some(blob_bytes(
+            true,
+            5,
+            DspParams {
+                master_gain_db: 6.0,
+                ..DspParams::default()
+            },
+        ));
+        let coll: IMMDeviceCollection = FakeCollection {
+            items: vec![
+                (FIRST_ID, Arc::clone(&stores[0])),
+                (MIDDLE_ID, Arc::clone(&stores[1])),
+                (LAST_ID, Arc::clone(&stores[2])),
+            ],
+        }
+        .into();
+        let outer = create_aggregated();
+        let apo: IAudioProcessingObject = qi_from_outer(outer);
+        let cfg: IAudioProcessingObjectConfiguration = qi_from_outer(outer);
+        let rt: IAudioProcessingObjectRT = qi_from_outer(outer);
+        let init = APOInitSystemEffects3 {
+            APOInit: APOInitBaseStruct {
+                cbSize: size_of::<APOInitSystemEffects3>() as u32,
+                clsid: RENDER_CLSID,
+            },
+            pAPOEndpointProperties: ManuallyDrop::new(None),
+            pServiceProvider: ManuallyDrop::new(None),
+            pDeviceCollection: ManuallyDrop::new(Some(coll)),
+            nSoftwareIoDeviceInCollection: 0,
+            nSoftwareIoConnectorIndex: 0,
+            AudioProcessingMode: MODE_DEFAULT,
+            InitializeForDiscoveryOnly: BOOL(0),
+        };
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&raw const init).cast::<u8>(),
+                size_of::<APOInitSystemEffects3>(),
+            )
+        };
+        unsafe { apo.Initialize(bytes) }.expect("Initialize");
+        unsafe {
+            ManuallyDrop::drop(
+                &mut (*(&raw const init as *mut APOInitSystemEffects3)).pDeviceCollection,
+            );
+        }
+        let fmt = FakeMediaType::float32(2, 48_000);
+        let desc = APO_CONNECTION_DESCRIPTOR {
+            Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
+            pBuffer: 0,
+            u32MaxFrameCount: 480,
+            pFormat: ManuallyDrop::new(Some(fmt.clone())),
+            u32Signature: 0,
+        };
+        let desc2 = desc.clone();
+        let in_ptrs = [&raw const desc];
+        let out_ptrs = [&raw const desc2];
+        unsafe { cfg.LockForProcess(&in_ptrs, &out_ptrs) }.expect("Lock");
+        let hb = wait_heartbeat(&stores[1], |hb| {
+            hb.state == ApoAckState::Processing && hb.applied_generation == 5
+        });
+        assert_eq!(hb.applied_major, 1);
+        assert_eq!(hb.applied_minor, 0);
+        let frames = 480_u32;
+        let input = vec![0.2_f32; frames as usize * 2];
+        let mut output = vec![0.0_f32; frames as usize * 2];
+        let in_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: input.as_ptr() as usize,
+            u32ValidFrameCount: frames,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let mut out_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: output.as_mut_ptr() as usize,
+            u32ValidFrameCount: 0,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        for _ in 0..8 {
+            let ip = [&raw const in_prop];
+            let mut op = [&raw mut out_prop];
+            unsafe { rt.APOProcess(1, ip.as_ptr(), 1, op.as_mut_ptr()) };
+        }
+        assert!(stores[1].lock().unwrap().volatile_meters.is_some());
+        assert!(stores[0].lock().unwrap().volatile_heartbeat.is_none());
+        assert!(stores[2].lock().unwrap().volatile_heartbeat.is_none());
+        unsafe { cfg.UnlockForProcess() }.expect("Unlock");
+        drop((apo, cfg, rt, fmt, desc, desc2));
+        unsafe { outer_release(outer.cast::<c_void>()) };
+        drop(guard);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while DllCanUnloadNow() != S_OK && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));

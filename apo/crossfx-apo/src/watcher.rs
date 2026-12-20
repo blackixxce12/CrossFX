@@ -107,6 +107,12 @@ impl Watcher {
     where
         F: FnMut(Wake) -> WakeMode + Send + 'static,
     {
+        // At most four watcher threads may exist at once (one locked object plus detached threads
+        // still inside a hung system call). Beyond that no new watcher starts; the frame budget
+        // remains the stop mechanism.
+        if crate::THREADS_ALIVE.load(core::sync::atomic::Ordering::Acquire) >= 4 {
+            return None;
+        }
         // SAFETY: plain manual-reset unnamed events owned by this struct.
         let stop = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
         let finished = match unsafe { CreateEventW(None, true, false, PCWSTR::null()) } {
@@ -269,11 +275,14 @@ fn run<F: FnMut(Wake) -> WakeMode>(stop: HANDLE, user_key: Option<String>, on_wa
         meters: false,
     });
     loop {
-        if key.is_none() {
+        if !armed {
+            // Reopen each time arming failed: a context key may appear after lock, or have been
+            // deleted and recreated by a repair.
             key = user_key.as_deref().and_then(open_user_key);
-        }
-        if !armed && let (Some(k), Some(ev)) = (key.as_ref(), change.as_ref()) {
-            armed = arm_notify(k, ev);
+            armed = match (key.as_ref(), change.as_ref()) {
+                (Some(k), Some(ev)) => arm_notify(k, ev),
+                _ => false,
+            };
         }
         let tick_rem = tick_interval.saturating_sub(last_tick.elapsed());
         let mode_rem = match mode {
@@ -313,6 +322,9 @@ fn run<F: FnMut(Wake) -> WakeMode>(stop: HANDLE, user_key: Option<String>, on_wa
                 (Some(k), Some(ev)) => arm_notify(k, ev),
                 _ => false,
             };
+            if !armed {
+                key = None;
+            }
             let tick = last_tick.elapsed() >= tick_interval;
             if tick {
                 last_tick = Instant::now();
