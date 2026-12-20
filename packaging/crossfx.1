@@ -2362,9 +2362,14 @@ a \(lqStep aside for\(rq button that names it too, in a notice that stays until
 it is answered or closed, and in a notification, once per program in a run,
 while the window is hidden. CrossFX never steps aside by itself: after the
 button it leaves the FxSound device to that program for as long as the program
-runs, until \(lqProcess in CrossFX again\(rq is clicked, the program closes,
-or it puts out no sound for four seconds while others play to the FxSound
-device; then CrossFX processes again and says so. It remembers the programs it
+runs in this session, until \(lqProcess in CrossFX again\(rq is clicked, the
+program closes, or it puts out no sound for four seconds while others can be
+heard on the FxSound device; in the last two cases CrossFX processes again and
+says so. A \(lqStep aside\(rq that cannot be done at once (the output lane is
+off the FxSound device, or stands aside already) is kept for as long as the
+program runs. Switched off, or left without a device to play to, the output
+lane steps aside for nobody, and asks again once it processes. It remembers the
+programs it
 stepped aside for
 .RB ( known_processors
 in the settings file), only to ask about them at once the next time. When the FxSound driver the mode ran on goes away, is

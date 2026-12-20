@@ -547,12 +547,18 @@ Other users and other programs are handled by rules of their own:
   plays to both. While the window is out of sight the question is a Windows notification too, once
   per program in a run, whose click opens the window. CrossFX never stands aside for such a program
   by itself (1.1.5): only the user's "Step aside for …" does, and then for as long as a process of
-  that name runs — its pauses change nothing — with N8 naming it and "Process in CrossFX again". The
-  lane takes over again, and says so, when the program has closed, or when other programs have
-  played to the FxSound device for four seconds while it put nothing on the real device; "Process in
-  CrossFX again" ends it too, and the program is then not asked about until it has closed. The
-  answer is kept in `known_processors`, which only has a program on it asked about at once, at its
-  first look, rather than after ten seconds.
+  that name runs in this session — its pauses change nothing, another user's process of that name
+  counts for nothing — with N8 naming it and "Process in CrossFX again". The lane takes over again,
+  and says so, when the program has closed, or when other programs could be heard on the FxSound
+  device (a session's own meter above -60 dB, not a stream merely held open) for four seconds while
+  it put nothing on the real device; "Process in CrossFX again" ends it too, without a word, and the
+  program is then not asked about until it has closed. A lane switched off, left with no real
+  device, or moved off that FxSound device stands aside for nobody, without a word, and the program
+  may be asked about again once the lane processes; whether it has closed is looked at whatever the
+  lane does. "Step aside for …" that cannot be acted on at once (the lane off the FxSound device, or
+  aside already) is kept until it can, for as long as the program runs. The answer is kept in
+  `known_processors`, which only has a program on it asked about at once, at its first look, rather
+  than after ten seconds.
 - **Exclusive mode.** When another application holds a device in exclusive mode
   (`AUDCLNT_E_DEVICE_IN_USE`), the lane stops, hands the default back and waits, without a retry on
   a timer, until the device or the session changes or the user clicks "Try again" in the notice

@@ -537,7 +537,8 @@ does not retry on a timer, but it also tries again by itself when the device cha
 heard twice. **Step aside for …** makes CrossFX leave the device to that program for as long as it
 runs; **Process in CrossFX again** takes it back. CrossFX never steps aside by itself: it asks, and a
 program you stepped aside for before is asked about at once. When that program closes, or stops
-putting out sound while others play, CrossFX processes the sound again and says so. With CrossFX in
+putting out sound while others can be heard, CrossFX processes the sound again and says so. Picking
+**Off** for the speakers ends it too; CrossFX asks again once it processes. With CrossFX in
 the tray, the question also comes as a Windows notification; click it to open CrossFX.
 
 **The speed modes are grey.** No browser script has connected yet: install it with Menu (the three
