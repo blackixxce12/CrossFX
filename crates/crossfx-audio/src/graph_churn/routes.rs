@@ -545,10 +545,14 @@ fn every_stream_is_moved_back_before_the_engine_exits() {
     ) else {
         panic!("two route pairs should be built");
     };
-    // The game started first, so its preset took the first number.
+    // The engine plans streams by id, and the server hands ids out in the order the nodes reach
+    // it — not always the order the players were started in on a busy machine. The stream with
+    // the lower id took the first number.
+    let mut by_id = [game_id, browser_id];
+    by_id.sort_unstable();
     let keys = [
-        moved(game_id, serial(&nodes, "crossfx_route_o1")),
-        moved(browser_id, serial(&nodes, "crossfx_route_o2")),
+        moved(by_id[0], serial(&nodes, "crossfx_route_o1")),
+        moved(by_id[1], serial(&nodes, "crossfx_route_o2")),
     ];
     if let Some(targets) = unless_skipped(
         graph.targets_settle_on(&keys),
