@@ -1,0 +1,920 @@
+//! Windows 11 APO mode (design rev 4, 1.2.0): the shared constants, the versioned control blob,
+//! the heartbeat and the post-DSP meters. Pure and allocation-free on the decode side:
+//! `crossfx_apo.dll` links this module into `audiodg.exe`, while the helper, the audio engine and
+//! the app use the same definitions so no crate keeps a copy of a GUID, a key or a layout.
+//!
+//! # The control blob (rev 4, R4-D37)
+//!
+//! A `VT_BLOB` in the endpoint's CAPX `User` property store under [`APO_CONTEXT_GUID`] and
+//! [`APO_PARAMS_FMTID_U128`] / [`APO_PARAMS_PID`]. The container is
+//! `{ magic "CFXA", major u16, minor u16, length u32, reserved u32 }` followed by `length` body
+//! bytes of which v1.0 is [`APO_BLOB_BODY_LEN_V1_0`] (356). Same major with a higher minor: the
+//! known prefix is decoded and the tail ignored. Any other major, a truncated or oversized blob,
+//! a bad length or a malformed body decodes to `None`, which the effect treats as **disengaged**
+//! (never as "keep the previous snapshot"). There is no unleased blob: `renewed_at == 0`,
+//! `lease_ms == 0` or a `renewed_at` in the future is stale.
+//!
+//! The real-time side enforces the lease as a frame budget: the non-RT side computes the frames
+//! left from `lease_ms` and `now - renewed_at` at the locked rate and hands them to `APOProcess`,
+//! which only subtracts the frames it processes. The writer renews every 2 s with a 10 s lease.
+
+use crate::messages::{DspParams, ModeReverb};
+use crate::{Effect, eq};
+
+/// Minimum Windows build that ships the CAPX APO interfaces ([`IAudioSystemEffects3`],
+/// `IAudioProcessingObjectNotifications`, `IAudioSystemEffectsPropertyStore`): Windows 11 21H2.
+pub const WIN11_MIN_BUILD: u32 = 22_000;
+
+/// File name of the render APO DLL in `%ProgramFiles%\CrossFX\`.
+pub const APO_DLL_NAME: &str = "crossfx_apo.dll";
+/// File name of the elevated APO helper in `%ProgramFiles%\CrossFX\`.
+pub const APO_SETUP_EXE: &str = "crossfx-apo-setup.exe";
+
+/// Admin-only journal of the APO helper (rev 3 §4.2; protected DACL).
+pub const APO_JOURNAL_KEY: &str = r"SOFTWARE\CrossFX\Engine";
+/// Readable state the helper keeps for the app and `--status` (rev 4 R4-D41).
+pub const APO_STATE_KEY: &str = r"SOFTWARE\CrossFX\EngineState";
+
+/// Fixed render APO CLSID, `{91BC3E81-F29D-42B3-BA25-D4B37A334F0A}`. Fixed across releases
+/// (D12); the other AI's removed `{4A7F2C81-…}` class is never used.
+pub const CLSID_RENDER_APO_U128: u128 = 0x91BC_3E81_F29D_42B3_BA25_D4B3_7A33_4F0A;
+/// [`CLSID_RENDER_APO_U128`] in braced registry form.
+pub const CLSID_RENDER_APO: &str = "{91BC3E81-F29D-42B3-BA25-D4B37A334F0A}";
+/// CAPX context GUID of CrossFX's property keys, `{26D96DA3-889A-428C-AF87-43F63C8EAB7A}`.
+pub const APO_CONTEXT_GUID_U128: u128 = 0x26D9_6DA3_889A_428C_AF87_43F6_3C8E_AB7A;
+/// [`APO_CONTEXT_GUID_U128`] in braced registry form.
+pub const APO_CONTEXT_GUID: &str = "{26D96DA3-889A-428C-AF87-43F63C8EAB7A}";
+/// Non-controllable discovery GUID reported by `GetEffectsList`, `{E8BCF830-411E-4E16-8B82-EA21E4BDDE84}`.
+pub const APO_DISCOVERY_GUID_U128: u128 = 0xE8BC_F830_411E_4E16_8B82_EA21_E4BD_DE84;
+/// [`APO_DISCOVERY_GUID_U128`] in braced registry form.
+pub const APO_DISCOVERY_GUID: &str = "{E8BCF830-411E-4E16-8B82-EA21E4BDDE84}";
+/// Property FMTID of CrossFX's CAPX values, `{A25D3749-77F6-4870-A404-01E60533DB2B}`.
+pub const APO_PARAMS_FMTID_U128: u128 = 0xA25D_3749_77F6_4870_A404_01E6_0533_DB2B;
+/// Property PID of the control blob in the `User` store (`VT_BLOB`).
+pub const APO_PARAMS_PID: u32 = 2;
+/// Property PID of the heartbeat in the `Volatile` store (`VT_BLOB`).
+pub const APO_HEARTBEAT_PID: u32 = 3;
+/// Property PID of the meters in the `Volatile` store (`VT_BLOB`).
+pub const APO_METERS_PID: u32 = 4;
+
+/// Window's audio signal processing modes (`ksmedia.h`) the effect checks against.
+pub const MODE_DEFAULT: &str = "{C18E2F7E-933D-4965-B7D1-1EEF228D2AF3}";
+/// `AUDIO_SIGNALPROCESSINGMODE_DEFAULT` as `u128`.
+pub const MODE_DEFAULT_U128: u128 = 0xC18E_2F7E_933D_4965_B7D1_1EEF_228D_2AF3;
+/// `AUDIO_SIGNALPROCESSINGMODE_RAW`.
+pub const MODE_RAW: &str = "{9E90EA20-B493-4FD1-A1A8-7E1361A956CF}";
+/// `AUDIO_SIGNALPROCESSINGMODE_RAW` as `u128`.
+pub const MODE_RAW_U128: u128 = 0x9E90_EA20_B493_4FD1_A1A8_7E13_61A9_56CF;
+/// `AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS`.
+pub const MODE_COMMUNICATIONS: &str = "{98951333-B9CD-48B1-A0A3-FF40682D73F7}";
+/// `AUDIO_SIGNALPROCESSINGMODE_COMMUNICATIONS` as `u128`.
+pub const MODE_COMMUNICATIONS_U128: u128 = 0x9895_1333_B9CD_48B1_A0A3_FF40_682D_73F7;
+/// `AUDIO_SIGNALPROCESSINGMODE_SPEECH`.
+pub const MODE_SPEECH: &str = "{FC1CFC9B-B9D6-4CFA-B5E0-4BB2166878B2}";
+/// `AUDIO_SIGNALPROCESSINGMODE_SPEECH` as `u128`.
+pub const MODE_SPEECH_U128: u128 = 0xFC1C_FC9B_B9D6_4CFA_B5E0_4BB2_1668_78B2;
+/// `AUDIO_SIGNALPROCESSINGMODE_MEDIA`.
+pub const MODE_MEDIA: &str = "{4780004E-7133-41D8-8C74-660DADD2C0EE}";
+/// `AUDIO_SIGNALPROCESSINGMODE_MEDIA` as `u128`.
+pub const MODE_MEDIA_U128: u128 = 0x4780_004E_7133_41D8_8C74_660D_ADD2_C0EE;
+/// `AUDIO_SIGNALPROCESSINGMODE_MOVIE`.
+pub const MODE_MOVIE: &str = "{B26FEB0D-EC94-477C-9494-D1AB8E753F6E}";
+/// `AUDIO_SIGNALPROCESSINGMODE_MOVIE` as `u128`.
+pub const MODE_MOVIE_U128: u128 = 0xB26F_EB0D_EC94_477C_9494_D1AB_8E75_3F6E;
+
+/// `PKEY_CompositeFX_EndpointEffectClsid`: `{d04e05a6-…},15` (the EFX composite, 1.2.0's slot).
+pub const PKEY_COMPOSITE_FX_ENDPOINT: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},15";
+/// `PKEY_FX_EndpointEffectClsid`: `{d04e05a6-…},7` (the EFX single list, never written).
+pub const PKEY_FX_ENDPOINT: &str = "{d04e05a6-594b-4fb6-a80d-01af5eed7d1d},7";
+/// `PKEY_EFX_ProcessingModes_Supported_For_Streaming`: `{d3993a3f-…},7`.
+pub const PKEY_EFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
+/// `PKEY_AudioEndpoint_Disable_SysFx` (read only for eligibility; never written).
+pub const PKEY_DISABLE_SYSFX: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
+
+/// Hardware bus enumerators eligible for the effect (rev 3 §4.1 item 2).
+pub const HARDWARE_ENUMERATORS: [&str; 8] = [
+    "USB",
+    "HDAUDIO",
+    "PCI",
+    "INTELAUDIO",
+    "ACPI",
+    "1394",
+    "BTHENUM",
+    "BTHHFENUM",
+];
+
+// -------------------------------------------------------------------------------------------------
+// The control blob
+// -------------------------------------------------------------------------------------------------
+
+/// Container magic of the render control blob.
+pub const APO_BLOB_MAGIC: [u8; 4] = *b"CFXA";
+/// Major version understood by this build (different major: disengaged).
+pub const APO_BLOB_MAJOR: u16 = 1;
+/// Minor version this build writes.
+pub const APO_BLOB_MINOR: u16 = 0;
+/// Header bytes: magic (4) + major (2) + minor (2) + length (4) + reserved (4).
+pub const APO_BLOB_HEADER_LEN: usize = 16;
+/// Body bytes of blob v1.0 (the parameters, lease and events of this design).
+pub const APO_BLOB_BODY_LEN_V1_0: usize = 356;
+/// Largest container the effect reads (rev 3 §3.2).
+pub const APO_BLOB_MAX_LEN: usize = 4_096;
+/// Lease a writer puts in a blob: 10 s.
+pub const APO_LEASE_MS: u32 = 10_000;
+/// Smallest lease a non-zero `lease_ms` clamps to.
+pub const APO_LEASE_MIN_MS: u32 = 2_000;
+/// Largest lease a non-zero `lease_ms` clamps to.
+pub const APO_LEASE_MAX_MS: u32 = 30_000;
+/// How often CrossFX's audio control thread renews the lease: 2 s.
+pub const APO_RENEW_MS: u64 = 2_000;
+/// Extra minor versions whose bodies this decoder ignores after the v1.0 prefix it knows.
+pub const APO_BLOB_KNOWN_MINOR: u16 = 0;
+
+/// The fixed event counter slots of a control blob (each a monotonic counter, 0 = never sent).
+pub const APO_EVENT_SLOTS: usize = 8;
+/// `DspEvent::ResetFilterState`.
+pub const APO_EVENT_RESET_FILTER_STATE: usize = 0;
+/// `DspEvent::ResetSpectrum`.
+pub const APO_EVENT_RESET_SPECTRUM: usize = 1;
+/// `DspEvent::ResetProcessedTime`.
+pub const APO_EVENT_RESET_PROCESSED_TIME: usize = 2;
+/// `DspEvent::ReverbTail(TailEnd::Stopped)`.
+pub const APO_EVENT_REVERB_TAIL_STOPPED: usize = 3;
+/// `DspEvent::ReverbTail(TailEnd::Moved)`.
+pub const APO_EVENT_REVERB_TAIL_MOVED: usize = 4;
+
+/// The render control blob as a writer fills it and as the effect decodes it.
+///
+/// `Copy` with fixed arrays: the RT side receives it through a triple buffer unchanged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApoControlBlob {
+    /// Whether CrossFX asks for processing. `false` = bit-exact delayed pass-through.
+    pub engaged: bool,
+    /// Bumped by the writer on every write, renewals included.
+    pub generation: u32,
+    /// UTC `FILETIME` (100 ns ticks since 1601-01-01) of the last renewal; 0 = invalid/stale.
+    pub renewed_at: u64,
+    /// Lease length in ms (0 = invalid/stale; non-zero is clamped to 2 000–30 000).
+    pub lease_ms: u32,
+    /// Bumped when the filter state must be reset (`DspEvent::ResetFilterState`).
+    pub reset_filter_seq: u64,
+    /// Monotonic event counters (see `APO_EVENT_*`); unknown slots are ignored.
+    pub events: [u32; APO_EVENT_SLOTS],
+    /// The DSP snapshot.
+    pub params: DspParams,
+    /// Set by the non-RT side after decoding: frames the RT side may still process under the
+    /// lease. Not encoded; recomputed at every publication (`0` for a stale or future blob).
+    pub budget_frames: u64,
+}
+
+impl Default for ApoControlBlob {
+    fn default() -> Self {
+        Self {
+            engaged: false,
+            generation: 0,
+            renewed_at: 0,
+            lease_ms: 0,
+            reset_filter_seq: 0,
+            events: [0; APO_EVENT_SLOTS],
+            params: DspParams::default(),
+            budget_frames: 0,
+        }
+    }
+}
+
+impl ApoControlBlob {
+    /// Whether the lease is valid at `now_filetime`: `renewed_at` non-zero, `lease_ms` non-zero,
+    /// `now >= renewed_at` (any future stamp is stale, however small the skew) and the elapsed
+    /// time within the clamped lease.
+    #[must_use]
+    pub fn lease_active(&self, now_filetime: u64) -> bool {
+        if self.renewed_at == 0 || self.lease_ms == 0 {
+            return false;
+        }
+        let Some(elapsed) = now_filetime.checked_sub(self.renewed_at) else {
+            // `now < renewed_at`: a stamp from the future is stale, never trusted.
+            return false;
+        };
+        let lease_ms = self.lease_ms.clamp(APO_LEASE_MIN_MS, APO_LEASE_MAX_MS);
+        let lease_ticks = u64::from(lease_ms).saturating_mul(10_000);
+        elapsed <= lease_ticks
+    }
+
+    /// Whether the effect may engage: `engaged` and a valid lease.
+    #[must_use]
+    pub fn effective_engaged(&self, now_filetime: u64) -> bool {
+        self.engaged && self.lease_active(now_filetime)
+    }
+
+    /// The frames the RT side may process under the lease at `now_filetime` and `rate` Hz:
+    /// the remaining lease ticks scaled to frames; 0 when stale or `engaged` is false? The
+    /// budget is about the lease only; `engaged` is checked separately.
+    #[must_use]
+    pub fn remaining_frames(&self, now_filetime: u64, rate: u32) -> u64 {
+        if !self.lease_active(now_filetime) || rate == 0 {
+            return 0;
+        }
+        let Some(elapsed) = now_filetime.checked_sub(self.renewed_at) else {
+            return 0;
+        };
+        let lease_ms = self.lease_ms.clamp(APO_LEASE_MIN_MS, APO_LEASE_MAX_MS);
+        let lease_ticks = u64::from(lease_ms).saturating_mul(10_000);
+        let remaining_ticks = lease_ticks.saturating_sub(elapsed);
+        // ticks (100 ns) * frames/s / 10_000_000 ticks/s
+        remaining_ticks
+            .saturating_mul(u64::from(rate))
+            .checked_div(10_000_000)
+            .unwrap_or(0)
+    }
+
+    /// A copy of this blob made effective at `now_filetime`: stale or future leases become
+    /// disengaged and lose their budget, and a live one carries the frames left.
+    #[must_use]
+    pub fn published_at(&self, now_filetime: u64, rate: u32) -> Self {
+        let active = self.lease_active(now_filetime);
+        let mut out = *self;
+        out.engaged = self.engaged && active;
+        out.budget_frames = if active {
+            self.remaining_frames(now_filetime, rate)
+        } else {
+            0
+        };
+        out
+    }
+
+    /// The same blob with one more frame-budget charge: returns the budget after charging
+    /// `frames`, or `None` when the budget is exhausted (the RT side must then pass through).
+    #[must_use]
+    pub fn charge_budget(&self, frames: u64) -> Option<u64> {
+        self.budget_frames.checked_sub(frames)
+    }
+
+    /// Bump one event slot (wrapping to 1 through 0, so 0 always means never sent).
+    pub fn bump_event(&mut self, slot: usize) {
+        if let Some(counter) = self.events.get_mut(slot) {
+            *counter = counter.wrapping_add(1);
+            if *counter == 0 {
+                *counter = 1;
+            }
+        }
+    }
+}
+
+/// Encode a control blob as v1.0 (header + [`APO_BLOB_BODY_LEN_V1_0`]). Only non-RT callers use
+/// it; the layout is the frozen wire table of rev 4 R4-D37.
+#[must_use]
+pub fn encode_apo_blob(blob: &ApoControlBlob) -> Vec<u8> {
+    let mut out = Vec::with_capacity(APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0);
+    out.extend_from_slice(&APO_BLOB_MAGIC);
+    out.extend_from_slice(&APO_BLOB_MAJOR.to_le_bytes());
+    out.extend_from_slice(&APO_BLOB_MINOR.to_le_bytes());
+    out.extend_from_slice(&(APO_BLOB_BODY_LEN_V1_0 as u32).to_le_bytes());
+    out.extend_from_slice(&0_u32.to_le_bytes()); // reserved
+    debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN);
+    out.push(u8::from(blob.engaged));
+    out.extend_from_slice(&blob.generation.to_le_bytes());
+    out.extend_from_slice(&blob.renewed_at.to_le_bytes());
+    out.extend_from_slice(&blob.lease_ms.to_le_bytes());
+    out.extend_from_slice(&blob.reset_filter_seq.to_le_bytes());
+    for slot in blob.events {
+        out.extend_from_slice(&slot.to_le_bytes());
+    }
+    let p = &blob.params;
+    out.push(u8::from(p.power));
+    out.push(u8::from(p.mute));
+    out.push(u8::from(p.eq_on));
+    out.push(p.num_bands);
+    out.push(match p.compat {
+        crate::messages::DspCompat::Linux => 0,
+        crate::messages::DspCompat::Windows => 1,
+    });
+    match p.mode_reverb {
+        ModeReverb::Off => {
+            out.push(0);
+            out.push(0);
+        }
+        ModeReverb::Hall { strength } => {
+            out.push(1);
+            out.push(crate::reverb::clamp_strength(strength));
+        }
+    }
+    for &v in &p.effects {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &p.band_center_hz {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &p.band_boost_db {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&p.filter_q.to_le_bytes());
+    out.extend_from_slice(&p.master_gain_db.to_le_bytes());
+    out.extend_from_slice(&p.balance.to_le_bytes());
+    out.extend_from_slice(&p.volume_leveling_db.to_le_bytes());
+    debug_assert_eq!(out.len(), APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0);
+    out
+}
+
+/// Decode and sanitise a control blob from untrusted bytes. Allocation-free, panic-free, no
+/// `unsafe`. `None` means **disengaged** (wrong type/size, other major, bad length, malformed
+/// body); a stale or future lease is returned with `budget_frames = 0` and `engaged` cleared by
+/// [`ApoControlBlob::published_at`], never kept alive.
+#[must_use]
+pub fn decode_apo_blob(bytes: &[u8]) -> Option<ApoControlBlob> {
+    if bytes.len() < APO_BLOB_HEADER_LEN || bytes.len() > APO_BLOB_MAX_LEN {
+        return None;
+    }
+    if bytes[0..4] != APO_BLOB_MAGIC {
+        return None;
+    }
+    let major = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if major != APO_BLOB_MAJOR {
+        return None;
+    }
+    let _minor = u16::from_le_bytes([bytes[6], bytes[7]]);
+    let length = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if length < APO_BLOB_BODY_LEN_V1_0 {
+        return None;
+    }
+    if bytes.len().checked_sub(APO_BLOB_HEADER_LEN)? != length {
+        return None;
+    }
+    let body = bytes.get(APO_BLOB_HEADER_LEN..)?;
+    let mut cursor = 0_usize;
+    let take = |cursor: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = cursor.checked_add(n)?;
+        let slice = body.get(*cursor..end)?;
+        *cursor = end;
+        Some(slice)
+    };
+    let engaged = *take(&mut cursor, 1)?.first()? != 0;
+    let generation = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
+    let renewed_at = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().ok()?);
+    let raw_lease = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
+    let lease_ms = if raw_lease == 0 {
+        0
+    } else {
+        raw_lease.clamp(APO_LEASE_MIN_MS, APO_LEASE_MAX_MS)
+    };
+    let reset_filter_seq = u64::from_le_bytes(take(&mut cursor, 8)?.try_into().ok()?);
+    let mut events = [0_u32; APO_EVENT_SLOTS];
+    for slot in &mut events {
+        *slot = u32::from_le_bytes(take(&mut cursor, 4)?.try_into().ok()?);
+    }
+    let power = *take(&mut cursor, 1)?.first()? != 0;
+    let mute = *take(&mut cursor, 1)?.first()? != 0;
+    let eq_on = *take(&mut cursor, 1)?.first()? != 0;
+    let num_bands = *take(&mut cursor, 1)?.first()?;
+    let compat = *take(&mut cursor, 1)?.first()?;
+    let reverb_tag = *take(&mut cursor, 1)?.first()?;
+    let reverb_strength = *take(&mut cursor, 1)?.first()?;
+
+    let read_f32 = |cursor: &mut usize| -> Option<f32> {
+        Some(f32::from_le_bytes(take(cursor, 4)?.try_into().ok()?))
+    };
+    let mut effects = [0.0_f32; Effect::COUNT];
+    for slot in &mut effects {
+        *slot = read_f32(&mut cursor)?;
+    }
+    let mut band_center_hz = [0.0_f32; eq::MAX_BANDS];
+    for slot in &mut band_center_hz {
+        *slot = read_f32(&mut cursor)?;
+    }
+    let mut band_boost_db = [0.0_f32; eq::MAX_BANDS];
+    for slot in &mut band_boost_db {
+        *slot = read_f32(&mut cursor)?;
+    }
+    let filter_q = read_f32(&mut cursor)?;
+    let master_gain_db = read_f32(&mut cursor)?;
+    let balance = read_f32(&mut cursor)?;
+    let volume_leveling_db = read_f32(&mut cursor)?;
+    if cursor != APO_BLOB_BODY_LEN_V1_0 {
+        return None;
+    }
+
+    let mode_reverb = match reverb_tag {
+        1 => ModeReverb::Hall {
+            strength: reverb_strength,
+        },
+        _ => ModeReverb::Off,
+    };
+    let mut params = DspParams {
+        power,
+        mute,
+        eq_on,
+        num_bands,
+        compat: if compat == 1 {
+            crate::messages::DspCompat::Windows
+        } else {
+            crate::messages::DspCompat::Linux
+        },
+        band_center_hz,
+        band_boost_db,
+        filter_q,
+        master_gain_db,
+        balance,
+        volume_leveling_db,
+        effects,
+        mode_reverb,
+    };
+    params.sanitise();
+
+    Some(ApoControlBlob {
+        engaged,
+        generation,
+        renewed_at,
+        lease_ms,
+        reset_filter_seq,
+        events,
+        params,
+        budget_frames: 0,
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// Heartbeat (Volatile store, PID 3)
+// -------------------------------------------------------------------------------------------------
+
+/// Magic of the heartbeat in the CAPX `Volatile` store.
+pub const APO_HEARTBEAT_MAGIC: [u8; 4] = *b"CFXK";
+/// Schema version of the heartbeat.
+pub const APO_HEARTBEAT_SCHEMA: u32 = 1;
+/// Encoded heartbeat length: 4 + 4 + 12 * 4? Fixed below and asserted in a test.
+pub const APO_HEARTBEAT_LEN: usize = 64;
+
+/// Processing state reported by the effect, the load evidence of rev 4 R4-D39.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ApoAckState {
+    /// Bit-exact delayed pass-through (disengaged, no blob, process end of a CHAIN reverb tail).
+    #[default]
+    PassThrough = 0,
+    /// Processing through `crossfx_dsp::Engine`.
+    Processing = 1,
+    /// Locked format outside the supported scope (16–192 kHz, 2–8 channels).
+    UnsupportedFormat = 2,
+    /// Allocation failed inside `audiodg`: the lock is accepted pass-through.
+    OutOfMemory = 3,
+    /// A devnode classified as FxSound's driver (§4.1): pass-through for the object's life.
+    FxSoundEndpoint = 4,
+    /// A blob is present but stale/future/unknown; pass-through until a valid one arrives.
+    Disengaged = 5,
+}
+
+impl ApoAckState {
+    /// Decode a raw `u32`, total: an unknown value reads as [`Self::PassThrough`].
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Self {
+        match raw {
+            1 => Self::Processing,
+            2 => Self::UnsupportedFormat,
+            3 => Self::OutOfMemory,
+            4 => Self::FxSoundEndpoint,
+            5 => Self::Disengaged,
+            _ => Self::PassThrough,
+        }
+    }
+}
+
+/// Heartbeat written non-RT into the endpoint's CAPX `Volatile` store and read by CrossFX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ApoHeartbeat {
+    /// Host process id (`audiodg.exe` or a test harness).
+    pub pid: u32,
+    /// Counter bumped at each `LockForProcess`.
+    pub lock_serial: u32,
+    /// Processing mode of the instance (`0` = DEFAULT; every other mode passes through).
+    pub mode: u32,
+    /// Last blob generation the effect published (0 = none).
+    pub applied_generation: u32,
+    /// What the effect is doing now.
+    pub state: ApoAckState,
+    /// Locked sample rate in Hz (0 when unlocked).
+    pub sample_rate: u32,
+    /// Locked channel count (0 when unlocked).
+    pub channels: u32,
+    /// Cumulative frames processed in lock+pass-through (monotonic per process? per object).
+    pub frames_processed: u64,
+    /// UTC `FILETIME` when this heartbeat was written.
+    pub written_at: u64,
+    /// Frames left in the RT lease budget at the last publication.
+    pub budget_left_frames: u64,
+}
+
+/// Encode a heartbeat into its fixed 64-byte layout.
+#[must_use]
+pub fn encode_apo_heartbeat(hb: &ApoHeartbeat) -> [u8; APO_HEARTBEAT_LEN] {
+    let mut out = [0_u8; APO_HEARTBEAT_LEN];
+    out[0..4].copy_from_slice(&APO_HEARTBEAT_MAGIC);
+    out[4..8].copy_from_slice(&APO_HEARTBEAT_SCHEMA.to_le_bytes());
+    out[8..12].copy_from_slice(&hb.pid.to_le_bytes());
+    out[12..16].copy_from_slice(&hb.lock_serial.to_le_bytes());
+    out[16..20].copy_from_slice(&hb.mode.to_le_bytes());
+    out[20..24].copy_from_slice(&hb.applied_generation.to_le_bytes());
+    out[24..28].copy_from_slice(&(hb.state as u32).to_le_bytes());
+    out[28..32].copy_from_slice(&hb.sample_rate.to_le_bytes());
+    out[32..36].copy_from_slice(&hb.channels.to_le_bytes());
+    out[36..44].copy_from_slice(&hb.frames_processed.to_le_bytes());
+    out[44..52].copy_from_slice(&hb.written_at.to_le_bytes());
+    out[52..60].copy_from_slice(&hb.budget_left_frames.to_le_bytes());
+    // 60..64 reserved, zero.
+    out
+}
+
+/// Decode a heartbeat from untrusted bytes; wrong length, magic or schema gives `None`.
+#[must_use]
+pub fn decode_apo_heartbeat(bytes: &[u8]) -> Option<ApoHeartbeat> {
+    if bytes.len() != APO_HEARTBEAT_LEN || bytes[0..4] != APO_HEARTBEAT_MAGIC {
+        return None;
+    }
+    let schema = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if schema != APO_HEARTBEAT_SCHEMA {
+        return None;
+    }
+    Some(ApoHeartbeat {
+        pid: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+        lock_serial: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+        mode: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+        applied_generation: u32::from_le_bytes(bytes[20..24].try_into().ok()?),
+        state: ApoAckState::from_u32(u32::from_le_bytes(bytes[24..28].try_into().ok()?)),
+        sample_rate: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
+        channels: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
+        frames_processed: u64::from_le_bytes(bytes[36..44].try_into().ok()?),
+        written_at: u64::from_le_bytes(bytes[44..52].try_into().ok()?),
+        budget_left_frames: u64::from_le_bytes(bytes[52..60].try_into().ok()?),
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// Post-DSP meters (Volatile store, PID 4)
+// -------------------------------------------------------------------------------------------------
+
+/// Magic of the meter blob in the CAPX `Volatile` store.
+pub const APO_METERS_MAGIC: [u8; 4] = *b"CFXM";
+/// Schema version of the meter blob.
+pub const APO_METERS_SCHEMA: u32 = 1;
+/// Encoded meter length: 4+4+8+8+4+1+3+4+4+10*4 = 80.
+pub const APO_METERS_LEN: usize = 80;
+
+/// Post-DSP visualizer meters exported by the effect's non-RT thread.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ApoMeters {
+    /// Cumulative post-DSP frames.
+    pub frames_processed: u64,
+    /// UTC `FILETIME` of the snapshot.
+    pub written_at: u64,
+    /// Stream sample rate.
+    pub sample_rate: u32,
+    /// Whether post-DSP audio is above the noise floor.
+    pub active: bool,
+    /// Left peak, finite 0..=1.
+    pub peak_left: f32,
+    /// Right peak, finite 0..=1.
+    pub peak_right: f32,
+    /// Ten-band spectrum magnitudes, finite 0..=1.
+    pub spectrum: [f32; crate::NUM_SPECTRUM_BARS],
+}
+
+/// Clamp a meter value into finite 0..=1.
+#[inline]
+fn sanitise_meter(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+impl ApoMeters {
+    /// Convert to the GUI's [`crate::messages::Meters`].
+    #[must_use]
+    pub fn to_meters(&self) -> crate::messages::Meters {
+        crate::messages::Meters {
+            spectrum: self.spectrum.map(sanitise_meter),
+            peak_left: sanitise_meter(self.peak_left),
+            peak_right: sanitise_meter(self.peak_right),
+            processed_samples: self.frames_processed,
+            sample_rate: self.sample_rate,
+            active: self.active,
+            ..crate::messages::Meters::default()
+        }
+    }
+}
+
+/// Encode meters into their fixed 80-byte layout.
+#[must_use]
+pub fn encode_apo_meters(m: &ApoMeters) -> [u8; APO_METERS_LEN] {
+    let mut out = [0_u8; APO_METERS_LEN];
+    out[0..4].copy_from_slice(&APO_METERS_MAGIC);
+    out[4..8].copy_from_slice(&APO_METERS_SCHEMA.to_le_bytes());
+    out[8..16].copy_from_slice(&m.frames_processed.to_le_bytes());
+    out[16..24].copy_from_slice(&m.written_at.to_le_bytes());
+    out[24..28].copy_from_slice(&m.sample_rate.to_le_bytes());
+    out[28] = u8::from(m.active);
+    out[32..36].copy_from_slice(&sanitise_meter(m.peak_left).to_le_bytes());
+    out[36..40].copy_from_slice(&sanitise_meter(m.peak_right).to_le_bytes());
+    for (idx, &band) in m.spectrum.iter().enumerate() {
+        let off = 40 + idx * 4;
+        out[off..off + 4].copy_from_slice(&sanitise_meter(band).to_le_bytes());
+    }
+    out
+}
+
+/// Decode meters from untrusted bytes; wrong length, magic or schema gives `None`; floats are
+/// clamped to finite 0..=1.
+#[must_use]
+pub fn decode_apo_meters(bytes: &[u8]) -> Option<ApoMeters> {
+    if bytes.len() != APO_METERS_LEN || bytes[0..4] != APO_METERS_MAGIC {
+        return None;
+    }
+    let schema = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if schema != APO_METERS_SCHEMA {
+        return None;
+    }
+    let mut spectrum = [0.0_f32; crate::NUM_SPECTRUM_BARS];
+    for (idx, slot) in spectrum.iter_mut().enumerate() {
+        let off = 40 + idx * 4;
+        *slot = sanitise_meter(f32::from_le_bytes(bytes[off..off + 4].try_into().ok()?));
+    }
+    Some(ApoMeters {
+        frames_processed: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+        written_at: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+        sample_rate: u32::from_le_bytes(bytes[24..28].try_into().ok()?),
+        active: bytes[28] != 0,
+        peak_left: sanitise_meter(f32::from_le_bytes(bytes[32..36].try_into().ok()?)),
+        peak_right: sanitise_meter(f32::from_le_bytes(bytes[36..40].try_into().ok()?)),
+        spectrum,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::messages::DspCompat;
+
+    fn sample_blob() -> ApoControlBlob {
+        let mut params = DspParams {
+            power: true,
+            mute: false,
+            eq_on: true,
+            effects: [0.1, 0.25, 0.5, 0.75, 1.0],
+            num_bands: 10,
+            filter_q: 1.5,
+            master_gain_db: -3.5,
+            balance: 2.0,
+            volume_leveling_db: 3.5,
+            compat: DspCompat::Windows,
+            mode_reverb: ModeReverb::Hall { strength: 65 },
+            ..DspParams::default()
+        };
+        params.band_center_hz[0] = 62.5;
+        params.band_boost_db[9] = -4.0;
+        let mut events = [0_u32; APO_EVENT_SLOTS];
+        events[APO_EVENT_RESET_FILTER_STATE] = 7;
+        events[APO_EVENT_REVERB_TAIL_STOPPED] = 3;
+        ApoControlBlob {
+            engaged: true,
+            generation: 42,
+            renewed_at: 134_000_000_000_000_000,
+            lease_ms: APO_LEASE_MS,
+            reset_filter_seq: 9,
+            events,
+            params,
+            budget_frames: 0,
+        }
+    }
+
+    #[test]
+    fn blob_round_trips_and_has_the_frozen_v1_0_size() {
+        let blob = sample_blob();
+        let encoded = encode_apo_blob(&blob);
+        assert_eq!(encoded.len(), 372);
+        assert_eq!(APO_BLOB_HEADER_LEN + APO_BLOB_BODY_LEN_V1_0, 372);
+        let decoded = decode_apo_blob(&encoded).expect("decodes");
+        assert_eq!(decoded, blob);
+    }
+
+    #[test]
+    fn every_dsp_field_is_on_the_wire() {
+        let base = encode_apo_blob(&sample_blob());
+        type Mutation = (&'static str, Box<dyn Fn(&mut DspParams)>);
+        let mutations: Vec<Mutation> = vec![
+            ("power", Box::new(|p| p.power = !p.power)),
+            ("mute", Box::new(|p| p.mute = !p.mute)),
+            ("eq_on", Box::new(|p| p.eq_on = !p.eq_on)),
+            ("num_bands", Box::new(|p| p.num_bands = 5)),
+            ("compat", Box::new(|p| p.compat = DspCompat::Linux)),
+            ("mode_reverb", Box::new(|p| p.mode_reverb = ModeReverb::Off)),
+            ("effect", Box::new(|p| p.effects[2] = 0.125)),
+            ("center", Box::new(|p| p.band_center_hz[31] = 20_000.0)),
+            ("boost", Box::new(|p| p.band_boost_db[3] = 5.0)),
+            ("filter_q", Box::new(|p| p.filter_q = 2.0)),
+            ("master", Box::new(|p| p.master_gain_db = 4.0)),
+            ("balance", Box::new(|p| p.balance = -1.0)),
+            ("levelling", Box::new(|p| p.volume_leveling_db = 6.0)),
+        ];
+        for (name, mutate) in mutations {
+            let mut blob = sample_blob();
+            mutate(&mut blob.params);
+            assert_ne!(encode_apo_blob(&blob), base, "{name} must change the wire");
+        }
+    }
+
+    #[test]
+    fn hostile_and_bad_containers_decode_to_none() {
+        let good = encode_apo_blob(&sample_blob());
+        assert!(decode_apo_blob(&[]).is_none());
+        assert!(decode_apo_blob(&good[..good.len() - 1]).is_none());
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(decode_apo_blob(&longer).is_none());
+        let mut oversized = vec![0_u8; APO_BLOB_MAX_LEN + 1];
+        oversized[..4].copy_from_slice(&APO_BLOB_MAGIC);
+        assert!(decode_apo_blob(&oversized).is_none());
+
+        let mut wrong_magic = good.clone();
+        wrong_magic[0] = b'X';
+        assert!(decode_apo_blob(&wrong_magic).is_none());
+
+        let mut other_major = good.clone();
+        other_major[4..6].copy_from_slice(&2_u16.to_le_bytes());
+        assert!(decode_apo_blob(&other_major).is_none());
+
+        let mut bad_len = good.clone();
+        bad_len[8..12].copy_from_slice(&10_u32.to_le_bytes());
+        assert!(decode_apo_blob(&bad_len).is_none());
+    }
+
+    #[test]
+    fn higher_minor_ignores_the_tail_and_lower_knows_the_prefix() {
+        let good = encode_apo_blob(&sample_blob());
+        let mut newer = good.clone();
+        newer[6..8].copy_from_slice(&7_u16.to_le_bytes());
+        newer.extend_from_slice(&[0xAA; 12]);
+        let body_len = (APO_BLOB_BODY_LEN_V1_0 + 12) as u32;
+        newer[8..12].copy_from_slice(&body_len.to_le_bytes());
+        let decoded = decode_apo_blob(&newer).expect("known prefix decodes");
+        assert_eq!(decoded.generation, 42);
+        assert_eq!(decoded.params.master_gain_db, -3.5);
+    }
+
+    #[test]
+    fn unknown_reverb_tag_and_hostile_bytes_sanitise() {
+        let mut blob = sample_blob();
+        blob.params.master_gain_db = f32::NAN;
+        blob.params.filter_q = f32::INFINITY;
+        blob.params.effects[0] = f32::NAN;
+        let mut raw = encode_apo_blob(&blob);
+        // Reverb tag sits after engaged(1)+gen(4)+renewed(8)+lease(4)+reset(8)+events(32)+5 flag
+        // bytes: find it by offset from the body start.
+        let tag = APO_BLOB_HEADER_LEN + 1 + 4 + 8 + 4 + 8 + 32 + 5;
+        raw[tag] = 99;
+        raw[tag + 1] = 250;
+        let decoded = decode_apo_blob(&raw).expect("container valid");
+        assert_eq!(decoded.params.mode_reverb, ModeReverb::Off);
+        assert!(decoded.params.master_gain_db.is_finite());
+        assert!(decoded.params.filter_q.is_finite());
+        assert!(decoded.params.effects[0].is_finite());
+
+        // Every byte position flipped in turn never panics and never decodes to garbage without
+        // a valid container.
+        for index in 0..raw.len() {
+            let mut mutated = raw.clone();
+            mutated[index] ^= 0xFF;
+            let _ = decode_apo_blob(&mutated);
+        }
+    }
+
+    #[test]
+    fn lease_active_rules_no_unleased_blob_and_no_future_stamp() {
+        let base_ft = 134_000_000_000_000_000_u64;
+        let mut blob = sample_blob();
+        blob.renewed_at = base_ft;
+        assert!(blob.lease_active(base_ft));
+        assert!(blob.lease_active(base_ft + 10_000 * 10_000));
+        assert!(!blob.lease_active(base_ft + 10_000 * 10_000 + 1));
+        // Any future stamp is stale, however small.
+        assert!(!blob.lease_active(base_ft - 1));
+        assert!(!blob.effective_engaged(base_ft - 1));
+
+        let mut unleased = sample_blob();
+        unleased.renewed_at = 0;
+        assert!(!unleased.lease_active(base_ft));
+        let mut zero_lease = sample_blob();
+        zero_lease.lease_ms = 0;
+        assert!(!zero_lease.lease_active(blob.renewed_at));
+        // Decoding keeps zero lease as stale, never clamps it into a live lease.
+        let mut zero_lease_encoded = encode_apo_blob(&zero_lease);
+        let lease_at = APO_BLOB_HEADER_LEN + 1 + 4 + 8;
+        zero_lease_encoded[lease_at..lease_at + 4].copy_from_slice(&0_u32.to_le_bytes());
+        let decoded = decode_apo_blob(&zero_lease_encoded).expect("valid body");
+        assert_eq!(decoded.lease_ms, 0);
+        assert!(!decoded.lease_active(blob.renewed_at));
+    }
+
+    #[test]
+    fn frame_budget_scales_with_rate_and_charges_down() {
+        let base_ft = 134_000_000_000_000_000_u64;
+        let mut blob = sample_blob();
+        blob.renewed_at = base_ft;
+        blob.lease_ms = APO_LEASE_MS;
+        assert_eq!(blob.remaining_frames(base_ft, 48_000), 480_000);
+        assert_eq!(
+            blob.remaining_frames(base_ft + 2_000 * 10_000, 48_000),
+            384_000
+        );
+        assert_eq!(blob.remaining_frames(base_ft, 44_100), 441_000);
+        assert_eq!(
+            blob.remaining_frames(base_ft + 10_000 * 10_000 + 1, 48_000),
+            0
+        );
+
+        let published = blob.published_at(base_ft + 1_000 * 10_000, 48_000);
+        assert!(published.engaged);
+        assert_eq!(published.budget_frames, 432_000);
+        assert_eq!(published.charge_budget(432_000), Some(0));
+        assert_eq!(published.charge_budget(432_001), None);
+
+        let stale = blob.published_at(base_ft + 11_000 * 10_000, 48_000);
+        assert!(!stale.engaged);
+        assert_eq!(stale.budget_frames, 0);
+        assert_eq!(stale.charge_budget(1), None);
+    }
+
+    #[test]
+    fn event_slots_are_monotonic_and_skip_zero() {
+        let mut blob = ApoControlBlob::default();
+        blob.bump_event(APO_EVENT_RESET_FILTER_STATE);
+        assert_eq!(blob.events[0], 1);
+        blob.events[1] = u32::MAX;
+        blob.bump_event(1);
+        assert_eq!(blob.events[1], 1);
+        blob.bump_event(99); // out of range is ignored
+    }
+
+    #[test]
+    fn heartbeat_round_trips_and_rejects_garbage() {
+        let hb = ApoHeartbeat {
+            pid: 1234,
+            lock_serial: 9,
+            mode: 0,
+            applied_generation: 42,
+            state: ApoAckState::Processing,
+            sample_rate: 48_000,
+            channels: 2,
+            frames_processed: 960_000,
+            written_at: 133_000_000_000_000_000,
+            budget_left_frames: 432_000,
+        };
+        let encoded = encode_apo_heartbeat(&hb);
+        assert_eq!(encoded.len(), APO_HEARTBEAT_LEN);
+        assert_eq!(decode_apo_heartbeat(&encoded), Some(hb));
+        assert_eq!(decode_apo_heartbeat(&encoded[..10]), None);
+        let mut bad = encoded;
+        bad[0] = 0;
+        assert_eq!(decode_apo_heartbeat(&bad), None);
+        let mut schema = encoded;
+        schema[4] = 9;
+        assert_eq!(decode_apo_heartbeat(&schema), None);
+        // Unknown state values read as pass-through, never panic.
+        let mut unknown_state = encoded;
+        unknown_state[24..28].copy_from_slice(&999_u32.to_le_bytes());
+        assert_eq!(
+            decode_apo_heartbeat(&unknown_state).map(|h| h.state),
+            Some(ApoAckState::PassThrough)
+        );
+    }
+
+    #[test]
+    fn meters_round_trip_and_sanitise_hostile_floats() {
+        let m = ApoMeters {
+            frames_processed: 480_000,
+            written_at: 134_000_000_000_000_000,
+            sample_rate: 48_000,
+            active: true,
+            peak_left: 0.75,
+            peak_right: 0.62,
+            spectrum: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+        };
+        let encoded = encode_apo_meters(&m);
+        assert_eq!(encoded.len(), APO_METERS_LEN);
+        assert_eq!(decode_apo_meters(&encoded), Some(m));
+        assert_eq!(m.to_meters().peak_left, 0.75);
+        assert_eq!(m.to_meters().processed_samples, 480_000);
+
+        let mut corrupt = encoded;
+        corrupt[32..36].copy_from_slice(&f32::NAN.to_le_bytes());
+        corrupt[36..40].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        corrupt[40..44].copy_from_slice(&(-2.0_f32).to_le_bytes());
+        corrupt[44..48].copy_from_slice(&(5.0_f32).to_le_bytes());
+        let decoded = decode_apo_meters(&corrupt).expect("container valid");
+        assert_eq!(decoded.peak_left, 0.0);
+        assert_eq!(decoded.peak_right, 0.0);
+        assert_eq!(decoded.spectrum[0], 0.0);
+        assert_eq!(decoded.spectrum[1], 1.0);
+
+        corrupt[0] = b'X';
+        assert_eq!(decode_apo_meters(&corrupt), None);
+        assert_eq!(decode_apo_meters(&encoded[..APO_METERS_LEN - 1]), None);
+    }
+}

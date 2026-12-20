@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod apo;
 pub mod apps;
 pub mod atomic;
 pub mod audio_mode;

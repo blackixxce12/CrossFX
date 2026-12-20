@@ -1,0 +1,1090 @@
+//! Integration harness for `crossfx-apo` (design rev 4): COM aggregation, format negotiation,
+//! `Initialize` + CAPX property stores, DEFAULT-only processing, zero allocations in
+//! `APOProcess`, the watcher poll path, lease expiry and fail-closed malformed blobs.
+
+#![allow(non_snake_case)]
+
+#[cfg(test)]
+mod tests {
+    use core::ffi::c_void;
+    use core::mem::{ManuallyDrop, size_of};
+    use core::ptr::null_mut;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use crossfx_apo::{
+        CLSID_CROSSFX_RENDER_APO, DllCanUnloadNow, DllGetClassObject, crossfx_apo_arm_fault,
+        crossfx_apo_live_objects, crossfx_apo_thread_allocs,
+    };
+    use crossfx_core::apo::{
+        APO_CONTEXT_GUID_U128, APO_DISCOVERY_GUID_U128, APO_HEARTBEAT_PID, APO_LEASE_MS,
+        APO_METERS_PID, APO_PARAMS_FMTID_U128, APO_PARAMS_PID, ApoAckState, ApoControlBlob,
+        MODE_COMMUNICATIONS_U128, MODE_DEFAULT_U128, MODE_MEDIA_U128, MODE_MOVIE_U128,
+        MODE_RAW_U128, decode_apo_heartbeat, decode_apo_meters, encode_apo_blob,
+    };
+    use crossfx_core::messages::{DspParams, ModeReverb};
+    use crossfx_dsp::Engine;
+    use windows::Win32::Foundation::{
+        CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOINTERFACE, HANDLE, PROPERTYKEY, S_FALSE, S_OK,
+    };
+    use windows::Win32::Media::Audio::Apo::{
+        APO_BUFFER_FLAGS, APO_CONNECTION_BUFFER_TYPE_ALLOCATED, APO_CONNECTION_DESCRIPTOR,
+        APO_CONNECTION_PROPERTY, APO_NOTIFICATION,
+        APO_NOTIFICATION_TYPE_SYSTEM_EFFECTS_PROPERTY_CHANGE, APOInitBaseStruct,
+        APOInitSystemEffects3, AUDIO_SYSTEMEFFECT_STATE_OFF, AUDIO_SYSTEMEFFECT_STATE_ON,
+        AUDIO_SYSTEMEFFECTS_PROPERTY_CHANGE_NOTIFICATION, BUFFER_SILENT, BUFFER_VALID,
+        IAudioMediaType, IAudioMediaType_Impl, IAudioProcessingObject,
+        IAudioProcessingObjectConfiguration, IAudioProcessingObjectNotifications,
+        IAudioProcessingObjectRT, IAudioSystemEffects, IAudioSystemEffects2, IAudioSystemEffects3,
+        UNCOMPRESSEDAUDIOFORMAT,
+    };
+    use windows::Win32::Media::Audio::{
+        AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_USER, IAudioSystemEffectsPropertyStore,
+        IAudioSystemEffectsPropertyStore_Impl, IMMDevice, IMMDevice_Impl, IMMDeviceCollection,
+        IMMDeviceCollection_Impl, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+    };
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::System::Com::{CLSCTX, CoTaskMemAlloc, CoTaskMemFree, IClassFactory, STGM};
+    use windows::Win32::System::Variant::{VT_BLOB, VT_CLSID};
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, IPropertyStore_Impl};
+    use windows_core::{BOOL, GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PWSTR, implement};
+
+    const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
+    const SUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
+    const CONTEXT_GUID: GUID = GUID::from_u128(APO_CONTEXT_GUID_U128);
+    const DISCOVERY_GUID: GUID = GUID::from_u128(APO_DISCOVERY_GUID_U128);
+    const MODE_DEFAULT: GUID = GUID::from_u128(MODE_DEFAULT_U128);
+    const MODE_MEDIA: GUID = GUID::from_u128(MODE_MEDIA_U128);
+    const MODE_MOVIE: GUID = GUID::from_u128(MODE_MOVIE_U128);
+    const MODE_COMMUNICATIONS: GUID = GUID::from_u128(MODE_COMMUNICATIONS_U128);
+    const MODE_RAW: GUID = GUID::from_u128(MODE_RAW_U128);
+    const PARAMS_FMTID: GUID = GUID::from_u128(APO_PARAMS_FMTID_U128);
+    static RENDER_CLSID: GUID = CLSID_CROSSFX_RENDER_APO;
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn now_ft() -> u64 {
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let unix_100ns = since
+            .as_secs()
+            .saturating_mul(10_000_000)
+            .saturating_add(u64::from(since.subsec_nanos()) / 100);
+        unix_100ns.saturating_add(116_444_736_000_000_000)
+    }
+
+    fn blob_bytes(engaged: bool, generation: u32, params: DspParams) -> Vec<u8> {
+        let blob = ApoControlBlob {
+            engaged,
+            generation,
+            renewed_at: if engaged { now_ft() } else { 32 },
+            lease_ms: if engaged { APO_LEASE_MS } else { 0 },
+            params,
+            ..ApoControlBlob::default()
+        };
+        encode_apo_blob(&blob)
+    }
+
+    #[implement(IAudioMediaType)]
+    struct FakeMediaType {
+        wfx: WAVEFORMATEXTENSIBLE,
+        fmt: UNCOMPRESSEDAUDIOFORMAT,
+    }
+
+    impl FakeMediaType {
+        fn float32(channels: u32, rate: u32) -> IAudioMediaType {
+            Self::make(SUBTYPE_IEEE_FLOAT, 32, channels, rate)
+        }
+        fn pcm16(channels: u32, rate: u32) -> IAudioMediaType {
+            Self::make(SUBTYPE_PCM, 16, channels, rate)
+        }
+        fn make(subtype: GUID, bits: u16, channels: u32, rate: u32) -> IAudioMediaType {
+            let align = (u32::from(bits) / 8 * channels) as u16;
+            let wfx = WAVEFORMATEXTENSIBLE {
+                Format: WAVEFORMATEX {
+                    wFormatTag: 0xFFFE,
+                    nChannels: channels as u16,
+                    nSamplesPerSec: rate,
+                    nAvgBytesPerSec: rate * u32::from(align),
+                    nBlockAlign: align,
+                    wBitsPerSample: bits,
+                    cbSize: 22,
+                },
+                Samples: WAVEFORMATEXTENSIBLE_0 {
+                    wValidBitsPerSample: bits,
+                },
+                dwChannelMask: if channels == 2 { 0x3 } else { 0 },
+                SubFormat: subtype,
+            };
+            let fmt = UNCOMPRESSEDAUDIOFORMAT {
+                guidFormatType: subtype,
+                dwSamplesPerFrame: channels,
+                dwBytesPerSampleContainer: u32::from(bits) / 8,
+                dwValidBitsPerSample: u32::from(bits),
+                fFramesPerSecond: rate as f32,
+                dwChannelMask: if channels == 2 { 0x3 } else { 0 },
+            };
+            Self { wfx, fmt }.into()
+        }
+    }
+
+    impl IAudioMediaType_Impl for FakeMediaType_Impl {
+        fn IsCompressedFormat(&self) -> windows_core::Result<BOOL> {
+            Ok(BOOL(0))
+        }
+        fn IsEqual(&self, _other: windows_core::Ref<IAudioMediaType>) -> windows_core::Result<u32> {
+            Ok(0)
+        }
+        fn GetAudioFormat(&self) -> *mut WAVEFORMATEX {
+            &raw const self.wfx.Format as *mut WAVEFORMATEX
+        }
+        fn GetUncompressedAudioFormat(
+            &self,
+            out: *mut UNCOMPRESSEDAUDIOFORMAT,
+        ) -> windows_core::Result<()> {
+            unsafe { *out = self.fmt };
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct StoreState {
+        user_blob: Option<Vec<u8>>,
+        volatile_heartbeat: Option<Vec<u8>>,
+        volatile_meters: Option<Vec<u8>>,
+    }
+
+    #[implement(IPropertyStore)]
+    struct FakePropertyStore {
+        volatile: bool,
+        state: Arc<Mutex<StoreState>>,
+    }
+
+    impl IPropertyStore_Impl for FakePropertyStore_Impl {
+        fn GetCount(&self) -> windows_core::Result<u32> {
+            Ok(1)
+        }
+        fn GetAt(&self, _iprop: u32, pkey: *mut PROPERTYKEY) -> windows_core::Result<()> {
+            unsafe {
+                *pkey = PROPERTYKEY {
+                    fmtid: PARAMS_FMTID,
+                    pid: if self.volatile {
+                        APO_HEARTBEAT_PID
+                    } else {
+                        APO_PARAMS_PID
+                    },
+                };
+            }
+            Ok(())
+        }
+        fn GetValue(&self, key: *const PROPERTYKEY) -> windows_core::Result<PROPVARIANT> {
+            let key = unsafe { &*key };
+            let state = self.state.lock().unwrap();
+            let bytes = if !self.volatile && key.fmtid == PARAMS_FMTID && key.pid == APO_PARAMS_PID
+            {
+                state.user_blob.as_deref()
+            } else if self.volatile && key.fmtid == PARAMS_FMTID && key.pid == APO_HEARTBEAT_PID {
+                state.volatile_heartbeat.as_deref()
+            } else if self.volatile && key.fmtid == PARAMS_FMTID && key.pid == APO_METERS_PID {
+                state.volatile_meters.as_deref()
+            } else {
+                None
+            };
+            let mut pv = PROPVARIANT::default();
+            if let Some(data) = bytes {
+                unsafe {
+                    let mem = CoTaskMemAlloc(data.len()) as *mut u8;
+                    assert!(!mem.is_null());
+                    core::ptr::copy_nonoverlapping(data.as_ptr(), mem, data.len());
+                    (*pv.Anonymous.Anonymous).vt = VT_BLOB;
+                    (*pv.Anonymous.Anonymous).Anonymous.blob.cbSize = data.len() as u32;
+                    (*pv.Anonymous.Anonymous).Anonymous.blob.pBlobData = mem;
+                }
+            }
+            Ok(pv)
+        }
+        fn SetValue(
+            &self,
+            key: *const PROPERTYKEY,
+            propvar: *const PROPVARIANT,
+        ) -> windows_core::Result<()> {
+            let key = unsafe { &*key };
+            let pv = unsafe { &*propvar };
+            let inner = unsafe { &*pv.Anonymous.Anonymous };
+            if inner.vt == VT_BLOB {
+                let blob = unsafe { inner.Anonymous.blob };
+                let slice =
+                    unsafe { core::slice::from_raw_parts(blob.pBlobData, blob.cbSize as usize) };
+                let mut state = self.state.lock().unwrap();
+                if self.volatile && key.fmtid == PARAMS_FMTID && key.pid == APO_HEARTBEAT_PID {
+                    state.volatile_heartbeat = Some(slice.to_vec());
+                } else if self.volatile && key.fmtid == PARAMS_FMTID && key.pid == APO_METERS_PID {
+                    state.volatile_meters = Some(slice.to_vec());
+                } else if !self.volatile && key.fmtid == PARAMS_FMTID && key.pid == APO_PARAMS_PID {
+                    state.user_blob = Some(slice.to_vec());
+                }
+            }
+            Ok(())
+        }
+        fn Commit(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[implement(IAudioSystemEffectsPropertyStore)]
+    struct FakeFxPropertyStore {
+        state: Arc<Mutex<StoreState>>,
+    }
+
+    impl IAudioSystemEffectsPropertyStore_Impl for FakeFxPropertyStore_Impl {
+        fn OpenDefaultPropertyStore(&self, _stgm: u32) -> windows_core::Result<IPropertyStore> {
+            Ok(FakePropertyStore {
+                volatile: false,
+                state: Arc::clone(&self.state),
+            }
+            .into())
+        }
+        fn OpenUserPropertyStore(&self, _stgm: u32) -> windows_core::Result<IPropertyStore> {
+            Ok(FakePropertyStore {
+                volatile: false,
+                state: Arc::clone(&self.state),
+            }
+            .into())
+        }
+        fn OpenVolatilePropertyStore(&self, _stgm: u32) -> windows_core::Result<IPropertyStore> {
+            Ok(FakePropertyStore {
+                volatile: true,
+                state: Arc::clone(&self.state),
+            }
+            .into())
+        }
+        fn ResetUserPropertyStore(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn ResetVolatilePropertyStore(&self) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn RegisterPropertyChangeNotification(
+            &self,
+            _cb: windows_core::Ref<
+                windows::Win32::Media::Audio::IAudioSystemEffectsPropertyChangeNotificationClient,
+            >,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+        fn UnregisterPropertyChangeNotification(
+            &self,
+            _cb: windows_core::Ref<
+                windows::Win32::Media::Audio::IAudioSystemEffectsPropertyChangeNotificationClient,
+            >,
+        ) -> windows_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[implement(IMMDevice)]
+    struct FakeDevice {
+        id: &'static str,
+        store: Arc<Mutex<StoreState>>,
+    }
+
+    impl IMMDevice_Impl for FakeDevice_Impl {
+        fn Activate(
+            &self,
+            iid: *const GUID,
+            _clsctx: CLSCTX,
+            activation_params: *const PROPVARIANT,
+            ppinterface: *mut *mut c_void,
+        ) -> windows_core::Result<()> {
+            unsafe {
+                if *iid == IAudioSystemEffectsPropertyStore::IID {
+                    assert!(!activation_params.is_null());
+                    let inner = &*(*activation_params).Anonymous.Anonymous;
+                    assert_eq!(inner.vt, VT_CLSID);
+                    assert_eq!(*inner.Anonymous.puuid, CONTEXT_GUID);
+                    let fx: IAudioSystemEffectsPropertyStore = FakeFxPropertyStore {
+                        state: Arc::clone(&self.store),
+                    }
+                    .into();
+                    *ppinterface = fx.into_raw();
+                    Ok(())
+                } else {
+                    *ppinterface = null_mut();
+                    Err(E_NOINTERFACE.into())
+                }
+            }
+        }
+        fn OpenPropertyStore(&self, _stgm: STGM) -> windows_core::Result<IPropertyStore> {
+            Err(E_NOINTERFACE.into())
+        }
+        fn GetId(&self) -> windows_core::Result<PWSTR> {
+            let units: Vec<u16> = self.id.encode_utf16().chain(core::iter::once(0)).collect();
+            unsafe {
+                let p = CoTaskMemAlloc(units.len() * 2) as *mut u16;
+                core::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+                Ok(PWSTR(p))
+            }
+        }
+        fn GetState(&self) -> windows_core::Result<windows::Win32::Media::Audio::DEVICE_STATE> {
+            Ok(windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE)
+        }
+    }
+
+    #[implement(IMMDeviceCollection)]
+    struct FakeCollection {
+        id: &'static str,
+        store: Arc<Mutex<StoreState>>,
+    }
+
+    impl IMMDeviceCollection_Impl for FakeCollection_Impl {
+        fn GetCount(&self) -> windows_core::Result<u32> {
+            Ok(1)
+        }
+        fn Item(&self, _ndevice: u32) -> windows_core::Result<IMMDevice> {
+            Ok(FakeDevice {
+                id: self.id,
+                store: Arc::clone(&self.store),
+            }
+            .into())
+        }
+    }
+
+    #[repr(C)]
+    struct OuterAggregator {
+        vtbl: *const IUnknown_Vtbl,
+        rc: AtomicU32,
+        inner: *mut c_void,
+    }
+
+    static VT_OUTER: IUnknown_Vtbl = IUnknown_Vtbl {
+        QueryInterface: outer_qi,
+        AddRef: outer_add_ref,
+        Release: outer_release,
+    };
+
+    unsafe extern "system" fn outer_qi(
+        this: *mut c_void,
+        iid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        let me = this.cast::<OuterAggregator>();
+        unsafe {
+            if *iid == IUnknown::IID {
+                (*me).rc.fetch_add(1, Ordering::Relaxed);
+                *ppv = this;
+                S_OK
+            } else if !(*me).inner.is_null() {
+                let v = *((*me).inner as *const *const IUnknown_Vtbl);
+                ((*v).QueryInterface)((*me).inner, iid, ppv)
+            } else {
+                *ppv = null_mut();
+                E_NOINTERFACE
+            }
+        }
+    }
+    unsafe extern "system" fn outer_add_ref(this: *mut c_void) -> u32 {
+        unsafe {
+            (*(this.cast::<OuterAggregator>()))
+                .rc
+                .fetch_add(1, Ordering::Relaxed)
+                + 1
+        }
+    }
+    unsafe extern "system" fn outer_release(this: *mut c_void) -> u32 {
+        let me = this.cast::<OuterAggregator>();
+        let prev = unsafe { (*me).rc.fetch_sub(1, Ordering::AcqRel) };
+        if prev == 1 {
+            unsafe {
+                if !(*me).inner.is_null() {
+                    let v = *((*me).inner as *const *const IUnknown_Vtbl);
+                    ((*v).Release)((*me).inner);
+                }
+                drop(Box::from_raw(me));
+            }
+            0
+        } else {
+            prev - 1
+        }
+    }
+
+    fn get_factory() -> IClassFactory {
+        let mut raw = null_mut();
+        let hr = unsafe {
+            DllGetClassObject(&raw const RENDER_CLSID, &IClassFactory::IID, &raw mut raw)
+        };
+        assert_eq!(hr, S_OK);
+        unsafe { IClassFactory::from_raw(raw) }
+    }
+
+    fn create_aggregated() -> *mut OuterAggregator {
+        let factory = get_factory();
+        let outer = Box::into_raw(Box::new(OuterAggregator {
+            vtbl: &VT_OUTER,
+            rc: AtomicU32::new(1),
+            inner: null_mut(),
+        }));
+        let mut bad = null_mut();
+        let hr_bad = unsafe {
+            (factory.vtable().CreateInstance)(
+                factory.as_raw(),
+                outer.cast::<c_void>(),
+                &IAudioProcessingObject::IID,
+                &raw mut bad,
+            )
+        };
+        assert_eq!(hr_bad, CLASS_E_NOAGGREGATION);
+        let mut inner = null_mut();
+        let hr = unsafe {
+            (factory.vtable().CreateInstance)(
+                factory.as_raw(),
+                outer.cast::<c_void>(),
+                &IUnknown::IID,
+                &raw mut inner,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        unsafe { (*outer).inner = inner };
+        outer
+    }
+
+    fn qi_from_outer<I: Interface>(outer: *mut OuterAggregator) -> I {
+        let mut p = null_mut();
+        let hr = unsafe { outer_qi(outer.cast::<c_void>(), &I::IID, &raw mut p) };
+        assert_eq!(hr, S_OK, "QI failed");
+        unsafe { I::from_raw(p) }
+    }
+
+    struct Fixture {
+        outer: *mut OuterAggregator,
+        apo: IAudioProcessingObject,
+        cfg: IAudioProcessingObjectConfiguration,
+        rt: IAudioProcessingObjectRT,
+        notif: IAudioProcessingObjectNotifications,
+        store_state: Arc<Mutex<StoreState>>,
+        fmt: IAudioMediaType,
+        in_desc: APO_CONNECTION_DESCRIPTOR,
+        out_desc: APO_CONNECTION_DESCRIPTOR,
+    }
+
+    fn make_fixture(ep_id: &'static str, mode: GUID, initial_blob: Option<Vec<u8>>) -> Fixture {
+        let store_state = Arc::new(Mutex::new(StoreState {
+            user_blob: initial_blob,
+            ..StoreState::default()
+        }));
+        let coll: IMMDeviceCollection = FakeCollection {
+            id: ep_id,
+            store: Arc::clone(&store_state),
+        }
+        .into();
+        let outer = create_aggregated();
+        let apo: IAudioProcessingObject = qi_from_outer(outer);
+        let cfg: IAudioProcessingObjectConfiguration = qi_from_outer(outer);
+        let rt: IAudioProcessingObjectRT = qi_from_outer(outer);
+        let notif: IAudioProcessingObjectNotifications = qi_from_outer(outer);
+        let init = APOInitSystemEffects3 {
+            APOInit: APOInitBaseStruct {
+                cbSize: size_of::<APOInitSystemEffects3>() as u32,
+                clsid: RENDER_CLSID,
+            },
+            pAPOEndpointProperties: ManuallyDrop::new(None),
+            pServiceProvider: ManuallyDrop::new(None),
+            pDeviceCollection: ManuallyDrop::new(Some(coll)),
+            nSoftwareIoDeviceInCollection: 0,
+            nSoftwareIoConnectorIndex: 0,
+            AudioProcessingMode: mode,
+            InitializeForDiscoveryOnly: BOOL(0),
+        };
+        let init_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&raw const init).cast::<u8>(),
+                size_of::<APOInitSystemEffects3>(),
+            )
+        };
+        unsafe { apo.Initialize(init_bytes) }.expect("Initialize");
+        unsafe {
+            ManuallyDrop::drop(
+                &mut (*(&raw const init as *mut APOInitSystemEffects3)).pDeviceCollection,
+            );
+        }
+        let fmt = FakeMediaType::float32(2, 48_000);
+        let in_desc = APO_CONNECTION_DESCRIPTOR {
+            Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
+            pBuffer: 0,
+            u32MaxFrameCount: 480,
+            pFormat: ManuallyDrop::new(Some(fmt.clone())),
+            u32Signature: 0,
+        };
+        let out_desc = in_desc.clone();
+        Fixture {
+            outer,
+            apo,
+            cfg,
+            rt,
+            notif,
+            store_state,
+            fmt,
+            in_desc,
+            out_desc,
+        }
+    }
+
+    fn lock(f: &Fixture, fmt: &IAudioMediaType) {
+        let in_desc = APO_CONNECTION_DESCRIPTOR {
+            Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
+            pBuffer: 0,
+            u32MaxFrameCount: 480,
+            pFormat: ManuallyDrop::new(Some(fmt.clone())),
+            u32Signature: 0,
+        };
+        let out_desc = in_desc.clone();
+        let in_ptrs = [&raw const in_desc];
+        let out_ptrs = [&raw const out_desc];
+        unsafe { f.cfg.LockForProcess(&in_ptrs, &out_ptrs) }.expect("LockForProcess");
+    }
+
+    fn run_block(
+        f: &Fixture,
+        input: &[f32],
+        output: &mut [f32],
+        frames: u32,
+        flags: APO_BUFFER_FLAGS,
+    ) -> APO_BUFFER_FLAGS {
+        let in_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: input.as_ptr() as usize,
+            u32ValidFrameCount: frames,
+            u32BufferFlags: flags,
+            u32Signature: 0,
+        };
+        let mut out_prop = APO_CONNECTION_PROPERTY {
+            pBuffer: output.as_mut_ptr() as usize,
+            u32ValidFrameCount: 0,
+            u32BufferFlags: BUFFER_VALID,
+            u32Signature: 0,
+        };
+        let in_ptrs = [&raw const in_prop];
+        let mut out_ptrs = [&raw mut out_prop];
+        unsafe {
+            f.rt.APOProcess(1, in_ptrs.as_ptr(), 1, out_ptrs.as_mut_ptr())
+        };
+        out_prop.u32BufferFlags
+    }
+
+    fn wait_heartbeat(
+        state: &Arc<Mutex<StoreState>>,
+        mut ok: impl FnMut(&crossfx_core::apo::ApoHeartbeat) -> bool,
+    ) -> crossfx_core::apo::ApoHeartbeat {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(bytes) = state.lock().unwrap().volatile_heartbeat.clone()
+                && let Some(hb) = decode_apo_heartbeat(&bytes)
+                && ok(&hb)
+            {
+                return hb;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "heartbeat never matched; last = {:?}",
+                state
+                    .lock()
+                    .unwrap()
+                    .volatile_heartbeat
+                    .clone()
+                    .and_then(|b| decode_apo_heartbeat(&b))
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn com_aggregation_all_interfaces_refcounts_and_dll_unload() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let outer = create_aggregated();
+        assert!(crossfx_apo_live_objects() >= 1);
+        assert_eq!(DllCanUnloadNow(), S_FALSE);
+
+        let apo: IAudioProcessingObject = qi_from_outer(outer);
+        let _rt: IAudioProcessingObjectRT = qi_from_outer(outer);
+        let _cfg: IAudioProcessingObjectConfiguration = qi_from_outer(outer);
+        let _fx1: IAudioSystemEffects = qi_from_outer(outer);
+        let fx2: IAudioSystemEffects2 = qi_from_outer(outer);
+        let fx3: IAudioSystemEffects3 = qi_from_outer(outer);
+        let _notif: IAudioProcessingObjectNotifications = qi_from_outer(outer);
+
+        unsafe {
+            let props = apo.GetRegistrationProperties().expect("reg props");
+            assert_eq!((*props).clsid, RENDER_CLSID);
+            assert_eq!((*props).Flags.0, 0x0E);
+            assert_eq!((*props).u32MajorVersion, 1);
+            assert_eq!((*props).u32MinorVersion, 0);
+            CoTaskMemFree(Some(props.cast()));
+
+            let mut eff_ids = null_mut();
+            let mut eff_count = 0_u32;
+            fx2.GetEffectsList(&raw mut eff_ids, &raw mut eff_count, HANDLE::default())
+                .expect("GetEffectsList");
+            assert_eq!(eff_count, 1);
+            assert_eq!(*eff_ids, DISCOVERY_GUID);
+            CoTaskMemFree(Some(eff_ids.cast()));
+
+            let mut ctrl_eff = null_mut();
+            let mut ctrl_count = 99_u32;
+            fx3.GetControllableSystemEffectsList(
+                &raw mut ctrl_eff,
+                &raw mut ctrl_count,
+                Some(HANDLE::default()),
+            )
+            .expect("GetControllableSystemEffectsList");
+            assert_eq!(ctrl_count, 1);
+            assert!(!ctrl_eff.is_null());
+            assert_eq!((*ctrl_eff).id, DISCOVERY_GUID);
+            assert!(!(*ctrl_eff).canSetState.as_bool());
+            assert_eq!((*ctrl_eff).state, AUDIO_SYSTEMEFFECT_STATE_ON);
+            CoTaskMemFree(Some(ctrl_eff.cast()));
+
+            let err = fx3
+                .SetAudioSystemEffectState(DISCOVERY_GUID, AUDIO_SYSTEMEFFECT_STATE_OFF)
+                .unwrap_err();
+            assert_eq!(err.code(), E_INVALIDARG);
+        }
+
+        let factory = get_factory();
+        let non_agg: IAudioProcessingObject =
+            unsafe { factory.CreateInstance(None) }.expect("non-aggregated APO");
+        drop(non_agg);
+        drop(factory);
+
+        drop((apo, _rt, _cfg, _fx1, fx2, fx3, _notif));
+        unsafe { outer_release(outer.cast::<c_void>()) };
+
+        assert_eq!(crossfx_apo_live_objects(), 0);
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn format_negotiation_accepts_float32_and_suggests_float32_for_pcm() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let outer = create_aggregated();
+        let apo: IAudioProcessingObject = qi_from_outer(outer);
+        for (ch, rate) in [(2, 48_000), (2, 96_000), (6, 48_000), (10, 192_000)] {
+            let fmt = FakeMediaType::float32(ch, rate);
+            let mut out: Option<IAudioMediaType> = None;
+            let hr = unsafe {
+                (apo.vtable().IsInputFormatSupported)(
+                    apo.as_raw(),
+                    null_mut(),
+                    fmt.as_raw(),
+                    (&raw mut out).cast(),
+                )
+            };
+            assert_eq!(hr, S_OK, "{ch}ch {rate}Hz");
+            assert!(out.is_some());
+        }
+        let pcm = FakeMediaType::pcm16(2, 44_100);
+        let mut suggested_raw = null_mut();
+        let hr = unsafe {
+            (apo.vtable().IsOutputFormatSupported)(
+                apo.as_raw(),
+                null_mut(),
+                pcm.as_raw(),
+                &raw mut suggested_raw,
+            )
+        };
+        assert_eq!(hr, S_FALSE);
+        assert!(!suggested_raw.is_null());
+        let suggested = unsafe { IAudioMediaType::from_raw(suggested_raw) };
+        let mut u = UNCOMPRESSEDAUDIOFORMAT::default();
+        unsafe { suggested.GetUncompressedAudioFormat(&raw mut u) }.expect("uncompressed");
+        assert_eq!(u.guidFormatType, SUBTYPE_IEEE_FLOAT);
+        assert_eq!(u.dwSamplesPerFrame, 2);
+        assert_eq!(u.fFramesPerSecond, 44_100.0);
+        drop(suggested);
+        drop(apo);
+        unsafe { outer_release(outer.cast::<c_void>()) };
+        assert_eq!(crossfx_apo_live_objects(), 0);
+    }
+
+    #[test]
+    fn default_processes_with_gain_dip_zero_alloc_and_panic_bypass() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let params = DspParams {
+            master_gain_db: 6.0,
+            ..DspParams::default()
+        };
+        let f = make_fixture(
+            "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}",
+            MODE_DEFAULT,
+            Some(blob_bytes(true, 1, params)),
+        );
+        lock(&f, &f.fmt);
+        let latency = unsafe { f.apo.GetLatency() }.expect("latency");
+        let ref_engine = Engine::new(48_000.0, 480, 2);
+        let expected_latency =
+            ((ref_engine.latency_frames() as f64 / 48_000.0) * 10_000_000.0).round() as i64;
+        assert_eq!(latency, expected_latency);
+
+        let hb = wait_heartbeat(&f.store_state, |hb| hb.state == ApoAckState::Processing);
+        assert_eq!(hb.applied_generation, 1);
+        assert_eq!(hb.sample_rate, 48_000);
+        assert_eq!(hb.channels, 2);
+        assert!(hb.budget_left_frames > 0);
+
+        let frames = 480_usize;
+        let input: Vec<f32> = (0..frames * 2)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.25)
+            .collect();
+        let input_rms: f32 = input.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let mut output_buf = vec![0.0_f32; frames * 2];
+        // A few blocks for the dip (fade out, switch, fade in). Zero allocations in every block.
+        for block in 0..8 {
+            let before = crossfx_apo_thread_allocs();
+            let flags = run_block(&f, &input, &mut output_buf, frames as u32, BUFFER_VALID);
+            let after = crossfx_apo_thread_allocs();
+            assert_eq!(
+                after, before,
+                "APOProcess must never allocate (block {block})"
+            );
+            assert_eq!(flags, BUFFER_VALID);
+        }
+        let out_rms: f32 = output_buf.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(
+            out_rms > input_rms * 1.5,
+            "expected about +6 dB: in={input_rms} out={out_rms}"
+        );
+        // Meters were exported to the Volatile store by the watcher.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(bytes) = f.store_state.lock().unwrap().volatile_meters.clone()
+                && decode_apo_meters(&bytes).is_some_and(|m| m.frames_processed > 0)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "meters never exported"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // A fresh lease blob through the notification path still engages processing.
+        let f2 = &f;
+        unsafe {
+            let mut descs = null_mut();
+            let mut count = 0_u32;
+            f2.notif
+                .GetApoNotificationRegistrationInfo(&raw mut descs, &raw mut count)
+                .expect("GetApoNotificationRegistrationInfo");
+            assert_eq!(count, 1);
+            assert_eq!(
+                (*descs).r#type,
+                APO_NOTIFICATION_TYPE_SYSTEM_EFFECTS_PROPERTY_CHANGE
+            );
+            core::ptr::drop_in_place(&mut (*descs).Anonymous.audioSystemEffectsPropertyChange);
+            CoTaskMemFree(Some(descs.cast()));
+        }
+        let dev: IMMDevice = FakeDevice {
+            id: "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}",
+            store: Arc::clone(&f.store_state),
+        }
+        .into();
+        let user_store: IPropertyStore = FakePropertyStore {
+            volatile: false,
+            state: Arc::clone(&f.store_state),
+        }
+        .into();
+        let mut notif_msg = APO_NOTIFICATION {
+            r#type: APO_NOTIFICATION_TYPE_SYSTEM_EFFECTS_PROPERTY_CHANGE,
+            ..Default::default()
+        };
+        notif_msg.Anonymous.audioSystemEffectsPropertyChange =
+            ManuallyDrop::new(AUDIO_SYSTEMEFFECTS_PROPERTY_CHANGE_NOTIFICATION {
+                propertyStore: ManuallyDrop::new(Some(user_store)),
+                propertyStoreContext: CONTEXT_GUID,
+                propertyStoreType: AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_USER,
+                endpoint: ManuallyDrop::new(Some(dev.clone())),
+                propertyKey: PROPERTYKEY {
+                    fmtid: PARAMS_FMTID,
+                    pid: APO_PARAMS_PID,
+                },
+            });
+        unsafe { f.notif.HandleNotification(&raw const notif_msg) };
+        unsafe {
+            core::ptr::drop_in_place(&mut notif_msg.Anonymous.audioSystemEffectsPropertyChange);
+        }
+
+        // Silent input with no active tail and no delayed audio is marked silent.
+        let silence_in = vec![0.0_f32; frames * 2];
+        for _ in 0..4 {
+            output_buf.fill(0.0);
+            run_block(
+                &f,
+                &silence_in,
+                &mut output_buf,
+                frames as u32,
+                BUFFER_SILENT,
+            );
+        }
+        output_buf.fill(0.0);
+        let flags = run_block(
+            &f,
+            &silence_in,
+            &mut output_buf,
+            frames as u32,
+            BUFFER_SILENT,
+        );
+        assert_eq!(flags, BUFFER_SILENT);
+
+        // A caught panic falls back to a bit-exact copy.
+        let fresh_in = vec![0.25_f32; frames * 2];
+        output_buf.fill(0.0);
+        crossfx_apo_arm_fault();
+        run_block(&f, &fresh_in, &mut output_buf, frames as u32, BUFFER_VALID);
+        assert_eq!(output_buf, fresh_in, "caught panic must bypass bit-exact");
+
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        drop((
+            f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc, dev,
+        ));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
+        assert_eq!(crossfx_apo_live_objects(), 0);
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn non_default_modes_unknown_init_and_wide_formats_pass_through_with_zero_latency() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for (label, mode) in [
+            ("MEDIA", MODE_MEDIA),
+            ("MOVIE", MODE_MOVIE),
+            ("COMMUNICATIONS", MODE_COMMUNICATIONS),
+            ("RAW", MODE_RAW),
+        ] {
+            let f = make_fixture(
+                "{0.0.0.00000000}.{22222222-3333-4444-5555-666666666666}",
+                mode,
+                Some(blob_bytes(
+                    true,
+                    1,
+                    DspParams {
+                        master_gain_db: 12.0,
+                        ..DspParams::default()
+                    },
+                )),
+            );
+            lock(&f, &f.fmt);
+            let lat = unsafe { f.apo.GetLatency() }.expect("latency");
+            assert_eq!(lat, 0, "{label} must report latency 0");
+            let input = vec![0.125_f32; 480 * 2];
+            let mut output = vec![0.0_f32; 480 * 2];
+            run_block(&f, &input, &mut output, 480, BUFFER_VALID);
+            assert_eq!(output, input, "{label} must bypass bit-exact at once");
+            unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+            drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+            unsafe { outer_release(f.outer.cast::<c_void>()) };
+        }
+
+        // 10 channels and 8 kHz are outside 16–192 kHz / 2–8 channels: accepted, pass-through,
+        // latency 0, heartbeat reports unsupported_format.
+        for (ch, rate) in [(10_u32, 48_000_u32), (2, 8_000)] {
+            let store_state = Arc::new(Mutex::new(StoreState {
+                user_blob: Some(blob_bytes(
+                    true,
+                    1,
+                    DspParams {
+                        master_gain_db: 12.0,
+                        ..DspParams::default()
+                    },
+                )),
+                ..StoreState::default()
+            }));
+            let ep_id = "{0.0.0.00000000}.{33333333-4444-5555-6666-777777777777}";
+            let coll: IMMDeviceCollection = FakeCollection {
+                id: ep_id,
+                store: Arc::clone(&store_state),
+            }
+            .into();
+            let outer = create_aggregated();
+            let apo: IAudioProcessingObject = qi_from_outer(outer);
+            let cfg: IAudioProcessingObjectConfiguration = qi_from_outer(outer);
+            let rt: IAudioProcessingObjectRT = qi_from_outer(outer);
+            let init = APOInitSystemEffects3 {
+                APOInit: APOInitBaseStruct {
+                    cbSize: size_of::<APOInitSystemEffects3>() as u32,
+                    clsid: RENDER_CLSID,
+                },
+                pAPOEndpointProperties: ManuallyDrop::new(None),
+                pServiceProvider: ManuallyDrop::new(None),
+                pDeviceCollection: ManuallyDrop::new(Some(coll)),
+                nSoftwareIoDeviceInCollection: 0,
+                nSoftwareIoConnectorIndex: 0,
+                AudioProcessingMode: MODE_DEFAULT,
+                InitializeForDiscoveryOnly: BOOL(0),
+            };
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (&raw const init).cast::<u8>(),
+                    size_of::<APOInitSystemEffects3>(),
+                )
+            };
+            unsafe { apo.Initialize(bytes) }.expect("Initialize");
+            let fmt = FakeMediaType::float32(ch, rate);
+            let desc = APO_CONNECTION_DESCRIPTOR {
+                Type: APO_CONNECTION_BUFFER_TYPE_ALLOCATED,
+                pBuffer: 0,
+                u32MaxFrameCount: 240,
+                pFormat: ManuallyDrop::new(Some(fmt.clone())),
+                u32Signature: 0,
+            };
+            let desc2 = desc.clone();
+            let in_ptrs = [&raw const desc];
+            let out_ptrs = [&raw const desc2];
+            unsafe { cfg.LockForProcess(&in_ptrs, &out_ptrs) }.expect("Lock out of scope");
+            assert_eq!(unsafe { apo.GetLatency() }.expect("latency"), 0);
+            let hb = wait_heartbeat(&store_state, |hb| {
+                hb.state == ApoAckState::UnsupportedFormat
+            });
+            assert_eq!(hb.channels, ch);
+            let input = vec![0.25_f32; 240 * ch as usize];
+            let mut output = vec![0.0_f32; input.len()];
+            let in_prop = APO_CONNECTION_PROPERTY {
+                pBuffer: input.as_ptr() as usize,
+                u32ValidFrameCount: 240,
+                u32BufferFlags: BUFFER_VALID,
+                u32Signature: 0,
+            };
+            let mut out_prop = APO_CONNECTION_PROPERTY {
+                pBuffer: output.as_mut_ptr() as usize,
+                u32ValidFrameCount: 0,
+                u32BufferFlags: BUFFER_VALID,
+                u32Signature: 0,
+            };
+            let ip = [&raw const in_prop];
+            let mut op = [&raw mut out_prop];
+            unsafe { rt.APOProcess(1, ip.as_ptr(), 1, op.as_mut_ptr()) };
+            assert_eq!(output, input, "{ch}ch {rate}Hz passes through bit-exact");
+            unsafe { cfg.UnlockForProcess() }.expect("Unlock");
+            unsafe {
+                ManuallyDrop::drop(
+                    &mut (*(&raw const init as *mut APOInitSystemEffects3)).pDeviceCollection,
+                );
+            }
+            drop((apo, cfg, rt, fmt, desc, desc2));
+            unsafe { outer_release(outer.cast::<c_void>()) };
+        }
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+
+    #[test]
+    fn watcher_polls_store_updates_and_stale_or_malformed_blobs_disengage() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let f = make_fixture(
+            // No MMDevices key exists for this GUID: the watcher polls the fake store.
+            "{0.0.0.00000000}.{abcdefab-2222-3333-4444-555555555555}",
+            MODE_DEFAULT,
+            Some(blob_bytes(
+                true,
+                1,
+                DspParams {
+                    master_gain_db: 6.0,
+                    ..DspParams::default()
+                },
+            )),
+        );
+        lock(&f, &f.fmt);
+        let hb = wait_heartbeat(&f.store_state, |hb| {
+            hb.state == ApoAckState::Processing && hb.applied_generation == 1
+        });
+        assert_eq!(hb.mode, 0);
+
+        // Change the store without any notification: the watcher's poll must publish it.
+        let frames = 480_usize;
+        let input = vec![0.1_f32; frames * 2];
+        let mut output = vec![0.0_f32; frames * 2];
+        f.store_state.lock().unwrap().user_blob = Some(blob_bytes(
+            true,
+            2,
+            DspParams {
+                power: false,
+                master_gain_db: -12.0,
+                ..DspParams::default()
+            },
+        ));
+        let hb = wait_heartbeat(&f.store_state, |hb| hb.applied_generation == 2);
+        assert_eq!(hb.state, ApoAckState::Processing);
+        // After the dip the processed path applies -12 dB (power off bypass keeps master gain).
+        for _ in 0..12 {
+            output.fill(0.0);
+            run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+        }
+        let peak = output.iter().fold(0.0_f32, |p, &s| p.max(s.abs()));
+        assert!(peak < 0.05, "new parameters reach the sound: peak {peak}");
+
+        // A stale lease (a renewed_at in the future is stale too) disengages.
+        let mut future = ApoControlBlob {
+            engaged: true,
+            generation: 3,
+            renewed_at: now_ft() + 60_000 * 10_000,
+            lease_ms: APO_LEASE_MS,
+            params: DspParams {
+                master_gain_db: 12.0,
+                ..DspParams::default()
+            },
+            ..ApoControlBlob::default()
+        };
+        future.params.mode_reverb = ModeReverb::Off;
+        f.store_state.lock().unwrap().user_blob = Some(encode_apo_blob(&future));
+        let hb = wait_heartbeat(&f.store_state, |hb| hb.applied_generation == 3);
+        assert!(
+            hb.state == ApoAckState::Disengaged || hb.state == ApoAckState::PassThrough,
+            "future stamp must be stale, got {:?}",
+            hb.state
+        );
+
+        // A malformed blob (wrong size) is disengaged and never panics.
+        f.store_state.lock().unwrap().user_blob = Some(vec![1, 2, 3, 4, 5]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(bytes) = f.store_state.lock().unwrap().volatile_heartbeat.clone()
+                && let Some(hb) = decode_apo_heartbeat(&bytes)
+                && hb.state != ApoAckState::Processing
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "malformed blob stays disengaged"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        for _ in 0..4 {
+            output.fill(0.0);
+            run_block(&f, &input, &mut output, frames as u32, BUFFER_VALID);
+        }
+
+        // Renew a valid lease: processing returns without restarting the lock.
+        f.store_state.lock().unwrap().user_blob = Some(blob_bytes(
+            true,
+            4,
+            DspParams {
+                master_gain_db: 6.0,
+                ..DspParams::default()
+            },
+        ));
+        wait_heartbeat(&f.store_state, |hb| {
+            hb.applied_generation == 4 && hb.state == ApoAckState::Processing
+        });
+
+        unsafe { f.cfg.UnlockForProcess() }.expect("Unlock");
+        let after = crossfx_apo_live_objects();
+        drop((f.apo, f.cfg, f.rt, f.notif, f.fmt, f.in_desc, f.out_desc));
+        unsafe { outer_release(f.outer.cast::<c_void>()) };
+        assert_eq!(after, 1);
+        assert_eq!(crossfx_apo_live_objects(), 0);
+        // The watcher thread exited with the unlock/drop.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while DllCanUnloadNow() != S_OK && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(DllCanUnloadNow(), S_OK);
+    }
+}
