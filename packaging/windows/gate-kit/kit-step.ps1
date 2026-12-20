@@ -33,8 +33,13 @@
     private copy, so the check walks up the parents), and also when it cannot tell: when the
     chain of parents breaks before it reaches explorer.exe or the system's own tree (a launcher
     that ended: its child keeps the private copy it got at its start), or a process's package
-    cannot be read. Run it by a double-click in Explorer, by explorer.exe "<kit>\<step>.cmd" from
-    the shell, or through WMI (Win32_Process Create), and read its out\ files.
+    cannot be read. Run it by a double-click in Explorer or by explorer.exe "<kit>\<step>.cmd" from
+    the shell, and read its out\ files. Through WMI (Win32_Process Create) run only a step that
+    needs no clicks (B3-backup-fxsound, D2-restore-fxsound-data, D8-check, C1-start-crossfx,
+    C4-first-start): a window made through WMI is in the caller's session, which for a service or a
+    remote call is session 0, where nobody can click it, so A1-setup-uninstall and
+    C3-setup-uninstall, whose uninstaller needs clicks (Claude answers its questions) and would
+    wait its 30 minutes, are started only by a double-click or explorer.exe.
 
     What a step may change on the PC, and nothing else: the installers it runs (CrossFX's gate
     build; the original FxSound's uninstall and reinstall by AGENTS.md section 2.4), B6's one

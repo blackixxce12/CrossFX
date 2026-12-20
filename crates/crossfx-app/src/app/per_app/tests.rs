@@ -1676,6 +1676,68 @@ fn a_held_choice_that_a_later_one_for_the_same_name_replaces_is_dropped_not_made
 }
 
 #[test]
+fn a_held_choice_is_dropped_by_a_later_one_that_names_the_program_in_another_case_or_by_its_path() {
+    let (mut app, _engine, _dir) = started();
+    app.hold_app_presets();
+    // The same game in two cases: the last word, to follow the lane, takes back the first, so no
+    // rule is made for it and then emptied.
+    for (text, preset) in [("BF6.EXE", Some("Gaming")), ("bf6.exe", None)] {
+        app.set_named_app_preset(text, OUT, preset)
+            .expect("held or accepted");
+    }
+    // The same program named once by its path and once by its bare name, to follow the lane: the
+    // last word takes the first back, so no rule is made for it and then emptied. (Dropping only
+    // a held choice with the same text in any case would leave the first to be made, and its rule
+    // behind, empty.)
+    for (text, preset) in [
+        ("C:\\Games\\other2.exe", Some("Gaming")),
+        ("other2.exe", None),
+    ] {
+        app.set_named_app_preset(text, OUT, preset)
+            .expect("held or accepted");
+    }
+    // Replaced by the same program's path in another case: the last word is what is made. This
+    // comes out the same with or without the drop; it only guards the order, and the pairs above
+    // are what tell the drop from its absence.
+    for (text, preset) in [
+        ("ghost.exe", Some("Gaming")),
+        ("C:\\Games\\GHOST.exe", Some("Volume Boost")),
+    ] {
+        app.set_named_app_preset(text, OUT, preset).expect("held");
+    }
+    // Another program in the same folder, and the same name in the other lane, are not it.
+    app.set_named_app_preset("C:\\Games\\other.exe", OUT, Some("Music"))
+        .expect("held");
+    app.set_named_app_preset("ghost.exe", IN, Some("Clean"))
+        .expect("held");
+
+    // Nothing plays before the wait ends, so only what was kept is made then.
+    let until = app.next_deadline().expect("a wait with an end");
+    app.poll_audio_at(until);
+    let ghost = key("ghost.exe", "", "");
+    assert_eq!(
+        app.app_rules().preset_for(&ghost, OUT),
+        Some("Volume Boost")
+    );
+    assert_eq!(app.app_rules().preset_for(&ghost, IN), Some("Clean"));
+    assert_eq!(
+        app.app_rules().preset_for(&key("other.exe", "", ""), OUT),
+        Some("Music")
+    );
+    // A rule made from a path keeps the whole path as its program, so it is its end that is read.
+    for gone in ["bf6.exe", "other2.exe"] {
+        assert!(
+            app.app_rules()
+                .apps
+                .iter()
+                .all(|rule| !rule.key.binary.to_lowercase().ends_with(gone)),
+            "no empty rule for {gone}: {:?}",
+            app.app_rules()
+        );
+    }
+}
+
+#[test]
 fn a_held_choice_is_dropped_by_a_later_one_for_a_name_that_has_a_rule_by_then() {
     let (mut app, _engine, dir) = started();
     app.use_app_rules_file_for_tests(dir.path().join("apps.toml"));
