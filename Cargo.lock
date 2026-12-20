@@ -648,6 +648,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossfx-apo-setup"
+version = "1.1.5"
+dependencies = [
+ "crossfx-core",
+ "crossfx-hardening",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+ "winresource",
+]
+
+[[package]]
 name = "crossfx-app"
 version = "1.1.5"
 dependencies = [

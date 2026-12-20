@@ -1,0 +1,53 @@
+[package]
+name = "crossfx-apo-setup"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "crossfx-apo-setup.exe: the elevated Windows 11 APO registration, repair and removal helper of CrossFX (Windows only)"
+publish = false
+
+[lib]
+name = "crossfx_apo_setup"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crossfx-apo-setup"
+path = "src/main.rs"
+test = false
+
+# Windows only: on every other target the library is empty and the binary says so and exits (the
+# Linux packages build `--bin crossfx` only; APO crates are empty/non-Windows, T-A9).
+[target.'cfg(windows)'.dependencies]
+# The fixed identifiers, property keys, mode GUIDs, journal and state key names, the FxSound
+# classifier facts and the record value type: `crossfx_core::apo` / `fxvad`, never a copy.
+crossfx-core = { workspace = true }
+# The place check, DLL search, elevation check, deadline, journal rules, protected key DACL.
+crossfx-hardening = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The API families the real Os (`src/win.rs`) calls: CfgMgr32, device properties, toolhelp, audio
+# sessions and the APO IID, the read/write registry, WTS session user, SCM, native machine,
+# threading and COM.
+windows = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+windows-core = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { workspace = true }

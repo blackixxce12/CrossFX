@@ -1,0 +1,3106 @@
+//! The verbs of `crossfx-apo-setup.exe` against [`Os`]: read-only `plan`/`status` (one JSON model,
+//! no elevation, never writes), and the elevated mutating verbs `register`, `repair`, `remove` and
+//! `unhook` (APO design rev 4 R4-D41 plus the technical-review corrections SEC-2…SEC-19).
+//!
+//! # Registration (`register`, `repair`)
+//! 1. Elevation, placement and the APO lock (`begin_change`); host checks and — unless
+//!    `register --from-installer`'s no-op/unaffected rows apply — the console user SID (SEC-5).
+//! 2. The DLL is finalized first (SEC-10: a staged `.new` verified by PE machine and renamed into
+//!    place; the old file becomes `.old`), before any registry mutation.
+//! 3. COM/AudioEngine prior state is recorded in the write-ahead journal, written, read back and
+//!    compared; then each eligible endpoint's context keys are created/verified (the exact SDDL
+//!    of correction 3, renewed on every repair for a console-user switch), then its EFX lists:
+//!    re-read before the write (CAS), written, read back and compared; a failure reverts that
+//!    endpoint's writes.
+//! 4. `EngineState` is mirrored last.
+//!
+//! # Removal (`remove`, `unhook`) — two phases (SEC-3, SEC-4, SEC-19, SEC-10)
+//! Phase 1 CAS-unhooks endpoint lists and re-scans every render endpoint's `,15`, `,7`, `,14`, `,6`
+//! lists for our CLSID. Any residue or unreadable value keeps COM/AudioEngine/context keys/journal
+//! and fails with exit 20. Only when zero references remain may phase 2 (context keys, COM,
+//! journal, `EngineState`) run, and then only after a successful `Audiosrv` restart (with
+//! `--restart-audio`, original FxSound absent/not running, no active session on any affected
+//! endpoint) or when no endpoint was involved at all. Otherwise the lists stay clear, COM and the
+//! context keys stay for the old graphs, `EngineState` records `PendingRemoval = 1` with
+//! `LastOutcome = pending_removal`, and exit is 0; a later `remove`/`unhook --restart-audio`
+//! restarts and finalizes. `--record-id` rollback undoes only that run's additions and never
+//! restarts.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use crossfx_hardening::deadline::{Deadline, SystemClock};
+use serde::Serialize;
+
+use crate::decide::{
+    self, DriverOutcome, EligiblePlan, FromInstallerAction, FromInstallerInput, PKEY_COMPOSITE_EFX,
+    PKEY_EFX_MODES_KEY, Verdict, any_endpoint_listed, decide_from_installer,
+    endpoint_composite_has_clsid, endpoints_with_reference, evaluate_endpoint,
+    fxvad_driver_present, is_windows_11, list_contains_clsid, normalized_list, scan_references,
+};
+use crate::exit::Exit;
+use crate::os::{
+    AudiosrvStatus, EndpointEntry, EndpointSnapshot, EngineState, FxValue, HostFacts,
+    JOURNAL_SCHEMA, Journal, JournalRead, NativeArch, OUTCOME_FAILED, OUTCOME_NOTHING,
+    OUTCOME_PARTIAL, OUTCOME_PENDING_REMOVAL, OUTCOME_REGISTERED, OUTCOME_REMOVED,
+    OUTCOME_ROLLED_BACK, Os, OsError, Stage, apo_interface_iid, com_equals_prior, com_matches,
+    com_present, desired_com_state,
+};
+
+/// The helper's crate version written into `EngineState.Version` and the journal.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Run time limit of a mutating run (`deadline` + watchdog in the entry point).
+pub const RUN_LIMIT: Duration = Duration::from_secs(120);
+
+/// Options of a mutating verb.
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// `register --from-installer`.
+    pub from_installer: bool,
+    /// `--driver-outcome`.
+    pub driver_outcome: DriverOutcome,
+    /// `--record-id` (the run id; for `unhook` the rollback target).
+    pub record_id: Option<String>,
+    /// `--restart-audio` (the user's confirmation; installers never pass it).
+    pub restart_audio: bool,
+    /// `--no-restart` (always wins over `--restart-audio`).
+    pub no_restart: bool,
+    /// The build's default-on constant (`APO_DEFAULT_ON`; a parameter for tests).
+    pub apo_default_on: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            from_installer: false,
+            driver_outcome: DriverOutcome::NotRun,
+            record_id: None,
+            restart_audio: false,
+            no_restart: false,
+            apo_default_on: decide::APO_DEFAULT_ON,
+        }
+    }
+}
+
+/// What a mutating verb reports: its exit code and short log lines.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// The process exit code.
+    pub exit: Exit,
+    /// Lines printed to standard output.
+    pub lines: Vec<String>,
+}
+
+impl Report {
+    fn new(exit: Exit, line: impl Into<String>) -> Self {
+        Self {
+            exit,
+            lines: vec![line.into()],
+        }
+    }
+
+    fn with_lines(exit: Exit, mut lines: Vec<String>) -> Self {
+        if lines.is_empty() {
+            lines.push(format!("{} ({})", exit.code(), exit.meaning()));
+        }
+        Self { exit, lines }
+    }
+}
+
+fn deadline_check(deadline: &Deadline<SystemClock>, step: &str) -> Result<(), Report> {
+    deadline
+        .check(step)
+        .map_err(|timed_out| Report::new(Exit::TimeLimit, timed_out.to_string()))
+}
+
+fn begin_mutation<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Result<(), Report> {
+    deadline_check(deadline, "begin")?;
+    os.begin_change(deadline.remaining())
+        .map_err(|refusal| Report::new(Exit::of_refusal(&refusal), format!("refused: {refusal}")))
+}
+
+fn os_failure(what: &str, error: &OsError) -> Report {
+    Report::new(Exit::Failed, format!("{what}: {error}"))
+}
+
+// -------------------------------------------------------------------------------------------------
+// plan / status
+// -------------------------------------------------------------------------------------------------
+
+/// The read-only model `plan --json` and `status --json` print (identical in 1.2.0; rev 4 R4-D41,
+/// correction 9). Never reads the admin-only journal value.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanDocument {
+    /// The helper version.
+    pub version: String,
+    /// Whether this host could register the APO (Windows 11 x64, SAC not enforcing, console user
+    /// SID resolved).
+    pub supported: bool,
+    /// The first refusal code (`windows_10`, `arm64`, `not_x64`, `smart_app_control`,
+    /// `console_sid_missing`), or `None`.
+    pub refusal: Option<&'static str>,
+    /// Host facts.
+    pub host: HostDocument,
+    /// Scanned registration: COM class + AudioEngine entry + DLL present + a listed endpoint
+    /// with its context key.
+    pub registered: bool,
+    /// The scanned parts of `registered`.
+    pub registration: RegistrationDocument,
+    /// `EngineState.RemovedByUser` (false when the state is absent/unreadable).
+    pub removed_by_user: bool,
+    /// `EngineState.RestartPending`.
+    pub restart_pending: bool,
+    /// `EngineState.PendingRemoval` (phase 1 cleared the lists; phase 2 waits for a restart).
+    pub pending_removal: bool,
+    /// `EngineState.LastOutcome`.
+    pub last_outcome: Option<String>,
+    /// `EngineState.LastError` (empty or the failed step's short code).
+    pub last_error: Option<String>,
+    /// The readable compact state object, or `None` when the key is absent.
+    pub engine_state: Option<EngineStateDocument>,
+    /// `<ProgramFiles>\CrossFX\crossfx_apo.dll`.
+    pub dll_path: String,
+    /// The final DLL exists.
+    pub dll_exists: bool,
+    /// The final DLL's PE machine is the native machine.
+    pub pe_ok: bool,
+    /// The staged `<final>.new` exists.
+    pub dll_staged: bool,
+    /// Whether the admin-only journal key exists (never reads its value).
+    pub journal_present: bool,
+    /// The COM/AudioEngine scan of CrossFX's fixed CLSID.
+    pub com: ComDocument,
+    /// Every render endpoint with its eligibility, reason and composite/modes state.
+    pub endpoints: Vec<EndpointDocument>,
+}
+
+/// Host facts in the plan JSON.
+#[derive(Debug, Clone, Serialize)]
+pub struct HostDocument {
+    /// `CurrentBuildNumber`.
+    pub windows_build: Option<u32>,
+    /// Build >= 22000.
+    pub windows_11: bool,
+    /// `x64`, `arm64` or `other`.
+    pub native_arch: &'static str,
+    /// Native x64.
+    pub native_x64: bool,
+    /// Smart App Control enforcing.
+    pub sac_enforcing: bool,
+    /// `%ProgramFiles%\FxSound LLC` exists.
+    pub original_fxsound_installed: bool,
+    /// `FxSound.exe` runs (or could not be checked).
+    pub original_fxsound_running: bool,
+    /// The console user SID resolved.
+    pub console_user_sid_available: bool,
+    /// `Audiosrv` runs.
+    pub audiosrv_running: bool,
+    /// `Audiosrv`'s process id (0 when stopped).
+    pub audiosrv_pid: u32,
+    /// The boot marker FILETIME.
+    pub boot_marker: u64,
+}
+
+/// The scanned parts of `registered`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RegistrationDocument {
+    /// `HKLM\SOFTWARE\Classes\CLSID\{CLSID}` exists with its default value.
+    pub com_class_present: bool,
+    /// `Classes\AudioEngine\AudioProcessingObjects\{CLSID}` exists.
+    pub audio_engine_present: bool,
+    /// The final DLL exists.
+    pub dll_present: bool,
+    /// At least one render endpoint's composite EFX list lists CrossFX's CLSID.
+    pub endpoint_listed: bool,
+    /// A listed endpoint's context key exists.
+    pub context_key_present: bool,
+}
+
+/// The COM/AudioEngine scan in the plan JSON.
+#[derive(Debug, Clone, Serialize)]
+pub struct ComDocument {
+    /// `Classes\CLSID\{CLSID}` exists.
+    pub clsid_present: bool,
+    /// Its default value.
+    pub clsid_default: Option<String>,
+    /// `InprocServer32` exists.
+    pub inproc_present: bool,
+    /// Its default value (the DLL path).
+    pub inproc_default: Option<String>,
+    /// The `InprocServer32` default equals the compiled-in DLL path.
+    pub inproc_matches_compiled: bool,
+    /// `ThreadingModel`.
+    pub threading_model: Option<String>,
+    /// `AudioEngine\AudioProcessingObjects\{CLSID}` exists.
+    pub audio_engine_present: bool,
+}
+
+/// One render endpoint in the plan JSON.
+#[derive(Debug, Clone, Serialize)]
+pub struct EndpointDocument {
+    /// Endpoint GUID key name.
+    pub guid: String,
+    /// Friendly name (diagnostics only).
+    pub name: String,
+    /// Eligible for EFX registration.
+    pub eligible: bool,
+    /// The state/reason code when ineligible (`enhancements_off`, `effect_pack`,
+    /// `combined_bluetooth`, `not_hardware`, `fxsound_endpoint`, `missing_fx_properties`,
+    /// `malformed_fx`, `no_default_mode`, `vendor_without_modes`, `copy_bound`).
+    pub reason: Option<&'static str>,
+    /// `"efx"` (EFX only in 1.2.0).
+    pub slot: &'static str,
+    /// The current composite list already lists CrossFX's CLSID.
+    pub already_listed: bool,
+    /// `absent`, `present` or `malformed` for the composite EFX value.
+    pub composite_state: &'static str,
+    /// `absent`, `present` or `malformed` for the EFX modes value.
+    pub modes_state: &'static str,
+    /// Our context key exists under `FxProperties`.
+    pub context_key_present: bool,
+    /// The planned composite list (eligible endpoints only).
+    pub planned_composite: Option<Vec<String>>,
+    /// The planned modes list we would create (eligible endpoints only, `None` when left alone).
+    pub planned_modes: Option<Vec<String>>,
+}
+
+/// The compact readable `EngineState` in the plan JSON (correction 6).
+#[derive(Debug, Clone, Serialize)]
+pub struct EngineStateDocument {
+    /// `Registered`.
+    pub registered: bool,
+    /// `RemovedByUser`.
+    pub removed_by_user: bool,
+    /// `RestartPending`.
+    pub restart_pending: bool,
+    /// `PendingRemoval`.
+    pub pending_removal: bool,
+    /// `LastOutcome`.
+    pub last_outcome: String,
+    /// `LastError`.
+    pub last_error: String,
+    /// `RegisteredBy`.
+    pub registered_by: String,
+    /// `Version`.
+    pub version: String,
+    /// `At`.
+    pub at: u64,
+    /// `AudiosrvPid`.
+    pub audiosrv_pid: u32,
+    /// `BootId`.
+    pub boot_id: u64,
+}
+
+impl From<&EngineState> for EngineStateDocument {
+    fn from(state: &EngineState) -> Self {
+        Self {
+            registered: state.registered,
+            removed_by_user: state.removed_by_user,
+            restart_pending: state.restart_pending,
+            pending_removal: state.pending_removal,
+            last_outcome: state.last_outcome.clone(),
+            last_error: state.last_error.clone(),
+            registered_by: state.registered_by.clone(),
+            version: state.version.clone(),
+            at: state.at,
+            audiosrv_pid: state.audiosrv_pid,
+            boot_id: state.boot_id,
+        }
+    }
+}
+
+fn composite_state(value: &FxValue<Vec<String>>) -> &'static str {
+    match normalized_list(value) {
+        Ok(None) => "absent",
+        Ok(Some(_)) => "present",
+        Err(_) => "malformed",
+    }
+}
+
+/// Compute the read-only plan/status document. Uses only read-only [`Os`] methods: no elevation,
+/// no placement check, no lock, no `read_journal` (the admin-only value is never read), no writes.
+///
+/// # Errors
+/// A read-only query failed.
+pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
+    let host = os.host_facts()?;
+    let audiosrv = os.audiosrv_status()?;
+    let endpoints = os.list_endpoints()?;
+    let com_state = os.read_com_state()?;
+    let state = os.read_state()?;
+    let journal_present = os.journal_present();
+    let dll = decide::dll_path(&host.program_files);
+    let dll_str = dll.to_string_lossy().into_owned();
+    let dll_status = os.dll_status(&dll)?;
+
+    let mut decisions = Vec::with_capacity(endpoints.len());
+    for ep in &endpoints {
+        let verdict = evaluate_endpoint(ep, &mut |cls| os.machine_clsid_registered(cls));
+        decisions.push(verdict);
+    }
+
+    let win11 = is_windows_11(host.windows_build);
+    let x64 = host.native_arch == NativeArch::X64;
+    let refusal = if !win11 {
+        Some("windows_10")
+    } else if host.native_arch == NativeArch::Arm64 {
+        Some("arm64")
+    } else if !x64 {
+        Some("not_x64")
+    } else if host.sac_enforcing {
+        Some("smart_app_control")
+    } else if host.console_user_sid.is_none() {
+        Some("console_sid_missing")
+    } else {
+        None
+    };
+
+    let com_doc = ComDocument {
+        clsid_present: com_state.clsid_key_exists && com_state.clsid_default.is_some(),
+        clsid_default: com_state.clsid_default.clone(),
+        inproc_present: com_state.inproc_key_exists,
+        inproc_default: com_state.inproc_default.clone(),
+        inproc_matches_compiled: com_state.inproc_default.as_deref() == Some(dll_str.as_str()),
+        threading_model: com_state.threading_model.clone(),
+        audio_engine_present: com_state.audio_engine_key_exists,
+    };
+
+    let mut endpoint_docs = Vec::with_capacity(endpoints.len());
+    for (ep, verdict) in endpoints.iter().zip(&decisions) {
+        let (eligible, reason, planned_composite, planned_modes) = match verdict {
+            Verdict::Eligible(plan) => (
+                true,
+                None,
+                Some(plan.composite_planned.clone()),
+                plan.modes_planned.clone(),
+            ),
+            Verdict::Ineligible { reason } => (false, Some(*reason), None, None),
+        };
+        endpoint_docs.push(EndpointDocument {
+            guid: ep.guid.clone(),
+            name: ep.friendly_name.clone(),
+            eligible,
+            reason,
+            slot: "efx",
+            already_listed: endpoint_composite_has_clsid(ep),
+            composite_state: composite_state(&ep.composite_efx),
+            modes_state: composite_state(&ep.efx_modes),
+            context_key_present: ep.context_key_present,
+            planned_composite,
+            planned_modes,
+        });
+    }
+
+    let listed_and_context = endpoints
+        .iter()
+        .any(|ep| endpoint_composite_has_clsid(ep) && ep.context_key_present);
+    let registration = RegistrationDocument {
+        com_class_present: com_doc.clsid_present,
+        audio_engine_present: com_doc.audio_engine_present,
+        dll_present: dll_status.final_exists,
+        endpoint_listed: any_endpoint_listed(&endpoints),
+        context_key_present: listed_and_context,
+    };
+    let registered = registration.com_class_present
+        && registration.audio_engine_present
+        && registration.dll_present
+        && registration.endpoint_listed
+        && registration.context_key_present;
+
+    let pending_removal = state.as_ref().is_some_and(|s| s.pending_removal);
+    let removed_by_user = state.as_ref().is_some_and(|s| s.removed_by_user);
+    let restart_pending = state.as_ref().is_some_and(|s| s.restart_pending);
+    let last_outcome = state.as_ref().map(|s| s.last_outcome.clone());
+    let last_error = state.as_ref().map(|s| s.last_error.clone());
+    let engine_state = state.as_ref().map(EngineStateDocument::from);
+
+    Ok(PlanDocument {
+        version: VERSION.to_owned(),
+        supported: refusal.is_none(),
+        refusal,
+        host: HostDocument {
+            windows_build: host.windows_build,
+            windows_11: win11,
+            native_arch: host.native_arch.name(),
+            native_x64: x64,
+            sac_enforcing: host.sac_enforcing,
+            original_fxsound_installed: host.original_fxsound_installed,
+            original_fxsound_running: host.original_fxsound_running,
+            console_user_sid_available: host.console_user_sid.is_some(),
+            audiosrv_running: audiosrv.running,
+            audiosrv_pid: audiosrv.pid,
+            boot_marker: host.boot_marker,
+        },
+        registered,
+        registration,
+        removed_by_user,
+        restart_pending,
+        pending_removal,
+        last_outcome,
+        last_error,
+        engine_state,
+        dll_path: dll_str,
+        dll_exists: dll_status.final_exists,
+        pe_ok: dll_status.final_exists && dll_status.final_pe_ok,
+        dll_staged: dll_status.staged_exists,
+        journal_present,
+        com: com_doc,
+        endpoints: endpoint_docs,
+    })
+}
+
+/// The text form of [`PlanDocument`] (`plan`/`status` without `--json`).
+#[must_use]
+pub fn plan_text(doc: &PlanDocument) -> Vec<String> {
+    let mut lines = vec![
+        format!("crossfx-apo-setup {}: plan", doc.version),
+        format!(
+            "supported: {} ({})",
+            if doc.supported { "yes" } else { "no" },
+            doc.refusal.unwrap_or("ready")
+        ),
+        format!(
+            "host: windows build {}, {}, smart app control {}, console user SID {}",
+            doc.host
+                .windows_build
+                .map_or_else(|| "unknown".into(), |b| b.to_string()),
+            doc.host.native_arch,
+            if doc.host.sac_enforcing {
+                "enforcing"
+            } else {
+                "off"
+            },
+            if doc.host.console_user_sid_available {
+                "ok"
+            } else {
+                "missing"
+            }
+        ),
+        format!(
+            "host: original FxSound installed {}, running {}; Audiosrv {} (pid {})",
+            doc.host.original_fxsound_installed,
+            doc.host.original_fxsound_running,
+            if doc.host.audiosrv_running {
+                "running"
+            } else {
+                "stopped"
+            },
+            doc.host.audiosrv_pid
+        ),
+        format!("registered: {}", doc.registered),
+        format!(
+            "dll: {} (exists {}, pe_ok {}, staged {})",
+            doc.dll_path, doc.dll_exists, doc.pe_ok, doc.dll_staged
+        ),
+        format!("journal_present: {}", doc.journal_present),
+        format!(
+            "engine_state: removed_by_user {}, restart_pending {}, pending_removal {}, last_outcome {}, last_error {}",
+            doc.removed_by_user,
+            doc.restart_pending,
+            doc.pending_removal,
+            doc.last_outcome.as_deref().unwrap_or("-"),
+            if doc.last_error.as_deref().unwrap_or("").is_empty() {
+                "-"
+            } else {
+                doc.last_error.as_deref().unwrap_or("")
+            }
+        ),
+    ];
+    for ep in &doc.endpoints {
+        if ep.eligible {
+            lines.push(format!(
+                "endpoint {} ({}): eligible slot efx, already_listed {}, composite {}, modes {}, planned {}",
+                ep.guid,
+                ep.name,
+                ep.already_listed,
+                ep.composite_state,
+                ep.modes_state,
+                ep.planned_composite
+                    .as_ref()
+                    .map_or_else(|| "-".into(), |v| v.join(";"))
+            ));
+        } else {
+            lines.push(format!(
+                "endpoint {} ({}): skipped ({}) composite {}, modes {}",
+                ep.guid,
+                ep.name,
+                ep.reason.unwrap_or("ineligible"),
+                ep.composite_state,
+                ep.modes_state
+            ));
+        }
+    }
+    lines
+}
+
+// -------------------------------------------------------------------------------------------------
+// Journal validation and reconciliation
+// -------------------------------------------------------------------------------------------------
+
+fn valid_guid_list(list: &[String]) -> bool {
+    !list.is_empty() && list.iter().all(|entry| decide::is_braced_guid(entry))
+}
+
+/// Validate a parsed journal (format version and every compiled-in key/entry). Any mismatch means
+/// the journal was tampered or is unknown: `register`/`repair` and `unhook --record-id` refuse
+/// with exit 12 without writes; full `remove`/`unhook` rescan instead.
+#[must_use]
+pub fn validate_journal(journal: &Journal) -> bool {
+    if journal.schema != JOURNAL_SCHEMA {
+        return false;
+    }
+    if journal.run_id.is_empty()
+        || journal.run_id.len() > 80
+        || journal.journal_created_by.is_empty()
+        || journal.journal_created_by.len() > 80
+    {
+        return false;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for entry in &journal.endpoints {
+        if entry.flow != "render" || !decide::is_braced_guid(&entry.guid) {
+            return false;
+        }
+        if entry.composite_key != PKEY_COMPOSITE_EFX || entry.modes_key != PKEY_EFX_MODES_KEY {
+            return false;
+        }
+        if entry.added_by.is_empty() || entry.added_by.len() > 80 {
+            return false;
+        }
+        if !valid_guid_list(&entry.composite_written)
+            || !list_contains_clsid(&entry.composite_written)
+        {
+            return false;
+        }
+        if entry
+            .composite_prior
+            .as_ref()
+            .is_some_and(|prior| !valid_guid_list(prior))
+        {
+            return false;
+        }
+        if entry
+            .modes_prior
+            .as_ref()
+            .is_some_and(|prior| !valid_guid_list(prior))
+        {
+            return false;
+        }
+        if entry.modes_written.as_ref().is_some_and(|written| {
+            written.len() != 1 || !written[0].eq_ignore_ascii_case(decide::MODE_DEFAULT)
+        }) {
+            return false;
+        }
+        if seen.contains(&entry.guid.as_str()) {
+            return false;
+        }
+        seen.push(&entry.guid);
+    }
+    journal.com_changed_by_run.is_none() || journal.com_prior.is_some()
+}
+
+#[allow(clippy::large_enum_variant)]
+enum JournalLoad {
+    Absent,
+    Valid(Journal),
+    Tampered,
+    Error(OsError),
+}
+
+fn load_journal<O: Os>(os: &mut O) -> JournalLoad {
+    match os.read_journal() {
+        Ok(JournalRead::Absent) => JournalLoad::Absent,
+        Ok(JournalRead::Present(journal)) => {
+            if validate_journal(&journal) {
+                JournalLoad::Valid(journal)
+            } else {
+                JournalLoad::Tampered
+            }
+        }
+        Ok(JournalRead::Tampered) => JournalLoad::Tampered,
+        Err(error) => JournalLoad::Error(error),
+    }
+}
+
+/// Whether a previous registration exists for `register --from-installer`: an endpoint still lists
+/// our CLSID, `EngineState.Registered = 1`, or the journal is a finished ownership record (not a
+/// pending removal, not removed by the user).
+#[must_use]
+pub fn previous_registration(
+    journal: Option<&Journal>,
+    state: Option<&EngineState>,
+    endpoints: &[EndpointSnapshot],
+) -> bool {
+    if any_endpoint_listed(endpoints) || state.is_some_and(|s| s.registered) {
+        return true;
+    }
+    let pending = state.is_some_and(|s| s.pending_removal);
+    let removed = state.is_some_and(|s| s.removed_by_user);
+    journal
+        .is_some_and(|j| j.stage == Stage::Done && !j.endpoints.is_empty() && !pending && !removed)
+}
+
+/// Reconciliation of an interrupted registration journal (rev 4 R4-D41): inspect the actual
+/// endpoint lists, never trusting the journal alone. Returns `(applied, redo, changed)` counts for
+/// the log; the main registration flow re-evaluates every endpoint afresh, writes what is absent
+/// and keeps CAS prior/written data for removal.
+fn reconcile_register_journal(
+    journal: &Journal,
+    endpoints: &[EndpointSnapshot],
+) -> (usize, usize, usize) {
+    let mut applied = 0;
+    let mut redo = 0;
+    let mut changed = 0;
+    for entry in &journal.endpoints {
+        let Some(ep) = endpoints.iter().find(|ep| ep.guid == entry.guid) else {
+            changed += 1;
+            continue;
+        };
+        let Ok(current) = normalized_list(&ep.composite_efx) else {
+            changed += 1;
+            continue;
+        };
+        match current {
+            Some(list) if list_contains_clsid(&list) => applied += 1,
+            None if entry.composite_prior.is_none() => redo += 1,
+            Some(list) if Some(&list) == entry.composite_prior.as_ref() => redo += 1,
+            _ => changed += 1,
+        }
+    }
+    (applied, redo, changed)
+}
+
+fn find_entry<'a>(journal: &'a Journal, guid: &str) -> Option<&'a EndpointEntry> {
+    journal.endpoints.iter().find(|entry| entry.guid == guid)
+}
+
+fn set_entry(journal: &mut Journal, entry: EndpointEntry) {
+    if let Some(slot) = journal.endpoints.iter_mut().find(|e| e.guid == entry.guid) {
+        *slot = entry;
+    } else {
+        journal.endpoints.push(entry);
+    }
+}
+
+fn restore_or_remove_entry(
+    journal: &mut Journal,
+    guid: &str,
+    old_entry: Option<EndpointEntry>,
+    current_entry: &EndpointEntry,
+) {
+    if let Some(old) = old_entry {
+        set_entry(journal, old);
+    } else if let Some(pos) = journal
+        .endpoints
+        .iter()
+        .position(|e| e.guid == guid && e == current_entry)
+    {
+        journal.endpoints.remove(pos);
+    } else if let Some(pos) = journal.endpoints.iter().position(|e| e.guid == guid) {
+        journal.endpoints.remove(pos);
+    }
+}
+
+fn entry_from_plan(
+    guid: &str,
+    plan: &EligiblePlan,
+    fresh: &EndpointSnapshot,
+    old_entry: Option<EndpointEntry>,
+    run_id: &str,
+) -> EndpointEntry {
+    if let Some(mut entry) = old_entry {
+        // Existing ownership record: keep its earliest prior and creator where the list still
+        // carries our CLSID or the prior matches; update the written list when we write again.
+        if plan.needs_composite_write {
+            if entry.composite_prior == plan.composite_prior || plan.already_listed {
+                entry.composite_written = plan.composite_planned.clone();
+            } else {
+                entry.composite_prior = plan.composite_prior.clone();
+                entry.composite_written = plan.composite_planned.clone();
+                entry.added_by = run_id.to_owned();
+            }
+        }
+        if plan.needs_modes_write {
+            if entry.modes_written.is_none() {
+                entry.modes_prior = plan.modes_prior.clone();
+            }
+            entry.modes_written = plan.modes_planned.clone();
+        }
+        if !fresh.context_key_present {
+            entry.context_prior_existed = false;
+        }
+        entry.flow = "render".to_owned();
+        entry.guid = guid.to_owned();
+        entry.composite_key = PKEY_COMPOSITE_EFX.to_owned();
+        entry.modes_key = PKEY_EFX_MODES_KEY.to_owned();
+        entry
+    } else {
+        let (composite_prior, composite_written, modes_prior, modes_written, added_by) =
+            if plan.already_listed {
+                // Adopted registration already in the list (no journal): record the vendor list
+                // without our CLSID as prior so CAS removal preserves vendor entries.
+                let current = plan.composite_planned.clone();
+                let without: Vec<String> = current
+                    .iter()
+                    .filter(|entry| !entry.eq_ignore_ascii_case(decide::CLSID))
+                    .cloned()
+                    .collect();
+                let prior = (!without.is_empty()).then_some(without);
+                let modes = match normalized_list(&fresh.efx_modes) {
+                    Ok(list) => list,
+                    Err(_) => plan.modes_prior.clone(),
+                };
+                (prior, current, modes, None, run_id.to_owned())
+            } else {
+                (
+                    plan.composite_prior.clone(),
+                    plan.composite_planned.clone(),
+                    plan.modes_prior.clone(),
+                    plan.modes_planned.clone(),
+                    run_id.to_owned(),
+                )
+            };
+        EndpointEntry {
+            flow: "render".to_owned(),
+            guid: guid.to_owned(),
+            composite_key: PKEY_COMPOSITE_EFX.to_owned(),
+            composite_prior,
+            composite_written,
+            modes_key: PKEY_EFX_MODES_KEY.to_owned(),
+            modes_prior,
+            modes_written,
+            context_created: false,
+            context_prior_existed: fresh.context_key_present,
+            added_by,
+        }
+    }
+}
+
+fn adoption_entry(
+    guid: &str,
+    fresh: &EndpointSnapshot,
+    composite_now: &[String],
+    old_entry: Option<EndpointEntry>,
+    run_id: &str,
+) -> EndpointEntry {
+    if let Some(mut entry) = old_entry {
+        if !fresh.context_key_present {
+            entry.context_prior_existed = false;
+        }
+        return entry;
+    }
+    let without: Vec<String> = composite_now
+        .iter()
+        .filter(|entry| !entry.eq_ignore_ascii_case(decide::CLSID))
+        .cloned()
+        .collect();
+    let prior = (!without.is_empty()).then_some(without);
+    let modes = normalized_list(&fresh.efx_modes).unwrap_or_default();
+    EndpointEntry {
+        flow: "render".to_owned(),
+        guid: guid.to_owned(),
+        composite_key: PKEY_COMPOSITE_EFX.to_owned(),
+        composite_prior: prior,
+        composite_written: composite_now.to_vec(),
+        modes_key: PKEY_EFX_MODES_KEY.to_owned(),
+        modes_prior: modes,
+        modes_written: None,
+        context_created: false,
+        context_prior_existed: fresh.context_key_present,
+        added_by: run_id.to_owned(),
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// CAS helpers
+// -------------------------------------------------------------------------------------------------
+
+fn refresh_endpoint<O: Os>(
+    os: &mut O,
+    guid: &str,
+) -> Result<Option<EndpointSnapshot>, &'static str> {
+    os.read_endpoint(guid).map_err(|_| "endpoint_read")
+}
+
+fn revert_composite_write<O: Os>(os: &mut O, guid: &str, plan: &EligiblePlan) -> bool {
+    let Ok(Some(fresh)) = os.read_endpoint(guid) else {
+        return false;
+    };
+    let Ok(current) = normalized_list(&fresh.composite_efx) else {
+        return false;
+    };
+    match current {
+        Some(list) if list == plan.composite_planned => {
+            let ok = match &plan.composite_prior {
+                Some(prior) => os.set_composite(guid, prior).is_ok(),
+                None => os.delete_composite(guid).is_ok(),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        Some(list) if list_contains_clsid(&list) => {
+            let filtered: Vec<String> = list
+                .into_iter()
+                .filter(|entry| !entry.eq_ignore_ascii_case(decide::CLSID))
+                .collect();
+            let ok = if filtered.is_empty() {
+                os.delete_composite(guid).is_ok()
+            } else {
+                os.set_composite(guid, &filtered).is_ok()
+            };
+            if !ok {
+                return false;
+            }
+        }
+        Some(_) => {}
+        None => {
+            // An empty/absent value after a mismatched write: put the prior back (or delete the
+            // empty value) so the revert is exact.
+            let ok = match &plan.composite_prior {
+                Some(prior) => os.set_composite(guid, prior).is_ok(),
+                None => os.delete_composite(guid).is_ok(),
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    // Verify our CLSID is absent after the revert.
+    match os.read_endpoint(guid) {
+        Ok(Some(after)) => match normalized_list(&after.composite_efx) {
+            Ok(Some(list)) => !list_contains_clsid(&list),
+            Ok(None) => true,
+            Err(_) => false,
+        },
+        _ => false,
+    }
+}
+
+fn revert_modes_write<O: Os>(os: &mut O, guid: &str, plan: &EligiblePlan) -> bool {
+    let Some(planned) = &plan.modes_planned else {
+        return true;
+    };
+    let Ok(Some(fresh)) = os.read_endpoint(guid) else {
+        return false;
+    };
+    let Ok(current) = normalized_list(&fresh.efx_modes) else {
+        return false;
+    };
+    if current.as_ref() == Some(planned) || (plan.modes_prior.is_none() && current.is_none()) {
+        let ok = match &plan.modes_prior {
+            Some(prior) => os.set_modes(guid, prior).is_ok(),
+            None => os.delete_modes(guid).is_ok(),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    match os.read_endpoint(guid) {
+        Ok(Some(after)) => {
+            normalized_list(&after.efx_modes).ok() == Some(plan.modes_prior.clone())
+                && match (&plan.modes_prior, &after.efx_modes) {
+                    (None, FxValue::Absent) => true,
+                    (None, FxValue::Present(list)) if list.is_empty() => false,
+                    _ => true,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn revert_context_if_created<O: Os>(os: &mut O, guid: &str) -> bool {
+    if os.delete_context_keys(guid).is_err() {
+        return false;
+    }
+    match os.read_endpoint(guid) {
+        Ok(Some(after)) => !after.context_key_present,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// CAS-unhook one endpoint from its journal entry (phase 1 of removal, and total rollback of a
+/// registration). Restores the prior value exactly when the current list equals what we wrote, or
+/// removes only our CLSID when another program has changed the list since. Restores the modes list
+/// only when we created it and it still equals what we wrote. Reads and verifies every step.
+enum UnhookError {
+    Read,
+    Malformed,
+    Write,
+    Verify,
+}
+
+fn cas_unhook_entry<O: Os>(os: &mut O, entry: &EndpointEntry) -> Result<bool, UnhookError> {
+    let fresh = match os.read_endpoint(&entry.guid) {
+        Ok(Some(ep)) => ep,
+        Ok(None) => return Ok(false),
+        Err(_) => return Err(UnhookError::Read),
+    };
+    let mut changed = false;
+
+    let composite_current =
+        normalized_list(&fresh.composite_efx).map_err(|_| UnhookError::Malformed)?;
+    if let Some(current) = &composite_current {
+        let has_ours = list_contains_clsid(current);
+        let mut target: Option<Option<Vec<String>>> = None;
+        if *current == entry.composite_written {
+            target = Some(entry.composite_prior.clone());
+        } else if has_ours {
+            let filtered: Vec<String> = current
+                .iter()
+                .filter(|e| !e.eq_ignore_ascii_case(decide::CLSID))
+                .cloned()
+                .collect();
+            target = Some((!filtered.is_empty()).then_some(filtered));
+        }
+        if let Some(goal) = target {
+            let result = match &goal {
+                Some(values) => os.set_composite(&entry.guid, values),
+                None => os.delete_composite(&entry.guid),
+            };
+            result.map_err(|_| UnhookError::Write)?;
+            // Read back and compare the goal.
+            let after = match os.read_endpoint(&entry.guid) {
+                Ok(Some(ep)) => ep,
+                Ok(None) => return Ok(true),
+                Err(_) => return Err(UnhookError::Read),
+            };
+            let after_composite =
+                normalized_list(&after.composite_efx).map_err(|_| UnhookError::Malformed)?;
+            if after_composite != goal {
+                return Err(UnhookError::Verify);
+            }
+            changed = true;
+        }
+    }
+
+    if let Some(written_modes) = &entry.modes_written {
+        let modes_current =
+            normalized_list(&fresh.efx_modes).map_err(|_| UnhookError::Malformed)?;
+        if modes_current.as_ref() == Some(written_modes) {
+            let result = match &entry.modes_prior {
+                Some(prior) => os.set_modes(&entry.guid, prior),
+                None => os.delete_modes(&entry.guid),
+            };
+            result.map_err(|_| UnhookError::Write)?;
+            let after = match os.read_endpoint(&entry.guid) {
+                Ok(Some(ep)) => ep,
+                Ok(None) => return Ok(true),
+                Err(_) => return Err(UnhookError::Read),
+            };
+            let after_modes =
+                normalized_list(&after.efx_modes).map_err(|_| UnhookError::Malformed)?;
+            if after_modes != entry.modes_prior {
+                return Err(UnhookError::Verify);
+            }
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn unhook_error_code(error: &UnhookError) -> &'static str {
+    match error {
+        UnhookError::Read => "list_read",
+        UnhookError::Malformed => "list_unreadable",
+        UnhookError::Write => "unhook_write",
+        UnhookError::Verify => "unhook_verify",
+    }
+}
+
+/// Remove only CrossFX's CLSID from an endpoint's composite EFX list (rescan recovery with no
+/// journal): never restores a prior, never touches the modes list, never touches an unreadable
+/// value. Returns whether a change was made.
+fn rescan_remove_endpoint<O: Os>(os: &mut O, guid: &str) -> Result<bool, UnhookError> {
+    let fresh = refresh_endpoint(os, guid).map_err(|_| UnhookError::Read)?;
+    let Some(ep) = fresh else {
+        return Ok(false);
+    };
+    let current = normalized_list(&ep.composite_efx).map_err(|_| UnhookError::Malformed)?;
+    let Some(current) = current else {
+        return Ok(false);
+    };
+    if !list_contains_clsid(&current) {
+        return Ok(false);
+    }
+    let filtered: Vec<String> = current
+        .into_iter()
+        .filter(|entry| !entry.eq_ignore_ascii_case(decide::CLSID))
+        .collect();
+    let result = if filtered.is_empty() {
+        os.delete_composite(guid)
+    } else {
+        os.set_composite(guid, &filtered)
+    };
+    result.map_err(|_| UnhookError::Write)?;
+    let after = refresh_endpoint(os, guid).map_err(|_| UnhookError::Read)?;
+    let Some(after) = after else {
+        return Ok(true);
+    };
+    let after_list = normalized_list(&after.composite_efx).map_err(|_| UnhookError::Malformed)?;
+    if after_list.is_some_and(|list| list_contains_clsid(&list)) {
+        return Err(UnhookError::Verify);
+    }
+    Ok(true)
+}
+
+// -------------------------------------------------------------------------------------------------
+// Registration failure rollback / state helpers
+// -------------------------------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn write_state_fields<O: Os>(
+    os: &mut O,
+    host: &HostFacts,
+    state_before: Option<&EngineState>,
+    aud: AudiosrvStatus,
+    now: u64,
+    registered: bool,
+    registered_by_run: Option<&str>,
+    restart_pending: bool,
+    pending_removal: bool,
+    removed_by_user: Option<bool>,
+    last_outcome: &str,
+    last_error: &str,
+) -> Result<bool, OsError> {
+    let base_identical = state_before.is_some_and(|s| {
+        s.registered == registered
+            && s.restart_pending == restart_pending
+            && s.pending_removal == pending_removal
+            && s.removed_by_user == removed_by_user.unwrap_or(s.removed_by_user)
+            && s.last_outcome == last_outcome
+            && s.last_error == last_error
+            && s.removed_by_user == removed_by_user.unwrap_or(s.removed_by_user)
+            && s.version == VERSION
+            && s.audiosrv_pid == aud.pid
+            && s.boot_id == host.boot_marker
+            && registered_by_run.is_none_or(|run| s.registered_by == run || !registered)
+    });
+    if base_identical {
+        return Ok(false);
+    }
+    let mut st = state_before
+        .cloned()
+        .unwrap_or_else(|| EngineState::fresh(VERSION, now, aud.pid, host.boot_marker));
+    st.registered = registered;
+    st.version = VERSION.to_owned();
+    st.at = now;
+    st.restart_pending = restart_pending;
+    st.pending_removal = pending_removal;
+    if let Some(flag) = removed_by_user {
+        st.removed_by_user = flag;
+    }
+    st.audiosrv_pid = aud.pid;
+    st.boot_id = host.boot_marker;
+    st.last_outcome = last_outcome.to_owned();
+    st.last_error = last_error.to_owned();
+    if let Some(run) = registered_by_run {
+        st.registered_by = run.to_owned();
+    }
+    os.write_state(&st)?;
+    Ok(true)
+}
+
+/// Ensure `EngineState` exists for a no-op `register --from-installer` on a supported host:
+/// `Registered = 0`, `LastOutcome = nothing`, `LastError` empty, `RemovedByUser` preserved.
+fn ensure_state_noop<O: Os>(
+    os: &mut O,
+    host: &HostFacts,
+    state_before: Option<&EngineState>,
+) -> Result<bool, OsError> {
+    let now = os.now_filetime();
+    let aud = os.audiosrv_status()?;
+    let already_ok = state_before.is_some_and(|s| {
+        !s.registered && s.last_outcome == OUTCOME_NOTHING && s.last_error.is_empty()
+    });
+    if already_ok {
+        return Ok(false);
+    }
+    let mut st = state_before
+        .cloned()
+        .unwrap_or_else(|| EngineState::fresh(VERSION, now, aud.pid, host.boot_marker));
+    st.registered = false;
+    st.last_outcome = OUTCOME_NOTHING.to_owned();
+    st.last_error.clear();
+    st.at = now;
+    st.version = VERSION.to_owned();
+    st.audiosrv_pid = aud.pid;
+    st.boot_id = host.boot_marker;
+    // Preserve RemovedByUser, RegisteredBy, RestartPending, PendingRemoval, AudiosrvPid/BootId
+    // meaning where the state existed; only a fresh one takes the defaults above.
+    if state_before.is_none() {
+        st.registered_by.clear();
+        st.restart_pending = false;
+        st.pending_removal = false;
+        st.removed_by_user = false;
+    }
+    os.write_state(&st)?;
+    Ok(true)
+}
+
+fn restore_prior_journal<O: Os>(
+    os: &mut O,
+    orig_journal: Option<&Journal>,
+    journal_was_new: bool,
+    current: Journal,
+    last_error: &str,
+) -> bool {
+    if journal_was_new {
+        let mut rolled = current;
+        rolled.stage = Stage::RolledBack;
+        rolled.endpoints.clear();
+        rolled.com_written = false;
+        rolled.com_prior = None;
+        rolled.com_changed_by_run = None;
+        rolled.com_added_by = None;
+        rolled.dll_path.clear();
+        let _ = last_error;
+        os.write_journal(&rolled).is_ok()
+    } else if let Some(orig) = orig_journal {
+        let mut restored = orig.clone();
+        restored.stage = Stage::RolledBack;
+        os.write_journal(&restored).is_ok()
+    } else {
+        os.delete_journal().is_ok()
+    }
+}
+
+fn rollback_com_if_owned<O: Os>(os: &mut O, journal: &Journal, run_id: &str) -> bool {
+    if journal.com_changed_by_run.as_deref() == Some(run_id)
+        || (journal.com_written && journal.com_added_by.as_deref() == Some(run_id))
+    {
+        let Some(prior) = &journal.com_prior else {
+            return false;
+        };
+        if os.restore_com_state(prior).is_err() {
+            return false;
+        }
+        match os.read_com_state() {
+            Ok(current) => com_equals_prior(prior, &current),
+            Err(_) => false,
+        }
+    } else {
+        true
+    }
+}
+
+fn collect_affected_guids(endpoints: &[EndpointSnapshot], journal: &Journal) -> Vec<String> {
+    let mut out = endpoints_with_reference(endpoints);
+    for entry in &journal.endpoints {
+        if !out.contains(&entry.guid) {
+            out.push(entry.guid.clone());
+        }
+    }
+    out
+}
+
+// -------------------------------------------------------------------------------------------------
+// register / repair
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegisterMode {
+    Register,
+    Repair,
+}
+
+/// `register` (APO design rev 4 R4-D41): with `--from-installer` the installer table; without it
+/// the app's explicit set-up (same as repair but refusing an unsupported host with exit 10).
+#[must_use]
+pub fn register<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
+    if options.from_installer {
+        register_from_installer(os, deadline, options)
+    } else {
+        register_explicit(os, deadline, options, RegisterMode::Register)
+    }
+}
+
+/// `repair` (path E, «Восстановить» / «Запустить сейчас…»).
+#[must_use]
+pub fn repair<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
+    register_explicit(os, deadline, options, RegisterMode::Repair)
+}
+
+fn register_explicit<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    options: &Options,
+    mode: RegisterMode,
+) -> Report {
+    if let Err(report) = begin_mutation(os, deadline) {
+        return report;
+    }
+    let host = match os.host_facts() {
+        Ok(host) => host,
+        Err(error) => return os_failure("host facts", &error),
+    };
+    let win11 = is_windows_11(host.windows_build);
+    let x64 = host.native_arch == NativeArch::X64;
+    if !win11 || !x64 || host.sac_enforcing {
+        return Report::new(
+            Exit::Refused,
+            "refused: the APO needs Windows 11 x64 without Smart App Control enforcing",
+        );
+    }
+    if host.console_user_sid.is_none() {
+        return Report::new(
+            Exit::Refused,
+            "refused: the active console user SID is unavailable (no fallback to IU); nothing changed",
+        );
+    }
+    let journal = match load_journal(os) {
+        JournalLoad::Absent => None,
+        JournalLoad::Valid(journal) => Some(journal),
+        JournalLoad::Tampered => {
+            return Report::new(
+                Exit::JournalTampered,
+                "refused: the journal is tampered or of an unknown format; nothing changed",
+            );
+        }
+        JournalLoad::Error(error) => return os_failure("journal read", &error),
+    };
+    let state_before = match os.read_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    let endpoints = match os.list_endpoints() {
+        Ok(endpoints) => endpoints,
+        Err(error) => return os_failure("endpoint enumeration", &error),
+    };
+    register_core(
+        os,
+        deadline,
+        options,
+        mode,
+        host,
+        state_before,
+        journal,
+        endpoints,
+    )
+}
+
+fn register_from_installer<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    options: &Options,
+) -> Report {
+    if let Err(report) = begin_mutation(os, deadline) {
+        return report;
+    }
+    let host = match os.host_facts() {
+        Ok(host) => host,
+        Err(error) => return os_failure("host facts", &error),
+    };
+    let win11 = is_windows_11(host.windows_build);
+    let x64 = host.native_arch == NativeArch::X64;
+    if !win11 || !x64 {
+        // Rev 4 R4-D41 / correction 5: the installer's no-op, exit 2, no writes.
+        return Report::new(
+            Exit::Nothing,
+            "installer no-op: the APO needs Windows 11 x64; nothing changed",
+        );
+    }
+    let journal = match load_journal(os) {
+        JournalLoad::Absent => None,
+        JournalLoad::Valid(journal) => Some(journal),
+        JournalLoad::Tampered => {
+            return Report::new(
+                Exit::JournalTampered,
+                "refused: the journal is tampered or of an unknown format; nothing changed",
+            );
+        }
+        JournalLoad::Error(error) => return os_failure("journal read", &error),
+    };
+    let state_before = match os.read_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    let endpoints = match os.list_endpoints() {
+        Ok(endpoints) => endpoints,
+        Err(error) => return os_failure("endpoint enumeration", &error),
+    };
+    let existing = previous_registration(journal.as_ref(), state_before.as_ref(), &endpoints);
+    if host.sac_enforcing {
+        if !existing {
+            return Report::new(
+                Exit::Nothing,
+                "installer no-op: Smart App Control enforcing; nothing changed",
+            );
+        }
+        return sac_cleanup(
+            os,
+            deadline,
+            &host,
+            state_before.as_ref(),
+            journal,
+            &endpoints,
+        );
+    }
+    let saved_mode = crate::decide::SavedAudioMode::from_saved(os.saved_audio_mode());
+    let pnp_fxsound = fxvad_driver_present(&endpoints);
+    let action = decide_from_installer(FromInstallerInput {
+        win11,
+        x64,
+        sac: false,
+        driver_outcome: options.driver_outcome,
+        pnp_fxsound_working: pnp_fxsound,
+        existing_registration: existing,
+        removed_by_user: state_before.as_ref().is_some_and(|s| s.removed_by_user),
+        saved_mode,
+        default_on: options.apo_default_on,
+    });
+    match action {
+        FromInstallerAction::NoopUnsupported | FromInstallerAction::CleanupSac => {
+            Report::new(Exit::Nothing, "installer no-op: nothing changed")
+        }
+        FromInstallerAction::NoopEnsureState => {
+            match ensure_state_noop(os, &host, state_before.as_ref()) {
+                Ok(_) => Report::new(Exit::Nothing, "installer no-op: APO not registered"),
+                Err(error) => os_failure("EngineState write", &error),
+            }
+        }
+        FromInstallerAction::Register => {
+            if host.console_user_sid.is_none() {
+                return Report::new(
+                    Exit::Refused,
+                    "refused: the active console user SID is unavailable (no fallback to IU); nothing changed",
+                );
+            }
+            register_core(
+                os,
+                deadline,
+                options,
+                RegisterMode::Register,
+                host,
+                state_before,
+                journal,
+                endpoints,
+            )
+        }
+    }
+}
+
+/// SAC enforcing upgrade cleanup (`register --from-installer` with a previous registration):
+/// two-phase unhook, phase 1 only (no restart), `EngineState Registered=0`, `LastOutcome=nothing`,
+/// `LastError=smart_app_control`, `PendingRemoval=1`, exit 2 (correction 3).
+fn sac_cleanup<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    host: &HostFacts,
+    state_before: Option<&EngineState>,
+    journal: Option<Journal>,
+    endpoints: &[EndpointSnapshot],
+) -> Report {
+    if let Err(report) = deadline_check(deadline, "sac cleanup") {
+        return report;
+    }
+    let now = os.now_filetime();
+    let aud = os.audiosrv_status().unwrap_or_default();
+    let (mut journal_opt, rescan_allowed) = match journal {
+        Some(j) if j.stage == Stage::Done || j.endpoints.is_empty() => (Some(j), false),
+        Some(_) => (None, true),
+        None => (None, true),
+    };
+    // Phase 1: CAS-unhook journal entries; rescan-only for endpoints not covered by a journal.
+    let mut failed = 0_usize;
+    let mut last_error: Option<&'static str> = None;
+    let mut changed_lists = false;
+    if let Some(journal) = journal_opt.as_mut() {
+        for entry in &journal.endpoints {
+            match cas_unhook_entry(os, entry) {
+                Ok(changed) => changed_lists |= changed,
+                Err(error) => {
+                    failed += 1;
+                    last_error = Some(unhook_error_code(&error));
+                }
+            }
+        }
+    }
+    if rescan_allowed {
+        for ep in endpoints {
+            let covered = journal_opt
+                .as_ref()
+                .is_some_and(|j| find_entry(j, &ep.guid).is_some());
+            if !covered && endpoint_composite_has_clsid(ep) {
+                match rescan_remove_endpoint(os, &ep.guid) {
+                    Ok(changed) => changed_lists |= changed,
+                    Err(error) => {
+                        failed += 1;
+                        last_error = Some(unhook_error_code(&error));
+                    }
+                }
+            }
+        }
+    }
+    let scan_endpoints = match os.list_endpoints() {
+        Ok(list) => list,
+        Err(_) => {
+            return Report::new(Exit::Failed, "sac cleanup: endpoint rescan failed");
+        }
+    };
+    let scan = scan_references(&scan_endpoints);
+    if failed > 0 || !scan.is_clean() {
+        let code = if scan.unreadable > 0 {
+            "list_unreadable"
+        } else if !scan.refs.is_empty() {
+            "residue"
+        } else {
+            last_error.unwrap_or("unhook_write")
+        };
+        let _ = write_state_fields(
+            os,
+            host,
+            state_before,
+            aud,
+            now,
+            false,
+            None,
+            true,
+            false,
+            None,
+            OUTCOME_FAILED,
+            code,
+        );
+        return Report::new(
+            Exit::Failed,
+            format!(
+                "sac cleanup: endpoint lists still hold the APO ({code}); COM and context keys kept"
+            ),
+        );
+    }
+    // Phase 2 is deferred (no restart): keep COM/context/journal, mark pending cleanup and the
+    // SAC refusal in EngineState. Journal stage becomes Removing (not an active registration).
+    if let Some(journal) = journal_opt.as_mut() {
+        journal.stage = Stage::Removing;
+        journal.run_id = state_before
+            .map(|s| s.registered_by.clone())
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| journal.run_id.clone());
+        if os.write_journal(journal).is_err() {
+            return Report::new(Exit::Failed, "sac cleanup: journal write failed");
+        }
+    }
+    let state_result = write_state_fields(
+        os,
+        host,
+        state_before,
+        aud,
+        now,
+        false,
+        None,
+        true,
+        true,
+        None,
+        OUTCOME_NOTHING,
+        "smart_app_control",
+    );
+    match state_result {
+        Ok(_) => Report::new(
+            Exit::Nothing,
+            format!(
+                "Smart App Control enforcing: registration lists cleared (changed={changed_lists}); COM and context keys wait for an Audiosrv restart"
+            ),
+        ),
+        Err(error) => os_failure("EngineState write", &error),
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn register_core<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    options: &Options,
+    mode: RegisterMode,
+    host: HostFacts,
+    state_before: Option<EngineState>,
+    existing_journal: Option<Journal>,
+    initial_endpoints: Vec<EndpointSnapshot>,
+) -> Report {
+    if let Err(report) = deadline_check(deadline, "dll") {
+        return report;
+    }
+    let run_id = options.record_id.clone().unwrap_or_else(|| os.new_run_id());
+    let dll = decide::dll_path(&host.program_files);
+    let dll_str = dll.to_string_lossy().into_owned();
+    let finalize = match os.finalize_dll(&dll) {
+        Ok(result) => result,
+        Err(error) => return os_failure("DLL finalize", &error),
+    };
+    if !finalize.is_ok() {
+        return Report::new(
+            Exit::WrongArchOrDll,
+            "refused: the APO DLL is missing or not built for this machine's architecture; nothing changed",
+        );
+    }
+    let Some(sid) = host.console_user_sid.clone() else {
+        return Report::new(
+            Exit::Refused,
+            "refused: the active console user SID is unavailable; nothing changed",
+        );
+    };
+
+    let journal_was_new = existing_journal.is_none();
+    let orig_journal = existing_journal.clone();
+    let mut journal = existing_journal.unwrap_or_else(|| Journal {
+        schema: JOURNAL_SCHEMA,
+        version: VERSION.to_owned(),
+        run_id: run_id.clone(),
+        stage: Stage::Preparing,
+        dll_path: dll_str.clone(),
+        com_written: false,
+        com_prior: None,
+        com_changed_by_run: None,
+        com_added_by: None,
+        engine_state_created_by: None,
+        journal_created_by: run_id.clone(),
+        endpoints: Vec::new(),
+    });
+    journal.run_id = run_id.clone();
+    journal.version = VERSION.to_owned();
+    journal.dll_path = dll_str.clone();
+    journal.stage = match mode {
+        RegisterMode::Register => Stage::Registering,
+        RegisterMode::Repair => Stage::Repairing,
+    };
+    if state_before.is_none() {
+        journal.engine_state_created_by = Some(run_id.clone());
+    } else if journal_was_new {
+        journal.engine_state_created_by = None;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(prev) = &orig_journal
+        && prev.stage != Stage::Done
+        && prev.stage != Stage::RolledBack
+    {
+        let (applied, redo, changed) = reconcile_register_journal(prev, &initial_endpoints);
+        lines.push(format!(
+            "recovery: interrupted {:?} reconciled from the registry: applied {applied}, redo {redo}, changed {changed}",
+            prev.stage
+        ));
+    }
+
+    // COM/AudioEngine first (before endpoint lists): write-ahead journal, write, read back.
+    let desired_com = desired_com_state(&dll_str);
+    let current_com = match os.read_com_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("COM read", &error),
+    };
+    let need_com_write = !com_matches(&current_com, &desired_com);
+    let aud = match os.audiosrv_status() {
+        Ok(status) => status,
+        Err(error) => return os_failure("Audiosrv status", &error),
+    };
+    let mut changed = false;
+    let mut journal_persisted = false;
+    let write_journal_now =
+        |os: &mut O, journal: &Journal, persisted: &mut bool| -> Result<(), OsError> {
+            os.write_journal(journal)?;
+            *persisted = true;
+            Ok(())
+        };
+    if need_com_write {
+        if journal.com_changed_by_run.as_deref() != Some(run_id.as_str()) {
+            journal.com_prior = Some(current_com.clone());
+            journal.com_changed_by_run = Some(run_id.clone());
+        }
+        if journal.com_added_by.is_none() {
+            journal.com_added_by = Some(run_id.clone());
+        }
+        journal.com_written = true;
+        if let Err(error) = write_journal_now(os, &journal, &mut journal_persisted) {
+            let now_state = os.now_filetime();
+            let _ = write_state_fields(
+                os,
+                &host,
+                state_before.as_ref(),
+                aud,
+                now_state,
+                state_before.as_ref().is_some_and(|s| s.registered),
+                None,
+                state_before.as_ref().is_some_and(|s| s.restart_pending),
+                false,
+                Some(false),
+                OUTCOME_FAILED,
+                "journal_write",
+            );
+            return Report::new(
+                Exit::Failed,
+                format!("failed: the journal could not be written ({error}); nothing changed"),
+            );
+        }
+        if let Err(error) = os.write_com(&dll_str) {
+            let com_reverted = os.restore_com_state(&current_com).is_ok();
+            let journal_reverted = restore_prior_journal(
+                os,
+                orig_journal.as_ref(),
+                journal_was_new,
+                journal.clone(),
+                "com_write",
+            );
+            let now_state = os.now_filetime();
+            let _ = write_state_fields(
+                os,
+                &host,
+                state_before.as_ref(),
+                aud,
+                now_state,
+                state_before.as_ref().is_some_and(|s| s.registered),
+                None,
+                state_before.as_ref().is_some_and(|s| s.restart_pending),
+                false,
+                Some(false),
+                if com_reverted && journal_reverted {
+                    OUTCOME_FAILED
+                } else {
+                    OUTCOME_PARTIAL
+                },
+                if !com_reverted {
+                    "com_rollback"
+                } else {
+                    "com_write"
+                },
+            );
+            return Report::new(
+                Exit::Failed,
+                format!("failed: COM registration ({error}); reverted={com_reverted}"),
+            );
+        }
+        let com_ok = matches!(os.read_com_state(), Ok(after) if com_matches(&after, &desired_com));
+        if !com_ok {
+            let com_reverted = os.restore_com_state(&current_com).is_ok();
+            let _ = restore_prior_journal(
+                os,
+                orig_journal.as_ref(),
+                journal_was_new,
+                journal.clone(),
+                "com_verify",
+            );
+            let now_state = os.now_filetime();
+            let _ = write_state_fields(
+                os,
+                &host,
+                state_before.as_ref(),
+                aud,
+                now_state,
+                state_before.as_ref().is_some_and(|s| s.registered),
+                None,
+                state_before.as_ref().is_some_and(|s| s.restart_pending),
+                false,
+                Some(false),
+                OUTCOME_FAILED,
+                if com_reverted {
+                    "com_verify"
+                } else {
+                    "com_rollback"
+                },
+            );
+            return Report::new(
+                Exit::Failed,
+                "failed: COM registration read-back differs; reverted",
+            );
+        }
+        changed = true;
+    }
+
+    // Eligible endpoints, then listed-but-ineligible endpoints whose context DACL is renewed.
+    let mut processed_guids: Vec<String> = Vec::new();
+    let mut failed_endpoints = 0_usize;
+    let mut last_error: Option<&'static str> = None;
+    let mut successful_endpoints = 0_usize;
+    let mut fatal_report: Option<Report> = None;
+
+    for ep in &initial_endpoints {
+        if processed_guids.contains(&ep.guid) {
+            continue;
+        }
+        processed_guids.push(ep.guid.clone());
+        if let Err(report) = deadline_check(deadline, "endpoint") {
+            return report;
+        }
+        let fresh = match refresh_endpoint(os, &ep.guid) {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => continue,
+            Err(code) => {
+                failed_endpoints += 1;
+                last_error = Some(code);
+                continue;
+            }
+        };
+        let verdict = evaluate_endpoint(&fresh, &mut |cls| os.machine_clsid_registered(cls));
+        match verdict {
+            Verdict::Eligible(plan) => {
+                let old_entry = find_entry(&journal, &fresh.guid).cloned();
+                let new_entry =
+                    entry_from_plan(&fresh.guid, &plan, &fresh, old_entry.clone(), &run_id);
+                let adopted_new_entry = old_entry.is_none();
+                let needs_list_write = plan.needs_modes_write || plan.needs_composite_write;
+                // An existing ownership entry with no list write and an existing context key
+                // only renews the DACL in place: if the DACL already matches, not even the
+                // journal is rewritten, so an idempotent `repair` is a true no-op (exit 2).
+                let skip_writeahead = old_entry.is_some()
+                    && !needs_list_write
+                    && fresh.context_key_present
+                    && !adopted_new_entry;
+                if !skip_writeahead {
+                    set_entry(&mut journal, new_entry.clone());
+                    // Write-ahead before the context key or any list mutation of this endpoint.
+                    if let Err(error) = write_journal_now(os, &journal, &mut journal_persisted) {
+                        fatal_report = Some(Report::new(
+                            Exit::Failed,
+                            format!("failed: journal write before {} ({error})", fresh.guid),
+                        ));
+                        last_error = Some("journal_write");
+                        break;
+                    }
+                }
+                let context_result = os.ensure_context_keys(&fresh.guid, &sid);
+                if skip_writeahead && matches!(&context_result, Ok(result) if !result.changed) {
+                    // Nothing changed for this endpoint: no list write, DACL already exact.
+                    successful_endpoints += 1;
+                    continue;
+                }
+                let context = match context_result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        let created_now = !fresh.context_key_present;
+                        let mut code = "context_key";
+                        let reverted = !created_now || revert_context_if_created(os, &fresh.guid);
+                        if !reverted {
+                            code = "context_revert";
+                        }
+                        if !skip_writeahead {
+                            if reverted {
+                                restore_or_remove_entry(
+                                    &mut journal,
+                                    &fresh.guid,
+                                    old_entry.clone(),
+                                    &new_entry,
+                                );
+                            } else {
+                                let mut kept = new_entry.clone();
+                                kept.context_created = true;
+                                kept.context_prior_existed = false;
+                                set_entry(&mut journal, kept);
+                            }
+                            let _ = write_journal_now(os, &journal, &mut journal_persisted);
+                        }
+                        failed_endpoints += 1;
+                        last_error = Some(code);
+                        continue;
+                    }
+                };
+                let created_now = !context.existed;
+                let mut entry = new_entry.clone();
+                entry.context_prior_existed = context.existed;
+                entry.context_created = if created_now {
+                    true
+                } else {
+                    old_entry.as_ref().is_some_and(|e| e.context_created)
+                };
+                set_entry(&mut journal, entry.clone());
+                if skip_writeahead {
+                    // The DACL was renewed on a complete endpoint: record the run in the journal.
+                    if let Err(error) = write_journal_now(os, &journal, &mut journal_persisted) {
+                        fatal_report = Some(Report::new(
+                            Exit::Failed,
+                            format!("failed: journal write after {} ({error})", fresh.guid),
+                        ));
+                        last_error = Some("journal_write");
+                        break;
+                    }
+                }
+                if context.changed {
+                    changed = true;
+                }
+                let mut modes_written_now = false;
+                let mut endpoint_failed: Option<&'static str> = None;
+
+                if plan.needs_modes_write || plan.needs_composite_write {
+                    // Re-read immediately before writing (CAS) and compare with the planned prior.
+                    let cas = match refresh_endpoint(os, &fresh.guid) {
+                        Ok(Some(ep)) => ep,
+                        Ok(None) => {
+                            endpoint_failed = Some("endpoint_gone");
+                            let _ = refresh_endpoint(os, &fresh.guid);
+                            EndpointSnapshot { ..fresh.clone() }
+                        }
+                        Err(code) => {
+                            endpoint_failed = Some(code);
+                            fresh.clone()
+                        }
+                    };
+                    if endpoint_failed.is_none() {
+                        let comp_now = normalized_list(&cas.composite_efx);
+                        let modes_now = normalized_list(&cas.efx_modes);
+                        let cas_ok = matches!(
+                            (&comp_now, &modes_now),
+                            (Ok(c), Ok(m)) if *c == plan.composite_prior && *m == plan.modes_prior
+                        );
+                        if !cas_ok {
+                            endpoint_failed = Some("endpoint_cas");
+                        }
+                    }
+                    if endpoint_failed.is_some() {
+                        let mut ok = true;
+                        if created_now {
+                            ok = revert_context_if_created(os, &fresh.guid);
+                        }
+                        if ok {
+                            restore_or_remove_entry(
+                                &mut journal,
+                                &fresh.guid,
+                                old_entry.clone(),
+                                &entry,
+                            );
+                        }
+                        let _ = write_journal_now(os, &journal, &mut journal_persisted);
+                        failed_endpoints += 1;
+                        last_error = Some(endpoint_failed.unwrap_or("endpoint_cas"));
+                        continue;
+                    }
+
+                    // Modes list first (only when absent/clean), then the composite list.
+                    if plan.needs_modes_write {
+                        let planned_modes = plan.modes_planned.clone().unwrap_or_default();
+                        if os.set_modes(&fresh.guid, &planned_modes).is_err() {
+                            endpoint_failed = Some("modes_write");
+                        } else {
+                            let readback = refresh_endpoint(os, &fresh.guid);
+                            let ok = matches!(
+                                readback,
+                                Ok(Some(ep)) if matches!(normalized_list(&ep.efx_modes), Ok(Some(list)) if list == planned_modes)
+                            );
+                            if ok {
+                                modes_written_now = true;
+                            } else {
+                                endpoint_failed = Some("modes_verify");
+                            }
+                        }
+                        if endpoint_failed.is_some() {
+                            let mut ok = revert_modes_write(os, &fresh.guid, &plan);
+                            if created_now && !revert_context_if_created(os, &fresh.guid) {
+                                ok = false;
+                            }
+                            if ok {
+                                restore_or_remove_entry(
+                                    &mut journal,
+                                    &fresh.guid,
+                                    old_entry.clone(),
+                                    &entry,
+                                );
+                            }
+                            let _ = write_journal_now(os, &journal, &mut journal_persisted);
+                            failed_endpoints += 1;
+                            last_error = Some(endpoint_failed.unwrap_or("modes_write"));
+                            continue;
+                        }
+                    }
+                    if plan.needs_composite_write {
+                        let planned = plan.composite_planned.clone();
+                        let write_ok = os.set_composite(&fresh.guid, &planned).is_ok();
+                        if !write_ok {
+                            endpoint_failed = Some("composite_write");
+                        } else {
+                            let readback = refresh_endpoint(os, &fresh.guid);
+                            let ok = matches!(
+                                readback,
+                                Ok(Some(ep)) if matches!(normalized_list(&ep.composite_efx), Ok(Some(list)) if list == planned)
+                            );
+                            if !ok {
+                                endpoint_failed = Some("composite_verify");
+                            }
+                        }
+                        if endpoint_failed.is_some() {
+                            let mut revert_ok = revert_composite_write(os, &fresh.guid, &plan);
+                            if modes_written_now && !revert_modes_write(os, &fresh.guid, &plan) {
+                                revert_ok = false;
+                            }
+                            if created_now && !revert_context_if_created(os, &fresh.guid) {
+                                revert_ok = false;
+                            }
+                            if revert_ok {
+                                restore_or_remove_entry(
+                                    &mut journal,
+                                    &fresh.guid,
+                                    old_entry.clone(),
+                                    &entry,
+                                );
+                            }
+                            let _ = write_journal_now(os, &journal, &mut journal_persisted);
+                            failed_endpoints += 1;
+                            last_error = Some(if revert_ok {
+                                endpoint_failed.unwrap_or("composite_write")
+                            } else {
+                                "endpoint_revert"
+                            });
+                            continue;
+                        }
+                    }
+                }
+                // Persist the endpoint's context flags after success (write-ahead already holds
+                // the list plans); a journal failure here aborts and rolls back this run.
+                if let Err(error) = write_journal_now(os, &journal, &mut journal_persisted) {
+                    fatal_report = Some(Report::new(
+                        Exit::Failed,
+                        format!("failed: journal write after {} ({error})", fresh.guid),
+                    ));
+                    last_error = Some("journal_write");
+                    break;
+                }
+                if plan.needs_modes_write
+                    || plan.needs_composite_write
+                    || context.changed
+                    || adopted_new_entry
+                {
+                    changed = true;
+                }
+                successful_endpoints += 1;
+            }
+            Verdict::Ineligible { .. } => {
+                // A listed endpoint that became ineligible is not re-registered and never has its
+                // CLSID removed here (removal only by remove/unhook), but `repair` still renews
+                // its context-key DACL for the active console user (correction 1).
+                let Ok(Some(comp_current)) = normalized_list(&fresh.composite_efx) else {
+                    continue;
+                };
+                if !list_contains_clsid(&comp_current) {
+                    continue;
+                }
+                let old_entry = find_entry(&journal, &fresh.guid).cloned();
+                let entry = adoption_entry(
+                    &fresh.guid,
+                    &fresh,
+                    &comp_current,
+                    old_entry.clone(),
+                    &run_id,
+                );
+                let adopted_new_entry = old_entry.is_none();
+                set_entry(&mut journal, entry.clone());
+                if let Err(error) = write_journal_now(os, &journal, &mut journal_persisted) {
+                    fatal_report = Some(Report::new(
+                        Exit::Failed,
+                        format!("failed: journal write before {} ({error})", fresh.guid),
+                    ));
+                    last_error = Some("journal_write");
+                    break;
+                }
+                match os.ensure_context_keys(&fresh.guid, &sid) {
+                    Ok(context) => {
+                        let created_now = !context.existed;
+                        let mut updated = entry;
+                        updated.context_prior_existed = context.existed;
+                        updated.context_created = if created_now {
+                            true
+                        } else {
+                            old_entry.as_ref().is_some_and(|e| e.context_created)
+                        };
+                        set_entry(&mut journal, updated);
+                        if context.changed {
+                            changed = true;
+                        }
+                        if adopted_new_entry {
+                            changed = true;
+                        }
+                        if write_journal_now(os, &journal, &mut journal_persisted).is_err() {
+                            fatal_report = Some(Report::new(
+                                Exit::Failed,
+                                "failed: journal write after context verification",
+                            ));
+                            last_error = Some("journal_write");
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let created_now = !fresh.context_key_present;
+                        let mut code = "context_key";
+                        let reverted = !created_now || revert_context_if_created(os, &fresh.guid);
+                        if !reverted {
+                            code = "context_revert";
+                            let mut kept = entry.clone();
+                            kept.context_created = true;
+                            kept.context_prior_existed = false;
+                            set_entry(&mut journal, kept);
+                        } else {
+                            restore_or_remove_entry(&mut journal, &fresh.guid, old_entry, &entry);
+                        }
+                        let _ = write_journal_now(os, &journal, &mut journal_persisted);
+                        failed_endpoints += 1;
+                        last_error = Some(code);
+                    }
+                }
+            }
+        }
+    }
+
+    if fatal_report.is_some() {
+        // Fatal mid-run (journal write failed): roll back this run's additions where possible and
+        // leave the journal for the next run.
+        return rollback_run_after_fatal(
+            os,
+            &host,
+            state_before.as_ref(),
+            orig_journal.as_ref(),
+            journal_was_new,
+            &journal,
+            &run_id,
+            last_error.unwrap_or("journal_write"),
+            aud,
+        );
+    }
+
+    if let Err(report) = deadline_check(deadline, "finalize") {
+        return report;
+    }
+    let scan_endpoints = match os.list_endpoints() {
+        Ok(list) => list,
+        Err(error) => return os_failure("endpoint rescan", &error),
+    };
+    let registered_any = any_endpoint_listed(&scan_endpoints);
+    let had_failures = failed_endpoints > 0 || last_error.is_some();
+    if had_failures && !registered_any {
+        return rollback_run_after_fatal(
+            os,
+            &host,
+            state_before.as_ref(),
+            orig_journal.as_ref(),
+            journal_was_new,
+            &journal,
+            &run_id,
+            last_error.unwrap_or("endpoint_failed"),
+            aud,
+        );
+    }
+
+    // Keep only successful entries: failed ones already restored their old entry (or kept the
+    // new one when their revert failed, in which case the CLSID is in the list and the rescan
+    // sees it). Persist the finished journal as the ownership record — unless nothing changed
+    // at all and an ownership journal was already there (an idempotent `repair` keeps it byte for
+    // byte and exits 2).
+    let interrupted_journal = orig_journal
+        .as_ref()
+        .is_some_and(|j| j.stage != Stage::Done);
+    let persist_final_journal = journal_persisted
+        || need_com_write
+        || changed
+        || orig_journal.is_none()
+        || interrupted_journal;
+    if persist_final_journal {
+        journal.stage = Stage::Done;
+        if os.write_journal(&journal).is_err() {
+            return Report::new(Exit::Failed, "failed: final journal write failed");
+        }
+    }
+    let _ = successful_endpoints;
+
+    let pending_before = state_before.as_ref().is_some_and(|s| s.restart_pending);
+    let removed_before = state_before.as_ref().is_some_and(|s| s.removed_by_user);
+    let partial = had_failures;
+    // SEC-6 / correction 4: `register --from-installer` never restarts Audiosrv (installers pass
+    // no confirmation); `--no-restart` always wins; default is no restart.
+    let restart_requested = options.restart_audio
+        && !options.no_restart
+        && !(mode == RegisterMode::Register && options.from_installer);
+    let will_try_restart =
+        restart_requested && (changed || pending_before || partial || removed_before);
+    let affected_guids = collect_affected_guids(&scan_endpoints, &journal);
+    let mut restart_performed = false;
+    let mut restart_error: Option<&'static str> = None;
+    let mut aud_after = aud;
+    if will_try_restart {
+        let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
+        if !original_blocks && !os.active_render_sessions(&affected_guids) {
+            match os.restart_audiosrv() {
+                Ok(status) => {
+                    restart_performed = true;
+                    aud_after = status;
+                }
+                Err(_) => restart_error = Some("audiosrv_restart"),
+            }
+        }
+    }
+    let restart_pending = if restart_performed {
+        false
+    } else if changed || pending_before || partial || removed_before {
+        true
+    } else {
+        state_before.as_ref().is_some_and(|s| s.restart_pending)
+    };
+    let outcome = if partial || restart_error.is_some() {
+        OUTCOME_PARTIAL
+    } else {
+        OUTCOME_REGISTERED
+    };
+    let error_final = restart_error
+        .or(if partial { last_error } else { None })
+        .unwrap_or("");
+    let now = os.now_filetime();
+    let registered_by_this_run =
+        if changed || restart_performed || state_before.as_ref().is_none_or(|s| !s.registered) {
+            Some(run_id.as_str())
+        } else {
+            None
+        };
+    let state_write = write_state_fields(
+        os,
+        &host,
+        state_before.as_ref(),
+        aud_after,
+        now,
+        true,
+        registered_by_this_run,
+        restart_pending,
+        false,
+        Some(false),
+        outcome,
+        error_final,
+    );
+    match state_write {
+        Ok(_) => {}
+        Err(error) => return os_failure("EngineState write", &error),
+    }
+    let requested_but_pending = restart_requested
+        && (changed || pending_before || partial || removed_before)
+        && !restart_performed
+        && restart_error.is_none();
+    let mut exit = if partial || restart_error.is_some() {
+        Exit::Failed
+    } else if changed
+        || restart_performed
+        || requested_but_pending
+        || removed_before
+        || state_before.is_none()
+    {
+        Exit::Changed
+    } else {
+        Exit::Nothing
+    };
+    if options.from_installer
+        && exit == Exit::Changed
+        && !changed
+        && state_before.is_some()
+        && !removed_before
+    {
+        exit = Exit::Nothing;
+    }
+    lines.push(format!(
+        "{} (run {}{}{})",
+        match exit {
+            Exit::Changed => "registered/repaired",
+            Exit::Nothing => "already registered; nothing changed",
+            Exit::Failed => "partially registered; good endpoints kept",
+            _ => "done",
+        },
+        run_id,
+        if restart_performed {
+            ", Audiosrv restarted"
+        } else {
+            ""
+        },
+        if error_final.is_empty() {
+            String::new()
+        } else {
+            format!(", error {error_final}")
+        }
+    ));
+    Report::with_lines(exit, lines)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollback_run_after_fatal<O: Os>(
+    os: &mut O,
+    host: &HostFacts,
+    state_before: Option<&EngineState>,
+    orig_journal: Option<&Journal>,
+    journal_was_new: bool,
+    journal: &Journal,
+    run_id: &str,
+    last_error: &str,
+    aud: AudiosrvStatus,
+) -> Report {
+    let mut all_reverted = true;
+    let orig_entries: BTreeMap<&str, &EndpointEntry> = orig_journal
+        .map(|j| j.endpoints.iter().map(|e| (e.guid.as_str(), e)).collect())
+        .unwrap_or_default();
+    for entry in &journal.endpoints {
+        let same_as_orig = orig_entries
+            .get(entry.guid.as_str())
+            .is_some_and(|old| *old == entry);
+        if same_as_orig {
+            continue;
+        }
+        match cas_unhook_entry(os, entry) {
+            Ok(_) => {}
+            Err(_) => all_reverted = false,
+        }
+        if entry.context_created
+            && !entry.context_prior_existed
+            && entry.added_by == run_id
+            && os.delete_context_keys(&entry.guid).is_err()
+        {
+            all_reverted = false;
+        }
+    }
+    let com_reverted = rollback_com_if_owned(os, journal, run_id);
+    if !com_reverted {
+        all_reverted = false;
+    }
+    let mut rolled = journal.clone();
+    rolled.stage = Stage::RolledBack;
+    if all_reverted {
+        if journal_was_new || orig_journal.is_none() {
+            rolled.endpoints.clear();
+            rolled.com_written = false;
+            rolled.com_prior = None;
+            rolled.com_changed_by_run = None;
+            rolled.com_added_by = None;
+            rolled.dll_path.clear();
+        } else if let Some(orig) = orig_journal {
+            rolled = orig.clone();
+            rolled.stage = Stage::RolledBack;
+        }
+        let _ = os.write_journal(&rolled);
+    } else {
+        let _ = os.write_journal(&rolled);
+    }
+    let now = os.now_filetime();
+    let outcome = if all_reverted {
+        OUTCOME_FAILED
+    } else {
+        OUTCOME_PARTIAL
+    };
+    let error_code = if all_reverted {
+        last_error
+    } else {
+        "rollback_incomplete"
+    };
+    let _ = write_state_fields(
+        os,
+        host,
+        state_before,
+        aud,
+        now,
+        false,
+        None,
+        state_before.is_some_and(|s| s.restart_pending),
+        false,
+        Some(false),
+        outcome,
+        error_code,
+    );
+    Report::new(
+        Exit::Failed,
+        format!(
+            "failed ({error_code}); rollback {} (journal kept for the next run)",
+            if all_reverted {
+                "complete"
+            } else {
+                "incomplete"
+            }
+        ),
+    )
+}
+
+// -------------------------------------------------------------------------------------------------
+// remove / unhook
+// -------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemovalVerb {
+    Remove,
+    Unhook,
+}
+
+/// `remove` («Удалить APO…»): two-phase removal; phase 2 only after a successful Audiosrv restart
+/// on a user-confirmed `--restart-audio` run (or when no endpoint was involved); otherwise
+/// `PendingRemoval = 1` and `RemovedByUser = 1` with exit 0. May create `EngineState` to record
+/// `RemovedByUser = 1` (correction 4).
+#[must_use]
+pub fn remove<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
+    removal(os, deadline, options, RemovalVerb::Remove)
+}
+
+/// `unhook`: full removal (installers' uninstall, or `--restart-audio`; deletes `EngineState` on
+/// success and never sets `RemovedByUser`), or `--record-id` rollback of only that run's adds.
+#[must_use]
+pub fn unhook<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
+    removal(os, deadline, options, RemovalVerb::Unhook)
+}
+
+/// The pending-removal state write shared by remove/unhook (phase 1 cleared the lists, phase 2 is
+/// deferred). For `remove` `RemovedByUser = 1`; for `unhook` `RemovedByUser` is preserved, never
+/// set (correction 2, correction 4).
+#[allow(clippy::too_many_arguments)]
+fn write_pending_state<O: Os>(
+    os: &mut O,
+    host: &HostFacts,
+    state_before: Option<&EngineState>,
+    aud: AudiosrvStatus,
+    now: u64,
+    verb: RemovalVerb,
+    last_error: &str,
+    registered: bool,
+) -> Result<(), OsError> {
+    let removed = match verb {
+        RemovalVerb::Remove => Some(true),
+        RemovalVerb::Unhook => None,
+    };
+    let existing = state_before
+        .cloned()
+        .unwrap_or_else(|| EngineState::fresh(VERSION, now, aud.pid, host.boot_marker));
+    let mut st = existing;
+    st.registered = registered;
+    st.version = VERSION.to_owned();
+    st.at = now;
+    st.restart_pending = true;
+    st.pending_removal = true;
+    if let Some(flag) = removed {
+        st.removed_by_user = flag;
+    }
+    st.audiosrv_pid = aud.pid;
+    st.boot_id = host.boot_marker;
+    st.last_outcome = OUTCOME_PENDING_REMOVAL.to_owned();
+    st.last_error = last_error.to_owned();
+    os.write_state(&st)
+}
+
+#[allow(clippy::too_many_lines)]
+fn removal<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    options: &Options,
+    verb: RemovalVerb,
+) -> Report {
+    if let Err(report) = begin_mutation(os, deadline) {
+        return report;
+    }
+    let host = match os.host_facts() {
+        Ok(host) => host,
+        Err(error) => return os_failure("host facts", &error),
+    };
+    let journal_load = load_journal(os);
+    let rollback_id = match verb {
+        RemovalVerb::Unhook => options.record_id.clone(),
+        RemovalVerb::Remove => None,
+    };
+    if let Some(run_id) = rollback_id {
+        return rollback_record(os, deadline, &host, options, journal_load, &run_id);
+    }
+
+    let (journal, tampered) = match journal_load {
+        JournalLoad::Absent => (None, false),
+        JournalLoad::Valid(journal) => (Some(journal), false),
+        JournalLoad::Tampered => (None, true),
+        JournalLoad::Error(error) => return os_failure("journal read", &error),
+    };
+    let state_before = match os.read_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    let initial_endpoints = match os.list_endpoints() {
+        Ok(list) => list,
+        Err(error) => return os_failure("endpoint enumeration", &error),
+    };
+    let now = os.now_filetime();
+    let aud = match os.audiosrv_status() {
+        Ok(status) => status,
+        Err(error) => return os_failure("Audiosrv status", &error),
+    };
+    let had_refs_initially = initial_endpoints.iter().any(endpoint_or_any_reference);
+    let initial_com = match os.read_com_state() {
+        Ok(com) => com,
+        Err(error) => return os_failure("COM read", &error),
+    };
+    let pending_before = state_before
+        .as_ref()
+        .is_some_and(|s| s.pending_removal || s.last_outcome == OUTCOME_PENDING_REMOVAL);
+    let journal_entries_nonempty = journal.as_ref().is_some_and(|j| !j.endpoints.is_empty());
+
+    // ---- Phase 1: CAS-unhook endpoint lists, then prove zero references remain ----
+    let mut changed_lists = false;
+    let mut failed = 0_usize;
+    let mut last_error: Option<&'static str> = None;
+    let mut journal_for_phase1 = journal.clone();
+    if let Some(j) = journal_for_phase1.as_mut() {
+        if j.stage != Stage::Done {
+            // An interrupted registration/removal is reconciled by the actual CAS below.
+            let _ = reconcile_register_journal(j, &initial_endpoints);
+        }
+        j.stage = match verb {
+            RemovalVerb::Remove => Stage::Removing,
+            RemovalVerb::Unhook => Stage::Unhooking,
+        };
+        for entry in &j.endpoints {
+            match cas_unhook_entry(os, entry) {
+                Ok(changed) => changed_lists |= changed,
+                Err(error) => {
+                    failed += 1;
+                    last_error = Some(unhook_error_code(&error));
+                }
+            }
+        }
+    }
+    // Rescan-only removal: endpoints whose composite still lists our CLSID and that have no
+    // journal entry (missing or tampered journal, or an endpoint added outside the journal).
+    if !initial_endpoints.is_empty() {
+        for ep in &initial_endpoints {
+            let covered = journal_for_phase1
+                .as_ref()
+                .is_some_and(|j| find_entry(j, &ep.guid).is_some());
+            if covered || !endpoint_composite_has_clsid(ep) {
+                continue;
+            }
+            match rescan_remove_endpoint(os, &ep.guid) {
+                Ok(changed) => changed_lists |= changed,
+                Err(error) => {
+                    failed += 1;
+                    last_error = Some(unhook_error_code(&error));
+                }
+            }
+        }
+    }
+    if let Err(report) = deadline_check(deadline, "rescan") {
+        return report;
+    }
+    let after_phase1 = match os.list_endpoints() {
+        Ok(list) => list,
+        Err(_) => {
+            let _ = write_removal_failure_state(
+                os,
+                &host,
+                state_before.as_ref(),
+                aud,
+                now,
+                verb,
+                "scan_failed",
+            );
+            return Report::new(
+                Exit::Failed,
+                "failed: endpoint rescan failed after unhook; COM, context keys and journal kept",
+            );
+        }
+    };
+    let scan = scan_references(&after_phase1);
+    if failed > 0 || !scan.is_clean() {
+        let code = if scan.unreadable > 0 {
+            "list_unreadable"
+        } else if !scan.refs.is_empty() {
+            "residue"
+        } else {
+            last_error.unwrap_or("unhook_write")
+        };
+        let _ = write_removal_failure_state(os, &host, state_before.as_ref(), aud, now, verb, code);
+        return Report::new(
+            Exit::Failed,
+            format!(
+                "failed: endpoint lists still hold the APO or could not be verified ({code}); COM, context keys and journal kept"
+            ),
+        );
+    }
+
+    // ---- Phase 2 gating ----
+    let affected = journal_entries_nonempty
+        || had_refs_initially
+        || changed_lists
+        || pending_before
+        || tampered;
+    let restart_requested = options.restart_audio && !options.no_restart;
+    let mut restart_performed = false;
+    let mut restart_error: Option<&'static str> = None;
+    let mut aud_after = aud;
+    if affected && restart_requested {
+        let affected_guids = {
+            let mut guids = endpoints_with_reference(&initial_endpoints);
+            if let Some(j) = &journal_for_phase1 {
+                for entry in &j.endpoints {
+                    if !guids.contains(&entry.guid) {
+                        guids.push(entry.guid.clone());
+                    }
+                }
+            }
+            guids
+        };
+        let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
+        if !original_blocks && !os.active_render_sessions(&affected_guids) {
+            match os.restart_audiosrv() {
+                Ok(status) => {
+                    restart_performed = true;
+                    aud_after = status;
+                }
+                Err(_) => restart_error = Some("audiosrv_restart"),
+            }
+        }
+    }
+    let phase2_allowed = !affected || restart_performed;
+    if !phase2_allowed {
+        // Pending removal: keep COM/AudioEngine, context keys, journal and DLL; lists stay clear.
+        let pending_error = restart_error.unwrap_or("");
+        if let Some(j) = journal_for_phase1.as_mut() {
+            j.stage = match verb {
+                RemovalVerb::Remove => Stage::Removing,
+                RemovalVerb::Unhook => Stage::Unhooking,
+            };
+            if os.write_journal(j).is_err() {
+                return Report::new(Exit::Failed, "failed: journal write while pending removal");
+            }
+        }
+        let now_state = os.now_filetime();
+        if let Err(error) = write_pending_state(
+            os,
+            &host,
+            state_before.as_ref(),
+            aud_after,
+            now_state,
+            verb,
+            pending_error,
+            false,
+        ) {
+            return os_failure("EngineState write", &error);
+        }
+        let exit = if restart_error.is_some() {
+            Exit::Failed
+        } else {
+            Exit::Changed
+        };
+        return Report::new(
+            exit,
+            if restart_error.is_some() {
+                "failed: Audiosrv restart failed; endpoint lists are clear, removal stays pending"
+            } else {
+                "endpoint lists cleared; COM and context keys wait for an Audiosrv restart (pending removal)"
+            },
+        );
+    }
+
+    // ---- Phase 2: delete context keys, COM/AudioEngine, journal; update/delete EngineState ----
+    let context_was_present = after_phase1.iter().any(|ep| ep.context_key_present)
+        || journal_for_phase1
+            .as_ref()
+            .is_some_and(|j| j.endpoints.iter().any(|e| e.context_created));
+    let mut context_deleted = false;
+    let mut context_guids: Vec<String> = after_phase1
+        .iter()
+        .filter(|ep| ep.context_key_present)
+        .map(|ep| ep.guid.clone())
+        .collect();
+    if let Some(j) = &journal_for_phase1 {
+        for entry in &j.endpoints {
+            if !context_guids.contains(&entry.guid) {
+                context_guids.push(entry.guid.clone());
+            }
+        }
+    }
+    for guid in &context_guids {
+        match os.delete_context_keys(guid) {
+            Ok(()) => {
+                if context_was_present {
+                    context_deleted = true;
+                }
+            }
+            Err(_) => {
+                let now_state = os.now_filetime();
+                let _ = write_removal_failure_state(
+                    os,
+                    &host,
+                    state_before.as_ref(),
+                    aud_after,
+                    now_state,
+                    verb,
+                    "context_delete",
+                );
+                return Report::new(
+                    Exit::Failed,
+                    "failed: a context key could not be deleted; COM and journal kept",
+                );
+            }
+        }
+    }
+    let com_was_present = com_present(&initial_com);
+    if os.remove_com().is_err() {
+        let now_state = os.now_filetime();
+        let _ = write_removal_failure_state(
+            os,
+            &host,
+            state_before.as_ref(),
+            aud_after,
+            now_state,
+            verb,
+            "com_delete",
+        );
+        return Report::new(
+            Exit::Failed,
+            "failed: the COM/AudioEngine keys could not be deleted; journal kept",
+        );
+    }
+    match os.read_com_state() {
+        Ok(after) if !com_present(&after) => {}
+        _ => {
+            let now_state = os.now_filetime();
+            let _ = write_removal_failure_state(
+                os,
+                &host,
+                state_before.as_ref(),
+                aud_after,
+                now_state,
+                verb,
+                "com_verify",
+            );
+            return Report::new(
+                Exit::Failed,
+                "failed: COM/AudioEngine keys are still present after deletion",
+            );
+        }
+    }
+    let had_journal = journal_for_phase1.is_some() || tampered;
+    if had_journal && os.delete_journal().is_err() {
+        let now_state = os.now_filetime();
+        let _ = write_removal_failure_state(
+            os,
+            &host,
+            state_before.as_ref(),
+            aud_after,
+            now_state,
+            verb,
+            "journal_delete",
+        );
+        return Report::new(Exit::Failed, "failed: the journal could not be deleted");
+    }
+    let final_now = os.now_filetime();
+    let removed_something = changed_lists
+        || context_deleted
+        || com_was_present
+        || had_journal
+        || pending_before
+        || state_before.as_ref().is_some_and(|s| s.registered);
+    match verb {
+        RemovalVerb::Remove => {
+            let exit = if removed_something {
+                Exit::Changed
+            } else {
+                Exit::Nothing
+            };
+            let outcome = if removed_something {
+                OUTCOME_REMOVED
+            } else {
+                OUTCOME_NOTHING
+            };
+            if let Err(error) = write_state_fields(
+                os,
+                &host,
+                state_before.as_ref(),
+                aud_after,
+                final_now,
+                false,
+                None,
+                false,
+                false,
+                Some(true),
+                outcome,
+                "",
+            ) {
+                return os_failure("EngineState write", &error);
+            }
+            Report::new(
+                exit,
+                if removed_something {
+                    "removed the APO registration"
+                } else {
+                    "nothing was registered; marked removed by user"
+                },
+            )
+        }
+        RemovalVerb::Unhook => {
+            let state_was_present = state_before.is_some();
+            if os.delete_state().is_err() {
+                return Report::new(
+                    Exit::Failed,
+                    "failed: EngineState could not be deleted; the journal is gone",
+                );
+            }
+            let exit = if removed_something || state_was_present {
+                Exit::Changed
+            } else {
+                Exit::Nothing
+            };
+            Report::new(
+                exit,
+                if removed_something {
+                    "unhooked the APO registration and removed EngineState"
+                } else {
+                    "nothing was registered; unhook finished"
+                },
+            )
+        }
+    }
+}
+
+fn endpoint_or_any_reference(ep: &EndpointSnapshot) -> bool {
+    let lists = [
+        &ep.composite_efx,
+        &ep.single_efx,
+        &ep.composite_mfx,
+        &ep.single_mfx,
+    ];
+    lists.iter().any(|value| match value {
+        FxValue::Present(list) => list
+            .iter()
+            .any(|entry| entry.trim().eq_ignore_ascii_case(decide::CLSID)),
+        _ => false,
+    })
+}
+
+fn write_removal_failure_state<O: Os>(
+    os: &mut O,
+    host: &HostFacts,
+    state_before: Option<&EngineState>,
+    aud: AudiosrvStatus,
+    now: u64,
+    verb: RemovalVerb,
+    code: &str,
+) -> Result<(), OsError> {
+    let mut st = state_before
+        .cloned()
+        .unwrap_or_else(|| EngineState::fresh(VERSION, now, aud.pid, host.boot_marker));
+    st.registered = false;
+    st.version = VERSION.to_owned();
+    st.at = now;
+    st.audiosrv_pid = aud.pid;
+    st.boot_id = host.boot_marker;
+    st.last_outcome = OUTCOME_FAILED.to_owned();
+    st.last_error = code.to_owned();
+    let _ = verb;
+    os.write_state(&st)
+}
+
+/// Rollback of one run (`unhook --record-id=<R>`): phase 1 restores only the endpoints that run
+/// added (CAS; modes only when created and still equal), never restarts Audiosrv; on zero residue
+/// with earlier entries, removes the run's entries while the earlier registration stays. When the
+/// run was the only owner, the conservative two-phase rule leaves COM/context/journal pending
+/// (`PendingRemoval = 1`, `LastOutcome = pending_removal`), unless no endpoint was ever involved.
+#[allow(clippy::too_many_lines)]
+fn rollback_record<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    host: &HostFacts,
+    options: &Options,
+    journal_load: JournalLoad,
+    run_id: &str,
+) -> Report {
+    let journal = match journal_load {
+        JournalLoad::Absent => {
+            return Report::new(
+                Exit::Nothing,
+                "rollback: no journal; nothing of that run to undo",
+            );
+        }
+        JournalLoad::Tampered => {
+            return Report::new(
+                Exit::JournalTampered,
+                "refused: the journal is tampered or of an unknown format; nothing changed",
+            );
+        }
+        JournalLoad::Error(error) => return os_failure("journal read", &error),
+        JournalLoad::Valid(journal) => journal,
+    };
+    let state_before = match os.read_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    let initial_endpoints = match os.list_endpoints() {
+        Ok(list) => list,
+        Err(error) => return os_failure("endpoint enumeration", &error),
+    };
+    let now = os.now_filetime();
+    let aud = match os.audiosrv_status() {
+        Ok(status) => status,
+        Err(error) => return os_failure("Audiosrv status", &error),
+    };
+    let target_entries: Vec<EndpointEntry> = journal
+        .endpoints
+        .iter()
+        .filter(|e| e.added_by == run_id)
+        .cloned()
+        .collect();
+    let remaining_entries: Vec<EndpointEntry> = journal
+        .endpoints
+        .iter()
+        .filter(|e| e.added_by != run_id)
+        .cloned()
+        .collect();
+    let com_owned = journal.com_changed_by_run.as_deref() == Some(run_id)
+        || (journal.com_written && journal.com_added_by.as_deref() == Some(run_id));
+    let state_owned = journal.engine_state_created_by.as_deref() == Some(run_id)
+        && journal.journal_created_by == run_id;
+    let has_earlier_entries = !remaining_entries.is_empty();
+    if target_entries.is_empty() && !com_owned && !state_owned {
+        return Report::new(
+            Exit::Nothing,
+            format!("rollback: run {run_id} left nothing in the journal"),
+        );
+    }
+    let pending_before = state_before
+        .as_ref()
+        .is_some_and(|s| s.pending_removal || s.last_outcome == OUTCOME_PENDING_REMOVAL);
+    let had_refs_initially = initial_endpoints.iter().any(endpoint_or_any_reference);
+
+    // ---- Phase 1 for this run's entries only ----
+    let mut changed = false;
+    let mut failed = 0_usize;
+    let mut last_error: Option<&'static str> = None;
+    for entry in &target_entries {
+        match cas_unhook_entry(os, entry) {
+            Ok(was_changed) => changed |= was_changed,
+            Err(error) => {
+                failed += 1;
+                last_error = Some(unhook_error_code(&error));
+            }
+        }
+    }
+    if let Err(report) = deadline_check(deadline, "rescan") {
+        return report;
+    }
+    let after_phase1 = match os.list_endpoints() {
+        Ok(list) => list,
+        Err(_) => {
+            let _ = write_state_fields(
+                os,
+                host,
+                state_before.as_ref(),
+                aud,
+                now,
+                false,
+                None,
+                true,
+                false,
+                None,
+                OUTCOME_FAILED,
+                "scan_failed",
+            );
+            return Report::new(Exit::Failed, "rollback failed: endpoint rescan failed");
+        }
+    };
+    let target_left = target_entries.iter().any(|entry| {
+        after_phase1
+            .iter()
+            .find(|ep| ep.guid == entry.guid)
+            .is_some_and(endpoint_composite_has_clsid)
+    });
+    let scan = scan_references(&after_phase1);
+    if failed > 0 || target_left || scan.unreadable > 0 {
+        let code = if scan.unreadable > 0 {
+            "list_unreadable"
+        } else if target_left
+            || !scan.refs.is_empty() && target_entries.iter().any(|e| scan.refs.contains(&e.guid))
+        {
+            "rollback_verify"
+        } else {
+            last_error.unwrap_or("unhook_write")
+        };
+        // Do not set RemovedByUser on a rollback: only Registered=0, failed and the error code.
+        let _ = write_removal_failure_state(
+            os,
+            host,
+            state_before.as_ref(),
+            aud,
+            now,
+            RemovalVerb::Unhook,
+            code,
+        );
+        return Report::new(
+            Exit::Failed,
+            format!("rollback failed ({code}); COM, context keys and journal kept"),
+        );
+    }
+
+    if has_earlier_entries {
+        // Earlier registration remains: remove only this run's entries from the journal, restore
+        // the COM values this run overwrote if it wrote them, and leave context keys for the full
+        // remove/unhook (conservative phase-2 gate).
+        if com_owned {
+            let Some(prior) = &journal.com_prior else {
+                return Report::new(Exit::Failed, "rollback failed: COM prior snapshot missing");
+            };
+            if os.restore_com_state(prior).is_err() {
+                return Report::new(Exit::Failed, "rollback failed: COM restore failed");
+            }
+            match os.read_com_state() {
+                Ok(current) if com_equals_prior(prior, &current) => {}
+                _ => {
+                    return Report::new(
+                        Exit::Failed,
+                        "rollback failed: COM read-back differs from the prior state",
+                    );
+                }
+            }
+        }
+        let mut new_journal = journal.clone();
+        new_journal.endpoints = remaining_entries;
+        new_journal.stage = Stage::Done;
+        new_journal.run_id = run_id.to_owned();
+        if os.write_journal(&new_journal).is_err() {
+            return Report::new(Exit::Failed, "rollback failed: journal write failed");
+        }
+        if let Some(st0) = state_before.as_ref() {
+            let mut st = st0.clone();
+            st.at = now;
+            st.registered = true;
+            st.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
+            st.last_error.clear();
+            if os.write_state(&st).is_err() {
+                return Report::new(Exit::Failed, "rollback failed: EngineState write failed");
+            }
+        }
+        return Report::new(
+            if target_entries.is_empty() {
+                Exit::Nothing
+            } else {
+                Exit::Changed
+            },
+            format!("rollback: removed run {run_id}'s entries; earlier registration kept"),
+        );
+    }
+
+    // No earlier entries: compute whether any endpoint was ever involved.
+    let affected = !target_entries.is_empty() || had_refs_initially || changed || pending_before;
+    let restart_requested = options.restart_audio && !options.no_restart;
+    let mut restart_performed = false;
+    let mut restart_error: Option<&'static str> = None;
+    if affected && restart_requested {
+        let affected_guids = {
+            let mut guids = endpoints_with_reference(&initial_endpoints);
+            for entry in &journal.endpoints {
+                if !guids.contains(&entry.guid) {
+                    guids.push(entry.guid.clone());
+                }
+            }
+            guids
+        };
+        let blocks = host.original_fxsound_installed || host.original_fxsound_running;
+        if !blocks && !os.active_render_sessions(&affected_guids) {
+            match os.restart_audiosrv() {
+                Ok(_) => restart_performed = true,
+                Err(_) => restart_error = Some("audiosrv_restart"),
+            }
+        }
+    }
+    if affected && !restart_performed {
+        // Pending removal: undo lists, remove this run's journal entries, keep COM/context/journal
+        // until a later remove/unhook --restart-audio.
+        let mut new_journal = journal.clone();
+        new_journal.endpoints = remaining_entries;
+        new_journal.stage = Stage::Done;
+        new_journal.run_id = run_id.to_owned();
+        if os.write_journal(&new_journal).is_err() {
+            return Report::new(Exit::Failed, "rollback failed: journal write failed");
+        }
+        let now_state = os.now_filetime();
+        if let Err(error) = write_state_fields(
+            os,
+            host,
+            state_before.as_ref(),
+            aud,
+            now_state,
+            false,
+            None,
+            true,
+            true,
+            None,
+            OUTCOME_PENDING_REMOVAL,
+            restart_error.unwrap_or(""),
+        ) {
+            return os_failure("EngineState write", &error);
+        }
+        return Report::new(
+            if restart_error.is_some() {
+                Exit::Failed
+            } else {
+                Exit::Changed
+            },
+            format!(
+                "rollback: run {run_id} additions undone; COM and context keys wait for an Audiosrv restart (pending removal)"
+            ),
+        );
+    }
+
+    // Phase 2: allowed when no endpoint was involved, or after a successful Audiosrv restart
+    // (correction 2). COM prior state is restored value by value (correction 6).
+    let mut lines = Vec::new();
+    let mut did_something = false;
+    if com_owned {
+        let Some(prior) = &journal.com_prior else {
+            return Report::new(Exit::Failed, "rollback failed: COM prior snapshot missing");
+        };
+        if os.restore_com_state(prior).is_err() {
+            return Report::new(Exit::Failed, "rollback failed: COM restore failed");
+        }
+        match os.read_com_state() {
+            Ok(current) if com_equals_prior(prior, &current) => {}
+            _ => {
+                return Report::new(
+                    Exit::Failed,
+                    "rollback failed: COM read-back differs from the prior state",
+                );
+            }
+        }
+        did_something = true;
+    }
+    for entry in &target_entries {
+        if entry.context_created && os.delete_context_keys(&entry.guid).is_err() {
+            return Report::new(
+                Exit::Failed,
+                "rollback failed: a context key could not be deleted",
+            );
+        }
+        if entry.context_created {
+            did_something = true;
+        }
+    }
+    if !remaining_entries.is_empty() {
+        let mut new_journal = journal.clone();
+        new_journal.endpoints = remaining_entries.clone();
+        new_journal.stage = Stage::Done;
+        if os.write_journal(&new_journal).is_err() {
+            return Report::new(Exit::Failed, "rollback failed: journal write failed");
+        }
+    } else if os.delete_journal().is_err() {
+        return Report::new(Exit::Failed, "rollback failed: journal delete failed");
+    } else {
+        did_something = true;
+    }
+    if state_owned {
+        if os.delete_state().is_err() {
+            return Report::new(Exit::Failed, "rollback failed: EngineState delete failed");
+        }
+        did_something = true;
+    } else if let Some(st0) = state_before.as_ref() {
+        let mut st = st0.clone();
+        st.at = os.now_filetime();
+        st.registered = !remaining_entries.is_empty();
+        st.restart_pending = false;
+        st.pending_removal = false;
+        st.last_outcome = OUTCOME_ROLLED_BACK.to_owned();
+        st.last_error.clear();
+        if os.write_state(&st).is_err() {
+            return Report::new(Exit::Failed, "rollback failed: EngineState write failed");
+        }
+        did_something = true;
+    }
+    lines.push(format!("rollback of run {run_id} finished"));
+    Report::with_lines(
+        if did_something || changed {
+            Exit::Changed
+        } else {
+            Exit::Nothing
+        },
+        lines,
+    )
+}
+
+/// The `IAudioProcessingObject` IID the helper writes (exposed for tests and the fake).
+#[must_use]
+pub fn interface_iid() -> String {
+    let iid = apo_interface_iid();
+    debug_assert!(decide::is_braced_guid(&iid), "IID format: {iid}");
+    iid
+}

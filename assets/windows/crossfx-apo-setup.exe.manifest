@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  The application manifest crates/crossfx-apo-setup/build.rs embeds in
+  crossfx-apo-setup.exe (RT_MANIFEST 1), the APO helper (APO design rev 4 R4-D41).
+
+  asInvoker: the read-only `plan` and `status` never raise a UAC prompt; every verb that changes
+  something checks for elevation itself and refuses without it (exit 10). The app raises the UAC
+  prompt for its confirmed set-up/repair/remove actions, and the installers run the helper already
+  elevated. A console program: no window, so no DPI or Common Controls entries.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <!-- Windows 10 and Windows 11, which share this id: Windows 11 x64 is where the APO is set up. -->
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>

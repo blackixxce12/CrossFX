@@ -1,0 +1,2143 @@
+//! The real Windows calls behind [`crate::os::Os`] (APO design rev 4 R4-D41; review corrections).
+//!
+//! **Never called by a test** (as `crate::win` in the driver helper): every rule is tested on
+//! `crate::fake::FakeOs`; this runs only in the installed, elevated helper.
+
+#![allow(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossfx_core::apo::{APO_CONTEXT_GUID, APO_JOURNAL_KEY, APO_STATE_KEY};
+use crossfx_core::fxvad::RegValue;
+use crossfx_hardening::Refusal;
+use crossfx_hardening::journal::{self, JournalError, JournalStore, ProtectedKey};
+use crossfx_hardening::lock::{
+    self, Created, Held, LockName, LockOs, Namespace, Wait, WindowsLocks,
+};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_DEVNODE_STATUS_FLAGS, CM_Get_DevNode_Status, CM_Get_Parent, CM_LOCATE_DEVNODE_PHANTOM,
+    CM_Locate_DevNodeW, CM_PROB, CR_SUCCESS,
+};
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_CompatibleIds, DEVPKEY_Device_EnumeratorName, DEVPKEY_Device_HardwareIds,
+    DEVPKEY_Device_Service, DEVPROP_TYPE_STRING, DEVPROP_TYPE_STRING_LIST, DEVPROPTYPE,
+};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    FILETIME, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows::Win32::Media::Audio::{
+    AudioSessionStateActive, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, LookupAccountNameW, LookupPrivilegeValueW,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_BACKUP_NAME,
+    SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SECURITY_ATTRIBUTES, SID_NAME_USE,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS,
+    KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, KEY_WRITE, REG_CREATE_KEY_DISPOSITION,
+    REG_CREATED_NEW_KEY, REG_DWORD, REG_MULTI_SZ, REG_OPTION_BACKUP_RESTORE,
+    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+    RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegEnumKeyExW, RegFlushKey,
+    RegGetKeySecurity, RegOpenKeyExW, RegQueryValueExW, RegSetKeySecurity, RegSetValueExW,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory,
+    WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
+};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, ControlService, ENUM_SERVICE_STATUSW, EnumDependentServicesW,
+    OpenSCManagerW, OpenServiceW, QueryServiceStatus, QueryServiceStatusEx, SC_HANDLE,
+    SC_MANAGER_CONNECT, SC_STATUS_PROCESS_INFO, SERVICE_ACTIVE, SERVICE_CONTROL_STOP,
+    SERVICE_ENUMERATE_DEPENDENTS, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START,
+    SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED, StartServiceW,
+};
+use windows::Win32::System::SystemInformation::{
+    GetSystemTimeAsFileTime, GetTickCount64, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_FILE_MACHINE_ARM64,
+};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, IsWow64Process2, OpenProcessToken,
+    ReleaseMutex, TerminateProcess, WaitForSingleObject,
+};
+use windows_core::{BOOL, PCWSTR, PWSTR};
+
+use crate::decide::{
+    self, CLSID, PKEY_COMBINED_BLUETOOTH, PKEY_DISABLE_SYSFX_KEY, PKEY_EFFECT_PACK_ENABLED,
+    PKEY_EFFECT_PACK_NAME,
+};
+use crate::os::{
+    AudiosrvStatus, COM_AUDIO_ENGINE_VALUE_NAMES, ComState, ContextResult, DllFinalize, DllStatus,
+    EndpointSnapshot, EngineState, FxValue, HostFacts, JOURNAL_SCHEMA, Journal, JournalRead,
+    NativeArch, OUTCOME_NOTHING, Os, OsError, RegData, desired_com_state,
+};
+
+const CURRENT_VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+const SAC_KEY: &str = r"SYSTEM\CurrentControlSet\Control\CI\Policy";
+const RENDER_ROOT: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render";
+const CLSID_ROOT: &str = r"SOFTWARE\Classes\CLSID";
+const AUDIO_ENGINE_ROOT: &str = r"SOFTWARE\Classes\AudioEngine\AudioProcessingObjects";
+const MODE_KEY_SUFFIX: &str = r"Software\CrossFX\Mode";
+const JOURNAL_VALUE: &str = "JournalJson";
+const APO_LOCK_OBJECT: &str = "Apo.Setup";
+const PKEY_DEVICE_FRIENDLY_NAME: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
+const PKEY_DEVICE_DESC: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+const PKEY_DEVICE_INTERFACE_FRIENDLY_NAME: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtDeleteKey(key_handle: HKEY) -> i32;
+}
+
+// -------------------------------------------------------------------------------------------------
+// Small helpers
+// -------------------------------------------------------------------------------------------------
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn code_of(error: &windows_core::Error) -> u32 {
+    error.code().0.cast_unsigned() & 0xFFFF
+}
+
+fn os_error(call: &'static str, error: &windows_core::Error) -> OsError {
+    OsError::new(call, code_of(error))
+}
+
+fn filetime_parts(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+fn now_filetime() -> u64 {
+    filetime_parts(unsafe { GetSystemTimeAsFileTime() })
+}
+
+fn journal_error(call: &'static str, error: JournalError) -> OsError {
+    match error {
+        JournalError::Os { call: inner, code } => OsError::new(inner, code),
+        _ => OsError::new(call, 0),
+    }
+}
+
+fn text_from_units(units: &[u16]) -> Option<String> {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16(&units[..end]).ok()
+}
+
+fn decode_sz(bytes: &[u8]) -> Option<String> {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    text_from_units(&units)
+}
+
+fn decode_multi_sz(bytes: &[u8]) -> Option<Vec<String>> {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let mut out = Vec::new();
+    for part in units.split(|&u| u == 0) {
+        if part.is_empty() {
+            if out.is_empty() {
+                continue;
+            }
+            break;
+        }
+        out.push(String::from_utf16(part).ok()?);
+    }
+    Some(out)
+}
+
+fn encode_sz(text: &str) -> Vec<u8> {
+    wide(text).into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
+fn encode_multi(values: &[String]) -> Vec<u8> {
+    let mut units: Vec<u16> = Vec::new();
+    if values.is_empty() {
+        units.push(0);
+    } else {
+        for value in values {
+            units.extend(value.encode_utf16());
+            units.push(0);
+        }
+    }
+    units.push(0);
+    units.into_iter().flat_map(u16::to_le_bytes).collect()
+}
+
+fn decode_reg_data(kind: u32, bytes: &[u8]) -> RegData {
+    match kind {
+        k if k == REG_DWORD.0 => bytes.get(..4).and_then(|b| b.try_into().ok()).map_or_else(
+            || RegData::Raw {
+                kind,
+                bytes: bytes.to_vec(),
+            },
+            |b| RegData::Dword(u32::from_le_bytes(b)),
+        ),
+        k if k == REG_QWORD.0 => bytes.get(..8).and_then(|b| b.try_into().ok()).map_or_else(
+            || RegData::Raw {
+                kind,
+                bytes: bytes.to_vec(),
+            },
+            |b| RegData::Qword(u64::from_le_bytes(b)),
+        ),
+        k if k == REG_SZ.0 => decode_sz(bytes).map_or_else(
+            || RegData::Raw {
+                kind,
+                bytes: bytes.to_vec(),
+            },
+            RegData::Sz,
+        ),
+        k if k == REG_MULTI_SZ.0 => decode_multi_sz(bytes).map_or_else(
+            || RegData::Raw {
+                kind,
+                bytes: bytes.to_vec(),
+            },
+            RegData::MultiSz,
+        ),
+        _ => RegData::Raw {
+            kind,
+            bytes: bytes.to_vec(),
+        },
+    }
+}
+
+fn reg_data_bytes(value: &RegData) -> (REG_VALUE_TYPE, Vec<u8>) {
+    match value {
+        RegData::Dword(v) => (REG_DWORD, v.to_le_bytes().to_vec()),
+        RegData::Qword(v) => (REG_QWORD, v.to_le_bytes().to_vec()),
+        RegData::Sz(s) => (REG_SZ, encode_sz(s)),
+        RegData::MultiSz(list) => (REG_MULTI_SZ, encode_multi(list)),
+        RegData::Raw { kind, bytes } => (REG_VALUE_TYPE(*kind), bytes.clone()),
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Registry primitives
+// -------------------------------------------------------------------------------------------------
+
+fn reg_open(root: HKEY, subkey: &str, access: REG_SAM_FLAGS) -> Result<Option<HKEY>, u32> {
+    let key = wide(subkey);
+    let mut handle = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            root,
+            PCWSTR(key.as_ptr()),
+            None,
+            access | KEY_WOW64_64KEY,
+            &raw mut handle,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(Some(handle))
+    } else if status == ERROR_FILE_NOT_FOUND {
+        Ok(None)
+    } else {
+        Err(status.0)
+    }
+}
+
+fn reg_create(root: HKEY, subkey: &str, access: REG_SAM_FLAGS) -> Result<(HKEY, bool), u32> {
+    let key = wide(subkey);
+    let mut handle = HKEY::default();
+    let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(key.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            access | KEY_WOW64_64KEY,
+            None,
+            &raw mut handle,
+            Some(&raw mut disposition),
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok((handle, disposition == REG_CREATED_NEW_KEY))
+    } else {
+        Err(status.0)
+    }
+}
+
+fn query_value_handle(handle: HKEY, name: &str) -> Result<Option<(u32, Vec<u8>)>, u32> {
+    let value = wide(name);
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut size = 0_u32;
+    let status = unsafe {
+        RegQueryValueExW(
+            handle,
+            PCWSTR(value.as_ptr()),
+            None,
+            Some(&raw mut kind),
+            None,
+            Some(&raw mut size),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS && status != ERROR_MORE_DATA {
+        return Err(status.0);
+    }
+    let mut bytes = vec![0_u8; size as usize];
+    if size == 0 {
+        // A zero-length value: the second query returns ERROR_SUCCESS with no bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                handle,
+                PCWSTR(value.as_ptr()),
+                None,
+                Some(&raw mut kind),
+                None,
+                Some(&raw mut size),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(status.0);
+        }
+        return Ok(Some((kind.0, bytes)));
+    }
+    let mut size2 = size;
+    let status = unsafe {
+        RegQueryValueExW(
+            handle,
+            PCWSTR(value.as_ptr()),
+            None,
+            Some(&raw mut kind),
+            Some(bytes.as_mut_ptr()),
+            Some(&raw mut size2),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(status.0);
+    }
+    bytes.truncate(size2 as usize);
+    Ok(Some((kind.0, bytes)))
+}
+
+fn reg_get_raw_on(root: HKEY, subkey: &str, name: &str) -> Result<Option<(u32, Vec<u8>)>, u32> {
+    let Some(handle) = reg_open(root, subkey, KEY_QUERY_VALUE)? else {
+        return Ok(None);
+    };
+    let result = query_value_handle(handle, name);
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    result
+}
+
+fn reg_get_raw(root: HKEY, subkey: &str, name: &str) -> Option<(u32, Vec<u8>)> {
+    reg_get_raw_on(root, subkey, name).ok().flatten()
+}
+
+fn reg_value_present(root: HKEY, subkey: &str, name: &str) -> Result<bool, u32> {
+    Ok(reg_get_raw_on(root, subkey, name)?.is_some())
+}
+
+fn reg_key_exists(root: HKEY, subkey: &str) -> Result<bool, u32> {
+    Ok(reg_open(root, subkey, KEY_QUERY_VALUE)?.is_some())
+}
+
+fn reg_enum_subkeys(root: HKEY, subkey: &str) -> Result<Vec<String>, u32> {
+    let Some(handle) = reg_open(root, subkey, KEY_ENUMERATE_SUB_KEYS)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut index = 0_u32;
+    loop {
+        let mut buffer = [0_u16; 256];
+        let mut length = buffer.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                handle,
+                index,
+                Some(PWSTR(buffer.as_mut_ptr())),
+                &raw mut length,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status != ERROR_SUCCESS {
+            unsafe {
+                let _ = RegCloseKey(handle);
+            }
+            return Err(status.0);
+        }
+        out.push(String::from_utf16_lossy(&buffer[..length as usize]));
+        index += 1;
+    }
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    Ok(out)
+}
+
+fn reg_set_bytes(
+    root: HKEY,
+    subkey: &str,
+    name: &str,
+    kind: REG_VALUE_TYPE,
+    bytes: &[u8],
+) -> Result<(), OsError> {
+    let (handle, _) = reg_create(root, subkey, KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_WRITE)
+        .map_err(|code| OsError::new("RegCreateKeyExW", code))?;
+    let value = wide(name);
+    let status =
+        unsafe { RegSetValueExW(handle, PCWSTR(value.as_ptr()), Some(0), kind, Some(bytes)) };
+    let flushed = unsafe { RegFlushKey(handle) };
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(OsError::new("RegSetValueExW", status.0));
+    }
+    if flushed != ERROR_SUCCESS {
+        return Err(OsError::new("RegFlushKey", flushed.0));
+    }
+    Ok(())
+}
+
+fn reg_set_sz(root: HKEY, subkey: &str, name: &str, value: &str) -> Result<(), OsError> {
+    reg_set_bytes(root, subkey, name, REG_SZ, &encode_sz(value))
+}
+
+fn reg_set_multi(root: HKEY, subkey: &str, name: &str, values: &[String]) -> Result<(), OsError> {
+    reg_set_bytes(root, subkey, name, REG_MULTI_SZ, &encode_multi(values))
+}
+
+fn reg_delete_value(root: HKEY, subkey: &str, name: &str) -> Result<(), OsError> {
+    let Some(handle) = reg_open(root, subkey, KEY_SET_VALUE)
+        .map_err(|code| OsError::new("RegOpenKeyExW", code))?
+    else {
+        return Ok(());
+    };
+    let value = wide(name);
+    let status = unsafe { RegDeleteValueW(handle, PCWSTR(value.as_ptr())) };
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(OsError::new("RegDeleteValueW", status.0))
+    }
+}
+
+fn reg_delete_tree(root: HKEY, subkey: &str) -> Result<(), OsError> {
+    let children =
+        reg_enum_subkeys(root, subkey).map_err(|code| OsError::new("RegEnumKeyExW", code))?;
+    for child in children {
+        reg_delete_tree(root, &format!("{subkey}\\{child}"))?;
+    }
+    let key = wide(subkey);
+    let status = unsafe { RegDeleteKeyExW(root, PCWSTR(key.as_ptr()), KEY_WOW64_64KEY.0, None) };
+    if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(OsError::new("RegDeleteKeyExW", status.0))
+    }
+}
+
+fn reg_read_sz(root: HKEY, subkey: &str, name: &str) -> Option<String> {
+    let (kind, bytes) = reg_get_raw(root, subkey, name)?;
+    if kind == REG_SZ.0 {
+        decode_sz(&bytes)
+    } else {
+        None
+    }
+}
+
+fn reg_read_dword(root: HKEY, subkey: &str, name: &str) -> Option<u32> {
+    let (kind, bytes) = reg_get_raw(root, subkey, name)?;
+    if kind == REG_DWORD.0 && bytes.len() >= 4 {
+        Some(u32::from_le_bytes(bytes[..4].try_into().ok()?))
+    } else {
+        None
+    }
+}
+
+fn reg_read_list_value(root: HKEY, subkey: &str, name: &str) -> FxValue<Vec<String>> {
+    match reg_get_raw_on(root, subkey, name) {
+        Err(_) => FxValue::Malformed,
+        Ok(None) => FxValue::Absent,
+        Ok(Some((kind, bytes))) => {
+            if kind == REG_MULTI_SZ.0 {
+                decode_multi_sz(&bytes).map_or(FxValue::Malformed, FxValue::Present)
+            } else if kind == REG_SZ.0 {
+                decode_sz(&bytes).map_or(FxValue::Malformed, |text| {
+                    if text.trim().is_empty() {
+                        FxValue::Present(Vec::new())
+                    } else {
+                        FxValue::Present(vec![text])
+                    }
+                })
+            } else {
+                FxValue::Malformed
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Security descriptors, privileges, DLL PE
+// -------------------------------------------------------------------------------------------------
+
+struct Sd(PSECURITY_DESCRIPTOR);
+
+impl Sd {
+    fn from_sddl(sddl: &str) -> Result<Self, u32> {
+        let text = wide(sddl);
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(text.as_ptr()),
+                SDDL_REVISION_1,
+                &raw mut descriptor,
+                None,
+            )
+        }
+        .map_err(|error| code_of(&error))?;
+        Ok(Self(descriptor))
+    }
+}
+
+impl Drop for Sd {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(self.0.0)));
+        }
+    }
+}
+
+fn sd_to_dacl_sddl(sd: PSECURITY_DESCRIPTOR) -> Result<String, u32> {
+    let mut sddl = PWSTR::null();
+    unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            DACL_SECURITY_INFORMATION,
+            &raw mut sddl,
+            None,
+        )
+    }
+    .map_err(|error| code_of(&error))?;
+    let text = unsafe { sddl.to_string() }.map_err(|_| 1337_u32);
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sddl.0.cast())));
+    }
+    text
+}
+
+fn key_dacl_sddl(handle: HKEY) -> Result<String, u32> {
+    let mut needed = 0_u32;
+    let status =
+        unsafe { RegGetKeySecurity(handle, DACL_SECURITY_INFORMATION, None, &raw mut needed) };
+    if status != ERROR_SUCCESS && status != windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER {
+        return Err(status.0);
+    }
+    let mut buffer = vec![0_u8; needed as usize];
+    let status = unsafe {
+        RegGetKeySecurity(
+            handle,
+            DACL_SECURITY_INFORMATION,
+            Some(PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast())),
+            &raw mut needed,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(status.0);
+    }
+    sd_to_dacl_sddl(PSECURITY_DESCRIPTOR(buffer.as_mut_ptr().cast()))
+}
+
+fn set_key_dacl(handle: HKEY, sd: &Sd) -> Result<(), OsError> {
+    let status = unsafe {
+        RegSetKeySecurity(
+            handle,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd.0,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(OsError::new("RegSetKeySecurity", status.0))
+    }
+}
+
+fn enable_privilege(token: HANDLE, name: PCWSTR) -> Result<(), OsError> {
+    let mut luid = windows::Win32::Foundation::LUID::default();
+    unsafe { LookupPrivilegeValueW(None, name, &raw mut luid) }
+        .map_err(|error| os_error("LookupPrivilegeValueW", &error))?;
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [windows::Win32::Security::LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    unsafe { AdjustTokenPrivileges(token, false, Some(&raw const privileges), 0, None, None) }
+        .map_err(|error| os_error("AdjustTokenPrivileges", &error))?;
+    let last = unsafe { GetLastError().0 };
+    if last != 0 {
+        return Err(OsError::new("AdjustTokenPrivileges", last));
+    }
+    Ok(())
+}
+
+fn enable_backup_restore_privileges() -> Result<(), OsError> {
+    let mut token = HANDLE::default();
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &raw mut token,
+        )
+    }
+    .map_err(|error| os_error("OpenProcessToken", &error))?;
+    let result = enable_privilege(token, SE_RESTORE_NAME)
+        .and_then(|()| enable_privilege(token, SE_BACKUP_NAME));
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    result
+}
+
+/// Whether `path` is a PE file whose machine matches `arch`; reads at most the first 4 KiB.
+fn read_pe_ok(path: &Path, arch: NativeArch) -> Result<bool, OsError> {
+    let expected = match arch {
+        NativeArch::X64 => IMAGE_FILE_MACHINE_AMD64.0,
+        NativeArch::Arm64 => IMAGE_FILE_MACHINE_ARM64.0,
+        NativeArch::Other => return Ok(false),
+    };
+    let file = std::fs::File::open(path).map_err(|error| {
+        OsError::new(
+            "File::open",
+            error.raw_os_error().unwrap_or(5).cast_unsigned(),
+        )
+    })?;
+    let mut bytes = Vec::with_capacity(4096);
+    file.take(4096).read_to_end(&mut bytes).map_err(|error| {
+        OsError::new(
+            "File::read",
+            error.raw_os_error().unwrap_or(5).cast_unsigned(),
+        )
+    })?;
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return Ok(false);
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let Some(header) = bytes.get(pe_off..pe_off.saturating_add(6)) else {
+        return Ok(false);
+    };
+    if &header[0..4] != b"PE\0\0" {
+        return Ok(false);
+    }
+    let machine = u16::from_le_bytes([header[4], header[5]]);
+    Ok(machine == expected)
+}
+
+fn file_exists(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file(),
+        Err(_) => false,
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Shell / session / process facts
+// -------------------------------------------------------------------------------------------------
+
+fn native_arch() -> NativeArch {
+    let mut process_machine = IMAGE_FILE_MACHINE(0);
+    let mut native_machine = IMAGE_FILE_MACHINE(0);
+    let result = unsafe {
+        IsWow64Process2(
+            GetCurrentProcess(),
+            &raw mut process_machine,
+            Some(&raw mut native_machine),
+        )
+    };
+    if result.is_err() {
+        return NativeArch::Other;
+    }
+    if native_machine == IMAGE_FILE_MACHINE_AMD64 {
+        NativeArch::X64
+    } else if native_machine == IMAGE_FILE_MACHINE_ARM64 {
+        NativeArch::Arm64
+    } else {
+        NativeArch::Other
+    }
+}
+
+fn wts_string(session_id: u32, class: WTS_INFO_CLASS) -> Option<String> {
+    let mut buffer = PWSTR::null();
+    let mut bytes = 0_u32;
+    unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            class,
+            &raw mut buffer,
+            &raw mut bytes,
+        )
+    }
+    .ok()?;
+    if buffer.is_null() {
+        return None;
+    }
+    let text = unsafe { buffer.to_string() }.ok();
+    unsafe {
+        WTSFreeMemory(buffer.0.cast());
+    }
+    text.map(|value| value.trim().to_owned())
+}
+
+fn sid_string(sid: PSID) -> Option<String> {
+    let mut text = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(sid, &raw mut text) }.ok()?;
+    let result = unsafe { text.to_string() }.ok();
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+    }
+    result
+}
+
+/// The active console user's SID per rev 3 §4.3 / SEC-5: `WTSGetActiveConsoleSessionId` →
+/// `WTSQuerySessionInformationW(WTSUserName, WTSDomainName)` → `LookupAccountNameW` →
+/// `ConvertSidToStringSidW`. Never `WTSQueryUserToken`, never a fallback to `IU`.
+fn console_user_sid() -> Option<String> {
+    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
+    if session_id == u32::MAX {
+        return None;
+    }
+    let user = wts_string(session_id, WTSUserName).filter(|u| !u.is_empty())?;
+    let name = match wts_string(session_id, WTSDomainName).filter(|d| !d.is_empty()) {
+        Some(domain) => format!("{domain}\\{user}"),
+        None => user,
+    };
+    let account = wide(&name);
+    let mut sid_size = 0_u32;
+    let mut domain_size = 0_u32;
+    let mut kind = SID_NAME_USE::default();
+    let _ = unsafe {
+        LookupAccountNameW(
+            PCWSTR::null(),
+            PCWSTR(account.as_ptr()),
+            None,
+            &raw mut sid_size,
+            None,
+            &raw mut domain_size,
+            &raw mut kind,
+        )
+    };
+    if sid_size == 0 {
+        return None;
+    }
+    let mut sid = vec![0_u64; (sid_size as usize).div_ceil(size_of::<u64>())];
+    let mut domain = vec![0_u16; domain_size.max(1) as usize];
+    unsafe {
+        LookupAccountNameW(
+            PCWSTR::null(),
+            PCWSTR(account.as_ptr()),
+            Some(PSID(sid.as_mut_ptr().cast())),
+            &raw mut sid_size,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &raw mut domain_size,
+            &raw mut kind,
+        )
+    }
+    .ok()?;
+    sid_string(PSID(sid.as_mut_ptr().cast()))
+}
+
+/// `FxSound.exe` running? Fail closed: a process-list failure counts as running.
+fn fxsound_process_running() -> bool {
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(handle) => handle,
+        Err(_) => return true,
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(0),
+        ..PROCESSENTRY32W::default()
+    };
+    let mut running = false;
+    if unsafe { Process32FirstW(snapshot, &raw mut entry) }.is_ok() {
+        loop {
+            let name: String = {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&u| u == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                String::from_utf16_lossy(&entry.szExeFile[..end])
+            };
+            if name.eq_ignore_ascii_case("FxSound.exe") {
+                running = true;
+                break;
+            }
+            if unsafe { Process32NextW(snapshot, &raw mut entry) }.is_err() {
+                break;
+            }
+        }
+    } else {
+        // Cannot enumerate: fail closed.
+        running = true;
+    }
+    unsafe {
+        let _ = CloseHandle(snapshot);
+    }
+    running
+}
+
+// -------------------------------------------------------------------------------------------------
+// Endpoints
+// -------------------------------------------------------------------------------------------------
+
+fn devnode_prop_string(
+    devnode: u32,
+    key: &windows::Win32::Foundation::DEVPROPKEY,
+) -> Option<String> {
+    let mut kind = DEVPROPTYPE(0);
+    let mut bytes = 0_u32;
+    let _ = unsafe {
+        windows::Win32::Devices::DeviceAndDriverInstallation::CM_Get_DevNode_PropertyW(
+            devnode,
+            key,
+            &raw mut kind,
+            None,
+            &raw mut bytes,
+            0,
+        )
+    };
+    if bytes == 0 || kind != DEVPROP_TYPE_STRING {
+        return None;
+    }
+    let mut buffer = vec![0_u8; bytes as usize];
+    let status = unsafe {
+        windows::Win32::Devices::DeviceAndDriverInstallation::CM_Get_DevNode_PropertyW(
+            devnode,
+            key,
+            &raw mut kind,
+            Some(buffer.as_mut_ptr()),
+            &raw mut bytes,
+            0,
+        )
+    };
+    if status != CR_SUCCESS {
+        return None;
+    }
+    decode_sz(&buffer)
+}
+
+fn devnode_prop_list(devnode: u32, key: &windows::Win32::Foundation::DEVPROPKEY) -> Vec<String> {
+    let mut kind = DEVPROPTYPE(0);
+    let mut bytes = 0_u32;
+    let _ = unsafe {
+        windows::Win32::Devices::DeviceAndDriverInstallation::CM_Get_DevNode_PropertyW(
+            devnode,
+            key,
+            &raw mut kind,
+            None,
+            &raw mut bytes,
+            0,
+        )
+    };
+    if bytes == 0 || kind != DEVPROP_TYPE_STRING_LIST {
+        return Vec::new();
+    }
+    let mut buffer = vec![0_u8; bytes as usize];
+    let status = unsafe {
+        windows::Win32::Devices::DeviceAndDriverInstallation::CM_Get_DevNode_PropertyW(
+            devnode,
+            key,
+            &raw mut kind,
+            Some(buffer.as_mut_ptr()),
+            &raw mut bytes,
+            0,
+        )
+    };
+    if status != CR_SUCCESS {
+        return Vec::new();
+    }
+    decode_multi_sz(&buffer).unwrap_or_default()
+}
+
+struct ParentFacts {
+    enumerator: String,
+    service: Option<String>,
+    hardware_ids: Vec<String>,
+    compatible_ids: Vec<String>,
+    devnode_working: bool,
+}
+
+fn parent_devnode_facts(guid: &str) -> ParentFacts {
+    let empty = ParentFacts {
+        enumerator: String::new(),
+        service: None,
+        hardware_ids: Vec::new(),
+        compatible_ids: Vec::new(),
+        devnode_working: false,
+    };
+    let endpoint_id = format!("{{0.0.0.00000000}}.{guid}");
+    let swd = wide(&format!(r"SWD\MMDEVAPI\{endpoint_id}"));
+    let mut devnode = 0_u32;
+    let located = unsafe {
+        CM_Locate_DevNodeW(
+            &raw mut devnode,
+            PCWSTR(swd.as_ptr()),
+            CM_LOCATE_DEVNODE_PHANTOM,
+        )
+    };
+    if located != CR_SUCCESS {
+        return empty;
+    }
+    let mut parent = 0_u32;
+    if unsafe { CM_Get_Parent(&raw mut parent, devnode, 0) } != CR_SUCCESS {
+        return empty;
+    }
+    let enumerator =
+        devnode_prop_string(parent, &DEVPKEY_Device_EnumeratorName).unwrap_or_default();
+    let service = devnode_prop_string(parent, &DEVPKEY_Device_Service);
+    let hardware_ids = devnode_prop_list(parent, &DEVPKEY_Device_HardwareIds);
+    let compatible_ids = devnode_prop_list(parent, &DEVPKEY_Device_CompatibleIds);
+    let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+    let mut problem = CM_PROB(0);
+    let status_ok = unsafe { CM_Get_DevNode_Status(&raw mut status, &raw mut problem, parent, 0) }
+        == CR_SUCCESS
+        && problem.0 == 0;
+    ParentFacts {
+        enumerator,
+        service,
+        hardware_ids,
+        compatible_ids,
+        devnode_working: status_ok,
+    }
+}
+
+fn endpoint_fx_path(guid: &str) -> String {
+    format!(r"{RENDER_ROOT}\{guid}\FxProperties")
+}
+
+fn endpoint_props_path(guid: &str) -> String {
+    format!(r"{RENDER_ROOT}\{guid}\Properties")
+}
+
+fn read_endpoint_inner(guid: &str) -> Option<EndpointSnapshot> {
+    if !decide::is_braced_guid(guid) {
+        return None;
+    }
+    let endpoint_key = format!(r"{RENDER_ROOT}\{guid}");
+    if !matches!(reg_key_exists(HKEY_LOCAL_MACHINE, &endpoint_key), Ok(true)) {
+        return None;
+    }
+    let props = endpoint_props_path(guid);
+    let fx = endpoint_fx_path(guid);
+    let friendly_name = reg_read_sz(HKEY_LOCAL_MACHINE, &props, PKEY_DEVICE_FRIENDLY_NAME)
+        .or_else(|| reg_read_sz(HKEY_LOCAL_MACHINE, &props, PKEY_DEVICE_DESC))
+        .unwrap_or_default();
+    let adapter_name = reg_read_sz(
+        HKEY_LOCAL_MACHINE,
+        &props,
+        PKEY_DEVICE_INTERFACE_FRIENDLY_NAME,
+    )
+    .unwrap_or_default();
+    let combined_bluetooth =
+        reg_value_present(HKEY_LOCAL_MACHINE, &props, PKEY_COMBINED_BLUETOOTH).unwrap_or(true);
+    let parent = parent_devnode_facts(guid);
+    let has_fx_properties = matches!(reg_key_exists(HKEY_LOCAL_MACHINE, &fx), Ok(true));
+
+    let (
+        disable_sysfx,
+        effect_pack_active,
+        composite_efx,
+        single_efx,
+        efx_modes,
+        composite_mfx,
+        single_mfx,
+    ) = if has_fx_properties {
+        let disable = match reg_get_raw_on(HKEY_LOCAL_MACHINE, &fx, PKEY_DISABLE_SYSFX_KEY) {
+            Err(_) => FxValue::Malformed,
+            Ok(Some((kind, bytes))) => {
+                if kind == REG_DWORD.0 && bytes.len() >= 4 {
+                    FxValue::Present(u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])))
+                } else {
+                    FxValue::Malformed
+                }
+            }
+            Ok(None) => {
+                // Fallback to the endpoint Properties key (correction 2).
+                match reg_get_raw_on(HKEY_LOCAL_MACHINE, &props, PKEY_DISABLE_SYSFX_KEY) {
+                    Err(_) => FxValue::Malformed,
+                    Ok(None) => FxValue::Absent,
+                    Ok(Some((kind, bytes))) => {
+                        if kind == REG_DWORD.0 && bytes.len() >= 4 {
+                            FxValue::Present(u32::from_le_bytes(
+                                bytes[..4].try_into().unwrap_or([0; 4]),
+                            ))
+                        } else {
+                            FxValue::Malformed
+                        }
+                    }
+                }
+            }
+        };
+        let effect_pack = match reg_get_raw_on(HKEY_LOCAL_MACHINE, &fx, PKEY_EFFECT_PACK_NAME) {
+            Err(_) => FxValue::Malformed,
+            Ok(None) => FxValue::Absent,
+            Ok(Some(_)) => {
+                match reg_get_raw_on(HKEY_LOCAL_MACHINE, &fx, PKEY_EFFECT_PACK_ENABLED) {
+                    Err(_) => FxValue::Malformed,
+                    Ok(None) => FxValue::Present(false),
+                    Ok(Some((kind, bytes))) => {
+                        if kind == REG_DWORD.0 && bytes.len() >= 4 {
+                            let value = u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
+                            FxValue::Present(value == 1)
+                        } else {
+                            FxValue::Malformed
+                        }
+                    }
+                }
+            }
+        };
+        (
+            disable,
+            effect_pack,
+            reg_read_list_value(HKEY_LOCAL_MACHINE, &fx, decide::PKEY_COMPOSITE_EFX),
+            reg_read_list_value(HKEY_LOCAL_MACHINE, &fx, decide::PKEY_SINGLE_EFX),
+            reg_read_list_value(HKEY_LOCAL_MACHINE, &fx, decide::PKEY_EFX_MODES_KEY),
+            reg_read_list_value(HKEY_LOCAL_MACHINE, &fx, decide::PKEY_COMPOSITE_MFX),
+            reg_read_list_value(HKEY_LOCAL_MACHINE, &fx, decide::PKEY_SINGLE_MFX),
+        )
+    } else {
+        (
+            FxValue::Absent,
+            FxValue::Absent,
+            FxValue::Absent,
+            FxValue::Absent,
+            FxValue::Absent,
+            FxValue::Absent,
+            FxValue::Absent,
+        )
+    };
+    let context_key_present = matches!(
+        reg_key_exists(HKEY_LOCAL_MACHINE, &format!(r"{fx}\{APO_CONTEXT_GUID}"),),
+        Ok(true)
+    );
+    Some(EndpointSnapshot {
+        guid: guid.to_owned(),
+        friendly_name,
+        adapter_name,
+        enumerator: parent.enumerator,
+        service: parent.service,
+        hardware_ids: parent.hardware_ids,
+        compatible_ids: parent.compatible_ids,
+        devnode_working: parent.devnode_working,
+        combined_bluetooth,
+        has_fx_properties,
+        disable_sysfx,
+        effect_pack_active,
+        composite_efx,
+        single_efx,
+        efx_modes,
+        composite_mfx,
+        single_mfx,
+        context_key_present,
+    })
+}
+
+// -------------------------------------------------------------------------------------------------
+// Context keys with REG_OPTION_BACKUP_RESTORE
+// -------------------------------------------------------------------------------------------------
+
+fn backup_open_create(path: &str, access: u32) -> Result<(HKEY, bool), OsError> {
+    let key = wide(path);
+    let mut handle = HKEY::default();
+    let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_BACKUP_RESTORE,
+            REG_SAM_FLAGS(access | KEY_WOW64_64KEY.0),
+            None,
+            &raw mut handle,
+            Some(&raw mut disposition),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(OsError::new("RegCreateKeyExW(backup)", status.0));
+    }
+    Ok((handle, disposition == REG_CREATED_NEW_KEY))
+}
+
+fn ensure_backup_key(path: &str, sddl: &str) -> Result<bool, OsError> {
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const ACCESS_WRITE_DAC: u32 = 0x0004_0000;
+    let sd = Sd::from_sddl(sddl)
+        .map_err(|code| OsError::new("ConvertStringSecurityDescriptor", code))?;
+    let wanted = sd_to_dacl_sddl(sd.0).map_err(|code| OsError::new("DACL canonical", code))?;
+    let access = KEY_CREATE_SUB_KEY.0 | KEY_WRITE.0 | READ_CONTROL | ACCESS_WRITE_DAC;
+    let (handle, created) = backup_open_create(path, access)?;
+    let current = key_dacl_sddl(handle);
+    let mut changed = created;
+    if created || !matches!(&current, Ok(text) if *text == wanted) {
+        if let Err(error) = set_key_dacl(handle, &sd) {
+            unsafe {
+                let _ = RegCloseKey(handle);
+            }
+            return Err(error);
+        }
+        changed = true;
+    }
+    let read_back = key_dacl_sddl(handle);
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    match read_back {
+        Ok(text) if text == wanted => Ok(changed),
+        Ok(_) => Err(OsError::new("context DACL read-back", 0)),
+        Err(code) => Err(OsError::new("RegGetKeySecurity", code)),
+    }
+}
+
+fn backup_key_exists(path: &str) -> bool {
+    matches!(reg_key_exists(HKEY_LOCAL_MACHINE, path), Ok(true))
+}
+
+fn delete_backup_key(path: &str) -> Result<(), OsError> {
+    const ACCESS_DELETE: u32 = 0x0001_0000;
+    const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
+    let key = wide(path);
+    let mut handle = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(key.as_ptr()),
+            Some(REG_OPTION_BACKUP_RESTORE.0),
+            REG_SAM_FLAGS(ACCESS_DELETE | KEY_ENUMERATE_SUB_KEYS.0 | KEY_WOW64_64KEY.0),
+            &raw mut handle,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    if status != ERROR_SUCCESS {
+        return Err(OsError::new("RegOpenKeyExW(delete)", status.0));
+    }
+    // Collect children first, delete them with the backup-restore open, then this key.
+    let mut children = Vec::new();
+    let mut index = 0_u32;
+    loop {
+        let mut buffer = [0_u16; 256];
+        let mut length = buffer.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                handle,
+                index,
+                Some(PWSTR(buffer.as_mut_ptr())),
+                &raw mut length,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if status != ERROR_SUCCESS {
+            unsafe {
+                let _ = RegCloseKey(handle);
+            }
+            return Err(OsError::new("RegEnumKeyExW", status.0));
+        }
+        children.push(String::from_utf16_lossy(&buffer[..length as usize]));
+        index += 1;
+    }
+    for child in children {
+        delete_backup_key(&format!(r"{path}\{child}"))?;
+    }
+    let nt = unsafe { NtDeleteKey(handle) };
+    unsafe {
+        let _ = RegCloseKey(handle);
+    }
+    if nt < 0 && nt != STATUS_OBJECT_NAME_NOT_FOUND {
+        return Err(OsError::new("NtDeleteKey", nt.cast_unsigned()));
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------------------------------------------------
+// Services
+// -------------------------------------------------------------------------------------------------
+
+struct Scm(SC_HANDLE);
+impl Drop for Scm {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseServiceHandle(self.0);
+        }
+    }
+}
+struct Svc(SC_HANDLE);
+impl Drop for Svc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseServiceHandle(self.0);
+        }
+    }
+}
+
+fn open_audio_service(access: u32) -> Result<(Scm, Svc), OsError> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|error| os_error("OpenSCManagerW", &error))?;
+    let scm = Scm(scm);
+    let name = wide("Audiosrv");
+    let svc = unsafe { OpenServiceW(scm.0, PCWSTR(name.as_ptr()), access) }
+        .map_err(|error| os_error("OpenServiceW(Audiosrv)", &error))?;
+    Ok((scm, Svc(svc)))
+}
+
+fn query_audiosrv() -> Result<AudiosrvStatus, OsError> {
+    let (_scm, svc) = open_audio_service(SERVICE_QUERY_STATUS)?;
+    let mut buffer = [0_u8; size_of::<SERVICE_STATUS_PROCESS>() + 8];
+    let mut needed = 0_u32;
+    unsafe {
+        QueryServiceStatusEx(
+            svc.0,
+            SC_STATUS_PROCESS_INFO,
+            Some(&mut buffer),
+            &raw mut needed,
+        )
+    }
+    .map_err(|error| os_error("QueryServiceStatusEx", &error))?;
+    let info = unsafe { &*(buffer.as_ptr().cast::<SERVICE_STATUS_PROCESS>()) };
+    let running = info.dwCurrentState == SERVICE_RUNNING;
+    Ok(AudiosrvStatus {
+        running,
+        pid: if running { info.dwProcessId } else { 0 },
+    })
+}
+
+fn wait_service(svc: SC_HANDLE, target: u32, timeout: Duration) -> Result<(), OsError> {
+    let deadline = Instant::now() + timeout;
+    let mut status = SERVICE_STATUS::default();
+    loop {
+        unsafe { QueryServiceStatus(svc, &raw mut status) }
+            .map_err(|error| os_error("QueryServiceStatus", &error))?;
+        if status.dwCurrentState.0 == target {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(OsError::new("wait_service_state", 1460));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn stop_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
+    let mut status = SERVICE_STATUS::default();
+    match unsafe { ControlService(handle, SERVICE_CONTROL_STOP, &raw mut status) } {
+        Ok(()) => {}
+        Err(error) => {
+            let code = code_of(&error);
+            // ERROR_SERVICE_NOT_ACTIVE (1062): already stopped, fine.
+            if code != 1062 {
+                return Err(OsError::new("ControlService(STOP)", code));
+            }
+        }
+    }
+    wait_service(handle, SERVICE_STOPPED.0, timeout)
+}
+
+fn start_service(handle: SC_HANDLE, timeout: Duration) -> Result<(), OsError> {
+    match unsafe { StartServiceW(handle, None) } {
+        Ok(()) => {}
+        Err(error) => {
+            let code = code_of(&error);
+            // ERROR_SERVICE_ALREADY_RUNNING (1056): already running, fine.
+            if code != 1056 {
+                return Err(OsError::new("StartServiceW", code));
+            }
+        }
+    }
+    wait_service(handle, SERVICE_RUNNING.0, timeout)
+}
+
+// -------------------------------------------------------------------------------------------------
+// COM lock (APO's own object inside the helpers' private Administrators namespace)
+// -------------------------------------------------------------------------------------------------
+
+struct ApoMutex {
+    handle: HANDLE,
+    owned: bool,
+}
+
+impl Drop for ApoMutex {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe {
+                let _ = ReleaseMutex(self.handle);
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ApoLockOs {
+    inner: WindowsLocks,
+}
+
+impl LockOs for ApoLockOs {
+    type Namespace = Namespace;
+    type Mutex = ApoMutex;
+
+    fn create_namespace(&mut self) -> Result<Created<Self::Namespace>, u32> {
+        self.inner.create_namespace()
+    }
+
+    fn open_namespace(&mut self) -> Result<Self::Namespace, u32> {
+        self.inner.open_namespace()
+    }
+
+    fn create_mutex(
+        &mut self,
+        _namespace: &Self::Namespace,
+        _name: LockName,
+    ) -> Result<Self::Mutex, u32> {
+        // The hardening crate's LockName has no APO variant yet; this helper creates its own
+        // distinct object name inside the same Administrators-only private namespace, never the
+        // driver helper's `Fxvad.Transaction` mutex.
+        let sd = Sd::from_sddl(lock::OBJECT_SDDL)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(u32::MAX),
+            lpSecurityDescriptor: sd.0.0,
+            bInheritHandle: BOOL(0),
+        };
+        let qualified = wide(&format!("{}\\{}", lock::NAMESPACE, APO_LOCK_OBJECT));
+        let handle = unsafe {
+            CreateMutexW(
+                Some(&raw const attributes),
+                false,
+                PCWSTR(qualified.as_ptr()),
+            )
+        }
+        .map_err(|error| code_of(&error))?;
+        Ok(ApoMutex {
+            handle,
+            owned: false,
+        })
+    }
+
+    fn wait(&mut self, mutex: &mut Self::Mutex, timeout: Duration) -> Wait {
+        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        let event = unsafe { WaitForSingleObject(mutex.handle, millis) };
+        if event == WAIT_OBJECT_0 {
+            mutex.owned = true;
+            Wait::Acquired
+        } else if event == WAIT_ABANDONED {
+            mutex.owned = true;
+            Wait::Abandoned
+        } else if event == WAIT_TIMEOUT {
+            Wait::TimedOut
+        } else {
+            Wait::Failed(unsafe { GetLastError().0 })
+        }
+    }
+}
+
+fn read_state_handle(handle: HKEY) -> EngineState {
+    let read = |name: &str| query_value_handle(handle, name);
+    let dword = |name: &str| -> bool {
+        matches!(read(name), Ok(Some((kind, bytes))) if kind == REG_DWORD.0 && bytes.len() >= 4 && u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])) != 0)
+    };
+    let qword = |name: &str| -> u64 {
+        match read(name) {
+            Ok(Some((kind, bytes))) if kind == REG_QWORD.0 && bytes.len() >= 8 => {
+                u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]))
+            }
+            _ => 0,
+        }
+    };
+    let sz = |name: &str| -> String {
+        match read(name) {
+            Ok(Some((kind, bytes))) if kind == REG_SZ.0 => decode_sz(&bytes).unwrap_or_default(),
+            _ => String::new(),
+        }
+    };
+    let dword_value = |name: &str| -> u32 {
+        match read(name) {
+            Ok(Some((kind, bytes))) if kind == REG_DWORD.0 && bytes.len() >= 4 => {
+                u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]))
+            }
+            _ => 0,
+        }
+    };
+    let last_outcome = sz("LastOutcome");
+    EngineState {
+        registered: dword("Registered"),
+        registered_by: sz("RegisteredBy"),
+        version: sz("Version"),
+        at: qword("At"),
+        restart_pending: dword("RestartPending"),
+        removed_by_user: dword("RemovedByUser"),
+        audiosrv_pid: dword_value("AudiosrvPid"),
+        boot_id: qword("BootId"),
+        last_outcome: if last_outcome.is_empty() {
+            OUTCOME_NOTHING.to_owned()
+        } else {
+            last_outcome
+        },
+        last_error: sz("LastError"),
+        pending_removal: dword("PendingRemoval"),
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// The real Os
+// -------------------------------------------------------------------------------------------------
+
+/// The real system behind the helper. `lock` holds the APO single-run lock after `begin_change`.
+#[derive(Default)]
+pub struct WindowsOs {
+    lock: Option<Held<Namespace, ApoMutex>>,
+}
+
+impl WindowsOs {
+    /// A fresh view; nothing opened yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Os for WindowsOs {
+    fn host_facts(&mut self) -> Result<HostFacts, OsError> {
+        let windows_build = reg_read_sz(
+            HKEY_LOCAL_MACHINE,
+            CURRENT_VERSION_KEY,
+            "CurrentBuildNumber",
+        )
+        .and_then(|text| text.trim().parse::<u32>().ok());
+        let arch = native_arch();
+        let sac_enforcing = reg_read_dword(
+            HKEY_LOCAL_MACHINE,
+            SAC_KEY,
+            "VerifiedAndReputablePolicyState",
+        ) == Some(1);
+        let program_files = crossfx_hardening::place::program_files()
+            .map_err(|_| OsError::new("SHGetKnownFolderPath", 5))?;
+        let original_fxsound_installed = match std::fs::metadata(program_files.join("FxSound LLC"))
+        {
+            Ok(meta) => meta.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        let original_fxsound_running = fxsound_process_running();
+        let now = now_filetime();
+        let ticks_ms = unsafe { GetTickCount64() };
+        let boot_marker = now.saturating_sub(ticks_ms.saturating_mul(10_000));
+        Ok(HostFacts {
+            windows_build,
+            native_arch: arch,
+            sac_enforcing,
+            program_files,
+            console_user_sid: console_user_sid(),
+            original_fxsound_installed,
+            original_fxsound_running,
+            boot_marker,
+        })
+    }
+
+    fn audiosrv_status(&mut self) -> Result<AudiosrvStatus, OsError> {
+        query_audiosrv()
+    }
+
+    fn dll_status(&mut self, path: &Path) -> Result<DllStatus, OsError> {
+        let arch = native_arch();
+        let final_exists = file_exists(path);
+        let final_pe_ok = if final_exists {
+            read_pe_ok(path, arch)?
+        } else {
+            false
+        };
+        let staged = PathBuf::from(format!("{}.new", path.to_string_lossy()));
+        let staged_exists = file_exists(&staged);
+        let staged_pe_ok = if staged_exists {
+            read_pe_ok(&staged, arch)?
+        } else {
+            false
+        };
+        Ok(DllStatus {
+            final_exists,
+            final_pe_ok,
+            staged_exists,
+            staged_pe_ok,
+        })
+    }
+
+    fn list_endpoints(&mut self) -> Result<Vec<EndpointSnapshot>, OsError> {
+        let guids = reg_enum_subkeys(HKEY_LOCAL_MACHINE, RENDER_ROOT)
+            .map_err(|code| OsError::new("RegEnumKeyExW(Render)", code))?;
+        let mut out = Vec::new();
+        for guid in guids {
+            if !decide::is_braced_guid(&guid) {
+                continue;
+            }
+            if let Some(ep) = read_endpoint_inner(&guid) {
+                out.push(ep);
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_endpoint(&mut self, guid: &str) -> Result<Option<EndpointSnapshot>, OsError> {
+        Ok(read_endpoint_inner(guid))
+    }
+
+    fn machine_clsid_registered(&mut self, clsid: &str) -> bool {
+        if !decide::is_braced_guid(clsid) {
+            return false;
+        }
+        let path = format!(r"{CLSID_ROOT}\{clsid}\InprocServer32");
+        matches!(reg_key_exists(HKEY_LOCAL_MACHINE, &path), Ok(true))
+    }
+
+    fn read_com_state(&mut self) -> Result<ComState, OsError> {
+        let clsid_path = format!(r"{CLSID_ROOT}\{CLSID}");
+        let inproc_path = format!(r"{CLSID_ROOT}\{CLSID}\InprocServer32");
+        let audio_path = format!(r"{AUDIO_ENGINE_ROOT}\{CLSID}");
+        let clsid_key_exists = reg_key_exists(HKEY_LOCAL_MACHINE, &clsid_path)
+            .map_err(|code| OsError::new("RegOpenKeyExW(CLSID)", code))?;
+        let inproc_key_exists = if clsid_key_exists {
+            reg_key_exists(HKEY_LOCAL_MACHINE, &inproc_path)
+                .map_err(|code| OsError::new("RegOpenKeyExW(InprocServer32)", code))?
+        } else {
+            false
+        };
+        let audio_engine_key_exists = reg_key_exists(HKEY_LOCAL_MACHINE, &audio_path)
+            .map_err(|code| OsError::new("RegOpenKeyExW(AudioProcessingObjects)", code))?;
+        let clsid_default = reg_read_sz(HKEY_LOCAL_MACHINE, &clsid_path, "");
+        let inproc_default = reg_read_sz(HKEY_LOCAL_MACHINE, &inproc_path, "");
+        let threading_model = reg_read_sz(HKEY_LOCAL_MACHINE, &inproc_path, "ThreadingModel");
+        let mut audio_engine_values = BTreeMap::new();
+        for name in COM_AUDIO_ENGINE_VALUE_NAMES {
+            let value = if audio_engine_key_exists {
+                reg_get_raw(HKEY_LOCAL_MACHINE, &audio_path, name)
+                    .map(|(kind, bytes)| decode_reg_data(kind, &bytes))
+            } else {
+                None
+            };
+            audio_engine_values.insert(name.to_owned(), value);
+        }
+        Ok(ComState {
+            clsid_key_exists,
+            clsid_default,
+            inproc_key_exists,
+            inproc_default,
+            threading_model,
+            audio_engine_key_exists,
+            audio_engine_values,
+        })
+    }
+
+    fn saved_audio_mode(&mut self) -> Option<String> {
+        let sid = console_user_sid()?;
+        if !sid.starts_with("S-1-") {
+            return None;
+        }
+        let path = format!(r"{sid}\{MODE_KEY_SUFFIX}");
+        reg_read_sz(HKEY_USERS, &path, decide::SAVED_AUDIO_MODE_VALUE)
+    }
+
+    fn active_render_sessions(&mut self, guids: &[String]) -> bool {
+        if guids.is_empty() {
+            return false;
+        }
+        let enumerator: IMMDeviceEnumerator =
+            match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+                Ok(enumerator) => enumerator,
+                Err(_) => return true,
+            };
+        for guid in guids {
+            if !decide::is_braced_guid(guid) {
+                return true;
+            }
+            let device_id = wide(&format!("{{0.0.0.00000000}}.{guid}"));
+            let device = match unsafe { enumerator.GetDevice(PCWSTR(device_id.as_ptr())) } {
+                Ok(device) => device,
+                Err(_) => return true,
+            };
+            let manager: IAudioSessionManager2 = match unsafe { device.Activate(CLSCTX_ALL, None) }
+            {
+                Ok(manager) => manager,
+                Err(_) => return true,
+            };
+            let sessions = match unsafe { manager.GetSessionEnumerator() } {
+                Ok(sessions) => sessions,
+                Err(_) => return true,
+            };
+            let count = match unsafe { sessions.GetCount() } {
+                Ok(count) => count,
+                Err(_) => return true,
+            };
+            for index in 0..count {
+                let control = match unsafe { sessions.GetSession(index) } {
+                    Ok(control) => control,
+                    Err(_) => return true,
+                };
+                match unsafe { control.GetState() } {
+                    Ok(state) if state == AudioSessionStateActive => return true,
+                    Ok(_) => {}
+                    Err(_) => return true,
+                }
+            }
+        }
+        false
+    }
+
+    fn now_filetime(&mut self) -> u64 {
+        now_filetime()
+    }
+
+    fn new_run_id(&mut self) -> String {
+        // Time + pid fallback; CoCreateGuid below is the primary source. Both are ASCII hex and
+        // hyphens, the run id shape the CLI accepts.
+        match unsafe { windows::Win32::System::Com::CoCreateGuid() } {
+            Ok(guid) => format!(
+                "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                guid.data1,
+                guid.data2,
+                guid.data3,
+                guid.data4[0],
+                guid.data4[1],
+                guid.data4[2],
+                guid.data4[3],
+                guid.data4[4],
+                guid.data4[5],
+                guid.data4[6],
+                guid.data4[7]
+            ),
+            Err(_) => format!("{:016X}-{:08X}", now_filetime(), unsafe {
+                GetCurrentProcessId()
+            }),
+        }
+    }
+
+    fn journal_present(&mut self) -> bool {
+        // Never reads the admin-only value; a standard user's access denied simply answers false.
+        matches!(
+            reg_open(HKEY_LOCAL_MACHINE, APO_JOURNAL_KEY, KEY_QUERY_VALUE),
+            Ok(Some(_))
+        )
+    }
+
+    fn read_state(&mut self) -> Result<Option<EngineState>, OsError> {
+        let Some(handle) = reg_open(HKEY_LOCAL_MACHINE, APO_STATE_KEY, KEY_QUERY_VALUE)
+            .map_err(|code| OsError::new("RegOpenKeyExW(EngineState)", code))?
+        else {
+            return Ok(None);
+        };
+        let state = read_state_handle(handle);
+        unsafe {
+            let _ = RegCloseKey(handle);
+        }
+        Ok(Some(state))
+    }
+
+    fn read_journal(&mut self) -> Result<JournalRead, OsError> {
+        let Some(handle) = reg_open(HKEY_LOCAL_MACHINE, APO_JOURNAL_KEY, KEY_QUERY_VALUE)
+            .map_err(|code| OsError::new("RegOpenKeyExW(journal)", code))?
+        else {
+            return Ok(JournalRead::Absent);
+        };
+        let value = query_value_handle(handle, JOURNAL_VALUE);
+        unsafe {
+            let _ = RegCloseKey(handle);
+        }
+        match value {
+            Ok(None) => Ok(JournalRead::Absent),
+            Ok(Some((kind, bytes))) => {
+                if kind != REG_SZ.0 {
+                    return Ok(JournalRead::Tampered);
+                }
+                let Some(text) = decode_sz(&bytes) else {
+                    return Ok(JournalRead::Tampered);
+                };
+                match serde_json::from_str::<Journal>(&text) {
+                    Ok(journal) if journal.schema == JOURNAL_SCHEMA => {
+                        Ok(JournalRead::Present(journal))
+                    }
+                    _ => Ok(JournalRead::Tampered),
+                }
+            }
+            Err(_) => Ok(JournalRead::Tampered),
+        }
+    }
+
+    fn begin_change(&mut self, remaining: Duration) -> Result<(), Refusal> {
+        crossfx_hardening::elevation::require_elevated()?;
+        let _image = crossfx_hardening::place::check_place(decide::HELPER_NAME)?;
+        if self.lock.is_none() {
+            let mut os = ApoLockOs::default();
+            let held = lock::acquire(&mut os, LockName::FxvadTransaction, remaining)?;
+            if held.was_abandoned() {
+                println!(
+                    "the previous APO helper run ended without releasing its lock; the journal decides"
+                );
+            }
+            self.lock = Some(held);
+        }
+        Ok(())
+    }
+
+    fn finalize_dll(&mut self, path: &Path) -> Result<DllFinalize, OsError> {
+        let arch = native_arch();
+        let staged = PathBuf::from(format!("{}.new", path.to_string_lossy()));
+        let old = PathBuf::from(format!("{}.old", path.to_string_lossy()));
+        if file_exists(&staged) {
+            if !read_pe_ok(&staged, arch)? {
+                return Ok(DllFinalize::WrongPe);
+            }
+            if file_exists(path) {
+                if file_exists(&old) {
+                    let _ = std::fs::remove_file(&old);
+                }
+                std::fs::rename(path, &old).map_err(|error| {
+                    OsError::new(
+                        "rename(old)",
+                        error.raw_os_error().unwrap_or(5).cast_unsigned(),
+                    )
+                })?;
+            }
+            if let Err(error) = std::fs::rename(&staged, path) {
+                // Try to put the old file back.
+                if file_exists(&old) {
+                    let _ = std::fs::rename(&old, path);
+                }
+                return Err(OsError::new(
+                    "rename(new)",
+                    error.raw_os_error().unwrap_or(5).cast_unsigned(),
+                ));
+            }
+            if !read_pe_ok(path, arch)? {
+                return Ok(DllFinalize::WrongPe);
+            }
+            return Ok(DllFinalize::Replaced);
+        }
+        if !file_exists(path) {
+            return Ok(DllFinalize::Missing);
+        }
+        if !read_pe_ok(path, arch)? {
+            return Ok(DllFinalize::WrongPe);
+        }
+        Ok(DllFinalize::Ready)
+    }
+
+    fn write_state(&mut self, state: &EngineState) -> Result<(), OsError> {
+        let mut key = ProtectedKey::open(APO_STATE_KEY, journal::RECORD_ACCESS)
+            .map_err(|error| journal_error("ProtectedKey::open(EngineState)", error))?;
+        let values = [
+            ("Registered", RegValue::Dword(u32::from(state.registered))),
+            ("RegisteredBy", RegValue::Sz(state.registered_by.clone())),
+            ("Version", RegValue::Sz(state.version.clone())),
+            ("At", RegValue::Qword(state.at)),
+            (
+                "RestartPending",
+                RegValue::Dword(u32::from(state.restart_pending)),
+            ),
+            (
+                "RemovedByUser",
+                RegValue::Dword(u32::from(state.removed_by_user)),
+            ),
+            ("AudiosrvPid", RegValue::Dword(state.audiosrv_pid)),
+            ("BootId", RegValue::Qword(state.boot_id)),
+            ("LastOutcome", RegValue::Sz(state.last_outcome.clone())),
+            ("LastError", RegValue::Sz(state.last_error.clone())),
+            (
+                "PendingRemoval",
+                RegValue::Dword(u32::from(state.pending_removal)),
+            ),
+        ];
+        for (name, value) in &values {
+            key.write(name, value)
+                .map_err(|error| journal_error("RegSetValueExW(EngineState)", error))?;
+        }
+        key.flush()
+            .map_err(|error| journal_error("RegFlushKey(EngineState)", error))
+    }
+
+    fn delete_state(&mut self) -> Result<(), OsError> {
+        ProtectedKey::delete_key(APO_STATE_KEY)
+            .map_err(|error| journal_error("delete EngineState", error))
+    }
+
+    fn write_journal(&mut self, journal: &Journal) -> Result<(), OsError> {
+        let json = serde_json::to_string(journal)
+            .map_err(|_| OsError::new("serde_json::to_string(journal)", 0))?;
+        let mut key = ProtectedKey::open(APO_JOURNAL_KEY, journal::ADMIN_ONLY)
+            .map_err(|error| journal_error("ProtectedKey::open(journal)", error))?;
+        key.write(JOURNAL_VALUE, &RegValue::Sz(json.clone()))
+            .map_err(|error| journal_error("RegSetValueExW(journal)", error))?;
+        key.flush()
+            .map_err(|error| journal_error("RegFlushKey(journal)", error))?;
+        let read_back = key
+            .read(JOURNAL_VALUE)
+            .map_err(|error| journal_error("RegQueryValueExW(journal)", error))?;
+        match read_back {
+            Some(RegValue::Sz(text)) if text == json => Ok(()),
+            _ => Err(OsError::new("journal read-back", 0)),
+        }
+    }
+
+    fn delete_journal(&mut self) -> Result<(), OsError> {
+        ProtectedKey::delete_key(APO_JOURNAL_KEY)
+            .map_err(|error| journal_error("delete journal", error))
+    }
+
+    fn write_com(&mut self, dll_path: &str) -> Result<(), OsError> {
+        let desired = desired_com_state(dll_path);
+        let clsid_path = format!(r"{CLSID_ROOT}\{CLSID}");
+        let inproc_path = format!(r"{CLSID_ROOT}\{CLSID}\InprocServer32");
+        let audio_path = format!(r"{AUDIO_ENGINE_ROOT}\{CLSID}");
+        reg_set_sz(
+            HKEY_LOCAL_MACHINE,
+            &clsid_path,
+            "",
+            desired.clsid_default.as_deref().unwrap_or_default(),
+        )?;
+        reg_set_sz(
+            HKEY_LOCAL_MACHINE,
+            &inproc_path,
+            "",
+            desired.inproc_default.as_deref().unwrap_or(dll_path),
+        )?;
+        reg_set_sz(
+            HKEY_LOCAL_MACHINE,
+            &inproc_path,
+            "ThreadingModel",
+            desired.threading_model.as_deref().unwrap_or_default(),
+        )?;
+        for name in COM_AUDIO_ENGINE_VALUE_NAMES {
+            if let Some(Some(value)) = desired.audio_engine_values.get(name) {
+                let (kind, bytes) = reg_data_bytes(value);
+                reg_set_bytes(HKEY_LOCAL_MACHINE, &audio_path, name, kind, &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_com_state(&mut self, prior: &ComState) -> Result<(), OsError> {
+        let clsid_path = format!(r"{CLSID_ROOT}\{CLSID}");
+        let inproc_path = format!(r"{CLSID_ROOT}\{CLSID}\InprocServer32");
+        let audio_path = format!(r"{AUDIO_ENGINE_ROOT}\{CLSID}");
+        if !prior.clsid_key_exists {
+            reg_delete_tree(HKEY_LOCAL_MACHINE, &clsid_path)?;
+        } else {
+            match &prior.clsid_default {
+                Some(value) => reg_set_sz(HKEY_LOCAL_MACHINE, &clsid_path, "", value)?,
+                None => reg_delete_value(HKEY_LOCAL_MACHINE, &clsid_path, "")?,
+            }
+        }
+        let clsid_still = reg_key_exists(HKEY_LOCAL_MACHINE, &clsid_path).unwrap_or(true);
+        if clsid_still {
+            if !prior.inproc_key_exists {
+                reg_delete_tree(HKEY_LOCAL_MACHINE, &inproc_path)?;
+            } else {
+                match &prior.inproc_default {
+                    Some(value) => reg_set_sz(HKEY_LOCAL_MACHINE, &inproc_path, "", value)?,
+                    None => reg_delete_value(HKEY_LOCAL_MACHINE, &inproc_path, "")?,
+                }
+                match &prior.threading_model {
+                    Some(value) => {
+                        reg_set_sz(HKEY_LOCAL_MACHINE, &inproc_path, "ThreadingModel", value)?;
+                    }
+                    None => {
+                        reg_delete_value(HKEY_LOCAL_MACHINE, &inproc_path, "ThreadingModel")?;
+                    }
+                }
+            }
+        }
+        if !prior.audio_engine_key_exists {
+            reg_delete_tree(HKEY_LOCAL_MACHINE, &audio_path)?;
+        } else {
+            for name in COM_AUDIO_ENGINE_VALUE_NAMES {
+                match prior.audio_engine_values.get(name).cloned().flatten() {
+                    Some(data) => {
+                        let (kind, bytes) = reg_data_bytes(&data);
+                        reg_set_bytes(HKEY_LOCAL_MACHINE, &audio_path, name, kind, &bytes)?;
+                    }
+                    None => reg_delete_value(HKEY_LOCAL_MACHINE, &audio_path, name)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_com(&mut self) -> Result<(), OsError> {
+        let audio_path = format!(r"{AUDIO_ENGINE_ROOT}\{CLSID}");
+        let clsid_path = format!(r"{CLSID_ROOT}\{CLSID}");
+        reg_delete_tree(HKEY_LOCAL_MACHINE, &audio_path)?;
+        reg_delete_tree(HKEY_LOCAL_MACHINE, &clsid_path)?;
+        Ok(())
+    }
+
+    fn set_composite(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("set_composite(guid)", 87));
+        }
+        reg_set_multi(
+            HKEY_LOCAL_MACHINE,
+            &endpoint_fx_path(guid),
+            decide::PKEY_COMPOSITE_EFX,
+            values,
+        )
+    }
+
+    fn delete_composite(&mut self, guid: &str) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("delete_composite(guid)", 87));
+        }
+        reg_delete_value(
+            HKEY_LOCAL_MACHINE,
+            &endpoint_fx_path(guid),
+            decide::PKEY_COMPOSITE_EFX,
+        )
+    }
+
+    fn set_modes(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("set_modes(guid)", 87));
+        }
+        reg_set_multi(
+            HKEY_LOCAL_MACHINE,
+            &endpoint_fx_path(guid),
+            decide::PKEY_EFX_MODES_KEY,
+            values,
+        )
+    }
+
+    fn delete_modes(&mut self, guid: &str) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("delete_modes(guid)", 87));
+        }
+        reg_delete_value(
+            HKEY_LOCAL_MACHINE,
+            &endpoint_fx_path(guid),
+            decide::PKEY_EFX_MODES_KEY,
+        )
+    }
+
+    fn ensure_context_keys(&mut self, guid: &str, sid: &str) -> Result<ContextResult, OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("ensure_context_keys(guid)", 87));
+        }
+        if sid.is_empty()
+            || sid.len() > 184
+            || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(OsError::new("ensure_context_keys(sid)", 87));
+        }
+        enable_backup_restore_privileges()?;
+        let base = format!(r"{}\{}", endpoint_fx_path(guid), APO_CONTEXT_GUID);
+        let existed = backup_key_exists(&base);
+        let user_sddl = format!("D:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;0x0002001b;;;{sid})(A;;KR;;;LS)");
+        let volatile_sddl =
+            format!("D:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;{sid})(A;;0x0002001b;;;LS)");
+        let mut changed = false;
+        changed |= ensure_backup_key(&base, &user_sddl)?;
+        changed |= ensure_backup_key(&format!(r"{base}\Default"), &user_sddl)?;
+        changed |= ensure_backup_key(&format!(r"{base}\User"), &user_sddl)?;
+        changed |= ensure_backup_key(&format!(r"{base}\Volatile"), &volatile_sddl)?;
+        Ok(ContextResult { existed, changed })
+    }
+
+    fn delete_context_keys(&mut self, guid: &str) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("delete_context_keys(guid)", 87));
+        }
+        enable_backup_restore_privileges()?;
+        let base = format!(r"{}\{}", endpoint_fx_path(guid), APO_CONTEXT_GUID);
+        delete_backup_key(&base)
+    }
+
+    fn restart_audiosrv(&mut self) -> Result<AudiosrvStatus, OsError> {
+        let (scm, svc) = open_audio_service(
+            SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_ENUMERATE_DEPENDENTS,
+        )?;
+        // Enumerate active dependent services (SCM requires them stopped before Audiosrv).
+        let mut needed = 0_u32;
+        let mut count = 0_u32;
+        let first = unsafe {
+            EnumDependentServicesW(
+                svc.0,
+                SERVICE_ACTIVE,
+                None,
+                0,
+                &raw mut needed,
+                &raw mut count,
+            )
+        };
+        let mut dependents: Vec<String> = Vec::new();
+        if let Err(error) = first {
+            // ERROR_MORE_DATA (234) / ERROR_INSUFFICIENT_BUFFER (122) with needed > 0 is the
+            // normal "buffer too small" answer; any other failure is an error we must not ignore.
+            let code = code_of(&error);
+            if needed == 0 || (code != 234 && code != 122) {
+                return Err(OsError::new("EnumDependentServicesW", code));
+            }
+        }
+        if needed > 0 {
+            let mut buffer = vec![0_u8; needed as usize];
+            unsafe {
+                EnumDependentServicesW(
+                    svc.0,
+                    SERVICE_ACTIVE,
+                    Some(buffer.as_mut_ptr().cast::<ENUM_SERVICE_STATUSW>()),
+                    needed,
+                    &raw mut needed,
+                    &raw mut count,
+                )
+            }
+            .map_err(|error| os_error("EnumDependentServicesW", &error))?;
+            let entries = unsafe {
+                std::slice::from_raw_parts(
+                    buffer.as_ptr().cast::<ENUM_SERVICE_STATUSW>(),
+                    count as usize,
+                )
+            };
+            for entry in entries {
+                if let Ok(name) = unsafe { entry.lpServiceName.to_string() } {
+                    dependents.push(name);
+                }
+            }
+        }
+        // Stop active dependents first (remember them to restore).
+        for name in &dependents {
+            let name_w = wide(name);
+            let dep = unsafe {
+                OpenServiceW(
+                    scm.0,
+                    PCWSTR(name_w.as_ptr()),
+                    SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS,
+                )
+            }
+            .map_err(|error| os_error("OpenServiceW(dependent)", &error))?;
+            let dep = Svc(dep);
+            stop_service(dep.0, Duration::from_secs(10))?;
+        }
+        stop_service(svc.0, Duration::from_secs(15))?;
+        start_service(svc.0, Duration::from_secs(15))?;
+        for name in dependents.iter().rev() {
+            let name_w = wide(name);
+            let dep = unsafe {
+                OpenServiceW(
+                    scm.0,
+                    PCWSTR(name_w.as_ptr()),
+                    SERVICE_START | SERVICE_QUERY_STATUS,
+                )
+            }
+            .map_err(|error| os_error("OpenServiceW(dependent)", &error))?;
+            let dep = Svc(dep);
+            start_service(dep.0, Duration::from_secs(10))?;
+        }
+        let mut buffer = [0_u8; size_of::<SERVICE_STATUS_PROCESS>() + 8];
+        let mut needed_status = 0_u32;
+        unsafe {
+            QueryServiceStatusEx(
+                svc.0,
+                SC_STATUS_PROCESS_INFO,
+                Some(&mut buffer),
+                &raw mut needed_status,
+            )
+        }
+        .map_err(|error| os_error("QueryServiceStatusEx", &error))?;
+        let info = unsafe { &*(buffer.as_ptr().cast::<SERVICE_STATUS_PROCESS>()) };
+        Ok(AudiosrvStatus {
+            running: info.dwCurrentState == SERVICE_RUNNING,
+            pid: info.dwProcessId,
+        })
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Watchdog / emergency output
+// -------------------------------------------------------------------------------------------------
+
+/// One line on standard output without the standard library's stdout lock: the watchdog's
+/// message, written while the main thread may be stuck anywhere.
+pub fn emergency_line(text: &str) {
+    use std::io::Write as _;
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _};
+    let handle = std::io::stdout().as_raw_handle();
+    if handle.is_null() {
+        return;
+    }
+    let mut file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+    let _ = file.write_all(format!("{text}\r\n").as_bytes());
+}
+
+/// End this process at once with `code`: `TerminateProcess` on itself, which runs no DLL's
+/// `DLL_PROCESS_DETACH` and takes no loader lock (the watchdog's action).
+pub fn terminate_now(code: u32) -> ! {
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    std::process::abort()
+}
+
+/// The thread's COM apartment (the multithreaded one), left when dropped.
+pub struct Apartment(bool);
+
+impl Apartment {
+    /// Enter it.
+    #[must_use]
+    pub fn enter() -> Self {
+        Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
