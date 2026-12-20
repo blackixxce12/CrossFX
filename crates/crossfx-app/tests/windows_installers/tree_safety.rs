@@ -446,8 +446,8 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "packaging/windows/fxvad/drift.toml",
         Rule::Forbidden,
-        1,
-        "the drift job watches FxSound's installer tool in fxsound-app, never ships it",
+        2,
+        "the drift job watches FxSound's installer tools (x64 and ARM64) in fxsound-app, never ships them",
     ),
     (
         "packaging/windows/fxvad/manifest.toml",
@@ -458,7 +458,7 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "packaging/windows/fxvad/test-check-fxvad-drift.ps1",
         Rule::Forbidden,
-        2,
+        4,
         "the drift check's test fixture",
     ),
     (
