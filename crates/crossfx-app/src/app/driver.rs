@@ -33,7 +33,7 @@
 //!   more in the run, after the program had gone) — or until the program no longer plays to both
 //!   devices (o1). While the window is out of sight it is a desktop notification as well, once per
 //!   program in a run, whose click opens the window with the question (the owner's answer of
-//!   2026-12-16). The end of a stand-aside the engine decides — the program closed, or it processes
+//!   2026-12-16) — but, like N6's, never in a run whose N11 toast went out (pb16). The end of a stand-aside the engine decides — the program closed, or it processes
 //!   nothing (rule 5) — is said in the window ([`App::step_aside_ended`]).
 //! - **N11** is the restarted instance's (`--after-crash`): a toast, and in the window the first
 //!   time it is in sight, since the restart is hidden; and a line in the guard's log for T-C15.
@@ -702,11 +702,15 @@ impl App {
     /// The engine's question about a probable other processor of the FxSound device `device`
     /// (N10): the notice with "Step aside", nothing done on the question alone. It stands until it
     /// is answered or the program has gone; the engine decides how often it is asked. While the
-    /// window is out of sight it goes to the desktop too, once per program in a run, and a click
-    /// on it opens the window, where the question stands (the owner's answer of 2026-12-16).
+    /// window is out of sight it goes to the desktop too, once per program in a run — never in a
+    /// run whose N11 toast went out first, which it would replace (pb16) —, and a click on it opens
+    /// the window, where the question stands (the owner's answer of 2026-12-16).
     pub(super) fn probable_processor(&mut self, name: String, device: String) {
         log::info!("{name} may also process the sound of {device}: notice N10");
+        // Never in a run whose N11 toast went out: the toast has one slot, and N11's is the one a
+        // crash depends on (pb16, as N6's). The question stands in the window all the same.
         if !self.in_sight()
+            && !self.driver.crash_toasted
             && !self
                 .driver
                 .processors_toasted

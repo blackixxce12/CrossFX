@@ -1268,6 +1268,17 @@ fn n10_out_of_sight_is_a_desktop_notification_once_per_program_in_a_run() {
     app.set_window_minimised(true);
     app.receive(hint("Sonar.exe"));
     assert_eq!(toasts(&app, &rx), [modes::n10_toast("Sonar.exe")]);
+    // A run restarted after a crash whose N11 toast went out: N10's never replaces it (pb16),
+    // and the question stands in the window when it is next in sight (review y-6).
+    let (mut app, _engine, rx) = with_toasts();
+    app.driver.crash_toasted = true;
+    app.receive(hint("Sonar.exe"));
+    assert_eq!(toasts(&app, &rx), Vec::<String>::new());
+    app.set_window_shown(true);
+    assert_eq!(
+        app.state.notification.as_deref(),
+        Some(modes::n10("Sonar.exe", "FxSound Speakers").as_str())
+    );
 }
 
 /// N8 of a program the user let process the sound: it names the program and the FxSound device,
