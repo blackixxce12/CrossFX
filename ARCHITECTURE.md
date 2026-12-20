@@ -759,7 +759,8 @@ it lowers nothing. The `.msi`'s deferred action (`UninstallRepair`, `Impersonate
 the account that started the uninstall, which Windows Installer does not change when it elevates
 its own service (not yet checked live). A device that is not listed when the uninstall runs (a
 monitor on HDMI or DisplayPort that is switched off, a USB DAC or a dock that is unplugged) is
-skipped, as `leave_levelled` skips it at any time, and nothing lowers it afterwards.
+skipped, as `leave_levelled` skips it at any time, and nothing lowers it until CrossFX is installed
+and started again (the record stays).
 
 **The setup program's own choices** are three tasks of `crossfx.iss` in a group of their own,
 "Shortcuts and start-up", above the driver's: `startmenuicon` (ticked), `desktopicon` and

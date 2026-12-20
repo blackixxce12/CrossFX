@@ -578,8 +578,8 @@ while another program plays at the same time, and with "Like the original FxSoun
   could not lower itself (after a power cut, say) to the volume you heard it at, as CrossFX's next
   start would have; a device whose volume you have changed since is left as it is. A device that
   is not connected then (a monitor on HDMI or DisplayPort that is switched off, a USB DAC or a
-  dock that is unplugged) stays as it is: connect it before you uninstall. The setup program
-  reads the files of the account whose rights allowed the uninstall, so with another
+  dock that is unplugged) stays as it is: connect it before you uninstall. The setup program's
+  uninstaller reads the files of the account whose rights allowed the uninstall, so with another
   administrator's account it lowers nothing; the `.msi` reads those of the account that started
   the uninstall. The setup
   program asks whether to remove the driver as well; the `.msi` removes it without asking.
