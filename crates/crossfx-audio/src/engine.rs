@@ -16187,7 +16187,6 @@ mod tests {
                 devices::SOURCE_MEDIA_CLASS,
                 "alsa_input.echo-cancel-capture",
             ),
-            (4, devices::SOURCE_MEDIA_CLASS, "crossfx_input"),
         ] {
             let device = DeviceInfo::from_props(id, &|key: &str| match key {
                 "media.class" => Some(class),
@@ -16198,6 +16197,17 @@ mod tests {
             .expect("a source");
             shared.devices.push(device);
         }
+        // `from_props` filters CrossFX's own nodes out, so build a source and rename it to
+        // the real input node name to exercise `resolve_mic`'s own-node refusal.
+        let mut own = DeviceInfo::from_props(4, &|key: &str| match key {
+            "media.class" => Some(devices::SOURCE_MEDIA_CLASS),
+            "node.name" => Some("placeholder_input"),
+            "node.description" => Some("CrossFX input"),
+            _ => None,
+        })
+        .expect("a source");
+        own.name = crate::SOURCE_NODE_NAME.to_owned();
+        shared.devices.push(own);
         assert_eq!(
             measure::resolve_mic(&shared, "alsa_input.usb-046d_C920-03"),
             Ok("alsa_input.usb-046d_C920-03".to_owned())
@@ -16213,7 +16223,7 @@ mod tests {
             "an echo-canceller source refused"
         );
         assert_eq!(
-            measure::resolve_mic(&shared, "crossfx_input"),
+            measure::resolve_mic(&shared, crate::SOURCE_NODE_NAME),
             Err(MeasureRefusal::NoCapture)
         );
         assert_eq!(

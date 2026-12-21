@@ -1335,6 +1335,9 @@ fn a_cancelled_or_failed_helper_says_so_and_saves_nothing() {
 
 #[test]
 fn the_mode_record_follows_the_resolution_and_mirrors_the_saved_choice() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
     let mut a = app(Some(UpgradeNotice::Checked));
     a.set_audio_mode(AudioMode::Cable);
     assert!(
@@ -1362,6 +1365,9 @@ fn the_mode_record_follows_the_resolution_and_mirrors_the_saved_choice() {
 
 #[test]
 fn a_restarted_app_hydrated_from_the_stored_record_keeps_effective_at() {
+    if !PLATFORM.audio_modes {
+        return;
+    }
     let mut a = app(Some(UpgradeNotice::Checked));
     a.mode_record = crate::app::mode_record::ModeRecordWriter::hydrated(
         false,

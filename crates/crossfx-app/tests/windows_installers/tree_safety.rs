@@ -28,9 +28,10 @@ use std::fs;
 use std::path::Path;
 
 /// The directories never read, as paths from the repository's root with `/`.
-const SKIPPED_DIRS: [&str; 6] = [
+const SKIPPED_DIRS: [&str; 7] = [
     ".git",
     "target",
+    "apo/target",
     "dist",
     "docs/spec",
     "crates/crossfx-audio/tests/fixtures",
