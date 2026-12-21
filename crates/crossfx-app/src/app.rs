@@ -550,6 +550,8 @@ pub struct App {
     input_voicing: PresetVoicing,
     /// The audio thread's reason the echo canceller is not running, for the Settings pane.
     echo_cancel_detail: String,
+    /// Why the PC's sound is not mixed into the microphone while asked for, or empty.
+    pc_sound_detail: String,
     /// What the running echo canceller last reported finding (Windows: the microphone lane's
     /// own, `AudioToUi::EchoCancelStats`); `None` while it does not run.
     echo_cancel_stats: Option<crossfx_core::messages::EchoCancelStats>,
@@ -850,12 +852,14 @@ impl App {
                 windows_parity: settings.windows_parity.offered_or_below(),
                 microphone_hidden: settings.microphone_hidden(crossfx_core::PLATFORM),
                 microphone_needs_cable: cable_missing,
+                pc_sound_on: settings.pc_sound_in_mic,
                 ..UiState::default()
             },
             params: DspParams::default(),
             input_params: unvoiced_input_params(),
             input_voicing: PresetVoicing::of(&unvoiced_input_params()),
             echo_cancel_detail: String::new(),
+            pc_sound_detail: String::new(),
             echo_cancel_stats: None,
             real_output: None,
             microphone_facts: None,
@@ -1373,6 +1377,12 @@ impl App {
             // Kept for the status (`--status`) and the Settings pane's line: what the output
             // holds, the lane's own measure beside the canceller's estimates.
             AudioToUi::EchoCancelStats(stats) => self.echo_cancel_stats = Some(stats),
+            AudioToUi::PcSoundInMic { running, detail } => {
+                self.state.pc_sound_running = running;
+                self.state.pc_sound_trouble = pc_sound_trouble(&detail);
+                self.pc_sound_detail = detail;
+                self.note_pc_sound();
+            }
             AudioToUi::RememberedDefault {
                 direction,
                 node_name,
@@ -2861,7 +2871,9 @@ impl App {
         self.state.dereverb_on = self.input_params.dereverb != crossfx_core::DereverbLevel::Off;
         self.state.deesser_requested_hz = self.input_params.deesser_hz;
         self.state.echo_cancel_on = self.settings.echo_cancel;
+        self.state.pc_sound_on = self.settings.pc_sound_in_mic;
         self.note_echo_cancel();
+        self.note_pc_sound();
     }
 
     /// Attach `lane` to device `index` — the one path the window, the tray and the command line
@@ -3500,6 +3512,7 @@ impl App {
             input_params: unvoiced_input_params(),
             input_voicing: PresetVoicing::of(&unvoiced_input_params()),
             echo_cancel_detail: String::new(),
+            pc_sound_detail: String::new(),
             echo_cancel_stats: None,
             real_output: None,
             microphone_facts: None,
@@ -3794,6 +3807,12 @@ impl App {
         &self.echo_cancel_detail
     }
 
+    /// Why the PC's sound is not mixed into the microphone while asked for, or empty.
+    #[must_use]
+    pub fn pc_sound_detail(&self) -> &str {
+        &self.pc_sound_detail
+    }
+
     /// What the running echo canceller last reported finding, while it runs.
     #[must_use]
     pub fn echo_cancel_stats(&self) -> Option<&crossfx_core::messages::EchoCancelStats> {
@@ -3875,6 +3894,16 @@ impl App {
                 app.state.echo_cancel_on,
                 app.state.echo_cancel_running,
                 &app.echo_cancel_detail,
+            )
+        });
+    }
+
+    fn note_pc_sound(&mut self) {
+        self.note(|published, app| {
+            published.pc_sound_in_mic(
+                app.state.pc_sound_on,
+                app.state.pc_sound_running,
+                &app.pc_sound_detail,
             )
         });
     }
@@ -4924,6 +4953,9 @@ fn startup_messages(settings: &Settings) -> Vec<UiToAudio> {
     if settings.echo_cancel {
         messages.push(UiToAudio::SetEchoCancel(true));
     }
+    if settings.pc_sound_in_mic {
+        messages.push(UiToAudio::SetPcSoundInMic(true));
+    }
     messages
 }
 
@@ -4975,6 +5007,7 @@ pub fn engine_start_options(settings: &Settings, language: &str) -> crossfx_audi
         want_default: settings.power,
         output_enabled: settings.lane_enabled(DeviceDirection::Output),
         audio_mode: settings.audio_mode.clone(),
+        pc_sound_in_mic: settings.pc_sound_in_mic,
         // The programs notice N10's answers named: asked about at once (never stood aside for
         // without the user's word, 1.1.5).
         known_processors: settings.known_processors.clone(),
@@ -5151,6 +5184,20 @@ fn needs_a_virtual_cable(message: &str) -> bool {
 /// none, which is also the canceller not being needed yet. Recognised by the texts the engine's
 /// canceller supervisors write (`crossfx-audio`: `aec.rs` on Linux, `wasapi/echo.rs` on Windows);
 /// anything else is a reason the window cannot name and does not print.
+/// The Settings pane's short reason for the PC sound not being mixed, from the engine's stable
+/// reason key; no complaint for off/microphone-off/starting.
+fn pc_sound_trouble(detail: &str) -> Option<crossfx_ui::state::PcSoundTrouble> {
+    use crossfx_ui::state::PcSoundTrouble;
+    match detail.trim() {
+        "" | "microphone_off" | "starting" | "idle" => None,
+        "old_windows" => Some(PcSoundTrouble::OldWindows),
+        "capture_unknown" | "process_unknown" | "render_unknown" => Some(PcSoundTrouble::Unknown),
+        "no_output" => Some(PcSoundTrouble::NoOutput),
+        "unavailable" => Some(PcSoundTrouble::Unavailable),
+        _ => Some(PcSoundTrouble::Other),
+    }
+}
+
 fn echo_cancel_trouble(detail: &str) -> Option<crossfx_ui::state::EchoCancelTrouble> {
     use crossfx_ui::state::EchoCancelTrouble;
     let detail = detail.trim();
@@ -6094,6 +6141,21 @@ impl App {
                 }
                 self.persist_settings();
             }
+            A::SetPcSoundInMic(on) => {
+                self.settings.pc_sound_in_mic = *on;
+                state.settings.pc_sound_in_mic = *on;
+                self.state.pc_sound_on = *on;
+                if !*on {
+                    self.state.pc_sound_running = false;
+                    self.state.pc_sound_trouble = None;
+                    self.pc_sound_detail.clear();
+                }
+                if let Some(engine) = &self.engine {
+                    engine.send(UiToAudio::SetPcSoundInMic(*on));
+                }
+                self.note_pc_sound();
+                self.persist_settings();
+            }
 
             // Settings ▸ Browser (item 3.10, design §5.2): the speed settings go the way the
             // selector's and the menus' go, saved once per batch; the pane's copy follows at once.
@@ -6338,6 +6400,9 @@ impl App {
         state.quiet_output = Some(self.quiet_output_row(Instant::now()));
         state.output_calibration = self.output_calibration_tip();
         state.echo_cancel_running = self.state.echo_cancel_running;
+        state.pc_sound_running = self.state.pc_sound_running;
+        state.settings.pc_sound_in_mic = self.settings.pc_sound_in_mic;
+        state.pc_sound_trouble = self.state.pc_sound_trouble;
         // The one microphone setting the command line and D-Bus can change under an open pane.
         state.settings.noise_suppression = self.settings.noise_suppression;
         // And the Experimental pane's slider, which `--windows-parity` and D-Bus move too.
@@ -10452,6 +10517,96 @@ mod tests {
         app.state.echo_cancel_running = true;
         app.refresh_settings_state(&mut pane);
         assert_eq!(pane.echo_cancel_status(), None);
+    }
+
+    #[test]
+    fn pc_sound_in_the_microphone_is_saved_asked_for_at_start_and_shown_in_the_pane() {
+        let mut app = headless();
+        let mut pane = app.settings_state();
+        assert!(!app.settings().pc_sound_in_mic);
+        assert!(!startup_messages(app.settings()).contains(&UiToAudio::SetPcSoundInMic(true)));
+        app.handle_settings(&SettingsAction::SetPcSoundInMic(true), &mut pane);
+        assert!(app.settings().pc_sound_in_mic);
+        assert!(pane.settings.pc_sound_in_mic);
+        assert!(app.state.pc_sound_on);
+        assert!(startup_messages(app.settings()).contains(&UiToAudio::SetPcSoundInMic(true)));
+        assert!(engine_start_options(app.settings(), "en").pc_sound_in_mic);
+        // Nothing confirmed it yet: the pane says nothing (microphone off/starting).
+        assert_eq!(pane.pc_sound_status(), None);
+        app.receive(AudioToUi::PcSoundInMic {
+            running: false,
+            detail: "old_windows".into(),
+        });
+        assert_eq!(app.pc_sound_detail(), "old_windows");
+        assert_eq!(
+            app.state.pc_sound_trouble,
+            Some(crossfx_ui::state::PcSoundTrouble::OldWindows)
+        );
+        app.refresh_settings_state(&mut pane);
+        assert_eq!(
+            pane.pc_sound_status().as_deref(),
+            Some("Not added: this Windows cannot exclude recording programs")
+        );
+        app.receive(AudioToUi::PcSoundInMic {
+            running: true,
+            detail: String::new(),
+        });
+        app.refresh_settings_state(&mut pane);
+        assert_eq!(pane.pc_sound_status(), None);
+        // Turning it off clears the state and is saved.
+        app.handle_settings(&SettingsAction::SetPcSoundInMic(false), &mut pane);
+        assert!(!app.settings().pc_sound_in_mic);
+        assert!(!app.state.pc_sound_on);
+        assert!(!app.state.pc_sound_running);
+        assert_eq!(app.state.pc_sound_trouble, None);
+        assert!(!startup_messages(app.settings()).contains(&UiToAudio::SetPcSoundInMic(true)));
+    }
+
+    #[test]
+    fn a_saved_pc_sound_setting_is_asked_of_the_engine_and_shown_at_start() {
+        // The restart: `pc_sound_in_mic = true` saved, engine fresh.
+        let saved = Settings {
+            pc_sound_in_mic: true,
+            ..Settings::default()
+        };
+        let engine = FakeEngine::new();
+        let (store, dir) = music_store();
+        let app = App::start_for_tests(saved, store, voices(&dir), &engine);
+        assert!(app.settings().pc_sound_in_mic);
+        assert!(app.state.pc_sound_on, "the status reads it from the start");
+        assert!(
+            engine
+                .take_sent()
+                .contains(&UiToAudio::SetPcSoundInMic(true)),
+            "the engine was told at start-up"
+        );
+        let doc = crate::commands::status_document(&app);
+        assert!(doc.pc_sound_in_mic.on);
+        assert!(!doc.pc_sound_in_mic.running);
+        assert_eq!(doc.pc_sound_in_mic.detail, "");
+        let report = crate::commands::status_report(&app);
+        assert!(
+            report
+                .lines()
+                .any(|line| line == "pc_sound_in_mic: on, stopped"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn pc_sound_trouble_keys_map_to_short_reasons() {
+        use crossfx_ui::state::PcSoundTrouble as T;
+        assert_eq!(pc_sound_trouble(""), None);
+        assert_eq!(pc_sound_trouble("microphone_off"), None);
+        assert_eq!(pc_sound_trouble("starting"), None);
+        assert_eq!(pc_sound_trouble("idle"), None);
+        assert_eq!(pc_sound_trouble("old_windows"), Some(T::OldWindows));
+        assert_eq!(pc_sound_trouble("capture_unknown"), Some(T::Unknown));
+        assert_eq!(pc_sound_trouble("process_unknown"), Some(T::Unknown));
+        assert_eq!(pc_sound_trouble("render_unknown"), Some(T::Unknown));
+        assert_eq!(pc_sound_trouble("no_output"), Some(T::NoOutput));
+        assert_eq!(pc_sound_trouble("unavailable"), Some(T::Unavailable));
+        assert_eq!(pc_sound_trouble("something new"), Some(T::Other));
     }
 
     #[test]

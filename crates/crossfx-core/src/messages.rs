@@ -1021,6 +1021,12 @@ pub enum UiToAudio {
     /// message is taken and ignored. Never answered: the [`AudioToUi::EchoCancel`] and
     /// [`AudioToUi::EchoCancelStats`] that follow say where the far end comes from.
     SetEchoReference(Option<String>),
+    /// Settings > Microphone > "Your PC's sound along with the microphone" (Windows, 1.2): mix
+    /// what the PC's programs play into the processed microphone after the voice chain, leaving
+    /// out programs that record sound (a call application and its process tree). Answered with
+    /// [`AudioToUi::PcSoundInMic`] at once and whenever the state changes. Linux takes it and
+    /// ignores it.
+    SetPcSoundInMic(bool),
     /// What the session default was before CrossFX last took it, one name per direction.
     ///
     /// Sent once at start-up, from the settings file. The audio thread keeps this memory on its
@@ -1326,6 +1332,13 @@ pub enum AudioToUi {
     /// engaged, the endpoint it targets and the engine's load verdict. Sent when it changes —
     /// at most about once a second while the heartbeat renews — and once when the APO is left.
     ApoStatus(crate::apo::ApoStatusSnapshot),
+    /// Whether the PC's sound is being mixed into the processed microphone (Windows only;
+    /// [`UiToAudio::SetPcSoundInMic`]), and when not, a short reason key: `""` while it runs,
+    /// `"microphone_off"` while the microphone is not running, `"starting"` while it starts,
+    /// `"idle"` while no program records sound, `"no_output"`, `"old_windows"`,
+    /// `"capture_unknown"`, `"process_unknown"`, `"render_unknown"` or `"unavailable"`. Sent at
+    /// once and whenever this changes.
+    PcSoundInMic { running: bool, detail: String },
 }
 
 /// How a stand-aside for a program the user let process the FxSound device's sound ended by

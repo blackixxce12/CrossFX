@@ -2921,6 +2921,8 @@ fn control(shared: &mut Shared, message: UiToAudio) {
         // The echo canceller here takes the monitor of the device the output lane plays to
         // (`aec`): the pick is the Windows engine's, whose far end is a device's loopback.
         UiToAudio::SetEchoReference(_) => {}
+        // Mixing the PC's sound into the microphone is the Windows engine's (1.2).
+        UiToAudio::SetPcSoundInMic(_) => {}
         UiToAudio::SetInputChain(name) => set_input_chain(shared, &name),
         UiToAudio::SeedRememberedDefaults { output, input } => {
             // Only ever fills a gap. If this run has already displaced something, that is the

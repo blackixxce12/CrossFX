@@ -68,7 +68,8 @@ use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
     LEVEL_BUTTON, LEVEL_NOTE, MICROPHONE_NEEDS_CABLE, NO_CABLE, OPEN_WINDOWS_SETTINGS,
-    SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON, STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
+    PC_SOUND_MIC, PC_SOUND_MIC_HINT, PcSoundTrouble, SCRIPT_FETCHED_NOTICE, STOP_LEVELLING_BUTTON,
+    STOP_LEVELLING_NOTE, VB_CABLE_EXPLAINED,
 };
 use crate::theme::{FxColor, Palette};
 use crate::widgets::FxComboBox;
@@ -987,6 +988,10 @@ pub struct SettingsState {
     /// asked for; these are what they got.
     pub echo_cancel_running: bool,
     pub echo_cancel_trouble: Option<EchoCancelTrouble>,
+    /// Whether the PC's sound is actually being mixed into the microphone (Windows, 1.2), and
+    /// why not while the setting is on.
+    pub pc_sound_running: bool,
+    pub pc_sound_trouble: Option<PcSoundTrouble>,
     pub input_processing: bool,
     /// Whether a microphone is selected. Calibration measures one, so without it the button is
     /// disabled rather than opening a wizard with nothing to listen to (0.4.0 design §8).
@@ -1192,6 +1197,8 @@ impl SettingsState {
             launch_on_startup: false,
             echo_cancel_running: false,
             echo_cancel_trouble: None,
+            pc_sound_running: false,
+            pc_sound_trouble: None,
             input_processing: false,
             has_microphone: false,
             calibrated_another_microphone: false,
@@ -1288,6 +1295,17 @@ impl SettingsState {
     #[must_use]
     pub fn version_text(&self) -> String {
         format!("v{}", self.version)
+    }
+
+    /// The line under "Your PC's sound along with the microphone", or `None` when there is
+    /// nothing to say: off, mixing, or the microphone not running yet. A blocked isolation or a
+    /// capture Windows refused says why, translated.
+    #[must_use]
+    pub fn pc_sound_status(&self) -> Option<String> {
+        if !self.settings.pc_sound_in_mic || self.pc_sound_running {
+            return None;
+        }
+        self.pc_sound_trouble.and_then(PcSoundTrouble::reason)
     }
 
     /// The line under "Echo cancellation", or `None` when there is nothing to say. It says
@@ -1456,6 +1474,9 @@ pub enum SettingsAction {
     /// Windows). The app layer also tells the audio thread, which answers with whether it
     /// actually runs.
     SetEchoCancel(bool),
+    /// «Звук компьютера вместе с микрофоном» / "Your PC's sound along with the microphone":
+    /// `Settings::pc_sound_in_mic` (Windows, 1.2).
+    SetPcSoundInMic(bool),
     /// «Источник эха» / "Echo reference": the playback device the echo canceller takes its far
     /// end from, by its ID, or `None` for "Automatic" ([`Platform::echo_reference`]: Windows).
     SetEchoReference(Option<String>),
@@ -3691,6 +3712,16 @@ pub mod microphone {
     pub const TOGGLE_HEIGHT: f32 = 30.0;
     /// One line of the small font, for the echo canceller's status and the last calibration.
     pub const LINE_HEIGHT: f32 = 20.0;
+    /// The same line on Windows, where the second checkbox leaves less room (1.2).
+    pub const PC_LINE_HEIGHT: f32 = 18.0;
+    /// The second checkbox's row on Windows: shorter than [`TOGGLE_HEIGHT`], its tick box is
+    /// [`TICK_BOX_SIDE`] tall.
+    pub const PC_TOGGLE_HEIGHT: f32 = 24.0;
+    /// The microphones' rows on Windows with the second checkbox: 30 points, still above the
+    /// combo's small-font threshold.
+    pub const PC_PREFERENCE_ROW_HEIGHT: f32 = 30.0;
+    /// The grid's gap on Windows with the second checkbox (1.2).
+    pub const PC_GAP: f32 = 2.0;
     /// Above the button, and above the last-calibration line.
     pub const GAP_BEFORE_BUTTON: f32 = 10.0;
     pub const GAP_BEFORE_RECORD: f32 = 10.0;
@@ -3746,10 +3777,34 @@ pub const CALIBRATE_AGAIN: &str = "The microphone's signal has changed: calibrat
 /// Linux's pane is set as it always was.
 #[must_use]
 pub const fn microphone_gap(platform: Platform) -> f32 {
-    if platform.echo_cancel && platform.echo_reference {
+    if platform.pc_sound_mic {
+        microphone::PC_GAP
+    } else if platform.echo_cancel && platform.echo_reference {
         microphone::COMPACT_GAP
     } else {
         microphone::GAP_BEFORE_TOGGLE
+    }
+}
+
+/// The height of a small line in the Microphone pane: [`microphone::PC_LINE_HEIGHT`] where the
+/// second checkbox is (Windows, 1.2), [`microphone::LINE_HEIGHT`] elsewhere.
+#[must_use]
+pub const fn microphone_line_height(platform: Platform) -> f32 {
+    if platform.pc_sound_mic {
+        microphone::PC_LINE_HEIGHT
+    } else {
+        microphone::LINE_HEIGHT
+    }
+}
+
+/// The height of a row of the microphones' list: [`microphone::PC_PREFERENCE_ROW_HEIGHT`] where
+/// the second checkbox is, [`microphone::PREFERENCE_ROW_HEIGHT`] elsewhere.
+#[must_use]
+pub const fn microphone_preference_row_height(platform: Platform) -> f32 {
+    if platform.pc_sound_mic {
+        microphone::PC_PREFERENCE_ROW_HEIGHT
+    } else {
+        microphone::PREFERENCE_ROW_HEIGHT
     }
 }
 
@@ -3837,7 +3892,34 @@ pub fn echo_status_rect_on(pane: Rect, platform: Platform) -> Rect {
     let indent = TICK_BOX_SIDE + TICK_BOX_GAP;
     Rect::from_min_size(
         pos2(toggle.left() + indent, toggle.bottom()),
-        vec2(toggle.width() - indent, microphone::LINE_HEIGHT),
+        vec2(toggle.width() - indent, microphone_line_height(platform)),
+    )
+}
+
+/// The "Your PC's sound along with the microphone" checkbox, under the echo reference's row on
+/// Windows ([`Platform::pc_sound_mic`]): the second checkbox of the pane's grid.
+#[must_use]
+pub fn pc_sound_toggle_rect_on(pane: Rect, platform: Platform) -> Rect {
+    let above = if platform.echo_reference {
+        echo_reference_row_rect(pane)
+    } else {
+        echo_status_rect_on(pane, platform)
+    };
+    let row = microphone_row_rect_on(pane, 0, platform);
+    Rect::from_min_size(
+        pos2(row.left(), above.bottom() + microphone_gap(platform)),
+        vec2(row.width(), microphone::PC_TOGGLE_HEIGHT),
+    )
+}
+
+/// The PC sound status line, directly under its checkbox and indented to its caption.
+#[must_use]
+pub fn pc_sound_status_rect_on(pane: Rect, platform: Platform) -> Rect {
+    let toggle = pc_sound_toggle_rect_on(pane, platform);
+    let indent = TICK_BOX_SIDE + TICK_BOX_GAP;
+    Rect::from_min_size(
+        pos2(toggle.left() + indent, toggle.bottom()),
+        vec2(toggle.width() - indent, microphone_line_height(platform)),
     )
 }
 
@@ -3896,6 +3978,15 @@ pub fn echo_reference_label_rect(pane: Rect) -> Rect {
 /// place, where it does not. What stands under the button follows it down or up.
 #[must_use]
 pub fn calibrate_button_rect_on(pane: Rect, size: Vec2, platform: Platform) -> Rect {
+    if platform.pc_sound_mic {
+        return Rect::from_min_size(
+            pos2(
+                pane.left() + X_MARGIN,
+                pc_sound_status_rect_on(pane, platform).bottom() + microphone_gap(platform),
+            ),
+            size,
+        );
+    }
     if platform.echo_cancel && platform.echo_reference {
         return Rect::from_min_size(
             pos2(
@@ -3932,7 +4023,10 @@ pub fn calibration_record_rect_on(pane: Rect, button: Rect, platform: Platform) 
             pane.left() + X_MARGIN,
             button.bottom() + microphone_gap(platform),
         ),
-        vec2(pane.width() - X_MARGIN * 2.0, microphone::LINE_HEIGHT),
+        vec2(
+            pane.width() - X_MARGIN * 2.0,
+            microphone_line_height(platform),
+        ),
     )
 }
 
@@ -3971,14 +4065,15 @@ pub fn input_preference_list_rect(pane: Rect, button: Rect) -> Rect {
 #[must_use]
 pub fn input_preference_list_rect_on(pane: Rect, button: Rect, platform: Platform) -> Rect {
     let title = input_preference_title_rect_on(pane, button, platform);
-    let top = title.bottom() + 10.0;
+    let top = title.bottom() + if platform.pc_sound_mic { 2.0 } else { 10.0 };
     let inset = microphone::PREFERENCE_INSET * 2.0;
+    let row_height = microphone_preference_row_height(platform);
     let room = (pane.bottom() - microphone::BOTTOM_MARGIN - top).max(0.0);
-    let rows = ((room - inset) / microphone::PREFERENCE_ROW_HEIGHT + 1e-3)
+    let rows = ((room - inset) / row_height + 1e-3)
         .floor()
         .clamp(0.0, microphone::PREFERENCE_ROWS as f32);
     let height = if rows >= 1.0 {
-        rows * microphone::PREFERENCE_ROW_HEIGHT + inset
+        rows * row_height + inset
     } else {
         room
     };
@@ -4103,6 +4198,36 @@ fn microphone_pane(
         }
         if state.platform.echo_reference {
             echo_reference(ui, pane, state, palette, assets, id, response);
+        }
+    }
+
+    // "Your PC's sound along with the microphone" (Windows, 1.2): under the echo reference's row,
+    // its short honest explanation in the tooltip and any blocked-isolation reason on its line.
+    if state.platform.pc_sound_mic {
+        let hit = toggle_response(
+            ui,
+            pc_sound_toggle_rect_on(pane, state.platform),
+            &tr(PC_SOUND_MIC),
+            state.settings.pc_sound_in_mic,
+            true,
+            palette,
+            id.with("pc-sound"),
+        )
+        .on_hover_text(tr(PC_SOUND_MIC_HINT));
+        if hit.clicked() {
+            response.push(SettingsAction::SetPcSoundInMic(
+                !state.settings.pc_sound_in_mic,
+            ));
+        }
+        if let Some(status) = state.pc_sound_status() {
+            draw_truncated(
+                ui.painter(),
+                &status,
+                small_font(),
+                palette.color(FxColor::HintText),
+                pc_sound_status_rect_on(pane, state.platform),
+                Align2::LEFT_CENTER,
+            );
         }
     }
 
@@ -4234,9 +4359,10 @@ fn input_preference(
             .max_height(rows.height())
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let row_height = microphone_preference_row_height(state.platform);
                 for (index, device) in state.microphones.iter().enumerate() {
                     let (row, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), microphone::PREFERENCE_ROW_HEIGHT),
+                        vec2(ui.available_width(), row_height),
                         Sense::hover(),
                     );
                     if !needs_cable {
@@ -6634,6 +6760,18 @@ fn toggle(
     palette: Palette,
     id: Id,
 ) -> bool {
+    toggle_response(ui, rect, label, checked, enabled, palette, id).clicked()
+}
+
+fn toggle_response(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    checked: bool,
+    enabled: bool,
+    palette: Palette,
+    id: Id,
+) -> egui::Response {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -6684,7 +6822,7 @@ fn toggle(
     if enabled && response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    response.clicked()
+    response
 }
 
 // =============================================================================================
@@ -7596,6 +7734,52 @@ mod tests {
     }
 
     #[test]
+    fn every_language_fits_the_pc_sound_checkbox_and_its_status_lines() {
+        let ctx = test_context();
+        let pane = pane_rect(content());
+        let platform = Platform::WINDOWS;
+        let toggle = pc_sound_toggle_rect_on(pane, platform);
+        let room = toggle.width() - TICK_BOX_SIDE - TICK_BOX_GAP;
+        let line = pc_sound_status_rect_on(pane, platform);
+        let mut problems = Vec::new();
+        frame(&ctx, |ui| {
+            for (code, text) in every_translation(PC_SOUND_MIC) {
+                let used = ui
+                    .painter()
+                    .layout_no_wrap(text.clone(), normal_font(), Color32::PLACEHOLDER)
+                    .size();
+                if used.x > room || used.y > toggle.height() + 1.0 {
+                    problems.push(format!(
+                        "{code}: {text:?} is {used:?} in {room:.0}x{}",
+                        toggle.height()
+                    ));
+                }
+            }
+            for key in [
+                "Not added: this Windows cannot exclude recording programs",
+                "Not added: could not check recording programs",
+                "Not added: no playback device",
+                "Not added: Windows refused the capture",
+            ] {
+                for (code, text) in every_translation(key) {
+                    let used = ui
+                        .painter()
+                        .layout_no_wrap(text.clone(), small_font(), Color32::PLACEHOLDER)
+                        .size();
+                    if used.x > line.width() || used.y > line.height() + 1.0 {
+                        problems.push(format!(
+                            "{code}: {text:?} is {used:?} in {:.0}x{}",
+                            line.width(),
+                            line.height()
+                        ));
+                    }
+                }
+            }
+        });
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
     fn the_reset_button_is_clamped_between_two_twenty_and_three_fifteen() {
         // FxSettingsDialog.cpp:308-313.
         let one_line = reset_button_size(RESET_PRESETS, 10.0);
@@ -8434,6 +8618,18 @@ mod tests {
                 ),
             ]);
         }
+        if platform.pc_sound_mic {
+            rects.extend([
+                (
+                    "pc sound".to_owned(),
+                    pc_sound_toggle_rect_on(pane, platform),
+                ),
+                (
+                    "pc sound status".to_owned(),
+                    pc_sound_status_rect_on(pane, platform),
+                ),
+            ]);
+        }
         rects
     }
     #[test]
@@ -9139,6 +9335,45 @@ mod tests {
             click_settings(&state, at),
             [SettingsAction::SetEchoCancel(false)]
         );
+
+        // Windows only: "Your PC's sound along with the microphone", with the blocked-isolation
+        // reason on its own line while the setting is on and not mixing.
+        let mut windows = state.clone();
+        windows.platform = Platform::WINDOWS;
+        let pane = shown_pane();
+        let pc_at = pc_sound_toggle_rect_on(pane, Platform::WINDOWS).left_center() + vec2(9.0, 0.0);
+        assert_eq!(
+            click_settings(&windows, pc_at),
+            [SettingsAction::SetPcSoundInMic(true)]
+        );
+        windows.settings.pc_sound_in_mic = true;
+        assert_eq!(
+            click_settings(&windows, pc_at),
+            [SettingsAction::SetPcSoundInMic(false)]
+        );
+        let (_, linux_shapes) = Window::new(ThemeMode::Dark).frame(&state, Vec::new());
+        assert!(
+            !painted(&linux_shapes)
+                .iter()
+                .any(|text| text == PC_SOUND_MIC),
+            "Linux has no such checkbox"
+        );
+        windows.settings.pc_sound_in_mic = true;
+        windows.pc_sound_running = false;
+        windows.pc_sound_trouble = Some(PcSoundTrouble::OldWindows);
+        assert_eq!(
+            windows.pc_sound_status().as_deref(),
+            Some("Not added: this Windows cannot exclude recording programs")
+        );
+        windows.pc_sound_trouble = None;
+        assert_eq!(
+            windows.pc_sound_status(),
+            None,
+            "microphone off or starting"
+        );
+        windows.pc_sound_trouble = Some(PcSoundTrouble::Unknown);
+        windows.pc_sound_running = true;
+        assert_eq!(windows.pc_sound_status(), None, "running");
     }
 
     #[test]
@@ -11827,10 +12062,15 @@ mod tests {
         let status = echo_status_rect_on(pane, Platform::WINDOWS);
         assert!((row.top() - status.bottom()).abs() < 1e-4);
         assert!((row.left() - status.left()).abs() < 1e-4);
+        let pc_status = pc_sound_status_rect_on(pane, Platform::WINDOWS);
+        let pc_toggle = pc_sound_toggle_rect_on(pane, Platform::WINDOWS);
+        assert!((pc_toggle.top() - row.bottom() - microphone_gap(Platform::WINDOWS)).abs() < 1e-4);
+        assert!((pc_status.top() - pc_toggle.bottom()).abs() < 1e-4);
         let on_windows = calibrate_button_rect_on(pane, size, Platform::WINDOWS);
         assert!(
-            (on_windows.top() - row.bottom() - microphone_gap(Platform::WINDOWS)).abs() < 1e-4,
-            "{on_windows:?} {row:?}"
+            (on_windows.top() - pc_status.bottom() - microphone_gap(Platform::WINDOWS)).abs()
+                < 1e-4,
+            "{on_windows:?} {pc_status:?}"
         );
         assert!((on_windows.left() - on_linux.left()).abs() < 1e-4);
         // The combo in the steppers' column, the caption beside it.
@@ -11842,6 +12082,8 @@ mod tests {
         // A platform with no canceller has the button in the checkbox's place.
         let none = Platform {
             echo_cancel: false,
+            echo_reference: false,
+            pc_sound_mic: false,
             ..Platform::WINDOWS
         };
         let in_its_place = calibrate_button_rect_on(pane, size, none);
@@ -11877,6 +12119,11 @@ mod tests {
                 reference,
                 "{platform:?}: {texts:?}"
             );
+            assert_eq!(
+                texts.iter().any(|text| text == PC_SOUND_MIC),
+                platform.pc_sound_mic,
+                "{platform:?}: {texts:?}"
+            );
             assert!(
                 texts.iter().any(|text| text == CALIBRATE_MICROPHONE),
                 "{texts:?}"
@@ -11886,8 +12133,9 @@ mod tests {
 
     #[test]
     fn the_microphones_list_keeps_four_whole_rows_under_the_echo_reference_too() {
-        // The owner's answer of 2026-11-23, «Вернуть четыре строки»: four rows on Windows, under
-        // its «Источник эха» row, as on Linux, for every width a one-line button can have.
+        // The owner's answer of 2026-11-23, «Вернуть четыре строки»: four rows on Windows too,
+        // under its «Источник эха» row and the PC-sound checkbox (1.2), for every width a
+        // one-line button can have.
         let pane = pane_rect(content());
         for platform in [Platform::LINUX, Platform::WINDOWS] {
             for width in [audio::RESET_MIN_WIDTH, audio::RESET_MAX_WIDTH] {
@@ -11895,7 +12143,7 @@ mod tests {
                     calibrate_button_rect_on(pane, vec2(width, audio::RESET_LINE_HEIGHT), platform);
                 let list = input_preference_list_rect_on(pane, button, platform);
                 let fit = list.shrink(microphone::PREFERENCE_INSET).height()
-                    / microphone::PREFERENCE_ROW_HEIGHT;
+                    / microphone_preference_row_height(platform);
                 assert!((fit - 4.0).abs() < 1e-4, "{platform:?}: {fit} rows");
                 assert!(list.bottom() <= pane.bottom() - microphone::BOTTOM_MARGIN + 1e-3);
             }
@@ -11948,50 +12196,62 @@ mod tests {
             input_preference_list_rect(pane, button)
         );
 
-        // Windows: the same grid five points apart, the reference's row under the status line.
+        // Windows: two points apart, a second checkbox and its status line under the echo
+        // reference, rows of the list 30 points tall so four still fit.
         let windows = Platform::WINDOWS;
-        assert!((microphone_gap(windows) - microphone::COMPACT_GAP).abs() < 1e-6);
-        for (index, top) in [(0, 50.0), (1, 85.0), (2, 120.0), (3, 155.0)] {
+        assert!((microphone_gap(windows) - microphone::PC_GAP).abs() < 1e-6);
+        assert!(
+            (microphone_gap(Platform {
+                pc_sound_mic: false,
+                ..Platform::WINDOWS
+            }) - microphone::COMPACT_GAP)
+                .abs()
+                < 1e-6
+        );
+        for (index, top) in [(0, 50.0), (1, 82.0), (2, 114.0), (3, 146.0)] {
             let row = local(pane, microphone_row_rect_on(pane, index, windows));
             assert!((row.min - pos2(20.0, top)).length() < 1e-4, "{row:?}");
             assert!((row.size() - vec2(407.0, 30.0)).length() < 1e-4);
         }
         let at = |rect: Rect| local(pane, rect).min;
-        assert!((at(echo_toggle_rect_on(pane, windows)) - pos2(20.0, 190.0)).length() < 1e-4);
-        assert!((at(echo_status_rect_on(pane, windows)) - pos2(48.0, 220.0)).length() < 1e-4);
-        assert!((at(echo_reference_row_rect(pane)) - pos2(48.0, 240.0)).length() < 1e-4);
+        assert!((at(echo_toggle_rect_on(pane, windows)) - pos2(20.0, 178.0)).length() < 1e-4);
+        assert!((at(echo_status_rect_on(pane, windows)) - pos2(48.0, 208.0)).length() < 1e-4);
+        assert!((at(echo_reference_row_rect(pane)) - pos2(48.0, 226.0)).length() < 1e-4);
+        assert!((at(pc_sound_toggle_rect_on(pane, windows)) - pos2(20.0, 258.0)).length() < 1e-4);
+        assert!((at(pc_sound_status_rect_on(pane, windows)) - pos2(48.0, 282.0)).length() < 1e-4);
         let button = calibrate_button_rect_on(pane, vec2(220.0, 24.0), windows);
         assert!(
-            (at(button) - pos2(20.0, 275.0)).length() < 1e-4,
+            (at(button) - pos2(20.0, 302.0)).length() < 1e-4,
             "{button:?}"
         );
         let record = calibration_record_rect_on(pane, button, windows);
         assert!(
-            (at(record) - pos2(20.0, 304.0)).length() < 1e-4,
+            (at(record) - pos2(20.0, 328.0)).length() < 1e-4,
             "{record:?}"
         );
         let heading = input_preference_title_rect_on(pane, button, windows);
         assert!(
-            (at(heading) - pos2(20.0, 329.0)).length() < 1e-4,
+            (at(heading) - pos2(20.0, 348.0)).length() < 1e-4,
             "{heading:?}"
         );
         let list = local(pane, input_preference_list_rect_on(pane, button, windows));
-        assert!((list.min - pos2(20.0, 353.0)).length() < 1e-4, "{list:?}");
+        assert!((list.min - pos2(20.0, 364.0)).length() < 1e-4, "{list:?}");
         assert!(
-            (list.size() - vec2(397.0, 4.0 * 32.0 + 10.0)).length() < 1e-4,
+            (list.size() - vec2(397.0, 4.0 * 30.0 + 10.0)).length() < 1e-4,
             "{list:?}"
         );
-        // Eight points to spare above the bottom margin.
+        // Five points to spare above the bottom margin.
         assert!(
-            (pane.height() - microphone::BOTTOM_MARGIN - list.bottom() - 8.0).abs() < 1e-3,
+            (pane.height() - microphone::BOTTOM_MARGIN - list.bottom() - 5.0).abs() < 1e-3,
             "{list:?} in {pane:?}"
         );
     }
 
     #[test]
     fn the_fourth_microphone_of_the_windows_list_is_drawn_and_answers_its_arrows() {
-        // Five microphones on Windows: the fourth row is in view, under the «Источник эха» row,
-        // and its arrows move it; the fifth scrolls.
+        // Five microphones on Windows: the fourth row is in view, under the second checkbox and
+        // its status line, and its arrows move it; the fifth scrolls.
+        let row_height = microphone_preference_row_height(Platform::WINDOWS);
         let row = |index: usize| DevicePriority {
             id: format!("{{0.0.1.00000000}}.{{mic-{index}}}"),
             name: format!("Microphone {index}"),
@@ -12010,16 +12270,13 @@ mod tests {
             .shrink(microphone::PREFERENCE_INSET);
         let at = |index: usize| {
             Rect::from_min_size(
-                pos2(
-                    list.left(),
-                    list.top() + index as f32 * microphone::PREFERENCE_ROW_HEIGHT,
-                ),
-                vec2(list.width(), microphone::PREFERENCE_ROW_HEIGHT),
+                pos2(list.left(), list.top() + index as f32 * row_height),
+                vec2(list.width(), row_height),
             )
         };
         assert!(list.contains_rect(at(3)), "{list:?}");
         assert!(!list.contains_rect(at(4)), "the fifth scrolls");
-        assert!(echo_reference_combo_rect(pane).bottom() <= list.top());
+        assert!(pc_sound_status_rect_on(pane, Platform::WINDOWS).bottom() <= list.top());
         assert_eq!(
             click_settings(&state, down_button_rect(at(3), 3, 5).center()),
             [SettingsAction::MoveMicrophoneDown(3)]

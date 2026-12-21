@@ -220,6 +220,7 @@ impl Preview {
             SettingsAction::SetDeEsserMode(v) => settings.deesser_mode = *v,
             SettingsAction::SetDereverb(v) => settings.dereverb = *v,
             SettingsAction::SetEchoCancel(on) => settings.echo_cancel = *on,
+            SettingsAction::SetPcSoundInMic(on) => settings.pc_sound_in_mic = *on,
             SettingsAction::SetPrioritizeNewOutput(on) => settings.prioritize_new_output = *on,
             SettingsAction::SetFollowSystemDefault(on) => settings.follow_system_default = *on,
             SettingsAction::SelectDeviceRow(row) => self.state.selected_device = Some(*row),

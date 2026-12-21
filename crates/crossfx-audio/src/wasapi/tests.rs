@@ -5517,6 +5517,74 @@ fn echo_reports(h: &Harness) -> Vec<(bool, String)> {
         .collect()
 }
 
+/// The PC-sound reports the GUI was told.
+fn pc_sound_reports(h: &Harness) -> Vec<(bool, String)> {
+    h.messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AudioToUi::PcSoundInMic { running, detail } => Some((running, detail)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The PC sound mixed into the microphone: off by default (no field in the plan), switched on it
+/// carries the tap of the output lane (the virtual device programs play into), the stream is
+/// restarted for it, and the report follows the PC-sound thread's state.
+#[test]
+fn pc_sound_setting_is_in_the_microphone_plan_and_its_report_follows() {
+    let (mut h, cable_out) = echo_harness(&StartOptions::default());
+    h.record_from(&cable_out.id);
+    let plan_of = |h: &Harness| {
+        h.engine
+            .lanes
+            .input
+            .stream
+            .as_ref()
+            .and_then(|stream| stream.plan().pc_mix.clone())
+    };
+    assert_eq!(plan_of(&h), None, "off by default");
+    h.send(UiToAudio::SetPcSoundInMic(true));
+    let plan = plan_of(&h).expect("the microphone's stream carries the PC sound");
+    let tap = h
+        .engine
+        .lanes
+        .output
+        .stream
+        .as_ref()
+        .map(|stream| stream.plan().capture.clone())
+        .expect("the output lane runs");
+    assert_eq!(plan.tap, tap, "the virtual device programs play into");
+    assert!(pc_sound_reports(&h).contains(&(false, "starting".to_owned())));
+    // The PC-sound thread says it mixes: the next beat reports it running, once.
+    let stream = h
+        .engine
+        .lanes
+        .input
+        .stream
+        .as_ref()
+        .expect("the microphone's stream");
+    stream
+        .shared()
+        .pc
+        .set_state(crate::pc_mix::PcState::MixingProcess);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(h.engine.pc_sound_report(), (true, String::new()));
+    assert!(pc_sound_reports(&h).contains(&(true, String::new())));
+    // Toggled off: the plan loses it and the stream restarts without it.
+    h.send(UiToAudio::SetPcSoundInMic(false));
+    assert_eq!(plan_of(&h), None);
+    assert_eq!(h.engine.pc_sound_report(), (false, String::new()));
+    // The microphone closes: asked for, reported as not running because it is off.
+    h.send(UiToAudio::SetPcSoundInMic(true));
+    h.stop_recording_from(&cable_out.id);
+    h.tick(RECORDER_LINGER + SUPERVISOR_PERIOD);
+    assert_eq!(
+        h.engine.pc_sound_report(),
+        (false, "microphone_off".to_owned())
+    );
+}
+
 /// Set the state the microphone's stream found its canceller's far end in.
 fn far_state_now(h: &Harness, state: stream::EchoState) {
     if let Some(stream) = h.engine.lanes.input.stream.as_ref() {
