@@ -737,6 +737,14 @@ function Read-MsiFacts([string]$msi) {
     foreach ($row in $actionRows) {
         $targets[[string]$row[0]] = [string]$row[1]
     }
+    # WiX emits the Condition table only when a feature carries condition rows (a build without
+    # the driver feature has none); its absence is an empty table, not an error.
+    $tables = @(Get-MsiRows $msi 'SELECT `Name` FROM `_Tables`')
+    $conditions = if ($tables -contains 'Condition') {
+        (Get-MsiRows $msi 'SELECT `Feature_`, `Level`, `Condition` FROM `Condition`' 3)
+    } else {
+        @()
+    }
     return @{
         Payload = (Get-MsiPayload $msi)
         Features = @(Get-MsiColumn $msi 'SELECT `Feature` FROM `Feature`')
@@ -746,7 +754,7 @@ function Read-MsiFacts([string]$msi) {
         Targets = $targets
         RegLocator = (Get-MsiRows $msi 'SELECT `Signature_`, `Root`, `Key`, `Name`, `Type` FROM `RegLocator`' 5)
         Upgrade = (Get-MsiRows $msi 'SELECT `Attributes`, `ActionProperty` FROM `Upgrade`' 2)
-        Conditions = (Get-MsiRows $msi 'SELECT `Feature_`, `Level`, `Condition` FROM `Condition`' 3)
+        Conditions = $conditions
         InstallUISequence = (Get-MsiRows $msi 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallUISequence`' 3)
         InstallExecuteSequence = (Get-MsiRows $msi 'SELECT `Action`, `Condition`, `Sequence` FROM `InstallExecuteSequence`' 3)
     }
