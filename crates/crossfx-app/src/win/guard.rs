@@ -537,32 +537,56 @@ fn repair_with_settings(who: &str, move_aside: bool) {
         settings.remembered_default_input.clone(),
     ];
     match crossfx_audio::wasapi_guard::repair_after_crash(options, remembered) {
-        Ok(repaired) => log::info!("{who}: {}", repaired_line(repaired)),
+        Ok(repaired) => log::info!("{who}: {}", repaired_line(&repaired)),
         Err(error) => log::warn!("{who}: the defaults cannot be given back: {error}"),
     }
 }
 
 /// What the repair's last line says of what it came to: only what is so (review u-3) — not that
 /// the defaults are given back where nothing was, or where the original FxSound kept it from
-/// reading anything.
-fn repaired_line(repaired: Repaired) -> &'static str {
+/// reading anything. What is still held or raised is named by the endpoint ID its record keeps,
+/// so a disconnected device is not left to "the lines above" that never mention it.
+fn repaired_line(repaired: &Repaired) -> String {
     match repaired {
         Repaired::OriginalRuns => {
-            "the original FxSound runs; its defaults are its own, and nothing was done"
+            "the original FxSound runs; its defaults are its own, and nothing was done".to_owned()
         }
         Repaired::EndpointsUnreadable => {
-            "the audio devices cannot be read; nothing was given back or lowered"
+            "the audio devices cannot be read; nothing was given back or lowered".to_owned()
         }
         Repaired::NothingRecorded => {
             "no default is recorded as claimed and no device as left raised; nothing to repair"
+                .to_owned()
         }
         Repaired::Settled => {
             "the defaults a lane held and the devices left raised are settled; the lines above \
              say which"
+                .to_owned()
         }
-        Repaired::Unsettled => {
-            "the repair is done, but something is still held (a default with nowhere to go back \
-             to, or a device that could not be lowered); the lines above say which"
+        Repaired::Unsettled { defaults, raised } => {
+            let mut still = Vec::new();
+            for (direction, id) in defaults {
+                still.push(format!(
+                    "the {} default is still claimed on {id}",
+                    direction.key()
+                ));
+            }
+            for device in raised {
+                still.push(format!(
+                    "device {} is still recorded as raised (stands at {:.1} dB, heard at {:.1} dB)",
+                    device.id, device.stands_db, device.heard_db
+                ));
+            }
+            if still.is_empty() {
+                "the repair is done, but something is still held (a default with nowhere to go \
+                 back to, or a device that could not be lowered); the lines above say which"
+                    .to_owned()
+            } else {
+                format!(
+                    "the repair is done, but something is still held: {}",
+                    still.join("; ")
+                )
+            }
         }
     }
 }
@@ -726,6 +750,8 @@ pub fn run_uninstalling() -> i32 {
 mod tests {
     use std::sync::Arc;
 
+    use crossfx_audio::wasapi_guard::RaisedDevice;
+    use crossfx_core::DeviceDirection;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
         MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, WM_APP,
@@ -874,9 +900,12 @@ mod tests {
             Repaired::EndpointsUnreadable,
             Repaired::NothingRecorded,
             Repaired::Settled,
-            Repaired::Unsettled,
+            Repaired::Unsettled {
+                defaults: Vec::new(),
+                raised: Vec::new(),
+            },
         ];
-        let lines = all.map(repaired_line);
+        let lines: Vec<String> = all.iter().map(repaired_line).collect();
         for (position, line) in lines.iter().enumerate() {
             assert!(!line.is_empty());
             assert!(
@@ -889,12 +918,36 @@ mod tests {
             Repaired::EndpointsUnreadable,
             Repaired::NothingRecorded,
         ] {
-            let line = repaired_line(nothing_done);
+            let line = repaired_line(&nothing_done);
             assert!(
                 line.contains("nothing") && !line.contains("settled"),
                 "no work is claimed: {line}"
             );
         }
+    }
+
+    /// What the repair left still held or raised is named in its last line, so a disconnected
+    /// device's record is not hidden behind "the lines above say which".
+    #[test]
+    fn an_unsettled_repair_names_each_default_and_device_still_held() {
+        let line = repaired_line(&Repaired::Unsettled {
+            defaults: vec![(DeviceDirection::Output, "{out}".to_owned())],
+            raised: vec![RaisedDevice {
+                id: "{up}".to_owned(),
+                stands_db: 0.0,
+                heard_db: -8.0,
+            }],
+        });
+        assert!(
+            line.contains("the output default is still claimed on {out}"),
+            "{line}"
+        );
+        assert!(
+            line.contains(
+                "device {up} is still recorded as raised (stands at 0.0 dB, heard at -8.0 dB)"
+            ),
+            "{line}"
+        );
     }
 
     #[test]

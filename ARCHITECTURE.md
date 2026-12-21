@@ -700,11 +700,12 @@ Other users and other programs are handled by rules of their own:
   per program in a run, whose click opens the window. CrossFX never stands aside for such a program
   by itself (1.1.5): only the user's "Step aside for …" does, and then for as long as a process of
   that name runs in this session — its pauses change nothing, nor does a real device that goes and
-  comes back; another user's process of that name counts for nothing where CrossFX can read which
-  session it runs in (`ProcessIdToSessionId`, which may be refused without elevation, and a process
-  whose session cannot be read counts as running) — with N8 naming it and "Process in CrossFX
-  again". The lane takes over again,
-  and says so, when the program has closed, or when other programs could be heard on the FxSound
+  comes back; another user's process of that name counts for nothing (`WTSEnumerateProcessesW`
+  gives every process's executable name and session ID without opening it, so an ordinary user's
+  own processes are told from another user's too; a process whose session cannot be read counts as
+  running, as does every one when this process's own session cannot, and an unreadable list ends
+  nothing) — with N8 naming it and "Process in CrossFX again". The lane takes over again, and
+  says so, when the program has closed, or when other programs could be heard on the FxSound
   device (a session's own meter above -60 dB, not a stream merely held open) for four seconds while
   it put nothing on the real device; "Process in CrossFX again" ends it too, without a word, and the
   program is then not asked about until it has closed. A lane switched off or moved off that
@@ -1028,7 +1029,9 @@ the account that started the uninstall, which Windows Installer does not change 
 its own service (not yet checked live). A device that is not listed when the uninstall runs (a
 monitor on HDMI or DisplayPort that is switched off, a USB DAC or a dock that is unplugged) is
 skipped, as `leave_levelled` skips it at any time, and nothing lowers it until CrossFX is installed
-and started again (the record stays).
+and started again (the record stays). The repair's last line in the log names anything it left
+still claimed or still recorded as raised, by the endpoint IDs the records keep, so a device
+skipped that way is named rather than left behind a generic "something is still held".
 
 **The setup program's own choices** are three tasks of `crossfx.iss` in a group of their own,
 "Shortcuts and start-up", above the driver's: `startmenuicon` (ticked), `desktopicon` and

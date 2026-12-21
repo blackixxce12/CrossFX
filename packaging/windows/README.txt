@@ -397,14 +397,14 @@ WHAT IS IN THIS FOLDER
                     licences and copyright notices of the Rust libraries built into crossfx.exe
   README.txt        this file
 
-The setup program and the .msi install CrossFX into Program Files, and only there, for every
-account on the computer; it can be uninstalled from the list of installed apps in Windows Settings.
+The setup program and the .msi install CrossFX into Program Files, and only there, for every account
+on the computer; it can be uninstalled from the list of installed apps in Windows Settings.
 Uninstalling removes the shortcuts, the start-up entry of the account that uninstalls and what
 CrossFX keeps for itself in %LOCALAPPDATA%\CrossFX (the notifications' icon, the crash guard's
 restart mark and logs, the last crash report, the record of the update check, unfinished temporary
-files). It also removes CrossFX's APO registration and its APO files if the effect was ever set
-up. It keeps your settings in %APPDATA%\CrossFX and, in %LOCALAPPDATA%\CrossFX, the files that
-hold your own choices: the browser script's key (browser.toml), the record of the default devices
+files). It also removes CrossFX's APO registration and its APO files if the effect was ever set up.
+It keeps your settings in %APPDATA%\CrossFX and, in %LOCALAPPDATA%\CrossFX, the files that hold your
+own choices: the browser script's key (browser.toml), the record of the default devices
 (claimed-defaults.toml, fxvad-defaults-done.toml) and the record of the levels CrossFX left on the
 FxSound device and on the real devices you levelled (fxsound-level.toml), by which a device left
 raised is lowered at the next start. Before it removes anything, the uninstaller closes CrossFX and
@@ -413,13 +413,12 @@ volume you heard it at; a device whose volume you have changed since is left as 
 is not connected then (a monitor on HDMI or DisplayPort that is switched off, a USB DAC or a dock
 that is unplugged) stays as it is: connect it before you uninstall. The setup program's uninstaller
 reads the files of the account whose rights allowed the uninstall, so with another administrator's
-account it
-lowers nothing; the .msi reads those of the account that started the uninstall. An upgrade keeps
-everything. The setup program asks whether to
-remove the driver as well; the .msi removes it without asking. CrossFX removes the driver only if it
-installed it, and not while the original FxSound is installed; if a program named FxSound.exe is
-running during the uninstall, the FxSound device stays: install CrossFX again and uninstall it
-with that program closed, and it is removed.
+account it lowers nothing; the .msi reads those of the account that started the uninstall. An
+upgrade keeps everything. The setup program asks whether to remove the driver as well; the .msi
+removes it without asking. CrossFX removes the driver only if it installed it, and not while the
+original FxSound is installed; if a program named FxSound.exe is running during the uninstall, the
+FxSound device stays: install CrossFX again and uninstall it with that program closed, and it is
+removed.
 
 The .zip needs no installation: unpack it into a folder of your own, such as one in your user
 folder (%LOCALAPPDATA%\Programs), and run crossfx.exe, keeping the presets folder beside it. Not

@@ -8083,15 +8083,15 @@ fn take_block(data: &mut SinkData, valid: Option<&[u8]>) {
     }
     let now = Instant::now();
     let rate = data.format.rate();
-    let frames = valid.map_or(0, |valid| {
+    let block_frames = valid.map_or(0, |valid| {
         valid.len() / (channels.max(1) * size_of::<f32>())
     });
     // Whether the blocks have come on the beat, each through the chain into the ring, since the
     // sound before this one: the ring holds what the chain made of the silence in between.
     if valid.is_some() {
-        let on_the_beat = data
-            .last_block
-            .is_some_and(|last| kept_running(now.saturating_duration_since(last), frames, rate));
+        let on_the_beat = data.last_block.is_some_and(|last| {
+            kept_running(now.saturating_duration_since(last), block_frames, rate)
+        });
         if !on_the_beat {
             data.ran_since = Some(now);
         }
@@ -8107,7 +8107,7 @@ fn take_block(data: &mut SinkData, valid: Option<&[u8]>) {
     if has_sound
         && valid.is_some()
         && let Some(last) = data.last_sound.replace(now)
-        && woke_after_standing_still(now.saturating_duration_since(last), frames, rate)
+        && woke_after_standing_still(now.saturating_duration_since(last), block_frames, rate)
     {
         keeps_room = data.ran_since.is_some_and(|since| since <= last)
             && !data.fade_next.load(Ordering::Acquire)
@@ -15940,19 +15940,19 @@ mod tests {
             .expect("a test's frames")
     }
 
-    /// `ms` milliseconds ago, as far as the stand-still rule can tell.
-    fn ms_ago(ms: u64) -> Instant {
-        Instant::now()
-            .checked_sub(Duration::from_millis(ms))
-            .expect("this machine runs for over a second")
+    /// `ms` milliseconds ago, as far as the stand-still rule can tell; `None` on a machine that
+    /// has not been up that long yet (a fresh runner), so a test can skip itself.
+    fn ms_ago(ms: u64) -> Option<Instant> {
+        Instant::now().checked_sub(Duration::from_millis(ms))
     }
 
     /// NODE 1 of a pair in the middle of a track: the Hall engaged, 120 blocks of a tone that has died
     /// away by the last, and 56 blocks (300 ms) of digital silence after it, NODE 2 playing a block
     /// after each. The sound is about to come back. The clocks say what the blocks would have taken
     /// on a real stream: the last sound 300 ms ago, the pair running on for 600 ms, its last block
-    /// just now — the test runs the blocks in a few milliseconds.
-    fn pair_ringing_through_a_break(shared: &mut Shared) -> (SinkData, Vec<f32>) {
+    /// just now — the test runs the blocks in a few milliseconds. `None` when the machine has not
+    /// been up for 600 ms yet.
+    fn pair_ringing_through_a_break(shared: &mut Shared) -> Option<(SinkData, Vec<f32>)> {
         let mut data = node_one_at_48_khz(shared);
         let ring = Arc::clone(&data.ring);
         let silence = vec![0_u8; 2 * CUT_BLOCK * size_of::<f32>()];
@@ -15972,16 +15972,18 @@ mod tests {
             data.dsp.as_ref().is_some_and(LaneDsp::room_keeps_tail),
             "the Hall rings through the break"
         );
-        data.last_sound = Some(ms_ago(300));
-        data.ran_since = Some(ms_ago(600));
+        data.last_sound = Some(ms_ago(300)?);
+        data.ran_since = Some(ms_ago(600)?);
         data.last_block = Some(Instant::now());
-        (data, played)
+        Some((data, played))
     }
 
     #[test]
     fn the_sound_after_a_silence_the_pair_ran_on_through_leaves_the_halls_tail_in_the_ring() {
         let mut shared = shared_with_the_hall_for_tests();
-        let (mut data, mut played) = pair_ringing_through_a_break(&mut shared);
+        let Some((mut data, mut played)) = pair_ringing_through_a_break(&mut shared) else {
+            return;
+        };
         let ring = Arc::clone(&data.ring);
         let joined_at = frames_pushed(&data);
 
@@ -16030,21 +16032,21 @@ mod tests {
 
     #[test]
     fn the_ring_is_skipped_as_it_was_where_the_pair_did_not_run_on_or_the_hall_does_not_ring() {
-        let sound_after_the_break = |prepare: fn(&mut SinkData), hall: bool| {
+        fn sound_after_the_break(prepare: impl Fn(&mut SinkData), hall: bool) -> Option<bool> {
             let mut shared = if hall {
                 shared_with_the_hall_for_tests()
             } else {
                 shared_with_dsp_for_tests()
             };
             let (mut data, _) = if hall {
-                pair_ringing_through_a_break(&mut shared)
+                pair_ringing_through_a_break(&mut shared)?
             } else {
                 let mut data = node_one_at_48_khz(&mut shared);
                 for block in 0..8 {
                     take_block(&mut data, Some(&tone_block(block * CUT_BLOCK)));
                 }
-                data.last_sound = Some(ms_ago(300));
-                data.ran_since = Some(ms_ago(600));
+                data.last_sound = Some(ms_ago(300)?);
+                data.ran_since = Some(ms_ago(600)?);
                 data.last_block = Some(Instant::now());
                 (data, Vec::new())
             };
@@ -16053,34 +16055,46 @@ mod tests {
             let stale = data.ring.stale_pending();
             drop(data);
             drain_recycled_dsp(&mut shared);
-            stale
+            Some(stale)
+        }
+        let Some(kept) = sound_after_the_break(|_| {}, true) else {
+            return;
+        };
+        assert!(!kept, "the Hall rings, and the pair ran on: kept");
+        let Some(kept) = sound_after_the_break(|_| {}, false) else {
+            return;
+        };
+        assert!(kept, "without the Hall, as before");
+        let Some(gap) = ms_ago(400) else {
+            return;
+        };
+        let Some(kept) = sound_after_the_break(|data| data.last_block = Some(gap), true) else {
+            return;
         };
         assert!(
-            !sound_after_the_break(|_| {}, true),
-            "the Hall rings, and the pair ran on: kept"
-        );
-        assert!(
-            sound_after_the_break(|_| {}, false),
-            "without the Hall, as before"
-        );
-        assert!(
-            sound_after_the_break(|data| data.last_block = Some(ms_ago(400)), true),
+            kept,
             "a gap of 400 ms between two blocks is a pair that did not run on"
         );
+        let Some(kept) = sound_after_the_break(take_empty_packet, true) else {
+            return;
+        };
+        assert!(kept, "an empty packet fed the chain nothing");
+        let Some(kept) =
+            sound_after_the_break(|data| data.fade_next.store(true, Ordering::Release), true)
+        else {
+            return;
+        };
+        assert!(kept, "a pair told it paused");
+        let Some(kept) = sound_after_the_break(|data| data.volume.request_fade(), true) else {
+            return;
+        };
+        assert!(kept, "another start fades the lane in whole");
+        let Some(kept) = sound_after_the_break(|data| data.ran_since = Some(Instant::now()), true)
+        else {
+            return;
+        };
         assert!(
-            sound_after_the_break(take_empty_packet, true),
-            "an empty packet fed the chain nothing"
-        );
-        assert!(
-            sound_after_the_break(|data| data.fade_next.store(true, Ordering::Release), true),
-            "a pair told it paused"
-        );
-        assert!(
-            sound_after_the_break(|data| data.volume.request_fade(), true),
-            "another start fades the lane in whole"
-        );
-        assert!(
-            sound_after_the_break(|data| data.ran_since = Some(Instant::now()), true),
+            kept,
             "a pair that woke after the last sound did not run through the silence"
         );
     }

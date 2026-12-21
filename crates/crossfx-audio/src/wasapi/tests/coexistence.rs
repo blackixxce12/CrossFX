@@ -915,7 +915,7 @@ fn a_stand_aside_ends_when_its_program_closes_and_the_program_back_is_asked_abou
     h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
     assert_eq!(output_stream(&h), None);
     h.forget();
-    // It closes, but the process list cannot be read: nothing ends on it.
+    // It closes, but the process list cannot be read (WTS enumeration fails): nothing ends on it.
     h.fake().processes_unknown = true;
     h.fake().names.clear();
     h.fake().playing.clear();
@@ -1344,39 +1344,74 @@ fn a_word_to_step_aside_over_the_fight_guard_s_is_kept_until_it_can_be_acted_on(
 }
 
 /// Only this session's processes count as running (review y-4): another user's of the same name —
-/// fast user switching — does not; one whose session cannot be read does, as does every one when
-/// this process's own cannot.
+/// fast user switching — does not; one whose session is unknown does, as does every one when this
+/// process's own session cannot.
 #[test]
 fn only_this_session_s_processes_count_as_running() {
-    let names = ["Sonar.exe".to_owned(), "Wave Link.exe".to_owned()];
-    let processes = [
-        ("sonar.EXE", 10_u32),
-        ("Wave Link.exe", 20),
-        ("other.exe", 30),
+    let names = [
+        "Sonar.exe".to_owned(),
+        "Wave Link.exe".to_owned(),
+        "Krisp.exe".to_owned(),
     ];
-    let sessions = |pid: u32| match pid {
-        10 => Some(2),
-        20 => None,
-        _ => Some(1),
-    };
-    let mut asked = Vec::new();
-    let found = super::super::running_among(&names, processes.iter().copied(), Some(1), |pid| {
-        asked.push(pid);
-        sessions(pid)
-    });
+    let processes = [
+        ("sonar.EXE", Some(2_u32)),
+        ("wave link.EXE", Some(1)),
+        ("Krisp.exe", None),
+        ("other.exe", Some(1)),
+    ];
+    let found = super::super::running_among(&names, processes.iter().copied(), Some(1));
     assert_eq!(
         found,
-        ["Wave Link.exe"],
-        "another session's Sonar does not count"
+        ["Wave Link.exe", "Krisp.exe"],
+        "another session's Sonar does not count; this session's Wave Link and an \
+         unknown-session Krisp do"
     );
-    assert!(
-        !asked.contains(&30),
-        "only a matching name's session is read"
-    );
-    let found = super::super::running_among(&names, processes.iter().copied(), None, sessions);
+    let found = super::super::running_among(&names, processes.iter().copied(), None);
     assert_eq!(
         found, names,
-        "this process's own session unknown: every one counts"
+        "this process's own session unknown: every one counts (fail closed)"
+    );
+}
+
+/// Another session's process of the stand-aside's name keeps nothing up — this user's program
+/// closed — while one whose session cannot be read counts as running (review y-4).
+#[test]
+fn another_sessions_process_does_not_keep_a_stand_aside_and_an_unknown_session_does() {
+    let mut h = harness();
+    h.start();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    // This session's program closes; another session's Sonar.exe still runs.
+    h.fake().sessions.insert(42, Some(2));
+    h.fake().playing.clear();
+    beats(&mut h, 3);
+    h.tick(SUPERVISOR_PERIOD);
+    assert_eq!(
+        aside_ends(&h),
+        [AudioToUi::StepAsideEnded {
+            name: "Sonar.exe".to_owned(),
+            device: fxsound_name(&h),
+            why: AsideEnd::Closed,
+        }]
+    );
+    assert_eq!(output_stream(&h), Some((fxsound().id, speakers().id)));
+
+    // The matching process's session unknown: it counts as running, and nothing ends on it.
+    let mut h = harness();
+    h.start();
+    plays_to_both(&mut h, true);
+    beats(&mut h, 12);
+    h.send(UiToAudio::StepAsideFor("Sonar.exe".to_owned()));
+    assert_eq!(output_stream(&h), None);
+    h.fake().sessions.insert(42, None);
+    h.fake().playing.clear();
+    beats(&mut h, 10);
+    assert_eq!(output_stream(&h), None, "unknown session counts as running");
+    assert!(
+        aside_ends(&h).is_empty(),
+        "nothing ends on what is not known"
     );
 }
 

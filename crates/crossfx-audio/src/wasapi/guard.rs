@@ -14,6 +14,8 @@
 //! in it is what tells the guard there is something to repair; the user's own cable defaults the
 //! record keeps besides are no claim.
 
+use crossfx_core::DeviceDirection;
+
 use super::{AudioError, RepairRun, StartOptions, com, level, original, record};
 use crate::per_direction::PerDirection;
 
@@ -39,9 +41,22 @@ pub fn original_fxsound_running() -> bool {
     original::find(&com::processes()).is_some()
 }
 
+/// A levelled real device the repair did not lower, as its record still has it: standing louder
+/// than it was heard.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RaisedDevice {
+    /// The device's endpoint ID.
+    pub id: String,
+    /// Where the device stands, as CrossFX last set or saw it, in decibels from its full level.
+    pub stands_db: f32,
+    /// How loud it was heard when the output lane last played there, in decibels from its full
+    /// level.
+    pub heard_db: f32,
+}
+
 /// What the start-up repair of the defaults came to ([`repair_after_crash`]): for the line the
 /// guard, or `crossfx.exe --uninstalling`, writes in its log.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Repaired {
     /// The original FxSound runs: its defaults are its own, and nothing was touched.
     OriginalRuns,
@@ -57,8 +72,13 @@ pub enum Repaired {
     Settled,
     /// The record still names an endpoint or a levelled device left up after the repair: a default
     /// with nowhere to go back to yet, or a device that could not be lowered (the engine's own
-    /// lines say which).
-    Unsettled,
+    /// lines say which), each named as the record keeps it.
+    Unsettled {
+        /// Each claimed default still in the record, by its direction and endpoint ID.
+        defaults: Vec<(DeviceDirection, String)>,
+        /// Each levelled device the record still has raised, with the levels kept.
+        raised: Vec<RaisedDevice>,
+    },
 }
 
 /// Run the start-up repair of the defaults once (module docs), with the settings' `options` and
@@ -79,8 +99,97 @@ pub fn repair_after_crash(
             RepairRun::OriginalRuns => Repaired::OriginalRuns,
             RepairRun::EndpointsUnreadable => Repaired::EndpointsUnreadable,
             RepairRun::Went if !held => Repaired::NothingRecorded,
-            RepairRun::Went if record_holds_claims() => Repaired::Unsettled,
+            RepairRun::Went if record_holds_claims() => {
+                let (defaults, raised) = still_held();
+                Repaired::Unsettled { defaults, raised }
+            }
             RepairRun::Went => Repaired::Settled,
         },
     )
+}
+
+/// What the records still say the repair did not settle: each claimed default by its direction
+/// and endpoint ID, and each levelled device still standing louder than it was heard, with the
+/// levels kept.
+fn still_held() -> (Vec<(DeviceDirection, String)>, Vec<RaisedDevice>) {
+    stayed(
+        &record::Record::of_user().read(),
+        &level::LevelFile::of_user().read(),
+    )
+}
+
+/// [`still_held`] from the records read already.
+fn stayed(
+    kept: &record::Kept,
+    levels: &level::Levels,
+) -> (Vec<(DeviceDirection, String)>, Vec<RaisedDevice>) {
+    let defaults = DeviceDirection::ALL
+        .into_iter()
+        .filter_map(|direction| {
+            kept.claimed
+                .get(direction)
+                .clone()
+                .map(|id| (direction, id))
+        })
+        .collect();
+    let raised = levels
+        .levelled
+        .iter()
+        .flat_map(|levelled| &levelled.devices)
+        .filter(|device| device.stands > device.level + level::MOVED)
+        .map(|device| RaisedDevice {
+            id: device.id.clone(),
+            stands_db: device.stands,
+            heard_db: device.level,
+        })
+        .collect();
+    (defaults, raised)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_still_held_names_each_claimed_default_and_each_raised_device() {
+        let kept = record::Kept {
+            claimed: PerDirection {
+                output: Some("{out}".to_owned()),
+                input: None,
+            },
+            users: PerDirection::default(),
+        };
+        let levels = level::Levels {
+            levelled: Some(level::Levelled {
+                devices: vec![
+                    level::Device {
+                        id: "{down}".to_owned(),
+                        level: -8.0,
+                        stands: -8.0,
+                        balance: Vec::new(),
+                    },
+                    level::Device {
+                        id: "{up}".to_owned(),
+                        level: -8.0,
+                        stands: 0.0,
+                        balance: Vec::new(),
+                    },
+                ],
+                sliders: Vec::new(),
+            }),
+            ..level::Levels::default()
+        };
+        assert_eq!(
+            stayed(&kept, &levels),
+            (
+                vec![(DeviceDirection::Output, "{out}".to_owned())],
+                vec![RaisedDevice {
+                    id: "{up}".to_owned(),
+                    stands_db: 0.0,
+                    heard_db: -8.0,
+                }]
+            ),
+            "a default still claimed and a device still raised, but not one already down"
+        );
+    }
 }
