@@ -612,11 +612,11 @@
          - ApoRegister, deferred as LocalSystem through WixQuietExec, runs the helper's register
            verb with the from-installer, run-start/driver-outcome and record-id switches after the
            driver step (deferred execution order: after FxvadOutcomeEnsure), never on uninstall and
-           never on ARM64, Return ignore. With the driver it passes --run-start=[APORUNSTART]: the
-           helper itself reads FxvadOutcome/FxvadOutcomeTime from HKLM\SOFTWARE\CrossFX at deferred
-           execution time when the time is not older than the run start, else not_run (an immediate
-           action could not see the deferred driver step's outcome, SEC-A1). Without the driver it
-           passes --driver-outcome=not_run explicitly;
+           never on ARM64, Return ignore. With the driver it passes the run-start switch with
+           [APORUNSTART]: the helper itself reads FxvadOutcome/FxvadOutcomeTime from
+           HKLM\SOFTWARE\CrossFX at deferred execution time when the time is not older than the run
+           start, else not_run (an immediate action could not see the deferred driver step's
+           outcome, SEC-A1). Without the driver it passes the not-run driver outcome explicitly;
          - ApoRegisterRollback, rollback before it, runs the helper's unhook verb with the
            record-id switch, undoing only what this run added immediately (no restart), never on
            ARM64;
