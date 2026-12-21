@@ -342,14 +342,41 @@ const APO_NEEDS: &str = "CrossFX's setup.exe or .msi";
 const APO_WINDOWS_10: &str = "No, Windows 11 only";
 const APO_UNPROCESSED: &str = "Exclusive sound, some devices";
 const APO_MICROPHONE: &str = "Via a cable, echo cancelled";
+/// The capture APO build's short microphone line (plan 3.2): processed in Windows, or via a cable.
+const APO_MICROPHONE_CAPTURE: &str = "In Windows, or via a cable";
+/// Its long form's three sentences, with the browser example chosen by `BROWSER_RAW`
+/// (`true`/`unknown` name browsers; `false` without the example), the echo reference named by
+/// `REF_ROLE` (`communications` or console/`unknown`), the Voice Clarity note, and the
+/// `CommunicationsOnly` clause appended (selector design 7.3).
+const APO_MICROPHONE_LONG_CABLE: &str = "With a virtual cable installed: through it, with echo \
+                                          cancellation and your choice of \"Echo reference\", \
+                                          as in the other modes.";
+const APO_MICROPHONE_LONG_EFFECT: &str = "Without one, on a microphone without the maker's own \
+                                           effects: CrossFX's microphone effect in Windows' \
+                                           audio engine, with echo cancellation; Windows chooses \
+                                           the echo reference (its default %s device), and \
+                                           Windows' Voice Clarity is likely off on that \
+                                           microphone while the effect is set up there.";
+const APO_MICROPHONE_LONG_RAW_BROWSER: &str = "Apps that open the microphone in RAW mode, such as \
+                                                browsers, get it unprocessed on microphones that \
+                                                support RAW.";
+const APO_MICROPHONE_LONG_RAW: &str = "Apps that open the microphone in RAW mode get it \
+                                        unprocessed on microphones that support RAW.";
+const APO_MICROPHONE_CALLS_ONLY: &str = "CrossFX's effect processes only apps that open the \
+                                         microphone for calls.";
+/// The Details dialog's calls paragraph for the EFX slot (the default): calls are processed too.
+const APO_DETAILS_CALLS: &str = "Calls are processed too. For calls on speakers, turn on \
+                                  CrossFX's microphone processing so its echo cancellation \
+                                  removes the processed sound.";
+const APO_REF_CONSOLE: &str = "console";
+const APO_REF_COMMUNICATIONS: &str = "communications";
 const APO_DEFAULT_DEVICE: &str = "Stays your device";
 const APO_ORIGINAL: &str = "CrossFX pauses while it runs";
 /// Notice A10 (rev 4 R4-D42; §7.9): once per run when APO mode is effective and the
 /// microphone processing is off. The caveat matches what the EFX actually does on an endpoint
 /// with a separate communications mode (Windows' explicit communications stream is pass-through).
-pub const APO_CALLS_NOTICE: &str = "In APO mode calls are processed too, except on devices with a \
-                                     separate communications mode. For calls on speakers, turn on \
-                                     CrossFX's microphone processing.";
+pub const APO_CALLS_NOTICE: &str = "In APO mode calls are processed too. For calls on speakers, \
+                                     turn on CrossFX's microphone processing.";
 
 /// Entry 1's Details dialog, first paragraph: what it is, what it needs, and its limits in this
 /// version. Qualified to what the effect actually processes: applications that play in the
@@ -800,7 +827,13 @@ pub fn value(entry: Entry, line: Line, cables: u8) -> String {
         (Entry::Apo, Line::Windows10) => tr(APO_WINDOWS_10),
         (Entry::Apo, Line::AppPresets) => tr("No"),
         (Entry::Apo, Line::Unprocessed) => tr(APO_UNPROCESSED),
-        (Entry::Apo, Line::Microphone) => tr(APO_MICROPHONE),
+        (Entry::Apo, Line::Microphone) => {
+            if crossfx_core::apo::MIC_APO.shipped() {
+                tr(APO_MICROPHONE_CAPTURE)
+            } else {
+                tr(APO_MICROPHONE)
+            }
+        }
         (Entry::Apo, Line::DefaultDevice) => tr(APO_DEFAULT_DEVICE),
         (Entry::Apo, Line::Original) => tr(APO_ORIGINAL),
         (Entry::Cable, Line::Needs) => tr(CABLE_NEEDS),
@@ -860,6 +893,47 @@ pub fn long_form(entry: Entry, line: Line, cables: u8) -> Option<String> {
         (Entry::FxsoundOther, Line::Original) => Some(tr(DRIVER_OTHER_ORIGINAL_LONG)),
         _ => None,
     }
+}
+
+/// The capture APO build's long microphone sentence for `cables` installed virtual cables, with
+/// `browser_names` (`BROWSER_RAW`), `comms_only` (`CommunicationsOnly`) and
+/// `ref_communications` (`REF_ROLE`) variants (plan 3.2); the Details dialog and tests share it.
+#[must_use]
+pub fn apo_microphone_long_variant(
+    browser_names: bool,
+    comms_only: bool,
+    ref_communications: bool,
+) -> String {
+    let role = if ref_communications {
+        tr(APO_REF_COMMUNICATIONS)
+    } else {
+        tr(APO_REF_CONSOLE)
+    };
+    let args: [&str; 1] = [role.as_str()];
+    let effect = tr_args(APO_MICROPHONE_LONG_EFFECT, &args);
+    let raw = if browser_names {
+        tr(APO_MICROPHONE_LONG_RAW_BROWSER)
+    } else {
+        tr(APO_MICROPHONE_LONG_RAW)
+    };
+    let mut text = format!("{} {} {}", tr(APO_MICROPHONE_LONG_CABLE), effect, raw);
+    if comms_only {
+        text.push(' ');
+        text.push_str(&tr(APO_MICROPHONE_CALLS_ONLY));
+    }
+    text
+}
+
+/// The Details dialog's microphone paragraph for the build's constants (the three sentences of
+/// 7.3: cable, Windows effect with the Voice Clarity note and reference role, RAW apps).
+#[must_use]
+pub fn apo_microphone_details(_cables: u8) -> String {
+    let comms_only = crossfx_core::apo::MIC_APO == crossfx_core::apo::MicApo::CommunicationsOnly;
+    apo_microphone_long_variant(
+        crossfx_core::apo::BROWSER_RAW.names_browsers(),
+        comms_only,
+        crossfx_core::apo::REF_ROLE.names_communications(),
+    )
 }
 
 /// What CrossFX's own driver, entry 3, is on the facts: what entry 4's `no_driver` remedy points to
@@ -1338,7 +1412,10 @@ pub fn details(entry: Entry, pane: &ModesPane) -> ModeDetails {
             blocks.push(plain(tr(APO_DETAILS)));
             blocks.push(plain(tr(APO_DETAILS_SWITCHING)));
             blocks.push(plain(tr(APO_DETAILS_SCOPE)));
-            blocks.push(plain(if pane.microphone_cables() >= 1 {
+            blocks.push(plain(tr(APO_DETAILS_CALLS)));
+            blocks.push(plain(if crossfx_core::apo::MIC_APO.shipped() {
+                apo_microphone_details(pane.microphone_cables())
+            } else if pane.microphone_cables() >= 1 {
                 tr(APO_DETAILS_MICROPHONE)
             } else {
                 tr(APO_DETAILS_MICROPHONE_NO_CABLE)
@@ -1785,7 +1862,7 @@ mod tests {
         assert_eq!(apo(Line::AppPresets), "No");
         assert_eq!(apo(Line::Unprocessed), "Exclusive sound, some devices");
         assert_eq!(apo(Line::DefaultDevice), "Stays your device");
-        assert_eq!(apo(Line::Microphone), "Via a cable, echo cancelled");
+        assert_eq!(apo(Line::Microphone), "In Windows, or via a cable");
         assert_eq!(apo(Line::Original), "CrossFX pauses while it runs");
         // Entry 2's: the cable has presets for applications, one at a time (item 3.6, W7/W8).
         let cable = |line| value(Entry::Cable, line, 0);
@@ -1916,7 +1993,9 @@ mod tests {
         let apo = details(Entry::Apo, &pane_);
         assert_eq!(apo.title, "Audio mode details");
         assert_eq!(apo.heading.as_deref(), Some("APO"));
-        assert_eq!(apo.blocks.len(), 4);
+        // With the capture APO the dialog carries its microphone paragraph as the fifth block:
+        // what the effect is, its switching, scope, calls para and the microphone path.
+        assert_eq!(apo.blocks.len(), 5);
         for block in &apo.blocks {
             assert_eq!(block.caption, None);
         }
@@ -1955,7 +2034,11 @@ mod tests {
         );
         assert_eq!(apo.blocks[2].text, APO_DETAILS_SCOPE);
         assert!(apo.blocks[2].text.contains("RAW") && apo.blocks[2].text.contains("unknown"));
-        assert_eq!(apo.blocks[3].text, APO_DETAILS_MICROPHONE_NO_CABLE);
+        assert_eq!(apo.blocks[3].text, tr(APO_DETAILS_CALLS));
+        assert_eq!(
+            apo.blocks[4].text,
+            apo_microphone_details(pane_.microphone_cables())
+        );
         assert!(!apo.remove_apo, "nothing is registered yet");
         // Entry 2: the six long forms and where spatial sound goes, each under its caption.
         let cable = details(Entry::Cable, &pane_);
@@ -2540,7 +2623,11 @@ mod tests {
     #[test]
     fn apo_calls_notice_and_details_carry_the_efx_limits() {
         assert!(APO_CALLS_NOTICE.contains("CrossFX"));
-        assert!(APO_CALLS_NOTICE.contains("separate communications mode"));
+        assert!(
+            APO_CALLS_NOTICE.contains("calls are processed too")
+                && APO_CALLS_NOTICE.contains("microphone processing"),
+            "{APO_CALLS_NOTICE}"
+        );
         // Busy helper: Details carries apo_busy so its Remove button is disabled.
         let base = ApoFacts {
             shipped: true,

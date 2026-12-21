@@ -84,7 +84,7 @@ while IFS= read -r raw || [[ -n "$raw" ]]; do
     fi
     if [[ $current -lt 0 ]]; then
         case "$key" in
-            schema|default_on|evidence_root) ;;
+            schema|default_on|evidence_root|mic_apo|ref_role|browser_raw) ;;
             *) fail "line $line_no: unknown top-level key $key" ;;
         esac
         [[ -z "${top[$key]+x}" ]] || fail "line $line_no: duplicate key $key"
@@ -107,19 +107,25 @@ while IFS= read -r raw || [[ -n "$raw" ]]; do
     fi
 done < "$record"
 
-for key in schema default_on evidence_root; do
+for key in schema default_on evidence_root mic_apo ref_role browser_raw; do
     [[ -n "${top[$key]+x}" ]] || fail "release-gate.toml has no top-level $key"
 done
 [[ "${top[schema]}" == int:1 ]] || fail "release-gate.toml schema is not 1"
 [[ "${top[default_on]}" == bool:true || "${top[default_on]}" == bool:false ]] || fail "release-gate.toml default_on is not true or false"
+case "${top[mic_apo]}" in string:default|string:communications_only|string:none) ;; *) fail "release-gate.toml mic_apo is not default, communications_only or none" ;; esac
+case "${top[ref_role]}" in string:console|string:communications|string:unknown) ;; *) fail "release-gate.toml ref_role is not console, communications or unknown" ;; esac
+case "${top[browser_raw]}" in string:true|string:false|string:unknown) ;; *) fail "release-gate.toml browser_raw is not true, false or unknown" ;; esac
 default_on=${top[default_on]#bool:}
+mic_apo=${top[mic_apo]#string:}
+ref_role=${top[ref_role]#string:}
+browser_raw=${top[browser_raw]#string:}
 evidence_root=${top[evidence_root]#string:}
 [[ "$evidence_root" == 'crossfx-research\v1.2\e1b' ]] || fail "release-gate.toml evidence_root '$evidence_root' is not the exact crossfx-research\\v1.2\\e1b"
-[[ ${#row_id[@]} -eq 7 ]] || fail "release-gate.toml has ${#row_id[@]} [[check]] rows, not 7"
+[[ ${#row_id[@]} -eq 12 ]] || fail "release-gate.toml has ${#row_id[@]} [[check]] rows, not 12"
 declare -A by_id=()
 declare -A seen=()
-want_ids=("P1'" "P4'" "P5'" "P10'" "P11'" "P12'" L11)
-for ((i = 0; i < 7; i++)); do
+want_ids=("P1'" "P4'" "P5'" "P10'" "P11'" "P12'" L11 M1 M4 M7 M8 M9)
+for ((i = 0; i < 12; i++)); do
     id=${row_id[$i]}
     [[ -n "$id" && -n "${row_result[$i]}" && -n "${row_evidence[$i]}" ]] || fail "release-gate.toml: a [[check]] row lacks id, result or evidence"
     found=0
@@ -161,7 +167,7 @@ done
 for id in "${want_ids[@]}"; do
     [[ -n "${seen[$id]+x}" ]] || fail "release-gate.toml: missing check row $id"
 done
-echo "  ok     release-gate.toml: schema 1, 7 rows, default_on=$default_on"
+echo "  ok     release-gate.toml: schema 1, 12 rows, default_on=$default_on mic_apo=$mic_apo ref_role=$ref_role browser_raw=$browser_raw"
 
 if [[ $schema_only -eq 1 ]]; then
     exit 0
@@ -181,6 +187,12 @@ failures=${row_failures[$p10]}
 [[ $credited -ge 1 ]] || bad "P10' has no credited attempt ($credited credited of $attempts)"
 [[ $credited -le $attempts ]] || bad "P10' credits $credited attempts of $attempts"
 [[ $failures -eq 0 ]] || bad "P10' counted $failures failure(s); none may be counted"
+if [[ "$mic_apo" != none ]]; then
+    for id in M1 M4 M7 M8 M9; do
+        i=${by_id[$id]}
+        [[ "${row_result[$i]}" == passed ]] || bad "$id is ${row_result[$i]}, not passed (capture APO mic_apo = $mic_apo requires M1, M4, M7, M8, M9)"
+    done
+fi
 l11=${row_result[${by_id[L11]}]}
 case "$l11" in
     passed) [[ "$default_on" == true ]] || bad "L11 passed but default_on is false" ;;
@@ -193,6 +205,16 @@ build_default=$(sed -n 's/^pub const APO_DEFAULT_ON: bool = \(true\|false\);$/\1
 [[ -n "$shipped" && -n "$build_default" ]] || bad "crates/crossfx-core/src/apo.rs has no APO_SHIPPED/APO_DEFAULT_ON constants"
 [[ "$shipped" == true ]] || bad "CROSSFX_RELEASE_BUILD=1 refused: APO_SHIPPED is $shipped, but this packaging cannot build a release without the APO files (every x64 installer requires them, R4-D43); a release never omits them silently. Set APO_SHIPPED = true and pass the release gate."
 [[ "$build_default" == "$default_on" ]] || bad "APO_DEFAULT_ON is $build_default but release-gate.toml default_on is $default_on"
+core_apo="$root/crates/crossfx-core/src/apo.rs"
+mic_const=$(sed -n 's/^pub const MIC_APO: MicApo = MicApo::\([A-Za-z]*\);$/\1/p' "$core_apo" | head -1)
+ref_const=$(sed -n 's/^pub const REF_ROLE: RefRole = RefRole::\([A-Za-z]*\);$/\1/p' "$core_apo" | head -1)
+browser_const=$(sed -n 's/^pub const BROWSER_RAW: BrowserRaw = BrowserRaw::\([A-Za-z]*\);$/\1/p' "$core_apo" | head -1)
+case "$mic_const" in Default) mic_const=default ;; CommunicationsOnly) mic_const=communications_only ;; None) mic_const=none ;; *) mic_const= ;; esac
+case "$ref_const" in Console) ref_const=console ;; Communications) ref_const=communications ;; Unknown) ref_const=unknown ;; *) ref_const= ;; esac
+case "$browser_const" in True) browser_const=true ;; False) browser_const=false ;; Unknown) browser_const=unknown ;; *) browser_const= ;; esac
+[[ -n "$mic_const" && "$mic_const" == "$mic_apo" ]] || bad "MIC_APO constant is ${mic_const:-missing} but release-gate.toml mic_apo is $mic_apo"
+[[ -n "$ref_const" && "$ref_const" == "$ref_role" ]] || bad "REF_ROLE constant is ${ref_const:-missing} but release-gate.toml ref_role is $ref_role"
+[[ -n "$browser_const" && "$browser_const" == "$browser_raw" ]] || bad "BROWSER_RAW constant is ${browser_const:-missing} but release-gate.toml browser_raw is $browser_raw"
 if [[ $status -ne 0 ]]; then
     echo "::error::the APO release gate record does not admit this release (R4-D45); nothing was built or published" >&2
     exit 1

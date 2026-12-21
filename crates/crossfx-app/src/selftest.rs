@@ -643,14 +643,52 @@ fn check_apo_registration(
             format!("the registration could not be read (Win32 error {code})"),
         ),
         Some(Ok(registration)) => {
-            if registration.registered() {
-                return Check::ok(
+            if registration.capture_listed_broken() {
+                let mut missing = Vec::new();
+                if !registration.capture_com_class {
+                    missing.push("the capture COM class is missing");
+                }
+                if !registration.capture_audio_engine {
+                    missing.push("the capture AudioEngine entry is missing");
+                }
+                if !registration.capture_dll_present {
+                    missing.push("the capture DLL registration is missing");
+                }
+                if registration.capture_listed_with_context < registration.capture_listed_endpoints
+                {
+                    missing.push("a microphone's context key is missing");
+                }
+                return Check::fail(
                     NAME,
                     format!(
-                        "registered on {} endpoint(s)",
-                        registration.listed_endpoints
+                        "capture effect listed on {} microphone(s) but {}",
+                        registration.capture_listed_endpoints,
+                        missing.join(", ")
                     ),
                 );
+            }
+            if registration.capture_com_without_endpoint() {
+                return Check::fail(
+                    NAME,
+                    "capture COM registration exists but no microphone lists CrossFX's microphone effect",
+                );
+            }
+            if registration.registered() || registration.capture_registered() {
+                let count = if registration.registered() {
+                    registration.listed_endpoints
+                } else {
+                    registration.capture_listed_endpoints
+                };
+                let mut detail = format!("registered on {count} endpoint(s)");
+                if registration.capture_listed_endpoints > 0 {
+                    let names = if registration.capture_names.is_empty() {
+                        "unknown microphone".to_owned()
+                    } else {
+                        registration.capture_names.join(", ")
+                    };
+                    detail.push_str(&format!("; microphone: {names}"));
+                }
+                return Check::ok(NAME, detail);
             }
             if registration.pending_removal {
                 return Check::ok(NAME, "removal pending until Windows restarts");
@@ -2686,7 +2724,7 @@ pub(crate) mod tests {
             state_registered: true,
             ..ApoRegistration::default()
         };
-        let check = check_apo_registration(true, true, Some(Ok(complete)));
+        let check = check_apo_registration(true, true, Some(Ok(complete.clone())));
         assert_eq!(check.status, Status::Ok);
         assert!(
             check.detail.contains("registered on 2 endpoint"),
@@ -2700,6 +2738,80 @@ pub(crate) mod tests {
         assert_eq!(
             check_apo_registration(false, false, None).detail,
             "not probed"
+        );
+        // Capture checks: a listed microphone names the microphone; a broken capture listing or
+        // capture COM without an endpoint fails.
+        let with_capture = ApoRegistration {
+            capture_com_class: true,
+            capture_audio_engine: true,
+            capture_dll_present: true,
+            capture_listed_endpoints: 1,
+            capture_listed_with_context: 1,
+            capture_names: vec!["Microphone (USB Mic)".to_owned()],
+            ..complete
+        };
+        let check = check_apo_registration(true, true, Some(Ok(with_capture.clone())));
+        assert_eq!(check.status, Status::Ok);
+        assert!(
+            check.detail.contains("registered on 2 endpoint")
+                && check.detail.contains("Microphone (USB Mic)"),
+            "{}",
+            check.detail
+        );
+        let broken_capture = ApoRegistration {
+            capture_listed_endpoints: 1,
+            ..ApoRegistration::default()
+        };
+        let check = check_apo_registration(true, true, Some(Ok(broken_capture)));
+        assert_eq!(check.status, Status::Fail);
+        assert!(
+            check
+                .detail
+                .contains("capture effect listed on 1 microphone")
+                && check.detail.contains("capture COM class is missing"),
+            "{}",
+            check.detail
+        );
+        let missing_context = ApoRegistration {
+            capture_listed_endpoints: 1,
+            capture_listed_with_context: 0,
+            ..with_capture
+        };
+        let check = check_apo_registration(true, true, Some(Ok(missing_context)));
+        assert_eq!(check.status, Status::Fail);
+        assert!(
+            check.detail.contains("microphone's context key is missing"),
+            "{}",
+            check.detail
+        );
+        let capture_com_only = ApoRegistration {
+            capture_com_class: true,
+            ..ApoRegistration::default()
+        };
+        let check = check_apo_registration(true, true, Some(Ok(capture_com_only)));
+        assert_eq!(check.status, Status::Fail);
+        assert!(
+            check
+                .detail
+                .contains("no microphone lists CrossFX's microphone effect"),
+            "{}",
+            check.detail
+        );
+        let capture_only = ApoRegistration {
+            capture_com_class: true,
+            capture_audio_engine: true,
+            capture_dll_present: true,
+            capture_listed_endpoints: 1,
+            capture_listed_with_context: 1,
+            capture_names: vec!["USB Mic".to_owned()],
+            ..ApoRegistration::default()
+        };
+        let check = check_apo_registration(true, true, Some(Ok(capture_only)));
+        assert_eq!(check.status, Status::Ok);
+        assert!(
+            check.detail.contains("registered on 1 endpoint") && check.detail.contains("USB Mic"),
+            "{}",
+            check.detail
         );
     }
 

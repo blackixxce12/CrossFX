@@ -22,6 +22,7 @@ use super::words::Words;
 
 /// How long the window waits for the elevated helper's process before reporting a time-out.
 /// The helper's own watchdog ends a run after 120 s; this leaves it its margin.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const APO_HELPER_TIMEOUT: Duration = Duration::from_secs(135);
 
 /// Delay before `remove` starts the helper after the engine was told to disengage, so that the
@@ -78,6 +79,7 @@ impl ApoHelperRequest {
 
     /// The arguments after the helper's path, in deterministic order: no `--dll`, no path, no
     /// CLSID and no key (the helper's command line refuses them all).
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[must_use]
     pub fn arguments(&self) -> Vec<String> {
         let mut args = vec![self.command.verb().to_owned()];
@@ -110,6 +112,7 @@ impl ApoHelperRequest {
     }
 
     /// The arguments joined as `ShellExecuteExW`'s `lpParameters` takes them.
+    #[cfg_attr(not(windows), allow(dead_code))]
     #[must_use]
     pub fn parameters(&self) -> String {
         self.arguments().join(" ")
@@ -150,6 +153,7 @@ pub fn new_record_id() -> String {
 /// How the helper ended, mapped from its exit code (rev 4 R4-D41: 0 changed, 2 nothing to do,
 /// 3 pending removal deferred to after a Windows restart, 10 refused, 11 DLL, 12 journal,
 /// 13 time limit, 20 failed) and from the shell's own errors.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApoHelperResult {
     /// Exit 0: changed.
@@ -182,6 +186,7 @@ impl ApoHelperResult {
 }
 
 /// Map a helper process exit code to its result.
+#[cfg_attr(not(windows), allow(dead_code))]
 #[must_use]
 pub const fn result_from_exit_code(code: i32) -> ApoHelperResult {
     match code {
@@ -272,6 +277,9 @@ impl App {
             return false;
         }
         self.apo_busy = true;
+        // Path E finds its due capture microphone in `HKCU\Software\CrossFX\Mode`: write it
+        // synchronously before the helper starts (plan 2.2).
+        self.note_mode_record();
         let wait_before = (run.command == ApoCommand::Remove).then_some(APO_REMOVE_DISENGAGE_WAIT);
         let spawned = (self.apo_spawn)(run.clone(), request, self.run_apo_helper, wait_before);
         match spawned {
@@ -284,12 +292,14 @@ impl App {
                 log::warn!("the APO helper could not be started on a thread");
                 self.apo_helper = None;
                 self.apo_busy = false;
+                self.apo_completion_pending = false;
                 self.apo_run = None;
                 self.raise_notice(Words::new(modes::apo_missing_notice));
                 self.send(UiToAudio::RefreshApo);
                 if run.command == ApoCommand::Remove && run.restore_engine_mode {
                     self.send(UiToAudio::SetAudioMode(self.settings.audio_mode.clone()));
                 }
+                self.note_mode_record();
                 false
             }
         }
@@ -359,6 +369,7 @@ impl App {
                 // `apo_suspended` is never left behind.
                 self.apo_helper = None;
                 self.apo_busy = false;
+                self.apo_completion_pending = false;
                 let run = self.apo_run.take();
                 self.raise_notice(Words::new(|| modes::apo_failed_notice(1)));
                 self.send(UiToAudio::RefreshApo);
@@ -368,11 +379,18 @@ impl App {
                 {
                     self.send(UiToAudio::SetAudioMode(self.settings.audio_mode.clone()));
                 }
+                self.note_mode_record();
                 return true;
             }
         };
         self.apo_helper = None;
         self.apo_busy = false;
+        let completing = finished.result.succeeded()
+            && matches!(
+                finished.run.command,
+                ApoCommand::Register | ApoCommand::Repair
+            );
+        self.apo_completion_pending = completing;
         self.apo_run = None;
         self.refresh_apo_record();
         log::info!(
@@ -426,6 +444,13 @@ impl App {
         }
         self.note_audio_mode();
         self.note_apo();
+        if !completing {
+            // Every failed/cancelled/disconnected run recomputes the paper record now: a stale
+            // due written before the UAC prompt must not leave the capture-removal task armed for
+            // a microphone that was never registered. A successful register/repair keeps it
+            // until `adopt_audio_mode` or the new capture snapshot resolves the new state.
+            self.note_mode_record();
+        }
         true
     }
 }
@@ -472,6 +497,41 @@ pub fn run_helper_for(persist: bool) -> fn(ApoHelperRequest) -> ApoHelperResult 
 
 fn fake_helper(_request: ApoHelperRequest) -> ApoHelperResult {
     ApoHelperResult::Missing
+}
+
+/// The capture-removal task waker a real run uses; a no-op in tests (no process is spawned).
+#[must_use]
+pub fn wake_capture_for(persist: bool) -> fn() {
+    #[cfg(windows)]
+    {
+        if persist {
+            crate::win::apo_state::wake_capture_removal
+        } else {
+            no_wake
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = persist;
+        no_wake
+    }
+}
+
+fn no_wake() {}
+
+/// The calibration wizard's capture-hold acknowledgement arrived: let the wizard decide and
+/// carry out its commands (a failure releases the hold once; a confirmation lets it measure).
+pub(super) fn capture_apo_hold_heard(
+    app: &mut App,
+    token: u64,
+    outcome: crossfx_core::apo::CaptureApoHoldOutcome,
+) {
+    let Some(mut wizard) = app.calibration.take() else {
+        return;
+    };
+    let commands = wizard.hold_outcome(token, outcome, std::time::Instant::now());
+    app.calibration = Some(wizard);
+    app.carry_out_calibration(commands);
 }
 
 /// Run the elevated helper as the user's administrator token and wait for it, bounded by

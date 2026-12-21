@@ -463,6 +463,19 @@ impl LaneDsp {
         }
     }
 
+    /// Read the input lane's newest parameter snapshot without applying it, for the capture APO
+    /// blob writer while the input lane has no stream (capture APO path). Drains the idle event
+    /// queue so it cannot fill. `None` for the output lane.
+    #[cfg(windows)]
+    pub(crate) fn read_input_snapshot(&mut self) -> Option<InputDspParams> {
+        let Self::Input(dsp) = self else {
+            return None;
+        };
+        let params = *dsp.params.read();
+        while dsp.events.try_recv().is_ok() {}
+        Some(params)
+    }
+
     /// Read the output lane's newest parameter snapshot and drain its event queue into `on_event`,
     /// without applying either to the chain. Main loop / control thread only, and only while no
     /// stream holds this DSP (in APO mode the output lane has no stream): the APO blob writer

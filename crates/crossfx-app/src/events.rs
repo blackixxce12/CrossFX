@@ -45,6 +45,9 @@ use crate::tray::TrayState;
 pub const EVENT_VERSION: u32 = 1;
 
 /// One thing that happened in the running instance.
+// The `Apo` event carries the whole status object inline (sent on changes only); boxing it
+// would allocate on every status event.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppEvent {
     /// The whole `--status --json` document. Sent once, first, to every new subscriber.

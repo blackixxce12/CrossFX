@@ -46,6 +46,7 @@
 //! ([`Lane`]) to every call, which is what lets the tests script a whole run from a table of
 //! meter readings.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossfx_core::i18n::{tr, tr_args};
@@ -218,6 +219,8 @@ pub struct Lane<'a> {
     pub playing: bool,
     /// The noise suppression the settings pin, whatever the preset says.
     pub pinned_denoise: Option<DenoiseLevel>,
+    /// The capture APO path facts (`None` outside that path).
+    pub capture_apo: Option<CaptureApo>,
 }
 
 impl Lane<'_> {
@@ -236,13 +239,38 @@ impl Lane<'_> {
     }
 }
 
+/// The capture APO ("CrossFX microphone") path facts the wizard needs (plan 3.2): whether the
+/// resolved microphone path is the capture APO, and whether the selected microphone supports RAW
+/// processing (`None` when unknown -> treated as not RAW, so the blob is disengaged first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CaptureApo {
+    /// The microphone path is the capture APO (no cable installed).
+    pub active: bool,
+    /// `RawProcessingSupported` of the selected microphone.
+    pub raw_supported: Option<bool>,
+}
+
 /// What the host has to do for the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     /// Send `UiToAudio::KeepInputAwake`.
     KeepInputAwake(bool),
+    /// Send `UiToAudio::CaptureMeasurement(bool)` (capture APO path only): `true` while this
+    /// wizard run wants the capture-only measurement stream, `false` when the run ends
+    /// (analysing, failure, Cancel). Deliberately separate from `KeepInputAwake`: the meters'
+    /// keep-awake must never open the microphone in the capture APO path.
+    CaptureMeasurement(bool),
     /// Send `DspEvent::ResetCaptureStats` to the input lane.
     ResetCaptureStats,
+    /// Send `UiToAudio::HoldCaptureApo { token, hold }` (capture APO path only): `hold = true`
+    /// disengages the capture blob and waits for a fresh non-processing acknowledgement with a
+    /// new lock counter; `hold = false` releases the hold so the blob engages again once.
+    HoldCaptureApo {
+        /// The wizard's run token.
+        token: u64,
+        /// `true` to disengage and hold; `false` to release.
+        hold: bool,
+    },
 }
 
 /// Why a run failed.
@@ -260,6 +288,12 @@ pub enum Failure {
     NoSpeech,
     /// The lane moved to another microphone, or lost its microphone, in the middle of a run.
     MicrophoneChanged,
+    /// The capture APO's disengage acknowledgement stayed `Processing` with the old lock
+    /// counter: another program holds the microphone graph (plan 3.2).
+    MicrophoneInUse,
+    /// No fresh acknowledgement with a new lock counter arrived within the bound: the wizard
+    /// never measures in doubt.
+    CouldNotConfirmUnprocessed,
 }
 
 impl Failure {
@@ -272,6 +306,12 @@ impl Failure {
             Self::NoSignal => "The microphone delivered no signal.",
             Self::NoSpeech => "No speech was heard. Speak closer to the microphone.",
             Self::MicrophoneChanged => "The microphone changed during the measurement.",
+            Self::MicrophoneInUse => {
+                "Another program is using the microphone. Close it and try again."
+            }
+            Self::CouldNotConfirmUnprocessed => {
+                "CrossFX could not confirm that the microphone's sound is unprocessed. Try again."
+            }
         })
     }
 }
@@ -677,7 +717,19 @@ pub fn signed_db(db: f32) -> String {
     }
 }
 
-/// The name of the voice preset a calibration of `description` writes: `Calibrated — <device>`.
+/// Process-wide unique capture-hold token: never repeats across wizard opens or retries (the
+/// previous wizard's hold may still be winding down when a new one opens).
+fn unique_hold_token() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let token = NEXT.fetch_add(1, Ordering::Relaxed);
+        if token != 0 {
+            return token;
+        }
+    }
+}
+
+/// The name of the voice preset a calibration of `description` writes: `Calibrated - <device>`.
 ///
 /// Held to what a typed name may be — no character the name editor filters out, no control
 /// characters, at most [`crate::app::MAX_PRESET_NAME_CHARS`] characters and
@@ -785,6 +837,8 @@ pub struct CalibrationState {
     level_db: f32,
     /// A `KeepInputAwake(true)` is outstanding.
     awake: bool,
+    /// A `CaptureMeasurement(true)` is outstanding for this run.
+    capture_measuring: bool,
     silence: Option<Reading>,
     speech: Option<Reading>,
     loud: Option<Reading>,
@@ -800,6 +854,16 @@ pub struct CalibrationState {
     pinned_denoise: Option<DenoiseLevel>,
     result: Option<Calibration>,
     failure: Option<Failure>,
+    /// The capture APO hold: the token of the outstanding hold (`None` outside the capture path
+    /// or after release) and whether its confirmation arrived.
+    hold_token: Option<u64>,
+    hold_confirmed: bool,
+    /// The capture path is active for this run and captures RAW (no disengage hold).
+    capture_raw: bool,
+    /// This run is in the capture APO path (for the failure/release decisions).
+    capture_active: bool,
+    /// The live capture APO path facts as of the last look at the lane.
+    capture_apo: Option<CaptureApo>,
 }
 
 impl CalibrationState {
@@ -813,6 +877,7 @@ impl CalibrationState {
             can_measure: lane.microphone.is_some(),
             level_db: f32::NEG_INFINITY,
             awake: false,
+            capture_measuring: false,
             silence: None,
             speech: None,
             loud: None,
@@ -824,6 +889,11 @@ impl CalibrationState {
             pinned_denoise: None,
             result: None,
             failure: None,
+            hold_token: None,
+            hold_confirmed: false,
+            capture_raw: false,
+            capture_active: false,
+            capture_apo: lane.capture_apo,
         }
     }
 
@@ -908,13 +978,91 @@ impl CalibrationState {
         self.played = false;
         self.result = None;
         self.failure = None;
+        self.hold_token = None;
+        self.hold_confirmed = false;
         self.enter(Stage::Waking, now);
         let mut commands = Vec::new();
         if !self.awake {
             self.awake = true;
             commands.push(Command::KeepInputAwake(true));
         }
+        // Capture APO path: RAW bypasses the effect, so the blob stays engaged. Otherwise the
+        // blob is disengaged first and the wizard waits for the acknowledgement with a new lock
+        // counter before measuring (plan 3.2, the P6-style bound).
+        self.capture_active = false;
+        self.capture_raw = false;
+        self.capture_measuring = false;
+        if let Some(capture) = self.capture_apo
+            && capture.active
+        {
+            self.capture_active = true;
+            self.capture_measuring = true;
+            commands.push(Command::CaptureMeasurement(true));
+            if capture.raw_supported == Some(true) {
+                self.capture_raw = true;
+            } else {
+                let token = unique_hold_token();
+                self.hold_token = Some(token);
+                self.hold_confirmed = false;
+                commands.push(Command::HoldCaptureApo { token, hold: true });
+            }
+        }
         commands
+    }
+
+    /// The engine answered the calibration hold of `token` with `outcome` (plan 3.2). Returns
+    /// the commands to carry out: a failure releases the hold once; a confirmation lets the
+    /// waking continue; `Pending` waits; an external `Released` fails the wizard promptly so a
+    /// vanished hold never measures a processed microphone.
+    pub fn hold_outcome(
+        &mut self,
+        token: u64,
+        outcome: crossfx_core::apo::CaptureApoHoldOutcome,
+        now: Instant,
+    ) -> Vec<Command> {
+        use crossfx_core::apo::CaptureApoHoldOutcome as Outcome;
+        if self.hold_token != Some(token) || matches!(self.stage, Stage::Intro | Stage::Result) {
+            return Vec::new();
+        }
+        match outcome {
+            Outcome::Pending => Vec::new(),
+            Outcome::Released => {
+                // The engine released the hold early (microphone path change, power off, sleep,
+                // the measurement failed to open while waking, ...): fail promptly instead of
+                // waiting the full timeout, whether the hold was confirmed yet or not. Leaving
+                // the wizard running after its hold vanished would measure a re-engaged (processed)
+                // signal.
+                if !matches!(self.stage, Stage::Intro | Stage::Result | Stage::Failed) {
+                    return self.fail(Failure::CouldNotConfirmUnprocessed);
+                }
+                Vec::new()
+            }
+            Outcome::Confirmed => {
+                if self.hold_confirmed || !matches!(self.stage, Stage::Waking) {
+                    return Vec::new();
+                }
+                self.hold_confirmed = true;
+                self.since = now;
+                Vec::new()
+            }
+            Outcome::MicrophoneInUse => {
+                if matches!(self.stage, Stage::Waking) {
+                    let failure = if self.hold_confirmed {
+                        Failure::MicrophoneChanged
+                    } else {
+                        Failure::MicrophoneInUse
+                    };
+                    return self.fail(failure);
+                }
+                Vec::new()
+            }
+            Outcome::CouldNotConfirm => {
+                if matches!(self.stage, Stage::Waking) && !self.hold_confirmed {
+                    return self.fail(Failure::CouldNotConfirmUnprocessed);
+                }
+                Vec::new()
+            }
+        }
     }
 
     /// Leave the wizard, whatever it was doing: let go of the microphone if it is held.
@@ -926,6 +1074,7 @@ impl CalibrationState {
     /// phase is over or something went wrong.
     pub fn tick(&mut self, now: Instant, lane: &Lane<'_>) -> Vec<Command> {
         self.can_measure = lane.microphone.is_some();
+        self.capture_apo = lane.capture_apo;
         self.level_db = if lane.processing && lane.microphone.is_some() {
             lane.meters.input_rms_db
         } else {
@@ -952,6 +1101,12 @@ impl CalibrationState {
             }
             Stage::Result => Vec::new(),
             Stage::Waking => {
+                if self.hold_token.is_some() && !self.hold_confirmed {
+                    if elapsed >= WAKE_TIMEOUT {
+                        return self.fail(Failure::CouldNotConfirmUnprocessed);
+                    }
+                    return Vec::new();
+                }
                 if lane.processing
                     && let Some(microphone) = lane.microphone()
                 {
@@ -1044,6 +1199,9 @@ impl CalibrationState {
                 self.loud = Some(reading);
                 self.channels = lane.channels.max(1);
                 self.capture = lane.capture;
+                if self.capture_active {
+                    self.capture.raw = Some(self.capture_raw);
+                }
                 self.pinned_denoise = lane.pinned_denoise;
                 self.enter(Stage::Analysing, now);
                 // Nothing more to listen to.
@@ -1097,13 +1255,22 @@ impl CalibrationState {
         self.release()
     }
 
-    /// The `KeepInputAwake(false)` that pairs an outstanding `true`, once.
+    /// The `KeepInputAwake(false)` that pairs an outstanding `true`, once, the
+    /// `CaptureMeasurement(false)` that closes the wizard's capture-only stream, and the capture
+    /// hold's release (`HoldCaptureApo { token, hold: false }`) that re-engages the blob once -
+    /// on the end of the measurement, on every failure and on Cancel.
     fn release(&mut self) -> Vec<Command> {
+        let mut commands = Vec::new();
         if std::mem::take(&mut self.awake) {
-            vec![Command::KeepInputAwake(false)]
-        } else {
-            Vec::new()
+            commands.push(Command::KeepInputAwake(false));
         }
+        if std::mem::take(&mut self.capture_measuring) {
+            commands.push(Command::CaptureMeasurement(false));
+        }
+        if let Some(token) = self.hold_token.take() {
+            commands.push(Command::HoldCaptureApo { token, hold: false });
+        }
+        commands
     }
 
     /// What the wizard draws at `now`.
@@ -1193,6 +1360,7 @@ mod tests {
             meters,
             playing: false,
             pinned_denoise: None,
+            capture_apo: None,
         }
     }
 
@@ -1753,7 +1921,9 @@ mod tests {
             .map(|command| match command {
                 Command::KeepInputAwake(true) => 1,
                 Command::KeepInputAwake(false) => -1,
+                Command::CaptureMeasurement(_) => 0,
                 Command::ResetCaptureStats => 0,
+                Command::HoldCaptureApo { .. } => 0,
             })
             .sum()
     }
@@ -2615,5 +2785,301 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod capture_hold_tests {
+    use super::*;
+    use crossfx_core::apo::CaptureApoHoldOutcome as Outcome;
+
+    fn at(t0: Instant, seconds: f32) -> Instant {
+        t0 + Duration::from_secs_f32(seconds)
+    }
+
+    fn counted(seconds: f32, rms_db: f32, peak_db: f32, clipped: u64, floor_db: f32) -> Meters {
+        let frames = (seconds * 48_000.0) as u64;
+        Meters {
+            capture_frames: frames,
+            capture_sum_squares: 10_f64.powf(f64::from(rms_db) / 10.0) * frames as f64,
+            capture_peak: 10_f32.powf(peak_db / 20.0),
+            capture_clipped: clipped,
+            capture_floor_db: floor_db,
+            noise_floor_db: floor_db,
+            input_rms_db: rms_db,
+            ..Meters::default()
+        }
+    }
+
+    fn quiet_room() -> Meters {
+        counted(3.0, -55.0, -40.0, 0, -57.0)
+    }
+
+    fn talking() -> Meters {
+        counted(5.0, -28.0, -8.0, 0, -56.0)
+    }
+
+    fn shouting() -> Meters {
+        counted(2.0, -16.0, -2.0, 0, -56.0)
+    }
+
+    fn capture_lane<'a>(
+        microphone: Option<(&'a str, &'a str)>,
+        meters: &'a Meters,
+        raw_supported: Option<bool>,
+    ) -> Lane<'a> {
+        Lane {
+            microphone,
+            bluetooth: false,
+            kind: MicrophoneKind::Unknown,
+            capture: Capture::default(),
+            processing: true,
+            channels: 1,
+            meters,
+            playing: false,
+            pinned_denoise: None,
+            capture_apo: Some(CaptureApo {
+                active: true,
+                raw_supported,
+            }),
+        }
+    }
+
+    fn hold_commands(commands: &[Command]) -> Vec<(u64, bool)> {
+        commands
+            .iter()
+            .filter_map(|command| match command {
+                Command::HoldCaptureApo { token, hold } => Some((*token, *hold)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn start_token(commands: &[Command]) -> u64 {
+        hold_commands(commands)
+            .into_iter()
+            .find_map(|(token, hold)| hold.then_some(token))
+            .expect("a hold command")
+    }
+
+    #[test]
+    fn raw_capture_holds_nothing_and_keeps_the_blob_engaged() {
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let lane = capture_lane(Some(("mic", "Mic")), &idle, Some(true));
+        let mut wizard = CalibrationState::open(&lane, t0);
+        let started = wizard.start(t0);
+        assert_eq!(
+            started,
+            vec![
+                Command::KeepInputAwake(true),
+                Command::CaptureMeasurement(true)
+            ]
+        );
+        assert_eq!(
+            wizard.cancel(),
+            vec![
+                Command::KeepInputAwake(false),
+                Command::CaptureMeasurement(false)
+            ]
+        );
+    }
+
+    #[test]
+    fn non_raw_capture_waits_for_the_new_lock_ack_and_releases_once() {
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let lane = capture_lane(Some(("mic", "Mic")), &idle, Some(false));
+        let mut wizard = CalibrationState::open(&lane, t0);
+        let started = wizard.start(t0);
+        let token = start_token(&started);
+        assert_eq!(
+            started,
+            vec![
+                Command::KeepInputAwake(true),
+                Command::CaptureMeasurement(true),
+                Command::HoldCaptureApo { token, hold: true }
+            ]
+        );
+        // Nothing is measured before the acknowledgement, even if the lane would process.
+        let sounding = counted(0.5, -40.0, -20.0, 0, -50.0);
+        let lane_sounding = capture_lane(Some(("mic", "Mic")), &sounding, Some(false));
+        assert!(wizard.tick(t0, &lane_sounding).is_empty());
+        assert_eq!(wizard.hold_outcome(token, Outcome::Pending, t0), []);
+        assert_eq!(
+            wizard.hold_outcome(token.wrapping_add(1000), Outcome::Confirmed, t0),
+            []
+        );
+        assert_eq!(wizard.hold_outcome(token, Outcome::Confirmed, t0), []);
+        // Now the wake completes and each phase resets its counters.
+        let entered = wizard.tick(t0, &lane_sounding);
+        assert_eq!(entered, vec![Command::ResetCaptureStats]);
+        let mut commands = Vec::new();
+        commands.extend(wizard.tick(
+            at(t0, 3.0),
+            &capture_lane(Some(("mic", "Mic")), &quiet_room(), Some(false)),
+        ));
+        commands.extend(wizard.tick(
+            at(t0, 8.0),
+            &capture_lane(Some(("mic", "Mic")), &talking(), Some(false)),
+        ));
+        commands.extend(wizard.tick(
+            at(t0, 10.0),
+            &capture_lane(Some(("mic", "Mic")), &shouting(), Some(false)),
+        ));
+        assert_eq!(
+            hold_commands(&commands),
+            vec![(token, false)],
+            "the hold is released exactly once at the end"
+        );
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| **command == Command::CaptureMeasurement(false))
+                .count(),
+            1,
+            "the capture measurement stream is released exactly once at the end"
+        );
+        assert_eq!(wizard.phase(), CalibrationPhase::Analysing);
+        wizard.tick(
+            at(t0, 10.5),
+            &capture_lane(Some(("mic", "Mic")), &shouting(), Some(false)),
+        );
+        assert_eq!(wizard.phase(), CalibrationPhase::Result);
+        let result = wizard.result().expect("result");
+        assert_eq!(result.capture.raw, Some(false));
+        assert!(wizard.cancel().is_empty(), "nothing more is released");
+    }
+
+    #[test]
+    fn capture_hold_failures_stop_with_their_texts_and_release_the_hold_once() {
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let lane = capture_lane(Some(("mic", "Mic")), &idle, Some(false));
+        for (outcome, failure, text) in [
+            (
+                Outcome::MicrophoneInUse,
+                Failure::MicrophoneInUse,
+                "Another program is using the microphone. Close it and try again.",
+            ),
+            (
+                Outcome::CouldNotConfirm,
+                Failure::CouldNotConfirmUnprocessed,
+                "CrossFX could not confirm that the microphone's sound is unprocessed. Try again.",
+            ),
+            (
+                Outcome::Released,
+                Failure::CouldNotConfirmUnprocessed,
+                "CrossFX could not confirm that the microphone's sound is unprocessed. Try again.",
+            ),
+        ] {
+            let mut wizard = CalibrationState::open(&lane, t0);
+            let started = wizard.start(t0);
+            let token = start_token(&started);
+            let commands = wizard.hold_outcome(token, outcome, at(t0, 1.0));
+            assert_eq!(
+                hold_commands(&commands),
+                vec![(token, false)],
+                "the hold is released once on the failure"
+            );
+            assert_eq!(
+                commands,
+                vec![
+                    Command::KeepInputAwake(false),
+                    Command::CaptureMeasurement(false),
+                    Command::HoldCaptureApo { token, hold: false }
+                ]
+            );
+            assert_eq!(wizard.phase(), CalibrationPhase::Failed);
+            assert_eq!(wizard.failure(), Some(failure));
+            assert_eq!(failure.text(), text);
+            // A late outcome after the failure does nothing more.
+            assert!(wizard.hold_outcome(token, outcome, at(t0, 1.5)).is_empty());
+            assert!(wizard.cancel().is_empty());
+            // Retry gets a fresh token.
+            let restarted = wizard.start(at(t0, 2.0));
+            let retry_token = start_token(&restarted);
+            assert_ne!(retry_token, token, "a retry starts a new hold token");
+            assert_eq!(
+                hold_commands(&restarted),
+                vec![(retry_token, true)],
+                "a retry starts a new hold token"
+            );
+        }
+    }
+
+    #[test]
+    fn cancelling_during_the_hold_releases_keep_awake_and_the_hold_once() {
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let lane = capture_lane(Some(("mic", "Mic")), &idle, None);
+        let mut wizard = CalibrationState::open(&lane, t0);
+        let started = wizard.start(t0);
+        let token = start_token(&started);
+        let commands = wizard.cancel();
+        assert_eq!(
+            commands,
+            vec![
+                Command::KeepInputAwake(false),
+                Command::CaptureMeasurement(false),
+                Command::HoldCaptureApo { token, hold: false }
+            ]
+        );
+        assert!(wizard.cancel().is_empty(), "released exactly once");
+        assert!(
+            wizard
+                .hold_outcome(token, Outcome::Confirmed, at(t0, 1.0))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_missing_ack_within_the_wake_timeout_fails_could_not_confirm() {
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let lane = capture_lane(Some(("mic", "Mic")), &idle, Some(false));
+        let mut wizard = CalibrationState::open(&lane, t0);
+        let started = wizard.start(t0);
+        let token = start_token(&started);
+        let commands = wizard.tick(at(t0, 5.0), &lane);
+        assert_eq!(hold_commands(&commands), vec![(token, false)]);
+        assert_eq!(wizard.failure(), Some(Failure::CouldNotConfirmUnprocessed));
+    }
+
+    #[test]
+    fn a_released_hold_after_confirmation_fails_instead_of_measuring_processed_audio() {
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let lane = capture_lane(Some(("mic", "Mic")), &idle, Some(false));
+        let mut wizard = CalibrationState::open(&lane, t0);
+        let started = wizard.start(t0);
+        let token = start_token(&started);
+        assert!(
+            wizard
+                .hold_outcome(token, Outcome::Confirmed, at(t0, 0.5))
+                .is_empty()
+        );
+        // Once confirmed, the engine can still release the hold early (path change, power off,
+        // refresh): the wizard must stop instead of measuring a re-engaged signal.
+        let commands = wizard.hold_outcome(token, Outcome::Released, at(t0, 1.0));
+        assert_eq!(hold_commands(&commands), vec![(token, false)]);
+        assert_eq!(wizard.phase(), CalibrationPhase::Failed);
+        assert_eq!(wizard.failure(), Some(Failure::CouldNotConfirmUnprocessed));
+        assert!(wizard.cancel().is_empty(), "released exactly once");
+    }
+
+    #[test]
+    fn two_wizard_sessions_never_reuse_a_hold_token() {
+        let t0 = Instant::now();
+        let idle = Meters::default();
+        let lane = capture_lane(Some(("mic", "Mic")), &idle, Some(false));
+        let mut first = CalibrationState::open(&lane, t0);
+        let first_started = first.start(t0);
+        let first_token = start_token(&first_started);
+        drop(first);
+        let mut second = CalibrationState::open(&lane, t0);
+        let second_started = second.start(t0);
+        let second_token = start_token(&second_started);
+        assert_ne!(first_token, second_token);
     }
 }

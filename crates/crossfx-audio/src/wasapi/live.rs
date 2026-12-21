@@ -265,6 +265,8 @@ fn a_lane_s_stream_runs_from_the_virtual_device_to_a_real_one_in_silence_and_sto
         generation: 1,
         echo: None,
         pc_mix: None,
+        capture_only: false,
+        raw_override: None,
     };
     // Silent twice over, whatever plays into the virtual device meanwhile: the engine's mute, from
     // the first sample, and a volume of nothing after the chain. Nothing else is ever rendered.

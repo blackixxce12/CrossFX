@@ -77,6 +77,11 @@ pub enum Command {
     /// uninstaller-created pending removal schedules the fixed file cleanup after this process
     /// exits.
     Finalize,
+    /// Hidden SYSTEM task verb (`CrossFX Engine Repair`, design rev 4 §6.4 / W12): takes no
+    /// arguments and is never advertised in the usage text. Reads the console user's
+    /// `mic_apo_due` once and removes capture APO registrations that are no longer due (at most
+    /// one registered); never adds, never restarts audio, never touches foreign values.
+    TaskC,
 }
 
 impl Command {
@@ -90,6 +95,7 @@ impl Command {
                 | Self::Remove { .. }
                 | Self::Unhook { .. }
                 | Self::Finalize
+                | Self::TaskC
         )
     }
 
@@ -105,6 +111,7 @@ impl Command {
             Self::Unhook { .. } => "unhook",
             Self::Version => "--version",
             Self::Finalize => "finalize",
+            Self::TaskC => "task-c",
         }
     }
 }
@@ -221,7 +228,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "plan" | "status" => &["--json"],
         "register" => &["--from-installer", "--restart-audio", "--no-restart"],
         "repair" | "remove" | "unhook" => &["--restart-audio", "--no-restart"],
-        "finalize" => &[],
+        "finalize" | "task-c" => &[],
         other => return Err(format!("unknown verb {other:?}")),
     };
     let allowed_values: &[&str] = match verb.as_str() {
@@ -327,6 +334,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             no_restart,
         }),
         "finalize" => Ok(Command::Finalize),
+        "task-c" => Ok(Command::TaskC),
         other => Err(format!("unknown verb {other:?}")),
     }
 }

@@ -22,6 +22,7 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod capture;
 pub mod cli;
 pub mod decide;
 pub mod engine;
@@ -150,6 +151,17 @@ fn run(command: Command, os: &mut win::WindowsOs) -> ExitCode {
             ExitCode::from(report.exit.code())
         }
         mutating => {
+            if matches!(mutating, Command::TaskC) {
+                let deadline = Deadline::starting_now(engine::RUN_LIMIT);
+                let watchdog = Watchdog::arm(engine::RUN_LIMIT + WATCHDOG_MARGIN, || {
+                    win::emergency_line(WATCHDOG_LINE);
+                    win::terminate_now(u32::from(Exit::TimeLimit.code()));
+                });
+                let report = engine::task_c(os, &deadline);
+                watchdog.disarm();
+                print(&report.lines);
+                return ExitCode::from(report.exit.code());
+            }
             let Some(options) = options_of(&mutating) else {
                 eprintln!("crossfx-apo-setup: unexpected command");
                 return ExitCode::from(Exit::Refused.code());

@@ -130,6 +130,105 @@ impl App {
         self.apo_status.as_ref()
     }
 
+    /// The latest live capture APO ("CrossFX microphone") snapshot, for `apo.microphone`, the
+    /// watch key, the selector and the microphone pane.
+    #[must_use]
+    pub(crate) fn apo_microphone_snapshot(
+        &self,
+    ) -> Option<&crossfx_core::apo::ApoMicrophoneSnapshot> {
+        self.apo_microphone.as_ref()
+    }
+
+    /// The selected microphone endpoint the capture APO is due on (`mic_apo_due`, plan 2.2):
+    /// the bare braced endpoint GUID (helper canonical), or the empty string when it is known not
+    /// due. `None` means the engine has not reported any capture snapshot yet (startup ordering,
+    /// before the first `ApoMicrophone`): the caller must preserve the stored record and never
+    /// clear a registration on that race.
+    #[must_use]
+    pub fn mic_apo_due(&self) -> Option<String> {
+        if !crossfx_core::apo::MIC_APO.shipped() || !self.settings.input_enabled {
+            return Some(String::new());
+        }
+        let snapshot = self.apo_microphone.as_ref()?;
+        let setting_up = self.apo_busy || self.apo_completion_pending;
+        let eligible_due = snapshot.path == "apo"
+            || (snapshot.path == "none"
+                && (matches!(
+                    snapshot.state.as_str(),
+                    "not_set_up" | "not_registered" | "restart_pending"
+                ) || (setting_up && snapshot.state == "lane_mode")));
+        if !eligible_due {
+            return Some(String::new());
+        }
+        let Some(endpoint) = snapshot.endpoint.as_deref().filter(|id| !id.is_empty()) else {
+            return Some(String::new());
+        };
+        let effective_apo = self
+            .audio_mode
+            .as_ref()
+            .and_then(|resolution| resolution.effective)
+            == Some(Entry::Apo);
+        if !(effective_apo || self.apo_busy || self.apo_completion_pending) {
+            return Some(String::new());
+        }
+        Some(crossfx_core::apo::canonical_endpoint_guid(endpoint).unwrap_or_default())
+    }
+
+    /// Whether this copy's host and install can use the capture APO at all (resolution facts:
+    /// build ships it, Windows 11, native x64, installed copy, Smart App Control not enforcing).
+    /// No "before resolution assume true" fallback: without facts nothing is promised.
+    #[must_use]
+    pub fn capture_apo_system_supported(&self) -> bool {
+        if !crossfx_core::apo::MIC_APO.shipped() {
+            return false;
+        }
+        self.audio_mode.as_ref().is_some_and(|resolution| {
+            let apo = resolution.facts.apo;
+            apo.shipped && apo.windows_11 && !apo.arm64 && apo.installed && !apo.smart_app_control
+        })
+    }
+
+    /// Whether this copy can use the capture APO on the selected microphone: system support plus
+    /// a selected microphone that is eligible for it (path `apo`, or its setup states
+    /// `not_set_up`/`not_registered`/`restart_pending`). Vendor effects/ineligible microphones,
+    /// Windows 10/ARM64/SAC/portable copies get false so the virtual-cable remedy stays.
+    #[must_use]
+    pub fn capture_apo_supported(&self) -> bool {
+        if !self.capture_apo_system_supported() {
+            return false;
+        }
+        let Some(snapshot) = self.apo_microphone.as_ref() else {
+            return false;
+        };
+        snapshot.path == "apo"
+            || (snapshot.path == "none"
+                && matches!(
+                    snapshot.state.as_str(),
+                    "not_set_up" | "not_registered" | "restart_pending" | "not_loaded"
+                ))
+    }
+
+    /// Whether a microphone may be picked without a virtual cable: the host supports the capture
+    /// APO, APO mode is chosen/effective (including set-up) and the engine has reported the
+    /// capture snapshot. Otherwise the list stays greyed and offers VB-CABLE.
+    #[must_use]
+    pub fn capture_microphone_pickable(&self) -> bool {
+        self.capture_apo_system_supported()
+            && self.capture_microphone_mode()
+            && self.apo_microphone.is_some()
+    }
+
+    /// Whether the capture APO path is the microphone's resolved path or APO mode is chosen for
+    /// it: Settings > Microphone allows picking a microphone without a cable in that case.
+    #[must_use]
+    pub fn capture_microphone_mode(&self) -> bool {
+        self.settings.audio_mode == AudioMode::Apo
+            || self
+                .audio_mode
+                .as_ref()
+                .is_some_and(|resolution| resolution.effective == Some(Entry::Apo))
+    }
+
     /// What the helper's `EngineState` record said for the status: `registered_by` and
     /// `pending_removal`.
     #[must_use]
@@ -142,23 +241,56 @@ impl App {
         self.note(|published, app| published.apo(app.apo_watch_key(), app.apo_status()));
     }
 
+    /// A successful helper completion keeps `mic_apo_due` through the hand-over race. Clear
+    /// that pending hold only once the new state actually confirms: a non-APO effective
+    /// resolution ends it, while an APO-effective resolution must wait until the capture
+    /// snapshot has moved off the stale pre-setup `lane_mode` (otherwise `mic_apo_due` would
+    /// momentarily become empty and wake task C to remove the fresh registration).
+    pub(super) fn clear_apo_completion_when_resolved(&mut self) {
+        if !self.apo_completion_pending {
+            return;
+        }
+        let effective_apo = self
+            .audio_mode
+            .as_ref()
+            .and_then(|resolution| resolution.effective)
+            == Some(Entry::Apo);
+        if !effective_apo {
+            self.apo_completion_pending = false;
+            return;
+        }
+        let stale_lane_mode = self
+            .apo_microphone
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.path == "none" && snapshot.state == "lane_mode");
+        if !stale_lane_mode {
+            self.apo_completion_pending = false;
+        }
+    }
+
     /// Keep the paper record `HKCU\Software\CrossFX\Mode` (Windows) up to date with the saved
-    /// choice and the effective entry; best-effort, a test's writer keeps it in memory.
+    /// choice, the effective entry and `mic_apo_due`; best-effort, a test's writer keeps it in
+    /// memory. A change of `mic_apo_due` wakes the hidden capture-removal task best-effort.
     pub(super) fn note_mode_record(&mut self) {
         if !PLATFORM.audio_modes {
             return;
         }
         let mode = self.settings.audio_mode.key().to_owned();
-        if let Some(resolution) = &self.audio_mode {
+        let due = self.mic_apo_due();
+        let changed = if let Some(resolution) = &self.audio_mode {
             self.mode_record.update(
                 &mode,
                 resolution.effective,
                 super::mode_record::now_filetime(),
-            );
+                due.as_deref(),
+            )
         } else {
             // Before the engine has resolved: mirror the saved choice only (never write
             // effective="" ahead of the first resolution).
-            self.mode_record.mirror_choice(&mode);
+            self.mode_record.mirror_choice(&mode, due.as_deref())
+        };
+        if changed {
+            (self.wake_capture_task)();
         }
     }
 
@@ -216,6 +348,7 @@ impl App {
         if let Some(engine) = &self.engine {
             engine.send(UiToAudio::SetAudioMode(mode));
         }
+        self.refresh_microphone_cable();
     }
 
     /// What `--audio-mode=<mode>` adds on stderr, without failing: on Linux that sound modes are
@@ -239,6 +372,7 @@ impl App {
         let n7_now = n7_of(&resolution);
         let before = self.audio_mode.replace(resolution.clone());
         self.note_driver_offer_state(&resolution, latch_before);
+        self.clear_apo_completion_when_resolved();
         if first {
             self.decide_a9();
         }
@@ -267,6 +401,7 @@ impl App {
         // The status's `registered_by`/`pending_removal` come from the helper's record; the
         // paper `Mode` record follows every resolution change (rev 4 R4-D42).
         self.refresh_apo_record();
+        self.refresh_microphone_cable();
         self.note_mode_record();
         self.maybe_apo_calls_notice();
         self.note_audio_mode();

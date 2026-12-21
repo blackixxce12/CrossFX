@@ -297,7 +297,7 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-apo-setup/src/os.rs",
         Rule::Forbidden,
-        2,
+        4,
         "doc comments naming the render endpoint registry path the helper reads",
     ),
     (
@@ -309,29 +309,46 @@ const ALLOWED: &[(&str, Rule, usize, &str)] = &[
     (
         "crates/crossfx-apo-setup/src/win.rs",
         Rule::Forbidden,
-        1,
+        2,
         "the render endpoint registry root the helper scans read-only (R4-D41)",
     ),
     (
         "crates/crossfx-apo-setup/src/win.rs",
         Rule::Place,
-        11,
-        "the read-only check that %ProgramFiles%\\FxSound LLC exists (D18), and the helper's own \
+        17,
+        "the read-only check that %ProgramFiles%\\FxSound LLC exists (D18), the helper's own \
          fixed one-time CrossFXApoFinalize startup task scheduled with schtasks.exe from System32 \
-         (/SC ONSTART /RU SYSTEM, action only the compiled-in helper `finalize`; never FxSound's \
-         task or any path from the command line)",
+         (/SC ONSTART /RU SYSTEM, action only the compiled-in helper `finalize`), and the \
+         `CrossFX Engine Repair` task's delete/query with schtasks.exe (the task itself is \
+         registered through Task Scheduler COM/XML with a fixed action; never FxSound's task or \
+         any path from the command line)",
+    ),
+    (
+        "crates/crossfx-core/src/apo.rs",
+        Rule::Forbidden,
+        1,
+        "a doc comment naming the capture endpoint registry path the helper and engine read \
+         (never write) to evaluate capture APO eligibility",
     ),
     (
         "crates/crossfx-app/src/win/apo_state.rs",
         Rule::Forbidden,
-        2,
-        "the app reads the render endpoint list to probe the APO registration (registry read only)",
+        4,
+        "the app reads the render and capture endpoint lists to probe the APO registrations \
+         (registry read only)",
     ),
     (
         "crates/crossfx-app/tests/windows_installers.rs",
         Rule::Place,
         1,
         "a test that the installers name none of the original's keys",
+    ),
+    (
+        "crates/crossfx-audio/src/wasapi/apo.rs",
+        Rule::Forbidden,
+        2,
+        "a doc comment and the capture endpoint registry root the engine reads (never writes) \
+         to evaluate capture APO eligibility and removal",
     ),
     (
         "crates/crossfx-audio/src/wasapi/com.rs",

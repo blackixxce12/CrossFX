@@ -33,7 +33,7 @@ use crossfx_ui::{
         OverwriteChoice, PresetsAction,
     },
     modes::E3_DRIVER,
-    state::{EqSolo, MICROPHONE_NEEDS_CABLE, NoticeLink, PresetEntry, VB_CABLE_PAGE},
+    state::{EqSolo, NoticeLink, PresetEntry, VB_CABLE_PAGE},
 };
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -770,6 +770,13 @@ pub struct App {
     /// The latest live APO status from the engine (`AudioToUi::ApoStatus`, rev 4 R4-D42):
     /// `--status --json`'s `heartbeat`/`fresh`, `--watch`'s `apo` event and the selector's pane.
     apo_status: Option<crossfx_core::apo::ApoStatusSnapshot>,
+    /// The latest live capture APO ("CrossFX microphone") status from the engine
+    /// (`AudioToUi::ApoMicrophone`, plan 3.2): `--status`'s `apo.microphone`, `--watch`, the
+    /// selector, the microphone pane and the `mic_apo_due` record.
+    apo_microphone: Option<crossfx_core::apo::ApoMicrophoneSnapshot>,
+    /// Wakes the hidden SYSTEM capture-removal task best-effort when `mic_apo_due` changed; a
+    /// no-op in tests and off Windows.
+    wake_capture_task: fn(),
     /// What `EngineState` says for the status: `registered_by` and `pending_removal`.
     apo_record: apo::ApoRecordInfo,
     /// Reads `EngineState`'s record (a test's seam never touches the registry).
@@ -784,6 +791,10 @@ pub struct App {
     apo_run: Option<apo::ApoRun>,
     /// The elevated helper is running: every APO action is disabled.
     apo_busy: bool,
+    /// A successful register/repair just finished: keep `mic_apo_due` until the engine's next
+    /// resolution or capture snapshot arrives, so the stale pre-setup resolution cannot clear
+    /// the registration the helper just wrote.
+    apo_completion_pending: bool,
     /// Notice A10 was already raised this run (once per run, APO effective with microphone
     /// processing off).
     apo_calls_notified: bool,
@@ -872,7 +883,9 @@ impl App {
                 hide_tooltips: settings.hide_help_tooltips,
                 windows_parity: settings.windows_parity.offered_or_below(),
                 microphone_hidden: settings.microphone_hidden(crossfx_core::PLATFORM),
-                microphone_needs_cable: cable_missing,
+                microphone_needs_cable: cable_missing
+                    && !(crossfx_core::apo::MIC_APO.shipped()
+                        && settings.audio_mode == crossfx_core::AudioMode::Apo),
                 pc_sound_on: settings.pc_sound_in_mic,
                 ..UiState::default()
             },
@@ -967,6 +980,8 @@ impl App {
             driver: driver::DriverSurface::default(),
             driver_setup: driver_setup::DriverTools::new(persist),
             apo_status: None,
+            apo_microphone: None,
+            wake_capture_task: apo::wake_capture_for(persist),
             apo_record: apo::ApoRecordInfo::default(),
             read_apo_record: apo::read_record_for(persist),
             run_apo_helper: apo::run_helper_for(persist),
@@ -974,6 +989,7 @@ impl App {
             apo_spawn: apo::spawn_apo_helper,
             apo_run: None,
             apo_busy: false,
+            apo_completion_pending: false,
             apo_calls_notified: false,
             mode_record: mode_record::ModeRecordWriter::new_loaded(persist && cfg!(windows)),
         };
@@ -1376,8 +1392,11 @@ impl App {
                     self.read_cables();
                 }
                 let no_input = crossfx_audio::AudioError::NoVirtualInputDevice.to_string();
+                let supported = self.capture_apo_supported();
                 let text = if self.cable_missing && message == no_input {
-                    Words::new(|| tr(MICROPHONE_NEEDS_CABLE))
+                    Words::new(move || {
+                        crossfx_ui::dialogs::settings::microphone_needs_cable_notice(supported)
+                    })
                 } else {
                     let message = message.clone();
                     Words::new(move || engine_error_notice(&message))
@@ -1389,8 +1408,9 @@ impl App {
                 }
                 self.raise_notice(text);
                 // Nothing to work through, and no cable to stand on: the notice links to VB-CABLE's
-                // page.
-                if needs_cable && self.cable_missing {
+                // page only when the capture APO wording wasn't used (supported means the notice
+                // points at APO mode and VB-CABLE has no link there).
+                if needs_cable && self.cable_missing && !supported {
                     self.state.notice_link = Some(NoticeLink::VbCable);
                 }
             }
@@ -1501,6 +1521,21 @@ impl App {
             AudioToUi::ApoStatus(snapshot) => {
                 self.apo_status = Some(snapshot);
                 self.note_apo();
+            }
+            // The capture APO's live status (Windows; plan 3.2): kept for `--status --json`'s
+            // `apo.microphone`, `--watch`, the selector, the microphone pane and the
+            // `mic_apo_due` record; a change of the due microphone wakes the removal task.
+            AudioToUi::ApoMicrophone(snapshot) => {
+                if self.apo_microphone != snapshot {
+                    self.apo_microphone = snapshot;
+                    self.clear_apo_completion_when_resolved();
+                    self.refresh_microphone_cable();
+                    self.note_mode_record();
+                    self.note_apo();
+                }
+            }
+            AudioToUi::CaptureApoHold { token, outcome } => {
+                apo::capture_apo_hold_heard(self, token, outcome);
             }
             // A probable other processor of the FxSound device (Windows; the driver design §4.7):
             // notice N10 with its "Step aside" button, which sends `UiToAudio::StepAsideFor` and
@@ -1667,9 +1702,12 @@ impl App {
                 self.attached[lane_index(direction)].as_deref(),
                 self.requested_device[lane_index(direction)].as_deref(),
             );
-            // Without a cable no microphone can be on: the list says Off, and the saved choice is
-            // left for when there is one.
-            let off = direction == DeviceDirection::Input && self.cable_missing;
+            // Without a cable no microphone can be on, unless the capture APO path in APO mode
+            // processes it: then the list says Off only outside APO mode, and the saved choice
+            // is left for when there is a cable.
+            let off = direction == DeviceDirection::Input
+                && self.cable_missing
+                && !self.capture_microphone_pickable();
             let selection = selection.filter(|_| !off);
             self.state.set_selection(direction, selection);
             let unlisted = (selection.is_none() && !off)
@@ -1687,11 +1725,26 @@ impl App {
             return;
         }
         self.cable_missing = missing;
-        self.state.microphone_needs_cable = missing;
+        self.state.microphone_needs_cable = missing && !self.capture_microphone_pickable();
         self.tray_stale = true;
         self.show_lane_selections();
         if !missing {
-            self.take_down_the_notice(&Words::new(|| tr(MICROPHONE_NEEDS_CABLE)));
+            for supported in [false, true] {
+                self.take_down_the_notice(&Words::new(move || {
+                    crossfx_ui::dialogs::settings::microphone_needs_cable_notice(supported)
+                }));
+            }
+        }
+    }
+
+    /// Refresh the no-cable flag and the lane selections after the sound mode or cable state
+    /// changed: APO mode with the capture APO lets the microphone be picked without a cable.
+    pub(super) fn refresh_microphone_cable(&mut self) {
+        let needs = self.cable_missing && !self.capture_microphone_pickable();
+        if self.state.microphone_needs_cable != needs {
+            self.state.microphone_needs_cable = needs;
+            self.tray_stale = true;
+            self.show_lane_selections();
         }
     }
 
@@ -1702,10 +1755,14 @@ impl App {
         self.cable_missing
     }
 
-    /// Say why no microphone can be picked, with the way to a cable.
+    /// Say why no microphone can be picked, with the way to a cable: where the capture APO is
+    /// supported the notice prefers APO mode, with no VB-CABLE button.
     fn say_microphone_needs_cable(&mut self) {
-        self.raise_notice(Words::new(|| tr(MICROPHONE_NEEDS_CABLE)));
-        self.state.notice_link = Some(NoticeLink::VbCable);
+        let supported = self.capture_apo_supported();
+        self.raise_notice(Words::new(move || {
+            crossfx_ui::dialogs::settings::microphone_needs_cable_notice(supported)
+        }));
+        self.state.notice_link = (!supported).then_some(NoticeLink::VbCable);
         self.keep_the_notice_longer();
     }
 
@@ -3358,7 +3415,10 @@ impl App {
             log::info!("the microphone is hidden; no microphone selected");
             return;
         }
-        if lane == DeviceDirection::Input && self.microphone_needs_cable_now() {
+        if lane == DeviceDirection::Input
+            && self.microphone_needs_cable_now()
+            && !self.capture_microphone_pickable()
+        {
             self.say_microphone_needs_cable();
             return;
         }
@@ -4073,6 +4133,8 @@ impl App {
             driver: driver::DriverSurface::default(),
             driver_setup: driver_setup::DriverTools::new(false),
             apo_status: None,
+            apo_microphone: None,
+            wake_capture_task: apo::wake_capture_for(false),
             apo_record: apo::ApoRecordInfo::default(),
             read_apo_record: apo::no_apo_record,
             run_apo_helper: apo::run_helper_for(false),
@@ -4080,6 +4142,7 @@ impl App {
             apo_spawn: apo::spawn_apo_helper,
             apo_run: None,
             apo_busy: false,
+            apo_completion_pending: false,
             apo_calls_notified: false,
             mode_record: mode_record::ModeRecordWriter::new(false),
         };
@@ -4588,7 +4651,7 @@ impl App {
             language: i18n::current(),
             windows_parity: self.windows_parity(),
             microphone_hidden: hidden,
-            microphone_needs_cable: self.cable_missing,
+            microphone_needs_cable: self.cable_missing && !self.capture_microphone_pickable(),
             speed: self.tray_speed(),
             trouble: self.tray_trouble(),
             // Whichever lane the window edits: the rule's preset heard with its application
@@ -6934,6 +6997,8 @@ impl App {
     /// through [`App::handle_settings`].
     pub fn refresh_settings_state(&self, state: &mut SettingsState) {
         state.cable_missing = self.cable_missing;
+        state.capture_microphone = self.apo_microphone_snapshot().cloned();
+        state.capture_apo_supported = self.capture_apo_supported();
         state.hotkeys = self.hotkey_pane();
         state.updates = self.updates_pane();
         state.diagnostics = self.diagnostics_pane();
@@ -6983,7 +7048,10 @@ impl App {
         // so the pane's copy follows; it decides nothing in 1.1.
         state.settings.windows_microphone = self.settings.windows_microphone;
         state.input_processing = self.state.input_active;
-        state.has_microphone = self.microphone_description().is_some();
+        state.has_microphone = self.microphone_description().is_some()
+            || self
+                .apo_microphone_snapshot()
+                .is_some_and(|snapshot| snapshot.path == "apo" && snapshot.endpoint.is_some());
         state.calibrated_another_microphone = self.calibrated_another_microphone();
         state.capture_changed = self.capture_changed();
         state.own_calibrated_preset = self.own_calibrated_preset();
@@ -7064,7 +7132,7 @@ impl App {
     #[must_use]
     pub fn microphone_description(&self) -> Option<&str> {
         let attached = self.attached(DeviceDirection::Input)?;
-        if self.cable_missing {
+        if self.cable_missing && !self.capture_microphone_pickable() {
             return None;
         }
         self.state
@@ -7090,6 +7158,13 @@ impl App {
             })
         });
         let facts = device.and_then(|device| self.facts_of(&device.name));
+        let capture_apo = self
+            .apo_microphone_snapshot()
+            .filter(|snapshot| snapshot.path == "apo")
+            .map(|snapshot| calibration::CaptureApo {
+                active: true,
+                raw_supported: snapshot.raw_supported,
+            });
         Lane {
             microphone: device.map(|device| (device.name.as_str(), device.description.as_str())),
             bluetooth: facts.is_some_and(|facts| facts.bluetooth),
@@ -7109,6 +7184,7 @@ impl App {
             meters,
             playing,
             pinned_denoise: self.settings.noise_suppression.level(),
+            capture_apo,
         }
     }
 
@@ -7271,10 +7347,16 @@ impl App {
                     self.wizard_holds_microphone = awake;
                     self.hold_microphone_as_needed();
                 }
+                CalibrationCommand::CaptureMeasurement(on) => {
+                    self.send(UiToAudio::CaptureMeasurement(on));
+                }
                 CalibrationCommand::ResetCaptureStats => {
                     if let Some(engine) = &self.engine {
                         engine.send_event(DeviceDirection::Input, DspEvent::ResetCaptureStats);
                     }
+                }
+                CalibrationCommand::HoldCaptureApo { token, hold } => {
+                    self.send(UiToAudio::HoldCaptureApo { token, hold });
                 }
             }
         }
@@ -14234,6 +14316,53 @@ mod tests {
     }
 
     #[test]
+    fn capture_wizard_requests_its_own_measurement_signal_not_meter_keep_awake() {
+        let (mut app, engine, _dir, t0) = calibrating(IN);
+        app.apo_microphone = Some(crossfx_core::apo::ApoMicrophoneSnapshot {
+            path: "apo".to_owned(),
+            state: "engaged".to_owned(),
+            raw_supported: Some(true),
+            ..crossfx_core::apo::ApoMicrophoneSnapshot::default()
+        });
+        if app.state.view != ViewMode::Pro {
+            app.handle(&[UiAction::ToggleView]);
+        }
+        app.set_window_shown(true);
+        let sent = engine.take_sent();
+        assert_eq!(awake_requests(&sent), [true], "the meters hold the input");
+        assert!(
+            !sent
+                .iter()
+                .any(|message| matches!(message, UiToAudio::CaptureMeasurement(_))),
+            "viewing the meters never asks for the capture measurement stream"
+        );
+
+        assert!(app.open_calibration());
+        app.calibration_action_at(CalibrationAction::Start, t0);
+        let sent = engine.take_sent();
+        assert!(
+            sent.contains(&UiToAudio::CaptureMeasurement(true)),
+            "the wizard asks for the capture-only stream separately: {sent:?}"
+        );
+        assert_eq!(
+            awake_requests(&sent),
+            NONE,
+            "the meters already hold KeepInputAwake"
+        );
+        app.calibration_action_at(CalibrationAction::Cancel, t0);
+        let sent = engine.take_sent();
+        assert!(
+            sent.contains(&UiToAudio::CaptureMeasurement(false)),
+            "cancelling closes the capture-only stream: {sent:?}"
+        );
+        assert_eq!(
+            awake_requests(&sent),
+            NONE,
+            "the meters are still in sight, so KeepInputAwake stays held"
+        );
+    }
+
+    #[test]
     fn a_run_holds_the_microphone_resets_the_input_lane_on_each_phase_and_lets_go_after_the_last() {
         let (mut app, engine, _dir, t0) = calibrating(OUT);
         assert!(app.open_calibration());
@@ -17490,7 +17619,15 @@ mod tests {
         assert_eq!(app.microphone_description(), None, "nothing to calibrate");
         assert!(app.state.selection(OUT).is_some());
 
-        let sentence = crossfx_ui::state::MICROPHONE_NEEDS_CABLE;
+        // Without a resolution and capture snapshot the APO is not known to be usable here, so
+        // the notice keeps the VB-CABLE wording and link; the APO wording is checked with the
+        // supported facts in app::modes::tests.
+        let sentence = crossfx_ui::dialogs::settings::microphone_needs_cable_notice(false);
+        assert_eq!(sentence, crossfx_ui::state::MICROPHONE_NEEDS_CABLE);
+        assert_eq!(
+            crossfx_ui::dialogs::settings::microphone_needs_cable_notice(true),
+            crossfx_ui::dialogs::settings::MICROPHONE_NEEDS_CABLE_APO
+        );
         let _ = engine.take_sent();
         let pick = crate::tray::TrayCommand::SelectDevice {
             direction: IN,
@@ -17507,7 +17644,11 @@ mod tests {
                     app.handle_settings(&SettingsAction::MicrophoneNeedsCable, &mut pane);
                 }
             }
-            assert_eq!(app.state.notification.as_deref(), Some(sentence), "{way}");
+            assert_eq!(
+                app.state.notification.as_deref(),
+                Some(sentence.as_str()),
+                "{way}"
+            );
             assert_eq!(app.state.notice_link, Some(NoticeLink::VbCable), "{way}");
         }
         // The command line answers, and runs nothing else of its line.

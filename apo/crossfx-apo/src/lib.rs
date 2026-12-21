@@ -29,6 +29,8 @@
 #![allow(clippy::missing_safety_doc)]
 #![allow(clippy::too_many_arguments)]
 
+mod capture;
+mod capture_shell;
 mod dsp_shell;
 mod mediatype;
 mod watcher;
@@ -37,8 +39,9 @@ mod watcher;
 mod test_hooks;
 #[cfg(feature = "test-hooks")]
 pub use test_hooks::{
-    crossfx_apo_arm_fault, crossfx_apo_context_key_add, crossfx_apo_context_keys_clear,
-    crossfx_apo_context_keys_reset, crossfx_apo_disable_watcher, crossfx_apo_live_objects,
+    crossfx_apo_arm_fault, crossfx_apo_arm_oom, crossfx_apo_clear_fake_qpc,
+    crossfx_apo_context_key_add, crossfx_apo_context_keys_clear, crossfx_apo_context_keys_reset,
+    crossfx_apo_disable_watcher, crossfx_apo_live_objects, crossfx_apo_set_fake_qpc_seconds,
     crossfx_apo_thread_allocs,
 };
 
@@ -63,16 +66,17 @@ use windows::Win32::Foundation::{
 use windows::Win32::Media::Audio::Apo::{
     APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, APO_FLAG_DEFAULT, APO_NOTIFICATION,
     APO_NOTIFICATION_DESCRIPTOR, APO_NOTIFICATION_TYPE_SYSTEM_EFFECTS_PROPERTY_CHANGE,
-    APO_REG_PROPERTIES, APOERR_FORMAT_NOT_SUPPORTED, APOERR_NUM_CONNECTIONS_INVALID,
-    APOInitSystemEffects, APOInitSystemEffects2, APOInitSystemEffects3, AUDIO_SYSTEMEFFECT,
-    AUDIO_SYSTEMEFFECT_STATE, AUDIO_SYSTEMEFFECT_STATE_ON,
-    AUDIO_SYSTEMEFFECTS_PROPERTY_CHANGE_APO_NOTIFICATION_DESCRIPTOR, BUFFER_SILENT, BUFFER_VALID,
-    IAudioMediaType, IAudioProcessingObject, IAudioProcessingObject_Vtbl,
-    IAudioProcessingObjectConfiguration, IAudioProcessingObjectConfiguration_Vtbl,
-    IAudioProcessingObjectNotifications, IAudioProcessingObjectNotifications_Vtbl,
-    IAudioProcessingObjectRT, IAudioProcessingObjectRT_Vtbl, IAudioSystemEffects,
-    IAudioSystemEffects_Vtbl, IAudioSystemEffects2, IAudioSystemEffects2_Vtbl,
-    IAudioSystemEffects3, IAudioSystemEffects3_Vtbl, UNCOMPRESSEDAUDIOFORMAT,
+    APO_REG_PROPERTIES, APOERR_ALREADY_INITIALIZED, APOERR_FORMAT_NOT_SUPPORTED,
+    APOERR_NUM_CONNECTIONS_INVALID, APOInitSystemEffects, APOInitSystemEffects2,
+    APOInitSystemEffects3, AUDIO_SYSTEMEFFECT, AUDIO_SYSTEMEFFECT_STATE,
+    AUDIO_SYSTEMEFFECT_STATE_ON, AUDIO_SYSTEMEFFECTS_PROPERTY_CHANGE_APO_NOTIFICATION_DESCRIPTOR,
+    BUFFER_SILENT, BUFFER_VALID, IAudioMediaType, IAudioProcessingObject,
+    IAudioProcessingObject_Vtbl, IAudioProcessingObjectConfiguration,
+    IAudioProcessingObjectConfiguration_Vtbl, IAudioProcessingObjectNotifications,
+    IAudioProcessingObjectNotifications_Vtbl, IAudioProcessingObjectRT,
+    IAudioProcessingObjectRT_Vtbl, IAudioSystemEffects, IAudioSystemEffects_Vtbl,
+    IAudioSystemEffects2, IAudioSystemEffects2_Vtbl, IAudioSystemEffects3,
+    IAudioSystemEffects3_Vtbl, UNCOMPRESSEDAUDIOFORMAT,
 };
 use windows::Win32::Media::Audio::{
     AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_USER, AUDIO_SYSTEMEFFECTS_PROPERTYSTORE_TYPE_VOLATILE,
@@ -96,6 +100,9 @@ use crate::dsp_shell::{DspShell, FormatState, MetersSnapshot};
 
 /// COM CLSID of CrossFX's render APO (`{91BC3E81-…}`).
 pub const CLSID_CROSSFX_RENDER_APO: GUID = GUID::from_u128(CLSID_RENDER_APO_U128);
+/// COM CLSID of CrossFX's capture APO "CrossFX microphone" (`{7C4E2A91-…}`).
+pub const CLSID_CROSSFX_CAPTURE_APO: GUID =
+    GUID::from_u128(crossfx_core::apo::CLSID_CAPTURE_APO_U128);
 static CONTEXT_GUID: GUID = GUID::from_u128(APO_CONTEXT_GUID_U128);
 const DISCOVERY_GUID: GUID = GUID::from_u128(APO_DISCOVERY_GUID_U128);
 const PARAMS_FMTID: GUID = GUID::from_u128(APO_PARAMS_FMTID_U128);
@@ -130,7 +137,7 @@ pub(crate) static THREADS_ALIVE: AtomicU32 = AtomicU32::new(0);
 static LOCK_SERIAL: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
-fn now_filetime() -> u64 {
+pub(crate) fn now_filetime() -> u64 {
     // SAFETY: kernel32 call with no pointer arguments; never called on the RT thread.
     let ft = unsafe { GetSystemTimePreciseAsFileTime() };
     (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
@@ -362,7 +369,7 @@ unsafe fn com_release(p: *mut c_void) -> u32 {
 }
 
 #[inline]
-fn guard_hr(f: impl FnOnce() -> HRESULT) -> HRESULT {
+pub(crate) fn guard_hr(f: impl FnOnce() -> HRESULT) -> HRESULT {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(E_FAIL)
 }
 
@@ -459,7 +466,7 @@ const fn deleg_unknown<const OFF: usize>() -> IUnknown_Vtbl {
 
 // ---- CAPX property store access (non-RT) -------------------------------------------------------
 
-unsafe fn open_fx_store(
+pub(crate) unsafe fn open_fx_store(
     device: *mut c_void,
     volatile: bool,
     stgm: u32,
@@ -533,7 +540,7 @@ unsafe fn read_control_blob(store: *mut c_void) -> Option<ApoControlBlob> {
 }
 
 /// Write a `VT_BLOB` property to the `User` or `Volatile` store and commit it. Non-RT only.
-unsafe fn write_blob_property(
+pub(crate) unsafe fn write_blob_property(
     device: *mut c_void,
     volatile: bool,
     key: &PROPERTYKEY,
@@ -589,6 +596,7 @@ fn publish_blob(shared: &Shared, nonrt: &mut NonRt, blob: ApoControlBlob) -> boo
 
 /// Re-read the endpoint's `User` store through CAPX, fail-closed: any absence, wrong type,
 /// oversize or malformed body clears the raw snapshot and publishes a disengaged blob.
+#[allow(clippy::unnecessary_min_or_max)] // APO_BLOB_KNOWN_MINOR is 0 today; keep the cap for future minors.
 fn refresh_from_device(shared: &Shared, nonrt: &mut NonRt) -> bool {
     let rate = shared.sample_rate.load(Ordering::Relaxed);
     let now = now_filetime();
@@ -808,7 +816,7 @@ pub(crate) unsafe fn uncompressed(raw: *mut c_void) -> Option<UNCOMPRESSEDAUDIOF
 }
 
 #[inline]
-fn is_float32(f: &UNCOMPRESSEDAUDIOFORMAT) -> bool {
+pub(crate) fn is_float32(f: &UNCOMPRESSEDAUDIOFORMAT) -> bool {
     f.guidFormatType == SUBTYPE_IEEE_FLOAT
         && f.dwBytesPerSampleContainer == 4
         && f.dwValidBitsPerSample == 32
@@ -981,7 +989,7 @@ unsafe fn classify_init(cb: usize, p: *const u8) -> InitData {
     }
 }
 
-fn user_context_key_exists(endpoint_id: &str) -> bool {
+pub(crate) fn user_context_key_exists(endpoint_id: &str) -> bool {
     #[cfg(feature = "test-hooks")]
     if let Some(found) = test_hooks::context_key_override(endpoint_id) {
         return found;
@@ -1011,7 +1019,7 @@ fn user_context_key_exists(endpoint_id: &str) -> bool {
 
 /// The collection item to treat as this object's endpoint: the single item whose CrossFX context
 /// key is present, else the last item (what E1b saw audiodg pass). Pure so it is unit-tested.
-fn choose_collection_index(keyed: &[u32], count: u32) -> u32 {
+pub(crate) fn choose_collection_index(keyed: &[u32], count: u32) -> u32 {
     if keyed.len() == 1 {
         keyed[0]
     } else {
@@ -1101,6 +1109,9 @@ unsafe extern "system" fn apo_initialize(this: *mut c_void, cb: u32, p: *const u
         let Ok(mut nonrt) = shared.core.non_rt.lock() else {
             return E_FAIL;
         };
+        if nonrt.initialized {
+            return APOERR_ALREADY_INITIALIZED;
+        }
         let d = classify_init(cb as usize, p);
         // The render EFX is not a per-stream-mode instance; a zero mode (or struct 1, which has no
         // mode field) means DEFAULT. Explicit other modes stay pass-through for the object's life.
@@ -1170,6 +1181,9 @@ unsafe extern "system" fn cfg_lock(
             return APOERR_NUM_CONNECTIONS_INVALID;
         }
         if pp_in.is_null() || pp_out.is_null() {
+            return E_POINTER;
+        }
+        if (*pp_in).is_null() || (*pp_out).is_null() {
             return E_POINTER;
         }
         let apo = RenderApo::base(this, offset_of!(RenderApo, vtbl_cfg));
@@ -1354,6 +1368,9 @@ unsafe extern "system" fn bypass(
         if n_in != 1 || n_out != 1 || pp_in.is_null() || pp_out.is_null() {
             return;
         }
+        if (*pp_in).is_null() || (*pp_out).is_null() {
+            return;
+        }
         let apo = RenderApo::base(this, offset_of!(RenderApo, vtbl_rt));
         let shared = &(*apo).core;
         let channels = shared.channels.load(Ordering::Relaxed) as usize;
@@ -1387,6 +1404,9 @@ unsafe fn process_body(
     pp_out: *mut *mut APO_CONNECTION_PROPERTY,
 ) {
     if n_in != 1 || n_out != 1 || pp_in.is_null() || pp_out.is_null() {
+        return;
+    }
+    if unsafe { (*pp_in).is_null() || (*pp_out).is_null() } {
         return;
     }
     let apo = unsafe { RenderApo::base(this, offset_of!(RenderApo, vtbl_rt)) };
@@ -1717,6 +1737,7 @@ static VT_INNER: IUnknown_Vtbl = IUnknown_Vtbl {
 struct Factory {
     vtbl: *const IClassFactory_Vtbl,
     ref_count: AtomicU32,
+    capture: bool,
 }
 
 unsafe extern "system" fn fac_qi(
@@ -1763,12 +1784,15 @@ unsafe extern "system" fn fac_release(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn fac_create(
-    _this: *mut c_void,
+    this: *mut c_void,
     punk_outer: *mut c_void,
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
     guard_hr(|| unsafe {
+        if (*this.cast::<Factory>()).capture {
+            return capture::create_instance(punk_outer, riid, ppv);
+        }
         if ppv.is_null() || riid.is_null() {
             return E_POINTER;
         }
@@ -1833,12 +1857,17 @@ pub unsafe extern "system" fn DllGetClassObject(
         if rclsid.is_null() || riid.is_null() {
             return E_POINTER;
         }
-        if *rclsid != CLSID_CROSSFX_RENDER_APO {
+        let capture = if *rclsid == CLSID_CROSSFX_RENDER_APO {
+            false
+        } else if *rclsid == CLSID_CROSSFX_CAPTURE_APO {
+            true
+        } else {
             return CLASS_E_CLASSNOTAVAILABLE;
-        }
+        };
         let factory = Box::into_raw(Box::new(Factory {
             vtbl: &VT_FACTORY,
             ref_count: AtomicU32::new(1),
+            capture,
         }));
         let hr = fac_qi(factory.cast::<c_void>(), riid, ppv);
         fac_release(factory.cast::<c_void>());
@@ -1858,7 +1887,7 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     }
 }
 
-fn copy_wide(dst: &mut [u16; 256], text: &str) {
+pub(crate) fn copy_wide(dst: &mut [u16; 256], text: &str) {
     for (slot, unit) in dst
         .iter_mut()
         .zip(text.encode_utf16().chain(core::iter::once(0)))

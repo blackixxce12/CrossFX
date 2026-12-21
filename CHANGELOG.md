@@ -74,8 +74,13 @@ time follows the application in charge (design S). It reads the settings and fil
   arguments that name a path, DLL or class, and never changes another program's registration.
 - **Status, watch and self-test for the APO:** `--status --json` carries the full `apo` object
   (registration state and reason, default-on, pending removal, the effect's heartbeat and whether
-  it is fresh), the text status has `apo: <state>`, `--watch` has an `apo` event that ignores
-  moving frame counters and lease renewals, `--self-test` adds `apo_registration`, and
+  it is fresh) and, additively under schema 1, `apo.microphone` (`path`, `endpoint`, `state`,
+  `reference`, `echo`, `cap_held`, `reference_packets`, `raw_supported`, the capture `CFXJ`
+  heartbeat and `fresh`; `null` in a build without the capture effect, and `endpoint`/`state`/
+  reference/echo/heartbeat `null` outside `path = "apo"`), the text status has `apo: <state>`,
+  `--watch` has an `apo` event that ignores moving frame counters, capture frames/packets and
+  lease renewals while emitting on capture path/state/echo/cap/reference/freshness changes,
+  `--self-test` adds `apo_registration` covering the capture COM class, list and context too, and
   `--audio-mode=apo` saves the choice and says that set-up is done from Settings by confirmation
   (no elevation is raised from the command line).
 - **The Windows x64 installers carry the APO helper and DLL** (`crossfx-apo-setup.exe`,
@@ -170,8 +175,18 @@ time follows the application in charge (design S). It reads the settings and fil
   `pending_removal`, `heartbeat`, `fresh`) instead of `{ "shipped": false }` in a build that ships
   the APO; a build without it keeps `{ "shipped": false }`.
 - **The APO remembers the console user's chosen mode** in `HKCU\Software\CrossFX\Mode` as a paper
-  record for the installer's check; the original FxSound is never asked to change and its files,
-  settings and autostart are left alone.
+  record for the installer's check, together with `mic_apo_due` (the bare braced GUID of the
+  selected microphone the capture effect is due on, or the empty string when not due; absent or
+  unreadable keeps registrations unchanged); the original FxSound is never asked to change and its
+  files, settings and autostart are left alone.
+- **Capture-path limitations and release gate.** The capture effect is unsigned like the render
+  effect and unavailable under Smart App Control, on Windows 10, on ARM64 and in the portable
+  `.zip`; a microphone in exclusive mode, RAW streams where supported and a microphone with its
+  maker's own effects are not processed by it, and there are no application presets. Its release
+  gate rows M1, M4, M7, M8 and M9 in `packaging/windows/apo/release-gate.toml` stay `pending`
+  until the product capture-object live checks are run on the owner's PC; a release build refuses
+  `mic_apo != none` until they pass. The render gate's record keeps schema 1 with the capture
+  constants and rows added as required fields of the same 1.2.0 candidate record.
 
 ## [1.1.5] — 2026-12-20
 

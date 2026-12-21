@@ -1,0 +1,1392 @@
+//! The capture APO ("CrossFX microphone") in the engine (plan 3.1/3.2): D31 path selection
+//! (cable wins, honest reasons), the capture blob writer (engage, renewal, disengage on power
+//! off/sleep/exit/leaving APO/original/cable), the heartbeat status and echo reference mapping,
+//! the calibration wizard's hold and acknowledgement bound, the load watchdog/path U and the
+//! additive `AudioToUi::ApoMicrophone` status.
+
+use super::*;
+use crate::wasapi::apo;
+use crate::wasapi::capture_apo;
+use crossfx_core::apo::{
+    ApoAckState, ApoCaptureHeartbeat, ApoMicrophoneSnapshot, CaptureApoHoldOutcome, EchoVerdict,
+    MIC_APO,
+};
+use crossfx_core::audio_mode::{ApoFacts, SelectedMicrophone};
+
+const IN: DeviceDirection = DeviceDirection::Input;
+
+fn render_probe(registered: &[&str]) -> apo::ApoProbe {
+    apo::ApoProbe {
+        facts: ApoFacts {
+            shipped: true,
+            windows_11: true,
+            arm64: false,
+            installed: true,
+            smart_app_control: false,
+            outside_console: false,
+            eligible_endpoints: u32::try_from(registered.len()).unwrap_or(0),
+            registered: !registered.is_empty(),
+            registration_present: !registered.is_empty(),
+            enhancements_off: false,
+            effect_pack: false,
+            removed_by_user: false,
+            restart_pending: false,
+            load_failed: false,
+            default_on: true,
+        },
+        registered: registered.iter().map(|id| (*id).to_owned()).collect(),
+        listed: registered.iter().map(|id| (*id).to_owned()).collect(),
+        missing_context: Vec::new(),
+        com_ok: true,
+    }
+}
+
+fn mic_probe(mic: &str) -> capture_apo::CaptureProbe {
+    capture_apo::CaptureProbe {
+        selected: Some(SelectedMicrophone::Eligible { registered: true }),
+        selected_id: Some(mic.to_owned()),
+        selected_name: Some("Microphone (Realtek(R) Audio)".to_owned()),
+        raw_supported: Some(false),
+        listed: vec![mic.to_owned()],
+        registered: vec![mic.to_owned()],
+        missing_context: Vec::new(),
+        com_ok: true,
+        windows_11: true,
+        arm64: false,
+        installed: true,
+        smart_app_control: false,
+        restart_pending: false,
+        console: true,
+    }
+}
+
+fn capture_harness_with(
+    endpoints: Vec<Endpoint>,
+    mode: AudioMode,
+    probe: capture_apo::CaptureProbe,
+) -> Harness {
+    let mut h = harness_with(
+        endpoints,
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            audio_mode: mode,
+            ..StartOptions::default()
+        },
+    );
+    h.fake().apo_probe = render_probe(&[speakers().id.as_str()]);
+    h.fake().capture_probe = probe;
+    h
+}
+
+fn capture_harness() -> Harness {
+    capture_harness_with(
+        vec![speakers(), microphone()],
+        AudioMode::Apo,
+        mic_probe(&microphone().id),
+    )
+}
+
+fn start_capture(h: &mut Harness) {
+    h.start();
+    h.send(UiToAudio::SetEchoCancel(true));
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id.clone(),
+        direction: IN,
+    });
+}
+
+fn take_capture_writes(h: &mut Harness) -> Vec<(String, crossfx_core::apo::ApoCaptureBlob)> {
+    std::mem::take(&mut h.fake().capture_writes)
+}
+
+fn heartbeat(
+    state: ApoAckState,
+    generation: u32,
+    lock_serial: u32,
+    written_at: u64,
+) -> ApoCaptureHeartbeat {
+    let mut hb = ApoCaptureHeartbeat {
+        pid: 4242,
+        lock_serial,
+        mode: 0,
+        applied_generation: generation,
+        applied_major: 1,
+        applied_minor: 0,
+        state,
+        sample_rate: 48_000,
+        channels: 1,
+        echo_cancel: true,
+        cap_held: true,
+        echo_verdict: EchoVerdict::Removed,
+        ref_rate: 48_000,
+        ref_channels: 1,
+        ref_packets: 6000,
+        frames_total: 48_000,
+        processed_frames: 24_000,
+        written_at,
+        budget_left_frames: 4800,
+        ..ApoCaptureHeartbeat::default()
+    };
+    hb.set_reference_id(&speakers().id);
+    hb
+}
+
+fn latest_microphone(h: &Harness) -> Option<ApoMicrophoneSnapshot> {
+    h.messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AudioToUi::ApoMicrophone(snapshot) => snapshot,
+            _ => None,
+        })
+        .next_back()
+}
+
+#[test]
+fn capture_path_engages_the_selected_microphone_renews_and_reports_status() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let resolution = h.engine.mode.clone().expect("resolved");
+    assert_eq!(resolution.effective, Some(Entry::Apo));
+    assert_eq!(MIC_APO, crossfx_core::apo::MicApo::Default);
+    assert!(
+        h.engine.lanes.input.stream.is_none(),
+        "no input lane stream in the capture APO path"
+    );
+    assert!(h.engine.lanes.input.virtual_device.is_none());
+    assert!(h.engine.lanes.input.enabled);
+    assert!(!h.engine.capture_path_is_cable());
+    assert_eq!(h.engine.lanes.input.target, Some(microphone().id.clone()));
+    let messages = h.messages();
+    assert!(
+        !messages.iter().any(|message| matches!(
+            message,
+            AudioToUi::Error {
+                direction: Some(DeviceDirection::Input),
+                ..
+            }
+        )),
+        "{messages:?}"
+    );
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        AudioToUi::Attached {
+            direction: DeviceDirection::Input,
+            node_name: Some(id),
+        } if *id == microphone().id
+    )));
+    let writes = take_capture_writes(&mut h);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].0, microphone().id);
+    let blob = writes[0].1;
+    assert!(blob.engaged);
+    assert!(blob.echo_cancel);
+    assert_eq!(blob.generation, 1);
+    assert_eq!(blob.lease_ms, crossfx_core::apo::APO_LEASE_MS);
+    assert_eq!(blob.renewed_at, h.fake().filetime);
+
+    // Lease renewal every two seconds; nothing in between.
+    h.tick(Duration::from_millis(1_999));
+    assert!(h.fake().capture_writes.is_empty());
+    h.tick(Duration::from_millis(1));
+    let renewal = take_capture_writes(&mut h);
+    assert_eq!(renewal.len(), 1, "{renewal:?}");
+    assert!(renewal[0].1.engaged);
+    assert_eq!(renewal[0].1.generation, 2);
+    assert_eq!(renewal[0].0, microphone().id);
+
+    // Status: path apo, endpoint the selected microphone, engaged, raw flag carried.
+    h.forget();
+    let hb = heartbeat(ApoAckState::Processing, 2, 1, h.fake().filetime);
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let snapshot = latest_microphone(&h).expect("microphone status sent");
+    assert_eq!(snapshot.path, "apo");
+    assert_eq!(snapshot.endpoint.as_deref(), Some(microphone().id.as_str()));
+    assert_eq!(snapshot.raw_supported, Some(false));
+    assert!(snapshot.fresh && snapshot.processing);
+    assert_eq!(snapshot.heartbeat, Some(hb));
+}
+
+#[test]
+fn capture_path_reasons_cover_no_cable_vendor_effects_windows_10_and_cable_wins() {
+    // Selected microphone not registered -> not_set_up, no stream and no error.
+    let mut probe = mic_probe(&microphone().id);
+    probe.selected = Some(SelectedMicrophone::Eligible { registered: false });
+    probe.registered.clear();
+    probe.listed.clear();
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id.clone(),
+        direction: IN,
+    });
+    assert!(h.engine.lanes.input.stream.is_none());
+    assert!(!h.messages().iter().any(|message| matches!(
+        message,
+        AudioToUi::Error {
+            direction: Some(DeviceDirection::Input),
+            ..
+        }
+    )));
+    assert!(h.fake().capture_writes.is_empty());
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "not_set_up");
+    assert_eq!(snapshot.endpoint.as_deref(), Some(microphone().id.as_str()));
+    assert_eq!(snapshot.reason.as_deref(), Some("not_set_up"));
+    assert!(!snapshot.load_failed);
+
+    // Vendor effects: the honest reason reaches path and state.
+    let mut probe = mic_probe(&microphone().id);
+    probe.selected = Some(SelectedMicrophone::Ineligible {
+        reason: "vendor_effects",
+    });
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id.clone(),
+        direction: IN,
+    });
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "vendor_effects");
+    assert_eq!(snapshot.reason.as_deref(), Some("vendor_effects"));
+
+    // Windows 10: path none, reason windows_10, no capture write.
+    let mut probe = mic_probe(&microphone().id);
+    probe.windows_11 = false;
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id.clone(),
+        direction: IN,
+    });
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "windows_10");
+    assert!(h.fake().capture_writes.is_empty());
+
+    // A virtual cable installed wins over the capture APO: status path cable, no capture write.
+    let [cable_in, cable_out] = cable();
+    let mut h = capture_harness_with(
+        vec![speakers(), microphone(), cable_in, cable_out],
+        AudioMode::Apo,
+        mic_probe(&microphone().id),
+    );
+    h.start();
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id.clone(),
+        direction: IN,
+    });
+    assert!(h.engine.capture_path_is_cable());
+    assert!(h.engine.capture_path_is_cable());
+    assert!(h.fake().capture_writes.is_empty());
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "cable");
+    assert_eq!(snapshot.state, "disengaged");
+}
+
+#[test]
+fn capture_disengages_on_power_off_sleep_leave_release_and_exit() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let first = take_capture_writes(&mut h);
+    assert!(first.last().is_some_and(|(_, blob)| blob.engaged));
+    let mut generation = first.last().map(|(_, blob)| blob.generation).unwrap_or(0);
+
+    // Power off disengages once; no renewal while disengaged.
+    h.send(UiToAudio::SetAsDefault {
+        direction: IN,
+        want: false,
+    });
+    let off = take_capture_writes(&mut h);
+    assert_eq!(off.len(), 1, "{off:?}");
+    assert!(!off[0].1.engaged);
+    assert!(off[0].1.generation > generation);
+    generation = off[0].1.generation;
+    h.tick(Duration::from_secs(3));
+    assert!(h.fake().capture_writes.is_empty());
+
+    // Power on engages again.
+    h.send(UiToAudio::SetAsDefault {
+        direction: IN,
+        want: true,
+    });
+    let on = take_capture_writes(&mut h);
+    assert_eq!(on.len(), 1, "{on:?}");
+    assert!(on[0].1.engaged);
+    assert!(on[0].1.generation > generation);
+
+    // Sleep disengages; waking can engage again.
+    h.send(UiToAudio::SystemSleeping(true));
+    let off = take_capture_writes(&mut h);
+    assert!(off.iter().any(|(_, blob)| !blob.engaged), "{off:?}");
+    h.send(UiToAudio::SystemSleeping(false));
+    let _ = take_capture_writes(&mut h);
+
+    // The remove helper's DisengageApo disengages the capture blob too and suspends it.
+    h.send(UiToAudio::DisengageApo);
+    let off = take_capture_writes(&mut h);
+    assert!(off.iter().any(|(_, blob)| !blob.engaged), "{off:?}");
+    assert!(!h.engine.capture_session.engaged);
+    h.tick(Duration::from_secs(3));
+    assert!(
+        h.fake().capture_writes.is_empty(),
+        "suspended: nothing re-engages"
+    );
+
+    // RefreshApo after the helper re-reads the facts and engages again.
+    h.send(UiToAudio::RefreshApo);
+    let on = take_capture_writes(&mut h);
+    assert!(on.iter().any(|(_, blob)| blob.engaged), "{on:?}");
+    assert!(h.engine.capture_session.engaged);
+
+    // Shutting down disengages.
+    let _ = take_capture_writes(&mut h);
+    h.engine.control(UiToAudio::Shutdown, h.now);
+    let off = take_capture_writes(&mut h);
+    assert!(off.iter().any(|(_, blob)| !blob.engaged), "{off:?}");
+    assert!(!h.engine.capture_session.engaged);
+}
+
+#[test]
+fn capture_disengages_when_the_original_fxsound_runs() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    h.fake().original = Some("FxSound.exe".to_owned());
+    h.tick(Duration::from_secs(2));
+    let off = take_capture_writes(&mut h);
+    assert!(
+        off.iter().any(|(_, blob)| !blob.engaged),
+        "the original's start disengages the capture blob: {off:?}"
+    );
+    assert!(!h.engine.capture_session.engaged);
+}
+
+#[test]
+fn capture_path_switches_to_cable_and_disengages_on_cable_arrival() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    let [cable_in, cable_out] = cable();
+    h.fake().endpoints.push(cable_in);
+    h.fake().endpoints.push(cable_out);
+    h.send(UiToAudio::RescanDevices);
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert!(h.engine.capture_path_is_cable());
+    let off = take_capture_writes(&mut h);
+    assert!(
+        off.iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged),
+        "cable arrival disengages the capture blob once: {off:?}"
+    );
+    assert!(!h.engine.capture_session.engaged);
+    assert_eq!(h.engine.capture_status_snapshot().path, "cable");
+}
+
+#[test]
+fn capture_heartbeat_reference_echo_and_cap_drive_status_and_coalesce_frames() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    let speakers_name = speakers().friendly_name.clone();
+    let written = h.fake().filetime;
+    let hb = heartbeat(ApoAckState::Processing, 1, 7, written);
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), hb);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let messages = h.messages();
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            AudioToUi::ApoMicrophone(Some(snapshot))
+                if snapshot.path == "apo"
+                    && snapshot.state == "engaged"
+                    && snapshot.fresh
+                    && snapshot.processing
+                    && snapshot.reference.as_deref() == Some(speakers_name.as_str())
+                    && snapshot.echo.as_deref() == Some("removed")
+                    && snapshot.cap_held == Some(true)
+                    && snapshot.reference_packets == Some(6000)
+                    && snapshot.heartbeat == Some(hb)
+        )),
+        "{messages:?}"
+    );
+
+    // Frames-only change is coalesced (not sent at once), then sent after the 1 s gate.
+    h.forget();
+    let moved = ApoCaptureHeartbeat {
+        frames_total: hb.frames_total + 4800,
+        processed_frames: hb.processed_frames + 2400,
+        ..hb
+    };
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), moved);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    assert!(
+        !h.messages()
+            .iter()
+            .any(|message| matches!(message, AudioToUi::ApoMicrophone(_))),
+        "frames-only change is coalesced"
+    );
+    h.tick(Duration::from_millis(900));
+    let coalesced = h
+        .messages()
+        .into_iter()
+        .find_map(|message| match message {
+            AudioToUi::ApoMicrophone(Some(snapshot)) => Some(snapshot),
+            _ => None,
+        })
+        .expect("coalesced snapshot after 1 s");
+    assert_eq!(
+        coalesced.heartbeat.map(|hb| hb.frames_total),
+        Some(moved.frames_total)
+    );
+
+    // Echo verdict, cap and reference changes are meaningful: sent at the next poll.
+    h.forget();
+    let changed = ApoCaptureHeartbeat {
+        echo_verdict: EchoVerdict::Heard,
+        cap_held: false,
+        ref_packets: 9000,
+        written_at: h.fake().filetime,
+        ..moved
+    };
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), changed);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let snapshot = h
+        .messages()
+        .into_iter()
+        .find_map(|message| match message {
+            AudioToUi::ApoMicrophone(Some(snapshot)) => Some(snapshot),
+            _ => None,
+        })
+        .expect("meaningful change sent at once");
+    assert_eq!(snapshot.echo.as_deref(), Some("heard"));
+    assert_eq!(snapshot.cap_held, Some(false));
+    assert_eq!(snapshot.reference_packets, Some(9000));
+
+    // A reference endpoint change changes the reference name meaningfully.
+    h.forget();
+    let mut other_ref = changed;
+    other_ref.set_reference_id(&microphone().id);
+    other_ref.written_at = h.fake().filetime + 10_000;
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), other_ref);
+    h.tick(apo::APO_HEARTBEAT_POLL);
+    let snapshot = h
+        .messages()
+        .into_iter()
+        .find_map(|message| match message {
+            AudioToUi::ApoMicrophone(Some(snapshot)) => Some(snapshot),
+            _ => None,
+        })
+        .expect("reference change sent at once");
+    assert_eq!(
+        snapshot.reference.as_deref(),
+        Some(microphone().friendly_name.as_str())
+    );
+
+    // Stale heartbeat: not fresh, state disengaged; sent at once as a freshness change.
+    h.forget();
+    h.tick(Duration::from_secs(6));
+    let snapshot = h
+        .messages()
+        .into_iter()
+        .find_map(|message| match message {
+            AudioToUi::ApoMicrophone(Some(snapshot)) => Some(snapshot),
+            _ => None,
+        })
+        .expect("freshness change sent");
+    assert!(!snapshot.fresh);
+    assert!(!snapshot.processing);
+    assert_eq!(snapshot.state, "disengaged");
+    assert!(snapshot.echo.is_none());
+}
+
+#[test]
+fn capture_terminal_heartbeat_states_are_reported_and_not_watchdog_evidence() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    // An active capture stream (another process) on the non-RAW microphone.
+    h.fake().playing.insert(microphone().id.clone(), vec![9001]);
+    for (state, code) in [
+        (ApoAckState::UnsupportedFormat, "unsupported_format"),
+        (ApoAckState::OutOfMemory, "out_of_memory"),
+        (ApoAckState::ReferenceFormat, "reference_format"),
+    ] {
+        let written = h.fake().filetime;
+        let hb = heartbeat(state, 1, 1, written);
+        h.fake()
+            .capture_heartbeats
+            .insert(microphone().id.clone(), hb);
+        h.forget();
+        // Step through the watchdog interval with fresh heartbeats: never negative.
+        for _ in 0..30 {
+            h.tick(Duration::from_millis(200));
+            let fresh = heartbeat(state, 1, 1, h.fake().filetime);
+            h.fake()
+                .capture_heartbeats
+                .insert(microphone().id.clone(), fresh);
+        }
+        assert!(h.fake().capture_removed_clsid.is_empty());
+        assert!(!h.engine.capture_load_failed);
+        let snapshot = h.engine.capture_status_snapshot();
+        assert_eq!(snapshot.state, code);
+        assert!(snapshot.fresh);
+        assert!(!snapshot.processing);
+    }
+}
+
+fn fresh_graph_without_heartbeat(h: &mut Harness) {
+    // Read the idle graph, then start a fresh capture graph (inactive → active) for 6 s with no
+    // heartbeat. One fresh graph only counts one negative transition.
+    h.fake().playing.remove(&microphone().id);
+    for _ in 0..2 {
+        h.tick(Duration::from_millis(200));
+    }
+    h.fake().playing.insert(microphone().id.clone(), vec![9001]);
+    for _ in 0..32 {
+        h.tick(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn capture_watchdog_fires_for_non_raw_active_stream_and_path_u_removes_the_clsid() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    // One fresh graph: one negative transition, not yet a verdict.
+    fresh_graph_without_heartbeat(&mut h);
+    assert!(h.fake().capture_removed_clsid.is_empty());
+    assert_eq!(h.fake().capture_shared_probes_asked, 1);
+    assert!(!h.engine.capture_load_failed);
+    // The second fresh shared graph reaches the negative verdict and path U.
+    fresh_graph_without_heartbeat(&mut h);
+    assert_eq!(
+        h.fake().capture_removed_clsid,
+        vec![microphone().id.clone()]
+    );
+    assert_eq!(h.fake().capture_shared_probes_asked, 2);
+    assert!(h.engine.capture_load_failed);
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "not_loaded");
+    assert_eq!(snapshot.reason.as_deref(), Some("not_loaded"));
+    assert!(snapshot.load_failed);
+    // The blob is disengaged afterwards and not renewed.
+    h.tick(Duration::from_secs(3));
+    assert!(!h.engine.capture_session.engaged);
+    let off = take_capture_writes(&mut h);
+    assert!(
+        off.last().is_some_and(|(_, blob)| !blob.engaged),
+        "the last write is the disengaged blob: {off:?}"
+    );
+    h.tick(Duration::from_secs(3));
+    assert!(h.fake().capture_writes.is_empty());
+
+    // RAW-capable microphones never count: no path U.
+    let mut probe = mic_probe(&microphone().id);
+    probe.raw_supported = Some(true);
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    start_capture(&mut h);
+    fresh_graph_without_heartbeat(&mut h);
+    fresh_graph_without_heartbeat(&mut h);
+    assert!(h.fake().capture_removed_clsid.is_empty());
+    assert!(!h.engine.capture_load_failed);
+    assert!(h.engine.capture_session.engaged);
+    assert_eq!(h.fake().capture_shared_probes_asked, 0);
+}
+
+#[test]
+fn broken_capture_registration_runs_path_u_once_in_the_console_session() {
+    let mut probe = mic_probe(&microphone().id);
+    probe.com_ok = false;
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    start_capture(&mut h);
+    assert_eq!(
+        h.fake().capture_removed_clsid,
+        vec![microphone().id.clone()]
+    );
+    assert!(h.engine.capture_load_failed);
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.state, "not_loaded");
+    assert!(snapshot.load_failed);
+
+    // Outside the console session nothing is removed.
+    let mut probe = mic_probe(&microphone().id);
+    probe.com_ok = false;
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.fake().console = false;
+    start_capture(&mut h);
+    assert!(h.fake().capture_removed_clsid.is_empty());
+
+    // A listed microphone missing its context key is a broken registration: path U removes the
+    // CLSID on that microphone; a healthy probe resets the one-attempt flag so a later break is a
+    // new episode that removes again.
+    let mut probe = mic_probe(&microphone().id);
+    probe.registered.clear();
+    probe.missing_context = vec![microphone().id.clone()];
+    probe.selected = Some(SelectedMicrophone::Eligible { registered: false });
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.fake().capture_remove_succeeds = true;
+    start_capture(&mut h);
+    assert_eq!(
+        h.fake().capture_removed_clsid,
+        vec![microphone().id.clone()],
+        "missing context key is removed by path U"
+    );
+    assert!(h.engine.capture_load_failed);
+    // The fake removal updates listed/registered/missing_context; deliver a healthy probe and
+    // let the periodic probe reset the attempt flag.
+    h.fake().capture_probe = mic_probe(&microphone().id);
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert!(!h.engine.capture_broken_removal_attempted);
+    // Break it again (missing context): a second episode removes again.
+    h.fake().capture_probe = mic_probe(&microphone().id);
+    h.fake().capture_probe.registered.clear();
+    h.fake().capture_probe.missing_context = vec![microphone().id.clone()];
+    h.fake().capture_probe.selected = Some(SelectedMicrophone::Eligible { registered: false });
+    h.engine.capture_load_failed = false;
+    h.tick(apo::APO_PROBE_PERIOD);
+    assert_eq!(
+        h.fake()
+            .capture_removed_clsid
+            .iter()
+            .filter(|id| *id == &microphone().id)
+            .count(),
+        2
+    );
+}
+
+fn start_hold(h: &mut Harness, token: u64) -> crossfx_core::apo::ApoCaptureBlob {
+    h.send(UiToAudio::HoldCaptureApo { token, hold: true });
+    let writes = take_capture_writes(h);
+    assert!(
+        writes.iter().any(|(_, blob)| !blob.engaged),
+        "hold disengages the blob: {writes:?}"
+    );
+    writes
+        .into_iter()
+        .last()
+        .map(|(_, blob)| blob)
+        .expect("disengage blob")
+}
+
+fn hold_outcomes(h: &mut Harness) -> Vec<(u64, CaptureApoHoldOutcome)> {
+    h.messages()
+        .into_iter()
+        .filter_map(|message| match message {
+            AudioToUi::CaptureApoHold { token, outcome } => Some((token, outcome)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn capture_hold_requires_a_new_lock_and_confirms_in_use_or_unconfirmed() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    // The effect is processing with lock 5 before the hold.
+    let written = h.fake().filetime;
+    h.fake().capture_heartbeats.insert(
+        microphone().id.clone(),
+        heartbeat(ApoAckState::Processing, 1, 5, written),
+    );
+    let _off = start_hold(&mut h, 1);
+    let outputs = hold_outcomes(&mut h);
+    assert_eq!(outputs, vec![(1, CaptureApoHoldOutcome::Pending)]);
+    assert!(!h.engine.capture_session.engaged);
+    assert!(h.engine.capture_hold.is_some());
+
+    // Old lock still processing at the bound -> MicrophoneInUse; no re-engage during the hold.
+    for _ in 0..12 {
+        h.tick(Duration::from_millis(200));
+    }
+    let outputs = hold_outcomes(&mut h);
+    assert_eq!(
+        outputs.last(),
+        Some(&(1, CaptureApoHoldOutcome::MicrophoneInUse))
+    );
+    assert!(!h.engine.capture_session.engaged);
+    h.tick(Duration::from_secs(2));
+    assert!(
+        h.fake()
+            .capture_writes
+            .iter()
+            .all(|(_, blob)| !blob.engaged)
+    );
+
+    // Release re-engages exactly once.
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 1,
+        hold: false,
+    });
+    let writes = take_capture_writes(&mut h);
+    let engaged: Vec<_> = writes.iter().filter(|(_, blob)| blob.engaged).collect();
+    assert_eq!(engaged.len(), 1, "{writes:?}");
+    assert!(h.engine.capture_session.engaged);
+    assert_eq!(
+        hold_outcomes(&mut h).last(),
+        Some(&(1, CaptureApoHoldOutcome::Released))
+    );
+
+    // New lock and non-processing ack confirm the next hold.
+    let off = start_hold(&mut h, 2);
+    let ack = heartbeat(
+        ApoAckState::PassThrough,
+        off.generation,
+        6,
+        h.fake().filetime,
+    );
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), ack);
+    h.tick(Duration::from_millis(200));
+    assert_eq!(
+        hold_outcomes(&mut h)
+            .iter()
+            .rev()
+            .find(|(token, _)| *token == 2),
+        Some(&(2, CaptureApoHoldOutcome::Confirmed))
+    );
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 2,
+        hold: false,
+    });
+    let writes = take_capture_writes(&mut h);
+    assert_eq!(writes.iter().filter(|(_, blob)| blob.engaged).count(), 1);
+    assert!(h.engine.capture_session.engaged);
+
+    // No fresh ack/new lock at all within the bound -> CouldNotConfirm.
+    let _ = start_hold(&mut h, 3);
+    h.fake().capture_heartbeats.clear();
+    for _ in 0..12 {
+        h.tick(Duration::from_millis(200));
+    }
+    assert_eq!(
+        hold_outcomes(&mut h)
+            .iter()
+            .rev()
+            .find(|(token, _)| *token == 3),
+        Some(&(3, CaptureApoHoldOutcome::CouldNotConfirm))
+    );
+    // A stale-token release is ignored and the blob stays disengaged.
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 99,
+        hold: false,
+    });
+    assert!(!h.engine.capture_session.engaged);
+    assert!(h.engine.capture_hold.is_some());
+    // The right release re-engages exactly once.
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 3,
+        hold: false,
+    });
+    let writes = take_capture_writes(&mut h);
+    assert_eq!(writes.iter().filter(|(_, blob)| blob.engaged).count(), 1);
+    assert!(h.engine.capture_session.engaged);
+}
+
+#[test]
+fn capture_calibration_measurement_uses_a_real_capture_only_stream_in_raw_and_after_hold() {
+    // RAW-capable microphone: viewing the meters' KeepInputAwake alone never opens the capture
+    // stream; the wizard's CaptureMeasurement(true) opens a capture-only RAW stream, the blob
+    // stays engaged, and CaptureMeasurement(false) closes it.
+    let mut probe = mic_probe(&microphone().id);
+    probe.raw_supported = Some(true);
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.fake().mic_raw = Some(true);
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    h.forget();
+    h.send(UiToAudio::KeepInputAwake(true));
+    assert!(
+        h.engine.lanes.input.stream.is_none(),
+        "viewing the microphone meters (KeepInputAwake alone) must not open the capture stream"
+    );
+    assert!(
+        !h.did()
+            .iter()
+            .any(|did| matches!(did, Did::Started(IN, ..))),
+        "no capture stream was started for the meters: {:?}",
+        h.did()
+    );
+    h.send(UiToAudio::CaptureMeasurement(true));
+    {
+        let stream = h
+            .engine
+            .lanes
+            .input
+            .stream
+            .as_ref()
+            .expect("calibration measurement stream");
+        let plan = stream.plan();
+        assert!(plan.capture_only);
+        assert_eq!(plan.capture, microphone().id);
+        assert!(plan.render.is_empty());
+        assert_eq!(plan.raw_override, Some(true));
+        assert_eq!(stream.opened().raw, Some(true));
+    }
+    assert!(
+        h.did()
+            .iter()
+            .any(|did| matches!(did, Did::Started(IN, id, render) if id == &microphone().id && render.is_empty())),
+        "the real capture-only stream was started: {:?}",
+        h.did()
+    );
+    assert!(
+        take_capture_writes(&mut h).is_empty(),
+        "RAW measurement leaves the capture blob engaged"
+    );
+    h.send(UiToAudio::CaptureMeasurement(false));
+    assert!(h.engine.lanes.input.stream.is_none());
+    assert!(
+        h.did().iter().any(|did| matches!(did, Did::Stopped(IN, _))),
+        "the measurement stream was closed: {:?}",
+        h.did()
+    );
+    h.send(UiToAudio::KeepInputAwake(false));
+
+    // Non-RAW microphone: KeepInputAwake and CaptureMeasurement alone open nothing; the hold
+    // disengages the blob, the capture stream opens forced non-RAW, and release closes it and
+    // re-engages the blob once.
+    let mut probe = mic_probe(&microphone().id);
+    probe.raw_supported = Some(false);
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.fake().mic_raw = Some(false);
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    h.forget();
+    h.send(UiToAudio::KeepInputAwake(true));
+    h.send(UiToAudio::CaptureMeasurement(true));
+    assert!(
+        h.engine.lanes.input.stream.is_none(),
+        "without a hold the non-RAW measurement must not open the microphone"
+    );
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 7,
+        hold: true,
+    });
+    let writes = take_capture_writes(&mut h);
+    assert!(writes.iter().any(|(_, blob)| !blob.engaged));
+    h.tick(Duration::from_millis(200));
+    {
+        let stream = h
+            .engine
+            .lanes
+            .input
+            .stream
+            .as_ref()
+            .expect("non-RAW calibration measurement stream");
+        let plan = stream.plan();
+        assert!(plan.capture_only);
+        assert_eq!(plan.capture, microphone().id);
+        assert_eq!(plan.raw_override, Some(false));
+        assert_eq!(stream.opened().raw, Some(false));
+    }
+    assert!(!h.engine.capture_session.engaged);
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 7,
+        hold: false,
+    });
+    assert!(h.engine.lanes.input.stream.is_none());
+    let writes = take_capture_writes(&mut h);
+    assert_eq!(
+        writes.iter().filter(|(_, blob)| blob.engaged).count(),
+        1,
+        "releasing the hold closes the measurement and re-engages once: {writes:?}"
+    );
+    assert!(h.engine.capture_session.engaged);
+    h.send(UiToAudio::CaptureMeasurement(false));
+    h.send(UiToAudio::KeepInputAwake(false));
+
+    // A measurement stream that ends on its own answers CouldNotConfirm and leaves the hold
+    // release path intact (exactly one re-engage on release).
+    let mut probe = mic_probe(&microphone().id);
+    probe.raw_supported = Some(false);
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    h.send(UiToAudio::KeepInputAwake(true));
+    h.send(UiToAudio::CaptureMeasurement(true));
+    let _off = start_hold(&mut h, 11);
+    h.tick(Duration::from_millis(200));
+    assert!(h.engine.lanes.input.stream.is_some());
+    h.engine.on_capture_measurement_ended();
+    assert_eq!(
+        hold_outcomes(&mut h).last(),
+        Some(&(11, CaptureApoHoldOutcome::CouldNotConfirm))
+    );
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 11,
+        hold: false,
+    });
+    let writes = take_capture_writes(&mut h);
+    assert_eq!(writes.iter().filter(|(_, blob)| blob.engaged).count(), 1);
+    h.send(UiToAudio::CaptureMeasurement(false));
+    h.send(UiToAudio::KeepInputAwake(false));
+}
+
+#[test]
+fn capture_calibration_retry_after_open_failure_opens_again() {
+    // RAW: a failed measurement open is cleared by the end of the run and a new request.
+    let mut probe = mic_probe(&microphone().id);
+    probe.raw_supported = Some(true);
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.fake().mic_raw = Some(true);
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    h.send(UiToAudio::KeepInputAwake(true));
+    h.fake().refuse_streams = true;
+    h.send(UiToAudio::CaptureMeasurement(true));
+    assert!(h.engine.lanes.input.stream.is_none());
+    assert!(h.engine.capture_measurement_failed);
+    h.fake().refuse_streams = false;
+    h.send(UiToAudio::CaptureMeasurement(false));
+    assert!(!h.engine.capture_measurement_failed);
+    h.send(UiToAudio::CaptureMeasurement(true));
+    assert!(
+        h.engine
+            .lanes
+            .input
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.plan().capture_only && stream.opened().raw == Some(true)),
+        "a retried RAW measurement opens after a previous open failure"
+    );
+    h.send(UiToAudio::CaptureMeasurement(false));
+    h.send(UiToAudio::KeepInputAwake(false));
+
+    // Non-RAW: after an open failure aborted hold 1, a new hold (Retry) resets the failure and
+    // opens the capture stream instead of aborting as CouldNotConfirm immediately.
+    let mut probe = mic_probe(&microphone().id);
+    probe.raw_supported = Some(false);
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    h.fake().mic_raw = Some(false);
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    h.send(UiToAudio::KeepInputAwake(true));
+    h.send(UiToAudio::CaptureMeasurement(true));
+    h.fake().refuse_streams = true;
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 1,
+        hold: true,
+    });
+    h.tick(Duration::from_millis(200));
+    assert!(h.engine.lanes.input.stream.is_none());
+    assert!(h.engine.capture_measurement_failed);
+    assert_eq!(
+        hold_outcomes(&mut h).last(),
+        Some(&(1, CaptureApoHoldOutcome::Released))
+    );
+    h.fake().refuse_streams = false;
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 2,
+        hold: true,
+    });
+    assert!(!h.engine.capture_measurement_failed);
+    assert!(
+        h.engine.lanes.input.stream.as_ref().is_some_and(
+            |stream| stream.plan().capture_only && stream.plan().raw_override == Some(false)
+        ),
+        "a new hold after a failed open opens the non-RAW measurement stream"
+    );
+    assert!(
+        !hold_outcomes(&mut h)
+            .iter()
+            .any(|(token, outcome)| *token == 2 && *outcome == CaptureApoHoldOutcome::Released),
+        "the retried hold is not aborted as CouldNotConfirm: {:?}",
+        hold_outcomes(&mut h)
+    );
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 2,
+        hold: false,
+    });
+    h.send(UiToAudio::CaptureMeasurement(false));
+    h.send(UiToAudio::KeepInputAwake(false));
+}
+
+#[test]
+fn capture_failed_disengage_write_is_retried_until_it_succeeds() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    h.fake().capture_write_error = Some("CAPX busy".to_owned());
+    let attempts = h.fake().capture_write_attempts;
+    h.send(UiToAudio::SetAsDefault {
+        direction: IN,
+        want: false,
+    });
+    assert!(
+        take_capture_writes(&mut h).is_empty(),
+        "the failed disengaged write is not recorded"
+    );
+    assert!(h.fake().capture_write_attempts > attempts);
+    assert!(!h.engine.capture_session.engaged);
+    assert_eq!(h.engine.capture_disengage_retry, vec![microphone().id]);
+    // No retry before the 200 ms cadence; a retry while still failing stays queued.
+    let attempts = h.fake().capture_write_attempts;
+    h.tick(Duration::from_millis(199));
+    assert_eq!(h.fake().capture_write_attempts, attempts);
+    h.tick(Duration::from_millis(1));
+    assert!(h.fake().capture_write_attempts > attempts);
+    assert_eq!(h.engine.capture_disengage_retry, vec![microphone().id]);
+    assert_eq!(
+        hold_outcomes(&mut h),
+        Vec::new(),
+        "no calibration hold messages for a plain disengage"
+    );
+    // The error clears: the next retry writes the disengaged blob and empties the queue.
+    h.fake().capture_write_error = None;
+    h.tick(Duration::from_millis(200));
+    let retried = take_capture_writes(&mut h);
+    assert!(
+        retried
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged),
+        "the disengaged blob was written on retry: {retried:?}"
+    );
+    assert!(h.engine.capture_disengage_retry.is_empty());
+    assert!(h.engine.capture_disengage_retry_at.is_none());
+    let attempts = h.fake().capture_write_attempts;
+    h.tick(Duration::from_millis(200));
+    assert_eq!(h.fake().capture_write_attempts, attempts);
+}
+
+#[test]
+fn capture_restart_pending_is_unusable_until_a_positive_heartbeat_and_suppresses_path_u() {
+    let mut probe = mic_probe(&microphone().id);
+    probe.restart_pending = true;
+    probe.com_ok = false;
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    start_capture(&mut h);
+    assert!(
+        h.fake().capture_writes.is_empty(),
+        "a pending add is not engaged"
+    );
+    assert!(
+        h.fake().capture_removed_clsid.is_empty(),
+        "restart_pending suppresses path U even with a broken COM probe"
+    );
+    assert_eq!(h.fake().capture_shared_probes_asked, 0);
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "restart_pending");
+    assert!(!snapshot.engaged);
+
+    // A fresh processing heartbeat proves the listed effect already loaded; the next probe
+    // clears the pending state, engages the blob and reports path apo.
+    let hb = heartbeat(ApoAckState::Processing, 1, 4, h.fake().filetime);
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), hb);
+    // The registration/COM itself is healthy again; only the stale pending flag remained.
+    h.fake().capture_probe.com_ok = true;
+    h.send(UiToAudio::RefreshApo);
+    assert!(
+        h.fake().capture_writes.iter().any(|(_, blob)| blob.engaged),
+        "positive heartbeat clears the pending flag and engages: {:?}",
+        h.fake().capture_writes
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "apo");
+    assert!(snapshot.engaged);
+}
+
+#[test]
+fn capture_exclusive_or_preengaged_streams_never_trigger_the_load_watchdog() {
+    // Exclusive-mode starts (shared probe says Exclusive) and an unavailable shared-mode
+    // Initialize-only probe (Unavailable: never a verdict) are never counted.
+    for shared in [
+        capture_apo::SharedCaptureProbe::Exclusive,
+        capture_apo::SharedCaptureProbe::Unavailable,
+    ] {
+        let mut h = capture_harness();
+        h.fake().capture_shared_probe = shared;
+        start_capture(&mut h);
+        let _ = take_capture_writes(&mut h);
+        fresh_graph_without_heartbeat(&mut h);
+        fresh_graph_without_heartbeat(&mut h);
+        assert!(h.fake().capture_removed_clsid.is_empty(), "{shared:?}");
+        assert_eq!(h.fake().capture_shared_probes_asked, 2, "{shared:?}");
+        assert!(!h.engine.capture_load_failed, "{shared:?}");
+    }
+
+    // A fresh pass-through heartbeat before any graph is load evidence: no negative verdict
+    // even after two fresh graphs without further heartbeats.
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    let hb = heartbeat(ApoAckState::PassThrough, 1, 4, h.fake().filetime);
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), hb);
+    h.tick(Duration::from_millis(200));
+    assert!(h.engine.capture_load_evidence);
+    fresh_graph_without_heartbeat(&mut h);
+    fresh_graph_without_heartbeat(&mut h);
+    assert!(h.fake().capture_removed_clsid.is_empty());
+    assert!(!h.engine.capture_load_failed);
+}
+
+#[test]
+fn capture_hold_accepts_disengaged_and_terminal_acks_and_ignores_a_second_token() {
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let _ = take_capture_writes(&mut h);
+    let off = start_hold(&mut h, 21);
+    // A second hold token while the first is active is ignored, as is its release.
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 22,
+        hold: true,
+    });
+    assert!(
+        !hold_outcomes(&mut h)
+            .iter()
+            .any(|(token, outcome)| *token == 22 && *outcome == CaptureApoHoldOutcome::Pending),
+        "a second token must not overwrite the active hold"
+    );
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 22,
+        hold: false,
+    });
+    assert!(
+        !hold_outcomes(&mut h).iter().any(|(token, _)| *token == 22),
+        "a foreign release is ignored"
+    );
+    assert!(h.engine.capture_hold.is_some());
+    // The real DLL answers Disengaged for a disengaged blob: accepted like PassThrough.
+    let ack = heartbeat(
+        ApoAckState::Disengaged,
+        off.generation,
+        9,
+        h.fake().filetime,
+    );
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), ack);
+    h.tick(Duration::from_millis(200));
+    assert_eq!(
+        hold_outcomes(&mut h)
+            .iter()
+            .rev()
+            .find(|(token, _)| *token == 21),
+        Some(&(21, CaptureApoHoldOutcome::Confirmed))
+    );
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 21,
+        hold: false,
+    });
+    let writes = take_capture_writes(&mut h);
+    assert_eq!(writes.iter().filter(|(_, blob)| blob.engaged).count(), 1);
+
+    // A terminal loaded state (out_of_memory / unsupported_format / reference_format) also
+    // confirms the disengage: the effect loaded and is not processing.
+    let off = start_hold(&mut h, 23);
+    let ack = heartbeat(
+        ApoAckState::UnsupportedFormat,
+        off.generation,
+        10,
+        h.fake().filetime,
+    );
+    h.fake()
+        .capture_heartbeats
+        .insert(microphone().id.clone(), ack);
+    h.tick(Duration::from_millis(200));
+    assert_eq!(
+        hold_outcomes(&mut h)
+            .iter()
+            .rev()
+            .find(|(token, _)| *token == 23),
+        Some(&(23, CaptureApoHoldOutcome::Confirmed))
+    );
+    h.send(UiToAudio::HoldCaptureApo {
+        token: 23,
+        hold: false,
+    });
+}
+
+fn mic2() -> Endpoint {
+    endpoint(
+        "{0.0.1.00000000}.{d9e8f7a6}",
+        IN,
+        "Второй микрофон (USB Audio)",
+        "Микрофон",
+        "USB Audio",
+    )
+}
+
+#[test]
+fn capture_microphone_switch_disengages_old_and_engages_new() {
+    let second = mic2();
+    let mut h = capture_harness_with(
+        vec![speakers(), microphone(), second.clone()],
+        AudioMode::Apo,
+        mic_probe(&microphone().id),
+    );
+    start_capture(&mut h);
+    let first = take_capture_writes(&mut h);
+    assert_eq!(
+        first.last().map(|(id, _)| id.as_str()),
+        Some(microphone().id.as_str())
+    );
+    assert!(first.last().is_some_and(|(_, blob)| blob.engaged));
+    // Switch: the probe now names the second microphone as selected and registered.
+    h.fake().capture_probe = mic_probe(&second.id);
+    h.fake().capture_probe.selected = Some(SelectedMicrophone::Eligible { registered: true });
+    h.send(UiToAudio::SelectDevice {
+        node_name: second.id.clone(),
+        direction: IN,
+    });
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged),
+        "the old microphone is disengaged: {writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &second.id && blob.engaged),
+        "the new microphone is engaged: {writes:?}"
+    );
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "apo");
+    assert_eq!(snapshot.endpoint.as_deref(), Some(second.id.as_str()));
+    assert!(h.engine.capture_session.engaged);
+    assert_eq!(
+        h.engine.capture_session.active_endpoint.as_deref(),
+        Some(second.id.as_str())
+    );
+}
+
+#[test]
+fn capture_follows_the_default_microphone_when_no_microphone_was_picked() {
+    let second = mic2();
+    let mut h = harness_with(
+        vec![speakers(), microphone(), second.clone()],
+        all_roles(&speakers().id),
+        all_roles(&microphone().id),
+        &StartOptions {
+            audio_mode: AudioMode::Apo,
+            input_device: String::new(),
+            ..StartOptions::default()
+        },
+    );
+    h.fake().apo_probe = render_probe(&[speakers().id.as_str()]);
+    h.fake().capture_probe = mic_probe(&microphone().id);
+    h.start();
+    // Enable the microphone lane, then forget the explicit pick: with no remembered name the
+    // capture path follows the system's default microphone.
+    h.send(UiToAudio::SetEchoCancel(true));
+    h.send(UiToAudio::SelectDevice {
+        node_name: microphone().id.clone(),
+        direction: IN,
+    });
+    h.engine.memory.input.user_selected.clear();
+    h.tick(apo::APO_PROBE_PERIOD);
+    let first = take_capture_writes(&mut h);
+    assert!(
+        first
+            .last()
+            .is_some_and(|(id, blob)| id == &microphone().id && blob.engaged),
+        "the followed default microphone is engaged: {first:?}"
+    );
+    assert_eq!(
+        h.engine.capture_probe.selected_id.as_deref(),
+        Some(microphone().id.as_str())
+    );
+    // The system default changes to the second microphone (following the default, no pick).
+    h.fake().defaults.input = all_roles(&second.id);
+    h.fake().capture_probe = mic_probe(&second.id);
+    for role in Role::ALL {
+        h.event(Event::DefaultChanged {
+            direction: IN,
+            role,
+            id: Some(second.id.clone()),
+        });
+    }
+    h.tick(apo::APO_PROBE_PERIOD);
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged),
+        "the old followed microphone is disengaged: {writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &second.id && blob.engaged),
+        "the new followed default is engaged: {writes:?}"
+    );
+    assert_eq!(
+        h.engine.capture_status_snapshot().endpoint.as_deref(),
+        Some(second.id.as_str())
+    );
+}
+
+#[test]
+fn capture_console_loss_disengages_and_sac_still_runs_broken_path_u() {
+    // Leaving the console session disengages the capture blob.
+    let mut h = capture_harness();
+    start_capture(&mut h);
+    let first = take_capture_writes(&mut h);
+    assert!(first.last().is_some_and(|(_, blob)| blob.engaged));
+    h.fake().console = false;
+    h.event(Event::Console);
+    let writes = take_capture_writes(&mut h);
+    assert!(
+        writes
+            .iter()
+            .any(|(id, blob)| id == &microphone().id && !blob.engaged),
+        "console loss disengages the capture blob: {writes:?}"
+    );
+    assert!(!h.engine.capture_session.engaged);
+    assert_ne!(h.engine.capture_status_snapshot().path, "apo");
+
+    // Smart App Control is a broken registration reason: path U still removes our CLSID
+    // (as for render; it is not gated on !smart_app_control), and reports smart_app_control.
+    let mut probe = mic_probe(&microphone().id);
+    probe.smart_app_control = true;
+    probe.com_ok = false;
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    start_capture(&mut h);
+    assert_eq!(
+        h.fake().capture_removed_clsid,
+        vec![microphone().id.clone()],
+        "SAC does not disable the broken-registration path U"
+    );
+    assert!(h.engine.capture_load_failed);
+    let snapshot = h.engine.capture_status_snapshot();
+    assert_eq!(snapshot.path, "none");
+    assert_eq!(snapshot.state, "smart_app_control");
+
+    // A pending add is never removed by path U, even under SAC.
+    let mut probe = mic_probe(&microphone().id);
+    probe.smart_app_control = true;
+    probe.com_ok = false;
+    probe.restart_pending = true;
+    let mut h = capture_harness_with(vec![speakers(), microphone()], AudioMode::Apo, probe);
+    start_capture(&mut h);
+    assert!(h.fake().capture_removed_clsid.is_empty());
+    assert!(h.fake().capture_writes.is_empty());
+    // SAC is the honest public reason while the pending flag still suppresses path U.
+    assert_eq!(
+        h.engine.capture_status_snapshot().state,
+        "smart_app_control"
+    );
+}

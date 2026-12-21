@@ -28,9 +28,25 @@
 # not_performed; attempts, credited and failures are whole numbers; P10' also requires
 # max_attempts = 3; evidence_root is exactly crossfx-research\v1.2\e1b and every evidence is a
 # plain relative path below it (no `..`, empty segments, `/` or `:`, never escaping the tree).
+# Schema decision (W12 / MIC-A17): the schema stays 1. The capture APO's top-level constants and
+# five M rows are additive fields of the same 1.2.0 candidate record, and all three parsers
+# (packaging/check-apo-gate.sh, packaging/windows/payload-checks.ps1 and
+# crates/crossfx-app/tests/windows_installers.rs) accept and require them in lockstep; there is no
+# older 1.2.0 record in the field, so bumping to 2 would add version skew without a compatibility
+# boundary. A future incompatible change bumps the number.
 schema = 1
 default_on = true
 evidence_root = 'crossfx-research\v1.2\e1b'
+# Capture APO "CrossFX microphone" build constants (design rev 4 §6.4/§11.5): matched by tests
+# to `MIC_APO`, `REF_ROLE`, `BROWSER_RAW` in crates/crossfx-core/src/apo.rs. E1b-AEC (2026-11-29)
+# recorded mic_apo = default (M1 in DEFAULT; M4/M7/M8/M9 passed), ref_role = unknown (M2
+# inconclusive -> console wording) and browser_raw = true (M6 Edge bypassed). The M rows below are
+# the product capture-object live checks; they stay pending until the coordinator runs them on the
+# owner's PC (the historical spike evidence is crossfx-research\v1.1\modes\e1b-run\analysis\
+# release-gate-draft.toml). A release build refuses MIC_APO != none until M1, M4, M7, M8, M9 pass.
+mic_apo = "default"
+ref_role = "unknown"
+browser_raw = "true"
 
 # P1': the built crossfx_apo.dll is registered through the helper, the EFX loads in audiodg on
 # the Realtek speakers, a stream plays, the heartbeat reports state = processing with rising
@@ -103,3 +119,37 @@ id = "L11"
 result = "pending"
 evidence = 'crossfx-research\v1.2\e1b\L11-load'
 notes = 'Not run yet: L11 runs on the RC build; if it fails, APO_DEFAULT_ON is false and the APO ships as an explicit choice.'
+
+# Capture APO "CrossFX microphone" live checks (design rev 4 §6.4/§11.5, W12): the M rows are the
+# product capture object checks on the owner's PC. Historical E1b-AEC (2026-11-29, spike) recorded
+# M1/M4/M7/M8/M9 passed in crossfx-research\v1.1\modes\e1b-run\analysis\release-gate-draft.toml;
+# these product rows stay pending until the coordinator runs the live checks and fills the record.
+[[check]]
+id = "M1"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\M1-capture-reference'
+notes = 'Pending product live check: the capture APO dll loads as the only MFX of an eligible microphone, receives the Windows reference (Realtek speakers) and AcceptInput ACP2 packets in DEFAULT; E1b-AEC spike 2026-11-29 passed M1 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+
+[[check]]
+id = "M4"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\M4-capture-drift'
+notes = 'Pending product live check: reference clock drift residual <= 20 ppm over the capture lock; E1b-AEC spike 2026-11-29 passed M4 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+
+[[check]]
+id = "M7"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\M7-capture-echo'
+notes = 'Pending product live check: echo reduction on the product capture path; E1b-AEC spike 2026-11-29 passed M7 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+
+[[check]]
+id = "M8"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\M8-capture-cpu'
+notes = 'Pending product live check: audiodg CPU within the recorded bound on the product capture path; E1b-AEC spike 2026-11-29 passed M8 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'
+
+[[check]]
+id = "M9"
+result = "pending"
+evidence = 'crossfx-research\v1.2\e1b\M9-capture-clean'
+notes = 'Pending product live check: no audiodg crash/CodeIntegrity event, Disable_SysFx unchanged, no counted failure on the microphone; E1b-AEC spike 2026-11-29 passed M9 (historical evidence in crossfx-research\v1.1\modes\e1b-run\analysis).'

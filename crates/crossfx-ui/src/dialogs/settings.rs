@@ -63,7 +63,7 @@ use super::{
     draw_wrapped, link, normal_font, small_font, title_font,
 };
 use crate::assets::{AssetCache, FxImage, rasterise};
-use crate::modes::ModesPane;
+use crate::modes::{APO_RESTORE, APO_SET_UP, APO_START_NOW, ModesPane};
 use crate::speed::Translate;
 use crate::state::{
     BrowserSummary, DEVICE_EFFECTS_BUTTON, ECHO_REFERENCE, EchoCancelTrouble, GET_VB_CABLE,
@@ -82,6 +82,7 @@ use crossfx_core::reverb::{
     DAMPING_RANGE_HZ, HIGH_PASS_RANGE_HZ, LOW_PASS_RANGE_HZ, PRE_DELAY_RANGE_MS, RT60_RANGE,
     STEREO_WIDTH_RANGE,
 };
+use crossfx_core::i18n::tr_args;
 use crossfx_core::{
     AppKey, AudioMode, DeEsserMode, DenoiseChannelsOverride, DereverbLevel, DeviceDirection,
     InterfaceFont, NoiseSuppressionOverride, ParityClass, Platform, ReverbAlgorithm, ReverbConfig,
@@ -980,6 +981,12 @@ pub struct SettingsState {
     /// The microphones' priority list, in priority order, for the Microphone pane. Each row's
     /// preset counts in [`SettingsState::input_presets`].
     pub microphones: Vec<DevicePriority>,
+    /// The latest capture APO ("CrossFX microphone") status (plan 3.2): drives the Microphone
+    /// pane's path line, read-only "Chosen by Windows" echo row, RAW hint and setup button.
+    pub capture_microphone: Option<crossfx_core::apo::ApoMicrophoneSnapshot>,
+    /// This copy can use the capture APO (Windows 11 x64 installed copy shipping it): the
+    /// no-cable notice prefers it over VB-CABLE where it is true.
+    pub capture_apo_supported: bool,
     /// The selected row of the Audio pane's list, which is what ▲/▼ and Shift+Up/Shift+Down act
     /// on.
     pub selected_device: Option<usize>,
@@ -1218,6 +1225,172 @@ impl Default for SettingsState {
 }
 
 impl SettingsState {
+    /// Whether APO mode is chosen or effective for the microphone path.
+    #[must_use]
+    pub fn capture_apo_mode(&self) -> bool {
+        self.settings.audio_mode == AudioMode::Apo
+            || self
+                .modes
+                .resolution
+                .as_ref()
+                .is_some_and(|resolution| resolution.effective == Some(Entry::Apo))
+    }
+
+    /// Whether the host facts in the sound mode allow the capture APO at all (Windows 11
+    /// x64, installed copy, Smart App Control not enforcing, build ships it). No assumption
+    /// before the engine's resolution arrives.
+    #[must_use]
+    pub fn capture_system_supported(&self) -> bool {
+        if !crossfx_core::apo::MIC_APO.shipped() {
+            return false;
+        }
+        self.modes.resolution.as_ref().is_some_and(|resolution| {
+            let apo = resolution.facts.apo;
+            apo.shipped && apo.windows_11 && !apo.arm64 && apo.installed && !apo.smart_app_control
+        })
+    }
+
+    /// Whether a microphone may be picked without a virtual cable: the host supports the capture
+    /// APO, APO mode is chosen/effective and the engine has reported the capture snapshot.
+    #[must_use]
+    pub fn capture_can_pick_microphone(&self) -> bool {
+        self.capture_microphone.is_some()
+            && self.capture_apo_mode()
+            && self.capture_system_supported()
+    }
+
+    /// Whether the Microphone pane draws the capture APO layout (the path line, the read-only
+    /// echo reference and the setup button).
+    #[must_use]
+    pub fn capture_pane_active(&self) -> bool {
+        self.capture_microphone.as_ref().is_some_and(|snapshot| {
+            self.capture_system_supported()
+                && self.capture_apo_mode()
+                && matches!(snapshot.path.as_str(), "apo" | "none")
+        })
+    }
+
+    /// The capture APO path line, translated, when the pane is in its capture layout. Path
+    /// `none` shows the honest reason (setup states with their button, vendor effects, format,
+    /// memory, or "needs a virtual cable") — never "other effects are on" for every reason.
+    #[must_use]
+    pub fn capture_path_line(&self) -> Option<String> {
+        let snapshot = self.capture_microphone.as_ref()?;
+        if snapshot.path == "apo" {
+            Some(
+                if crossfx_core::apo::MIC_APO == crossfx_core::apo::MicApo::CommunicationsOnly {
+                    tr(MIC_CAPTURE_PATH_COMMS)
+                } else {
+                    tr(MIC_CAPTURE_PATH)
+                },
+            )
+        } else if snapshot.path == "none" && self.capture_pane_active() {
+            let text = match snapshot.state.as_str() {
+                "not_set_up" => tr("Not set up yet"),
+                "not_registered" => tr(MIC_CAPTURE_NOT_REGISTERED),
+                "restart_pending" => tr("Starts after Windows restarts"),
+                "not_loaded" => tr("Windows did not load CrossFX's effect"),
+                "needs_cable" | "input_off" | "lane_mode" => tr(MIC_CAPTURE_NOT_PROCESSED),
+                // PC-sound-in-mic needs the cable/lane path: the capture APO cannot mix it, so
+                // the "needs a virtual cable" line is the honest reason (integration owns the
+                // real setting; the capture APO path reports it as not processed).
+                "pc_sound_in_mic" => tr(MIC_CAPTURE_NOT_PROCESSED),
+                "vendor_effects" => tr(MIC_CAPTURE_VENDOR_EFFECTS),
+                "enhancements_off" => tr(MIC_CAPTURE_ENHANCEMENTS_OFF),
+                "effect_pack" => tr("An effect pack of Windows is in use"),
+                "ineligible" => tr(MIC_CAPTURE_INELIGIBLE),
+                "device_format" | "unsupported_format" => tr(MIC_CAPTURE_FORMAT),
+                "out_of_memory" => tr(MIC_CAPTURE_OUT_OF_MEMORY),
+                "windows_10" => tr("Windows 11 only"),
+                "arm64" => tr("Not available on ARM64 in this version"),
+                "smart_app_control" => tr("Blocked by Windows security"),
+                "not_installed" => tr("Only with CrossFX's setup or .msi"),
+                _ => tr(MIC_CAPTURE_NOT_PROCESSED),
+            };
+            Some(text)
+        } else {
+            None
+        }
+    }
+
+    /// Path E's action when the capture APO is due on the microphone but not set up, registration
+    /// incomplete, not loaded or waiting for a restart: one confirmation and UAC, like entry 1.
+    #[must_use]
+    pub fn capture_setup_action(&self) -> Option<SettingsAction> {
+        let snapshot = self.capture_microphone.as_ref()?;
+        if snapshot.path != "none" || !self.capture_pane_active() {
+            return None;
+        }
+        match snapshot.state.as_str() {
+            "not_set_up" => Some(SettingsAction::ApoSetUp),
+            "not_registered" | "not_loaded" | "restart_pending" => Some(SettingsAction::ApoRepair),
+            _ => None,
+        }
+    }
+
+    /// The label of the capture APO's setup/repair/start-now button, matching the state.
+    #[must_use]
+    pub fn capture_setup_label(&self) -> Option<String> {
+        let snapshot = self.capture_microphone.as_ref()?;
+        if snapshot.path != "none" || !self.capture_pane_active() {
+            return None;
+        }
+        match snapshot.state.as_str() {
+            "not_set_up" => Some(tr(APO_SET_UP)),
+            "not_registered" | "not_loaded" => Some(tr(APO_RESTORE)),
+            "restart_pending" => Some(tr(APO_START_NOW)),
+            _ => None,
+        }
+    }
+
+    /// The read-only echo reference value in the capture APO path: "Chosen by Windows: %s".
+    #[must_use]
+    pub fn capture_echo_value(&self) -> Option<String> {
+        let snapshot = self
+            .capture_microphone
+            .as_ref()
+            .filter(|snapshot| snapshot.path == "apo")?;
+        let reference = snapshot
+            .reference
+            .clone()
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| tr(AUTOMATIC));
+        Some(tr_args(MIC_CAPTURE_ECHO_READONLY, &[&reference]))
+    }
+
+    /// The read-only echo row's hover text by `REF_ROLE` (`unknown`/`console` -> console).
+    #[must_use]
+    pub fn capture_echo_hover(&self) -> String {
+        if crossfx_core::apo::REF_ROLE.names_communications() {
+            tr(MIC_CAPTURE_ECHO_HOVER_COMMS)
+        } else {
+            tr(MIC_CAPTURE_ECHO_HOVER_CONSOLE)
+        }
+    }
+
+    /// The RAW hint only where the microphone supports RAW, its browser variant chosen by
+    /// `BROWSER_RAW` (the Voice Clarity note lives in the selector's Details).
+    #[must_use]
+    pub fn capture_raw_hint(&self) -> Option<String> {
+        let snapshot = self
+            .capture_microphone
+            .as_ref()
+            .filter(|snapshot| snapshot.path == "apo")?;
+        (snapshot.raw_supported == Some(true)).then(|| {
+            if crossfx_core::apo::BROWSER_RAW.names_browsers() {
+                tr(MIC_CAPTURE_RAW_HINT)
+            } else {
+                tr(MIC_CAPTURE_RAW_HINT_NO_BROWSER)
+            }
+        })
+    }
+
+    /// The no-cable hover/notice text, preferring the capture APO wording where supported.
+    #[must_use]
+    pub fn microphone_needs_cable_hint(&self) -> String {
+        microphone_needs_cable_notice(self.capture_apo_supported)
+    }
+
     #[must_use]
     pub fn new(settings: Settings) -> Self {
         Self {
@@ -1225,6 +1398,8 @@ impl SettingsState {
             tab: SettingsTab::default(),
             devices: Vec::new(),
             microphones: Vec::new(),
+            capture_microphone: None,
+            capture_apo_supported: false,
             selected_device: None,
             presets: Vec::new(),
             input_presets: Vec::new(),
@@ -3823,6 +3998,61 @@ pub mod microphone {
     pub const COMPACT_GAP: f32 = 5.0;
 }
 
+/// Settings > Microphone in the capture APO path: the path line, the comms-only variant, the
+/// not-processed lines, the read-only echo row and its hover, the RAW hints (the Voice Clarity
+/// note is in the selector's Details) and the no-cable notice that prefers the capture APO where
+/// it is supported.
+pub const MIC_CAPTURE_PATH: &str = "Processed in Windows by CrossFX's effect";
+/// The `CommunicationsOnly` build's path line.
+pub const MIC_CAPTURE_PATH_COMMS: &str = "Processed in Windows for call apps";
+/// Path `none` under APO mode: no cable installed and the capture APO not registered.
+pub const MIC_CAPTURE_NOT_PROCESSED: &str = "Not processed: needs a virtual cable";
+/// Path `none` not set up yet, pressing Restore.
+pub const MIC_CAPTURE_NOT_REGISTERED: &str = "Not set up, press Repair";
+/// Path `none` on a microphone with the maker's own effects.
+pub const MIC_CAPTURE_VENDOR_EFFECTS: &str = "Has the maker's own effects";
+/// Path `none` with audio enhancements off.
+pub const MIC_CAPTURE_ENHANCEMENTS_OFF: &str = "Audio enhancements are off";
+/// Path `none` when the microphone is otherwise ineligible.
+pub const MIC_CAPTURE_INELIGIBLE: &str = "Not a device CrossFX's effect can use";
+/// Path `none` when the microphone's format is outside the capture APO's scope.
+pub const MIC_CAPTURE_FORMAT: &str = "Format outside 16–192 kHz, 1–2 channels";
+/// Path `none` when Windows' audio had too little memory for the effect.
+pub const MIC_CAPTURE_OUT_OF_MEMORY: &str = "Windows' audio had too little memory";
+/// The read-only `Echo reference` value in the capture APO path (`%s` = the reference name or
+/// "Automatic" before a heartbeat names it).
+pub const MIC_CAPTURE_ECHO_READONLY: &str = "Chosen by Windows: %s";
+/// Its hover for `ref_role` console/unknown: the console playback device and the remedy.
+pub const MIC_CAPTURE_ECHO_HOVER_CONSOLE: &str = "Windows uses its default output device. To \
+                                                   remove a call's echo, make the device the call \
+                                                   app plays to the default.";
+/// Its hover for `ref_role` communications: the communications playback device and the remedy.
+pub const MIC_CAPTURE_ECHO_HOVER_COMMS: &str = "Windows uses its default communications device. To \
+                                                remove a call's echo, make the device the call app \
+                                                plays to the default communications device.";
+/// The RAW hint when browsers were seen opening RAW (`browser_raw` not false).
+pub const MIC_CAPTURE_RAW_HINT: &str =
+    "Apps that open the microphone in RAW mode, such as browsers, get it unprocessed.";
+/// The RAW hint without the browser example (`browser_raw = "false"`).
+pub const MIC_CAPTURE_RAW_HINT_NO_BROWSER: &str =
+    "Apps that open the microphone in RAW mode get it unprocessed.";
+/// The no-cable notice where the capture APO is supported: APO mode processes the microphone
+/// without a cable.
+pub const MICROPHONE_NEEDS_CABLE_APO: &str = "CrossFX can process the microphone without a \
+                                               virtual cable in APO mode. Choose APO in Settings \
+                                               > Experimental > Audio mode.";
+
+/// Whether no cable can be chosen for the microphone, preferring the capture APO wording where
+/// `capture_apo_supported`.
+#[must_use]
+pub fn microphone_needs_cable_notice(capture_apo_supported: bool) -> String {
+    if capture_apo_supported {
+        tr(MICROPHONE_NEEDS_CABLE_APO)
+    } else {
+        tr(MICROPHONE_NEEDS_CABLE)
+    }
+}
+
 /// `"Noise suppression"`.
 pub const NOISE_SUPPRESSION: &str = "Noise suppression";
 /// `"Denoiser channels"`.
@@ -4215,7 +4445,8 @@ fn microphone_pane(
     id: Id,
     response: &mut DialogResponse<SettingsAction>,
 ) {
-    let needs_cable = state.cable_missing && state.platform == Platform::WINDOWS;
+    let needs_cable =
+        state.cable_missing && state.platform == Platform::WINDOWS && !state.capture_apo_supported;
     if needs_cable {
         let label = tr(GET_VB_CABLE);
         let rect = title_row_button_rect(ui.ctx(), pane, &label);
@@ -4262,18 +4493,83 @@ fn microphone_pane(
         ) {
             response.push(SettingsAction::SetEchoCancel(!state.settings.echo_cancel));
         }
-        if let Some(status) = state.echo_cancel_status() {
-            draw_truncated(
-                ui.painter(),
-                &status,
-                small_font(),
-                palette.color(FxColor::HintText),
-                echo_status_rect_on(pane, state.platform),
-                Align2::LEFT_CENTER,
-            );
-        }
-        if state.platform.echo_reference {
-            echo_reference(ui, pane, state, palette, assets, id, response);
+        if state.capture_pane_active() {
+            let status_rect = echo_status_rect_on(pane, Platform::WINDOWS);
+            if let Some(line) = state.capture_path_line() {
+                draw_truncated(
+                    ui.painter(),
+                    &line,
+                    small_font(),
+                    palette.color(FxColor::HintText),
+                    status_rect,
+                    Align2::LEFT_CENTER,
+                );
+                let over = ui.interact(status_rect, id.with("capture-path"), Sense::hover());
+                if let Some(hover) = state.capture_raw_hint() {
+                    over.on_hover_text(hover);
+                }
+            }
+            if let Some(action) = state.capture_setup_action() {
+                let label = state
+                    .capture_setup_label()
+                    .unwrap_or_else(|| tr(APO_SET_UP));
+                let button = echo_reference_row_rect(pane);
+                if TextButton::new(&label)
+                    .show(ui, button, palette, id.with("capture-setup"))
+                    .clicked()
+                {
+                    response.push(action);
+                }
+            } else if state.capture_echo_value().is_some() {
+                let row = echo_reference_row_rect(pane);
+                let label = tr(ECHO_REFERENCE);
+                let label_width = ui
+                    .painter()
+                    .layout_no_wrap(label.clone(), normal_font(), Color32::PLACEHOLDER)
+                    .size()
+                    .x
+                    .min(row.width());
+                let label_rect =
+                    Rect::from_min_max(row.min, pos2(row.left() + label_width, row.bottom()));
+                draw_truncated(
+                    ui.painter(),
+                    &label,
+                    normal_font(),
+                    palette.color(FxColor::HighlightedText),
+                    label_rect,
+                    Align2::LEFT_CENTER,
+                );
+                if let Some(value) = state.capture_echo_value() {
+                    let value_rect = Rect::from_min_max(
+                        pos2(row.left() + label_width + microphone::LABEL_GAP, row.top()),
+                        row.max,
+                    );
+                    draw_fitted(
+                        ui.painter(),
+                        &value,
+                        small_font(),
+                        palette.color(FxColor::DefaultText),
+                        value_rect,
+                        Align2::LEFT_CENTER,
+                    );
+                }
+                let over = ui.interact(row, id.with("capture-echo"), Sense::hover());
+                over.on_hover_text(state.capture_echo_hover());
+            }
+        } else {
+            if let Some(status) = state.echo_cancel_status() {
+                draw_truncated(
+                    ui.painter(),
+                    &status,
+                    small_font(),
+                    palette.color(FxColor::HintText),
+                    echo_status_rect_on(pane, state.platform),
+                    Align2::LEFT_CENTER,
+                );
+            }
+            if state.platform.echo_reference {
+                echo_reference(ui, pane, state, palette, assets, id, response);
+            }
         }
     }
 
@@ -4317,6 +4613,34 @@ fn microphone_pane(
         response.push(SettingsAction::OpenCalibration);
     }
 
+    // The capture APO path may add a wrapped RAW hint under the calibration button (the Voice
+    // Clarity note is in the selector's Details); the preference heading and list then follow
+    // it down, keeping the
+    // remaining room (the list scrolls).
+    let raw_hint = state.capture_raw_hint();
+    let hint_rect = raw_hint.as_ref().map(|_| {
+        let top = button.bottom() + microphone_gap(state.platform);
+        Rect::from_min_size(
+            pos2(pane.left() + X_MARGIN, top),
+            vec2(pane.width() - X_MARGIN * 2.0, 40.0),
+        )
+    });
+    let record_rect = match hint_rect {
+        Some(hint) => Rect::from_min_size(
+            pos2(hint.left(), hint.bottom() + microphone_gap(state.platform)),
+            vec2(hint.width(), microphone::LINE_HEIGHT),
+        ),
+        None => calibration_record_rect_on(pane, button, state.platform),
+    };
+    if let (Some(text), Some(hint)) = (&raw_hint, hint_rect) {
+        draw_wrapped(
+            ui.painter(),
+            text,
+            small_font(),
+            palette.color(FxColor::HintText),
+            hint,
+        );
+    }
     let colour = if state.shown_calibration().is_some() || state.earlier_calibration().is_some() {
         palette.color(FxColor::DefaultText)
     } else {
@@ -4327,21 +4651,43 @@ fn microphone_pane(
         &state.calibration_text(),
         small_font(),
         colour,
-        calibration_record_rect_on(pane, button, state.platform),
+        record_rect,
         Align2::LEFT_CENTER,
     );
 
+    let title_rect = Rect::from_min_size(
+        pos2(
+            pane.left() + X_MARGIN,
+            record_rect.bottom() + microphone_gap(state.platform),
+        ),
+        vec2(output_list_rect(pane).width(), audio::LABEL_HEIGHT),
+    );
     draw_truncated(
         ui.painter(),
         &tr(INPUT_PREFERENCE_TITLE),
         normal_font(),
         palette.color(FxColor::HighlightedText),
-        input_preference_title_rect_on(pane, button, state.platform),
+        title_rect,
         Align2::LEFT_CENTER,
+    );
+    let top = title_rect.bottom() + 10.0;
+    let inset = microphone::PREFERENCE_INSET * 2.0;
+    let room = (pane.bottom() - microphone::BOTTOM_MARGIN - top).max(0.0);
+    let rows = ((room - inset) / microphone::PREFERENCE_ROW_HEIGHT + 1e-3)
+        .floor()
+        .clamp(0.0, microphone::PREFERENCE_ROWS as f32);
+    let list_height = if rows >= 1.0 {
+        rows * microphone::PREFERENCE_ROW_HEIGHT + inset
+    } else {
+        room
+    };
+    let list_rect = Rect::from_min_size(
+        pos2(title_rect.left(), top),
+        vec2(title_rect.width(), list_height),
     );
     input_preference(
         ui,
-        input_preference_list_rect_on(pane, button, state.platform),
+        list_rect,
         state,
         palette,
         assets,
@@ -4422,7 +4768,12 @@ fn input_preference(
         palette.color(FxColor::WidgetBackground),
     );
     let rows = rect.shrink(microphone::PREFERENCE_INSET);
-    let needs_cable = state.cable_missing && state.platform == Platform::WINDOWS;
+    // The list stays pickable whenever the capture APO path may take a microphone (system,
+    // mode and snapshot present), even if the selected microphone itself is ineligible and
+    // the pane still offers VB-CABLE for it: pickable and supported are different questions.
+    let needs_cable = state.cable_missing
+        && state.platform == Platform::WINDOWS
+        && !state.capture_can_pick_microphone();
     let list = RowList {
         direction: DeviceDirection::Input,
         count: state.microphones.len(),
@@ -4455,7 +4806,10 @@ fn input_preference(
                         );
                     });
                     let over = ui.interact(row, id.with(("needs-cable", index)), Sense::click());
-                    if over.on_hover_text(tr(MICROPHONE_NEEDS_CABLE)).clicked() {
+                    if over
+                        .on_hover_text(state.microphone_needs_cable_hint())
+                        .clicked()
+                    {
                         response.push(SettingsAction::MicrophoneNeedsCable);
                     }
                 }
@@ -9913,6 +10267,89 @@ mod tests {
             let asked = window.click(&state, calibrate.center());
             assert_eq!(asked.is_empty(), grey, "{asked:?}");
         }
+    }
+
+    #[test]
+    fn capture_pane_with_ineligible_microphone_offers_vb_cable_and_keeps_list_pickable() {
+        use crate::views::testing::texts;
+        use crossfx_core::apo::ApoMicrophoneSnapshot;
+        use crossfx_core::audio_mode::{ApoFacts, ModeFacts, resolve};
+        let facts = ModeFacts {
+            apo: ApoFacts {
+                shipped: true,
+                windows_11: true,
+                installed: true,
+                eligible_endpoints: 1,
+                registered: true,
+                registration_present: true,
+                default_on: true,
+                ..ApoFacts::default()
+            },
+            ..ModeFacts::default()
+        };
+        let mut state = microphone_state();
+        state.platform = Platform::WINDOWS;
+        state.cable_missing = true;
+        state.has_microphone = true;
+        state.settings.hide_help_tooltips = true;
+        state.settings.audio_mode = AudioMode::Apo;
+        state.settings.input_enabled = true;
+        state.modes = ModesPane {
+            resolution: Some(resolve(&AudioMode::Apo, &facts)),
+            ..ModesPane::default()
+        };
+        state.microphones = vec![DevicePriority {
+            id: "a".to_owned(),
+            name: "Webcam".to_owned(),
+            preset: None,
+            connected: true,
+            present: true,
+        }];
+        state.capture_microphone = Some(ApoMicrophoneSnapshot {
+            path: "none".to_owned(),
+            state: "vendor_effects".to_owned(),
+            reason: Some("vendor_effects".to_owned()),
+            ..ApoMicrophoneSnapshot::default()
+        });
+        state.capture_apo_supported = false;
+        assert!(state.capture_can_pick_microphone());
+        assert!(!state.capture_apo_supported);
+        let mut window = Window::new(ThemeMode::Dark);
+        window.frame(&state, Vec::new());
+        let drawn = texts(&window.frame(&state, Vec::new()).1);
+        let at = |label: &str| drawn.iter().find(|(text, ..)| text == label).map(|t| t.1);
+        // The selected microphone is ineligible (no APO promise) so VB-CABLE is still offered.
+        let button = at(GET_VB_CABLE).expect("VB-CABLE offer for an ineligible microphone");
+        assert_eq!(
+            window.click(&state, button.center()),
+            [SettingsAction::GetVbCable]
+        );
+        // The list stays pickable because the capture APO path can still take a microphone.
+        let row = at("1. Webcam").expect("listed");
+        let asked = window.click(&state, row.center());
+        assert!(
+            !asked.contains(&SettingsAction::MicrophoneNeedsCable),
+            "the pickable list must not send the no-cable action: {asked:?}"
+        );
+        // An eligible selected microphone hides the VB-CABLE offer and keeps the list pickable.
+        state.capture_microphone = Some(ApoMicrophoneSnapshot {
+            path: "apo".to_owned(),
+            state: "engaged".to_owned(),
+            ..ApoMicrophoneSnapshot::default()
+        });
+        state.capture_apo_supported = true;
+        assert!(state.capture_can_pick_microphone());
+        let mut window = Window::new(ThemeMode::Dark);
+        window.frame(&state, Vec::new());
+        let drawn = texts(&window.frame(&state, Vec::new()).1);
+        let at = |label: &str| drawn.iter().find(|(text, ..)| text == label).map(|t| t.1);
+        assert!(at(GET_VB_CABLE).is_none(), "supported APO hides VB-CABLE");
+        let row = at("1. Webcam").expect("listed");
+        let asked = window.click(&state, row.center());
+        assert!(
+            !asked.contains(&SettingsAction::MicrophoneNeedsCable),
+            "the list remains pickable: {asked:?}"
+        );
     }
 
     #[test]

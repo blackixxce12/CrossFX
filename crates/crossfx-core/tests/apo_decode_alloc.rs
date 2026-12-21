@@ -7,7 +7,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use crossfx_core::apo::*;
-use crossfx_core::messages::DspParams;
+use crossfx_core::messages::{DspParams, InputDspParams};
 
 thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
@@ -80,15 +80,39 @@ fn decoding_any_wire_value_allocates_nothing() {
         peak_right: 0.25,
         spectrum: [0.1; 10],
     });
+    let capture_blob = encode_capture_blob(&ApoCaptureBlob {
+        engaged: true,
+        generation: 7,
+        renewed_at: 134_000_000_000_000_000,
+        lease_ms: APO_LEASE_MS,
+        echo_cancel: true,
+        params: InputDspParams::default(),
+        ..ApoCaptureBlob::default()
+    });
+    let capture_hb = encode_capture_heartbeat(&ApoCaptureHeartbeat {
+        pid: 1,
+        applied_generation: 3,
+        state: ApoAckState::Processing,
+        sample_rate: 48_000,
+        channels: 1,
+        written_at: 123,
+        budget_left_frames: 480_000,
+        ..ApoCaptureHeartbeat::default()
+    });
     let bad = vec![0xAA_u8; 4096];
 
-    let ((blob_ok, newer_ok, hb_ok, meters_ok, none_ok), allocs) = allocations(|| {
+    let ((blob_ok, newer_ok, hb_ok, meters_ok, none_ok, cap_ok), allocs) = allocations(|| {
         let mut blob_ok = 0_u64;
         let mut newer_ok = 0_u64;
         let mut hb_ok = 0_u64;
         let mut meters_ok = 0_u64;
         let mut none_ok = 0_u64;
+        let mut cap_ok = 0_u64;
         for _ in 0..64 {
+            cap_ok += u64::from(decode_capture_blob(&capture_blob).is_some());
+            cap_ok += u64::from(decode_capture_heartbeat(&capture_hb).is_some());
+            cap_ok += u64::from(decode_capture_blob(&bad[..200]).is_none());
+            cap_ok += u64::from(decode_capture_heartbeat(&bad[..620]).is_none());
             blob_ok += u64::from(decode_apo_blob(&blob).is_some());
             newer_ok += u64::from(decode_apo_blob(&newer).is_some());
             hb_ok += u64::from(decode_apo_heartbeat(&heartbeat).is_some());
@@ -103,11 +127,11 @@ fn decoding_any_wire_value_allocates_nothing() {
                     && decode_apo_meters(&bad).is_none(),
             );
         }
-        (blob_ok, newer_ok, hb_ok, meters_ok, none_ok)
+        (blob_ok, newer_ok, hb_ok, meters_ok, none_ok, cap_ok)
     });
     assert_eq!(allocs, 0, "decode must not allocate inside audiodg");
     assert_eq!(
-        (blob_ok, newer_ok, hb_ok, meters_ok, none_ok),
-        (64, 64, 64, 64, 64)
+        (blob_ok, newer_ok, hb_ok, meters_ok, none_ok, cap_ok),
+        (64, 64, 64, 64, 64, 256)
     );
 }

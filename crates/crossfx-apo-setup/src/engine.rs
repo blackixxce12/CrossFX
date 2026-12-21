@@ -154,8 +154,11 @@ pub struct PlanDocument {
     pub registration: RegistrationDocument,
     /// `EngineState.RemovedByUser` (false when the state is absent/unreadable).
     pub removed_by_user: bool,
-    /// `EngineState.RestartPending`.
+    /// `EngineState.RestartPending` (render registrations only).
     pub restart_pending: bool,
+    /// Separate capture registration pending an Audiosrv restart (keyed to the service pid and
+    /// boot marker; never sets `restart_pending`).
+    pub capture_restart_pending: bool,
     /// `EngineState.PendingRemoval` (phase 1 cleared the lists; phase 2 waits for a restart).
     pub pending_removal: bool,
     /// `EngineState.LastOutcome`.
@@ -178,6 +181,10 @@ pub struct PlanDocument {
     pub com: ComDocument,
     /// Every render endpoint with its eligibility, reason and composite/modes state.
     pub endpoints: Vec<EndpointDocument>,
+    /// Every capture (microphone) endpoint with its eligibility and planned registration.
+    pub capture_endpoints: Vec<crate::capture::CaptureEndpointDocument>,
+    /// The capture APO's microphone document (due record, eligibility, planned lists).
+    pub microphone: crate::capture::MicrophoneDocument,
 }
 
 /// Host facts in the plan JSON.
@@ -279,6 +286,12 @@ pub struct EngineStateDocument {
     pub removed_by_user: bool,
     /// `RestartPending`.
     pub restart_pending: bool,
+    /// `CaptureRestartPending` (separate capture-APO pending add).
+    pub capture_restart_pending: bool,
+    /// `CaptureAudiosrvPid`.
+    pub capture_audiosrv_pid: u32,
+    /// `CaptureBootId`.
+    pub capture_boot_id: u64,
     /// `PendingRemoval`.
     pub pending_removal: bool,
     /// `LastOutcome`.
@@ -303,6 +316,9 @@ impl From<&EngineState> for EngineStateDocument {
             registered: state.registered,
             removed_by_user: state.removed_by_user,
             restart_pending: state.restart_pending,
+            capture_restart_pending: state.capture_restart_pending,
+            capture_audiosrv_pid: state.capture_audiosrv_pid,
+            capture_boot_id: state.capture_boot_id,
             pending_removal: state.pending_removal,
             last_outcome: state.last_outcome.clone(),
             last_error: state.last_error.clone(),
@@ -416,9 +432,21 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
     let pending_removal = state.as_ref().is_some_and(|s| s.pending_removal);
     let removed_by_user = state.as_ref().is_some_and(|s| s.removed_by_user);
     let restart_pending = state.as_ref().is_some_and(|s| s.restart_pending);
+    let capture_restart_pending = state.as_ref().is_some_and(|s| {
+        crate::capture::capture_restart_pending_active(
+            s.capture_restart_pending,
+            s.capture_audiosrv_pid,
+            s.capture_boot_id,
+            audiosrv.pid,
+            &host,
+        )
+    });
     let last_outcome = state.as_ref().map(|s| s.last_outcome.clone());
     let last_error = state.as_ref().map(|s| s.last_error.clone());
     let engine_state = state.as_ref().map(EngineStateDocument::from);
+    let (capture_endpoints, microphone) =
+        crate::capture::plan_capture(os, &host, crossfx_core::apo::MIC_APO)
+            .map_err(|error| OsError::new("capture plan", error.code))?;
 
     Ok(PlanDocument {
         version: VERSION.to_owned(),
@@ -441,6 +469,7 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
         registration,
         removed_by_user,
         restart_pending,
+        capture_restart_pending,
         pending_removal,
         last_outcome,
         last_error,
@@ -452,6 +481,8 @@ pub fn plan<O: Os>(os: &mut O) -> Result<PlanDocument, OsError> {
         journal_present,
         com: com_doc,
         endpoints: endpoint_docs,
+        capture_endpoints,
+        microphone,
     })
 }
 
@@ -500,9 +531,10 @@ pub fn plan_text(doc: &PlanDocument) -> Vec<String> {
         ),
         format!("journal_present: {}", doc.journal_present),
         format!(
-            "engine_state: removed_by_user {}, restart_pending {}, pending_removal {}, last_outcome {}, last_error {}",
+            "engine_state: removed_by_user {}, restart_pending {}, capture_restart_pending {}, pending_removal {}, last_outcome {}, last_error {}",
             doc.removed_by_user,
             doc.restart_pending,
+            doc.capture_restart_pending,
             doc.pending_removal,
             doc.last_outcome.as_deref().unwrap_or("-"),
             if doc.last_error.as_deref().unwrap_or("").is_empty() {
@@ -536,6 +568,45 @@ pub fn plan_text(doc: &PlanDocument) -> Vec<String> {
             ));
         }
     }
+    if !doc.capture_endpoints.is_empty() || doc.microphone.due.is_some() {
+        lines.push(format!(
+            "microphone: due {} ({}) eligible {} reason {} listed {} restart_pending {}",
+            doc.microphone.due.as_deref().unwrap_or("-"),
+            if doc.microphone.shipped {
+                doc.microphone.mic_apo
+            } else {
+                "none"
+            },
+            doc.microphone.eligible,
+            doc.microphone.reason.unwrap_or("-"),
+            doc.microphone.listed,
+            doc.microphone.restart_pending
+        ));
+        for ep in &doc.capture_endpoints {
+            if ep.eligible {
+                lines.push(format!(
+                    "capture endpoint {} ({}): eligible, already_listed {}, composite {}, modes {}, planned {}",
+                    ep.guid,
+                    ep.name,
+                    ep.already_listed,
+                    ep.composite_state,
+                    ep.modes_state,
+                    ep.planned_composite
+                        .as_ref()
+                        .map_or_else(|| "-".into(), |v| v.join(";"))
+                ));
+            } else {
+                lines.push(format!(
+                    "capture endpoint {} ({}): skipped ({}) composite {}, modes {}",
+                    ep.guid,
+                    ep.name,
+                    ep.reason.unwrap_or("ineligible"),
+                    ep.composite_state,
+                    ep.modes_state
+                ));
+            }
+        }
+    }
     lines
 }
 
@@ -564,6 +635,14 @@ pub fn validate_journal(journal: &Journal) -> bool {
     }
     let mut seen: Vec<&str> = Vec::new();
     for entry in &journal.endpoints {
+        if entry.flow == "capture" {
+            let duplicate = seen.contains(&entry.guid.as_str());
+            if !crate::capture::journal_entry_valid(entry, true, duplicate) {
+                return false;
+            }
+            seen.push(entry.guid.as_str());
+            continue;
+        }
         if entry.flow != "render" || !decide::is_braced_guid(&entry.guid) {
             return false;
         }
@@ -1319,21 +1398,238 @@ enum RegisterMode {
     Repair,
 }
 
+/// Path E for explicit `register`/`repair`: render registration first with the restart decision
+/// deferred, then the capture sync, then **one** combined Audiosrv restart decision covering both
+/// (a capture write after a single render restart otherwise stayed unloaded until reboot, and a
+/// render-already-set-up + capture-changed run never restarted). EngineState carries separate
+/// `CaptureRestartPending`/`CaptureAudiosrvPid`/`CaptureBootId` keys so a capture pending add
+/// never makes render falsely pending.
+#[allow(clippy::too_many_lines)]
+fn path_e_with_capture<O: Os>(
+    os: &mut O,
+    deadline: &Deadline<SystemClock>,
+    options: &Options,
+    mode: RegisterMode,
+) -> Report {
+    let mut render_options = options.clone();
+    render_options.restart_audio = false;
+    let mut report = register_explicit(os, deadline, &render_options, mode);
+    if !matches!(report.exit, Exit::Changed | Exit::Nothing) {
+        return report;
+    }
+    let host = match os.host_facts() {
+        Ok(host) => host,
+        Err(error) => return os_failure("host facts", &error),
+    };
+    let dll = decide::dll_path(&host.program_files);
+    let dll_str = dll.to_string_lossy().into_owned();
+    let cap = crate::capture::path_e(
+        os,
+        &host,
+        &dll_str,
+        options.record_id.as_deref(),
+        crossfx_core::apo::MIC_APO,
+    );
+    report.lines.extend(cap.lines.clone());
+    if cap.failed {
+        report.exit = Exit::Failed;
+    } else if cap.changed && report.exit == Exit::Nothing {
+        report.exit = Exit::Changed;
+    }
+    let mut state = match os.read_state() {
+        Ok(state) => state,
+        Err(error) => return os_failure("EngineState read", &error),
+    };
+    let aud = os.audiosrv_status().unwrap_or_default();
+    let mut state_changed = false;
+    if let Some(existing) = state.as_mut()
+        && (existing.capture_restart_pending
+            || existing.capture_audiosrv_pid != 0
+            || existing.capture_boot_id != 0)
+        && !crate::capture::capture_restart_pending_active(
+            existing.capture_restart_pending,
+            existing.capture_audiosrv_pid,
+            existing.capture_boot_id,
+            aud.pid,
+            &host,
+        )
+    {
+        // A new Audiosrv instance or boot ends a capture pending add; clear the stale fields.
+        existing.capture_restart_pending = false;
+        existing.capture_audiosrv_pid = 0;
+        existing.capture_boot_id = 0;
+        state_changed = true;
+    }
+    if cap.needs_restart {
+        let state = state.get_or_insert_with(|| {
+            EngineState::fresh(VERSION, os.now_filetime(), aud.pid, host.boot_marker)
+        });
+        if !state.capture_restart_pending
+            || state.capture_audiosrv_pid != aud.pid
+            || state.capture_boot_id != host.boot_marker
+        {
+            state.capture_restart_pending = true;
+            state.capture_audiosrv_pid = aud.pid;
+            state.capture_boot_id = host.boot_marker;
+            state_changed = true;
+        }
+    } else if !cap.registered
+        && let Some(state) = state.as_mut()
+        && (state.capture_restart_pending
+            || state.capture_audiosrv_pid != 0
+            || state.capture_boot_id != 0)
+    {
+        state.capture_restart_pending = false;
+        state.capture_audiosrv_pid = 0;
+        state.capture_boot_id = 0;
+        state_changed = true;
+    }
+    let restart_requested = options.restart_audio && !options.no_restart && !options.from_installer;
+    let pending_any = state.as_ref().is_some_and(|state| {
+        state.restart_pending
+            || crate::capture::capture_restart_pending_active(
+                state.capture_restart_pending,
+                state.capture_audiosrv_pid,
+                state.capture_boot_id,
+                aud.pid,
+                &host,
+            )
+    });
+    let restart_due = restart_requested
+        && pending_any
+        && !cap.failed
+        && matches!(report.exit, Exit::Changed | Exit::Nothing);
+    let mut report_restart = false;
+    if restart_due {
+        let original_blocks = host.original_fxsound_installed || host.original_fxsound_running;
+        let endpoints = os.list_endpoints().unwrap_or_default();
+        let journal = match load_journal(os) {
+            JournalLoad::Valid(journal) => Some(journal),
+            _ => None,
+        };
+        let mut affected = endpoints_with_reference(&endpoints);
+        if let Some(journal) = &journal {
+            for entry in &journal.endpoints {
+                // Capture endpoints are recording endpoints: an active render-session check on
+                // their GUID would fail closed forever (no playback device with that id).
+                if entry.flow != "capture" && !affected.contains(&entry.guid) {
+                    affected.push(entry.guid.clone());
+                }
+            }
+        }
+        if !original_blocks && !os.active_render_sessions(&affected) {
+            match os.restart_audiosrv() {
+                Ok(status) => {
+                    report_restart = true;
+                    log_old_dll_cleanup(os, &dll, &mut report.lines);
+                    report.lines.push(
+                        "Audiosrv restarted; pending render/capture registrations are live now"
+                            .to_owned(),
+                    );
+                    let now = os.now_filetime();
+                    if let Some(state) = state.as_mut() {
+                        state.restart_pending = false;
+                        state.capture_restart_pending = false;
+                        state.capture_audiosrv_pid = 0;
+                        state.capture_boot_id = 0;
+                        state.version = VERSION.to_owned();
+                        state.at = now;
+                        state.audiosrv_pid = status.pid;
+                        state.boot_id = host.boot_marker;
+                        state_changed = true;
+                    }
+                    if report.exit == Exit::Nothing {
+                        report.exit = Exit::Changed;
+                    }
+                }
+                Err(error) => {
+                    report.exit = Exit::Failed;
+                    report
+                        .lines
+                        .push(format!("failed: Audiosrv restart ({error})"));
+                    if let Some(state) = state.as_mut() {
+                        state.version = VERSION.to_owned();
+                        state.at = os.now_filetime();
+                        state.last_outcome = OUTCOME_PARTIAL.to_owned();
+                        state.last_error = "audiosrv_restart".to_owned();
+                        state.audiosrv_pid = aud.pid;
+                        state.boot_id = host.boot_marker;
+                        state_changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if state_changed
+        && let Some(state) = state.as_ref()
+        && let Err(error) = os.write_state(state)
+    {
+        report.exit = Exit::Failed;
+        report
+            .lines
+            .push(format!("failed: EngineState write ({error})"));
+    }
+    if report_restart
+        && report.exit == Exit::Changed
+        && !report.lines.iter().any(|l| l.contains("Audiosrv"))
+    {
+        report.lines.push("run complete".to_owned());
+    }
+    report
+}
+
 /// `register` (APO design rev 4 R4-D41): with `--from-installer` the installer table; without it
 /// the app's explicit set-up (same as repair but refusing an unsupported host with exit 10).
 #[must_use]
 pub fn register<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
     if options.from_installer {
-        register_from_installer(os, deadline, options)
+        let mut report = register_from_installer(os, deadline, options);
+        if matches!(report.exit, Exit::Changed | Exit::Nothing)
+            && let Ok(host) = os.host_facts()
+        {
+            let cap = crate::capture::refresh_capture_com_if_present(os, &host);
+            report.lines.extend(cap.lines);
+            if cap.failed {
+                report.exit = Exit::Failed;
+            }
+        }
+        report
     } else {
-        register_explicit(os, deadline, options, RegisterMode::Register)
+        path_e_with_capture(os, deadline, options, RegisterMode::Register)
     }
 }
 
 /// `repair` (path E, «Восстановить» / «Запустить сейчас…»).
 #[must_use]
 pub fn repair<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
-    register_explicit(os, deadline, options, RegisterMode::Repair)
+    path_e_with_capture(os, deadline, options, RegisterMode::Repair)
+}
+
+/// Hidden SYSTEM verb `task-c`: capture registrations no longer due are removed by CAS; reads the
+/// console user's `mic_apo_due` once; never adds, never restarts audio.
+#[must_use]
+pub fn task_c<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
+    if let Err(report) = begin_mutation(os, deadline) {
+        return report;
+    }
+    if let Err(report) = deadline_check(deadline, "task-c") {
+        return report;
+    }
+    let out = crate::capture::task_c(os, crossfx_core::apo::MIC_APO);
+    let exit = if out.failed {
+        Exit::Failed
+    } else if out.changed {
+        Exit::Changed
+    } else {
+        Exit::Nothing
+    };
+    let mut report = Report::with_lines(exit, out.lines);
+    if report.lines.is_empty() {
+        report
+            .lines
+            .push(format!("{} ({})", exit.code(), exit.meaning()));
+    }
+    report
 }
 
 fn register_explicit<O: Os>(
@@ -1853,6 +2149,9 @@ fn register_core<O: Os>(
         run_id: run_id.clone(),
         stage: Stage::Preparing,
         dll_path: dll_str.clone(),
+        capture_com_written: false,
+        capture_com_prior: None,
+        capture_com_changed_by_run: None,
         com_written: false,
         com_prior: None,
         com_changed_by_run: None,
@@ -2645,14 +2944,48 @@ enum RemovalVerb {
 /// `RemovedByUser = 1` (correction 4).
 #[must_use]
 pub fn remove<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
-    removal(os, deadline, options, RemovalVerb::Remove)
+    if let Err(report) = begin_mutation(os, deadline) {
+        return report;
+    }
+    let cap = crate::capture::cleanup_for_removal(os, None, true);
+    if cap.failed {
+        return Report::with_lines(
+            Exit::Failed,
+            [format!("failed: capture cleanup: {}", cap.lines.join("; "))].to_vec(),
+        );
+    }
+    let mut report = removal(os, deadline, options, RemovalVerb::Remove, true);
+    report.lines.extend(cap.lines);
+    if cap.changed && report.exit == Exit::Nothing {
+        report.exit = Exit::Changed;
+    }
+    report
 }
 
 /// `unhook`: full removal (installers' uninstall, or `--restart-audio`; deletes `EngineState` on
 /// success and never sets `RemovedByUser`), or `--record-id` rollback of only that run's adds.
 #[must_use]
 pub fn unhook<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>, options: &Options) -> Report {
-    removal(os, deadline, options, RemovalVerb::Unhook)
+    if let Err(report) = begin_mutation(os, deadline) {
+        return report;
+    }
+    let cap = crate::capture::cleanup_for_removal(
+        os,
+        options.record_id.as_deref(),
+        options.record_id.is_none(),
+    );
+    if cap.failed {
+        return Report::with_lines(
+            Exit::Failed,
+            [format!("failed: capture cleanup: {}", cap.lines.join("; "))].to_vec(),
+        );
+    }
+    let mut report = removal(os, deadline, options, RemovalVerb::Unhook, true);
+    report.lines.extend(cap.lines);
+    if cap.changed && report.exit == Exit::Nothing {
+        report.exit = Exit::Changed;
+    }
+    report
 }
 
 /// The pending-removal state write shared by remove/unhook (phase 1 cleared the lists, phase 2 is
@@ -2700,8 +3033,9 @@ fn removal<O: Os>(
     deadline: &Deadline<SystemClock>,
     options: &Options,
     verb: RemovalVerb,
+    begun: bool,
 ) -> Report {
-    if let Err(report) = begin_mutation(os, deadline) {
+    if !begun && let Err(report) = begin_mutation(os, deadline) {
         return report;
     }
     let host = match os.host_facts() {
@@ -3425,6 +3759,16 @@ fn record_finalizer_failure<O: Os>(
 pub fn finalize<O: Os>(os: &mut O, deadline: &Deadline<SystemClock>) -> Report {
     if let Err(report) = begin_mutation(os, deadline) {
         return report;
+    }
+    let capture_final = crate::capture::finalize_cleanup(os);
+    if capture_final.failed {
+        return Report::with_lines(
+            Exit::Failed,
+            vec![format!(
+                "finalizer: capture cleanup failed: {}",
+                capture_final.lines.join("; ")
+            )],
+        );
     }
     let host = match os.host_facts() {
         Ok(host) => host,

@@ -4,7 +4,7 @@
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::alloc::System;
 use std::sync::Mutex;
 
@@ -18,9 +18,36 @@ thread_local! {
 }
 
 static FAULT_ARM: AtomicBool = AtomicBool::new(false);
+static OOM_ARM: AtomicBool = AtomicBool::new(false);
 static WATCHER_DISABLED: AtomicBool = AtomicBool::new(false);
 static CONTEXT_OVERRIDE: AtomicBool = AtomicBool::new(false);
 static CONTEXT_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static FAKE_QPC_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FAKE_QPC_BITS: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only deterministic QPC clock (seconds), when set by
+/// [`crossfx_apo_set_fake_qpc_seconds`].
+pub(crate) fn fake_qpc_seconds() -> Option<f64> {
+    if FAKE_QPC_ACTIVE.load(Ordering::Acquire) {
+        Some(f64::from_bits(FAKE_QPC_BITS.load(Ordering::Relaxed)))
+    } else {
+        None
+    }
+}
+
+/// Test-only: make the capture APO read this deterministic QPC time (seconds) instead of the
+/// real performance counter, so synthetic presence scenarios can run faster than real time.
+#[unsafe(no_mangle)]
+pub extern "system" fn crossfx_apo_set_fake_qpc_seconds(seconds: f64) {
+    FAKE_QPC_BITS.store(seconds.to_bits(), Ordering::Relaxed);
+    FAKE_QPC_ACTIVE.store(true, Ordering::Release);
+}
+
+/// Test-only: return to the real performance counter.
+#[unsafe(no_mangle)]
+pub extern "system" fn crossfx_apo_clear_fake_qpc() {
+    FAKE_QPC_ACTIVE.store(false, Ordering::Release);
+}
 
 /// Test-only: whether the watcher thread must not be spawned (lease-expiry tests without a
 /// watcher refreshing the blob).
@@ -104,6 +131,17 @@ unsafe impl GlobalAlloc for Counting {
 
 pub(crate) fn take_fault_arm() -> bool {
     FAULT_ARM.swap(false, Ordering::Relaxed)
+}
+
+/// Test-only one-shot allocation failure for the capture shell's headroom/canceller build at
+/// the next engaged lock (exercises the `out_of_memory` pass-through path).
+pub(crate) fn take_oom_arm() -> bool {
+    OOM_ARM.swap(false, Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn crossfx_apo_arm_oom() {
+    OOM_ARM.store(true, Ordering::Relaxed);
 }
 
 #[unsafe(no_mangle)]

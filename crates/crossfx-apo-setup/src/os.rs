@@ -129,6 +129,72 @@ pub enum RegData {
     },
 }
 
+/// The CLSID key's default value text for the capture APO "CrossFX microphone".
+pub const COM_CAPTURE_FRIENDLY_NAME: &str = "CrossFX Microphone Audio Processing Object";
+
+/// The COM/AudioEngine state a capture registration wants for `dll_path` (same value layout as
+/// the render object, its own CLSID keys and friendly name).
+#[must_use]
+pub fn desired_capture_com_state(dll_path: &str) -> ComState {
+    let mut desired = desired_com_state(dll_path);
+    desired.clsid_default = Some(COM_CAPTURE_FRIENDLY_NAME.to_owned());
+    desired
+}
+
+/// One capture (microphone) endpoint's snapshot as capture eligibility reads it (rev 4 §6.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureEndpointSnapshot {
+    /// The endpoint GUID key name under `MMDevices\Audio\Capture`.
+    pub guid: String,
+    /// `PKEY_Device_FriendlyName` of the endpoint.
+    pub friendly_name: String,
+    /// `PKEY_DeviceInterface_FriendlyName`, the adapter's name.
+    pub adapter_name: String,
+    /// `DEVPKEY_Device_EnumeratorName` of the parent devnode behind `SWD\MMDEVAPI\{id}`.
+    pub enumerator: String,
+    /// `DEVPKEY_Device_Service` of that parent devnode.
+    pub service: Option<String>,
+    /// Hardware ids of that parent devnode.
+    pub hardware_ids: Vec<String>,
+    /// Compatible ids of that parent devnode.
+    pub compatible_ids: Vec<String>,
+    /// The parent devnode is started without a problem.
+    pub devnode_working: bool,
+    /// The endpoint key has an `FxProperties` subkey.
+    pub has_fx_properties: bool,
+    /// `PKEY_AudioEndpoint_Disable_SysFx` (FxProperties first, then Properties).
+    pub disable_sysfx: FxValue<u32>,
+    /// The selected effect pack's name (`{d04e05a6-…},27`).
+    pub effect_pack_name: FxValue<String>,
+    /// The effect pack is enabled (`{d04e05a6-…},28 == 1`).
+    pub effect_pack_active: FxValue<bool>,
+    /// Combined Bluetooth endpoint (`Properties` `{b3f8fa53-…},41` present).
+    pub combined_bluetooth: bool,
+    /// Every `{d04e05a6-…}` capture CLSID list keyed by PID (`1`, `2`, `5..=20`): `,14` is the
+    /// composite MFX list we write; the others must be empty.
+    pub clsid_lists: BTreeMap<u32, FxValue<Vec<String>>>,
+    /// The MFX composite list (`{d04e05a6-…},14`), the same value as `clsid_lists[14]`.
+    pub composite_mfx: FxValue<Vec<String>>,
+    /// The capture mode list `{d3993a3f-…},6`.
+    pub capture_modes: FxValue<Vec<String>>,
+    /// Device format channel count from the endpoint store's `Properties` (WAVEFORMATEX).
+    pub format_channels: FxValue<u32>,
+    /// `FxProperties\{APO_CONTEXT_GUID}` exists.
+    pub context_key_present: bool,
+}
+
+impl CaptureEndpointSnapshot {
+    /// Whether `pid`'s capture CLSID list is absent or empty; malformed or non-empty is `false`.
+    #[must_use]
+    pub fn list_is_empty(&self, pid: u32) -> bool {
+        match self.clsid_lists.get(&pid) {
+            None | Some(FxValue::Absent) => true,
+            Some(FxValue::Present(list)) => list.is_empty(),
+            Some(FxValue::Malformed) => false,
+        }
+    }
+}
+
 /// The COM registration of CrossFX's fixed CLSID (`Classes\CLSID\{CLSID}` and
 /// `Classes\AudioEngine\AudioProcessingObjects\{CLSID}`): the current state or a saved prior state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +481,15 @@ pub struct Journal {
     pub stage: Stage,
     /// The compiled-in DLL path recorded at registration.
     pub dll_path: String,
+    /// CrossFX's capture COM/AudioEngine registration was written by some run of this journal.
+    #[serde(default)]
+    pub capture_com_written: bool,
+    /// The capture COM/AudioEngine state before the first capture COM write.
+    #[serde(default)]
+    pub capture_com_prior: Option<ComState>,
+    /// The run id that last wrote the capture COM/AudioEngine registration.
+    #[serde(default)]
+    pub capture_com_changed_by_run: Option<String>,
     /// CrossFX's COM/AudioEngine registration was written by some run of this journal.
     pub com_written: bool,
     /// The COM/AudioEngine state before the first COM write of [`Self::com_changed_by_run`]
@@ -428,7 +503,8 @@ pub struct Journal {
     pub engine_state_created_by: Option<String>,
     /// The run id that created this journal record.
     pub journal_created_by: String,
-    /// One entry per endpoint we wrote (or adopted) for removal's CAS restore.
+    /// One entry per endpoint we wrote (or adopted) for removal's CAS restore. Render entries
+    /// have `flow = "render"`; capture entries have `flow = "capture"` and the capture keys.
     pub endpoints: Vec<EndpointEntry>,
 }
 
@@ -471,6 +547,17 @@ pub struct EngineState {
     pub last_outcome: String,
     /// `LastError` (SZ: empty or the failed step's short code; never a path or a secret).
     pub last_error: String,
+    /// Separate capture-APO pending-add flag (DWORD 0/1): a capture registration was written
+    /// under the running Audiosrv instance and Windows has not rebuilt its audio graphs since.
+    /// Keyed to `capture_audiosrv_pid` and `capture_boot_id`; never makes render `restart_pending`.
+    #[serde(default)]
+    pub capture_restart_pending: bool,
+    /// `CaptureAudiosrvPid` (DWORD): Audiosrv instance the capture pending flag belongs to.
+    #[serde(default)]
+    pub capture_audiosrv_pid: u32,
+    /// `CaptureBootId` (QWORD): boot marker the capture pending flag belongs to.
+    #[serde(default)]
+    pub capture_boot_id: u64,
     /// `PendingRemoval` (DWORD 0/1): phase 1 cleared the endpoint lists, phase 2 (COM, context
     /// keys, journal, state) waits for a successful Audiosrv restart.
     pub pending_removal: bool,
@@ -496,6 +583,9 @@ impl EngineState {
             boot_id,
             last_outcome: "nothing".to_owned(),
             last_error: String::new(),
+            capture_restart_pending: false,
+            capture_audiosrv_pid: 0,
+            capture_boot_id: 0,
             pending_removal: false,
             pending_remove_files: false,
         }
@@ -758,4 +848,94 @@ pub trait Os {
     /// # Errors
     /// The wrapper could not be started.
     fn schedule_file_cleanup_after_exit(&mut self) -> Result<(), OsError>;
+
+    // ---- capture APO "CrossFX microphone" (rev 4 §6.4, W12) ----
+
+    /// Every capture endpoint `MMDevices\Audio\Capture\{guid}` with its PnP parent facts and
+    /// `FxProperties` values. Never writes.
+    ///
+    /// # Errors
+    /// The enumeration failed.
+    fn list_capture_endpoints(&mut self) -> Result<Vec<CaptureEndpointSnapshot>, OsError>;
+    /// One capture endpoint read afresh (CAS re-read); `None` when absent.
+    ///
+    /// # Errors
+    /// The read failed.
+    fn read_capture_endpoint(
+        &mut self,
+        guid: &str,
+    ) -> Result<Option<CaptureEndpointSnapshot>, OsError>;
+    /// The active console user's `HKCU\Software\CrossFX\Mode` `mic_apo_due` (REG_SZ) read from
+    /// `HKEY_USERS\<SID>`: `None` when absent/unreadable or no console user.
+    fn read_mic_apo_due(&mut self) -> Option<String>;
+    /// The current COM/AudioEngine state of CrossFX's fixed **capture** CLSID.
+    ///
+    /// # Errors
+    /// The read failed.
+    fn read_capture_com_state(&mut self) -> Result<ComState, OsError>;
+    /// Write the capture CLSID's COM/AudioEngine registration for `dll_path`.
+    ///
+    /// # Errors
+    /// A registry write failed.
+    fn write_capture_com(&mut self, dll_path: &str) -> Result<(), OsError>;
+    /// Restore the capture COM state `prior` exactly.
+    ///
+    /// # Errors
+    /// A registry write/delete failed.
+    fn restore_capture_com_state(&mut self, prior: &ComState) -> Result<(), OsError>;
+    /// Delete CrossFX's fixed capture CLSID trees.
+    ///
+    /// # Errors
+    /// A delete failed.
+    fn remove_capture_com(&mut self) -> Result<(), OsError>;
+    /// Write the capture MFX composite list (`,14`) of capture endpoint `guid`.
+    ///
+    /// # Errors
+    /// The write failed.
+    fn set_capture_mfx(&mut self, guid: &str, values: &[String]) -> Result<(), OsError>;
+    /// Delete the capture MFX composite value of `guid` (absent is not an error).
+    ///
+    /// # Errors
+    /// The delete failed.
+    fn delete_capture_mfx(&mut self, guid: &str) -> Result<(), OsError>;
+    /// Write the capture mode list (`{d3993a3f-…},6`) of `guid`.
+    ///
+    /// # Errors
+    /// The write failed.
+    fn set_capture_modes(&mut self, guid: &str, values: &[String]) -> Result<(), OsError>;
+    /// Delete the capture mode list of `guid` (absent is not an error).
+    ///
+    /// # Errors
+    /// The delete failed.
+    fn delete_capture_modes(&mut self, guid: &str) -> Result<(), OsError>;
+    /// Create or verify the capture endpoint's protected context key tree/DACL for `sid`.
+    ///
+    /// # Errors
+    /// A key or DACL operation failed.
+    fn ensure_capture_context_keys(
+        &mut self,
+        guid: &str,
+        sid: &str,
+    ) -> Result<ContextResult, OsError>;
+    /// Delete the capture endpoint's context key tree (absent is not an error).
+    ///
+    /// # Errors
+    /// A delete failed.
+    fn delete_capture_context_keys(&mut self, guid: &str) -> Result<(), OsError>;
+    /// Install the SYSTEM scheduled task `CrossFX Engine Repair` running the fixed hidden verb
+    /// `task-c` (fixed compiled helper path, no arguments; fixed name; logon, periodic repetition
+    /// and on-demand triggers; IgnoreNew; explicit task SDDL granting `console_sid` Run only plus
+    /// SYSTEM and Administrators full control).
+    ///
+    /// # Errors
+    /// The scheduler call failed.
+    fn install_engine_repair_task(&mut self, console_sid: &str) -> Result<(), OsError>;
+    /// Delete the `CrossFX Engine Repair` task (absent is not an error).
+    ///
+    /// # Errors
+    /// The task exists and could not be deleted.
+    fn delete_engine_repair_task(&mut self) -> Result<bool, OsError>;
+    /// Best-effort on-demand wake of the `CrossFX Engine Repair` task; `false` when the wake
+    /// failed (the periodic repetition remains the fallback).
+    fn wake_engine_repair_task(&mut self) -> bool;
 }

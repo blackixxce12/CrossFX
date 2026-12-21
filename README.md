@@ -265,9 +265,15 @@ appears under the status line, or a right click on an entry, gives the choice ba
 cannot run, CrossFX uses the next best and says why; the choice stays saved and comes back when its
 entry does.
 
-- **The microphone needs a virtual cable of its own in every mode.** FxSound's driver has no
-  recording side, and the APO works on the sound output only in this version. In the driver modes
-  one cable is enough; in the cable mode the speakers and the microphone need two cables.
+- **The microphone needs a virtual cable in every mode except the APO's capture path.** FxSound's
+  driver has no recording side. In the driver modes one cable is enough; in the cable mode the
+  speakers and the microphone need two cables. In APO mode on Windows 11, without a cable, an
+  eligible microphone without its maker's own effects can instead be processed in Windows by
+  CrossFX's own microphone effect ("CrossFX microphone"): Settings > Microphone shows the path
+  line, the read-only echo reference chosen by Windows and, where the microphone supports RAW,
+  the RAW hint. The selector's "Details…" explains that Windows' Voice Clarity is likely off on
+  that microphone while the effect is set up there. With a virtual cable installed the microphone keeps
+  its ordinary lane as in every other mode.
   [The microphone](#the-microphone) says how it works.
 - **Preset by application on Windows works one preset at a time** ([below](#preset-by-application-windows)):
   while an application with its own output preset is in charge, that preset applies to everything
@@ -280,7 +286,9 @@ entry does.
   application you point at another device plays there, and an application that takes a device in
   exclusive mode bypasses CrossFX. In APO mode an unsupported device format, a stream mode other
   than the ordinary one and a device that Windows gives no usable render endpoint also play
-  unprocessed.
+  unprocessed; on the capture path apps that open the microphone in RAW mode where the microphone
+  supports RAW (such as browsers), a microphone with its maker's own effects and an unsupported
+  capture format are not processed by the effect.
 - **Spatial sound goes on one device.** Settings > Audio > Device effects… says where to switch
   Windows Sonic, Dolby Atmos or another spatial sound on: at the speakers you hear, and off at the
   device CrossFX takes the sound from. It tells you when spatial sound, or Voice Clarity on a
@@ -291,9 +299,11 @@ entry does.
 The APO (Audio Processing Object) is CrossFX's own effect loaded by Windows into its audio engine
 (`audiodg.exe`). It processes the speakers or headphones you actually use, without the FxSound
 Speakers virtual device and without a cable for the sound output, so your default device stays
-yours and Windows' volume slider is simply the device's. CrossFX registers the effect on the
-eligible hardware render devices with their audio enhancements on; in this version it processes the
-render output only, in the ordinary effect slot, for 16–192 kHz and 2–8 channels.
+yours and Windows' volume slider is simply the device's. CrossFX registers the render effect on the
+eligible hardware render devices with their audio enhancements on; it processes the render output
+in the ordinary effect slot for 16–192 kHz and 2–8 channels. In APO mode on Windows 11 without a
+virtual cable, CrossFX can also register its own microphone effect ("CrossFX microphone") on the
+one selected eligible microphone without maker effects; see [The microphone](#the-microphone).
 
 - **Requirements.** Windows 11 x64, CrossFX installed by its setup program or `.msi` (the portable
   `.zip` carries no APO files), audio enhancements on for the device, no Windows effect pack active
@@ -465,18 +475,33 @@ its recording side.
 
 ![Settings > Microphone: noise suppression, denoiser channels, de-esser and de-reverb, the echo cancellation box with its echo reference, the calibration button ("Not calibrated yet") and the list of microphones, each with a voice preset to pick](docs/images/microphone.png)
 
-- **Switching it on.** On Windows, install a virtual cable first, such as
-  [VB-CABLE](https://vb-audio.com/Cable/); if the speakers already use a cable, the microphone needs
-  a second, different one. Until a cable is installed, the microphones are grey in the window, the
-  tray and Settings > Microphone, and a click on one only says that CrossFX needs a virtual cable,
-  with the button **Get VB-CABLE…**; the greying ends by itself once one is installed. Then pick a
-  microphone in the window's device list or under Settings > Microphone. Microphone processing stays
-  **Off** until you do: CrossFX captures nothing and takes no cable before that. A voice preset is
-  remembered for each microphone; **Calibrate microphone…** listens to your room and your voice and
-  proposes one. Pause any music or video first. The room is judged as it would stand under your
-  voice, so it gets the same answer at any input level of the microphone; and when the microphone
-  itself is too quiet or too loud, the result says so and, on Windows, offers *Open Windows
-  settings*. CrossFX never changes a microphone's level.
+- **Switching it on.** On Windows outside APO mode, or with a virtual cable in APO mode, install a
+  virtual cable first, such as [VB-CABLE](https://vb-audio.com/Cable/); if the speakers already use
+  a cable, the microphone needs a second, different one. Until a cable is installed, the microphones
+  are grey in the window, the tray and Settings > Microphone, and a click on one only says that
+  CrossFX needs a virtual cable, with the button **Get VB-CABLE…**; where the capture APO is
+  usable on the host and the selected microphone is eligible (or not set up yet) the notice instead
+  says that APO mode can process the microphone without a cable and how to choose it, and APO mode
+  lets you pick a microphone without one. The greying ends by itself once a cable is installed.
+  Then pick a microphone in the window's device list or under Settings > Microphone. Microphone
+  processing stays **Off** until you do: CrossFX captures nothing and takes no cable before that.
+  A voice preset is remembered for each microphone; **Calibrate microphone…** listens to your room
+  and your voice and proposes one. Pause any music or video first. The room is judged as it would
+  stand under your voice, so it gets the same answer at any input level of the microphone; and when
+  the microphone itself is too quiet or too loud, the result says so and, on Windows, offers *Open
+  Windows settings*. CrossFX never changes a microphone's level.
+- **In APO mode without a cable (Windows 11).** When a cable is absent, APO mode is chosen or
+  effective and the selected microphone is eligible, Settings > Microphone shows "Processed in
+  Windows by CrossFX's effect" (or "Processed in Windows for call apps" in a communications-only
+  build) and "Chosen by Windows: …" read-only under **Echo reference**, with a hover that
+  says whether Windows uses its default output or default communications device. The RAW hint
+  appears only where the microphone supports RAW (with the browser example when browsers have
+  been seen using RAW). A microphone with its maker's own effects, enhancements off, an active
+  vendor effect pack, an unsupported format or another reason shows the honest reason instead,
+  and **Set up…**, **Restore** or **Start now…** appears for an eligible microphone that is not
+  set up, not registered, not loaded or waits for an audio restart. If Windows picks the wrong
+  echo reference (for example the call app plays elsewhere), the hover says to make the device the
+  call app plays to the default device (or default communications device).
 - **In your call application.** While the processing runs, the processed microphone is the default
   one. In an application with a microphone setting of its own, choose `CrossFX (Input)` on Linux, or
   the cable's recording side on Windows (with VB-CABLE, "CABLE Output").
@@ -484,8 +509,10 @@ its recording side.
   leaking into the microphone does not reach the other side of a call. On Windows it is on until you
   switch it off in Settings > Microphone, and it takes the echo from the device you hear, which
   CrossFX finds by itself; if it picks the wrong one, choose it under **Echo reference** on the same
-  page. At the start, until CrossFX has found that no echo is left, your voice may be up to 3 dB
-  quieter. On Linux, switch it on there; it needs PipeWire's WebRTC canceller.
+  page. In the capture APO path Windows chooses the reference and the row is read-only ("Chosen by
+  Windows: …"), with the direction to make the call app's playback device the default when the
+  echo is heard. At the start, until CrossFX has found that no echo is left, your voice may be up
+  to 3 dB quieter. On Linux, switch it on there; it needs PipeWire's WebRTC canceller.
 - **On Windows, CrossFX captures the microphone in RAW mode** where the device supports it, without
   Windows' own processing such as Voice Clarity, so that the voice preset does the work. The voice
   may be quieter than in 1.0 and the room's noise louder: raise the preset's makeup gain, or run the
@@ -501,7 +528,12 @@ its recording side.
   suppression leaves it, and shows the suppression level you pinned in Settings. It knows a
   headset, and on Windows the array in a laptop, by the device, and waits for a Bluetooth
   microphone to wake. If the computer played sound meanwhile, the result says so: pause the music
-  and the video, and measure again.
+  and the video, and measure again. In the capture APO path it records through a temporary
+  capture-only stream: in RAW where the microphone supports it, otherwise after asking CrossFX to
+  disengage the effect and waiting for Windows to confirm the unprocessed microphone; if another
+  program keeps the microphone busy it says so ("Another program is using the microphone. Close it
+  and try again."), and if the unprocessed state cannot be confirmed within two seconds it says
+  that too and measures nothing. The effect comes back once when measuring ends or fails.
 - **From a 1.0 settings file** in which a microphone was switched on once and "Microphone
   processing" turned off later, the processing starts at once at the first start of 1.1, on the
   microphone it remembers, with echo cancellation. Pick **Off** under Settings > Microphone to stop

@@ -59,6 +59,10 @@ mod returns;
 // the real target endpoint.
 mod apo_mode;
 
+// The Windows 11 capture APO ("CrossFX microphone"): path selection, blob writer, heartbeat,
+// calibration hold, watchdog/path U and status.
+mod capture_mode;
+
 /// A real device that is muted or at 0 %, and the devices' effects.
 mod silent;
 
@@ -192,6 +196,24 @@ struct Fake {
     apo_write_error: Option<String>,
     /// How often an APO blob write was attempted (successful or failed).
     apo_write_attempts: usize,
+    /// The canned capture APO facts probe.
+    capture_probe: capture_apo::CaptureProbe,
+    /// The shared-mode Initialize-only capture probe answers (§4.4).
+    capture_shared_probe: capture_apo::SharedCaptureProbe,
+    /// How often the shared capture probe was asked.
+    capture_shared_probes_asked: u32,
+    /// Capture blob writes the engine made, in order: the endpoint and the decoded blob.
+    capture_writes: Vec<(String, crossfx_core::apo::ApoCaptureBlob)>,
+    /// Capture heartbeats the capture CAPX `Volatile` store answers per endpoint.
+    capture_heartbeats: HashMap<String, crossfx_core::apo::ApoCaptureHeartbeat>,
+    /// Capture path U removals asked of the fake.
+    capture_removed_clsid: Vec<String>,
+    /// Whether capture path U removals succeed.
+    capture_remove_succeeds: bool,
+    /// When set, every capture blob write fails with this message.
+    capture_write_error: Option<String>,
+    /// How often a capture blob write was attempted (successful or failed).
+    capture_write_attempts: usize,
     /// How often the session list was read.
     sessions_asked: usize,
     /// The fake wall clock as a UTC FILETIME.
@@ -541,9 +563,17 @@ impl System for Fake {
             channels: 2,
             mask: 0x3,
         };
-        let raw = match plan.direction {
-            DeviceDirection::Input => self.mic_raw,
-            DeviceDirection::Output => None,
+        let raw = if plan.capture_only {
+            match plan.raw_override {
+                Some(true) => Some(self.mic_raw == Some(true)),
+                Some(false) => Some(false),
+                None => self.mic_raw,
+            }
+        } else {
+            match plan.direction {
+                DeviceDirection::Input => self.mic_raw,
+                DeviceDirection::Output => None,
+            }
         };
         Ok(Box::new(FakeStream {
             plan,
@@ -829,6 +859,61 @@ impl System for Fake {
         self.apo_meters.get(endpoint_id).copied()
     }
 
+    fn probe_capture_apo(
+        &mut self,
+        _: &[Endpoint],
+        _: Option<&str>,
+        _: bool,
+        _: &driver::InstallFacts,
+    ) -> capture_apo::CaptureProbe {
+        self.capture_probe.clone()
+    }
+
+    fn probe_capture_shared(&mut self, _: &str) -> capture_apo::SharedCaptureProbe {
+        self.capture_shared_probes_asked += 1;
+        self.capture_shared_probe
+    }
+
+    fn write_capture_blob(&mut self, endpoint_id: &str, bytes: &[u8]) -> Result<(), String> {
+        self.capture_write_attempts += 1;
+        if let Some(error) = &self.capture_write_error {
+            return Err(error.clone());
+        }
+        let blob = crossfx_core::apo::decode_capture_blob(bytes)
+            .ok_or_else(|| "not a capture blob".to_owned())?;
+        self.capture_writes.push((endpoint_id.to_owned(), blob));
+        Ok(())
+    }
+
+    fn read_capture_heartbeat(
+        &mut self,
+        endpoint_id: &str,
+    ) -> Option<crossfx_core::apo::ApoCaptureHeartbeat> {
+        self.capture_heartbeats.get(endpoint_id).copied()
+    }
+
+    fn remove_capture_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
+        self.capture_removed_clsid.push(endpoint_id.to_owned());
+        if !self.capture_remove_succeeds {
+            return false;
+        }
+        self.capture_probe.listed.retain(|id| id != endpoint_id);
+        self.capture_probe.registered.retain(|id| id != endpoint_id);
+        self.capture_probe
+            .missing_context
+            .retain(|id| id != endpoint_id);
+        if self.capture_probe.selected_id.as_deref() == Some(endpoint_id)
+            && matches!(
+                self.capture_probe.selected,
+                Some(crossfx_core::audio_mode::SelectedMicrophone::Eligible { .. })
+            )
+        {
+            self.capture_probe.selected =
+                Some(crossfx_core::audio_mode::SelectedMicrophone::Eligible { registered: false });
+        }
+        true
+    }
+
     fn remove_our_clsid_from_endpoint(&mut self, endpoint_id: &str) -> bool {
         self.apo_removed_clsid.push(endpoint_id.to_owned());
         if !self.apo_remove_succeeds {
@@ -997,6 +1082,21 @@ fn harness_kept(
         apo_remove_succeeds: true,
         apo_write_error: None,
         apo_write_attempts: 0,
+        capture_probe: capture_apo::CaptureProbe {
+            windows_11: true,
+            installed: true,
+            com_ok: true,
+            console: true,
+            ..capture_apo::CaptureProbe::default()
+        },
+        capture_shared_probe: capture_apo::SharedCaptureProbe::Shared,
+        capture_shared_probes_asked: 0,
+        capture_writes: Vec::new(),
+        capture_heartbeats: HashMap::new(),
+        capture_removed_clsid: Vec::new(),
+        capture_remove_succeeds: true,
+        capture_write_error: None,
+        capture_write_attempts: 0,
         sessions_asked: 0,
         filetime: 134_000_000_000_000_000,
         paths: HashMap::new(),

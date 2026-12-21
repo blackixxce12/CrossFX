@@ -48,18 +48,20 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS,
-    KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, KEY_WRITE, REG_CREATE_KEY_DISPOSITION,
-    REG_CREATED_NEW_KEY, REG_DWORD, REG_MULTI_SZ, REG_OPTION_BACKUP_RESTORE,
-    REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegEnumKeyExW, RegFlushKey,
-    RegGetKeySecurity, RegOpenKeyExW, RegQueryValueExW, RegSetKeySecurity, RegSetValueExW,
+    KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_WOW64_64KEY, KEY_WRITE, REG_BINARY,
+    REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY, REG_DWORD, REG_MULTI_SZ,
+    REG_OPTION_BACKUP_RESTORE, REG_OPTION_NON_VOLATILE, REG_QWORD, REG_SAM_FLAGS, REG_SZ,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegEnumKeyExW,
+    RegFlushKey, RegGetKeySecurity, RegOpenKeyExW, RegQueryValueExW, RegSetKeySecurity,
+    RegSetValueExW,
 };
 use windows::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTSDomainName, WTSFreeMemory,
@@ -76,10 +78,15 @@ use windows::Win32::System::SystemInformation::{
     GetSystemDirectoryW, GetSystemTimeAsFileTime, GetTickCount64, IMAGE_FILE_MACHINE,
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64,
 };
+use windows::Win32::System::TaskScheduler::{
+    IRegisteredTask, ITaskFolder, ITaskService, TASK_CREATE_OR_UPDATE, TASK_LOGON_SERVICE_ACCOUNT,
+    TaskScheduler,
+};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetCurrentProcessId, IsWow64Process2, OpenProcessToken,
     ReleaseMutex, TerminateProcess, WaitForSingleObject,
 };
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VariantClear};
 use windows_core::{BOOL, PCWSTR, PWSTR};
 
 use crate::decide::{
@@ -748,6 +755,11 @@ fn sid_string(sid: PSID) -> Option<String> {
 /// The active console user's SID per rev 3 §4.3 / SEC-5: `WTSGetActiveConsoleSessionId` →
 /// `WTSQuerySessionInformationW(WTSUserName, WTSDomainName)` → `LookupAccountNameW` →
 /// `ConvertSidToStringSidW`. Never `WTSQueryUserToken`, never a fallback to `IU`.
+///
+/// Fail-closed decision (MIC-A13): no fallback to `S-1-5-18` (SYSTEM). Task C itself runs as
+/// SYSTEM, so a SYSTEM fallback would read SYSTEM's hive instead of the console user's record;
+/// an unresolvable console SID reads as `None` and means "no change" (no capture registration is
+/// added or removed). Only an already-resolved `S-1-…` console SID is used for the hive path.
 fn console_user_sid() -> Option<String> {
     let session_id = unsafe { WTSGetActiveConsoleSessionId() };
     if session_id == u32::MAX {
@@ -1443,8 +1455,501 @@ fn read_state_handle(handle: HKEY) -> EngineState {
             last_outcome
         },
         last_error: sz("LastError"),
+        capture_restart_pending: dword("CaptureRestartPending"),
+        capture_audiosrv_pid: dword_value("CaptureAudiosrvPid"),
+        capture_boot_id: qword("CaptureBootId"),
         pending_removal: dword("PendingRemoval"),
         pending_remove_files: dword("PendingRemoveFiles"),
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Capture APO "CrossFX microphone" helpers (rev 4 §6.4, W12)
+// -------------------------------------------------------------------------------------------------
+
+const CAPTURE_ROOT: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Capture";
+const PKEY_DEVICE_FORMAT: &str = "{f19f064d-082c-4e27-bc73-6882a1bb8e4c},0";
+const ENGINE_REPAIR_TASK_NAME: &str = crossfx_core::apo::ENGINE_REPAIR_TASK_NAME;
+
+fn capture_fx_path(guid: &str) -> String {
+    format!(r"{CAPTURE_ROOT}\{guid}\FxProperties")
+}
+
+fn capture_props_path(guid: &str) -> String {
+    format!(r"{CAPTURE_ROOT}\{guid}\Properties")
+}
+
+fn parent_devnode_facts_capture(guid: &str) -> ParentFacts {
+    let empty = ParentFacts {
+        enumerator: String::new(),
+        service: None,
+        hardware_ids: Vec::new(),
+        compatible_ids: Vec::new(),
+        devnode_working: false,
+    };
+    let endpoint_id = format!("{{0.0.1.00000000}}.{guid}");
+    let swd = wide(&format!(r"SWD\MMDEVAPI\{endpoint_id}"));
+    let mut devnode = 0_u32;
+    let located = unsafe {
+        CM_Locate_DevNodeW(
+            &raw mut devnode,
+            PCWSTR(swd.as_ptr()),
+            CM_LOCATE_DEVNODE_PHANTOM,
+        )
+    };
+    if located != CR_SUCCESS {
+        return empty;
+    }
+    let mut parent = 0_u32;
+    if unsafe { CM_Get_Parent(&raw mut parent, devnode, 0) } != CR_SUCCESS {
+        return empty;
+    }
+    let enumerator =
+        devnode_prop_string(parent, &DEVPKEY_Device_EnumeratorName).unwrap_or_default();
+    let service = devnode_prop_string(parent, &DEVPKEY_Device_Service);
+    let hardware_ids = devnode_prop_list(parent, &DEVPKEY_Device_HardwareIds);
+    let compatible_ids = devnode_prop_list(parent, &DEVPKEY_Device_CompatibleIds);
+    let mut status = CM_DEVNODE_STATUS_FLAGS(0);
+    let mut problem = CM_PROB(0);
+    let status_ok = unsafe { CM_Get_DevNode_Status(&raw mut status, &raw mut problem, parent, 0) }
+        == CR_SUCCESS
+        && problem.0 == 0;
+    ParentFacts {
+        enumerator,
+        service,
+        hardware_ids,
+        compatible_ids,
+        devnode_working: status_ok,
+    }
+}
+
+fn read_capture_endpoint_inner(
+    guid: &str,
+) -> Result<Option<crate::os::CaptureEndpointSnapshot>, OsError> {
+    if !decide::is_braced_guid(guid) {
+        return Ok(None);
+    }
+    let endpoint_key = format!(r"{CAPTURE_ROOT}\{guid}");
+    match reg_key_exists(HKEY_LOCAL_MACHINE, &endpoint_key) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(code) => return Err(OsError::new("RegOpenKeyExW(Capture endpoint)", code)),
+    }
+    let props = capture_props_path(guid);
+    let fx = capture_fx_path(guid);
+    let friendly_name = reg_read_sz(HKEY_LOCAL_MACHINE, &props, PKEY_DEVICE_FRIENDLY_NAME)
+        .or_else(|| reg_read_sz(HKEY_LOCAL_MACHINE, &props, PKEY_DEVICE_DESC))
+        .unwrap_or_default();
+    let adapter_name = reg_read_sz(
+        HKEY_LOCAL_MACHINE,
+        &props,
+        PKEY_DEVICE_INTERFACE_FRIENDLY_NAME,
+    )
+    .unwrap_or_default();
+    let combined_bluetooth =
+        reg_value_present(HKEY_LOCAL_MACHINE, &props, PKEY_COMBINED_BLUETOOTH).unwrap_or(true);
+    let parent = parent_devnode_facts_capture(guid);
+    let has_fx_properties = match reg_key_exists(HKEY_LOCAL_MACHINE, &fx) {
+        Ok(present) => present,
+        Err(code) => return Err(OsError::new("RegOpenKeyExW(FxProperties)", code)),
+    };
+    let read_dword = |root: HKEY, path: &str, name: &str| -> FxValue<u32> {
+        match reg_get_raw_on(root, path, name) {
+            Err(_) => FxValue::Malformed,
+            Ok(None) => FxValue::Absent,
+            Ok(Some((kind, bytes))) => {
+                if kind == REG_DWORD.0 && bytes.len() >= 4 {
+                    FxValue::Present(u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4])))
+                } else {
+                    FxValue::Malformed
+                }
+            }
+        }
+    };
+    let (
+        disable_sysfx,
+        effect_pack_name,
+        effect_pack_active,
+        clsid_lists,
+        composite_mfx,
+        capture_modes,
+        format_channels,
+    ) = if has_fx_properties {
+        let disable = match read_dword(HKEY_LOCAL_MACHINE, &fx, PKEY_DISABLE_SYSFX_KEY) {
+            FxValue::Absent => read_dword(HKEY_LOCAL_MACHINE, &props, PKEY_DISABLE_SYSFX_KEY),
+            other => other,
+        };
+        // Effect pack: read the name (`{d04e05a6-…},27`), Enabled (`…,28`) and the real Windows
+        // association value (`{9e6136e0-…},100`) independently. Enabled=1 is never ignored when
+        // the name is absent; a present association with no name/Enabled is treated as the active
+        // pack (fail closed unless it is the exact Voice Clarity allowlist).
+        let read_pack_sz = |key: &str| -> FxValue<String> {
+            match reg_get_raw_on(HKEY_LOCAL_MACHINE, &fx, key) {
+                Err(_) => FxValue::Malformed,
+                Ok(None) => FxValue::Absent,
+                Ok(Some((kind, bytes))) => {
+                    if kind == REG_SZ.0 {
+                        decode_sz(&bytes)
+                            .map(FxValue::Present)
+                            .unwrap_or(FxValue::Malformed)
+                    } else {
+                        FxValue::Malformed
+                    }
+                }
+            }
+        };
+        let name = read_pack_sz(PKEY_EFFECT_PACK_NAME);
+        let association = read_pack_sz(crossfx_core::apo::PKEY_CAPTURE_EFFECT_PACK_ASSOCIATION);
+        let enabled = match reg_get_raw_on(HKEY_LOCAL_MACHINE, &fx, PKEY_EFFECT_PACK_ENABLED) {
+            Err(_) => FxValue::Malformed,
+            Ok(None) => FxValue::Absent,
+            Ok(Some((kind, bytes))) => {
+                if kind == REG_DWORD.0 && bytes.len() >= 4 {
+                    let value = u32::from_le_bytes(bytes[..4].try_into().unwrap_or([0; 4]));
+                    FxValue::Present(value == 1)
+                } else {
+                    FxValue::Malformed
+                }
+            }
+        };
+        let (pack_name, pack_active) = match (name, association, enabled) {
+            (FxValue::Malformed, _, _) | (_, FxValue::Malformed, _) => {
+                (FxValue::Malformed, FxValue::Malformed)
+            }
+            (FxValue::Absent, FxValue::Absent, FxValue::Malformed) => {
+                (FxValue::Absent, FxValue::Malformed)
+            }
+            (FxValue::Absent, FxValue::Absent, active) => (FxValue::Absent, active),
+            (FxValue::Absent, FxValue::Present(link), FxValue::Absent) => {
+                (FxValue::Present(link), FxValue::Present(true))
+            }
+            (FxValue::Absent, FxValue::Present(link), active) => (FxValue::Present(link), active),
+            (FxValue::Present(name), _, FxValue::Malformed) => {
+                (FxValue::Present(name), FxValue::Malformed)
+            }
+            (FxValue::Present(name), _, FxValue::Absent) => {
+                (FxValue::Present(name), FxValue::Present(true))
+            }
+            (FxValue::Present(name), _, active) => (FxValue::Present(name), active),
+        };
+        let mut lists = BTreeMap::new();
+        let mut composite = FxValue::Absent;
+        for pid in crossfx_core::apo::CAPTURE_CLSID_LIST_PIDS {
+            let key = format!(
+                "{},{pid}",
+                crossfx_core::apo::PKEY_CAPTURE_CLSID_LISTS_FMTID
+            );
+            let value = reg_read_list_value(HKEY_LOCAL_MACHINE, &fx, &key);
+            if pid == 14 {
+                composite = value.clone();
+            }
+            lists.insert(pid, value);
+        }
+        let capture_modes = reg_read_list_value(
+            HKEY_LOCAL_MACHINE,
+            &fx,
+            crossfx_core::apo::PKEY_CAPTURE_MFX_MODES,
+        );
+        // PKEY_Device_Format is a WAVEFORMATEX blob (REG_BINARY, at least 18 bytes); a wrong
+        // type or short blob fails closed rather than reading arbitrary bytes as nChannels.
+        let format_channels = match reg_get_raw_on(HKEY_LOCAL_MACHINE, &props, PKEY_DEVICE_FORMAT) {
+            Err(_) => FxValue::Malformed,
+            Ok(None) => FxValue::Absent,
+            Ok(Some((kind, bytes))) if kind == REG_BINARY.0 && bytes.len() >= 18 => {
+                let channels = u16::from_le_bytes([bytes[2], bytes[3]]) as u32;
+                if (1..=64).contains(&channels) {
+                    FxValue::Present(channels)
+                } else {
+                    FxValue::Malformed
+                }
+            }
+            Ok(Some(_)) => FxValue::Malformed,
+        };
+        (
+            disable,
+            pack_name,
+            pack_active,
+            lists,
+            composite,
+            capture_modes,
+            format_channels,
+        )
+    } else {
+        (
+            FxValue::Absent,
+            FxValue::Absent,
+            FxValue::Absent,
+            BTreeMap::new(),
+            FxValue::Absent,
+            FxValue::Absent,
+            FxValue::Absent,
+        )
+    };
+    let context_path = format!(r"{fx}\{APO_CONTEXT_GUID}");
+    let context_key_present = match reg_key_exists(HKEY_LOCAL_MACHINE, &context_path) {
+        Ok(present) => present,
+        Err(code) => return Err(OsError::new("RegOpenKeyExW(Context)", code)),
+    };
+    Ok(Some(crate::os::CaptureEndpointSnapshot {
+        guid: guid.to_owned(),
+        friendly_name,
+        adapter_name,
+        enumerator: parent.enumerator,
+        service: parent.service,
+        hardware_ids: parent.hardware_ids,
+        compatible_ids: parent.compatible_ids,
+        devnode_working: parent.devnode_working,
+        has_fx_properties,
+        disable_sysfx,
+        effect_pack_name,
+        effect_pack_active,
+        combined_bluetooth,
+        clsid_lists,
+        composite_mfx,
+        capture_modes,
+        format_channels,
+        context_key_present,
+    }))
+}
+
+fn capture_clsid() -> &'static str {
+    crossfx_core::apo::CLSID_CAPTURE_APO
+}
+
+fn read_com_state_for(clsid: &str) -> Result<ComState, OsError> {
+    let clsid_path = format!(r"{CLSID_ROOT}\{clsid}");
+    let inproc_path = format!(r"{CLSID_ROOT}\{clsid}\InprocServer32");
+    let audio_path = format!(r"{AUDIO_ENGINE_ROOT}\{clsid}");
+    let clsid_key_exists = reg_key_exists(HKEY_LOCAL_MACHINE, &clsid_path)
+        .map_err(|code| OsError::new("RegOpenKeyExW(CLSID)", code))?;
+    let inproc_key_exists = if clsid_key_exists {
+        reg_key_exists(HKEY_LOCAL_MACHINE, &inproc_path)
+            .map_err(|code| OsError::new("RegOpenKeyExW(InprocServer32)", code))?
+    } else {
+        false
+    };
+    let audio_engine_key_exists = reg_key_exists(HKEY_LOCAL_MACHINE, &audio_path)
+        .map_err(|code| OsError::new("RegOpenKeyExW(AudioProcessingObjects)", code))?;
+    let clsid_default = reg_read_sz(HKEY_LOCAL_MACHINE, &clsid_path, "");
+    let inproc_default = reg_read_sz(HKEY_LOCAL_MACHINE, &inproc_path, "");
+    let threading_model = reg_read_sz(HKEY_LOCAL_MACHINE, &inproc_path, "ThreadingModel");
+    let mut audio_engine_values = BTreeMap::new();
+    for name in COM_AUDIO_ENGINE_VALUE_NAMES {
+        let value = if audio_engine_key_exists {
+            reg_get_raw(HKEY_LOCAL_MACHINE, &audio_path, name)
+                .map(|(kind, bytes)| decode_reg_data(kind, &bytes))
+        } else {
+            None
+        };
+        audio_engine_values.insert(name.to_owned(), value);
+    }
+    Ok(ComState {
+        clsid_key_exists,
+        clsid_default,
+        inproc_key_exists,
+        inproc_default,
+        threading_model,
+        audio_engine_key_exists,
+        audio_engine_values,
+    })
+}
+
+fn write_com_for(clsid: &str, dll_path: &str, desired: ComState) -> Result<(), OsError> {
+    let clsid_path = format!(r"{CLSID_ROOT}\{clsid}");
+    let inproc_path = format!(r"{CLSID_ROOT}\{clsid}\InprocServer32");
+    let audio_path = format!(r"{AUDIO_ENGINE_ROOT}\{clsid}");
+    reg_set_sz(
+        HKEY_LOCAL_MACHINE,
+        &clsid_path,
+        "",
+        desired.clsid_default.as_deref().unwrap_or_default(),
+    )?;
+    reg_set_sz(
+        HKEY_LOCAL_MACHINE,
+        &inproc_path,
+        "",
+        desired.inproc_default.as_deref().unwrap_or(dll_path),
+    )?;
+    reg_set_sz(
+        HKEY_LOCAL_MACHINE,
+        &inproc_path,
+        "ThreadingModel",
+        desired.threading_model.as_deref().unwrap_or_default(),
+    )?;
+    for name in COM_AUDIO_ENGINE_VALUE_NAMES {
+        if let Some(Some(value)) = desired.audio_engine_values.get(name) {
+            let (kind, bytes) = reg_data_bytes(value);
+            reg_set_bytes(HKEY_LOCAL_MACHINE, &audio_path, name, kind, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+fn restore_com_for(clsid: &str, prior: &ComState) -> Result<(), OsError> {
+    let clsid_path = format!(r"{CLSID_ROOT}\{clsid}");
+    let inproc_path = format!(r"{CLSID_ROOT}\{clsid}\InprocServer32");
+    let audio_path = format!(r"{AUDIO_ENGINE_ROOT}\{clsid}");
+    if !prior.clsid_key_exists {
+        reg_delete_tree(HKEY_LOCAL_MACHINE, &clsid_path)?;
+    } else {
+        match &prior.clsid_default {
+            Some(value) => reg_set_sz(HKEY_LOCAL_MACHINE, &clsid_path, "", value)?,
+            None => reg_delete_value(HKEY_LOCAL_MACHINE, &clsid_path, "")?,
+        }
+    }
+    let clsid_still = reg_key_exists(HKEY_LOCAL_MACHINE, &clsid_path).unwrap_or(true);
+    if clsid_still {
+        if !prior.inproc_key_exists {
+            reg_delete_tree(HKEY_LOCAL_MACHINE, &inproc_path)?;
+        } else {
+            match &prior.inproc_default {
+                Some(value) => reg_set_sz(HKEY_LOCAL_MACHINE, &inproc_path, "", value)?,
+                None => reg_delete_value(HKEY_LOCAL_MACHINE, &inproc_path, "")?,
+            }
+            match &prior.threading_model {
+                Some(value) => {
+                    reg_set_sz(HKEY_LOCAL_MACHINE, &inproc_path, "ThreadingModel", value)?;
+                }
+                None => {
+                    reg_delete_value(HKEY_LOCAL_MACHINE, &inproc_path, "ThreadingModel")?;
+                }
+            }
+        }
+    }
+    if !prior.audio_engine_key_exists {
+        reg_delete_tree(HKEY_LOCAL_MACHINE, &audio_path)?;
+    } else {
+        for name in COM_AUDIO_ENGINE_VALUE_NAMES {
+            match prior.audio_engine_values.get(name).cloned().flatten() {
+                Some(data) => {
+                    let (kind, bytes) = reg_data_bytes(&data);
+                    reg_set_bytes(HKEY_LOCAL_MACHINE, &audio_path, name, kind, &bytes)?;
+                }
+                None => reg_delete_value(HKEY_LOCAL_MACHINE, &audio_path, name)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn remove_com_for(clsid: &str) -> Result<(), OsError> {
+    let audio_path = format!(r"{AUDIO_ENGINE_ROOT}\{clsid}");
+    let clsid_path = format!(r"{CLSID_ROOT}\{clsid}");
+    reg_delete_tree(HKEY_LOCAL_MACHINE, &audio_path)?;
+    reg_delete_tree(HKEY_LOCAL_MACHINE, &clsid_path)?;
+    Ok(())
+}
+
+fn ensure_context_keys_at(base: &str, sid: &str) -> Result<ContextResult, OsError> {
+    if sid.is_empty()
+        || sid.len() > 184
+        || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(OsError::new("ensure_capture_context_keys(sid)", 87));
+    }
+    enable_backup_restore_privileges()?;
+    let existed = backup_key_exists(base);
+    let user_sddl = format!("D:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;0x0002001b;;;{sid})(A;;KR;;;LS)");
+    let volatile_sddl = format!("D:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;{sid})(A;;0x0002001b;;;LS)");
+    let mut changed = false;
+    changed |= ensure_backup_key(base, &user_sddl)?;
+    changed |= ensure_backup_key(&format!(r"{base}\Default"), &user_sddl)?;
+    changed |= ensure_backup_key(&format!(r"{base}\User"), &user_sddl)?;
+    changed |= ensure_backup_key(&format!(r"{base}\Volatile"), &volatile_sddl)?;
+    Ok(ContextResult { existed, changed })
+}
+
+fn bstr_variant(text: &str) -> VARIANT {
+    let bstr = windows_core::BSTR::from(text);
+    let mut variant = VARIANT::default();
+    // The union assignment is safe here: `variant` starts zeroed and we fill the BSTR field; the
+    // caller clears it with `clear_variant` (VariantClear) so the BSTR is freed exactly once.
+    variant.Anonymous.Anonymous = std::mem::ManuallyDrop::new(VARIANT_0_0 {
+        vt: VT_BSTR,
+        wReserved1: 0,
+        wReserved2: 0,
+        wReserved3: 0,
+        Anonymous: VARIANT_0_0_0 {
+            bstrVal: std::mem::ManuallyDrop::new(bstr),
+        },
+    });
+    variant
+}
+
+fn clear_variant(mut variant: VARIANT) {
+    // SAFETY: `variant` was built by `bstr_variant`; VariantClear frees its BSTR.
+    let _ = unsafe { VariantClear(&raw mut variant) };
+}
+
+fn task_service() -> Result<(ITaskService, ITaskFolder), OsError> {
+    let service: ITaskService =
+        unsafe { CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| OsError::new("ITaskService", code_of(&error)))?;
+    let empty = VARIANT::default();
+    // SAFETY: empty variants mean the local machine and the current user; all live for the call.
+    unsafe { service.Connect(&empty, &empty, &empty, &empty) }
+        .map_err(|error| OsError::new("ITaskService::Connect", code_of(&error)))?;
+    let folder = unsafe { service.GetFolder(&windows_core::BSTR::from("\\")) }
+        .map_err(|error| OsError::new("ITaskFolder(\\", code_of(&error)))?;
+    Ok((service, folder))
+}
+
+fn run_task_c(console_sid: &str) -> Result<(), OsError> {
+    let exe = apo_folder()?.join(APO_SETUP_EXE);
+    let exe_text = exe.to_string_lossy();
+    let xml = crate::capture::engine_repair_task_xml(&exe_text, console_sid)
+        .map_err(|error| OsError::new("engine repair task xml", error.code))?;
+    let sddl = crate::capture::engine_repair_task_sddl(console_sid)
+        .map_err(|error| OsError::new("engine repair task sddl", error.code))?;
+    let _apartment = Apartment::enter();
+    let (_service, folder) = task_service()?;
+    let path = windows_core::BSTR::from(format!("\\{ENGINE_REPAIR_TASK_NAME}"));
+    let xml_bstr = windows_core::BSTR::from(xml);
+    let empty = VARIANT::default();
+    let sddl_variant = bstr_variant(&sddl);
+    // SAFETY: all BSTRs and variants are live for the call; RegisterTask copies what it needs.
+    let registered: windows_core::Result<IRegisteredTask> = unsafe {
+        folder.RegisterTask(
+            &path,
+            &xml_bstr,
+            TASK_CREATE_OR_UPDATE.0,
+            &empty,
+            &empty,
+            TASK_LOGON_SERVICE_ACCOUNT,
+            &sddl_variant,
+        )
+    };
+    clear_variant(sddl_variant);
+    let _ = registered
+        .map_err(|error| OsError::new("RegisterTask(CrossFX Engine Repair)", code_of(&error)))?;
+    Ok(())
+}
+
+fn wake_task_c_registered() -> bool {
+    let _apartment = Apartment::enter();
+    let Ok((_service, folder)) = task_service() else {
+        eprintln!("capture task wake: Task Scheduler service is not reachable");
+        return false;
+    };
+    let name = windows_core::BSTR::from(ENGINE_REPAIR_TASK_NAME);
+    let task = match unsafe { folder.GetTask(&name) } {
+        Ok(task) => task,
+        Err(error) => {
+            eprintln!(
+                "capture task wake: the task could not be opened ({error}); the periodic run stays the fallback"
+            );
+            return false;
+        }
+    };
+    let empty = VARIANT::default();
+    match unsafe { task.Run(&empty) } {
+        Ok(_) => true,
+        Err(error) => {
+            eprintln!(
+                "capture task wake: the task could not be run ({error}); the periodic run stays the fallback"
+            );
+            false
+        }
     }
 }
 
@@ -1830,6 +2335,15 @@ impl Os for WindowsOs {
             ("BootId", RegValue::Qword(state.boot_id)),
             ("LastOutcome", RegValue::Sz(state.last_outcome.clone())),
             ("LastError", RegValue::Sz(state.last_error.clone())),
+            (
+                "CaptureRestartPending",
+                RegValue::Dword(u32::from(state.capture_restart_pending)),
+            ),
+            (
+                "CaptureAudiosrvPid",
+                RegValue::Dword(state.capture_audiosrv_pid),
+            ),
+            ("CaptureBootId", RegValue::Qword(state.capture_boot_id)),
             (
                 "PendingRemoval",
                 RegValue::Dword(u32::from(state.pending_removal)),
@@ -2284,6 +2798,156 @@ impl Os for WindowsOs {
                 )
             })?;
         Ok(())
+    }
+
+    fn list_capture_endpoints(
+        &mut self,
+    ) -> Result<Vec<crate::os::CaptureEndpointSnapshot>, OsError> {
+        let guids = reg_enum_subkeys(HKEY_LOCAL_MACHINE, CAPTURE_ROOT)
+            .map_err(|code| OsError::new("RegEnumKeyExW(Capture)", code))?;
+        let mut out = Vec::new();
+        for guid in guids {
+            if !decide::is_braced_guid(&guid) {
+                continue;
+            }
+            if let Some(ep) = read_capture_endpoint_inner(&guid)? {
+                out.push(ep);
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_capture_endpoint(
+        &mut self,
+        guid: &str,
+    ) -> Result<Option<crate::os::CaptureEndpointSnapshot>, OsError> {
+        read_capture_endpoint_inner(guid)
+    }
+
+    fn read_mic_apo_due(&mut self) -> Option<String> {
+        // `None` = absent/unreadable/no console user: path E and task C treat it as no change.
+        // No SYSTEM `S-1-5-18` fallback (see `console_user_sid`): SYSTEM's hive is not the
+        // console user's record.
+        let sid = console_user_sid()?;
+        if !sid.starts_with("S-1-") {
+            return None;
+        }
+        let path = format!(r"{sid}\{MODE_KEY_SUFFIX}");
+        reg_read_sz(HKEY_USERS, &path, "mic_apo_due")
+    }
+
+    fn read_capture_com_state(&mut self) -> Result<ComState, OsError> {
+        read_com_state_for(capture_clsid())
+    }
+
+    fn write_capture_com(&mut self, dll_path: &str) -> Result<(), OsError> {
+        let desired = crate::os::desired_capture_com_state(dll_path);
+        write_com_for(capture_clsid(), dll_path, desired)
+    }
+
+    fn restore_capture_com_state(&mut self, prior: &ComState) -> Result<(), OsError> {
+        restore_com_for(capture_clsid(), prior)
+    }
+
+    fn remove_capture_com(&mut self) -> Result<(), OsError> {
+        remove_com_for(capture_clsid())
+    }
+
+    fn set_capture_mfx(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("set_capture_mfx(guid)", 87));
+        }
+        reg_set_multi(
+            HKEY_LOCAL_MACHINE,
+            &capture_fx_path(guid),
+            crossfx_core::apo::PKEY_COMPOSITE_MFX,
+            values,
+        )
+    }
+
+    fn delete_capture_mfx(&mut self, guid: &str) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("delete_capture_mfx(guid)", 87));
+        }
+        reg_delete_value(
+            HKEY_LOCAL_MACHINE,
+            &capture_fx_path(guid),
+            crossfx_core::apo::PKEY_COMPOSITE_MFX,
+        )
+    }
+
+    fn set_capture_modes(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("set_capture_modes(guid)", 87));
+        }
+        reg_set_multi(
+            HKEY_LOCAL_MACHINE,
+            &capture_fx_path(guid),
+            crossfx_core::apo::PKEY_CAPTURE_MFX_MODES,
+            values,
+        )
+    }
+
+    fn delete_capture_modes(&mut self, guid: &str) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("delete_capture_modes(guid)", 87));
+        }
+        reg_delete_value(
+            HKEY_LOCAL_MACHINE,
+            &capture_fx_path(guid),
+            crossfx_core::apo::PKEY_CAPTURE_MFX_MODES,
+        )
+    }
+
+    fn ensure_capture_context_keys(
+        &mut self,
+        guid: &str,
+        sid: &str,
+    ) -> Result<ContextResult, OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("ensure_capture_context_keys(guid)", 87));
+        }
+        let base = format!(r"{}\{}", capture_fx_path(guid), APO_CONTEXT_GUID);
+        ensure_context_keys_at(&base, sid)
+    }
+
+    fn delete_capture_context_keys(&mut self, guid: &str) -> Result<(), OsError> {
+        if !decide::is_braced_guid(guid) {
+            return Err(OsError::new("delete_capture_context_keys(guid)", 87));
+        }
+        enable_backup_restore_privileges()?;
+        let base = format!(r"{}\{}", capture_fx_path(guid), APO_CONTEXT_GUID);
+        delete_backup_key(&base)
+    }
+
+    fn install_engine_repair_task(&mut self, console_sid: &str) -> Result<(), OsError> {
+        run_task_c(console_sid)
+    }
+
+    fn delete_engine_repair_task(&mut self) -> Result<bool, OsError> {
+        let schtasks = system32_dir()?.join("schtasks.exe");
+        let delete = run_hidden(
+            &schtasks,
+            &["/Delete", "/TN", ENGINE_REPAIR_TASK_NAME, "/F"],
+            "schtasks /Delete(CrossFX Engine Repair)",
+        )?;
+        if delete {
+            return Ok(true);
+        }
+        let query = run_hidden(
+            &schtasks,
+            &["/Query", "/TN", ENGINE_REPAIR_TASK_NAME],
+            "schtasks /Query(CrossFX Engine Repair)",
+        )?;
+        if query {
+            Err(OsError::new("schtasks /Delete(CrossFX Engine Repair)", 5))
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn wake_engine_repair_task(&mut self) -> bool {
+        wake_task_c_registered()
     }
 }
 

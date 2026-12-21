@@ -30,8 +30,10 @@ use serde::{Deserialize, Serialize};
 mod resolve;
 
 pub use resolve::{
-    A9, ApoFacts, CrossfxDriverFacts, DriverState, Edition, Entry, EntryStatus, ModeFacts, Reason,
-    Resolution, Unavailable, a9, resolve,
+    A9, ApoFacts, CrossfxDriverFacts, DriverState, Edition, Entry, EntryStatus, MicApoFacts,
+    MicApoPath, ModeFacts, Reason, Resolution, SelectedMicrophone, Unavailable, a9,
+    capture_apo_system_supported, capture_microphone_eligible, mic_path_pc_sound_requires_cable,
+    resolve, resolve_mic_path,
 };
 
 /// The sound mode the user chose, as `settings.toml` and `--audio-mode` spell it.

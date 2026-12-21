@@ -1412,7 +1412,7 @@ function Write-GateFixture([string]$name, [string]$text) {
 }
 Test-Case 'APO gate: the repository record has the 1.2.0 schema, pending rows pass a local build and refuse a release' {
     $g = Read-ApoReleaseGate $gatePath
-    if (-not ($g.DefaultOn -is [bool]) -or $g.Checks.Count -ne 7) { throw "schema: $($g.Checks.Count) rows" }
+    if (-not ($g.DefaultOn -is [bool]) -or $g.Checks.Count -ne 12) { throw "schema: $($g.Checks.Count) rows" }
     if (Get-ApoReleaseGateProblem $g) { throw 'non-release schema check refused a pending record' }
     if (-not (Get-ApoReleaseGateProblem $g -Release)) { throw 'a pending record admits a release' }
     if (Get-ApoGateRefusal $gatePath $root) { throw 'a local build is refused with a pending record' }
@@ -1445,6 +1445,11 @@ Test-Case 'APO gate: a passed record admits a release, and P10, L11 and default_
     $p11 = Read-ApoReleaseGate (Write-GateFixture 'p11pending' ($passed -replace 'id = "P11''"\r?\nresult = "passed"', "id = `"P11'`"`nresult = `"pending`""))
     $p = Get-ApoReleaseGateProblem $p11 -Release
     if (-not $p -or $p -notmatch "P11' is pending") { throw "P11 pending: $p" }
+    # Capture APO rows: MIC_APO != none refuses a pending M row; constants and fields are strict.
+    $m4 = Read-ApoReleaseGate (Write-GateFixture 'm4pending' ($passed -replace 'id = "M4"\r?\nresult = "passed"', "id = `"M4`"`nresult = `"pending`""))
+    $p = Get-ApoReleaseGateProblem $m4 -Release
+    if (-not $p -or $p -notmatch 'M4 is pending') { throw "M4 pending: $p" }
+    if (-not ($passed.Contains('mic_apo = "default"') -and $passed.Contains('ref_role = "unknown"') -and $passed.Contains('browser_raw = "true"'))) { throw 'capture top-level fields missing' }
 }
 Test-Case 'APO gate: the parser is strict about keys, ids, evidence paths and P10 counters' {
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-key' ($gateText.Replace('schema = 1', "schema = 1`nunknown = 1"))) } '' 'unknown top-level key'
@@ -1469,6 +1474,9 @@ Test-Case 'APO gate: the parser is strict about keys, ids, evidence paths and P1
     Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'duplicate-row' ($gateText.Replace("[[check]]`nid = `"P5'`"", "[[check]]`nid = `"P1'`""))) } '' 'twice'
     $badDefaults = Write-GateFixture 'bad-default' ($gateText.Replace('default_on = true', 'default_on = yes'))
     Assert-Throws { Read-ApoReleaseGate $badDefaults } '' 'unsupported value'
+    foreach ($bad in @($gateText.Replace('mic_apo = "default"', 'mic_apo = "undecided"'), $gateText.Replace('ref_role = "unknown"', 'ref_role = "other"'), $gateText.Replace('browser_raw = "true"', 'browser_raw = "maybe"'))) {
+        Assert-Throws { Read-ApoReleaseGate (Write-GateFixture 'bad-capture' $bad) } '' ''
+    }
 }
 Test-Case 'APO gate: the build constants and the helper version read from the sources' {
     $c = Get-ApoBuildConstants $root

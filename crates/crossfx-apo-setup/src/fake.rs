@@ -143,6 +143,30 @@ pub struct FakeOs {
     pub file_cleanup_spawned: bool,
     /// Fail `schedule_file_cleanup_after_exit`.
     pub fail_file_cleanup: bool,
+    /// Capture endpoint snapshots (microphones).
+    pub capture_endpoints: Vec<crate::os::CaptureEndpointSnapshot>,
+    /// The DACL marker (console SID) of each capture context key.
+    pub capture_context_dacls: BTreeMap<String, String>,
+    /// The current capture COM/AudioEngine state.
+    pub capture_com: ComState,
+    /// The active console user's `mic_apo_due` (`Some("")` = no longer due, `None` = absent).
+    pub mic_apo_due: Option<String>,
+    /// The `CrossFX Engine Repair` task is present.
+    pub engine_repair_task_present: bool,
+    /// The console SID the task was installed with (last successful install).
+    pub engine_repair_task_console_sid: Option<String>,
+    /// How many times the console app woke the repair task.
+    pub engine_repair_wake_calls: u32,
+    /// Fail `install_engine_repair_task`.
+    pub fail_install_repair_task: bool,
+    /// Fail `delete_engine_repair_task`.
+    pub fail_delete_repair_task: bool,
+    /// Make `wake_engine_repair_task` report failure (false).
+    pub fail_wake_repair_task: bool,
+    /// Capture endpoint GUIDs written by `set_capture_mfx` (fault injection helper).
+    pub fail_capture_mfx_for: Option<String>,
+    /// Fail `list_capture_endpoints` (CAS rescan error handling).
+    pub fail_list_capture_endpoints: bool,
 }
 
 impl Default for FakeOs {
@@ -222,6 +246,18 @@ impl Default for FakeOs {
             fail_delete_finalize: false,
             file_cleanup_spawned: false,
             fail_file_cleanup: false,
+            capture_endpoints: Vec::new(),
+            capture_context_dacls: BTreeMap::new(),
+            capture_com: ComState::default(),
+            mic_apo_due: None,
+            engine_repair_task_present: false,
+            engine_repair_task_console_sid: None,
+            engine_repair_wake_calls: 0,
+            fail_install_repair_task: false,
+            fail_delete_repair_task: false,
+            fail_wake_repair_task: false,
+            fail_capture_mfx_for: None,
+            fail_list_capture_endpoints: false,
         }
     }
 }
@@ -282,6 +318,11 @@ impl FakeOs {
         self.fail_schedule_finalize = false;
         self.fail_delete_finalize = false;
         self.fail_file_cleanup = false;
+        self.fail_capture_mfx_for = None;
+        self.fail_list_capture_endpoints = false;
+        self.fail_install_repair_task = false;
+        self.fail_delete_repair_task = false;
+        self.fail_wake_repair_task = false;
     }
 
     /// Whether every logged call is read-only (no mutating or precondition method).
@@ -294,6 +335,10 @@ impl FakeOs {
                     | "audiosrv_status"
                     | "dll_status"
                     | "list_endpoints"
+                    | "list_capture_endpoints"
+                    | "read_capture_endpoint"
+                    | "read_mic_apo_due"
+                    | "read_capture_com_state"
                     | "read_endpoint"
                     | "machine_clsid_registered"
                     | "read_com_state"
@@ -720,6 +765,178 @@ impl Os for FakeOs {
         self.dll_staged_present = false;
         self.dll_old_present = false;
         Ok(())
+    }
+
+    fn list_capture_endpoints(
+        &mut self,
+    ) -> Result<Vec<crate::os::CaptureEndpointSnapshot>, OsError> {
+        self.log("list_capture_endpoints");
+        if self.fail_list_capture_endpoints {
+            return Err(OsError::new("list_capture_endpoints", 5));
+        }
+        Ok(self.capture_endpoints.clone())
+    }
+
+    fn read_capture_endpoint(
+        &mut self,
+        guid: &str,
+    ) -> Result<Option<crate::os::CaptureEndpointSnapshot>, OsError> {
+        self.log(format!("read_capture_endpoint:{guid}"));
+        if self.fail_read_endpoint.as_deref() == Some(guid) {
+            return Err(OsError::new("read_capture_endpoint", 5));
+        }
+        Ok(self
+            .capture_endpoints
+            .iter()
+            .find(|ep| ep.guid == guid)
+            .cloned())
+    }
+
+    fn read_mic_apo_due(&mut self) -> Option<String> {
+        self.log("read_mic_apo_due");
+        self.mic_apo_due.clone()
+    }
+
+    fn read_capture_com_state(&mut self) -> Result<ComState, OsError> {
+        self.log("read_capture_com_state");
+        if self.fail_read_com {
+            return Err(OsError::new("read_capture_com_state", 5));
+        }
+        Ok(self.capture_com.clone())
+    }
+
+    fn write_capture_com(&mut self, dll_path: &str) -> Result<(), OsError> {
+        self.log("write_capture_com");
+        if self.fail_write_com {
+            return Err(OsError::new("write_capture_com", 5));
+        }
+        self.capture_com = crate::os::desired_capture_com_state(dll_path);
+        if self.corrupt_com_write {
+            self.capture_com.clsid_default = Some("corrupted".to_owned());
+        }
+        Ok(())
+    }
+
+    fn restore_capture_com_state(&mut self, prior: &ComState) -> Result<(), OsError> {
+        self.log("restore_capture_com_state");
+        if self.fail_restore_com {
+            return Err(OsError::new("restore_capture_com_state", 5));
+        }
+        self.capture_com = prior.clone();
+        Ok(())
+    }
+
+    fn remove_capture_com(&mut self) -> Result<(), OsError> {
+        self.log("remove_capture_com");
+        if self.fail_remove_com {
+            return Err(OsError::new("remove_capture_com", 5));
+        }
+        self.capture_com = ComState::default();
+        Ok(())
+    }
+
+    fn set_capture_mfx(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
+        self.log(format!("set_capture_mfx:{guid}"));
+        if self.fail_capture_mfx_for.as_deref() == Some(guid) {
+            return Err(OsError::new("set_capture_mfx", 5));
+        }
+        let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) else {
+            return Err(OsError::new("set_capture_mfx", 2));
+        };
+        let value = FxValue::Present(values.to_vec());
+        ep.composite_mfx = value.clone();
+        ep.clsid_lists.insert(14, value);
+        Ok(())
+    }
+
+    fn delete_capture_mfx(&mut self, guid: &str) -> Result<(), OsError> {
+        self.log(format!("delete_capture_mfx:{guid}"));
+        let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) else {
+            return Err(OsError::new("delete_capture_mfx", 2));
+        };
+        ep.composite_mfx = FxValue::Absent;
+        ep.clsid_lists.insert(14, FxValue::Absent);
+        Ok(())
+    }
+
+    fn set_capture_modes(&mut self, guid: &str, values: &[String]) -> Result<(), OsError> {
+        self.log(format!("set_capture_modes:{guid}"));
+        let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) else {
+            return Err(OsError::new("set_capture_modes", 2));
+        };
+        ep.capture_modes = FxValue::Present(values.to_vec());
+        Ok(())
+    }
+
+    fn delete_capture_modes(&mut self, guid: &str) -> Result<(), OsError> {
+        self.log(format!("delete_capture_modes:{guid}"));
+        let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) else {
+            return Err(OsError::new("delete_capture_modes", 2));
+        };
+        ep.capture_modes = FxValue::Absent;
+        Ok(())
+    }
+
+    fn ensure_capture_context_keys(
+        &mut self,
+        guid: &str,
+        sid: &str,
+    ) -> Result<ContextResult, OsError> {
+        self.log(format!("ensure_capture_context_keys:{guid}"));
+        if self.fail_context_for.as_deref() == Some(guid) {
+            return Err(OsError::new("ensure_capture_context_keys", 5));
+        }
+        let existed = self.capture_context_dacls.contains_key(guid);
+        self.capture_context_dacls
+            .insert(guid.to_owned(), sid.to_owned());
+        if let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) {
+            ep.context_key_present = true;
+        }
+        Ok(ContextResult {
+            existed,
+            changed: !existed,
+        })
+    }
+
+    fn delete_capture_context_keys(&mut self, guid: &str) -> Result<(), OsError> {
+        self.log(format!("delete_capture_context_keys:{guid}"));
+        if self.fail_delete_context_for.as_deref() == Some(guid) {
+            return Err(OsError::new("delete_capture_context_keys", 5));
+        }
+        self.capture_context_dacls.remove(guid);
+        if let Some(ep) = self.capture_endpoints.iter_mut().find(|ep| ep.guid == guid) {
+            ep.context_key_present = false;
+        }
+        Ok(())
+    }
+
+    fn install_engine_repair_task(&mut self, console_sid: &str) -> Result<(), OsError> {
+        self.log("install_engine_repair_task");
+        if self.fail_install_repair_task {
+            return Err(OsError::new("install_engine_repair_task", 5));
+        }
+        if !console_sid.starts_with("S-1-") {
+            return Err(OsError::new("install_engine_repair_task(sid)", 87));
+        }
+        self.engine_repair_task_console_sid = Some(console_sid.to_owned());
+        self.engine_repair_task_present = true;
+        Ok(())
+    }
+
+    fn delete_engine_repair_task(&mut self) -> Result<bool, OsError> {
+        self.log("delete_engine_repair_task");
+        if self.fail_delete_repair_task && self.engine_repair_task_present {
+            return Err(OsError::new("delete_engine_repair_task", 5));
+        }
+        let had = self.engine_repair_task_present;
+        self.engine_repair_task_present = false;
+        Ok(had)
+    }
+
+    fn wake_engine_repair_task(&mut self) -> bool {
+        self.log("wake_engine_repair_task");
+        self.engine_repair_wake_calls += 1;
+        !self.fail_wake_repair_task && self.engine_repair_task_present
     }
 }
 

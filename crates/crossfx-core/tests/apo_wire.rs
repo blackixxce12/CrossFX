@@ -180,3 +180,421 @@ fn fixed_80_byte_heartbeat_and_meters_decode_at_their_documented_offsets() {
     assert_eq!(decoded.spectrum[9], 0.9);
     assert_eq!(encode_apo_meters(&decoded).as_slice(), meters.as_slice());
 }
+
+// ---- capture APO protocol (design rev 4 §6.4, W12) ----
+
+use crossfx_core::messages::InputDspParams;
+use crossfx_core::{DeEsserMode, DenoiseChannelMode, DenoiseLevel, DereverbLevel, Detection};
+
+fn capture_blob_sample() -> ApoCaptureBlob {
+    let mut params = InputDspParams {
+        power: true,
+        mute: false,
+        highpass_hz: 120.0,
+        highpass_order: 4,
+        rnnoise: true,
+        denoise_level: DenoiseLevel::Strong,
+        denoise_channels: DenoiseChannelMode::Linked,
+        dereverb: DereverbLevel::Light,
+        gate_on: true,
+        gate_threshold_db: -40.0,
+        gate_ratio: 3.0,
+        gate_range_db: -20.0,
+        gate_attack_ms: 4.0,
+        gate_release_ms: 120.0,
+        gate_hold_ms: 180.0,
+        gate_detection: Detection::Peak,
+        vad_gate: true,
+        eq_on: true,
+        num_bands: 5,
+        filter_q: 1.25,
+        deesser_on: true,
+        deesser_hz: 6000.0,
+        deesser_threshold_db: -20.0,
+        deesser_mode: DeEsserMode::Adaptive,
+        compressor_on: true,
+        compressor_threshold_db: -16.0,
+        compressor_ratio: 2.5,
+        compressor_knee_db: 5.0,
+        compressor_attack_ms: 3.0,
+        compressor_release_ms: 100.0,
+        compressor_detection: Detection::Rms,
+        makeup_db: 4.0,
+        ceiling_db: -3.0,
+        ..InputDspParams::default()
+    };
+    params.band_center_hz[0] = 80.0;
+    params.band_boost_db[0] = -2.0;
+    params.denoise_control.max_suppression_db = 40.0;
+    params.denoise_control.vad_threshold = 0.2;
+    params.denoise_control.voice_preservation = 0.4;
+    params.denoise_control.wet_dry = 0.9;
+    ApoCaptureBlob {
+        engaged: true,
+        generation: 77,
+        renewed_at: 0x01DB_B4A5_1234_5678,
+        lease_ms: APO_LEASE_MS,
+        echo_cancel: true,
+        params,
+        minor: 0,
+        budget_frames: 0,
+    }
+}
+
+#[test]
+fn fixed_390_byte_capture_blob_round_trips_and_every_field_is_on_the_wire() {
+    let blob = capture_blob_sample();
+    let encoded = encode_capture_blob(&blob);
+    assert_eq!(encoded.len(), 16 + APO_CAPTURE_BLOB_BODY_LEN_V1_0);
+    assert_eq!(encoded.len(), 390);
+    assert_eq!(&encoded[0..4], b"CFXC");
+    assert_eq!(encoded[4..6], [1, 0]);
+    assert_eq!(encoded[8..12], (374_u32).to_le_bytes());
+    let decoded = decode_capture_blob(&encoded).expect("decodes");
+    assert_eq!(decoded, blob);
+
+    let base = encode_capture_blob(&blob);
+    type Mutation = (&'static str, Box<dyn Fn(&mut InputDspParams)>);
+    let mutations: Vec<Mutation> = vec![
+        ("power", Box::new(|p| p.power = false)),
+        ("mute", Box::new(|p| p.mute = true)),
+        ("highpass_hz", Box::new(|p| p.highpass_hz = 90.0)),
+        ("highpass_order", Box::new(|p| p.highpass_order = 2)),
+        ("rnnoise", Box::new(|p| p.rnnoise = false)),
+        (
+            "denoise_level",
+            Box::new(|p| p.denoise_level = DenoiseLevel::Medium),
+        ),
+        (
+            "denoise_channels",
+            Box::new(|p| p.denoise_channels = DenoiseChannelMode::Mono),
+        ),
+        (
+            "denoise_control",
+            Box::new(|p| p.denoise_control.wet_dry = 0.5),
+        ),
+        ("dereverb", Box::new(|p| p.dereverb = DereverbLevel::Off)),
+        ("gate_on", Box::new(|p| p.gate_on = false)),
+        ("gate_threshold", Box::new(|p| p.gate_threshold_db = -30.0)),
+        ("gate_ratio", Box::new(|p| p.gate_ratio = 4.0)),
+        ("gate_range", Box::new(|p| p.gate_range_db = -10.0)),
+        ("gate_attack", Box::new(|p| p.gate_attack_ms = 7.0)),
+        ("gate_release", Box::new(|p| p.gate_release_ms = 90.0)),
+        ("gate_hold", Box::new(|p| p.gate_hold_ms = 220.0)),
+        (
+            "gate_detection",
+            Box::new(|p| p.gate_detection = Detection::Rms),
+        ),
+        ("vad_gate", Box::new(|p| p.vad_gate = false)),
+        ("eq_on", Box::new(|p| p.eq_on = false)),
+        ("num_bands", Box::new(|p| p.num_bands = 10)),
+        ("band_center", Box::new(|p| p.band_center_hz[1] = 200.0)),
+        ("band_boost", Box::new(|p| p.band_boost_db[1] = 3.0)),
+        ("filter_q", Box::new(|p| p.filter_q = 2.0)),
+        ("deesser_on", Box::new(|p| p.deesser_on = false)),
+        ("deesser_hz", Box::new(|p| p.deesser_hz = 5500.0)),
+        (
+            "deesser_threshold",
+            Box::new(|p| p.deesser_threshold_db = -18.0),
+        ),
+        (
+            "deesser_mode",
+            Box::new(|p| p.deesser_mode = DeEsserMode::Classic),
+        ),
+        ("compressor_on", Box::new(|p| p.compressor_on = false)),
+        (
+            "compressor_threshold",
+            Box::new(|p| p.compressor_threshold_db = -14.0),
+        ),
+        ("compressor_ratio", Box::new(|p| p.compressor_ratio = 3.0)),
+        ("compressor_knee", Box::new(|p| p.compressor_knee_db = 8.0)),
+        (
+            "compressor_attack",
+            Box::new(|p| p.compressor_attack_ms = 5.0),
+        ),
+        (
+            "compressor_release",
+            Box::new(|p| p.compressor_release_ms = 150.0),
+        ),
+        (
+            "compressor_detection",
+            Box::new(|p| p.compressor_detection = Detection::Peak),
+        ),
+        ("makeup", Box::new(|p| p.makeup_db = 6.0)),
+        ("ceiling", Box::new(|p| p.ceiling_db = -1.0)),
+    ];
+    for (name, mutate) in mutations {
+        let mut b = blob;
+        mutate(&mut b.params);
+        assert_ne!(encode_capture_blob(&b), base, "{name} must change the wire");
+    }
+    let mut b = blob;
+    b.echo_cancel = false;
+    assert_ne!(encode_capture_blob(&b), base);
+    let mut b = blob;
+    b.generation += 1;
+    assert_ne!(encode_capture_blob(&b), base);
+    let mut b = blob;
+    b.renewed_at += 1;
+    assert_ne!(encode_capture_blob(&b), base);
+    let mut b = blob;
+    b.lease_ms = 20_000;
+    assert_ne!(encode_capture_blob(&b), base);
+}
+
+#[test]
+fn capture_blob_fail_closed_rules_and_hostile_bytes() {
+    let good = encode_capture_blob(&capture_blob_sample());
+    // Wrong magic/major: CFXM (render meters), CFXA (render blob) and CFXC major 2 never decode.
+    let mut wrong = good.clone();
+    wrong[0..4].copy_from_slice(b"CFXM");
+    assert!(decode_capture_blob(&wrong).is_none());
+    let mut wrong = good.clone();
+    wrong[0..4].copy_from_slice(b"CFXA");
+    assert!(decode_capture_blob(&wrong).is_none());
+    let mut other_major = good.clone();
+    other_major[4..6].copy_from_slice(&2_u16.to_le_bytes());
+    assert!(decode_capture_blob(&other_major).is_none());
+    assert!(decode_capture_blob(&good[..390]).is_some());
+    assert!(decode_capture_blob(&good[..389]).is_none());
+    let mut shorter = good.clone();
+    shorter[8..12].copy_from_slice(&10_u32.to_le_bytes());
+    assert!(decode_capture_blob(&shorter).is_none());
+    let mut longer = good.clone();
+    longer.push(0);
+    assert!(
+        decode_capture_blob(&longer).is_some(),
+        "length caps the body"
+    );
+    let mut newer = good.clone();
+    newer[6..8].copy_from_slice(&3_u16.to_le_bytes());
+    newer.extend_from_slice(&[0xAA; 8]);
+    newer[8..12].copy_from_slice(&(374_u32 + 8).to_le_bytes());
+    let d = decode_capture_blob(&newer).expect("known prefix");
+    assert_eq!(d.minor, 3);
+    assert_eq!(d.generation, 77);
+
+    // Lease rules: zero/future/out-of-range stale; engaged with power=false disowns.
+    let ft = 0x01DB_B4A5_1234_5678_u64;
+    let mut blob = capture_blob_sample();
+    assert!(blob.effective_engaged(ft));
+    assert!(blob.effective_engaged(ft + 10_000 * 10_000));
+    assert!(!blob.effective_engaged(ft + 10_000 * 10_000 + 1));
+    assert!(!blob.effective_engaged(ft - 1), "future stamp stale");
+    blob.renewed_at = 0;
+    assert!(!blob.effective_engaged(ft));
+    blob.renewed_at = ft;
+    blob.lease_ms = 0;
+    assert!(!blob.effective_engaged(ft));
+    blob.lease_ms = 500;
+    assert!(!blob.effective_engaged(ft));
+    blob.lease_ms = APO_LEASE_MS;
+    blob.params.power = false;
+    assert!(
+        !blob.effective_engaged(ft),
+        "engaged with power=false is disengaged"
+    );
+    let published = blob.published_at(ft, 48_000);
+    assert!(!published.engaged);
+    assert_eq!(published.budget_frames, 0);
+
+    // Hostile bytes: every byte flip and every truncated length never panics; unknown enum bytes
+    // decode to defaults and non-finite floats sanitise.
+    for index in 0..good.len() {
+        let mut mutated = good.clone();
+        mutated[index] ^= 0xFF;
+        let _ = decode_capture_blob(&mutated);
+    }
+    for len in 0..=420_usize {
+        let mut bytes = vec![0_u8; len];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37);
+        }
+        if len >= 16 {
+            bytes[0..4].copy_from_slice(b"CFXC");
+            bytes[4..6].copy_from_slice(&1_u16.to_le_bytes());
+            let body = (len - 16).min(u32::MAX as usize) as u32;
+            bytes[8..12].copy_from_slice(&body.to_le_bytes());
+        }
+        let _ = decode_capture_blob(&bytes);
+    }
+    let mut hostile = good.clone();
+    // Unknown enum bytes -> default (Medium / Independent / Off / Classic / Rms).
+    hostile[42] = 250; // denoise_level
+    hostile[43] = 251; // denoise_channels
+    hostile[60] = 252; // dereverb
+    let decoded = decode_capture_blob(&hostile).expect("container valid");
+    assert_eq!(decoded.params.denoise_level, DenoiseLevel::Medium);
+    assert_eq!(
+        decoded.params.denoise_channels,
+        DenoiseChannelMode::Independent
+    );
+    assert_eq!(decoded.params.dereverb, DereverbLevel::Off);
+}
+
+#[test]
+fn fixed_620_byte_capture_heartbeat_decodes_at_documented_offsets_and_rules() {
+    let mut hb = ApoCaptureHeartbeat {
+        pid: 0x1234,
+        lock_serial: 9,
+        mode: 0,
+        applied_generation: 42,
+        applied_major: 1,
+        applied_minor: 0,
+        state: ApoAckState::Processing,
+        sample_rate: 48_000,
+        channels: 1,
+        echo_cancel: true,
+        cap_held: true,
+        echo_verdict: EchoVerdict::Removed,
+        reference_len: 0,
+        reference_id: [0; 260],
+        ref_rate: 48_000,
+        ref_channels: 1,
+        ref_packets: 6000,
+        frames_total: 960_000,
+        processed_frames: 480_000,
+        written_at: 134_000_000_000_000_000,
+        budget_left_frames: 432_000,
+    };
+    hb.set_reference_id("{0.0.0.00000000}.{037f540c-dc06-42f2-a847-a3e6e11ddf5e}");
+    let bytes = encode_capture_heartbeat(&hb);
+    assert_eq!(bytes.len(), APO_CAPTURE_HEARTBEAT_LEN);
+    assert_eq!(bytes.len(), 620);
+    assert_eq!(&bytes[0..4], b"CFXJ");
+    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 0x1234);
+    let decoded = decode_capture_heartbeat(&bytes).expect("decodes");
+    assert_eq!(decoded, hb);
+    assert_eq!(decoded.reference_id_text(), hb.reference_id_text());
+    assert!(decoded.fresh_at(hb.written_at));
+    assert!(decoded.fresh_at(hb.written_at + 50_000_000));
+    assert!(!decoded.fresh_at(hb.written_at + 50_000_001));
+    assert!(!decoded.fresh_at(hb.written_at - 1));
+    assert!(decoded.processing_at_mode(hb.written_at, 0));
+    let mut not_done = hb;
+    not_done.state = ApoAckState::PassThrough;
+    assert!(!not_done.processing_at_mode(hb.written_at, 0));
+
+    // Wrong length/magic/schema/state -> None or safe default; hostile bytes never panic.
+    assert!(decode_capture_heartbeat(&bytes[..619]).is_none());
+    let mut bad = bytes;
+    bad[0] = 0;
+    assert!(decode_capture_heartbeat(&bad).is_none());
+    let mut bad = bytes;
+    bad[4] = 9;
+    assert!(decode_capture_heartbeat(&bad).is_none());
+    let mut schema = bytes;
+    schema[4..8].copy_from_slice(&2_u32.to_le_bytes());
+    assert!(decode_capture_heartbeat(&schema).is_none());
+    let mut state = bytes;
+    state[28..32].copy_from_slice(&999_u32.to_le_bytes());
+    assert_eq!(
+        decode_capture_heartbeat(&state).map(|h| h.state),
+        Some(ApoAckState::PassThrough)
+    );
+    let mut verdict = bytes;
+    verdict[44..48].copy_from_slice(&77_u32.to_le_bytes());
+    assert_eq!(
+        decode_capture_heartbeat(&verdict).map(|h| h.echo_verdict),
+        Some(EchoVerdict::Unknown)
+    );
+    for i in 0..bytes.len() {
+        let mut mutated = bytes;
+        mutated[i] ^= 0xFF;
+        let _ = decode_capture_heartbeat(&mutated);
+    }
+    // Communication-only state 6 and mode list helper.
+    let mut state = bytes;
+    state[28..32].copy_from_slice(&6_u32.to_le_bytes());
+    assert_eq!(
+        decode_capture_heartbeat(&state).map(|h| h.state),
+        Some(ApoAckState::ReferenceFormat)
+    );
+    assert_eq!(
+        capture_mode_list(MicApo::Default),
+        vec![MODE_DEFAULT.to_owned()]
+    );
+    assert_eq!(
+        capture_mode_list(MicApo::CommunicationsOnly),
+        vec![MODE_DEFAULT.to_owned(), MODE_COMMUNICATIONS.to_owned()]
+    );
+    assert!(capture_mode_list(MicApo::None).is_empty());
+    assert!(mic_apo_processes(MODE_DEFAULT_U128, MicApo::Default));
+    assert!(!mic_apo_processes(
+        MODE_COMMUNICATIONS_U128,
+        MicApo::Default
+    ));
+    assert!(!mic_apo_processes(MODE_RAW_U128, MicApo::Default));
+    assert!(mic_apo_processes(
+        MODE_COMMUNICATIONS_U128,
+        MicApo::CommunicationsOnly
+    ));
+    assert!(!mic_apo_processes(
+        MODE_DEFAULT_U128,
+        MicApo::CommunicationsOnly
+    ));
+    let _ = hb.ref_rate;
+}
+
+#[test]
+fn capture_pack_allowlist_and_endpoint_ids_are_exact_and_fail_closed() {
+    // Exact allowlist only: vendor names that merely contain the words are rejected; the real
+    // Windows 11 association value is accepted by its exact device-id prefix.
+    for allowed in [
+        "windows_default",
+        "windows_default_mic",
+        "VoiceClarity",
+        "voice_clarity",
+        "{96bedf2c-18cb-4a15-b821-5e95ed0fea61}",
+        "96bedf2c-18cb-4a15-b821-5e95ed0fea61",
+        r"SWD\DRIVERENUM\{96bedf2c-18cb-4a15-b821-5e95ed0fea61}#VocaEffectPack",
+        r"swd\driverenum\{96bedf2c-18cb-4a15-b821-5e95ed0fea61}#vocaeffectpack&1&879E6FE&0",
+    ] {
+        assert!(is_windows_default_mic_pack(allowed), "{allowed:?}");
+    }
+    for rejected in [
+        "",
+        "   ",
+        "Voice Clarity",
+        "Vendor Voice Clarity",
+        "Windows Voice Clarity pack",
+        r"SWD\DRIVERENUM\{96bedf2c-18cb-4a15-b821-5e95ed0fea61}#VocaEffectPack&",
+        r"SWD\DRIVERENUM\{96bedf2c-18cb-4a15-b821-5e95ed0fea61}#VocaEffectPack evil",
+        r"OTHER\DRIVERENUM\{96bedf2c-18cb-4a15-b821-5e95ed0fea61}#VocaEffectPack&1",
+    ] {
+        assert!(!is_windows_default_mic_pack(rejected), "{rejected:?}");
+    }
+
+    let guid = "{12345678-1234-4123-8123-123456789abc}";
+    let full = format!("{{0.0.1.00000000}}.{guid}");
+    assert_eq!(canonical_endpoint_guid(guid).as_deref(), Some(guid));
+    assert_eq!(canonical_endpoint_guid(&full).as_deref(), Some(guid));
+    assert_eq!(
+        canonical_endpoint_guid(&format!("  {full}  ")).as_deref(),
+        Some(guid)
+    );
+    for bad in [
+        "",
+        guid.trim_matches(&['{', '}'][..]),
+        "{not-a-guid}",
+        &format!("{{0.0.1.00000000}}.{guid}.extra"),
+    ] {
+        assert_eq!(canonical_endpoint_guid(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn capture_heartbeat_processing_at_mode_is_mode_aware() {
+    let mut hb = ApoCaptureHeartbeat {
+        pid: 1,
+        written_at: 1_000_000,
+        mode: 1,
+        state: ApoAckState::Processing,
+        ..Default::default()
+    };
+    assert!(hb.processing_at_mode(1_000_000 + 10, 1));
+    assert!(!hb.processing_at_mode(1_000_000 + 10, 0));
+    hb.state = ApoAckState::PassThrough;
+    assert!(!hb.processing_at_mode(1_000_000 + 10, 1));
+}

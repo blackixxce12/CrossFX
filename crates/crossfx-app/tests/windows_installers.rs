@@ -2322,6 +2322,9 @@ struct ApoGateCheck {
 struct ApoGate {
     default_on: bool,
     evidence_root: String,
+    mic_apo: String,
+    ref_role: String,
+    browser_raw: String,
     checks: Vec<ApoGateCheck>,
 }
 
@@ -2329,6 +2332,9 @@ fn parse_apo_gate(text: &str) -> Result<ApoGate, String> {
     let mut schema: Option<i64> = None;
     let mut default_on: Option<bool> = None;
     let mut evidence_root: Option<String> = None;
+    let mut mic_apo: Option<String> = None;
+    let mut ref_role: Option<String> = None;
+    let mut browser_raw: Option<String> = None;
     let mut checks: Vec<ApoGateCheck> = Vec::new();
     let mut current: Option<ApoGateCheck> = None;
     let finish = |current: &mut Option<ApoGateCheck>, checks: &mut Vec<ApoGateCheck>| {
@@ -2443,6 +2449,39 @@ fn parse_apo_gate(text: &str) -> Result<ApoGate, String> {
                     }
                     evidence_root = Some(parsed);
                 }
+                "mic_apo" => {
+                    if mic_apo.is_some() {
+                        return Err(format!("line {line_no}: duplicate mic_apo"));
+                    }
+                    if !["default", "communications_only", "none"].contains(&parsed.as_str()) {
+                        return Err(format!(
+                            "mic_apo '{parsed}' is not default, communications_only or none"
+                        ));
+                    }
+                    mic_apo = Some(parsed);
+                }
+                "ref_role" => {
+                    if ref_role.is_some() {
+                        return Err(format!("line {line_no}: duplicate ref_role"));
+                    }
+                    if !["console", "communications", "unknown"].contains(&parsed.as_str()) {
+                        return Err(format!(
+                            "ref_role '{parsed}' is not console, communications or unknown"
+                        ));
+                    }
+                    ref_role = Some(parsed);
+                }
+                "browser_raw" => {
+                    if browser_raw.is_some() {
+                        return Err(format!("line {line_no}: duplicate browser_raw"));
+                    }
+                    if !["true", "false", "unknown"].contains(&parsed.as_str()) {
+                        return Err(format!(
+                            "browser_raw '{parsed}' is not true, false or unknown"
+                        ));
+                    }
+                    browser_raw = Some(parsed);
+                }
                 other => return Err(format!("line {line_no}: unknown top-level key {other}")),
             }
         }
@@ -2453,18 +2492,23 @@ fn parse_apo_gate(text: &str) -> Result<ApoGate, String> {
     }
     let default_on = default_on.ok_or("release-gate.toml has no default_on")?;
     let evidence_root = evidence_root.ok_or("release-gate.toml has no evidence_root")?;
+    let mic_apo = mic_apo.ok_or("release-gate.toml has no mic_apo")?;
+    let ref_role = ref_role.ok_or("release-gate.toml has no ref_role")?;
+    let browser_raw = browser_raw.ok_or("release-gate.toml has no browser_raw")?;
     if evidence_root != "crossfx-research\\v1.2\\e1b" {
         return Err(format!(
             "evidence_root '{evidence_root}' is not the exact crossfx-research\\v1.2\\e1b"
         ));
     }
-    if checks.len() != 7 {
+    if checks.len() != 12 {
         return Err(format!(
-            "release-gate.toml has {} [[check]] rows, not 7",
+            "release-gate.toml has {} [[check]] rows, not 12",
             checks.len()
         ));
     }
-    let want = ["P1'", "P4'", "P5'", "P10'", "P11'", "P12'", "L11"];
+    let want = [
+        "P1'", "P4'", "P5'", "P10'", "P11'", "P12'", "L11", "M1", "M4", "M7", "M8", "M9",
+    ];
     let mut seen: Vec<&str> = Vec::new();
     for row in &checks {
         if !want.contains(&row.id.as_str()) {
@@ -2525,6 +2569,9 @@ fn parse_apo_gate(text: &str) -> Result<ApoGate, String> {
     Ok(ApoGate {
         default_on,
         evidence_root,
+        mic_apo,
+        ref_role,
+        browser_raw,
         checks,
     })
 }
@@ -2590,6 +2637,38 @@ fn apo_gate_release_refusals(gate: &ApoGate, shipped: bool, build_default_on: bo
             gate.default_on
         ));
     }
+    if gate.mic_apo != crossfx_core::apo::MIC_APO.key() {
+        problems.push(format!(
+            "MIC_APO is {} but release-gate.toml mic_apo is {}",
+            crossfx_core::apo::MIC_APO.key(),
+            gate.mic_apo
+        ));
+    }
+    if gate.ref_role != crossfx_core::apo::REF_ROLE.key() {
+        problems.push(format!(
+            "REF_ROLE is {} but release-gate.toml ref_role is {}",
+            crossfx_core::apo::REF_ROLE.key(),
+            gate.ref_role
+        ));
+    }
+    if gate.browser_raw != crossfx_core::apo::BROWSER_RAW.key() {
+        problems.push(format!(
+            "BROWSER_RAW is {} but release-gate.toml browser_raw is {}",
+            crossfx_core::apo::BROWSER_RAW.key(),
+            gate.browser_raw
+        ));
+    }
+    if gate.mic_apo != "none" {
+        for id in ["M1", "M4", "M7", "M8", "M9"] {
+            let row = apo_gate_check(gate, id);
+            if row.result != "passed" {
+                problems.push(format!(
+                    "{id} is {}, not passed (capture APO mic_apo = {} requires M1, M4, M7, M8, M9)",
+                    row.result, gate.mic_apo
+                ));
+            }
+        }
+    }
     problems
 }
 
@@ -2604,8 +2683,11 @@ fn repo_apo_gate() -> (String, ApoGate) {
 #[test]
 fn the_apo_release_gate_record_has_the_1_2_0_schema_and_candidate_constants() {
     let (text, gate) = repo_apo_gate();
-    assert_eq!(gate.checks.len(), 7);
+    assert_eq!(gate.checks.len(), 12);
     assert_eq!(gate.evidence_root, "crossfx-research\\v1.2\\e1b");
+    assert_eq!(gate.mic_apo, crossfx_core::apo::MIC_APO.key());
+    assert_eq!(gate.ref_role, crossfx_core::apo::REF_ROLE.key());
+    assert_eq!(gate.browser_raw, crossfx_core::apo::BROWSER_RAW.key());
     assert!(text.contains("evidence = 'crossfx-research\\v1.2\\e1b\\"));
     // Candidate build: the APO files travel so E1b/L11 can run; the live rows are pending.
     assert!(
@@ -2626,6 +2708,9 @@ fn the_apo_release_gate_record_has_the_1_2_0_schema_and_candidate_constants() {
         ("result = \"pending\"", "result = \"maybe\""),
         ("max_attempts = 3", "max_attempts = 4"),
         ("default_on = true", "default_on = yes"),
+        ("mic_apo = \"default\"", "mic_apo = \"undecided\""),
+        ("ref_role = \"unknown\"", "ref_role = \"other\""),
+        ("browser_raw = \"true\"", "browser_raw = \"maybe\""),
     ] {
         let broken = text.replace(from, to);
         assert_ne!(broken, text);

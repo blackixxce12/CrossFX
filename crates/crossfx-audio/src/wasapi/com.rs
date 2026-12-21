@@ -791,6 +791,37 @@ impl Device {
         ))
     }
 
+    /// Shared-mode Initialize-only capture probe (§4.4): creates a fresh capture client in
+    /// shared mode, shared flags, no RAW option, initializes it, never starts it and reads no
+    /// sound. `AUDCLNT_E_DEVICE_IN_USE` means the endpoint is held in exclusive mode (an
+    /// exclusive stream bypasses every APO and must never count as a negative load transition).
+    #[allow(unsafe_code)]
+    pub(crate) fn probe_shared_capture(&self) -> super::capture_apo::SharedCaptureProbe {
+        use super::capture_apo::SharedCaptureProbe;
+        let Ok(client) = self.client() else {
+            return SharedCaptureProbe::Unavailable;
+        };
+        let Ok(mix) = MixFormatPtr::of(&client) else {
+            return SharedCaptureProbe::Unavailable;
+        };
+        // SAFETY: fresh client, not initialised; `mix.0` points at its mix WAVEFORMATEX, owned by
+        // `mix` and alive for the call; flags 0 = shared, eventless, no RAW option.
+        match unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                CAPTURE_BUFFER_HNS,
+                0,
+                mix.0.cast_const(),
+                None,
+            )
+        } {
+            Ok(()) => SharedCaptureProbe::Shared,
+            Err(error) if is_device_in_use(&error) => SharedCaptureProbe::Exclusive,
+            Err(_) => SharedCaptureProbe::Unavailable,
+        }
+    }
+
     /// What the endpoint says of capturing it RAW, without Windows' own processing
     /// (`PKEY_Devices_AudioDevice_RawProcessingSupported` in its property store; `super::raw`).
     #[allow(unsafe_code)]
@@ -1983,6 +2014,12 @@ pub(crate) enum Source {
     Loopback,
     /// A microphone: the input lane, at 48 kHz and a stereo pair at least.
     Microphone,
+    /// A microphone strictly RAW for the capture-only calibration stream; refuses to fall back
+    /// to Windows' processed signal (the caller must fail honestly rather than measure the APO).
+    MicrophoneRaw,
+    /// A microphone strictly non-RAW (shared processing, no RAW property) for the calibration
+    /// measurement stream while the capture blob is disengaged.
+    MicrophoneProcessed,
     /// What a real playback endpoint plays, looped back: the echo canceller's far end, on the
     /// input lane's thread (`super::far_end`). Asked for at 48 kHz, as the microphone is, so that
     /// the two nominal rates match and only the clocks' drift is left; at the endpoint's own mix
@@ -2100,6 +2137,26 @@ impl CaptureStream {
                     stream
                 })
             }
+            Source::MicrophoneRaw => match Self::open_raw_microphone(device) {
+                Ok(mut stream) => {
+                    stream.raw = Some(true);
+                    Ok(stream)
+                }
+                Err(raw::RawRefusal::Properties(error) | raw::RawRefusal::Open(error)) => {
+                    Err(error)
+                }
+            },
+            Source::MicrophoneProcessed => Self::open_at(
+                device,
+                &mix,
+                StreamFormat::for_microphone(&mix_format),
+                false,
+                None,
+            )
+            .map(|mut stream| {
+                stream.raw = Some(false);
+                stream
+            }),
             // 48 kHz with the endpoint's channels, as the microphone is asked for (the canceller
             // downmixes the far end itself); the endpoint's own format when it will not convert —
             // the canceller then resamples the nominal rate inside (`crossfx_aec::AecConfig`).

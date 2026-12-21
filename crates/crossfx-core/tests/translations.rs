@@ -808,9 +808,8 @@ fn the_apo_original_warning_a1_and_calls_notice_a10_are_among_the_keys_audited()
     let keys = scan().keys;
     let a1 = "The original FxSound is running and already processes the sound. CrossFX has paused \
               its effect so the sound is not processed twice.";
-    let a10 = "In APO mode calls are processed too, except on devices with a separate \
-               communications mode. For calls on speakers, turn on CrossFX's microphone \
-               processing.";
+    let a10 = "In APO mode calls are processed too. For calls on speakers, turn on CrossFX's \
+               microphone processing.";
     assert!(keys.contains(a1), "the scan sees the audio crate's A1 call");
     assert!(keys.contains(a10), "the scan sees the app's A10 call");
     assert_all_translated(
